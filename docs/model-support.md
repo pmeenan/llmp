@@ -1395,6 +1395,33 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   ([results](experiments/m36-baselines/README.md#gemma-4-26b-a4b-and-31b-on-the-shared-engine-slice-g2c)).
   Sustained performance, broad semantic quality, served assistant speed
   and long context: not verified.
+- **Vision (slice P3a-3, in review; not qualified):** each model's gemma4v
+  tower (every archived mmproj: unsloth's, the QAT release's and Google's,
+  all BF16) served as one model with it (`encoder =`); images at their own
+  fitted sizes, their rows bidirectional on the sliding layers only. The
+  three-image chat prompt scores within its pre-registered bounds against
+  llama.cpp mtmd on both routes, and so does an answer teacher-forced
+  through decode steps beside a decoding peer (under its answer rows' own
+  bounds, mtmd's spread on those rows); the encoder rows of all six
+  towers meet the re-registered (v2) bound against transformers' F32 tower
+  fed the same pixels (its own BF16 spread; wide on the two largest
+  images); v1's mtmd-based bound failed by mtmd's GELU-quick activation
+  (the checkpoint states GELU-tanh)
+  ([report](experiments/m35-p3a-vision/README.md#p3a-3b-the-large-images-diagnosed-the-encoder-gate-on-quality-v2-the-cohort-re-gated)).
+  Video, and the drafter beside images (refused), are not served.
+  *Large images are unqualified on the serving decode path:* images that fit
+  to roughly 900 to 1,120 rows (a 1080p screenshot's 920, a phone photo's
+  1,064) are served, but serving decodes JPEGs with stb_image, whose rows of
+  `large.jpg` sit outside the v2 bound against transformers (relative RMS
+  0.217, least row cosine 0.17; the gate feeds the tower the reference's
+  own pixels), and no downstream score of a large image exists. Follow-up
+  P3a-3c (server-side fitting and libjpeg-turbo decode, matching
+  transformers' Pillow) closes it.
+  *Batching gap (rule 11):* Gemma 4's serving rules prefill every prompt
+  alone (`prompts_alone` in `src/spec/mappings/gemma4.cc`'s `kPolicies`,
+  inherited from M3's served recipe: prefill wave capacity 1), so an image
+  prompt, like a text one, never joins another prompt's prefill wave; image
+  requests batch only in decode.
 - **Known divergences:** 31B's whole serving cycles 0.73%/1.36% (C1/C4) slower
   than the reference after [gap closing](experiments/gemma-gap-closing/README.md);
   26B-A4B's C1/C4 within 0.6% of stock. Earlier scalar screens' quality

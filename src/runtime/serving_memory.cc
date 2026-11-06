@@ -946,8 +946,8 @@ std::uint64_t Server::SharedFloor() const {
   return SharedBudgetFloor(floor_budget_, HeldStateBytes(), configured_budget_);
 }
 
-std::uint64_t Server::RelieveRefusedState(std::uint64_t needed) {
-  std::uint64_t freed = Reclaim(needed, true, "conversation state refused");
+std::uint64_t Server::RelieveRefusedState(std::uint64_t needed, std::string_view why) {
+  std::uint64_t freed = Reclaim(needed, true, why);
   if (freed >= needed || !policy_.shrink_budget || configured_budget_ == 0) return freed;
   // Shared mode, the budget shrunk by pressure from outside: the state a
   // request holds is its own (D-050), so its growth is lent the budget back

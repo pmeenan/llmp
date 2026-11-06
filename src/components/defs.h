@@ -90,6 +90,9 @@ const ComponentDef& DecisionLogits();
 const ComponentDef& ImageInput();
 const ComponentDef& EmbeddingPosition();
 const ComponentDef& PoolAverage();
+const ComponentDef& RopeSpatial();
+const ComponentDef& GluSpatial();
+const ComponentDef& StandardizeChannel();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

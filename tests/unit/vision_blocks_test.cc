@@ -5,8 +5,9 @@
 // shared blocks' additions they use (norm.rms's bias, projection.spatial's
 // transposed weight): each one alone as a spatial graph on the reference
 // executor, against its own FP64 reference (RunSpatialReference), over two
-// owners of different geometry. Internal consistency only: the tower's
-// numbers are checked against llama.cpp mtmd in vision_encoder_gpu_test.
+// owners of different geometry. Internal consistency only: the towers'
+// numbers are checked against llama.cpp mtmd (and Gemma 4's against HF
+// transformers too) in vision_encoder_gpu_test.
 
 #include <gtest/gtest.h>
 
@@ -161,6 +162,152 @@ TEST(VisionBlocks, TransposedProjectionReadsOutInnermost) {
            .tensors = {{"w", ir::Dense(format::Encoding::kF32, ir::ShapeOf({5, 3}))}},
            .values = {Values(15, 4)},
            .owners = {{2, 2, 3, 1}, {3, 1, 3, 1}}});
+}
+
+// Slice P3a-3 (Gemma 4's gemma4v towers).
+
+TEST(VisionBlocks, DynamicImageInputTakesItsOwnPlanes) {
+  // Each image its own planes [w, h, 3], sides multiples of the alignment.
+  RunCase({.name = "image.input dynamic",
+           .component = {.kind = "image.input",
+                         .params = {{"align", std::int64_t{2}},
+                                    {"filter", std::string("bicubic")},
+                                    {"height", std::int64_t{2}},
+                                    {"max_pixels", std::int64_t{24}},
+                                    {"mean_b", 0.0},
+                                    {"mean_g", 0.0},
+                                    {"mean_r", 0.0},
+                                    {"pad", std::string("ceil")},
+                                    {"std_b", 1.0},
+                                    {"std_g", 1.0},
+                                    {"std_r", 1.0},
+                                    {"width", std::int64_t{2}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{4, 2, 3, 1}, {2, 6, 3, 1}}});
+}
+
+TEST(VisionBlocks, DynamicImageInputRefusesAnUnalignedOrOversizedImage) {
+  spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+  stage.stream.width = 3;
+  stage.layers.push_back({.components = {{.kind = "image.input",
+                                          .params = {{"align", std::int64_t{2}},
+                                                     {"filter", std::string("bicubic")},
+                                                     {"height", std::int64_t{2}},
+                                                     {"max_pixels", std::int64_t{8}},
+                                                     {"mean_b", 0.0},
+                                                     {"mean_g", 0.0},
+                                                     {"mean_r", 0.0},
+                                                     {"pad", std::string("ceil")},
+                                                     {"std_b", 1.0},
+                                                     {"std_g", 1.0},
+                                                     {"std_r", 1.0},
+                                                     {"width", std::int64_t{2}}}}}});
+  spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+  spec::Canonicalize(model);
+  EXPECT_TRUE(InferSpatialStage(model, {2, 4, 3, 1}));
+  EXPECT_FALSE(InferSpatialStage(model, {3, 2, 3, 1}));  // not aligned
+  EXPECT_FALSE(InferSpatialStage(model, {4, 4, 3, 1}));  // past max_pixels
+  EXPECT_FALSE(InferSpatialStage(model, {1, 4, 3, 1}));  // rows, not planes
+}
+
+TEST(VisionBlocks, TwoAxisPositionTableAddsColumnAndRow) {
+  RunCase({.name = "embedding.position axes 2",
+           .component = {.kind = "embedding.position",
+                         .params = {{"axes", std::int64_t{2}},
+                                    {"channels", std::int64_t{3}},
+                                    {"positions", std::int64_t{5}}},
+                         .weights = {{.role = "table", .tensor = "table"}}},
+           .tensors = {{"table", ir::Dense(format::Encoding::kF32, ir::ShapeOf({3, 5, 2}))}},
+           .values = {Values(30, 5)},
+           .owners = {{3, 2, 3, 1}, {5, 4, 3, 1}}});
+}
+
+TEST(VisionBlocks, AxialRotationTurnsEachHeadsHalvesByColumnAndRow) {
+  // Two heads of 8: each head's first 4 by x, last 4 by y (NEOX pairs).
+  RunCase({.name = "rope.spatial",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 100.0}, {"heads", std::int64_t{2}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 16, 1}, {5, 3, 16, 1}}});
+}
+
+TEST(VisionBlocks, StandardizationShiftsThenScalesEachChannel) {
+  RunCase({.name = "standardize.channel",
+           .component = {.kind = "standardize.channel",
+                         .params = {{"channels", std::int64_t{4}}},
+                         .weights = {{.role = "scale", .tensor = "scale"},
+                                     {.role = "shift", .tensor = "shift"}}},
+           .tensors = {{"scale", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                       {"shift", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+           .values = {Values(4, 6), Values(4, 7)},
+           .owners = {{3, 2, 4, 1}, {1, 5, 4, 1}}});
+}
+
+TEST(VisionBlocks, PerHeadRmsNormWithItsHeadsWeight) {
+  RunCase({.name = "norm.rms heads",
+           .component = {.kind = "norm.rms",
+                         .params = {{"channels", std::int64_t{8}},
+                                    {"eps", 1e-6},
+                                    {"heads", std::int64_t{2}}},
+                         .weights = {{.role = "weight", .tensor = "w"}}},
+           .tensors = {{"w", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))}},
+           .values = {Values(4, 8)},
+           .owners = {{3, 2, 8, 1}, {1, 5, 8, 1}}});
+}
+
+TEST(VisionBlocks, UnscaledPerHeadRmsNorm) {
+  RunCase({.name = "norm.rms heads unscaled",
+           .component = {.kind = "norm.rms",
+                         .params = {{"channels", std::int64_t{8}},
+                                    {"eps", 1e-6},
+                                    {"heads", std::int64_t{4}},
+                                    {"scaled", false}},
+                         .weights = {}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 8, 1}, {2, 2, 8, 1}}});
+}
+
+TEST(VisionBlocks, AttentionAtItsStatedScale) {
+  RunCase({.name = "attention.spatial scale 1",
+           .component = {.kind = "attention.spatial",
+                         .params = {{"heads", std::int64_t{2}}, {"scale", 1.0}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 12, 1}, {2, 2, 12, 1}}});
+}
+
+TEST(VisionBlocks, GatedActivationOfTwoValues) {
+  // glu.spatial(gate = the input, up = input / 2 + 0.25): GELU-tanh(gate) · up.
+  spec::Stage stage{.name = "vision", .role = spec::StageRole::kEncoder, .artifact = 0};
+  stage.stream.width = 3;
+  stage.layers.push_back(
+      {.components = {
+           {.kind = "affine.scalar", .params = {{"bias", 0.25}, {"scale", 0.5}}},
+           {.kind = "glu.spatial", .params = {{"activation", std::string("gelu_tanh")}}}}});
+  stage.links = {{.input = 0}, {.input = 0, .auxiliary = std::uint16_t{1}}};
+  spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+  spec::Canonicalize(model);
+  const std::array<std::span<const BoundTensor>, 1> tables{std::span<const BoundTensor>{}};
+  const std::array owners{SpatialOwner{0, {3, 2, 4, 1}}};
+  Budget budget;
+  auto graph = BuildSpatialStep(model, tables, owners, budget.Payment());
+  ASSERT_TRUE(graph) << Failed(graph).value_or("");
+  auto executor = ref::Executor::Create(graph->graph());
+  ASSERT_TRUE(executor);
+  const auto input = Values(24, 3);
+  ASSERT_TRUE(executor->BindValues(graph->graph().inputs()[0], input));
+  ASSERT_TRUE(executor->Run());
+  auto actual = executor->Values(graph->graph().outputs()[0]);
+  ASSERT_TRUE(actual);
+  ASSERT_EQ(actual->size(), input.size());
+  for (std::size_t j = 0; j < input.size(); ++j) {
+    const double g = input[j], up = g * 0.5 + 0.25;
+    const double gelu = 0.5 * g * (1 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+    EXPECT_NEAR((*actual)[j], gelu * up, 1e-5 * (1 + std::abs(gelu * up))) << j;
+  }
 }
 
 }  // namespace

@@ -4,14 +4,16 @@
 """Every geometry against every other: mtmd's settings and the native tower.
 
     compare.py encoder --run NAME=DIR... --images N --width W --out FILE
-    compare.py logits --run NAME=DIR... --near-tie X --out FILE
+    compare.py logits --run NAME=DIR... --near-tie X [--after P] --out FILE
 
 ``encoder``: each run directory holds embd.<i>.f32 (F32 [rows, width]) for
-images 0..N-1 in one order (the native dump's names are mapped to indexes
+images 0..N-1 in one order (or, as DIR@I,J, a subset) (the native dump's names are mapped to indexes
 by the runner). Per pair and image: the largest |difference|, the RMS
 difference relative to the second run's RMS, the least per-row cosine.
 ``logits``: each run holds rows.jsonl (tools/reference/llamacpp_mtmd_vision.cc's
-format); per ordered pair, slice I3's comparison (gemma3_mtmd_golden.compare).
+format); per ordered pair, slice I3's comparison (gemma3_mtmd_golden.compare),
+over the rows at positions after P when given (P3a-3's answer rows, after
+the last image).
 """
 
 from __future__ import annotations
@@ -60,22 +62,33 @@ def main() -> int:
     parser.add_argument("--images", type=int, default=0)
     parser.add_argument("--width", type=int, default=0)
     parser.add_argument("--near-tie", type=float, default=0.05)
+    parser.add_argument("--after", type=int, default=-1)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     runs = dict(item.partition("=")[::2] for item in args.run)
     report = {"mode": args.mode, "pairs": {}}
     names = list(runs)
     if args.mode == "encoder":
-        data = {n: [floats(Path(runs[n]) / f"embd.{i}.f32") for i in range(args.images)]
-                for n in names}
+        # A run may hold a subset of the images: DIR@I,J,... names the image
+        # index of its embd.0, embd.1, ... (slice P3a-3's CPU runs, one
+        # image a job); a pair is compared over the images both hold, each
+        # entry naming its image.
+        data = {}
+        for n in names:
+            directory, _, held = runs[n].partition("@")
+            indexes = [int(i) for i in held.split(",")] if held else list(range(args.images))
+            data[n] = {i: floats(Path(directory) / f"embd.{k}.f32") for k, i in enumerate(indexes)}
         for x in names:
             for y in names:
                 if x < y:
+                    common = sorted(set(data[x]) & set(data[y]))
                     report["pairs"][f"{x}_vs_{y}"] = [
-                        spread(data[x][i], data[y][i], args.width) for i in range(args.images)]
+                        dict(spread(data[x][i], data[y][i], args.width), image=i) for i in common]
     else:
-        rows = {n: [json.loads(line) for line in (Path(runs[n]) / "rows.jsonl").read_text().splitlines()]
+        rows = {n: [r for line in (Path(runs[n]) / "rows.jsonl").read_text().splitlines()
+                    if (r := json.loads(line))["position"] > args.after]
                 for n in names}
+        report["after"] = args.after
         for x in names:
             for y in names:
                 if x != y:

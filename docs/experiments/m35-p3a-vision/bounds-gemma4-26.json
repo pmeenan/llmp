@@ -1,0 +1,87 @@
+{
+ "encoder": {
+  "images": {
+   "large": {
+    "max_abs": 12.681451797485352,
+    "max_rel_rms": 0.22574069721524637,
+    "min_row_cosine": 0.583256134060353,
+    "pairs": 3
+   },
+   "photo": {
+    "max_abs": 1.243576169013977,
+    "max_rel_rms": 0.026382989729788857,
+    "min_row_cosine": 0.9936761313872495,
+    "pairs": 6
+   },
+   "screen1": {
+    "max_abs": 22.459444046020508,
+    "max_rel_rms": 0.2868940633413807,
+    "min_row_cosine": 0.11302737736571289,
+    "pairs": 3
+   },
+   "shapes": {
+    "max_abs": 2.581941604614258,
+    "max_rel_rms": 0.04503886527892712,
+    "min_row_cosine": 0.9881795667579056,
+    "pairs": 6
+   },
+   "small": {
+    "max_abs": 0.9307150840759277,
+    "max_rel_rms": 0.03865309728922337,
+    "min_row_cosine": 0.9977374171270661,
+    "pairs": 6
+   },
+   "tall": {
+    "max_abs": 1.1442432403564453,
+    "max_rel_rms": 0.02942341996520993,
+    "min_row_cosine": 0.9955373043301501,
+    "pairs": 6
+   },
+   "wide": {
+    "max_abs": 1.1591823101043701,
+    "max_rel_rms": 0.033008606223087246,
+    "min_row_cosine": 0.994185806090611,
+    "pairs": 6
+   }
+  },
+  "reference": "off"
+ },
+ "format": "llmp-p3a3-bounds/1",
+ "hf": {
+  "cpu_images": [
+   "photo",
+   "tall",
+   "wide",
+   "shapes",
+   "small"
+  ],
+  "experiment": "m35-p3a3-gemma4-26-hf",
+  "file": "gemma4-26_hf_encoder.safetensors",
+  "max_rel_rms": 0.03429323439665867,
+  "min_row_cosine": 0.9955744002135443
+ },
+ "hf_quick": {
+  "cpu_images": [
+   "photo",
+   "tall",
+   "wide",
+   "shapes",
+   "small"
+  ],
+  "experiment": "m35-p3a3-gemma4-26-hfq",
+  "file": "gemma4-26_hfq_encoder.safetensors",
+  "max_rel_rms": 0.03429323439665867,
+  "min_row_cosine": 0.9955744002135443
+ },
+ "logits": {
+  "max_hard_mismatches": 26,
+  "mean_abs_nll_diff": 1.970397505315641,
+  "mean_topk_diff": 4.363139481223817,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 17.5322907691694,
+  "p99_topk_diff": 20.174277548399186,
+  "reference": "on16_eoff"
+ },
+ "rule": "any native run of the tower, from the references alone:\n\n- ``encoder`` (the tower against mtmd's median geometry, encoder flash\n  attention off): per image, twice mtmd's worst spread over every pair of\n  its geometries that hold the image (flash attention auto, on, off; the\n  CPU backend where it ran). Per image, not over all images, because mtmd's\n  spread grows with the image (its two largest images' geometries part by\n  relative RMS 0.11 to 0.14, the small ones' by 0.01 to 0.02): one bound\n  from the worst image would not govern the small ones at all.\n- ``hf`` (the served tower, the checkpoint's GELU-tanh MLP, against HF\n  transformers' tower on the release's weights) and ``hf_quick`` (a\n  diagnostic copy of the tower whose MLP runs GELU-quick, llama.cpp's\n  gemma4v ffn_op, against transformers with quick_gelu): twice mtmd's\n  spread between its two F32 encoder geometries (``cpu`` against ``off``),\n  over the images the CPU run holds: the spread two F32 implementations of\n  this tower show.\n- ``logits``: P3a's v2 rule, twice mtmd's worst spread over every pair of\n  its scoring geometries (text flash attention on/off, decodes of 512/16,\n  encoder flash attention auto/off), governed against ``on16_eoff``.",
+ "tower": "gemma4-26"
+}

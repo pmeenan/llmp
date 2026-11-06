@@ -264,3 +264,341 @@ them, in one `Advance`) took 2.678 s; the peer's decode waits for it.
 device port (engine-components.md, "Vision encoders"). An image prompt's
 span-aligned chunks join a text prompt's only where the chunks are equal
 (Gemma 3 joins equal chunks only). Speed of image prompts is not measured.
+
+## P3a-3: Gemma 4 26B-A4B and 31B (gemma4v)
+
+The `clip` mapping's second topology (engine-components.md, "Vision
+encoders") imports every archived Gemma 4 26B-A4B and 31B mmproj (all BF16;
+unsloth's F16/F32 files are not archived): unsloth's `mmproj-BF16.gguf`
+(26B `c13a004e…`, 31B `a0ca3146…`), the QAT releases' (`eaac1f8b…`,
+`79e793ea…`) and Google's QAT GGUF repositories' (`8de2e2e9…`,
+`1907658b…`). The QAT and Google files hold the same tower as each other
+(mtmd's rows equal) and other weights than the unsloth files (relative RMS
+0.45 / 0.10 apart). Each is served with the published v1 `gemma26`
+(UD-Q4_K_M) or `gemma31` (UD-Q4_K_XL) through `VisionLlm`.
+
+**Inputs.** Seven encoder images of their own fitted sizes (mtmd's
+`calc_size_preserved_ratio`, 70 to 1,120 cells of 48 pixels, bicubic, aspect
+kept on black): photo (624x480, 130 rows), tall (288x720, 90), wide
+(912x480, 190), shapes (480x384, 80), small (528x336, 77), screen1
+(1920x1104, 920) and large (1824x1344, 1,064); `RowsOf` and the native grids
+equal mtmd's chunk rows for all seven. The scored prompt,
+[`inputs/three-images-gemma4.txt`](inputs/three-images-gemma4.txt), holds
+shapes, photo and wide: 76 scored rows.
+
+**References** (jobs `p3a3-r26a` … `p3a3-s31-*` on spark-b, before any
+native run): llama.cpp mtmd at its encoder geometries (flash attention auto,
+on, off; the CPU backend on the five smaller images: the two largest take
+it past an hour) and eight scoring geometries (text flash attention on/off,
+decodes of 512/16, encoder flash attention auto/off); HF transformers'
+`Gemma4VisionModel` on the release's BF16 weights read as F32
+([`vision_hf_gemma4_golden.py`](../../../tools/reference/vision_hf_gemma4_golden.py),
+`llmp-hf-reference:20261103`) with the checkpoint's activation and with
+`quick_gelu`. All-pairs spreads:
+[variance/gemma4-26-compare-encoder.json](variance/gemma4-26-compare-encoder.json),
+[-logits](variance/gemma4-26-compare-logits.json), and the 31B's.
+Goldens: the encoder rows (28 to 53 MB each) are kept on the Sparks under
+`<models>/references/m35-p3a3/` with their provenance committed here
+([`../m35-p3a3-gemma4-26-encoder/`](../m35-p3a3-gemma4-26-encoder/golden/),
+`-qat-`, `-google-`, `-hf`, `-hfq`, and the 31B's); the scores' goldens
+([`../m35-p3a3-gemma4-26-logits/`](../m35-p3a3-gemma4-26-logits/golden/),
+the 31B's) are committed.
+
+**Two findings before the native runs** (recorded in
+[docs/upstream/ggml.md](../../upstream/ggml.md)):
+
+1. *mtmd runs GELU-quick; the checkpoint GELU-tanh.* No archived mmproj
+   states `clip.use_gelu`, so mtmd logs `ffn_op: gelu_quick`; the release's
+   `vision_config.hidden_activation` is `gelu_pytorch_tanh`. Relative RMS
+   (26B, five smaller images): mtmd against transformers with `quick_gelu`
+   0.010–0.016 (its own geometries' spread 0.010–0.017); against
+   transformers with the checkpoint's activation 0.037–0.048. The served
+   tower runs the checkpoint's GELU-tanh (`glu.spatial`); the tests also run
+   a GELU-quick copy to check the rest of the graph against mtmd.
+2. *mtmd's spread grows with the image.* On screen1 and large its
+   geometries part by 0.11–0.14 (least row cosine 0.46–0.56), so the bounds
+   are per image.
+
+**Bounds** ([`bounds_gemma4.py`](bounds_gemma4.py), written from the
+references alone before the first native run; SHA-256
+`6474044f…` for [bounds-gemma4-26.json](bounds-gemma4-26.json) and
+`4a1f6818…` for [bounds-gemma4-31.json](bounds-gemma4-31.json), printed by
+every native job first): per image twice mtmd's worst pair spread on that
+image; against transformers twice mtmd's F32-only spread (CPU against
+flash attention off: relative RMS ≤ 0.0343 / 0.0405, least row cosine ≥
+0.9956 / 0.9915); scores by P3a's v2 rule (26B mean \|Δnll\| ≤ 1.97, p99 ≤
+17.5, 26 hard; 31B ≤ 1.13, ≤ 10.8, 20 hard: mtmd's own spread on these
+models is wide).
+
+**Encoder rows** (job `p3a3-enc2`, `VisionEncoderGpuGemma4`; relative RMS,
+26B / 31B):
+
+| Image | served vs transformers (≤ 0.034 / 0.041) | served vs mtmd | GELU-quick copy vs mtmd | GELU-quick vs transformers quick_gelu |
+| --- | --- | --- | --- | --- |
+| photo | 0.0154 / 0.0154 | 0.046 / 0.046 | 0.0105 / 0.0124 | 0.0151 / 0.0156 |
+| tall | 0.0084 / 0.0084 | 0.050 / 0.051 | 0.0098 / 0.0128 | 0.0097 / 0.0091 |
+| wide | 0.0103 / 0.0082 | 0.043 / 0.044 | 0.0118 / 0.0130 | 0.0088 / 0.0097 |
+| shapes | 0.0190 / 0.0213 | 0.037 / 0.035 | 0.0217 / 0.0266 | 0.0215 / 0.0259 |
+| small | 0.0098 / 0.0108 | 0.046 / 0.050 | 0.0177 / 0.0150 | 0.0084 / 0.0115 |
+| screen1 | **0.041** / **0.041** | 0.081 / 0.082 | 0.049 / 0.051 | **0.040** / **0.042** |
+| large | **0.216** / **0.220** | 0.096 / 0.095 | 0.059 / 0.059 | **0.216** / **0.220** |
+
+The served tower meets the transformers bound on the five smaller images
+and **fails it on screen1 and large** (bold); against mtmd it fails the
+per-image bound on the smaller images by the activation (0.035–0.051
+against bounds of 0.026–0.045), which the GELU-quick copy meets. On large
+both llmpalooza and mtmd part from transformers (least row cosine 0.18 /
+−0.13), not diagnosed: a candidate is the JPEG decode (stb here and in
+mtmd, libjpeg-turbo in Pillow), which the image-fitting slice measures
+first. The QAT and Google towers repeat the unsloth tower's mtmd figures
+(no transformers golden of their weights yet). **The encoder gate does not
+pass as registered.** v1's failure stands as recorded; the gate was
+re-registered on quality against transformers (v2, below), an accepted
+exception under owner rule 11 (orchestrator, 2026-11-06).
+
+**Scores** (job `p3a3-score1`, `VisionServingGpuGemma4.ChatImagePrompt…`,
+the chat route's own path, the served GELU-tanh tower): both routes render
+mtmd's token IDs at every text position with each image's rows where mtmd
+put them, and score within the bounds:
+
+| Model | agree / hard of 76 | mean / p99 \|Δnll\| | top-32 mean / p99 | control (no rows) |
+| --- | --- | --- | --- | --- |
+| 26B-A4B | 65 / 11 | 0.725 / 2.77 | 2.94 / 9.24 | 4.44, 48 hard |
+| 31B | 67 / 8 | 0.543 / 2.68 | 1.92 / 5.72 | 3.71, 35 hard |
+
+**Serving** (job `p3a3-serve2`): swap away and back bit-equal, cancelled
+encoding and prompt leave the next exact, the phone JPEG (1,064 rows) and
+three screenshots (920 each) taken, the drafter refused, batched encodings
+bit-equal to each image's own, for both models. An image prompt beside
+another prompt of its length never joined a prompt wave (0 waves: Gemma 4's
+joined prefill takes equal chunks only), so that exact check was trivially
+met. An image of a new size joining a decoding peer (the cohort's lease
+ended for its geometry) leaves both answers exact on 31B; **on 26B-A4B the
+joining image request's greedy answer differs from its solo answer** (both
+fluent descriptions of the same image): the mixture-of-experts model's batch
+sensitivity (VQ, docs/experiments/m35-vq-verify-equivalence), which a
+solo-equality check measures as disagreement; a quality check is owed
+(P3a-3b re-gated it, below).
+
+## P3a-3b: the large images diagnosed, the encoder gate on quality (v2), the cohort re-gated
+
+**The large images' divergence: the JPEG decoder, amplified by the tower.**
+Diagnostic job `p3a3b-hfdiag` (spark-b; transformers' F32 tower on both
+releases, scratch script, not a gate): fed the same fitted pixels decoded by
+stb_image (serving's and mtmd's decoder) instead of Pillow's libjpeg-turbo,
+transformers' own rows of `large.jpg` part from themselves by relative RMS
+0.215 / 0.219 (least row cosine 0.18 / −0.11, 26B / 31B), the divergence
+v1 saw from both llmpalooza and mtmd; the fitted pixels differ by at most 2
+levels in 1.2% of bytes. `photo.jpg` moves 0.011 the same way; the five
+PNGs decode and fit byte-equal to Pillow's (so the resize, `FitSizeOf` and
+the cell count are transformers' and mtmd's). The tower is that sensitive
+on large images: ±1-level pixel noise moves transformers' F32 rows by
+0.55–0.61 on `screen1` and `large` (0.05–0.25 on the small ones), most of
+it after the last layer (the last layer's hidden states move 0.078 for the
+stb pixels; the standardized rows 0.22), and its own BF16 forward parts
+from its F32 one by 0.11–0.18 there (0.04–0.06 on the small images).
+Torch's SDPA against eager attention: below 5·10⁻⁵ everywhere. Not
+attention precision, positions or the fit: with the same pixels, the
+served tower is 0.050–0.053 from transformers on `large` (below).
+
+**v2 pre-registration** ([`bounds_gemma4_v2.py`](bounds_gemma4_v2.py),
+written before any v2 native run from transformers' runs alone, job
+`p3a3b-bounds`): the truth is transformers' tower in F32
+([`vision_hf_gemma4_golden.py`](../../../tools/reference/vision_hf_gemma4_golden.py)
+`--dtype float32 --write-pixels`, jobs `p3a3b-hf2`), on the release's
+weights for the unsloth mmprojs and on the QAT release's
+(`google/gemma-4-*-it-qat-q4_0-unquantized`, archived) for the QAT and
+Google mmprojs; the native run feeds the tower the golden's fitted pixels
+(the gate compares towers, not decoders); the bound per image is the
+truth's own precision spread there, its BF16 forward against its F32 one
+(relative RMS and least row cosine, once). Not blind: the v2 rule was
+chosen after v1's native-against-transformers numbers were known (job
+`p3a3-enc2`); it is a quality re-gate under owner rule 11 (the truth's own
+spread on the axis tested), not a registration made before any native
+number. [bounds-gemma4-26-v2.json](bounds-gemma4-26-v2.json) `83f7b18a…`,
+[bounds-gemma4-31-v2.json](bounds-gemma4-31-v2.json) `e8a097ea…`, printed
+first by the gating job (regenerated in P3a-3d with the stored rule's
+opening words restored, values unchanged: `360a7d0d…`, `3954dbc2…`). The GELU-quick copy is held to transformers with
+`quick_gelu` under the same bound; mtmd is a printed diagnostic.
+Goldens: `m35-p3a3-gemma4-{26,31}-hf2` and `-hf2qat` (provenance
+committed; rows and pixels on the Sparks under `<models>/references/m35-p3a3/`).
+
+**Encoder rows, v2** (job `p3a3b-enc2`, spark-b,
+`VisionEncoderGpuGemma4.TowerMatchesTransformersRows`: 6 of 6 pass;
+relative RMS and least row cosine against transformers F32, bound in
+brackets, 26B / 31B unsloth towers; the QAT and Google towers within 0.0003
+of these against their own truth):
+
+| Image | 26B | 31B | serving's own decode vs truth (26B) |
+| --- | --- | --- | --- |
+| photo | 0.0099, 0.9991 (0.041, 0.979) | 0.0085, 0.9994 (0.047, 0.983) | 0.0154 |
+| tall | 0.0082, 0.9995 (0.046, 0.982) | 0.0084, 0.9995 (0.058, 0.936) | 0.0082 |
+| wide | 0.0102, 0.9983 (0.059, 0.946) | 0.0083, 0.9995 (0.056, 0.963) | 0.0102 |
+| shapes | 0.0194, 0.9960 (0.045, 0.990) | 0.0207, 0.9931 (0.046, 0.985) | 0.0194 |
+| small | 0.0111, 0.9989 (0.052, 0.991) | 0.0105, 0.9994 (0.062, 0.972) | 0.0111 |
+| screen1 | 0.0396, 0.9565 (0.108, 0.601) | 0.0412, 0.9494 (0.118, 0.647) | 0.0396 |
+| large | 0.0529, 0.8589 (0.171, 0.612) | 0.0502, 0.9502 (0.182, 0.464) | 0.2168 |
+
+The GELU-quick copy against transformers' `quick_gelu`: 0.008–0.026 on the
+small images, 0.040–0.044 on the two large ones. Every bound is the
+truth's own; on `screen1` and `large` that spread is wide (least row cosine
+0.46–0.65), so the encoder-row gate there says only that the tower is as
+close to F32 as transformers' own BF16 is. A downstream score of a large
+image (its prompt against a reference) is not measured: open.
+
+**Large images are unqualified on the serving decode path.** The gate feeds
+the tower the golden's own pixels; serving decodes a JPEG with stb_image,
+and on `large.jpg` those rows sit outside the v2 bound (relative RMS 0.217
+against 0.171, least row cosine 0.17 against 0.612; the last column above).
+Images fitted to roughly 900 to 1,120 rows (screenshots, phone photos) are
+served, not refused (orchestrator, 2026-11-06), but are not qualified on
+that path. Follow-up P3a-3c closes it: server-side fitting and a
+libjpeg-turbo decode, matching transformers' Pillow, then a downstream score
+of a large image.
+
+**The 26B cohort, re-gated** (job `p3a3b-gpu1`, spark-b):
+- *Exact, at a fixed composition*
+  (`AnImageOfANewSizeJoinsADecodingPeer`): one image request (`tall.png`)
+  joins a decoding text peer twice, once of the installed geometry's size
+  (0 geometries refused under the lease) and once of a new size (the
+  cohort's lease retired and re-taken: 1 refused); both members' answers
+  are bit-equal across the two runs on both models, so the retirement path
+  (`service_cohort.cc` `EncodePendingMedia`) changes no bits. Solo answers
+  printed: 26B equal this time, 31B's image answer differs from solo.
+  `ImagePromptsBatchWithOtherPromptsExactly`'s cohort is likewise run twice
+  at one composition (bit-equal) instead of against solo.
+- *Quality* (`AJoinedImagePromptScoresWithinTheBounds`): the three-image
+  prompt's answer teacher-forced (`GenerateOptions::teacher`) through decode
+  steps beside a decoding text peer, its 62 rows after the images scored
+  against mtmd's golden under the registered score bounds (v1 files'
+  `logits`, whole-prompt; replaced in P3a-3d by the answer rows' own,
+  below); the joined arm run twice is bit-equal.
+
+| Model | arm | agree / hard of 62 | mean / p99 \|Δnll\| | top-32 mean / p99 | bounds |
+| --- | --- | --- | --- | --- | --- |
+| 26B-A4B | alone | 49 / 13 | 1.055 / 7.09 | 3.30 / 10.1 | 1.97 / 17.5, 4.36 / 20.2, 26 hard |
+| 26B-A4B | joined | 50 / 12 | 1.276 / 5.68 | 3.44 / 15.5 | |
+| 31B | alone | 57 / 5 | 0.536 / 2.56 | 1.68 / 7.63 | 1.13 / 10.8, 3.14 / 14.2, 20 hard |
+| 31B | joined | 57 / 5 | 0.550 / 2.70 | 1.75 / 7.81 | |
+
+Joined against alone (printed, not gated): worst logit difference 17.7
+(26B) and 3.9 (31B).
+
+**Hang ladder and client** (Gemma 3's checks, ported):
+`VisionServingGpuGemma4.AHungEncodingIsRecoveredOnBothPaths` (job
+`p3a3b-gpu2`, both models): a hung encoding (the encoder's weight reads
+held, the node's patience cancelling it) is recovered through rung 2 on the
+serial path and in a cohort (503), the next request exact. `llmp-runtime`
+(`417a7a7a…`) serving `gemma26v` and `gemma31v` on loopback, the OpenAI
+Python SDK 3.42.0 unmodified
+([`openai_vision_check.py`](../../../tools/clients/openai_vision_check.py),
+job `p3a3b-sdk`): two images and text, greedy, non-streamed then streamed
+(equal), 240 prompt tokens (80 and 130 rows), and a text-only request: both
+pass.
+
+**Review fixes** (P3a-3's review):
+- A new geometry refused for room (`StagedExecution::ReplaceGeometry`'s
+  ports, staging, workspace growth or acquisition, `over_budget`) sets
+  `capacity_refused`, and the reclaim-and-retry path runs (503 if still
+  refused), not a 500. P3a-3d (round 2) sized the relief from the real
+  shortfall (below) and added its tests.
+- The gemma4v mapping's span rule no longer depends on the LLM's width: it
+  is the 26B and 31B releases' (`windowed`); E2B and E4B towers are refused
+  at import, their clamp scalars unread (`VisionMapping.AGemma4TowerWith
+  ClampScalarsIsRefused`, unsloth's E2B mmproj: "a component tensor its
+  image mapping neither reads nor leaves out").
+- A bias-free convolution's limits (stride its kernel, no padding, at most
+  three channels in its node budget) are checked with its roles; its F32
+  kernel still at emission (a role's encodings are its definition's).
+- An extreme aspect ratio fits within max_pixels: where the short side's
+  one-cell floor leaves too many cells, the long side is cut, as
+  transformers' processor cuts it (mtmd keeps the excess);
+  `ImagePreprocess.FitSizeKeepsADynamicGeometryWithinItsMostPixels`.
+- `KeyedPromptTokens` stops keying at an image whose rows it cannot size
+  (no shared placeholder keys); `rope.spatial`'s reference multiplies its
+  angle step by step as GGML does.
+
+## P3a-3d: the relief sized from the shortfall, the answer rows' bounds, the batching gap
+
+**Relief from the real shortfall.** Round 2's review (R2-S1): relief asked
+for the candidate geometry's whole workspace plus the encoder's weights,
+so `Reclaim` evicted toward an oversized target and the retry was skipped
+when it fell short. Now the node measures what each refusal fell short at
+the step that refused (`PagedNode::refused_shortfall`: a port's or the
+staging's bytes, the growth above the node-wide high-water workspace with
+the pool's growth that follows, or the acquisition's missing bytes, beyond
+the free budget), `StagedExecution::ReplaceGeometry` reports it
+(`refused_geometry_bytes`, one extent at least, set only when the
+candidate retired cleanly), and both call sites relieve exactly that and
+retry while relief made that room (each retry gets past the step
+relieved). A bias-free workspace growth's host-metadata refusal is now a
+room refusal too, as the mapped one was. `RelieveRefusedState` names the
+need in the reclaim log ("an image encoder's room refused"); in shared mode
+the budget it lends for the encoder's scratch is transient (the floor does
+not hold it). Tests: `EngineImageTest.ReplaceGeometryRefusedForRoomReports
+ItAndKeepsThePreviousGeometry` (mapped and pageable; the previous geometry
+bit-equal, occupancy unchanged but the retained workspace and its
+metadata's charge, no lease, one extent less than the shortfall refused by
+that extent, the install through once each step's shortfall is lifted; a
+bad geometry reports no capacity refusal) and `VisionServingGpuGemma4.
+AGeometryRefusedForRoomIsRelievedOrAnswered503OnBothPaths` (job
+`p3a3d-gpu5`, both models, serial and cohort routes: under pinned staging
+the request answers as alone after relief, which asked 4 MiB and spilled one
+idle conversation, 120 / 240 MiB, `Reclaim`'s own unit; the conversation
+answers again exactly; with nothing reclaimable the request is 503
+`capacity_refused`). The fake backend cannot drive the runtime half: no
+fake-backend `Server` exists in the tree, so the runtime test runs on the
+real towers. It also showed a gap outside this slice: a serial request
+whose default slot's initial state does not fit is answered 500 and stops
+the runtime (`Server::InRequest` → `Llm::PrepareDefaultRequest`), where a
+capacity refusal would be a 503.
+
+**The answer rows' own bounds** (R2-S4;
+[`bounds_gemma4_answer.py`](bounds_gemma4_answer.py), job `p3a3d-bounds`):
+P3a's v2 rule over the 62 answer rows alone (positions 418 to 479; twice
+mtmd's worst spread over its eight scoring geometries' 56 ordered pairs,
+[`compare.py logits --after 417`](compare.py),
+[variance/gemma4-26-compare-logits-answer.json](variance/gemma4-26-compare-logits-answer.json)
+and the 31B's). Registered after round 2's native subset numbers were
+known; the rule has no free parameter.
+[bounds-gemma4-26-answer.json](bounds-gemma4-26-answer.json) `740fdaac…`,
+[bounds-gemma4-31-answer.json](bounds-gemma4-31-answer.json) `7527ada6…`,
+printed first by job `p3a3d-gpu1`. mtmd's own geometries disagree on 13 of
+the 62 answer rows (26B) and 8 (31B), so the 26B count bound stays 26
+(the whole-prompt bound was not loose for it: the spread is mtmd's own);
+31B's tightens from 20 to 16 hard, mean \|Δnll\| 1.13 to 0.86, p99 10.8 to
+6.4.
+
+| Model | arm | agree / hard of 62 | mean / p99 \|Δnll\| | top-32 mean / p99 | answer bounds |
+| --- | --- | --- | --- | --- | --- |
+| 26B-A4B | alone | 49 / 13 | 1.055 / 7.09 | 3.30 / 10.1 | 2.11 / 17.5, 4.40 / 20.2, 26 hard |
+| 26B-A4B | joined | 50 / 12 | 1.276 / 5.68 | 3.44 / 15.5 | |
+| 31B | alone | 57 / 5 | 0.536 / 2.56 | 1.68 / 7.63 | 0.86 / 6.38, 2.92 / 9.08, 16 hard |
+| 31B | joined | 57 / 5 | 0.550 / 2.70 | 1.75 / 7.81 | |
+
+All pass (job `p3a3d-gpu1`); 26B's 12 to 13 hard mismatches are within
+mtmd's own 13.
+
+**Gemma 4 image prompts do not batch in prefill** (R2-S3; a batching gap
+under owner rule 11). Gemma 4's serving rules (`src/spec/mappings/gemma4.cc`
+`kPolicies`) set `prompts_alone` on every profile, inherited from M3's
+served recipe (its MoE products' arithmetic was qualified prefilling
+alone); `llm_policy.cc` then clears `join_prefill` and
+`Llm::prefill_wave_capacity` is 1, for text and image prompts alike. Not
+the encoder injection and not the windowed spans. Image requests batch in
+decode only. `ImagePromptsBatchWithOtherPromptsExactly` now asserts that
+its prompts joined where the capacity exceeds 1 and otherwise ends skipped
+with that reason after its other checks (job `p3a3d-gpu1`: skipped on both
+models). Closing it is its own slice: drop `prompts_alone` from the rules,
+then re-qualify joined Gemma 4 prompts on quality against the reference and
+measure C1/C2/C4 prompt throughput against the comparator on both models.
+
+**Nits.** The installed-size cohort run asserts its image was encoded
+beneath the cohort's lease (`under_cohort_lease` +1); the v2 bounds' stored
+rule keeps its opening words (regenerated, values unchanged); `FitSizeOf`
+cuts the longer side a cell at a time where float rounding leaves the
+product past `max_pixels` with neither side at one cell (a sweep of 138,675
+sizes in `ImagePreprocess.FitSizeKeepsADynamicGeometryWithinItsMostPixels`);
+`SpatialComponentsTest.ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding`
+covers the four-channel, overlapping and BF16 refusals.
+

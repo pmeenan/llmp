@@ -75,6 +75,8 @@ struct PipelineInput {
   // bytes (F32 [rows] of `width`), with its rows.
   std::vector<std::byte> input{};
   std::uint32_t input_rows = 0;
+  // Its own geometry (a dynamic image encoder's planes: PipelineOwner::shape).
+  std::optional<components::SpatialShape> input_shape{};
   // A tap edge's first typed stage: the rows it takes (0: the exported
   // rows; more: the exported rows, then rows of zeros, a geometry larger
   // than the request) and its typed ports beside the rows (a decision
@@ -100,6 +102,10 @@ struct PipelineOutput {
 struct PipelineOwner {
   std::uint32_t rows = 0;
   std::span<const std::byte> staged{};
+  // A request edge's input of its own geometry (a dynamic image encoder's
+  // planes [width, height, channels]: the same bytes, `rows` their
+  // count); absent: rows [1, rows, the stream's width].
+  std::optional<components::SpatialShape> shape{};
   // The first typed stage's ports beside its primary input (shapes in slot
   // order, owner 0) and their exact bytes.
   std::span<const components::SpatialInput> ports{};

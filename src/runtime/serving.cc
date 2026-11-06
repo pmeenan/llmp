@@ -281,12 +281,13 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           if (startup_parser_loan_ == 0 || startup_cap_ == 0)
             return Error(std::format("model {}: a vision encoder requires paid startup host memory",
                                      entry.name));
-          auto media_rows = std::make_shared<std::uint32_t>(0);
+          auto layout = std::make_shared<VisionLayout>();
           build_options.injected_prompts = true;
           LlmBuild inner_build = [this, entry, index, build_options,
-                                  media_rows](const ModelSettings& resolved) mutable {
+                                  layout](const ModelSettings& resolved) mutable {
             auto options = build_options;
-            options.media_rows = *media_rows;
+            options.media_rows = layout->media_rows;
+            options.windowed_spans = layout->windowed_spans;
             return ComponentLlmBuild(node_, roles_.installed, entry, index,
                                      std::move(options))(resolved);
           };
@@ -294,7 +295,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
               node_, entry, settings, roles_, index, std::move(inner_build), startup_reader_,
               ComponentVisionEncoderBuild(node_, roles_.installed, *entry.encoder, index,
                                           startup_cap_),
-              media_rows);
+              layout);
         } else {
           llm = std::make_unique<Llm>(
               node_, entry, settings, roles_, index,

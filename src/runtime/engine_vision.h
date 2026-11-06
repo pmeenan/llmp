@@ -61,6 +61,11 @@
 
 namespace llmp::runtime {
 
+// How an encoder's image rows attend in the LLM (image.input's
+// span_layers): bidirectionally on every layer, on the sliding-window
+// layers only, or causally as text.
+enum class VisionSpans : std::uint8_t { kAll, kWindowed, kNone };
+
 // How an encoder's images enter a prompt, from its stored stage alone.
 struct VisionContract {
   chat::ImageInputSpec input{};  // the host fit (VisionInputOf)
@@ -68,25 +73,46 @@ struct VisionContract {
   // and media_end: the reference processor's, e.g. llama.cpp mtmd's), each
   // the text of one of the LLM's control tokens.
   std::string begin{}, end{};
-  std::uint32_t rows = 0;   // the encoder's rows an image (its output's width x height)
+  // The encoder's rows an image (its output's width x height): every
+  // image's for a fixed geometry; for a dynamic one (input.align) the most
+  // any image takes (its largest geometry's), each image's own given by
+  // EncoderRowsOf.
+  std::uint32_t rows = 0;
   std::uint32_t width = 0;  // a row's values (its output's channels)
+  VisionSpans spans = VisionSpans::kAll;
+  // The encoder's stage alone (its shapes: EncoderRowsOf).
+  std::shared_ptr<const spec::ModelSpec> stage{};
   // The encoder's identity: its artifact, its input contract, its output.
   base::Sha256Digest identity{};
 };
 
 // The input contract, wrap texts and identity of `stage` (an encoder
 // stage whose first component is image.input) imported as `artifact`,
-// with the rows an image its typed graph outputs.
+// with the rows an image its typed graph outputs (the most, for a dynamic
+// geometry).
 std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& stage,
                                                             std::string_view artifact,
                                                             std::uint32_t rows,
                                                             std::uint32_t width);
 
+// The encoder's input of an image fitted to `width` x `height` (its
+// FitSizeOf): the fixed geometry's rows [1, w h, 3], or a dynamic one's
+// planes [w, h, 3].
+components::SpatialShape EncoderInputShape(const VisionContract& contract, std::uint32_t width,
+                                           std::uint32_t height);
+// The rows an image of source size `width` x `height` takes: its fitted
+// size's encoder output (width x height of it). The fixed geometry's rows
+// for every image.
+std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
+                                                        std::uint32_t width, std::uint32_t height);
+
 // One image of a request, fitted on the host.
 struct VisionImage {
   std::vector<float> planes{};  // F32 [width * height, 3] (chat::PreprocessImage)
   std::uint32_t pixels = 0;
-  base::Sha256Digest digest{};  // the media key's digest (above)
+  std::uint32_t width = 0, height = 0;  // its fitted size (chat::FitSizeOf)
+  std::uint32_t rows = 0;               // its encoder rows (EncoderRowsOf)
+  base::Sha256Digest digest{};          // the media key's digest (above)
 };
 
 // The media digest of an image's encoded `bytes` under `contract`
@@ -103,11 +129,19 @@ struct VisionEncoderParts {
 };
 using VisionEncoderBuild = std::function<std::expected<VisionEncoderParts, std::string>()>;
 
+// What the encoder's setup tells the LLM's build (written by
+// VisionLlm::Setup before the LLM's, read by its LlmBuild): its media
+// chunk (the most rows an image) and its spans' layers.
+struct VisionLayout {
+  std::uint32_t media_rows = 0;
+  bool windowed_spans = false;
+};
+
 class VisionLlm final : public Llm {
  public:
   VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry, const ModelSettings& settings,
             const config::RuntimeRoles& roles, int index, LlmBuild build, StartupReaderLoan reader,
-            VisionEncoderBuild encoder, std::shared_ptr<std::uint32_t> media_rows);
+            VisionEncoderBuild encoder, std::shared_ptr<VisionLayout> layout);
   VisionLlm(const VisionLlm&) = delete;
   VisionLlm& operator=(const VisionLlm&) = delete;
   VisionLlm(VisionLlm&&) = delete;
@@ -143,6 +177,9 @@ class VisionLlm final : public Llm {
   // An image's encoded bytes decoded within `bounds`, fitted and keyed.
   std::expected<VisionImage, std::string> Fit(std::span<const std::uint8_t> bytes,
                                               const chat::ImageDecodeBounds& bounds) const;
+  // An image's rows (the contract's for a fixed geometry; its own fitted
+  // size's for a dynamic one).
+  std::expected<std::uint32_t, std::string> RowsOf(std::uint32_t width, std::uint32_t height) const;
   // The images one encoder invocation takes: one (encode_capacity, .cc).
   std::size_t encode_capacity() const;
   // Each image's rows, F32 [rows, width] row-major, in order, one invocation
@@ -156,9 +193,22 @@ class VisionLlm final : public Llm {
   // Images encoded, invocations, and images joined with another's.
   std::uint64_t images_encoded() const { return images_; }
   bool capacity_refused() const { return capacity_refused_; }
+  // Whether that refusal was a new geometry's install (its ports, staging,
+  // workspace growth or acquisition; the previous geometry still stands),
+  // whose shortfall is measured at the step that refused: relieved by that
+  // much, the next encode gets past that step.
+  bool install_refused_for_room() const {
+    return capacity_refused_ && refused_geometry_bytes_ != 0;
+  }
+  // Whether the last Encode stopped at an image whose geometry is not the
+  // installed one while a cohort's lease is open (installing it allocates
+  // and registers, which a lease forbids): the caller ends the lease at its
+  // completed unit and encodes again (NodeBackend::EncodePendingMedia).
+  bool geometry_refused() const { return geometry_refused_; }
   // The encoder's weight extents (its half of weights()).
   std::vector<catalog::ExtentId> encoder_weights() const;
-  // What the encoder's run needs resident: its weights and workspace.
+  // What relief frees for a refused Encode's retry: a geometry refused for
+  // room, what it fell short; otherwise the encoder's weights and workspace.
   std::uint64_t encoder_bytes() const;
   std::uint64_t encoder_batches() const { return batches_; }
 
@@ -168,9 +218,10 @@ class VisionLlm final : public Llm {
   engine::PagedNode& node_;
   int index_;
   VisionEncoderBuild build_;
-  // Where Setup writes the encoder's rows an image before the LLM's build
-  // reads it (its ComponentBuildOptions::media_rows).
-  std::shared_ptr<std::uint32_t> media_rows_;
+  // Where Setup writes the encoder's rows an image and spans' layers before
+  // the LLM's build reads them (its ComponentBuildOptions::media_rows,
+  // windowed_spans).
+  std::shared_ptr<VisionLayout> layout_ptr_;
   VisionContract contract_{};
   engine::StagedExecutionOwner typed_;
   EnginePipelineTyped::Results results_ = std::make_shared<std::vector<PipelineOutput>>();
@@ -195,8 +246,10 @@ class VisionLlm final : public Llm {
   mutable catalog::Closure everything_;
   mutable std::vector<std::pair<catalog::ExtentId, std::uint64_t>> merged_from_;
   mutable bool merged_stale_ = true;
-  std::uint64_t images_ = 0, batches_ = 0, under_lease_ = 0;
+  std::uint64_t images_ = 0, batches_ = 0, under_lease_ = 0, geometries_retired_ = 0;
+  std::uint64_t refused_geometry_bytes_ = 0;
   bool capacity_refused_ = false;
+  bool geometry_refused_ = false;
 };
 
 }  // namespace llmp::runtime

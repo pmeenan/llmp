@@ -1,0 +1,87 @@
+{
+ "format": "llmp-p3a3-bounds/2",
+ "hf": {
+  "experiment": "m35-p3a3-gemma4-26-hf2",
+  "file": "gemma4-26_hf2_encoder.safetensors",
+  "images": {
+   "large": {
+    "max_rel_rms": 0.17142141267509953,
+    "min_row_cosine": 0.6116119387301279,
+    "rows": 1064
+   },
+   "photo": {
+    "max_rel_rms": 0.040952455704706923,
+    "min_row_cosine": 0.979192108297283,
+    "rows": 130
+   },
+   "screen1": {
+    "max_rel_rms": 0.10834271741856122,
+    "min_row_cosine": 0.6008050061274444,
+    "rows": 920
+   },
+   "shapes": {
+    "max_rel_rms": 0.04515103195646312,
+    "min_row_cosine": 0.9898753400025959,
+    "rows": 80
+   },
+   "small": {
+    "max_rel_rms": 0.05204300679110806,
+    "min_row_cosine": 0.990893763877939,
+    "rows": 77
+   },
+   "tall": {
+    "max_rel_rms": 0.04604853418073112,
+    "min_row_cosine": 0.982430359864531,
+    "rows": 90
+   },
+   "wide": {
+    "max_rel_rms": 0.05928683567363851,
+    "min_row_cosine": 0.9458896430891561,
+    "rows": 190
+   }
+  }
+ },
+ "hf_qat": {
+  "experiment": "m35-p3a3-gemma4-26-hf2qat",
+  "file": "gemma4-26_hf2qat_encoder.safetensors",
+  "images": {
+   "large": {
+    "max_rel_rms": 0.1711713137981859,
+    "min_row_cosine": 0.6249652394496373,
+    "rows": 1064
+   },
+   "photo": {
+    "max_rel_rms": 0.04106094014877868,
+    "min_row_cosine": 0.9787227725671651,
+    "rows": 130
+   },
+   "screen1": {
+    "max_rel_rms": 0.10830779611019342,
+    "min_row_cosine": 0.6191744219921864,
+    "rows": 920
+   },
+   "shapes": {
+    "max_rel_rms": 0.04493562830597335,
+    "min_row_cosine": 0.9898964875609338,
+    "rows": 80
+   },
+   "small": {
+    "max_rel_rms": 0.0520885832601433,
+    "min_row_cosine": 0.9908961470202677,
+    "rows": 77
+   },
+   "tall": {
+    "max_rel_rms": 0.04604498640028413,
+    "min_row_cosine": 0.9823206984377979,
+    "rows": 90
+   },
+   "wide": {
+    "max_rel_rms": 0.05939789896313944,
+    "min_row_cosine": 0.9450000492027993,
+    "rows": 190
+   }
+  }
+ },
+ "rule": "Written before any v2 native run, from transformers' own runs\n(tools/reference/vision_hf_gemma4_golden.py, the same fitted pixels each):\nthe truth is transformers' tower in F32 on the release's weights (``--f32``,\nthe golden), and the bound on each image is that truth's own precision\nspread on that image: its BF16 forward (``--bf16``) against its F32 one,\nrelative RMS over the image's rows and the least row cosine, once (not\ntwice). A native run feeds the tower the golden's pixels, so the gate\ncompares the towers alone. The QAT and Google mmprojs (one tower) are held\nto the QAT release's BF16 weights the same way (``--qat-*``).",
+ "tower": "gemma4-26"
+}

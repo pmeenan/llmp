@@ -90,7 +90,23 @@ constexpr std::array kAttentionParams{ParamSpec{.name = "heads",
                                                 .required = false,
                                                 .least = 0,
                                                 .most = 65536,
-                                                .fallback = 0}};
+                                                .fallback = 0},
+                                      // The scores' scale; 0: 1 / sqrt(head width).
+                                      // A ViT with per-head q and k norms scales
+                                      // by 1 (Gemma 4's: llama.cpp gemma4v's
+                                      // kq_scale, HF's scaling).
+                                      ParamSpec{.name = "scale",
+                                                .type = ParamType::kReal,
+                                                .required = false,
+                                                .least = 0.0,
+                                                .most = 1.0e6,
+                                                .fallback = 0.0}};
+// The scores' scale of a head `dim` values wide.
+float AttentionScale(const Instance& in, std::uint64_t dim) {
+  const double scale = in.params.Real("scale");
+  return scale != 0.0 ? static_cast<float>(scale)
+                      : static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim)));
+}
 std::uint64_t KvHeads(const Instance& in) {
   const auto kv = in.params.Int("kv_heads");
   return static_cast<std::uint64_t>(kv == 0 ? in.params.Int("heads") : kv);
@@ -127,8 +143,7 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
       f.builder.Transpose(f.builder.View(src, kv_plane, strides, pixels * channels * 4)));
   const auto v = f.builder.Transpose(
       f.builder.View(src, kv_plane, strides, pixels * (channels + kv_channels) * 4));
-  const ir::AttnParams params{.scale =
-                                  static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim)))};
+  const ir::AttnParams params{.scale = AttentionScale(f.instance, dim)};
   // Keep original F32 inputs and masks in the shared math contract. A selected
   // implementation owns any transient operand conversion; absent one, the
   // primitive decomposition retains the ordinary products and softmax.
@@ -149,7 +164,7 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
   const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads")),
              dim = channels / heads;
   const auto kv = KvHeads(io.instance), kv_channels = kv * dim;
-  const double scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim)));
+  const double scale = AttentionScale(io.instance, dim);
   std::vector<double> out(static_cast<std::size_t>(pixels * channels)),
       row(static_cast<std::size_t>(pixels));
   for (std::uint64_t head = 0; head < heads; ++head)

@@ -1802,6 +1802,41 @@ serving code, matches mtmd's tokens and passes the P3a v2 bounds (mean
 all items were addressed. **Open:** Gemma 4 26B/31B vision (part 3, not
 started); rows pass through the host. [Report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129).
 
+## P3a-3 (in review): Gemma 4 26B-A4B and 31B vision (2026-11-05)
+
+The `clip` mapping's gemma4v topology over shared components (a dynamic
+image geometry, two-axis positions, per-head norms, `rope.spatial`,
+`glu.spatial`, `standardize.channel`, a bias-free patch embedding as a
+product); every archived mmproj imported and approved; `VisionLlm` serves
+each image at its own size (its rows its fitted size's, a cohort's lease
+ended for a new geometry) and an image's rows bidirectional on Gemma 4's
+sliding layers only (`StepOptions::windowed_spans`, heavy path). The
+three-image prompt scores within its pre-registered bounds against mtmd on
+both routes for both models. The encoder gate failed as registered (v1:
+mtmd runs GELU-quick where the checkpoint states GELU-tanh; the two largest
+images part from transformers) and was re-registered on quality against
+transformers' F32 tower fed the same pixels, bounded by its own BF16 spread
+(v2; an accepted exception under owner rule 11, orchestrator 2026-11-06):
+all six towers pass. The large images' divergence was the JPEG decoder
+(stb_image against Pillow's libjpeg-turbo, at most 2 levels) amplified by
+the tower's sensitivity to a pixel's last bit, not the computation. 26B-A4B's
+new-size cohort check measured agreement with solo; re-gated: the same cohort
+at an installed and a new geometry is bit-equal (the lease's retirement
+changes no bits), and an answer teacher-forced through decode steps beside a
+decoding peer scores within the registered bounds against mtmd. Review fixes:
+a geometry refused for room reaches reclaim-and-retry; E2B/E4B towers (clamp
+scalars unread) refused and the width-chosen span rule dropped; a bias-free
+convolution's limits in its role check; an extreme aspect ratio fitted within
+max_pixels. Round 2 (P3a-3d): relief sized from the shortfall each install
+step measures, with an engine test (mapped and pageable) and a runtime test
+on both routes (relieved, or 503 with nothing to reclaim); the joined
+answer's score gate re-registered over its 62 rows alone (mtmd's spread
+there); Gemma 4 prompts prefill alone (`prompts_alone`, a batching gap; the
+join gates skip visibly). Open: no downstream score of a large image, and
+images of roughly 900 to 1,120 rows unqualified on the serving decode path
+(stb_image; follow-up P3a-3c); Gemma 4 joined prefill.
+[Report](experiments/m35-p3a-vision/README.md#p3a-3b-the-large-images-diagnosed-the-encoder-gate-on-quality-v2-the-cohort-re-gated).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

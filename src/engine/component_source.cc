@@ -197,6 +197,13 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
     patterns.Update(std::format("vocabulary:{};", source->o_.vocabulary));
     key.patterns = patterns.Finish();
   }
+  if (source->o_.windowed_spans) {
+    // Spans on windowed masks only plan other graphs.
+    base::Sha256 patterns;
+    patterns.Update(std::as_bytes(std::span(key.patterns)));
+    patterns.Update("windowed-spans;");
+    key.patterns = patterns.Finish();
+  }
   const auto& source_backend =
       source->o_.backend.owner ? source->o_.backend.owner->backend() : source->o_.backend;
   key.registry = source_backend.registry->Digest();
@@ -343,6 +350,7 @@ ComponentStepSource::SealExecution(std::span<ComponentStepSource* const> stages)
     hash.Update(
         std::format("{}:{}:{};", stage->o_.stage, stage->o_.slots, stage->o_.require_capture));
     if (stage->o_.vocabulary != 0) hash.Update(std::format("vocabulary:{};", stage->o_.vocabulary));
+    if (stage->o_.windowed_spans) hash.Update("windowed-spans;");
   }
   state->identity = hash.Finish();
   return state;
@@ -552,7 +560,8 @@ std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::Commi
       .phase = planner::Phase::kVerify,
       .segments = {{.rows = rows, .read_cells = o_.bindings.state->context, .outputs = rows}}};
   auto step =
-      components::BuildStep(*o_.spec, stage, shape, o_.bindings, {.vocabulary = o_.vocabulary});
+      components::BuildStep(*o_.spec, stage, shape, o_.bindings,
+                            {.vocabulary = o_.vocabulary, .windowed_spans = o_.windowed_spans});
   if (!step) return std::unexpected(step.error());
   std::vector<CommitBuffer> buffers;
   for (const components::CommitSave& save : step->saves) {
@@ -604,6 +613,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
                         *o_.spec, o_.stage, shape, o_.bindings,
                         {.narrow = !planner::Disabled(policy_, "narrow_final"),
                          .vocabulary = o_.vocabulary,
+                         .windowed_spans = o_.windowed_spans,
                          .rounded_indexer = !planner::Disabled(policy_, "rounded_indexer"),
                          .rounded_index_mask = !planner::Disabled(policy_, "rounded_index_mask")});
   if (!step) return std::unexpected(std::move(step.error()));

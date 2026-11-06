@@ -489,7 +489,8 @@ Status StagedExecution::Setup(StagedExecutionParts parts) {
   return PrepareState(s);
 }
 
-Status StagedExecution::PrepareState(State& s) {
+Status StagedExecution::PrepareState(State& s, bool* over_budget) {
+  if (over_budget) *over_budget = false;
   if (!s.parts.keep || s.parts.identity == base::Sha256Digest{} || s.parts.stages.empty())
     return Error("image geometry needs a paid graph owner and identity");
   auto declaration = s.model->parts.backend->owner->Ready();
@@ -515,7 +516,8 @@ Status StagedExecution::PrepareState(State& s) {
     const auto bytes = Bytes(port.format);
     if (!bytes) return Error(bytes.error());
     auto& mapped = s.ports.emplace_back(std::make_unique<en::Mapped>());
-    if (auto r = s.memory.Map(*mapped, "image typed carry", *bytes, catalog::MemoryClass::kRuntime);
+    if (auto r = s.memory.Map(*mapped, "image typed carry", *bytes, catalog::MemoryClass::kRuntime,
+                              over_budget);
         !r)
       return r;
   }
@@ -583,8 +585,10 @@ Status StagedExecution::PrepareState(State& s) {
   s.pool_bytes = *pool;
   s.input_bytes = *inputs;
   s.output_bytes = *outputs;
-  auto input = s.memory.Pinned(s.input_bytes), output = s.memory.Pinned(s.output_bytes);
-  if (!input || !output) return Error(!input ? input.error() : output.error());
+  auto input = s.memory.Pinned(s.input_bytes, over_budget);
+  if (!input) return Error(input.error());
+  auto output = s.memory.Pinned(s.output_bytes, over_budget);
+  if (!output) return Error(output.error());
   s.input = static_cast<std::byte*>(*input);
   s.output = static_cast<std::byte*>(*output);
   s.setup = true;
@@ -1039,6 +1043,8 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
         (state_->generation_complete && state_->next == state_->parts.request.sequence.size())) ||
       node_.InRequest(stream()))
     return Error("image geometry replacement requires a completed, unleased generation");
+  capacity_refused_ = false;
+  refused_geometry_bytes_ = 0;
   auto previous = state_;
   auto candidate = std::make_shared<State>(previous->model, std::move(geometry));
   // Retain candidate ownership even when setup or cleanup refuses midway.
@@ -1055,9 +1061,29 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
     transitions_.clear();
     return failure;
   };
-  if (auto prepared = PrepareState(*candidate); !prepared) return refuse(prepared);
-  if (auto grown = node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes); !grown)
-    return refuse(grown);
+  // A candidate refused its room: the caller may reclaim what it fell short
+  // (the node's measure at the refusal: its ports' or staging's bytes, the
+  // growth above the node-wide high-water workspace, or the acquisition's
+  // missing bytes, beyond the free budget; one extent when the refusal did
+  // not measure it) and try again (capacity_refused). Only when the candidate retired cleanly:
+  // otherwise the previous geometry is transition-held and a retry would
+  // be refused for that, not for room.
+  const auto refuse_room = [&](Status failure, bool over_budget) -> Status {
+    const std::uint64_t short_by = node_.refused_shortfall();
+    auto refused = refuse(std::move(failure));
+    if (over_budget && candidate->released) {
+      capacity_refused_ = true;
+      refused_geometry_bytes_ = std::max<std::uint64_t>(short_by, en::kPagedExtent);
+    }
+    return refused;
+  };
+  bool over_budget = false;
+  if (auto prepared = PrepareState(*candidate, &over_budget); !prepared)
+    return refuse_room(prepared, over_budget);
+  if (auto grown =
+          node_.GrowWorkspace(candidate->activation_bytes, candidate->pool_bytes, &over_budget);
+      !grown)
+    return refuse_room(grown, over_budget);
   candidate->registered = previous->model->registered;
   if (auto bound = BindState(*candidate); !bound) return refuse(bound);
   // A pageable workspace's growth is only cataloged. While the image is the
@@ -1070,8 +1096,10 @@ Status StagedExecution::ReplaceGeometry(StagedGeometry geometry) {
   // refuses before anything moves if they do not fit.
   if (node_.workspace_pageable() && node_.active(index_)) {
     scheduler::AcquireReport report;
-    if (auto paged = node_.Acquire(candidate->fence, report, "the image's grown workspace"); !paged)
-      return refuse(paged);
+    if (auto paged =
+            node_.Acquire(candidate->fence, report, "the image's grown workspace", &over_budget);
+        !paged)
+      return refuse_room(paged, over_budget);
   }
   return InstallGeometry(previous, candidate);
 }

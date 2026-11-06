@@ -69,7 +69,8 @@ def inputs_record(args) -> dict:
     for name in args.input:
         record[name] = {"path": f"{args.inputs_repo_dir}/{name}",
                         "sha256": golden.sha256_file(Path(args.inputs_dir) / name)}
-    record["binary"] = {"source": BINARY_SOURCE, "sha256": args.binary_sha256}
+    record["binary"] = {"source": args.binary_source or BINARY_SOURCE,
+                        "sha256": args.binary_sha256}
     return record
 
 
@@ -98,6 +99,15 @@ def run_pack_encoder(args) -> int:
         if len(data) != 4 * n_embd * chunk["rows"]:
             raise SystemExit(f"image {i}'s rows do not fill [rows, n_embd]")
         tensors.append((f"embd.{name}", "F32", [chunk["rows"], n_embd], data))
+        # The fitted image a transformers run fed its tower (--write-pixels),
+        # U8 [height, width, 3]: a native run feeds the same pixels.
+        pixels = run / f"pixels.{i}.u8"
+        if pixels.exists():
+            w, h = settings["images"][i]["fitted"]
+            raw = pixels.read_bytes()
+            if len(raw) != w * h * 3:
+                raise SystemExit(f"image {i}'s pixels are not its fitted size")
+            tensors.append((f"pixels.{name}", "U8", [h, w, 3], raw))
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     i3.write_safetensors(out / args.golden, tensors,
@@ -222,6 +232,9 @@ def main() -> int:
                      "out-dir", "golden", "image", "source-pin", "binary-sha256", "command"):
             p.add_argument(f"--{name}", required=True)
         p.add_argument("--files", nargs="+", required=True)
+        # The generator's own source when it is not the mtmd binary (P3a-3's
+        # transformers golden: vision_hf_gemma4_golden.py).
+        p.add_argument("--binary-source")
         p.add_argument("--input", nargs="+", required=True)
         p.add_argument("--name", nargs="+", required=mode == "pack-encoder")
         if mode == "pack-logits":

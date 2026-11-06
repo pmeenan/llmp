@@ -28,6 +28,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/json.h"
@@ -113,6 +114,43 @@ TEST(ImagePreprocess, MatchesPillowOnEveryCommittedImage) {
       ADD_FAILURE() << "the fitted image's bytes are not Pillow's";
     }
   }
+}
+
+// A dynamic geometry's fit (Gemma 4's: 48-pixel cells, 70 to 1,120 of
+// them): mtmd's sizes, and at an extreme aspect ratio, where the short
+// side's one-cell floor would leave 1,296 cells (60000 x 40 to 62208 x 48),
+// the long side cut to the 1,120 cells left, as transformers' processor
+// cuts it (max_side_length).
+TEST(ImagePreprocess, FitSizeKeepsADynamicGeometryWithinItsMostPixels) {
+  const chat::ImageInputSpec spec{.filter = chat::ResizeFilter::kBicubic,
+                                  .align = 48,
+                                  .min_pixels = 70ULL * 48 * 48,
+                                  .max_pixels = 1120ULL * 48 * 48};
+  const auto fit = [&](std::uint32_t w, std::uint32_t h) {
+    auto size = chat::FitSizeOf(w, h, spec);
+    EXPECT_TRUE(size.has_value());
+    return size ? std::pair{size->width, size->height} : std::pair{0U, 0U};
+  };
+  EXPECT_EQ(fit(640, 480), (std::pair{624U, 480U}));      // photo.jpg (mtmd's)
+  EXPECT_EQ(fit(4032, 3024), (std::pair{1824U, 1344U}));  // large.jpg (mtmd's)
+  EXPECT_EQ(fit(60000, 40), (std::pair{1120U * 48U, 48U}));
+  EXPECT_EQ(fit(40, 60000), (std::pair{48U, 1120U * 48U}));
+  for (const auto& [w, h] : {std::pair{60000U, 40U}, std::pair{65536U, 1U}, std::pair{1U, 65536U},
+                             std::pair{30000U, 100U}}) {
+    auto size = chat::FitSizeOf(w, h, spec);
+    ASSERT_TRUE(size.has_value()) << w << " x " << h;
+    EXPECT_LE(std::uint64_t{size->width} * size->height, spec.max_pixels) << w << " x " << h;
+  }
+  // Any aspect ratio, any size: within max_pixels, whole cells, at least one.
+  std::size_t over = 0;
+  for (std::uint32_t w = 1; w <= 65536; w += 61)
+    for (std::uint32_t h = 1; h <= 65536; h += 509) {
+      auto size = chat::FitSizeOf(w, h, spec);
+      if (!size || std::uint64_t{size->width} * size->height > spec.max_pixels ||
+          size->width % 48 != 0 || size->height % 48 != 0 || size->width == 0 || size->height == 0)
+        ++over;
+    }
+  EXPECT_EQ(over, 0U);
 }
 
 TEST(ImagePreprocess, PlanarUnitIsBytesOver255ChannelMajor) {

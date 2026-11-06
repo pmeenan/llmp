@@ -470,6 +470,16 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(vision_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # D-129's vision LLM for Gemma 4 (P3a-3): 26B-A4B and 31B with their
+  # gemma4v towers, images through the chat route's path against mtmd.
+  add_executable(vision_serving_gemma4_gpu_test vision_serving_gemma4_gpu_test.cc)
+  target_include_directories(vision_serving_gemma4_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(vision_serving_gemma4_gpu_test PRIVATE llmp_runtime_serving llmp_chat
+                                                              llmp_json llmp_test_golden
+                                                              llmp_test_v1_frozen)
+  llmp_gpu_gtest(vision_serving_gemma4_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # Gemma 4 with its assistant as the drafter: published v1 artifacts against
   # the frozen digests (tests/support/v1_frozen.h).
   add_executable(gemma_assistant_v1_gpu_test gemma_assistant_v1_gpu_test.cc)

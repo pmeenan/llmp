@@ -99,6 +99,11 @@ struct ComponentSourceOptions {
   // vocabulary), and its plans' key and execution identity name it. 0: the
   // head's own rows.
   std::uint32_t vocabulary = 0;
+  // A media prompt's bidirectional spans reach the stage's windowed masks
+  // only (components::StepOptions::windowed_spans: a vision LLM whose
+  // encoder states so, D-129); its plans' key and execution identity name
+  // it.
+  bool windowed_spans = false;
   // The architecture's mapping, whose default policy for the source's
   // `values` (spec/mapping.h DefaultPolicy; read only by Create) plans the
   // steps, and a policy that replaces it (an alias's); one of the two.

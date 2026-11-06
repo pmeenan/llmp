@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,6 +40,12 @@ struct MediaIntakeBounds {
   // every image fits to its one geometry): what each image costs the
   // context, in place of the patch-grid estimate. 0: the estimate.
   std::uint32_t image_tokens = 0;
+  // A dynamic-resolution encoder's rows an image of its header's size (a
+  // vision LLM's encoder that fits each image to its own geometry): what
+  // each image costs the context, in place of image_tokens. Empty: unused.
+  std::function<std::expected<std::uint32_t, std::string>(std::uint32_t width,
+                                                          std::uint32_t height)>
+      image_rows{};
 };
 
 // Derives permissive default byte, pixel, duration, and frame bounds from

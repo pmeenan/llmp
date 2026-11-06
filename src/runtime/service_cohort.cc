@@ -1367,18 +1367,35 @@ Status NodeBackend::EncodePendingMedia() {
     return fail("the vision model is not resident");
   // Under the cohort's lease (its peers' state and the LLM's weights kept
   // leased beside the encoder's stages; VisionLlm::Encode). A refusal for
-  // room is clean: the node's reclaim order frees what the encoder needs and
-  // it runs again once; a second refusal fails these members alone (503: a
-  // retry may fit), never their peers.
+  // room is clean: the node's reclaim order frees what the encoder fell
+  // short and it runs again (below); still refused, these members alone
+  // fail (503: a retry may fit), never their peers.
   const auto go_on = [&] {
     return base::Pulse() && std::ranges::any_of(members, [](const ChatWork* f) {
              return !f->cancelled && f->exchange.Continue();
            });
   };
   auto encoded = vision->Encode(images, go_on);
-  if (!encoded && vision->capacity_refused() &&
-      server_.RelieveRefusedState(vision->encoder_bytes()) >= vision->encoder_bytes())
+  if (!encoded && vision->geometry_refused()) {
+    // A dynamic geometry's image of a size the installed graphs are not:
+    // its graphs install only without a lease on the stream. The cohort's
+    // lease ends at this completed unit (the fence proving its jobs
+    // retired), the images encode under their own leases, and the next
+    // selection leases the cohort again (SelectCohort), paging back what
+    // the encoder's room took.
+    auto retired = server_.RetireRequestBranches(*cohort_model_, true);
+    if (!retired.result) return fail(retired.result.error());
     encoded = vision->Encode(images, go_on);
+  }
+  // Refused for room: relieved and encoded again as on the serial path
+  // (NodeBackend::Complete's media encoding).
+  for (bool first = true;
+       !encoded && vision->capacity_refused() && (first || vision->install_refused_for_room());
+       first = false) {
+    const std::uint64_t needed = vision->encoder_bytes();
+    if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
+    encoded = vision->Encode(images, go_on);
+  }
   if (!encoded) {
     if (vision->capacity_refused()) return fail(encoded.error(), 503);
     return fail(encoded.error());

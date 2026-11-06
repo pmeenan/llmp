@@ -7,6 +7,7 @@
 #include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -242,8 +243,18 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
       }
-      const std::array owners{PipelineOwner{
-          .rows = *rows, .staged = initial, .ports = ports, .port_bytes = port_bytes}};
+      // A dynamic image input's first geometry is its planes (P3a-3).
+      std::optional<components::SpatialShape> shape;
+      if (source->first.kind == spec::PipelineEdgeKind::kRequest)
+        if (auto image = VisionInputOf(source->stages.front().stages.front());
+            image && image->align != 0)
+          shape = components::SpatialShape{image->width, image->height,
+                                           source->stages.front().stages.front().stream.width, 1};
+      const std::array owners{PipelineOwner{.rows = *rows,
+                                            .staged = initial,
+                                            .shape = shape,
+                                            .ports = ports,
+                                            .port_bytes = port_bytes}};
       auto geometry =
           out.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
       if (!geometry) return Error(geometry.error());

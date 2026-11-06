@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT AND MIT-CMU AND Apache-2.0
 
 // Ported from llama.cpp v0.6.0 (d8123504) tools/mtmd/mtmd-image.cpp,
+// img_tool::calc_size_preserved_ratio (a dynamic geometry's fitted size),
 // img_tool::resize and resize_pillow, which adapt Pillow's
 // src/libImaging/Resample.c. The arithmetic is the reference's: double
 // filter weights normalized per output pixel, rounded half away from zero
@@ -203,7 +204,67 @@ std::expected<RgbImage, std::string> ResizeImage(const RgbImage& image, std::uin
   return out;
 }
 
-std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& spec) {
+std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint32_t height,
+                                                 const ImageInputSpec& spec) {
+  if (width == 0 || height == 0) return std::unexpected("an empty image cannot be resized");
+  if (spec.align == 0) return FittedSize{.width = spec.width, .height = spec.height};
+  if (width > 65536 || height > 65536) return std::unexpected("an image side past 65536");
+  // calc_size_preserved_ratio's arithmetic: int sides as floats, each
+  // division and product rounded to float, std::round/floor/ceil.
+  const int f = static_cast<int>(spec.align);
+  const auto by = [f](float x, auto op) {
+    return static_cast<int>(op(x / static_cast<float>(f))) * f;
+  };
+  const auto round = [](float x) { return std::round(x); };
+  const auto floor = [](float x) { return std::floor(x); };
+  const auto ceil = [](float x) { return std::ceil(x); };
+  const int w = static_cast<int>(width), h = static_cast<int>(height);
+  std::int64_t w_bar = std::max(f, by(static_cast<float>(w), round));
+  std::int64_t h_bar = std::max(f, by(static_cast<float>(h), round));
+  const auto max_pixels = static_cast<std::int64_t>(spec.max_pixels);
+  const auto min_pixels = static_cast<std::int64_t>(spec.min_pixels);
+  if (max_pixels > 0 && h_bar * w_bar > max_pixels) {
+    const float beta =
+        std::sqrt(static_cast<float>(h) * static_cast<float>(w) / static_cast<float>(max_pixels));
+    h_bar = std::max(f, by(static_cast<float>(h) / beta, floor));
+    w_bar = std::max(f, by(static_cast<float>(w) / beta, floor));
+    // An extreme aspect ratio: the short side's clamp to one cell can
+    // leave the product past max_pixels (mtmd keeps it, past its own
+    // token limit). The long side is cut to the cells left, as
+    // transformers' Gemma4ImageProcessor does (get_aspect_ratio_preserving_
+    // size's max_side_length), so a fitted image never exceeds max_pixels.
+    if (h_bar * w_bar > max_pixels) {
+      const std::int64_t most = max_pixels / f / f * f;
+      if (h_bar == f) w_bar = std::min(w_bar, most);
+      if (w_bar == f) h_bar = std::min(h_bar, most);
+    }
+    // Float rounding of `beta` can also leave the product a cell past
+    // max_pixels with neither side at one cell (mtmd keeps it and refuses
+    // it later): the longer side gives up a cell at a time until it fits.
+    while (h_bar * w_bar > max_pixels && (w_bar > f || h_bar > f)) {
+      if (w_bar >= h_bar && w_bar > f)
+        w_bar -= f;
+      else
+        h_bar -= f;
+    }
+  } else if (min_pixels > 0 && h_bar * w_bar < min_pixels) {
+    const float beta =
+        std::sqrt(static_cast<float>(min_pixels) / (static_cast<float>(h) * static_cast<float>(w)));
+    h_bar = by(static_cast<float>(h) * beta, ceil);
+    w_bar = by(static_cast<float>(w) * beta, ceil);
+  }
+  if (w_bar <= 0 || h_bar <= 0 || w_bar > 65536 || h_bar > 65536)
+    return std::unexpected("the image's fitted size is out of range");
+  return FittedSize{.width = static_cast<std::uint32_t>(w_bar),
+                    .height = static_cast<std::uint32_t>(h_bar)};
+}
+
+std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& fit) {
+  auto size = FitSizeOf(image.width, image.height, fit);
+  if (!size) return std::unexpected(size.error());
+  ImageInputSpec spec = fit;
+  spec.width = size->width;
+  spec.height = size->height;
   if (image.width == spec.width && image.height == spec.height) return image;
   if (spec.pad == ResizePad::kNone) return ResizeImage(image, spec.width, spec.height, spec.filter);
   if (image.width == 0 || image.height == 0)

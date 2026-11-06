@@ -106,7 +106,9 @@ Status PagedNode::RegisterWorkspaceSources(const Mapped& mapped) {
   return {};
 }
 
-Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes) {
+Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_budget) {
+  if (over_budget) *over_budget = false;
+  refused_shortfall_ = 0;
   if (!scheduler_ || job_active_ || supplemental_ || torn_down_ ||
       bytes > UINT64_MAX - (kPagedExtent - 1))
     return Error("workspace growth has invalid size or an unretired operation");
@@ -120,7 +122,12 @@ Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes) {
   // with the vectors' transient copies), charged as GrowMapped charges it.
   if (count > (UINT64_MAX - 4096) / 1024) return Error("workspace metadata overflows");
   const std::uint64_t metadata = count * 1024 + 4096;
-  if (!TryChargeHost(metadata)) return Error("workspace metadata does not fit");
+  if (!TryChargeHost(metadata)) {
+    // Room, as GrowMapped's metadata refusal: relief may free it.
+    if (over_budget) *over_budget = true;
+    refused_shortfall_ = (metadata + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+    return Error("workspace metadata does not fit");
+  }
   std::size_t added = 0;
   auto cataloged = RegionCatalog(
       [&]() -> Status {
@@ -173,19 +180,30 @@ Status PagedNode::GrowPageable(Mapped& mapped, std::uint64_t bytes) {
   return cataloged;
 }
 
-Status PagedNode::GrowWorkspace(std::uint64_t activations, std::uint64_t pool) {
+Status PagedNode::GrowWorkspace(std::uint64_t activations, std::uint64_t pool, bool* over_budget) {
+  if (over_budget != nullptr) *over_budget = false;
+  refused_shortfall_ = 0;
   if (workspace_pageable_) {
-    if (auto r = GrowPageable(activations_, activations); !r) return r;
-    return GrowPageable(pool_, pool);
+    if (auto r = GrowPageable(activations_, activations, over_budget); !r) return r;
+    return GrowPageable(pool_, pool, over_budget);
   }
-  if (auto r = GrowMapped(activations_, activations, providers::BackingKind::kDevice,
-                          MemoryClass::kScratch, catalog::Recovery::kDiscardable, kShared);
-      !r)
+  if (auto r =
+          GrowMapped(activations_, activations, providers::BackingKind::kDevice,
+                     MemoryClass::kScratch, catalog::Recovery::kDiscardable, kShared, over_budget);
+      !r) {
+    // The pool's growth follows the activations' at the retry: what relief
+    // must free for both.
+    if (refused_shortfall_ != 0 && pool <= UINT64_MAX - (kPagedExtent - 1)) {
+      const auto rounded =
+          (std::max<std::uint64_t>(pool, 1) + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+      if (rounded > pool_.bytes) refused_shortfall_ += rounded - pool_.bytes;
+    }
     return r;
+  }
   // A refused second growth leaves a usable larger first prefix. It is retained
   // node-wide capacity, not an allocation owned by the failed image request.
   return GrowMapped(pool_, pool, providers::BackingKind::kDevice, MemoryClass::kScratch,
-                    catalog::Recovery::kDiscardable, kShared);
+                    catalog::Recovery::kDiscardable, kShared, over_budget);
 }
 
 Status PagedNode::MapResident(Mapped& mapped, std::string name, std::uint64_t bytes,
@@ -421,6 +439,7 @@ Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::Bac
                              MemoryClass memory_class, catalog::Recovery recovery, int owner,
                              bool* over_budget) {
   if (over_budget) *over_budget = false;
+  refused_shortfall_ = 0;
   if (!scheduler_ || job_active_ || supplemental_ || torn_down_ ||
       bytes > UINT64_MAX - (kPagedExtent - 1))
     return Error("owned-region growth has invalid size or an unretired operation");
@@ -463,6 +482,7 @@ Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::Bac
     return Error("owned-region metadata charge overflows");
   if (!TryChargeHost(charge)) {
     if (over_budget) *over_budget = true;
+    refused_shortfall_ = (charge + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
     return Error("owned-region metadata does not fit");
   }
   region_metadata_bytes_ += growth;
@@ -488,8 +508,9 @@ Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::Bac
   };
   auto admitted = RegionCatalog(
       [&]() -> Status {
-        if (Shortfall(added) != 0) {
+        if (const auto short_by = Shortfall(added); short_by != 0) {
           if (over_budget) *over_budget = true;
+          refused_shortfall_ = short_by;
           return Error("owned-region backing does not fit");
         }
         spans_.reserve(spans_.size() + new_count);
@@ -706,6 +727,7 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
                                                     std::vector<ExtentId>& staging,
                                                     bool* over_budget) {
   if (over_budget) *over_budget = false;
+  refused_shortfall_ = 0;
   bytes = std::max<std::uint64_t>(bytes, 256);
   if (scheduler_ != nullptr) {
     // What does not fit has the reclaim order free it first, then is
@@ -729,6 +751,7 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
       const std::uint64_t ask = (shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
       if (attempt >= 3 || AskReclaim(ask, ReclaimFor::kStaging) == 0) {
         if (over_budget) *over_budget = true;
+        refused_shortfall_ = shortfall;
         return Error("pinned staging exceeds the execution budget");
       }
     }
@@ -743,6 +766,7 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
       const auto occupancy = catalog_.OccupancyOf(domain_).Total().value();
       if (occupancy > budget().value() || bytes > budget().value() - occupancy) {
         if (over_budget) *over_budget = true;
+        refused_shortfall_ = occupancy + bytes - budget().value();
         return Error("pinned staging exceeds the execution budget");
       }
     }

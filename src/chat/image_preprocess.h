@@ -33,28 +33,50 @@ enum class ResizePad : std::uint8_t { kNone, kCeil, kNearest };
 std::expected<ResizeFilter, std::string> ResizeFilterNamed(std::string_view name);
 std::expected<ResizePad, std::string> ResizePadNamed(std::string_view name);
 
-// An encoder's fixed input geometry and its resize (the reference
-// processor's, from the encoder's spec: components image.input).
+// An encoder's input geometry and its resize (the reference processor's,
+// from the encoder's spec: components image.input). A fixed geometry is
+// width x height; with `align` > 0 each image keeps its own size, fitted
+// as FittedSize says (width x height then only the first geometry's).
 struct ImageInputSpec {
   std::uint32_t width = 0, height = 0;
   ResizeFilter filter = ResizeFilter::kBilinear;
   ResizePad pad = ResizePad::kCeil;
   std::array<std::uint8_t, 3> pad_color{};
+  std::uint32_t align = 0;
+  std::uint64_t min_pixels = 0, max_pixels = 0;
 };
+
+// The size an image of `width` x `height` is fitted to: the fixed
+// geometry, or for a dynamic one llama.cpp mtmd's calc_size_preserved_ratio
+// (tools/mtmd/mtmd-image.cpp, its float arithmetic): each side rounded to
+// the nearest multiple of `align` (at least one), then, past max_pixels,
+// both scaled down by sqrt(pixels / max_pixels) and floored to multiples
+// (at least one), or below min_pixels scaled up by sqrt(min_pixels /
+// pixels) and ceiled. Where a side's one-cell floor leaves the product past
+// max_pixels (an extreme aspect ratio), the other side is cut to the cells
+// left (transformers' Gemma4ImageProcessor; mtmd keeps the excess). Refused
+// for an empty image or a side past 65536.
+struct FittedSize {
+  std::uint32_t width = 0, height = 0;
+};
+std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint32_t height,
+                                                 const ImageInputSpec& spec);
 
 // `image` resized to (width, height) by `filter`, unchanged when it already
 // is that size. Refused for an empty image or a target past 65536 a side.
 std::expected<RgbImage, std::string> ResizeImage(const RgbImage& image, std::uint32_t width,
                                                  std::uint32_t height, ResizeFilter filter);
 
-// The reference's resize to `spec`'s geometry, padding as it says.
+// The reference's resize to `spec`'s geometry (FitSizeOf), padding as it
+// says.
 std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& spec);
 
 // F32 planes [width, height, 3] (x fastest, then y, then R, G, B) of each
 // byte / 255.
 std::vector<float> PlanarUnit(const RgbImage& image);
 
-// FitImage then PlanarUnit: the encoder's input.
+// FitImage then PlanarUnit: the encoder's input, F32 planes of the fitted
+// size (FitSizeOf of the image's).
 std::expected<std::vector<float>, std::string> PreprocessImage(const RgbImage& image,
                                                                const ImageInputSpec& spec);
 

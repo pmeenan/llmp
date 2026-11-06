@@ -175,8 +175,12 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
   }
   if (options_.tool_sampling)
     options_.tool_sampling->Budget(options_.max_tokens, model_.context_ - branch_.history_.size());
-  auto first = chosen ? std::expected<std::int32_t, std::string>(*chosen)
-                      : model_.Choose(branch_, last, branch_.history_.size());
+  base::Check(options_.teacher.empty() || !options_.tool_sampling,
+              "a teacher-forced generation with tool sampling");
+  auto first = !options_.teacher.empty()
+                   ? std::expected<std::int32_t, std::string>(options_.teacher[0])
+               : chosen ? std::expected<std::int32_t, std::string>(*chosen)
+                        : model_.Choose(branch_, last, branch_.history_.size());
   if (!first) {
     return std::unexpected(first.error());
   }
@@ -238,7 +242,7 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
       }
     }
   }
-  const bool speculative = model_.SpeculatesFrom(all_, branch_);
+  const bool speculative = options_.teacher.empty() && model_.SpeculatesFrom(all_, branch_);
   const auto step_tokens = certain_rows_ != 0 ? static_cast<std::uint32_t>(certain_rows_ + 1)
                            : speculative ? model_.StepTokenBoundFor(branch_, left_, speculative)
                                          : 1U;
@@ -274,7 +278,8 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
               .position = position_,
               .left = left_,
               .speculative = speculative_,
-              .need_logits = options_.keep_logits || static_cast<bool>(options_.on_logits),
+              .need_logits = options_.keep_logits || static_cast<bool>(options_.on_logits) ||
+                             !options_.teacher.empty(),
               .certain = certain_rows_ != 0 ? options_.tool_sampling->certain().first(certain_rows_)
                                             : std::span<const std::int32_t>{},
               .forced = options_.tool_sampling && !options_.tool_sampling->certain().empty()};
@@ -342,7 +347,10 @@ Status Llm::GenerationSession::ApplyChosen(std::int32_t token) {
 Status Llm::GenerationSession::ApplyPlain(std::vector<float> row) {
   base::Check(prepared_ && !speculative_, "applying an unprepared ordinary generation step");
   prepared_ = false;
-  auto next = model_.Choose(branch_, row, position_ + 1);
+  const std::size_t made = out_.tokens.size();
+  auto next = made < options_.teacher.size()
+                  ? std::expected<std::int32_t, std::string>(options_.teacher[made])
+                  : model_.Choose(branch_, row, position_ + 1);
   if (!next) {
     ran_ = std::unexpected(next.error());
     ++position_;  // the anchor was processed before sampling failed

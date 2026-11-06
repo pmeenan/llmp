@@ -458,6 +458,11 @@ struct GenerateOptions {
   // False cancels after this completed step. Rows are borrowed only during
   // the call and never accumulated unless keep_logits was also requested.
   std::function<bool(std::int32_t, std::span<const float>)> on_logits = nullptr;
+  // A scoring diagnostic (teacher forcing): the generation's first tokens
+  // are these, in order, in place of the model's choices, so a decode's
+  // rows (keep_logits) score a known continuation; ordinary steps only (no
+  // tool sampling or drafts). Borrowed through Finish.
+  std::span<const std::int32_t> teacher = {};
 };
 
 // Llm::RenderChat's bounds and why it failed (D-102).
@@ -2368,8 +2373,13 @@ class Server {
   // A request's refused state growth of `needed` bytes (both execution
   // paths): the reclaim order first, then in shared mode, the budget lent
   // back by what it fell short (LiftSharedBudget). What it made available
-  // (`needed` once the budget is lent back to the configured one).
-  std::uint64_t RelieveRefusedState(std::uint64_t needed);
+  // (`needed` once the budget is lent back to the configured one). `why`
+  // names the need in the reclaim's log: an image encoder's refused
+  // workspace (VisionLlm::encoder_bytes) is relieved the same way, the
+  // budget lent for a request's transient scratch, which the floor does
+  // not hold (a later shrink may take it back once the request is done).
+  std::uint64_t RelieveRefusedState(std::uint64_t needed,
+                                    std::string_view why = "conversation state refused");
   // Work in a request that is not conversation state (an image model's) or
   // a reclaim: a shared-mode shrink waits for its end.
   bool HasActiveNonStateWork() const;

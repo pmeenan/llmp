@@ -14,6 +14,11 @@
 #                                                     (on|off|auto) on the GPU or not (GPU on|off)
 #   vision_mtmd_golden.sh encode-all OUT TOWER NAME FA GPU  the same over the comparison
 #                                                     images (compare.py)
+#   vision_mtmd_golden.sh hf-encode OUT TOWER NAME [ACT] [DEVICE] [DTYPE]  transformers' tower (Gemma 4) on
+#                                                     the encoder images, MLP activation ACT
+#   vision_mtmd_golden.sh pack-hf OUT TOWER NAME      its golden from hf-encode run NAME
+# A Gemma 4 tower's other archived mmproj: VARIANT=qat or VARIANT=google in the
+# environment (encode-all and pack-encoder-all).
 #   vision_mtmd_golden.sh score OUT TOWER NAME FA TB [EFA]  the tower's two-image prompt scored,
 #                                                     text flash attention FA, text decodes of TB,
 #                                                     encoder flash attention EFA (default auto)
@@ -54,9 +59,64 @@ tower() {
       compare_images=(photo.jpg tall.png shapes.png) compare_names=(photo tall shapes)
       prompt=two-images.txt prompt_images=(shapes.png photo.jpg)
       ;;
+    gemma4-26|gemma4-31)
+      # Slice P3a-3: Gemma 4's gemma4v towers (dynamic resolution: each
+      # image's own token grid), with the served text GGUFs. The Hugging
+      # Face release beside each (hf_repo) holds the same tower's weights
+      # for the second reference (vision_hf_gemma4_golden.py).
+      if [[ "$1" == gemma4-26 ]]; then
+        ckpt_repo="unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841"
+        model=gemma-4-26B-A4B-it-UD-Q4_K_M.gguf
+        hf_repo="google/gemma-4-26B-A4B-it@4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+      else
+        ckpt_repo="unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec"
+        model=gemma-4-31B-it-UD-Q4_K_XL.gguf
+        hf_repo="google/gemma-4-31B-it@842da3794eaa0b77d5f08bae87a17459d91ff475"
+      fi
+      mmproj=mmproj-BF16.gguf
+      # Another archived mmproj of the tower (VARIANT: qat or google), for
+      # its own encoder golden.
+      case "${VARIANT:-}" in
+        "") ;;
+        qat)
+          # Its transformers reference: the QAT release's BF16 weights
+          # (the same tower as the QAT and Google mmprojs).
+          if [[ "$1" == gemma4-26 ]]; then
+            ckpt_repo="unsloth/gemma-4-26B-A4B-it-qat-GGUF@7b92b5b28818151e8669af2e45e88d6086f490dd"
+            hf_repo="google/gemma-4-26B-A4B-it-qat-q4_0-unquantized@f1e06dc520982d9b9edd76859fdb7ab209449949"
+          else
+            ckpt_repo="unsloth/gemma-4-31B-it-qat-GGUF@43cc1aeb31adf47ec06a854507ce552cd9862e6f"
+            hf_repo="google/gemma-4-31B-it-qat-q4_0-unquantized@1e4d8beecacb8b7590c1d8bedd7335f687bf311f"
+          fi
+          ;;
+        google)
+          if [[ "$1" == gemma4-26 ]]; then
+            ckpt_repo="google/gemma-4-26B-A4B-it-qat-q4_0-gguf@d1c082be9cf3c8a514acf63b8761f4b41935842e"
+            mmproj=gemma-4-26B-it-mmproj.gguf
+          else
+            ckpt_repo="google/gemma-4-31B-it-qat-q4_0-gguf@59dde24573e7e61570dba08b18a2e1fe246955ed"
+            mmproj=gemma-4-31B-it-mmproj.gguf
+          fi
+          ;;
+        *) echo "unknown VARIANT $VARIANT" >&2; exit 2 ;;
+      esac
+      # The text model the harness loads beside a variant's mmproj (its
+      # vocabulary and width; an encoder-only run decodes nothing): the
+      # served GGUF of the tower's own repo.
+      model_repo="$ckpt_repo"
+      [[ -n "${VARIANT:-}" ]] && model_repo="$( [[ "$1" == gemma4-26 ]] &&
+        echo unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841 ||
+        echo unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec )"
+      placeholder='<|image|>'
+      encoder_images=(photo.jpg tall.png wide.png shapes.png small.png screen1.png large.jpg)
+      encoder_names=(photo tall wide shapes small screen1 large)
+      compare_images=("${encoder_images[@]}") compare_names=("${encoder_names[@]}")
+      prompt=three-images-gemma4.txt prompt_images=(shapes.png photo.jpg wide.png)
+      ;;
     *) echo "unknown tower $1" >&2; exit 2 ;;
   esac
   ckpt="$archive/$ckpt_repo"
+  model_ckpt="$archive/${model_repo:-$ckpt_repo}"
 }
 
 reference() {
@@ -64,10 +124,10 @@ reference() {
   mkdir -p "$run_dir"
   sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
     --tmpfs /tmp:rw,exec,size=8g -e HOME=/tmp --shm-size 4g --gpus all \
-    -v "$ckpt:/model:ro" -v "$inputs:/inputs:ro" -v "$out/bin:/bin-llmp:ro" \
-    -v "$run_dir:/out" --env LD_LIBRARY_PATH=/app \
+    -v "$model_ckpt:/model:ro" -v "$ckpt:/mmproj:ro" -v "$inputs:/inputs:ro" \
+    -v "$out/bin:/bin-llmp:ro" -v "$run_dir:/out" --env LD_LIBRARY_PATH=/app \
     --entrypoint /bin-llmp/llamacpp_mtmd_vision "$ll_id" \
-    --model "/model/$model" --mmproj "/model/$mmproj" --out-dir /out "$@" \
+    --model "/model/$model" --mmproj "/mmproj/$mmproj" --out-dir /out "$@" \
     > "$run_dir/settings.json"
   tail -n 1 "$run_dir/settings.json"
 }
@@ -96,10 +156,40 @@ case "$mode" in
     ;;
   encode-all)
     # The comparison set (compare.py): every image the native test checks.
+    # COMPARE_FIRST=N: only the first N comparison images (the CPU
+    # backend's run: the largest images take it past a job's limit).
     tower "${3:?TOWER}"; name="${4:?NAME}" fa="${5:?FA}" gpu="${6:?GPU}"
     args=()
-    for image in "${compare_images[@]}"; do args+=(--image "/inputs/$image"); done
+    images=("${compare_images[@]}")
+    [[ -n "${COMPARE_FIRST:-}" ]] && images=("${compare_images[@]:0:$COMPARE_FIRST}")
+    for image in "${images[@]}"; do args+=(--image "/inputs/$image"); done
     reference "$out/runs/$3/$name" "${args[@]}" --encoder-flash-attn "$fa" --encoder-gpu "$gpu"
+    ;;
+  hf-encode)
+    # The second reference (slice P3a-3): transformers' Gemma 4 vision tower
+    # on the Hugging Face release's weights, the encoder images fitted as
+    # mtmd fits them; ACT overrides the MLP's activation (checkpoint: the
+    # release's own), DEVICE cuda or cpu.
+    # DTYPE (float32 or bfloat16) the tower's precision; every run writes
+    # the fitted pixels it fed (pixels.<i>.u8, packed by pack-hf).
+    tower "${3:?TOWER}"; name="${4:?NAME}" act="${5:-checkpoint}" device="${6:-cuda}"
+    dtype="${7:-float32}"
+    hf_id="sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b"
+    run_dir="$out/runs/$3/$name"
+    mkdir -p "$run_dir"
+    act_args=()
+    [[ "$act" != checkpoint ]] && act_args=(--activation "$act")
+    gpus=()
+    [[ "$device" == cuda ]] && gpus=(--gpus all)
+    args=()
+    for image in "${encoder_images[@]}"; do args+=("/inputs/$image"); done
+    sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+      --tmpfs /tmp:rw,exec,size=8g -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --shm-size 4g \
+      "${gpus[@]}" -v "$archive/$hf_repo:/hf:ro" -v "$inputs:/inputs:ro" -v "$here:/gen:ro" \
+      -v "$run_dir:/out" --entrypoint python3 "$hf_id" -I -B /gen/vision_hf_gemma4_golden.py \
+      encode --model-dir /hf --out-dir /out --device "$device" --dtype "$dtype" --write-pixels \
+      --image "${args[@]}" "${act_args[@]}" > "$run_dir/settings.log"
+    tail -n 1 "$run_dir/settings.log"
     ;;
   score)
     tower "${3:?TOWER}"; name="${4:?NAME}" fa="${5:?FA}" tb="${6:?TB}" efa="${7:-auto}"
@@ -119,14 +209,18 @@ case "$mode" in
     run_dir="$out/runs/$3/$name"
     golden_dir="$out/golden/$3-${mode#pack-}$suffix"
     mkdir -p "$golden_dir"
-    common=(--repo "$ckpt_repo" --files "$model" "$mmproj" --hf-root "$archive"
+    # A variant's rows depend on its mmproj alone (the text model the
+    # harness loads beside it is the served one, decoding nothing).
+    files=("$model" "$mmproj")
+    [[ -n "${VARIANT:-}" ]] && files=("$mmproj")
+    common=(--repo "$ckpt_repo" --files "${files[@]}" --hf-root "$archive"
             --run "$run_dir" --settings "$run_dir/settings.json" --inputs-dir "$inputs"
             --inputs-repo-dir "$inputs_repo_dir" --out-dir "$golden_dir" --image "$ll_image"
             --source-pin "$ll_pin"
             --binary-sha256 "$(sha256sum "$out/bin/llamacpp_mtmd_vision" | cut -d' ' -f1)")
     if [[ "$mode" == pack-encoder ]]; then
       python3 -I -B "$here/vision_mtmd_golden.py" pack-encoder "${common[@]}" \
-        --golden "$3_encoder.safetensors" --input "${encoder_images[@]}" \
+        --golden "$3${VARIANT:+-$VARIANT}_encoder.safetensors" --input "${encoder_images[@]}" \
         --name "${encoder_names[@]}" \
         --command "tools/reference/vision_mtmd_golden.sh pack-encoder OUT $3 $name (after: encode OUT $3 $name ...)"
     else
@@ -134,6 +228,26 @@ case "$mode" in
         --golden "$3_logits.safetensors" --input "${prompt_images[@]}" --prompt "$inputs/$prompt" \
         --command "tools/reference/vision_mtmd_golden.sh pack-logits OUT $3 $name (after: score OUT $3 $name ...)"
     fi
+    ;;
+  pack-hf)
+    # The second reference's golden (slice P3a-3) from hf-encode run NAME.
+    tower "${3:?TOWER}"; name="${4:?NAME}"
+    run_dir="$out/runs/$3/$name"
+    golden_dir="$out/golden/$3-$name"
+    mkdir -p "$golden_dir"
+    hf_dir="$archive/$hf_repo"
+    mapfile -t hf_files < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["weight_map"]; print("\n".join(sorted({v for k,v in m.items() if k.startswith(("model.vision_tower.","model.embed_vision."))})))' "$hf_dir/model.safetensors.index.json")
+    python3 -I -B "$here/vision_mtmd_golden.py" pack-encoder --repo "$hf_repo" \
+      --files config.json model.safetensors.index.json "${hf_files[@]}" --hf-root "$archive" \
+      --run "$run_dir" --settings "$run_dir/settings.json" --inputs-dir "$inputs" \
+      --inputs-repo-dir "$inputs_repo_dir" --out-dir "$golden_dir" \
+      --image "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b" \
+      --source-pin "transformers (llmp-hf-reference:20261103): models/gemma4 Gemma4VisionModel, Gemma4MultimodalEmbedder" \
+      --binary-sha256 "$(sha256sum "$here/vision_hf_gemma4_golden.py" | cut -d' ' -f1)" \
+      --binary-source tools/reference/vision_hf_gemma4_golden.py \
+      --golden "${3}_${name}_encoder.safetensors" --input "${encoder_images[@]}" \
+      --name "${encoder_names[@]}" \
+      --command "tools/reference/vision_mtmd_golden.sh pack-hf OUT $3 $name (after: hf-encode OUT $3 $name ...)"
     ;;
   encoder-variance|logits-variance)
     t="${3:?TOWER}"; tower "$t"; ref="${4:?REF}"

@@ -1477,8 +1477,10 @@ std::expected<void, KernelFailure> CheckConvert(const ggml_tensor* node) {
   const bool widen =
       (src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
   const bool narrow = src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16;
-  if (!widen && !narrow) {
-    return Rejected("this implementation converts F32 to F16 or widens F16/BF16 to F32");
+  // F32 to I32: ggml_cpy's float-to-int copy (cpy.cu, cpy_f32_i32).
+  const bool integer = src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32;
+  if (!widen && !narrow && !integer) {
+    return Rejected("this implementation converts F32 to F16 or I32 or widens F16/BF16 to F32");
   }
   if (AnyEmpty({node, src, dst}) || !AllSane({node, src, dst})) {
     return Rejected("a conversion of an empty or unmeasurable tensor");

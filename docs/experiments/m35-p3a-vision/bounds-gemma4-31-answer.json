@@ -1,0 +1,19 @@
+{
+ "format": "llmp-p3a3-answer-bounds/1",
+ "logits": {
+  "max_hard_mismatches": 16,
+  "mean_abs_nll_diff": 0.8626148194893077,
+  "mean_topk_diff": 2.9233986515224055,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 6.375155882419534,
+  "p99_topk_diff": 9.084466393721108,
+  "reference": "on16_eoff",
+  "worst_pair_hard_mismatches": 8
+ },
+ "rows": {
+  "count": 62,
+  "first": 418
+ },
+ "rule": "Written before the answer-row gate's rerun, from mtmd's runs alone, after\nround 2's review found the whole-prompt bounds near vacuous on the answer\nrows (AJoinedImagePromptScoresWithinTheBounds scores the teacher-forced\nanswer's rows, the positions after the last image, not the whole prompt).\nThe rule is P3a's v2 rule applied to that subset: twice mtmd's worst spread\nover every ordered pair of its eight scoring geometries (text flash\nattention on/off, decodes of 512/16, encoder flash attention auto/off),\neach statistic over the answer rows only (``compare.py logits --after``),\ngoverned against ``on16_eoff``. ``--first``/``--rows`` state the subset the\ngate scores; a report over other rows is refused. The native subset numbers\nof round 2 (p3a3b-gpu1) were known when this was written; the rule has no\nfree parameter.",
+ "tower": "gemma4-31"
+}

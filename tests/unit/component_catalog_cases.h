@@ -157,15 +157,18 @@ inline std::vector<BoundTensor> RoleTensors(const ComponentRef& ref, std::uint64
     format::Shape sh;
     sh.rank = r.rank;
     for (std::uint8_t d = 0; d < 4; ++d) sh.ne[d] = r.ne[d] == 0 ? free_extent : r.ne[d];
-    format::TensorFormat f{.encoding = Encoding::kF32, .layout = format::Layout::kDense, .shape = sh};
+    format::TensorFormat f{
+        .encoding = Encoding::kF32, .layout = format::Layout::kDense, .shape = sh};
     out.push_back({.name = std::string(in.def->roles[r.role].name), .format = f});
   }
   return out;
 }
 // The role bindings of a general case: each role bound to its own tensor.
-inline std::vector<spec::WeightBinding> RoleBindings(std::initializer_list<std::string_view> roles) {
+inline std::vector<spec::WeightBinding> RoleBindings(
+    std::initializer_list<std::string_view> roles) {
   std::vector<spec::WeightBinding> out;
-  for (const auto role : roles) out.push_back({.role = std::string(role), .tensor = std::string(role)});
+  for (const auto role : roles)
+    out.push_back({.role = std::string(role), .tensor = std::string(role)});
   return out;
 }
 
@@ -685,13 +688,12 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
     // hidden 8, width 8, heads 2; T 5 rows, Q 2 questions, O 3 options, L 4 tokens, S 6.
     general("norm.layer", {P("width", I(8)), P("eps", R(1e-5))}, {"bias", "weight"}, {8, 5, 1, 1},
             {}, {.input = 0}, {});
-    general("linear.rows", {P("in", I(8)), P("out", I(4)), P("bias", B(true))},
-            {"bias", "weight"}, {8, 5, 1, 1}, {}, {.input = 0}, {});
+    general("linear.rows", {P("in", I(8)), P("out", I(4)), P("bias", B(true))}, {"bias", "weight"},
+            {8, 5, 1, 1}, {}, {.input = 0}, {});
     general("pool.matrix", {}, {}, {8, 5, 1, 1}, {port(0, {5, 6, 1, 1})},
             {.input = 0, .auxiliary_port = 0}, {});
     general("lookup.rows", {P("width", I(8))}, {"table"}, {1, 1, 1, 1},
-            {port(0, {4, 1, 1, 1}, Encoding::kI32)}, {.input = 0, .input_port = 0},
-            {{3, 9, 0, 3}});
+            {port(0, {4, 1, 1, 1}, Encoding::kI32)}, {.input = 0, .input_port = 0}, {{3, 9, 0, 3}});
     general("lookup.add", {P("width", I(8))}, {"table"}, {8, 2, 1, 1},
             {port(0, {2, 1, 1, 1}, Encoding::kI32)}, {.input = 0, .auxiliary_port = 0}, {{2, 0}},
             3);
@@ -699,18 +701,17 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
             {"context", "lexical", "question"}, {8, 6, 1, 1},
             {port(0, {8, 3, 1, 1}), port(1, {3, 1, 1, 1}, Encoding::kI32)},
             {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 1, 1}});
-    general("decision.cross_block",
-            {P("width", I(8)), P("heads", I(2)), P("feedforward", I(16)), P("memory_norm", B(true))},
-            {"qkv", "qkv_bias", "output", "output_bias", "query_norm", "query_norm_bias",
-             "memory_norm", "memory_norm_bias", "ffn_norm", "ffn_norm_bias", "up", "up_bias", "down",
-             "down_bias"},
-            {8, 3, 1, 1}, {port(0, {8, 5, 1, 1}), port(1, {5, 1, 1, 1})},
-            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 0, 0, 0, kNo}});
-    general("decision.self_block",
-            {P("width", I(8)), P("heads", I(2)), P("packed", B(false))},
-            {"q", "q_bias", "k", "k_bias", "v", "v_bias", "output", "output_bias", "norm",
-             "norm_bias"},
-            {8, 3, 1, 1}, {port(0, {3, 1, 1, 1})}, {.input = 0, .carry_port = 0}, {{0, 0, kNo}});
+    general(
+        "decision.cross_block",
+        {P("width", I(8)), P("heads", I(2)), P("feedforward", I(16)), P("memory_norm", B(true))},
+        {"qkv", "qkv_bias", "output", "output_bias", "query_norm", "query_norm_bias", "memory_norm",
+         "memory_norm_bias", "ffn_norm", "ffn_norm_bias", "up", "up_bias", "down", "down_bias"},
+        {8, 3, 1, 1}, {port(0, {8, 5, 1, 1}), port(1, {5, 1, 1, 1})},
+        {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 0, 0, 0, kNo}});
+    general(
+        "decision.self_block", {P("width", I(8)), P("heads", I(2)), P("packed", B(false))},
+        {"q", "q_bias", "k", "k_bias", "v", "v_bias", "output", "output_bias", "norm", "norm_bias"},
+        {8, 3, 1, 1}, {port(0, {3, 1, 1, 1})}, {.input = 0, .carry_port = 0}, {{0, 0, kNo}});
     general("decision.summary", {P("hidden", I(8)), P("width", I(8))},
             {"global", "norm", "norm_bias", "question"}, {8, 3, 1, 1},
             {port(0, {8, 6, 1, 1}), port(1, {3, 2, 1, 1})},
@@ -766,6 +767,54 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
           .inputs = {},
           .links = {},
           .tensors = {{"table", ir::Dense(Encoding::kF32, ir::ShapeOf({2, 4}))}},
+      }},
+  });
+  // Gemma 4's gemma4v tower (components/vision_blocks.cc, slice P3a-3).
+  recipes.push_back({
+      .kind = "rope.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("rope.spatial", 1, {P("heads", I(2)), P("base", R(100.0))}),
+          .owner = SpatialOwner{0, {3, 2, 8, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "glu.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+                    .label = "gelu_tanh",
+                    .ref = MakeRef("glu.spatial", 1, {P("activation", N("gelu_tanh"))}),
+                    .owner = SpatialOwner{0, {2, 2, 2, 1}},
+                    .inputs = {SpatialInput{0, 0, {2, 2, 2, 1}}},
+                    .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "gelu_quick",
+                    .ref = MakeRef("glu.spatial", 1, {P("activation", N("gelu_quick"))}),
+                    .owner = SpatialOwner{0, {2, 2, 2, 1}},
+                    .inputs = {SpatialInput{0, 0, {2, 2, 2, 1}}},
+                    .links = {SpatialLink{.input = 0, .auxiliary_port = 0}},
+                    .tensors = {},
+                }},
+  });
+  recipes.push_back({
+      .kind = "standardize.channel",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref =
+              MakeRef("standardize.channel", 1, {P("channels", I(2))},
+                      {{.role = "scale", .tensor = "scale"}, {.role = "shift", .tensor = "shift"}}),
+          .owner = SpatialOwner{0, {2, 2, 2, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {{"scale", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))},
+                      {"shift", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))}},
       }},
   });
 
@@ -963,9 +1012,9 @@ std::vector<std::vector<double>> BindGeneralPorts(const CatalogSpatialCase& sc,
   for (std::size_t p = 0; p < sc.inputs.size(); ++p) {
     const auto id = graph.inputs()[1 + p];
     const auto count = static_cast<std::size_t>(ir::Elements(graph.tensor(id).shape()));
-    std::vector<double> values =
-        p < sc.port_values.size() && !sc.port_values[p].empty() ? sc.port_values[p]
-                                                                : std::vector<double>(count);
+    std::vector<double> values = p < sc.port_values.size() && !sc.port_values[p].empty()
+                                     ? sc.port_values[p]
+                                     : std::vector<double>(count);
     if (p >= sc.port_values.size() || sc.port_values[p].empty())
       for (auto& v : values) v = u(rng);
     if (sc.inputs[p].encoding == Encoding::kI32) {

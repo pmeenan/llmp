@@ -29,6 +29,8 @@
 
 namespace llmp::runtime::service_detail {
 inline constexpr std::uint64_t kExtentBytes = std::uint64_t{2} << 20U;
+// The reclaim log's name for an image encoder's refused room (both paths).
+inline constexpr std::string_view kEncoderRefused = "an image encoder's room refused";
 void Say(std::FILE* log, std::string_view text);
 api::Error Failure(int status, std::string message, std::string code = {}, std::string param = {});
 

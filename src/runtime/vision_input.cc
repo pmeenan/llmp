@@ -59,6 +59,20 @@ std::expected<chat::ImageInputSpec, std::string> VisionInputOf(const spec::Stage
                            .height = static_cast<std::uint32_t>(*height),
                            .filter = *filter,
                            .pad = *pad};
+  // A dynamic geometry (image.input's align, min_pixels, max_pixels).
+  auto align = Int(c, "align", 0, false);
+  auto min_pixels = Int(c, "min_pixels", 0, false);
+  auto max_pixels = Int(c, "max_pixels", 0, false);
+  if (!align || !min_pixels || !max_pixels || *align < 0 || *align > 65536 || *min_pixels < 0 ||
+      *max_pixels < 0 || (*max_pixels != 0 && *min_pixels > *max_pixels))
+    return std::unexpected("image.input's dynamic geometry is out of range");
+  out.align = static_cast<std::uint32_t>(*align);
+  out.min_pixels = static_cast<std::uint64_t>(*min_pixels);
+  out.max_pixels = static_cast<std::uint64_t>(*max_pixels);
+  if (out.align != 0 &&
+      (out.width % out.align != 0 || out.height % out.align != 0 ||
+       (out.max_pixels != 0 && std::uint64_t{out.width} * out.height > out.max_pixels)))
+    return std::unexpected("image.input's first geometry is not one of its dynamic ones");
   constexpr std::string_view kPad[3] = {"pad_r", "pad_g", "pad_b"};
   for (std::size_t i = 0; i < 3; ++i) {
     auto v = Int(c, kPad[i], 0, false);

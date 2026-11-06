@@ -1,0 +1,158 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-4-26B-it-mmproj.gguf",
+     "sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+     "size": 1194828160
+    }
+   ],
+   "repo": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+   "revision": "d1c082be9cf3c8a514acf63b8761f4b41935842e"
+  }
+ ],
+ "command": "tools/reference/vision_mtmd_golden.sh pack-encoder OUT gemma4-26 off-google (after: encode OUT gemma4-26 off-google ...)",
+ "date": "2026-11-05T13:03:40Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "688856db00d0014cb4e6a315c811939863e7693802d5a60377d7d3c488fbada9",
+   "source": "tools/reference/llamacpp_mtmd_vision.cc"
+  },
+  "large.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/large.jpg",
+   "sha256": "467dcc7685448d67e9013036984900ac81e122c2029bd98a83f56dde519bc5b6"
+  },
+  "photo.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/photo.jpg",
+   "sha256": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34"
+  },
+  "screen1.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/screen1.png",
+   "sha256": "eb388f4a6ce49852ba526dc6fe535793ef239fef270b30ad182a49dc7b4e64fe"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "rows": 1,
+     "type": "text"
+    },
+    {
+     "first": 1,
+     "rows": 130,
+     "type": "image"
+    },
+    {
+     "first": 131,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 133,
+     "rows": 90,
+     "type": "image"
+    },
+    {
+     "first": 223,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 225,
+     "rows": 190,
+     "type": "image"
+    },
+    {
+     "first": 415,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 417,
+     "rows": 80,
+     "type": "image"
+    },
+    {
+     "first": 497,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 499,
+     "rows": 77,
+     "type": "image"
+    },
+    {
+     "first": 576,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 578,
+     "rows": 920,
+     "type": "image"
+    },
+    {
+     "first": 1498,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 1500,
+     "rows": 1064,
+     "type": "image"
+    },
+    {
+     "first": 2564,
+     "rows": 1,
+     "type": "text"
+    }
+   ],
+   "encoder_flash_attn": "off",
+   "encoder_gpu": "on",
+   "flash_attn": "auto",
+   "images": 7,
+   "log_softmax": "float64",
+   "n_batch": 0,
+   "n_ctx": 0,
+   "n_embd": 2816,
+   "n_gpu_layers": -1,
+   "n_ubatch": 0,
+   "n_vocab": 262144,
+   "non_causal": true,
+   "placeholder": "",
+   "placeholder_id": -1,
+   "scored": 0,
+   "scored_text": false,
+   "text_batch": 512
+  },
+  "shapes.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/shapes.png",
+   "sha256": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f"
+  },
+  "small.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/small.png",
+   "sha256": "6aad95eb9978c099ebbbea2555c3d8660bb4f4e7d57e8d470cd1033decb9e80a"
+  },
+  "tall.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/tall.png",
+   "sha256": "c3d3d70c426222207bf81db22942ba702c25333d4a9d5a6a2d4361c3ffc1203b"
+  },
+  "wide.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/wide.png",
+   "sha256": "a09c7d7c53c61b79575ca92fb1116ed10c7dcd514e6a55c3707c0dca8c679645"
+  }
+ },
+ "outputs": {
+  "gemma4-26-google_encoder.safetensors": {
+   "bytes": 28736232,
+   "sha256": "96ff84a5266652820d2c4904a767505f58d5294c88ca8922f05e0086049300cf"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

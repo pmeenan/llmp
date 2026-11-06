@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -822,6 +823,132 @@ TEST_F(EngineImageTest, InvalidGeometryAndGrowthRefusalLeaveCompletedRequestUsab
   ASSERT_TRUE(life->image->FirstOutput(first));
   ASSERT_TRUE(life->image->Finish(output));
   EXPECT_EQ(output, original);
+}
+// A geometry whose room the budget cannot give: ReplaceGeometry is refused
+// for room (capacity_refused) and reports what it fell short, the previous
+// geometry still runs bit-equal, nothing is leased and only the node-wide
+// workspace a growth retains (and its metadata's host charge) stays. The
+// shortfall is exact: a budget raised by one extent less is still refused
+// (by that extent), one raised by all of it installs. A refusal not for room
+// reports none. Both workspace kinds: mapped (GrowWorkspace's backing
+// refused) and pageable (the grown prefix's acquisition refused).
+void RefusedForRoomCase(Life& life, const std::filesystem::path& path, bool pageable) {
+  ASSERT_TRUE(life.Start(path, false, false, pageable));
+  auto& node = life.node;
+  ASSERT_EQ(node.workspace_pageable(), pageable);
+  // The runtime always has a reclaimer (the acquisition measures its
+  // shortfall within its rounds); here it frees nothing.
+  std::uint64_t asked = 0;
+  node.SetReclaimer([&asked](std::uint64_t, en::PagedNode::ReclaimFor,
+                             std::span<const llmp::catalog::ExtentId>) -> std::uint64_t {
+    ++asked;
+    return 0;
+  });
+  const auto occupancy = [&]() {
+    std::uint64_t total = 0;
+    EXPECT_TRUE(node.Call(
+        [&]() -> Status {
+          total = node.catalog().OccupancyOf(node.domain()).Total().value();
+          return {};
+        },
+        "reading the occupancy"));
+    return total;
+  };
+  std::string first, original, output;
+  ASSERT_TRUE(life.image->FirstOutput(first));
+  ASSERT_TRUE(life.image->Finish(original));
+  // Not for room: an invalid geometry reports no capacity refusal.
+  auto bad = life.Geometry(8, 4, 9.F);
+  ASSERT_TRUE(bad);
+  bad->request.ports[0].owner = 1;
+  EXPECT_FALSE(life.image->ReplaceGeometry(std::move(*bad)));
+  EXPECT_FALSE(life.image->capacity_refused());
+  EXPECT_EQ(life.image->refused_geometry_bytes(), 0U);
+  // One extent left free: the growth (four more activation extents) cannot
+  // have its room.
+  auto free = node.FreeBytes();
+  ASSERT_TRUE(free) << Failed(free).value_or("");
+  ASSERT_GT(*free, en::kPagedExtent);
+  std::vector<llmp::catalog::ExtentId> staging;
+  auto held = node.Pinned(*free - en::kPagedExtent, 0, staging);
+  ASSERT_TRUE(held) << Failed(held).value_or("");
+  const auto before = occupancy();
+  const auto host_before = node.host_charged();
+  const auto activations_before = node.activations().bytes;
+  const auto pool_before = node.pool().bytes;
+  const auto staging_before = life.image->host_input_bytes();
+  auto big = life.Geometry(1024, 512, 7.F);
+  ASSERT_TRUE(big);
+  std::weak_ptr<void> candidate_owner = big->keep;
+  EXPECT_FALSE(life.image->ReplaceGeometry(std::move(*big)));
+  EXPECT_TRUE(candidate_owner.expired());
+  EXPECT_TRUE(life.image->capacity_refused());
+  const std::uint64_t short_by = life.image->refused_geometry_bytes();
+  EXPECT_GE(short_by, en::kPagedExtent);
+  if (pageable) EXPECT_GT(asked, 0U);
+  EXPECT_FALSE(node.InRequest(life.image->stream()));
+  EXPECT_EQ(life.image->host_input_bytes(), staging_before);
+  // Only the node-wide workspace the growth retains (resident when mapped,
+  // cataloged nonresident when pageable) and its metadata's host charge.
+  const std::uint64_t retained = pageable ? 0
+                                          : (node.activations().bytes - activations_before) +
+                                                (node.pool().bytes - pool_before);
+  EXPECT_EQ(occupancy(), before + retained + (node.host_charged() - host_before));
+  ASSERT_TRUE(life.image->FirstOutput(first));
+  ASSERT_TRUE(life.image->Finish(output));
+  EXPECT_EQ(output, original);  // the previous geometry, bit-equal
+  EXPECT_FALSE(node.InRequest(life.image->stream()));
+  // The shortfall is exact for the step that refused (its ports, staging,
+  // workspace growth or acquisition). Measured again from here (a mapped
+  // growth's retained prefix is already paid), lifted by one extent less it
+  // is refused by that extent; by each step's shortfall in turn, the
+  // geometry installs within its steps.
+  auto again = life.Geometry(1024, 512, 7.F);
+  ASSERT_TRUE(again);
+  EXPECT_FALSE(life.image->ReplaceGeometry(std::move(*again)));
+  ASSERT_TRUE(life.image->capacity_refused());
+  const std::uint64_t need = life.image->refused_geometry_bytes();
+  EXPECT_LE(need, short_by);
+  const auto budget = node.budget().value();
+  if (need > en::kPagedExtent) {
+    auto lifted = node.SetBudget(llmp::base::Bytes(budget + need - en::kPagedExtent));
+    ASSERT_TRUE(lifted) << Failed(lifted).value_or("");
+    auto close = life.Geometry(1024, 512, 7.F);
+    ASSERT_TRUE(close);
+    EXPECT_FALSE(life.image->ReplaceGeometry(std::move(*close)));
+    EXPECT_TRUE(life.image->capacity_refused());
+    EXPECT_EQ(life.image->refused_geometry_bytes(), en::kPagedExtent);
+  }
+  std::uint64_t lifted_by = need;
+  Status installed = std::unexpected("not tried");
+  for (int step = 0; step < 4; ++step) {
+    auto raised = node.SetBudget(llmp::base::Bytes(budget + lifted_by));
+    ASSERT_TRUE(raised) << Failed(raised).value_or("");
+    auto fits = life.Geometry(1024, 512, 7.F);
+    ASSERT_TRUE(fits);
+    installed = life.image->ReplaceGeometry(std::move(*fits));
+    if (installed) break;
+    ASSERT_TRUE(life.image->capacity_refused()) << Failed(installed).value_or("");
+    std::printf("refused at a later step by %llu bytes: %s\n",
+                static_cast<unsigned long long>(life.image->refused_geometry_bytes()),
+                Failed(installed).value_or("").c_str());
+    lifted_by += life.image->refused_geometry_bytes();
+  }
+  ASSERT_TRUE(installed) << Failed(installed).value_or("");
+  EXPECT_FALSE(life.image->capacity_refused());
+  EXPECT_EQ(life.image->refused_geometry_bytes(), 0U);
+  ASSERT_TRUE(life.image->FirstOutput(first));
+  ASSERT_TRUE(life.image->Finish(output));
+  EXPECT_EQ(first, output);
+  EXPECT_FALSE(node.InRequest(life.image->stream()));
+  EXPECT_LE(occupancy(), node.budget().value());
+  ASSERT_TRUE(node.FreePinned(*held));
+}
+TEST_F(EngineImageTest, ReplaceGeometryRefusedForRoomReportsItAndKeepsThePreviousGeometry) {
+  RefusedForRoomCase(*life, path, false);
+}
+TEST_F(EngineImageTest, ReplaceGeometryRefusedForRoomReportsItAndKeepsThePreviousGeometryPageable) {
+  RefusedForRoomCase(*life, path, true);
 }
 // The runtime's pageable workspace: the image's closures page its prefix in;
 // a geometry growth pages its grown prefix in before the previous geometry

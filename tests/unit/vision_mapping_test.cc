@@ -12,8 +12,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <variant>
 
 #include "components/spatial.h"
 #include "import/image_pipeline.h"
@@ -102,6 +105,85 @@ TEST(VisionMapping, Gemma3MmprojPlansOneEncoderStage) {
   ASSERT_TRUE(graph) << graph.error();
   ASSERT_EQ(graph->outputs().size(), 1U);
   EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{16, 16, 2560, 1}));
+}
+
+// Slice P3a-3: Gemma 4 26B-A4B's gemma4v tower (unsloth/gemma-4-26B-A4B-it-
+// GGUF@c099eb48 mmproj-BF16.gguf): every tensor bound in its source
+// encoding (27 blocks' 13 and 5 others), image.input's dynamic geometry
+// and spans on the sliding layers, and the stored stage compiling over two
+// images of their own geometries, each with its own rows (mtmd's grids:
+// 480 x 384 is 10 x 8 cells, 768 x 768 is 16 x 16).
+TEST(VisionMapping, Gemma4MmprojPlansADynamicEncoderStage) {
+  const std::filesystem::path mmproj =
+      "/mnt/llm/checkpoints/hf/unsloth/gemma-4-26B-A4B-it-GGUF@"
+      "c099eb48e663fd284577b04978a94ffccb261841/mmproj-BF16.gguf";
+  auto source = im::ReadCheckpoint(mmproj);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->architecture, "clip");
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  auto expanded = im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
+                                        source->tensors, source->container);
+  ASSERT_TRUE(expanded) << expanded.error();
+  EXPECT_EQ(source->tensors.size(), 27U * 13U + 5U);
+  EXPECT_EQ(expanded->tensors.size(), source->tensors.size());
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  const auto& stage = plan->spec.stages.front();
+  const auto& input = stage.layers.front().components.front();
+  ASSERT_EQ(input.kind, "image.input");
+  const auto param = [&](std::string_view name) { return input.Find(name); };
+  ASSERT_NE(param("align"), nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(param("align")->value), 48);
+  EXPECT_EQ(std::get<std::int64_t>(param("min_pixels")->value), 70 * 48 * 48);
+  EXPECT_EQ(std::get<std::int64_t>(param("max_pixels")->value), 1120 * 48 * 48);
+  EXPECT_EQ(std::get<std::string>(param("filter")->value), "bicubic");
+  EXPECT_EQ(std::get<std::string>(param("span_layers")->value), "windowed");
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {480, 384, 3, 1}},
+                          llmp::components::SpatialOwner{1, {768, 768, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{10, 8, 2816, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{16, 16, 2816, 1}));
+  auto inferred = llmp::components::InferSpatialStage(plan->spec, {480, 384, 3, 1});
+  ASSERT_TRUE(inferred) << inferred.error();
+  EXPECT_EQ(*inferred, (llmp::components::SpatialShape{10, 8, 2816, 1}));
+  // Not a multiple of the 48-pixel cell: refused.
+  EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {500, 384, 3, 1}));
+}
+
+// Gemma 4 E2B's gemma4v tower (unsloth/gemma-4-E2B-it-GGUF@0314792d
+// mmproj-BF16.gguf) carries Gemma4ClippableLinear's clamp scalars
+// (v.blk.*.{input,output}_{min,max}), which the topology does not read:
+// refused rather than run without its clamps (P3a-3 review S2).
+TEST(VisionMapping, AGemma4TowerWithClampScalarsIsRefused) {
+  const std::filesystem::path mmproj =
+      "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E2B-it-GGUF@"
+      "0314792d7f1f7e229411f620751375812bb9faf2/mmproj-BF16.gguf";
+  auto source = im::ReadCheckpoint(mmproj);
+  ASSERT_TRUE(source) << source.error().reason;
+  const auto clamps = std::ranges::count_if(source->tensors, [](const auto& tensor) {
+    return tensor.name.ends_with(".input_max") || tensor.name.ends_with(".output_min");
+  });
+  EXPECT_GT(clamps, 0);
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_FALSE(plan) << "a tower whose clamps the topology does not read was planned";
+  std::printf("refused: %.*s\n", static_cast<int>(plan.error().reason.size()),
+              plan.error().reason.data());
 }
 
 TEST(VisionMapping, AnUnmappedProjectorIsRefused) {

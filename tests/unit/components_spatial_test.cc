@@ -465,6 +465,67 @@ TEST(SpatialComponentsTest, TemporalKernelConvolutionUsesStridedLastTemporalPlan
       << Failed(bad_encoding).value_or("");
 }
 
+// A convolution without a bias (a stored instance binding only its kernel)
+// is a patch embedding: stride its kernel, no padding, at most three input
+// channels (kConv's node budget), an F32 kernel; the rest is refused, at
+// the roles or at emission, never run without its bias.
+TEST(SpatialComponentsTest, ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding) {
+  const auto* def = Find("conv.spatial", 1);
+  ASSERT_NE(def, nullptr);
+  const auto ref = [](std::int64_t channels, std::int64_t stride) {
+    return spec::ComponentRef{.kind = "conv.spatial",
+                              .version = 1,
+                              .params = {{"in_channels", channels},
+                                         {"out_channels", std::int64_t{2}},
+                                         {"kernel", std::int64_t{2}},
+                                         {"stride", stride}},
+                              .weights = {{.role = "kernel", .tensor = "kernel"}}};
+  };
+  const auto roles = [&](const spec::ComponentRef& r) {
+    auto params = Params::Of(def->params, r);
+    EXPECT_TRUE(params);
+    Instance instance{.def = def,
+                      .ref = &r,
+                      .params = std::move(*params),
+                      .stage = {.width = 2},
+                      .site = Site::kLayer};
+    return def->shapes(instance);
+  };
+  const auto three = ref(3, 2);
+  auto ok = roles(three);
+  ASSERT_TRUE(ok) << Failed(ok).value_or("");
+  EXPECT_EQ(ok->size(), 1U);  // the kernel alone
+  const auto four = ref(4, 2);
+  auto wide = roles(four);
+  ASSERT_FALSE(wide);
+  EXPECT_NE(Failed(wide).value_or("").find("at most 3 channels"), std::string::npos)
+      << Failed(wide).value_or("");
+  const auto overlapping = ref(3, 1);
+  EXPECT_FALSE(roles(overlapping));
+  // An F32 kernel builds; a BF16 one is refused at emission.
+  Budget budget;  // outlives each graph it pays for
+  const auto build = [&](format::Encoding encoding) {
+    spec::Stage stage{.name = "vit", .role = spec::StageRole::kVae, .artifact = 0};
+    stage.stream.width = 3;
+    spec::Layer layer;
+    layer.components.push_back(three);
+    stage.layers.push_back(std::move(layer));
+    spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+    spec::Canonicalize(model);
+    const std::vector<BoundTensor> tensors{
+        {"kernel", ir::Dense(encoding, ir::ShapeOf({2, 2, 3, 2}))}};
+    const std::array<std::span<const BoundTensor>, 1> tables{tensors};
+    const std::array owner{SpatialOwner{0, {4, 4, 3, 1}}};
+    return BuildSpatialStep(model, tables, owner, budget.Payment());
+  };
+  auto f32 = build(format::Encoding::kF32);
+  EXPECT_TRUE(f32) << Failed(f32).value_or("");
+  auto bf16 = build(format::Encoding::kBF16);
+  ASSERT_FALSE(bf16);
+  EXPECT_NE(Failed(bf16).value_or("").find("patch embedding of an F32 kernel"), std::string::npos)
+      << Failed(bf16).value_or("");
+}
+
 TEST(SpatialComponentsTest, ExpandedSpatialFragmentsFitTheirBuildSpatialStepNodeBounds) {
   const auto build = [](spec::ComponentRef component, std::vector<BoundTensor> tensors,
                         Budget& budget, std::vector<SpatialInput> inputs = {},
@@ -2492,14 +2553,15 @@ TEST(SpatialComponentsTest, FullFlowPays563ComponentsAndRefusesDecodedReferenceB
   }
   // Eight shared projections each budget one bias-add node and one possible
   // low-precision bias-conversion node; since slice P3a each also budgets
-  // its transposed weight read (two nodes).
-  EXPECT_EQ(primitive_count, 32U * 122U + 137U + 16U + 8U * 2U);
+  // its transposed weight read (two nodes); since slice P3a-3 the one
+  // norm.rms budgets its per-head path (four more nodes).
+  EXPECT_EQ(primitive_count, 32U * 122U + 137U + 16U + 8U * 2U + 4U);
   const auto metadata_nodes =
       owners.size() * (primitive_count + 1) + ports.size() + 2 * mapping->links.size();
   const auto metadata_bytes =
       4096ULL * (2 * metadata_nodes + source.size() + 4 * mapping->links.size() + 16 +
                  owners.size() * mapping->exports.size() + 2 * ports.size());
-  EXPECT_EQ(metadata_bytes, 41660416U);
+  EXPECT_EQ(metadata_bytes, 41693184U);                // P3a-3: the norm.rms budget above
   EXPECT_GT(graph->metadata_bytes(), metadata_bytes);  // normalized schema parameters are extra
   RecordProperty("full_flow_primitive_ceiling", std::to_string(primitive_count));
   RecordProperty("full_flow_metadata_bytes", std::to_string(graph->metadata_bytes()));

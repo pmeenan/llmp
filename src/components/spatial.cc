@@ -75,11 +75,24 @@ constexpr std::array kConvParams{
               .most = 16,
               .fallback = 0},
 };
+// kConv's node budget: a biased convolution is one node; a bias-free
+// patch embedding 8 a channel and 4 (ConvEmit). Every spatial builder's
+// arena is capped by Graph::kMaxNodes whatever a definition declares.
+constexpr std::uint16_t kConvMaxNodes = 32;
 constexpr std::array kConvRoles{WeightRole{.name = "kernel", .encodings = defs::kSpatialEncodings},
                                 WeightRole{.name = "bias", .encodings = defs::kSpatialEncodings}};
 constexpr std::array kUpParams{
     ParamSpec{.name = "factor", .type = ParamType::kInt, .least = 2, .most = 2}};
 
+// Whether the instance binds a bias (a stored instance binding weights
+// without one is a convolution without a bias; one built without a
+// reference, or with one binding no weights yet, keeps both roles, as every
+// convolution did before).
+bool ConvHasBias(const Instance& in) {
+  return !in.ref || in.ref->weights.empty() ||
+         std::ranges::any_of(in.ref->weights,
+                             [](const auto& binding) { return binding.role == "bias"; });
+}
 std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in) {
   const auto k = static_cast<std::uint64_t>(in.params.Int("kernel"));
   if (in.site != Site::kLayer || k < 1 || k > 16)
@@ -89,7 +102,26 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   const auto taps = static_cast<std::uint64_t>(in.params.Int("temporal_kernel"));
   if (!Values({k, k, ci, co}) || (taps != 0 && !Values({k, k, taps, ci * co})))
     return std::unexpected("spatial convolution kernel exceeds its value bound");
-  if (taps != 0) return std::vector{defs::Role(0, {k, k, taps, ci * co}), defs::Role(1, {co})};
+  // The bias is the checkpoint's when it has one (a ViT patch embedding
+  // without one, Gemma 4's, binds only the kernel).
+  const bool bias = ConvHasBias(in);
+  if (taps != 0) {
+    if (!bias) return std::unexpected("a temporal convolution needs its bias");
+    return std::vector{defs::Role(0, {k, k, taps, ci * co}), defs::Role(1, {co})};
+  }
+  if (!bias) {
+    // Without a bias: a patch embedding (ConvEmit), its kernel strided and
+    // unpadded, one product a channel within kConv's node budget (8 nodes a
+    // channel and 4: three channels, RGB). Its kernel's F32 encoding is
+    // checked at emission (a role's encodings are its definition's).
+    if (in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
+        ci * 8 + 4 > kConvMaxNodes)
+      return std::unexpected(std::format(
+          "a convolution without a bias is a patch embedding of at most {} channels: stride its "
+          "kernel, no padding",
+          (kConvMaxNodes - 4) / 8));
+    return std::vector{defs::Role(0, {k, k, ci, co})};
+  }
   return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co})};
 }
 std::expected<std::vector<RoleShape>, std::string> UpRoles(const Instance& in) {
@@ -128,8 +160,12 @@ std::expected<SpatialShape, std::string> UpShape(const Instance& in, SpatialShap
 }
 std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   auto out = ConvShape(f.instance, f.shape);
-  if (!out || f.weights.size() != 2)
-    return std::unexpected("spatial convolution needs its two validated roles");
+  // Its bound roles: the kernel, and the bias when the instance binds one.
+  // (The compiler hands a role it does not bind as an absent tensor.)
+  const bool bias = f.weights.size() == 2 && f.weights[1].valid();
+  if (!out || f.weights.empty() || !f.weights[0].valid() || f.weights.size() > 2 ||
+      (!bias && f.instance.params.Int("temporal_kernel") != 0))
+    return std::unexpected("spatial convolution needs its validated roles");
   // A 1x1 kernel too: its implementations (llmp.image.conv1x1) read the
   // pixel-contiguous layout directly.
   const ir::Conv2dParams params{
@@ -157,7 +193,42 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
     const std::array<std::uint64_t, format::kMaxDims> strides{elem, k * elem, frame, kernel_stride};
     kernel = f.builder.View(f.weights[0], ir::ShapeOf({k, k, ci, co}), strides, offset);
   }
-  return SpatialValue{f.builder.Conv2d(kernel, f.input, f.weights[1], params), *out};
+  if (bias) return SpatialValue{f.builder.Conv2d(kernel, f.input, f.weights[1], params), *out};
+  // Without a bias: a patch embedding (stride the kernel, no padding; a
+  // ViT's, Gemma 4's), as the product it is (GGML's conv_2d is im2col and
+  // a product too): each input channel's k x k patches gathered as rows
+  // [k k, patches] and multiplied by that channel's kernel rows [k k, out],
+  // the channels' products summed. Another geometry without a bias is
+  // refused (no implementation takes a convolution without its bias).
+  auto& b = f.builder;
+  const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
+  const auto ci = static_cast<std::uint64_t>(f.instance.params.Int("in_channels"));
+  const auto co = static_cast<std::uint64_t>(f.instance.params.Int("out_channels"));
+  if (params.stride != k || params.padding != 0 || f.shape.images != 1 || f.shape.width % k != 0 ||
+      f.shape.height % k != 0 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
+    return std::unexpected(
+        "a convolution without a bias is a patch embedding of an F32 kernel: stride its kernel, "
+        "no padding");
+  const std::uint64_t pw = f.shape.width / k, ph = f.shape.height / k;
+  const std::uint64_t plane = f.shape.width * f.shape.height;
+  const auto x = b.Cont(f.input);
+  ir::TensorId sum{};
+  for (std::uint64_t c = 0; c < ci; ++c) {
+    // Channel c's plane [W, H] as [kx, px, ky, py], then [kx, ky, px, py].
+    const auto channel =
+        b.View(x, ir::ShapeOf({k, pw, k, ph}), {4, k * 4, f.shape.width * 4, f.shape.width * k * 4},
+               c * plane * 4);
+    const auto patches =
+        b.Reshape(b.Cont(b.Permute(channel, {0, 2, 1, 3})), ir::ShapeOf({k * k, pw * ph}));
+    // The kernel's rows of channel c: [k k, out] (its [kx, ky] contiguous).
+    const auto rows = b.Cont(b.View(kernel, ir::ShapeOf({k * k, co}),
+                                    {4, k * k * ci * 4, k * k * ci * co * 4, k * k * ci * co * 4},
+                                    c * k * k * 4));
+    const auto product = b.MatMul(rows, patches);  // [out, patches]
+    sum = c == 0 ? product : b.Add(sum, product);
+  }
+  // [out, patches] to the value's planes [pw, ph, out].
+  return SpatialValue{b.Reshape(b.Cont(b.Transpose(sum)), ir::ShapeOf({pw, ph, co, 1})), *out};
 }
 std::expected<SpatialValue, std::string> UpEmit(SpatialFragment& f) {
   auto out = UpShape(f.instance, f.shape);
@@ -176,7 +247,8 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
   const auto taps = std::max<std::uint64_t>(
       1, static_cast<std::uint64_t>(io.instance.params.Int("temporal_kernel")));
   if (!out || !count || io.input.size() != *count ||
-      io.kernel.size() != k * k * taps * io.shape.channels * co || io.bias.size() != co)
+      io.kernel.size() != k * k * taps * io.shape.channels * co ||
+      io.bias.size() != (ConvHasBias(io.instance) ? co : 0))
     return std::unexpected("spatial convolution reference input/weight sizes differ");
   std::vector<double> result(static_cast<std::size_t>(*Values(*out)));
   const auto pad = io.instance.params.Int("padding");
@@ -186,7 +258,7 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
     for (std::uint64_t c = 0; c < co; ++c)
       for (std::uint64_t y = 0; y < out->height; ++y)
         for (std::uint64_t x = 0; x < out->width; ++x) {
-          double value = io.bias[c];
+          double value = io.bias.empty() ? 0.0 : io.bias[c];
           for (std::uint64_t ci = 0; ci < io.shape.channels; ++ci)
             for (std::uint64_t ky = 0; ky < k; ++ky)
               for (std::uint64_t kx = 0; kx < k; ++kx) {
@@ -221,7 +293,10 @@ std::expected<void, std::string> UpReference(SpatialRefIO& io) {
   io.output = std::move(result);
   return {};
 }
-const SpatialOps kConv{ConvShape, ConvEmit, ConvReference, 9};
+// A patch embedding without a bias: the input's cont, each channel's view,
+// permute, cont, reshape, kernel view, cont, product and add (8 a channel:
+// RGB's 24), the transpose, cont and reshape.
+const SpatialOps kConv{ConvShape, ConvEmit, ConvReference, kConvMaxNodes};
 const SpatialOps kUp{UpShape, UpEmit, UpReference};
 
 bool StatelessRef(const ComponentDef& def, const spec::ComponentRef& ref) {
@@ -676,6 +751,45 @@ std::expected<BorrowedView, std::string> WithBorrowed(
     }
   spec::Canonicalize(out.spec);
   return out;
+}
+
+std::expected<SpatialShape, std::string> InferSpatialStage(const spec::ModelSpec& spec,
+                                                           SpatialShape input,
+                                                           format::Encoding input_encoding) {
+  if (spec.stages.empty()) return std::unexpected("a spatial stage's inference needs a stage");
+  const auto& stage = spec.stages.front();
+  if (!stage.exports.empty())
+    return std::unexpected("a spatial stage's inference reads its last value only");
+  auto instances = InstancesOf(spec, 0);
+  if (!instances) return std::unexpected(instances.error());
+  std::vector<const Instance*> chain;
+  for (const auto& layer : instances->layers)
+    for (const auto& instance : layer) chain.push_back(&instance);
+  if (!stage.links.empty() && stage.links.size() != chain.size())
+    return std::unexpected("a spatial stage's links are not one a component");
+  std::vector<SpatialShape> inferred{input};
+  for (std::size_t j = 0; j < chain.size(); ++j) {
+    const auto link =
+        stage.links.empty() ? SpatialLink{static_cast<std::uint16_t>(j), {}} : stage.links[j];
+    if (link.input_port || link.auxiliary_port || link.carry_port)
+      return std::unexpected("a spatial stage's inference reads no host port");
+    if (link.input >= inferred.size() || (link.auxiliary && *link.auxiliary >= inferred.size()) ||
+        (link.carry && *link.carry >= inferred.size()))
+      return std::unexpected("a spatial stage's link reads a later value");
+    const auto encoding_of = [&](std::uint16_t value) {
+      return value == 0 ? input_encoding : format::Encoding::kF32;
+    };
+    const auto operand = [&](std::optional<std::uint16_t> value) -> std::optional<SpatialOperand> {
+      if (!value) return std::nullopt;
+      return SpatialOperand{.shape = inferred[*value], .encoding = encoding_of(*value)};
+    };
+    auto typed = InferSpatialOutput(
+        *chain[j], {.shape = inferred[link.input], .encoding = encoding_of(link.input)},
+        operand(link.auxiliary), operand(link.carry));
+    if (!typed) return std::unexpected(typed.error());
+    inferred.push_back(typed->shape);
+  }
+  return inferred.back();
 }
 
 std::expected<SpatialGraph, std::string> BuildSpatialStep(

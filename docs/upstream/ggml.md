@@ -1156,3 +1156,36 @@ integrated shared/model gates remain pending.
 - **Suggested change:** add Pillow's copyright lines and the MIT-CMU notice
   beside the adaptation comment, or a pointer to them in llama.cpp's
   licenses directory.
+
+## mtmd: Gemma 4's gemma4v tower runs GELU-quick, the checkpoint GELU-tanh
+
+- **Where:** llama.cpp `d8123504`: `tools/mtmd/clip.cpp` `load_hparams`
+  (`ffn_op` from `clip.use_gelu` / `clip.use_silu`, else `FFN_GELU_QUICK`)
+  and `conversion/gemma.py` `Gemma4VisionAudioModel.set_gguf_parameters`,
+  which writes neither key for the vision tower.
+- **What:** every archived Gemma 4 26B-A4B and 31B mmproj (unsloth's and
+  Google's) lacks `clip.use_gelu`, so mtmd's log reports `ffn_op:
+  gelu_quick` and the gated MLP runs `ggml_geglu_quick_split`; the release's
+  `vision_config.hidden_activation` is `gelu_pytorch_tanh`, which HF
+  transformers' `Gemma4VisionMLP` runs. Measured (slice P3a-3,
+  `docs/experiments/m35-p3a-vision/README.md`): transformers with its own
+  activation against transformers with `quick_gelu` part by relative RMS
+  0.034 to 0.075 over seven images; mtmd sits with the `quick_gelu` run
+  (0.010 to 0.016 on the five smaller images), not the checkpoint's.
+- **Also seen:** on the two largest images (920 and 1,064 soft tokens)
+  mtmd's own geometries part far more than on small ones (flash attention
+  auto against off: relative RMS 0.14 and 0.11, least row cosine 0.56), and
+  its rows of the 1,064-token JPEG part from transformers by 0.22 (least
+  row cosine 0.17). Diagnosed in slice P3a-3b: not an mtmd defect. The
+  tower's rows move with a pixel's last bit on large images (transformers'
+  own F32 rows under ±1-level noise: relative RMS 0.55–0.61 on both; its
+  own BF16 forward: 0.11–0.18), and mtmd decodes the JPEG with stb_image
+  where transformers' Pillow uses libjpeg-turbo (fitted pixels differing by
+  at most 2 levels): transformers fed stb's pixels parts from itself by
+  0.22. Fed the same pixels, llmpalooza's tower is 0.05 from transformers.
+- **Llmpalooza's handling:** the `clip` mapping's gemma4v topology runs the
+  checkpoint's GELU-tanh (`glu.spatial`); its tests also run a GELU-quick
+  copy of the tower to check the rest of the graph against mtmd.
+- **Suggested change:** write `clip.use_gelu = true` for gemma4v in the
+  converter (or set `FFN_GELU` for `PROJECTOR_TYPE_GEMMA4V` in
+  `load_hparams`, as existing files lack the key).

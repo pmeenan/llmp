@@ -6,6 +6,7 @@
 #include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,13 +110,19 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
     BindPipelineTyped(source, typed);
 
     // The first geometry: one image (the executor grows to a batch's
-    // geometry as images do). Its zero pixels are measured, not run.
+    // geometry as images do; a dynamic geometry's images install their own,
+    // VisionLlm::Encode). Its zero pixels are measured, not run.
     const std::uint64_t pixels = std::uint64_t{image->width} * image->height;
     if (pixels == 0 || pixels > UINT32_MAX)
       return Error("an image input's pixels exceed a typed owner's rows");
     const std::vector<std::byte> initial(pixels * stage.stream.width * sizeof(float));
+    const bool dynamic = image->align != 0;
     const std::array owners{
-        PipelineOwner{.rows = static_cast<std::uint32_t>(pixels), .staged = initial}};
+        PipelineOwner{.rows = static_cast<std::uint32_t>(pixels),
+                      .staged = initial,
+                      .shape = dynamic ? std::optional(components::SpatialShape{
+                                             image->width, image->height, stage.stream.width, 1})
+                                       : std::nullopt}};
     auto geometry =
         typed.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
     if (!geometry) return Error(geometry.error());
@@ -125,14 +132,33 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
         geometry->stages.back().graph->outputs().size() != 1)
       return Error("the encoder's graph does not output one image's rows");
     const auto shape = geometry->stages.back().graph->outputs().front().shape;
-    const std::uint64_t rows = shape.width * shape.height;
+    std::uint64_t rows = shape.width * shape.height;
     if (shape.images != 1 || rows == 0 || rows > UINT32_MAX || shape.channels == 0 ||
         shape.channels > UINT32_MAX)
       return Error(std::format("the encoder's output [{}, {}, {}, {}] is not one image's rows",
                                shape.width, shape.height, shape.channels, shape.images));
+    auto alone_spec = std::make_shared<const spec::ModelSpec>(source->stages.front());
+    if (dynamic) {
+      // The most rows an image takes: its largest geometry's, one alignment
+      // cell wide and as tall as the pixel bound allows (each image's own
+      // are its fitted size's, EncoderRowsOf).
+      if (image->max_pixels == 0)
+        return Error("a dynamic image input states no pixel bound (max_pixels)");
+      const std::uint64_t cell = image->align;
+      const std::uint64_t tallest = image->max_pixels / cell / cell * cell;
+      auto largest = components::InferSpatialStage(
+          *alone_spec, components::SpatialShape{cell, tallest, stage.stream.width, 1});
+      if (!largest)
+        return Error(std::format("the encoder's largest geometry: {}", largest.error()));
+      rows = largest->width * largest->height;
+      if (largest->images != 1 || largest->channels != shape.channels || rows == 0 ||
+          rows > UINT32_MAX)
+        return Error("the encoder's largest geometry outputs no image's rows");
+    }
     auto contract = VisionContractOf(stage, artifact->id(), static_cast<std::uint32_t>(rows),
                                      static_cast<std::uint32_t>(shape.channels));
     if (!contract) return Error(contract.error());
+    contract->stage = std::move(alone_spec);
     out.contract = std::move(*contract);
 
     typed.keep = held;

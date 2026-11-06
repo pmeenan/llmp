@@ -929,6 +929,40 @@ constexpr std::array kGemma3VisionSources{
     SourceReceipt{"mmproj-model-f16-4B.gguf",
                   "c5271cab492e27cd123f808e9115a677b2ecfdb21c8152c1ad45cc455f3b592b", 851251744ULL},
 };
+// Gemma 4's gemma4v towers (slice P3a-3), every archived mmproj: each
+// model's unsloth BF16 file, its QAT release's (other weights: a QAT
+// tower) and Google's QAT GGUF repository's (the same tower as the QAT
+// one, other metadata).
+constexpr std::array kGemma26VisionSources{SourceReceipt{
+    "mmproj-BF16.gguf", "41926ed5f1403cf5add23b0684992805ea6f97253096132e769e65646b8cef9d",
+    1194828256ULL}};
+constexpr std::array kGemma26QatVisionSources{SourceReceipt{
+    "mmproj-BF16.gguf", "7b06953ccdbe8cf363f47841a7afaacd2b1c2ff9a8d6b426fdec7521a6878744",
+    1194828256ULL}};
+constexpr std::array kGemma26GoogleVisionSources{SourceReceipt{
+    "gemma-4-26B-it-mmproj.gguf",
+    "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b", 1194828160ULL}};
+constexpr std::array kGemma31VisionSources{SourceReceipt{
+    "mmproj-BF16.gguf", "7a4601b12ec680f706a7e0c7e1f78f579b1db64d485a9e352ee87d4b9daa45e4",
+    1200726496ULL}};
+constexpr std::array kGemma31QatVisionSources{SourceReceipt{
+    "mmproj-BF16.gguf", "d904b3579a9fbfbd50bc9bf40cb7384909edbd69fa9276db5ddc853e80f0edca",
+    1200726496ULL}};
+constexpr std::array kGemma31GoogleVisionSources{SourceReceipt{
+    "gemma-4-31B-it-mmproj.gguf",
+    "6bd60bdb958548b4093196d38744b0f2290c12503a3fddd7486bffa9c5eb07a4", 1200726368ULL}};
+constexpr Approval Gemma4Vision(std::string_view name, std::span<const SourceReceipt> sources,
+                                std::string_view inventory, std::string_view spec) {
+  return Approval{.name = name,
+                  .label = "Gemma4Vision",
+                  .architecture = "clip",
+                  .container = "gguf",
+                  .sources = sources,
+                  .tensors = 356,
+                  .inventory = inventory,
+                  .spec = spec,
+                  .policy = ApprovedPolicy::kNone};
+}
 // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
 // gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
 constexpr std::array kEncoderApprovals{
@@ -941,6 +975,24 @@ constexpr std::array kEncoderApprovals{
              .inventory = "3b77a8cd2336a8c1e2247bd1872f153ad916a5b9da8597ee762229b5ba741787",
              .spec = "0990acbb150bbbabc3605cd2fc2c081ccd48a31b777895c102f30654d4f47d4c",
              .policy = ApprovedPolicy::kNone},
+    Gemma4Vision("gemma-4-26b-a4b-it-vision-bf16", kGemma26VisionSources,
+                 "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
+                 "4feb041b01803825f69dfd6ce26d7f67c7fe838195c7a741c142ff84b1bb3a09"),
+    Gemma4Vision("gemma-4-26b-a4b-it-qat-vision-bf16", kGemma26QatVisionSources,
+                 "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
+                 "4feb041b01803825f69dfd6ce26d7f67c7fe838195c7a741c142ff84b1bb3a09"),
+    Gemma4Vision("gemma-4-26b-a4b-it-qat-google-vision", kGemma26GoogleVisionSources,
+                 "f936e7f247eeb77cbcfe7a46f1227475f1c02d2cc600d40b947a74f0a5e8534e",
+                 "4feb041b01803825f69dfd6ce26d7f67c7fe838195c7a741c142ff84b1bb3a09"),
+    Gemma4Vision("gemma-4-31b-it-vision-bf16", kGemma31VisionSources,
+                 "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
+                 "e780285b54e3d430d3b095b0a893da9742c5b62a529d8f5e58460488eb83ad49"),
+    Gemma4Vision("gemma-4-31b-it-qat-vision-bf16", kGemma31QatVisionSources,
+                 "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
+                 "e780285b54e3d430d3b095b0a893da9742c5b62a529d8f5e58460488eb83ad49"),
+    Gemma4Vision("gemma-4-31b-it-qat-google-vision", kGemma31GoogleVisionSources,
+                 "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
+                 "e780285b54e3d430d3b095b0a893da9742c5b62a529d8f5e58460488eb83ad49"),
 };
 }  // namespace
 

@@ -46,6 +46,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::EmbeddingToken(),
       &defs::FfnGlu(),
       &defs::FfnMoe(),
+      &defs::GluSpatial(),
       &defs::HcCombine(),
       &defs::HcMix(),
       &defs::HeadLinear(),
@@ -68,10 +69,12 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::ResidualScaled(),
       &defs::ResidualSpatial(),
       &defs::ResidualUpsample(),
+      &defs::RopeSpatial(),
       &defs::ScaleLearned(),
       &defs::SideHash(),
       &defs::SideNgram(),
       &defs::SliceSpatial(),
+      &defs::StandardizeChannel(),
       &defs::UpsampleNearest(),
   };
   return catalog;

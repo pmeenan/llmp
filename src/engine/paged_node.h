@@ -606,7 +606,17 @@ class PagedNode {
   // sources, paged in by the closures that name it. Its virtual capacity is reserved
   // before Start from the node's physical admission bound. No shrinking:
   // retained borrowers keep their high-water workspace.
-  Status GrowWorkspace(std::uint64_t activations, std::uint64_t pool);
+  // `over_budget`, when given, says a refusal was for room;
+  // refused_shortfall() then says by how much.
+  Status GrowWorkspace(std::uint64_t activations, std::uint64_t pool, bool* over_budget = nullptr);
+  // What the last GrowWorkspace, MapResident, Pinned or Acquire refused for
+  // room fell short of the budget, measured at the refusal (the growth's,
+  // the staging's or the closure's missing bytes beyond the free budget; a
+  // refused activations growth adds the pool growth that follows it): what
+  // relief must free for its retry. 0 after a success, or when the refusal
+  // came from a task that does not measure it (an acquisition program's
+  // kOverBudget).
+  std::uint64_t refused_shortfall() const { return refused_shortfall_; }
   bool workspace_pageable() const { return workspace_pageable_; }
   // Both regions' extents, the activations' first.
   std::vector<catalog::ExtentId> workspace_extents() const;
@@ -1193,7 +1203,7 @@ class PagedNode {
   // their places: every extent at Start, each new one as it grows after.
   scheduler::PageSource WorkspaceSource(const Mapped& mapped, std::size_t index) const;
   Status RegisterWorkspaceSources(const Mapped& mapped);
-  Status GrowPageable(Mapped& mapped, std::uint64_t bytes);
+  Status GrowPageable(Mapped& mapped, std::uint64_t bytes, bool* over_budget = nullptr);
   std::shared_ptr<StagingLifetime> staging_lifetime_ = std::make_shared<StagingLifetime>();
   std::vector<void*> pinned_;
   // The quarantine (KeepPinned): allocations of pinned_ taken out of use,
@@ -1238,6 +1248,7 @@ class PagedNode {
   std::shared_ptr<ExecutionMetadataAllowance> pool_metadata_;
   std::uint64_t host_charged_ = 0;  // the extent's size: whole extents past the floor
   std::uint64_t host_overcharges_ = 0;
+  std::uint64_t refused_shortfall_ = 0;
   catalog::ExtentId host_extent_;
   Reclaimer reclaimer_;
   bool reclaiming_ = false;

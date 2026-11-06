@@ -1,0 +1,8 @@
+<|turn>user
+Here are three pictures.
+<__media__>
+<__media__>
+<__media__>
+Describe each one briefly.<turn|>
+<|turn>model
+The first picture shows a red circle, a blue square and a green triangle on a white background. The second picture is an abstract pattern of colored rings and stripes over a smooth gradient. The third is a wide band of colorful stripes and noise.<turn|>

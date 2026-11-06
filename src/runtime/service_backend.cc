@@ -229,15 +229,23 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     if (!encoded && server_.node().TakeHangCancelled())
       return std::unexpected(RecoverFromHang(*m, std::format("{}'s image encoding", m->name())));
     if (!encoded && !exchange.Continue()) return so_far(0);
-    // Refused for room (its request's page-in over the budget, a clean
-    // refusal): the node's reclaim order frees what the encoder needs and it
-    // runs once more; still refused, the request is answered 503 (a retry
-    // may fit). Any other failure is answered as it is, nothing evicted.
-    if (!encoded && vision->capacity_refused() &&
-        server_.RelieveRefusedState(vision->encoder_bytes()) >= vision->encoder_bytes()) {
+    // Refused for room (its request's page-in, or a new geometry's install,
+    // over the budget: a clean refusal): the node's reclaim order frees what
+    // it fell short (VisionLlm::encoder_bytes) and it encodes again; a
+    // geometry's install, measured at the step that refused, again while
+    // relief made that room (each retry gets past the step relieved; it ends
+    // when relief frees less than asked). Still refused, the request is
+    // answered 503 (a retry may fit). Any other failure is answered as it
+    // is, nothing evicted.
+    for (bool first = true;
+         !encoded && vision->capacity_refused() && (first || vision->install_refused_for_room());
+         first = false) {
+      const std::uint64_t needed = vision->encoder_bytes();
+      if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
       encoded = vision->Encode(images, encode_on);
       if (!encoded && server_.node().TakeHangCancelled())
         return std::unexpected(RecoverFromHang(*m, std::format("{}'s image encoding", m->name())));
+      if (!encoded && !exchange.Continue()) return so_far(0);
     }
     if (!encoded) {
       if (!exchange.Continue()) return so_far(0);

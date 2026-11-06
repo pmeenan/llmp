@@ -15,9 +15,24 @@
 //   the projection into the language model's width (GGML ne [2560, 1152], out innermost: PyTorch's
 //   [in, out]).
 //
+// - gemma4v (Gemma 4 26B-A4B's and 31B's tower, llama.cpp
+//   tools/mtmd/models/gemma4v.cpp with clip.cpp's build_vit, the same as HF
+//   transformers' Gemma4VisionModel and Gemma4MultimodalEmbedder): a dynamic
+//   geometry (each image fitted to its own grid of 48-pixel cells, 70 to 1120
+//   soft tokens: mtmd's set_limit_image_tokens, bicubic, aspect kept on
+//   black), the pixels scaled to 2x - 1, 16x16 patches without a bias, a
+//   two-axis learned position table (x and y rows added), `block_count`
+//   sandwich-normed blocks (RMS norms; Q/K/V projections without bias,
+//   per-head RMS norms of Q and K with weights and of V without, the axial
+//   2-D NEOX rotation of Q and K at base 100, attention at scale 1, the
+//   output projection, its post norm and the residual; the gated MLP's gate
+//   and up projections, GELU-tanh, the down projection, its post norm and
+//   the residual), a 3x3 average pool scaled by sqrt(width), the
+//   standardization (std_bias, std_scale), an RMS norm without weight and
+//   the projection into the language model's width.
+//
 // Any other projector type is refused at import. The host's resize (the
-// reference processor's: bilinear, aspect kept, centred on black) rides on
-// image.input's parameters.
+// reference processor's) rides on image.input's parameters.
 
 #include "spec/mappings/vision_siglip.h"
 
@@ -38,6 +53,7 @@ constexpr std::array<std::string_view, 1> kContainers{"gguf"};
 using ex::B;
 using ex::E;
 using ex::I;
+using ex::R;
 using ex::S;
 using ex::U;
 using K = ExprKind;
@@ -75,11 +91,20 @@ constexpr auto kMergeKey = Key("clip.vision.projector.scale_factor");
 constexpr auto kFour = I(4);
 constexpr auto kMerge = ex::First(kMergeKey, kFour);
 constexpr auto kMerged = E(K::kDivideExact, kSide, kMerge);
-// The projector type, of which only gemma3's topology is mapped: another
-// value is refused (kMatchText).
-constexpr auto kProjector = Key("clip.projector_type");
-constexpr Expr kIsGemma3{
-    .kind = K::kMatchText, .literal = true, .name = "gemma3", .left = &kProjector};
+// The projector type (the vision tower's own key, else the file's), of
+// which gemma3's and gemma4v's topologies are mapped: another value is
+// refused (kMatchText).
+constexpr auto kVisionProjectorKey = Key("clip.vision.projector_type");
+constexpr auto kFileProjectorKey = Key("clip.projector_type");
+constexpr auto kProjector = ex::First(kVisionProjectorKey, kFileProjectorKey);
+constexpr std::array<std::string_view, 1> kOtherProjectors{"gemma4v"};
+constexpr Expr kMatchGemma3{.kind = K::kMatchText,
+                            .literal = true,
+                            .name = "gemma3",
+                            .left = &kProjector,
+                            .names = kOtherProjectors};
+constexpr auto kFalse = B(false);
+constexpr auto kIsGemma3 = ex::First(kMatchGemma3, kFalse);
 constexpr auto kThree = I(3);
 constexpr auto kOne = I(1);
 
@@ -247,23 +272,243 @@ const std::array kGemma3Steps{
     Node(kPosition), RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kBlocksRepeat},
     Node(kPost),     Node(kPool),
     Node(kSoft),     Node(kProject)};
+// ------------------------------------------------------------ gemma4v
+// Constants of the topology that its mmproj does not state (llama.cpp
+// clip.cpp's PROJECTOR_TYPE_GEMMA4V hparams; HF's vision_config): the
+// rotation's base 100 (rope_theta), the pool's 3 (pooling_kernel_size,
+// unless the checkpoint states clip.vision.projector.scale_factor), the
+// soft tokens an image 70 to 1120 (set_limit_image_tokens), the bicubic
+// resize, and the first geometry mtmd warms up with (256 tokens: 16 x 16
+// cells, 768 x 768 pixels).
+constexpr auto kG4Merge = ex::First(kMergeKey, kThree);
+constexpr auto kG4Cell = E(K::kMultiply, kPatch, kG4Merge);
+constexpr auto kG4CellPixels = E(K::kMultiply, kG4Cell, kG4Cell);
+constexpr auto kG4LeastCells = I(70);
+constexpr auto kG4MostCells = I(1120);
+constexpr auto kG4MinPixels = E(K::kMultiply, kG4LeastCells, kG4CellPixels);
+constexpr auto kG4MaxPixels = E(K::kMultiply, kG4MostCells, kG4CellPixels);
+constexpr auto kG4Sixteen = I(16);
+constexpr auto kG4Side = E(K::kMultiply, kG4Sixteen, kG4Cell);
+// Bidirectional on the LLM's sliding layers only: the 26B-A4B and 31B
+// releases' text_config.use_bidirectional_attention "vision" (llama.cpp
+// gemma4's non_causal_type SWA_ONLY). The mmproj states no such rule (mtmd
+// guesses causal decoding for E2B and E4B by the LLM's width); E2B and E4B
+// towers are refused at import by their unread clamp scalars.
+constexpr auto kG4SpanLayers = S("windowed");
+const RecipeValue kG4BeginText{.literal = Utf8("<|image>")};
+const RecipeValue kG4EndText{.literal = Utf8("<image|>")};
+const std::array kG4InputP{P("width", kG4Side),
+                           P("height", kG4Side),
+                           P("mean_r", ex::At(kMean, 0)),
+                           P("mean_g", ex::At(kMean, 1)),
+                           P("mean_b", ex::At(kMean, 2)),
+                           P("std_r", ex::At(kStd, 0)),
+                           P("std_g", ex::At(kStd, 1)),
+                           P("std_b", ex::At(kStd, 2)),
+                           P("filter", S("bicubic")),
+                           P("pad", S("ceil")),
+                           P("pad_r", I(0)),
+                           P("pad_g", I(0)),
+                           P("pad_b", I(0)),
+                           P("media_begin", kG4BeginText),
+                           P("media_end", kG4EndText),
+                           P("align", kG4Cell),
+                           P("min_pixels", kG4MinPixels),
+                           P("max_pixels", kG4MaxPixels),
+                           P("span_layers", kG4SpanLayers)};
+const RecipeNode kG4Input{
+    .name = "input", .component_kind = "image.input", .params = kG4InputP, .input = Input()};
+// patches = 2 (patches - 0.5) (llama.cpp's ggml_scale_bias(2, -1)).
+const std::array kG4ScaledP{P("scale", R(2.0)), P("bias", R(-1.0))};
+const RecipeNode kG4Scaled{.name = "scaled",
+                           .component_kind = "affine.scalar",
+                           .params = kG4ScaledP,
+                           .input = Link("input")};
+const std::array kG4PatchW{W("kernel", "v.patch_embd.weight")};
+const RecipeNode kG4Patches{.name = "patches",
+                            .component_kind = "conv.spatial",
+                            .params = kPatchP,
+                            .weights = kG4PatchW,
+                            .input = Link("scaled")};
+constexpr auto kG4Positions = ex::TensorDim("v.position_embd.weight", 1);
+const std::array kG4PositionP{P("channels", kWidth), P("positions", kG4Positions), P("axes", I(2))};
+const RecipeNode kG4Position{.name = "positioned",
+                             .component_kind = "embedding.position",
+                             .params = kG4PositionP,
+                             .weights = kPositionW,
+                             .input = Link("patches")};
+
+const std::array kG4NormP{P("channels", kWidth), P("eps", kEps)};
+const std::array kG4HeadNormP{P("channels", kWidth), P("eps", kEps), P("heads", kHeads)};
+const std::array kG4BareHeadNormP{P("channels", kWidth), P("eps", kEps), P("heads", kHeads),
+                                  P("scaled", B(false))};
+const std::array kG4BareNormP{P("channels", kWidth), P("eps", kEps), P("scaled", B(false))};
+const std::array kG4SquareP{P("in_channels", kWidth), P("out_channels", kWidth)};
+const std::array kG4UpP{P("in_channels", kWidth), P("out_channels", kHidden)};
+const std::array kG4DownP{P("in_channels", kHidden), P("out_channels", kWidth)};
+const std::array kG4RopeP{P("heads", kHeads), P("base", R(100.0))};
+const std::array kG4AttendP{P("heads", kHeads), P("scale", R(1.0))};
+const std::array kG4GluP{P("activation", S("gelu_tanh"))};
+const std::array kG4Ln1W{W("weight", "v.blk.{block}.ln1.weight")};
+const std::array kG4Ln2W{W("weight", "v.blk.{block}.ln2.weight")};
+const std::array kG4QW{W("weight", "v.blk.{block}.attn_q.weight")};
+const std::array kG4KW{W("weight", "v.blk.{block}.attn_k.weight")};
+const std::array kG4VW{W("weight", "v.blk.{block}.attn_v.weight")};
+const std::array kG4OW{W("weight", "v.blk.{block}.attn_out.weight")};
+const std::array kG4QNormW{W("weight", "v.blk.{block}.attn_q_norm.weight")};
+const std::array kG4KNormW{W("weight", "v.blk.{block}.attn_k_norm.weight")};
+const std::array kG4AttnPostW{W("weight", "v.blk.{block}.attn_post_norm.weight")};
+const std::array kG4GateW{W("weight", "v.blk.{block}.ffn_gate.weight")};
+const std::array kG4UpW{W("weight", "v.blk.{block}.ffn_up.weight")};
+const std::array kG4DownW{W("weight", "v.blk.{block}.ffn_down.weight")};
+const std::array kG4FfnPostW{W("weight", "v.blk.{block}.ffn_post_norm.weight")};
+constexpr std::span<const RecipeWeight> kNoWeights{};
+
+const RecipeNode kG4Ln1 =
+    LayerNode("ln1.{block}", "norm.rms", kG4NormP, kG4Ln1W, Link("stream.{block}"));
+const RecipeNode kG4Q =
+    LayerNode("q.{block}", "projection.spatial", kG4SquareP, kG4QW, Link("ln1.{block}"));
+const RecipeNode kG4QNorm =
+    LayerNode("qn.{block}", "norm.rms", kG4HeadNormP, kG4QNormW, Link("q.{block}"));
+const RecipeNode kG4QRope =
+    LayerNode("qr.{block}", "rope.spatial", kG4RopeP, kNoWeights, Link("qn.{block}"));
+const RecipeNode kG4K =
+    LayerNode("k.{block}", "projection.spatial", kG4SquareP, kG4KW, Link("ln1.{block}"));
+const RecipeNode kG4KNorm =
+    LayerNode("kn.{block}", "norm.rms", kG4HeadNormP, kG4KNormW, Link("k.{block}"));
+const RecipeNode kG4KRope =
+    LayerNode("kr.{block}", "rope.spatial", kG4RopeP, kNoWeights, Link("kn.{block}"));
+const RecipeNode kG4V =
+    LayerNode("v.{block}", "projection.spatial", kG4SquareP, kG4VW, Link("ln1.{block}"));
+const RecipeNode kG4VNorm =
+    LayerNode("vn.{block}", "norm.rms", kG4BareHeadNormP, kNoWeights, Link("v.{block}"));
+const RecipeNode kG4Qk{.name = "qk.{block}",
+                       .component_kind = "concat.spatial",
+                       .params = kChannelsP,
+                       .input = Link("qr.{block}"),
+                       .auxiliary = Link("kr.{block}"),
+                       .has_auxiliary = true};
+const RecipeNode kG4Qkv{.name = "qkv.{block}",
+                        .component_kind = "concat.spatial",
+                        .params = kChannelsP,
+                        .input = Link("qk.{block}"),
+                        .auxiliary = Link("vn.{block}"),
+                        .has_auxiliary = true};
+const RecipeNode kG4Attend{.name = "attended.{block}",
+                           .component_kind = "attention.spatial",
+                           .params = kG4AttendP,
+                           .input = Link("qkv.{block}")};
+const RecipeNode kG4O =
+    LayerNode("o.{block}", "projection.spatial", kG4SquareP, kG4OW, Link("attended.{block}"));
+const RecipeNode kG4AttnPost =
+    LayerNode("on.{block}", "norm.rms", kG4NormP, kG4AttnPostW, Link("o.{block}"));
+const RecipeNode kG4Res1{.name = "res1.{block}",
+                         .component_kind = "residual.spatial",
+                         .input = Link("on.{block}"),
+                         .auxiliary = Link("stream.{block}"),
+                         .has_auxiliary = true};
+const RecipeNode kG4Ln2 =
+    LayerNode("ln2.{block}", "norm.rms", kG4NormP, kG4Ln2W, Link("res1.{block}"));
+const RecipeNode kG4Gate =
+    LayerNode("gate.{block}", "projection.spatial", kG4UpP, kG4GateW, Link("ln2.{block}"));
+const RecipeNode kG4Up =
+    LayerNode("up.{block}", "projection.spatial", kG4UpP, kG4UpW, Link("ln2.{block}"));
+const RecipeNode kG4Glu{.name = "glu.{block}",
+                        .component_kind = "glu.spatial",
+                        .params = kG4GluP,
+                        .input = Link("gate.{block}"),
+                        .auxiliary = Link("up.{block}"),
+                        .has_auxiliary = true};
+const RecipeNode kG4Down =
+    LayerNode("down.{block}", "projection.spatial", kG4DownP, kG4DownW, Link("glu.{block}"));
+const RecipeNode kG4FfnPost =
+    LayerNode("fn.{block}", "norm.rms", kG4NormP, kG4FfnPostW, Link("down.{block}"));
+const RecipeNode kG4Res2{.name = "next.{block}",
+                         .component_kind = "residual.spatial",
+                         .input = Link("fn.{block}"),
+                         .auxiliary = Link("res1.{block}"),
+                         .has_auxiliary = true};
+const std::array kG4BlockSteps{Node(kG4Ln1),     Node(kG4Q),        Node(kG4QNorm), Node(kG4QRope),
+                               Node(kG4K),       Node(kG4KNorm),    Node(kG4KRope), Node(kG4V),
+                               Node(kG4VNorm),   Node(kG4Qk),       Node(kG4Qkv),   Node(kG4Attend),
+                               Node(kG4O),       Node(kG4AttnPost), Node(kG4Res1),  Node(kG4Ln2),
+                               Node(kG4Gate),    Node(kG4Up),       Node(kG4Glu),   Node(kG4Down),
+                               Node(kG4FfnPost), Node(kG4Res2)};
+const RecipeRepeat kG4BlocksRepeat{.index = "block",
+                                   .count = kBlocks,
+                                   .body = kG4BlockSteps,
+                                   .input = Link("positioned"),
+                                   .input_name = "stream.{block}",
+                                   .body_yield = "next.{block}",
+                                   .yield = "blocks"};
+const std::array kG4PoolP{P("kernel", kG4Merge)};
+const RecipeNode kG4Pool{.name = "pooled",
+                         .component_kind = "pool.average",
+                         .params = kG4PoolP,
+                         .input = Link("blocks")};
+// The pooled rows scaled by sqrt(width) (Gemma4VisionPooler's root_hidden_size).
+constexpr auto kWidthReal = U(K::kAsReal, kWidth);
+constexpr auto kRootWidthReal = U(K::kSqrt, kWidthReal);
+constexpr auto kRootWidth = U(K::kFloat32, kRootWidthReal);
+const std::array kG4RootP{P("scale", kRootWidth), P("bias", R(0.0))};
+const RecipeNode kG4Root{.name = "rooted",
+                         .component_kind = "affine.scalar",
+                         .params = kG4RootP,
+                         .input = Link("pooled")};
+const std::array kG4StandardP{P("channels", kWidth)};
+const std::array kG4StandardW{W("shift", "v.std_bias"), W("scale", "v.std_scale")};
+const RecipeNode kG4Standard{.name = "standardized",
+                             .component_kind = "standardize.channel",
+                             .params = kG4StandardP,
+                             .weights = kG4StandardW,
+                             .input = Link("rooted")};
+const RecipeNode kG4PreNorm{.name = "prenorm",
+                            .component_kind = "norm.rms",
+                            .params = kG4BareNormP,
+                            .input = Link("standardized")};
+const std::array kG4ProjectP{P("in_channels", kWidth), P("out_channels", kOutWidth)};
+const std::array kG4ProjectW{W("weight", "mm.input_projection.weight")};
+const RecipeNode kG4Project{.name = "embeddings",
+                            .component_kind = "projection.spatial",
+                            .params = kG4ProjectP,
+                            .weights = kG4ProjectW,
+                            .input = Link("prenorm")};
+const std::array kGemma4Steps{
+    Node(kG4Input),
+    Node(kG4Scaled),
+    Node(kG4Patches),
+    Node(kG4Position),
+    RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kG4BlocksRepeat},
+    Node(kG4Pool),
+    Node(kG4Root),
+    Node(kG4Standard),
+    Node(kG4PreNorm),
+    Node(kG4Project)};
+
 const RecipeIf kByProjector{.condition = kIsGemma3,
                             .then_steps = kGemma3Steps,
+                            // gemma4v: the projector type's only other mapped
+                            // value (kMatchGemma3 refuses the rest).
+                            .else_steps = kGemma4Steps,
                             .input = Input(),
                             .then_yield = "embeddings",
-                            // Never taken: another projector type is refused
-                            // by the condition itself (kMatchText).
-                            .else_yield = "image",
+                            .else_yield = "embeddings",
                             .yield = "tower",
                             .input_name = "image"};
 const std::array kSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByProjector}};
 // The image's pixels as rows (image.input), the stage's stream three
-// channels wide (a request edge's input takes the stream's width).
+// channels wide (a request edge's input takes the stream's width); a
+// dynamic geometry's (gemma4v) are its planes, the first geometry's here.
 constexpr auto kPixels = E(K::kMultiply, kImageSize, kImageSize);
+constexpr auto kG4Cells = E(K::kDivideExact, kG4Side, kG4Cell);
+constexpr auto kPrimaryWidth = ex::Select(kIsGemma3, kOne, kG4Side);
+constexpr auto kPrimaryHeight = ex::Select(kIsGemma3, kPixels, kG4Side);
+constexpr auto kOutputSide = ex::Select(kIsGemma3, kMerged, kG4Cells);
 const RecipeSpatialOperand kPrimary{
-    .shape = {.width = kOne, .height = kPixels, .channels = kThree, .images = kOne}};
-const std::array kOutputs{
-    RecipeSpatialShape{.width = kMerged, .height = kMerged, .channels = kOutWidth, .images = kOne}};
+    .shape = {
+        .width = kPrimaryWidth, .height = kPrimaryHeight, .channels = kThree, .images = kOne}};
+const std::array kOutputs{RecipeSpatialShape{
+    .width = kOutputSide, .height = kOutputSide, .channels = kOutWidth, .images = kOne}};
 const StageRecipe kRecipe{.name = "vision",
                           .role = StageRole::kEncoder,
                           .artifact = 0,
@@ -277,6 +522,9 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"clip.has_vision_encoder", "the mmproj's modality flag (vision only here)"},
     AuxiliaryNamespace{"clip.use_gelu",
                        "the MLP's activation, fixed to GELU-tanh by the projector's topology"},
+    AuxiliaryNamespace{"clip.vision.image_size",
+                       "gemma4v: its converter's placeholder (224); the geometry is each image's "
+                       "own"},
 };
 
 const Mapping kMapping{.architecture = "clip",

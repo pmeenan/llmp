@@ -64,6 +64,7 @@ constexpr std::array kF32 = {Encoding::kF32};
 constexpr std::array kF16 = {Encoding::kF16};
 constexpr std::array kF32F16 = {Encoding::kF32, Encoding::kF16};
 constexpr std::array kI32 = {Encoding::kI32};
+constexpr std::array kF32F16I32 = {Encoding::kF32, Encoding::kF16, Encoding::kI32};
 constexpr std::array kI64 = {Encoding::kI64};
 constexpr std::array kIds = {Encoding::kI32, Encoding::kI64};
 constexpr std::array kQ8_1 = {Encoding::kQ8_1};
@@ -360,9 +361,11 @@ constexpr std::array<Rule, 3> kBf16Product = {
     {{.operand = 0, .encodings = kBf16, .layouts = kDense},
      {.operand = 1, .encodings = kBf16, .layouts = kDense},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
+// Widening, narrowing to F16, and F32 to I32 (a graph's own integer
+// values: a spatial grid's positions, exact below 2^24; ggml_cpy truncates).
 constexpr std::array<Rule, 2> kFloatConvert = {
     {{.operand = 0, .encodings = kFloats, .layouts = kDense},
-     {.operand = kOut, .encodings = kF32F16, .layouts = kDense}}};
+     {.operand = kOut, .encodings = kF32F16I32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kToBf16 = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kBf16, .layouts = kDense}}};
@@ -1508,10 +1511,11 @@ bool AcceptsConvert(const ex::CapabilityQuery& q) {
   const bool widen = (from->encoding == Encoding::kF16 || from->encoding == Encoding::kBF16) &&
                      to->encoding == Encoding::kF32;
   const bool narrow = from->encoding == Encoding::kF32 && to->encoding == Encoding::kF16;
-  if ((!widen && !narrow) || from->ne != to->ne || !from->memory || !to->memory ||
+  const bool integer = from->encoding == Encoding::kF32 && to->encoding == Encoding::kI32;
+  if ((!widen && !narrow && !integer) || from->ne != to->ne || !from->memory || !to->memory ||
       from->layout != Layout::kDense || to->layout != Layout::kDense)
     return false;
-  const std::uint64_t from_size = narrow ? 4 : 2;
+  const std::uint64_t from_size = narrow || integer ? 4 : 2;
   const std::uint64_t to_size = narrow ? 2 : 4;
   const auto& source = *from->memory;
   const auto& destination = *to->memory;

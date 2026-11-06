@@ -220,6 +220,14 @@ std::expected<SpatialOperand, std::string> InferSpatialOutput(
     std::optional<SpatialOperand> carry = {});
 std::expected<void, std::string> RunSpatialReference(SpatialRefIO& io);
 
+// The shape a stateless spatial stage (`spec`'s first, its links) outputs
+// for one owner's primary input of `input` (BuildSpatialStep's inference,
+// shape only: no graph, no weights, no payment). Refused for a stage whose
+// links read host ports, or exports other than its last value.
+std::expected<SpatialShape, std::string> InferSpatialStage(
+    const spec::ModelSpec& spec, SpatialShape input,
+    format::Encoding input_encoding = format::Encoding::kF32);
+
 // One stateless image stage, up to the spec/value-ID component limit and 16 distinct owners.
 // Complete checked trajectories/roles are validated before graph emission; branch edges are
 // owner-local backward value references. Typed graph ports are graph.inputs()/outputs();

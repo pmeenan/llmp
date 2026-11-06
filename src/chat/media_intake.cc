@@ -185,9 +185,14 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         const std::uint64_t patch = std::max<std::uint64_t>(1U, bounds.image_patch_merge);
         const std::uint64_t grid_w = (static_cast<std::uint64_t>(geom->width) + patch - 1) / patch;
         const std::uint64_t grid_h = (static_cast<std::uint64_t>(geom->height) + patch - 1) / patch;
-        const std::uint64_t est_tokens64 = bounds.image_tokens != 0
-                                               ? std::uint64_t{bounds.image_tokens}
-                                               : std::max<std::uint64_t>(1ULL, grid_w * grid_h);
+        std::uint64_t est_tokens64 = bounds.image_tokens != 0
+                                         ? std::uint64_t{bounds.image_tokens}
+                                         : std::max<std::uint64_t>(1ULL, grid_w * grid_h);
+        if (bounds.image_rows) {
+          auto rows = bounds.image_rows(geom->width, geom->height);
+          if (!rows) return Refused(std::format("image intake failed: {}", rows.error()));
+          est_tokens64 = *rows;
+        }
         const std::uint64_t part_tokens64 =
             std::max<std::uint64_t>(est_tokens64, img->estimated_tokens);
         const auto est_tokens = static_cast<std::uint32_t>(

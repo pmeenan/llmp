@@ -250,19 +250,30 @@ paged, reclaimed, fenced and swapped together, and `/v1/models` lists it
 as taking images (`ModelInfo::vision`). A request's images (OpenAI
 `image_url` data URLs, Anthropic `image` base64 sources; PNG and JPEG,
 WebP refused) are validated from their headers before the conversation
-renders: each costs exactly the encoder's rows (counted as prompt tokens),
-and its pixels are bounded only by the request memory its decode needs.
-Each renders as the encoder's wrap tokens around its rows, is decoded and
-fitted to the encoder's `image.input` geometry and encoded (one invocation
-an image, beneath a running cohort's lease with its peers' state kept
-leased) before its first prompt unit, and injected. A media prompt's chunk
+renders: each costs exactly its rows (counted as prompt tokens: a fixed
+geometry's every image the encoder's rows, a dynamic geometry's its own
+fitted size's, Gemma 4's 70 to 1,120), and its pixels are bounded only by
+the request memory its decode needs. Each renders as the encoder's wrap
+tokens around its rows, is decoded and fitted to the encoder's
+`image.input` geometry (a dynamic one: llama.cpp mtmd's fitted size of the
+image, an extreme aspect ratio's long side cut to the cells max_pixels
+leaves, as transformers' Gemma4ImageProcessor cuts it) and encoded (one invocation an image, beneath a running cohort's
+lease with its peers' state kept leased; an image whose size the installed
+graphs are not ends the cohort's lease at its completed unit, installs
+them and the cohort is leased again; graphs refused for room are reclaimed
+for, by what the install fell short at the step that refused, and tried
+again while relief makes that room, else answered 503) before its first prompt unit, and
+injected; its rows see one another on the LLM layers the encoder names
+(Gemma 4: the sliding-window layers only). A media prompt's chunk
 is raised to hold an image's rows whole; other chunks keep
 `prefill_chunk`. A follow-up turn reuses the turn that showed the image
 (the history keys an image's rows by its digest). Audio and video parts
 are refused (`400`) on a vision model; a vision model with a `drafter`, or
 whose target reads its history by token ID, refuses to start. Served:
 Gemma 3 4B QAT with its SigLIP tower
-([P3a](experiments/m35-p3a-vision/README.md)).
+([P3a](experiments/m35-p3a-vision/README.md)); Gemma 4 26B-A4B and 31B
+with their gemma4v towers run (slice P3a-3, in review; its gates pass as re-registered: the
+same report).
 
 ## Model settings
 

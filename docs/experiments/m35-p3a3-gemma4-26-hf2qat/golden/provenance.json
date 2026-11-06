@@ -1,0 +1,198 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "ece3392c07744553f4e8bb2b5905bc68b0a7d7ab2927133bb621875b8e4a3289",
+     "size": 3810
+    },
+    {
+     "path": "model-00001-of-00002.safetensors",
+     "sha256": "d57e8bde0feda8b0ebf51a81d04b5d988f82fead7f9242d9231625929421453e",
+     "size": 49907246508
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "907826a6e46ff454272bd6db1fee629d5531a2303be22986d825a0871d7dc7a7",
+     "size": 103196
+    }
+   ],
+   "repo": "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized",
+   "revision": "f1e06dc520982d9b9edd76859fdb7ab209449949"
+  }
+ ],
+ "command": "tools/reference/vision_mtmd_golden.sh pack-hf OUT gemma4-26 hf2qat (after: hf-encode OUT gemma4-26 hf2qat ...)",
+ "date": "2026-11-06T09:33:00Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "binary": {
+   "sha256": "233d5b9868c19d45429766cb9edabe8d02f67e3f59c4a2a2ae7f778e50dfc9c1",
+   "source": "tools/reference/vision_hf_gemma4_golden.py"
+  },
+  "large.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/large.jpg",
+   "sha256": "467dcc7685448d67e9013036984900ac81e122c2029bd98a83f56dde519bc5b6"
+  },
+  "photo.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/photo.jpg",
+   "sha256": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34"
+  },
+  "screen1.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/screen1.png",
+   "sha256": "eb388f4a6ce49852ba526dc6fe535793ef239fef270b30ad182a49dc7b4e64fe"
+  },
+  "settings": {
+   "activation": "checkpoint",
+   "chunks": [
+    {
+     "rows": 130,
+     "type": "image"
+    },
+    {
+     "rows": 90,
+     "type": "image"
+    },
+    {
+     "rows": 190,
+     "type": "image"
+    },
+    {
+     "rows": 80,
+     "type": "image"
+    },
+    {
+     "rows": 77,
+     "type": "image"
+    },
+    {
+     "rows": 920,
+     "type": "image"
+    },
+    {
+     "rows": 1064,
+     "type": "image"
+    }
+   ],
+   "device": "cuda",
+   "dtype": "float32",
+   "generator": "tools/reference/vision_hf_gemma4_golden.py",
+   "images": [
+    {
+     "fitted": [
+      624,
+      480
+     ],
+     "image": "photo.jpg",
+     "source": [
+      640,
+      480
+     ],
+     "tokens": 130
+    },
+    {
+     "fitted": [
+      288,
+      720
+     ],
+     "image": "tall.png",
+     "source": [
+      300,
+      700
+     ],
+     "tokens": 90
+    },
+    {
+     "fitted": [
+      912,
+      480
+     ],
+     "image": "wide.png",
+     "source": [
+      900,
+      500
+     ],
+     "tokens": 190
+    },
+    {
+     "fitted": [
+      480,
+      384
+     ],
+     "image": "shapes.png",
+     "source": [
+      448,
+      336
+     ],
+     "tokens": 80
+    },
+    {
+     "fitted": [
+      528,
+      336
+     ],
+     "image": "small.png",
+     "source": [
+      100,
+      60
+     ],
+     "tokens": 77
+    },
+    {
+     "fitted": [
+      1920,
+      1104
+     ],
+     "image": "screen1.png",
+     "source": [
+      1920,
+      1080
+     ],
+     "tokens": 920
+    },
+    {
+     "fitted": [
+      1824,
+      1344
+     ],
+     "image": "large.jpg",
+     "source": [
+      4032,
+      3024
+     ],
+     "tokens": 1064
+    }
+   ],
+   "n_embd": 2816,
+   "pixels_written": true,
+   "torch": "2.13.0a0+9186a08b2c.nv26.07",
+   "transformers": "5.22.1"
+  },
+  "shapes.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/shapes.png",
+   "sha256": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f"
+  },
+  "small.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/small.png",
+   "sha256": "6aad95eb9978c099ebbbea2555c3d8660bb4f4e7d57e8d470cd1033decb9e80a"
+  },
+  "tall.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/tall.png",
+   "sha256": "c3d3d70c426222207bf81db22942ba702c25333d4a9d5a6a2d4361c3ffc1203b"
+  },
+  "wide.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/wide.png",
+   "sha256": "a09c7d7c53c61b79575ca92fb1116ed10c7dcd514e6a55c3707c0dca8c679645"
+  }
+ },
+ "outputs": {
+  "gemma4-26_hf2qat_encoder.safetensors": {
+   "bytes": 46369384,
+   "sha256": "9a7965eb5916e840f4422af68665bf5837dd2fb98728a6e3c3183720a038b13f"
+  }
+ },
+ "source_pin": "transformers (llmp-hf-reference:20261103): models/gemma4 Gemma4VisionModel, Gemma4MultimodalEmbedder"
+}

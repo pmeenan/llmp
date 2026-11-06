@@ -1232,6 +1232,7 @@ std::size_t PagedNode::open_weight_files(std::optional<int> owner) const {
 Status PagedNode::Acquire(const catalog::Closure& closure, AcquireReport& report,
                           std::string_view what, bool* over_budget) {
   if (over_budget != nullptr) *over_budget = false;
+  refused_shortfall_ = 0;
   if (supplemental_) return Error("an unretired supplemental operation blocks acquisition");
   if (job_active_) return Error("an acquisition cannot run while a device job is in flight");
   if (auto files = SyncWeightFiles(); !files) return files;
@@ -1275,6 +1276,7 @@ Status PagedNode::Acquire(const catalog::Closure& closure, AcquireReport& report
       if (plan.shortfall.value() == 0) break;
       if (round >= memory::kReclaimRounds || reclaimed == 0) {
         if (over_budget != nullptr) *over_budget = true;
+        refused_shortfall_ = plan.shortfall.value();
         return Error(std::format("{}: the acquisition remains over budget", what));
       }
       reclaimed = AskReclaim(plan.shortfall.value(), ReclaimFor::kMaterialize, protect);

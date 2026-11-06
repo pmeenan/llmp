@@ -4679,8 +4679,9 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         if (auto match = Matches(p_.tensor(n.src[0]), src(0), "a cast source"); !match)
           return match;
         const auto& dims = out.shape().ne;
-        const auto cast_type =
-            out.format.encoding == Encoding::kF16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        const auto cast_type = out.format.encoding == Encoding::kF16   ? GGML_TYPE_F16
+                               : out.format.encoding == Encoding::kI32 ? GGML_TYPE_I32
+                                                                       : GGML_TYPE_F32;
         ggml_tensor* destination = ggml_new_tensor_4d(
             c_, cast_type, static_cast<std::int64_t>(dims[0]), static_cast<std::int64_t>(dims[1]),
             static_cast<std::int64_t>(dims[2]), static_cast<std::int64_t>(dims[3]));

@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -72,6 +73,24 @@ constexpr std::array kNormParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
+    // false: no learned scale (HF's RMSNorm with_scale=False, GGML's bare
+    // ggml_rms_norm: Gemma 4's vision embedder's pre-projection norm); the
+    // weight role is then absent.
+    ParamSpec{.name = "scaled",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 1.0},
+    // Normalized per group of channels / heads (a head's own RMS norm: a
+    // ViT's per-head q and k norms, llama.cpp clip.cpp's norm_per_head),
+    // the weight one group wide.
+    ParamSpec{.name = "heads",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 1,
+              .most = 65536,
+              .fallback = 1},
 };
 constexpr std::array kNormRoles{
     WeightRole{.name = "weight", .encodings = kNormEncodings, .derived = kZeroCenteredNorm}};
@@ -87,7 +106,16 @@ std::expected<std::vector<RoleShape>, std::string> NormShapes(const Instance& in
   const auto width = NormChannels(in);
   if (width == 0 || width > kMaxStreamWidth)
     return std::unexpected("norm channels exceed stream width bound");
-  return std::vector<RoleShape>{Role(0, {width})};
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  if (width % heads != 0) return std::unexpected("norm channels are not whole heads");
+  if (heads != 1 && (in.params.Name("norm") == "layer" || in.params.Flag("norm_zero_centered")))
+    return std::unexpected("a per-head norm is an RMS norm of its own weight");
+  if (!in.params.Flag("scaled")) {
+    if (in.params.Flag("norm_zero_centered"))
+      return std::unexpected("an unscaled norm has no weight to center");
+    return std::vector<RoleShape>{};
+  }
+  return std::vector<RoleShape>{Role(0, {width / heads})};
 }
 
 std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
@@ -95,9 +123,29 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
   if (f.b.tensor(f.stream).ne(0) != NormChannels(f.instance))
     return std::unexpected("norm stream width does not match configured channels");
   const float eps = F32(f.instance.params.Real("eps"));
+  const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
+  if (heads != 1) {
+    // Each head's channels a row of their own: [width / heads, heads ·
+    // rows], normalized (and scaled) there, the stream's shape again.
+    const auto& x = f.b.tensor(f.stream);
+    const auto shape = x.shape();
+    const auto rows = x.ne(1) * x.ne(2) * x.ne(3);
+    const auto group = NormChannels(f.instance) / heads;
+    auto out =
+        f.b.RmsNorm(f.b.Reshape(f.b.Cont(f.stream), ir::ShapeOf({group, heads * rows})), eps);
+    if (f.instance.params.Flag("scaled")) out = f.b.Mul(out, NormScale(f.b, f.Weight(0)));
+    FragmentOut result{.stream = f.b.Reshape(out, shape)};
+    if (f.instance.params.Flag("features")) result.features = result.stream;
+    return result;
+  }
   const ir::TensorId normed = f.instance.params.Name("norm") == "layer"
                                   ? f.b.LayerNorm(f.stream, eps)
                                   : f.b.RmsNorm(f.stream, eps);
+  if (!f.instance.params.Flag("scaled")) {
+    FragmentOut out{.stream = normed};
+    if (f.instance.params.Flag("features")) out.features = out.stream;
+    return out;
+  }
   ir::TensorId weight = NormScale(f.b, f.Weight(0));
   if (f.instance.params.Flag("norm_zero_centered")) weight = f.b.Scale(weight, 1.0F, 1.0F);
   FragmentOut out{.stream = f.b.Mul(normed, weight)};
@@ -108,8 +156,24 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
 std::expected<void, std::string> NormReference(RefIO& io) {
   const Instance& in = *io.instance;
   const auto width = NormChannels(in);
-  if (width == 0 || io.stream.size() != width * io.rows() || io.weights.at(0).size() != width) {
+  const bool scaled = in.params.Flag("scaled");
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  if (width == 0 || heads == 0 || width % heads != 0 || io.stream.size() != width * io.rows() ||
+      (scaled && io.weights.at(0).size() != width / heads)) {
     return std::unexpected("norm reference: a stream of another shape");
+  }
+  if (heads != 1 || !scaled) {
+    // Per head (rows of width / heads) or unweighted (RmsRows' empty w).
+    if (in.params.Name("norm") == "layer" && heads != 1)
+      return std::unexpected("norm reference: a per-head layer norm");
+    const auto w = scaled ? std::span<const float>(io.weights.at(0)) : std::span<const float>{};
+    if (in.params.Name("norm") == "layer") {
+      LayerRows(io.stream, width, F32(in.params.Real("eps")), w);
+    } else {
+      RmsRows(io.stream, width / heads, F32(in.params.Real("eps")), w);
+    }
+    if (in.params.Flag("features")) io.features_out = io.stream;
+    return {};
   }
   auto weight = io.weights.at(0);
   if (in.params.Flag("norm_zero_centered"))
@@ -730,7 +794,10 @@ std::expected<void, std::string> EmbeddingSpatialReference(SpatialRefIO& io) {
 const SpatialOps kNormRmsSpatial{.infer_shape = RmsSpatialShape,
                                  .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
                                  .reference = RunSpatialStreamReference<>,
-                                 .max_nodes = 10};
+                                 // The channel-rows adapter's nodes and a
+                                 // per-head norm's cont, two reshapes, norm,
+                                 // convert and mul.
+                                 .max_nodes = 14};
 const SpatialOps kEmbeddingTokenSpatial{
     .infer_shape = EmbeddingSpatialShape,
     .emit = EmitSpatialStream<SpatialStreamLayout::kWhcn, SpatialStreamLayout::kChannelRows>,

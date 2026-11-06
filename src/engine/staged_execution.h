@@ -210,7 +210,13 @@ class StagedExecution final : public PagedModel {
   Status Abandon();
   // Whether the last Run under a caller's lease with `keep` was refused for
   // room, cleanly (the caller's lease unchanged; the run may be tried again).
+  // Also set when ReplaceGeometry's candidate could not have its room
+  // (workspace growth or its acquisition refused, the candidate retired
+  // cleanly; the previous geometry still stands); refused_geometry_bytes()
+  // is then what it fell short (PagedNode::refused_shortfall, one extent
+  // at least), what relief must free for its retry.
   bool capacity_refused() const { return capacity_refused_; }
+  std::uint64_t refused_geometry_bytes() const { return refused_geometry_bytes_; }
 
  private:
   StagedExecution(PagedNode& node, int owner);
@@ -226,7 +232,10 @@ class StagedExecution final : public PagedModel {
   std::shared_ptr<State> state_;
   std::vector<std::shared_ptr<State>> transitions_;
   bool capacity_refused_ = false;
-  Status PrepareState(State& state);
+  std::uint64_t refused_geometry_bytes_ = 0;
+  // `over_budget`, when given, says a refusal was for room (a port's map or
+  // the staging, PagedNode::refused_shortfall).
+  Status PrepareState(State& state, bool* over_budget = nullptr);
   Status BindState(State& state);
   Status RunThrough(std::size_t end, std::string& sha,
                     const std::function<bool()>& should_continue = {},

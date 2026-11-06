@@ -380,6 +380,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
                       .artifacts = hold.tables},
          .bound_digest = bound,
          .vocabulary = hold.choice_vocabulary,
+         .windowed_spans = stage == 0 && options.injected_prompts && options.windowed_spans,
          .mapping = stage == 0 ? nullptr : drafter_mapping,
          .policy_context = {hold.sources.at(artifact_index).architecture,
                             hold.sources.at(artifact_index).container},

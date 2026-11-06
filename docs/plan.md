@@ -2579,7 +2579,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         mode uses the same family of tower for its reference images.
       - **The other M3.5 encoders** as their pinned files carry them:
         - Gemma 4 26B and 31B, with images and video as frames; their
-          image tokens are bidirectional on sliding layers only;
+          image tokens are bidirectional on sliding layers only (images:
+          slice P3a-3, in review, its encoder gate re-registered on
+          quality and passed (v2), [report](experiments/m35-p3a-vision/README.md#p3a-3-gemma-4-26b-a4b-and-31b-gemma4v);
+          video not started);
         - Gemma 3 4B (SigLIP; served with its LLM, slice P3a-2,
           [report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129));
         - Llama 4 Scout (tiles);

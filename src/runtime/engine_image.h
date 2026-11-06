@@ -97,6 +97,12 @@ class EngineImage final : public Image {
   Status PrepareRequest(const ImageInput& input) override;
   Status ReplaceRequest(ImageRequest request);
   Status ReplaceGeometry(ImageGeometry geometry);
+  // Whether the last ReplaceGeometry (or run) was refused for room, and a
+  // refused geometry's shortfall (engine::StagedExecution's).
+  bool capacity_refused() const { return execution_ && execution_->capacity_refused(); }
+  std::uint64_t refused_geometry_bytes() const {
+    return execution_ ? execution_->refused_geometry_bytes() : 0;
+  }
   Status FirstOutput(std::string& sha) override;
   Status Finish(std::string& sha) override;
   Status Finish(std::string& sha, std::function<bool()> should_continue) override;

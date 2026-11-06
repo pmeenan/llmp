@@ -119,6 +119,11 @@ struct ComponentBuildOptions {
   // holds the span whole (Llm::media_rows); the model's ordinary chunk
   // (Llm::max_rows) stays the configured one.
   std::uint32_t media_rows = 0;
+  // With injected_prompts: a media prompt's bidirectional spans reach the
+  // target's windowed (sliding) masks only, its full masks causal (the
+  // encoder's image.input span_layers "windowed": Gemma 4's gemma4v;
+  // engine::ComponentStepSource's windowed_spans).
+  bool windowed_spans = false;
 };
 
 // The parts of `entry`'s model (its artifact and drafter in `store`), made

@@ -3791,6 +3791,38 @@ configured spatial component, `import/image_pipeline.cc`
   history by token ID (`ModelRunner::ReadsHistory`) is refused at setup
   (an image's rows have media keys there), and so is a vision LLM with a
   drafter (a media prompt runs without one).
+- **Gemma 4 26B-A4B and 31B (gemma4v, slice P3a-3):** the same mapping's
+  second topology (llama.cpp `tools/mtmd/models/gemma4v.cpp` over clip.cpp's
+  `build_vit`; HF `Gemma4VisionModel` and `Gemma4MultimodalEmbedder`):
+  `image.input` of a **dynamic geometry** (`align` 48, `min_pixels` and
+  `max_pixels` of 70 and 1,120 cells: mtmd's `set_limit_image_tokens`;
+  bicubic, aspect kept on black), `affine.scalar` (2x - 1),
+  `conv.spatial` without a bias (16x16 patches), `embedding.position`
+  with two axes (a table `[1152, 10240, 2]`: the patch at (x, y) adds the
+  x plane's row x and the y plane's row y), 27 sandwich-normed blocks of
+  `norm.rms` (planes), Q/K/V `projection.spatial`, per-head `norm.rms`
+  (`heads`: Q and K with weights, V unscaled), `rope.spatial` (each head's
+  first half NEOX by its patch's x, its second by its y, base 100; the
+  grid's positions built in the graph), `attention.spatial` at scale 1,
+  the output projection, its post norm and `residual.spatial`, then the
+  gated MLP (`projection.spatial` gate and up, `glu.spatial` GELU-tanh,
+  down, its post norm, the residual), `pool.average` (3x3),
+  `affine.scalar` (sqrt 1152), `standardize.channel` (std_bias,
+  std_scale), an unscaled `norm.rms` and the projection into the LLM's
+  width. A dynamic geometry's image is its own owner shape (the planes
+  `[w, h, 3]`, `PipelineOwner::shape`); its rows are its fitted size's
+  stage output (`EncoderRowsOf`: `chat::FitSizeOf`, mtmd's
+  `calc_size_preserved_ratio`, then `components::InferSpatialStage`), the
+  contract's `rows` the most any image takes (1,120), which the LLM's
+  media chunk holds. Each new size installs its own graphs (outside a
+  lease; a cohort ends its lease at a completed unit for it,
+  `VisionLlm::geometry_refused`). `image.input`'s `span_layers` says how
+  the LLM's layers see an image's rows: `windowed` for these towers (the
+  sliding-window layers bidirectional, the full layers causal:
+  llama.cpp's `LLAMA_NON_CAUSAL_TYPE_SWA_ONLY`, HF's
+  `use_bidirectional_attention` "vision"), carried to the target's steps
+  as `components::StepOptions::windowed_spans`; `none` (E2B, E4B: mtmd
+  decodes their rows causally) and `all` (Gemma 3, absent) otherwise.
 
 ## Partitioning
 

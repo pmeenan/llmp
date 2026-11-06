@@ -1,0 +1,116 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+     "sha256": "9e92cb6236044c6a9870af406029c74a76e0571c157a6f95df724dcc8c7a1575",
+     "size": 18822970304
+    },
+    {
+     "path": "mmproj-BF16.gguf",
+     "sha256": "7a4601b12ec680f706a7e0c7e1f78f579b1db64d485a9e352ee87d4b9daa45e4",
+     "size": 1200726496
+    }
+   ],
+   "repo": "unsloth/gemma-4-31B-it-GGUF",
+   "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec"
+  }
+ ],
+ "command": "tools/reference/vision_mtmd_golden.sh pack-logits OUT gemma4-31 on16_eoff (after: score OUT gemma4-31 on16_eoff ...)",
+ "date": "2026-11-05T13:03:41Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "688856db00d0014cb4e6a315c811939863e7693802d5a60377d7d3c488fbada9",
+   "source": "tools/reference/llamacpp_mtmd_vision.cc"
+  },
+  "photo.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/photo.jpg",
+   "sha256": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34"
+  },
+  "prompt": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/three-images-gemma4.txt",
+   "sha256": "55431307af7c1d9c9b67e01ebb7a2ab7139b3170ce7cbb525ec451cba4e1065f"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "rows": 11,
+     "type": "text"
+    },
+    {
+     "first": 11,
+     "rows": 80,
+     "type": "image"
+    },
+    {
+     "first": 91,
+     "rows": 3,
+     "type": "text"
+    },
+    {
+     "first": 94,
+     "rows": 130,
+     "type": "image"
+    },
+    {
+     "first": 224,
+     "rows": 3,
+     "type": "text"
+    },
+    {
+     "first": 227,
+     "rows": 190,
+     "type": "image"
+    },
+    {
+     "first": 417,
+     "rows": 63,
+     "type": "text"
+    }
+   ],
+   "embd_sha256": [
+    "592adca9d12abf3710d3a9a5458715589372abac29bdc0bf0884067be6c7549a",
+    "065aa01cd9ed852c8f70a7b0e7baf616cad03c5ab01b61d17750d51693db52c1",
+    "e538dc6286447c8e76336317b026c1adcc7d0ff1e3b5e6e20fd6644039d7e36b"
+   ],
+   "encoder_flash_attn": "off",
+   "encoder_gpu": "on",
+   "flash_attn": "on",
+   "images": 3,
+   "log_softmax": "float64",
+   "n_batch": 190,
+   "n_ctx": 512,
+   "n_embd": 5376,
+   "n_gpu_layers": -1,
+   "n_ubatch": 190,
+   "n_vocab": 262144,
+   "non_causal": true,
+   "placeholder": "<|image|>",
+   "placeholder_id": 258880,
+   "scored": 76,
+   "scored_text": true,
+   "text_batch": 16
+  },
+  "shapes.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/shapes.png",
+   "sha256": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f"
+  },
+  "wide.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/wide.png",
+   "sha256": "a09c7d7c53c61b79575ca92fb1116ed10c7dcd514e6a55c3707c0dca8c679645"
+  }
+ },
+ "outputs": {
+  "gemma4-31_logits.safetensors": {
+   "bytes": 33848,
+   "sha256": "87d74d0113db0c266ba9d91bad263d4d6940a6c914ec589987b2cdaf80251e53"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

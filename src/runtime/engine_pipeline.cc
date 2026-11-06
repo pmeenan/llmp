@@ -88,6 +88,12 @@ base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
   layout.Update(std::as_bytes(std::span(source.identity)));
   for (const auto& owner : owners) {
     layout.Update(std::as_bytes(std::span(&owner.rows, 1)));
+    if (owner.shape) {
+      const std::array<std::uint64_t, 4> shape{owner.shape->width, owner.shape->height,
+                                               owner.shape->channels, owner.shape->images};
+      layout.Update("shape");
+      layout.Update(std::as_bytes(std::span(shape)));
+    }
     const std::uint64_t ports = owner.ports.size();
     layout.Update(std::as_bytes(std::span(&ports, 1)));
     for (const auto& port : owner.ports) {
@@ -101,8 +107,11 @@ base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
   return layout.Finish();
 }
 
-// The first stage's primary input of an owner of `rows` rows.
-components::SpatialShape FirstShape(const PipelineTypedSource& source, std::uint32_t rows) {
+// The first stage's primary input of an owner: its own shape (a request
+// edge's of its own geometry), else of its rows.
+components::SpatialShape FirstShape(const PipelineTypedSource& source, const PipelineOwner& owner) {
+  const std::uint32_t rows = owner.rows;
+  if (owner.shape && source.first.kind == spec::PipelineEdgeKind::kRequest) return *owner.shape;
   switch (source.first.kind) {
     case spec::PipelineEdgeKind::kTap:
       return {1, rows, source.first.width, 1};
@@ -147,9 +156,15 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     std::vector<components::SpatialOwner> shapes;
     for (std::size_t i = 0; i < n; ++i) {
       if (owners[i].rows == 0) return Error("a typed owner takes no rows");
+      if (owners[i].shape &&
+          (source->first.kind != spec::PipelineEdgeKind::kRequest ||
+           components::SpatialElements(*owners[i].shape) !=
+               std::optional<std::uint64_t>(std::uint64_t{owners[i].rows} *
+                                            source->stages.front().stages.front().stream.width)))
+        return Error("a typed owner's shape is not its rows' (a request edge's)");
       shapes.push_back(
           {static_cast<std::uint8_t>(i),
-           t == 0 ? FirstShape(*source, owners[i].rows) : held->graphs[t - 1]->outputs()[i].shape});
+           t == 0 ? FirstShape(*source, owners[i]) : held->graphs[t - 1]->outputs()[i].shape});
     }
     const bool tap = t == 0 && source->first.kind == spec::PipelineEdgeKind::kTap;
     const auto encoding = t == 0 && source->first.kind == spec::PipelineEdgeKind::kTokens
@@ -903,7 +918,7 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
       case spec::PipelineEdgeKind::kRequest:
         if (input.input.empty() || input.input_rows == 0)
           return Error("a request edge needs the request's typed input");
-        owners[i] = {.rows = input.input_rows, .staged = input.input};
+        owners[i] = {.rows = input.input_rows, .staged = input.input, .shape = input.input_shape};
         break;
       case spec::PipelineEdgeKind::kCarry:
         return Error("a pipeline's first edge carries nothing");

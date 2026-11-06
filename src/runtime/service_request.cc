@@ -382,11 +382,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     if (images) {
       const std::uint64_t avail =
           memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
-      // A fixed-resolution encoder: each image costs its rows exactly, its
-      // pixels bounded by what decoding it can hold (D-102), not by a
-      // patch-grid estimate of the context.
-      auto validated = chat::InspectAndValidateChatMedia(
-          conversation, chat::DeriveFixedImageIntakeBounds(avail, usable, vision->vision().rows));
+      // Each image costs its rows exactly (a fixed-resolution encoder's
+      // every image; a dynamic one's its fitted size's), its pixels bounded
+      // by what decoding it can hold (D-102), not by a patch-grid estimate
+      // of the context.
+      auto bounds = chat::DeriveFixedImageIntakeBounds(avail, usable, vision->vision().rows);
+      if (vision->vision().input.align != 0)
+        bounds.image_rows = [vision](std::uint32_t w, std::uint32_t h) {
+          return vision->RowsOf(w, h);
+        };
+      auto validated = chat::InspectAndValidateChatMedia(conversation, bounds);
       if (!validated)
         return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
       // Each image's decode planned from its header; a peak the request
@@ -405,9 +410,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       media_render.end = vision->vision().end;
       for (auto& item : *validated) {
         // Its rows are the rendered prompt's own (counted as its tokens).
+        auto rows = vision->RowsOf(item.width, item.height);
+        if (!rows) return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
         item.token_count = 0;
         item.estimated_tokens = 0;
-        media_render.rows.push_back(vision->vision().rows);
+        media_render.rows.push_back(*rows);
       }
       conversation.validated_media = std::move(*validated);
       conversation.media = &media_render;
@@ -969,13 +976,20 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
     return Failure(500, "the request's images and their rows' positions differ");
   // What its images hold on the host while it runs: each one's fitted
   // pixels and its rows, beside the decode's own peak (bounded below).
-  const std::uint64_t pixels = std::uint64_t{contract.input.width} * contract.input.height;
-  const std::uint64_t each =
-      (pixels * 3 + std::uint64_t{contract.rows} * contract.width) * sizeof(float);
   std::uint64_t bytes = 0;
-  if (__builtin_mul_overflow(each, std::uint64_t{items.size()}, &bytes) ||
-      !charge.Add(memory, bytes))
-    return api::MemoryRefusal(memory, bytes, "the request's images");
+  for (const auto* item : items) {
+    auto fitted = chat::FitSizeOf(item->width, item->height, contract.input);
+    auto image_rows = model.RowsOf(item->width, item->height);
+    if (!fitted || !image_rows)
+      return Failure(400, !fitted ? fitted.error() : image_rows.error(), "invalid_media",
+                     "messages");
+    const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
+    const std::uint64_t each =
+        (pixels * 3 + std::uint64_t{*image_rows} * contract.width) * sizeof(float);
+    if (__builtin_add_overflow(bytes, each, &bytes))
+      return api::MemoryRefusal(memory, bytes, "the request's images");
+  }
+  if (!charge.Add(memory, bytes)) return api::MemoryRefusal(memory, bytes, "the request's images");
   images.clear();
   rows.clear();
   media.clear();
@@ -1004,15 +1018,15 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
     if (!fitted)
       return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
                      "messages");
+    rows.emplace_back(std::size_t{fitted->rows} * contract.width, 0.0F);
     images.push_back(std::move(*fitted));
-    rows.emplace_back(std::size_t{contract.rows} * contract.width, 0.0F);
   }
   for (std::size_t i = 0; i < items.size(); ++i)
     media.push_back({.first = rendered.media_first[i],
-                     .rows = contract.rows,
+                     .rows = images[i].rows,
                      .values = rows[i],
                      .digest = images[i].digest,
-                     .bidirectional = true});
+                     .bidirectional = contract.spans != VisionSpans::kNone});
   return std::nullopt;
 }
 
@@ -1023,9 +1037,19 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
   for (const auto& item : rendered.validated_media) {
     if (item.kind != chat::MediaKind::kImage) continue;
     if (image >= rendered.media_first.size()) break;
-    const auto digest = MediaDigest(model.vision(), item.bytes, true);
+    const auto digest =
+        MediaDigest(model.vision(), item.bytes, model.vision().spans != VisionSpans::kNone);
     const std::uint32_t first = rendered.media_first[image++];
-    for (std::uint32_t r = 0; r < model.vision().rows && first + r < out.size(); ++r)
+    // Its rows: the fixed geometry's, or its fitted size's (a dynamic one).
+    const auto rows = model.RowsOf(item.width, item.height);
+    if (!rows) {
+      // Unreachable once intake has fitted the image; never keyed by its
+      // placeholders (two images would share them): nothing from it on is
+      // compared, so no state past it is reused.
+      out.resize(std::min<std::size_t>(first, out.size()));
+      return out;
+    }
+    for (std::uint32_t r = 0; r < *rows && first + r < out.size(); ++r)
       out[first + r] = Llm::MediaKey(digest, r);
   }
   return out;

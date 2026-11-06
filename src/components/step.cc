@@ -1443,7 +1443,7 @@ std::expected<void, std::string> StepContext::DeclareMasks(std::span<const MaskK
   for (std::size_t s = 0; s < segments_.size(); ++s) {
     if (!segments_[s].spans) continue;
     for (const MaskKey& key : masks)
-      if (!key.ahead && (key.exact || key.chunked))
+      if (SpansSee(key) && (key.exact || key.chunked))
         return std::unexpected(
             "bidirectional spans in a stage whose masks are exact-rows or chunked windows");
   }
@@ -1473,7 +1473,7 @@ std::expected<void, std::string> StepContext::DeclareMasks(std::span<const MaskK
       // rows see up to their span's last row (kMaskBuild's q_end). A block
       // drafter's ahead mask sees later rows already; no span joins it.
       const ir::TensorId mask =
-          seg.spans && !key.ahead
+          seg.spans && SpansSee(key)
               ? b_.MaskBuild(positions, held, SpanEnds(s), mask_rows, params,
                              format::Encoding::kF16)
               : b_.MaskBuild(positions, held, mask_rows, params, format::Encoding::kF16);
@@ -1982,6 +1982,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   StepBuilder sb(stage, shape);
   StepContext& ctx = sb.ctx();
   ctx.EnableOwnerProducts(options.owner_products);
+  ctx.SetWindowedSpans(options.windowed_spans);
   if (options.rounded_indexer ||
       (options.rounded_index_mask && has_indexer && bindings.state != nullptr)) {
     ctx.SetRoundedIndexerContext(bindings.state->context);

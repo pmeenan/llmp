@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <utility>
 #include <variant>
 
@@ -51,6 +52,15 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
   if (rows == 0 || width == 0) return Error("the encoder outputs no rows");
   VisionContract out{
       .input = *input, .begin = *begin, .end = *end, .rows = rows, .width = width, .identity = {}};
+  // How its rows attend in the LLM (absent: every layer, as before).
+  if (const spec::Param* p = first.Find("span_layers"); p != nullptr) {
+    const auto* name = std::get_if<std::string>(&p->value);
+    if (name == nullptr || (*name != "all" && *name != "windowed" && *name != "none"))
+      return Error("image.input's span_layers is not all, windowed or none");
+    out.spans = *name == "windowed" ? VisionSpans::kWindowed
+                : *name == "none"   ? VisionSpans::kNone
+                                    : VisionSpans::kAll;
+  }
   base::Sha256 identity;
   identity.Update("llmp-vision-encoder-v1");
   identity.Update(artifact);
@@ -63,11 +73,44 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                                             out.input.pad_color[2],
                                             (std::uint64_t{rows} << 32U) | width};
   identity.Update(std::as_bytes(std::span(fields)));
+  if (out.input.align != 0 || out.spans != VisionSpans::kAll) {
+    // A dynamic geometry's fit and the rows' layers (P3a-3).
+    const std::array<std::uint64_t, 4> dynamic{out.input.align, out.input.min_pixels,
+                                               out.input.max_pixels,
+                                               static_cast<std::uint64_t>(out.spans)};
+    identity.Update("dynamic");
+    identity.Update(std::as_bytes(std::span(dynamic)));
+  }
   identity.Update(out.begin);
   identity.Update(std::string_view("\0", 1));
   identity.Update(out.end);
   out.identity = identity.Finish();
   return out;
+}
+
+components::SpatialShape EncoderInputShape(const VisionContract& contract, std::uint32_t width,
+                                           std::uint32_t height) {
+  if (contract.input.align == 0)
+    return {1, std::uint64_t{contract.input.width} * contract.input.height, 3, 1};
+  return {width, height, 3, 1};
+}
+
+std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
+                                                        std::uint32_t width, std::uint32_t height) {
+  if (contract.input.align == 0) return contract.rows;
+  if (!contract.stage) return Error("the encoder's contract holds no stage");
+  auto fitted = chat::FitSizeOf(width, height, contract.input);
+  if (!fitted) return Error(fitted.error());
+  auto out = components::InferSpatialStage(
+      *contract.stage, EncoderInputShape(contract, fitted->width, fitted->height));
+  if (!out) return Error(out.error());
+  const std::uint64_t rows = out->width * out->height;
+  if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
+    return Error(std::format(
+        "the encoder's output [{}, {}, {}, {}] for a {} x {} image is not "
+        "one image's rows",
+        out->width, out->height, out->channels, out->images, fitted->width, fitted->height));
+  return static_cast<std::uint32_t>(rows);
 }
 
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
@@ -91,17 +134,17 @@ base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const s
 VisionLlm::VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry,
                      const ModelSettings& settings, const config::RuntimeRoles& roles, int index,
                      LlmBuild build, StartupReaderLoan reader, VisionEncoderBuild encoder,
-                     std::shared_ptr<std::uint32_t> media_rows)
+                     std::shared_ptr<VisionLayout> layout)
     : Llm(node, entry, settings, roles, index, std::move(build), std::move(reader)),
       node_(node),
       index_(index),
       build_(std::move(encoder)),
-      media_rows_(std::move(media_rows)) {}
+      layout_ptr_(std::move(layout)) {}
 
 VisionLlm::~VisionLlm() = default;
 
 Status VisionLlm::Setup() {
-  if (!build_ || !media_rows_) return Error(std::format("model {}: no encoder build", name()));
+  if (!build_ || !layout_ptr_) return Error(std::format("model {}: no encoder build", name()));
   if (typed_) return Error(std::format("model {}: its encoder is set up already", name()));
   // The encoder first: its first geometry's output is its rows an image,
   // which the LLM's media chunk holds (the build reads media_rows_).
@@ -113,7 +156,8 @@ Status VisionLlm::Setup() {
   for (const auto& source : typed.weights)
     if (!source.weights)
       return Error(std::format("model {}'s encoder weights are missing", name()));
-  *media_rows_ = parts->contract.rows;
+  layout_ptr_->media_rows = parts->contract.rows;
+  layout_ptr_->windowed_spans = parts->contract.spans == VisionSpans::kWindowed;
   if (auto set = Llm::Setup(); !set) return set;
   // A media prompt runs on a target without drafters (its drafters read the
   // placeholder tokens): a vision LLM with one is refused rather than
@@ -321,8 +365,8 @@ std::string VisionLlm::extra() const {
   auto llm = Llm::extra();
   // The LLM's object with the encoder's counts beside it.
   const auto typed = std::format(
-      R"("vision":{{"images":{},"invocations":{},"under_cohort_lease":{},"rows_per_image":{},"typed":{}}})",
-      images_, batches_, under_lease_, contract_.rows,
+      R"("vision":{{"images":{},"invocations":{},"under_cohort_lease":{},"geometry_refused":{},"rows_per_image":{},"typed":{}}})",
+      images_, batches_, under_lease_, geometries_retired_, contract_.rows,
       typed_ ? typed_->extra() : std::string("{}"));
   if (llm.size() >= 2 && llm.back() == '}')
     return llm.substr(0, llm.size() - 1) + (llm.size() > 2 ? "," : "") + typed + "}";
@@ -334,28 +378,52 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   if (contract_.rows == 0) return Error("a vision LLM before its setup");
   auto decoded = chat::DecodeImage(bytes, bounds);
   if (!decoded) return Error(decoded.error());
+  auto fitted = chat::FitSizeOf(decoded->width, decoded->height, contract_.input);
+  if (!fitted) return Error(fitted.error());
+  auto rows = RowsOf(decoded->width, decoded->height);
+  if (!rows) return Error(rows.error());
   auto planes = chat::PreprocessImage(*decoded, contract_.input);
   if (!planes) return Error(planes.error());
-  const std::uint64_t pixels = std::uint64_t{contract_.input.width} * contract_.input.height;
+  const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
   if (pixels > UINT32_MAX || planes->size() != pixels * 3)
     return Error("a fitted image differs from the encoder's input");
-  return VisionImage{.planes = std::move(*planes),
-                     .pixels = static_cast<std::uint32_t>(pixels),
-                     .digest = MediaDigest(contract_, bytes, true)};
+  return VisionImage{
+      .planes = std::move(*planes),
+      .pixels = static_cast<std::uint32_t>(pixels),
+      .width = fitted->width,
+      .height = fitted->height,
+      .rows = *rows,
+      .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone)};
+}
+
+std::expected<std::uint32_t, std::string> VisionLlm::RowsOf(std::uint32_t width,
+                                                            std::uint32_t height) const {
+  if (contract_.rows == 0) return Error("a vision LLM before its setup");
+  return EncoderRowsOf(contract_, width, height);
 }
 
 // One image an invocation: the encoder's geometry stays its first one (one
 // owner of an image's pixels) for a fixed-size input, so an encoding under
 // a cohort's lease replaces only the request's content, never the geometry
-// (which would allocate and register beneath the lease).
+// (which would allocate and register beneath the lease). A dynamic
+// geometry's image of another size is refused under a lease
+// (geometry_refused: its caller ends the lease and encodes it again).
 std::size_t VisionLlm::encode_capacity() const { return 1; }
 
 std::vector<catalog::ExtentId> VisionLlm::encoder_weights() const {
   return typed_ ? typed_->weights() : std::vector<catalog::ExtentId>{};
 }
 
+// The room relief frees for the encoder's retry: when the last install was
+// refused for room, what that geometry fell short (its growth above the
+// node-wide high-water workspace, or its acquisition's missing bytes,
+// beyond the free budget: StagedExecution::refused_geometry_bytes), so
+// nothing is spilled past it; otherwise its weights and its installed
+// geometry's activations.
 std::uint64_t VisionLlm::encoder_bytes() const {
-  return typed_ ? typed_->weight_read_bytes() + typed_->activations_needed() : 0;
+  if (!typed_) return 0;
+  if (capacity_refused_ && refused_geometry_bytes_ != 0) return refused_geometry_bytes_;
+  return typed_->weight_read_bytes() + typed_->activations_needed();
 }
 
 // The image's typed request: the installed graphs when its layout is
@@ -369,19 +437,32 @@ Status VisionLlm::InstallBatch(std::span<const PipelineOwner> owners) {
     if (!request) return Error(request.error());
     return typed_->ReplaceRequest(std::move(*request), leased);
   }
-  if (leased)
+  if (leased) {
+    geometry_refused_ = true;
+    ++geometries_retired_;
     return Error(
         "the image's encoder geometry differs from the installed one under a cohort's "
         "lease");
+  }
   auto geometry = geometry_(owners, results_);
   if (!geometry) return Error(geometry.error());
-  if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced) return replaced;
+  if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced) {
+    // Refused for room: the caller may reclaim that geometry's bytes
+    // (encoder_bytes) and encode again, as for a stage refused for room.
+    if (typed_->capacity_refused()) {
+      capacity_refused_ = true;
+      refused_geometry_bytes_ = typed_->refused_geometry_bytes();
+    }
+    return replaced;
+  }
   return RefreshTypedClosure();
 }
 
 std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     std::span<const VisionImage* const> images, const std::function<bool()>& go_on) {
   capacity_refused_ = false;
+  geometry_refused_ = false;
+  refused_geometry_bytes_ = 0;
   if (!typed_) return Error("a vision LLM before its setup");
   // Under the LLM's request (a cohort's lease on the stream), the encoder
   // runs beneath it: each stage's lease is its own closure with the LLM's
@@ -395,11 +476,17 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
   out.reserve(images.size());
   for (const VisionImage* image : images) {
     if (go_on && !go_on()) return Error("cancelled");
-    if (image == nullptr || image->pixels == 0 ||
-        image->planes.size() != std::size_t{image->pixels} * 3)
+    if (image == nullptr || image->pixels == 0 || image->rows == 0 ||
+        image->planes.size() != std::size_t{image->pixels} * 3 ||
+        std::uint64_t{image->width} * image->height != image->pixels)
       return Error("an image to encode is not fitted");
-    const std::array owners{
-        PipelineOwner{.rows = image->pixels, .staged = std::as_bytes(std::span(image->planes))}};
+    // A dynamic geometry's owner states its own planes' shape.
+    const std::array owners{PipelineOwner{
+        .rows = image->pixels,
+        .staged = std::as_bytes(std::span(image->planes)),
+        .shape = contract_.input.align != 0
+                     ? std::optional(EncoderInputShape(contract_, image->width, image->height))
+                     : std::nullopt}};
     if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
     results_->assign(1, {});
     std::string digest;
@@ -415,7 +502,7 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
     // the prompt's rows, row-major [rows, width].
     const std::uint64_t rows = output.shape.width * output.shape.height;
     const std::uint64_t width = output.shape.channels;
-    if (rows != contract_.rows || width != contract_.width || output.shape.images != 1 ||
+    if (rows != image->rows || width != contract_.width || output.shape.images != 1 ||
         output.values.size() != rows * width)
       return Error(std::format("the encoder's output [{}, {}, {}, {}] is not its contract's",
                                output.shape.width, output.shape.height, output.shape.channels,

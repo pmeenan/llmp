@@ -437,6 +437,14 @@ class StepContext {
   // keeps the ordinary indexer. BuildStep validates this bounded option.
   void SetRoundedIndexerContext(std::uint32_t context) { rounded_indexer_context_ = context; }
   std::uint32_t rounded_indexer_context() const { return rounded_indexer_context_; }
+  // Bidirectional spans on windowed masks only (StepOptions::windowed_spans).
+  void SetWindowedSpans(bool windowed) { windowed_spans_ = windowed; }
+  // Whether a segment's bidirectional spans reach a mask of `key`: every
+  // plain or windowed causal mask, or with windowed spans only the
+  // windowed ones (a block drafter's ahead mask sees later rows already).
+  bool SpansSee(const MaskDecl& key) const {
+    return !key.ahead && (!windowed_spans_ || key.window != 0);
+  }
   // The component nodes are attributed to (step inputs: kFrameworkComponent).
   void SetComponent(std::uint16_t component);
   ir::TensorId Tokens();
@@ -526,6 +534,7 @@ class StepContext {
   std::uint32_t outputs_ = 0;
   bool greedy_ = false;
   std::uint32_t rounded_indexer_context_ = 0;
+  bool windowed_spans_ = false;
   planner::Phase phase_ = planner::Phase::kPrefill;
   std::uint16_t component_ = 0;
   ir::TensorId tokens_{}, positions_{}, output_rows_{}, features_{}, state_row_{}, embed_rows_{};
@@ -664,6 +673,13 @@ std::expected<void, std::string> CheckMappedStateAccess(
 struct StepOptions {
   bool narrow = true;
   std::uint64_t vocabulary = 0;  // 0: every row of the head
+  // A segment's bidirectional spans (an injected image's rows) reach its
+  // windowed (sliding) masks only, its full masks staying causal: Gemma 4
+  // 26B-A4B and 31B with their gemma4v towers (llama.cpp's
+  // LLAMA_NON_CAUSAL_TYPE_SWA_ONLY, HF's use_bidirectional_attention
+  // "vision"). False: every plain and windowed mask (Gemma 3's
+  // LLAMA_NON_CAUSAL_TYPE_ALL).
+  bool windowed_spans = false;
   // Internal compiler experiment, not execution qualification.
   bool owner_products = false;
   bool rounded_indexer = false;
