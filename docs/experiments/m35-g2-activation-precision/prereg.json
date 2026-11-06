@@ -1,0 +1,22 @@
+{
+ "format": "llmp-g2-prereg/1",
+ "name": "G2: FP4 weights' product activations, Q8_1 (default) against FP4 (W4A4 opt-in), on gpt-oss-120b GGUF MXFP4",
+ "written": "2026-11-05, before any native run under either activation precision and before the llama.cpp GGML_CUDA_MMQ_PREC=q8 dump was scored (job g2-llama-q8 was queued, not started). Disclosed beforehand: G1's runs on its tree (FP4 activations, runtime 3af3e2f2) scored 0.353-0.395 mean |dNLL| against the GGUF-weights exact forward at chunks 128-4,096, and llama.cpp's default 512-row dump 0.483",
+ "binary": "one llmp-runtime built from this slice's tree (main a97baea8 plus G2's change; cuBLAS math mode as on main, TF32: G1b's change is not in it), both modes from the same binary; mode fp4 = [models.gptoss] fp4_activation_encoding = \"fp4\" (F1_EXTRA_TOML), mode q8 = the default",
+ "truth": {
+  "reference": "tools/reference/gpt_oss_forward.py --gguf, depth phase, fp32 variant (~/.local/share/llmp/m35-f4/ref/depth-ggufw-fp32.jsonl, sha256 7f2595ab...)",
+  "bounds": "G1's bounds-forward-ggufw-depth.json (sha256 e4ff683b...; mean <= 0.250, hard <= 1,068, |PPL| <= 14.0841%), copied unchanged to the job's data directory; the job prints its sha256 first",
+  "secondary": "the same forward's q8 variant (expert-product inputs rounded as GGML's Q8_1): the distance from it prices what remains after the experts' activation precision, reported, not governed"
+ },
+ "runs": {
+  "llama.cpp": "llamacpp_logits in the pinned reference image, 512-row batches, flash attention on, with GGML_CUDA_MMQ_PREC=q8 (gate.sh reference depth q8act, LLMP_QG_REF_ENV), scored against the truth with the bounds above; F4's default dump (reference-depth.jsonl) scored the same way for the pair",
+  "native": "gate.sh native depth at chunks 512, 2,048 and 4,096 in each mode (one draw per chunk and mode; G1 measured the score's chunk-to-chunk spread at about 0.37 between native dumps, so differences below 0.05 in mean |dNLL| are not signal)",
+  "llama.cpp gate": "F4's bounds-short.json (d101dcb8...) and bounds-depth.json (39d88bce...) against F4's reference dumps, short at 4,096 rows and depth at 512 and 4,096 rows, mode q8; informational: the same depth dumps against the q8act dump"
+ },
+ "adoption": {
+  "default": "Rule 11 makes the non-lossy precision the default unless the measured cost of FP4 activations lies within the truth's own variance. Q8_1 becomes the default for FP4 weights' targets if (a) the q8 mode's mean |dNLL| against the truth is not worse than the fp4 mode's by more than 0.05 at any of the three chunks, and (b) the llama.cpp gate passes in mode q8 (short and depth, F4 bounds). A truth-gate failure in mode q8 is recorded as a failure, not hidden; it does not keep the lossy default",
+  "speed": "gate.sh speed native (8K and 32K prefill and decode, 3 repeats, medians, chunk 4,096) and gate.sh batch native --cells 1,4, each mode, same binary. If q8 mode's prefill at 8K or 32K is more than 10% below the fp4 mode's, or C1/C4 decode more than 10% below, adoption stops and the orchestrator is told before anything is adopted (the owner decides that trade)",
+  "drafters": "drafter stages keep FP4 activations (verification decides every token, so their numerics change only acceptance and speed, as for Qwen3.8's speculative W4A4 grouped GEMM); not gated here",
+  "nvfp4": "no served NVFP4 checkpoint takes GGML's MMQ (model-support.md: GGML NVFP4, none); Qwen3.8 Flash Next NVFP4's plans are checked with --debug-plans for ggml.mul_mat*.mmq on NVFP4 weights; if none, no NVFP4 gate is owed"
+ }
+}

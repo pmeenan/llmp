@@ -164,7 +164,15 @@ struct ArtifactFacts {
   // Whether the target stage contains any routed MoE layer (gates bounded
   // policy rules when unpinned).
   bool has_moe = false;
+  // Whether the target's or the drafter's artifact holds FP4 (MXFP4 or
+  // NVFP4) weights (HoldsFp4Weights): fp4_activation_encoding's reach.
+  bool target_fp4_weights = false;
+  bool drafter_fp4_weights = false;
 };
+
+// Whether an artifact holds FP4 (MXFP4 or NVFP4) weights, by its tensors'
+// stored encodings.
+bool HoldsFp4Weights(const artifact::Artifact& artifact);
 
 struct ModelSettings;
 
@@ -284,6 +292,12 @@ struct ModelSettings {
   // Every LLM.
   Setting<std::string> kv_cache_encoding{"f16", SettingSource::kDerived,
                                          "dense-attention state default"};
+  // FP4 weights' tile products: Q8_1 activations, or the lossy FP4 (W4A4)
+  // opt-in (planner::ProductPolicy::fp4_activations, D-130).
+  // The value is the alias's choice ("q8_1" when unset); Fp4Activations
+  // says what each stage takes.
+  Setting<std::string> fp4_activation_encoding{"q8_1", SettingSource::kDerived,
+                                               "FP4 weights' activations at Q8_1"};
   Setting<std::uint32_t> context;
   Setting<bool> speculation;
   Setting<std::uint32_t> prefill_chunk;  // before the model caps it at its context
@@ -342,6 +356,17 @@ struct ModelSettings {
   // ignored overrides are logged on their own).
   std::string Summary() const;
 };
+
+// Whether a stage's products of FP4 weights take FP4 (W4A4) activations
+// (planner::ProductPolicy::fp4_activations, D-130), from the alias's
+// `choice` (ModelSettings::fp4_activation_encoding): an explicit "fp4"
+// sets it for every stage and an explicit "q8_1" for none; unset, only a
+// drafter stage keeps FP4 (its numerics change acceptance and speed, never
+// a token). Never set where it has no effect, so it leaves the plan and
+// contract identity alone: on a stage without FP4 weights, or a device
+// without FP4 tensor cores.
+bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
+                    bool fp4_device);
 
 // The settings of `entry`, whose artifacts say `facts`, with `calibration`
 // (null: none recorded); `plain` (the commands' --plain) turns speculation

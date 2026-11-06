@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "c0dbcfe270f98b1485e48e8f8a93faffbcaaac36cc768915627ebef89e1a188c",
-  "heads.1": "8dd8ffe74181208e434319e136c4f15edea9318557ba1000a41f024de0176573",
-  "history.0": "20bf492401552f2c270d8c72db6bce432508f9ee5be4afd8d908ae43bcbbbb3f",
-  "history.1": "fab3b5128b723aaa5342559e9b535748b06081e092721fb13a01a2e94a87fae1",
-  "logits.0": "163fe3b1deff7c47e54d42d5e2a0952e9fa6e8f4b596003697b1af755eec9e53",
-  "logits.1": "9156149b1b3e067f171dcd7e37825d1ee649a48d3e3065cfb4a2a0b43e61966c",
-  "state.0": "087b5a18e539710d49bda8653e794c8495e5c4cb90cc4088e2c8916ada66be4f:2567:35",
-  "state.1": "087b5a18e539710d49bda8653e794c8495e5c4cb90cc4088e2c8916ada66be4f:2567:35",
-  "state.2": "62041887f3c2b0bb78fbc377a7c3cb8ddcd70c4f2fba3a5ec7118070c8d9d055:2575:35",
-  "tokens.0": "223,22,16,23,16,20,16,19",
-  "tokens.1": "16,20,16,20,16,20,16,20"
+  "heads.0": "c0b0e34ec6637a99df558e276a6d957b3aad070d806ffac1c5135ec20c079dbc",
+  "heads.1": "c4c09a35a2cfe46b0a9b172f07e5114ba59154504b6419fd5b7b9e85946a88f1",
+  "history.0": "0c052c8ba3ae102fcd6eda266427439e9dcc9331a11efb57967b08e4ea00d860",
+  "history.1": "d34db659c8a2c5b4c12e0b43bd2d948904c2fdcdf49bc39b98c6a1b8ff748065",
+  "logits.0": "3ad4383c85efc8518123d48082403aa336b80d146dc2e78f168d7c112dcc22ad",
+  "logits.1": "36da553929f8c26ca5664defcb0b0b1432f3a47441203c55cd2cf3fe902b7379",
+  "state.0": "7c6b9d8dc575b29cc771924eedd4540cbc74f112ca2ece2dfaa7c3c86fbbe3cb:2567:35",
+  "state.1": "7c6b9d8dc575b29cc771924eedd4540cbc74f112ca2ece2dfaa7c3c86fbbe3cb:2567:35",
+  "state.2": "ef97fafd6dbc52f4e605203a5392570d348b33a5fcbd50dd2bc0207c3739e0f8:2575:35",
+  "tokens.0": "223,22,16,23,223,5528,470,201",
+  "tokens.1": "30,7562,65,31754,65,31754,65,31754"
  },
  "family": "dsv4_target",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G1c tree on main 84c6375e). The bits moved because cuBLAS computes F32 products in F32 instead of TF32 and F32 weights no longer take MMF's TF32 MMA (G1/G1b/G1c, RE-067; docs/experiments/m35-gpt-oss-120b/README.md section 4b). Quality: Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (near-tie rule re-gated to 1.93, prereg-g1c-dsv4-neartie.json; job g1c-jA2); the scored passage scores 2.78936 nats against 2.79371 on main 739c0530 (966 targets, job g1c-jC)."
+ "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G2c tree on main f7e3f5d4, runtime 1b07e5a9; job g2c-repin). The bits moved because FP4 weights' MMQ products default to Q8_1 activations (D-130, slice G2): DeepSeek V4's blk.26 and blk.42 ffn_down_exps are MXFP4, so prefill and verify steps of 9 rows or more pack them to Q8_1 instead of FP4; the DSpark drafter keeps FP4 by default. Quality: the scored passage improves, 2.78754 nats against 2.78936 with FP4 activations (966 targets, speed_gate quality, job g2c-measure2; prereg-g2c-dsv4.json), and Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (jobs g2c-dsv4 and g2c-final; docs/experiments/m35-g2-activation-precision/README.md)."
 }

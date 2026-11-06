@@ -31,6 +31,14 @@ plus checked standalone Gemma routing and scaled expert reduction from the
 unchanged pinned `topk-moe.cu` and `moe-weighted-reduction.cu` units. These
 units retain the original fast-math flags; the bounded Gemma26 serving recipe
 selects them through llmpalooza's graph plan. It does not compile all of GGML (the lock's `license.scope` lists the files).
+Patch 0001, among its adaptations, changes one precision choice under
+`GGML_LLMP`: MMQ's `ggml_cuda_mmq_get_prec_src1` packs the activations of
+MXFP4 and NVFP4 weights to FP4 (Blackwell's W4A4) only on an explicit
+`GGML_PREC_Q4` source request, and to Q8_1 otherwise, where upstream
+defaults to FP4 on Blackwell. Llmpalooza's lowering makes that request only
+where D-130 says: the per-alias `fp4_activation_encoding = "fp4"`, and
+drafter stages while the alias leaves it unset
+(docs/experiments/m35-g2-activation-precision/).
 Patch 0005 adds an IQ2 compact-pair kernel specialization for the measured
 GB10 shape; ordinary MMQ configurations remain unchanged.
 Patch 0009 extends the prepared ordinary MMVQ entry point with explicit

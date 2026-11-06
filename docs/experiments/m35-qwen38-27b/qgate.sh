@@ -12,7 +12,10 @@
 #   qgate.sh reference OUT PHASE [TAG DUMPER_ARGS...]
 #                                   llamacpp_logits in the pinned reference image (default
 #                                   512-row batches, flash attention on); with TAG, a variant
-#                                   (other dumper arguments) written to reference-PHASE-TAG.jsonl
+#                                   (other dumper arguments) written to reference-PHASE-TAG.jsonl;
+#                                   LLMP_QG_REF_ENV (space-separated NAME=VALUE) passes upstream
+#                                   environment settings into the container, e.g.
+#                                   GGML_CUDA_MMQ_PREC=q8 (G2: Q8_1 activations for FP4 weights)
 #   qgate.sh native    OUT PHASE [CHUNK]
 #                                   llmp-runtime (CHUNK-row prefill chunks, default 512, F16 K/V),
 #                                   the openai driver; another CHUNK writes native-PHASE-cCHUNK.jsonl
@@ -57,7 +60,9 @@ EOF
   reference)
     suffix="" dumper=(--n-batch 512 --n-ubatch 512 --flash-attn on)
     if [[ $# -gt 0 ]]; then suffix="-$1"; shift; dumper=("$@"); fi
-    sudo -n docker run --rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" \
+    ref_env=()
+    for setting in ${LLMP_QG_REF_ENV:-}; do ref_env+=(-e "$setting"); done
+    sudo -n docker run "${ref_env[@]}" --rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" \
       -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --network none --gpus all \
       -v "$out:/out" -v "$ref:/llmp:ro" -v "$models:/ckpt:ro" "$image_id" \
       python3 -I -B /llmp/logits.py llamacpp --binary /opt/llmp-reference/llamacpp_logits \

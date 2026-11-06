@@ -39,6 +39,7 @@
 #include "import/image_pipeline.h"
 #include "import/stage_recipe.h"
 #include "ir/graph.h"
+#include "planner/policy.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
 #include "spec/mappings/qwen_image.h"
@@ -445,6 +446,23 @@ TEST(ImageFamily, AMappingRefusesWhatItCannotSay) {
   auto no_policy = good;
   no_policy.serving = &kNoRule;
   EXPECT_FALSE(sp::ValidateImageMapping(no_policy));
+  // The lossy FP4 activations are an LLM alias's opt-in alone (D-130): a
+  // serving rule enabling them is refused, in canonical text (ToText's).
+  llmp::planner::Policy fp4;
+  fp4.products.fp4_activations = true;
+  const std::string fp4_text = llmp::planner::ToText(fp4);
+  const sp::PolicyRule fp4_rule{.text = fp4_text};
+  sp::ServingRecipe fp4_recipe = *good.serving;
+  fp4_recipe.serving_rule = &fp4_rule;
+  auto lossy = good;
+  lossy.serving = &fp4_recipe;
+  EXPECT_FALSE(sp::ValidateImageMapping(lossy));
+  const sp::PolicyRule plain_rule{.text = good.serving->serving_rule->text};
+  sp::ServingRecipe plain_recipe = *good.serving;
+  plain_recipe.serving_rule = &plain_rule;
+  auto plain = good;
+  plain.serving = &plain_recipe;
+  EXPECT_TRUE(sp::ValidateImageMapping(plain));
   auto unsupported_requirement = good;
   std::vector<sp::ImageRequirement> requirements(good.requirements.begin(),
                                                  good.requirements.end());

@@ -518,6 +518,15 @@ class Lowering {
   void Inside(ggml_tensor* t, TensorId root, std::uint64_t offset);
   ggml_tensor* SegmentPositions(const ir::Node& n, std::size_t i, NodeId id);
   void OwnersAlone(ggml_tensor* vecq) const;
+  // The alias's lossy FP4-activation mode (planner::ProductPolicy
+  // fp4_activations, D-130): an explicit Q4 source request on a product of
+  // FP4 weights, which GGML's tile kernel then packs to FP4 on Blackwell.
+  // Without it the request stays undefined and the patched GGML keeps Q8_1.
+  void RequestFp4Activations(ggml_tensor* product) const {
+    if (plan_.products.fp4_activations &&
+        (product->src[0]->type == GGML_TYPE_MXFP4 || product->src[0]->type == GGML_TYPE_NVFP4))
+      ggml_prec_set_src(product, GGML_PREC_Q4, 1);
+  }
 
   const LowerInput& in_;
   const planner::StepPlan& plan_;
@@ -1740,6 +1749,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       if (p.accumulate == ir::Accumulate::kF32) ggml_prec_set_acc(t, GGML_PREC_F32);
       if (p.hint == ir::ProductHint::kHadamard)
         ggml_mul_mat_set_hint(t, GGML_HINT_SRC0_IS_HADAMARD);
+      RequestFp4Activations(t);
       return t;
     }
     case Op::kMatMulId: {
@@ -1747,7 +1757,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       if (p.accumulate != ir::Accumulate::kDefault || p.hint != ir::ProductHint::kNone) {
         return Refused("an expert product with an accumulation or hint");
       }
-      return ggml_mul_mat_id(c_, s[0], s[1], s[2]);
+      ggml_tensor* t = ggml_mul_mat_id(c_, s[0], s[1], s[2]);
+      RequestFp4Activations(t);
+      return t;
     }
     case Op::kPrepare:
       if (out.format.encoding != Encoding::kQ8_1) return Refused("a preparation not into Q8_1");

@@ -1,0 +1,14 @@
+{
+ "format": "llmp-g2c-dsv4-prereg/1",
+ "name": "G2c: DeepSeek V4 Flash 0731 UD-Q2_K_XL (two MXFP4 ffn_down_exps, blk.26 and blk.42) and its DSpark drafter under D-130: Q8_1 default against the FP4 opt-in, and the drafter's FP4 against Q8_1",
+ "written": "2026-11-06, before any quality or speed run of the G2c tree. Disclosed beforehand: on the G2 tree (before G2c's edits) Dsv4EngineTargetGpu.PublishedGguf/PublishedDspark fail their frozen pins (every key moves; job g2c-dsv4) and Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes under its G1c near-tie rule (prereg-g1c-dsv4-neartie.json, unchanged).",
+ "arms": {
+  "D": "default (fp4_activation_encoding unset): target Q8_1, DSpark drafter FP4 (W4A4)",
+  "F": "fp4_activation_encoding = \"fp4\": every stage FP4, the pre-G2 arithmetic",
+  "Q": "fp4_activation_encoding = \"q8_1\": every stage Q8_1, the drafter included"
+ },
+ "truth": "the real text itself: speed_gate.py quality's fixed scored passage (corpus 1facc957, offset 100003, 4,000 characters), mean NLL in nats over its targets, lower is better; plus the FixedPrompt test against llama.cpp v0.6.0's teacher-forced rows under its registered bounds",
+ "re_pin_rule": "the moved dsv4_target and dsv4_dspark pins are re-recorded on the G2c tree only if (1) NLL(D) <= NLL(F) and (2) FixedPrompt passes on the final tree. Otherwise the pins are not re-recorded and the failure is reported.",
+ "speed": "coarse reading only (D-085), not a gate: tools/speed_gate.py run, family deepseek with wave_form = \"speculative\" (every wave draft-verify), one runtime process per arm and cell (C1 or C4), two blocks, each in order D F Q Q F D per cell. Reported per arm: C1 prefill tok/s (one ~7.5K-token prompt, chunk 4,096), C1 and C4 decode tok/s, wall tok/s, and acceptance (accepted/drafted from the runtime's 'serving final' report: the warm-up and the measured pass together). D vs F is the B1 speed cost; D vs Q is what the drafter's FP4 buys. A change past 10% is reported to the owner; nothing is adopted or refused on these numbers.",
+ "fixed_after": "This file is not edited after the governing job starts; that job prints its sha256 first."
+}

@@ -85,6 +85,10 @@ struct StepRule {
 // checks. The capability-safe, bit-identical schedule products are default-on
 // (disabled explicitly via `no_product <choice>`). D2R and multirow vector floats
 // remain default-off (opted into explicitly via `product <choice>`).
+// fp4_activations is the one lossy choice (AGENTS.md rule 11, D-130): FP4
+// weights' tile products may pack their activations to FP4 (W4A4) in place
+// of Q8_1. Only the alias setting `fp4_activation_encoding = "fp4"` sets it;
+// no mapping's default policy may.
 struct ProductPolicy {
   // Measured crossover, configurable per alias. Omitted from canonical text
   // at the canonical default.
@@ -96,6 +100,7 @@ struct ProductPolicy {
   bool pair_glu = true;
   bool pair_glu_q8 = true;
   bool vector_floats = false;
+  bool fp4_activations = false;
 
   bool operator==(const ProductPolicy&) const = default;
 };

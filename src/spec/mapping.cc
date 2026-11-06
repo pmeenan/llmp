@@ -2161,6 +2161,13 @@ Status ValidateMapping(const Mapping& m) {
     if (p.prefill_lookahead > 2) {
       return Refuse(where, "a policy planning more than two prompt chunks ahead");
     }
+    // FP4 activations trade quality for speed: only an alias's own
+    // fp4_activation_encoding setting enables them (AGENTS.md rule 11, D-130).
+    // Policy text is canonical (planner::ParsePolicy refuses any other), and
+    // canonical text opens with max_decode_rows, so the choice is a later line.
+    if (p.text.find("\nproduct fp4_activations\n") != std::string_view::npos) {
+      return Refuse(where, "a policy enabling the lossy FP4 activations");
+    }
   }
   if (m.slots.size() + m.tensors.size() + m.params.size() + m.folds.size() + m.reads.size() +
           m.policies.size() >

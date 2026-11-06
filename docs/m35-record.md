@@ -2341,3 +2341,76 @@ together with the runtime.
     - That job's Qwen3.8-27B/Muse `models` tests (4/4) are import tests.
       They are not kernel coverage: the kernel's model evidence is the
       Q-gates and the decision tests.
+
+## G2: FP4 weights' activations default to Q8_1 (2026-11-06, owner)
+
+FP4-weight MMQ products took FP4 activations by default (W4A4, copied
+from GGML's Blackwell default), a lossy trade that rule 11 makes a
+per-alias mode. The slice makes Q8_1 the default and adds
+`fp4_activation_encoding = "fp4"` as the opt-in (D-130, accepted).
+([report](experiments/m35-g2-activation-precision/README.md))
+
+- **First measurement** (main `a97baea8`, job `g2-all`, runtime
+  `7c086346…`). Q8_1 passed the own-weights exact-forward gate at 512,
+  2,048 and 4,096 rows (0.204, 0.224, 0.197 against 0.250), where FP4
+  failed (0.365, 0.378, 0.465). Prefill was 20.5% / 18.5% slower at
+  8K/32K, past the pre-registered 10% stop, so adoption stopped for the
+  owner.
+- **Owner decision (2026-11-06):** "On 8-bit activations, I agree. Turn it
+  on and follow up to regain speed." Follow-up G6 (plan.md) owns the
+  prefill speed.
+- **Final tree** (G2b: rebased onto main `f7e3f5d4`, past K1's patch 0014
+  and G1; relocked to patch 0001 `670778ca…`, 0004 `2cf03279…`, GGML tree
+  `c470ee85…`; runtime `5a087b9e…`; all jobs on `spark`).
+  - Quality at chunk 4,096 (`g2b-quality`): Q8_1 0.207 (hard 380,
+    +6.53% PPL), **pass**; FP4 0.388, FAIL. llama.cpp gate with Q8_1:
+    depth 0.522 ≤ 0.563, short 0.314 ≤ 0.450, both pass.
+  - Speed (`g2b-speed`, `g2b-batch3`): prefill 2,027.4 / 1,834.1 tok/s
+    against FP4's 2,513.3 / 2,235.5 at 8K/32K (−19.3% / −18.0%); decode
+    +0.2% / −0.9%; C1 −3.3% and C4 +1.1% (medians of four).
+  - K1's column-group rule sizes FP4-weight dense products as Q8_1 under
+    the default (`mmq_llmp_src1_bytes_per_128` follows `prec_src1`).
+  - `Qwen38MoeTest.ThePrefillPathMatchesMmqAndTheReference` failed in the
+    shared GPU set because its MMQ comparator of the W4A4 grouped GEMM had
+    moved to Q8_1. It now requests FP4 activations explicitly, so the
+    comparison is again between the same arithmetic. Bounds are unchanged,
+    and it passes (`g2b-batch3`).
+  - Tests (`g2b-tests`): G2's touched CPU tests 175/175; gpt-oss
+    `models`/`gpu` tests 11/11; the shared `-L gpu -LE 'models|timing'`
+    set 558/559, the one failure being the MoE test above, which then
+    passed 5/5 in `Qwen38MoeTest` (`g2b-batch3`).
+- **G2c (review fixes; runtime `1b07e5a9…` for the measurements, all jobs
+  on `spark`;
+  [report](experiments/m35-g2-activation-precision/README.md#deepseek-v4-and-dspark-g2c)).**
+  - DeepSeek V4 Flash 0731 changes too: its `blk.26`/`blk.42`
+    `ffn_down_exps` are MXFP4. On the G2 tree the `dsv4_target` and
+    `dsv4_dspark` pins moved on every key (`g2c-dsv4`). Re-gated on quality
+    under [prereg-g2c-dsv4.json](experiments/m35-g2-activation-precision/prereg-g2c-dsv4.json):
+    scored passage 2.78754 (Q8_1) against 2.78936 (FP4) nats over 966
+    targets, FixedPrompt passing against llama.cpp. Pins re-recorded
+    (`g2c-repin`).
+  - DeepSeek V4 speed against the FP4 opt-in (`g2c-measure2`,
+    `g2c-measure3`; four runs a cell): prefill 0.2% slower, C1 decode
+    0.9% slower, C4 speculative decode 5.1% faster.
+  - DSpark's FP4 against Q8_1: the same C1 acceptance (0.651); at C4,
+    0.622 against 0.617 and +1.9% decode.
+  - D-130's drafter clause is marked the orchestrator's call, pending owner
+    review.
+  - An explicit `"q8_1"` now puts the drafter on Q8_1 too
+    (`runtime::Fp4Activations`). The choice is a no-op on stages without
+    FP4 weights or devices without FP4 tensor cores. The settings report
+    names what the target and the drafter take.
+  - The first measurement found that the device fact was read from the
+    wrapper rather than the backend's owner, which turned every stage's
+    FP4 off. Fixed: `kernels::StepBackend::Device()`.
+  - Tests added or extended: Fp4Activations/report, mapping and image-rule
+    refusal, NVFP4 lowering, `StepBackend::Device()`.
+  - Other archived FP4 GGUFs are listed as changed and not re-gated.
+  - Checks on the final tree (`spark`):
+    - `g2c-final2`: DeepSeek V4/DSpark `models` 23/23; gpt-oss
+      `models`/`gpu` 14/14; `Qwen38MoeTest` 5/5 under `-V`, its NMSE
+      printed; the touched unit tests 323/323, ModelSettings, Mapping,
+      ImageFamily, PlannerPolicy, GgmlLower, GgmlExtValidate/Ops,
+      NodeConfig and ExecutionContract among them.
+    - `g2c-shared2`: the shared `-L gpu -LE 'models|timing'` set 559/559,
+      plus one disabled timing test not run.

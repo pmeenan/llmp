@@ -39,6 +39,82 @@ one Spark and on two.
 
 ---
 
+## D-130: FP4 weights' products take Q8_1 activations by default; FP4 activations are a per-alias opt-in (2026-11-06, status: the Q8_1 default accepted by the owner 2026-11-06; the drafter clause decided by the orchestrator, owner review pending; slice G2; applies AGENTS.md rule 11)
+
+**Decision.** Products of FP4 weights (MXFP4 and NVFP4 in GGML block
+layouts) that GGML's tile kernel runs pack their activations to Q8_1, as
+for every other block-quantized weight. Packing them to FP4, which uses
+Blackwell's native W4A4 instructions, is a lossy mode that an alias selects
+with `[models.NAME] fp4_activation_encoding = "fp4"`. It is off by
+default, never calibrated, and no mapping may set it. It reaches the plan
+as the policy's `product fp4_activations`, and the lowering then puts an
+explicit `GGML_PREC_Q4` source request on those products. Under
+`GGML_LLMP`, patch 0001 makes GGML's `ggml_cuda_mmq_get_prec_src1` take
+FP4 only on that explicit request. An undefined request keeps Q8_1. The
+choice is set only where it acts (a stage with FP4 weights on a device with
+FP4 tensor cores), so elsewhere it is a no-op that leaves plan identity
+alone, and the settings report says so.
+
+**Drafter clause (the orchestrator's call, pending owner review; the owner's
+decision quoted below covers only the Q8_1 default).** While the alias
+leaves the key unset, drafter stages keep FP4 packing: verification decides
+every token, so a drafter's numerics change only acceptance and speed. An
+explicit `"q8_1"` turns it off for the drafter too, so the alias's setting
+governs every stage. The precedent, Qwen3.8's MTP block on the W4A4
+grouped GEMM (engine-components.md), measured a different kernel on a
+different model. For DSpark on MMQ, G2c measured the drafter's FP4 against
+Q8_1 with the target on Q8_1 (DeepSeek V4 0731, speculative waves, four
+runs a cell; [m35-g2](experiments/m35-g2-activation-precision/README.md#deepseek-v4-and-dspark-g2c)):
+the same acceptance at C1 (0.651) and decode within noise (−0.9%); at C4
+acceptance 0.622 against 0.617 and decode 66.80 against 65.58 tok/s
+(+1.9%). The quality run's two greedy replies were bit-equal. The
+exception buys about 2% of C4 decode.
+
+**Why.** Upstream's default on Blackwell is FP4 activations
+(`mmq.cu:193-207` at the v0.6.0 pin), and llmpalooza had copied it. For a
+weight-only FP4 checkpoint such as gpt-oss's MXFP4, whose reference
+activations are BF16, that rounding is a quality-for-speed trade. It was
+on by default and recorded nowhere. Rule 11 says such a trade is a
+per-alias mode, off by default.
+
+Models whose behaviour changes: gpt-oss-120b GGUF (MXFP4 experts) and
+DeepSeek V4 Flash 0731 UD-Q2_K_XL, whose `blk.26` and `blk.42`
+`ffn_down_exps` are MXFP4 (prefill, and DSpark verify steps of 9 rows or
+more). For DeepSeek V4 the scored passage improves with Q8_1 (2.78754
+against 2.78936 nats over 966 targets), the FixedPrompt test against
+llama.cpp passes, and its moved frozen pins were re-recorded on that
+evidence. Prefill changes by 0.2% (two layers of 43) and C4 speculative
+decode is 5.1% faster than with FP4 activations
+([G2c](experiments/m35-g2-activation-precision/README.md#deepseek-v4-and-dspark-g2c)).
+
+Measured on gpt-oss-120b GGUF against the GGUF-weights exact forward
+([m35-g2](experiments/m35-g2-activation-precision/README.md); final tree,
+main `f7e3f5d4` with G1's F32 products):
+- **Quality.** At the production chunk of 4,096, native's mean |ΔNLL| is
+  0.388 with FP4 activations, failing the 0.250 bound, and 0.207 with
+  Q8_1, passing. G2's first measurement (TF32 router) gave 0.365–0.465
+  against 0.197–0.224 at 512–4,096 rows. llama.cpp scores 0.483 with FP4
+  and 0.350 with Q8_1.
+- **Speed.** Prefill is 19.3% slower at 8K and 18.0% slower at 32K.
+  Decode changes by 1% or less, since the vector kernels already pack
+  Q8_1. Prefill is still 43–44% faster than llama.cpp's FP4 default.
+
+**Owner decision (2026-11-06):** the prefill loss was past the
+pre-registered 10% stop, so the trade went to the owner, who decided
+verbatim: "On 8-bit activations, I agree. Turn it on and follow up to
+regain speed." Q8_1 is the default; the prefill speed is owed to follow-up
+G6 (plan.md, M3.5).
+
+Checkpoint-declared W4A4 is the checkpoint's own arithmetic and is
+unaffected: ModelOpt NVFP4 with `input_scale` runs on the W4A4 grouped
+GEMM (Qwen3.8 Flash Next). So are llmpalooza's own FP4 kernels, and so are
+the vector kernels, which always pack Q8_1.
+
+**Reopen if.** A measured FP4-activation cost lies within the truth's own
+variance for a model, or the owner accepts the speed for the quality.
+
+---
+
 ## D-129: A vision LLM is one served model: `encoder` beside `drafter` (2026-11-04, status: decided by the orchestrator for slice P3a, owner review pending; extends D-089 and D-107)
 
 **Decision.** A `[models.<name>]` entry with an `artifact` may name its

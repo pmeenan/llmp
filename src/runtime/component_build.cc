@@ -29,6 +29,7 @@
 #include "engine/expert_slab.h"
 #include "engine/paged_weights.h"
 #include "engine/ple_rows.h"
+#include "execution/registry.h"
 #include "format/tensor_format.h"
 #include "ir/infer.h"
 #include "planner/construction.h"
@@ -309,7 +310,8 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     bool forced, bool speculate, const spec::Mapping* drafter_mapping,
     const base::Sha256Digest& bound, std::uint32_t slots, std::uint32_t context,
     const std::shared_ptr<const engine::NumericalDomain>& execution_domain,
-    const ja::Artifact& artifact, const ja::Artifact* drafter) {
+    const ja::Artifact& artifact, const ja::Artifact* drafter,
+    const Setting<std::string>& fp4_activation_encoding) {
   // The target's policy: a harness's matched recipe or the rule admission
   // chose (AdmittedPolicy); where it chose none
   // (an approval's kNone, or no rule holds), the engine's default. Its
@@ -346,6 +348,7 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     drafter_policy->products = own->products;
   }
   const auto backend = hold.backend->Backend();
+  const bool fp4_device = (backend.Device().features & execution::kFp4Mma) != 0;
   std::vector<std::unique_ptr<engine::ComponentStepSource>> sources;
   for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
     auto stage_policy = stage == 0       ? std::optional(target_policy)
@@ -366,6 +369,14 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     }
     const auto artifact_index = hold.spec.stages[stage].artifact;
     const auto& admitted_artifact = artifact_index == 0 ? artifact : *drafter;
+    // FP4 weights' activations (D-130, Fp4Activations): Q8_1 unless the
+    // alias opts into the lossy FP4 packing; no mapping sets it. Unset, a
+    // drafter stage keeps FP4 packing: verification decides every token, so
+    // its numerics change only acceptance and speed.
+    if (Fp4Activations(fp4_activation_encoding,
+                       hold.spec.stages[stage].role == spec::StageRole::kDrafter,
+                       HoldsFp4Weights(admitted_artifact), fp4_device))
+      stage_policy->products.fp4_activations = true;
     auto numerical = AdmittedNumerics(hold.spec, hold.sources.at(artifact_index),
                                       admitted_artifact.sources(), hold.numerical_semantics[stage],
                                       {.context = context, .slots = slots}, stage, backend);
@@ -1121,9 +1132,10 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         return Error(declared.error());
     }
 
-    auto sealed = SealComponentSources(*hold, options, composition, forced, speculate,
-                                       drafter_mapping, *bound, slots, context, execution_domain,
-                                       *artifact, drafter ? &*drafter : nullptr);
+    auto sealed =
+        SealComponentSources(*hold, options, composition, forced, speculate, drafter_mapping,
+                             *bound, slots, context, execution_domain, *artifact,
+                             drafter ? &*drafter : nullptr, settings.fp4_activation_encoding);
     if (!sealed) return Error(sealed.error());
     auto step_source = std::move(*sealed);
     const auto choice_vocabulary = hold->choice_vocabulary;

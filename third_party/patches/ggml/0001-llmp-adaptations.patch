@@ -1,7 +1,9 @@
 Llmpalooza adaptations of the v0.6.0 GGML sources, active under GGML_LLMP.
 Preserve the no-CUB closure, recorded error returns, build-fixed PDL, selected
 MMQ instances, native null-buffer guards and no debugger process. Latest MMQ
-precision environment overrides are disabled only for native dispatch.
+precision environment overrides are disabled only for native dispatch, and
+native dispatch packs FP4 weights' activations to FP4 only on an explicit Q4
+request (an undefined request keeps Q8_1; D-130).
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 --- a/ggml/src/ggml-cuda/common.cuh
@@ -221,7 +223,25 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
  }
  
  // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-@@ -157,7 +232,13 @@
+@@ -126,9 +201,17 @@
+     // Q4 only for the FP4 types on Blackwell
+     GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
+     const bool can_use_q4 = (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
++#if defined(GGML_LLMP)
++    // Native dispatch owns precision: FP4 activations are a lossy opt-in, taken
++    // only on an explicit Q4 request; an undefined request keeps Q8_1.
++    if (prec != GGML_PREC_Q4 || !can_use_q4) {
++        return GGML_PREC_Q8;
++    }
++#else
+     if (prec == GGML_PREC_Q8 || !can_use_q4) {
+         return GGML_PREC_Q8;
+     }
++#endif
+     return GGML_PREC_Q4;
+ }
+ 
+@@ -157,7 +240,13 @@
      float       *  dst_d = (float       *)  dst->data;
  
      // If src0 is a temporary compute buffer, clear any potential padding.
@@ -235,7 +255,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
          const size_t size_data  = ggml_nbytes(src0);
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
-@@ -323,33 +404,77 @@
+@@ -323,33 +412,77 @@
      bool mmq_supported;
  
      switch (type) {

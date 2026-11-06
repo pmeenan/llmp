@@ -397,7 +397,19 @@ positive when K1 is slower.
   Blackwell's native FP4 path, whose FP4 activations take half the bytes,
   so the sweep test fires there at twice the width. Whole-model coverage
   is DeepSeek's and Qwen3.8 Flash Next GGUF's mixes (speed gate) and
-  gpt-oss's MXFP4 dense products (neutral, first rule).
+  gpt-oss's MXFP4 dense products (neutral, first rule, measured with FP4
+  activations).
+- **FP4 weights now default to Q8_1 activations (G2, D-130, owner
+  2026-11-06).** `mmq_llmp_src1_bytes_per_128` reads the launch's
+  `prec_src1`, which the patched `ggml_cuda_mmq_get_prec_src1` resolves to
+  Q8 unless the product carries an explicit Q4 request
+  (`fp4_activation_encoding = "fp4"`). So MXFP4 and NVFP4 dense products
+  are sized as Q8_1 (144 bytes per 128 values) by default and group at the
+  same width as the other types; only the opt-in keeps the FP4 sizing
+  (72 bytes per 128) and the FP4 edge above. The grouping of FP4 weights
+  under Q8_1 activations was not measured on its own; gpt-oss's speed
+  under the new default is in
+  [G2's report](../m35-g2-activation-precision/README.md).
 - Expert and batched products keep upstream's order. They were not
   measured with groups.
 - At 2,048 rows and below a GB10 keeps upstream's order, so the small

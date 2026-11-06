@@ -761,6 +761,25 @@ TEST(MappingTest, InvalidMappingsAreRefused) {
     m.policies = rules;
     EXPECT_FALSE(ValidateMapping(m).has_value()) << policy;
   }
+  // The lossy FP4 activations are the alias's opt-in alone (D-130): a
+  // mapping's policy enabling them is refused, in the canonical text
+  // planner::ToText writes (planner_test's ProductChoices pins it), also
+  // past other choices; a disabled default-on choice is not.
+  for (const std::string_view policy :
+       {std::string_view("max_decode_rows 16\nproduct fp4_activations\n"),
+        std::string_view("max_decode_rows 16\nproduct d2r_experts\nproduct fp4_activations\n"
+                         "no_product pair_glu\n")}) {
+    Mapping m = good;
+    const std::array rules{PolicyRule{.text = policy}};
+    m.policies = rules;
+    EXPECT_FALSE(ValidateMapping(m).has_value()) << policy;
+  }
+  {
+    Mapping m = good;
+    const std::array rules{PolicyRule{.text = "max_decode_rows 16\nproduct d2r_experts\n"}};
+    m.policies = rules;
+    EXPECT_TRUE(ValidateMapping(m).has_value());
+  }
   const auto with_tensor = [&](TensorRule rule) {
     std::vector<TensorRule> rules(good.tensors.begin(), good.tensors.end());
     rules.push_back(rule);

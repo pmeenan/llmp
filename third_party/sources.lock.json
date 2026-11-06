@@ -133,7 +133,7 @@
       "patches": [
         {
           "path": "patches/ggml/0001-llmp-adaptations.patch",
-          "sha256": "1373ff2f52a8d4822cee9b46ed07f2f12ac876abb2b731bf1907b761f11ea3ca"
+          "sha256": "670778ca3b2c4eaf47c94cc9c64e79b59f1cfdfacac8cb24d263247a11818f16"
         },
         {
           "path": "patches/ggml/0002-llmp-build.patch",
@@ -145,7 +145,7 @@
         },
         {
           "path": "patches/ggml/0004-llmp-compact-expert-tiles.patch",
-          "sha256": "ce8bf673661e5d4cad38901d96c46cd15c0b3c8b8d7a473b2df461e929fb8ad2"
+          "sha256": "2cf0327959bc50f2119625b7c16281a26781a7c4facdc790800d77ab411ff46f"
         },
         {
           "path": "patches/ggml/0005-llmp-iq2-compact-pair-occ2.patch",
@@ -188,7 +188,7 @@
           "sha256": "6530170c8419b26a3e6115c2a76cfeb285b1d4ffc1c61c4724122b1e59cef95a"
         }
       ],
-      "tree_sha256": "fd7542239a545efa679ff43dbfeceac0b2e043ba233d6c7c59e551d11b0906c0",
+      "tree_sha256": "c470ee85f6062d83b95375b1a38a6e85afb4341a84818cea51be1e3f3f2a194b",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

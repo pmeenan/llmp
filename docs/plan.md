@@ -2195,10 +2195,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         FP4 activations). The cost elsewhere is DeepSeek V4 prefill 2.0–2.5%
         and Qwen3.8 GGUF prefill 3.5–4.2% slower, accepted by the
         orchestrator (2026-11-06). Follow-up G5 owns recovering it, and the
-        moved frozen pins were re-qualified on quality against truth. The
-        GGUF **fails its own-weights truth gate** (exact forward on the GGUF's weights: 0.353–0.395 against 0.250 at
-        chunks 128–4,096; llama.cpp 0.483). That failure is recorded, and
-        slice G2 (activation precision) is investigating it. The same
+        moved frozen pins were re-qualified on quality against truth. With
+        FP4 activations the GGUF failed its own-weights truth gate (exact
+        forward on the GGUF's weights: 0.353–0.395 against 0.250 at chunks
+        128–4,096; llama.cpp 0.483). Slice G2 made Q8_1 activations the
+        default for FP4 weights' MMQ products, with FP4 a per-alias opt-in
+        (owner, 2026-11-06; D-130): the GGUF **passes** that gate at chunk
+        4,096 (0.207; FP4 0.388) and the llama.cpp depth gate (0.522), at
+        19.3% / 18.0% of prefill at 8K/32K (2,027 / 1,834 tok/s, still
+        +43–44% against llama.cpp;
+        [report](experiments/m35-g2-activation-precision/README.md)).
+        Follow-up G6 owns that speed. DeepSeek V4 Flash 0731 (two MXFP4
+        expert-down layers) changed too and was re-gated on quality in G2c
+        (scored passage 2.78754 against 2.78936 nats; pins re-recorded;
+        C4 speculative decode 5.1% faster, prefill 0.2% slower); D-130's drafter
+        clause awaits owner review. The same
         weights (safetensors) pass the gate against an exact FP32 forward
         through transformers' modules (`tools/reference/gpt_oss_forward.py`),
         where vLLM is the outlier (−4.4% to −4.8%). Speed at 8K/32K, 131K
@@ -2206,8 +2217,26 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         C8, the swap and the harmony template pass. **Failures recorded:**
         C12 decode −11.5% (median of five) and its greedy rule, accepted by
         the orchestrator (2026-11-04); the safetensors artifact's speed
-        against vLLM (owed to the carried-perf slice). Open until the
-        orchestrator's review lands it.
+        against vLLM (owed to the carried-perf slice). The 131K, C2–C12
+        and swap results were measured with FP4 activations, before G2.
+        Open until the orchestrator's review lands it.
+      - [ ] **G6 Recover Q8_1-activation prefill speed for FP4-weight MMQ**
+        (follow-up to G2, owner, 2026-11-06: "Turn it on and follow up to
+        regain speed"). Q8_1 activations cost gpt-oss-120b GGUF 19.3% /
+        18.0% of prefill at 8K/32K against FP4 activations: twice the
+        activation bytes and the Q8 MMA path instead of Blackwell's FP4
+        MMA. Done when Q8_1-activation prefill is within 10% of the
+        FP4-activation rate at 8K and 32K with the own-weights truth gate
+        still passing, generalized across MXFP4 and NVFP4 MMQ products
+        ([candidates](experiments/m35-g2-activation-precision/README.md#follow-up-g6)).
+        Also re-measure, under Q8_1, the crossovers chosen while FP4-weight
+        MMQ ran W4A4: the vector-to-tile row boundary for MXFP4/NVFP4
+        products (the vector kernels up to eight rows, and MXFP4's
+        `llmp.vecq` rank, `kernels/ggml/measured_ranks.h`), which sends
+        DSpark's verify steps of 9 rows or more to MMQ; any mapping
+        `vector_rows`/`max_decode_rows` applied to FP4 weights; gpt-oss's
+        production prefill chunk of 4,096 (picked under FP4); and K1's
+        column-group threshold, never measured for MXFP4/NVFP4.
       - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
         in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
         its mapping policy), with an unweighted embedding-row norm, the

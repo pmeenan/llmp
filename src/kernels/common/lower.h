@@ -129,6 +129,9 @@ struct StepBackend {
   std::shared_ptr<const ConstructionFunder> construction_funder{};
   // Owned tables carry their actual payer; wrapper fields cannot replace it.
   std::shared_ptr<const ConstructionFunder> ConstructionFunding() const;
+  // The device's facts: the owner's table's for a declared backend, whose
+  // own `device` field is left empty.
+  const planner::DeviceFacts& Device() const;
 };
 
 // Immutable effective backend/configuration. The real kernel backend creates
@@ -166,6 +169,10 @@ class BackendOwner {
 
 inline std::shared_ptr<const ConstructionFunder> StepBackend::ConstructionFunding() const {
   return owner ? owner->backend().construction_funder : construction_funder;
+}
+
+inline const planner::DeviceFacts& StepBackend::Device() const {
+  return owner ? owner->backend().device : device;
 }
 
 }  // namespace llmp::kernels

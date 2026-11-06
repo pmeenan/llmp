@@ -9,7 +9,8 @@
 //   within upstream's own bounds for the operation (test-backend-ops.cpp at
 //   llama.cpp b29c606e2: 1e-7 by default, 5e-4 for quantized products and
 //   flash attention, 2e-2 for MXFP4 products whose activations the GB10
-//   quantizes to FP4, 1e-6 for the lightning indexer), where upstream judges
+//   quantizes to FP4 on the lossy opt-in (D-130), 1e-6 for the lightning
+//   indexer), where upstream judges
 //   against GGML's CPU backend; copies, gathers, fills and index results
 //   exactly;
 // - quantized weights are quantized on the host by GGML's own quantizers
@@ -1020,12 +1021,23 @@ Quantized Quantize(ggml_type type, std::int64_t k, std::int64_t rows, std::uint6
 }
 
 // The quantized products' bound on this device: MXFP4's tile kernel on a
-// Blackwell GPU quantizes the activations to FP4 (test-backend-ops.cpp:
-// 4850-4855).
-double QuantizedBound(ggml_type type, QuantMulMatPath path, int cc) {
-  return type == GGML_TYPE_MXFP4 && path == QuantMulMatPath::kTile && cc >= 1200
+// Blackwell GPU quantizes the activations to FP4 on an explicit Q4 request,
+// the lossy per-alias mode (D-130; test-backend-ops.cpp:4850-4855, where
+// upstream's default takes it). Undefined requests keep Q8_1 activations.
+double QuantizedBound(ggml_type type, QuantMulMatPath path, int cc,
+                      ggml_prec precision = GGML_PREC_UNDEFINED) {
+  return type == GGML_TYPE_MXFP4 && path == QuantMulMatPath::kTile && cc >= 1200 &&
+                 precision == GGML_PREC_Q4
              ? kFp4ActivationNmse
              : kMulMatNmse;
+}
+
+// The source precisions a product test runs: FP4 weights take both the
+// Q8_1 default and the FP4 opt-in.
+std::vector<ggml_prec> SourcePrecisions(ggml_type type) {
+  if (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4)
+    return {GGML_PREC_UNDEFINED, GGML_PREC_Q4};
+  return {GGML_PREC_UNDEFINED};
 }
 
 TEST_F(GgmlExtOpsTest, ProductPlansRefuseCombinedWeightBlockOffsets) {
@@ -1127,35 +1139,45 @@ TEST_F(GgmlExtOpsTest, QuantizedProductsMatchTheReferenceAsUpstreamRoutesThem) {
     const std::string type = ggml_type_name(test.type);
     const Quantized weights = Quantize(test.type, test.k, kRowsOut, 11);
     for (const std::int64_t columns : {1, 2, 4, 16, 48}) {
-      ggml_tensor* w = Place(ggml_new_tensor_2d(c(), test.type, test.k, kRowsOut), weights.bytes);
-      kg::MarkRowPaddingReadable(w);
-      const std::vector<float> x = Normal(12, static_cast<std::size_t>(test.k * columns));
-      ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, test.k, columns), x);
-      ggml_tensor* product = Place(ggml_mul_mat(c(), w, input));
-      const std::string what = type + " x " + std::to_string(columns);
-      auto path = kg::SelectMulMatQ(launch(), product);
-      ASSERT_TRUE(path.has_value()) << what << ": " << path.error().detail;
-      // Upstream's routing on a GB10: the vector kernel up to 8 columns.
-      EXPECT_EQ(*path, columns <= 8 ? QuantMulMatPath::kVector : QuantMulMatPath::kTile) << what;
-      if (*path == QuantMulMatPath::kVector) {
-        Launched(kg::MulMatVecQ(launch(), product), what);
-        EXPECT_EQ(FailedCode(kg::MulMatQ(launch(), product)), KernelError::kRejected) << what;
-      } else {
-        Launched(kg::MulMatQ(launch(), product), what);
-        EXPECT_EQ(FailedCode(kg::MulMatVecQ(launch(), product)), KernelError::kRejected) << what;
-      }
-      std::vector<double> want(static_cast<std::size_t>(kRowsOut * columns));
-      for (std::int64_t j = 0; j < columns; ++j) {
-        for (std::int64_t r = 0; r < kRowsOut; ++r) {
-          double sum = 0.0;
-          for (std::int64_t i = 0; i < test.k; ++i) {
-            sum += weights.values[static_cast<std::size_t>((r * test.k) + i)] *
-                   x[static_cast<std::size_t>((j * test.k) + i)];
-          }
-          want[static_cast<std::size_t>((j * kRowsOut) + r)] = sum;
+      std::vector<std::vector<float>> tiles;
+      for (const ggml_prec precision : SourcePrecisions(test.type)) {
+        ggml_tensor* w = Place(ggml_new_tensor_2d(c(), test.type, test.k, kRowsOut), weights.bytes);
+        kg::MarkRowPaddingReadable(w);
+        const std::vector<float> x = Normal(12, static_cast<std::size_t>(test.k * columns));
+        ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, test.k, columns), x);
+        ggml_tensor* product = Place(ggml_mul_mat(c(), w, input));
+        ASSERT_TRUE(ggml_prec_set_src(product, precision, 1));
+        const std::string what = type + " x " + std::to_string(columns) +
+                                 (precision == GGML_PREC_Q4 ? " (FP4 activations)" : "");
+        auto path = kg::SelectMulMatQ(launch(), product);
+        ASSERT_TRUE(path.has_value()) << what << ": " << path.error().detail;
+        // Upstream's routing on a GB10: the vector kernel up to 8 columns.
+        EXPECT_EQ(*path, columns <= 8 ? QuantMulMatPath::kVector : QuantMulMatPath::kTile) << what;
+        if (*path == QuantMulMatPath::kVector) {
+          Launched(kg::MulMatVecQ(launch(), product), what);
+          EXPECT_EQ(FailedCode(kg::MulMatQ(launch(), product)), KernelError::kRejected) << what;
+        } else {
+          Launched(kg::MulMatQ(launch(), product), what);
+          EXPECT_EQ(FailedCode(kg::MulMatVecQ(launch(), product)), KernelError::kRejected) << what;
         }
+        std::vector<double> want(static_cast<std::size_t>(kRowsOut * columns));
+        for (std::int64_t j = 0; j < columns; ++j) {
+          for (std::int64_t r = 0; r < kRowsOut; ++r) {
+            double sum = 0.0;
+            for (std::int64_t i = 0; i < test.k; ++i) {
+              sum += weights.values[static_cast<std::size_t>((r * test.k) + i)] *
+                     x[static_cast<std::size_t>((j * test.k) + i)];
+            }
+            want[static_cast<std::size_t>((j * kRowsOut) + r)] = sum;
+          }
+        }
+        const auto got = Download(product);
+        ExpectNmse(got, want, QuantizedBound(test.type, *path, cc, precision), what);
+        if (*path == QuantMulMatPath::kTile) tiles.push_back(got);
       }
-      ExpectNmse(Download(product), want, QuantizedBound(test.type, *path, cc), what);
+      // On Blackwell the FP4 opt-in takes the native W4A4 kernel, which
+      // rounds differently from the Q8_1 default.
+      if (tiles.size() == 2 && cc >= 1200) EXPECT_NE(tiles[0], tiles[1]) << type;
     }
   }
 }
@@ -1593,49 +1615,54 @@ TEST_F(GgmlExtOpsTest, ExpertProductsMatchTheReferenceAsUpstreamRoutesThem) {
   for (const Case& test : cases) {
     const Quantized weights = Quantize(test.type, test.k, kOut * kExperts, 21);
     for (const std::int64_t tokens : {1, 3, 40}) {
-      const std::string what = std::string(ggml_type_name(test.type)) + " experts x " +
-                               std::to_string(tokens) + (test.broadcast ? " (broadcast)" : "");
-      ggml_tensor* w =
-          Place(ggml_new_tensor_3d(c(), test.type, test.k, kOut, kExperts), weights.bytes);
-      kg::MarkRowPaddingReadable(w);
-      const std::int64_t rows_in = test.broadcast ? 1 : kUsed;
-      const std::vector<float> x = Normal(22, static_cast<std::size_t>(test.k * rows_in * tokens));
-      ggml_tensor* input =
-          Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, test.k, rows_in, tokens), x);
-      // Distinct experts per token, as routing selects them.
-      std::mt19937 random(static_cast<unsigned>(23 + tokens));
-      std::vector<std::int32_t> ids;
-      for (std::int64_t t = 0; t < tokens; ++t) {
-        std::vector<std::int32_t> experts(kExperts);
-        std::ranges::iota(experts, 0);
-        std::shuffle(experts.begin(), experts.end(), random);
-        ids.insert(ids.end(), experts.begin(), experts.begin() + kUsed);
-      }
-      ggml_tensor* id_tensor = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), ids);
-      ggml_tensor* product = Place(ggml_mul_mat_id(c(), w, input, id_tensor));
-      auto path = kg::SelectMulMatQ(launch(), product);
-      ASSERT_TRUE(path.has_value()) << what << ": " << path.error().detail;
-      EXPECT_EQ(*path, tokens <= 8 ? QuantMulMatPath::kVector : QuantMulMatPath::kTile) << what;
-      Launched(*path == QuantMulMatPath::kVector ? kg::MulMatVecQ(launch(), product)
-                                                 : kg::MulMatQ(launch(), product),
-               what);
-      std::vector<double> want(static_cast<std::size_t>(kOut * kUsed * tokens));
-      for (std::int64_t t = 0; t < tokens; ++t) {
-        for (std::int64_t s = 0; s < kUsed; ++s) {
-          const std::int64_t expert = ids[static_cast<std::size_t>((t * kUsed) + s)];
-          const std::int64_t row_in = test.broadcast ? 0 : s;
-          for (std::int64_t r = 0; r < kOut; ++r) {
-            double sum = 0.0;
-            for (std::int64_t i = 0; i < test.k; ++i) {
-              const auto wi = static_cast<std::size_t>((((expert * kOut) + r) * test.k) + i);
-              const auto xi = static_cast<std::size_t>((((t * rows_in) + row_in) * test.k) + i);
-              sum += weights.values[wi] * x[xi];
+      for (const ggml_prec precision : SourcePrecisions(test.type)) {
+        const std::string what = std::string(ggml_type_name(test.type)) + " experts x " +
+                                 std::to_string(tokens) + (test.broadcast ? " (broadcast)" : "") +
+                                 (precision == GGML_PREC_Q4 ? " (FP4 activations)" : "");
+        ggml_tensor* w =
+            Place(ggml_new_tensor_3d(c(), test.type, test.k, kOut, kExperts), weights.bytes);
+        kg::MarkRowPaddingReadable(w);
+        const std::int64_t rows_in = test.broadcast ? 1 : kUsed;
+        const std::vector<float> x =
+            Normal(22, static_cast<std::size_t>(test.k * rows_in * tokens));
+        ggml_tensor* input =
+            Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, test.k, rows_in, tokens), x);
+        // Distinct experts per token, as routing selects them.
+        std::mt19937 random(static_cast<unsigned>(23 + tokens));
+        std::vector<std::int32_t> ids;
+        for (std::int64_t t = 0; t < tokens; ++t) {
+          std::vector<std::int32_t> experts(kExperts);
+          std::ranges::iota(experts, 0);
+          std::shuffle(experts.begin(), experts.end(), random);
+          ids.insert(ids.end(), experts.begin(), experts.begin() + kUsed);
+        }
+        ggml_tensor* id_tensor = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, tokens), ids);
+        ggml_tensor* product = Place(ggml_mul_mat_id(c(), w, input, id_tensor));
+        ASSERT_TRUE(ggml_prec_set_src(product, precision, 1));
+        auto path = kg::SelectMulMatQ(launch(), product);
+        ASSERT_TRUE(path.has_value()) << what << ": " << path.error().detail;
+        EXPECT_EQ(*path, tokens <= 8 ? QuantMulMatPath::kVector : QuantMulMatPath::kTile) << what;
+        Launched(*path == QuantMulMatPath::kVector ? kg::MulMatVecQ(launch(), product)
+                                                   : kg::MulMatQ(launch(), product),
+                 what);
+        std::vector<double> want(static_cast<std::size_t>(kOut * kUsed * tokens));
+        for (std::int64_t t = 0; t < tokens; ++t) {
+          for (std::int64_t s = 0; s < kUsed; ++s) {
+            const std::int64_t expert = ids[static_cast<std::size_t>((t * kUsed) + s)];
+            const std::int64_t row_in = test.broadcast ? 0 : s;
+            for (std::int64_t r = 0; r < kOut; ++r) {
+              double sum = 0.0;
+              for (std::int64_t i = 0; i < test.k; ++i) {
+                const auto wi = static_cast<std::size_t>((((expert * kOut) + r) * test.k) + i);
+                const auto xi = static_cast<std::size_t>((((t * rows_in) + row_in) * test.k) + i);
+                sum += weights.values[wi] * x[xi];
+              }
+              want[static_cast<std::size_t>((((t * kUsed) + s) * kOut) + r)] = sum;
             }
-            want[static_cast<std::size_t>((((t * kUsed) + s) * kOut) + r)] = sum;
           }
         }
+        ExpectNmse(Download(product), want, QuantizedBound(test.type, *path, cc, precision), what);
       }
-      ExpectNmse(Download(product), want, QuantizedBound(test.type, *path, cc), what);
     }
   }
 }
@@ -5009,14 +5036,17 @@ TEST_F(GgmlExtOpsTest, OperationsReadWriteAndDrawOnlyWhatTheyShould) {
       ids.push_back(static_cast<std::int32_t>(17 + (t % 8)));
     }
     const bool fp4 = type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
-    for (const int mode : {0, 1, 2, 3}) {
-      if (fp4 && mode != 0) {
+    // Mode 4: FP4 weights' ordinary preparation with the FP4-activation
+    // opt-in (D-130), whose packing draws other scratch.
+    for (const int mode : {0, 1, 2, 3, 4}) {
+      if (fp4 ? mode != 0 && mode != 4 : mode == 4) {
         continue;
       }
       const bool paired = mode % 2 != 0;
-      const bool compact = mode >= 2;
+      const bool compact = mode == 2 || mode == 3;
+      const ggml_prec precision = mode == 4 ? GGML_PREC_Q4 : GGML_PREC_UNDEFINED;
       check(std::string(compact ? "compact experts " : "ordinary experts ") + ggml_type_name(type) +
-                (paired ? " pair" : " one"),
+                (paired ? " pair" : " one") + (mode == 4 ? " (FP4 activations)" : ""),
             {bytes_of(a.bytes),
              bytes_of(b.bytes),
              bytes_of(Normal(223, static_cast<std::size_t>(k * tokens))),
@@ -5030,6 +5060,8 @@ TEST_F(GgmlExtOpsTest, OperationsReadWriteAndDrawOnlyWhatTheyShould) {
               auto* routes = place(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, tokens));
               auto* first = place(ggml_mul_mat_id(ctx, wa, x, routes));
               auto* second = place(ggml_mul_mat_id(ctx, wb, x, routes));
+              ggml_prec_set_src(first, precision, 1);
+              ggml_prec_set_src(second, precision, 1);
               return Built{.outputs = paired ? std::vector{first, second} : std::vector{first},
                            .plan =
                                [first, second, paired, compact](const LaunchContext& l) {

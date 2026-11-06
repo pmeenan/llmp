@@ -1062,6 +1062,72 @@ TEST(GgmlLowerTest, OrdinaryWideVectorRoutingKeepsRoutedSiblingAndGroupedProduct
 // Explicit prepared IR exercises the native lowering contract without granting
 // any model numerical qualification. These are the serving tail's actual input
 // geometries, including the gate/up broadcast and the down product's slot rows.
+// FP4 activations are the alias's lossy opt-in (D-130): only the policy's
+// fp4_activations choice puts an explicit Q4 source request on products of
+// FP4 weights; otherwise the request stays undefined, which the patched GGML
+// packs to Q8_1. Other weights never carry the request.
+TEST(GgmlLowerTest, Fp4ActivationsAreRequestedOnlyByTheOptIn) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t k = 512, n = 256, experts = 8, used = 2, tokens = 64;
+  using llmp::format::Layout;
+  for (const auto& [encoding, layout] : {std::pair{Encoding::kMxfp4, Layout::kGgmlBlocks},
+                                         std::pair{Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks},
+                                         std::pair{Encoding::kQ8_0, Layout::kGgmlBlocks}})
+    for (const bool opt_in : {false, true}) {
+      SCOPED_TRACE(std::format("encoding {} opt-in {}", static_cast<int>(encoding), opt_in));
+      const bool fp4 = encoding == Encoding::kMxfp4 || encoding == Encoding::kNvfp4;
+      ir::Builder b;
+      // GGML-layout NVFP4 is admitted as expert products only
+      // (ggml.mul_mat_id.nvfp4); the other encodings also take a dense one.
+      const bool dense = encoding != Encoding::kNvfp4;
+      if (dense) {
+        const auto w =
+            b.Input({.encoding = encoding, .layout = layout, .shape = ir::ShapeOf({k, n})});
+        const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({k, tokens})));
+        b.Output(b.MatMul(w, x));
+      }
+      const auto we =
+          b.Input({.encoding = encoding, .layout = layout, .shape = ir::ShapeOf({k, n, experts})});
+      const auto xe = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({k, 1, tokens})));
+      const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({used, tokens})));
+      b.Output(b.MatMulId(we, xe, ids));
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+      std::vector<co::StepInput> inputs;
+      for (const auto id : graph->inputs())
+        inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
+      auto step_graph = graph->Clone();
+      ASSERT_TRUE(step_graph) << step_graph.error().detail;
+      const co::StepGraph step{
+          .graph = std::move(*step_graph), .inputs = std::move(inputs), .weights = {}, .state = {}};
+      const pl::StepShape shape{
+          .segments = {
+              {.rows = static_cast<std::uint32_t>(tokens), .outputs = 0, .want_head = false}}};
+      pl::Policy policy;
+      policy.products.fp4_activations = opt_in;
+      auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy, {.shape = &shape});
+      ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+      EXPECT_EQ(plan->products.fp4_activations, opt_in);
+      auto device = Device();
+      device.quant =
+          [](const ggml_tensor*) -> std::expected<kg::QuantMulMatPath, kg::KernelFailure> {
+        return kg::QuantMulMatPath::kTile;
+      };
+      auto lowered = kg::LowerStep({*plan, step, shape, {}}, registry, device);
+      ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+      std::size_t products = 0;
+      for (const auto* node : lowered->nodes) {
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) continue;
+        ++products;
+        EXPECT_EQ(node->op_params[3], opt_in && fp4
+                                          ? static_cast<std::int32_t>(GGML_PREC_Q4)
+                                          : static_cast<std::int32_t>(GGML_PREC_UNDEFINED));
+      }
+      EXPECT_EQ(products, dense ? 2U : 1U);
+    }
+}
+
 TEST(GgmlLowerTest, RoutedPreparedTailShapesPreserveBroadcastAndPerSlot) {
   const auto registry = PlanningRegistry();
   for (const bool per_slot : {false, true})

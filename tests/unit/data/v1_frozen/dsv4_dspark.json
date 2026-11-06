@@ -1,21 +1,21 @@
 {
  "digests": {
   "accepted.0": "0",
-  "accepted.1": "3",
+  "accepted.1": "2",
   "drafted.0": "21",
-  "drafted.1": "12",
-  "heads.0": "c0dbcfe270f98b1485e48e8f8a93faffbcaaac36cc768915627ebef89e1a188c",
-  "heads.1": "b33a1b289a6774a9319d79652294dda89943f95e1c1f8343b26bfc4c6d1ed474",
-  "history.0": "0c052c8ba3ae102fcd6eda266427439e9dcc9331a11efb57967b08e4ea00d860",
-  "history.1": "8a0bfe2e53e089c928ef2acebd15a28ee04d896c9dc63b165057566b2da8bd12",
-  "logits.0": "9f684093d824fdbea4e96c360607b6d4f89f1415fab9426bbc9a0b9b2380a04f",
-  "logits.1": "6d834f5ee8f53e2865befd395fe4abaaca3bbf6188cc5d7da60b34cd4b9e0f77",
-  "state.0": "fdc1c307e164b6e68b2402739b3f53a74becd8f95d5d1d58b8059ebedbf1c3ac:2567:36",
-  "state.1": "fdc1c307e164b6e68b2402739b3f53a74becd8f95d5d1d58b8059ebedbf1c3ac:2567:36",
-  "state.2": "f8873fd11757f15fced6d057daa4d600508f14af3879022a0ff5b5024898d76c:2575:36",
-  "tokens.0": "223,22,16,23,223,5528,470,201",
-  "tokens.1": "223,128822,201,38238,303,531,16438,12182"
+  "drafted.1": "15",
+  "heads.0": "c0b0e34ec6637a99df558e276a6d957b3aad070d806ffac1c5135ec20c079dbc",
+  "heads.1": "6cdbe208d785f01210cfa2646d3b88a65e6b181ea52de799da1c1e694c3c87e4",
+  "history.0": "087e0fd8d00ec9d01f5232bcf873e44459544b9d665f4938e60e55772a6c7fb7",
+  "history.1": "cce2e73bb7622809ff51440d76273b3503d170975d7df410bedfca3b9a045650",
+  "logits.0": "ed572c5ae93f13ecf8a5bcdbdde5f4a985a6b1832db806069a7dd6e6b3375bab",
+  "logits.1": "2114c6c9b6e1c11529eb0151e8d38c0789c887a23b6844585b96498a1f344f83",
+  "state.0": "493adcd5a013232d2aad5801210fe667c12c329541b54c775fac992ef022af23:2567:36",
+  "state.1": "493adcd5a013232d2aad5801210fe667c12c329541b54c775fac992ef022af23:2567:36",
+  "state.2": "6712ffcf9c3dc6cd1f7ff439aaacee9480528888af0b610bc439059ec5d7a63d:2575:36",
+  "tokens.0": "223,22,16,23,223,5528,201,5",
+  "tokens.1": "223,20,16,20,223,5528,201,5"
  },
  "family": "dsv4_dspark",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G1c tree on main 84c6375e). The bits moved because cuBLAS computes F32 products in F32 instead of TF32 and F32 weights no longer take MMF's TF32 MMA (G1/G1b/G1c, RE-067; docs/experiments/m35-gpt-oss-120b/README.md section 4b). Quality: Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (near-tie rule re-gated to 1.93, prereg-g1c-dsv4-neartie.json; job g1c-jA2); the scored passage scores 2.78936 nats against 2.79371 on main 739c0530 (966 targets, job g1c-jC)."
+ "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G2c tree on main f7e3f5d4, runtime 1b07e5a9; job g2c-repin). The bits moved because FP4 weights' MMQ products default to Q8_1 activations (D-130, slice G2): DeepSeek V4's blk.26 and blk.42 ffn_down_exps are MXFP4, so prefill and verify steps of 9 rows or more pack them to Q8_1 instead of FP4; the DSpark drafter keeps FP4 by default. Quality: the scored passage improves, 2.78754 nats against 2.78936 with FP4 activations (966 targets, speed_gate quality, job g2c-measure2; prereg-g2c-dsv4.json), and Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (jobs g2c-dsv4 and g2c-final; docs/experiments/m35-g2-activation-precision/README.md)."
 }

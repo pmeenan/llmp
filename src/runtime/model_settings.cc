@@ -16,6 +16,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -28,6 +29,8 @@
 #include "base/report.h"
 #include "components/state_encoding.h"
 #include "engine/request_cohort.h"
+#include "format/encoding.h"
+#include "format/tensor_format.h"
 #include "runtime/approvals.h"
 #include "runtime/calibration.h"
 #include "runtime/component_admission.h"
@@ -212,6 +215,24 @@ bool SupportsWaveForm(const ArtifactFacts& facts) { return SupportsSpeculativeDr
 bool SupportsWaveCosts(const ArtifactFacts& facts) { return SupportsSpeculativeDrafting(facts); }
 
 bool SupportsMtpDrafting(const ArtifactFacts& facts) { return facts.drafter_mtp; }
+
+bool HoldsFp4Weights(const ja::Artifact& artifact) {
+  const auto fp4 = [](const std::optional<format::TensorFormat>& f) {
+    return f &&
+           (f->encoding == format::Encoding::kMxfp4 || f->encoding == format::Encoding::kNvfp4);
+  };
+  return std::ranges::any_of(artifact.resources(),
+                             [&](const ja::Resource& r) { return fp4(r.format); }) ||
+         std::ranges::any_of(artifact.expert_arrays(),
+                             [&](const ja::ExpertArray& a) { return fp4(a.format); });
+}
+
+bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
+                    bool fp4_device) {
+  if (!fp4_weights || !fp4_device) return false;
+  if (choice.source == SettingSource::kOverride) return choice.value == "fp4";
+  return drafter_stage;
+}
 
 bool SupportsSpeculativeDrafting(const ModelSettings& settings) {
   return settings.drafter || Recipe(settings.architecture, settings.container).draft_rows;
@@ -407,6 +428,8 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
   {
     spec::ModelSpec model = admitted->model;
     facts.context_ceiling = model.stages.front().context;
+    facts.target_fp4_weights = HoldsFp4Weights(target);
+    facts.drafter_fp4_weights = drafter != nullptr && HoldsFp4Weights(*drafter);
     facts.has_moe = std::ranges::any_of(model.stages.front().layers, [](const spec::Layer& layer) {
       return std::ranges::any_of(layer.components,
                                  [](const spec::ComponentRef& c) { return c.kind == "ffn.moe"; });
@@ -642,6 +665,11 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       kv, entry.Text("kv_cache_encoding") ? SettingSource::kOverride : SettingSource::kDerived,
       kv == "f16" ? "exact dense-attention contract encoding"
                   : "explicit lossy KV state override; never calibrated"};
+  const auto fp4_choice = entry.Text("fp4_activation_encoding");
+  if (facts.composition && fp4_choice)
+    return Error("FP4 activation encoding is not a composition setting");
+  if (fp4_choice && *fp4_choice != "q8_1" && *fp4_choice != "fp4")
+    return Error("unknown FP4 activation encoding");
   const Calibration none;
   const Calibration& cal = calibration != nullptr ? *calibration : none;
   const auto basis = [&](std::string_view key) { return OverrideBasis(entry, key); };
@@ -755,6 +783,34 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                      std::format("the drafter ({})", facts.drafter_architecture)};
   }
   const bool speculative = s.speculation.value;
+
+  // FP4 weights' product activations (D-130): the value is the alias's
+  // choice; the reason says what each served stage actually packs.
+  {
+    const std::string fp4(fp4_choice.value_or("q8_1"));
+    const bool drafter_fp4 = speculative && facts.drafter_fp4_weights;
+    std::string reason;
+    if (!facts.target_fp4_weights && !drafter_fp4) {
+      reason = fp4_choice ? "no effect: no served stage holds FP4 weights"
+                          : "no served stage holds FP4 weights";
+    } else if (fp4 == "fp4") {
+      reason =
+          "explicit lossy FP4 activations (W4A4) override for every stage, on FP4 tensor cores "
+          "(Q8_1 elsewhere); never calibrated";
+    } else if (fp4_choice) {
+      reason = drafter_fp4 ? "explicit: Q8_1 activations for every stage, the drafter's included"
+                           : "explicit: FP4 weights' activations at Q8_1";
+    } else {
+      reason = facts.target_fp4_weights ? "the target's FP4 weights' activations at Q8_1 (D-130)"
+                                        : "the target holds no FP4 weights";
+      if (drafter_fp4)
+        reason +=
+            "; the drafter's at FP4 (W4A4) on FP4 tensor cores, its default (D-130; set \"q8_1\" "
+            "for Q8_1)";
+    }
+    s.fp4_activation_encoding = {
+        fp4, fp4_choice ? SettingSource::kOverride : SettingSource::kDerived, std::move(reason)};
+  }
 
   // Speed trades: calibrated on the machine, else M3's measured constants.
   const bool bounded = recipe.bounded;
@@ -1086,6 +1142,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
     const std::string_view k = spec.key;
     if (k == "kv_cache_encoding") {
       add(k, kv_cache_encoding);
+    } else if (k == "fp4_activation_encoding") {
+      add(k, fp4_activation_encoding);
     } else if (k == "context") {
       add(k, context);
     } else if (k == "speculation") {

@@ -116,6 +116,29 @@ evidence for a format, not a model's qualification.
 | GPTQ; compressed-tensors with actorder = group | gptqmodel 7.8.0 / compressed-tensors (in the image) | the only archived checkpoints (shuyuej GPTQ, desc_act; RedHatAI w4a16, actorder = group) carry non-static `g_idx`: the importer refuses them (asserted by test) | no comparison possible; GPTQ decode has synthetic tests only |
 | PQ2_0 | PrismML llama.cpp `prism-b12128-d7b2896` (gguf reader and `to_float`) | 5 Ternary-Bonsai-27B tensors | bit-equal |
 
+### FP4 weights' activations (D-130)
+
+Since slice G2, products of MXFP4 and NVFP4 weights (GGML block layouts)
+that run on GGML's tile kernel (MMQ: prefill, and decode or verify steps
+past eight rows) pack their activations to Q8_1 by default, where they
+used to take Blackwell's FP4 (W4A4). `fp4_activation_encoding = "fp4"`
+restores FP4 per alias; while it is unset, drafter stages keep FP4. Every
+archived GGUF with such tensors changes behaviour
+([report](experiments/m35-g2-activation-precision/README.md)):
+
+| Checkpoint | FP4 tensors | Status |
+| --- | --- | --- |
+| gpt-oss-120b GGUF MXFP4 (`ggml-org/gpt-oss-120b-GGUF@238abdd2`) | MXFP4 experts | re-gated: passes its own-weights truth gate with Q8_1 (0.207 ≤ 0.250; FP4 0.388 fails) |
+| DeepSeek V4 Flash 0731 UD-Q2_K_XL (`unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93`), with DSpark | `blk.26` and `blk.42` `ffn_down_exps` (MXFP4); DSpark's MXFP4 tensors (drafter: FP4 kept by default) | re-gated: the scored passage improves with Q8_1 (2.78754 against 2.78936 nats), FixedPrompt passes against llama.cpp, pins re-recorded (G2c); prefill within 0.2%, C4 speculative decode +5.1% |
+| gemma-4-26B-A4B-it MXFP4_MOE (`unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48`) | 29 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
+| gpt-oss-20b MXFP4 (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`) | 72 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
+| DeepSeek V4 Flash (pre-0731) UD-Q2_K_XL (`unsloth/DeepSeek-V4-Flash-GGUF@e3aa0d6a`) | 2 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
+
+Mistral-Small-4-119B MXFP4_MOE is archived but import-only, so no served
+behaviour changes. No archived GGUF holds GGML NVFP4. Checkpoint-declared
+W4A4 (ModelOpt NVFP4 with `input_scale`, Qwen3.8 Flash Next) runs on
+llmpalooza's own grouped GEMM and is unchanged.
+
 ### Workflow for adding a model
 
 From M3.6 (D-107, D-109), no model family gets a custom runner, plan, or graph
@@ -170,7 +193,7 @@ are recorded separately as they complete.
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
 | [Qwen3.8-27B MTP](#qwen38-27b-mtp-drafter-q4_0) Q4_0 | drafter | Served (M3.5, on the shared engine), with its Q4_K_M target; speculation is the pair's default | draft logits within llama.cpp v0.6.0's own variance (D-gate passes); greedy equal or near-tie; decode 1.96× plain at C1; Q8_0 and BF16 siblings import and pass the short draft-logit gate (not approved) |
-| [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 at the production chunk of 4,096 (depth mean 0.538 ≤ 0.563 since G1's F32 router; loose, within native's chunk-size noise, and partly agreement, since llama.cpp shares TF32 and FP4 activations); **fails its own-weights truth gate** (an exact forward on the GGUF's weights: mean 0.353–0.395 against 0.250 at chunks 128–4,096; llama.cpp 0.483; slice G2, activation precision, investigates); the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill +78–81% and 131K 89 s against llama-server's 145 s, decode −1.7%/−6.8%; C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
+| [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 at the production chunk of 4,096 (depth 0.522 ≤ 0.563 with Q8_1 activations; loose, within native's chunk-size noise, and partly agreement); **passes its own-weights truth gate** since G2 made Q8_1 activations the default for FP4 weights (owner, 2026-11-06; D-130): an exact forward on the GGUF's weights, mean 0.207 against 0.250 at chunk 4,096, where FP4 activations (now an opt-in) score 0.388 and llama.cpp 0.483; the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill 2,027 / 1,834 tok/s at 8K/32K, +43–44% against llama.cpp but 18–19% below FP4 activations (follow-up G6), decode −1.7%/−6.8%; with FP4 activations (before G2, not remeasured): 131K 89 s against llama-server's 145 s, C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
 | [Muse Glimmer 30B GGUF](#muse-glimmer-30b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 131,072, 12 slots, prefill chunk 1,024; the checkpoint's and the GGUF's chat templates through the interpreter | passes its pre-registered bounds against llama.cpp v0.6.0 in all 10 comparisons (five reference geometries, short and depth); 8K/32K prefill +10.1%/+9.1% and decode +2.7%/+3.6%; C1–C12 medians +1.6%, +0.4%, −1.2%, −1.1%, −8.4%, greedy rule 0 breaks; memory 1.096×; 131K in 150.5 s against 162.8 s; swap 12/12 exact; NVFP4 (ModelOpt) and EXL3 (4.0 bpw) import and pass their short gates against vLLM (on the bound file's floor of 1 hard mismatch, the prose rule gives 0) and ExLlamaV3, with 8K prefill −65.7% and −76.7% (EXL3 decode −20.1%) recorded as failures |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
@@ -657,6 +680,19 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
   | Greedy, speculative with DSpark | runtime (the default with a drafter) |
   | Seeded sampling, plain and speculative | the runtime's chat/literal routes; harness histograms qualify the shared sampler, with serving branch/key/resume mapping reviewed ([mapping](experiments/qwen38-concurrent-oracle/README.md#sampling-evidence-applicability)); no new HTTP histogram measurement |
 
+- **FP4 activations (D-130, slice G2c):** `blk.26` and `blk.42`
+  `ffn_down_exps` are MXFP4. Since G2 their MMQ products (prefill, and
+  DSpark verify steps of 9 rows or more) take Q8_1 activations by default;
+  DSpark's own MXFP4 tensors keep FP4 unless the alias sets
+  `fp4_activation_encoding = "q8_1"`. Re-gated on quality: the scored
+  passage improves from 2.78936 (FP4) to 2.78754 nats over 966 targets,
+  FixedPrompt passes against llama.cpp, and the `dsv4_target` and
+  `dsv4_dspark` pins were re-recorded (`dsv4_iq2xxs` holds no FP4 and did
+  not move). Speed against the FP4 opt-in (speculative waves, four runs a
+  cell): prefill 0.2% slower, C1 decode 0.9% slower, C4 decode 5.1% faster (66.80 against
+  63.53 tok/s). The drafter's FP4 against Q8_1: the same C1 acceptance
+  (0.651), C4 0.622 against 0.617 and +1.9% decode
+  ([G2c](experiments/m35-g2-activation-precision/README.md#deepseek-v4-and-dspark-g2c)).
 - **Prefill arithmetic:** the runtime serves the output-A/HCA prefill on
   every prefill chunk of 64 to 4,096 rows (both DeepSeek GGUFs), qualified
   against the 32K/128K oracle histories under the tie-aware greedy rule
@@ -1787,24 +1823,33 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   streams the `analysis` channel as `reasoning_content`, `final` as content.
 - **Evidence ([report](experiments/m35-gpt-oss-120b/README.md)):** teacher-forced
   scores against llama.cpp v0.6.0 pass the bounds pre-registered from its
-  self-variance. Since G1 (F32 router products, section 4b) the depth
+  self-variance. Since G1 (F32 router products, section 4b) and with FP4
+  activations, the depth
   phase at the production chunk of 4,096 scores mean |ΔNLL| 0.538 ≤ 0.563,
   and at chunks 2,048, 512 and 128 it scores 0.477, 0.558 and 0.559. The
   gate partly measures agreement: llama.cpp also runs TF32 on F32 products
   and FP4 activations on Blackwell, and its chunk-to-chunk noise (about
   0.08) is as large as the margin. The governing quality measure is an
-  exact forward on the GGUF's own weights (`--gguf`), and the GGUF fails
-  it at every chunk: mean 0.353–0.395 against the 0.250 bound, hard
-  932–1,079 against 1,068. llama.cpp also fails it (0.483). The failure
-  is recorded, not attributed. Slice G2 (activation precision) is
-  investigating it. An exact FP32 forward
+  exact forward on the GGUF's own weights (`--gguf`). With FP4
+  activations the GGUF fails it at every chunk (mean 0.353–0.395 against
+  the 0.250 bound, hard 932–1,079 against 1,068), as llama.cpp does
+  (0.483). Slice G2 showed that the failure follows the FP4 activations
+  of the MXFP4 products and, by the owner's decision (2026-11-06, D-130), made Q8_1
+  activations the default: at chunk 4,096 the GGUF passes, mean 0.207,
+  hard 380, PPL +6.53%, and the llama.cpp depth gate scores 0.522
+  ([G2](experiments/m35-g2-activation-precision/README.md)). The cost is
+  prefill: 2,027 / 1,834 tok/s at 8K/32K, 19.3% / 18.0% below FP4
+  activations, which `fp4_activation_encoding = "fp4"` still selects per
+  alias; follow-up G6 owns the speed. An exact FP32 forward
   through transformers' own gpt-oss modules
   (`tools/reference/gpt_oss_forward.py`, TF32 off) is the same-weights
   reference: the safetensors artifact passes bounds from its own precision
   spread in both phases (short −0.48% PPL, mean 0.089; depth +0.56%, 0.142),
   vLLM sits −4.4% to −4.8% from it, and the GGUF's Q8_0 attention,
-  embedding and head alone move its PPL −17.4%. Speed: prefill +81%/+78% at
-  8K/32K, decode −1.7%/−6.8%; 131K in 89.4 s against 145.1 s; medians C2
+  embedding and head alone move its PPL −17.4%. Speed with Q8_1
+  activations: prefill +44% / +44% against llama.cpp at 8K/32K. Measured
+  before G2 with FP4 activations and not remeasured: prefill +81%/+78%,
+  decode −1.7%/−6.8%; 131K in 89.4 s against 145.1 s; medians C2
   −8.8%, C4 −8.2%, C8 −5.2%, **C12 −11.5% (failed)**; greedy rule through
   C8; no cross-request contamination; swap exact.
 - **Safetensors (BF16 attention, MXFP4 experts):** `openai/gpt-oss-120b@b5c939de`

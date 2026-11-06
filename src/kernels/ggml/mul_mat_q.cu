@@ -173,8 +173,14 @@ std::expected<void, KernelFailure> CheckNode(const ggml_tensor* node) {
   return CheckMulMatQ(node);
 }
 
-ggml_prec PackingPrecision(ggml_type type, int cc) {
-  return blackwell_mma_available(cc) && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4)
+// The activations' packing for this product, as the patched
+// ggml_cuda_mmq_get_prec_src1 resolves it under GGML_LLMP (patch 0001):
+// FP4 (W4A4) only on an explicit Q4 request for FP4 weights on Blackwell,
+// a lossy per-alias mode (D-130); otherwise Q8_1.
+ggml_prec PackingPrecision(const ggml_tensor* node, int cc) {
+  const ggml_type type = node->src[0]->type;
+  return node->op_params[3] == GGML_PREC_Q4 && blackwell_mma_available(cc) &&
+                 (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4)
              ? GGML_PREC_Q4
              : GGML_PREC_Q8;
 }
@@ -182,7 +188,8 @@ ggml_prec PackingPrecision(ggml_type type, int cc) {
 // Same tile selection as mul_mat_q_switch_J. Shared with the fixed-fixture
 // description so diagnostics cannot invent a different selection heuristic.
 std::expected<ggml_cuda_mmq_config, KernelFailure> ChosenTile(const LaunchContext& launch,
-                                                              ggml_type type, std::int64_t rows,
+                                                              ggml_type type, ggml_prec precision,
+                                                              std::int64_t rows,
                                                               std::int64_t columns) {
   const auto& device = Device(launch);
   const int cc = device.cc;
@@ -190,8 +197,7 @@ std::expected<ggml_cuda_mmq_config, KernelFailure> ChosenTile(const LaunchContex
   int best_j = 0;
   std::int64_t best_tiles = INT_MAX;
   for (int j = 8; j <= 128 && best_tiles > 1; j += 8) {
-    const ggml_cuda_mmq_config config =
-        ggml_cuda_mmq_get_config(type, j, fallback, cc, PackingPrecision(type, cc));
+    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, j, fallback, cc, precision);
     if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, cc) > device.smpbo) {
       continue;
     }
@@ -204,18 +210,19 @@ std::expected<ggml_cuda_mmq_config, KernelFailure> ChosenTile(const LaunchContex
   if (best_j == 0) {
     return Rejected("no MMQ tile size fits the device's shared memory");
   }
-  return ggml_cuda_mmq_get_config(type, best_j, fallback, cc, PackingPrecision(type, cc));
+  return ggml_cuda_mmq_get_config(type, best_j, fallback, cc, precision);
 }
 // What launch_mul_mat_q draws for the tile size mul_mat_q_switch_J picks,
 // and the grid limits of its non-stream-k launch.
 std::expected<std::uint64_t, KernelFailure> TileFixup(const LaunchContext& launch, ggml_type type,
-                                                      std::int64_t rows, std::int64_t k,
-                                                      std::int64_t columns, std::int64_t planes,
+                                                      ggml_prec precision, std::int64_t rows,
+                                                      std::int64_t k, std::int64_t columns,
+                                                      std::int64_t planes,
                                                       std::int64_t assignments = 0,
                                                       bool compact_experts = false) {
   const auto& device = Device(launch);
   const int cc = device.cc;
-  const auto chosen = ChosenTile(launch, type, rows, columns);
+  const auto chosen = ChosenTile(launch, type, precision, rows, columns);
   if (!chosen) return std::unexpected(chosen.error());
   const auto& config = *chosen;
   const std::int64_t nty = (rows + config.I - 1) / config.I;
@@ -338,10 +345,10 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
   const int cc = Device(launch).cc;
   const bool fallback = weights->ne[1] % 128 != 0;
   // Blackwell's FP4 tensor cores take FP4 activations for MXFP4 and NVFP4
-  // weights; NVFP4's also carry one F32 scale per activation row
-  // (mmq.cu:131-140, 207-213).
-  const bool native_fp4 = blackwell_mma_available(cc) &&
-                          (weights->type == GGML_TYPE_MXFP4 || weights->type == GGML_TYPE_NVFP4);
+  // weights when the product requests them (D-130); NVFP4's also carry one
+  // F32 scale per activation row (mmq.cu:131-140, 207-213).
+  const ggml_prec precision = PackingPrecision(node, cc);
+  const bool native_fp4 = precision == GGML_PREC_Q4;
   const bool row_scales = native_fp4 && weights->type == GGML_TYPE_NVFP4;
   const std::uint64_t y_block = native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
   const auto y_values = static_cast<std::uint64_t>(native_fp4 ? QK_FP4_MMQ : QK8_1_MMQ);
@@ -349,8 +356,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
   // A routed activation's slot axis (usually 1 or 6) does not bound J:
   // the tile spans sorted token assignments and loads all its columns.
   const auto pad_columns = node->op == GGML_OP_MUL_MAT_ID ? 128 : input->ne[1];
-  const auto j_max = static_cast<std::uint64_t>(ggml_cuda_mmq_get_J_max(
-      weights->type, fallback, cc, pad_columns, PackingPrecision(weights->type, cc)));
+  const auto j_max = static_cast<std::uint64_t>(
+      ggml_cuda_mmq_get_J_max(weights->type, fallback, cc, pad_columns, precision));
   Draws draws;
   if (node->op == GGML_OP_MUL_MAT) {
     const auto columns = static_cast<std::uint64_t>(input->ne[3] * input->ne[2] * input->ne[1]);
@@ -363,8 +370,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
     if (row_scales) {
       draws.Add((columns + j_max) * sizeof(float));
     }
-    auto fixup = TileFixup(launch, weights->type, weights->ne[1], weights->ne[0], node->ne[1],
-                           input->ne[2] * input->ne[3]);
+    auto fixup = TileFixup(launch, weights->type, precision, weights->ne[1], weights->ne[0],
+                           node->ne[1], input->ne[2] * input->ne[3]);
     if (!fixup) {
       return std::unexpected(fixup.error());
     }
@@ -389,8 +396,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
     draws.Add((rows + j_max) * sizeof(float));
   }
   // The tile grid spans every token for each expert (ncols_max: tokens).
-  auto fixup = TileFixup(launch, weights->type, weights->ne[1], weights->ne[0], input->ne[2],
-                         weights->ne[2], input->ne[2] * ids->ne[0], compact_experts);
+  auto fixup = TileFixup(launch, weights->type, precision, weights->ne[1], weights->ne[0],
+                         input->ne[2], weights->ne[2], input->ne[2] * ids->ne[0], compact_experts);
   if (!fixup) {
     return std::unexpected(fixup.error());
   }

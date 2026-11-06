@@ -480,6 +480,23 @@ struct DeclaredFakeBackend final : llmp::kernels::BackendOwner {
   bool ready = true;
 };
 
+// A declared backend's device facts are its owner's; the wrapper's own field
+// is empty (GgmlBackend::Backend) or caller-forged. Per-stage choices that
+// depend on a device fact (D-130's FP4 tensor cores, component_build.cc)
+// read StepBackend::Device().
+TEST(ExecutionContractTest, ADeclaredBackendsDeviceIsItsOwners) {
+  auto made = ex::Registry::Create({Implementation()});
+  ASSERT_TRUE(made);
+  const ex::Registry registry = std::move(*made);
+  auto owner = std::make_shared<DeclaredFakeBackend>(registry);
+  owner->table.device.features = ex::kFp4Mma;
+  const llmp::kernels::StepBackend declared{.owner = owner};
+  EXPECT_EQ(declared.device.features, 0U);
+  EXPECT_EQ(declared.Device().arch, 121U);
+  EXPECT_EQ(declared.Device().features, static_cast<std::uint32_t>(ex::kFp4Mma));
+  EXPECT_EQ(owner->backend().Device().features, static_cast<std::uint32_t>(ex::kFp4Mma));
+}
+
 struct SourceIdentityTest : ::testing::Test {
   void SetUp() override {
     auto made = ex::Registry::Create({Implementation()});

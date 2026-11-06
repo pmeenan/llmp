@@ -294,6 +294,34 @@ kv_cache_encoding = "q8_0"
 The selected Q8 attention also quantizes queries to Q8_1 internally. Paired
 quality reports measure that complete selected path, not cache storage alone.
 
+`[models.NAME] fp4_activation_encoding = "fp4"` explicitly selects lossy FP4
+activations (W4A4) for the products of FP4 weights (MXFP4 and NVFP4 in GGML
+block layouts) that GGML's tile kernel (`ggml.mul_mat*.mmq`) runs on a
+Blackwell GPU. The default, `"q8_1"`, packs those activations to Q8_1, as for
+every other block-quantized weight ([D-130](decisions.md)); GGML's own
+default on Blackwell is FP4. The choice is the planning policy's
+`product fp4_activations`, which no mapping may set; it changes plan
+identity, not state, and is set only on stages with FP4 weights on a device
+with FP4 tensor cores (elsewhere the key is a no-op, and the settings report
+says "no effect"). While the key is unset, drafter stages keep FP4
+activations, since verification decides every token (D-130's drafter
+clause, the orchestrator's call pending owner review); an explicit
+`"q8_1"` puts the drafter on Q8_1 too. The settings report's reason names
+what the target and the drafter each take. The vector kernels
+(decode up to eight rows) and llmpalooza's own FP4 kernels (the W4A4 grouped
+GEMM a ModelOpt NVFP4 checkpoint selects by its `input_scale` tensors, the
+W4A16 grouped decode) do not read it. Compositions refuse the key.
+The owner made Q8_1 the default (2026-11-06): on gpt-oss-120b GGUF it
+passes the own-weights truth gate that FP4 activations fail (mean |ΔNLL|
+0.207 against 0.388; bound 0.250), and costs 18–19% of prefill
+([report](experiments/m35-g2-activation-precision/README.md); follow-up
+G6 in plan.md recovers it).
+
+```toml
+# Within an LLM's [models.NAME] section:
+fp4_activation_encoding = "fp4"
+```
+
 Users bring any model, so no setting is chosen for a named checkpoint
 (D-103). Every setting of a model resolves once at registration, before
 the model is constructed (`runtime/model_settings.h`), from three layers,

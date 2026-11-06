@@ -11,6 +11,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -38,6 +39,7 @@ namespace {
 using ::llmp::config::ModelEntry;
 using ::llmp::runtime::ArtifactFacts;
 using ::llmp::runtime::Calibration;
+using ::llmp::runtime::Fp4Activations;
 using ::llmp::runtime::ModelSettings;
 using ::llmp::runtime::ResolveReasoning;
 using ::llmp::runtime::ResolveSettings;
@@ -151,6 +153,98 @@ TEST(ModelSettings, LossyCacheChoiceRequiresMatchingFactsAndIsNotCalibrated) {
   for (const auto& line : image->Lines()) EXPECT_NE(line.key, "kv_cache_encoding");
   image_entry.overrides["kv_cache_encoding"] = std::string("f16");
   EXPECT_FALSE(ResolveSettings(image_entry, image_facts, nullptr, false));
+}
+
+// FP4 weights' product activations default to Q8_1; FP4 (W4A4) is the
+// alias's explicit lossy opt-in, never calibrated, and not an image
+// pipeline's setting (D-130).
+TEST(ModelSettings, LossyFp4ActivationsAreAnExplicitOverride) {
+  auto entry = Model("shared");
+  auto facts = Facts("gemma2");
+  facts.target_spec = llmp::base::Sha256Digest{};
+  const auto baseline = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(baseline) << baseline.error();
+  EXPECT_EQ(baseline->fp4_activation_encoding.value, "q8_1");
+  EXPECT_EQ(baseline->fp4_activation_encoding.source, SettingSource::kDerived);
+  entry.overrides["fp4_activation_encoding"] = std::string("fp4");
+  const auto lossy = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(lossy) << lossy.error();
+  EXPECT_EQ(lossy->fp4_activation_encoding.value, "fp4");
+  EXPECT_EQ(lossy->fp4_activation_encoding.source, SettingSource::kOverride);
+  EXPECT_TRUE(std::ranges::any_of(lossy->Lines(), [](const auto& line) {
+    return line.key == "fp4_activation_encoding" && line.value == "\"fp4\"";  // JSON-quoted
+  }));
+  entry.overrides["fp4_activation_encoding"] = std::string("q4_0");
+  EXPECT_FALSE(ResolveSettings(entry, facts, nullptr, false));
+  auto image_entry = Model("image");
+  image_entry.artifact.reset();
+  image_entry.composition = std::string(64, 'c');
+  ArtifactFacts image_facts;
+  image_facts.composition = true;
+  image_entry.overrides["fp4_activation_encoding"] = std::string("fp4");
+  EXPECT_FALSE(ResolveSettings(image_entry, image_facts, nullptr, false));
+}
+
+// What each stage packs (D-130), from the alias's resolved setting: unset,
+// only a drafter stage keeps FP4 (W4A4); an explicit "fp4" sets every stage
+// and an explicit "q8_1" none, the drafter included. Never set without FP4
+// weights or FP4 tensor cores, so the plan identity stays the default's.
+// SealComponentSources takes exactly this per stage, so a target stage on
+// W4A4 by default, or the opt-in inverted, fails here.
+TEST(ModelSettings, Fp4ActivationsFollowTheAliasAndOnlyTheDrafterKeepsFp4ByDefault) {
+  auto entry = Model("ds", true);
+  auto facts = Facts("deepseek4", "dflash");
+  facts.target_spec = llmp::base::Sha256Digest{};
+  facts.composed_spec = llmp::base::Sha256Digest{};
+  facts.target_fp4_weights = true;
+  facts.drafter_fp4_weights = true;
+  const auto unset = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(unset) << unset.error();
+  const auto& d = unset->fp4_activation_encoding;
+  EXPECT_EQ(d.value, "q8_1");
+  EXPECT_EQ(d.source, SettingSource::kDerived);
+  EXPECT_THAT(d.basis, testing::HasSubstr("target's FP4 weights' activations at Q8_1"));
+  EXPECT_THAT(d.basis, testing::HasSubstr("drafter's at FP4 (W4A4)"));
+  EXPECT_FALSE(Fp4Activations(d, /*drafter_stage=*/false, true, true));
+  EXPECT_TRUE(Fp4Activations(d, /*drafter_stage=*/true, true, true));
+  // Without FP4 weights or FP4 tensor cores: never set (a no-op).
+  EXPECT_FALSE(Fp4Activations(d, true, /*fp4_weights=*/false, true));
+  EXPECT_FALSE(Fp4Activations(d, true, true, /*fp4_device=*/false));
+
+  entry.overrides["fp4_activation_encoding"] = std::string("fp4");
+  const auto lossy = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(lossy) << lossy.error();
+  const auto& f = lossy->fp4_activation_encoding;
+  EXPECT_EQ(f.source, SettingSource::kOverride);
+  EXPECT_TRUE(Fp4Activations(f, false, true, true));
+  EXPECT_TRUE(Fp4Activations(f, true, true, true));
+  EXPECT_FALSE(Fp4Activations(f, false, false, true));
+  EXPECT_FALSE(Fp4Activations(f, false, true, false));
+
+  entry.overrides["fp4_activation_encoding"] = std::string("q8_1");
+  const auto exact = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(exact) << exact.error();
+  const auto& q = exact->fp4_activation_encoding;
+  EXPECT_EQ(q.value, "q8_1");
+  EXPECT_EQ(q.source, SettingSource::kOverride);
+  EXPECT_THAT(q.basis, testing::HasSubstr("the drafter's included"));
+  EXPECT_FALSE(Fp4Activations(q, false, true, true));
+  EXPECT_FALSE(Fp4Activations(q, true, true, true));
+
+  // Plain serving runs no drafter: the report names the target alone.
+  entry.overrides.erase("fp4_activation_encoding");
+  const auto plain = ResolveSettings(entry, facts, nullptr, /*plain=*/true);
+  ASSERT_TRUE(plain) << plain.error();
+  EXPECT_THAT(plain->fp4_activation_encoding.basis, testing::Not(testing::HasSubstr("drafter")));
+
+  // No FP4 weights anywhere: the opt-in is accepted and reported as no effect.
+  facts.target_fp4_weights = false;
+  facts.drafter_fp4_weights = false;
+  entry.overrides["fp4_activation_encoding"] = std::string("fp4");
+  const auto none = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(none) << none.error();
+  EXPECT_EQ(none->fp4_activation_encoding.value, "fp4");
+  EXPECT_THAT(none->fp4_activation_encoding.basis, testing::StartsWith("no effect"));
 }
 
 TEST(ModelSettings, DrafterCompositionAdmitsQ80WithComposedSpec) {

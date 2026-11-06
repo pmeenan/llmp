@@ -314,11 +314,10 @@ TEST_F(GgmlExtValidateTest, SourcePrecisionRequestsAreRefusedBeforeQuantizedPlan
         return node == dense ? kg::CheckMulMatQ(node) : kg::CheckMulMatIdQ(node);
       };
       for (const auto precision : {GGML_PREC_UNDEFINED, GGML_PREC_Q4, GGML_PREC_Q8}) {
+        // Q8_1 activations for FP4 weights are the default (D-130); Q4 is
+        // the lossy opt-in. Both are funded paths.
         ASSERT_TRUE(ggml_prec_set_src(node, precision, 1));
-        if (type != GGML_TYPE_Q8_0 && precision == GGML_PREC_Q8)
-          Refused(check());
-        else
-          Accepted(check());
+        Accepted(check());
       }
       for (const auto precision : {GGML_PREC_F32, GGML_PREC_BF16, GGML_PREC_F16}) {
         ASSERT_TRUE(ggml_prec_set_src(node, precision, 1));

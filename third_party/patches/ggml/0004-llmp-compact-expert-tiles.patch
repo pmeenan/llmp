@@ -10,7 +10,7 @@ grid; no weight representation, early route weighting or sanitization.
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -267,11 +267,11 @@
+@@ -275,11 +275,11 @@
  
      if (!ids) {
          const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block +
@@ -24,7 +24,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
          }
  
          {
-@@ -317,8 +317,16 @@
+@@ -325,8 +325,16 @@
      const int64_t ne_get_rows = ne12 * n_expert_used;
      GGML_ASSERT(ne1 == n_expert_used);
  
@@ -42,7 +42,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
      ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
  
      // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
-@@ -336,11 +344,11 @@
+@@ -344,11 +352,11 @@
      }
  
      const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block +

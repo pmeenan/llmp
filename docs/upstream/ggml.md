@@ -658,6 +658,27 @@ and current upstream master has not been checked.
 - **Links:** RE-004 and RE-007 in [rough-edges.md](../rough-edges.md);
   [reference-aba](../experiments/reference-aba/README.md).
 
+## MMQ's FP4 activations are the default on Blackwell (D-130)
+
+- **Status:** carry (patch 0001, under `GGML_LLMP`).
+- **What:** `ggml_cuda_mmq_get_prec_src1` (`mmq.cu:193-207` at the pin)
+  packs MXFP4 and NVFP4 weights' activations to FP4 on Blackwell unless
+  the graph or `GGML_CUDA_MMQ_PREC=q8` asks for Q8. Weight-only FP4
+  checkpoints thus run W4A4 by default.
+  - On gpt-oss-120b GGUF, llama.cpp v0.6.0's mean |ΔNLL| against an
+    exact FP32 forward on the same weights is 0.483 with the default and
+    0.350 with `GGML_CUDA_MMQ_PREC=q8`.
+  - With Q8_1, llmpalooza drops from 0.37–0.47 to 0.20–0.22, at the cost
+    of 18–21% of prefill speed (slice G2). Q8_1 is the default since the
+    owner's decision of 2026-11-06; follow-up G6 owns the speed.
+- **Llmpalooza's change:** under `GGML_LLMP`, FP4 packing is taken only
+  on an explicit `GGML_PREC_Q4` request (the per-alias opt-in); an
+  undefined request keeps Q8_1.
+- **Proposed action:** none to send. Upstream's default is its own
+  speed choice and is documented at the env var. The numbers above could
+  inform an issue that asks for the default on weight-only FP4 to be
+  stated.
+
 ## Llmpalooza's carried adaptations (patches 0001 and 0002)
 
 - **Status:** carry.

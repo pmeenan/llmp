@@ -456,7 +456,11 @@ TEST_F(Qwen38MoeTest, ThePrefillPathMatchesMmqAndTheReference) {
     ggml_tensor* ds = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), ds_h);
 
     // GGML's path over the GGML layout: the model's unfused-scale products
-    // with the fused SwiGLU and sum (qwen38_graph.cc).
+    // with the fused SwiGLU and sum (qwen38_graph.cc). The grouped GEMM is
+    // W4A4, the checkpoint's own arithmetic, so its same-format comparator
+    // is MMQ with FP4 activations: the explicit Q4 request that the
+    // per-alias opt-in puts on these products (D-130). MMQ's default for
+    // FP4 weights is Q8_1 activations.
     std::vector<ggml_tensor*> mmq_nodes;
     ggml_tensor* mmq_out = nullptr;
     {
@@ -468,11 +472,15 @@ TEST_F(Qwen38MoeTest, ThePrefillPathMatchesMmqAndTheReference) {
         kg::MarkRowPaddingReadable(w3);
         return w3;
       };
+      const auto w4a4 = [](ggml_tensor* product) {
+        EXPECT_TRUE(ggml_prec_set_src(product, GGML_PREC_Q4, 1));
+        return product;
+      };
       ggml_tensor* x3 = ggml_reshape_3d(c(), x, kWidth, 1, t);
-      ggml_tensor* g = ggml_mul_mat_id(c(), slice3(0, kWidth, kFfn), x3, ids);
-      ggml_tensor* u = ggml_mul_mat_id(c(), slice3(slice_, kWidth, kFfn), x3, ids);
+      ggml_tensor* g = w4a4(ggml_mul_mat_id(c(), slice3(0, kWidth, kFfn), x3, ids));
+      ggml_tensor* u = w4a4(ggml_mul_mat_id(c(), slice3(slice_, kWidth, kFfn), x3, ids));
       ggml_tensor* act = kg::MoeGlu(c(), g, u, ids, gs, us);
-      ggml_tensor* d = ggml_mul_mat_id(c(), slice3(2 * slice_, kFfn, kWidth), act, ids);
+      ggml_tensor* d = w4a4(ggml_mul_mat_id(c(), slice3(2 * slice_, kFfn, kWidth), act, ids));
       mmq_out = kg::MoeCombine(c(), d, ids, ds, weights, sh, sg);
     }
     Run({mmq_out});

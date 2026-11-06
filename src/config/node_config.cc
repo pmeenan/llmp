@@ -1392,6 +1392,7 @@ class Validator {
 
 constexpr std::array<std::string_view, 3> kWaveForms = {"auto", "speculative", "plain"};
 constexpr std::array<std::string_view, 2> kKvCacheEncodings = {"f16", "q8_0"};
+constexpr std::array<std::string_view, 2> kFp4ActivationEncodings = {"q8_1", "fp4"};
 constexpr std::int64_t kU32Max = 0xFFFF'FFFF;
 
 // The schema of a [models.<name>] table (D-096, D-103): what names the
@@ -1438,6 +1439,10 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .type = ModelKeyType::kChoice,
      .choices = kKvCacheEncodings,
      .summary = "KV state encoding; Q8_0 is lossy and requires supported dense attention"},
+    {.key = "fp4_activation_encoding",
+     .type = ModelKeyType::kChoice,
+     .choices = kFp4ActivationEncodings,
+     .summary = "FP4 weights' product activations; fp4 (W4A4) is lossy (D-130)"},
     {.key = "prefill_chunk",
      .least = 1,
      .most = kMaxPrefillChunk,
