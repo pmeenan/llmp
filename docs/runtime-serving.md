@@ -893,9 +893,17 @@ scheduler's turn end and released later on the lane. A scoring chunk's
 outputs (4.9 GB at gpt-oss's 6,144 rows) then sat beside handles not yet
 released, exhausted the host, and the OOM killer ended the runtime
 ([report](experiments/m35-gpt-oss-120b/README.md#4c-g3-the-silent-death-past-chunk-4096-was-the-node-pools-lag-2026-11-06)).
-The fix costs decode 1.6–2.5% at some widths. That cost is not the wait
-itself: removing every wait did not recover it. The likely cause is the
-pool's per-step shed and refill, and follow-up G7 owns the diagnosis.
+The pool's refills stop 256 MiB short of the headroom (G7,
+`engine::kPoolRefillGap`, `scheduler::ReserveSettings::refill_gap`).
+Sheds still follow the headroom itself. Before this, a decode step's host
+payments crossed a 2 MiB boundary and shed one to three handles. The step
+then waited for their release, and once the payments returned, the lane
+created the handles again: 1.1 to 2.1 releases and creates a step, before
+G3 and after it. With G3's waits that cost up to 2.5% of decode. Within the
+gap a step's charge sheds nothing and its return refills nothing. The
+pool's churn is logged at teardown: `pool churn:` gives the refills,
+releases and sheds, with the lane's time in them
+(`SchedulerStats::pool_churn`).
 
 Owned-region growth charges its loading extents before taking pool backing.
 A paid transfer token tracks only the resulting overlap: a pool take or

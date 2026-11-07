@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- A dedicated node's decode no longer pays for its pool's per-step churn (slice G7) (`src/scheduler/{services.h,services.cc,scheduler.h}`, `src/engine/{paged_node.h,paged_node.cc,paged_node_accounting.cc}`, `src/runtime/serving.cc`, `tests/unit/memory_modes_test.cc`, `docs/experiments/m35-gpt-oss-120b/` section 4c, `g7-refill-gap.md`):
+  - the node pool's refills stop 256 MiB short of the budget's headroom (`engine::kPoolRefillGap`). A decode step's host payments no longer shed pool handles, wait for their release (G3) and recreate them once returned. Sheds still follow the headroom, so G3's out-of-memory fix stands. Qwen3.8 GGUF C2 decode recovers G3's 2.5% (−2.79% against main), and every decode and prefill cell on Qwen3.8 GGUF and gpt-oss is within +0.5% of main (two ABBA blocks, sampled, dedicated mode). gpt-oss's 6,144- and 8,192-row depth runs still complete in dedicated mode.
+  - teardown logs the pool's churn (`pool churn:` refills, releases and sheds, with the backing lane's time in them; `SchedulerStats::pool_churn`).
 - Gemma 4 prompts batch in prefill (slice J2) (`src/spec/mappings/gemma4.cc`, `src/spec/mapping.h`, `src/planner/pattern.{h,cc}`, `tests/unit/{gemma4_serving_gpu_test,vision_serving_gemma4_gpu_test,spec_test,component_admission_test,ggml_lower_gemma4_test}.cc`, `tools/reference/gemma4_joined_golden.{sh,py}`, `tests/unit/data/gemma4/joined_rows.json`, `docs/experiments/m35-j2-gemma4-joined/`):
   - Gemma 4 26B-A4B and 31B join concurrent requests' prompt chunks, text and image, inside their 4K/2-slot and 8K/4-slot envelopes, with no joined-step cap. Short-prompt waves reach first token in 0.52 to 0.68 of the time.
   - A planner option, `owner_solo_prompts` (opt-in), keeps each owner's own attention for two owners' joined prompt chunks. Gemma 4's rules enable it.

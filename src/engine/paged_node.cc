@@ -536,7 +536,11 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
                                   ? static_cast<std::size_t>(pool->ceiling.value() / kPagedExtent)
                                   : settings_.handle_reserve;
   sc::ReserveSettings reserve{
-      .allocation_class = device_class_, .size = Bytes(kPagedExtent), .count = ceiling};
+      .allocation_class = device_class_,
+      .size = Bytes(kPagedExtent),
+      .count = ceiling,
+      .refill_gap =
+          pool.has_value() ? static_cast<std::size_t>(pool->refill_gap.value() / kPagedExtent) : 0};
   if (!pool_metadata_ || !pool_metadata_->HeldBy(catalog_, domain_) ||
       pool_metadata_->used() < sc::HandleReserve::MetadataBytes())
     return Error("the backing lane's transfer ledger has no fixed metadata payment");

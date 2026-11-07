@@ -743,6 +743,8 @@ bool HandleReserve::EndRefill(std::optional<providers::BackingId> created, bool 
     shed_.push_back(*created);
     ++shedding_;
     ++shed_total_;
+    ++shed_events_;
+    ++shed_handles_;
     return false;
   }
   kept_.push_back(*created);
@@ -773,6 +775,8 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
     }
     shedding_ += shed;
     shed_total_ += shed;
+    ++shed_events_;
+    shed_handles_ += shed;
   }
   // What stays past the headroom: a refused shed's handles (skipped until
   // the lane's next command), or backing lost to unknown outcomes. A create
@@ -784,7 +788,11 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
   const std::size_t pooled = RemainingLocked() + shedding_;
   const std::size_t room =
       !drained_ && ceiling_ > RemainingLocked() ? ceiling_ - RemainingLocked() : 0;
-  const std::size_t grant = std::min(headroom > pooled ? headroom - pooled : 0, room);
+  // A refill stops `refill_gap` handles short of the headroom (G7): the
+  // band between is where transient charges come and go without churn.
+  const std::size_t gap = settings_.refill_gap;
+  const std::size_t fill = headroom > gap ? headroom - gap : 0;
+  const std::size_t grant = std::min(fill > pooled ? fill - pooled : 0, room);
   if (shed != 0 || grant != grant_) ++version_;
   grant_ = grant;
   if (seen != nullptr) *seen = version_;
@@ -1476,7 +1484,14 @@ bool BackingService::Refill() {
   }
   const ReserveSettings settings = reserve_.settings();
   creates_.Attempt(true);
+  const auto began = std::chrono::steady_clock::now();
   const auto created = memory_->Create(settings.allocation_class, settings.size);
+  refill_ns_.fetch_add(
+      static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - began)
+                                     .count()),
+      std::memory_order_relaxed);
+  refills_.fetch_add(1, std::memory_order_relaxed);
   creates_.Completed(true);
   if (!created) {
     creates_.Failed(true, created.error());
@@ -1503,6 +1518,7 @@ bool BackingService::ReleaseShed() {
   std::size_t released = 0;
   std::size_t lost = 0;
   std::vector<providers::BackingId> refused;
+  const auto began = std::chrono::steady_clock::now();
   for (const providers::BackingId backing : handles) {
     if (const auto done = memory_->Release(backing); done) {
       ++released;
@@ -1512,10 +1528,26 @@ bool BackingService::ReleaseShed() {
       refused.push_back(backing);
     }
   }
+  release_ns_.fetch_add(
+      static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - began)
+                                     .count()),
+      std::memory_order_relaxed);
   reserve_.Shed(released, refused, lost);
   released_.fetch_add(released, std::memory_order_acq_rel);
   NotifyDrain();
   return true;
+}
+
+PoolChurnCounts BackingService::pool_churn() const {
+  PoolChurnCounts churn{.refills = refills_.load(std::memory_order_relaxed),
+                        .refill_ns = refill_ns_.load(std::memory_order_relaxed),
+                        .releases = released_.load(std::memory_order_acquire),
+                        .release_ns = release_ns_.load(std::memory_order_relaxed)};
+  std::lock_guard lock(reserve_.mutex_);
+  churn.sheds = reserve_.shed_events_;
+  churn.shed_handles = reserve_.shed_handles_;
+  return churn;
 }
 
 void BackingService::NotifyDrain() {

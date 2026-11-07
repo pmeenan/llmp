@@ -413,6 +413,7 @@ std::expected<sc::SchedulerStats, std::string> PagedNode::Stats() {
   }
   stats.backing_creates = backing_create_stats();
   stats.shed_waits = shed_wait_counts();
+  stats.pool_churn = pool_churn();
   return stats;
 }
 

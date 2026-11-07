@@ -111,6 +111,19 @@ struct ShedWaitCounts {
   std::uint64_t refused = 0;
 };
 
+// The handle pool's churn on the backing lane (G7): the refills it created
+// and the shed handles it released after startup, with the lane's time in
+// those provider calls, and the Rebalances that shed (and how many handles).
+// Counts and times only; always kept (a steady_clock read each call).
+struct PoolChurnCounts {
+  std::uint64_t refills = 0;
+  std::uint64_t refill_ns = 0;
+  std::uint64_t releases = 0;
+  std::uint64_t release_ns = 0;
+  std::uint64_t sheds = 0;         // Rebalances (or ends of refills) that shed
+  std::uint64_t shed_handles = 0;  // the handles they shed
+};
+
 // Only consumers of the provider's failure text need an allocating snapshot.
 struct BackingCreateStats : BackingCreateCounts {
   std::string last_failure_detail;
@@ -173,6 +186,12 @@ struct ReserveSettings {
   std::size_t allocation_class = 0;
   Bytes size;
   std::size_t count = 0;  // the ceiling; 0: no reserve
+  // Managed, the handles a refill leaves free below the headroom (G7's
+  // hysteresis): a charge that grows the occupancy by at most this much
+  // sheds nothing, and its return refills nothing, so a step's transient
+  // host payments cause no release-and-create churn on the lane. Sheds
+  // still follow the headroom itself (invariant 5).
+  std::size_t refill_gap = 0;
 };
 class HandleReserve {
  public:
@@ -340,6 +359,8 @@ class HandleReserve {
   std::uint64_t settled_total_ = 0;
   std::uint64_t refills_ended_ = 0;
   std::uint64_t refused_total_ = 0;
+  std::uint64_t shed_events_ = 0;   // shedding Rebalances and ends of refills (G7)
+  std::uint64_t shed_handles_ = 0;  // the handles they shed
   std::atomic<std::uint64_t>& version_ = transfers_->version;
 
   friend class BackingService;
@@ -776,6 +797,7 @@ class BackingService {
   bool ReleaseReserve();
   BackingCreateStats create_stats() const { return creates_.Snapshot(); }
   BackingCreateCounts create_counts() const { return creates_.Counts(); }
+  PoolChurnCounts pool_churn() const;
 
  private:
   void Handle(DeviceCommand& command);
@@ -797,6 +819,10 @@ class BackingService {
   bool worker_running_ = false;
   std::atomic<bool> wake_pending_ = false;
   std::atomic<std::uint64_t> released_ = 0;  // shed handles the provider released
+  // pool_churn's lane-side counts (any thread reads them).
+  std::atomic<std::uint64_t> refills_ = 0;
+  std::atomic<std::uint64_t> refill_ns_ = 0;
+  std::atomic<std::uint64_t> release_ns_ = 0;
   // The scheduler's thread only: Rebalance's last inputs.
   std::uint64_t last_headroom_ = ~std::uint64_t{0};
   std::size_t last_transients_ = 0;

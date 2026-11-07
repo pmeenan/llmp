@@ -226,7 +226,17 @@ struct LoadStats {
 struct NodePool {
   base::Bytes ceiling;
   bool fill = true;
+  // What its refills leave free below the budget's headroom
+  // (scheduler::ReserveSettings::refill_gap, G7; g7-refill-gap.md in
+  // docs/experiments/m35-gpt-oss-120b): a decode step's host payments come
+  // and go within it, with no release and create on the backing lane.
+  base::Bytes refill_gap = base::Bytes();  // none: refills fill the headroom
 };
+// The runtime's refill gap (NodePool::refill_gap; pre-registered in
+// docs/experiments/m35-gpt-oss-120b/g7-refill-gap.md): 128 handles, many
+// times a decode step's host payments, and only a load's worth of creates
+// (about 9 ms) when a load needs more than the pool holds.
+inline constexpr std::uint64_t kPoolRefillGap = std::uint64_t{256} << 20U;
 
 struct NodeSettings {
   int device_ordinal = 0;
@@ -881,6 +891,10 @@ class PagedNode {
   }
   // The charges' waits for the pool's sheds (G3; any thread, a snapshot).
   scheduler::ShedWaitCounts shed_wait_counts() const;
+  // The handle pool's refills, releases and sheds (G7; any thread).
+  scheduler::PoolChurnCounts pool_churn() const {
+    return backing_lane_ != nullptr ? backing_lane_->pool_churn() : scheduler::PoolChurnCounts{};
+  }
   scheduler::BackingCreateCounts backing_create_counts() const {
     return backing_lane_ != nullptr ? backing_lane_->create_counts()
                                     : scheduler::BackingCreateCounts{};

@@ -2646,3 +2646,41 @@ hashes first.
      accepted. With plain decode the join is neutral (decode 1.007 / 1.000,
      L64 × C4 end to end 0.80).
 
+
+## G7: the node pool's refill gap ends the per-step churn (2026-11-06)
+
+G3's follow-up (worktree `m35/g7`). The G3 fix had cost decode up to
+2.5% (Qwen3.8 GGUF C2, gpt-oss C4).
+
+- **Measured.** New teardown counters (`pool churn:`,
+  `SchedulerStats::pool_churn`) on both arms, pre-G3 `418bd098^` and main
+  `57e71003` (job `g7-churn2`, `spark`):
+  - a decode step releases and later recreates 1.1–2.1 pool handles on
+    both arms. Its host payments cross a 2 MiB boundary, displace handles
+    from the full pool, and refill them once returned;
+  - what G3 added is the wait for those releases (338–743 blocked waits a
+    run, 97–251 ms in all).
+- **Fix.** A managed pool's refills stop `refill_gap` short of the
+  headroom (`scheduler::ReserveSettings::refill_gap`). The runtime's
+  dedicated pool uses `engine::kPoolRefillGap` = 256 MiB, pre-registered in
+  `docs/experiments/m35-gpt-oss-120b/g7-refill-gap.md`. Sheds still follow
+  the headroom, so G3's guarantee is unchanged, and the pool only holds
+  less. Releases fell from about 1,200–1,400 to 276–309 a run, and
+  blocked waits from 338–743 to 17–39.
+- **Gate** (two ABBA blocks against main, `--sample 1`, dedicated mode,
+  tiered rule). Tier 1 passes for both families: every decode and prefill
+  mean is at most +0.5%.
+  - Qwen3.8 GGUF: C1/C2/C4 decode −0.33/−2.79/−0.51%.
+  - gpt-oss: C1/C4 decode −4.34/+0.11%.
+  - Prefill is between −0.50% and +0.19%.
+- **Depth.** gpt-oss chunks 4,096/6,144/8,192 complete in dedicated mode
+  (`g7-depth`). Peak use minus budget is +3.26/+1.73/+2.36 GiB, within the
+  +3.35 GiB bound.
+- **Tests.** The new `PagedNodePool.TransientChargesWithinTheRefillGapCauseNoChurn`
+  fails with the gap at 0 (`g7-negctl`). On `spark`:
+  - the targeted CPU set passes 218/218 (`g7-cpu2`);
+  - the shared `-L gpu -LE 'models|timing'` set passes 560/560, with one
+    disabled timing test not run (`g7-gpu1`).
+- **Left.** About 24,000 refills a run as the pool regrows after the load,
+  once and on both arms; backlog T6.
+  The report's G7 subsection (section 4c) has the tables.

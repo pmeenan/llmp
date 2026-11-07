@@ -1214,6 +1214,90 @@ broad and its failures silent. This pass changes:
 **Not done in G3:** G7 (the decode gap above) and backlog T6 (the
 scoring outputs held twice, above).
 
+### G7: the pool's refill gap ends the per-step churn (2026-11-06)
+
+**Measured first.** New counters log the backing lane's pool work at
+teardown: `pool churn: N refills (ms), N releases (ms), N sheds of N
+handles` (`scheduler::PoolChurnCounts`, `BackingService::pool_churn`,
+`src/scheduler/services.h:118`, `services.cc:1542`; logged at
+`src/runtime/serving.cc:1548`). Job `g7-churn2` (`spark`) ran one sampled
+run (`--sample 1`, dedicated mode) per arm and family. Both arms carry the
+counters: pre-G3 is `418bd098^` (runtime `bde664f1…`) and main is
+`57e71003` (`7a4a7892…`). Each run has about 768 decode steps.
+
+| Family | Arm | Releases | Sheds | Handles a shed | Lane ms releasing | Blocked waits |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 GGUF | pre-G3 | 851 | 291 | 2.9 | 373 | none (no wait) |
+| Qwen3.8 GGUF | main | 1,228 | 412 | 3.0 | 72 | 411, 109 ms |
+| gpt-oss | pre-G3 | 1,650 | 735 | 2.2 | 145 | none (no wait) |
+| gpt-oss | main | 1,423 | 634 | 2.2 | 124 | 634, 251 ms |
+
+So a step releases and later recreates 1.1–2.1 handles, on both arms: its
+host payments cross a 2 MiB boundary and displace pool handles, since the
+pool fills the headroom, and their return refills them. The churn was there
+before G3. What G3 added is the step's wait for those releases. The 256 MiB
+shed slack removed the waits but not the churn, and it did not recover
+decode. Each run also counts about 24,000 refills (1.6–1.8 s of lane time
+at about 70 µs a create) on both arms, once a run, as the pool regrows
+after the load (pre-G3's arm spent 95 s of lane time in them, which this
+run does not explain). That is not per-step work, and G7 leaves it.
+
+**The fix.** A managed pool's refills now stop `refill_gap` handles short of
+the headroom (`ReserveSettings::refill_gap`, `src/scheduler/services.h:194`;
+the grant at `services.cc:793`). The runtime's dedicated pool uses
+`engine::kPoolRefillGap`, 256 MiB (`src/engine/paged_node.h:239`,
+`NodePool::refill_gap` at `:233`, passed at `src/engine/paged_node.cc:538`
+and `src/runtime/serving.cc:963`). Sheds still follow the headroom itself:
+invariant 5, G3's wait and its refusals are unchanged. The gap only makes
+the pool hold less. A charge that grows the occupancy by no more than the
+gap sheds nothing and so does not wait. When it is returned, nothing is
+refilled. The value and the adoption rule were pre-registered in
+[g7-refill-gap.md](g7-refill-gap.md) (sha256 `577b0414…`, printed first in
+`g7-gate-qwen38-gguf`, `g7-gate-gptoss` and `g7-depth`). RebalancePool
+stays inside the growing charge's transaction: with nothing to shed it
+moves no handles and wakes no lane. The gate shows it costs nothing
+measurable.
+
+**Gate** (`g7-gate-qwen38-gguf`, `g7-gate-gptoss`, `spark`). The old arm is
+main `57e71003` (runtime `3d29c9a2…`) and the new arm G7 (`42f1240a…`): two
+ABBA blocks, `--sample 1`, dedicated mode, the tiered rule. These are
+two-block mean slowdowns, positive when G7 is slower:
+
+| Family | C1 decode | C2 decode | C4 decode | C1 prefill | C2 prefill | C4 prefill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 GGUF | −0.33% | −2.79% | −0.51% | −0.50% | −0.18% | +0.04% |
+| gpt-oss | −4.34% | | +0.11% | +0.19% | | +0.04% |
+
+Every metric is at most +0.5%, so the rule's tier 1 passes. Qwen3.8 C2
+decode, G3's worst cell, recovers its 2.5%. Peak memory moved −0.11 and
+−0.02 GiB. G7's runs released 276–309 handles in 17–39 sheds and blocked
+15–45 ms in all. The counts are nearly the same in every run, so they are
+not per step: they are charges larger than the gap, or the first charges
+shedding the full pool down. Main's runs released about 1,200–1,400 handles
+and blocked 338–743 times for 97–230 ms.
+
+**Depth** (`g7-depth`, `spark`, runtime `42f1240a…`, dedicated mode, the
+G3 launch with `MemAvailable` sampled every 0.5 s):
+
+| Chunk | Outcome | Least `MemAvailable` | Peak use − budget | Mean \|ΔNLL\| | PPL | Hard |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | completed | 2.29 GiB | +3.26 GiB | 0.481 | +20.8% | 1,424 |
+| 6,144 | completed | 2.80 GiB | +1.73 GiB | 0.508 | +28.5% | 1,536 |
+| 8,192 | completed | 2.75 GiB | +2.36 GiB | 0.521 | +31.0% | 1,644 |
+
+All three complete within the +3.35 GiB bound, and the scoring chunk's
+charges still shed and wait (4–8 blocked, longest 48–94 ms). The scores
+are against llama.cpp under [bounds-depth.json](bounds-depth.json), for
+information, and all pass. They are lower than G3's 0.538/0.538/0.560
+because main now carries G6a's MXFP8 activations. The refill gap moves
+no arithmetic.
+
+**Tests.** `PagedNodePool.TransientChargesWithinTheRefillGapCauseNoChurn`
+(`tests/unit/memory_modes_test.cc:949`) runs four charge-and-return cycles
+within a 4-handle gap. They must create, release and shed nothing. A
+charge past the gap must shed at once and regrow only to the gap's edge.
+With the gap set to 0 it fails at every churn check (`g7-negctl`).
+
 ## 5. Speed
 
 [gate.sh](gate.sh) `speed` (F1's [job.sh](../m35-qwen38-27b/job.sh) and
@@ -1501,6 +1585,7 @@ analysis span: reasoning and content split exactly) (jobs `f4-cpu6`,
 - [prereg-g1-ggufw.json](prereg-g1-ggufw.json), [bounds-forward-ggufw-depth.json](bounds-forward-ggufw-depth.json): G1's gate against the exact forward on the GGUF's own weights (section 4b), written before native was scored under it.
 - [prereg-g1c-dsv4-neartie.json](prereg-g1c-dsv4-neartie.json), [prereg-g1c-qwen2-fp16-v2.json](prereg-g1c-qwen2-fp16-v2.json): G1c's accepted re-registrations of DeepSeek V4's near-tie rule and the Qwen2 FP16 control (section 4b); [qwen2_truth.sh](qwen2_truth.sh), [qwen2_truth.py](qwen2_truth.py): the control's exact truth (`tests/unit/data/qwen2_fp16_truth.txt`). [prereg-g1c-qwen2-fp16.json](prereg-g1c-qwen2-fp16.json), [qwen2_oracle_spread.py](qwen2_oracle_spread.py): the superseded first re-gate, kept as the record of its failure.
 - [g3-shed-slack.md](g3-shed-slack.md): G3c's pre-registered shed slack and its adoption rule (section 4c; not adopted).
+- [g7-refill-gap.md](g7-refill-gap.md): G7's pre-registered refill gap and its adoption rule (section 4c; adopted).
 - [golden/](golden/): transformers' YaRN frequencies and harmony renderings ([tools/reference/gpt_oss_golden.py](../../../tools/reference/gpt_oss_golden.py), `gpt_oss_golden.sh`).
 
 Tests: `tests/unit/gpt_oss_rope_test.cc` (reference executor vs transformers),

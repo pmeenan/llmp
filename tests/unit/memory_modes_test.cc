@@ -940,6 +940,55 @@ TEST_F(PagedNodePool, AChargeOutsideThePoolReleasesTheHandlesItDisplacesBeforeIt
   EXPECT_TRUE(WithinBudget());
 }
 
+// G7: the pool's refills stop `refill_gap` short of the headroom, so a
+// transient charge within that gap (a decode step's host payments) neither
+// sheds a handle nor, once returned, makes the lane create one: no
+// release-and-create churn beside the step. A charge past the gap still
+// sheds what it displaces at once (G3), and the pool regrows only to the
+// gap's edge. Without the gap every cycle below releases and creates.
+TEST_F(PagedNodePool, TransientChargesWithinTheRefillGapCauseNoChurn) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true, .refill_gap = Bytes(4 * kExtent)},
+       12);
+  node_->Run();
+  std::uint64_t shortfall = 0;
+  // The first charge sheds what it displaces from the full pool; returned,
+  // the pool regrows no further than the gap's edge (it holds more).
+  ASSERT_TRUE(node_->SetTokenCharge(2 * kExtent, &shortfall));
+  EXPECT_TRUE(Holds(10));
+  ASSERT_TRUE(node_->SetTokenCharge(0, &shortfall));
+  const auto settle = [&] {
+    for (int i = 0; i < 20; ++i) {
+      (void)Occupancy();  // scheduler turns, each a Rebalance
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  };
+  settle();
+  EXPECT_TRUE(Holds(10));
+  const auto created = node_->backing_create_counts().post_init_creates();
+  const auto released = node_->ReleasedBackings();
+  const auto churn = node_->pool_churn();
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    ASSERT_TRUE(node_->SetTokenCharge(2 * kExtent, &shortfall));
+    EXPECT_TRUE(WithinBudget());
+    ASSERT_TRUE(node_->SetTokenCharge(0, &shortfall));
+    settle();
+  }
+  EXPECT_EQ(node_->backing_create_counts().post_init_creates(), created);
+  EXPECT_EQ(node_->ReleasedBackings(), released);
+  EXPECT_EQ(node_->pool_churn().refills, churn.refills);
+  EXPECT_EQ(node_->pool_churn().sheds, churn.sheds);
+  // Past the gap: shed at once, then regrown to the gap's edge (8), not
+  // to the headroom (12).
+  ASSERT_TRUE(node_->SetTokenCharge(6 * kExtent, &shortfall));
+  EXPECT_LE(Occupancy() + (Pooled() * kExtent), node_->budget().value());
+  EXPECT_TRUE(Holds(6));
+  ASSERT_TRUE(node_->SetTokenCharge(0, &shortfall));
+  EXPECT_TRUE(Holds(8));
+  settle();
+  EXPECT_TRUE(Holds(8));
+  EXPECT_TRUE(WithinBudget());
+}
+
 namespace {
 // Holds a provider call (a hook on the lane's thread) until opened.
 class Gate {

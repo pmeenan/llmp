@@ -513,6 +513,7 @@ struct SchedulerStats {
   std::uint64_t catalog_occupancy_bytes = 0;  // the paged node's domain, at Stats
   BackingCreateStats backing_creates;         // populated by the paged node from its backing lane
   ShedWaitCounts shed_waits;                  // populated by the paged node (its charges, G3)
+  PoolChurnCounts pool_churn;                 // populated by the paged node (its pool, G7)
   std::uint64_t turns = 0;
   std::uint64_t polls = 0;   // idle turns spent polling for a critical completion
   std::uint64_t sleeps = 0;  // waits on the wake flag

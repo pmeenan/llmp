@@ -959,7 +959,8 @@ Status Server::Start(bool snapshot) {
                 add_sat(node_.StateCapacity(), image_growth));
     node_pool = engine::NodePool{
         .ceiling = base::Bytes(std::min(max_device_bytes, headroom.value_or(max_device_bytes))),
-        .fill = true};
+        .fill = true,
+        .refill_gap = base::Bytes(engine::kPoolRefillGap)};
   }
   if (auto r = node_.Start(base::Bytes(budget_), node_pool); !r) {
     return r;
@@ -1540,6 +1541,13 @@ Status Server::TearDown() {
           "ms), {} refused",
           w.calls, w.blocked, static_cast<double>(w.blocked_ns) / 1e6,
           static_cast<double>(w.longest_ns) / 1e6, w.refused));
+      // G7: the pool's churn on the backing lane after startup (counts and
+      // times only).
+      const auto& c = stats->pool_churn;
+      Log(std::format(
+          "pool churn: {} refills ({:.3f} ms), {} releases ({:.3f} ms), {} sheds of {} handles",
+          c.refills, static_cast<double>(c.refill_ns) / 1e6, c.releases,
+          static_cast<double>(c.release_ns) / 1e6, c.sheds, c.shed_handles));
     }
     // What each model's plans and graphs held at the end, and what bringing
     // them back would have cost (the reclaim order's measured inputs):
