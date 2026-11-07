@@ -1,0 +1,148 @@
+{
+ "format": "llmp-p4b-bounds/1",
+ "rule": "Written before any native P4b run, from transformers' whole-model runs\n(tools/reference/audio_gemma4_golden.py hf-transcribe), one input each: the\nfour 16 kHz clips, and lights and library at 24, 44.1 and 48 kHz (their\n16 kHz by the reference pipeline's soxr HQ; the native side resamples the\n24/44.1/48 kHz file itself). The truth is transformers in F32.\n\n- scores: each input's ground-truth transcript teacher-forced as the\n  assistant's answer. The bound is transformers' own BF16-vs-F32 spread on\n  that input, once: the mean |\u0394nll| over the answer's positions, and the\n  top-1 agreement (the answer positions where BF16's argmax is the\n  target). Native: mean |\u0394nll| against F32 at most the spread's, and at\n  least BF16's top-1 agreement.\n- wer: the greedy transcript's word error rate against the clip's ground\n  truth (lower case, letters, digits and apostrophes). The bound: the worse\n  of transformers' F32 and BF16 WERs, plus their two transcripts' own WER\n  apart (transformers' own precision spread on the transcript).",
+ "scores": {
+  "forecast.wav": {
+   "f32_agree": 47,
+   "mean_abs_nll": 0.0061982703688940695,
+   "min_agree": 47,
+   "positions": 52
+  },
+  "garden.wav": {
+   "f32_agree": 102,
+   "mean_abs_nll": 0.0012399311871671066,
+   "min_agree": 102,
+   "positions": 105
+  },
+  "library.24k.wav": {
+   "f32_agree": 30,
+   "mean_abs_nll": 0.0037645596651462326,
+   "min_agree": 30,
+   "positions": 32
+  },
+  "library.44k.wav": {
+   "f32_agree": 30,
+   "mean_abs_nll": 0.0026492604080286565,
+   "min_agree": 30,
+   "positions": 32
+  },
+  "library.48k.wav": {
+   "f32_agree": 30,
+   "mean_abs_nll": 0.001760692911689658,
+   "min_agree": 30,
+   "positions": 32
+  },
+  "library.wav": {
+   "f32_agree": 30,
+   "mean_abs_nll": 0.008205477037073312,
+   "min_agree": 30,
+   "positions": 32
+  },
+  "lights.24k.wav": {
+   "f32_agree": 14,
+   "mean_abs_nll": 0.0036202951857188777,
+   "min_agree": 14,
+   "positions": 15
+  },
+  "lights.44k.wav": {
+   "f32_agree": 14,
+   "mean_abs_nll": 0.004524274345589394,
+   "min_agree": 14,
+   "positions": 15
+  },
+  "lights.48k.wav": {
+   "f32_agree": 14,
+   "mean_abs_nll": 0.009382079456948755,
+   "min_agree": 14,
+   "positions": 15
+  },
+  "lights.wav": {
+   "f32_agree": 14,
+   "mean_abs_nll": 0.010430598332005167,
+   "min_agree": 14,
+   "positions": 15
+  }
+ },
+ "wer": {
+  "forecast.wav": {
+   "apart": 0.0,
+   "hf_bf16": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+   "hf_f32": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+   "max_wer": 0.044444444444444446,
+   "wer_bf16": 0.044444444444444446,
+   "wer_f32": 0.044444444444444446
+  },
+  "garden.wav": {
+   "apart": 0.0,
+   "hf_bf16": "Every spring, my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+   "hf_f32": "Every spring, my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+   "max_wer": 0.0,
+   "wer_bf16": 0.0,
+   "wer_f32": 0.0
+  },
+  "library.24k.wav": {
+   "apart": 0.0,
+   "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "max_wer": 0.037037037037037035,
+   "wer_bf16": 0.037037037037037035,
+   "wer_f32": 0.037037037037037035
+  },
+  "library.44k.wav": {
+   "apart": 0.0,
+   "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "max_wer": 0.037037037037037035,
+   "wer_bf16": 0.037037037037037035,
+   "wer_f32": 0.037037037037037035
+  },
+  "library.48k.wav": {
+   "apart": 0.0,
+   "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "max_wer": 0.037037037037037035,
+   "wer_bf16": 0.037037037037037035,
+   "wer_f32": 0.037037037037037035
+  },
+  "library.wav": {
+   "apart": 0.0,
+   "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+   "max_wer": 0.037037037037037035,
+   "wer_bf16": 0.037037037037037035,
+   "wer_f32": 0.037037037037037035
+  },
+  "lights.24k.wav": {
+   "apart": 0.0,
+   "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+   "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+   "max_wer": 0.0,
+   "wer_bf16": 0.0,
+   "wer_f32": 0.0
+  },
+  "lights.44k.wav": {
+   "apart": 0.0,
+   "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+   "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+   "max_wer": 0.0,
+   "wer_bf16": 0.0,
+   "wer_f32": 0.0
+  },
+  "lights.48k.wav": {
+   "apart": 0.0,
+   "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+   "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+   "max_wer": 0.0,
+   "wer_bf16": 0.0,
+   "wer_f32": 0.0
+  },
+  "lights.wav": {
+   "apart": 0.0,
+   "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+   "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+   "max_wer": 0.0,
+   "wer_bf16": 0.0,
+   "wer_f32": 0.0
+  }
+ }
+}

@@ -1,0 +1,203 @@
+{
+ "batched": {
+  "bounds": "card.wer",
+  "pairs": [
+   [
+    "lights.wav",
+    "library.wav"
+   ],
+   [
+    "library.wav",
+    "text"
+   ]
+  ]
+ },
+ "card": {
+  "history": null,
+  "instruction": "Transcribe the following speech segment in its original language. Follow these specific instructions for formatting the answer:\n* Only output the transcription, with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.",
+  "scores": {
+   "forecast.wav": {
+    "f32_agree": 47,
+    "mean_abs_nll": 0.01056890525360429,
+    "min_agree": 47,
+    "positions": 52
+   },
+   "garden.wav": {
+    "f32_agree": 102,
+    "mean_abs_nll": 0.0019561627456892135,
+    "min_agree": 102,
+    "positions": 105
+   },
+   "library.24k.wav": {
+    "f32_agree": 29,
+    "mean_abs_nll": 0.0047106737988964545,
+    "min_agree": 29,
+    "positions": 32
+   },
+   "library.44k.wav": {
+    "f32_agree": 29,
+    "mean_abs_nll": 0.011855489068884064,
+    "min_agree": 29,
+    "positions": 32
+   },
+   "library.48k.wav": {
+    "f32_agree": 29,
+    "mean_abs_nll": 0.00616612331934057,
+    "min_agree": 29,
+    "positions": 32
+   },
+   "library.wav": {
+    "f32_agree": 29,
+    "mean_abs_nll": 0.011251554509336603,
+    "min_agree": 29,
+    "positions": 32
+   },
+   "lights.24k.wav": {
+    "f32_agree": 14,
+    "mean_abs_nll": 0.004819059973032394,
+    "min_agree": 14,
+    "positions": 15
+   },
+   "lights.44k.wav": {
+    "f32_agree": 14,
+    "mean_abs_nll": 0.004646268069673086,
+    "min_agree": 14,
+    "positions": 15
+   },
+   "lights.48k.wav": {
+    "f32_agree": 14,
+    "mean_abs_nll": 0.006699717518415269,
+    "min_agree": 14,
+    "positions": 15
+   },
+   "lights.wav": {
+    "f32_agree": 14,
+    "mean_abs_nll": 0.007728756220825837,
+    "min_agree": 14,
+    "positions": 15
+   }
+  },
+  "wer": {
+   "forecast.wav": {
+    "apart": 0.0,
+    "hf_bf16": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+    "hf_f32": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+    "max_wer": 0.044444444444444446,
+    "wer_bf16": 0.044444444444444446,
+    "wer_f32": 0.044444444444444446
+   },
+   "garden.wav": {
+    "apart": 0.0,
+    "hf_bf16": "Every spring my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+    "hf_f32": "Every spring my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+    "max_wer": 0.0,
+    "wer_bf16": 0.0,
+    "wer_f32": 0.0
+   },
+   "library.24k.wav": {
+    "apart": 0.0,
+    "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "max_wer": 0.1111111111111111,
+    "wer_bf16": 0.1111111111111111,
+    "wer_f32": 0.1111111111111111
+   },
+   "library.44k.wav": {
+    "apart": 0.0,
+    "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "max_wer": 0.1111111111111111,
+    "wer_bf16": 0.1111111111111111,
+    "wer_f32": 0.1111111111111111
+   },
+   "library.48k.wav": {
+    "apart": 0.0,
+    "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "max_wer": 0.1111111111111111,
+    "wer_bf16": 0.1111111111111111,
+    "wer_f32": 0.1111111111111111
+   },
+   "library.wav": {
+    "apart": 0.0,
+    "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "max_wer": 0.1111111111111111,
+    "wer_bf16": 0.1111111111111111,
+    "wer_f32": 0.1111111111111111
+   },
+   "lights.24k.wav": {
+    "apart": 0.0,
+    "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+    "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+    "max_wer": 0.0,
+    "wer_bf16": 0.0,
+    "wer_f32": 0.0
+   },
+   "lights.44k.wav": {
+    "apart": 0.0,
+    "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+    "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+    "max_wer": 0.0,
+    "wer_bf16": 0.0,
+    "wer_f32": 0.0
+   },
+   "lights.48k.wav": {
+    "apart": 0.0,
+    "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+    "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+    "max_wer": 0.0,
+    "wer_bf16": 0.0,
+    "wer_f32": 0.0
+   },
+   "lights.wav": {
+    "apart": 0.0,
+    "hf_bf16": "Please turn off the kitchen lights before you go to bed tonight.",
+    "hf_f32": "Please turn off the kitchen lights before you go to bed tonight.",
+    "max_wer": 0.0,
+    "wer_bf16": 0.0,
+    "wer_f32": 0.0
+   }
+  }
+ },
+ "follow": {
+  "history": "lights.wav",
+  "instruction": "Transcribe the following speech segment in its original language. Follow these specific instructions for formatting the answer:\n* Only output the transcription, with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.",
+  "scores": {
+   "library.wav": {
+    "f32_agree": 29,
+    "mean_abs_nll": 0.014944433059552818,
+    "min_agree": 28,
+    "positions": 32
+   }
+  },
+  "wer": {
+   "library.wav": {
+    "apart": 0.0,
+    "hf_bf16": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "hf_f32": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "max_wer": 0.1111111111111111,
+    "wer_bf16": 0.1111111111111111,
+    "wer_f32": 0.1111111111111111
+   }
+  }
+ },
+ "format": "llmp-p4b2-bounds/1",
+ "long": {
+  "clip": "garden.wav+forecast.wav",
+  "halves_spread": 0.014492753623188406,
+  "max_wer": 0.028985507246376812,
+  "mtmd": "Every spring my grandmother planted tomatoes, beans and sunflowers along the back fence she kept a small notebook where she wrote down the date of each planting how much rain had fallen that week and which seeds had come up first years later when we found the notebook in a drawer it read like a diary of the weather and of her patience we still plant the same three crops in the same order and we still argue about whether the sunflowers should go on the left or the right of the gate tomorrow will start cloudy with a light breeze from the west by the afternoon the sun should break through and temperatures will reach about 22 degrees expect a few showers in the evening so keep an umbrella close if you plan to walk home",
+  "mtmd_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+  "mtmd_wer": 0.014492753623188406,
+  "truth": "Every spring my grandmother planted tomatoes, beans and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate. Tomorrow will start cloudy with a light breeze from the west. By the afternoon the sun should break through, and temperatures will reach about twenty two degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home."
+ },
+ "regenerate": {
+  "bounds": "card",
+  "inputs": [
+   "lights.wav",
+   "library.wav"
+  ]
+ },
+ "rule": "Written before any native run of the gates they bound, from transformers'\nwhole-model runs (tools/reference/audio_gemma4_golden.py hf-transcribe) with\nthe model card's ASR prompt before the clip (what /v1/audio/transcriptions\nasks: the clip_audio mapping's `transcribe`), and from llama.cpp mtmd's\ntranscript of the 41.5 s clip. The truth is transformers in F32, or the\nclip's ground truth.\n\n- card.scores, card.wer: as bounds-p4b.json's rules, on the card prompt's\n  runs (the ten inputs). The route's transcript (its cohort path) and the\n  teacher-forced ground truth.\n- follow.scores, follow.wer: the same rules on library asked after an\n  earlier turn (lights, its ground truth the answer): a continued\n  conversation.\n- regenerate: a transcription re-sent unchanged (its turn checkpoint\n  restored, its tail prefilled, alone and joined with a text peer) and a\n  ground truth teacher-forced from a restored turn: each within its\n  input's card bounds.\n- batched: two clips in one cohort, and a clip beside a text prompt: each\n  clip's transcript within its card WER bound.\n- long: the 41.5 s clip (garden, 0.5 s of silence, forecast; two 30 s\n  windows), its transcript's WER against the two clips' ground truths\n  joined. Transformers truncates at 30 s, so the reference is llama.cpp's\n  mtmd (the same Q8_0 decoder, one wrap around both windows): the bound is\n  mtmd's WER plus transformers' card spread on the two halves (their\n  max_wer, weighted by their words). Each of the two wraps (each window in\n  its own, or one around the clip) is run; the one with the lower WER is\n  the model's (a tie: mtmd's, one wrap), and it must be within the bound."
+}
