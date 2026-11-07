@@ -1158,20 +1158,25 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
     ASSERT_TRUE(bounded && envelope && outside && unknown);
     const std::string_view expected_policy = p.experts != 0 ? "max_decode_rows 16\n"
                                                               "compact_expert_min_rows 1024\n"
+                                                              "enable owner_solo_prompts\n"
                                                               "disable owner_padded_reads\n"
                                                             : "max_decode_rows 16\n"
+                                                              "enable owner_solo_prompts\n"
                                                               "disable owner_padded_reads\n";
     for (const auto& policy : {*bounded, *envelope, *outside, *unknown})
       EXPECT_EQ(policy, expected_policy);
-    // How serving composes them (M3's Gemma 4 serving): prompts alone with
-    // one future planned and none captured; outside, every owner alone.
+    // How serving composes them: one future planned and none captured
+    // (M3's Gemma 4 serving); inside the envelope prompt chunks join, with
+    // no joined-step cap (slice J2, docs/experiments/m35-j2-gemma4-joined);
+    // outside, every owner alone.
     for (const Envelope e :
          {Envelope{.context = 4096, .slots = 2}, Envelope{.context = 8192, .slots = 4},
           Envelope{.context = 8448, .slots = 2}, Envelope{}}) {
       const auto rule = DefaultRule(mappings::Gemma4Mapping(), *values, e,
                                     {.architecture = "gemma4", .container = "gguf"});
       ASSERT_TRUE(rule.has_value() && *rule != nullptr);
-      EXPECT_TRUE((*rule)->prompts_alone);
+      EXPECT_FALSE((*rule)->prompts_alone);
+      EXPECT_EQ((*rule)->joined_prompt_rows, 0U);
       EXPECT_EQ((*rule)->owners_alone, e.context == 0 || e.context > 8192);
       EXPECT_EQ((*rule)->prefill_lookahead, 1U);
       EXPECT_FALSE((*rule)->capture_ahead);

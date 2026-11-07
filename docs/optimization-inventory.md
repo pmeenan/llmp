@@ -1606,3 +1606,40 @@ Adopted as MXFP4's default (D-130 amended).
   buffering.
 - **NVFP4.** No atom takes E4M3 scales per 16 with 8-bit activations.
 - [Report](experiments/m35-g6a-mxfp8-mma/README.md).
+
+### owner_attention's two-owner prompt form against each owner's own attention — 2026-11-06 (J2)
+
+The planner's `owner_attention` pattern has a prompt form (`src/planner/pattern.cc`, `OwnerPlan`)
+for a joined prompt step of exactly two owners with equal rows and reads. It fuses both owners'
+attention into `llmp.flash_attn.owner_roots.mma_common`. With three or more owners, or with
+unequal reads, the step keeps each owner's own `ggml.flash_attn_ext.mma_gqa2` / `mma`.
+
+**Measured on Gemma 4** (slice J2, `--debug-plans`, jobs `j2-diag-31` and `j2-diag3`; one binary,
+two runs each). These are 2 × 1,024-ID waves with warm plans:
+
+| Model | Prompts alone | Joined, prompt form | Joined, each owner's own |
+| --- | --- | --- | --- |
+| 31B (256-row chunks) | 2.60 s | 2.80 s (1.08) | 2.68 s (1.03) |
+| 26B-A4B (1,024-row chunks) | 0.543 s | — | 0.519 s (0.955) |
+
+For 26B-A4B there is no same-binary prompt-form number at this width. With the prompt form, the
+earlier bench's two-prompt 1-token wall was 1.063 of alone.
+
+The product choices were identical, so the loss is the fused attention. Gemma 4's envelope rules
+now enable the opt-in `owner_solo_prompts`, which turns the form off.
+
+**Lead, not measured elsewhere.** The prompt form applies wherever the components join prompt
+chunks and the step has two owners of equal rows and reads:
+- Gemma 2 and Gemma 3 (packed equal-row owner prefill, `equal_prefill`, and the chained owner
+  masks);
+- qwen35 and Clef wherever their attention layers match the pattern (J1c joins their chunks);
+- any other mapping that admits joined prompts.
+
+For each family, a same-binary A/B: the family's rule text with and without
+`enable owner_solo_prompts`. If no switch is wanted, use LLMP_DIAGNOSTIC_TARGET_POLICY with the
+paid startup tuple. Run 2 × L prompt waves (L at one and at several chunks) with
+`docs/experiments/m35-j2-gemma4-joined/arms.py` and J1b's `prefill.py`. Then check the
+`installed_plan` records of the 2-owner prefill plan for `owner_roots.mma_common` against
+`mma_gqa2`. Where each owner's own attention wins, enable the option in that family's rule. Where
+the form wins, record it. Either way, the form's kernel (`fattn_owner_common.h`) at prompt widths
+is the thing to improve.

@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
@@ -23,11 +25,13 @@
 #include <memory>
 #include <optional>
 #include <print>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "base/json.h"
@@ -474,6 +478,357 @@ TEST_P(Gemma4EnvelopeServingGpu,
       "exact_heads_continuations owner_departure",
       GetParam(), model->settings().prefill_chunk.value, turns.units[0], turns.units[1],
       turns.units[2], turns.units[3]);
+}
+
+// Slice J2 (docs/experiments/m35-j2-gemma4-joined, prereg-j2.json): the
+// envelope rule joins prompt chunks in prefill. Quality against llama.cpp on
+// the source GGUFs, not agreement with native's own solo prefill (AGENTS.md
+// rule 11): at each of 40 positions p of two documents (A and B), the last
+// row of the document's first p IDs, prefilled from an empty history alone,
+// beside one peer of its length and beside three, is scored against
+// llama.cpp's n_ubatch 1 row (the truth). Paired over the same rows, each
+// joined arm's statistic minus the solo arm's stays within the reference's
+// own deviation from its truth over its other batch geometries (n_ubatch 2
+// to 2,048) plus twice a paired bootstrap's standard deviation
+// (prereg-j2-v2.json; tests/unit/data/gemma4/joined_rows.json from
+// tools/reference/gemma4_joined_golden.sh). v1's absolute bounds are printed. Exact: every
+// composition's waves joined, a joined composition rerun is bit-equal, and A's row beside B equals
+// A's row beside other content of B's length (no cross-request contamination).
+namespace {
+struct JoinedTruthRow {
+  std::uint32_t position = 0;
+  std::int32_t target = 0;
+  double target_logprob = 0;
+  std::vector<std::pair<std::int32_t, double>> top;
+};
+struct JoinedTruth {
+  std::array<std::vector<std::int32_t>, 2> documents;
+  std::array<std::vector<JoinedTruthRow>, 2> rows;
+  double near_tie = 0;
+  std::size_t topk = 0;
+  double mean_nll = 0, p99_nll = 0, mean_topk = 0, p99_topk = 0, hard = 0;
+};
+std::expected<JoinedTruth, std::string> LoadJoinedTruth(std::string_view model) {
+  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
+  const std::string path =
+      std::string(data != nullptr ? data : "data") + "/gemma4/joined_rows.json";
+  std::ifstream file(path);
+  if (!file) return std::unexpected("no joined-prompt golden at " + path);
+  const std::string text(std::istreambuf_iterator<char>{file}, {});
+  std::printf("golden %s sha256 %s\n", path.c_str(),
+              llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish()).c_str());
+  auto doc = llmp::base::json::Parse(text);
+  if (!doc) return std::unexpected(path + " is not JSON");
+  const auto root = doc->root();
+  const auto num = [](const auto& v) -> std::optional<double> {
+    if (!v) return std::nullopt;
+    return v->float64();
+  };
+  JoinedTruth out;
+  const auto tie = num(root.find("near_tie"));
+  const auto topk = num(root.find("topk"));
+  const auto documents = root.find("documents");
+  const auto models = root.find("models");
+  const auto entry = models ? models->find(model) : std::nullopt;
+  const auto rows = entry ? entry->find("rows") : std::nullopt;
+  const auto bounds = entry ? entry->find("bounds") : std::nullopt;
+  if (!tie || !topk || !documents || !rows || !bounds)
+    return std::unexpected(path + " lacks a field for " + std::string(model));
+  out.near_tie = *tie;
+  out.topk = static_cast<std::size_t>(*topk);
+  for (const auto [key, value] :
+       {std::pair{"mean_nll", &out.mean_nll}, std::pair{"p99_nll", &out.p99_nll},
+        std::pair{"mean_topk", &out.mean_topk}, std::pair{"p99_topk", &out.p99_topk},
+        std::pair{"hard", &out.hard}}) {
+    const auto v = num(bounds->find(key));
+    if (!v) return std::unexpected(path + ": a malformed bound");
+    *value = *v;
+  }
+  for (std::size_t d = 0; d < 2; ++d) {
+    const char* name = d == 0 ? "A" : "B";
+    const auto ids = documents->find(name);
+    const auto list = rows->find(name);
+    if (!ids || !list) return std::unexpected(path + ": no document " + name);
+    for (std::size_t i = 0; i < ids->size(); ++i) {
+      const auto id = ids->at(i).int64();
+      if (!id) return std::unexpected(path + ": a malformed ID");
+      out.documents[d].push_back(static_cast<std::int32_t>(*id));
+    }
+    for (std::size_t i = 0; i < list->size(); ++i) {
+      const auto row = list->at(i);
+      const auto position = row.find("position");
+      const auto target = row.find("target");
+      const auto lp = num(row.find("target_logprob"));
+      const auto top = row.find("top");
+      if (!position || !target || !lp || !top || !position->int64() || !target->int64())
+        return std::unexpected(path + ": a malformed row");
+      JoinedTruthRow t{.position = static_cast<std::uint32_t>(*position->int64()),
+                       .target = static_cast<std::int32_t>(*target->int64()),
+                       .target_logprob = *lp,
+                       .top = {}};
+      for (std::size_t j = 0; j < top->size(); ++j) {
+        const auto pair = top->at(j);
+        const auto tid = pair.at(0).int64();
+        const auto tlp = pair.at(1).float64();
+        if (!tid || !tlp) return std::unexpected(path + ": a malformed top entry");
+        t.top.emplace_back(static_cast<std::int32_t>(*tid), *tlp);
+      }
+      if (t.top.size() < out.topk || t.position >= out.documents[d].size() ||
+          out.documents[d][t.position] != t.target)
+        return std::unexpected(path + ": a row inconsistent with its document");
+      out.rows[d].push_back(std::move(t));
+    }
+  }
+  return out;
+}
+
+// One arm's rows against the truth (gemma4_joined_golden.py's statistics).
+struct JoinedScore {
+  std::vector<double> nll, topk, hard_rows;
+  std::uint32_t hard = 0;
+  void Add(const JoinedTruth& truth, const JoinedTruthRow& want, std::span<const float> row) {
+    double top = -INFINITY;
+    std::int32_t argmax = 0;
+    for (std::size_t v = 0; v < row.size(); ++v)
+      if (row[v] > top) {
+        top = row[v];
+        argmax = static_cast<std::int32_t>(v);
+      }
+    double total = 0;
+    for (const float l : row) total += std::exp(double{l} - top);
+    const double shift = top + std::log(total);
+    const auto lp = [&](std::int32_t t) {
+      return double{row[static_cast<std::size_t>(t)]} - shift;
+    };
+    nll.push_back(std::abs(lp(want.target) - want.target_logprob));
+    double worst = 0;
+    for (std::size_t j = 0; j < truth.topk; ++j)
+      worst = std::max(worst, std::abs(lp(want.top[j].first) - want.top[j].second));
+    topk.push_back(worst);
+    const std::int32_t ref = want.top.front().first;
+    if (argmax != ref) {
+      const auto at =
+          std::ranges::find_if(want.top, [&](const auto& e) { return e.first == argmax; });
+      const bool tie = at != want.top.end() &&
+                       want.top.front().second - at->second <= truth.near_tie &&
+                       lp(argmax) - lp(ref) <= truth.near_tie;
+      if (!tie) ++hard;
+      hard_rows.push_back(tie ? 0.0 : 1.0);
+    } else {
+      hard_rows.push_back(0.0);
+    }
+  }
+  static double P99(std::vector<double> v) {
+    std::ranges::sort(v);
+    const auto i = static_cast<std::size_t>(std::llround(0.99 * static_cast<double>(v.size() - 1)));
+    return v[std::min(i, v.size() - 1)];
+  }
+  static double Mean(const std::vector<double>& v) {
+    double s = 0;
+    for (const double x : v) s += x / static_cast<double>(v.size());
+    return s;
+  }
+  // Prints the arm's statistics against v1's bounds (prereg-j2.json; withdrawn
+  // by prereg-j2-v2.json, so printed only).
+  void Report(std::string_view arm, const JoinedTruth& truth) const {
+    ASSERT_FALSE(nll.empty()) << arm;
+    const double mean_nll = Mean(nll), p99_nll = P99(nll), mean_topk = Mean(topk),
+                 p99_topk = P99(topk);
+    std::printf(
+        "GEMMA4_JOINED_QUALITY %.*s: %zu rows, |nll| mean %.6g p99 %.6g, top-%zu mean %.6g p99 "
+        "%.6g, hard %u (v1 bounds %.6g %.6g %.6g %.6g %.0f, printed)\n",
+        static_cast<int>(arm.size()), arm.data(), nll.size(), mean_nll, p99_nll, truth.topk,
+        mean_topk, p99_topk, hard, truth.mean_nll, truth.p99_nll, truth.mean_topk, truth.p99_topk,
+        truth.hard);
+  }
+  // The five statistics over the rows `pick` names (v1's definitions; hard
+  // as a count).
+  std::array<double, 5> Over(std::span<const std::size_t> pick) const {
+    std::vector<double> n, t;
+    double h = 0;
+    for (const std::size_t i : pick) {
+      n.push_back(nll[i]);
+      t.push_back(topk[i]);
+      h += hard_rows[i];
+    }
+    return {Mean(n), P99(n), Mean(t), P99(t), h};
+  }
+};
+
+// prereg-j2-v2.json's rule: paired over the same rows, X's statistic minus
+// the solo arm's stays within the reference's own envelope (the golden's
+// bound: its largest deviation from its truth over its other batch
+// geometries) plus twice the paired bootstrap's standard deviation.
+void GateAgainstSolo(std::string_view arm, const JoinedScore& x, const JoinedScore& solo,
+                     const JoinedTruth& truth) {
+  ASSERT_EQ(x.nll.size(), solo.nll.size()) << arm;
+  ASSERT_EQ(x.hard_rows.size(), x.nll.size()) << arm;
+  ASSERT_EQ(solo.hard_rows.size(), solo.nll.size()) << arm;
+  const std::size_t n = x.nll.size();
+  std::vector<std::size_t> all(n);
+  for (std::size_t i = 0; i < n; ++i) all[i] = i;
+  const auto point_x = x.Over(all), point_solo = solo.Over(all);
+  std::mt19937_64 random(20261106);
+  std::uniform_int_distribution<std::size_t> draw(0, n - 1);
+  std::array<double, 5> sum{}, square{};
+  constexpr int kResamples = 10000;
+  std::vector<std::size_t> pick(n);
+  for (int r = 0; r < kResamples; ++r) {
+    for (auto& i : pick) i = draw(random);
+    const auto a = x.Over(pick), b = solo.Over(pick);
+    for (std::size_t s = 0; s < 5; ++s) {
+      const double d = a[s] - b[s];
+      sum[s] += d;
+      square[s] += d * d;
+    }
+  }
+  const std::array<double, 5> envelope{truth.mean_nll, truth.p99_nll, truth.mean_topk,
+                                       truth.p99_topk, truth.hard};
+  constexpr std::array<const char*, 5> names{"mean_nll", "p99_nll", "mean_topk", "p99_topk",
+                                             "hard"};
+  for (std::size_t s = 0; s < 5; ++s) {
+    const double mean = sum[s] / kResamples;
+    const double sigma = std::sqrt(std::max(0.0, (square[s] / kResamples) - (mean * mean)));
+    const double diff = point_x[s] - point_solo[s];
+    const double bound = envelope[s] + (2 * sigma);
+    std::printf("GEMMA4_JOINED_V2 %.*s %s: %.6g - %.6g = %.6g <= %.6g + 2 x %.6g = %.6g %s\n",
+                static_cast<int>(arm.size()), arm.data(), names[s], point_x[s], point_solo[s], diff,
+                envelope[s], sigma, bound, diff <= bound ? "pass" : "FAIL");
+    EXPECT_LE(diff, bound) << arm << " " << names[s];
+  }
+}
+}  // namespace
+
+TEST_P(Gemma4EnvelopeServingGpu, JoinedPromptsScoreWithinLlamaCppAndLeakNothing) {
+  ASSERT_EQ(model->settings().max_slots.value, 4U);
+  ASSERT_GT(model->prefill_wave_capacity(), 1U) << "the envelope rule prefills prompts alone";
+  auto truth = LoadJoinedTruth(TargetName(GetParam()));
+  ASSERT_TRUE(truth) << truth.error();
+  const auto& docs = truth->documents;
+  // Other content of each length: C and D, IDs of the passage's own range.
+  std::array<std::vector<std::int32_t>, 2> other;
+  for (std::size_t k = 0; k < 2; ++k) {
+    other[k].resize(docs[0].size());
+    other[k][0] = 2;
+    for (std::size_t i = 1; i < other[k].size(); ++i)
+      other[k][i] = docs[1 - k][(i * (k == 0 ? 37 : 53) + 11) % docs[1 - k].size()];
+  }
+  HostCopies copies(*this, 8ULL * 262144 * sizeof(float));
+  ASSERT_TRUE(copies.funded);
+  // The prompts (each of `length` IDs) prefilled from empty histories, one
+  // a branch, in prompt waves of every session whose unit joins the first's;
+  // returns each prompt's last row. `joined` counts the joined prompt steps.
+  std::uint64_t joined = 0;
+  const auto prefill = [&](std::span<const std::vector<std::int32_t>* const> prompts,
+                           std::uint32_t length) {
+    std::vector<std::vector<float>> last(prompts.size());
+    const auto before = model->counts().joined_prefill_steps;
+    EXPECT_TRUE(Select(static_cast<std::uint32_t>(prompts.size())));
+    std::vector<std::unique_ptr<rt::Llm::PromptSession>> owned(prompts.size());
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+      EXPECT_TRUE(Branch(static_cast<std::uint32_t>(i)).Clear());
+      auto begun = Branch(static_cast<std::uint32_t>(i))
+                       .BeginPrompt(std::span(*prompts[i]).first(length), 0, true);
+      EXPECT_TRUE(begun) << (begun ? "" : begun.error());
+      if (!begun) return last;
+      owned[i] = std::move(*begun);
+    }
+    for (;;) {
+      std::vector<rt::Llm::PromptSession*> active;
+      for (auto& s : owned)
+        if (!s->done()) active.push_back(s.get());
+      if (active.empty()) break;
+      bool settled = false;
+      for (auto* s : active)
+        if (auto unit = s->NextUnit();
+            unit && unit->phase != rt::Llm::PromptSession::Phase::kChunk) {
+          const auto advanced = s->Advance();
+          EXPECT_TRUE(advanced) << (advanced ? "" : advanced.error());
+          if (!advanced) return last;
+          settled = true;
+          break;
+        }
+      if (settled) continue;
+      std::vector<rt::Llm::PromptSession*> wave{active.front()};
+      for (std::size_t i = 1; i < active.size(); ++i)
+        if (active.front()->CanJoin(*active[i])) wave.push_back(active[i]);
+      std::vector<rt::PrefillGoOn> go_on(wave.size());
+      const auto ran = model->RunPromptWave(wave, go_on);
+      EXPECT_TRUE(ran) << (ran ? "" : ran.error());
+      if (!ran) return last;
+      for (auto* s : wave) EXPECT_TRUE(s->last_unit_result());
+    }
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+      last[i] = owned[i]->last();
+      EXPECT_EQ(last[i].size(), 262144U);
+      EXPECT_TRUE(owned[i]->Finish());
+    }
+    joined = model->counts().joined_prefill_steps - before;
+    return last;
+  };
+  const std::vector<std::int32_t>* const a = &docs[0];
+  const std::vector<std::int32_t>* const b = &docs[1];
+  const std::vector<std::int32_t>* const c = &other[0];
+  const std::vector<std::int32_t>* const d = &other[1];
+  JoinedScore alone, joined2, joined4;
+  std::size_t leaks = 0, unrepeated = 0, unjoined = 0;
+  double worst_leak = 0, worst_shift = 0;
+  for (std::size_t i = 0; i < truth->rows[0].size(); ++i) {
+    const auto& want_a = truth->rows[0][i];
+    const auto& want_b = truth->rows[1][i];
+    ASSERT_EQ(want_a.position, want_b.position);
+    const std::uint32_t p = want_a.position;
+    for (std::size_t k = 0; k < 2; ++k) {
+      const std::array one{k == 0 ? a : b};
+      const auto solo = prefill(one, p);
+      if (HasFailure()) return;
+      alone.Add(*truth, k == 0 ? want_a : want_b, solo[0]);
+      EXPECT_EQ(joined, 0U) << "a lone prompt joined";
+    }
+    const std::array pair{a, b};
+    const auto beside_b = prefill(pair, p);
+    if (HasFailure()) return;
+    unjoined += joined == 0 ? 1 : 0;
+    joined2.Add(*truth, want_a, beside_b[0]);
+    joined2.Add(*truth, want_b, beside_b[1]);
+    const std::array pair_c{a, c};
+    const auto beside_c = prefill(pair_c, p);
+    if (HasFailure()) return;
+    unjoined += joined == 0 ? 1 : 0;
+    if (beside_c[0] != beside_b[0]) {
+      ++leaks;
+      for (std::size_t v = 0; v < beside_b[0].size(); ++v)
+        worst_leak =
+            std::max(worst_leak, std::abs(double{beside_b[0][v]} - double{beside_c[0][v]}));
+    }
+    const auto again = prefill(pair, p);
+    if (HasFailure()) return;
+    if (again != beside_b) ++unrepeated;
+    const std::array four{a, b, c, d};
+    const auto beside_three = prefill(four, p);
+    if (HasFailure()) return;
+    unjoined += joined == 0 ? 1 : 0;
+    joined4.Add(*truth, want_a, beside_three[0]);
+    joined4.Add(*truth, want_b, beside_three[1]);
+    for (std::size_t v = 0; v < beside_b[0].size(); ++v)
+      worst_shift =
+          std::max(worst_shift, std::abs(double{beside_b[0][v]} - double{beside_three[0][v]}));
+  }
+  alone.Report("alone", *truth);
+  joined2.Report("beside one peer", *truth);
+  joined4.Report("beside three peers", *truth);
+  GateAgainstSolo("beside one peer", joined2, alone, *truth);
+  GateAgainstSolo("beside three peers", joined4, alone, *truth);
+  std::printf(
+      "GEMMA4_JOINED_EXACT profile=%u positions=%zu unjoined=%zu unrepeated=%zu "
+      "content_dependent=%zu worst_content_difference=%.6g; beside one vs three peers (printed, "
+      "not gated): worst logit difference %.6g\n",
+      GetParam(), truth->rows[0].size(), unjoined, unrepeated, leaks, worst_leak, worst_shift);
+  EXPECT_EQ(unjoined, 0U) << "a composition's prompts never joined a prefill step";
+  EXPECT_EQ(unrepeated, 0U) << "one joined composition answered two ways";
+  EXPECT_EQ(leaks, 0U) << "a prompt's row depends on its peer's content";
+  EXPECT_TRUE(model->violations().empty());
+  EXPECT_TRUE(server->RetireRequestBranches(*model, true).references_retired);
 }
 
 INSTANTIATE_TEST_SUITE_P(ApprovedProfiles, Gemma4EnvelopeServingGpu, ::testing::Values(26U, 31U),

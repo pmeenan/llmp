@@ -1,0 +1,17 @@
+{
+ "slice": "J2 (M3.5), 2026-11-06: re-registration of prereg-j2.json's quality_text rule and of one image exact check, approved by the orchestrator on 2026-11-06 after the development run j2-dev1. Written before any run it governs. prereg-j2.json (SHA-256 c1aff62c...0b71) still governs everything this file does not replace.",
+ "accepted_exception": "Orchestrator, 2026-11-06. In j2-dev1, v1's quality_text rule failed narrowly on both models, and the solo arm (the status quo, reported) failed the same bounds too. The bound is each statistic's largest value over 8 reference geometries on 80 rows, so it cannot separate a joining defect from sampling noise. v1 is withdrawn, and its j2-dev1 numbers are recorded in the README.",
+ "cap_result": "Recorded here, not re-registered. prereg-j2.json's cap_rule chose 0 (unbounded) for both models (jobs j2-cap2-gemma26 and j2-cap2-gemma31: gemma26 geometric means 0.3110 / 0.3158 / 0.3215 s for 0 / 2,048 / 1,024 rows; gemma31 1.0555 / 1.0907 s for 0 / 512). So the envelope rules set no joined_prompt_rows.",
+ "configuration_erratum": "prereg-j2.json's configuration line names the v0 IDs (4ddb360c..., 32c92e07...). The runs serve the published v1 artifacts those names map to in tests/unit/data/v1_frozen/v1-ids.json: gemma26 a1f1c523b126..., gemma31 090809981d29.... j2-cap-gemma26 and j2-cap-gemma31, which used the v0 IDs, refused at startup and measured nothing; j2-cap2-* used the v1 IDs.",
+ "quality_text_v2": {
+  "rows_and_arms": "As prereg-j2.json: the same golden (tests/unit/data/gemma4/joined_rows.json, SHA-256 0c2d80af...3f06), the same 80 rows, and the alone, joined2 and joined4 arms. The rows are paired across arms, row by row.",
+  "statistics": "S in {mean_nll, p99_nll, mean_topk, p99_topk, hard}, each against the truth, as v1 defines them.",
+  "rule": "For X in {joined2, joined4}, on each model and each S: S(X) - S(alone) <= E_S + 2 sigma_S. E_S is the golden's bound for S: the reference's largest deviation from its own truth over n_ubatch 2 to 2,048. sigma_S is the standard deviation of S(X) - S(alone) over 10,000 paired bootstrap resamples. Each resample draws 80 row indices with replacement and evaluates both arms on the same indices, using std::mt19937_64 seeded 20261106 and uniform_int_distribution over [0, 79]. A resample's hard is the count of hard rows among its draws.",
+  "reported": "v1's absolute statistics per arm and its v1 bounds, printed, not gated."
+ },
+ "image_exact_v2": {
+  "replaced": "prereg-j2.json's 'beside alpha.png's prompt equal beside text_a' was mis-specified. An image peer injects rows and a text peer does not, so the two compositions are different step graphs, not one composition with other content. Its difference is printed, not gated.",
+  "rule": "Content independence among peers of the same shape: shapes.png's prompt beside alpha.png's prompt (480 x 384, its own pixels) and beside shapes.png's own prompt (the same length and injected-row layout, other content relative to alpha) are bit-equal. Beside text_a and beside text_b (as v1) bit-equal, and the repeat beside text_a bit-equal (as v1)."
+ },
+ "bounds_frozen": "This file is not edited after the first job it governs starts."
+}

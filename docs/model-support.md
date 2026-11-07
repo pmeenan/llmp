@@ -1487,11 +1487,11 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   per-alias `image_reduced_decode`, off by default. Not covered: a PNG's
   XMP or text-chunk EXIF orientation, and malformed EXIF (read as upright,
   where Pillow may raise).
-  *Batching gap (rule 11):* Gemma 4's serving rules prefill every prompt
-  alone (`prompts_alone` in `src/spec/mappings/gemma4.cc`'s `kPolicies`,
-  inherited from M3's served recipe: prefill wave capacity 1), so an image
-  prompt, like a text one, never joins another prompt's prefill wave; image
-  requests batch only in decode.
+  *Prompts join in prefill (slice J2):* inside the 4K/2-slot and 8K/4-slot
+  envelopes, image prompts, like text ones, join other prompts' prefill
+  waves. A joined image prompt scores within mtmd's bounds, and its rows do
+  not depend on its peers' content
+  ([J2](experiments/m35-j2-gemma4-joined/README.md)).
 - **Known divergences:** 31B's whole serving cycles 0.73%/1.36% (C1/C4) slower
   than the reference after [gap closing](experiments/gemma-gap-closing/README.md);
   26B-A4B's C1/C4 within 0.6% of stock. Earlier scalar screens' quality

@@ -1867,7 +1867,7 @@ answer's score gate re-registered over its 62 rows alone (mtmd's spread
 there); Gemma 4 prompts prefill alone (`prompts_alone`, a batching gap; the
 join gates skip visibly). Open: no downstream score of a large image, and
 images of roughly 900 to 1,120 rows unqualified on the serving decode path
-(stb_image; follow-up P3a-3c); Gemma 4 joined prefill.
+(stb_image; follow-up P3a-3c); Gemma 4 joined prefill (closed by J2, below).
 [Report](experiments/m35-p3a-vision/README.md#p3a-3b-the-large-images-diagnosed-the-encoder-gate-on-quality-v2-the-cohort-re-gated).
 
 ## P3a-3c (in review): server-side image fitting and libjpeg-turbo decode (2026-11-06)
@@ -2612,3 +2612,37 @@ Three small backlog items, one slice (worktree `m35/t234`).
   refused (`ERR_NVGPUCTRPERM`).
 - **Not re-gated.** gpt-oss-20b and gemma-4-26B MXFP4_MOE: neither Spark
   holds the checkpoint or a reference for it.
+
+## J2: Gemma 4 prompts batch in prefill (2026-11-06)
+
+[Report](experiments/m35-j2-gemma4-joined/README.md). The rules are in
+`prereg-j2.json` and `prereg-j2-v2.json`; every governed job printed both
+hashes first.
+
+- **Policy.** Gemma 4's envelope rules (`src/spec/mappings/gemma4.cc`
+  `kPolicies`) drop `prompts_alone` and set no `joined_prompt_rows`: the
+  registered cap rule chose unbounded on both models. They enable the new
+  opt-in planner option `owner_solo_prompts` (`src/planner/pattern.cc`).
+  `--debug-plans` showed owner attention's two-owner prompt form
+  (`owner_roots.mma_common`) making a 31B 2 × 1,024-ID wave 1.08 of alone;
+  each owner's own attention gives 1.03. That is a lead for the other
+  families, in the optimization inventory.
+- **Quality.**
+  - Text, against llama.cpp at n_ubatch 1: the v2 paired rule passes on
+    both models, joined beside one peer and beside three.
+  - Images, against mtmd: a joined prompt passes the tower's registered
+    whole-prompt bounds on both towers.
+  - Exact invariants hold everywhere: every composition joined, reruns are
+    bit-equal, and no row depends on a peer's content at the peer's shape.
+- **Accepted exceptions (orchestrator, 2026-11-06).**
+  1. v1's absolute text bound is withdrawn. The solo status quo failed it
+     too.
+  2. v1's image check "beside an image peer equal to beside a text peer"
+     compared two step graphs. It is replaced by a peer of the same shape
+     with other content.
+  3. 26B-A4B's chat decode at C2/C4 and the L64 × C4 end-to-end cell, under
+     the recipe's history-copy speculation, measure the continuation's
+     content. Joined greedy text parts from solo, so fewer drafts are
+     accepted. With plain decode the join is neutral (decode 1.007 / 1.000,
+     L64 × C4 end to end 0.80).
+

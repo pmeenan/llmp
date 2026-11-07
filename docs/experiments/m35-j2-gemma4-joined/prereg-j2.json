@@ -1,0 +1,34 @@
+{
+ "slice": "J2 (M3.5), 2026-11-06: Gemma 4 26B-A4B and 31B (src/spec/mappings/gemma4.cc kPolicies) drop prompts_alone on their bounded envelope rules (context <= 4,096 with <= 2 slots, <= 8,192 with <= 4 slots) and join prompt chunks in prefill, a joined step at most kJoinedPromptRows rows (chosen below). Written before any run it governs: before the reference runs, the cap runs and every native quality or speed run.",
+ "binaries": "Every comparison uses one llmp-runtime or test binary per job; the joined arm is the default (LLMP_DIAGNOSTIC_PROMPTS_ALONE unset), the alone arm LLMP_DIAGNOSTIC_PROMPTS_ALONE=1, cap arms LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS=N. Each governed job prints this file's and the binary's SHA-256 first.",
+ "configuration": "[models] per tools/speed_gate.py's Gemma rows: the published v1 artifacts gemma26 (4ddb360c...) and gemma31 (32c92e07...), context 8,192, max_slots 4, the profile's prefill chunk (26B-A4B 1,024, 31B 256); the admitted rule is the 8,192/4 envelope rule.",
+ "cap_rule": {
+  "candidates": "gemma26: 0 (unbounded; at most 4 x 1,024 = 4,096 rows), 2,048, 1,024. gemma31: 0 (unbounded; at most 4 x 256 = 1,024 rows), 512.",
+  "measurement": "job.sh cap: one runtime per candidate, the candidates in order then in reverse in one job per model (two runs each), each running prefill.py (J1b's client) with L in {64, 256, 1024}, C in {2, 4}, --no-e2e. Per candidate the wave's time to first token (ttft max_s) per cell, the median of its two runs.",
+  "choice": "Per model, score = geometric mean over the six cells. Adopt the widest candidate (0 widest) whose score is <= 1.03 x the best candidate's score (J1b's 3% rule). kJoinedPromptRows takes gemma26's choice; if gemma31's choice is not implied by it (any cap >= 1,024 is unbounded for 31B), the 31B rules take their own."
+ },
+ "quality_text": {
+  "reference": "tools/reference/gemma4_joined_golden.sh tokenize/run/summarize (llama.cpp v0.6.0, llmp-llamacpp-reference:20261103, flash attention on, n_batch 2,048), documents A (the VQ passage's IDs 0..1,151) and B (BOS then IDs 1,152..2,302), n_ubatch 1 (the truth) and 2, 4, 16, 64, 256, 512, 1,024, 2,048 (the reference's own spread on the batch axis). Output tests/unit/data/gemma4/joined_rows.json.",
+  "rows": "The 40 evaluation positions p = 96 + 27 i (i = 0..39) in each document: the last row of a prompt of the document's first p IDs scores ID p. 80 rows per arm and model (A and B pooled).",
+  "statistics": "Per row against the truth: nll = |lp_X(target) - lp_T(target)|; topk = max over the truth's top 16 of |lp_X(id) - lp_T(id)|; hard = argmax differs and is not a near tie (near tie 0.5 nats, each side's log-probability of the other's argmax within 0.5 of its own top 1). Summaries: mean and p99 (sorted, index round(0.99 (n - 1))) of nll and topk, and the hard count (gemma4_joined_golden.py, the test the same).",
+  "bounds": "Per model, each statistic's largest value over the geometries other than n_ubatch 1 (the golden's `bounds`), computed by gemma4_joined_golden.py from the reference alone, before any native run.",
+  "arms": "Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing, per position p: alone (A[:p] and B[:p] each prefilled alone); joined2 (A[:p] beside B[:p] in prompt waves); joined2c (A[:p] beside C[:p], C other content); joined2 again; joined4 (A[:p] beside B[:p], C[:p], D[:p]). Every prompt from an empty history.",
+  "rule": "joined2 (A and B rows) and joined4 (A and B rows), each: mean_nll, p99_nll, mean_topk, p99_topk each <= its bound, hard <= the hard bound. The alone arm is reported, not gated (the status quo). Joined-vs-alone differences printed, not gated."
+ },
+ "quality_image": {
+  "rule": "VisionServingGpuGemma4.ImagePromptsBatchWithOtherPromptsExactly, both towers (gemma26v, gemma31v): mtmd's three-image chat prompt (ChatImagePromptScoresMatchMtmd's golden and its rows), each golden row's prefix prefilled beside a text peer of its length in prompt waves, scored against mtmd under the tower's registered whole-prompt bounds (P3a-3's tower_->bounds files, unchanged; their SHA-256 printed): mean and p99 |nll| diff, mean and p99 top-32 diff, hard mismatches, each within its bound."
+ },
+ "exact_rules": {
+  "joined": "Every arm that claims joining asserts that its prompt waves joined (gemma4: a wave over two or four sessions ran for every position; vision: image beside image, image beside text, the scored prompt beside its peer).",
+  "reproducible": "At a fixed composition a rerun is bit-equal: joined2 run twice (text); the image prompt beside text_a twice (image); the vision cohort twice (as before).",
+  "content_independence": "A's last-row logits beside B[:p] are bit-equal to beside C[:p] at every p (text, both models); the image prompt's logits beside text_a equal beside text_b and beside alpha.png's prompt (image, both towers). Registered as exact. A failure is reported as a failure with the rows' distance and each composition's statistics against the truth; it is not re-registered here (the orchestrator decides: J1c's precedent, accepted exception 2, is row-count numerics; a mixture's per-expert row counts depend on the peers' content)."
+ },
+ "speed": {
+  "jobs": "job.sh speed MODEL ORDER: one job per run, both arms in ORDER (alone,joined or joined,alone), five jobs per model with the order alternating. Per arm the clients in sequence on one runtime: prefill.py (L {64, 256, 1024} x C {2, 4}, 16 tokens e2e), c1gate.py (--slots 4 --runs 5), bench.py batch (cells 1,2,4 x 3, 1,024-ID prompts, 128 greedy tokens). IDs: the corpus tokenized by Gemma 4's GGUF tokenizer (job.sh ids).",
+  "prefill_rule": "Per (L, C) the median over the five jobs of the wave's TTFT (ttft max_s) and end-to-end wall (e2e max_s): joined <= 1.05 x alone in every cell, both metrics. Gain reported where <= 0.95. Mean TTFT reported, not gated.",
+  "c1_rule": "c1gate.py median of five warm lone 1,024-ID requests, median over the jobs: joined <= 1.03 x alone. The cold first use reported.",
+  "chat_rule": "bench.py batch per cell, the median over every run of both jobs' arms: decode tok/s joined >= 0.95 x alone at C1, C2, C4; the 1-token wall (prefill_wall_s) joined <= 1.05 x alone at C2 and C4; C1's reported (J1c: per-slot plan first use). bench.py's greedy agreement with solo (greedy_ok) is printed, not gated: it is agreement with llmpalooza's own solo output (AGENTS.md rule 11), and the 26B-A4B mixture's decode is batch-sensitive in both arms."
+ },
+ "adoption": "kJoinedPromptRows's rules stay only if every rule above passes; otherwise the failing rule and its numbers are recorded and the orchestrator decides.",
+ "bounds_frozen": "This file is not edited after the first job it governs starts."
+}

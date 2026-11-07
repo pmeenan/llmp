@@ -247,9 +247,9 @@ struct FoldRule {
 // engine/prefill.h): prompt chunks each step alone (no joined prompt
 // rows), every step one owner (no joined rows at all), how many of a
 // prompt's next chunks are planned ahead (0 to 2) and whether their
-// recordings are captured ahead of their runs (Gemma 4's recipe prefills
-// alone with one future planned and none captured, and outside its
-// envelope steps each owner alone, as its M3 serving did).
+// recordings are captured ahead of their runs (Gemma 4's recipe plans one
+// future chunk and captures none, and outside its envelope steps each owner
+// alone, as its M3 serving did; inside it, since slice J2, its prompts join).
 // `prefill_chunk` is the rows of a prompt chunk the recipe was qualified
 // at, which serving takes where no setting overrides it (0: the family's
 // default): Gemma 4's recipes, by profile.

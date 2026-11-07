@@ -2375,6 +2375,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         against today's schedule, with the worst wait and worst
         inter-token gap reported and checked against the bound; adopted
         on aggregate gain under D-085 ([C2/C4 workload comparison](experiments/m35-concurrent-batching-and-fork-scheduler/README.md)).
+      - **Gemma 4 prompts join in prefill** (slice J2): inside the
+        envelope, 26B-A4B's and 31B's prompt chunks, text and image, join
+        with no joined-step cap. Two owners' joined prompts take each
+        owner's own attention (`owner_solo_prompts`). Quality is gated
+        against llama.cpp and mtmd, and no row depends on a peer's content
+        ([report](experiments/m35-j2-gemma4-joined/README.md)). Outside the
+        envelope each owner still steps alone (`owners_alone`).
 - [x] **Skeleton gaps the M3 cleanup's review named**
       ([engine.md](engine.md)), *moved to M3.6* (its IR, which names no
       kernel library, and its decoding-mode orchestration with any number

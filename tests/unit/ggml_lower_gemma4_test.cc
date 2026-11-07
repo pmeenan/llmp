@@ -422,14 +422,20 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
         {.architecture = ir_.sources[0].architecture, .container = ir_.sources[0].container});
     ASSERT_TRUE(rule.has_value());
     ASSERT_NE(*rule, nullptr);
-    EXPECT_TRUE((*rule)->prompts_alone);
-    // SetupCases deliberately measures joined prompts too; the default
-    // scheduler's prompts-alone policy is independent of planner capability.
+    // Prompt chunks join (slice J2): inside the envelope with peers, outside
+    // it each owner steps alone.
+    EXPECT_FALSE((*rule)->prompts_alone);
+    EXPECT_EQ((*rule)->owners_alone, r.context > 8192) << r.name;
     // Structural eligibility is common to all serving envelopes; concrete
     // owner/row geometry determines the implementations below.
     EXPECT_FALSE(pl::Disabled(ir_.policy, "narrow_final")) << r.name;
     EXPECT_FALSE(pl::Disabled(ir_.policy, "owner_attention")) << r.name;
     EXPECT_TRUE(pl::Disabled(ir_.policy, "owner_padded_reads")) << r.name;
+    // The recipes enable the opt-in owner_solo_prompts (slice J2): two equal
+    // owners' prompt chunks keep each owner's own attention, not owner
+    // attention's prompt form.
+    EXPECT_FALSE(pl::Disabled(ir_.policy, "owner_solo_prompts")) << r.name;
+    const bool prompt_form = pl::Disabled(ir_.policy, "owner_solo_prompts");
     for (const Case& c : SetupCases(p, r)) {
       for (const bool device_masks : {true, false}) {
         SCOPED_TRACE(std::format("{} {}{}", r.name, c.Name(), device_masks ? "" : ", host masks"));
@@ -443,9 +449,11 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
           return segment.rows == 1 && segment.outputs == 1;
         });
         // The shared pattern additionally admits two equal multirow owners
-        // reading equal cells. Single owners, unequal rows/reads, larger
+        // reading equal cells, unless the policy enables owner_solo_prompts
+        // (these recipes do). Single owners, unequal rows/reads, larger
         // prefill cohorts and one-row state-only steps remain negative cases.
-        const bool prefill = c.ir.segments.size() == 2 && c.ir.segments[0].rows > 1 &&
+        const bool prefill = prompt_form && c.ir.segments.size() == 2 &&
+                             c.ir.segments[0].rows > 1 &&
                              c.ir.segments[0].rows == c.ir.segments[1].rows &&
                              c.ir.segments[0].read_cells == c.ir.segments[1].read_cells;
         const bool owner_form = (c.ir.segments.size() > 1 && decode) || prefill;

@@ -114,6 +114,9 @@
 //                        Gemma 2 and 3 builders); disabled, in pairs, the
 //                        pairs then joined (Gemma 4's owner transform, at
 //                        most four owners)
+//   owner_solo_prompts   opt-in: two owners' joined prompt chunks take each
+//                        owner's own attention instead of owner attention's
+//                        prompt form (Gemma 4's envelope rules, slice J2)
 //   rounded_indexer      opt-in bounded CSA indexer recipe; the component
 //                        source requires an owned backend and explicit domain
 //   layout_sinking       default: the step's builder removes its layout round

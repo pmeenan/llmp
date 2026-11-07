@@ -181,14 +181,24 @@ constexpr std::array kParams = {
 // MMQ (`llmp.mul_mat_id.mmq_pair_compact` and `llmp.mul_mat_id.mmq_compact`)
 // at the 1,024-row prompt chunk (-5.27% 8K TTFT, +4.38% wall throughput, bit-
 // identical output; docs/experiments/m35-u7c-schedule-products/README.md).
+// Inside the envelope, prompt chunks join in prefill (slice J2,
+// docs/experiments/m35-j2-gemma4-joined): no joined-step row cap, since
+// none measured beat the unbounded step (at most four 1,024-row chunks on
+// 26B-A4B, four 256-row chunks on 31B) within 3%; quality gated against
+// llama.cpp, and no row depends on a peer's content. Two owners' joined
+// prompt chunks take each owner's own attention (`owner_solo_prompts`):
+// owner attention's prompt form made a 31B 2 x 1,024-ID wave 8% slower than
+// its prompts alone, and each owner's own 3% (26B-A4B 0.955 of alone).
+// Outside the envelope each owner still steps alone (`owners_alone`), as M3
+// served.
 constexpr std::array kPolicies = {
     PolicyRule{.gate = kPolicyExperts,
                .max_context = 4096,
                .max_slots = 2,
                .text = "max_decode_rows 16\n"
                        "compact_expert_min_rows 1024\n"
+                       "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .prompts_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 1024},
@@ -197,16 +207,16 @@ constexpr std::array kPolicies = {
                .max_slots = 4,
                .text = "max_decode_rows 16\n"
                        "compact_expert_min_rows 1024\n"
+                       "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .prompts_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 1024},
     PolicyRule{.gate = kPolicyExperts,
                .text = "max_decode_rows 16\n"
                        "compact_expert_min_rows 1024\n"
+                       "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .prompts_alone = true,
                .owners_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false},
@@ -215,8 +225,8 @@ constexpr std::array kPolicies = {
                .max_context = 4096,
                .max_slots = 2,
                .text = "max_decode_rows 16\n"
+                       "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .prompts_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 256},
@@ -225,16 +235,16 @@ constexpr std::array kPolicies = {
                .max_context = 8192,
                .max_slots = 4,
                .text = "max_decode_rows 16\n"
+                       "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .prompts_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false,
                .prefill_chunk = 256},
     PolicyRule{.gate = kPolicyExperts,
                .gate_absent = true,
                .text = "max_decode_rows 16\n"
+                       "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .prompts_alone = true,
                .owners_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false},

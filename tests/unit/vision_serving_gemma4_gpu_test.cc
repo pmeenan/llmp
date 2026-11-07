@@ -25,8 +25,10 @@
 //   cohort of an image and a text request answers one way at one
 //   composition; an image of a new size joining a decoding peer (its
 //   geometry installed once the cohort's lease ended) leaves both answers
-//   exact. Gemma 4 prefills prompts alone (its serving rules'
-//   prompts_alone), so the prompt-join gates are skipped, visibly.
+//   exact. Image prompts join other prompts in prefill waves (slice J2):
+//   joined, they repeat bit for bit at one composition, their rows do not
+//   depend on their peers' content, and the scored prompt's rows meet mtmd's
+//   bounds beside a text peer.
 // - A new geometry refused for room is relieved by what its install fell
 //   short and answers as alone; with nothing to reclaim it answers 503.
 // - A swap away and back is bit-equal; a cancelled encoding or prompt
@@ -728,16 +730,21 @@ TEST_P(VisionServingGpuGemma4, ChatImagePromptScoresMatchMtmd) {
   }
 }
 
-// Exact contamination gates: batched images' rows are each bit-equal to
-// their own; a cohort of an image and a text request answers one way at one
-// composition. Where the model joins prompts in a prefill wave
-// (prefill_wave_capacity > 1), an image prompt's logits joined beside
-// another image prompt of its layout (shapes.png and alpha.png, both
-// 480 x 384) and beside two text prompts of its length are bit-equal, and
-// the waves are asserted to have joined. Gemma 4's serving rules prefill
-// prompts alone (src/spec/mappings/gemma4.cc kPolicies, prompts_alone:
-// capacity 1, a batching gap): the prompt-join gates then cannot run, and
-// the test ends skipped, with that reason, after its other checks.
+// Image prompts joined in prefill waves (slice J2,
+// docs/experiments/m35-j2-gemma4-joined/prereg-j2.json; gemma4.cc kPolicies
+// joins prompt chunks on the envelope rules). Exact: batched images' rows
+// are each bit-equal to their own; every joined composition's waves are
+// asserted to have joined; an image prompt beside a text prompt of its
+// length answers bit for bit again at that composition, and its logits do
+// not depend on a peer's content at the peer's shape (beside either of two
+// text prompts of its length, and beside either of two image prompts of its
+// layout, alpha.png's and its own shapes.png's, 480 x 384: bit-equal). An
+// image peer and a text peer make two different step graphs (the image
+// peer injects rows), so that difference is printed only; a cohort of an image and a text request
+// answers one way at one composition. Quality, not agreement with the solo prefill (AGENTS.md rule
+// 11): mtmd's three-image prompt, each golden row's prefix prefilled beside a text prompt of its
+// length, scored against mtmd under the tower's registered whole-prompt bounds
+// (ChatImagePromptScoresMatchMtmd's).
 TEST_P(VisionServingGpuGemma4, ImagePromptsBatchWithOtherPromptsExactly) {
   Activate(*vision_);
   const auto ask = [&](std::string_view file) {
@@ -752,6 +759,14 @@ TEST_P(VisionServingGpuGemma4, ImagePromptsBatchWithOtherPromptsExactly) {
   auto alpha_media = Encode(*alpha);
   auto gray_media = Encode(*gray);
   ASSERT_TRUE(shapes_media && alpha_media && gray_media);
+  // mtmd's three-image prompt for the joined quality score below, encoded
+  // before the branches' lease (an encoding of a new geometry needs none).
+  auto parsed = rt::api::ParseChatRequest(OpenAiBody(), memory_.get());
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  auto scored_prompt = Prepare(*parsed);
+  ASSERT_TRUE(scored_prompt) << scored_prompt.error();
+  auto scored_media = Encode(*scored_prompt);
+  ASSERT_TRUE(scored_media) << scored_media.error();
   ASSERT_EQ(shapes->tokens().size(), alpha->tokens().size());
   {
     // Images of two sizes in one encoding (one invocation each, the second
@@ -822,24 +837,92 @@ TEST_P(VisionServingGpuGemma4, ImagePromptsBatchWithOtherPromptsExactly) {
   };
   const std::size_t capacity = vision_->prefill_wave_capacity();
   std::printf("prefill wave capacity %zu\n", capacity);
-  const bool joins = capacity > 1;
-  if (joins) {
+  ASSERT_GT(capacity, 1U) << "Gemma 4's serving rule prefills prompts alone";
+  {
     // Beside another image prompt of its layout (alpha.png's), and beside a
-    // text prompt of its length: the first's logits are bit-equal to the
-    // same prompt beside the other text prompt, the waves having joined.
+    // text prompt of its length (twice): the first's logits are bit-equal
+    // to the same prompt beside the other text prompt, the waves having
+    // joined.
     const auto beside_alpha = joined(ids, shapes_media->spans, alpha->tokens(), alpha_media->spans);
     const std::size_t image_waves = last_waves;
     const auto with_a = joined(ids, shapes_media->spans, text_a, {});
     const std::size_t text_waves = last_waves;
+    const auto with_a_again = joined(ids, shapes_media->spans, text_a, {});
     const auto with_b = joined(ids, shapes_media->spans, text_b, {});
+    // Beside an image prompt of its layout with other content (its own),
+    // against beside alpha.png's: no image peer's content reaches it. An
+    // image peer and a text peer are two step graphs (the image peer injects
+    // rows), not one composition with other content, so that difference is
+    // printed, not gated (prereg-j2-v2.json image_exact_v2).
+    const auto beside_self = joined(ids, shapes_media->spans, ids, shapes_media->spans);
+    double image_kind = 0, image_content = 0;
+    for (std::size_t v = 0; v < with_a.first.size(); ++v) {
+      image_kind = std::max(image_kind, std::abs(double{beside_alpha.first[v]} - with_a.first[v]));
+      image_content =
+          std::max(image_content, std::abs(double{beside_alpha.first[v]} - beside_self.first[v]));
+    }
+    std::printf(
+        "image prompt's worst logit difference: beside an image vs a text peer %.6g; beside two "
+        "image peers of other content %.6g\n",
+        image_kind, image_content);
+    EXPECT_EQ(beside_self.first, beside_alpha.first)
+        << "an image prompt's logits depend on its image peer's content";
     std::printf("image beside image: %zu prompt waves; beside text: %zu\n", image_waves,
                 text_waves);
     EXPECT_GT(image_waves, 0U) << "the image prompts never joined a prefill wave";
     EXPECT_GT(text_waves, 0U) << "the image and text prompts never joined a prefill wave";
     ASSERT_FALSE(with_a.first.empty());
+    EXPECT_EQ(with_a_again, with_a) << "one joined composition answered two ways";
     EXPECT_EQ(with_a.first, with_b.first) << "an image prompt's logits depend on its text peer";
-    EXPECT_EQ(beside_alpha.first, with_a.first)
-        << "an image prompt's logits depend on its image peer";
+  }
+  {
+    // Quality: mtmd's three-image prompt, each golden row's prefix beside a
+    // text prompt of its length, under the tower's whole-prompt bounds.
+    const fs::path bounds_path = gd::DefaultPaths().experiments / kExperiment / tower_->bounds;
+    const std::string bounds_text = ReadText(bounds_path);
+    ASSERT_FALSE(bounds_text.empty()) << bounds_path;
+    std::printf("bounds %s sha256 %s\n", bounds_path.c_str(),
+                llmp::base::ToHex(llmp::base::Sha256().Update(bounds_text).Finish()).c_str());
+    auto bounds = json::Parse(bounds_text);
+    ASSERT_TRUE(bounds.has_value());
+    const auto lb = *bounds->root().find("logits");
+    const auto num = [&](std::string_view key) { return *lb.find(key)->float64(); };
+    auto golden = LoadLogits(tower_->logits_experiment, tower_->logits_file);
+    ASSERT_TRUE(golden.has_value()) << golden.error();
+    const auto& tokens = scored_prompt->tokens();
+    const auto& media = scored_media;
+    std::vector<std::int32_t> peer(tokens.size());
+    for (std::size_t i = 0; i < peer.size(); ++i)
+      peer[i] = 1000 + static_cast<std::int32_t>((i * 41 + 7) % 20000);
+    std::vector<std::vector<float>> rows(golden->rows.size());
+    std::size_t unjoined = 0;
+    for (std::size_t i = 0; i < golden->rows.size(); ++i) {
+      const std::uint32_t p = golden->rows[i].position;
+      std::vector<rt::Llm::PromptMedia> spans;
+      bool cut = false;
+      for (const auto& span : media->spans) {
+        if (span.first >= p) continue;
+        if (span.first + span.rows > p) cut = true;
+        spans.push_back(span);
+      }
+      if (cut) continue;
+      rows[i] = joined(std::span(tokens).first(p), spans, std::span(peer).first(p), {}).first;
+      if (HasFailure()) return;
+      unjoined += last_waves == 0 ? 1 : 0;
+    }
+    const auto scored = Score(*golden, rows, num("near_tie"));
+    std::printf(
+        "%s joined beside text: %u rows (%zu unjoined), agree %u, near ties %u, hard %u; |nll| "
+        "mean %.6g p99 %.6g; top-32 mean %.6g p99 %.6g\n",
+        tower_->name.c_str(), scored.rows, unjoined, scored.agree, scored.ties, scored.hard,
+        scored.mean_nll, scored.p99_nll, scored.mean_topk, scored.p99_topk);
+    EXPECT_EQ(unjoined, 0U) << "a scored prefix never joined its peer in a prefill wave";
+    EXPECT_GT(scored.rows, 0U);
+    EXPECT_LE(scored.mean_nll, num("mean_abs_nll_diff"));
+    EXPECT_LE(scored.p99_nll, num("p99_abs_nll_diff"));
+    EXPECT_LE(scored.mean_topk, num("mean_topk_diff"));
+    EXPECT_LE(scored.p99_topk, num("p99_topk_diff"));
+    EXPECT_LE(scored.hard, static_cast<std::uint32_t>(num("max_hard_mismatches")));
   }
   ASSERT_TRUE(server_->EndRequestBranches(*vision_));
 
@@ -886,11 +969,6 @@ TEST_P(VisionServingGpuGemma4, ImagePromptsBatchWithOtherPromptsExactly) {
   EXPECT_FALSE(first.first.empty());
   EXPECT_EQ(again, first) << "one cohort composition answered two ways";
   EXPECT_TRUE(backend.healthy()) << backend.failure();
-  if (!joins)
-    GTEST_SKIP() << "prefill wave capacity " << capacity
-                 << ": Gemma 4's serving rules prefill prompts alone (gemma4.cc kPolicies, "
-                    "prompts_alone), so the prompt-join gates did not run (a batching gap); the "
-                    "encoder-batch and cohort checks above did";
 }
 
 // An image joining a cohort whose peer is decoding, twice at one

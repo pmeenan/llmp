@@ -2062,12 +2062,16 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     return std::ranges::all_of(kind.masks,
                                [&](TensorId m) { return c.tensor(m).ne(0) == kind.cells; });
   };
-  const bool prefill = n == 2 && plan->rows > 1 && std::ranges::all_of(plan->kinds, equal_reads);
+  // The prompt form yields to each owner's own attention under the opt-in
+  // `owner_solo_prompts`: a policy that measured two owners' joined prompt
+  // chunks faster that way enables it (Gemma 4's envelope rules, slice J2).
+  const Policy& policy = c.view().policy();
+  const bool prefill = n == 2 && plan->rows > 1 && Disabled(policy, "owner_solo_prompts") &&
+                       std::ranges::all_of(plan->kinds, equal_reads);
   if (!decode && !prefill) {
     return std::nullopt;
   }
   // The policy's forms (the option patterns).
-  const Policy& policy = c.view().policy();
   plan->chained = !Disabled(policy, "owner_chained_masks");
   if (!plan->chained && n > kOwnerGroup) {
     return std::nullopt;  // masks in pairs: one node's owners
@@ -2706,6 +2710,12 @@ constexpr std::array kPatterns = {
         .name = "owner_padded_reads", .kind = PatternKind::kOption, .parent = "owner_attention"},
     Pattern{
         .name = "owner_chained_masks", .kind = PatternKind::kOption, .parent = "owner_attention"},
+    // Two owners' joined prompt chunks take each owner's own attention, not
+    // owner_attention's prompt form (slice J2, Gemma 4). Opt-in.
+    Pattern{.name = "owner_solo_prompts",
+            .kind = PatternKind::kOption,
+            .parent = "owner_attention",
+            .opt_in = true},
     Pattern{.name = "narrow_final", .kind = PatternKind::kOption},
     Pattern{.name = "rounded_indexer", .kind = PatternKind::kOption, .opt_in = true},
     // A step of several one-row owners retains scalar product arithmetic

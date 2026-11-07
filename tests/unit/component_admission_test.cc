@@ -1273,12 +1273,17 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
       rt::ComponentAdmissionPolicy(model, source, origins, {.context = context, .slots = slots});
   ASSERT_TRUE(rule) << (rule ? "" : rule.error());
   EXPECT_EQ(rule->prefill_chunk, gemma3 ? 0U : GetParam() == 26 ? 1024U : 256U);
-  EXPECT_EQ(rule->prompts_alone, !gemma3);
+  // Gemma 4's envelope rules join prompt chunks, with no joined-step cap
+  // (slice J2).
+  EXPECT_FALSE(rule->prompts_alone);
+  EXPECT_EQ(rule->joined_prompt_rows, 0U);
   const std::string_view expected_text = gemma3             ? "max_decode_rows 16\n"
                                          : GetParam() == 26 ? "max_decode_rows 16\n"
                                                               "compact_expert_min_rows 1024\n"
+                                                              "enable owner_solo_prompts\n"
                                                               "disable owner_padded_reads\n"
                                                             : "max_decode_rows 16\n"
+                                                              "enable owner_solo_prompts\n"
                                                               "disable owner_padded_reads\n";
   EXPECT_EQ(rule->text, expected_text);
   if (gemma3) {
