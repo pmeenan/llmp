@@ -134,6 +134,54 @@ against solo ≤ its bound. It also passed before `owner_solo_prompts`
 This includes the 26B-A4B mixture: its rows do not depend on a peer's
 routing.
 
+### Text: short prompts (follow-up, 2026-11-07)
+
+The gate above scores prompts of 96 to 1,149 IDs. After J2 landed,
+`GemmaNativeV1ServingGpu.PublishedMatchesFrozenRowsStateAndSpillContinuation`
+failed for Gemma26/31: its two 7-ID prompts now join into one 14-row step
+on the 4,096/2 envelope rule, so its v1 frozen digests moved. That length
+had no quality evidence, so the same rule was registered for short prompts
+([prereg-j2-short.json](prereg-j2-short.json), `48883f7e…f474`) before the
+reference or any native run it governs.
+
+- **Reference** (job `j2fix-golden-short`, which hit its limit after 15 of
+  18 runs, resumed by `j2fix-golden-short2`, both on `spark-b`):
+  `gemma4_joined_golden.sh tokenize`, `run-short`, `summarize-short`.
+  It uses the same image, GGUFs and geometries on the first 96 IDs of A and
+  B. The documents are the same IDs as J2's golden. The output is
+  `tests/unit/data/gemma4/joined_short_rows.json` (`252ad5c0…0b45`).
+- **Rows**: positions 3 + 2 i (i = 0..39), so prompts of 3 to 81 IDs,
+  including 7.
+- **The reference's spread** is as large as on long prompts. Its bounds
+  (worst geometry) on 26B-A4B are mean \|ΔNLL\| 0.759, p99 3.72, top-16
+  mean 2.24, p99 6.39 and 14 hard rows; on 31B, 0.482, 2.52, 1.60, 7.09
+  and 7.
+- **The test** is
+  `Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing`:
+  the long gate's body over the short golden. It passes on both models
+  (job `j2fix-qshort`, `spark-b`, worktree `m35/j2fix` on main `c207070d`).
+  The long gate reran in the same job and passed with the numbers above.
+
+| Model | Arm | mean \|ΔNLL\| | p99 \|ΔNLL\| | mean top-16 | p99 top-16 | hard |
+| --- | --- | --- | --- | --- | --- | --- |
+| 26B-A4B | solo | 0.527 | 2.75 | 1.834 | 5.57 | 9 |
+| | joined2 | 0.683 (+0.155 ≤ 0.912) | 3.18 (+0.43 ≤ 5.21) | 1.980 (+0.15 ≤ 2.45) | 5.49 (−0.09) | 13 (+4 ≤ 18.0) |
+| | joined4 | 0.642 (+0.115 ≤ 0.939) | 2.96 (+0.21 ≤ 5.57) | 1.983 (+0.15 ≤ 2.53) | 8.32 (+2.74 ≤ 10.1) | 10 (+1 ≤ 19.3) |
+| 31B | solo | 0.384 | 2.24 | 1.422 | 5.92 | 7 |
+| | joined2 | 0.437 (+0.053 ≤ 0.586) | 2.86 (+0.62 ≤ 3.52) | 1.538 (+0.12 ≤ 1.83) | 7.06 (+1.14 ≤ 9.74) | 8 (+1 ≤ 10.5) |
+| | joined4 | 0.443 (+0.059 ≤ 0.590) | 2.32 (+0.08 ≤ 3.33) | 1.463 (+0.04 ≤ 1.90) | 6.20 (+0.28 ≤ 10.2) | 5 (−2) |
+
+The exact checks pass on both models: unjoined 0, unrepeated 0 and
+content_dependent 0.
+
+The Gemma26/31 v1 frozen digests were then re-recorded (job
+`j2fix-record`, `tests/unit/data/v1_frozen/gemma_Gemma{26,31}.json`, with
+provenance). Gemma3's recorded digests did not change. The frozen test now
+also asserts two exact invariants at its fixed composition. The same two
+prompts, joined again from empty histories and continued without a spill,
+are bit-equal to the spilled-and-restored run in every head, token, row,
+history, state image and continuation.
+
 ### Images: joined image prompts against mtmd
 
 `VisionServingGpuGemma4.ImagePromptsBatchWithOtherPromptsExactly` is no
@@ -304,8 +352,8 @@ and neither model uses them.
 
 ## Files
 
-- [prereg-j2.json](prereg-j2.json), [prereg-j2-v2.json](prereg-j2-v2.json):
-  the rules.
+- [prereg-j2.json](prereg-j2.json), [prereg-j2-v2.json](prereg-j2-v2.json),
+  [prereg-j2-short.json](prereg-j2-short.json): the rules.
 - [job.sh](job.sh): every job.
 - [arms.py](arms.py): the A/B launcher, J1b's with Gemma 4's
   configuration and cap arms.
@@ -314,7 +362,8 @@ and neither model uses them.
   and [results/](results/): the speed medians (final tree), plus the
   history_rows-0 diagnostics (`*-pre-*`: before `owner_solo_prompts`).
 - `tools/reference/gemma4_joined_golden.{sh,py}` and
-  `tests/unit/data/gemma4/joined_rows.json`: the reference.
+  `tests/unit/data/gemma4/joined_rows.json` (and `joined_short_rows.json`):
+  the reference.
 
 Raw outputs are outside Git, on `spark` under `~/.local/share/llmp/m35-j2/`
 and `~/.local/share/llmp/jobs/j2-*`.

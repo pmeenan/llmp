@@ -1,22 +1,22 @@
 {
  "digests": {
-  "continued.0": "cde46d05686dac61e1f4270a5449be7606efab2a0a0678b2b5273c0f55a4540a",
-  "continued.1": "ee5f67b30c1968657ba7d78d0046eabf6c834a1429e2f315276d18aef5d9f6e8",
-  "heads.0": "ddf1fb883105e88550740799048b5e8156cdd153e0339e1f0ce710041e70074f",
-  "heads.1": "920ba8f6501e5c598b947b8fbfb57ad6379ef35f723afc9afffe65b9e0830c3f",
+  "continued.0": "52bd74127f3dc11d9d861f6195bdcd66da801a7a5fdb777e6c2b81efbe47537b",
+  "continued.1": "de20ec6f48a0f1d26f56c643638874ea658408bdc1f9692b01d611bd0cbd0931",
+  "heads.0": "0969f45e4226b4cbce0143fb569f9068db9c727cb2130ed4e5bb9c9292651a5e",
+  "heads.1": "9c84ed118ddb24babe9ee4ed518f7a29cf007b49f5608e11f7d940ae9967d336",
   "history.0": "c6eead671677034cdbf243fb7a1c60ee855594dd2543294b9748e24951dfbc3d",
-  "history.1": "76c67c4d368f4a8782abc1bcde58a58f746a5d1a339516f07d118d839deb54f7",
-  "logits.0": "55d7e69cfb6605d6e4426d4df9b204781fb3a61b318dc6c15425ed7676f996e4",
-  "logits.1": "b90f8edb19e74374363df435ed96c7059e6d1d6b5dab602a55c6c93a20a75fa7",
-  "restored.0": "bb81bcf384aeb01d10225766865e75393e3453dbd839a235fd1a90b843b1aff1:251658240:10",
-  "restored.1": "677d629dbe5dd758cf68ab9dbbe7ba3173bf5ad89b4c937bf1ce5e395b9a6d46:251658240:10",
-  "resumed.0": "ce451fe6ecf27ff88058c55816454aa1793013f20031786493a0f629cc12e2dc:251658240:11",
-  "resumed.1": "b6cee972633d6a34981a2544e988e53c9a45cfb4da93b28afdbf75f0d14ebf4c:251658240:11",
-  "state.0": "bb81bcf384aeb01d10225766865e75393e3453dbd839a235fd1a90b843b1aff1:251658240:10",
-  "state.1": "677d629dbe5dd758cf68ab9dbbe7ba3173bf5ad89b4c937bf1ce5e395b9a6d46:251658240:10",
+  "history.1": "9d15166eca479e3e52fe52352678bc9dfc90d98915deba67ab629c7ba82a14bd",
+  "logits.0": "67b5a0cbbd276e7796527ec04387f756e2ae799c2ba0ef3785961c17d968bd27",
+  "logits.1": "672a06036d2cd0de99c58c3c7f3283eb743a699c3ba8950e88d09e5cd17bf301",
+  "restored.0": "2f202c91480c7bbed87ba16ac501168b1960d78d270b0ae6e922af11661430ed:251658240:10",
+  "restored.1": "2384040ff662d93c13e91cecb153132a452618408f31c40efc73eb8985542745:251658240:10",
+  "resumed.0": "ae77d05cd6e9f353037aae4376dc3200901ce8be8d4ccca4b94ffb12e4e922c9:251658240:11",
+  "resumed.1": "8a313d6d2c94bab0d55801be470e50ab5ad08d586cbe0626fcd4be30b7c7c604:251658240:11",
+  "state.0": "2f202c91480c7bbed87ba16ac501168b1960d78d270b0ae6e922af11661430ed:251658240:10",
+  "state.1": "2384040ff662d93c13e91cecb153132a452618408f31c40efc73eb8985542745:251658240:10",
   "tokens.0": "236773,9079,236761,9079",
-  "tokens.1": "506,2891,563,506"
+  "tokens.1": "7001,563,9079,236761"
  },
  "family": "gemma_Gemma31",
- "provenance": "Recorded 2026-10-15 on Spark A (GB10, spark-native build of main ba2d4b19 plus the v1-import slice) from the v0 arm, with the v1 arm compared bit for bit in the same run; v1 artifacts imported by llmp import from the staged, manifest-verified sources (IDs in the store's v1-ids.json). A change that legitimately moves bits re-records these."
+ "provenance": "Re-recorded 2026-11-07 on spark-b (GB10, spark-native build of main c207070d plus the J2 follow-up worktree m35/j2fix; job j2fix-record). The bits moved because J2 (57e71003) joins the two 7-ID prompts in prefill: one 14-row step on the 4,096/2 envelope rule instead of two 7-row steps (joined_prefill true in the test's profile), so both owners' prefill heads, owner 1's greedy tokens (now 7001,563,9079,236761, was 506,2891,563,506) and every later row and state follow the joined arithmetic. Quality against llama.cpp at n_ubatch 1 on the source GGUF, under prereg-j2-v2.json's paired rule: J2's gate at 96 to 1,149 IDs (Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing) and, for this composition's length, the short-prompt gate at 3 to 81 IDs (JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing; prereg-j2-short.json; golden joined_short_rows.json 252ad5c0...) both pass for Gemma 4 31B in job j2fix-qshort, with no content dependence and bit-equal reruns. Same-binary invariants asserted here: restored equals state, and the same composition rerun from empty histories and continued without a spill is bit-equal to the spilled and restored run (heads, tokens, rows, histories, states, continuation head and state)."
 }

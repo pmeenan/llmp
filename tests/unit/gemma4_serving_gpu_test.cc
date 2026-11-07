@@ -297,6 +297,9 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
 class Gemma4EnvelopeServingGpu : public Gemma4ServingGpu {
  protected:
   bool Envelope() const override { return true; }
+  // The joined-prompt quality and exact checks over one golden's rows
+  // (`golden` under LLMP_TEST_DATA/gemma4/; defined with the gate below).
+  void ScoreJoinedPrompts(std::string_view golden);
   struct Run {
     std::array<std::vector<float>, 4> heads;
     std::array<std::vector<std::int32_t>, 4> continuation;
@@ -508,10 +511,11 @@ struct JoinedTruth {
   std::size_t topk = 0;
   double mean_nll = 0, p99_nll = 0, mean_topk = 0, p99_topk = 0, hard = 0;
 };
-std::expected<JoinedTruth, std::string> LoadJoinedTruth(std::string_view model) {
+std::expected<JoinedTruth, std::string> LoadJoinedTruth(std::string_view golden,
+                                                        std::string_view model) {
   const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
   const std::string path =
-      std::string(data != nullptr ? data : "data") + "/gemma4/joined_rows.json";
+      std::string(data != nullptr ? data : "data") + "/gemma4/" + std::string(golden);
   std::ifstream file(path);
   if (!file) return std::unexpected("no joined-prompt golden at " + path);
   const std::string text(std::istreambuf_iterator<char>{file}, {});
@@ -699,10 +703,10 @@ void GateAgainstSolo(std::string_view arm, const JoinedScore& x, const JoinedSco
 }
 }  // namespace
 
-TEST_P(Gemma4EnvelopeServingGpu, JoinedPromptsScoreWithinLlamaCppAndLeakNothing) {
+void Gemma4EnvelopeServingGpu::ScoreJoinedPrompts(std::string_view golden) {
   ASSERT_EQ(model->settings().max_slots.value, 4U);
   ASSERT_GT(model->prefill_wave_capacity(), 1U) << "the envelope rule prefills prompts alone";
-  auto truth = LoadJoinedTruth(TargetName(GetParam()));
+  auto truth = LoadJoinedTruth(golden, TargetName(GetParam()));
   ASSERT_TRUE(truth) << truth.error();
   const auto& docs = truth->documents;
   // Other content of each length: C and D, IDs of the passage's own range.
@@ -829,6 +833,19 @@ TEST_P(Gemma4EnvelopeServingGpu, JoinedPromptsScoreWithinLlamaCppAndLeakNothing)
   EXPECT_EQ(leaks, 0U) << "a prompt's row depends on its peer's content";
   EXPECT_TRUE(model->violations().empty());
   EXPECT_TRUE(server->RetireRequestBranches(*model, true).references_retired);
+}
+
+TEST_P(Gemma4EnvelopeServingGpu, JoinedPromptsScoreWithinLlamaCppAndLeakNothing) {
+  ScoreJoinedPrompts("joined_rows.json");
+}
+
+// The same gate on the short prompts J2's rows leave out (3 to 81 IDs, among
+// them the two 7-ID prompts GemmaNativeV1ServingGpu joins into one 14-row
+// step): docs/experiments/m35-j2-gemma4-joined/prereg-j2-short.json, golden
+// tests/unit/data/gemma4/joined_short_rows.json from
+// tools/reference/gemma4_joined_golden.sh run-short and summarize-short.
+TEST_P(Gemma4EnvelopeServingGpu, JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing) {
+  ScoreJoinedPrompts("joined_short_rows.json");
 }
 
 INSTANTIATE_TEST_SUITE_P(ApprovedProfiles, Gemma4EnvelopeServingGpu, ::testing::Values(26U, 31U),

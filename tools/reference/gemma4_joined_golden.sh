@@ -21,6 +21,15 @@
 #       WORK/<name>-ub<U>.jsonl (llamacpp_logits' rows, top 64) for both models
 #   gemma4_joined_golden.sh summarize WORK OUT
 #       OUT (tests/unit/data/gemma4/joined_rows.json), by gemma4_joined_golden.py
+#
+# The short-prompt set (docs/experiments/m35-j2-gemma4-joined/
+# prereg-j2-short.json) scores prompts of 3 to 81 IDs, the lengths the long
+# set (96 to 1,149) leaves out. Its documents are the first 96 IDs of A and B
+# (after tokenize), run at the same geometries:
+#   gemma4_joined_golden.sh run-short WORK
+#       WORK/doc-<A|B>-short.i32 and WORK/<name>-short-ub<U>.jsonl
+#   gemma4_joined_golden.sh summarize-short WORK OUT
+#       OUT (tests/unit/data/gemma4/joined_short_rows.json)
 set -euo pipefail
 umask 077
 mode="${1:?mode}" work="$(realpath -m "${2:?WORK}")"
@@ -90,6 +99,37 @@ EOF
   summarize)
     out="${3:?OUT}"
     python3 -I "$here/gemma4_joined_golden.py" --work "$work" --out "$out" \
+      --engine "$image@$ll_id" --geometries "$(IFS=,; echo "${geometries[*]}")" ;;
+  run-short)
+    python3 -I - "$work" <<'EOF'
+import struct, sys, pathlib
+work = pathlib.Path(sys.argv[1])
+for name in ("A", "B"):
+    raw = (work / f"doc-{name}.i32").read_bytes()
+    ids = list(struct.unpack("<%di" % (len(raw) // 4), raw))
+    assert len(ids) == 1152 and ids[0] == 2, (name, len(ids))
+    (work / f"doc-{name}-short.i32").write_bytes(struct.pack("<96i", *ids[:96]))
+EOF
+    for name in gemma26 gemma31; do
+      read -r rev file <<<"$(checkpoint "$name")"
+      for ub in "${geometries[@]}"; do
+        # Resumable: a geometry whose rows are all there (2 x 95) is kept.
+        if [[ -f "$work/$name-short-ub$ub.jsonl" && $(wc -l <"$work/$name-short-ub$ub.jsonl") -eq 190 ]]; then
+          continue
+        fi
+        docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+          --tmpfs /tmp:rw,size=1g -e HOME=/tmp -e LD_LIBRARY_PATH=/app --gpus all \
+          -v "$archive/$rev:/model:ro" -v "$work:/work" -w /app \
+          --entrypoint /opt/llmp-reference/llamacpp_logits "$ll_id" \
+          --model "/model/$file" --top-k 64 --out "/work/$name-short-ub$ub.jsonl" \
+          --n-ubatch "$ub" --n-batch 2048 --flash-attn on -- /work/doc-A-short.i32 \
+          /work/doc-B-short.i32 2>/dev/null | tail -1
+      done
+    done
+    sha256sum "$work"/doc-*-short.i32 "$work"/*-short-ub*.jsonl ;;
+  summarize-short)
+    out="${3:?OUT}"
+    python3 -I "$here/gemma4_joined_golden.py" --work "$work" --out "$out" --set short \
       --engine "$image@$ll_id" --geometries "$(IFS=,; echo "${geometries[*]}")" ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

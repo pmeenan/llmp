@@ -45,8 +45,9 @@ namespace rt = llmp::runtime;
 constexpr std::uint64_t kResultBytes = 32ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
 constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
-// Two owners * (prefill + four generated rows + continuation).
-static_assert(12ULL * 262208 * sizeof(float) + (2ULL << 20U) <= kResultBytes);
+// Two runs (spilled and not) * two owners * (prefill + four generated rows +
+// continuation).
+static_assert(24ULL * 262208 * sizeof(float) + (2ULL << 20U) <= kResultBytes);
 
 struct Profile {
   const char* name;
@@ -57,8 +58,8 @@ struct Profile {
 };
 constexpr std::array<Profile, 3> kProfiles{{
     {"Gemma3", "gemma3", 262208, 128, true},
-    {"Gemma26", "gemma26", 262144, 1024, false},
-    {"Gemma31", "gemma31", 262144, 256, false},
+    {"Gemma26", "gemma26", 262144, 1024, true},
+    {"Gemma31", "gemma31", 262144, 256, true},
 }};
 
 bool Finite(std::span<const float> row, std::size_t width) {
@@ -101,7 +102,7 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
     fs::path scratch, native_store;
     std::string native_id;
     std::unique_ptr<rt::Server> server;
-    Result result;
+    Result result, again;  // `again`: the unspilled rerun's
     rt::GenerateOptions generate;
     std::array<std::vector<std::int32_t>, 2> prompts;
     std::array<std::unique_ptr<rt::Llm::PromptSession>, 2> sessions;
@@ -239,8 +240,8 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
     return stats.eager + stats.captured + stats.replayed;
   }
   rt::Status Prompts(Result& out) {
-    // Preserve the approved policy: Gemma3 joins prompts; Gemma4 requires
-    // prompts alone. Both must later execute actual joined decode steps.
+    // Preserve the approved policy: Gemma3 and Gemma4 (J2) join prompts. Both
+    // must later execute actual joined decode steps.
     if (model->prefill_wave_capacity() != (profile().joined_prefill ? 2U : 1U))
       return std::unexpected("approved prompt wave capacity changed");
     const auto before = Engine().counts();
@@ -468,6 +469,39 @@ TEST_P(GemmaNativeV1ServingGpu, PublishedMatchesFrozenRowsStateAndSpillContinuat
     state = StateImage(owner);
     ASSERT_TRUE(state) << (state ? "" : state.error());
     out.resumed[owner] = std::move(*state);
+  }
+  // Exact invariants at this fixed composition (AGENTS.md rule 11): the same
+  // two prompts, joined again from empty histories and continued without a
+  // spill, reproduce every row, token and state image bit for bit. So the
+  // composition is bit-reproducible, and the spill and restore above changed
+  // nothing the continuation reads (resumed equals continued unspilled).
+  auto& again = life->again;
+  const auto reprompted = Prompts(again);
+  ASSERT_TRUE(reprompted) << (reprompted ? "" : reprompted.error());
+  const auto regenerated = GenerateJoined(again);
+  ASSERT_TRUE(regenerated) << (regenerated ? "" : regenerated.error());
+  for (std::uint32_t owner = 0; owner < 2; ++owner) {
+    again.histories[owner] = Branch(owner).history();
+    auto state = StateImage(owner);
+    ASSERT_TRUE(state) << (state ? "" : state.error());
+    again.state[owner] = std::move(*state);
+  }
+  for (std::uint32_t owner = 0; owner < 2; ++owner) {
+    const auto continued = Continue(owner, again);
+    ASSERT_TRUE(continued) << (continued ? "" : continued.error());
+    auto state = StateImage(owner);
+    ASSERT_TRUE(state) << (state ? "" : state.error());
+    again.resumed[owner] = std::move(*state);
+    EXPECT_TRUE(again.heads[owner] == out.heads[owner]) << "prefill head " << owner;
+    EXPECT_EQ(again.generated[owner].tokens, out.generated[owner].tokens) << owner;
+    EXPECT_TRUE(again.generated[owner].logits == out.generated[owner].logits)
+        << "generated rows " << owner;
+    EXPECT_EQ(again.histories[owner], out.histories[owner]) << owner;
+    EXPECT_TRUE(again.state[owner] == out.state[owner]) << "generated state " << owner;
+    EXPECT_TRUE(again.continued[owner] == out.continued[owner])
+        << "unspilled continuation head differs from the restored one, owner " << owner;
+    EXPECT_TRUE(again.resumed[owner] == out.resumed[owner])
+        << "unspilled continued state differs from the restored one, owner " << owner;
   }
   EXPECT_EQ(Engine().runner().coverage().violations, 0U);
   ASSERT_TRUE(life->server->EndRequestBranches(*model));

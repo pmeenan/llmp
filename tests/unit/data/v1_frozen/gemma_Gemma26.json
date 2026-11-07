@@ -1,22 +1,22 @@
 {
  "digests": {
-  "continued.0": "da9ca7dbb7cffe6ec6b0ac74cf560ec5845b67b9d8d5ecc56acf3e302f0d4c6d",
-  "continued.1": "0a7d350a0a684a4b806102cf3ab25a2899e3a0a643a69da3203926fa2a0c38ff",
-  "heads.0": "895d480e0a4265b300414a909f8dde3715e63aea7671fa0a97d0922a43f10cb5",
-  "heads.1": "3d87974719afe1fc4315071053febc95a1f1fb3d01524f60d0ed4d6134ff5c32",
+  "continued.0": "0482f6042d268d48475ed614776938bb65a9ff96605df7e3147ec2cc5aab23e9",
+  "continued.1": "48cd8107d735d97bdc95dad0fd41335d50cac0d8a407be50f50af8de74710143",
+  "heads.0": "9137a5bd918fb28f924048aba20310f9cead8801796b332880b64074fa8bd638",
+  "heads.1": "c97845f006e2c0df43e989a6d4d1c1836962142ccef45729cbd1eddac4c1c563",
   "history.0": "f34b8e0ffda7425698a6fae9ed25c36a7e583657b83c1cf4916384132845de18",
-  "history.1": "9d15166eca479e3e52fe52352678bc9dfc90d98915deba67ab629c7ba82a14bd",
-  "logits.0": "e8bb34952c26ca5aef16327fe903c89e86eac5d9f57c0ee3bc6263dda0499de5",
-  "logits.1": "9cf5671d5c24cd8603f7022cf3c31499a82ac2ed591794abb0b6d98b26efd6ff",
-  "restored.0": "c2799f3b8d91693dc425152388f05d66e4f5e13d7f14c421cd257fe705c6b7be:125829120:10",
-  "restored.1": "27a8fa0d42a2c56e7328ab330100fb93deb5f73b7a7d925ff47c56d07bf5eb81:125829120:10",
-  "resumed.0": "64eaefb8945efebca915011efd2d6c78fc2b22addbc9da8aeab48bb975f06361:125829120:11",
-  "resumed.1": "549a159f2dd7e303c69bda1e4b9f1d648659cf776cd1fa9b5a751793d02be3ad:125829120:11",
-  "state.0": "c2799f3b8d91693dc425152388f05d66e4f5e13d7f14c421cd257fe705c6b7be:125829120:10",
-  "state.1": "27a8fa0d42a2c56e7328ab330100fb93deb5f73b7a7d925ff47c56d07bf5eb81:125829120:10",
+  "history.1": "870107af51139b2ac0511a824b5d77c6a5f1e86c7d639e4f48914ed6992be27e",
+  "logits.0": "338659308807dec4ebd70868e9a1ae4baf8af4f20d7af0bec3e3b6095ad1cd2d",
+  "logits.1": "1835e7ea98d96751091a102d96b75bbfcbb931119c8b5c02fcd4f74b45710ee8",
+  "restored.0": "30d09f42d86ed38ba82b70558f68cca3dc62f45f713b4f088f6723cf588e7902:125829120:10",
+  "restored.1": "dea271246024a57f7cc20bb603a834db68bdc9dd143ace38322c75ac9a192c3f:125829120:10",
+  "resumed.0": "a1e4dc8d0455ac5fb97f048c3338fd7617d75b70251f4ed89fb8b825bc0610ed:125829120:11",
+  "resumed.1": "5aa344fca7716c8ea205d94939737f609b021d7a1c4acbf1af234f620a1a6b1a:125829120:11",
+  "state.0": "30d09f42d86ed38ba82b70558f68cca3dc62f45f713b4f088f6723cf588e7902:125829120:10",
+  "state.1": "dea271246024a57f7cc20bb603a834db68bdc9dd143ace38322c75ac9a192c3f:125829120:10",
   "tokens.0": "1595,236786,2677,236786",
-  "tokens.1": "7001,563,9079,236761"
+  "tokens.1": "506,3640,4184,563"
  },
  "family": "gemma_Gemma26",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G1c tree on main 84c6375e). The bits moved because cuBLAS computes F32 products in F32 instead of TF32 and F32 weights no longer take MMF's TF32 MMA (G1/G1b/G1c, RE-067; docs/experiments/m35-gpt-oss-120b/README.md section 4b). Quality: Gemma 4 26B-A4B has no independent reference (model-support: bounded controls only); its bounded 1,070-target scored control scores 9.84957 nats against 9.92058 on main 739c0530 (job g1c-jC)."
+ "provenance": "Re-recorded 2026-11-07 on spark-b (GB10, spark-native build of main c207070d plus the J2 follow-up worktree m35/j2fix; job j2fix-record). The bits moved because J2 (57e71003) joins the two 7-ID prompts in prefill: one 14-row step on the 4,096/2 envelope rule instead of two 7-row steps (joined_prefill true in the test's profile), so both owners' prefill heads, owner 1's greedy tokens (now 506,3640,4184,563, was 7001,563,9079,236761) and every later row and state follow the joined arithmetic. Quality against llama.cpp at n_ubatch 1 on the source GGUF, under prereg-j2-v2.json's paired rule: J2's gate at 96 to 1,149 IDs (Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing) and, for this composition's length, the short-prompt gate at 3 to 81 IDs (JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing; prereg-j2-short.json; golden joined_short_rows.json 252ad5c0...) both pass for Gemma 4 26B-A4B in job j2fix-qshort, with no content dependence and bit-equal reruns. Same-binary invariants asserted here: restored equals state, and the same composition rerun from empty histories and continued without a spill is bit-equal to the spilled and restored run (heads, tokens, rows, histories, states, continuation head and state)."
 }

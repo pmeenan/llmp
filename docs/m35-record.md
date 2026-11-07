@@ -2645,6 +2645,18 @@ hashes first.
      content. Joined greedy text parts from solo, so fewer drafts are
      accepted. With plain decode the join is neutral (decode 1.007 / 1.000,
      L64 × C4 end to end 0.80).
+- **Follow-up (2026-11-07, worktree `m35/j2fix`).** J2 broke
+  `GemmaNativeV1ServingGpu.PublishedMatchesFrozenRowsStateAndSpillContinuation`
+  for Gemma26/31. Its two 7-ID prompts now join into one 14-row step, a
+  length J2's gate (96 to 1,149 IDs) never scored.
+  - A short-prompt gate under the same paired rule was added:
+    `Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing`,
+    3 to 81 IDs, against llama.cpp, with `prereg-j2-short.json`. It passes
+    on both models (job `j2fix-qshort`).
+  - The Gemma26/31 v1 frozen digests were then re-recorded with provenance
+    (job `j2fix-record`).
+  - The frozen test now also asserts that its composition, rerun unspilled,
+    is bit-equal to the spilled-and-restored run.
 
 
 ## G7: the node pool's refill gap ends the per-step churn (2026-11-06)

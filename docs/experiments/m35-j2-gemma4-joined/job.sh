@@ -7,6 +7,8 @@
 #
 #   job.sh golden WORK            the reference: gemma4_joined_golden.sh tokenize, run, summarize
 #                                 into the worktree's tests/unit/data/gemma4/joined_rows.json
+#   job.sh golden-short WORK      the short-prompt reference (prereg-j2-short.json): tokenize,
+#                                 run-short, summarize-short into joined_short_rows.json
 #   job.sh ids OUT                the speed IDs: the M3 corpus's first 24,576 IDs by Gemma 4's
 #                                 GGUF tokenizer, OUT/ids.i32
 #   job.sh cap MODEL OUT ARMS     the cap runs: prefill.py (L 64/256/1024 x C 2/4, TTFT only)
@@ -27,7 +29,7 @@ store="${LLMP_TEST_V1_STORE:-$HOME/.local/share/llmp/artifacts}"
 ids="${LLMP_J2_IDS:-$HOME/.local/share/llmp/m35-j2/ids.i32}"
 mode="${1:?mode}"
 shift
-sha256sum "$here/prereg-j2.json" "$here/prereg-j2-v2.json"
+sha256sum "$here/prereg-j2.json" "$here/prereg-j2-v2.json" "$here/prereg-j2-short.json"
 model_args() {
   case "$1" in
     gemma26) echo "--artifact a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1 --alias gemma26 --chunk 1024" ;;
@@ -43,6 +45,13 @@ case "$mode" in
     bash "$repo/tools/reference/gemma4_joined_golden.sh" summarize "$work" \
       "$repo/tests/unit/data/gemma4/joined_rows.json"
     sha256sum "$repo/tests/unit/data/gemma4/joined_rows.json" ;;
+  golden-short)
+    work="${1:?WORK}"
+    bash "$repo/tools/reference/gemma4_joined_golden.sh" tokenize "$work"
+    bash "$repo/tools/reference/gemma4_joined_golden.sh" run-short "$work"
+    bash "$repo/tools/reference/gemma4_joined_golden.sh" summarize-short "$work" \
+      "$repo/tests/unit/data/gemma4/joined_short_rows.json"
+    sha256sum "$repo/tests/unit/data/gemma4/joined_short_rows.json" ;;
   ids)
     out="$(realpath -m "${1:?OUT}")"
     mkdir -p "$out"
