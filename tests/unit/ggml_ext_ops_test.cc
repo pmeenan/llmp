@@ -1875,6 +1875,188 @@ TEST_F(GgmlExtOpsTest, ExpertProductsCoverSkewedRoutingAndEmptyExperts) {
   }
 }
 
+// Expert (ids) tile products take their tiles one expert per column group
+// (third_party/patches/ggml/0016): the launcher's choice is the group of
+// that expert's column tiles, every output tile is still written once (the
+// output starts as NaN) and each tile's arithmetic is unchanged, so with
+// whole-tile launches (no stream-k split: 5 x 2 x 64 = 640 tiles, 95% of 14
+// 48-SM waves) the bits are upstream's order's. One expert holds 600
+// tokens (five column tiles, the last partial), the others about 19 each.
+// Against the FP64 product of GGML's own dequantized weights, for Q4_K, Q8_0
+// and MXFP4 under each activation packing it takes.
+TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
+  const int cc = ComputeCapability();
+  constexpr std::int64_t kExperts = 64;
+  constexpr std::int64_t kUsed = 2;
+  constexpr std::int64_t kOut = 256;
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kTokens = 600;
+  // The launch's ntx at J = 128: ceil(600 / 128), its per-expert column
+  // tiles padded to every token (ncols_max).
+  constexpr int kExpertTiles = 5;
+  struct Restore {
+    ~Restore() { kg::SetMmqColumnGroupOverride(0); }
+  } restore;
+  std::vector<std::int32_t> ids;
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    ids.push_back(0);
+    ids.push_back(static_cast<std::int32_t>(1 + (t % 31)));
+  }
+  const auto x = Normal(41, static_cast<std::size_t>(kInner * kUsed * kTokens));
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
+    const auto weights = Quantize(type, kInner, kOut * kExperts, 42);
+    std::vector<double> want(static_cast<std::size_t>(kOut * kUsed * kTokens));
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t s = 0; s < kUsed; ++s) {
+        const auto expert = ids[static_cast<std::size_t>((t * kUsed) + s)];
+        for (std::int64_t r = 0; r < kOut; ++r) {
+          double sum = 0;
+          for (std::int64_t i = 0; i < kInner; ++i) {
+            sum += weights.values[static_cast<std::size_t>((((expert * kOut) + r) * kInner) + i)] *
+                   x[static_cast<std::size_t>((((t * kUsed) + s) * kInner) + i)];
+          }
+          want[static_cast<std::size_t>((((t * kUsed) + s) * kOut) + r)] = sum;
+        }
+      }
+    }
+    const std::vector<float> nan(want.size(), std::numeric_limits<float>::quiet_NaN());
+    for (const ggml_prec precision : SourcePrecisions(type)) {
+      const std::string what =
+          std::string(ggml_type_name(type)) + std::string(PrecisionLabel(precision));
+      const auto run = [&](int group, const std::string& arm) {
+        kg::SetMmqColumnGroupOverride(group);
+        auto* w = Place(ggml_new_tensor_3d(c(), type, kInner, kOut, kExperts), weights.bytes);
+        kg::MarkRowPaddingReadable(w);
+        auto* input = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, kUsed, kTokens), x);
+        auto* route = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+        auto* product = Place(ggml_mul_mat_id(c(), w, input, route), nan);
+        EXPECT_TRUE(ggml_prec_set_src(product, precision, 1)) << what;
+        auto path = kg::SelectMulMatQ(launch(), product);
+        EXPECT_TRUE(path.has_value() && *path == QuantMulMatPath::kTile) << what << " " << arm;
+        Launched(kg::MulMatQ(launch(), product), what + " " + arm);
+        std::vector<float> got = Download(product);
+        ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, precision),
+                   what + " " + arm);
+        kg::SetMmqColumnGroupOverride(0);
+        return got;
+      };
+      const std::vector<float> upstream = run(-1, "upstream");
+      const std::vector<float> chosen = run(0, "launcher's choice");
+      const std::vector<float> forced = run(kExpertTiles, "one expert's tiles, forced");
+      const std::vector<float> three = run(3, "groups of 3");
+      ASSERT_EQ(chosen.size(), upstream.size());
+      const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+      };
+      EXPECT_TRUE(same(chosen, upstream)) << what << ": a tile's bits changed with the order";
+      EXPECT_TRUE(same(chosen, forced)) << what;
+      EXPECT_TRUE(same(three, upstream)) << what;
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+// The same order on a split launch: 8 experts, N 512, 200 tokens with expert
+// 0 on every token, so nty = 4 and ntx = 2 (the tile width J is 104-128 in
+// every arm, ceil(200 / J) = 2) give 4 x 2 x 8 = 64 tiles, 67% of two 48-SM
+// waves, and stream-k splits tiles across blocks and runs the fixup. K is
+// 2,048 so that every packing has four or more K iterations per tile:
+// stream-k splits only between iterations (FP4 activations take 512 values
+// an iteration), and a tile of two iterations sums to the same bits whole
+// or split. Split
+// points move with the order, so each order is checked only against the
+// FP64 product (NaN-initialized output: every tile written). The
+// launcher's choice must equal the forced group of ntx = 2 bit for bit
+// (the same group gives the same blocks, splits and fixup), and, under the
+// Q8_1 and MXFP8 packings, differ from upstream's order and from groups of
+// one, which split other tiles in this shape (host simulation of the
+// stream-k partition): that pins the launcher's argument to ntx.
+TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference) {
+  const int cc = ComputeCapability();
+  constexpr std::int64_t kExperts = 8;
+  constexpr std::int64_t kUsed = 2;
+  constexpr std::int64_t kOut = 512;
+  constexpr std::int64_t kInner = 2048;
+  constexpr std::int64_t kTokens = 200;
+  constexpr int kExpertTiles = 2;  // the launch's ntx
+  struct Restore {
+    ~Restore() { kg::SetMmqColumnGroupOverride(0); }
+  } restore;
+  std::vector<std::int32_t> ids;
+  for (std::int64_t t = 0; t < kTokens; ++t) {
+    ids.push_back(0);
+    ids.push_back(static_cast<std::int32_t>(1 + (t % (kExperts - 1))));
+  }
+  const auto x = Normal(51, static_cast<std::size_t>(kInner * kUsed * kTokens));
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
+    const auto weights = Quantize(type, kInner, kOut * kExperts, 52);
+    std::vector<double> want(static_cast<std::size_t>(kOut * kUsed * kTokens));
+    for (std::int64_t t = 0; t < kTokens; ++t) {
+      for (std::int64_t s = 0; s < kUsed; ++s) {
+        const auto expert = ids[static_cast<std::size_t>((t * kUsed) + s)];
+        for (std::int64_t r = 0; r < kOut; ++r) {
+          double sum = 0;
+          for (std::int64_t i = 0; i < kInner; ++i) {
+            sum += weights.values[static_cast<std::size_t>((((expert * kOut) + r) * kInner) + i)] *
+                   x[static_cast<std::size_t>((((t * kUsed) + s) * kInner) + i)];
+          }
+          want[static_cast<std::size_t>((((t * kUsed) + s) * kOut) + r)] = sum;
+        }
+      }
+    }
+    const std::vector<float> nan(want.size(), std::numeric_limits<float>::quiet_NaN());
+    for (const ggml_prec precision : SourcePrecisions(type)) {
+      const std::string what =
+          std::string(ggml_type_name(type)) + std::string(PrecisionLabel(precision));
+      const auto run = [&](int group, const std::string& arm) {
+        kg::SetMmqColumnGroupOverride(group);
+        auto* w = Place(ggml_new_tensor_3d(c(), type, kInner, kOut, kExperts), weights.bytes);
+        kg::MarkRowPaddingReadable(w);
+        auto* input = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kInner, kUsed, kTokens), x);
+        auto* route = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, kTokens), ids);
+        auto* product = Place(ggml_mul_mat_id(c(), w, input, route), nan);
+        EXPECT_TRUE(ggml_prec_set_src(product, precision, 1)) << what;
+        auto path = kg::SelectMulMatQ(launch(), product);
+        EXPECT_TRUE(path.has_value() && *path == QuantMulMatPath::kTile) << what << " " << arm;
+        Launched(kg::MulMatQ(launch(), product), what + " " + arm);
+        std::vector<float> got = Download(product);
+        ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, precision),
+                   what + " " + arm);
+        kg::SetMmqColumnGroupOverride(0);
+        return got;
+      };
+      const std::vector<float> chosen = run(0, "launcher's choice");
+      const std::vector<float> forced = run(kExpertTiles, "one expert's tiles, forced");
+      const std::vector<float> upstream = run(-1, "upstream");
+      const std::vector<float> one = run(1, "groups of 1");
+      ASSERT_EQ(chosen.size(), forced.size());
+      const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+      };
+      EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take ntx";
+      // The FP4-activation packing gives the same bits in every order here
+      // (measured on a GB10, jobs g6b2-gpu1 to gpu3 at K 512 to 2,048), so
+      // only the Q8_1 and MXFP8 packings discriminate the launcher's group.
+      if (precision != GGML_PREC_Q4) {
+        EXPECT_FALSE(same(chosen, upstream)) << what << ": the launch did not split differently";
+        EXPECT_FALSE(same(chosen, one)) << what << ": the launch did not split differently";
+      }
+    }
+  }
+  EXPECT_FALSE(launch().faulted());
+}
+
+// Patch 0016's expert rule: one expert's column tiles per group, upstream's
+// order when that is every tile or unknown, and the override replaces it.
+TEST(GgmlMmqColumnGroup, TheExpertRuleTakesOneExpertsTilesPerGroup) {
+  EXPECT_EQ(kg::MmqExpertColumnGroupRule(32, 32 * 128, 0), 32);
+  EXPECT_EQ(kg::MmqExpertColumnGroupRule(1, 128, 0), 1);
+  EXPECT_EQ(kg::MmqExpertColumnGroupRule(4, 4, 0), 4);    // one expert: upstream's order
+  EXPECT_EQ(kg::MmqExpertColumnGroupRule(0, 64, 0), 64);  // unknown: upstream's order
+  EXPECT_EQ(kg::MmqExpertColumnGroupRule(32, 4096, 3), 3);
+  EXPECT_EQ(kg::MmqExpertColumnGroupRule(32, 4096, -1), 4096);
+}
+
 TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
   constexpr std::int64_t kInner = 512;
   constexpr std::int64_t kOut = 128;

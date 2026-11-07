@@ -14,7 +14,13 @@
 // K = N = 2,880, 128 experts, 4 per token) and DeepSeek V4 Flash 0731's
 // two MXFP4 expert-down tensors (K 2,048, N 4,096, 256 experts, 6 per
 // token), with random distinct experts per token, plus one dense product
-// at gpt-oss's expert dimensions. Each sample runs every arm once, in a
+// at gpt-oss's expert dimensions. Slice G6b (docs/experiments/
+// m35-g6b-mmq-loop/) adds dense Q4_K and Q8_0 products at Qwen3.8-27B's
+// FFN dimensions (K 5,120, N 17,408) and Gemma 4 26B-A4B's routed experts
+// (Q4_K gate, K 2,816, N 704, and Q8_0 down, K 704, N 2,816; 128 experts,
+// 8 per token), which take Q8_1 activations only and so run the `q8_1` arm
+// alone: their times compare builds, not arms. Each sample runs every arm
+// once, in a
 // rotating order, after a 512 MiB write displacing L2; an arm's time is
 // its median over the samples (nine by default) after two warmups, and
 // `vs_q8_1` the median of its per-sample ratio to the same sample's q8_1
@@ -60,9 +66,7 @@ using llmp::base::Bytes;
 constexpr std::size_t kScratch = std::size_t{1} << 30U;
 constexpr std::size_t kFlush = std::size_t{512} << 20U;
 constexpr std::int64_t kMaxRows = 8192;
-constexpr std::int64_t kMaxInner = 4096;
-constexpr std::int64_t kMaxOut = 4096;
-constexpr std::int64_t kMaxSlots = 6;
+constexpr std::int64_t kMaxSlots = 8;
 
 void Check(cudaError_t result) {
   if (result != cudaSuccess) {
@@ -86,6 +90,7 @@ struct Shape {
   std::int64_t experts;  // 0: a dense product
   std::int64_t used;     // experts per token
   bool broadcast;        // one activation row per token (gate, up)
+  ggml_type type = GGML_TYPE_MXFP4;
 };
 
 constexpr std::array kShapes = {
@@ -93,7 +98,23 @@ constexpr std::array kShapes = {
     Shape{"gpt-oss-120b", "down", 2880, 2880, 128, 4, false},
     Shape{"dsv4-flash", "down", 2048, 4096, 256, 6, false},
     Shape{"gpt-oss-120b", "dense", 2880, 2880, 0, 0, false},
+    Shape{"qwen3.8-27b", "q4_k-up", 5120, 17408, 0, 0, false, GGML_TYPE_Q4_K},
+    Shape{"qwen3.8-27b", "q8_0-up", 5120, 17408, 0, 0, false, GGML_TYPE_Q8_0},
+    Shape{"gemma-4-26b", "q4_k-gate", 2816, 704, 128, 8, true, GGML_TYPE_Q4_K},
+    Shape{"gemma-4-26b", "q8_0-down", 704, 2816, 128, 8, false, GGML_TYPE_Q8_0},
 };
+
+// The largest activation and destination row over the shapes, in values.
+constexpr std::int64_t MaxOver(bool activation) {
+  std::int64_t most = 0;
+  for (const Shape& s : kShapes) {
+    const std::int64_t slots = s.experts == 0 ? 1 : s.used;
+    most = std::max(most, activation ? s.inner * (s.broadcast ? 1 : slots) : s.out * slots);
+  }
+  return most;
+}
+constexpr std::int64_t kMaxX = MaxOver(true) * kMaxRows;
+constexpr std::int64_t kMaxDst = MaxOver(false) * kMaxRows;
 
 struct Arm {
   const char* name;
@@ -110,8 +131,8 @@ class Bench {
     native_ = static_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
     scratch_ = Allocate(kScratch);
     flush_ = Allocate(kFlush);
-    x_ = Allocate(static_cast<std::size_t>(kMaxInner * kMaxRows * kMaxSlots) * sizeof(float));
-    dst_ = Allocate(static_cast<std::size_t>(kMaxOut * kMaxRows * kMaxSlots) * sizeof(float));
+    x_ = Allocate(static_cast<std::size_t>(kMaxX) * sizeof(float));
+    dst_ = Allocate(static_cast<std::size_t>(kMaxDst) * sizeof(float));
     ids_ = Allocate(static_cast<std::size_t>(kMaxRows * kMaxSlots) * sizeof(std::int32_t));
     launch_ = kg::LaunchContext::Create(
                   0, *execution_, stream_,
@@ -119,7 +140,7 @@ class Bench {
                   .value();
     Check(cudaEventCreate(&start_));
     Check(cudaEventCreate(&stop_));
-    std::vector<float> values(static_cast<std::size_t>(kMaxInner * kMaxRows * kMaxSlots));
+    std::vector<float> values(static_cast<std::size_t>(kMaxX));
     for (std::size_t i = 0; i < values.size(); ++i) {
       values[i] = static_cast<float>(static_cast<int>((i * 7919U) % 201U) - 100) / 400.0f;
     }
@@ -204,10 +225,9 @@ class Bench {
   std::vector<void*> allocations_;
 };
 
-// MXFP4 weights of `rows` rows of `inner` values: sixteen distinct rows,
+// Weights of `type`, `rows` rows of `inner` values: sixteen distinct rows,
 // repeated (the kernel's time does not depend on the values).
-std::vector<std::uint8_t> Weights(std::int64_t inner, std::int64_t rows) {
-  const ggml_type type = GGML_TYPE_MXFP4;
+std::vector<std::uint8_t> Weights(ggml_type type, std::int64_t inner, std::int64_t rows) {
   const std::size_t row_bytes = ggml_row_size(type, inner);
   std::vector<float> row(static_cast<std::size_t>(inner));
   std::vector<std::uint8_t> block(row_bytes * 16);
@@ -257,7 +277,7 @@ float Quantile(std::vector<float> values, double q) {
 
 void Run(Bench& b, const Shape& s, const std::vector<std::int64_t>& rows, int samples) {
   const std::int64_t experts = std::max<std::int64_t>(s.experts, 1);
-  const auto weights = Weights(s.inner, s.out * experts);
+  const auto weights = Weights(s.type, s.inner, s.out * experts);
   // A row padding's worth of readable bytes past the last row (the tile
   // kernel reads whole 512-value steps of K = 2,880's last block).
   void* w = b.Allocate(weights.size() + (std::size_t{1} << 20U));
@@ -266,9 +286,8 @@ void Run(Bench& b, const Shape& s, const std::vector<std::int64_t>& rows, int sa
   for (const std::int64_t m : rows) {
     auto arena = kg::TensorArena::Create(64).value();
     auto* c = arena.context();
-    ggml_tensor* wt = s.experts == 0
-                          ? ggml_new_tensor_2d(c, GGML_TYPE_MXFP4, s.inner, s.out)
-                          : ggml_new_tensor_3d(c, GGML_TYPE_MXFP4, s.inner, s.out, s.experts);
+    ggml_tensor* wt = s.experts == 0 ? ggml_new_tensor_2d(c, s.type, s.inner, s.out)
+                                     : ggml_new_tensor_3d(c, s.type, s.inner, s.out, s.experts);
     kg::TensorArena::Bind(wt, reinterpret_cast<std::uintptr_t>(w));
     kg::MarkRowPaddingReadable(wt);
     ggml_tensor* xt = nullptr;
@@ -292,7 +311,10 @@ void Run(Bench& b, const Shape& s, const std::vector<std::int64_t>& rows, int sa
     }
     kg::TensorArena::Bind(xt, reinterpret_cast<std::uintptr_t>(b.x()));
     std::vector<std::function<void()>> arms;
-    for (const Arm& arm : kArms) {
+    // Only FP4 weights take another activation packing.
+    const std::size_t narms = s.type == GGML_TYPE_MXFP4 ? kArms.size() : 1;
+    for (std::size_t a = 0; a < narms; ++a) {
+      const Arm& arm = kArms[a];
       ggml_tensor* node =
           s.experts == 0 ? ggml_mul_mat(c, wt, xt) : ggml_mul_mat_id(c, wt, xt, idt);
       kg::TensorArena::Bind(node, reinterpret_cast<std::uintptr_t>(b.dst()));

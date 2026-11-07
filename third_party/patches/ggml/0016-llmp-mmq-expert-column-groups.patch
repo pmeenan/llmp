@@ -1,0 +1,57 @@
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1563,9 +1563,9 @@
+ // 1,024-4,096. Every swept product past 2,048 rows had a sweep of 0.7 L2 or
+ // more, so the 50% threshold is bounded by the data from above only. Other
+ // weight types, FP4 activations and other devices were not measured.
+-// Expert (ids) and batched (channels or samples) products keep upstream's
+-// order: their src0 tile changes with the channel, and they were not
+-// measured.
++// Expert (ids) products take mmq_llmp_expert_column_group_rule below.
++// Batched (channels or samples) products keep upstream's order: their src0
++// tile changes with the channel, and they were not measured.
+ static constexpr int64_t mmq_llmp_sweep_l2_percent = 50;
+ static constexpr int mmq_llmp_group_sm_divisor = 3;
+ 
+@@ -1592,6 +1592,28 @@
+     return group < ncols ? group : ncols;
+ }
+ 
++// An expert (ids) product's group: one expert's column tiles (expert_tiles,
++// the launch's ntx), so a group is one expert's src0 under all its row tiles
++// and the expert's src1 tiles stay in L2 while its row tiles read them.
++// Upstream's order runs every expert's column tiles under each row tile, so
++// each row tile sweeps every expert's src1 tiles: on a GB10 at 4,096 tokens
++// (gpt-oss-120b's gate/up, 128 experts, 4 per token) the kernel read 1.88 GB
++// from DRAM for 0.56 GB of weights and 0.05 GB of Q8_1 activations
++// (Nsight Compute), and one expert per group made every measured expert
++// product faster, MXFP4 under Q8_1, MXFP8 and FP4 activations and Q4_K and
++// Q8_0, at 512 to 8,192 tokens (llmpalooza's docs/experiments/
++// m35-g6b-mmq-loop/). The rule has no L2 term: grouping by expert never
++// makes a tile's reuse distance longer than in upstream's order.
++// The override replaces it as it does the dense rule's. It returns ncols or
++// more for upstream's order.
++static constexpr int mmq_llmp_expert_column_group_rule(const int expert_tiles, const int ncols,
++                                                       const int override_group) {
++    if (override_group != 0) {
++        return override_group > 0 ? override_group : ncols;
++    }
++    return expert_tiles > 0 && expert_tiles < ncols ? expert_tiles : ncols;
++}
++
+ // Bytes per 128 values of the launch's src1 copy: block_q8_1_mmq (128 values
+ // in 144 bytes), or block_fp4_mmq (256 values in 144 bytes) where Blackwell's
+ // native FP4 path quantizes the activations to FP4 (mul_mat_q's ne_block).
+@@ -1703,8 +1725,10 @@
+     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
+ 
+ #if defined(GGML_LLMP)
+-    const int column_group = mmq_llmp_column_group(id, ntx*ntzw, config.J, args.ncols_x,
+-        mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), args.ids_dst == nullptr && ntzw == 1);
++    const int column_group = args.ids_dst != nullptr ?
++        mmq_llmp_expert_column_group_rule(ntx, ntx*ntzw, ggml_cuda_mmq_llmp_column_group_override) :
++        mmq_llmp_column_group(id, ntx*ntzw, config.J, args.ncols_x,
++            mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
+ #endif // defined(GGML_LLMP)
+     mul_mat_q<type, J, fallback, prec_src1><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, args.y_scale,

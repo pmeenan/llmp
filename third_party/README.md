@@ -64,6 +64,11 @@ activation sweep exceeds half the device's L2, in groups of a third of its
 SM count (16 tiles on a GB10). Each tile's arithmetic is unchanged; up to
 one group of column tiles, for expert and batched products, and on a device
 whose L2 is unknown, the order is upstream's.
+Patch 0016 gives expert (ids) products on the same stream-k path column
+groups of one expert's column tiles, so an expert's row tiles run together
+and share its activations through L2 instead of every row tile re-reading
+every expert's from DRAM (slice G6b, docs/experiments/m35-g6b-mmq-loop/).
+Each tile's arithmetic is unchanged.
 [licensing.md](../docs/licensing.md) records their audits.
 
 | Step | Where | Does |

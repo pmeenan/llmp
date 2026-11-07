@@ -810,8 +810,9 @@ and current upstream master has not been checked.
   tile space). The fixup kernel uses the same decode.
   - Each tile's arithmetic is unchanged. Output is bit-identical unless
     stream-k splits a tile, and then only the split points move.
-  - Applied only to dense products. Expert (`ids`) and batched products,
-    whose src0 tile changes with the channel, keep upstream's order.
+  - Applied only to dense products. Batched products, whose src0 tile
+    changes with the channel, keep upstream's order; expert (`ids`)
+    products take one expert per group since patch 0016 (below).
   - **The group is derived from the device.** A product groups once one
     `it`'s src1 sweep (in the launch's activation format: Q8_1, or FP4 on
     Blackwell's native FP4 path) exceeds half the L2 (`cudaDevAttrL2CacheSize`), in
@@ -836,6 +837,50 @@ and current upstream master has not been checked.
   group `nsm / 3` and the L2 sweep test, and the repro above. The rule was
   measured only on a GB10, so the `nsm` scaling (26 tiles on an 80-SM
   sm_86) needs a check on another device.
+
+## Stream-k expert MMQ products re-read every expert's activations per row tile
+
+- **Status:** carried in `0016-llmp-mmq-expert-column-groups.patch` (slice
+  G6b, [report](../experiments/m35-g6b-mmq-loop/README.md)); not reported.
+  Upstream-worthy: it is the same decode as the dense gap above, on the
+  path every MoE prefill takes on NVIDIA.
+- **Pin:** `d81235049384534c167caea52b85a694f6103d14`,
+  `ggml/src/ggml-cuda/mmq.cuh`: `mul_mat_q`'s stream-k decode of `kbc` for
+  `ids` launches.
+- **Gap:** for a `mul_mat_id` product the stream-k decode runs the column
+  tiles `jt`, then the expert `zt`, fastest under each row tile `it`. So
+  each `it` sweeps every expert's src1 tiles: all of the step's routed
+  activations. Once those outgrow L2, they come from DRAM once per row
+  tile.
+  - **Measured.** gpt-oss-120b's MXFP4 gate/up (K = N = 2,880, 128
+    experts, 4 per token) at 4,096 tokens on a GB10 has 564 MB of weights
+    and 53 MB of Q8_1 activations. Nsight Compute counted 1,876 MB of
+    DRAM reads in 10.5 ms, with a 40-52% L2 hit rate.
+  - **The same shape dense**, one matrix and 4,096 columns, hits L2 at 93%.
+- **Repair:** decode `ids` launches in column groups of one expert's
+  column tiles (`ntx`), with patch 0014's bijection. Each expert's row
+  tiles then run together and share its src1 tiles through L2. The rule
+  has no L2 term because grouping by expert never makes a tile's reuse
+  distance longer than upstream's order; it was measured at 512-8,192
+  tokens. (One hot expert's src1 can still exceed the L2: 8K tokens at
+  K 2,880 in Q8_1 is about 26.5 MB against the GB10's 24 MiB.)
+  - Each tile's arithmetic is unchanged. Whole-tile launches are
+    bit-identical (tested for Q4_K, Q8_0 and MXFP4); split (stream-k)
+    launches move split points and are tested against FP64 only.
+- **Evidence (GB10):** the product benchmark's expert rows are at
+  0.65-0.96× of upstream's time at 512-8,192 tokens, and 0.65-0.83× at
+  4,096:
+  - gpt-oss-120b's MXFP4 gate/up and down, under Q8_1, MXFP8 and FP4
+    activations;
+  - DeepSeek V4 Flash's MXFP4 down (256 experts, 6 per token);
+  - Gemma 4 26B-A4B's Q4_K gate and Q8_0 down (128 experts, 8 per
+    token).
+
+  Dense controls are unchanged (0.98-1.05). Whole-model numbers are in the
+  report.
+- **Proposed action:** offer it together with the dense column groups.
+  The compact launch (patch 0004) already runs row tiles fastest and is
+  unaffected.
 
 ## Compact routed MMQ tiles
 

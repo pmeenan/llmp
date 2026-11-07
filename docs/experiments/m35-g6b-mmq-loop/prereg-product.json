@@ -1,0 +1,16 @@
+{
+  "slice": "G6b",
+  "written": "2026-11-06, before any timing of the patch-0016 binary. Disclosed beforehand: iteration runs g6b-cg1 and g6b-cg2 on main's GGML (binary 9ad25801...) forced one-expert groups through LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP and measured 0.62-0.95x of upstream's order on these expert shapes at 512-8,192 rows",
+  "measures": "expert (ids) tile products (kg::MulMatQ: activation packing, tile kernel, fixup) with GGML patch 0016 (expert products take one expert's column tiles per stream-k column group) against main's binary (upstream's order for expert products); dense products are unchanged by the patch and are measured as a control",
+  "binaries": "old: llmp_fp4_activation_bench built from main 57e71003 plus G6b's benchmark source only (bench-main); new: the same source with patch 0016 and its wrapper (bench-cg). The job prints both sha256 first",
+  "harness": "benchmarks/fp4_activation_bench.cc, --rows 512,1024,2048,4096,8192, 9 samples after 2 warmups, every arm once per sample in rotating order after a 512 MiB L2-displacing write; an arm's value is its median ms. Order: old, new, old, new; a row's value per binary is the mean of its two runs' medians",
+  "shapes": [
+    "gpt-oss-120b gate_up and down: MXFP4 K 2880, N 2880, 128 experts, 4 per token; arms q8_1, fp4, mxfp8",
+    "dsv4-flash down: MXFP4 K 2048, N 4096, 256 experts, 6 per token; arms q8_1, fp4, mxfp8",
+    "gemma-4-26b q4_k-gate (K 2816, N 704) and q8_0-down (K 704, N 2816): 128 experts, 8 per token; arm q8_1",
+    "controls: gpt-oss-120b dense MXFP4 2880x2880 (three arms), qwen3.8-27b dense Q4_K and Q8_0 5120x17408 (q8_1)"
+  ],
+  "host": "spark-b, spark-job --gpu (exclusive)",
+  "rule": "Patch 0016 proceeds to the model runs only if new/old <= 0.95 for every MXFP4 expert row at M 4096 (both gpt-oss shapes and dsv4, all three arms) and new/old <= 1.05 for every expert row at every M (no expert regression beyond the run-to-run spread seen in g6b-qab1..5, about 4%). A control (dense) row outside 0.95-1.05 is reported as noise or a fault, never as a gain. Every row is reported whichever way the rule falls.",
+  "fixed_after": "This file is not edited after the governing job starts; it prints its sha256 first."
+}

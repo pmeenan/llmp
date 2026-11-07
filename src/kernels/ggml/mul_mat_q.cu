@@ -500,6 +500,10 @@ int MmqColumnGroupRule(std::int64_t l2_bytes, int multiprocessors, int column_ti
                                     src1_bytes_per_128, dense, override_group);
 }
 
+int MmqExpertColumnGroupRule(int expert_tiles, int column_tiles, int override_group) {
+  return mmq_llmp_expert_column_group_rule(expert_tiles, column_tiles, override_group);
+}
+
 void ConfigureMmqDevice(int device) {
   static std::array<std::once_flag, GGML_CUDA_MAX_DEVICES> once;
   if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;

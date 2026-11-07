@@ -1569,8 +1569,8 @@ L2 (the per-row cost rises between 3,072 and 4,096 rows at K = 5,120 on a
 GB10). Patch 0014 decodes the same
 index in column groups for dense products whose sweep exceeds half the L2:
 groups of a third of the SM count in tiles (16 on a GB10, so at most 2,048
-rows keep upstream's order exactly; expert and batched products always
-do). A fixed 8 and an L2-sized group both lost to upstream's order on
+rows keep upstream's order exactly; batched products always do, and
+expert products take one expert per group since G6b, below). A fixed 8 and an L2-sized group both lost to upstream's order on
 Q6_K ffn_down (K = 17,408) at 1,024–4,096 rows; groups of 12–17 were flat
 across shapes. Ten dense Q4_K / Q6_K / Q8_0 shapes take 0.85–0.95 of
 upstream's time at 4,096 rows and 0.61–0.86 at 8,192, and none is slower
@@ -1606,6 +1606,42 @@ Adopted as MXFP4's default (D-130 amended).
   buffering.
 - **NVFP4.** No atom takes E4M3 scales per 16 with 8-bit activations.
 - [Report](experiments/m35-g6a-mxfp8-mma/README.md).
+
+### Expert MMQ products in one-expert column groups — 2026-11-06 (G6b)
+
+GGML patch 0016 extends K1's column groups to expert (`ids`) products on
+the stream-k path, every weight type. A group is one expert's column
+tiles, so that expert's row tiles run together and share its activations
+through L2. Each tile's arithmetic is unchanged.
+
+- **Cause, measured** (Nsight Compute as root). Upstream's order made
+  every row tile sweep every expert's activations. gpt-oss's gate/up
+  kernel at 4,096 rows read 1,876 MB from DRAM for 564 MB of weights and
+  53 MB of Q8_1 activations, with L2 hitting 40-52% against dense's 93%.
+  Occupancy is 1 (254-255 registers), long scoreboard leads the stalls,
+  and bank conflicts are 8-12% of shared wavefronts.
+- **Product time.** 0.65-0.75 of main's at 4,096 rows on gpt-oss's two
+  expert shapes, under Q8_1, MXFP8 and FP4. 0.73-0.83 on DSv4 down; 0.73
+  and 0.77 on Gemma 4 26B's Q4_K gate and Q8_0 down. Every expert row at
+  512-8,192 is 0.65-0.96; dense controls are unchanged.
+- **Model.** gpt-oss-120b GGUF prefill +20.7% / +18.8% at 8K / 32K with
+  the default MXFP8 (2,091 → 2,525, 1,888 → 2,243 tok/s). Q8_1 is
+  +19.1% / +16.8% and FP4 +12.7% / +11.2%. The default is now −10.0% /
+  −9.2% against FP4 on the same binary. Gate scores are unchanged
+  (whole-tile launches give the same bits), and so is DeepSeek V4's
+  passage.
+- **Other models** (matched A/B on the final tree). DSv4 GGUF C1 prefill
+  is −0.3%, and its C4 speculative decode +1.1% slower. Qwen3.8 GGUF C1
+  prefill at chunk 1,024 is 1.7% faster. gpt-oss C12 decode is −1.1%,
+  within noise, and its joined 12K-row prefill 11% faster.
+  GLM-4.7-Flash's Q-gate passes at 512-row chunks. Split launches
+  (below 90% wave efficiency) move split points, so their bits are not
+  upstream's.
+- **Loop pipeline: tried, not adopted.** `cp.async` double buffering of
+  src1 and staged MXFP4 src0 did not help experts on upstream's order.
+  On top of the grouping it gave another 0.80-0.99 for Q8_1 / MXFP8, but
+  0.92-1.08 for FP4. It is the next lead for the remaining gap.
+- [Report](experiments/m35-g6b-mmq-loop/README.md).
 
 ### owner_attention's two-owner prompt form against each owner's own attention — 2026-11-06 (J2)
 

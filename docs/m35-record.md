@@ -2684,3 +2684,61 @@ G3's follow-up (worktree `m35/g7`). The G3 fix had cost decode up to
 - **Left.** About 24,000 refills a run as the pool regrows after the load,
   once and on both arms; backlog T6.
   The report's G7 subsection (section 4c) has the tables.
+
+## G6b: expert MMQ products in one-expert column groups (2026-11-06)
+
+[Report](experiments/m35-g6b-mmq-loop/README.md).
+
+- **Counters** (Nsight Compute as root, jobs `g6b-ncu1`–`ncu4`, spark-b).
+  gpt-oss's gate/up tile kernel at 4,096 rows read 1,876 MB from DRAM for
+  617 MB of operands (L2 hit 40-52%, dense 93%). The cause is the
+  stream-k tile order: every row tile re-reads every expert's
+  activations. Also measured: occupancy 1 at 254-255 registers, long
+  scoreboard first among the stalls, and 8-12% of shared wavefronts in
+  bank conflicts.
+- **Loop pipeline** (cp.async src1 double buffer and staged MXFP4 src0;
+  `g6b-build1`–`5`, `g6b-qab1`–`5`). Tried; no gain on experts in
+  upstream's order. Not adopted; it is the next lead.
+- **Product** (GGML patch 0016). Expert launches take groups of one
+  expert's column tiles. Tests:
+  - `ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits`: FP64
+    reference; bits equal to upstream's order for Q4_K, Q8_0 and MXFP4
+    under each packing.
+  - `SplitExpertTileProductsInOneExpertGroupsMatchTheReference` (after
+    review): a split stream-k launch with nty 4 and ntx 2, against FP64
+    only. The launcher's choice is bit-equal to forcing `ntx`.
+  - The rule's test.
+- **A/B** (`g6b-ab1`, pre-registered). Expert rows 0.65-0.96 of main's
+  at 512-8,192 rows, 0.65-0.83 at 4,096; dense controls 0.98-1.05.
+  - Rerun on rebuilt final-source binaries against main `b0c2111f`
+    (`g6b2-ab`): 0.65-0.97, 0.65-0.88 at 4,096, dense 0.98-1.02. Rule
+    met.
+  - `g6b-cpu1` failed (rc 8, no tests found): `-LE gpu` excluded the
+    gpu-labelled column-group tests. They passed in `g6b-gpu2`.
+- **gpt-oss-120b** (`g6b-quality1`, `g6b-speed1`):
+  - Gates unchanged: truth 0.2096 for the default, 0.2069 for Q8_1;
+    llama.cpp 0.481 / 0.522.
+  - Prefill +20.7% / +18.8% at 8K / 32K for the default, +19.1% / +16.8%
+    for Q8_1 and +12.7% / +11.2% for FP4.
+  - Against FP4 on the same binary: default −10.0% / −9.2%, Q8_1
+    −14.8% / −13.5%; main's binary in the same job was −16.0% / −15.1%
+    and −19.4% / −17.7%. G6 stays open.
+- **DeepSeek V4 Flash 0731** (`g6b-dsv4`, `g6b-models1`). Passage 2.78305
+  nats on both runtimes, bit-identical; FixedPrompt passes.
+- **Cross-model, after review** (rebased onto `b0c2111f`; old `1b9d275b…`,
+  new `97ecf54c…`; spark-b).
+  - **DSv4 GGUF** (`g6b2-dsv4`, speed_gate deepseek, 2 ABBA blocks): C1
+    prefill −0.34% (8.652 → 8.623 s). C4 speculative decode is +1.08%
+    slower (53.28 → 52.71 tok/s, sd 0.13%), consistent over both blocks
+    and inside the coarse check.
+  - **Qwen3.8 Flash Next GGUF at chunk 1,024** (`g6b2-qwen`, 2 blocks): C1
+    prefill 1.7% faster (8.964 → 8.818 s); decode unchanged.
+  - **gpt-oss C12** (`g6b2-c12`, one block): decode −1.1% (100.95 →
+    99.88 tok/s), inside its ~8% spread. Joined prefill is 11% faster.
+    Greedy agreement is the same in every run.
+  - **GLM-4.7-Flash Q8_0 Q-gate** at 512-row chunks (`g6b2-glm`): all ten
+    comparisons pass F5's bounds.
+  - Affected models also include Ornith 35B-A3B and GLM-4.7-Flash below
+    2,048 rows, and every decode or verify step over eight rows.
+- **Adopted** by the pre-registered rule.
+

@@ -2261,6 +2261,24 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           NVFP4's route recorded separately. Adopt as the default if the gates
           pass and prefill beats Q8_1; per alias if quality falls between Q8_1
           and FP4; otherwise record the rejection.
+        - [x] **G6b Measure the tile kernel and fix what the counters show**
+          (2026-11-06; [report](experiments/m35-g6b-mmq-loop/README.md)):
+          Nsight Compute (as root) showed expert products DRAM-bound by
+          their stream-k tile order, with every row tile re-reading every
+          expert's activations: 1,876 MB read for 617 MB of operands.
+          GGML patch 0016 gives expert (ids) products one expert per
+          column group. Expert product time is 0.65-0.96 of main's at
+          512-8,192 rows, for MXFP4 under all three packings and for Q4_K
+          and Q8_0. gpt-oss-120b prefill is +20.7% / +18.8% at 8K / 32K
+          (default MXFP8), with gate scores and DeepSeek's passage
+          unchanged. Against FP4 on the same binary, the default is now
+          −10.0% / −9.2% and Q8_1 −14.8% / −13.5%, so G6 stays open.
+          After review: DSv4 GGUF C1 prefill −0.3% and C4 speculative
+          decode +1.1% slower, Qwen3.8 GGUF prefill at chunk 1,024 1.7%
+          faster, gpt-oss C12 decode within noise, and GLM-4.7-Flash's
+          Q-gate passes. Next
+          lead: the `cp.async` loop pipeline tried here (another 0.80-0.99
+          for 8-bit activations on top of the grouping, not adopted).
       - [ ] **T6 Device-side logsumexp and gathered logprobs** (from the G3
         review, 2026-11-06): scoring and `prompt_logprobs` hold rows × vocab
         × 4 B twice on the host (about 9.8 GB at 6,144 rows for gpt-oss)

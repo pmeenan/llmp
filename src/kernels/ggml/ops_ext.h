@@ -87,6 +87,11 @@ int MmqDenseColumnGroup(int device, int column_tiles, int tile_columns, std::int
 int MmqColumnGroupRule(std::int64_t l2_bytes, int multiprocessors, int column_tiles,
                        int tile_columns, std::int64_t inner, std::int64_t src1_bytes_per_128,
                        bool dense, int override_group);
+// Patch 0016's rule for expert (ids) products
+// (mmq_llmp_expert_column_group_rule): one expert's `expert_tiles` column
+// tiles per group, of `column_tiles` in all (column_tiles or more is
+// upstream's order); the override as above.
+int MmqExpertColumnGroupRule(int expert_tiles, int column_tiles, int override_group);
 // Q8_1 activations' bytes per 128 values (block_q8_1_mmq), the format of
 // every MMQ launch but Blackwell's native FP4 path.
 inline constexpr std::int64_t kMmqQ81BytesPer128 = 144;

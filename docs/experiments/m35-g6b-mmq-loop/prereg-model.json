@@ -1,0 +1,14 @@
+{
+  "format": "llmp-g6b-model-prereg/1",
+  "name": "G6b step 4: GGML patch 0016 (one expert per stream-k column group) in gpt-oss-120b MXFP4 GGUF and DeepSeek V4 Flash 0731",
+  "written": "2026-11-06, after the product A/B (job g6b-ab1, prereg-product.json 4a3a9d8c..., rule met: new/old 0.654-0.750 at M 4,096 on the MXFP4 expert shapes, every expert row 0.654-0.958) and before any model run of either runtime",
+  "binaries": "old: llmp-runtime from main 57e71003 (worktree copy ~/src/llmp-wt/g6b-base on spark-b); new: llmp-runtime from the G6b worktree (main 57e71003 plus patch 0016). Each job prints both sha256 first (run.sh hashes)",
+  "inputs": "G6a's (docs/experiments/m35-g6a-mxfp8-mma/prereg-model.json): artifact 46ce308d... in ~/.local/share/llmp/m35-f4/store on spark-b; truth depth-ggufw-fp32.jsonl sha256 7f2595ab... (copied from spark to ~/.local/share/llmp/m35-g6b/ref, hash checked); bounds-forward-ggufw-depth.json and bounds-depth.json unchanged; prompts-depth.json and ids2/ids.i32 unchanged",
+  "runs": {
+    "quality": "new runtime only, arms default (MXFP8 for MXFP4 weights), q8_1 and fp4: one native depth dump at chunk 4,096 each (qgate.sh), scored against the truth and the llama.cpp dump, as G6a",
+    "speed": "arms default, q8_1, fp4 on old then new runtime (job.sh native speed --depths 8192,32768 --repeats 3, slots 1, context 40,960, chunk 4,096); an arm's value is the median of its valid repeats, a repeat invalid if its decode is negative or its prefill below 60% of the arm's other repeats at that depth (G6a's rule)",
+    "dsv4": "DeepSeek V4 Flash 0731: tools/speed_gate.py quality (fixed scored passage, mean NLL) on old and new runtime, default arm; Dsv4EngineTarget.FixedPrompt on the new tree (ctest models label)"
+  },
+  "adoption": "Patch 0016 is adopted if (a) on the new runtime the default and q8_1 arms pass the truth gate and every arm passes the llama.cpp depth gate (fp4 failed the truth gate before G6b and is reported, not required), (b) the default arm's prefill (new) beats old by at least 2% at both 8K and 32K, and (c) DeepSeek's scored passage on new is within 0.01 nats of old and FixedPrompt passes. Otherwise the patch is not adopted and the result recorded. The remaining gap to fp4 is reported either way as new default vs new fp4 prefill.",
+  "fixed_after": "This file is not edited after the governing jobs start; each prints its sha256 first."
+}

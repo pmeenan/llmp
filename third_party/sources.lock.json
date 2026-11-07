@@ -190,9 +190,13 @@
         {
           "path": "patches/ggml/0015-llmp-mxfp8-activations.patch",
           "sha256": "8dfb4423503c54db20ef02e553ec17e263cf605ce50f6fde6ae46bf0b6e00688"
+        },
+        {
+          "path": "patches/ggml/0016-llmp-mmq-expert-column-groups.patch",
+          "sha256": "43af3a9f698590061e70664e7ca2c8728771c0aa2a2aa28273cada9bd51b3a7f"
         }
       ],
-      "tree_sha256": "e4ed3d0fa680570f4474d6244e2f456a11329b9af881a2591b35468897561214",
+      "tree_sha256": "0b881c59796ef7f2934c2878f814982199b97d82c105d55535a3bf1dbacdb566",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
