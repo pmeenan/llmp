@@ -10,7 +10,7 @@ else enters the build. [source-dependencies.md](../docs/source-dependencies.md)
 explains the mechanism and why it was chosen.
 
 It holds nine core components: GoogleTest, toml++, stb_image (chat image decoding),
-libjpeg-turbo (chat JPEG decoding through its libjpeg API, statically linked as `llmp_turbojpeg`), GGML (D-077),
+libjpeg-turbo (chat JPEG decoding through its libjpeg API, statically linked as `llmp_libjpeg`), GGML (D-077),
 ExLlamaV3's kernels for the native EXL3 linear, CUTLASS's headers for
 Qwen3.8's NVFP4 grouped GEMM, ds4's MIT D2R and token-tile HCA units, and
 Humming's headers for the M3.5 sm_121a kernel screen. toml++, stb_image,
@@ -28,8 +28,9 @@ extract only the original token-tile HCA numerical helpers/core with narrow
 launchers; for Humming, define interface target `llmp_humming_headers` over
 its kept headers; for stb, define interface target `llmp_stb_image`; for
 libjpeg-turbo, whose own CMake refuses `add_subdirectory()`, compile the
-sources of upstream's `turbojpeg-static` target into static library
-`llmp_turbojpeg`, with its configure-time probes fixed for llmpalooza's
+sources of upstream's `jpeg-static` target (the libjpeg API library, without
+the TurboJPEG API and the zlib and libspng it bundles since 3.2) into static
+library `llmp_libjpeg`, with its configure-time probes fixed for llmpalooza's
 64-bit Linux targets). GGML's build compiles the operations of the
 backend proof's models and of M3's DeepSeek V4 Flash and Qwen3.8 Flash,
 plus checked standalone Gemma routing and scaled expert reduction from the

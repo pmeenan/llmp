@@ -2571,6 +2571,66 @@ Three small backlog items, one slice (worktree `m35/t234`).
   the test with the budget equal to the occupancy ended in `the completion
   failed; the runtime is stopping` (job `t234-t4c`, spark-b).
 
+## T9: libjpeg-turbo 3.2.1 (2026-11-07)
+
+The owner's direction of 2026-11-07: libjpeg-turbo tracks its latest release
+for its security and performance fixes, not the version Pillow bundles
+(D-121's paragraph in AGENTS.md). Worktree `m35/t9`.
+
+- **Pin.** 3.2.1 (2026-10-27, tag commit `7b499378`), the latest stable
+  release (3.1.90 is the 3.2 beta). The official tarball's SHA-256
+  (`c27ad72a…`, 2,549,854 bytes) is the same over two downloads and equals
+  GitHub's asset digest; its `.sig` verifies against the libjpeg-turbo
+  Project's key (`0338 C8D8 … F4DB F434`); its tree equals GitHub's archive of
+  the tag (`diff -r`). The lock's `verification` holds the detail.
+- **Build.** Upstream's `turbojpeg-static` target now bundles an in-tree zlib
+  and libspng for the TurboJPEG API's PNG loader, which chat never called.
+  Patch 0001 now compiles upstream's `jpeg-static` target (the libjpeg API
+  library chat uses) as `llmp_libjpeg`. On aarch64 it adds the Neon
+  intrinsics with 3.2's per-instance dispatcher (`simd/jsimd.c`,
+  `simd/arm/aarch64/jsimdcpu.c`). The TurboJPEG API, BMP/PPM/PNG readers
+  and writers, zlib and libspng are neither built nor kept. `archive.keep`
+  is the compiled files' include closure: 186 files, against 204.
+- **License.** The expression drops HPND-Pbmplus, since the PBMPLUS PPM
+  reader is gone: `BSD-3-Clause AND IJG AND Zlib`. Of 184 kept files under
+  `src/` and `simd/`, 156 are IJG, 26 zlib (the dispatcher now carries the
+  text itself, so `simd/nasm/jsimdext.inc` is no longer kept) and 2 build
+  templates carry no notice (BSD per LICENSE.md). LICENSE.md changed (its
+  BSD holders, a component-license section); README.ijg did not. NOTICE no
+  longer names the PPM reader.
+- **Pixels: unchanged.** Pre-registered before any native run
+  (`prereg-t9.md`, SHA-256 `a3b95482…`, printed first by both jobs): exact
+  equality expected, and no bound if bytes differed. Diffing 3.1.4.1 and
+  3.2.1 shows the 8-bit ISLOW and reduced IDCTs, fancy upsampling and colour
+  conversion restructured, not re-derived. Every committed JPEG still
+  decodes to Pillow 12.3.0's bytes (its bundled 3.1.4.1), at full scale and
+  each draft scale, so no re-gate was needed. `kImagePixelsIdentity` names
+  3.2.1, so media keys from 3.1.4.1 are not reused.
+- **Security and speed.** The libjpeg API fixes in 3.2.0/3.2.1 cover cropped
+  merged-upsampling decodes of crafted 4:2:0 images, `skip_scanlines`,
+  RGB565 converters, the 12-bit quantizer and `jpeg_crop_scanline` with
+  buffered raw output. Chat's decode takes none of those paths. The
+  TurboJPEG loader fixes (CVE-2026-75466 and others) apply to code no longer
+  built. The release notes claim speedups only on RISC-V.
+- **Checks, all on `spark` (worktree state as handed back):**
+  - `t9-prep`: `mise run prepare` fetched the release, applied patch 0001
+    and matched the tree digest `c8f2e5c1…`.
+  - `t9-cpu` (`--shared`): fresh build, `-R '^unit\.(Image|InspectImage)|^sources\.' -LE 'gpu|models|timing'`
+    61/61, among them `ImageDecode.JpegsDecodeToPillowsPixelsAtEveryScale`,
+    `AReducedDecodesFitIsPillowsDraftThenResize`,
+    `JpegsPillowRefusesAreRefused` and `sources.{lock,receipt,closure}`.
+    `tools.tests.test_sources` and `test_package` ran 83 tests: OK, with one
+    skip (the SDK notice extraction, no aarch64 SDK sysroot there).
+  - `t9-gpu` (`--gpu`): `-R Vision -L 'gpu|models'` 32/32. These cover
+    Gemma 3's encoder and serving against mtmd, Gemma 4 26B-A4B and 31B's
+    towers against transformers, and their serving against mtmd (phone JPEG
+    and large-image bounds among them). Qwen-Image decodes no input images.
+  - Workstation, under `hostlock shared` (x86-64, the no-SIMD
+    configuration): `mise run test -- cpu -- -R '^unit\.(ImageDecode|ImagePreprocess|ImageIntake)'`
+    20/20, the byte-for-byte Pillow decodes among them.
+- **Not done:** the `native` and `cross` presets and a package were not
+  built (milestone closeout's).
+
 ## G6a: MXFP8 activations for MXFP4 weights' tile products (2026-11-06)
 
 [Report](experiments/m35-g6a-mxfp8-mma/README.md).

@@ -48,12 +48,11 @@ The copied GGML float-product routing predicates retain the MIT notices of
 The ggml authors (2023-2026). Their full MIT texts accompany binary packages
 in the generated third-party notices.
 
-The chat image decoder links libjpeg-turbo 3.1.4.1's TurboJPEG library
+The chat image decoder links libjpeg-turbo 3.2.1's libjpeg API library
 (third_party/sources.lock.json). This software is based in part on the work
 of the Independent JPEG Group. libjpeg-turbo is Copyright (C) 2009-2026
 D. R. Commander and others (The libjpeg-turbo Project), under the IJG
-License, the Modified (3-clause) BSD License and the zlib License; its PPM
-reader is based on the PBMPLUS library, Copyright (C) 1988 by Jef Poskanzer.
+License, the Modified (3-clause) BSD License and the zlib License.
 
 Binary packages also carry the notices of the third-party components their
 build incorporates, recorded in docs/licensing.md.

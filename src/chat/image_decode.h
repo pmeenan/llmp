@@ -5,10 +5,10 @@
 // decoded to 8-bit RGB as transformers' load_image reads it with Pillow
 // (ImageOps.exif_transpose, then convert("RGB")): a PNG by stb_image
 // (third_party/sources.lock.json `stb`; its pixels are Pillow's, a lossless
-// format), a JPEG by libjpeg-turbo's libjpeg API (`libjpeg-turbo`, the
-// release Pillow 12.3.0 bundles, with Pillow's settings, so its pixels are
-// Pillow's byte for byte; stb_image's JPEG IDCT differs by a level or two,
-// which the Gemma 4 tower amplifies on large images), optionally at a
+// format), a JPEG by libjpeg-turbo's libjpeg API (`libjpeg-turbo`, its
+// latest release, with Pillow's settings, so its pixels are Pillow 12.3.0's
+// byte for byte (image_preprocess_test); stb_image's JPEG IDCT differs by a
+// level or two, which the Gemma 4 tower amplifies on large images), optionally at a
 // reduced DCT scale (ImageDecodeOptions), then turned upright by its EXIF
 // orientation (ImageOrientation). Every bound is checked before a pixel is
 // decoded:
@@ -77,7 +77,7 @@ struct RgbImage {
 // `stb` or `libjpeg-turbo` entry of third_party/sources.lock.json, the
 // orientation's reading or the fit's arithmetic (chat/image_preprocess.h).
 inline constexpr std::string_view kImagePixelsIdentity =
-    "png: stb_image v2.30 013ac3beddff3dbffafd5177e7972067cd2b5083; jpeg: libjpeg-turbo 3.1.4.1 "
+    "png: stb_image v2.30 013ac3beddff3dbffafd5177e7972067cd2b5083; jpeg: libjpeg-turbo 3.2.1 "
     "islow fancy; exif orientation (Pillow 12.3.0 exif_transpose); llmp fit v2";
 
 // Every bound is required (D-102: a decode is bounded by the caller's real

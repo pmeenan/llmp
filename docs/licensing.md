@@ -96,21 +96,22 @@ a test fails when any of them lacks a record. Third-party source code is
 recorded in the [source lock](../third_party/README.md) instead: GoogleTest
 and Humming link into tests or benchmarks alone (`use: test`), and toml++ (MIT, D-073) and stb_image (MIT, its alternative A; the decoder of chat images, P3a) into the shipped binaries,
 whose notices then carry its MIT text and Bjoern Hoehrmann's copyright line
-from its UTF-8 decoder. libjpeg-turbo 3.1.4.1 (`BSD-3-Clause AND IJG AND
-Zlib AND HPND-Pbmplus`; its libjpeg API decodes chat JPEGs, P3a-3c,
-the version Pillow 12.3.0 bundles in the reference container) links into the
-shipped runtime as `llmp_turbojpeg`, compiled from upstream's
-`turbojpeg-static` sources by the lock's own `llmp/CMakeLists.txt` (Neon
+from its UTF-8 decoder. libjpeg-turbo 3.2.1 (`BSD-3-Clause AND IJG AND
+Zlib`; its libjpeg API decodes chat JPEGs, P3a-3c; the latest release, which
+the lock tracks rather than the 3.1.4.1 Pillow 12.3.0 bundles, slice T9)
+links into the shipped runtime as `llmp_libjpeg`, compiled from upstream's
+`jpeg-static` sources by the lock's own `llmp/CMakeLists.txt` (Neon
 intrinsics on aarch64, no SIMD on x86-64, where upstream's SIMD needs NASM).
-Its libjpeg core is IJG, the TurboJPEG API 3-clause BSD, the Arm Neon code
-zlib, and its PPM reader (`src/rdppm.c`, compiled into the library for
-TurboJPEG's `tj3LoadImage`, which chat does not call) carries
-Jef Poskanzer's PBMPLUS notice (HPND-Pbmplus); IJG and HPND-Pbmplus are
-permissive and were added to `CORE_LICENSES` under D-091. Packages carry
-its `LICENSE.md` (the BSD text), README.ijg's LEGAL ISSUES and the PBMPLUS
-notice, and [NOTICE](../NOTICE) states that the software is based in part on
-the work of the Independent JPEG Group (IJG clause 2); the per-file audit
-is the lock's `license.evidence`. No repository file declares these
+Its libjpeg core is IJG, the Arm Neon code and SIMD dispatcher zlib, and
+the build system's configuration templates 3-clause BSD. The TurboJPEG API
+and its image readers and writers are not built: since 3.2 they bundle zlib
+and libspng (`BSD-2-Clause` and `libpng-2.0` parts), and the PPM reader
+carries Jef Poskanzer's PBMPLUS notice; none of those files is kept. IJG
+was added to `CORE_LICENSES` under D-091 (as was HPND-Pbmplus, which no
+component now uses). Packages carry its `LICENSE.md` (the BSD text) and
+README.ijg's LEGAL ISSUES, and [NOTICE](../NOTICE) states that the
+software is based in part on the work of the Independent JPEG Group (IJG
+clause 2); the per-file audit is the lock's `license.evidence`. No repository file declares these
 licenses, so LICENSES/ does not hold their texts. Humming (Apache-2.0, commit `5b500b4`) headers are compiled into
 the `llmp_humming_screen` benchmark only; neither `llmp` nor `llmp-runtime` links it.
 GGML (MIT, D-077) links into the runtime's engine

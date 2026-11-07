@@ -609,6 +609,10 @@ The owner's request (2026-11-05): resize on the server, keep the aspect
 ratio where the model takes non-square input, decode JPEGs with
 libjpeg-turbo, and use its DCT scaling where quality allows.
 
+*Since slice T9 (2026-11-07) the lock pins libjpeg-turbo 3.2.1, the latest
+release, rather than the version Pillow bundles; the decodes below still
+match Pillow 12.3.0's pixels ([M3.5 record](../../m35-record.md), T9).*
+
 **Decoder.** A JPEG is now decoded by libjpeg-turbo 3.1.4.1
 (`third_party/sources.lock.json` `libjpeg-turbo`, the release Pillow 12.3.0
 bundles in `llmp-hf-reference:20261103`; BSD-3-Clause AND IJG AND Zlib AND

@@ -13,4 +13,4 @@ add_library(llmp_chat STATIC chat.cc deepseek_v4.cc gemma.cc jinja_eval.cc jinja
                                audio.cc image_decode.cc image_preprocess.cc jinja_value.cc media_intake.cc pycase.cc pyjson.cc qwen.cc template.cc tool_calls.cc tool_sampling.cc)
 target_include_directories(llmp_chat PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_chat PUBLIC llmp_json llmp_tokenizer PRIVATE llmp_base
-                      llmp_stb_image llmp_turbojpeg llmp_warnings)
+                      llmp_stb_image llmp_libjpeg llmp_warnings)

@@ -632,7 +632,7 @@
       "verification": "Pinned to commit 013ac3beddff3dbffafd5177e7972067cd2b5083 (2024-05-31), the last commit touching stb_image.h (GitHub commits API, 2026-11-04), so the decoder is the one llama.cpp mtmd's reference build vendors byte for byte. GitHub's archive of that commit was downloaded twice on 2026-11-04 with identical SHA-256 and size. tree_sha256 is computed by tools/llmp_sources.py over the kept LICENSE and stb_image.h with patch 0001 applied."
     },
     "libjpeg-turbo": {
-      "version": "3.1.4.1",
+      "version": "3.2.1",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -640,23 +640,23 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/libjpeg-turbo/libjpeg-turbo",
-        "release": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/tag/3.1.4.1",
-        "tag": "3.1.4.1",
-        "commit": "9217719d3a58633923b096af4c1d50d304768a64"
+        "release": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/tag/3.2.1",
+        "tag": "3.2.1",
+        "commit": "7b4993786d856cbccabfc0ed2f923ba000e326cc"
       },
       "archive": {
-        "file": "libjpeg-turbo-3.1.4.1.tar.gz",
+        "file": "libjpeg-turbo-3.2.1.tar.gz",
         "urls": [
-          "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz"
+          "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz"
         ],
-        "sha256": "ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022",
-        "size": 2528617,
+        "sha256": "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f",
+        "size": 2549854,
         "keep": [
           "LICENSE.md",
           "README.ijg",
           "simd/arm/aarch64/jccolext-neon.c",
           "simd/arm/aarch64/jchuff-neon.c",
-          "simd/arm/aarch64/jsimd.c",
+          "simd/arm/aarch64/jsimdcpu.c",
           "simd/arm/align.h",
           "simd/arm/jccolor-neon.c",
           "simd/arm/jcgray-neon.c",
@@ -676,11 +676,11 @@
           "simd/arm/jidctred-neon.c",
           "simd/arm/jquanti-neon.c",
           "simd/arm/neon-compat.h.in",
+          "simd/jsimd.c",
           "simd/jsimd.h",
-          "simd/nasm/jsimdext.inc",
-          "src/cderror.h",
-          "src/cdjpeg.h",
-          "src/cmyk.h",
+          "simd/jsimdconst.h",
+          "simd/jsimddct.h",
+          "simd/jsimdint.h",
           "src/jaricom.c",
           "src/jcapimin.c",
           "src/jcapistd.c",
@@ -711,9 +711,7 @@
           "src/jdapimin.c",
           "src/jdapistd.c",
           "src/jdarith.c",
-          "src/jdatadst-tj.c",
           "src/jdatadst.c",
-          "src/jdatasrc-tj.c",
           "src/jdatasrc.c",
           "src/jdcoefct.c",
           "src/jdcoefct.h",
@@ -766,19 +764,9 @@
           "src/jquant1.c",
           "src/jquant2.c",
           "src/jsamplecomp.h",
-          "src/jsimd.h",
-          "src/jsimddct.h",
           "src/jstdhuff.c",
           "src/jutils.c",
           "src/jversion.h.in",
-          "src/rdbmp.c",
-          "src/rdppm.c",
-          "src/tjutil.h",
-          "src/transupp.c",
-          "src/transupp.h",
-          "src/turbojpeg-mp.c",
-          "src/turbojpeg.c",
-          "src/turbojpeg.h",
           "src/wrapper/jcapistd-12.c",
           "src/wrapper/jcapistd-16.c",
           "src/wrapper/jcapistd-8.c",
@@ -849,50 +837,40 @@
           "src/wrapper/jquant2-8.c",
           "src/wrapper/jutils-12.c",
           "src/wrapper/jutils-16.c",
-          "src/wrapper/jutils-8.c",
-          "src/wrapper/rdppm-12.c",
-          "src/wrapper/rdppm-16.c",
-          "src/wrapper/rdppm-8.c",
-          "src/wrapper/wrppm-12.c",
-          "src/wrapper/wrppm-16.c",
-          "src/wrapper/wrppm-8.c",
-          "src/wrbmp.c",
-          "src/wrppm.c"
+          "src/wrapper/jutils-8.c"
         ]
       },
       "patches": [
         {
           "path": "patches/libjpeg-turbo/0001-llmp-build.patch",
-          "sha256": "b4816846fe5631e54b39fb9d227ea089e79d31a047b8d5bb6dd194816b6c1cf0"
+          "sha256": "380545181d185ddab565b7eac85cf288251d16f1e22588b06c258a25af999cd1"
         }
       ],
-      "tree_sha256": "dbc76067e7e8528e573409ab53b0a3304f6d4fac0179b600d8a1c768a645b523",
+      "tree_sha256": "c8f2e5c13fc2daf37d2ab922b532305ffe568130cc095b5f8f7a75069f91e241",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
         "options": {},
         "platform_packages": [],
         "targets": [
-          "llmp_turbojpeg"
+          "llmp_libjpeg"
         ]
       },
       "license": {
-        "expression": "BSD-3-Clause AND IJG AND Zlib AND HPND-Pbmplus",
+        "expression": "BSD-3-Clause AND IJG AND Zlib",
         "files": [
           "LICENSE.md",
-          "README.ijg",
-          "simd/nasm/jsimdext.inc"
+          "README.ijg"
         ],
         "notices": [
           "LICENSE.md",
-          "README.ijg:114-160",
-          "src/rdppm.c:32-41"
+          "README.ijg:114-160"
         ],
-        "scope": "Compiled: the sources of upstream's turbojpeg-static target with upstream's default options (8-, 12- and 16-bit sample wrappers under src/wrapper/, lossless and arithmetic coding, BMP_SUPPORTED and PPM_SUPPORTED, the libjpeg v6b API: JPEG_LIB_VERSION 62), and on aarch64 the 64-bit Arm Neon intrinsics SIMD (simd/arm/, NEON_INTRINSICS, dispatched by simd/arm/aarch64/jsimd.c); x86-64 builds have no SIMD (upstream's x86 SIMD is NASM assembly, which the SDK lacks). llmp/CMakeLists.txt (added by patches/libjpeg-turbo/0001-llmp-build.patch) defines static library llmp_turbojpeg over these files and generates jconfig.h, jconfigint.h, jversion.h and neon-compat.h from the kept .in templates with fixed values; upstream's CMake scripts are not kept and nothing runs at configure. Linked by src/chat (image intake), which decodes through the libjpeg API (jpeglib.h, with the generated jconfig.h public); the target compiles with -fstack-protector-strong and, outside a sanitizer build (LLMP_SANITIZE, whose ASan does not intercept glibc's checked functions), _FORTIFY_SOURCE=2. Kept but not compiled: simd/nasm/jsimdext.inc (license text only). Not used: upstream's CMakeLists.txt and cmakescripts/, the shared libraries, the cjpeg/djpeg/jpegtran/tj* tools, tests, fuzzers, Java, docs, test images, the GIF/Targa/colormap readers and writers, the x86/MIPS/PowerPC/AArch32 SIMD and the GAS Neon assembly (not kept).",
-        "evidence": "LICENSE.md (SHA-256 e10114e6e40f3d0311c401ca25245ac5ef459a43c20f976fd63f03e816f5741f) states that the libjpeg API library and code inherited from libjpeg are under the IJG License (README.ijg), the SIMD source under the zlib License (subsumed by the IJG License in the libjpeg library), and the TurboJPEG API library and build system under the Modified (3-clause) BSD License, whose text and holders (D. R. Commander 2009-2026, Viktor Szathmáry 2015) it reproduces. README.ijg (SHA-256 75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6) holds the IJG License text under LEGAL ISSUES (lines 114-160, Thomas G. Lane and Guido Vollbeding 1991-2020); it has no GPL or other terms. Of the 204 kept files under src/ and simd/, checked file by file (2026-11-06, recounted for the P3a-3c review): 173 point to README.ijg (IJG), 4 carry the 3-clause BSD text (src/turbojpeg.c SHA-256 858ee66a752ffc24927635b25152248aa53afef3c477f0f416e70d908245165a, src/turbojpeg.h ae2abca2e4613e9f5d431b040652cb9caf2f80fdec46b44fa021da3fd0e5de1c, src/turbojpeg-mp.c, src/tjutil.h), 21 carry the zlib License text (19 Arm Neon sources and headers, simd/arm/neon-compat.h.in and simd/nasm/jsimdext.inc), 2 configuration templates carry no notice (src/jconfig.h.in and src/jconfigint.h.in: build system, which LICENSE.md puts under the 3-clause BSD License), and 4 SIMD dispatch headers/sources (simd/jsimd.h, src/jsimd.h, src/jsimddct.h, simd/arm/aarch64/jsimd.c) refer to the notice in simd/nasm/jsimdext.inc (SHA-256 68c5d236785edf75344cebe8b9bec36568bd35c96eb72cc67ffecd66c17dbd74), which is the zlib License, so that file is kept as their license text. src/rdppm.c (SHA-256 86c35b4386152ce5546602fa994e28601995fce92b346f97b57355332179f4fe), compiled because TurboJPEG's tj3LoadImage references its PPM reader, also carries Jef Poskanzer's 1988 PBMPLUS permission notice (lines 32-41), which is SPDX's HPND-Pbmplus text. No other license terms appear in the kept files.",
-        "obligations": "Linked into the shipped llmp-runtime (chat image intake). Binary redistribution must state that 'this software is based in part on the work of the Independent JPEG Group' (IJG clause 2; NOTICE and the package's third-party notices carry it), reproduce the 3-clause BSD text with its copyright lines (LICENSE.md), and carry Jef Poskanzer's PBMPLUS copyright and permission notice (src/rdppm.c:32-41) in supporting documentation; the package's third-party notices reproduce LICENSE.md, README.ijg's LEGAL ISSUES and that notice. The zlib terms ask nothing of binaries. Neither the IJG nor the libjpeg-turbo Project names may be used to endorse llmpalooza. No source offer is owed."
+        "scope": "Compiled: the sources of upstream's jpeg-static target (the libjpeg API library) with upstream's default options (8-, 12- and 16-bit sample wrappers under src/wrapper/, lossless and arithmetic coding, the in-memory source and destination managers, the libjpeg v6b API: JPEG_LIB_VERSION 62), and on aarch64 the 64-bit Arm Neon intrinsics SIMD (simd/arm/, with upstream's per-instance dispatcher simd/jsimd.c and CPU probe simd/arm/aarch64/jsimdcpu.c); x86-64 builds have no SIMD (upstream's x86 SIMD is NASM assembly, which the SDK lacks). llmp/CMakeLists.txt (added by patches/libjpeg-turbo/0001-llmp-build.patch) defines static library llmp_libjpeg over these files and generates jconfig.h, jconfigint.h, jversion.h and neon-compat.h from the kept .in templates with fixed values; upstream's CMake scripts are not kept and nothing runs at configure. Linked by src/chat (image intake), which decodes through the libjpeg API (jpeglib.h, with the generated jconfig.h public); the target compiles with -fstack-protector-strong and, outside a sanitizer build (LLMP_SANITIZE, whose ASan does not intercept glibc's checked functions), _FORTIFY_SOURCE=2. archive.keep is the include closure of the compiled files (headers and the .c files they include), less the headers named only under WITH_PROFILE (src/tjutil.h) or for AArch32 (simd/arm/aarch32/), which this configuration never reads. Not used: the TurboJPEG API library (src/turbojpeg*.c, transupp) and its BMP, PPM and PNG readers and writers with the in-tree zlib (src/spng's zlib) and libspng they bundle since 3.2, upstream's CMakeLists.txt and cmakescripts/, the shared libraries, the cjpeg/djpeg/jpegtran/tj* tools, simdcoverage, tests, fuzzers, JNA example, docs, test images, the x86, MIPS, PowerPC, RISC-V and AArch32 SIMD (not kept).",
+        "evidence": "LICENSE.md (SHA-256 ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579) states that the libjpeg API library and code inherited from libjpeg are under the IJG License (README.ijg); the TurboJPEG API library, libspng and the build/test system under the Modified (3-clause) BSD License, whose text and holders (D. R. Commander 2009-2026, Randy 2018-2023) it reproduces; and, under 'Component Licenses', the SIMD source and zlib under the zlib License, subsumed by the IJG License in the libjpeg API library. README.ijg (SHA-256 75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6, unchanged from 3.1.4.1) holds the IJG License text under LEGAL ISSUES (lines 114-160, Thomas G. Lane and Guido Vollbeding 1991-2020); it has no GPL or other terms. Of the 184 kept files under src/ and simd/, checked file by file (2026-11-07, slice T9): 156 point to README.ijg (IJG), 26 carry the zlib License text (the 20 Arm Neon sources and headers, simd/arm/neon-compat.h.in, and the dispatcher's simd/jsimd.c, jsimd.h, jsimdconst.h, jsimddct.h and jsimdint.h, which since 3.2 carry the text themselves), and 2 configuration templates carry no notice (src/jconfig.h.in and src/jconfigint.h.in: build system, which LICENSE.md puts under the 3-clause BSD License). No kept file carries GPL, LGPL, MPL, Apache, libpng-2.0 or PBMPLUS terms; the PBMPLUS-noticed PPM reader (src/rdppm.c) and the libspng and zlib sources are no longer compiled or kept.",
+        "obligations": "Linked into the shipped llmp-runtime (chat image intake). Binary redistribution must state that 'this software is based in part on the work of the Independent JPEG Group' (IJG clause 2; NOTICE and the package's third-party notices carry it). The 3-clause BSD text (LICENSE.md) is owed only for the TurboJPEG API and programs, which llmpalooza does not build, and the zlib terms ask nothing of binaries; the package's third-party notices still reproduce LICENSE.md and README.ijg's LEGAL ISSUES. Neither the IJG nor the libjpeg-turbo Project names may be used to endorse llmpalooza. No source offer is owed."
       },
-      "verification": "Pinned to 3.1.4.1, the libjpeg-turbo that Pillow 12.3.0 in the reference container llmp-hf-reference:20261103 reports (PIL.features.version_feature('libjpeg_turbo')); Pillow 12.3.0's .github/dependencies.json names jpegturbo 3.1.4.1 and its wheel build (multibuild's build_libjpeg_turbo) fetches this same release asset and builds it with upstream's default options. The official source tarball (the release notes say GitHub's generated 'Source code' archives are unsupported) was downloaded twice on 2026-11-06 with identical SHA-256 and size, and its unpacked tree is identical (diff -r) to GitHub's archive of the tag's commit 9217719d3a58633923b096af4c1d50d304768a64. tree_sha256 is computed by tools/llmp_sources.py over the kept files with patch 0001 applied."
+      "verification": "Pinned to 3.2.1 (2026-10-27), the latest stable release (GitHub releases API, 2026-11-07: 3.2.1 and 3.2.0 are stable, 3.1.90 is the 3.2 beta), by the owner's direction of 2026-11-07 that libjpeg-turbo track its latest release for its security and performance fixes rather than match the version Pillow bundles (D-121 as amended). The official source tarball (the release notes say GitHub's generated 'Source code' archives are unsupported) was downloaded twice on 2026-11-07 with identical SHA-256 and size, equal to the digest GitHub's release API reports for the asset; its detached signature (libjpeg-turbo-3.2.1.tar.gz.sig) verifies with gpg against the libjpeg-turbo Project's signing key (fingerprint 0338 C8D8 D9FD A62C F9C4 21BD 7EC2 DBB6 F4DB F434, LJT-GPG-KEY from github.com/libjpeg-turbo/repo); and its unpacked tree is identical (diff -r) to GitHub's archive of the tag's commit 7b4993786d856cbccabfc0ed2f923ba000e326cc. The archive holds only regular files and directories. tree_sha256 is computed by tools/llmp_sources.py over the kept files with patch 0001 applied. Decoded pixels are gated against Pillow 12.3.0 (its bundled 3.1.4.1) by tests/unit/image_preprocess_test.cc (slice T9's report in docs/m35-record.md)."
     }
   }
 }

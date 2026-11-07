@@ -17,9 +17,11 @@
 //   decoder (WebP), truncated and inconsistent headers.
 // - Slice P3a-3c (golden docs/experiments/m35-p3a3c-jpeg-decode/golden/
 //   jpeg_decode.json from tools/reference/vision_preprocess_golden.py
-//   `decode`): every committed JPEG decodes by libjpeg-turbo to Pillow
-//   12.3.0's pixels byte for byte (its bundled libjpeg-turbo 3.1.4.1, the
-//   lock's), at full scale and at each DCT scale Pillow's draft takes; the
+//   `decode`): every committed JPEG decodes by libjpeg-turbo (the lock's
+//   3.2.1 since slice T9) to Pillow 12.3.0's pixels byte for byte (its
+//   bundled libjpeg-turbo 3.1.4.1; the accurate IDCT and fancy upsampling
+//   are exact integer algorithms, so a correct decoder's bytes are the
+//   truth here), at full scale and at each DCT scale Pillow's draft takes; the
 //   dynamic fit is llama.cpp mtmd's calc_size_preserved_ratio (ported in
 //   numpy float32 there) over a sweep of sizes and three pixel limits, with
 //   its aspect kept; OpenAI's detail maps to the processor's limits; and

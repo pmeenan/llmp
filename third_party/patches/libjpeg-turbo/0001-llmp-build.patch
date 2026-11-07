@@ -1,35 +1,37 @@
-Llmpalooza's build of libjpeg-turbo's TurboJPEG library (D-017, D-057;
-slice P3a-3c): adds llmp/CMakeLists.txt, which the source lock adds as the
-component's project. It compiles the sources of upstream's turbojpeg-static
-target into static library llmp_turbojpeg (Neon intrinsics on aarch64, no
-SIMD on x86-64), whose libjpeg API (jpeglib.h with the generated
-jconfig.h) llmpalooza decodes with. No upstream file changes.
+Llmpalooza's build of libjpeg-turbo's libjpeg API library (D-017, D-057;
+slices P3a-3c and T9): adds llmp/CMakeLists.txt, which the source lock adds
+as the component's project. It compiles the sources of upstream's
+jpeg-static target into static library llmp_libjpeg (Neon intrinsics on
+aarch64, no SIMD on x86-64), whose libjpeg API (jpeglib.h with the
+generated jconfig.h) llmpalooza decodes with. No upstream file changes.
 
 diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,148 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
-+# Llmpalooza's build of libjpeg-turbo's TurboJPEG library (D-017, D-057;
-+# slice P3a-3c). third_party/patches/libjpeg-turbo/ adds this file to the
-+# pinned release tree, and the source lock adds this directory. Upstream's own
-+# CMake refuses add_subdirectory(), so this file compiles the sources of
-+# upstream's turbojpeg-static target (CMakeLists.txt, ENABLE_STATIC with the
-+# default options: 8-, 12- and 16-bit wrappers, arithmetic coding, lossless,
-+# BMP_SUPPORTED and PPM_SUPPORTED, libjpeg v6b API, JPEG_LIB_VERSION 62) and
-+# nothing else: no shared library, tools, tests, Java or packaging.
++# Llmpalooza's build of libjpeg-turbo's libjpeg API library (D-017, D-057;
++# slices P3a-3c and T9). third_party/patches/libjpeg-turbo/ adds this file to
++# the pinned release tree, and the source lock adds this directory.
++# Upstream's own CMake refuses add_subdirectory(), so this file compiles the
++# sources of upstream's jpeg-static target (CMakeLists.txt, ENABLE_STATIC with
++# the default options: 8-, 12- and 16-bit wrappers, arithmetic coding,
++# lossless, libjpeg v6b API, JPEG_LIB_VERSION 62, in-memory source and
++# destination managers) and nothing else: no TurboJPEG API (and so none of its
++# BMP, PPM and PNG readers and writers or the in-tree zlib and libspng they
++# use), shared library, tools, tests or packaging.
 +#
-+#   llmp_turbojpeg  static library; its include directories hold jpeglib.h, its
-+#                   generated jconfig.h and turbojpeg.h.
++#   llmp_libjpeg  static library; its include directories hold jpeglib.h and
++#                 its generated jconfig.h.
 +#
-+# SIMD: on aarch64 the full Neon intrinsics implementation (NEON_INTRINSICS,
-+# upstream's default for Clang; no assembler); on x86-64 none, because
-+# upstream's x86 SIMD is NASM-only and the SDK has no NASM (WITH_SIMD off).
-+# The accurate integer IDCT and fancy upsampling are bit-exact with and
++# SIMD: on aarch64 the Neon intrinsics implementation with its dispatcher
++# (simd/jsimd.c, simd/arm/aarch64/jsimdcpu.c; no assembler); on x86-64 none,
++# because upstream's x86 SIMD is NASM-only and the SDK has no NASM (WITH_SIMD
++# off). The accurate integer IDCT and fancy upsampling are bit-exact with and
 +# without SIMD. Upstream's configure-time probes are fixed here for the only
 +# targets llmpalooza builds (64-bit Linux, Clang): no try_run, so cross builds
 +# configure as native ones do.
@@ -38,35 +40,43 @@ index 0000000..0000001
 +
 +if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
 +   OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-+  message(FATAL_ERROR "llmp_turbojpeg fixes upstream's probes for 64-bit Linux with Clang or GCC")
++  message(FATAL_ERROR "llmp_libjpeg fixes upstream's probes for 64-bit Linux with Clang or GCC")
 +endif()
 +if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 +  set(simd_arch aarch64)
 +elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
 +  set(simd_arch "")
 +else()
-+  message(FATAL_ERROR "llmp_turbojpeg: no build for ${CMAKE_SYSTEM_PROCESSOR}")
++  message(FATAL_ERROR "llmp_libjpeg: no build for ${CMAKE_SYSTEM_PROCESSOR}")
 +endif()
 +
 +cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH ljt)
 +set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
 +
 +# The values upstream's CMakeLists.txt computes for this configuration.
-+set(VERSION 3.1.4.1)
-+set(LIBJPEG_TURBO_VERSION_NUMBER 3001004)
++set(VERSION 3.2.1)
++set(LIBJPEG_TURBO_VERSION_NUMBER 3002001)
 +set(COPYRIGHT_YEAR "1991-2026")
 +set(JPEG_LIB_VERSION 62)
 +set(C_ARITH_CODING_SUPPORTED 1)
 +set(D_ARITH_CODING_SUPPORTED 1)
 +if(simd_arch)
 +  set(WITH_SIMD 1)
++  # simd/CMakeLists.txt: string(TOUPPER ${CPU_TYPE}), CPU_TYPE arm64.
++  set(SIMD_ARCHITECTURE ARM64)
 +else()
 +  set(WITH_SIMD 0)
++  set(SIMD_ARCHITECTURE NONE)
 +endif()
++# SIMD Everywhere and the profiling build are off upstream by default.
++set(WITH_SIMDE 0)
++unset(WITH_PROFILE)
 +# Upstream stamps the configure date; a fixed word keeps builds reproducible.
 +set(BUILD "llmp")
 +set(HIDDEN "__attribute__((visibility(\"hidden\")))")
 +set(INLINE "__inline__ __attribute__((always_inline))")
++# Only the TurboJPEG API uses thread-local storage since 3.2; the template
++# still names it.
 +set(THREAD_LOCAL "__thread")
 +set(SIZE_T 8)
 +set(HAVE_BUILTIN_CTZL 1)
@@ -120,37 +130,32 @@ index 0000000..0000001
 +  src/wrapper/jquant1-8.c src/wrapper/jquant1-12.c
 +  src/wrapper/jquant2-8.c src/wrapper/jquant2-12.c
 +  src/wrapper/jutils-8.c src/wrapper/jutils-12.c src/wrapper/jutils-16.c
-+  src/jaricom.c src/jcarith.c src/jdarith.c
-+  src/turbojpeg.c src/transupp.c src/jdatadst-tj.c src/jdatasrc-tj.c
-+  src/rdbmp.c src/wrapper/rdppm-8.c src/wrapper/rdppm-12.c src/wrapper/rdppm-16.c
-+  src/wrbmp.c src/wrapper/wrppm-8.c src/wrapper/wrppm-12.c src/wrapper/wrppm-16.c)
-+set(definitions BMP_SUPPORTED PPM_SUPPORTED)
++  src/jaricom.c src/jcarith.c src/jdarith.c)
 +if(simd_arch STREQUAL "aarch64")
-+  # simd/CMakeLists.txt's list for a 64-bit Arm build with NEON_INTRINSICS.
++  # simd/CMakeLists.txt's list for a 64-bit Arm build (intrinsics only since
++  # 3.2), with its CPU probe and the common dispatcher.
 +  configure_file("${ljt}/simd/arm/neon-compat.h.in" "${gen}/neon-compat.h" @ONLY)
 +  list(APPEND sources
-+    simd/arm/jcgray-neon.c simd/arm/jcphuff-neon.c simd/arm/jcsample-neon.c
-+    simd/arm/jdmerge-neon.c simd/arm/jdsample-neon.c simd/arm/jfdctfst-neon.c
-+    simd/arm/jidctred-neon.c simd/arm/jquanti-neon.c
-+    simd/arm/jccolor-neon.c simd/arm/jidctint-neon.c simd/arm/jidctfst-neon.c
-+    simd/arm/aarch64/jchuff-neon.c simd/arm/jdcolor-neon.c simd/arm/jfdctint-neon.c
-+    simd/arm/aarch64/jsimd.c)
-+  list(APPEND definitions NEON_INTRINSICS)
++    simd/arm/jccolor-neon.c simd/arm/jcgray-neon.c
++    simd/arm/aarch64/jchuff-neon.c simd/arm/jcphuff-neon.c simd/arm/jcsample-neon.c
++    simd/arm/jdcolor-neon.c simd/arm/jdmerge-neon.c simd/arm/jdsample-neon.c
++    simd/arm/jfdctfst-neon.c simd/arm/jfdctint-neon.c simd/arm/jidctfst-neon.c
++    simd/arm/jidctint-neon.c simd/arm/jidctred-neon.c simd/arm/jquanti-neon.c
++    simd/arm/aarch64/jsimdcpu.c simd/jsimd.c)
 +endif()
 +list(TRANSFORM sources PREPEND "${ljt}/")
 +
-+add_library(llmp_turbojpeg STATIC ${sources})
-+target_include_directories(llmp_turbojpeg PUBLIC "${ljt}/src" "${gen}")
-+target_compile_definitions(llmp_turbojpeg PRIVATE ${definitions})
++add_library(llmp_libjpeg STATIC ${sources})
++target_include_directories(llmp_libjpeg PUBLIC "${ljt}/src" "${gen}")
 +# Upstream builds Release (-O3) when no build type is given, as the reference
 +# wheels do.
-+target_compile_options(llmp_turbojpeg PRIVATE -O3)
++target_compile_options(llmp_libjpeg PRIVATE -O3)
 +# It parses untrusted input (chat images): glibc's checked string and memory
 +# functions and stack canaries (review N8; their decode cost is not measured).
 +# A sanitizer build (LLMP_SANITIZE) leaves FORTIFY off: ASan does not
 +# intercept glibc's __*_chk functions, so they would hide the parser's
 +# memcpy and memset from it.
-+target_compile_options(llmp_turbojpeg PRIVATE -fstack-protector-strong)
++target_compile_options(llmp_libjpeg PRIVATE -fstack-protector-strong)
 +if(NOT LLMP_SANITIZE)
-+  target_compile_options(llmp_turbojpeg PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
++  target_compile_options(llmp_libjpeg PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
 +endif()
