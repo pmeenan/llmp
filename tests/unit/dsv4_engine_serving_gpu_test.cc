@@ -54,6 +54,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -84,6 +85,7 @@
 #include "runtime/component_build.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving.h"
+#include "support/golden.h"
 #include "v1_frozen.h"
 
 namespace {
@@ -1004,8 +1006,8 @@ struct TopLogit {
 // kLegacyTokens: the frozen M3 runner's greedy tokens (the baseline build
 // ~/.local/share/llmp/m36-baseline/1facc957-fixed, llmp_dsv4_exec --context
 // 8704 --max-rows 4096 --outa-prefill --ds4-hca --outa-partial --generate
-// 8), the conditioning of every row. kReference: each row's logits of the two
-// tokens the M3 runner ranked first, conditioned on those tokens, from the
+// 8), the conditioning of every row. The reference (LoadReference): each row's logits of
+// the two tokens the M3 runner ranked first, conditioned on those tokens, from the
 // same UD-Q2_K_XL checkpoint's reference implementation, llama.cpp v0.6.0
 // (d8123504, the digest-pinned image) with fusion off, F16 caches and flash
 // attention (docs/experiments/m35-f12-frozen/: forced_rows.cc; it ranks
@@ -1024,16 +1026,37 @@ struct TopLogit {
 // exact same-source replay, including every returned row and the complete
 // committed state/history.
 constexpr std::array<std::int32_t, 8> kLegacyTokens{563, 42, 509, 818, 5279, 529, 7001, 42};
-constexpr std::array<std::array<TopLogit, 2>, 8> kReference{{
-    {{{563, 30.7007F}, {42, 20.1354F}}},
-    {{{42, 38.9525F}, {62684, 23.1363F}}},
-    {{{509, 20.1431F}, {818, 19.6582F}}},
-    {{{818, 24.0001F}, {5279, 21.4228F}}},
-    {{{5279, 27.8781F}, {529, 26.6792F}}},
-    {{{529, 27.4902F}, {7001, 19.2145F}}},
-    {{{7001, 26.9032F}, {17960, 19.8160F}}},
-    {{{42, 26.6009F}, {563, 23.5870F}}},
-}};
+using ReferenceRows = std::array<std::array<TopLogit, 2>, 8>;
+// The golden docs/experiments/m35-f12-frozen/golden/dsv4_forced_rows.json,
+// written by tools/reference/dsv4_forced_rows_golden.sh (llama.cpp v0.6.0,
+// the arm above); golden.h checks its provenance and that the archive holds
+// the checkpoint's shards it read. Its forced tokens are kLegacyTokens.
+std::expected<ReferenceRows, std::string> LoadReference() {
+  auto doc = llmp::test_support::golden::LoadJson("m35-f12-frozen", "dsv4_forced_rows.json");
+  if (!doc) return std::unexpected(doc.error());
+  const auto root = doc->root();
+  const auto forced = root.find("forced");
+  const auto rows = root.find("rows");
+  if (!forced || !rows || forced->size() != kLegacyTokens.size() ||
+      rows->size() != kLegacyTokens.size())
+    return std::unexpected("the golden does not hold eight forced rows");
+  ReferenceRows out{};
+  for (std::size_t row = 0; row < kLegacyTokens.size(); ++row) {
+    if (forced->at(row).int64() != kLegacyTokens[row])
+      return std::unexpected(std::format("golden forced token {} is not kLegacyTokens", row));
+    const auto watch = rows->at(row).find("watch");
+    if (!watch || watch->size() != 2) return std::unexpected("a golden row needs two watched ids");
+    for (std::size_t k = 0; k < 2; ++k) {
+      const auto id = watch->at(k).find("id");
+      const auto logit = watch->at(k).find("logit");
+      if (!id || !logit || !id->int64() || !logit->float64())
+        return std::unexpected("a golden watch entry needs an id and a logit");
+      out[row][k] = {static_cast<std::int32_t>(*id->int64()),
+                     static_cast<float>(*logit->float64())};
+    }
+  }
+  return out;
+}
 // The bounds: at most 2.0 at each watched logit (the M3 comparison's), and a
 // changed argmax only to the reference's runner-up where the reference's
 // margin is at most 1.93: llama.cpp's own fused-to-unfused spread on these
@@ -1058,6 +1081,8 @@ TEST_F(Dsv4EngineTarget, FixedPromptHeadAndGreedyTokensMatchTheReferences) {
   ASSERT_TRUE(started) << (started ? "" : started.error());
   HostFunding funding(life->server->node());
   ASSERT_TRUE(funding.funded());
+  const auto kReference = LoadReference();
+  ASSERT_TRUE(kReference.has_value()) << kReference.error();
   const auto prompt = Tokens(0, 1285);
   std::vector<std::int32_t> conditioned = prompt;
   std::vector<float> logits;
@@ -1073,7 +1098,7 @@ TEST_F(Dsv4EngineTarget, FixedPromptHeadAndGreedyTokensMatchTheReferences) {
     ASSERT_TRUE(Finite(logits));
     ASSERT_EQ(Branch(0).history(), conditioned);
     ASSERT_EQ(Engine().runner().slots().positions(0), conditioned.size());
-    const auto& reference = kReference[row];
+    const auto& reference = (*kReference)[row];
     const auto token = Argmax(logits);
     const float margin = reference[0].logit - reference[1].logit;
     EXPECT_TRUE(token == kLegacyTokens[row] || (margin <= kNearTie && token == reference[1].id))

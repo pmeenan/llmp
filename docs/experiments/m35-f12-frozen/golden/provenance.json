@@ -1,0 +1,89 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "UD-Q2_K_XL/DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf",
+     "sha256": "de65c5bb660817b95cc281bf54935f9d1bcc3b22535f2eae63b35a14c7c5724b",
+     "size": 5257664
+    },
+    {
+     "path": "UD-Q2_K_XL/DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00002-of-00003.gguf",
+     "sha256": "c8728a298862cd8736782e2e4056e5e3e03c415ba552a38173264494e41ef327",
+     "size": 49437013568
+    },
+    {
+     "path": "UD-Q2_K_XL/DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00003-of-00003.gguf",
+     "sha256": "a4bae0788c025c1b2388754592c98fefa1372981748ac9875039bf6a30e6eeb4",
+     "size": 47390237120
+    }
+   ],
+   "repo": "unsloth/DeepSeek-V4-Flash-0731-GGUF",
+   "revision": "fbbb5b93fb787c21338159b0af3318bb3f4d9768"
+  }
+ ],
+ "command": "tools/reference/dsv4_forced_rows_golden.sh WORK OUT_DIR HEADERS_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-07T14:22:12Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/dsv4_forced_rows_golden.py",
+ "host": "spark-56f5",
+ "image": "ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db",
+ "inputs": {
+  "flash_attn": "on",
+  "forced": [
+   563,
+   42,
+   509,
+   818,
+   5279,
+   529,
+   7001,
+   42
+  ],
+  "kv": "f16",
+  "n_ctx": 4096,
+  "n_ubatch": 512,
+  "prompt": "seed[(i + i / 7) % 7] for i in 0..1284, seed = 2 818 5279 529 7001 563 42",
+  "watch": [
+   [
+    563,
+    42
+   ],
+   [
+    42,
+    62684
+   ],
+   [
+    509,
+    818
+   ],
+   [
+    818,
+    5279
+   ],
+   [
+    5279,
+    529
+   ],
+   [
+    529,
+    7001
+   ],
+   [
+    7001,
+    17960
+   ],
+   [
+    42,
+    563
+   ]
+  ]
+ },
+ "outputs": {
+  "dsv4_forced_rows.json": {
+   "bytes": 1703,
+   "sha256": "514a979a41e69e94bf907491616ee0b6053ead3a69445a536457a25365b0b22f"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

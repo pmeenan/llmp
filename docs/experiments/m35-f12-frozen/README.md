@@ -107,6 +107,14 @@ unfused-q8`; [rows](../m35-g6a-mxfp8-mma/reference-rows-q8.json).) It keeps the 
 each watched logit and the 0.5 near-tie rule for a changed argmax. The M3
 runner itself lies within 0.42 of the new anchor.
 
+The test reads these rows as a golden, not as pasted literals:
+[golden/dsv4_forced_rows.json](golden/dsv4_forced_rows.json) with its
+[provenance](golden/provenance.json), written by
+[`tools/reference/dsv4_forced_rows_golden.sh`](../../../tools/reference/dsv4_forced_rows_golden.sh)
+(the `unfused-q8` arm; regenerated 2026-11-07 on spark-b, job lit-golden: all
+16 watched logits equal the G6a run's [rows](../m35-g6a-mxfp8-mma/reference-rows-q8.json)
+exactly).
+
 ## The quant-head fixture
 
 `references/qwen-q4-head/operand-fixture-v2`, in the standing models directory

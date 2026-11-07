@@ -419,8 +419,9 @@ if(LLMP_CUDA)
   # prefill lookahead on and off, the fixed prompt's head, and every program
   # its automatic serving build lowers binding the complete expert domain.
   add_executable(dsv4_engine_serving_gpu_test dsv4_engine_serving_gpu_test.cc)
-  target_link_libraries(dsv4_engine_serving_gpu_test PRIVATE llmp_runtime_serving
-                                                             llmp_test_v1_frozen)
+  target_include_directories(dsv4_engine_serving_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(dsv4_engine_serving_gpu_test PRIVATE llmp_runtime_serving llmp_json
+                                                             llmp_test_golden llmp_test_v1_frozen)
   llmp_gpu_gtest(dsv4_engine_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   add_executable(image_generation_gpu_test image_generation_gpu_test.cc)

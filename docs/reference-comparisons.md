@@ -42,7 +42,7 @@ Slice R0 of the M3.5 completion run (2026-11-03) set the convention every
   step, refuses an all-numeric initializer under `tests/` or `benchmarks/`
   with 8 or more floating literals of 5 or more significant digits, or 24 or
   more 32-bit hexadecimal literals (float bits). Hand-written inputs and
-  edge-case bit patterns stay below those thresholds. The nine initializers
+  edge-case bit patterns stay below those thresholds. The eight initializers
   that predate the rule are listed in the tool with what each is; one of
   them, `qwen_image_test.cc`'s scheduler sigmas, has no committed
   generator yet.

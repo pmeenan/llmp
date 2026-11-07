@@ -50,10 +50,6 @@ _HEX32 = re.compile(r"[-+]?0[xX][0-9a-fA-F]{8}[uU]?[lL]{0,2}")
 
 # (file, SHA-256 of the initializer's literals joined by ","): what it is.
 GRANDFATHERED: dict[tuple[str, str], str] = {
-    ("tests/unit/dsv4_engine_serving_gpu_test.cc",
-     "544b5570cddb629f8c2d03b1c4390e65193bce2cc6dcccc277e1e1f96e906043"):
-        "kReference: llama.cpp v0.6.0 forced-row top-2 logits (docs/experiments/m35-f12-frozen/"
-        "forced_rows.cc), pasted rather than loaded as a golden",
     ("tests/unit/ggml_lower_dsv4_gpu_test.cc",
      "558828ee014d11a82f02c47a5561fff9e81542634d663c0cb3393caa67d79727"):
         "HC post tile tuples: captured DS35 round-sensitive inputs (an input regression)",
