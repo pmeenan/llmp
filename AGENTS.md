@@ -41,8 +41,10 @@ Choose the better architecture and do the work it requires. Existing code,
 dependencies and pins, patch sets, interfaces and APIs, tooling, design
 decisions, and artifact formats, IDs, or stores are not immutable limits;
 extend, replace, or update them as needed. Pins record reproducibility, not a
-reason to defer. Re-import or regenerate artifacts when required. Until the
-first version ships, migration and backward compatibility are not requirements
+reason to defer: product dependencies track their latest releases for
+security and speed fixes, never held back to match a reference's version
+(gate on quality instead; owner, 2026-11-07). Re-import or regenerate
+artifacts when required. Until the first version ships, migration and backward compatibility are not requirements
 for interfaces, APIs, formats, or artifacts. Validate results and retain source
 provenance. Review and challenge workarounds or deferrals rooted only in current
 implementation. Explicit user instructions and license/provenance obligations
