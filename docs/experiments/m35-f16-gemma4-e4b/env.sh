@@ -49,3 +49,7 @@ export LLMP_QG_ALIAS=gemma4e4b
 export LLMP_QG_PREFIX=llmp-f16
 export LLMP_QG_BOUNDS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export LLMP_QG_DEPTH_BOUNDS=depth
+
+# 0: speed and batch serve with the model's own prefill chunk (the E policy's 512 rows,
+# src/spec/mappings/gemma4.cc kPolicies) rather than F1's 4,096, as section 5's runs did.
+export F1_CHUNK="${F1_CHUNK:-0}"

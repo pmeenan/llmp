@@ -233,8 +233,15 @@ plan changes.
 F1's `bench.py` and `job.sh`, with the governing inputs below.
 
 - **Native:** job `f16-b3` on `spark-b`, runtime `ef9ac83d…` (the final
-  runtime sources, before the verify-group qualification). The model takes
-  its own policy's chunk (512 rows).
+  runtime sources, before the verify-group qualification), artifact
+  `724d98e3…`. The model takes its own policy's chunk (512 rows): the job
+  ran `gate.sh speed` with `F1_CHUNK=0`, which `env.sh` now exports by
+  default. Without it F1's `job.sh` writes `prefill_chunk = 4096`, an
+  override the policy never replaces.
+- **Rerun on main** `e20f7968` (runtime `28698910…`, artifact `b1d9b230…`,
+  job `e4bs-chunk-ab2` on `spark`, `history_rows` 0): 8K 3,924 / 3,887 and
+  3,882 / 3,872, 32K 2,588 / 2,595 and 2,593 / 2,599 at the policy's 512
+  rows; 2,348 / 2,343 and 1,936 / 1,912 at an explicit 4,096 between them.
 - **llama-server:** job `f16-sp` on `spark`. b11429 with its defaults:
   FA on, F16 K/V. **Not the same Spark** as native: spark-b holds no staged
   GGUF. Both are GB10s on the same driver.
