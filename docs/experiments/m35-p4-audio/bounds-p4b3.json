@@ -1,0 +1,119 @@
+{
+ "format": "llmp-p4b3-bounds/1",
+ "prompts": {
+  "card": {
+   "library.24k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.03775602612794035,
+     "soxr_hq-soxr_vhq": 0.00547070889973718,
+     "soxr_vhq-poly": 0.036189592429168964
+    },
+    "positions": 32,
+    "spread": 0.03775602612794035
+   },
+   "library.44k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.03737778742220125,
+     "soxr_hq-soxr_vhq": 0.005576783510063458,
+     "soxr_vhq-poly": 0.037540748204699326
+    },
+    "positions": 32,
+    "spread": 0.037540748204699326
+   },
+   "library.48k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.0396511228821422,
+     "soxr_hq-soxr_vhq": 0.005140793710944329,
+     "soxr_vhq-poly": 0.03958384073004186
+    },
+    "positions": 32,
+    "spread": 0.0396511228821422
+   },
+   "lights.24k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.03162594284501996,
+     "soxr_hq-soxr_vhq": 0.0011873194689668081,
+     "soxr_vhq-poly": 0.03047211859657398
+    },
+    "positions": 15,
+    "spread": 0.03162594284501996
+   },
+   "lights.44k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.031101349136266533,
+     "soxr_hq-soxr_vhq": 0.0008273914837585711,
+     "soxr_vhq-poly": 0.030274439454774458
+    },
+    "positions": 15,
+    "spread": 0.031101349136266533
+   },
+   "lights.48k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.031065744625919222,
+     "soxr_hq-soxr_vhq": 0.0011862536703833753,
+     "soxr_vhq-poly": 0.029944455974063613
+    },
+    "positions": 15,
+    "spread": 0.031065744625919222
+   }
+  },
+  "short": {
+   "library.24k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.0028574593120006928,
+     "soxr_hq-soxr_vhq": 0.003932198184137219,
+     "soxr_vhq-poly": 0.006733356469755948
+    },
+    "positions": 32,
+    "spread": 0.006733356469755948
+   },
+   "library.44k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.004240435121788037,
+     "soxr_hq-soxr_vhq": 0.003834930677147094,
+     "soxr_vhq-poly": 0.0032483160060679432
+    },
+    "positions": 32,
+    "spread": 0.004240435121788037
+   },
+   "library.48k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.0033469382764803406,
+     "soxr_hq-soxr_vhq": 0.0030004385380355296,
+     "soxr_vhq-poly": 0.006186232253369631
+    },
+    "positions": 32,
+    "spread": 0.006186232253369631
+   },
+   "lights.24k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.0042398790255414555,
+     "soxr_hq-soxr_vhq": 0.0009064692797221655,
+     "soxr_vhq-poly": 0.0033947439020633433
+    },
+    "positions": 15,
+    "spread": 0.0042398790255414555
+   },
+   "lights.44k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.004727473128945431,
+     "soxr_hq-soxr_vhq": 0.0004317461152248483,
+     "soxr_vhq-poly": 0.004313882274317135
+    },
+    "positions": 15,
+    "spread": 0.004727473128945431
+   },
+   "lights.48k.wav": {
+    "pairs": {
+     "soxr_hq-poly": 0.0053311595376077684,
+     "soxr_hq-soxr_vhq": 0.0009975855154837684,
+     "soxr_vhq-poly": 0.004389272828708227
+    },
+    "positions": 15,
+    "spread": 0.0053311595376077684
+   }
+  }
+ },
+ "rule": "Why: four teacher-forced score cases of resampled library input failed\nbounds-p4b.json and bounds-p4b2.json. Their bound was transformers'\nBF16-vs-F32 spread on soxr HQ's 16 kHz, while the native side encodes its\nown resampler's (llmp.resample.kaiser-sinc/1): the bound held no resampler\nvariance. The re-gate splits the two questions, on the six resampled\ninputs (lights and library at 24, 44.1 and 48 kHz) and both prompts\n(`short`, P4b's first; `card`, the model card's ASR prompt):\n\n- (b) resampler quality. Written first (`spread`), from transformers in F32\n  alone: on each input, the distance between two 16 kHz versions is the\n  mean |\u0394 log-prob| of the ground-truth answer's tokens, teacher-forced.\n  The spread is the largest distance between any two reference resamplers\n  (soxr HQ, soxr VHQ, scipy resample_poly). Our resampler passes on an\n  input when its distance to soxr HQ is within that spread.\n- (a) the model path. Its truth is transformers fed our resampler's own\n  16 kHz, and its bound transformers' BF16-vs-F32 spread on that same input:\n  the native mean |\u0394nll| against that F32 truth at most the spread, and\n  top-1 agreement at least BF16's. `measure` derives these bounds by this\n  rule from transformers' F32 and BF16 runs on our resampler's output, and\n  computes (b)'s distances, before any native run of (a).\n\nA (b) failure belongs to the resampler, never to the bound.",
+ "stage": "spread"
+}
