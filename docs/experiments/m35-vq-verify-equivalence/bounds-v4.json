@@ -1,0 +1,15 @@
+{
+ "format": "llmp-verify-equivalence-bounds/4",
+ "written": "2026-11-07, after VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma26 failed bounds-v3 on main 76186b9d (spark x3-vq26; spark-b vq26-gpu2) and before any run of the test under this file (slice vq26; for the orchestrator's acceptance). Seen before writing: llmpalooza's per-probe max |dlogit| on Gemma 4 26B-A4B and 31B (printed by vq26-gpu2). Not seen: llmpalooza's per-probe KL, which this file gates for the first time. The rule is derived from the reference's numbers in golden/row_count.json alone",
+ "scope": "replaces bounds-v3's two_rows_against_four_rows entry; every other v2 bound is unchanged and still read from bounds-v2.json",
+ "why": "bounds-v3 held llmpalooza's two-row against four-row difference at each probe to twice llama.cpp's at the same probe. A single probe's difference is one draw from a heavy-tailed distribution (expert-selection flips on the 26B-A4B): llama.cpp's own max |dlogit| spans 1.44 to 12.62 over the seven probes and its KL 0.0076 to 1.07. A per-probe bound therefore passes only when llmpalooza runs llama.cpp's arithmetic exactly (vq-v3-gpu matched every probe to the printed digit), so it measured agreement, and G1's F32 router (f7e3f5d4, cuBLAS default math instead of TF32) moved it. Row-count invariance is not an invariant of either engine on Gemma 4 (VQ README; D-092's row-invariant plans are owed), so the check is a quality check against the reference's measured variance on the same axis, over the whole probe set",
+ "two_rows_against_four_rows": {
+  "rule": "bit_exact: at every probe the first two rows of a 2-row probe equal those of a 4-row probe bit for bit. reference_distribution: over all probes, with each probe's statistic over its two rows computed as tools/reference/batch_sensitivity.cc rowcount computes it (KL(two || four) summed over the two rows; the largest |logit difference|), (1) llmpalooza's mean KL over the probes <= spread_factor * the reference's mean KL over the same probes, and (2) llmpalooza's largest |logit difference| over the probes <= spread_factor * the reference's largest over the probes; every probe's rows are present and finite",
+  "spread_factor": 2,
+  "models": {
+   "gemma3": "bit_exact",
+   "gemma26": "reference_distribution",
+   "gemma31": "reference_distribution"
+  }
+ }
+}

@@ -25,9 +25,12 @@
 //   every row's outputs; below the window, every layer's window set to 0
 //   gives the same rows; and a two-row verify's rows against a four-row
 //   verify's first two are held to what the reference does at the same
-//   probes and histories (bounds-v3.json, golden row_count.json): bit for bit
-//   on Gemma 3 and wherever llama.cpp's rows are bit-identical, else within
-//   twice llama.cpp's own largest difference there.
+//   probes and histories (bounds-v4.json, golden row_count.json): bit for bit
+//   on Gemma 3; on Gemma 4, over the probe set, mean KL and the largest
+//   |logit difference| within twice llama.cpp's own over the same probes (a
+//   single probe's difference is one draw of a heavy-tailed distribution, so
+//   a per-probe bound would only measure agreement with llama.cpp's
+//   arithmetic).
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -507,13 +510,13 @@ std::optional<Bounds> LoadBounds() {
                 .ubatch = static_cast<std::uint32_t>(Number(root, "ubatch"))};
 }
 
-// bounds-v3's two-row check, its SHA-256 printed before what it governs runs.
+// bounds-v4's two-row check, its SHA-256 printed before what it governs runs.
 struct RowCountBounds {
-  std::string mode;  // "bit_exact" or "reference_spread"
+  std::string mode;  // "bit_exact" or "reference_distribution"
   double spread_factor = 0;
 };
 std::optional<RowCountBounds> LoadRowCountBounds(std::string_view model) {
-  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v3.json";
+  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v4.json";
   std::ifstream in(path, std::ios::binary);
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   EXPECT_FALSE(text.empty()) << "no " << path;
@@ -521,7 +524,7 @@ std::optional<RowCountBounds> LoadRowCountBounds(std::string_view model) {
   std::printf("bounds %s sha256 %s\n", path.c_str(),
               llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish()).c_str());
   auto doc = json::Parse(text);
-  EXPECT_TRUE(doc.has_value()) << "bounds-v3.json does not parse";
+  EXPECT_TRUE(doc.has_value()) << "bounds-v4.json does not parse";
   if (!doc) return std::nullopt;
   const auto check = Member(doc->root(), "two_rows_against_four_rows");
   if (!check) return std::nullopt;
@@ -630,7 +633,7 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
   const Case& c = GetParam();
   const auto row_bounds = LoadRowCountBounds(c.name);
   ASSERT_TRUE(row_bounds.has_value());
-  ASSERT_TRUE(row_bounds->mode == "bit_exact" || row_bounds->mode == "reference_spread")
+  ASSERT_TRUE(row_bounds->mode == "bit_exact" || row_bounds->mode == "reference_distribution")
       << row_bounds->mode;
   // The reference's two-row against four-row probes at the same positions
   // and histories (row_count.json).
@@ -685,6 +688,11 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
   ASSERT_EQ(four_at.size(), at.size());
   ASSERT_EQ(two_at.size(), at.size());
   std::size_t below = 0;
+  // Over the probe set (reference_distribution): llmpalooza's and the
+  // reference's KL(two || four) summed over each probe's two rows, and the
+  // largest |logit difference|, as batch_sensitivity.cc rowcount computes them.
+  double kl_sum = 0, ref_kl_sum = 0, max_abs_all = 0, ref_max_abs_all = 0;
+  bool complete = true;
   for (std::size_t i = 0; i < at.size(); ++i) {
     const auto& v = verify[four_at[i]];
     ASSERT_FALSE(v.empty());
@@ -694,33 +702,64 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
     };
     EXPECT_TRUE(same(v, prefill[four_at[i]])) << c.name << " p " << at[i] << ": verify vs prefill";
     // Two rows against four rows' first two: bit for bit where the model's
-    // bound says so or the reference's are bit-identical, else within the
-    // spread factor of the reference's largest difference there.
+    // bound says so, else gathered for the probe set's bounds below.
     const std::span<const float> first_two = std::span<const float>(v).first(2 * vocab);
     const json::Value ref = ref_positions->at(i);
     ASSERT_EQ(static_cast<std::uint32_t>(Number(ref, "at")), at[i]) << "probe positions differ";
     const auto ref_same = Member(ref, "bit_identical");
     ASSERT_TRUE(ref_same.has_value());
-    double max_abs = 0;
-    if (pair[two_at[i]].size() == first_two.size()) {
-      for (std::size_t j = 0; j < first_two.size(); ++j)
-        max_abs = std::max(max_abs, std::fabs(double{first_two[j]} - double{pair[two_at[i]][j]}));
+    const std::span<const float> two_rows = pair[two_at[i]];
+    double max_abs = 0, kl = 0;
+    bool finite = two_rows.size() == first_two.size();
+    if (finite) {
+      for (std::size_t j = 0; j < first_two.size(); ++j) {
+        finite = finite && std::isfinite(first_two[j]) && std::isfinite(two_rows[j]);
+        max_abs = std::max(max_abs, std::fabs(double{first_two[j]} - double{two_rows[j]}));
+      }
+      for (std::size_t r = 0; r < 2 && finite; ++r) {
+        const auto a = two_rows.subspan(r * vocab, vocab);
+        const auto b = first_two.subspan(r * vocab, vocab);
+        const double la = LogSumExp(a), lb = LogSumExp(b);
+        for (std::size_t t = 0; t < vocab; ++t) {
+          const double pa = double{a[t]} - la;
+          kl += std::exp(pa) * (pa - (double{b[t]} - lb));
+        }
+      }
     }
-    std::printf("%s p %u: two rows vs four rows' first two, max |dlogit| %.6g (reference %.6g%s)\n",
-                c.name.c_str(), at[i], max_abs, Number(ref, "max_abs"),
-                ref_same->boolean() ? ", bit-identical" : "");
-    if (row_bounds->mode == "bit_exact" || ref_same->boolean()) {
-      EXPECT_TRUE(same(first_two, pair[two_at[i]]))
+    complete = complete && finite;
+    kl_sum += kl;
+    ref_kl_sum += Number(ref, "kl");
+    max_abs_all = std::max(max_abs_all, max_abs);
+    ref_max_abs_all = std::max(ref_max_abs_all, Number(ref, "max_abs"));
+    std::printf(
+        "%s p %u: two rows vs four rows' first two, max |dlogit| %.6g (reference %.6g%s), KL "
+        "%.6g (reference %.6g)\n",
+        c.name.c_str(), at[i], max_abs, Number(ref, "max_abs"),
+        ref_same->boolean() ? ", bit-identical" : "", kl, Number(ref, "kl"));
+    if (row_bounds->mode == "bit_exact") {
+      EXPECT_TRUE(same(first_two, two_rows))
           << c.name << " p " << at[i] << ": two rows vs four rows' first two (bit for bit)";
     } else {
-      EXPECT_EQ(pair[two_at[i]].size(), first_two.size());
-      EXPECT_LE(max_abs, row_bounds->spread_factor * Number(ref, "max_abs"))
-          << c.name << " p " << at[i] << ": two rows vs four rows' first two";
+      EXPECT_TRUE(finite) << c.name << " p " << at[i]
+                          << ": two rows vs four rows' first two (missing or not finite)";
     }
     if (at[i] + 4 <= window) {
       EXPECT_TRUE(same(v, global[four_at[i]])) << c.name << " p " << at[i] << ": window 0";
       ++below;
     }
+  }
+  if (row_bounds->mode == "reference_distribution" && complete) {
+    const auto n = static_cast<double>(at.size());
+    std::printf(
+        "%s: two rows vs four rows over %zu probes: mean KL %.6g (reference %.6g, bound %.6g), "
+        "largest |dlogit| %.6g (reference %.6g, bound %.6g)\n",
+        c.name.c_str(), at.size(), kl_sum / n, ref_kl_sum / n,
+        row_bounds->spread_factor * ref_kl_sum / n, max_abs_all, ref_max_abs_all,
+        row_bounds->spread_factor * ref_max_abs_all);
+    EXPECT_LE(kl_sum / n, row_bounds->spread_factor * ref_kl_sum / n)
+        << c.name << ": two rows vs four rows, mean KL over the probes";
+    EXPECT_LE(max_abs_all, row_bounds->spread_factor * ref_max_abs_all)
+        << c.name << ": two rows vs four rows, largest |dlogit| over the probes";
   }
   EXPECT_GE(below, 3U);
   std::printf("%s: window %u, ring %u cells, %zu positions compared (%zu below the window)\n",

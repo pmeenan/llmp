@@ -2789,6 +2789,26 @@ Worktree `m35/f16` on main `c207070d`; full report in
     2,048 rows, and every decode or verify step over eight rows.
 - **Adopted** by the pre-registered rule.
 
+## G1 follow-up: the VQ two-row check re-gated on quality (2026-11-07)
+
+G1 (`f7e3f5d4`, cuBLAS F32 products in F32 instead of TF32) moved the
+26B-A4B's F32 `ffn_gate_inp` router, and with it
+`VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma26`: at p 1020
+the two-row against four-row max |dlogit| was 3.393 against bounds-v3's
+2 × llama.cpp's 1.436 there (spark `x3-vq26`; spark-b `vq26-gpu2`, which
+also ruled out G6b/K1's tile order with `LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0`).
+G1's pin census covered the v1 frozen pins only. v3 bounded each probe by
+llama.cpp's value at that probe, one draw of a heavy-tailed statistic
+(llama.cpp's own spans 1.44 to 12.62), so it measured agreement with
+llama.cpp's TF32 arithmetic; the exact invariants (verify = prefill, window
+0, Gemma 3's rows) still held. [`bounds-v4.json`](experiments/m35-vq-verify-equivalence/bounds-v4.json)
+(`cd4e0cf2…27a7`, orchestrator-approved) gates the probe set instead: mean
+KL(two ‖ four) and the largest |dlogit| each ≤ 2 × the reference's over the
+same probes; Gemma 3 stays bit for bit. It passes on all three models (job
+`vq26-v4-gpu`, spark-b): 26B-A4B mean KL 0.0607 against a 0.525 bound and
+largest 4.36 against 25.2; 31B equal to llama.cpp. The parity test passes in
+the same job ([details](experiments/m35-vq-verify-equivalence/README.md#the-two-row-check-re-gated-on-quality-bounds-v4-2026-11-07)).
+
 ## P4 (first part): Gemma 4 E4B's audio tower and the host front end (2026-11-07, in review)
 
 What landed:
