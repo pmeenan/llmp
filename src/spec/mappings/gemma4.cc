@@ -27,6 +27,8 @@ using enum ValueType;
 
 constexpr std::string_view kExperts = "expert_count";
 constexpr std::string_view kPolicyExperts = "gemma4.expert_count";
+// E2B's and E4B's per-layer inputs (their policy's gate).
+constexpr std::string_view kPolicyPerLayer = "gemma4.embedding_length_per_layer_input";
 
 // Gemma 4's own tensors: its routed-expert block's three extra norms, its
 // router's and experts' scales, and each layer's output scale.
@@ -39,10 +41,35 @@ constexpr TensorName kFfnPostNorm2{"blk.{layer}.post_ffw_norm_2.weight",
 constexpr std::string_view kRouterScale = "blk.{layer}.ffn_gate_inp.scale";
 constexpr std::string_view kExpertScale = "blk.{layer}.ffn_down_exps.scale";
 constexpr std::string_view kLayerOutputScale = "blk.{layer}.layer_output_scale.weight";
+// The smaller checkpoints' (E2B, E4B) per-layer inputs and KV-shared layers.
+constexpr std::string_view kPerLayerWidth = "embedding_length_per_layer_input";
+constexpr std::string_view kSharedKv = "attention.shared_kv_layers";
+constexpr std::string_view kPerLayerTable = "per_layer_token_embd.weight";
+constexpr std::string_view kPerLayerProjection = "per_layer_model_proj.weight";
+constexpr std::string_view kPerLayerProjectionNorm = "per_layer_proj_norm.weight";
+constexpr std::string_view kPerLayerGate = "blk.{layer}.inp_gate.weight";
+constexpr std::string_view kPerLayerOutProjection = "blk.{layer}.proj.weight";
+constexpr std::string_view kPerLayerPostNorm = "blk.{layer}.post_norm.weight";
 
 constexpr std::array kSlots = {
     SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
-    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    // E2B's and E4B's per-layer inputs, every layer's (llama.cpp's
+    // inp_per_layer).
+    SlotRule{
+        .slot = "ple_input", .site = Site::kSide, .kind = "side.per_layer", .gate = kPerLayerWidth},
+    // A layer of its own K and V, or past them (the last shared_kv_layers,
+    // llama.cpp's has_kv) one that reads its type's last such layer's.
+    SlotRule{.slot = "attention",
+             .site = Site::kLayer,
+             .kind = "attention.dense",
+             .count_key = kSharedKv,
+             .count_from_end = true},
+    SlotRule{.slot = "shared_attention",
+             .site = Site::kLayer,
+             .kind = "attention.dense",
+             .count_key = kSharedKv,
+             .count_above = true,
+             .count_from_end = true},
     // A checkpoint with experts has routed-expert layers, one without dense
     // ones.
     SlotRule{.slot = "moe", .site = Site::kLayer, .kind = "ffn.moe", .gate = kExperts},
@@ -51,6 +78,9 @@ constexpr std::array kSlots = {
              .kind = "ffn.glu",
              .gate = kExperts,
              .gate_absent = true},
+    // Its per-layer input's block, after the FFN's residual add.
+    SlotRule{
+        .slot = "ple", .site = Site::kLayer, .kind = "residual.per_layer", .gate = kPerLayerWidth},
     SlotRule{.slot = "output_scale", .site = Site::kLayer, .kind = "scale.learned"},
     SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
@@ -61,8 +91,14 @@ constexpr std::array kTensors = {
     TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
     TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q"},
     TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k"},
-    // The global layers have none: their V is K's.
+    // The larger checkpoints' global layers have none: their V is K's
+    // (kv_tie, by its absence); E2B's and E4B's have their own.
     TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .layer_types = "l"},
+    TensorRule{.pattern = names::kAttnV.gguf,
+               .slot = "attention",
+               .role = "v",
+               .optional = true,
+               .layer_types = "g"},
     TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
     TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
     TensorRule{.pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output"},
@@ -72,6 +108,41 @@ constexpr std::array kTensors = {
                .slot = "attention",
                .role = "rope_freqs",
                .layer_types = "g"},
+    // A KV-shared layer's queries; its own K and V products, which a
+    // converter keeps, are never read (llama.cpp's TENSOR_NOT_REQUIRED). The
+    // importer drops them first (kGemma4SharedKvGguf); spec::Synthesize on a
+    // whole source (spec_test's shared_kv_layers case) still meets them,
+    // hence the unbound rules below.
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "shared_attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "shared_attention", .role = "q"},
+    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "shared_attention", .role = "q_norm"},
+    TensorRule{.pattern = names::kAttnOutput.gguf, .slot = "shared_attention", .role = "output"},
+    TensorRule{
+        .pattern = names::kAttnPostNorm.gguf, .slot = "shared_attention", .role = "post_norm"},
+    TensorRule{.pattern = names::kRopeFreqs.gguf,
+               .slot = "shared_attention",
+               .role = "rope_freqs",
+               .layer_types = "g"},
+    TensorRule{.pattern = names::kAttnK.gguf,
+               .slot = "shared_attention",
+               .optional = true,
+               .unbound = true},
+    TensorRule{.pattern = names::kAttnV.gguf,
+               .slot = "shared_attention",
+               .optional = true,
+               .unbound = true},
+    TensorRule{.pattern = names::kAttnKNorm.gguf,
+               .slot = "shared_attention",
+               .optional = true,
+               .unbound = true},
+    // Per-layer inputs: the table, the embedding's projection and its norm;
+    // each layer's gate, projection and norm.
+    TensorRule{.pattern = kPerLayerTable, .slot = "ple_input", .role = "table"},
+    TensorRule{.pattern = kPerLayerProjection, .slot = "ple_input", .role = "projection"},
+    TensorRule{.pattern = kPerLayerProjectionNorm, .slot = "ple_input", .role = "projection_norm"},
+    TensorRule{.pattern = kPerLayerGate, .slot = "ple", .role = "gate"},
+    TensorRule{.pattern = kPerLayerOutProjection, .slot = "ple", .role = "projection"},
+    TensorRule{.pattern = kPerLayerPostNorm, .slot = "ple", .role = "post_norm"},
     // Routed-expert layers: the dense GLU beside the experts.
     TensorRule{.pattern = names::kFfnPreNorm.gguf, .slot = "moe", .role = "norm"},
     TensorRule{.pattern = names::kFfnGate.gguf, .slot = "moe", .role = "gate"},
@@ -110,35 +181,55 @@ constexpr std::array kTensors = {
 constexpr std::string_view kEps = "attention.layer_norm_rms_epsilon";
 constexpr std::string_view kFfn = "feed_forward_length";
 
-constexpr std::array kParams = {
+// A layer's attention, of its own K and V (`attention`) or a KV-shared
+// layer's (`shared_attention`: its queries over its type's last owning
+// layer's cache).
+template <bool kShared>
+constexpr auto GgufAttentionParams(std::string_view slot) {
+  constexpr std::size_t kCommonRules = 21;
+  std::array<ParamRule, kCommonRules + (kShared ? 1 : 4)> out{
+      Name(slot, "placement", "sandwich"),
+      FromKey(slot, "eps", kEps, kReal),
+      PerLayer(slot, "heads", "attention.head_count", kInt),
+      PerLayer(slot, "kv_heads", "attention.head_count_kv", kInt),
+      FromKey(slot, "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "key_dim", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey(slot, "value_dim", "attention.value_length_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "value_dim", "attention.value_length", kInt, Transform::kNone, "g"),
+      // Queries unscaled (llama.cpp's f_attention_scale), no attention softcap.
+      Real(slot, "scale", 1.0),
+      Real(slot, "softcap", 0.0),
+      FromKey(slot, "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
+      Int(slot, "window", 0, "g"),
+      Name(slot, "rotation", "neox"),
+      FromKey(slot, "rope_dims", "rope.dimension_count_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "rope_dims", "rope.dimension_count", kInt, Transform::kNone, "g"),
+      FromKey(slot, "rope_base", "rope.freq_base_swa", kReal, Transform::kNone, "l"),
+      FromKey(slot, "rope_base", "rope.freq_base", kReal, Transform::kNone, "g"),
+      Real(slot, "rope_scale", 1.0),
+      Flag(slot, "qk_norm", true),
+      Flag(slot, "rope_freqs", false, "l"),
+      Flag(slot, "rope_freqs", true, "g"),
+  };
+  if constexpr (kShared) {
+    // The last layer of its type before the KV-shared ones (llama.cpp's
+    // reuse of n_layer_kv_from_start's layers).
+    out[kCommonRules] = FromKey(slot, "kv_layer", kSharedKv, kInt, Transform::kLastOfTypeBefore);
+  } else {
+    out[kCommonRules] = Flag(slot, "v_norm", true);
+    out[kCommonRules + 1] = Flag(slot, "kv_tie", false, "l");
+    // A global layer's V is its K's where it has no V (26B-A4B, 31B; E2B and
+    // E4B have one).
+    out[kCommonRules + 2] = FromTensorAbsent(slot, "kv_tie", names::kAttnV.gguf, "g");
+    out[kCommonRules + 3] = Flag(slot, "kv_tie", false, "g");
+  }
+  return out;
+}
+
+constexpr std::array kBaseParams = {
     FromKey(kStageSlot, "context", "context_length", kInt),
     FromKey(kStreamSlot, "width", "embedding_length", kInt),
     FromKey("embedding", "scale", "embedding_length", kReal, Transform::kSqrt),
-    Name("attention", "placement", "sandwich"),
-    FromKey("attention", "eps", kEps, kReal),
-    PerLayer("attention", "heads", "attention.head_count", kInt),
-    PerLayer("attention", "kv_heads", "attention.head_count_kv", kInt),
-    FromKey("attention", "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "key_dim", "attention.key_length", kInt, Transform::kNone, "g"),
-    FromKey("attention", "value_dim", "attention.value_length_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, "g"),
-    // Queries unscaled (llama.cpp's f_attention_scale), no attention softcap.
-    Real("attention", "scale", 1.0),
-    Real("attention", "softcap", 0.0),
-    FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
-    Int("attention", "window", 0, "g"),
-    Name("attention", "rotation", "neox"),
-    FromKey("attention", "rope_dims", "rope.dimension_count_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, "g"),
-    FromKey("attention", "rope_base", "rope.freq_base_swa", kReal, Transform::kNone, "l"),
-    FromKey("attention", "rope_base", "rope.freq_base", kReal, Transform::kNone, "g"),
-    Real("attention", "rope_scale", 1.0),
-    Flag("attention", "qk_norm", true),
-    Flag("attention", "v_norm", true),
-    Flag("attention", "kv_tie", false, "l"),
-    Flag("attention", "kv_tie", true, "g"),
-    Flag("attention", "rope_freqs", false, "l"),
-    Flag("attention", "rope_freqs", true, "g"),
     Name("moe", "placement", "parallel"),
     FromKey("moe", "eps", kEps, kReal),
     Name("moe", "activation", "gelu_tanh"),
@@ -160,11 +251,28 @@ constexpr std::array kParams = {
     PerLayer("ffn", "hidden", kFfn, kInt),
     FromKey("final_norm", "eps", kEps, kReal),
     FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
-    // The components implement neither KV shared between layers nor
-    // per-layer input embeddings (Gemma 4's smaller checkpoints).
-    RequireInt("attention.shared_kv_layers", 0, true),
-    RequireInt("embedding_length_per_layer_input", 0, true),
 };
+
+// The per-layer inputs (E2B, E4B): llama.cpp's gemma4 build_inp_per_layer
+// (the table's rows scaled by sqrt(its width)) and project_per_layer_inputs
+// (the embedding's projection scaled by 1 / sqrt(width), the sum by
+// 1 / sqrt(2), its per_layer_input_scale).
+constexpr std::array kPerLayerParams = {
+    FromKey("ple_input", "row", kPerLayerWidth, kInt),
+    FromKey("ple_input", "layers", "block_count", kInt),
+    FromKey("ple_input", "eps", kEps, kReal),
+    FromKey("ple_input", "table_scale", kPerLayerWidth, kReal, Transform::kSqrt),
+    FromKey("ple_input", "projection_scale", "embedding_length", kReal, Transform::kRsqrt),
+    Real("ple_input", "input_scale", 0.70710678118654752),
+    FromKey("ple", "eps", kEps, kReal),
+    Name("ple", "input", "ple_input"),
+    FromKey("ple", "row", kPerLayerWidth, kInt),
+    FromKey("ple", "layers", "block_count", kInt),
+    Name("ple", "activation", "gelu_tanh"),
+};
+
+constexpr auto kParams = Concat(kBaseParams, GgufAttentionParams<false>("attention"),
+                                GgufAttentionParams<true>("shared_attention"), kPerLayerParams);
 
 // The serving policies: structural eligibility is shared across envelopes,
 // with `owner_padded_reads` disabled because padding narrower owners' caches
@@ -191,7 +299,39 @@ constexpr std::array kParams = {
 // its prompts alone, and each owner's own 3% (26B-A4B 0.955 of alone).
 // Outside the envelope each owner still steps alone (`owners_alone`), as M3
 // served.
+// E2B and E4B (gated by their per-layer inputs) take 512-row prompt chunks
+// at every context: F16's 8K prefill sweep (docs/experiments/
+// m35-f16-gemma4-e4b) measured 3,947 tok/s at 512, 3,690 at 1,024, 3,235 at
+// 2,048 and 2,383 at 4,096 rows (their D256 and D512 layers group four query
+// heads a KV head, which no grouped flash-attention tile takes yet, so their
+// attention decomposes and wider chunks cost more).
 constexpr std::array kPolicies = {
+    PolicyRule{.gate = kPolicyPerLayer,
+               .max_context = 4096,
+               .max_slots = 2,
+               .text = "max_decode_rows 16\n"
+                       "enable owner_solo_prompts\n"
+                       "disable owner_padded_reads\n",
+               .prefill_lookahead = 1,
+               .capture_ahead = false,
+               .prefill_chunk = 512},
+    PolicyRule{.gate = kPolicyPerLayer,
+               .max_context = 8192,
+               .max_slots = 4,
+               .text = "max_decode_rows 16\n"
+                       "enable owner_solo_prompts\n"
+                       "disable owner_padded_reads\n",
+               .prefill_lookahead = 1,
+               .capture_ahead = false,
+               .prefill_chunk = 512},
+    PolicyRule{.gate = kPolicyPerLayer,
+               .text = "max_decode_rows 16\n"
+                       "enable owner_solo_prompts\n"
+                       "disable owner_padded_reads\n",
+               .owners_alone = true,
+               .prefill_lookahead = 1,
+               .capture_ahead = false,
+               .prefill_chunk = 512},
     PolicyRule{.gate = kPolicyExperts,
                .max_context = 4096,
                .max_slots = 2,
@@ -264,6 +404,7 @@ constexpr std::array kPolicies = {
 // setting is ignored.
 constexpr auto kChatStops = std::to_array<std::string_view>({"<|channel>", "<|tool_call>"});
 constexpr std::array<std::uint32_t, 2> kVerifyHeads{256, 512};
+
 constexpr ServingRecipe kServing{.family = "Gemma",
                                  .name = "Gemma4",
                                  .bounded = true,
@@ -275,7 +416,8 @@ constexpr ServingRecipe kServing{.family = "Gemma",
                                  .chat_tools = false,
                                  .chat_stops = kChatStops};
 
-constexpr std::array kGates = {GateRule{.key = kPolicyExperts, .kind = "ffn.moe"}};
+constexpr std::array kGates = {GateRule{.key = kPolicyExperts, .kind = "ffn.moe"},
+                               GateRule{.key = kPolicyPerLayer, .kind = "side.per_layer"}};
 
 constexpr Mapping kMapping{
     .architecture = "gemma4",
@@ -307,6 +449,7 @@ constexpr std::array kGemma4LayerTypeCodes{
 // ModelOpt export's per-expert arrays and their tensor scales instead).
 constexpr std::array kGemma4NativeEdits{
     TensorEdit{.slot = "attention", .role = "rope_freqs", .optional = true},
+    TensorEdit{.slot = "shared_attention", .role = "rope_freqs", .optional = true},
     TensorEdit{.slot = "moe", .role = "gate_up_experts", .optional = true, .any_part = true},
     TensorEdit{.slot = "moe", .role = "down_experts", .optional = true, .any_part = true},
     TensorEdit{.slot = "embedding", .role = "table", .any_part = true},
@@ -322,6 +465,12 @@ constexpr std::array kGemma4NativeEdits{
     TensorEdit{.slot = "ffn", .role = "up", .any_part = true},
     TensorEdit{.slot = "ffn", .role = "down", .any_part = true},
     TensorEdit{.slot = "output", .role = "weight", .any_part = true},
+    TensorEdit{.slot = "shared_attention", .role = "q", .any_part = true},
+    TensorEdit{.slot = "shared_attention", .role = "output", .any_part = true},
+    TensorEdit{.slot = "ple_input", .role = "table", .any_part = true},
+    TensorEdit{.slot = "ple_input", .role = "projection", .any_part = true},
+    TensorEdit{.slot = "ple", .role = "gate", .any_part = true},
+    TensorEdit{.slot = "ple", .role = "projection", .any_part = true},
 };
 constexpr std::array kGemma4NativeExtras{
     TensorRule{.pattern = names::kFfnGateExps.gguf,
@@ -350,48 +499,75 @@ constexpr std::array kGemma4NativeExtras{
                .optional = true},
 };
 constexpr auto kGemma4NativeTensors = Overlay<kTensors, kGemma4NativeEdits, kGemma4NativeExtras>();
-constexpr std::array kGemma4NativeParams = {
+// A native checkpoint's attention (its rules as kParams' over a
+// transformers config, whose global layers state their own KV heads and head
+// size, or the sliding layers' where absent).
+template <bool kShared>
+constexpr auto NativeAttentionParams(std::string_view slot) {
+  constexpr std::size_t kCommonRules = 31;
+  std::array<ParamRule, kCommonRules + (kShared ? 1 : 5)> out{
+      Name(slot, "placement", "sandwich"),
+      FromKey(slot, "eps", kEps, kReal),
+      PerLayer(slot, "heads", "attention.head_count", kInt),
+      PerLayer(slot, "kv_heads", "attention.head_count_kv", kInt, "l"),
+      FromKey(slot, "kv_heads", "attention.head_count_kv_global", kInt, Transform::kNone, "g"),
+      PerLayer(slot, "kv_heads", "attention.head_count_kv", kInt, "g"),
+      FromKey(slot, "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "key_dim", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey(slot, "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "g"),
+      FromKey(slot, "value_dim", "attention.value_length_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "value_dim", "attention.value_length", kInt, Transform::kNone, "g"),
+      FromKey(slot, "value_dim", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey(slot, "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "g"),
+      Real(slot, "scale", 1.0),
+      Real(slot, "softcap", 0.0),
+      FromKey(slot, "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
+      Int(slot, "window", 0, "g"),
+      Name(slot, "rotation", "neox"),
+      FromKey(slot, "rope_dims", "rope.dimension_count_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "rope_dims", "attention.key_length_swa", kInt, Transform::kNone, "l"),
+      FromKey(slot, "rope_dims", "rope.dimension_count", kInt, Transform::kNone, "g"),
+      FromKey(slot, "rope_partial_factor", "rope.partial_rotary_factor", kReal, Transform::kNone,
+              "g", true),
+      FromKey(slot, "rope_dims", "attention.key_length", kInt, Transform::kNone, "g"),
+      FromKey(slot, "rope_base", "rope.freq_base_swa", kReal, Transform::kNone, "l"),
+      Real(slot, "rope_base", 10000.0, "l"),
+      FromKey(slot, "rope_base", "rope.freq_base", kReal, Transform::kNone, "g"),
+      Real(slot, "rope_base", 1000000.0, "g"),
+      Real(slot, "rope_scale", 1.0),
+      Flag(slot, "qk_norm", true),
+      Flag(slot, "rope_freqs", false, "l"),
+  };
+  if constexpr (kShared) {
+    out[kCommonRules] = FromKey(slot, "kv_layer", kSharedKv, kInt, Transform::kLastOfTypeBefore);
+  } else {
+    out[kCommonRules] = Flag(slot, "v_norm", true);
+    out[kCommonRules + 1] = Flag(slot, "kv_tie", false, "l");
+    // transformers' attention_k_eq_v (its global layers' alternative
+    // attention), or where a config does not state it, K for V where the
+    // layer has no V.
+    out[kCommonRules + 2] =
+        FromKey(slot, "kv_tie", "attention_k_eq_v", kBool, Transform::kNone, "g", true);
+    out[kCommonRules + 3] = FromTensorAbsent(slot, "kv_tie", names::kAttnV.gguf, "g");
+    out[kCommonRules + 4] = Flag(slot, "kv_tie", false, "g");
+  }
+  return out;
+}
+
+// The rotation factors' rules (both slots).
+constexpr std::array kGemma4NativeRopeFreqs = {
+    FromTensor("attention", "rope_freqs", names::kRopeFreqs.gguf, "g"),
+    Flag("attention", "rope_freqs", false, "g"),
+    FromTensor("shared_attention", "rope_freqs", names::kRopeFreqs.gguf, "g"),
+    Flag("shared_attention", "rope_freqs", false, "g"),
+};
+
+constexpr std::array kGemma4NativeBase = {
     FromKey(kStageSlot, "context", "context_length", kInt),
     Int(kStageSlot, "context", 131072),
     FromKey(kStreamSlot, "width", "embedding_length", kInt),
     FromKey("embedding", "scale", "embedding_length", kReal, Transform::kSqrt),
-    Name("attention", "placement", "sandwich"),
-    FromKey("attention", "eps", kEps, kReal),
-    PerLayer("attention", "heads", "attention.head_count", kInt),
-    PerLayer("attention", "kv_heads", "attention.head_count_kv", kInt, "l"),
-    FromKey("attention", "kv_heads", "attention.head_count_kv_global", kInt, Transform::kNone, "g"),
-    PerLayer("attention", "kv_heads", "attention.head_count_kv", kInt, "g"),
-    FromKey("attention", "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "key_dim", "attention.key_length", kInt, Transform::kNone, "g"),
-    FromKey("attention", "key_dim", "attention.key_length_swa", kInt, Transform::kNone, "g"),
-    FromKey("attention", "value_dim", "attention.value_length_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, "g"),
-    FromKey("attention", "value_dim", "attention.key_length", kInt, Transform::kNone, "g"),
-    FromKey("attention", "value_dim", "attention.key_length_swa", kInt, Transform::kNone, "g"),
-    Real("attention", "scale", 1.0),
-    Real("attention", "softcap", 0.0),
-    FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "l"),
-    Int("attention", "window", 0, "g"),
-    Name("attention", "rotation", "neox"),
-    FromKey("attention", "rope_dims", "rope.dimension_count_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "rope_dims", "attention.key_length_swa", kInt, Transform::kNone, "l"),
-    FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, "g"),
-    FromKey("attention", "rope_partial_factor", "rope.partial_rotary_factor", kReal,
-            Transform::kNone, "g", true),
-    FromKey("attention", "rope_dims", "attention.key_length", kInt, Transform::kNone, "g"),
-    FromKey("attention", "rope_base", "rope.freq_base_swa", kReal, Transform::kNone, "l"),
-    Real("attention", "rope_base", 10000.0, "l"),
-    FromKey("attention", "rope_base", "rope.freq_base", kReal, Transform::kNone, "g"),
-    Real("attention", "rope_base", 1000000.0, "g"),
-    Real("attention", "rope_scale", 1.0),
-    Flag("attention", "qk_norm", true),
-    Flag("attention", "v_norm", true),
-    Flag("attention", "kv_tie", false, "l"),
-    Flag("attention", "kv_tie", true, "g"),
-    Flag("attention", "rope_freqs", false, "l"),
-    FromTensor("attention", "rope_freqs", names::kRopeFreqs.gguf, "g"),
-    Flag("attention", "rope_freqs", false, "g"),
     Name("moe", "placement", "parallel"),
     FromKey("moe", "eps", kEps, kReal),
     Name("moe", "activation", "gelu_tanh"),
@@ -421,8 +597,6 @@ constexpr std::array kGemma4NativeParams = {
     PerLayer("ffn", "hidden", kFfn, kInt),
     FromKey("final_norm", "eps", kEps, kReal),
     FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
-    RequireInt("attention.shared_kv_layers", 0, true),
-    RequireInt("embedding_length_per_layer_input", 0, true),
     Require("hidden_activation", "gelu_pytorch_tanh", true),
     Require("hidden_act", "gelu_pytorch_tanh", true),
     Require("rope.full.type", "proportional", true),
@@ -431,15 +605,16 @@ constexpr std::array kGemma4NativeParams = {
     ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{
         .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
-    ParamRule{.key = "attention_k_eq_v", .type = kBool, .value = {.flag = true}, .optional = true},
-    ParamRule{
-        .key = "use_double_wide_mlp", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "use_bidirectional_attention",
               .type = kBool,
               .value = {.flag = false},
               .flag_text = "vision",
               .optional = true},
 };
+
+constexpr auto kGemma4NativeParams = Concat(
+    kGemma4NativeBase, NativeAttentionParams<false>("attention"),
+    NativeAttentionParams<true>("shared_attention"), kGemma4NativeRopeFreqs, kPerLayerParams);
 constexpr std::array kGemma4KeyAliases = {
     KeyAlias{"enable_moe_block", "enable_moe_block"},
     KeyAlias{"hidden_activation", "hidden_activation"},
@@ -498,7 +673,14 @@ constexpr auto kGemma4TensorAliases = Aliases(
     TensorAlias{"model.layers.{layer}.experts.{expert}.up_proj.weight", names::kFfnUpExps.gguf},
     TensorAlias{"model.layers.{layer}.experts.{expert}.down_proj.weight", names::kFfnDownExps.gguf},
     TensorAlias{"model.layers.{layer}.layer_scalar", kLayerOutputScale},
-    TensorAlias{"model.layers.{layer}.layer_scalar.weight", kLayerOutputScale});
+    TensorAlias{"model.layers.{layer}.layer_scalar.weight", kLayerOutputScale},
+    // Per-layer inputs (E2B, E4B).
+    TensorAlias{"model.embed_tokens_per_layer.weight", kPerLayerTable},
+    TensorAlias{"model.per_layer_model_projection.weight", kPerLayerProjection},
+    TensorAlias{"model.per_layer_projection_norm.weight", kPerLayerProjectionNorm},
+    TensorAlias{"model.layers.{layer}.per_layer_input_gate.weight", kPerLayerGate},
+    TensorAlias{"model.layers.{layer}.per_layer_projection.weight", kPerLayerOutProjection},
+    TensorAlias{"model.layers.{layer}.post_per_layer_input_norm.weight", kPerLayerPostNorm});
 constexpr std::array<std::string_view, 6> kGemma4IgnoredTensors{
     "model.layers.{layer}.mlp.experts.{expert}.gate_proj.input_scale",
     "model.layers.{layer}.mlp.experts.{expert}.up_proj.input_scale",
@@ -507,6 +689,20 @@ constexpr std::array<std::string_view, 6> kGemma4IgnoredTensors{
     "model.layers.{layer}.experts.{expert}.up_proj.input_scale",
     "model.layers.{layer}.experts.{expert}.down_proj.input_scale",
 };
+// A KV-shared layer's own K, V and K norm, which a converter keeps and no
+// component reads (llama.cpp's TENSOR_NOT_REQUIRED): not imported.
+constexpr std::array<std::string_view, 3> kGemma4SharedKvGguf{
+    "blk.{layer}.attn_k.weight", "blk.{layer}.attn_v.weight", "blk.{layer}.attn_k_norm.weight"};
+constexpr std::array<std::string_view, 9> kGemma4SharedKvNative{
+    "model.layers.{layer}.self_attn.k_proj.weight",
+    "model.layers.{layer}.self_attn.v_proj.weight",
+    "model.layers.{layer}.self_attn.k_norm.weight",
+    "model.layers.{layer}.self_attn.k_proj.weight_packed",
+    "model.layers.{layer}.self_attn.v_proj.weight_packed",
+    "model.layers.{layer}.self_attn.k_proj.weight_scale",
+    "model.layers.{layer}.self_attn.v_proj.weight_scale",
+    "model.layers.{layer}.self_attn.k_proj.weight_shape",
+    "model.layers.{layer}.self_attn.v_proj.weight_shape"};
 constexpr std::array<std::string_view, 7> kGemma4IgnoredPrefixes{
     "model.vision_tower.", "model.embed_vision.",    "model.audio_tower.", "model.embed_audio.",
     "vision_tower.",       "multi_modal_projector.", "audio_tower."};
@@ -536,6 +732,7 @@ constexpr std::array kGemma4NativeSemantic{std::string_view("rope_*"),
 // (`expert_intermediate_size`; its `num_experts` and `top_k_experts` are
 // read): a width given is not read, and refuses (D-125 as amended).
 constexpr std::array kGemma4NativeNulls{std::string_view("rope_scaling"),
+                                        std::string_view("num_global_key_value_heads"),
                                         std::string_view("rope_parameters"),
                                         std::string_view("final_logit_softcapping"),
                                         std::string_view("use_bidirectional_attention"),
@@ -545,7 +742,10 @@ constexpr std::array kGemma4NativeRequirements{
     ScalarRequirement{.key = "enable_moe_block",
                       .optional = true,
                       .boolean = true,
-                      .flag_of_positive = "expert_count"}};
+                      .flag_of_positive = "expert_count"},
+    // E2B's KV-shared layers' FFNs are twice as wide; each layer's width is
+    // its own tensors' (ffn.hidden from the gate's rows), either value read.
+    ScalarRequirement{.key = "use_double_wide_mlp", .optional = true, .boolean = true}};
 constexpr std::array<std::string_view, 4> kGemma4Containers{"gguf", "safetensors", "mlx", "exl3"};
 constexpr std::array<std::string_view, 1> kGemma4NativeSourceAliases{"gemma4_text"};
 constexpr auto kGemma4AllTensors = WithNewIdentities<kTensors, kGemma4NativeTensors>();
@@ -576,6 +776,8 @@ constexpr SourceDialect Gemma4NativeDialect(std::string_view architecture,
           .semantic = kGemma4NativeSemantic,
           .ignored_tensors = kGemma4IgnoredTensors,
           .null_semantics = kGemma4NativeNulls,
+          .trailing_ignored_tensors = kGemma4SharedKvNative,
+          .trailing_ignored_key = kSharedKv,
           .ignored_tensor_prefixes = kGemma4IgnoredPrefixes,
           .policies = kPolicies,
           .gates = kGates,
@@ -599,9 +801,11 @@ constexpr std::array<SourceDialect, 7> kGemma4Dialects = {
                   .tensors = kTensors,
                   .folds = {},
                   .auxiliary = kGgufAuxiliary,
+                  .trailing_ignored_tensors = kGemma4SharedKvGguf,
+                  .trailing_ignored_key = kSharedKv,
                   .policies = kPolicies,
                   .gates = kGates,
-                  .extended_components = false,
+                  .extended_components = true,
                   .explicit_source_semantics = true},
     Gemma4NativeDialect("gemma4_text", "safetensors"),
     Gemma4NativeDialect("gemma4_text", "mlx"),

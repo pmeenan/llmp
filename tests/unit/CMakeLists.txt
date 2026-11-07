@@ -1474,6 +1474,17 @@ if(LLMP_CUDA)
                                                  llmp_reference_kernels llmp_ggml_kernels
                                                  llmp_cuda_device_memory llmp_json)
   llmp_gpu_gtest(glm_mla_gpu_test MODELS)
+
+  # GGML's soft_max on the device: a masked row wider than shared memory
+  # (Gemma 4 E4B's decomposed long-context attention), against a
+  # double-precision reference (F16e).
+  add_executable(soft_max_gpu_test soft_max_gpu_test.cc)
+  target_include_directories(soft_max_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(soft_max_gpu_test PRIVATE llmp_components llmp_planner
+                                                  llmp_reference_kernels llmp_ggml_kernels
+                                                  llmp_cuda_device_memory llmp_json)
+  llmp_gpu_gtest(soft_max_gpu_test)
 endif()
 
 # Typed spatial component fragments use the common planner and CPU reference;
@@ -1911,6 +1922,12 @@ add_executable(glm_models_test glm_models_test.cc)
 target_link_libraries(glm_models_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact
                                               llmp_runtime llmp_json llmp_chat)
 llmp_gtest(glm_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models")
+
+# Gemma 4 E2B's and E4B's archived checkpoints normalized (F16; models).
+add_executable(gemma4_small_models_test gemma4_small_models_test.cc)
+target_link_libraries(gemma4_small_models_test PRIVATE llmp_import llmp_components llmp_model
+                                                       llmp_artifact llmp_runtime llmp_json)
+llmp_gtest(gemma4_small_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models")
 
 add_executable(import_mlx_normalize_test import_mlx_normalize_test.cc)
 target_link_libraries(import_mlx_normalize_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact llmp_runtime llmp_json)

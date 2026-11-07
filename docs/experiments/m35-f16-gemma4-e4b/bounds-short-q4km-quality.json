@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F16 Q4_K_M quality gate (prereg-q4km-quality.json): llama.cpp's five geometries against the transformers BF16 truth, max + spread: 0.7806/161/12.235%, 0.7683/149/8.793%, 0.7847/157/8.752%, 0.7779/155/10.604%, 0.7763/167/8.457%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 185,
+  "max_abs_ppl_delta_pct": 16.0126,
+  "max_mean_abs_nll_diff": 0.801
+ }
+}

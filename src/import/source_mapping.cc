@@ -416,6 +416,15 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       return Invalid();
   for (const auto prefix : m.ignored_tensor_prefixes)
     if (!spec::IsSourceKey(prefix)) return Invalid();
+  // Patterns of a layer, with a count key, at most a rule table's worth.
+  if (m.trailing_ignored_tensors.size() > nd::kRuleLimit ||
+      (m.trailing_ignored_tensors.empty() != m.trailing_ignored_key.empty()) ||
+      (!m.trailing_ignored_key.empty() &&
+       !spec::IsSourceKey(spec::CanonicalKey(m, m.trailing_ignored_key))))
+    return Invalid();
+  for (const auto pattern : m.trailing_ignored_tensors)
+    if (!nd::Pattern(pattern) || pattern.find(spec::kLayerField) == std::string_view::npos)
+      return Invalid();
   const bool drafter = m.role == spec::StageRole::kDrafter;
   if ((m.role != spec::StageRole::kTarget && !drafter) ||
       (drafter ? m.stage.empty() || !IsName(m.stage) || m.stage == "target" || m.reads.size() > 8
@@ -423,7 +432,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return Invalid();
   if (m.slots.empty() || m.slots.size() > (table.extended_components ? 16U : 8U) ||
       m.tensors.size() > nd::kRuleLimit || m.params.size() > 512 || m.folds.size() > 16 ||
-      m.policies.size() > 8 || m.pipeline == spec::PipelineKind::kImage ||
+      m.policies.size() > 16 || m.pipeline == spec::PipelineKind::kImage ||
       (!table.extended_components && !m.layer_type_key.empty()) ||
       !spec::IsSourceKey(spec::CanonicalKey(m, m.layer_count_key)) ||
       (!m.source_layers_key.empty() &&
@@ -487,6 +496,11 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       if (slot.slot == a.slot) left = &slot;
       if (slot.slot == b.slot) right = &slot;
     }
+    // One slot's rules at disjoint layer types (spec::ValidateMapping's rule).
+    if (left != nullptr && left == right && a.pattern.contains(spec::kLayerField) &&
+        !a.layer_types.empty() && !b.layer_types.empty() &&
+        std::ranges::none_of(a.layer_types, [&](char c) { return b.layer_types.contains(c); }))
+      return true;
     return left && right &&
            ((left->site == spec::Site::kLayer && right->site == spec::Site::kLayer &&
              !left->layer_types.empty() && !right->layer_types.empty() &&
@@ -495,7 +509,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
             (!left->gate.empty() && left->gate == right->gate &&
              left->gate_absent != right->gate_absent) ||
             (!left->count_key.empty() && left->count_key == right->count_key &&
-             left->count_above != right->count_above));
+             left->count_above != right->count_above &&
+             left->count_from_end == right->count_from_end));
   };
   const auto is_target = [&](std::size_t k) { return k < m.tensors.size() && m.tensors[k].target; };
   std::array<char, spec::kMaxText> buf_i{}, buf_j{};
@@ -504,6 +519,21 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       if (is_target(i) == is_target(j) && Overlap(spelling(i, buf_i), spelling(j, buf_j)) &&
           !(i < m.tensors.size() && exclusive(m.tensors[i], m.tensors[j])))
         return Invalid();
+  // A trailing ignored pattern drops its tensors at the stage's last N
+  // layers whatever rule names them, so no rule a slot binds there may name
+  // them: a rule overlapping one is at a slot the same key counts from the
+  // end, either before those layers (count_above false) or at them and
+  // unbound (its tensor read by nothing). An optional or presence-derived
+  // rule would otherwise read a dropped tensor as absent.
+  for (const auto pattern : m.trailing_ignored_tensors)
+    for (const auto& r : m.tensors) {
+      if (r.target || !Overlap(r.pattern, pattern)) continue;
+      const auto slot = std::ranges::find(m.slots, r.slot, &spec::SlotRule::slot);
+      if (slot == m.slots.end() || !slot->count_from_end || slot->count_key.empty() ||
+          spec::CanonicalKey(m, slot->count_key) != spec::CanonicalKey(m, m.trailing_ignored_key) ||
+          (slot->count_above && !r.unbound))
+        return Invalid();
+    }
   for (std::size_t i = 0; i < table.key_aliases.size(); ++i) {
     const auto& a = table.key_aliases[i];
     if (!spec::IsSourceKey(a.source) || !nd::KeyTypes(m, a.canonical, true) ||

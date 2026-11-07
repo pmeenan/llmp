@@ -185,6 +185,7 @@ are recorded separately as they complete.
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
+| [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | Imported and gated, not approved (M3.5 slice F16e): per-layer inputs and KV-shared layers; approval waits for X3's launch-ordering fix and a re-gate | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
 | [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
@@ -1504,6 +1505,55 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   nats), so greedy speculative and plain replies part
   ([VQ](experiments/m35-vq-verify-equivalence/README.md)).
 
+## Gemma 4 E4B and E2B
+
+- **Architecture:** the `gemma4` mapping (`spec/mappings/gemma4.cc`) with two
+  generic additions (slice F16e,
+  [report](experiments/m35-f16-gemma4-e4b/README.md)):
+  - per-layer inputs: the `side.per_layer` side input (its table paged by rows
+    through `engine/ple_rows.h`) and each layer's `residual.per_layer` block;
+  - KV-shared layers: `attention.dense` with `kv_layer`, the state contract's
+    `shared_in_stage`; the last `num_kv_shared_layers` layers read their
+    type's last owning layer's K and V.
+- **Checkpoints and gates** (short phase; Q8_0 also depth):
+  | Source | Artifact | Gate |
+  | --- | --- | --- |
+  | `unsloth/gemma-4-E4B-it-GGUF@bfc15c38` Q8_0 | `b1d9b230…` (666 tensors; gated first on `724d98e3…`, 720) | vs llama.cpp, five geometries: 10 of 10 pass; reproduced on `b1d9b230…` |
+  | same, BF16 | `f8ea4fc9…` | vs llama.cpp 0.040; vs transformers F32 0.027 |
+  | same, Q4_K_M | `36c97e34…` | agreement fails (0.280 > 0.22); quality vs transformers BF16 passes (0.7998 ≤ 0.801) |
+  | `unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4f` UD-Q4_K_XL | `248bf443…` | vs llama.cpp 0.125 |
+  | `google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d` | `683d6200…` | vs llama.cpp 0.079 |
+  | `google/gemma-4-E4B-it@ee0ef602` BF16 safetensors | `79665e8b…` | vs transformers 0.094 (BF16) / 0.029 (F32), after F16's RoPE-fusion fix |
+  | `unsloth/gemma-4-E2B-it-GGUF@0314792d` Q8_0 | `69a38355…` (shared K/V not imported) | **fails** its own pre-registered PPL bound (+4.0–5.8% against 3.911%) with flash attention on; passes with it off (+3.8%); mean and hard pass; not approved |
+- **Not running:** qat UD-Q2_K_XL (paged TQ2_0 per-layer table; F16a) and
+  the w4a16 compressed-tensors exports (publication of `weight_shape`
+  receipts; F16b). The other archived E2B and E4B formats normalize
+  (`Gemma4SmallModelsTest`) but are not gated.
+- The other four E4B formats were gated on their 720-tensor imports; their
+  666-tensor inventories (shared K/V not imported) are pinned but not
+  re-gated.
+- **Approvals: none.** The E4B gates ran before X3 found a launch-ordering
+  race at the KV-shared layers, which runs on the default decode and prefill
+  path too; approval waits for X3's fix and a re-gate. The policy for
+  per-layer-input targets takes 512-row prompt chunks.
+- **Decoding:** greedy and seeded sampling. History-copy speculation is off by
+  default for any target with per-layer inputs or KV-shared layers (E2B and
+  E4B): their multi-row verify is not qualified. E4B's history-copy verify
+  parted from single-row decode at 4.3–5.2 nats: a launch-ordering race at
+  KV-shared layers (X3, fixing it). Its fix must re-run these gates before
+  any approval.
+- **Speed:** measured on E4B Q8_0 only, against llama-server on the GB10, without
+  speculation:
+  - 8K prefill −4%;
+  - C1/C2/C4 decode +11/+2/**−9.98%** (C4 is at the D-085 line);
+  - **32K prefill −29%, decode −50%** (32K decode was measured with history
+    speculation, then still on). E4B's attention groups four query heads a KV
+    head, which no grouped flash-attention tile takes, so it decomposes (open
+    gap K2).
+  - No speed evidence for the other approved formats or for E2B.
+- **Not covered:** the E4B assistant, the image and audio towers (P4), and
+  media prompts with per-layer inputs (refused).
+
 ## Llama 3.2 1B Instruct
 
 - **Architecture:** `llama` (`spec/mappings/dense.*`, shared pre-norm dense
@@ -1974,8 +2024,8 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   BF16-vs-F32 spread on every 30 s window of four clips and their concatenation (rel RMS 0.0019–0.0053 against bounds
   0.0079–0.033), the host's WAV decode and log-mel features of 16 kHz clips included; audio at
   other rates goes through the resampler, whose tower-row gate is separate and provisional (v2,
-  [report](experiments/m35-p4-audio/README.md)). **Not served:** E4B's text decoder is refused
-  (per-layer embeddings, KV-shared layers; slice F16); audio in chat and
+  [report](experiments/m35-p4-audio/README.md)). **Not served:** E4B's text decoder runs and is
+  gated but not approved (slice F16e, [below](#gemma-4-e4b-and-e2b)); audio in chat and
   `/v1/audio/transcriptions` follow in P4b.
 - **Status of the others (`not implemented; C8 open`):** no other encoder or embedding component,
   mapping or runner exists besides the vision towers (P3a) and E4B's audio tower. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE

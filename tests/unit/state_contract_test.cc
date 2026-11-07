@@ -1491,3 +1491,72 @@ TEST(StateContractTest, MeasureMutableVsWholePageCheckpointBytesOnQwen38AndDeepS
 }
 
 }  // namespace
+
+// KV-shared layers (Gemma 4 E2B/E4B): a later layer's tensors name an
+// earlier layer's of the same name and geometry; they hold no bytes, the
+// layout keeps them beside the owner's item, and a layout with them has
+// another ID.
+TEST(StateContractTest, SharedTensorsNameAnEarlierOwnerAndHoldNoBytes) {
+  const auto kv = [](std::string name, std::uint32_t window) {
+    return md::StateTensorContract{
+        .name = std::move(name),
+        .kind = window ? StateKind::kRing : StateKind::kKv,
+        .cell_bytes = 1024,
+        .cells = window ? md::CellRule::kRing : md::CellRule::kPerPosition,
+        .window = window};
+  };
+  const auto shared = [&](std::string name, std::uint32_t window, std::uint32_t from) {
+    auto t = kv(std::move(name), window);
+    t.shared_in_stage = true;
+    t.shared_layer = from;
+    return t;
+  };
+  const Layers owners = {{0, {.tensors = {kv("k", 512), kv("v", 512)}}},
+                         {1, {.tensors = {kv("k", 0), kv("v", 0)}}}};
+  Layers layers = owners;
+  layers.push_back({2, {.tensors = {shared("k", 512, 0), shared("v", 512, 0)}}});
+  layers.push_back({3, {.tensors = {shared("k", 0, 1), shared("v", 0, 1)}}});
+  const auto alone = md::Layout(owners, 4096, 64);
+  const auto layout = md::Layout(layers, 4096, 64);
+  ASSERT_TRUE(alone.has_value()) << alone.error();
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  EXPECT_EQ(layout->items.size(), 4U);
+  EXPECT_EQ(layout->bytes, alone->bytes);  // no bytes of their own
+  ASSERT_EQ(layout->shared.size(), 4U);
+  for (const auto& sh : layout->shared) {
+    const auto& owner = layout->items.at(sh.item);
+    EXPECT_EQ(owner.layer, sh.contract.shared_layer);
+    EXPECT_EQ(owner.contract.name, sh.contract.name);
+    EXPECT_EQ(owner.layer, sh.layer == 2 ? 0U : 1U);
+  }
+  // Used ranges and chunk writes are the owners' alone.
+  const auto used = md::UsedThrough(*layout, 1000);
+  const auto used_alone = md::UsedThrough(*alone, 1000);
+  ASSERT_TRUE(used.has_value() && used_alone.has_value());
+  EXPECT_EQ(used->size(), used_alone->size());
+  // Another ID than the same owners' without readers.
+  llmp::base::Sha256Digest spec{};
+  EXPECT_NE(md::KeptLayoutId(spec, std::vector{*layout}),
+            md::KeptLayoutId(spec, std::vector{*alone}));
+  // No bank spans a shared tensor.
+  const std::array slice{md::StateSlice{.layer = 2, .tensor = 0, .first = 0, .cells = 1}};
+  EXPECT_FALSE(md::ContiguousStateSpan(*layout, slice).has_value());
+  // Refused: an owner after the reader, itself, of another geometry or name,
+  // a reader that is also borrowed.
+  const auto refused = [&](md::StateTensorContract t) {
+    Layers bad = owners;
+    bad.push_back({2, {.tensors = {std::move(t)}}});
+    return !md::Layout(bad, 4096, 64).has_value();
+  };
+  EXPECT_TRUE(refused(shared("k", 512, 2)));
+  EXPECT_TRUE(refused(shared("k", 512, 5)));
+  EXPECT_TRUE(refused(shared("k", 0, 0)));    // layer 0's k is a ring
+  EXPECT_TRUE(refused(shared("q", 512, 0)));  // layer 0 has no q
+  auto wide = shared("k", 512, 0);
+  wide.cell_bytes = 2048;
+  EXPECT_TRUE(refused(wide));
+  auto both = shared("k", 512, 0);
+  both.borrowed_from_target = true;
+  EXPECT_TRUE(refused(both));
+  EXPECT_FALSE(refused(shared("k", 512, 0)));
+}

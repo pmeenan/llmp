@@ -50,6 +50,9 @@ struct NormalizationCost {
   std::uint32_t layer_base = 0;
   // The trailing layers the stage does not hold (spec::Mapping::trailing_layers_key).
   std::uint32_t trailing = 0;
+  // The stage's last layers whose trailing_ignored_tensors are not imported
+  // (spec::Mapping::trailing_ignored_key).
+  std::uint32_t ignored_tail = 0;
 };
 
 // A selected draft head's token list (`llmp import --draft-head`): one

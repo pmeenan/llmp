@@ -1,0 +1,9 @@
+{
+  "format": "llmp-f16-qgate-prereg/1",
+  "name": "Gemma 4 E2B Q8_0 GGUF teacher-forced logits, native vs llama.cpp v0.6.0 (addendum to prereg.json, review S1)",
+  "written": "2026-11-07, after an earlier native E2B dump (job f16-gate2) was compared with E4B's bounds, and before E2B's own reference spread is measured and the governing native run",
+  "checkpoint": "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q8_0.gguf (sha256 605d3c2647d7c58c1e4b5375ccb5702acf94c2611b4c8d4877812f8fdd32d053)",
+  "phase": "short (1,024 IDs, 1,023 targets): prompts-short.json, the E4B GGUF tokenizer's IDs (the E2B GGUF holds the same 262,144-token vocabulary)",
+  "rule": "prereg.json's derivation, applied to E2B's own llama.cpp spread: the five geometries (512, 8, 64 and 2,048 rows with flash attention on, 512 off) on the E2B file, the 20 ordered pairs; max_hard_mismatches = max(1, 3 x worst hard); max_mean_abs_nll_diff = worst mean +25% rounded up to 3 decimals; near_tie 0.5; max_abs_ppl_delta_pct = max(2, 2 x worst |PPL change|). bounds-short-e2b.json is written by gate.sh boundsquant E2B_Q8_0 e2b before the governing native run and never edited; the job prints its SHA-256 first. Native (512-row chunks) passes if within the bounds against all five geometries.",
+  "qat_addendum": "The QAT UD-Q4_K_XL and google q4_0 gates (job f16-gate2) used bounds-short.json (E4B Q8_0's spread) against llama.cpp on each file at the 512-row geometry; this records that, as run, and adds no new bound."
+}

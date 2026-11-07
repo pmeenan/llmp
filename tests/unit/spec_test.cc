@@ -831,8 +831,13 @@ TEST(MappingTest, InvalidMappingsAreRefused) {
   // Rules for one role and part split the layer types; none may bind a
   // layer type twice (no types: every type).
   const Mapping& g4 = mappings::Gemma4Mapping();
+  // Its V bound at the local layers only (without the mapping's optional
+  // global-layer V rule), then the rule under test.
   const auto with_g4_tensor = [&](TensorRule rule) {
-    std::vector<TensorRule> rules(g4.tensors.begin(), g4.tensors.end());
+    std::vector<TensorRule> rules;
+    for (const TensorRule& t : g4.tensors) {
+      if (t.slot != "attention" || t.role != "v" || t.layer_types != "g") rules.push_back(t);
+    }
     rules.push_back(rule);
     Mapping m = g4;
     m.tensors = rules;
@@ -1232,12 +1237,21 @@ TEST(MappingTest, Gemma4MappingRefusesWhatItDoesNotCover) {
     EXPECT_FALSE(Synthesize(m, test_support::Gemma4Source(26), v));
   }
   {
-    // A V weight in a global layer (its V is K's).
+    // A V weight in a global layer: its own V (E2B's and E4B's), not K's.
     Source s = test_support::Gemma4Source(31);
     SourceTensor v = *std::ranges::find(s.tensors, "blk.0.attn_v.weight", &SourceTensor::name);
     v.name = "blk.5.attn_v.weight";
     s.tensors.push_back(v);
-    EXPECT_FALSE(Synthesize(m, s, values31));
+    const auto own = Synthesize(m, s, values31);
+    ASSERT_TRUE(own.has_value()) << own.error();
+    const auto& attention = own->stages[0].layers[5].components[0];
+    EXPECT_TRUE(std::ranges::contains(attention.weights, "v", &WeightBinding::role));
+    const auto tie = std::ranges::find(attention.params, "kv_tie", &Param::name);
+    ASSERT_NE(tie, attention.params.end());
+    EXPECT_EQ(tie->value, ParamValue(false));
+    // The others' V is still K's.
+    const auto& other = own->stages[0].layers[11].components[0];
+    EXPECT_EQ(std::ranges::find(other.params, "kv_tie", &Param::name)->value, ParamValue(true));
   }
   {
     // The routed tensors of a checkpoint without experts.
@@ -1252,9 +1266,25 @@ TEST(MappingTest, Gemma4MappingRefusesWhatItDoesNotCover) {
     EXPECT_FALSE(Synthesize(m, test_support::Gemma4Source(26), v));
   }
   {
-    // Shared KV layers, which the components do not implement.
+    // KV-shared layers: the last four read their type's last owning
+    // layer's K and V (59, global: 53's; 56 to 58: 55's).
     auto v = values31;
     v.push_back({.key = "gemma4.attention.shared_kv_layers", .value = std::int64_t{4}});
+    const auto shared = Synthesize(m, test_support::Gemma4Source(31), v);
+    ASSERT_TRUE(shared.has_value()) << shared.error();
+    const auto& layers = shared->stages[0].layers;
+    for (std::uint32_t l = 0; l < layers.size(); ++l) {
+      const auto& attention = layers[l].components[0];
+      const auto kv = std::ranges::find(attention.params, "kv_layer", &Param::name);
+      if (l < 56) {
+        EXPECT_EQ(kv, attention.params.end()) << l;
+      } else {
+        ASSERT_NE(kv, attention.params.end()) << l;
+        EXPECT_EQ(kv->value, ParamValue(std::int64_t{l == 59 ? 53 : 55})) << l;
+      }
+    }
+    // A count that leaves no owning layer of a type is refused.
+    v.back().value = std::int64_t{56};
     EXPECT_FALSE(Synthesize(m, test_support::Gemma4Source(31), v));
   }
   // A drafter's mapping does not synthesize alone.

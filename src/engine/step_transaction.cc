@@ -781,7 +781,9 @@ std::expected<void, StepRefusal> StepTransaction::PlanRows(Frame& frame) {
       // left in flight, the ring and its landing serve again.
       if (!ModelRunner::SettleRowReads(*table))
         return Refused("row-table reads have unproven completion", false);
-      auto plan = PlanPleRows(table->table, ids, PleLandingBound(table->capacity), table->capacity);
+      auto plan =
+          PlanPleRows(table->table, ids, PleLandingBound(table->capacity, table->table.row_bytes),
+                      table->capacity);
       if (!plan) return Refused(plan.error());
       // One side-row input is staged from its first part's remap. Every
       // other part must agree in lookup order, not just in its unique IDs.
@@ -2138,9 +2140,11 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
     if (ids.empty() || !ModelRunner::SettleRowReads(*table)) {
       continue;
     }
-    auto plan = PlanPleRows(table->table, ids, PleLandingBound(table->capacity), table->capacity);
+    auto plan =
+        PlanPleRows(table->table, ids, PleLandingBound(table->capacity, table->table.row_bytes),
+                    table->capacity);
     if (!plan || plan->reads.empty() || table->prefetch_landing == nullptr ||
-        plan->landing_bytes > PleLandingBound(table->capacity)) {
+        plan->landing_bytes > PleLandingBound(table->capacity, table->table.row_bytes)) {
       continue;
     }
     if (table->prefetch_ahead.active() || table->prefetch_ready || table->read_ahead.active()) {

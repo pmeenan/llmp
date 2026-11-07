@@ -461,6 +461,20 @@ constexpr ParamRule FromTensor(std::string_view slot, std::string_view param,
           .optional = true};
 }
 
+// A boolean parameter set true when `tensor` is absent from the source (a
+// layer's V tied to its K where it has no V of its own: Gemma 4's global
+// layers); absent when the tensor is present.
+constexpr ParamRule FromTensorAbsent(std::string_view slot, std::string_view param,
+                                     std::string_view tensor, std::string_view layer_types = {}) {
+  return {.slot = slot,
+          .param = param,
+          .layer_types = layer_types,
+          .tensor = tensor,
+          .type = ValueType::kBool,
+          .value = {.flag = true},
+          .optional = true};
+}
+
 // An integer parameter read from dimension `axis` of `tensor` in the source;
 // absent when the tensor is absent.
 constexpr ParamRule FromTensorDim(std::string_view slot, std::string_view param,

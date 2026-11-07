@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <memory>
 #include <optional>
@@ -681,6 +682,22 @@ TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAtTheirMeasuredHea
     ASSERT_FALSE(refused);
     EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
   }
+  // Gemma 4 E2B and E4B (per-layer inputs, KV-shared layers; E2B's heads
+  // group 8, E4B's 4): no qualified multi-row verify (E4B's parted from
+  // decode, docs/experiments/m35-f16-gemma4-e4b): off by default, refused
+  // when asked.
+  auto facts = Facts("gemma4");
+  facts.container = "gguf";
+  facts.attention_head_dims = {256, 512};
+  facts.unqualified_verify_components = true;
+  const auto small = ResolveSettings(Model("gemma"), facts, nullptr, false);
+  ASSERT_TRUE(small) << small.error();
+  EXPECT_EQ(small->history_rows.value, 0U);
+  auto asked = Model("gemma");
+  asked.overrides["history_rows"] = std::int64_t{7};
+  const auto refused = ResolveSettings(asked, facts, nullptr, false);
+  ASSERT_FALSE(refused);
+  EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
 }
 
 // An unqualified verify (Gemma 2's, which no quality gate has measured;
@@ -1711,6 +1728,157 @@ TEST(ModelSettings, DraftVocabularyUsesTheActualHeadRows) {
   EXPECT_EQ(capped->draft_vocab.value, 100000U);
   entry.overrides["draft_vocab"] = std::int64_t{100000};
   EXPECT_TRUE(ResolveSettings(entry, facts, nullptr, false));
+}
+
+// unqualified_verify_components as ArtifactFactsOf derives it from a stored
+// v1 spec (review R2-S2): a layer reading an earlier layer's K and V
+// (attention.dense kv_layer) or a per-layer side input (side.per_layer)
+// sets it, and the same stage without either does not.
+TEST(ModelSettings, ArtifactFactsMarkKvSharedAndPerLayerSpecsUnqualifiedForVerify) {
+  namespace sp = llmp::spec;
+  namespace fm = llmp::format;
+  const std::filesystem::path scratch =
+      std::filesystem::path(testing::TempDir()) / "model-settings-verify-components";
+  std::error_code error;
+  std::filesystem::remove_all(scratch, error);
+  std::filesystem::create_directories(scratch, error);
+  constexpr std::uint64_t kWidth = 32, kVocab = 64, kRow = 8;
+  const auto dense = [](std::uint64_t k, std::uint64_t n) {
+    return fm::TensorFormat{.encoding = fm::Encoding::kF32,
+                            .layout = fm::Layout::kDense,
+                            .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
+  };
+  const auto vector = [](std::uint64_t n) {
+    return fm::TensorFormat{.encoding = fm::Encoding::kF32,
+                            .layout = fm::Layout::kDense,
+                            .shape = {.ne = {n, 1, 1, 1}, .rank = 1}};
+  };
+  // A component's parameters by name and weights by role, as a stored spec
+  // holds them.
+  const auto sorted = [](sp::ComponentRef& c) {
+    std::ranges::sort(c.params, {}, &sp::Param::name);
+    std::ranges::sort(c.weights, {}, &sp::WeightBinding::role);
+  };
+  enum class Shape { kPlain, kKvShared, kPerLayer };
+  const auto facts_of = [&](Shape shape) {
+    sp::Stage s{.name = "target", .role = sp::StageRole::kTarget, .artifact = 0, .context = 4096};
+    s.stream.width = kWidth;
+    s.embedding = sp::ComponentRef{.kind = "embedding.token",
+                                   .version = 1,
+                                   .params = {{"scale", 1.0}},
+                                   .weights = {{.role = "table", .tensor = "token_embd.weight"}}};
+    std::vector<llmp::test::V1Resource> resources{{.name = "token_embd.weight",
+                                                   .aliases = {"output.weight"},
+                                                   .format = dense(kWidth, kVocab),
+                                                   .rows = true}};
+    const auto weight = [&](sp::ComponentRef& c, std::string role, std::string tensor,
+                            fm::TensorFormat f, bool rows = false) {
+      c.weights.push_back({.role = std::move(role), .tensor = tensor});
+      resources.push_back({.name = std::move(tensor), .format = f, .rows = rows});
+    };
+    const std::uint32_t layers = shape == Shape::kPlain ? 1 : 2;
+    for (std::uint32_t l = 0; l < layers; ++l) {
+      sp::Layer layer;
+      const std::string blk = std::format("blk.{}.", l);
+      if (shape == Shape::kKvShared) {
+        sp::ComponentRef a{.kind = "attention.dense",
+                           .version = 1,
+                           .params = {{"eps", 1e-6},
+                                      {"heads", std::int64_t{4}},
+                                      {"key_dim", std::int64_t{32}},
+                                      {"kv_heads", std::int64_t{2}},
+                                      {"placement", std::string("sandwich")},
+                                      {"qk_norm", true},
+                                      {"rope_base", 1e6},
+                                      {"rope_dims", std::int64_t{32}},
+                                      {"rope_freqs", false},
+                                      {"rope_scale", 1.0},
+                                      {"rotation", std::string("neox")},
+                                      {"scale", 1.0},
+                                      {"value_dim", std::int64_t{32}},
+                                      {"window", std::int64_t{0}}}};
+        if (l == 0) {
+          a.params.push_back({"kv_tie", false});
+          a.params.push_back({"v_norm", true});
+        } else {
+          a.params.push_back({"kv_layer", std::int64_t{0}});
+        }
+        weight(a, "norm", blk + "attn_norm.weight", vector(kWidth));
+        weight(a, "output", blk + "attn_output.weight", dense(128, kWidth));
+        weight(a, "post_norm", blk + "post_attention_norm.weight", vector(kWidth));
+        weight(a, "q", blk + "attn_q.weight", dense(kWidth, 128));
+        weight(a, "q_norm", blk + "attn_q_norm.weight", vector(32));
+        if (l == 0) {
+          weight(a, "k", blk + "attn_k.weight", dense(kWidth, 64));
+          weight(a, "k_norm", blk + "attn_k_norm.weight", vector(32));
+          weight(a, "v", blk + "attn_v.weight", dense(kWidth, 64));
+        }
+        sorted(a);
+        layer.components.push_back(std::move(a));
+      } else {
+        sp::ComponentRef n{.kind = "norm.rms", .version = 1, .params = {{"eps", 0.00001}}};
+        weight(n, "weight", blk + "attn_norm.weight", vector(kWidth));
+        layer.components.push_back(std::move(n));
+      }
+      if (shape == Shape::kPerLayer) {
+        sp::ComponentRef r{.kind = "residual.per_layer",
+                           .version = 1,
+                           .params = {{"activation", std::string("gelu_tanh")},
+                                      {"eps", 1e-6},
+                                      {"input", std::string("ple_input")},
+                                      {"layers", static_cast<std::int64_t>(layers)},
+                                      {"row", std::int64_t{kRow}}}};
+        weight(r, "gate", blk + "inp_gate.weight", dense(kWidth, kRow));
+        weight(r, "post_norm", blk + "post_norm.weight", vector(kWidth));
+        weight(r, "projection", blk + "proj.weight", dense(kRow, kWidth));
+        sorted(r);
+        layer.components.push_back(std::move(r));
+      }
+      s.layers.push_back(std::move(layer));
+    }
+    if (shape == Shape::kPerLayer) {
+      sp::SideInput side{.name = "ple_input",
+                         .source = {.kind = "side.per_layer",
+                                    .version = 1,
+                                    .params = {{"eps", 1e-6},
+                                               {"input_scale", 0.5},
+                                               {"layers", static_cast<std::int64_t>(layers)},
+                                               {"projection_scale", 0.125},
+                                               {"row", std::int64_t{kRow}},
+                                               {"table_scale", 2.0}}},
+                         .layers = {0, 1}};
+      weight(side.source, "projection", "per_layer_model_proj.weight",
+             dense(kWidth, kRow * layers));
+      weight(side.source, "projection_norm", "per_layer_proj_norm.weight", vector(kRow));
+      weight(side.source, "table", "per_layer_token_embd.weight", dense(kRow * layers, kVocab),
+             true);
+      sorted(side.source);
+      s.side.push_back(std::move(side));
+    }
+    s.heads.output = sp::ComponentRef{.kind = "head.linear",
+                                      .version = 1,
+                                      .params = {{"rows", std::int64_t{kVocab}}},
+                                      .weights = {{.role = "weight", .tensor = "output.weight"}}};
+    sp::ModelSpec model{.pipeline = sp::PipelineKind::kLlm, .stages = {std::move(s)}};
+    sp::Canonicalize(model);
+    llmp::test::V1Plan plan;
+    plan.architecture = "unregistered_decoder";
+    plan.spec = sp::ToJson(model);
+    std::ranges::sort(resources, {}, &llmp::test::V1Resource::name);
+    plan.groups = {llmp::test::V1Group{.kind = llmp::artifact::GroupKind::kTable,
+                                       .resources = std::move(resources)}};
+    const auto path = llmp::test::Publish(
+        scratch / std::format("shape-{}", static_cast<int>(shape)), llmp::test::Render(plan));
+    const auto opened = llmp::artifact::Artifact::Open(path);
+    EXPECT_TRUE(opened.has_value()) << (opened ? "" : opened.error().ToString());
+    if (!opened) return std::optional<bool>();
+    const auto facts = llmp::runtime::ArtifactFactsOf(*opened, nullptr);
+    EXPECT_TRUE(facts.has_value()) << (facts ? "" : facts.error());
+    return facts ? std::optional(facts->unqualified_verify_components) : std::optional<bool>();
+  };
+  EXPECT_EQ(facts_of(Shape::kPlain), std::optional(false));
+  EXPECT_EQ(facts_of(Shape::kKvShared), std::optional(true));
+  EXPECT_EQ(facts_of(Shape::kPerLayer), std::optional(true));
 }
 
 }  // namespace

@@ -349,6 +349,34 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
              {}, {256, 256}, {Seg(0, 4, 300, 512, 4), Seg(1, 4, 37, 512, 4)}, {}, {}, true,
              planner::Phase::kDraft);
 
+  // 2d. attention.dense v1, Gemma 4's global layers from a transformers
+  // config: proportional rotation of a quarter of the pairs (rope_partial_factor,
+  // RopeParams::rotated_dims) at positions past 40, V normed.
+  add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("eps", R(1e-6)), P("heads", I(4)), P("key_dim", I(64)), P("kv_heads", I(2)),
+       P("placement", N("sandwich")), P("qk_norm", B(true)), P("rope_base", R(1000000.0)),
+       P("rope_dims", I(64)), P("rope_partial_factor", R(0.25)), P("rope_scale", R(1.0)),
+       P("rotation", N("neox")), P("scale", R(1.0)), P("softcap", R(0.0)), P("v_norm", B(true)),
+       P("value_dim", I(64)), P("window", I(0))},
+      {}, {256, 256}, Seg(0, 3, 40, 256, 3), {}, {}, true);
+  // 2e. The same with every pair rotated (2d failed on the GPU alone: the
+  // norm-rope-sections fusion took the proportional rotation for a whole one).
+  add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("eps", R(1e-6)), P("heads", I(4)), P("key_dim", I(64)), P("kv_heads", I(2)),
+       P("placement", N("sandwich")), P("qk_norm", B(true)), P("rope_base", R(1000000.0)),
+       P("rope_dims", I(64)), P("rope_scale", R(1.0)), P("rotation", N("neox")), P("scale", R(1.0)),
+       P("softcap", R(0.0)), P("v_norm", B(true)), P("value_dim", I(64)), P("window", I(0))},
+      {}, {256, 256}, Seg(0, 3, 40, 256, 3), {}, {}, true);
+  // 2f. 2d from position 0 over zero state (its angles small enough there
+  // that the whole rotation passed: why 2d starts past 40).
+  add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("eps", R(1e-6)), P("heads", I(4)), P("key_dim", I(64)), P("kv_heads", I(2)),
+       P("placement", N("sandwich")), P("qk_norm", B(true)), P("rope_base", R(1000000.0)),
+       P("rope_dims", I(64)), P("rope_partial_factor", R(0.25)), P("rope_scale", R(1.0)),
+       P("rotation", N("neox")), P("scale", R(1.0)), P("softcap", R(0.0)), P("v_norm", B(true)),
+       P("value_dim", I(64)), P("window", I(0))},
+      {}, {256, 256}, Seg(0, 3, 0, 256, 3));
+
   // 3. attention.gdn v1
   add("attention.gdn", 1, Site::kLayer,
       {.width = 64, .context = 4096, .streams = 4, .folds = GdnFolds()},
@@ -512,6 +540,13 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {.residual = true, .side = 64}, {1}, Seg(0, 3, 0, 256, 3), {}, {{5, {-0.6F, 0.6F}}}, false,
       planner::Phase::kPrefill, 64);
 
+  // 24b. residual.per_layer v1 (Gemma 4 E2B/E4B): layer 0's slice of a
+  // three-layer side input.
+  add("residual.per_layer", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("activation", N("gelu_tanh")), P("eps", R(1e-6)), P("input", N("ple_input")),
+       P("layers", I(3)), P("row", I(32))},
+      {.side = 96}, {}, Seg(0, 3, 0, 256, 3));
+
   // 25. residual.scaled v1
   add("residual.scaled", 1, Site::kLayer, {.width = 64, .context = 256}, {},
       {.carry = 64, .side = 1}, {}, Seg(0, 3, 0, 256, 3));
@@ -535,6 +570,12 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {P("eos", I(0)), P("heads_per_ngram", I(1)), P("multipliers", L({3, 5, 7})), P("ngram", I(3)),
        P("offsets", L({0, 40})), P("row", I(32)), P("vocab", L({40, 40}))},
       {}, {}, Seg(0, 3, 0, 256, 3), {}, {}, false, planner::Phase::kPrefill, 80);
+
+  // 29b. side.per_layer v1 (Gemma 4 E2B/E4B): three layers' slices of 32.
+  add("side.per_layer", 1, Site::kSide, {.width = 64, .context = 4096},
+      {P("eps", R(1e-6)), P("input_scale", R(0.70710678118654752)), P("layers", I(3)),
+       P("projection_scale", R(0.125)), P("row", I(32)), P("table_scale", R(5.656854249492381))},
+      {}, {}, Seg(0, 3, 0, 256, 3), {}, {}, false, planner::Phase::kPrefill, 40);
 
   // 30. slice.spatial v1
   add("slice.spatial", 1, Site::kLayer, {.width = 64, .context = 256},

@@ -917,3 +917,31 @@ TEST(CudaPleRowsTest, DeviceKeyedMailboxAndReadAheadOnGpu) {
 }
 
 }  // namespace
+
+// Rows wider than a block (Gemma 4 E4B's per-layer rows: 11,424 bytes in
+// Q8_0, 21,504 in BF16): the landing bound holds every distinct row's blocks
+// wherever it starts, and a narrower bound (two blocks a row) does not.
+TEST(PleRowsTest, WideRowsFitTheirRowBlocksBound) {
+  for (const std::uint64_t row : {std::uint64_t{11424}, std::uint64_t{21504}}) {
+    SCOPED_TRACE(row);
+    const PleTable table{.fd = -1,
+                         .file_offset = 4096 * 3 + 100,
+                         .rows = 512,
+                         .row_bytes = row,
+                         .chunk_file_offset = 4096 * 3,
+                         .file_bytes = 4096 * 3 + 100 + (512 * row) + 4096};
+    EXPECT_EQ(llmp::engine::PleRowBlocks(row), (row + 8190) / 4096);
+    // Every other row: no two share a read's blocks unless they touch.
+    std::vector<std::int32_t> lookups;
+    for (std::int32_t r = 0; r < 512; r += 2) lookups.push_back(r);
+    const auto plan =
+        PlanPleRows(table, lookups, PleLandingBound(lookups.size(), row), lookups.size());
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    EXPECT_LE(plan->landing_bytes, PleLandingBound(lookups.size(), row));
+    EXPECT_GT(plan->landing_bytes, PleLandingBound(lookups.size()));
+    EXPECT_FALSE(PlanPleRows(table, lookups, PleLandingBound(lookups.size()), lookups.size()));
+    EXPECT_EQ(plan->useful_bytes, lookups.size() * row);
+  }
+  EXPECT_EQ(llmp::engine::PleRowBlocks(90), 2U);
+  EXPECT_EQ(PleLandingBound(7), PleLandingBound(7, 90));
+}

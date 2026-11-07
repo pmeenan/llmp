@@ -472,6 +472,9 @@ struct ComponentDef {
   // It makes a side input (a spec SideInput's source, Site::kSide): its
   // output stream is the side input, [its width, rows].
   bool side_source = false;
+  // A side source that reads the embedding's output stream (Fragment::
+  // stream; per-layer inputs project it), not only the tokens.
+  bool side_reads_stream = false;
   // It makes a stage's several streams from the embedding's output (a spec
   // ResidualStream's mixing, Site::kMixing): FragmentOut::residual.
   bool mixing = false;

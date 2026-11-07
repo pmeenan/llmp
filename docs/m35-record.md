@@ -2697,6 +2697,41 @@ G3's follow-up (worktree `m35/g7`). The G3 fix had cost decode up to
   once and on both arms; backlog T6.
   The report's G7 subsection (section 4c) has the tables.
 
+## F16e: Gemma 4 E2B and E4B text decoders (2026-11-07)
+
+Worktree `m35/f16` on main `c207070d`; full report in
+[experiments/m35-f16-gemma4-e4b](experiments/m35-f16-gemma4-e4b/README.md).
+
+- **Built.**
+  - Per-layer inputs as a side input and a layer block.
+  - KV-shared layers as a state-contract form (`shared_in_stage`: no bytes,
+    the owner's item) and an `attention.dense` parameter.
+  - Mapping data: `SlotRule::count_from_end`, `Transform::kLastOfTypeBefore`,
+    `FromTensorAbsent` for a global layer's own V.
+  - Wider row-table landings.
+  - An E-model policy of 512-row chunks.
+  - Masked `soft_max` rows past shared memory.
+- **Fixed (shared).** `NormRopeSectionsMatch` folded proportional rotations
+  into whole ones. This affected only Gemma 4 from transformers, MLX or EXL3
+  configs; no served model.
+- **Gates.**
+  - E4B Q8_0: 10 of 10 against llama.cpp.
+  - BF16 GGUF, QAT UD-Q4_K_XL and google q4_0: pass against llama.cpp.
+  - E2B Q8_0: fails its own pre-registered PPL bound (+4.0–5.8% against
+    3.911%) with flash attention on; passes with it off (+3.8%).
+  - BF16 safetensors: pass against transformers.
+  - Q4_K_M: passes on quality (0.7998 ≤ 0.801), fails agreement.
+  - The four non-Q8_0 E4B formats ran on 720-tensor imports; their
+    666-tensor inventories are pinned, not re-gated.
+- **Not approved** (owner's orchestrator, round-2 review). The race X3
+  found runs on the default decode and prefill path at layers 24–41 too,
+  so no E4B approval lands before X3's fix and a re-gate.
+- **Open.** F16a (paged TQ2_0 rows), F16b (ct `weight_shape` receipts), K2
+  (group-4 flash attention: 32K −29%/−50%, C4 −9.98%), X3 (history-copy
+  verify parting at 4–5 nats: a launch-ordering race at KV-shared layers; its
+  fix re-runs these gates; history rows off for per-layer and
+  KV-shared targets), S5 (a pipeline boundary between owner and readers, M4).
+
 ## G6b: expert MMQ products in one-expert column groups (2026-11-06)
 
 [Report](experiments/m35-g6b-mmq-loop/README.md).

@@ -941,7 +941,9 @@ TEST(ComponentsCatalogGpuTest, EveryCatalogComponentAndFormatMatchesCpuReference
     ASSERT_FALSE(recipe.cases.empty()) << recipe.kind;
     covered.emplace(recipe.kind, recipe.version);
     for (const CatalogTokenCase& tc : recipe.cases) {
-      SCOPED_TRACE(std::string(tc.ref.kind) + "/" + tc.label);
+      SCOPED_TRACE(std::format("{}/{} ({} parameters, first segment past {})", tc.ref.kind,
+                               tc.label, tc.ref.params.size(),
+                               tc.shape.segments.empty() ? 0 : tc.shape.segments[0].past));
       RunCatalogTokenGpuCase(tc);
     }
   }

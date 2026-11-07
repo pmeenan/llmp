@@ -119,6 +119,10 @@ struct SlotRule {
   // and count_key.
   std::string_view count_key{};
   bool count_above = false;
+  // count_key counts the stage's last layers instead of its first (Gemma
+  // 4's KV-shared layers): the slot is at the layers before them, or
+  // (count_above) at them.
+  bool count_from_end = false;
   // kSide: a side input a layer it is at, named "<slot>_<layer>", its
   // tensor rules' {layer} that layer's, read by that layer alone (a table
   // each layer has of its own: DeepSeek V4's token-hash routing).
@@ -178,6 +182,10 @@ enum class Transform : std::uint8_t {
   // size the source states less a fixed part (a block drafter's ring: its
   // window and a 256-cell step of block rows).
   kPlus,
+  // An integer key's value K: the last layer below `layers - K` of the
+  // layer's own type (a KV-shared layer's source: Gemma 4's
+  // num_kv_shared_layers, llama.cpp's n_layer_kv_from_start).
+  kLastOfTypeBefore,
 };
 
 // A rule's constant (when it has no key) or a requirement's value.
@@ -622,6 +630,8 @@ struct SourceDialect {
   std::span<const AuxiliaryNamespace> auxiliary{};
   std::span<const ScalarRequirement> requirements{};
   std::span<const std::string_view> semantic{}, ignored_tensors{}, null_semantics{};
+  std::span<const std::string_view> trailing_ignored_tensors{};
+  std::string_view trailing_ignored_key{};
   std::span<const std::string_view> ignored_tensor_prefixes{};
   std::span<const TensorPresenceRequirement> tensor_presence{};
   std::span<const PolicyRule> policies{};
@@ -722,6 +732,12 @@ struct Mapping {
   std::span<const RowIndexRequirement> row_indices{};
   std::span<const std::string_view> semantic{};
   std::span<const std::string_view> ignored_tensors{};
+  // Tensors of these source patterns at the stage's last N layers, N the
+  // integer of `trailing_ignored_key` (absent: 0): a converter's tensors no
+  // component reads there (Gemma 4's KV-shared layers' own K, V and K norm),
+  // accounted for and not imported.
+  std::span<const std::string_view> trailing_ignored_tensors{};
+  std::string_view trailing_ignored_key{};
   std::span<const std::string_view> null_semantics{};
   std::span<const std::string_view> ignored_tensor_prefixes{};
   std::span<const TensorPresenceRequirement> tensor_presence{};

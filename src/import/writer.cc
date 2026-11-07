@@ -414,7 +414,10 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     for (std::size_t i = 0; i < used.size(); ++i) {
       const auto kind = plan.parts->dispositions()[i].kind;
       if (used[i] != (kind == SourceDispositionKind::kAuxiliary ? 0 : 1))
-        return Bad("part publication source disposition coverage", Rule::kConfig);
+        return std::unexpected(Error{.rule = Rule::kConfig,
+                                     .reason = "part publication source disposition coverage",
+                                     .kind = ItemKind::kTensor,
+                                     .item = i});
     }
   }
   // Independent complete destination coverage. Whole route executions retain
@@ -566,10 +569,26 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
       const auto& side = stage.side[i];
       // On-demand side rows must not share an unbacked group with the ordinary
       // token embedding (or another table). Keep each side's ownership intact.
+      // A table read by rows is its group's only resource (the runtime
+      // pages that group by rows); the source's other weights (per-layer
+      // inputs' projection and norm) are global.
       const auto* def = components::Find(side.source.kind, side.source.version);
       const bool rows =
           def && std::ranges::any_of(def->roles, &components::WeightRole::rows_on_demand);
-      bind(side.source, {rows ? 0U : 1U, rows ? static_cast<std::uint32_t>(i + 1) : 0U});
+      if (!rows) {
+        bind(side.source, {1U, 0U});
+        continue;
+      }
+      spec::ComponentRef table = side.source, others = side.source;
+      const auto paged = [&](const spec::WeightBinding& w) {
+        return std::ranges::any_of(def->roles, [&](const components::WeightRole& r) {
+          return r.rows_on_demand && r.name == w.role;
+        });
+      };
+      std::erase_if(table.weights, [&](const auto& w) { return !paged(w); });
+      std::erase_if(others.weights, paged);
+      bind(table, {0U, static_cast<std::uint32_t>(i + 1)});
+      bind(others, {1U, 0U});
     }
     for (std::size_t i = 0; i < stage.layers.size(); ++i)
       for (const auto& c : stage.layers[i].components) bind(c, {2, static_cast<std::uint32_t>(i)});

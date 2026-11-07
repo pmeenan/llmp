@@ -349,10 +349,13 @@ std::expected<void, KernelFailure> SoftMax(LaunchContext& launch, ggml_tensor* n
   if (auto checked = CheckSoftMax(node); !checked) {
     return checked;
   }
-  // Beyond the opt-in limit upstream takes other kernels (softmax.cu:349-375),
-  // one of them drawing scratch; none is implemented here.
-  if (SoftMaxSharedBytes(node) > Device(launch).smpbo) {
-    return Rejected("a soft_max row larger than the device's shared memory");
+  // Beyond the opt-in limit upstream takes other kernels (softmax.cu:349-375):
+  // with a mask (attention's scores), soft_max_f32<false> over global memory
+  // with a warp's shared memory, drawing no scratch (a long context's
+  // decomposed attention: Gemma 4 E4B's at 32K); without one, a cooperative
+  // kernel may draw pool scratch, which is not offered here.
+  if (SoftMaxSharedBytes(node) > Device(launch).smpbo && node->src[1] == nullptr) {
+    return Rejected("a soft_max row larger than the device's shared memory, without a mask");
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     ggml_cuda_op_soft_max(context, node);

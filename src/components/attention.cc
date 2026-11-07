@@ -26,6 +26,12 @@
 // hold (a frozen read: the step's own rows are never stored, so its masks
 // see only the positions before its rows).
 //
+// A dense layer with `kv_layer` (KV-shared: Gemma 4 E2B's and E4B's later
+// layers, llama.cpp's gemma4 graph past n_layer_kv_from_start) has queries
+// only, like a borrowed one, over the K and V of an earlier layer of its own
+// stage (state contract shared_in_stage): no K or V weights, no stores, and
+// a read that is not frozen, since that layer stored the step's rows first.
+//
 // The fragment emits what the Gemma 2, Gemma 3 and Gemma 4 graph builders
 // (retired with their runners) recorded, in their order (GraphOrder over
 // their outputs): the input norm; Q's product, reshape,
@@ -274,6 +280,14 @@ constexpr auto kParams = WithCommon(std::array{
     // taps (0: none) and channels a group.
     OptionalInt("conv_taps", 16),
     OptionalInt("conv_group", 65536),
+    // KV-shared: the earlier layer of this stage whose K and V it reads
+    // (-1: its own).
+    ParamSpec{.name = "kv_layer",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = -1,
+              .most = 4095,
+              .fallback = -1},
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -337,7 +351,7 @@ struct Dims {
   std::uint64_t width, heads, kv_heads, kd, vd, rope_dims, rope_offset;
   std::uint32_t window, rotated_dims;
   bool sandwich, bare, qk_norm, qk_norm_unweighted, neox, freqs, kv_tie, v_norm, borrowed,
-      stateless;
+      stateless, shared;
   bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
   bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate, padded_v;
   bool chunked_attention, attn_temp_tuning, hidden_norm, injected;
@@ -345,6 +359,7 @@ struct Dims {
   DynamicConv conv;
   std::array<std::uint64_t, 3> rope_axes{};
   std::uint32_t target_layer;
+  std::uint32_t kv_layer;
   float eps, post_eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor,
       attn_factor, value_scale, attn_temp_floor_scale, attn_temp_scale;
   YarnParams yarn;
@@ -376,6 +391,8 @@ Dims DimsOf(const Instance& in) {
   const bool longrope = !borrowed && p.Flag("longrope");
   const bool qkv_fused = !borrowed && p.Flag("qkv_fused");
   const bool layer_norm = p.Name("norm") == "layer";
+  const bool shared = !borrowed && in.def->kind == "attention.dense" && p.Given("kv_layer") &&
+                      p.Int("kv_layer") >= 0;
   return {.kv_encoding = kv_enc,
           .width = in.stage.width,
           .heads = static_cast<std::uint64_t>(p.Int("heads")),
@@ -396,10 +413,11 @@ Dims DimsOf(const Instance& in) {
           .qk_norm_unweighted = p.Flag("qk_norm_unweighted"),
           .neox = p.Name("rotation") == "neox",
           .freqs = p.Flag("rope_freqs"),
-          .kv_tie = !borrowed && p.Flag("kv_tie"),
-          .v_norm = !borrowed && p.Flag("v_norm"),
+          .kv_tie = !borrowed && !shared && p.Flag("kv_tie"),
+          .v_norm = !borrowed && !shared && p.Flag("v_norm"),
           .borrowed = borrowed,
           .stateless = !borrowed && p.Flag("stateless"),
+          .shared = shared,
           .qkv_bias = p.Flag("qkv_bias"),
           .scale_scores = p.Flag("scale_scores"),
           .explicit_scores = p.Flag("explicit_scores"),
@@ -422,6 +440,7 @@ Dims DimsOf(const Instance& in) {
           .conv = borrowed ? DynamicConv{.width = in.stage.width} : DynamicConvOf(in),
           .rope_axes = rope_axes,
           .target_layer = borrowed ? static_cast<std::uint32_t>(p.Int("target_layer")) : 0U,
+          .kv_layer = shared ? static_cast<std::uint32_t>(p.Int("kv_layer")) : 0U,
           .eps = F32(p.Real("eps")),
           .post_eps = F32(p.Real("post_eps") > 0.0 ? p.Real("post_eps") : p.Real("eps")),
           .scale = F32(p.Real("scale")),
@@ -456,6 +475,12 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("borrowed attention does not admit dense-only state or rope options");
   }
   if (d.bare && !d.stateless) return std::unexpected("bare placement requires stateless attention");
+  if (d.shared &&
+      (in.params.Flag("stateless") || d.qkv_fused || d.qkv_bias || d.padded_v || d.injected ||
+       d.conv.enabled() || d.hidden_norm || d.parallel || d.kv_layer >= in.layer)) {
+    return std::unexpected(
+        "a KV-shared layer reads an earlier layer's own cache with separate Q products only");
+  }
   if ((d.rope_axes[0] % 2) != 0 || (d.rope_axes[1] % 2) != 0 || (d.rope_axes[2] % 2) != 0 ||
       d.rope_axes[0] + d.rope_axes[1] + d.rope_axes[2] != d.rope_dims) {
     return std::unexpected("rope_axes must be even and sum to rope_dims");
@@ -577,14 +602,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     out.push_back(Role(kQ, {qkv_in, d.heads * q_stride}));
   }
   out.push_back(Role(kOutput, {d.heads * d.vd, d.width}));
-  if (!d.borrowed && !d.qkv_fused) {
+  if (!d.borrowed && !d.shared && !d.qkv_fused) {
     out.push_back(Role(kK, {qkv_in, d.kv_heads * d.kd}));
     if (!d.kv_tie) out.push_back(Role(kV, {qkv_in, d.kv_heads * v_proj_dim}));
   }
   if (d.sandwich) out.push_back(Role(kPostNorm, {d.width}));
   if (d.qk_norm) {
     out.push_back(Role(kQNorm, {d.kd}));
-    if (!d.borrowed) out.push_back(Role(kKNorm, {d.kd}));
+    if (!d.borrowed && !d.shared) out.push_back(Role(kKNorm, {d.kd}));
   }
   if (d.freqs) out.push_back(Role(kRopeFreqs, {d.rope_dims / 2}));
   if (d.longrope) {
@@ -653,6 +678,13 @@ model::StateContract State(const Instance& in) {
     for (auto& t : c.tensors) {
       t.borrowed_from_target = true;
       t.target_layer = d.target_layer;
+    }
+  }
+  if (d.shared) {
+    // The earlier layer's tensors of these names: read after its stores.
+    for (auto& t : c.tensors) {
+      t.shared_in_stage = true;
+      t.shared_layer = d.kv_layer;
     }
   }
   return c;
@@ -769,7 +801,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const std::uint64_t rows = f.step.rows();
   const ir::TensorId x = f.stream;
   // A query-only or stateless fragment emits nothing for a state-only step.
-  if ((d.borrowed || d.stateless) && !f.stream_needed) return FragmentOut{.stream = x};
+  if ((d.borrowed || d.stateless || d.shared) && !f.stream_needed) return FragmentOut{.stream = x};
   if (d.stateless &&
       (f.Side("mask").valid() || f.Side("positions").valid() || d.bare || d.rope_axes[1] != 0 ||
        d.rope_axes[2] != 0 || f.instance.stage.context == 0)) {
@@ -1000,7 +1032,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   ir::TensorId k{};
   ir::TensorId v{};
-  if (!d.borrowed) {
+  if (!d.borrowed && !d.shared) {
     if (!d.qkv_fused) {
       v_product = projection(d.kv_tie ? kK : kV, kVBias);
       k_product = d.kv_tie ? v_product : projection(kK, kKBias);
@@ -1028,7 +1060,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
                     std::uint64_t{seg.first_row} * nb[1]);
     };
-    if (!d.borrowed && !d.stateless) {
+    if (!d.borrowed && !d.stateless && !d.shared) {
       const ir::TensorId store = f.step.StoreCells(s, cells);
       if (!k_rows.valid()) k_rows = b.Reshape(k, Shape({k_width, rows}));
       EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, k_width), store, d.kv_encoding);
@@ -1265,7 +1297,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     }
   } else {
     qg = Product(weight(kQ), qkv_in, q_cols, normalized);
-    if (!d.borrowed) {
+    if (!d.borrowed && !d.shared) {
       k = Product(weight(kK), qkv_in, k_cols, normalized);
       const std::uint64_t v_proj_cols = d.padded_v ? k_cols : v_cols;
       v = d.kv_tie ? k : Product(weight(kV), qkv_in, v_proj_cols, normalized);
@@ -1292,7 +1324,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
   } else {
     q = qg;
   }
-  if (!d.borrowed) {
+  if (!d.borrowed && !d.shared) {
     if (!d.qkv_fused) {
       bias(k, kKBias);
       bias(v, kVBias);
@@ -1318,7 +1350,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     const auto qw = d.qk_norm ? weight(kQNorm) : std::span<const float>{};
     const auto kw = d.qk_norm ? weight(kKNorm) : std::span<const float>{};
     (d.layer_norm ? LayerRows : RmsRows)(q, d.kd, d.eps, qw);
-    if (!d.borrowed) (d.layer_norm ? LayerRows : RmsRows)(k, d.kd, d.eps, kw);
+    if (!d.borrowed && !d.shared) (d.layer_norm ? LayerRows : RmsRows)(k, d.kd, d.eps, kw);
   }
   const ir::RopeParams rope = Rotation(in, d);
   std::vector<double> attended(rows * d.heads * d.vd, 0.0);
@@ -1501,7 +1533,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
                     pos, seg_freqs);
       }
       apply_temp_tuning_row(r, pos);
-      if (d.borrowed) continue;
+      if (d.borrowed || d.shared) continue;
       if (d.rope_dims > 0) {
         RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
                     d.kd, rope, pos, seg_freqs);

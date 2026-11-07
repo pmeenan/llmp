@@ -24,6 +24,7 @@ std::expected<std::optional<TensorDims>, std::string> Env::Tensor(std::string_vi
   return std::optional<TensorDims>();
 }
 bool Env::Fold(std::string_view) const { return false; }
+std::optional<char> Env::LayerType(std::uint64_t) const { return std::nullopt; }
 
 Datum View(const ParamValue& value) {
   return std::visit(
@@ -162,6 +163,7 @@ Arity ArityOf(ExprKind kind) {
     case ExprKind::kSize:
     case ExprKind::kReverse:
     case ExprKind::kPerLayer:
+    case ExprKind::kLastOfType:
     case ExprKind::kPadTo:
     case ExprKind::kSqrt:
     case ExprKind::kRsqrt:
@@ -359,6 +361,20 @@ class Evaluator {
           return Bad(std::format("a list of {} values for {} layers", size, layers ? *layers : 0));
         if (ints) return Value((*ints)[*layer]);
         return Value((*reals)[*layer]);
+      }
+      case ExprKind::kLastOfType: {
+        const auto* bound = std::get_if<std::int64_t>(&v);
+        const auto layer = env_.Index("layer");
+        const auto layers = env_.Index("layers");
+        if (bound == nullptr || !layer || !layers || *bound < 0 ||
+            static_cast<std::uint64_t>(*bound) > *layers)
+          return Bad("a layer bound that is not an integer within the layers");
+        const auto type = env_.LayerType(*layer);
+        if (!type) return Bad("a layer's type the environment does not know");
+        for (auto j = static_cast<std::uint64_t>(*bound); j-- > 0;) {
+          if (env_.LayerType(j) == type) return Value(static_cast<std::int64_t>(j));
+        }
+        return Value();
       }
       case ExprKind::kPadTo: {
         const auto ints = Ints(v);
@@ -655,6 +671,7 @@ bool ReadsEnvironment(const Expr& expr) {
             e.kind == ExprKind::kTemplate || e.kind == ExprKind::kTensorPresent ||
             e.kind == ExprKind::kTensorRank || e.kind == ExprKind::kTensorDim ||
             e.kind == ExprKind::kFold || e.kind == ExprKind::kPerLayer ||
+            e.kind == ExprKind::kLastOfType ||
             ((e.kind == ExprKind::kElement || e.kind == ExprKind::kElementReverse) &&
              !e.index_name.empty());
     return {};

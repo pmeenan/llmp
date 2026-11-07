@@ -424,11 +424,17 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
       if (const spec::Param* key = component.Find("key_dim"))
         if (const auto* value = std::get_if<std::int64_t>(&key->value); value && *value > 0)
           facts.attention_head_dims.push_back(static_cast<std::uint32_t>(*value));
+      if (const spec::Param* kv_layer = component.Find("kv_layer"))
+        if (const auto* value = std::get_if<std::int64_t>(&kv_layer->value); value && *value >= 0)
+          facts.unqualified_verify_components = true;
     }
   }
+  for (const spec::SideInput& side : target_stage.side)
+    if (side.source.kind == "side.per_layer") facts.unqualified_verify_components = true;
   std::ranges::sort(facts.attention_head_dims);
   facts.attention_head_dims.erase(std::ranges::unique(facts.attention_head_dims).begin(),
                                   facts.attention_head_dims.end());
+
   if (const auto* mapping = spec::FindMapping(facts.architecture, facts.container))
     facts.policy_gates = spec::PolicyGates(*mapping, admitted->model, facts.container,
                                            admitted->source.architecture);
@@ -1092,9 +1098,11 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       recipe.multirow_verify_qualified &&
       (recipe.multirow_verify_head_dims.empty() ||
        (!facts.attention_head_dims.empty() &&
-        std::ranges::all_of(facts.attention_head_dims, [&](std::uint32_t head) {
-          return std::ranges::contains(recipe.multirow_verify_head_dims, head);
-        })));
+        std::ranges::all_of(facts.attention_head_dims,
+                            [&](std::uint32_t head) {
+                              return std::ranges::contains(recipe.multirow_verify_head_dims, head);
+                            }))) &&
+      !facts.unqualified_verify_components;
   const bool by_default = !has_drafter && recipe.default_history_rows != 0 && qualified_class &&
                           facts.container == "gguf";
   s.history_rows = Pick<std::uint32_t>(

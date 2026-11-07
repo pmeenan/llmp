@@ -215,6 +215,28 @@ class StepBuilder {
     std::vector<ir::TensorId> out;
     for (std::size_t s = 0; s < ctx_.segments().size(); ++s) {
       for (std::size_t t = 0; t < contract.tensors.size(); ++t) {
+        if (contract.tensors[t].shared_in_stage) {
+          // An earlier layer's tensor: that layer's own leaf (made when it
+          // was emitted, its stores before this layer's reads in node
+          // order), so the step binds one root for the owner's item.
+          const auto owner = std::ranges::find_if(state_, [&](const StepState& st) {
+            return !items.empty() && st.item == items[t] && st.ref.stage == stage_ &&
+                   st.ref.segment == s && !st.borrowed && !st.tap &&
+                   st.ref.layer == contract.tensors[t].shared_layer;
+          });
+          if (owner != state_.end()) {
+            out.push_back(owner->tensor);
+            continue;
+          }
+          // A component built alone (BuildComponent, no layout items): its
+          // leaf stands for the owner's tensor, read as given. In a step the
+          // owner's leaf is made first (its layer writes it); none (an
+          // invalid leaf) is refused by the caller.
+          if (!items.empty()) {
+            out.push_back(ir::TensorId{});
+            continue;
+          }
+        }
         out.push_back(StateLeaf(stage_, in.layer, static_cast<std::uint16_t>(first + t),
                                 contract.tensors[t], s, cells[t], items.empty() ? 0 : items[t],
                                 false, sources.empty() ? 0 : sources[t]));
@@ -1026,6 +1048,9 @@ std::expected<std::uint32_t, std::string> StagePrefillRows(const spec::ModelSpec
     if (!in->def->state) return Refused("a mask declaration has no state contract");
     Geometry g{in->def->state(*in), in->def->masks(*in), in->def->exact_masks};
     if (g.masks.empty()) continue;
+    // Laid out alone below: a tensor an earlier layer owns (shared_in_stage)
+    // has its owner's geometry, sized as its own.
+    for (auto& t : g.contract.tensors) t.shared_in_stage = false;
     for (const MaskUse& mask : g.masks)
       if (mask.tensor >= g.contract.tensors.size() || !mask.plane_bytes ||
           g.contract.tensors[mask.tensor].borrowed_from_target)
@@ -1757,6 +1782,10 @@ struct Stateful {
   std::vector<std::uint64_t> cells;
   std::vector<std::size_t> items;
   std::vector<std::uint16_t> sources;
+  // Whether it writes state of its own (not only reads an earlier layer's
+  // tensors, shared_in_stage): only such an instance's input is needed for
+  // its writes.
+  bool writes = false;
 };
 
 std::expected<std::vector<std::vector<std::optional<Stateful>>>, std::string> BindLayerState(
@@ -1807,6 +1836,19 @@ std::expected<std::vector<std::vector<std::optional<Stateful>>>, std::string> Bi
           st.items.push_back(static_cast<std::size_t>(item - target->items.data()));
           st.cells.push_back(item->cells);
           st.sources.push_back(*source);
+        } else if (c.shared_in_stage) {
+          // The earlier layer's tensor it reads: that layer's item.
+          const auto shared = std::ranges::find_if(bindings.state->shared, [&](const auto& sh) {
+            return sh.layer == in.layer && sh.tensor == index;
+          });
+          if (shared == bindings.state->shared.end() || shared->contract != c ||
+              shared->item >= bindings.state->items.size() ||
+              bindings.state->items[shared->item].layer != c.shared_layer) {
+            return Refused(std::format("layer {}: the state layout is not this spec's", in.layer));
+          }
+          st.items.push_back(shared->item);
+          st.cells.push_back(bindings.state->items[shared->item].cells);
+          st.sources.push_back(stage);
         } else {
           const auto item = ItemOf(*bindings.state, in.layer, index);
           if (!item || bindings.state->items[*item].contract != c) {
@@ -1816,6 +1858,7 @@ std::expected<std::vector<std::vector<std::optional<Stateful>>>, std::string> Bi
           st.cells.push_back(bindings.state->items[*item].cells);
           st.sources.push_back(stage);
         }
+        st.writes = st.writes || (!c.borrowed_from_target && !c.shared_in_stage);
         const CellKey key = KeyOf(c, st.cells.back());
         for (const SegmentRows& seg : ctx.segments()) {
           if (auto ok = CheckCells(seg, key, c.window); !ok) {
@@ -2136,7 +2179,11 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // The side inputs, then the streams made from the embedding (unless it
   // made them itself: an MTP drafter's).
   for (std::size_t i = 0; i < instances->side.size(); ++i) {
-    auto made = emit(instances->side[i], {}, {}, 0, true);
+    // A side source that reads the embedding's stream gets it (per-layer
+    // inputs); the others the tokens alone.
+    const Flow none;
+    auto made = emit(instances->side[i], instances->side[i].def->side_reads_stream ? flow : none,
+                     {}, 0, true);
     if (!made) return Refused(std::format("side input {}: {}", self.side[i].name, made.error()));
     sides.emplace(self.side[i].name, made->stream);
   }
@@ -2175,7 +2222,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     needed[l].resize(instances->layers[l].size());
     for (std::size_t c = instances->layers[l].size(); c-- > 0;) {
       needed[l][c] = need;
-      if (stateful[l][c]) need = true;  // its writes read its input
+      if (stateful[l][c] && stateful[l][c]->writes) need = true;  // its writes read its input
     }
   }
   // Writes `tap`'s tensor in its reader's stage: every row of `source`
@@ -2241,9 +2288,20 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     for (std::size_t c = 0; c < instances->layers[l].size(); ++c) {
       const Instance& in = instances->layers[l][c];
       const auto& st = stateful[l][c];
-      if (!needed[l][c] && !st) continue;
+      // Nothing reads its output and it writes nothing (a layer reading
+      // only an earlier layer's state: a KV-shared layer past the last
+      // layer that writes, in a step without outputs).
+      if (!needed[l][c] && (!st || !st->writes)) continue;
       std::vector<ir::TensorId> state;
       if (st) state = sb.State(in, st->contract, st->first, st->cells, st->items, st->sources);
+      // A KV-shared layer's owner stores first; its leaf missing (an owner
+      // that made none in this step) is refused, never read as an invalid leaf.
+      if (std::ranges::any_of(state, [](ir::TensorId t) { return !t.valid(); })) {
+        return Refused(
+            std::format("layer {} {}: it reads an earlier layer's state that this "
+                        "step does not hold",
+                        l, in.def->kind));
+      }
       const bool narrow = narrow_at == std::pair{l, c};
       // Whether a later component of the layer runs to read its carry.
       carry_needed = std::any_of(needed[l].begin() + static_cast<std::ptrdiff_t>(c) + 1,
@@ -2613,7 +2671,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
     sb.b().SetComponent(in.index);
     return id;
   };
-  if (in.site != Site::kEmbedding && in.site != Site::kSide) {
+  if (in.site != Site::kEmbedding && (in.site != Site::kSide || in.def->side_reads_stream)) {
     out.stream_in = input(in.stage.width, 1, "stream");
   }
   if (inputs.residual) out.residual_in = input(in.stage.width, in.stage.streams, "residual");

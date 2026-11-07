@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F16 safetensors gate, Gemma 4 E4B BF16, short, from transformers' BF16-vs-FP32 pair before any native safetensors run (prereg.json): hard 4, mean |dNLL| 0.08978, |PPL change| 0.3149%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 12,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.113
+ }
+}

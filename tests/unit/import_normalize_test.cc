@@ -882,6 +882,34 @@ TEST(ImportNormalizeTest, ImportDeclarationsValidateTheirOwnReferencesAndBounds)
   EXPECT_FALSE(ValidateImportMapping(mapping, "gguf"));
 }
 
+// A trailing ignored pattern (Gemma 4's KV-shared layers' own K, V and K
+// norm) drops its tensors at the stage's last layers, so the validation
+// refuses one that a rule a slot binds there names (review R2-S1): a
+// shared layer's queries, a slot every layer has, or a slot another key
+// counts.
+TEST(ImportNormalizeTest, TrailingIgnoredTensorsNameNoTensorABoundRuleReadsThere) {
+  auto selected =
+      spec::ResolveSourceMapping(*FindImportMapping("gguf", "gemma4"), "gemma4", "gguf");
+  ASSERT_TRUE(selected);
+  const auto& registered = selected->mapping;
+  ASSERT_FALSE(registered.trailing_ignored_tensors.empty());
+  EXPECT_TRUE(ValidateImportMapping(registered, "gguf"));
+  auto mapping = registered;
+  for (const std::string_view pattern : {"blk.{layer}.attn_q.weight", "blk.{layer}.ffn_up.weight",
+                                         "blk.{layer}.attn_output.weight"}) {
+    SCOPED_TRACE(pattern);
+    const std::array<std::string_view, 2> patterns{"blk.{layer}.attn_k.weight", pattern};
+    mapping.trailing_ignored_tensors = patterns;
+    EXPECT_FALSE(ValidateImportMapping(mapping, "gguf"));
+  }
+  // The K pattern counted by another key than the slots' count.
+  const std::array<std::string_view, 1> k{"blk.{layer}.attn_k.weight"};
+  mapping.trailing_ignored_tensors = k;
+  EXPECT_TRUE(ValidateImportMapping(mapping, "gguf"));
+  mapping.trailing_ignored_key = "block_count";
+  EXPECT_FALSE(ValidateImportMapping(mapping, "gguf"));
+}
+
 TEST(ImportNormalizeTest, MalformedDeclarationsAndSemanticAliasesAreRefused) {
   auto selected =
       spec::ResolveSourceMapping(*FindImportMapping("gguf", "gemma2"), "gemma2", "gguf");
@@ -1165,7 +1193,8 @@ TEST(ImportNormalizeTest, Gemma4LayerListsGatesAndExpertGeometryRefuseAmbiguity)
     if (mode == 3) Value(s, "gemma4.expert_count", true);
     if (mode == 4) Value(s, "gemma4.expert_count", std::int64_t{0});
     if (mode == 5) Value(s, "gemma4.expert_count", std::int64_t{-1});
-    if (mode == 6) AddTensor(s, "blk.5.attn_v.weight", {8, 4});
+    // A global layer's V (E2B's and E4B's): accepted below.
+    if (mode == 6) Value(s, "gemma4.attention.head_count_kv", std::vector<std::int64_t>(6, 0));
     if (mode == 7) Value(s, "gemma4.attention.shared_kv_layers", std::int64_t{1});
     if (mode == 8) Value(s, "gemma4.embedding_length_per_layer_input", std::int64_t{1});
     auto expert = std::ranges::find(s.tensors, "blk.0.ffn_gate_up_exps.weight", &Tensor::name);
@@ -1185,6 +1214,10 @@ TEST(ImportNormalizeTest, Gemma4LayerListsGatesAndExpertGeometryRefuseAmbiguity)
   s = TinyGemma4(false);
   Value(s, "gemma4.feed_forward_length", std::vector<std::int64_t>(6, 16));
   EXPECT_TRUE(test_support::NormalizeWithFixtureTarget(std::move(s), kFunded));
+  // A global layer with a V of its own reads it (kv_tie false).
+  s = TinyGemma4(false);
+  AddTensor(s, "blk.5.attn_v.weight", {8, 4});
+  EXPECT_TRUE(test_support::NormalizeWithFixtureTarget(std::move(s), kFunded));
   const auto* canonical = FindImportMapping("gguf", "gemma4");
   ASSERT_NE(canonical, nullptr);
   const std::array aliases{TensorAlias{"dense.{layer}.weight", "blk.{layer}.ffn_gate.weight"}};
@@ -1202,59 +1235,67 @@ TEST(ImportNormalizeTest, Gemma4LayerListsGatesAndExpertGeometryRefuseAmbiguity)
   EXPECT_FALSE(nd::Build(std::move(s), aliased, kFunded));
 }
 
+// A Gemma 4 GGUF's descriptor fixture as a checkpoint: its metadata and
+// tensors' names, shapes and encodings, at disjoint synthetic extents (the
+// fixture holds no source offsets).
+Checkpoint Gemma4FixtureCheckpoint(const json::Document& doc) {
+  const auto get = [](json::Value v, std::string_view key) { return *v.find(key); };
+  // The checked fixture contains actual names, shapes and encodings but no
+  // source offsets. Give those descriptors disjoint synthetic extents; the
+  // models test separately authenticates actual file extents and v0 parity.
+  Checkpoint s{
+      .container = "gguf", .architecture = "gemma4", .files = {{.name = "memory", .bytes = 0}}};
+  Value(s, "general.architecture", std::string("gemma4"));
+  const auto metadata = get(doc.root(), "metadata");
+  for (std::size_t i = 0; i < metadata.size(); ++i) {
+    const auto key = metadata.key(i);
+    const auto value = metadata.member(i);
+    if (key == "vocab_count") continue;
+    if (value.is_array()) {
+      std::vector<std::int64_t> list;
+      for (std::size_t j = 0; j < value.size(); ++j) {
+        const auto item = value.at(j);
+        list.push_back(item.is_bool() ? (item.boolean() ? 1 : 0) : *item.int64());
+      }
+      Value(s, std::string(key), std::move(list));
+    } else if (value.is_integer())
+      Value(s, std::string(key), *value.int64());
+    else
+      Value(s, std::string(key), *value.float64());
+  }
+  const auto tensors = get(doc.root(), "tensors");
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    const auto t = tensors.at(i);
+    const auto ne = get(t, "ne");
+    std::vector<std::uint64_t> dims;
+    for (std::size_t d = 0; d < ne.size(); ++d)
+      dims.push_back(static_cast<std::uint64_t>(*ne.at(d).int64()));
+    const auto type = static_cast<std::uint32_t>(*get(t, "ggml_type").int64());
+    const auto encoding = std::ranges::find_if(
+        format::Encodings(), [&](const auto& e) { return e.ggml && e.ggml->type == type; });
+    llmp::base::Check(encoding != format::Encodings().end(), "a fixture tensor's encoding");
+    format::TensorFormat f{
+        .encoding = encoding->id,
+        .layout = encoding->quantized ? format::Layout::kGgmlBlocks : format::Layout::kDense,
+        .shape = *format::ShapeOf(dims)};
+    const auto parts = format::PartsOf(f);
+    llmp::base::Check(parts.has_value(), "a fixture tensor's parts");
+    const auto offset = (s.files[0].bytes + 31) / 32 * 32;
+    s.tensors.push_back({.name = std::string(get(t, "name").string()),
+                         .format = f,
+                         .experts = ne.size() == 3,
+                         .extent = {.offset = offset, .bytes = (*parts)[0].bytes},
+                         .dtype = encoding->name,
+                         .dims = std::move(dims)});
+    s.files[0].bytes = offset + (*parts)[0].bytes;
+  }
+  return s;
+}
+
 TEST(ImportNormalizeTest, Gemma4CompleteDescriptorInventoriesUseTheSameMapping) {
   for (const std::uint32_t size : {26U, 31U}) {
     const auto doc = test_support::gemma4::Fixture(size);
-    const auto get = [](json::Value v, std::string_view key) { return *v.find(key); };
-    // The checked fixture contains actual names, shapes and encodings but no
-    // source offsets. Give those descriptors disjoint synthetic extents; the
-    // models test separately authenticates actual file extents and v0 parity.
-    Checkpoint s{
-        .container = "gguf", .architecture = "gemma4", .files = {{.name = "memory", .bytes = 0}}};
-    Value(s, "general.architecture", std::string("gemma4"));
-    const auto metadata = get(doc.root(), "metadata");
-    for (std::size_t i = 0; i < metadata.size(); ++i) {
-      const auto key = metadata.key(i);
-      const auto value = metadata.member(i);
-      if (key == "vocab_count") continue;
-      if (value.is_array()) {
-        std::vector<std::int64_t> list;
-        for (std::size_t j = 0; j < value.size(); ++j) {
-          const auto item = value.at(j);
-          list.push_back(item.is_bool() ? (item.boolean() ? 1 : 0) : *item.int64());
-        }
-        Value(s, std::string(key), std::move(list));
-      } else if (value.is_integer())
-        Value(s, std::string(key), *value.int64());
-      else
-        Value(s, std::string(key), *value.float64());
-    }
-    const auto tensors = get(doc.root(), "tensors");
-    for (std::size_t i = 0; i < tensors.size(); ++i) {
-      const auto t = tensors.at(i);
-      const auto ne = get(t, "ne");
-      std::vector<std::uint64_t> dims;
-      for (std::size_t d = 0; d < ne.size(); ++d)
-        dims.push_back(static_cast<std::uint64_t>(*ne.at(d).int64()));
-      const auto type = static_cast<std::uint32_t>(*get(t, "ggml_type").int64());
-      const auto encoding = std::ranges::find_if(
-          format::Encodings(), [&](const auto& e) { return e.ggml && e.ggml->type == type; });
-      ASSERT_NE(encoding, format::Encodings().end());
-      format::TensorFormat f{
-          .encoding = encoding->id,
-          .layout = encoding->quantized ? format::Layout::kGgmlBlocks : format::Layout::kDense,
-          .shape = *format::ShapeOf(dims)};
-      const auto parts = format::PartsOf(f);
-      ASSERT_TRUE(parts);
-      const auto offset = (s.files[0].bytes + 31) / 32 * 32;
-      s.tensors.push_back({.name = std::string(get(t, "name").string()),
-                           .format = f,
-                           .experts = ne.size() == 3,
-                           .extent = {.offset = offset, .bytes = (*parts)[0].bytes},
-                           .dtype = encoding->name,
-                           .dims = std::move(dims)});
-      s.files[0].bytes = offset + (*parts)[0].bytes;
-    }
+    Checkpoint s = Gemma4FixtureCheckpoint(doc);
     const auto expected =
         spec::Synthesize(*FindImportMapping("gguf", "gemma4"), SourceOf(s), ValuesOf(s));
     ASSERT_TRUE(expected) << test_support::Failed(expected).value_or("");
@@ -1263,6 +1304,68 @@ TEST(ImportNormalizeTest, Gemma4CompleteDescriptorInventoriesUseTheSameMapping) 
     EXPECT_EQ(p->spec(), *expected);
     EXPECT_EQ(p->routes().size(), size == 26 ? 658U : 833U);
     EXPECT_TRUE(p->applied_folds().empty());
+  }
+}
+
+// Gemma 4 E2B and E4B (unsloth's Q8_0 GGUFs' descriptors, tests/unit/data/
+// gemma4/gemma4_e{2,4}b.json, docs/experiments/m35-f16-gemma4-e4b/
+// gguf_fixture.py): per-layer inputs read by every layer, and the last
+// shared_kv_layers layers' attention reading, as llama.cpp's gemma4 graph
+// reuses, the last owning layer of their type's K and V (their own K and V
+// products bound to nothing).
+TEST(ImportNormalizeTest, Gemma4SmallCheckpointsShareKvAndReadPerLayerInputs) {
+  struct Case {
+    std::string_view name;
+    std::uint32_t layers, shared, last_local, last_global, width, ffn_shared;
+  };
+  for (const Case c :
+       {Case{"e4b", 42, 18, 22, 23, 2560, 10240}, Case{"e2b", 35, 20, 13, 14, 1536, 12288}}) {
+    SCOPED_TRACE(c.name);
+    auto p = test_support::NormalizeWithFixtureTarget(
+        Gemma4FixtureCheckpoint(test_support::gemma4::Fixture(c.name)), kFunded);
+    ASSERT_TRUE(p) << test_support::Failed(p, &Error::ToString).value_or("");
+    const spec::Stage& st = p->spec().stages.at(0);
+    ASSERT_EQ(st.layers.size(), c.layers);
+    ASSERT_EQ(st.side.size(), 1U);
+    EXPECT_EQ(st.side[0].name, "ple_input");
+    EXPECT_EQ(st.side[0].source.kind, "side.per_layer");
+    EXPECT_EQ(st.side[0].layers.size(), c.layers);
+    const auto param = [](const spec::ComponentRef& r, std::string_view name) {
+      const auto at = std::ranges::find(r.params, name, &spec::Param::name);
+      return at == r.params.end() ? std::optional<spec::ParamValue>() : std::optional(at->value);
+    };
+    EXPECT_EQ(param(st.side[0].source, "row"), spec::ParamValue(std::int64_t{256}));
+    EXPECT_EQ(param(st.side[0].source, "layers"), spec::ParamValue(std::int64_t{c.layers}));
+    for (std::uint32_t l = 0; l < c.layers; ++l) {
+      SCOPED_TRACE(l);
+      const auto& comps = st.layers[l].components;
+      ASSERT_EQ(comps.size(), 4U);  // attention, ffn, per-layer block, scale
+      EXPECT_EQ(comps[0].kind, "attention.dense");
+      EXPECT_EQ(comps[1].kind, "ffn.glu");
+      EXPECT_EQ(comps[2].kind, "residual.per_layer");
+      EXPECT_EQ(comps[3].kind, "scale.learned");
+      const bool global = (l % 5 == 4 && c.name == "e2b") || (l % 6 == 5 && c.name == "e4b");
+      const bool shared = l >= c.layers - c.shared;
+      const auto kv = param(comps[0], "kv_layer");
+      const auto has = [&](std::string_view role) {
+        return std::ranges::contains(comps[0].weights, role, &spec::WeightBinding::role);
+      };
+      if (shared) {
+        ASSERT_TRUE(kv.has_value());
+        EXPECT_EQ(*kv, spec::ParamValue(std::int64_t{global ? c.last_global : c.last_local}));
+        EXPECT_FALSE(has("k") || has("v") || has("k_norm"));
+      } else {
+        EXPECT_FALSE(kv.has_value());
+        EXPECT_TRUE(has("k") && has("v") && has("k_norm"));
+        // These layers have a V of their own, global ones too.
+        EXPECT_EQ(param(comps[0], "kv_tie"), spec::ParamValue(false));
+      }
+      EXPECT_TRUE(has("q") && has("output") && has("norm"));
+      EXPECT_EQ(has("rope_freqs"), global);
+    }
+    // E2B's KV-shared layers' FFNs are twice as wide (use_double_wide_mlp).
+    EXPECT_EQ(param(st.layers.back().components[1], "hidden"),
+              spec::ParamValue(std::int64_t{c.ffn_shared}));
   }
 }
 
@@ -2848,16 +2951,14 @@ TEST(ImportNormalizeTest, Gemma4NestedNativeMathFlagsFailClosed) {
   Value(native, "text_config.rope_parameters.sliding_attention.rope_type", std::string("default"));
   const auto valid = NormalizationBound(native);
   ASSERT_TRUE(valid) << test_support::Failed(valid, &Error::ToString).value_or("");
-  for (const auto& [key, value] : std::array<std::pair<std::string_view, MetaValue>, 9>{
+  for (const auto& [key, value] : std::array<std::pair<std::string_view, MetaValue>, 7>{
            {{"text_config.use_bidirectional_attention", true},
             {"text_config.use_bidirectional_attention", std::string("all")},
             {"text_config.rope_parameters.full_attention.rope_type", std::string("linear")},
             {"text_config.rope_parameters.full_attention.unknown_math", 1.0},
             {"text_config.attention_bias", true},
             {"text_config.hidden_activation", std::string("relu")},
-            {"text_config.use_double_wide_mlp", true},
-            {"text_config.enable_moe_block", false},
-            {"text_config.attention_k_eq_v", false}}}) {
+            {"text_config.enable_moe_block", false}}}) {
     SCOPED_TRACE(key);
     auto changed = native;
     Value(changed, std::string(key), value);
@@ -2865,6 +2966,25 @@ TEST(ImportNormalizeTest, Gemma4NestedNativeMathFlagsFailClosed) {
   }
   Value(native, "text_config.use_bidirectional_attention", false);
   EXPECT_TRUE(NormalizationBound(native));
+  // use_double_wide_mlp (E2B's) is read either way: each layer's FFN width
+  // is its own tensors'.
+  for (const bool wide : {false, true}) {
+    auto changed = native;
+    Value(changed, "text_config.use_double_wide_mlp", wide);
+    EXPECT_TRUE(NormalizationBound(changed)) << wide;
+  }
+  {
+    // transformers' attention_k_eq_v false (E2B's and E4B's): the global
+    // layers read a V of their own, which this checkpoint lacks.
+    auto own_v = native;
+    Value(own_v, "text_config.attention_k_eq_v", false);
+    auto refused = test_support::NormalizeWithFixtureTarget(std::move(own_v), kFunded);
+    EXPECT_FALSE(refused);
+    auto tied = native;
+    Value(tied, "text_config.attention_k_eq_v", true);
+    auto admitted = test_support::NormalizeWithFixtureTarget(std::move(tied), kFunded);
+    EXPECT_TRUE(admitted) << test_support::Failed(admitted, &Error::ToString).value_or("");
+  }
   auto dense = TinyGemma4(false);
   dense.container = "safetensors";
   for (auto& tensor : dense.tensors) {

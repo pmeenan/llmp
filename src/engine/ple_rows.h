@@ -100,9 +100,19 @@ inline constexpr std::uint64_t kPleRetainedBytesPerLookup =
 inline constexpr std::uint64_t kPleScratchBytesPerLookup =
     sizeof(std::int32_t) + sizeof(std::size_t);
 
-// The most landing bytes a chunk of `lookups` lookups can need: each row's
-// two blocks.
-constexpr std::uint64_t PleLandingBound(std::uint64_t lookups) { return lookups * 2 * kPleBlock; }
+// The 4 KiB blocks a row of `row_bytes` can touch, wherever it starts: two
+// for a row of at most one block (Qwen3.8's 90-byte rows), more for a wider
+// one (Gemma 4 E4B's per-layer rows, 11,424 bytes in Q8_0: four).
+constexpr std::uint64_t PleRowBlocks(std::uint64_t row_bytes) {
+  return row_bytes <= 1 ? 2 : (row_bytes + (2 * kPleBlock) - 2) / kPleBlock;
+}
+
+// The most landing bytes a chunk of `lookups` lookups of rows of
+// `row_bytes` can need: each distinct row's blocks (merged reads never need
+// more than their rows' spans).
+constexpr std::uint64_t PleLandingBound(std::uint64_t lookups, std::uint64_t row_bytes = 1) {
+  return lookups * PleRowBlocks(row_bytes) * kPleBlock;
+}
 
 // Whether paging a table by rows holds less than the table itself: its
 // reads need the pinned landing for `lookups` lookups and device slots of
@@ -113,7 +123,7 @@ constexpr std::uint64_t PleLandingBound(std::uint64_t lookups) { return lookups 
 constexpr bool RowPagingPays(std::uint64_t table_bytes, std::uint64_t lookups,
                              std::uint64_t slot_row_bytes) {
   std::uint64_t slots = 0, cost = 0;
-  if (__builtin_mul_overflow(lookups, 2 * kPleBlock, &cost) ||
+  if (__builtin_mul_overflow(lookups, PleRowBlocks(slot_row_bytes) * kPleBlock, &cost) ||
       __builtin_mul_overflow(lookups, slot_row_bytes, &slots) ||
       __builtin_add_overflow(cost, slots, &cost))
     return false;  // more than any table could hold

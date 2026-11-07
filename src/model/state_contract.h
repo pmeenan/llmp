@@ -35,6 +35,7 @@
 #ifndef LLMP_MODEL_STATE_CONTRACT_H_
 #define LLMP_MODEL_STATE_CONTRACT_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -162,6 +163,16 @@ struct StateTensorContract {
   // target's state is borrowed (SlotLifecycle::Borrow).
   bool borrowed_from_target = false;
   std::uint32_t target_layer = 0;
+  // A later layer's read of an earlier layer's tensor of its own stage
+  // (KV-shared layers: Gemma 4's E2B and E4B, llama.cpp's
+  // n_layer_kv_from_start): no bytes of its own; it names the tensor of the
+  // same name in layer `shared_layer`, which must be before it and own it
+  // with the same cell geometry. That layer's step stores its rows before
+  // this layer reads them, so the read is not frozen: a row sees its own
+  // position as the owner's does. The layout keeps it in `shared` with the
+  // owner's item; spill, restore, paging and rollback see only the owner's.
+  bool shared_in_stage = false;
+  std::uint32_t shared_layer = 0;
   // A position/block cache may recompute an already completed interval
   // from the same inputs: every overwritten value is rebuilt before it
   // can influence a read. This is a component guarantee, not inferred from
@@ -216,6 +227,15 @@ struct StateLayoutDerived {
     StateTensorContract contract;
   };
   std::vector<Borrowed> borrowed;
+  // Tensors read from an earlier layer of this stage (shared_in_stage): no
+  // bytes here; `item` is the owner's index in `items`.
+  struct Shared {
+    std::uint32_t layer = 0;
+    std::uint32_t tensor = 0;  // index in its layer's contract
+    StateTensorContract contract;
+    std::size_t item = 0;
+  };
+  std::vector<Shared> shared;
   std::uint64_t bytes = 0;  // the region: the last tensor padded to tensor_align
 };
 

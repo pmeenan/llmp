@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
@@ -284,8 +285,34 @@ std::expected<StateLayoutDerived, std::string> Place(
         return Refused(std::format("layer {} state {} continues no tensor before it in its layer",
                                    layer, t.name));
       }
+      if (t.borrowed_from_target && t.shared_in_stage) {
+        return Refused(std::format("layer {} state {} is both borrowed and shared", layer, t.name));
+      }
       if (t.borrowed_from_target) {
         s.borrowed.push_back({.layer = layer, .tensor = i, .contract = t});
+        continue;
+      }
+      if (t.shared_in_stage) {
+        // The owner: an earlier layer's owned tensor of this name and
+        // geometry (placed already: layers are in order).
+        // Every field but the two that make it a reader: a later contract
+        // field cannot slip past the match.
+        StateTensorContract as_owner = t;
+        as_owner.shared_in_stage = false;
+        as_owner.shared_layer = 0;
+        const auto owner = std::ranges::find_if(s.items, [&](const Item& item) {
+          return item.layer == t.shared_layer && item.contract == as_owner;
+        });
+        if (t.shared_layer >= layer || owner == s.items.end() || t.target_writes ||
+            t.bank_with_previous) {
+          return Refused(std::format(
+              "layer {} state {} shares no earlier layer's tensor of its geometry (layer {})",
+              layer, t.name, t.shared_layer));
+        }
+        s.shared.push_back({.layer = layer,
+                            .tensor = i,
+                            .contract = t,
+                            .item = static_cast<std::size_t>(owner - s.items.begin())});
         continue;
       }
       const auto cells = CellsOf(t, context, max_rows);
@@ -900,6 +927,12 @@ std::string KeptLayoutId(const base::Sha256Digest& spec,
       hash.Update(std::format("borrowed {} {} {}:{} {} {}\n", b.layer, b.tensor,
                               b.contract.name.size(), b.contract.name, b.contract.target_layer,
                               b.contract.cell_bytes));
+    }
+    // A layer reading another's tensor (a layout with none hashes as before).
+    for (const auto& sh : s.shared) {
+      hash.Update(std::format("shared {} {} {}:{} {} {}\n", sh.layer, sh.tensor,
+                              sh.contract.name.size(), sh.contract.name, sh.contract.shared_layer,
+                              sh.item));
     }
   }
   return "llmp-state-v2:" + base::ToHex(hash.Finish());

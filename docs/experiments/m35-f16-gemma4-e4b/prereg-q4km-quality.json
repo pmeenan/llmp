@@ -1,0 +1,10 @@
+{
+  "format": "llmp-f16-q4km-quality-prereg/1",
+  "name": "Gemma 4 E4B Q4_K_M GGUF: native quality against the transformers BF16 truth",
+  "written": "2026-11-07, after the agreement gate failed (native vs llama.cpp mean |dNLL| 0.280 > 0.22) and before the governing quality run; orchestrator's direction (rule 11: gates measure quality, not agreement)",
+  "why": "Both engines read the same Q4_K_M weights but quantize activations and reduce differently; at four bits that difference is larger than llama.cpp's own geometry spread on Q8_0, which the agreement bound came from. Quality is measured against an independent truth instead.",
+  "truth": "transformers 5.22.1 BF16 on google/gemma-4-E4B-it@ee0ef602 (qg-hf/reference-short-bf16.jsonl, sha256 15f3a1c6c9ac698da9eb467e8590673f4d4a0fde14ba408782b5c77eb59a8a9d), short phase (1,023 targets)",
+  "reference": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103) on the same Q4_K_M file at five geometries: 512-, 8-, 64- and 2,048-row batches with flash attention on, 512 with it off",
+  "rule": "Each llama.cpp geometry's dump is compared with the truth (logits.py compare: mean |dNLL|, hard mismatches at the 0.5-nat near-tie rule, PPL change). For each statistic s: bound = max over geometries of s + (max - min) over geometries (the reference's own distance to the truth plus its spread). PPL as |PPL change| in percent. bounds-short-q4km-quality.json is written by gate.sh q4kmbounds from those five comparisons before the governing native run, and never edited; the governing job prints its SHA-256 first. Native passes if its own comparison with the truth is within every bound.",
+  "native": "llmp-runtime, 512-row prefill chunks, F16 K/V, one slot, the Q4_K_M artifact"
+}

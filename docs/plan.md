@@ -2332,6 +2332,35 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         recorded:** the C12 greedy rule. No MTP block in the file (P2d); other
         quantizations and BF16 are not archived. Open until the orchestrator's
         review lands it.
+      - [ ] Gemma 4 E4B and E2B text decoders (slice F16e): per-layer inputs
+        (`side.per_layer`, `residual.per_layer`; the n-gram row paging, widened
+        to rows of several blocks) and KV-shared layers (`attention.dense`
+        `kv_layer`, state contract `shared_in_stage`) as generic components and
+        mapping data ([report](experiments/m35-f16-gemma4-e4b/README.md)).
+        - Gates (short; Q8_0 also depth): E4B Q8_0 10 of 10 against llama.cpp;
+          BF16 GGUF and both QAT GGUFs against llama.cpp; the BF16 safetensors
+          against transformers.
+        - **E2B Q8_0 fails** its own pre-registered PPL bound (+4.0–5.8%
+          against 3.911%) with flash attention on; it passes with it off
+          (+3.8%).
+        - **No approvals.** The E4B gates ran before X3's launch-ordering
+          race was found; it also runs on the default path, so X3 restores
+          the approvals after its fix and a re-gate (E2B's too if it then
+          passes).
+        - Q4_K_M fails agreement but passes quality against transformers.
+        - Found and fixed in the shared planner: a proportional rotation
+          (`rotated_dims`) taken by the norm-rope-sections fusion as a whole one
+          (Gemma 4 from transformers configs; nothing served).
+        - **Not done:** qat UD-Q2_K_XL (paged TQ2_0 rows, F16a); w4a16 ct
+          (`weight_shape` receipts, F16b); E2B's other formats ungated.
+        - **Open:**
+          - E4B's group-4 attention decomposes: 32K prefill −29%, decode
+            −50%, C4 −9.98% (K2).
+          - Its history-copy verify parts from decode at 4–5 nats: a launch-ordering
+            race at KV-shared layers, whose fix must re-run these gates
+            (X3). History speculation is off for per-layer-input and KV-shared
+            targets.
+          - S5: a pipeline boundary between an owner and its readers (M4).
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

@@ -205,6 +205,8 @@ const ParamValue* FindValue(const Mapping& m, const Values& values, std::string_
 struct LayerAt {
   std::uint32_t layer = 0;
   std::uint32_t layers = 0;
+  // Each layer's type letter (empty: unknown).
+  std::string_view types{};
 };
 
 // The environment a mapping's rules read (expr.h): the source's values by
@@ -240,6 +242,10 @@ class RuleEnv final : public Env {
     return std::optional(dims);
   }
   bool Fold(std::string_view name) const override { return std::ranges::contains(folds_, name); }
+  std::optional<char> LayerType(std::uint64_t layer) const override {
+    if (layer_.types.empty()) return std::nullopt;
+    return layer_.types[layer % layer_.types.size()];
+  }
 
  private:
   const Mapping& m_;
@@ -300,6 +306,7 @@ class LoweredRule {
       case Transform::kProduct:
       case Transform::kQuotientRoot:
       case Transform::kPlus:
+      case Transform::kLastOfTypeBefore:
         break;
     }
     return Unary(ExprKind::kFinite, x);
@@ -327,6 +334,12 @@ class LoweredRule {
       value_ =
           r.type == ValueType::kInt
               ? Add({.kind = ExprKind::kTensorDim, .name = r.tensor, .fixed_index = r.tensor_axis})
+          : r.value.flag
+              // Set true where the tensor is absent (FromTensorAbsent).
+              ? Add({.kind = ExprKind::kSelect,
+                     .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
+                     .right = Add({.kind = ExprKind::kAbsent}),
+                     .alternate = Add({.literal = true})})
               : Add({.kind = ExprKind::kSelect,
                      .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
                      .right = Add({.literal = true}),
@@ -381,6 +394,10 @@ class LoweredRule {
         x = Unary(ExprKind::kAsInt, x);
         if (r.transform == Transform::kPlus)
           x = Binary(ExprKind::kAdd, x, Add({.literal = r.value.integer}));
+        if (r.transform == Transform::kLastOfTypeBefore)
+          x = Unary(
+              ExprKind::kLastOfType,
+              Binary(ExprKind::kSubtract, Add({.kind = ExprKind::kIndex, .name = "layers"}), x));
         break;
       case ValueType::kReal:
         x = Real(Unary(ExprKind::kAsReal, x), r.transform);
@@ -609,7 +626,8 @@ bool Exclusive(const SlotRule& a, const SlotRule& b) {
     return true;
   }
   return (!a.gate.empty() && a.gate == b.gate && a.gate_absent != b.gate_absent) ||
-         (!a.count_key.empty() && a.count_key == b.count_key && a.count_above != b.count_above);
+         (!a.count_key.empty() && a.count_key == b.count_key && a.count_above != b.count_above &&
+          a.count_from_end == b.count_from_end);
 }
 
 // The layers a source key names: an integer or a list of integers, each
@@ -698,6 +716,12 @@ class Synthesis {
         }
         at_.emplace(slot.slot, std::move(*at));
       }
+      if (slot.site == Site::kSide && slot.layers_key.empty() && slot.count_key.empty()) {
+        // A side input every layer reads.
+        std::set<std::uint32_t> at;
+        for (std::uint32_t il = 0; il < layers_; ++il) at.insert(il);
+        at_.emplace(slot.slot, std::move(at));
+      }
       if (!slot.count_key.empty()) {
         std::set<std::uint32_t> at;
         const ParamValue* found = FindValue(m_, values_, slot.count_key);
@@ -749,8 +773,10 @@ class Synthesis {
             if (!count) return std::unexpected(count.error());
             n = *count;
           }
+          // Counted from the end: the slot's layers are before the last n.
+          const std::uint64_t cut = slot.count_from_end ? layers_ - n : n;
           for (std::uint32_t il = 0; il < layers_; ++il) {
-            if ((il < n) != slot.count_above) at.insert(il);
+            if ((il < cut) != slot.count_above) at.insert(il);
           }
         }
         at_.emplace(slot.slot, std::move(at));
@@ -804,6 +830,14 @@ class Synthesis {
     };
     for (const SourceTensor& t : source_.tensors) {
       std::optional<std::pair<std::size_t, std::uint32_t>> match;
+      // A table the layers share that two layer slots read (Gemma 4's
+      // rotation factors, its owning and its KV-shared layers'): bound to
+      // each slot's rule.
+      std::vector<std::size_t> also;
+      const auto shared_table = [&](std::size_t i) {
+        const TensorRule& rule = m_.tensors[i];
+        return !Layered(rule.pattern) && FindSlot(m_, rule.slot)->site == Site::kLayer;
+      };
       for (std::size_t i = 0; i < m_.tensors.size(); ++i) {
         const TensorRule& rule = m_.tensors[i];
         if (rule.target || !Present(rule.slot)) {
@@ -819,9 +853,27 @@ class Synthesis {
           continue;
         }
         if (match) {
+          if (shared_table(match->first) && shared_table(i) &&
+              m_.tensors[match->first].slot != rule.slot) {
+            also.push_back(i);
+            continue;
+          }
           return Refuse(t.name, "matches two of the mapping's tensor rules");
         }
         match = std::pair(i, Layered(rule.pattern) ? *layer : kShared);
+      }
+      for (const std::size_t i : also) {
+        const TensorRule& rule = m_.tensors[i];
+        const SlotRule& slot = *FindSlot(m_, rule.slot);
+        if ((!rule.any_part && t.part != rule.part) || t.experts != rule.experts ||
+            !std::ranges::any_of(std::views::iota(std::uint32_t{0}, layers_), [&](auto layer) {
+              return At(slot, layer) && Applies(rule.layer_types, Type(layer));
+            })) {
+          continue;  // a slot with no layer that binds it here
+        }
+        if (!bound_.emplace(std::pair(i, kShared), t.name).second) {
+          return Refuse(t.name, "binds a role another tensor binds");
+        }
       }
       const bool mismatched_rule =
           match &&
@@ -884,7 +936,7 @@ class Synthesis {
     ComponentRef c{.kind = std::string(slot.kind), .version = slot.version};
     const bool layered = slot.site == Site::kLayer;
     const char type = layered ? Type(layer) : char{0};
-    const LayerAt at{.layer = layer, .layers = layers_};
+    const LayerAt at{.layer = layer, .layers = layers_, .types = types_};
     std::set<std::string_view> seen;
     for (const ParamRule& r : m_.params) {
       if (r.slot != slot.slot || (type != 0 && !Applies(r.layer_types, type)) ||
@@ -1633,6 +1685,8 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   m.requirements = d->requirements;
   m.semantic = d->semantic;
   m.ignored_tensors = d->ignored_tensors;
+  m.trailing_ignored_tensors = d->trailing_ignored_tensors;
+  m.trailing_ignored_key = d->trailing_ignored_key;
   m.null_semantics = d->null_semantics;
   m.ignored_tensor_prefixes = d->ignored_tensor_prefixes;
   m.tensor_presence = d->tensor_presence;
@@ -2194,8 +2248,11 @@ Status ValidateMapping(const Mapping& m) {
         (!s.layers_alias.empty() && (s.layers_key.empty() || !IsText(s.layers_alias))) ||
         (s.layers_alias.empty() && s.alias_index_base != 0))
       return Refuse(at, "invalid alternate layer selector or index base");
-    if ((s.site == Site::kSide && s.layers_key.empty() && s.count_key.empty()) ||
+    // A side input of neither key is every layer's (it must be gated: a
+    // checkpoint of the architecture without it has none).
+    if ((s.site == Site::kSide && s.layers_key.empty() && s.count_key.empty() && s.gate.empty()) ||
         (!s.layers_key.empty() && !s.count_key.empty()) ||
+        (s.count_from_end && s.count_key.empty()) ||
         (!s.layers_key.empty() &&
          (!IsText(s.layers_key) || (s.site != Site::kLayer && s.site != Site::kSide))) ||
         (!s.count_key.empty() &&
@@ -2224,8 +2281,10 @@ Status ValidateMapping(const Mapping& m) {
       }
     }
   }
-  std::map<std::string_view, std::vector<const SlotRule*>> patterns;
-  std::map<std::string_view, std::vector<const SlotRule*>> target_patterns;
+  // Each pattern's rules so far: their slots and layer types.
+  std::map<std::string_view, std::vector<std::pair<const SlotRule*, std::string_view>>> patterns;
+  std::map<std::string_view, std::vector<std::pair<const SlotRule*, std::string_view>>>
+      target_patterns;
   // The layer types each (slot, role, part) is bound at so far.
   std::map<std::tuple<std::string_view, std::string_view, format::PartRole>, std::string> roles;
   for (const TensorRule& t : m.tensors) {
@@ -2244,7 +2303,13 @@ Status ValidateMapping(const Mapping& m) {
     // target's tensor names its target's checkpoint, not the source's.
     auto& names = t.target ? target_patterns : patterns;
     auto& seen_slots = names[t.pattern];
-    const bool exclusive_with_all = std::ranges::all_of(seen_slots, [&](const SlotRule* prior) {
+    const bool exclusive_with_all = std::ranges::all_of(seen_slots, [&](const auto& seen) {
+      const auto& [prior, prior_types] = seen;
+      // One slot's rules for one layered pattern at disjoint layer types (a
+      // tensor some layer types require and others may lack).
+      if (prior == slot && Layered(t.pattern) && !prior_types.empty() && !t.layer_types.empty() &&
+          std::ranges::none_of(prior_types, [&](char c) { return t.layer_types.contains(c); }))
+        return true;
       if (!Exclusive(*prior, *slot)) return false;
       if (prior->site == Site::kLayer && slot->site == Site::kLayer &&
           !prior->layer_types.empty() && !slot->layer_types.empty() && !Layered(t.pattern)) {
@@ -2255,7 +2320,7 @@ Status ValidateMapping(const Mapping& m) {
     if (!valid || !exclusive_with_all) {
       return Refuse(at, "not a pattern of its slot's site, or twice");
     }
-    seen_slots.push_back(slot);
+    seen_slots.emplace_back(slot, t.layer_types);
     if (!t.fallback.empty() && !IsPattern(t.fallback, Layered(t.pattern))) {
       return Refuse(at, "a fallback that is not a pattern of its rule's form");
     }
@@ -2292,9 +2357,14 @@ Status ValidateMapping(const Mapping& m) {
     const std::string at = std::format("{} parameter {}.{}", where, r.slot, r.param);
     if (static_cast<std::uint8_t>(r.type) > static_cast<std::uint8_t>(ValueType::kInts) ||
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
-        static_cast<std::uint8_t>(r.transform) > static_cast<std::uint8_t>(Transform::kPlus) ||
+        static_cast<std::uint8_t>(r.transform) >
+            static_cast<std::uint8_t>(Transform::kLastOfTypeBefore) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
-         r.transform != Transform::kPlus && r.type != ValueType::kReal) ||
+         r.transform != Transform::kPlus && r.transform != Transform::kLastOfTypeBefore &&
+         r.type != ValueType::kReal) ||
+        (r.transform == Transform::kLastOfTypeBefore &&
+         (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
+          !r.numerator_key.empty() || r.per_layer)) ||
         (r.transform == Transform::kPlus &&
          (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
           !r.numerator_key.empty() || r.per_layer)) ||

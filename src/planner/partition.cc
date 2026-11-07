@@ -279,13 +279,22 @@ std::expected<Info, std::string> InfoOf(const StageModel& m, const Instance& in,
   }
   if (in.def->state != nullptr) info.contract = in.def->state(in);
   if (in.def->state != nullptr && state) {
-    const std::array per{std::pair{in.layer, info.contract}};
+    // A tensor an earlier layer owns (shared_in_stage) holds no bytes here:
+    // the layer is laid out alone, without it.
+    model::StateContract owned;
+    std::vector<std::size_t> index;
+    for (std::size_t t = 0; t < info.contract.tensors.size(); ++t) {
+      if (info.contract.tensors[t].shared_in_stage) continue;
+      owned.tensors.push_back(info.contract.tensors[t]);
+      index.push_back(t);
+    }
+    const std::array per{std::pair{in.layer, owned}};
     const std::uint32_t context = std::max(w.context, 1U);
     const std::uint32_t rows = std::min(std::max({w.prefill_rows, w.decode_rows, 1U}), context);
     auto layout = model::Layout(per, context, rows);
     if (!layout) return Refused(std::format("{}: {}", in.def->kind, layout.error()));
     info.state.assign(info.contract.tensors.size(), 0);
-    for (const auto& item : layout->items) info.state.at(item.tensor) = item.bytes;
+    for (const auto& item : layout->items) info.state.at(index.at(item.tensor)) = item.bytes;
     for (const auto& c : info.contract.tensors) {
       const std::uint64_t el = format::Info(c.encoding).element_bits / 8;
       info.values.push_back(el == 0 ? 0 : c.cell_bytes / el);
@@ -770,7 +779,11 @@ std::expected<void, std::string> PrepareWork(const StageModel& model, Infos& inf
       if (!model.source) {
         std::vector<format::TensorFormat> formats(info.in->def->roles.size());
         for (const auto& weight : info.weights) formats[weight.role] = weight.format;
-        const std::array contract{std::pair{info.in->layer, info.contract}};
+        // Built alone: a tensor an earlier layer owns (shared_in_stage) is
+        // sized as its own (its owner's geometry).
+        model::StateContract alone = info.contract;
+        for (auto& t : alone.tensors) t.shared_in_stage = false;
+        const std::array contract{std::pair{info.in->layer, alone}};
         auto layout = model::Layout(contract, workload.context, max_rows);
         if (!layout) return std::unexpected(layout.error());
         std::vector<std::uint64_t> cells(info.contract.tensors.size());
@@ -1894,10 +1907,10 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     for (std::size_t i = 0; i < 2; ++i) {
       if (keep_qk_full) {
         r.want.at(i) = kFull;
-      } else if ((!is_ssm && hk != h) ? false
-                                      : (split(cur.at(i), 1) ||
-                                         (cur.at(i).kind == LayKind::kFull && hk % g == 0 &&
-                                          (h / g) % (hk / g) == 0))) {
+      } else if ((!is_ssm && hk != h)
+                     ? false
+                     : (split(cur.at(i), 1) || (cur.at(i).kind == LayKind::kFull && hk % g == 0 &&
+                                                (h / g) % (hk / g) == 0))) {
         r.want.at(i) = SplitAt(1);
       } else {
         return std::nullopt;

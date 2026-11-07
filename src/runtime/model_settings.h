@@ -109,6 +109,12 @@ struct ArtifactFacts {
   // components, ascending (empty where it has none): the verify kernel
   // classes `history_rows` is qualified for.
   std::vector<std::uint32_t> attention_head_dims;
+  // Whether the target has per-layer side inputs (side.per_layer) or
+  // KV-shared attention (attention.dense kv_layer): no multi-row verify of
+  // either is qualified (E4B's history-copy verify parted from its decode at
+  // 4.3 to 5.2 nats: a launch-ordering race at KV-shared layers, X3), so
+  // history rows stay off by default and are refused when asked.
+  bool unqualified_verify_components = false;
   // Set by the server from ServingOptions::diagnostic_unqualified_history_rows
   // (a measurement diagnostic, never from configuration or the artifact): an
   // explicit history_rows is taken on an unqualified verify. Never a default.

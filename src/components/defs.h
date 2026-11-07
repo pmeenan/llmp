@@ -68,6 +68,8 @@ const ComponentDef& AttentionMla();
 const ComponentDef& AttentionQsa();
 const ComponentDef& SideNgram();
 const ComponentDef& ResidualPle();
+const ComponentDef& SidePerLayer();
+const ComponentDef& ResidualPerLayer();
 const ComponentDef& EmbeddingMtp();
 const ComponentDef& AttentionMqa();
 const ComponentDef& SideHash();

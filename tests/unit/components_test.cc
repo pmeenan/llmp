@@ -2254,6 +2254,74 @@ TEST(ComponentsTest, BorrowedAttentionReadsItsTargetsCacheFrozen) {
   }
 }
 
+// A KV-shared layer (Gemma 4 E2B/E4B, kv_layer): queries only over an
+// earlier layer's cache of its own stage, which that layer stored the
+// step's rows into first, so unlike a borrowed read its masks see each
+// row's own position; no K or V weights, nothing stored.
+TEST(ComponentsTest, KvSharedAttentionReadsAnEarlierLayersCacheWithItsRows) {
+  constexpr std::uint16_t kRopeFreqs = 8;
+  for (const auto& [window, freqs] :
+       {std::pair{std::int64_t{8}, false}, std::pair{std::int64_t{0}, true}}) {
+    SCOPED_TRACE(std::format("window {}", window));
+    ComponentRef ref = Gemma4Attention("attention.dense", window, false, freqs);
+    std::erase_if(ref.params,
+                  [](const Param& p) { return p.name == "kv_tie" || p.name == "v_norm"; });
+    ref.params.push_back(P("kv_layer", I(0)));
+    std::ranges::sort(ref.params, {}, &Param::name);
+    auto in = MakeInstance(ref, kFacts, Site::kLayer, 2, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const auto contract = in->def->state(*in);
+    ASSERT_EQ(contract.tensors.size(), 2U);
+    for (const auto& t : contract.tensors) {
+      EXPECT_TRUE(t.shared_in_stage);
+      EXPECT_FALSE(t.borrowed_from_target);
+      EXPECT_EQ(t.shared_layer, 0U);
+    }
+    const auto shapes = in->def->shapes(*in);
+    ASSERT_TRUE(shapes.has_value());
+    for (const RoleShape& r : *shapes) {
+      EXPECT_NE(in->def->roles[r.role].name, "k");
+      EXPECT_NE(in->def->roles[r.role].name, "v");
+      EXPECT_NE(in->def->roles[r.role].name, "k_norm");
+    }
+    const std::uint64_t cells = window != 0 ? 20 : 64;
+    const std::array<std::uint64_t, 2> both{cells, cells};
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 5, 0, 32, 5), Seg(2, 3, 17, 32, 3)}}},
+        {.shape = {.segments = {Seg(2, 1, 30, 64, 1)}}},
+        {.shape = {.segments = {Seg(0, 1, 9, 32, 1)}}},
+    };
+    Compare(*in, AttentionFormats(Encoding::kQ8_0), both, steps, kOutputTolerance,
+            kF16StateTolerance, {{kRopeFreqs, {1.0F, 1.5F}}}, /*random_state=*/true);
+    auto g = BuildComponent(*in, steps[0].shape, AttentionFormats(Encoding::kQ8_0), both);
+    ASSERT_TRUE(g.has_value()) << g.error();
+    EXPECT_EQ(CountIn(g->step.graph, ir::Op::kCacheStore), 0U);
+    EXPECT_EQ(CountIn(g->step.graph, ir::Op::kMatMul), 2U);  // Q and the output
+    // Its masks see each row's own position (the owner stored it).
+    for (const StepInput& input : g->step.inputs) {
+      if (input.kind != InputKind::kCellPositions) continue;
+      EXPECT_FALSE(input.cells.frozen);
+      auto held = InputValues(input, steps[0].shape, {});
+      ASSERT_TRUE(held.has_value());
+      const auto& seg = steps[0].shape.segments[input.segment];
+      if (window == 0) {
+        for (std::size_t c = 0; c < held->size(); ++c)
+          EXPECT_EQ((*held)[c] >= 0, c < seg.past + seg.rows) << c;
+      }
+    }
+    // A state-only step (no outputs) emits nothing.
+    auto quiet = BuildComponent(*in, {.segments = {Seg(0, 4, 0, 32, 0)}},
+                                AttentionFormats(Encoding::kQ8_0), both);
+    ASSERT_TRUE(quiet.has_value()) << quiet.error();
+    EXPECT_EQ(CountIn(quiet->step.graph, ir::Op::kAttention), 0U);
+  }
+  // Its owner must be before it.
+  ComponentRef later = Gemma4Attention("attention.dense", 8, false, false);
+  later.params.push_back(P("kv_layer", I(2)));
+  std::ranges::sort(later.params, {}, &Param::name);
+  EXPECT_FALSE(MakeInstance(later, kFacts, Site::kLayer, 2, 1));
+}
+
 TEST(ComponentsTest, Gemma4BlocksMatchTheirReferences) {
   const std::vector<Step> rows{
       {.shape = {.segments = {Seg(0, 3, 0, 256, 3), Seg(1, 2, 7, 256, 2)}},
@@ -4991,6 +5059,133 @@ TEST(ComponentsTest, KdaLowerBoundUsesSigmoidAndMamba2InfiniteMaxClampsMin) {
     };
     Compare(*in, formats, cells, steps, 1e-5);
   }
+}
+
+namespace {
+// A two-layer stage: layer 0 owns its K and V, layer 1 reads them
+// (kv_layer 0), Gemma 4 E-model style; width 64, F32 weights by name.
+spec::ModelSpec KvSharedSpec(std::vector<spec::SourceTensor>& tensors) {
+  spec::Stage stage{.name = "target", .context = 256};
+  stage.stream.width = kWidth;
+  stage.embedding = C("embedding.token", {});
+  stage.embedding->weights = {{.role = "table", .tensor = "embed"}};
+  tensors = {{.name = "embed", .format = Matrix(Encoding::kF32, kWidth, 40)}};
+  const auto formats = AttentionFormats(Encoding::kF32);
+  const std::array<std::string_view, 9> roles{
+      "norm", "q", "k", "v", "output", "post_norm", "q_norm", "k_norm", "rope_freqs"};
+  for (std::uint32_t l = 0; l < 2; ++l) {
+    ComponentRef a = Gemma4Attention("attention.dense", 0, false, false);
+    if (l == 1) {
+      std::erase_if(a.params,
+                    [](const Param& p) { return p.name == "kv_tie" || p.name == "v_norm"; });
+      a.params.push_back(P("kv_layer", I(0)));
+    }
+    std::ranges::sort(a.params, {}, &Param::name);
+    for (std::size_t r = 0; r < roles.size(); ++r) {
+      if (roles[r] == "rope_freqs") continue;
+      if (l == 1 && (roles[r] == "k" || roles[r] == "v" || roles[r] == "k_norm")) continue;
+      const std::string name = std::format("blk.{}.{}", l, roles[r]);
+      a.weights.push_back({.role = std::string(roles[r]), .tensor = name});
+      tensors.push_back({.name = name, .format = formats[r]});
+    }
+    std::ranges::sort(a.weights, {}, [](const auto& w) { return std::tie(w.role, w.part); });
+    spec::Layer layer;
+    layer.components.push_back(std::move(a));
+    stage.layers.push_back(std::move(layer));
+  }
+  stage.heads.output = C("head.linear", {});
+  stage.heads.output->weights = {{.role = "weight", .tensor = "embed"}};
+  return spec::ModelSpec{.stages = {stage}};
+}
+}  // namespace
+
+// KV-shared layers in a step of two owners (review S3): each owner's shared
+// read is that owner's own leaf of layer 0's cache, after layer 0's store in
+// node order; the shared layer holds no state of its own; a step without
+// outputs skips it; and two owners joined score exactly as each alone (the
+// reference executor), so no owner reads another's rows through the sharing.
+TEST(ComponentsTest, KvSharedLayersReadTheirOwnersCachePerSegmentInOneStep) {
+  std::vector<spec::SourceTensor> tensors;
+  const spec::ModelSpec model_spec = KvSharedSpec(tensors);
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{tensors};
+  const auto valid = ValidateSpec(model_spec, tables);
+  ASSERT_TRUE(valid) << valid.error();
+  const auto layout = StageLayoutUniform(model_spec, 0, 256, 16, kExtent);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  EXPECT_EQ(layout->items.size(), 2U);   // layer 0's k and v
+  EXPECT_EQ(layout->shared.size(), 2U);  // layer 1's reads
+  const std::vector<std::int32_t> tokens{3, 9, 1, 7, 7, 2, 30};
+  const auto run = [&](const planner::StepShape& shape,
+                       std::span<const std::int32_t> toks) -> std::vector<float> {
+    auto step = BuildStep(model_spec, 0, shape, {.tensors = tensors, .state = &*layout});
+    EXPECT_TRUE(step.has_value()) << (step ? "" : step.error());
+    if (!step) return {};
+    // One state leaf a segment and owned tensor: layer 0's only.
+    EXPECT_EQ(step->state.size(), 2 * shape.segments.size());
+    for (const StepState& st : step->state) EXPECT_EQ(st.ref.layer, 0U);
+    // Every attention reads its segment's leaves after their stores.
+    const auto& nodes = step->graph.nodes();
+    std::size_t attention = 0;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+      if (nodes[i].key.op != ir::Op::kAttention) continue;
+      ++attention;
+      const ir::TensorId root = step->graph.root(nodes[i].src[1]);
+      const auto leaf = std::ranges::find(step->state, root, &StepState::tensor);
+      EXPECT_NE(leaf, step->state.end());
+      bool stored_before = false;
+      for (std::size_t j = 0; j < i; ++j)
+        if (nodes[j].key.op == ir::Op::kCacheStore && step->graph.root(nodes[j].src[0]) == root)
+          stored_before = true;
+      EXPECT_TRUE(stored_before) << "attention node " << i;
+    }
+    EXPECT_EQ(attention, 2 * shape.segments.size());
+    auto exec = ref::Executor::Create(step->graph);
+    EXPECT_TRUE(exec.has_value());
+    if (!exec) return {};
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-0.3F, 0.3F);
+    std::map<std::string, std::vector<float>> values;
+    for (const auto& t : tensors) {
+      std::vector<float> v(ir::Elements(t.format.shape));
+      for (float& x : v) x = (t.format.shape.rank == 1 ? 1.0F : 0.0F) + u(rng);
+      values.emplace(t.name, std::move(v));
+    }
+    for (const StepWeight& sw : step->weights)
+      EXPECT_TRUE(exec->BindValues(sw.tensor, values.at(sw.parts.front().first)));
+    for (const StepState& st : step->state)
+      EXPECT_TRUE(exec->BindValues(
+          st.tensor,
+          std::vector<float>(ir::Elements(step->graph.tensor(st.tensor).shape()), 0.0F)));
+    for (const StepInput& in : step->inputs) {
+      auto v = InputValues(in, shape, toks);
+      EXPECT_TRUE(v.has_value()) << (v ? "" : v.error());
+      if (v) EXPECT_TRUE(exec->BindInts(in.tensor, *v));
+    }
+    auto ran = exec->Run();
+    EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error().detail);
+    auto logits = exec->Values(step->logits);
+    EXPECT_TRUE(logits.has_value());
+    return logits ? std::vector<float>(logits->begin(), logits->end()) : std::vector<float>{};
+  };
+  const std::span<const std::int32_t> all(tokens);
+  const auto joined = run({.segments = {Seg(0, 4, 0, 256, 4), Seg(1, 3, 0, 256, 3)}}, all);
+  const auto first = run({.segments = {Seg(0, 4, 0, 256, 4)}}, all.first(4));
+  const auto second = run({.segments = {Seg(1, 3, 0, 256, 3)}}, all.subspan(4));
+  ASSERT_EQ(joined.size(), first.size() + second.size());
+  EXPECT_TRUE(std::equal(first.begin(), first.end(), joined.begin()));
+  EXPECT_TRUE(std::equal(second.begin(), second.end(),
+                         joined.begin() + static_cast<std::ptrdiff_t>(first.size())));
+  // Without outputs, the shared layer (past the last owner) is not emitted.
+  auto quiet = BuildStep(model_spec, 0, {.segments = {Seg(0, 4, 0, 256, 0)}},
+                         {.tensors = tensors, .state = &*layout});
+  ASSERT_TRUE(quiet.has_value()) << quiet.error();
+  EXPECT_EQ(std::ranges::count_if(quiet->graph.nodes(),
+                                  [](const ir::Node& n) { return n.key.op == ir::Op::kAttention; }),
+            0);
+  EXPECT_EQ(
+      std::ranges::count_if(quiet->graph.nodes(),
+                            [](const ir::Node& n) { return n.key.op == ir::Op::kCacheStore; }),
+      2);
 }
 
 }  // namespace

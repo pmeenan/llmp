@@ -68,6 +68,10 @@ enum class ExprKind : std::uint8_t {
   // `left` a list of integers; one of exactly `fixed_index` entries gains
   // `literal` (an integer) as its last.
   kPadTo,
+  // `left` an integer bound: the last layer below it of the layer's type
+  // (the environment's index "layer" and LayerType); absent when none (a
+  // KV-shared layer's source: Gemma 4's last owning layer of its type).
+  kLastOfType,
   // Integers, checked.
   kAdd,
   kSubtract,
@@ -144,6 +148,8 @@ class Env {
   virtual std::optional<std::uint64_t> Index(std::string_view name) const;
   virtual std::expected<std::optional<TensorDims>, std::string> Tensor(std::string_view name) const;
   virtual bool Fold(std::string_view name) const;
+  // A layer's type letter (the mapping's layer types); none when unknown.
+  virtual std::optional<char> LayerType(std::uint64_t layer) const;
 };
 
 // A whole evaluation: strict refuses an absent value where one is read

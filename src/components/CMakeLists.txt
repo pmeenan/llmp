@@ -8,7 +8,7 @@
 # graph (step.h). Model layer, after spec: no planner library, kernel,
 # engine or vendor type (the planner's step shape is a header-only type).
 add_library(llmp_components STATIC numerics.cc params.cc catalog.cc step.cc state_encoding.cc attention_core.cc rotation_reference.cc dynamic_conv.cc attention.cc ffn.cc moe.cc
-                                   blocks.cc image_blocks.cc conditioning_blocks.cc spatial.cc spatial_blocks.cc hc.cc gdn.cc kda.cc mamba2.cc mla.cc qsa.cc ple.cc mqa.cc inject.cc decision_head.cc
+                                   blocks.cc image_blocks.cc conditioning_blocks.cc spatial.cc spatial_blocks.cc hc.cc gdn.cc kda.cc mamba2.cc mla.cc qsa.cc ple.cc per_layer.cc mqa.cc inject.cc decision_head.cc
                                    vision_blocks.cc audio_blocks.cc)
 target_include_directories(llmp_components PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_components PUBLIC llmp_spec llmp_ir llmp_model llmp_format llmp_base

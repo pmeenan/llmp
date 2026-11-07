@@ -527,6 +527,11 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners},
+    // Gemma 4 E4B (F16e) has no approval yet: its gates passed before X3
+    // found a launch-ordering race at its KV-shared layers, so its rows
+    // (docs/experiments/m35-f16-gemma4-e4b, whose inventories and spec
+    // tests/unit/gemma4_small_models_test.cc pins) wait for X3's fix and a
+    // re-gate.
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",

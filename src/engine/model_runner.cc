@@ -1127,7 +1127,7 @@ Status ModelRunner::SetupRowTables() {
                                     .row_bytes = *row_bytes,
                                     .chunk_file_offset = first->file_offset.value(),
                                     .file_bytes = end},
-                                   {}, PleLandingBound(capacity), capacity);
+                                   {}, PleLandingBound(capacity, *row_bytes), capacity);
     if (!valid) return Error(valid.error());
   }
   for (const auto& config : config_.row_tables) {
@@ -1177,13 +1177,15 @@ Status ModelRunner::SetupRowTables() {
             memory_.Map(held.slots, "row-table slots", slot_bytes, catalog::MemoryClass::kWeights);
         !mapped)
       return mapped;
-    auto landing = memory_.PinnedAligned(PleLandingBound(held.capacity), kPleBlock);
+    auto landing =
+        memory_.PinnedAligned(PleLandingBound(held.capacity, held.table.row_bytes), kPleBlock);
     if (!landing) return Error(landing.error());
     held.landing_allocation = landing->allocation;
     held.landing = landing->data;
     if (Address(held.landing) % kPleBlock != 0)
       return Error("a row table's landing is not aligned");
-    auto prefetch_landing = memory_.PinnedAligned(PleLandingBound(held.capacity), kPleBlock);
+    auto prefetch_landing =
+        memory_.PinnedAligned(PleLandingBound(held.capacity, held.table.row_bytes), kPleBlock);
     if (!prefetch_landing) return Error(prefetch_landing.error());
     held.prefetch_landing_allocation = prefetch_landing->allocation;
     held.prefetch_landing = prefetch_landing->data;

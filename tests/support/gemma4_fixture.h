@@ -23,16 +23,18 @@ inline json::Value Get(json::Value value, std::string_view key) {
   llmp::base::Check(found.has_value(), "Gemma4 fixture has a missing key");
   return *found;
 }
-inline json::Document Fixture(std::uint32_t size) {
+// The fixture of a named checkpoint: gemma4_<name>.json ("26b", "e4b").
+inline json::Document Fixture(std::string_view name) {
   const auto* dir = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
   llmp::base::Check(dir != nullptr, "Gemma4 test fixture directory is missing");
-  std::ifstream file(std::string(dir) + "/gemma4/gemma4_" + std::to_string(size) + "b.json");
+  std::ifstream file(std::string(dir) + "/gemma4/gemma4_" + std::string(name) + ".json");
   llmp::base::Check(file.good(), "Gemma4 fixture is missing");
   std::string text(std::istreambuf_iterator<char>{file}, {});
   auto doc = json::Parse(text);
   llmp::base::Check(doc.has_value(), "Gemma4 fixture is not JSON");
   return std::move(*doc);
 }
+inline json::Document Fixture(std::uint32_t size) { return Fixture(std::to_string(size) + "b"); }
 inline std::uint64_t PreparedReadable(const md::Gemma4Resource& resource) {
   const auto tf = fixture_detail::TensorFormatOf(false, resource.type, resource.ne);
   llmp::base::Check(tf.has_value(), "Gemma4 test tensor format is invalid");
