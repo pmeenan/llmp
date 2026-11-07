@@ -150,7 +150,8 @@ remain binding. (D-121)
   distributed tests run on the Sparks, which in the owner's environment
   are `spark` and `spark-b` (inventory in environment.md; those names are
   not application configuration); `gpu-discrete` tests also run on the
-  workstation's GPU, only when asked (`mise run test -- native --gpu`).
+  workstation's RTX 3080 Ti whenever a change needs them, under hostlock
+  (`mise run test -- native --gpu`; owner, 2026-11-07).
   Explicit CPU/GPU targets only, never
   `-march=native` or autodetection. Toolchain provisioning is declarative and
   pinned. Agents never invent compiler pins, measured numbers, supported
