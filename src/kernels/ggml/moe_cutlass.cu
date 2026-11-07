@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The routed experts' grouped GEMM (moe_cutlass.h): CUTLASS 4.7.1's SM120
+// The routed experts' grouped GEMM (moe_cutlass.h): CUTLASS 4.8.1's SM120
 // block-scaled tensor-op grouped GEMM (the kernel CUTLASS's example 79d
 // builds, with a BF16 output and no source operand), for sm_121a. The
 // CUTLASS kernel collective configuration adapts NVIDIA CUTLASS 4.7.1

@@ -1,0 +1,18 @@
+{
+  "format": "llmp-d1-prereg/1",
+  "name": "D1: CUTLASS v4.7.1 -> v4.8.1, Humming 5b500b4 -> 3f2fa22 (v0.1.19+6), ds4 batched-serving 76d51ef -> 1be6f1f",
+  "written": "2026-11-07, before any model, kernel or timing run of the D1 tree. Known beforehand (workstation, no run): the ds4 kept files are byte-identical at both pins, and the CUTLASS kept tree changes no SM120 dense or ptr-array block-scaled collective or kernel header and not cutlass/detail/sm1xx_blockscaled_layout.hpp; 78 other kept headers change (pipeline, barrier, tile scheduler, collective builders, numeric types).",
+  "binaries": {
+    "old": "llmp-runtime built on spark from main 0bcb0c7a (git archive, tree ~/src/llmp-wt/d1-base, job d1-base-build)",
+    "new": "llmp-runtime built on spark from the D1 worktree (main 0bcb0c7a plus the D1 diff, tree ~/src/llmp-wt/d1, job d1-build)",
+    "rule": "every governed job prints sha256sum of this file and both runtimes first; a later code change that can reach a measured path invalidates the measurement and it is rerun"
+  },
+  "gates": {
+    "kernels": "ctest on the D1 tree (gpu label): the Qwen3.8 MoE/ops tests (CUTLASS NVFP4 grouped GEMM and MXFP8 GEMM against the CPU reference and MMQ), the DeepSeek stage/fast/ext-op tests that run the ds4 D2R, HCA and output-A code, and the sources.* tests. Pass = every selected test passes with its committed bounds; Skipped results are read with -V",
+    "models": "ctest on the D1 tree (models label): Qwen38EngineServingGpu.*, Dsv4EngineTarget*/Dsv4EngineDspark*/Dsv4EngineTargetGpu.*. The FixedPrompt test against llama.cpp v0.6.0's rows is a quality gate. The frozen-heads tests are agreement checks: if one fails only because bits moved, it is re-gated on quality (the quality rule below) instead of being counted as a failure of D1, and reported",
+    "quality": "tools/speed_gate.py quality, family qwen38 (native NVFP4 experts on the CUTLASS grouped GEMM, MXFP8 linears on the CUTLASS GEMM) and family deepseek, old and new runtime, on the same node: the fixed scored passage (corpus offset 100003), mean NLL in nats over its targets against the real text (truth). Pass = new NLL <= old NLL + 0.01 nats for each family (G6a's tolerance); also reported: whether the scores are bit-identical (scores_sha256) and whether the six quality replies' reply_sha256 match",
+    "speed": "tools/speed_gate.py plan --family qwen38 --old OLD --new NEW --blocks 2 (tier 1, ABBA, one session), on spark under spark-job --gpu. Tier 1 passes when every metric's 2-block mean slowdown (positive = new slower) is <= +0.5%. If a metric exceeds +0.5%, blocks are added up to the family's min_blocks (6) and the tool's verdict (1% non-inferiority) decides, unless the orchestrator stops it; any metric above the D-085 coarse bound (+10%) at 2 blocks is a failure reported at once",
+    "humming": "llmp_humming_screen --verify-only on spark (--gpu): all four cases PASS against the harness's CPU FP32 reference. Then the full screen (default sweep) for the record; the 2026-10-21 decision rule (>= 10% operator speedup to warrant integration) is unchanged and applied to its numbers"
+  },
+  "fixed_after": "This file is not edited after the governing jobs start; each prints its sha256 first."
+}

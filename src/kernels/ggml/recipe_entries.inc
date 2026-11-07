@@ -850,7 +850,7 @@ LLMP_GGML_RECIPE("llmp.moe.quantize", llmp::ir::Primitive(llmp::ir::Op::kPrepare
                  ([](LaunchContext& launch, Nodes n) { return RunMoeQuantize(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.moe.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
-                 "CUTLASS 4.7.1 Sm120 block-scaled NVFP4 grouped GEMM, KernelPtrArrayTmaWarp"
+                 "CUTLASS 4.8.1 Sm120 block-scaled NVFP4 grouped GEMM, KernelPtrArrayTmaWarp"
                  "SpecializedPingpong, tile 128x128x256, cluster 1x1x1, BF16 LinearCombination "
                  "epilogue; device-side problem shapes from SetupGroups",
                  1, ([](ConstNodes n) { return CheckMoeGemm(n[0]); }),
@@ -910,7 +910,7 @@ LLMP_GGML_RECIPE("llmp.mxfp8.swizzle", llmp::ir::Primitive(llmp::ir::Op::kConver
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8Swizzle(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.mxfp8.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-                 "CUTLASS 4.7.1 Sm120 block-scaled MXFP8 GEMM, KernelTmaWarpSpecializedPingpong, "
+                 "CUTLASS 4.8.1 Sm120 block-scaled MXFP8 GEMM, KernelTmaWarpSpecializedPingpong, "
                  "tile 128x128x128, cluster 1x1x1, F32 or BF16 LinearCombination epilogue, tiles "
                  "swizzled 8 along N past 4,096 rows",
                  1, ([](ConstNodes n) { return CheckMxfp8Gemm(n[0]); }),

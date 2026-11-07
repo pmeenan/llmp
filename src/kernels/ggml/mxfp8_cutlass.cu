@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The dense MXFP8 products (mxfp8_cutlass.h): CUTLASS 4.7.1's SM120
+// The dense MXFP8 products (mxfp8_cutlass.h): CUTLASS 4.8.1's SM120
 // block-scaled tensor-op GEMM (the kernel CUTLASS's example 79c builds, both
 // operands MXFP8 E4M3, no source operand), for sm_121a, with an F32 and a
 // BF16 output. The CUTLASS kernel collective configuration adapts NVIDIA

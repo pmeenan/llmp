@@ -10,8 +10,8 @@ new file mode 100644
 +// SPDX-License-Identifier: MIT AND Apache-2.0
 +//
 +// MIT token-tile source copied verbatim from Entrpi/ds4
-+// 76d51ef82a81b70b78e51a3a6ea11946286de976, ds4_cuda.cu:
-+// 12313-12577 and 12844-13476. The header/launchers below are
++// 1be6f1f26fc1027063862ec3ff37263a50184d7e, ds4_cuda.cu:
++// 12418-12681 and 12949-13581. The header/launchers below are
 +// llmpalooza's Apache-2.0 native launch adapter. The original numerical
 +// helpers/core are unchanged; no ds4 runtime/cache kernels are compiled.
 +// The upstream copyright and permission notice is in the root LICENSE.

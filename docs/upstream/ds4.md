@@ -104,6 +104,11 @@
   [antirez/ds4](https://github.com/antirez/ds4), MIT.
 - **Study pin:** `76d51ef82a81b70b78e51a3a6ea11946286de976` (M3,
   2026-09-29), CUDA 13.4.92, `sm_121`, on `spark`.
+- **Source-lock pin:** the batched-serving branch head
+  `1be6f1f26fc1027063862ec3ff37263a50184d7e` since D1 (2026-11-07; no
+  release tag holds it). The kept MMQ files are byte-identical to
+  `76d51ef8`'s; `ds4_cuda.cu` grew by 469 lines (vision), which moved the
+  extracted ranges by 101 to 105 lines without changing their bytes.
 - **Evidence:** [same-GGUF study](../experiments/ds4-study/README.md).
   The locked MIT D2R product unit is linked in CUDA builds; the raw Q2_K
   product is available through an explicit benchmark-only opt-in.

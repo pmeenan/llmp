@@ -1,222 +1,222 @@
 {
   "schema": 1,
   "source_lock_component": "ds4",
-  "archive_sha256": "731e037da1bed009da5db31e5170681b59f1e22af00a3e56fa29cff8706ed63c",
+  "archive_sha256": "16d7d1b65c1c622682666ddec7882f62d0eb45cb4f3781c0f46923872a35b20c",
   "repository": "https://github.com/Entrpi/ds4",
-  "commit": "76d51ef82a81b70b78e51a3a6ea11946286de976",
+  "commit": "1be6f1f26fc1027063862ec3ff37263a50184d7e",
   "source": "ds4_cuda.cu",
-  "source_sha256": "8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3",
+  "source_sha256": "76709b24840cc4704bb8ceace22494364eba428409ba2093d8df4b3caa42f518",
   "retained_regions": [
     {
-      "first_line": 12313,
-      "last_line": 12358
+      "first_line": 12418,
+      "last_line": 12463
     },
     {
-      "first_line": 12363,
-      "last_line": 12419
+      "first_line": 12468,
+      "last_line": 12524
     },
     {
-      "first_line": 12432,
-      "last_line": 12577
+      "first_line": 12537,
+      "last_line": 12682
     },
     {
-      "first_line": 12887,
-      "last_line": 12954
+      "first_line": 12992,
+      "last_line": 13059
     },
     {
-      "first_line": 13001,
-      "last_line": 13231
+      "first_line": 13106,
+      "last_line": 13336
     },
     {
-      "first_line": 13440,
-      "last_line": 13476
+      "first_line": 13545,
+      "last_line": 13581
     }
   ],
   "numerical_functions": [
     {
       "name": "tt_warp_sum_f32",
-      "first_line": 12345,
-      "last_line": 12350,
+      "first_line": 12450,
+      "last_line": 12455,
       "body_adaptation": "none"
     },
     {
       "name": "tt_warp_max_f32",
-      "first_line": 12352,
-      "last_line": 12357,
+      "first_line": 12457,
+      "last_line": 12462,
       "body_adaptation": "none"
     },
     {
       "name": "tt_lane_id",
-      "first_line": 12363,
-      "last_line": 12365,
+      "first_line": 12468,
+      "last_line": 12470,
       "body_adaptation": "none"
     },
     {
       "name": "tt_warp_id",
-      "first_line": 12367,
-      "last_line": 12369,
+      "first_line": 12472,
+      "last_line": 12474,
       "body_adaptation": "none"
     },
     {
       "name": "tt_mma_c_i",
-      "first_line": 12371,
-      "last_line": 12373,
+      "first_line": 12476,
+      "last_line": 12478,
       "body_adaptation": "none"
     },
     {
       "name": "tt_mma_c_j",
-      "first_line": 12375,
-      "last_line": 12377,
+      "first_line": 12480,
+      "last_line": 12482,
       "body_adaptation": "none"
     },
     {
       "name": "tt_smem_addr",
-      "first_line": 12379,
-      "last_line": 12381,
+      "first_line": 12484,
+      "last_line": 12486,
       "body_adaptation": "none"
     },
     {
       "name": "tt_ring_off_bytes",
-      "first_line": 12383,
-      "last_line": 12385,
+      "first_line": 12488,
+      "last_line": 12490,
       "body_adaptation": "none"
     },
     {
       "name": "tt_ldmatrix_x4_addr",
-      "first_line": 12387,
-      "last_line": 12396,
+      "first_line": 12492,
+      "last_line": 12501,
       "body_adaptation": "none"
     },
     {
       "name": "tt_ldmatrix_x2_addr",
-      "first_line": 12398,
-      "last_line": 12407,
+      "first_line": 12503,
+      "last_line": 12512,
       "body_adaptation": "none"
     },
     {
       "name": "tt_ldmatrix_x2_trans_addr",
-      "first_line": 12409,
-      "last_line": 12418,
+      "first_line": 12514,
+      "last_line": 12523,
       "body_adaptation": "none"
     },
     {
       "name": "tt_mma_m16n8k16_f16_f32",
-      "first_line": 12432,
-      "last_line": 12454,
+      "first_line": 12537,
+      "last_line": 12559,
       "body_adaptation": "none"
     },
     {
       "name": "tt_align16",
-      "first_line": 12456,
-      "last_line": 12460,
+      "first_line": 12561,
+      "last_line": 12565,
       "body_adaptation": "none"
     },
     {
       "name": "tt_zero_16B",
-      "first_line": 12462,
-      "last_line": 12464,
+      "first_line": 12567,
+      "last_line": 12569,
       "body_adaptation": "none"
     },
     {
       "name": "tt_zero_8B",
-      "first_line": 12466,
-      "last_line": 12468,
+      "first_line": 12571,
+      "last_line": 12573,
       "body_adaptation": "none"
     },
     {
       "name": "tt_cp_async_16B",
-      "first_line": 12470,
-      "last_line": 12484,
+      "first_line": 12575,
+      "last_line": 12589,
       "body_adaptation": "none"
     },
     {
       "name": "tt_cp_async_8B",
-      "first_line": 12486,
-      "last_line": 12500,
+      "first_line": 12591,
+      "last_line": 12605,
       "body_adaptation": "none"
     },
     {
       "name": "tt_cp_async_commit",
-      "first_line": 12502,
-      "last_line": 12506,
+      "first_line": 12607,
+      "last_line": 12611,
       "body_adaptation": "none"
     },
     {
       "name": "tt_cp_async_wait_group",
-      "first_line": 12508,
-      "last_line": 12514,
+      "first_line": 12613,
+      "last_line": 12619,
       "body_adaptation": "none"
     },
     {
       "name": "tt_score_partial_slot",
-      "first_line": 12516,
-      "last_line": 12521,
+      "first_line": 12621,
+      "last_line": 12626,
       "body_adaptation": "none"
     },
     {
       "name": "tt_store_score_partial",
-      "first_line": 12523,
-      "last_line": 12532,
+      "first_line": 12628,
+      "last_line": 12637,
       "body_adaptation": "none"
     },
     {
       "name": "tt_load_score_partial_record",
-      "first_line": 12534,
-      "last_line": 12545,
+      "first_line": 12639,
+      "last_line": 12650,
       "body_adaptation": "none"
     },
     {
       "name": "tt_issue_cp_async_row",
-      "first_line": 12547,
-      "last_line": 12564,
+      "first_line": 12652,
+      "last_line": 12669,
       "body_adaptation": "none"
     },
     {
       "name": "tt_stage_raw_rows",
-      "first_line": 12566,
-      "last_line": 12576,
+      "first_line": 12671,
+      "last_line": 12681,
       "body_adaptation": "none"
     },
     {
       "name": "tt_issue_record_stage_cp_async",
-      "first_line": 12887,
-      "last_line": 12907,
+      "first_line": 12992,
+      "last_line": 13012,
       "body_adaptation": "none"
     },
     {
       "name": "tt_issue_kv_stage_cp_async",
-      "first_line": 12909,
-      "last_line": 12953,
+      "first_line": 13014,
+      "last_line": 13058,
       "body_adaptation": "none"
     },
     {
       "name": "tt_hmma_score_stage",
-      "first_line": 13001,
-      "last_line": 13055,
+      "first_line": 13106,
+      "last_line": 13160,
       "body_adaptation": "none"
     },
     {
       "name": "tt_softmax_stage",
-      "first_line": 13057,
-      "last_line": 13126,
+      "first_line": 13162,
+      "last_line": 13231,
       "body_adaptation": "none"
     },
     {
       "name": "tt_pv_mma_stage",
-      "first_line": 13128,
-      "last_line": 13189,
+      "first_line": 13233,
+      "last_line": 13294,
       "body_adaptation": "none"
     },
     {
       "name": "tt_pv_mma_epilogue",
-      "first_line": 13191,
-      "last_line": 13230,
+      "first_line": 13296,
+      "last_line": 13335,
       "body_adaptation": "none"
     },
     {
       "name": "tt_align16_const",
-      "first_line": 13440,
-      "last_line": 13442,
+      "first_line": 13545,
+      "last_line": 13547,
       "body_adaptation": "none"
     }
   ],
@@ -234,8 +234,8 @@
   "excluded": "From those ranges: tt_dot4_f32 and the three unused tt_ldmatrix_* pointer wrappers, attention_tokentile_dense_build_kernel, the F32-Q loader tt_load_score_q_frag and the original F32-Q attention_tokentile_hmma_kernel (the locked unit builds the last three). The complete-plan benchmark's other original attention and indexer kernels were removed with it on 2026-10-04; commit ec8af04 holds them and their provenance.",
   "verification": {
     "status": "regions-verified",
-    "date": "2026-10-04",
-    "method": "Each retained region compared byte for byte with ds4_cuda.cu (SHA-256 above) from the locked archive, and found inside the prepared ds4_attn_tokentile.cu.",
+    "date": "2026-11-07",
+    "method": "Each retained region compared byte for byte with ds4_cuda.cu (SHA-256 above) from the locked archive, and found inside the prepared ds4_attn_tokentile.cu (2026-10-04, at 76d51ef82a81b70b78e51a3a6ea11946286de976); on the move to 1be6f1f26fc1027063862ec3ff37263a50184d7e (2026-11-07) every region was found byte for byte at its new lines, 105 lines later, so the extracted text is unchanged.",
     "earlier_qualification": "The full original header (ec8af04) passed the Spark A source/region correspondence and 1,168-test locked check on 2026-09-30; the F16-Q core's checks are in docs/experiments/ds4-prefill-stages."
   }
 }

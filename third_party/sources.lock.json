@@ -8,7 +8,7 @@
   "components": {
     "ds4": {
       "requires_cuda": true,
-      "version": "batched-serving-76d51ef",
+      "version": "batched-serving-1be6f1f",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -16,15 +16,15 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/Entrpi/ds4",
-        "commit": "76d51ef82a81b70b78e51a3a6ea11946286de976"
+        "commit": "1be6f1f26fc1027063862ec3ff37263a50184d7e"
       },
       "archive": {
-        "file": "ds4-76d51ef82a81b70b78e51a3a6ea11946286de976.tar.gz",
+        "file": "ds4-1be6f1f26fc1027063862ec3ff37263a50184d7e.tar.gz",
         "urls": [
-          "https://codeload.github.com/Entrpi/ds4/tar.gz/76d51ef82a81b70b78e51a3a6ea11946286de976"
+          "https://codeload.github.com/Entrpi/ds4/tar.gz/1be6f1f26fc1027063862ec3ff37263a50184d7e"
         ],
-        "sha256": "731e037da1bed009da5db31e5170681b59f1e22af00a3e56fa29cff8706ed63c",
-        "size": 7794185,
+        "sha256": "16d7d1b65c1c622682666ddec7882f62d0eb45cb4f3781c0f46923872a35b20c",
+        "size": 8138306,
         "keep": [
           "LICENSE",
           "cuda/mmq/common.cuh",
@@ -47,11 +47,11 @@
       "patches": [
         {
           "path": "patches/ds4/0001-llmp-raw-q2-d2r.patch",
-          "sha256": "44a0a9e867b57d6f250f0e663e17a1156302a943a158a2b3c591d0b33ec06611"
+          "sha256": "c2bb6612c1b0b8f7e4c37e819dd83b148aff06bba654babcbe040ebf1bedd27e"
         },
         {
           "path": "patches/ds4/0002-llmp-hca-tokentile.patch",
-          "sha256": "7653ca378e1458dbe5099a4a140fd303bdd1690d2f4b0b3f8b5ee8c9975b924e"
+          "sha256": "14bdcc456ff78504e7144157d1834df3afc19c9b93fd1bd78f59bc3fb9c43fb7"
         },
         {
           "path": "patches/ds4/0003-llmp-original-headers.patch",
@@ -62,7 +62,7 @@
           "sha256": "bff8ab8a551b6ca0fead3628ca50e2fee76210a85a5c107d398b4c854573df82"
         }
       ],
-      "tree_sha256": "4802db0e251a3e2f47bb61df4b37277350dfe6ce1ab26e59ff13c7b57b10c842",
+      "tree_sha256": "d33071284c91548477acf27481b8c441bd2166b54bb28672db5ec5fbd723da07",
       "depends": [
         "ggml"
       ],
@@ -85,11 +85,11 @@
           "LICENSE",
           "cuda/mmq/ds4_mmq_d2r.cu:8-12"
         ],
-        "scope": "cuda/mmq/ds4_mmq_d2r.cu and its header build as llmp_ds4_d2r. The reviewed extraction cuda/attention/ds4_attn_tokentile.cu/header builds as llmp_ds4_hca; numerical sections ds4_cuda.cu:12313-12577 and 12844-13476 are copied verbatim, with narrow native launch wrappers. Both targets are empty interfaces in CPU profiles. The D2R native target defines LLMP_DS4_RAW_Q2_ONLY to exclude unselected original IQ2_XXS paired/fused, dense Q8 and SoA Q2 entry points and their global instantiations. Its raw-Q2_K down entry point, availability/scratch helpers, worklist and numerical down template are unchanged; original standalone source can retain the guarded entry points without that definition. Its raw loader reconstructs the original shared tile from GGUF blocks at padded strides without a permanent weight replica; common.cuh and mmq.cuh resolve to independently locked GGML. The HCA unit retains original four-token/G8 F32-accumulator HMMA and online softmax over F16 inputs; native preparation owns mirror/record scratch and keeps F16 cache bytes. Only patched llmp/CMakeLists.txt executes from the prepared component. Patch0003 also exposes thirteen unchanged original cuda/mmq headers through llmp_ds4_original_headers, changing the prepared tree; the authenticated upstream archive and original header bytes are unchanged, and production D2R remains on its independently locked GGML closure. Since the temporary complete-plan reference was removed (2026-10-04; commit ec8af04 holds it and its derivatives) no llmpalooza target links llmp_ds4_original_headers. Two MIT numerical derivatives remain, compiled through llmp_ggml_kernels with the original -O3 --use_fast_math -lineinfo flags and listed range by range in their companion provenance: src/kernels/ggml/ds4_product_original.cuh, the original fused own output-A core, its inverse-RoPE table kernel and YaRN ramp (ds4_cuda.cu 8339-8342 and 9797-10066, verbatim), behind the DeepSeek output-A adapter; and src/kernels/ggml/ds4_attention_core.cuh, the token-tile helpers and stages the locked HCA unit also extracts (verbatim subsets of ds4_cuda.cu 12313-12577 and 12844-13476), which src/kernels/ggml/ds4_attention.cu (MIT AND Apache-2.0) uses for a copy of the original token-tile HCA core kernel whose only change is an F16 Q fragment loader (the original rounds F32 Q pairs to the same halves); it runs with the same native preparation as the locked core and only where the HCA is selected. No original runtime, graph, allocator, pool, registry or dispatcher is incorporated by these derivatives.",
-        "evidence": "Whole pinned archive audited on Spark, 2026-09-30: 926 regular files, no special members, source-header/license scan found no implementation declaration outside the core tier. Root LICENSE is MIT (SHA-256 c4c2d4cef8d91b06bf07911b49edd662c3fbcad027acb135c816ec0281d17247), Copyright (c) 2026 The ds4.c authors, Copyright (c) 2026 Entrpi <entrpi@proton.me>, and Copyright (c) 2023-2026 The ggml authors. The selected CUDA/header carry SPDX MIT. CUDA's fused IQ2 path additionally attributes Marco Palaferri's MIT code from xangel82/DS4-GB10-GX10-DSpark-CUDA commit 910501e; that notice is retained even though the native dispatcher does not call the fused path. Discarded bundled implementation exceptions are Iris MIT, linenoise and rax BSD-2-Clause, and Metal YaRN's MIT attribution; the vendored MMQ tree's VENDOR.md records MIT GGML. Dataset/prompt text is not incorporated implementation. No discarded implementation or data enters the prepared tree.",
+        "scope": "cuda/mmq/ds4_mmq_d2r.cu and its header build as llmp_ds4_d2r. The reviewed extraction cuda/attention/ds4_attn_tokentile.cu/header builds as llmp_ds4_hca; numerical sections ds4_cuda.cu:12418-12681 and 12949-13581 are copied verbatim, with narrow native launch wrappers. Both targets are empty interfaces in CPU profiles. The D2R native target defines LLMP_DS4_RAW_Q2_ONLY to exclude unselected original IQ2_XXS paired/fused, dense Q8 and SoA Q2 entry points and their global instantiations. Its raw-Q2_K down entry point, availability/scratch helpers, worklist and numerical down template are unchanged; original standalone source can retain the guarded entry points without that definition. Its raw loader reconstructs the original shared tile from GGUF blocks at padded strides without a permanent weight replica; common.cuh and mmq.cuh resolve to independently locked GGML. The HCA unit retains original four-token/G8 F32-accumulator HMMA and online softmax over F16 inputs; native preparation owns mirror/record scratch and keeps F16 cache bytes. Only patched llmp/CMakeLists.txt executes from the prepared component. Patch0003 also exposes thirteen unchanged original cuda/mmq headers through llmp_ds4_original_headers, changing the prepared tree; the authenticated upstream archive and original header bytes are unchanged, and production D2R remains on its independently locked GGML closure. Since the temporary complete-plan reference was removed (2026-10-04; commit ec8af04 holds it and its derivatives) no llmpalooza target links llmp_ds4_original_headers. Two MIT numerical derivatives remain, compiled through llmp_ggml_kernels with the original -O3 --use_fast_math -lineinfo flags and listed range by range in their companion provenance: src/kernels/ggml/ds4_product_original.cuh, the original fused own output-A core, its inverse-RoPE table kernel and YaRN ramp (ds4_cuda.cu 8440-8443 and 9902-10171, verbatim), behind the DeepSeek output-A adapter; and src/kernels/ggml/ds4_attention_core.cuh, the token-tile helpers and stages the locked HCA unit also extracts (verbatim subsets of ds4_cuda.cu 12418-12681 and 12949-13581), which src/kernels/ggml/ds4_attention.cu (MIT AND Apache-2.0) uses for a copy of the original token-tile HCA core kernel whose only change is an F16 Q fragment loader (the original rounds F32 Q pairs to the same halves); it runs with the same native preparation as the locked core and only where the HCA is selected. No original runtime, graph, allocator, pool, registry or dispatcher is incorporated by these derivatives.",
+        "evidence": "Whole archive audited on Spark at 76d51ef82a81b70b78e51a3a6ea11946286de976, 2026-09-30: 926 regular files, no special members, source-header/license scan found no implementation declaration outside the core tier. Root LICENSE is MIT (SHA-256 c4c2d4cef8d91b06bf07911b49edd662c3fbcad027acb135c816ec0281d17247), Copyright (c) 2026 The ds4.c authors, Copyright (c) 2026 Entrpi <entrpi@proton.me>, and Copyright (c) 2023-2026 The ggml authors. The selected CUDA/header carry SPDX MIT. CUDA's fused IQ2 path additionally attributes Marco Palaferri's MIT code from xangel82/DS4-GB10-GX10-DSpark-CUDA commit 910501e; that notice is retained even though the native dispatcher does not call the fused path. Discarded bundled implementation exceptions are Iris MIT, linenoise and rax BSD-2-Clause, and Metal YaRN's MIT attribution; the vendored MMQ tree's VENDOR.md records MIT GGML. Dataset/prompt text is not incorporated implementation. No discarded implementation or data enters the prepared tree. At 1be6f1f26fc1027063862ec3ff37263a50184d7e (2026-11-07) the root LICENSE is byte-identical and all 16 kept files are byte-identical to 76d51ef's (unpacked tree digest unchanged); the 398 intervening commits add vision, server and gate code outside the kept set.",
         "obligations": "The package's third-party notices reproduce the root MIT notice and retained Marco Palaferri MIT attribution. NOTICE identifies the incorporated sources and reviewed patches; llmpalooza's own D2R wrapper keeps the GGML notice for copied preparation arithmetic. The extracted HCA and the native output-A and token-tile numerical sources retain the ds4, Entrpi and GGML MIT holders. No source offer is owed."
       },
-      "verification": "Pinned Git checkout 76d51ef82a81b70b78e51a3a6ea11946286de976 matched selected original file SHA-256s 9dd3be8c4af62a2ead319fe72e7ff6881472ce8a6749d7b6885a6956f2cf79b9 (MMQ CUDA) and b4b6093f04ab59fa085ac230f83e11ed28cb0bbe6d85987f42da886f46c31575 (MMQ header). Codeload archive SHA-256/length and patched tree were measured on a Spark using the shared source parser/digest; no identity was inferred. D2R uses the isolated replay's O3, sm_121a SASS, use_fast_math and extended-lambda flags, plus configured discrete SASS. Raw versus original SoA product was bit exact on the captured real input; the different GGML approximation is reported separately. HCA extraction was checked directly against archive member ds4_cuda.cu (SHA-256 8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3): lines 12313-12577 (8675 bytes, SHA-256 41eeb9ec3aeb0fd77e40212efbcea4e8cbede859226849c5333e49c9cec1b26c) and 12844-13476 (25074 bytes, SHA-256 d953dd3ccc968f1bbe605851366ab78af9f5ba1bb0cdaa6cb7e1fe4bb15f2719) each occur byte-for-byte once in the prepared HCA unit. Its original O3, use_fast_math and lineinfo flags retain the external replay's numerical flags and default O3 device optimization; the replay inherits native O2 host flags. Three unused original helpers suppress only diagnostic 177. Numerical sections, including helper names and attributes, are unmodified. Native F32-Q to F16 conversion and F16-cache/F32-accumulator approximation differ from GGML's ordinary weighted accumulator and are reported separately. Patch0004 adds only compilation guards and the native target definition; its SHA-256 and new prepared tree were measured on Spark B with the same shared patch parser/tree digest. The raw launcher, down template, worklist and availability/scratch helper bodies remain byte-identical; unchanged original MIT comparison derivatives retain their separate header closure."
+      "verification": "Pinned to the batched-serving branch head 1be6f1f26fc1027063862ec3ff37263a50184d7e (git ls-remote, 2026-11-07), a descendant of the earlier pin 76d51ef82a81b70b78e51a3a6ea11946286de976; the branch has no release tag holding either. Codeload and github.com archives of the commit have the same SHA-256 and size (2026-11-07), and every kept file's Git blob id equals the commit's tree entry. The 16 kept files are byte-identical to 76d51ef's, whose checkout matched selected original file SHA-256s 9dd3be8c4af62a2ead319fe72e7ff6881472ce8a6749d7b6885a6956f2cf79b9 (MMQ CUDA) and b4b6093f04ab59fa085ac230f83e11ed28cb0bbe6d85987f42da886f46c31575 (MMQ header). Patches 0001 and 0002 changed only their provenance comments (the pin and the ds4_cuda.cu line ranges); the prepared tree digest was recomputed with the shared source parser on the workstation and confirmed by preparation on spark. ds4_cuda.cu (not kept) is SHA-256 76709b24840cc4704bb8ceace22494364eba428409ba2093d8df4b3caa42f518 at the pin, 469 lines longer than 76d51ef's 8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3: every extracted range occurs byte for byte at its new lines (8339-8342 at 8440-8443; 9797-10066, 12313-12577 and 12844-13476 105 lines later), so the HCA extraction, ds4_product_original.cuh and ds4_attention_core.cuh (and their JSON provenance) keep their text with renumbered lines. History at 76d51ef: HCA lines 12313-12577 (8675 bytes, SHA-256 41eeb9ec3aeb0fd77e40212efbcea4e8cbede859226849c5333e49c9cec1b26c) and 12844-13476 (25074 bytes, SHA-256 d953dd3ccc968f1bbe605851366ab78af9f5ba1bb0cdaa6cb7e1fe4bb15f2719) each occur byte-for-byte once in the prepared HCA unit, the same bytes now at 12418-12681 and 12949-13581. D2R uses the isolated replay's O3, sm_121a SASS, use_fast_math and extended-lambda flags, plus configured discrete SASS. Raw versus original SoA product was bit exact on the captured real input; the different GGML approximation is reported separately. The HCA unit's original O3, use_fast_math and lineinfo flags retain the external replay's numerical flags and default O3 device optimization; the replay inherits native O2 host flags. Three unused original helpers suppress only diagnostic 177. Numerical sections, including helper names and attributes, are unmodified. Native F32-Q to F16 conversion and F16-cache/F32-accumulator approximation differ from GGML's ordinary weighted accumulator and are reported separately. Patch0004 adds only compilation guards and the native target definition. The raw launcher, down template, worklist and availability/scratch helper bodies remain byte-identical; unchanged original MIT comparison derivatives retain their separate header closure."
     },
     "ggml": {
       "version": "v0.6.0",
@@ -356,7 +356,7 @@
       "verification": "Pinned to commit 6b84a21b6f1e5da3f291b9e1019061f0de788279 (2026-09-20, one commit after tag v1.5.1), the revision of the EXL3 reference and the P0 bridge (docs/experiments/exl3-reference/pins.json, docs/experiments/backend-proof-p0/). GitHub's archive of that commit was downloaded twice on 2026-09-27 with identical SHA-256 and size; its 743 files are byte-identical to the commit's Git tree. tree_sha256 is the kept, patched tree, computed by the shared tools/llmp_sources.py validator during preparation, configure and build. The patches (third_party/patches/exllamav3/) remove util.cuh's exiting error checks (inline header code, so no guard macro could keep them out of every translation unit that includes it), drop six no-op `register` specifiers that NVCC rejects with a Clang host compiler, add llmpalooza's build and instance unit, and remove the ATen host wrappers from the three sources whose kernels the native linear launches. The build reproduces the P0 reference's device flags (NVCC 13.4.92, -O3 --use_fast_math, sm_121 SASS, C++20, PyTorch's half-operator macros and --expt-relaxed-constexpr; the x86-64 native build adds its discrete GPUs' SASS, sm_86, D-082): every ExLlamaV3 function the native sweep's binary holds (the 64 GEMM and multi-GEMM instances and the instance unit's 29) has SASS identical, text and encodings, to its namesake in the reference extension built by NVCC 13.4.92 (aa8b9f16...), the 27 the per-linear sweep launches among them (cuobjdump 13.0.85 on spark-b, 2026-09-27; docs/experiments/backend-proof-p3/). U7d extends only the compiled integer MCG rate coverage to K2/K3 (patch 0004); the historical SASS comparison above describes the original K4/5/6/8 subset, not the new instances. Patch 0005 makes codebook identity explicit and adds only the three cb0 units at the same pin; K2/K3 3inst GEMV remains unsupported as in upstream. The new units have the same root MIT terms and include closure as their cb1 counterparts. Patch 0006 adds mul1 integer K1-K8 at this same pin, with K2/K3/K4 real shuffle GEMV exactly as the upstream selector; no half-integer instances or kernel-body changes. Patch 0007 adds the remaining 3inst (K1, K5-K8), MCG (K1, K7) and half-integer mul1 (h1, h2, h3 for 1.5, 2.5 and 3.5 bpw) units to complete all 24 integer rates and the 3 half-integer mul1 rates for packed GEMM, multi-GEMM, and both reconstruction forms; GEMV remains MCG/mul1 K2/K3/K4 and 3inst K4 only; no kernel-body changes."
     },
     "cutlass": {
-      "version": "4.7.1",
+      "version": "4.8.1",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -364,17 +364,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/NVIDIA/cutlass",
-        "release": "https://github.com/NVIDIA/cutlass/releases/tag/v4.7.1",
-        "tag": "v4.7.1",
-        "commit": "cb4247394dd82148787aed73e5dc7cef33cbf862"
+        "release": "https://github.com/NVIDIA/cutlass/releases/tag/v4.8.1",
+        "tag": "v4.8.1",
+        "commit": "2c85f497547eb441f0fe80bfb0fb2e6f9add1719"
       },
       "archive": {
-        "file": "cutlass-cb4247394dd82148787aed73e5dc7cef33cbf862.tar.gz",
+        "file": "cutlass-2c85f497547eb441f0fe80bfb0fb2e6f9add1719.tar.gz",
         "urls": [
-          "https://github.com/NVIDIA/cutlass/archive/cb4247394dd82148787aed73e5dc7cef33cbf862.tar.gz"
+          "https://github.com/NVIDIA/cutlass/archive/2c85f497547eb441f0fe80bfb0fb2e6f9add1719.tar.gz"
         ],
-        "sha256": "7a37329b43a47aaf9ef142be99baff3e71dbeea007b975891350cc0e50bc598b",
-        "size": 42506340,
+        "sha256": "bc246a2e5eb99be6e9f8cf30ee17f83af7ede97caa39cb7e8a6c7f8ca54a1583",
+        "size": 43738686,
         "keep": [
           "LICENSE.txt",
           "include/cute",
@@ -388,7 +388,7 @@
           "sha256": "1adcf34d688eb47f026f45bad6223427053850b7edb27fda8fd706418569b8f5"
         }
       ],
-      "tree_sha256": "9527d4ef0446f92057e0a72eb62d3c1d43feb5c411560f8fd8c7ebaaea06f7b8",
+      "tree_sha256": "bdd84371ec3adfbabe330fdf6ab9fe5a7ba9d7b203bae9ddd37f986be11af63d",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -406,11 +406,11 @@
         "notices": [
           "LICENSE.txt"
         ],
-        "scope": "Header-only: llmp/CMakeLists.txt (added by patches/cutlass/0001-llmp-build.patch) defines the interface target llmp_cutlass_headers over include/ and tools/util/include/ and builds and runs nothing; CUTLASS's own CMake is not kept. Two llmpalooza translation units include it: src/kernels/ggml/llmp_ops.cc (target llmp_ggml_tensors, every profile), only cutlass/version.h, to pin the version the CUTLASS expert layout was written against; and src/kernels/ggml/moe_cutlass.cu (Apache-2.0, target llmp_ggml_cutlass, CUDA profiles, device code for sm_121a only), which instantiates the SM120 block-scaled NVFP4 grouped GEMM (cutlass::gemm::kernel::GemmUniversal with the Sm120 OpClassBlockScaledTensorOp collectives, KernelPtrArrayTmaWarpSpecializedPingpong, a 128 x 128 x 256 tile and a BF16 LinearCombination epilogue) through cute/tensor.hpp, cutlass/cutlass.h, cutlass/gemm/{collective/collective_builder.hpp, device/gemm_universal_adapter.h, group_array_problem_shape.hpp, kernel/gemm_universal.hpp}, cutlass/epilogue/collective/collective_builder.hpp and cutlass/util/packed_stride.hpp; on spark-b that unit's include closure is 502 of the 825 kept headers, and the two header trees are kept whole so that another host compiler's or target's closure cannot miss a file. archive.keep drops everything else: examples, test, tools (but that header), python (the CuTe DSL, under NVIDIA's EULA), media, docs and CUTLASS's CMake.",
-        "evidence": "Root LICENSE.txt (SHA-256 ad1513ca983da737a6843364ad19e8424a56d860736c2da773b8c5be527e1475) is BSD-3-Clause, Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES; its only exception, the NVIDIA EULA for python/CuTeDSL, covers no kept file. Every one of the 825 kept files under include/cute and include/cutlass, and tools/util/include/cutlass/util/packed_stride.hpp, carries an SPDX tag for BSD-3-Clause with an NVIDIA CORPORATION & AFFILIATES copyright and no other copyright line (checked file by file on spark-b, 2026-09-28); the headers are .h, .hpp, .inl and .cuh only. No kept file is generated or executed at build time.",
+        "scope": "Header-only: llmp/CMakeLists.txt (added by patches/cutlass/0001-llmp-build.patch) defines the interface target llmp_cutlass_headers over include/ and tools/util/include/ and builds and runs nothing; CUTLASS's own CMake is not kept. Two llmpalooza translation units include it: src/kernels/ggml/llmp_ops.cc (target llmp_ggml_tensors, every profile), only cutlass/version.h, to pin the version the CUTLASS expert layout was reviewed against; and target llmp_ggml_cutlass (CUDA profiles, device code for sm_121a only), whose two Apache-2.0 units are src/kernels/ggml/moe_cutlass.cu, which instantiates the SM120 block-scaled NVFP4 grouped GEMM (cutlass::gemm::kernel::GemmUniversal with the Sm120 OpClassBlockScaledTensorOp collectives, KernelPtrArrayTmaWarpSpecializedPingpong, a 128 x 128 x 256 tile and a BF16 LinearCombination epilogue), and src/kernels/ggml/mxfp8_cutlass.cu, the SM120 block-scaled MXFP8 GEMM (KernelTmaWarpSpecializedPingpong, a 128 x 128 x 128 tile, F32 or BF16 LinearCombination epilogues), through cute/tensor.hpp, cutlass/cutlass.h, cutlass/gemm/{collective/collective_builder.hpp, device/gemm_universal_adapter.h, group_array_problem_shape.hpp (the grouped GEMM only), kernel/gemm_universal.hpp}, cutlass/epilogue/collective/collective_builder.hpp and cutlass/util/packed_stride.hpp; on spark (2026-11-07, v4.8.1, ninja's recorded dependencies) each unit's include closure is 514 of the 839 kept headers (502 of the 825 counted at v4.7.1 on spark-b), and the two header trees are kept whole so that another host compiler's or target's closure cannot miss a file. archive.keep drops everything else: examples, test, tools (but that header), python (the CuTe DSL, under NVIDIA's EULA), media, docs and CUTLASS's CMake.",
+        "evidence": "Root LICENSE.txt (SHA-256 ad1513ca983da737a6843364ad19e8424a56d860736c2da773b8c5be527e1475) is BSD-3-Clause, Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES; its only exception, the NVIDIA EULA for python/CuTeDSL, covers no kept file. Every one of the 838 kept files under include/cute and include/cutlass at v4.8.1, and tools/util/include/cutlass/util/packed_stride.hpp, carries an SPDX tag for BSD-3-Clause with an NVIDIA CORPORATION & AFFILIATES copyright and no other copyright line (checked file by file at v4.7.1 on spark-b, 2026-09-28, and again at v4.8.1 on the workstation, 2026-11-07: the 13 headers v4.8.1 adds, all SM107, and the 78 it changes included); the headers are .h, .hpp, .inl and .cuh only. No kept file is generated or executed at build time.",
         "obligations": "Shipped since D-096: llmp-runtime links the engine (src/engine/) and so the GGML module's kernels library in CUDA builds, as the tests and harnesses do. The package reproduces CUTLASS's BSD-3-Clause notice (LICENSE.txt: the copyright, the conditions and the disclaimer) in its third-party notices, and may not use NVIDIA's name to endorse it. No source offer is owed."
       },
-      "verification": "Pinned to tag v4.7.1, commit cb4247394dd82148787aed73e5dc7cef33cbf862 (git ls-remote, 2026-09-28), the CUTLASS version vLLM v0.30.0 fetches and the one Qwen3.8's kernel A/B built (docs/licensing.md). GitHub's archive of that commit was downloaded twice on 2026-09-28 with identical SHA-256 and size; its include/ tree is identical (diff -r) to that of the v4.7.1 tag's archive (SHA-256 8290eb914cd5aaf4c665ee4108ba5bd65383cfee1296286a42a7ef711554d365). tree_sha256 is the kept, patched tree, computed by the shared tools/llmp_sources.py validator during preparation, configure and build."
+      "verification": "Pinned to tag v4.8.1, commit 2c85f497547eb441f0fe80bfb0fb2e6f9add1719 (git ls-remote, 2026-11-07; the release after v4.7.1 cb4247394dd82148787aed73e5dc7cef33cbf862, which vLLM v0.30.0 fetches and Qwen3.8's kernel A/B built, docs/licensing.md). GitHub's archive of that commit was downloaded from github.com and codeload.github.com on 2026-11-07 with identical SHA-256 and size; its include/ tree is identical (diff -r) to that of the v4.8.1 tag's archive (SHA-256 71fc2892e8bcd929398b5aa72e3393af1bad0cae9814cd75661ca88e688c2159), and every kept file's Git blob id equals the commit's tree entry. Against v4.7.1 the kept tree adds 13 headers (SM107) and changes 78, none of the SM120 block-scaled dense or ptr-array collectives or kernels (sm120_blockscaled_sparse_mma_tma.hpp, a sparse path, aside) and not cutlass/detail/sm1xx_blockscaled_layout.hpp, the scale layout moe_cutlass.h's SfOffset and the importer write by hand (D1, docs/m35-record.md). tree_sha256 is the kept, patched tree, computed by the shared tools/llmp_sources.py validator during preparation, configure and build."
     },
     "googletest": {
       "version": "1.18.0",
@@ -524,7 +524,7 @@
     },
     "humming": {
       "requires_cuda": true,
-      "version": "0.1.0+git20261021.5b500b4",
+      "version": "0.1.19+git20261105.3f2fa22",
       "kind": "archive",
       "category": "implementation",
       "tier": "core",
@@ -532,17 +532,17 @@
       "machine": "target",
       "upstream": {
         "repository": "https://github.com/vllm-project/humming",
-        "release": "https://github.com/vllm-project/humming/commit/5b500b407a716e9dfcede04a5eba97a6eece0508",
-        "tag": "none: commit 5b500b407a716e9dfcede04a5eba97a6eece0508",
-        "commit": "5b500b407a716e9dfcede04a5eba97a6eece0508"
+        "release": "https://github.com/vllm-project/humming/commit/3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61",
+        "tag": "none: commit 3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61 (v0.1.19 plus 6 commits)",
+        "commit": "3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61"
       },
       "archive": {
-        "file": "humming-5b500b407a716e9dfcede04a5eba97a6eece0508.tar.gz",
+        "file": "humming-3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61.tar.gz",
         "urls": [
-          "https://codeload.github.com/vllm-project/humming/tar.gz/5b500b407a716e9dfcede04a5eba97a6eece0508"
+          "https://codeload.github.com/vllm-project/humming/tar.gz/3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61"
         ],
-        "sha256": "6ab8afd3ed5ffcdfe1e86cb325834696320950ce6193d048cb38034e423bf473",
-        "size": 419277,
+        "sha256": "51c9a1aa8fac78b553898588f27ace261d70c01e2b164869227a33bde66bb40b",
+        "size": 424379,
         "keep": [
           "LICENSE",
           "humming/include/humming"
@@ -554,7 +554,7 @@
           "sha256": "b724196681f8748797f87839bf0e3fa536feed389d570f0c162bb7199533c809"
         }
       ],
-      "tree_sha256": "4a7685f4d65d9fbcbe4ad122c489aab8a772c78b1c57cae9c70c981883bf8d62",
+      "tree_sha256": "25993d60834bb1470a7a9806429b2d1f0115329c2f8ad4ed0e93e833e8d1f558",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",
@@ -571,10 +571,10 @@
         ],
         "notices": [],
         "scope": "Header-only screening target (use: test): llmp/CMakeLists.txt (added by patches/humming/0001-llmp-build.patch) defines interface target llmp_humming_headers over humming/include. Compiled only into the benchmark harness llmp_humming_screen (benchmarks/humming_screen_kernels.cu, sm_121a only); never linked into llmp or llmp-runtime.",
-        "evidence": "Root LICENSE (SHA-256 c95bae1d1ce0235ecccd3560b772ec1efb97f0fbe0a634f0c2ccefe2c) is standard Apache-2.0. None of the 63 kept headers under humming/include/humming carries a conflicting copyright or license line (checked 2026-10-31).",
+        "evidence": "Root LICENSE (SHA-256 c95bae1d1ce0235ecccd3560b772ec1efb97f0fbe0a634f0c2ccefe2c) is standard Apache-2.0. None of the 63 kept headers under humming/include/humming carries a conflicting copyright or license line (checked 2026-10-31 at 5b500b4, and 2026-11-07 at 3f2fa22, where the same 63 paths are kept and 8 changed).",
         "obligations": "Linked into benchmark executable llmp_humming_screen only (use: test), which is never shipped."
       },
-      "verification": "Pinned to commit 5b500b407a716e9dfcede04a5eba97a6eece0508 (docs/humming-assessment.md). Archive SHA-256 and size verified against codeload.github.com; tree_sha256 computed by tools/llmp_sources.py over the kept LICENSE and humming/include/humming tree with patch 0001 applied."
+      "verification": "Pinned to commit 3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61, main's head on 2026-11-07 (git ls-remote), v0.1.19 (452e0bb15f72cc3db68af583d04425bc997dbaaa) plus 6 commits, a descendant of the earlier pin 5b500b407a716e9dfcede04a5eba97a6eece0508 (docs/humming-assessment.md). Archive SHA-256 and size equal from codeload.github.com and github.com (2026-11-07), and every kept file's Git blob id equals the commit's tree entry; tree_sha256 computed by tools/llmp_sources.py over the kept LICENSE and humming/include/humming tree with patch 0001 applied."
     },
     "stb": {
       "version": "2.30+git20240531.013ac3b",

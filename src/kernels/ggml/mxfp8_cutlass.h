@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Qwen3.8's dense MXFP8 products on tensor cores (mxfp8_cutlass.cu):
-// CUTLASS 4.7.1's SM120 block-scaled GEMM (BSD-3-Clause, the source lock's
+// CUTLASS 4.8.1's SM120 block-scaled GEMM (BSD-3-Clause, the source lock's
 // `cutlass`), built for sm_121a only, as the routed experts' grouped GEMM
 // is (moe_cutlass.h). This header holds no CUDA or CUTLASS type: the
 // llmp.mxfp8.gemm operation (llmp_ops.h) calls it with device

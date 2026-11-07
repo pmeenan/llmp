@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT AND Apache-2.0
 //
 // attention_tokentile_hmma_q16_kernel and its F16 Q loader are MIT: a copy
-// of Entrpi/ds4 76d51ef82a81b70b78e51a3a6ea11946286de976's token-tile HCA
+// of Entrpi/ds4 1be6f1f26fc1027063862ec3ff37263a50184d7e's token-tile HCA
 // core (ds4_cuda.cu, as the locked cuda/attention/ds4_attn_tokentile.cu
 // extracts it) that reads F16 Q rows; everything else here is llmpalooza's.
 

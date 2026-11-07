@@ -5,16 +5,16 @@
 // SPDX-License-Identifier: MIT AND Apache-2.0
 //
 // Verbatim numerical functions from Entrpi/ds4
-// 76d51ef82a81b70b78e51a3a6ea11946286de976: the fused own output-A core
+// 1be6f1f26fc1027063862ec3ff37263a50184d7e: the fused own output-A core
 // (its inverse-RoPE table and staged F16/HMMA product) and the YaRN ramp it
 // calls.
-// ds4_cuda.cu SHA256 8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3:
-//   8339-8342, 9797-10066.
+// ds4_cuda.cu SHA256 76709b24840cc4704bb8ceace22494364eba428409ba2093d8df4b3caa42f518:
+//   8440-8443, 9902-10171 (ds4_product_source.json).
 // Original device compilation uses --use_fast_math. The adapter preserves
 // all numerical bodies and supplies only explicit borrowed operands.
 // The actual upstream permission notices remain in NOTICE/LICENSES.
 //
-// Private to dsv4_ds4_product_raw.cu.
+// Private to ds4_product_raw.cu.
 //
 // clang-format off
 __device__ static float rope_yarn_ramp_dev(float low, float high, int i0) {

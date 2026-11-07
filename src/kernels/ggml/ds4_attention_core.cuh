@@ -3,14 +3,14 @@
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: MIT
 //
-// Original Entrpi/ds4 76d51ef82a81b70b78e51a3a6ea11946286de976 token-tile
-// HCA helpers, verbatim from ds4_cuda.cu (dsv4_ds4_attention_core.json
-// lists the ranges): the constants, layouts, cp.async/ldmatrix/HMMA
-// helpers and score, softmax and PV stages that the locked
+// Original Entrpi/ds4 1be6f1f26fc1027063862ec3ff37263a50184d7e token-tile
+// HCA helpers, verbatim from ds4_cuda.cu (ds4_attention_core.json lists the
+// ranges): the constants, layouts, cp.async/ldmatrix/HMMA helpers and
+// score, softmax and PV stages that the locked
 // cuda/attention/ds4_attn_tokentile.cu also extracts. Only the helpers
-// llmpalooza's F16-Q copy of the core (dsv4_ds4_attention.cu) calls are kept;
+// llmpalooza's F16-Q copy of the core (ds4_attention.cu) calls are kept;
 // the original F32-Q core and its F32 Q loader stay in the locked unit.
-// Included only inside dsv4_ds4_attention.cu's unnamed namespace, compiled
+// Included only inside ds4_attention.cu's unnamed namespace, compiled
 // with the original numerical flags.
 #ifndef LLMP_KERNELS_GGML_DS4_ATTENTION_CORE_CUH_
 #define LLMP_KERNELS_GGML_DS4_ATTENTION_CORE_CUH_

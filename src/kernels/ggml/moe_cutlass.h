@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // CUTLASS's block-scaled NVFP4 grouped GEMM for routed experts
-// (moe_cutlass.cu; CUTLASS 4.7.1, BSD-3-Clause, the source lock's
+// (moe_cutlass.cu; CUTLASS 4.8.1, BSD-3-Clause, the source lock's
 // `cutlass`), built for sm_121a only. This header holds no CUDA or CUTLASS
 // type: the llmp.moe.gemm operation (llmp_ops.h) calls it with device
 // addresses.

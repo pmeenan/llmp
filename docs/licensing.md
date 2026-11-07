@@ -66,7 +66,9 @@ and no file type may go unclassified.
 ## What builds llmpalooza
 
 The M3 direct-product experiment also incorporates the MIT D2R unit from
-Entrpi/ds4 at `76d51ef82a81b70b78e51a3a6ea11946286de976`, through its
+Entrpi/ds4 at `1be6f1f26fc1027063862ec3ff37263a50184d7e` (the
+batched-serving branch head; D1 moved it from `76d51ef8`, whose kept files
+are byte-identical), through its
 locked archive and reviewed patches for raw-Q2_K and the extracted original
 token-tile HCA numerical helpers/core. The kept D2R source includes
 the original IQ2/Q8 routines, guarded out of the native target by
@@ -112,7 +114,7 @@ component now uses). Packages carry its `LICENSE.md` (the BSD text) and
 README.ijg's LEGAL ISSUES, and [NOTICE](../NOTICE) states that the
 software is based in part on the work of the Independent JPEG Group (IJG
 clause 2); the per-file audit is the lock's `license.evidence`. No repository file declares these
-licenses, so LICENSES/ does not hold their texts. Humming (Apache-2.0, commit `5b500b4`) headers are compiled into
+licenses, so LICENSES/ does not hold their texts. Humming (Apache-2.0, commit `3f2fa22`, v0.1.19 plus 6) headers are compiled into
 the `llmp_humming_screen` benchmark only; neither `llmp` nor `llmp-runtime` links it.
 GGML (MIT, D-077) links into the runtime's engine
 as well as tests and benchmarks (D-096); the package carries its MIT text
@@ -304,11 +306,13 @@ distinct values and as value multisets under ties; which tied index is
 chosen differs. ExLlamaV3's audited kept kernels (MIT) now link into
 production through the backend's selected-operation source. Shipped binaries
 carry ExLlamaV3's MIT text
-([below](#exllamav3-gemm-kernels-in-the-core-m2)). CUTLASS 4.7.1
+([below](#exllamav3-gemm-kernels-in-the-core-m2)). CUTLASS 4.8.1
 (BSD-3-Clause, lock component `cutlass`, headers only; M3's Qwen3.8
-prefill) is included by two llmpalooza units: `src/kernels/ggml/moe_cutlass.cu`
+prefill) is included by three llmpalooza units: `src/kernels/ggml/moe_cutlass.cu`
 (Apache-2.0), which instantiates its SM120 block-scaled NVFP4 grouped GEMM
-for the routed experts, and `llmp_ops.cc`, which reads only
+for the routed experts, `src/kernels/ggml/mxfp8_cutlass.cu` (Apache-2.0),
+its SM120 block-scaled MXFP8 GEMM for the dense products, and
+`llmp_ops.cc`, which reads only
 `cutlass/version.h` to pin the version the expert layout follows. Since
 D-096 the runtime links the engine and so GGML's and CUTLASS's kernels:
 both are `use: product` in the lock, and the package carries GGML's MIT
@@ -1035,9 +1039,9 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | vLLM `csrc/libtorch_stable/quantization/fp4/` | vLLM's NVFP4 activation quantization and CUTLASS GEMMs, `nvfp4_scaled_mm_sm120_kernels.cu` among them | Apache-2.0: 9 files "Copyright (c) 2025, NVIDIA CORPORATION" with the Apache notice, 2 MXFP4 files vLLM's SPDX header |
 | FlashInfer `csrc/fused_moe/cutlass_backend/`, `csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/`, `csrc/cute_sm120_mxfp8_groupwise/` (97 files) | The CUTLASS fused MoE and FP4 GEMMs, from TensorRT-LLM, and an sm_120 MXFP8 groupwise GEMM | Apache-2.0 notices, NVIDIA or FlashInfer team copyright. Root `LICENSE` Apache-2.0; `NOTICE` names NVIDIA and the FlashInfer community; `licenses/` holds CUTLASS's BSD-3-Clause, FlashAttention-3's, fmt's and spdlog's texts |
 | FlashInfer `flashinfer/gemm/kernels/` CuTe-DSL kernels, `dense_blockscaled_gemm_sm120_b12x.py` among them | Block-scaled FP4 and FP8 GEMMs written in CUTLASS's Python DSL | BSD-3-Clause SPDX headers (NVIDIA); three cuTile files MIT. They compile through `nvidia-cutlass-dsl` 4.7.1, whose wheel is under NVIDIA's proprietary CUTLASS Python DSL license (PyPI "Other/Proprietary License"; [terms](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/license.html)). Those terms are proprietary, not permissive, so reusing a CuTe-DSL kernel would need a decision (D-091) |
-| CUTLASS C++ (vLLM fetches v4.7.1; FlashInfer's submodule `b46b16d0`) | Templates under both | BSD-3-Clause. Llmpalooza's source lock pins v4.7.1's headers for its own grouped GEMM ([above](#what-builds-llmpalooza)) |
+| CUTLASS C++ (vLLM fetches v4.7.1; FlashInfer's submodule `b46b16d0`) | Templates under both | BSD-3-Clause. Llmpalooza's source lock pins v4.8.1's headers (v4.7.1's until D1, 2026-11-07) for its own grouped and MXFP8 GEMMs ([above](#what-builds-llmpalooza)) |
 | `humming-kernels` 0.1.12, the `b12x` extra | Other vLLM candidates | PyPI declares no license for `humming-kernels`; `b12x` not checked. Unknown until needed |
-| Humming `5b500b4` (`vllm-project/humming@5b500b407a716e9dfcede04a5eba97a6eece0508`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and 63 headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
+| Humming `3f2fa22` (`vllm-project/humming@3f2fa2238cb87fe1ac77aa9d51d3929d143e3c61`, v0.1.19 plus 6; screened at `5b500b4`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and 63 headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
 
 ### Still owed
 

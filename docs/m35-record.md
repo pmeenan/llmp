@@ -2969,3 +2969,42 @@ Not done (P4b, after slice F16's E4B text decoder):
 - FLAC, MP3 and Ogg (no permissive decoder admitted);
 - the safetensors tower;
 - E4B's vision tower.
+
+## D1: CUTLASS, ds4 and Humming to latest (2026-11-07)
+
+Worktree `m35/d1` on main `0bcb0c7a`. Full report:
+[experiments/m35-d1-deps](experiments/m35-d1-deps/README.md). Pre-registered
+in `prereg.json`.
+
+- **Moved.**
+  - CUTLASS v4.7.1 → v4.8.1 (`2c85f497`).
+  - ds4 batched-serving `76d51ef8` → its head `1be6f1f2`.
+  - Humming (`use: test`) `5b500b40` → `3f2fa223` (v0.1.19 plus 6).
+- **What changed in the trees.**
+  - The archives were verified from two hosts and against Git blob ids. No
+    LICENSE file changed.
+  - CUTLASS changes no SM120 dense or ptr-array block-scaled header and not
+    the hand-written scale layout. `llmp_ops.cc`'s version check is now
+    4.8.1.
+  - The ds4 kept files are byte-identical. Only the provenance line
+    numbers of its extracted `ds4_cuda.cu` ranges moved (+101 and +105),
+    in patches 0001 and 0002, `ds4_product_original.cuh`,
+    `ds4_attention_core.cuh` and their JSON provenance.
+- **Gated on `spark`.** New runtime `4905cd5b…` against main's `8376bf18…`.
+  - `d1-cpu`: 205/205 passed.
+  - `d1-gpu`: 190/190 passed (CUTLASS NVFP4/MXFP8 GEMMs and the ds4 D2R,
+    HCA and output-A against their references). Humming verify: 4/4 PASS.
+  - `d1-models`: 35/35 passed, including DeepSeek's FixedPrompt against
+    llama.cpp and the Qwen3.8/DeepSeek frozen-heads screens.
+  - `d1-quality`: fixed-passage NLL is the same on both runtimes, bit for
+    bit (qwen38 2.80310, deepseek 2.78305; both quality replies identical).
+    The prereg said six replies; the tool sends two.
+  - `d1-speed`: qwen38, 2 ABBA blocks. Every metric's mean is at most
+    +0.22% (C1 decode −0.64%), so tier 1 passes.
+- **Humming re-screen.** Case 1 is +6.0% to +6.1% against CUTLASS, and the
+  rest still lose. The 10% rule still rejects it.
+- **Not run.**
+  - The `cpu` preset and the workstation's `gpu-discrete` tests. The CUTLASS
+    units are `sm_121a`-only, and the ds4 code compiled for `sm_86` changed
+    only in comments.
+  - The full shared set, which is the orchestrator's job on the merged tree.

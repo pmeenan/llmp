@@ -9,7 +9,7 @@ index 072be74..2994fd9 100644
  // ds4_mmq_d2r.cu - gated D2R Q2_K MoE down-GEMM production path.
 +// Llmpalooza adaptation: the original SoA path is retained; the raw Q2_K loader
 +// reads native blocks without a permanent repacked weight copy.
-+// Source pin: Entrpi/ds4 76d51ef82a81b70b78e51a3a6ea11946286de976.
++// Source pin: Entrpi/ds4 1be6f1f26fc1027063862ec3ff37263a50184d7e.
  //
  // The fused gate/up+SwiGLU+Q8 prefill pipeline (FusedGateUpSmem,
  // iq2_gateup_fused_mainloop, gateup_iq2_swiglu_q8_d2r_kernel and its

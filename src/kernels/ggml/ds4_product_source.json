@@ -3,10 +3,10 @@
   "status": "the fused own output-A core behind the DeepSeek V4 output-A adapter (outa.cu); the complete-plan benchmark's other original products were removed on 2026-10-04 (commit ec8af04 holds them)",
   "upstream": {
     "project": "Entrpi/ds4",
-    "commit": "76d51ef82a81b70b78e51a3a6ea11946286de976",
+    "commit": "1be6f1f26fc1027063862ec3ff37263a50184d7e",
     "license": "MIT",
-    "archive_sha256": "731e037da1bed009da5db31e5170681b59f1e22af00a3e56fa29cff8706ed63c",
-    "archive_bytes": 7794185
+    "archive_sha256": "16d7d1b65c1c622682666ddec7882f62d0eb45cb4f3781c0f46923872a35b20c",
+    "archive_bytes": 8138306
   },
   "compilation": {
     "original_flags": [
@@ -23,15 +23,15 @@
     {
       "destination": "ds4_product_original.cuh",
       "source": "ds4_cuda.cu",
-      "sha256": "8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3",
+      "sha256": "76709b24840cc4704bb8ceace22494364eba428409ba2093d8df4b3caa42f518",
       "inclusive_lines": [
         [
-          8339,
-          8342
+          8440,
+          8443
         ],
         [
-          9797,
-          10066
+          9902,
+          10171
         ]
       ]
     }
@@ -44,5 +44,5 @@
     "padding": "out_a whole 16-row stores and 128-row table reads with 32-byte aligned WMMA output",
     "prohibitions": "no foreign host runtime/registry"
   },
-  "verification": "Both ranges compared byte for byte with ds4_cuda.cu (SHA-256 above) from the locked archive, 2026-10-04; the output-A stage's checks are in docs/experiments/ds4-prefill-stages."
+  "verification": "Both ranges compared byte for byte with ds4_cuda.cu (SHA-256 above) from the locked archive, 2026-10-04 (at 76d51ef82a81b70b78e51a3a6ea11946286de976), and again at 1be6f1f26fc1027063862ec3ff37263a50184d7e on 2026-11-07, where the ranges sit 101 and 105 lines later with the same bytes; the output-A stage's checks are in docs/experiments/ds4-prefill-stages."
 }
