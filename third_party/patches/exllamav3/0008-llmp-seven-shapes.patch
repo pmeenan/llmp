@@ -1,0 +1,57 @@
+Llmpalooza's build follows ExLlamaV3 v1.6.6's seven-shape GEMM table
+(quant/exl3_kernel_map.cuh: the 16-row shapes 1 to 4 and the 32-, 48- and
+64-row shapes 5 to 7 of upstream commit 3bbc777). Text only: the comments
+of the files patch 0002 adds name the new shapes and SMEM_MAX's new home.
+The kernel tables already follow EXL3_GEMM_NUM_SHAPES and
+EXL3_GEMM_FOREACH_SHAPE, so the lookups take shapes 1 to 7 unchanged.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+index f96f8be..370d932 100644
+--- a/llmp/CMakeLists.txt
++++ b/llmp/CMakeLists.txt
+@@ -14,7 +14,8 @@
+ #   llmp_exl3_cuda  the EXL3 GEMM kernels (exl3_gemm_kernel and
+ #                     exl3_mgemm_kernel) for the 3inst, mcg and mul1 codebooks at
+ #                     K = 1 to 8 and half-integer mul1 at K = 1.5, 2.5 and 3.5, with FP16 and
+-#                     FP32 outputs and tile shapes 1 to 4: upstream's
++#                     FP32 outputs and tile shapes 1 to 7 (v1.6.6's table: 16-row
++#                     shapes 1 to 4, 32/48/64-row shapes 5 to 7): upstream's
+ #                     compilation units exl3_comp_unit_<K>_cb<0/1/2>.cu, unchanged.
+ #                     Each defines the tables tfp_exl3_{gemm,mgemm}_kernel_
+ #                     {fp16,fp32}_b<K>_cb1[], indexed by shape, that
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index 6b3477a..ba97f8a 100644
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -19,7 +19,7 @@ namespace cg = cooperative_groups;
+ #include "../exllamav3/exllamav3_ext/util.h"
+ #include "../exllamav3/exllamav3_ext/util.cuh"
+ #include "../exllamav3/exllamav3_ext/ptx.cuh"
+-// exl3_gemm_kernel.cuh's order: exl3_gemm_inner.cuh (SMEM_MAX) needs the other two first.
++// exl3_gemm_kernel.cuh's order: the shape table (SMEM_MAX), the Hadamard helpers, then the inner.
+ #include "../exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh"
+ #include "../exllamav3/exllamav3_ext/quant/hadamard_inner.cuh"
+ #include "../exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh"
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index ec97649..eb63896 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -21,7 +21,8 @@ namespace llmp_exl3 {
+ 
+ // exl3_gemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the tables of
+ // upstream's compilation units (comp_units/exl3_comp_unit_<bits>_cb<codebook>.cu);
+-// shape 1 to 4.
++// shape 1 to 7 (EXL3_GEMM_NUM_SHAPES; shapes 5 to 7 are the 32-, 48- and
++// 64-row tiles).
+ const void* GemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+ // exl3_mgemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the same tables.
+ const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+@@ -42,7 +43,7 @@ const void* HadamardKernel(bool fp32, bool pre_scale, bool post_scale);
+ // add_kernel_hhh (add.cu): FP16 plus FP16 into FP16.
+ const void* AddKernelHhh();
+ 
+-// The GEMM kernels' dynamic shared memory, SMEM_MAX (quant/exl3_gemm_inner.cuh).
++// The GEMM kernels' dynamic shared memory, SMEM_MAX (quant/exl3_kernel_map.cuh).
+ int GemmSharedMemory();
+ // The rows the GEMV kernel takes at most, EXL3_GEMV_MAX_M
+ // (quant/exl3_gemv_kernel.cuh).

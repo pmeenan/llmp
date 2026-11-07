@@ -144,7 +144,7 @@ std::expected<Record, std::string> Lookup(format::Codebook codebook, FrozenCache
 std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
                                                      const PackedCapacity& capacity, int rows,
                                                      int k, int n, int bits, Output output,
-                                                     bool multi, bool half_bit) {
+                                                     bool multi, bool half_bit, bool row_tiles) {
   constexpr auto rates = kCompiledVariants;
   const auto rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
   if (capacity.arch < 80 || capacity.sms < 1 ||
@@ -165,11 +165,23 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   for (int shape = 1; shape <= kShapes; ++shape) {
     const auto at = static_cast<std::size_t>(shape);
     if (k % kTileK[at] || n % kTileN[at] || counts[at - 1] <= 0) continue;
+    // The 32/48/64-row tiles only where the caller accepts a row-dependent
+    // plan (row_tiles), and only once a tile replaces at least two 16-row
+    // passes (upstream's exl3_gemm_shape_compat).
+    if (kTileM[at] > 16 && (!row_tiles || rows <= kTileM[at] / 2)) continue;
     const int slices = (k / kTileK[at]) * (n / kTileN[at]);
     const int concurrency = (multi && slices * 2 <= counts[at - 1] && counts[at - 1] >= 2) ? 2 : 1;
     const int blocks = std::min({counts[at - 1] / concurrency, slices, INT32_MAX / slices});
     if (blocks <= 0) continue;
-    const auto serial = std::uint64_t((slices + blocks - 1) / blocks) *
+    // Every pass over the rows reads and decodes the whole weight matrix
+    // again. A pass of a 32/48/64-row tile measured no slower than a 16-row
+    // tile's at the same split-K work on the GB10 (D2's tile screen,
+    // docs/experiments/m35-d2-exllamav3/), so passes count alike. Without
+    // row_tiles every shape takes the same passes and the choice is the
+    // row-independent four-shape one.
+    const auto passes =
+        row_tiles ? static_cast<std::uint64_t>((rows + kTileM[at] - 1) / kTileM[at]) : 1U;
+    const auto serial = passes * std::uint64_t((slices + blocks - 1) / blocks) *
                         static_cast<unsigned>(kTileK[at]) * static_cast<unsigned>(kTileN[at]);
     if (serial < work) {
       work = serial;
@@ -183,8 +195,10 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
 std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook codebook,
                                                                const PackedCapacity& capacity,
                                                                int rows, int k, int n, int bits,
-                                                               Output output, bool half_bit) {
-  const auto r = DefaultGemmPlan(codebook, capacity, rows, k, n, bits, output, true, half_bit);
+                                                               Output output, bool half_bit,
+                                                               bool row_tiles) {
+  const auto r =
+      DefaultGemmPlan(codebook, capacity, rows, k, n, bits, output, true, half_bit, row_tiles);
   if (!r) return std::unexpected(r.error());
   const auto at = static_cast<std::size_t>(r->shape);
   const int slices = (k / kTileK[at]) * (n / kTileN[at]);

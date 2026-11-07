@@ -100,7 +100,7 @@ class ExllamaV3Component(unittest.TestCase):
     none exists.
     """
 
-    COMMIT = "6b84a21b6f1e5da3f291b9e1019061f0de788279"
+    COMMIT = "bd1f519172406a9560bd5c90e61000691bb69a07"
     EXT = "exllamav3/exllamav3_ext/"
     # The compilation units the build compiles: all three codebooks (cb0, cb1, cb2)
     # at integer rates 1..8, the mul1 half-bit units h1..h3, and llmpalooza's instance unit.
@@ -129,8 +129,8 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertEqual(comp["archive"]["urls"],
                          [f"https://github.com/turboderp-org/exllamav3/archive/{self.COMMIT}.tar.gz"])
         self.assertEqual(comp["archive"]["sha256"],
-                         "63c3c7fe4adc281753d1dfd37110f772775a77a6dce72be068b3c23e07a915b0")
-        self.assertEqual(comp["archive"]["size"], 8628152)
+                         "20e6670c4947e1d8165e0b72ff9ee8bfe3cf42306c692b21ef81044a245d402c")
+        self.assertEqual(comp["archive"]["size"], 9489568)
         self.assertEqual((comp["category"], comp["tier"], comp["use"]), ("implementation", "core", "product"))
         self.assertNotIn("module", comp)
         self.assertEqual(comp["license"]["expression"], "MIT")
@@ -186,7 +186,7 @@ class ExllamaV3Component(unittest.TestCase):
             text = (tree / rel).read_text()
             if cls.GATED.search(text):
                 problems.append(f"{rel} names a gated file or source ({cls.GATED.search(text)[0]})")
-            for quote, name in re.findall(r'^\s*#\s*include\s*(["<])([^">]+)[">]', text, re.M):
+            for quote, name in cls.includes(rel, text):
                 if cls.GATED.search(name) or name.startswith(("ATen/", "c10/", "torch/", "pybind11/")):
                     problems.append(f"{rel} includes {name}")
                 bases = ([os.path.dirname(rel)] if quote == '"' else []) + roots
@@ -197,6 +197,44 @@ class ExllamaV3Component(unittest.TestCase):
                 elif quote == '"':
                     problems.append(f"{rel} includes \"{name}\", which is not kept")
         return seen, problems
+
+    # Includes upstream (v1.6.6) names only for its ROCm build, inside `#if defined(USE_ROCM)` (or
+    # `#ifdef USE_ROCM`) branches. Llmpalooza never defines USE_ROCM, so they are never read and
+    # are not kept; any other include inside such a branch is a problem, so nothing else hides there.
+    ROCM_ONLY = {"rocm/ptx_rocm.cuh", "../rocm/quant/exl3_gemm_inner_rdna.cuh"}
+    ROCM_IF = re.compile(r"^\s*#\s*(?:if\s+defined\s*\(\s*USE_ROCM\s*\)|ifdef\s+USE_ROCM)\s*(?://.*)?$")
+
+    @classmethod
+    def includes(cls, rel: str, text: str) -> list[tuple[str, str]]:
+        """The file's includes outside USE_ROCM-only branches, as (quote, name)."""
+        found, stack = [], []  # stack: True for a branch only a ROCm build compiles
+        for line in text.splitlines():
+            directive = re.match(r"^\s*#\s*(\w+)", line)
+            word = directive[1] if directive else ""
+            if word in ("if", "ifdef", "ifndef"):
+                stack.append(bool(cls.ROCM_IF.match(line)))
+            elif word in ("else", "elif") and stack:
+                stack[-1] = False
+            elif word == "endif" and stack:
+                stack.pop()
+            include = re.match(r'^\s*#\s*include\s*(["<])([^">]+)[">]', line)
+            if not include:
+                continue
+            if any(stack):
+                if include[2] not in cls.ROCM_ONLY:
+                    found.append(('"', f"{include[2]} (inside a USE_ROCM branch, not a known ROCm header)"))
+                continue
+            found.append((include[1], include[2]))
+        return found
+
+    def test_include_closure_skips_only_the_known_rocm_headers(self):
+        text = ('#include "a.cuh"\n#if defined(USE_ROCM)\n    #include "rocm/ptx_rocm.cuh"\n#else\n'
+                '#include "b.cuh"\n#endif\n#if defined(USE_ROCM)\n#include "other.cuh"\n#endif\n')
+        found = self.includes("x.cuh", text)
+        self.assertIn(('"', "a.cuh"), found)
+        self.assertIn(('"', "b.cuh"), found)
+        self.assertNotIn(('"', "rocm/ptx_rocm.cuh"), found)
+        self.assertTrue(any(name.startswith("other.cuh (inside a USE_ROCM branch") for _, name in found), found)
 
     def test_include_closure_follows_angle_includes_into_the_tree(self):
         # A kept file reaching a gated header through the include root (-I), with angle brackets,
@@ -235,6 +273,12 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertIn('exl3_comp_unit_${bits}_cb1.cu', build)
         self.assertIn('exl3_comp_unit_${bits}_cb2.cu', build)
         self.assertIn('list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_kernels.cu")', build)
+        # The ROCm-only branches stay dead: nothing in the build defines USE_ROCM, neither the
+        # component's CMake nor llmpalooza's (the root, cmake/ and src/ CMake files).
+        self.assertNotIn("USE_ROCM", build)
+        for cmake_file in [REPO / "CMakeLists.txt", *sorted((REPO / "cmake").rglob("*.cmake")),
+                           *sorted((REPO / "src").rglob("CMakeLists.txt"))]:
+            self.assertNotIn("USE_ROCM", cmake_file.read_text(), cmake_file)
         # Every include, quoted or angle, that resolves in the tree is followed; nothing gated is reached.
         seen, problems = self.include_closure(tree, self.UNITS, [self.EXT.rstrip("/")])
         self.assertEqual(problems, [])

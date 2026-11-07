@@ -21,9 +21,9 @@
 // - On both fixtures (4.0 and 4.5 bpw): every linear's rotated weights
 //   bit for bit (the head's first and last 1,024 columns), layer 0's
 //   original-basis weights through the fused kernel, and layer 0's q_proj,
-//   gate_proj and down_proj products at 1, 8, 145 and 1,024 rows through
-//   every candidate, and gate with up through the multi-GEMM, against an
-//   F64 product of the reference's weights.
+//   gate_proj and down_proj products at 1, 8, 40, 96, 145 and 1,024 rows through
+//   every candidate (every tile shape past 16 rows), and gate with up through the multi-GEMM,
+//   against an F64 product of the reference's weights.
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -693,7 +693,9 @@ class Exl3TrellisTest : public ::testing::Test {
         ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
         const int slices = (k / exl3::kTileK.at(static_cast<std::size_t>(shape))) *
                            (n / exl3::kTileN.at(static_cast<std::size_t>(shape)));
-        if (l.bits() < 4 || l.format.params.codebook != Codebook::kMcg) {
+        // Every tile shape at low rates, other codebooks and past 16 rows (where
+        // the 32/48/64-row tiles, shapes 5 to 7, also apply); shape 2 otherwise.
+        if (l.bits() < 4 || l.format.params.codebook != Codebook::kMcg || rows > 16) {
           for (int tile = 1; tile <= exl3::kShapes; ++tile) {
             const auto at = static_cast<std::size_t>(tile);
             if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
@@ -755,8 +757,10 @@ class Exl3TrellisTest : public ::testing::Test {
         EXPECT_EQ(linear->codes, mcg->codes);
         EXPECT_NE(weights, mcg_weights);
         for (const auto output : {Output::kF16, Output::kF32}) {
-          for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
-          CheckMulti(*linear, weights, *second, second_weights, 2, output);
+          for (const int rows : {1, 2, 8, 9, 17, 40, 64, 144})
+            CheckProducts(*linear, weights, rows, output);
+          for (const int rows : {2, 40, 96, 144})
+            CheckMulti(*linear, weights, *second, second_weights, rows, output);
           CheckMulti(*linear, weights, *mcg, mcg_weights, 2, output);
         }
       }
@@ -807,7 +811,11 @@ class Exl3TrellisTest : public ::testing::Test {
                                       .output = output,
                                       .m = rows};
     for (int shape = 1; shape <= exl3::kShapes; ++shape) {
-      if (gate.bits() >= 4 && gate.format.params.codebook == Codebook::kMcg && shape != 2) continue;
+      // Every tile at low rates and other codebooks, and past 16 rows (where the
+      // 32/48/64-row tiles, shapes 5 to 7, also apply); shape 2 otherwise.
+      if (gate.bits() >= 4 && gate.format.params.codebook == Codebook::kMcg && shape != 2 &&
+          rows <= 16)
+        continue;
       const auto at = static_cast<std::size_t>(shape);
       if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
       const auto coresident = launch_->MultiGemmCoresident(
@@ -860,8 +868,11 @@ TEST_F(Exl3TrellisTest, LowBitPackedProductsMatchIndependentCpuDecode) {
       auto second = RandomLinear(9199, k, n, bits);
       const auto second_weights = second->Rows();
       for (const auto output : {Output::kF16, Output::kF32}) {
-        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
-        CheckMulti(*linear, weights, *second, second_weights, 2, output);
+        for (const int rows : {1, 2, 8, 9, 17, 40, 64, 144})
+          CheckProducts(*linear, weights, rows, output);
+        // Past 16 rows: the multi-GEMM's 32/48/64-row tiles (shapes 5 to 7) as well.
+        for (const int rows : {2, 40, 96, 144})
+          CheckMulti(*linear, weights, *second, second_weights, rows, output);
       }
     }
   }
@@ -875,8 +886,29 @@ TEST_F(Exl3TrellisTest, McgAllIntegerRatesMatchIndependentCpuDecode) {
       auto second = RandomLinear(9199, k, n, bits);
       const auto second_weights = second->Rows();
       for (const auto output : {Output::kF16, Output::kF32}) {
-        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
-        CheckMulti(*linear, weights, *second, second_weights, 2, output);
+        for (const int rows : {1, 2, 8, 9, 17, 40, 64, 144})
+          CheckProducts(*linear, weights, rows, output);
+        for (const int rows : {2, 40, 96, 144})
+          CheckMulti(*linear, weights, *second, second_weights, rows, output);
+      }
+    }
+  }
+}
+
+// The fixtures' MCG rates through the multi-GEMM's 32/48/64-row tiles (shapes 5
+// to 7) past 16 rows, partial tiles and several passes included.
+TEST_F(Exl3TrellisTest, McgHighRatesMultiGemmRowTilesMatchIndependentCpuDecode) {
+  for (const int bits : {4, 5, 6, 8}) {
+    for (const auto [k, n] : {std::pair{256, 384}, std::pair{384, 512}}) {
+      auto linear = RandomLinear(7001, k, n, bits);
+      const auto weights = linear->Rows();
+      auto second = RandomLinear(9199, k, n, bits);
+      const auto second_weights = second->Rows();
+      for (const auto output : {Output::kF16, Output::kF32}) {
+        for (const int rows : {40, 96, 144}) {
+          CheckProducts(*linear, weights, rows, output);
+          CheckMulti(*linear, weights, *second, second_weights, rows, output);
+        }
       }
     }
   }
@@ -903,8 +935,10 @@ TEST_F(Exl3TrellisTest, Mul1HalfBitProductsMatchIndependentCpuDecode) {
       EXPECT_GT(linear->codes.size(), integer_mul1->codes.size());
       EXPECT_NE(weights, int_weights);
       for (const auto output : {Output::kF16, Output::kF32}) {
-        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
-        CheckMulti(*linear, weights, *second, second_weights, 2, output);
+        for (const int rows : {1, 2, 8, 9, 17, 40, 64, 144})
+          CheckProducts(*linear, weights, rows, output);
+        for (const int rows : {2, 40, 96, 144})
+          CheckMulti(*linear, weights, *second, second_weights, rows, output);
         CheckMulti(*linear, weights, *integer_mul1, int_weights, 2, output);
       }
     }
@@ -1016,7 +1050,7 @@ TEST_F(Exl3TrellisTest, FixturesDecodeAsUpstreamAndTheirCandidatesComputeTheirPr
       const auto l = Load(root, *opened, linear);
       ASSERT_NE(l, nullptr);
       const std::vector<float> w = l->Rows();
-      for (const int rows : {1, 8, 145, 1024}) {
+      for (const int rows : {1, 8, 40, 96, 145, 1024}) {
         CheckProducts(*l, w, rows);
       }
     }
@@ -1024,7 +1058,7 @@ TEST_F(Exl3TrellisTest, FixturesDecodeAsUpstreamAndTheirCandidatesComputeTheirPr
     const auto up = Load(root, *opened, mlp + "up_proj");
     ASSERT_NE(gate, nullptr);
     ASSERT_NE(up, nullptr);
-    CheckMulti(*gate, gate->Rows(), *up, up->Rows(), 8);
+    for (const int rows : {8, 40, 96, 144}) CheckMulti(*gate, gate->Rows(), *up, up->Rows(), rows);
   }
   if (found == 0) {
     GTEST_FAIL() << "no published v1 EXL3 fixture in " << llmp::test_support::V1Store();

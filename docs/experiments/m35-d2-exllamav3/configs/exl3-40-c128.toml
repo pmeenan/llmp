@@ -1,0 +1,12 @@
+schema_version = 2
+[storage]
+data_dir = "{data}"
+installed = "{share}/artifacts"
+[client]
+bind = ["loopback"]
+port = {port}
+[models.qwen25]
+artifact = "e931b03cbb89e98cb913ee86d05a72cb32df638e46c5de17cdb485ab7e69cb2e"
+context = 8192
+prefill_chunk = 128
+max_slots = 4

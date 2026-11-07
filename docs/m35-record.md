@@ -3009,7 +3009,7 @@ in `prereg.json`.
     only in comments.
   - The full shared set, which is the orchestrator's job on the merged tree.
 
-## P4b: Gemma 4 E4B audio chat and transcription route (2026-11-07, in review)
+## P4b: Gemma 4 E4B audio chat and transcription route (2026-11-07)
 
 Served, with one accepted exception. On main with X3's fix, every WER gate
 passes, as do the scores on the 16 kHz clips and lights at every rate (both
@@ -3091,3 +3091,44 @@ Open:
   audio plan per request;
 - audio beside images in one model;
 - the safetensors tower.
+
+## D2: ExLlamaV3 v1.6.6 and its reference (2026-11-07)
+
+Worktree `m35/d2` on main `41d62a54`. Full report:
+[experiments/m35-d2-exllamav3](experiments/m35-d2-exllamav3/README.md);
+every bounds file that governed a run is kept as it was, and the review
+round registered `bounds-r2.json` before its jobs.
+
+- **Moved.** ExLlamaV3 `6b84a21b` → v1.6.6 (`bd1f5191`), the revision of
+  `llmp-exl3-reference:20261103`, which is now also the EXL3 engine's D-085
+  comparator. Archive verified twice and against a clone; `LICENSE`
+  unchanged; `archive.keep` gains `arch.cuh` and `ptx_portable.cuh`. All
+  patches regenerated (0001 also strips the Torch include; 0003's kernel
+  text unchanged); 0008 new.
+- **Kernels.** Seven shapes. Against the previous build, 339 of 555
+  functions are SASS-identical (every GEMM at shapes 1 to 4, every GEMV,
+  reconstruction, Hadamard and add); the 216 multi-GEMM kernels differ only
+  in integer addressing instructions (upstream's idle-slot guard).
+- **Row tiles adopted.** `.row_tiles` declarations of the packed GEMM and
+  multi-GEMM take 17 to 144 rows on shapes 5 to 7 and are not row-invariant;
+  the plain declarations keep their row-independent plan for D-092. Tile
+  screen over all 27 compiled rates, F16/F32 and both kinds: 0.458× (GEMM)
+  and 0.471× (multi-GEMM) the previous plan's time, worst 0.680×. Quality
+  against ExLlamaV3 v1.6.6 itself on 802 held-out targets at 128-row chunks:
+  paired mean |Δ| 0.00455/0.00482 against the previous build's
+  0.00421/0.00419, within the registered bound (MCG fixtures; 3inst, mul1
+  and half-bit have kernel-level F64 evidence only).
+- **Speed.** Planning had grown 5 to 7% (identity text listed 756 counts);
+  the device source now digests them. Matched ABBA to the protocol's six
+  blocks: no cell fails, 13 of 18 pass, five are NOT PASSED with means
+  −0.87% to +1.21% (upper bounds above 1% from noise); accepted as an
+  exception by the orchestrator (2026-11-07): the device work is
+  SASS-identical where it changed nothing, the serving workload never reaches
+  a row tile, and planning is faster. Against the v1.6.6
+  reference D-085's 0.90× rule fails (0.18× to 0.39× wall, different
+  boundaries), as before D2.
+- **Checks.** `spark`: `d2r-cpu` 56/56 and `d2r-final` 56/56,
+  `d2r-gpu` 88/89 (own test fixed) and `d2r-gpu2` 27/27, including the
+  DenseDecoder, DensePromptPublication, ComponentsQwen2 and RoutedComponent
+  suites; workstation `gpu-discrete` 24/24 and `Exl3SelectedTest` 7/7.
+- **Not run.** The `cpu` preset and the full shared set.

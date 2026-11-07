@@ -21,10 +21,10 @@ are unchanged; what is removed is host code:
 It also drops the `register` storage class from two local arrays in
 reconstruct.cu, as 0001 does in exl3_gemm_inner.cuh: it has no effect, is
 ill-formed since C++17, and NVCC's front end rejects it with a Clang host
-compiler. The kernels' SASS equals the reference build's (docs/licensing.md).
+compiler.
 
 diff --git a/exllamav3/exllamav3_ext/add.cu b/exllamav3/exllamav3_ext/add.cu
-index 7c9b2c4..cd05e8d 100644
+index 6bac5ac..75013b2 100644
 --- a/exllamav3/exllamav3_ext/add.cu
 +++ b/exllamav3/exllamav3_ext/add.cu
 @@ -1,7 +1,5 @@
@@ -36,7 +36,7 @@ index 7c9b2c4..cd05e8d 100644
  #include "util.h"
  #include "util.cuh"
  
-@@ -36,76 +34,8 @@ KERNEL_DEF(float, float, float, add_kernel_fff, a + b)
+@@ -36,83 +34,8 @@ KERNEL_DEF(float, float, float, add_kernel_fff, a + b)
  
  #undef KERNEL_DEF
  
@@ -65,9 +65,16 @@ index 7c9b2c4..cd05e8d 100644
 -    uint64_t numel_y = y.numel();
 -    if (numel_y != numel_x)
 -    {
--        TORCH_CHECK(numel_y < numel_x, "Tensor shape mismatch (y > x)");
+-        // y repeats over x: an empty y can't fill a non-empty x, any y divides an empty x (bias over no rows)
+-        TORCH_CHECK(numel_y > 0, "Tensor shape mismatch (empty y cannot broadcast to x)");
+-        TORCH_CHECK(numel_y < numel_x || numel_x == 0, "Tensor shape mismatch (y > x)");
 -        TORCH_CHECK(numel_x % numel_y == 0, "Tensor shape mismatch (y must divide x)");
 -    }
+-    TORCH_CHECK((uint64_t) z.numel() == numel_x, "Tensor shape mismatch (z must match x)");
+-    TORCH_CHECK_FLOAT_HALF(x);
+-    TORCH_CHECK_FLOAT_HALF(y);
+-    TORCH_CHECK_FLOAT_HALF(z);
+-    if (!numel_x) return;
 -
 -    #define INSTANCE(xt_, yt_, zt_, xt__, yt__, zt__, kernel) \
 -    if (xt == xt_ && yt == yt_ && zt == zt_) \
@@ -115,7 +122,7 @@ index 7c9b2c4..cd05e8d 100644
  
  // Strided row-block copy: dst[r, :width] = src[r, :width] for 2D tensors whose row strides may
  // differ (zero-padded staging buffers around GEMMs with padded dims)
-@@ -128,46 +58,7 @@ __global__ void copy2d_kernel
+@@ -135,46 +58,7 @@ __global__ void copy2d_kernel
      dst[(int64_t) row * dst_stride + col] = src[(int64_t) row * src_stride + col];
  }
  
@@ -163,7 +170,7 @@ index 7c9b2c4..cd05e8d 100644
  
  // Per-expert bias adds for the block-sparse MLP graphs. All inputs are static buffers (the
  // routing kernel writes sel/weights in place), so the nodes never need patching:
-@@ -250,89 +141,4 @@ __global__ void moe_bias_add_weighted_kernel
+@@ -257,89 +141,4 @@ __global__ void moe_bias_add_weighted_kernel
      out_t[col] = acc;
  }
  
@@ -255,7 +262,7 @@ index 7c9b2c4..cd05e8d 100644
 -}
 +// llmpalooza: the ATen host wrappers moe_bias_add_gr and moe_bias_add_weighted_gr are removed.
 diff --git a/exllamav3/exllamav3_ext/quant/hadamard.cu b/exllamav3/exllamav3_ext/quant/hadamard.cu
-index cb35a8b..d85ef13 100644
+index 16b3b60..3199485 100644
 --- a/exllamav3/exllamav3_ext/quant/hadamard.cu
 +++ b/exllamav3/exllamav3_ext/quant/hadamard.cu
 @@ -1,7 +1,5 @@
@@ -267,7 +274,7 @@ index cb35a8b..d85ef13 100644
  #include "../util.h"
  #include "../util.cuh"
  #include "hadamard_inner.cuh"
-@@ -117,281 +115,6 @@ void had_ff_r_128_batch_kernel
+@@ -117,286 +115,6 @@ void had_ff_r_128_batch_kernel
      had_ff_r_128_inner<pre_scale, post_scale>(input_ptr + off, output_ptr + off, scale, r_scale);
  }
  
@@ -303,6 +310,7 @@ index cb35a8b..d85ef13 100644
 -    if (input.dtype() == at::kHalf)
 -    {
 -        TORCH_CHECK_DTYPE(output, kHalf);
+-        if (!rows || !blocks) return;
 -        if (pre_scale.has_value())
 -            had_hf_r_128_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
 -            (
@@ -333,6 +341,7 @@ index cb35a8b..d85ef13 100644
 -    else if (input.dtype() == at::kFloat)
 -    {
 -        TORCH_CHECK_DTYPE(output, kFloat);
+-        if (!rows || !blocks) return;
 -        if (pre_scale.has_value())
 -            had_ff_r_128_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
 -            (
@@ -402,6 +411,7 @@ index cb35a8b..d85ef13 100644
 -    if (input1.dtype() == at::kHalf)
 -    {
 -        TORCH_CHECK_DTYPE(output1, kHalf);
+-        if (!rows || !blocks) return;
 -        if (pre_scale1.has_value())
 -            had_hf_r_128_dual_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
 -            (
@@ -441,6 +451,7 @@ index cb35a8b..d85ef13 100644
 -    else if (input1.dtype() == at::kFloat)
 -    {
 -        TORCH_CHECK_DTYPE(output1, kFloat);
+-        if (!rows || !blocks) return;
 -        if (pre_scale1.has_value())
 -            had_ff_r_128_dual_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
 -            (
@@ -514,7 +525,6 @@ index cb35a8b..d85ef13 100644
 -    TORCH_CHECK_DTYPE(table, kHalf);
 -    TORCH_CHECK_DIM(table, 2);
 -    TORCH_CHECK(table.is_contiguous() && table.size(1) == cols, "scale table must be contiguous [E, cols]");
--    if (!rows) return;
 -
 -    int blocks = cols / 128;
 -    float r_scale = scale * 0.088388347648f;
@@ -525,6 +535,7 @@ index cb35a8b..d85ef13 100644
 -    if (input.dtype() == at::kHalf)
 -    {
 -        TORCH_CHECK_DTYPE(output, kHalf);
+-        if (!rows || !blocks) return;
 -        if (pre)
 -            had_hf_r_128_batch_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
 -            ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const half*) table.data_ptr(),
@@ -537,6 +548,7 @@ index cb35a8b..d85ef13 100644
 -    else if (input.dtype() == at::kFloat)
 -    {
 -        TORCH_CHECK_DTYPE(output, kFloat);
+-        if (!rows || !blocks) return;
 -        if (pre)
 -            had_ff_r_128_batch_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
 -            ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const half*) table.data_ptr(),
@@ -553,7 +565,7 @@ index cb35a8b..d85ef13 100644
 +// batched variants) are removed. Llmpalooza's launchers (src/kernels/exl3/)
 +// replace them, and llmpalooza instantiates the kernels it launches itself.
 diff --git a/exllamav3/exllamav3_ext/quant/reconstruct.cu b/exllamav3/exllamav3_ext/quant/reconstruct.cu
-index e0fd776..5850367 100644
+index 99860a6..c9e8682 100644
 --- a/exllamav3/exllamav3_ext/quant/reconstruct.cu
 +++ b/exllamav3/exllamav3_ext/quant/reconstruct.cu
 @@ -1,12 +1,10 @@
@@ -580,7 +592,7 @@ index e0fd776..5850367 100644
      dq_dispatch<K, cb, HALF>(s_packed[warp_id], lane_id * 8, frag[0], frag[1]);
  
      // Shuffle from tensor core layout to row major tile
-@@ -113,88 +111,9 @@ void reconstruct_batch_kernel
+@@ -113,89 +111,9 @@ void reconstruct_batch_kernel
      reconstruct_tile<K, cb, HALF>(g_unpacked + (size_t) b * out_stride, packed_ptrs[b], packed_blocks_n, 0);
  }
  
@@ -636,13 +648,13 @@ index e0fd776..5850367 100644
 -    int rows = packed.size(0);
 -    int packed_cols = packed.size(1);
 -
--    if (unpacked.numel() == 0)
--        return;
--
 -    TORCH_CHECK(unpacked.size(1) % 128 == 0, "unpacked N dimension must be divisible by 128");
 -    TORCH_CHECK(n_offset % 128 == 0, "n_offset must be divisible by 128");
 -    TORCH_CHECK(n_offset >= 0, "n_offset must be non-negative");
 -    TORCH_CHECK(n_offset + unpacked.size(1) <= packed.size(1) * 16, "reconstruct slice exceeds packed tensor bounds");
+-
+-    if (unpacked.numel() == 0)
+-        return;
 -
 -    int cols = unpacked.size(1) / 16;
 -    int packed_n_offset = n_offset / 16;
@@ -657,7 +669,8 @@ index e0fd776..5850367 100644
 -    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_kernel_instances.size(),
 -                "kernel index out of range: ", cbi);
 -
--    reconstruct_kernel_instances[cbi]<<<gridDim, blockDim, 0, stream>>>
+-    auto reconstruct_fn = reconstruct_kernel_instances[cbi];
+-    reconstruct_fn<<<gridDim, blockDim, 0, stream>>>
 -    (
 -        (half*) unpacked.data_ptr(),
 -        (const uint16_t*) packed.data_ptr(),
@@ -672,7 +685,7 @@ index e0fd776..5850367 100644
  
  
  // Fused reconstruct + both-side Hadamard: emits W = diag(suh) . H128 . W_hat . H128 . diag(svh)
-@@ -253,7 +172,7 @@ void reconstruct_had_tile
+@@ -254,7 +172,7 @@ void reconstruct_had_tile
      {
          int j = (warp_id / 8) * (8 / (RH_THREADS / 256)) + jj;
          int wn = warp_id % 8;
@@ -681,7 +694,7 @@ index e0fd776..5850367 100644
          dq_dispatch<K, cb, HALF>(s_packed[j][wn], lane_id * 8, frag[0], frag[1]);
  
          half2 n0 = __shfl_down_sync(0xFFFFFFFF, frag[0][0], 4, 32);
-@@ -402,225 +321,6 @@ void reconstruct_had_batch_kernel
+@@ -403,228 +321,6 @@ void reconstruct_had_batch_kernel
      );
  }
  
@@ -739,9 +752,6 @@ index e0fd776..5850367 100644
 -    TORCH_CHECK_DTYPE(suh, kHalf);
 -    TORCH_CHECK_DTYPE(svh, kHalf);
 -
--    if (unpacked.numel() == 0)
--        return;
--
 -    TORCH_CHECK(unpacked.size(0) % 128 == 0, "reconstruct_had: K dimension must be divisible by 128");
 -    TORCH_CHECK(unpacked.size(1) % 128 == 0, "reconstruct_had: N dimension must be divisible by 128");
 -    TORCH_CHECK(n_offset % 128 == 0, "n_offset must be divisible by 128");
@@ -749,6 +759,9 @@ index e0fd776..5850367 100644
 -    TORCH_CHECK(n_offset + unpacked.size(1) <= packed.size(1) * 16, "reconstruct slice exceeds packed tensor bounds");
 -    TORCH_CHECK(suh.numel() >= unpacked.size(0), "reconstruct_had: suh size");
 -    TORCH_CHECK(svh.numel() >= unpacked.size(1), "reconstruct_had: svh size");
+-
+-    if (unpacked.numel() == 0)
+-        return;
 -
 -    dim3 blockDim(256);
 -    dim3 gridDim(unpacked.size(1) / 128, unpacked.size(0) / 128);
@@ -760,7 +773,8 @@ index e0fd776..5850367 100644
 -    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_had_kernel_instances.size(),
 -                "kernel index out of range: ", cbi);
 -
--    reconstruct_had_kernel_instances[cbi]<<<gridDim, RH_THREADS, 0, stream>>>
+-    auto reconstruct_had_fn = reconstruct_had_kernel_instances[cbi];
+-    reconstruct_had_fn<<<gridDim, RH_THREADS, 0, stream>>>
 -    (
 -        (half*) unpacked.data_ptr(),
 -        (const uint16_t*) packed.data_ptr(),
@@ -824,10 +838,10 @@ index e0fd776..5850367 100644
 -    int n = unpacked.size(2);
 -    TORCH_CHECK(packed_ptrs.numel() >= batch && suh_ptrs.numel() >= batch && svh_ptrs.numel() >= batch,
 -                "reconstruct_had_batch: pointer table too short");
--    if (!batch || !unpacked.numel())
--        return;
 -    TORCH_CHECK(k % 128 == 0, "reconstruct_had_batch: K dimension must be divisible by 128");
 -    TORCH_CHECK(n % 128 == 0, "reconstruct_had_batch: N dimension must be divisible by 128");
+-    if (!batch || !unpacked.numel())
+-        return;
 -
 -    dim3 blockDim(RH_THREADS);
 -    dim3 gridDim(n / 128, k / 128, batch);
@@ -839,7 +853,8 @@ index e0fd776..5850367 100644
 -    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_had_batch_kernel_instances.size(),
 -                "kernel index out of range: ", cbi);
 -
--    reconstruct_had_batch_kernel_instances[cbi]<<<gridDim, blockDim, 0, stream>>>
+-    auto reconstruct_had_batch_fn = reconstruct_had_batch_kernel_instances[cbi];
+-    reconstruct_had_batch_fn<<<gridDim, blockDim, 0, stream>>>
 -    (
 -        (half*) unpacked.data_ptr(),
 -        (const uint16_t* const*) packed_ptrs.data_ptr(),
@@ -883,10 +898,10 @@ index e0fd776..5850367 100644
 -    int k = unpacked.size(1);
 -    int n = unpacked.size(2);
 -    TORCH_CHECK(packed_ptrs.numel() >= batch, "reconstruct_batch: pointer table too short");
--    if (!batch || !unpacked.numel())
--        return;
 -    TORCH_CHECK(k % 16 == 0, "reconstruct_batch: K dimension must be divisible by 16");
 -    TORCH_CHECK(n % 128 == 0, "reconstruct_batch: N dimension must be divisible by 128");
+-    if (!batch || !unpacked.numel())
+-        return;
 -
 -    dim3 blockDim(256);
 -    dim3 gridDim(n / 128, k / 16, batch);
@@ -898,7 +913,8 @@ index e0fd776..5850367 100644
 -    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_batch_kernel_instances.size(),
 -                "kernel index out of range: ", cbi);
 -
--    reconstruct_batch_kernel_instances[cbi]<<<gridDim, blockDim, 0, stream>>>
+-    auto reconstruct_batch_fn = reconstruct_batch_kernel_instances[cbi];
+-    reconstruct_batch_fn<<<gridDim, blockDim, 0, stream>>>
 -    (
 -        (half*) unpacked.data_ptr(),
 -        (const uint16_t* const*) packed_ptrs.data_ptr(),

@@ -154,7 +154,11 @@ TEST(Exl3ValidateTest, GemmPlansMustFitTheShapeAndBeCoresident) {
   // Shape 3's 256-column tiles do not divide 896 columns.
   EXPECT_FALSE(exl3::CheckGemm(o, {.shape = 3, .blocks = 14}, kCoresident, kLocks).has_value());
   EXPECT_FALSE(exl3::CheckGemm(o, {.shape = 0, .blocks = 14}, kCoresident, kLocks).has_value());
-  EXPECT_FALSE(exl3::CheckGemm(o, {.shape = 5, .blocks = 14}, kCoresident, kLocks).has_value());
+  // Shapes 5 to 7 (32/48/64-row tiles, 32 x 128) divide it; past the table is refused.
+  EXPECT_TRUE(exl3::CheckGemm(o, {.shape = 5, .blocks = 14}, kCoresident, kLocks).has_value());
+  EXPECT_TRUE(exl3::CheckGemm(o, {.shape = 7, .blocks = 14}, kCoresident, kLocks).has_value());
+  EXPECT_FALSE(exl3::CheckGemm(o, {.shape = exl3::kShapes + 1, .blocks = 14}, kCoresident, kLocks)
+                   .has_value());
   EXPECT_FALSE(exl3::CheckGemm(o, {.shape = 2, .blocks = 0}, kCoresident, kLocks).has_value());
   // A grid that does not fit on the device at once would hang or trap.
   EXPECT_FALSE(exl3::CheckGemm(o, {.shape = 2, .blocks = 49}, kCoresident, kLocks).has_value());
@@ -164,6 +168,49 @@ TEST(Exl3ValidateTest, GemmPlansMustFitTheShapeAndBeCoresident) {
   kv.weights.n = 128;
   EXPECT_TRUE(exl3::CheckGemm(kv, {.shape = 2, .blocks = 28}, kCoresident, kLocks).has_value());
   EXPECT_FALSE(exl3::CheckGemm(kv, {.shape = 2, .blocks = 29}, kCoresident, kLocks).has_value());
+}
+
+// The default packed plan (packed_tuning.h): without row_tiles it uses the
+// 16-row shapes only and is the same plan at every row count (the
+// row-invariant declarations, D-092); with row_tiles it takes the fewest
+// passes past 16 rows, on the 32/48/64-row shapes 5 to 7.
+TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
+  exl3::PackedCapacity capacity{.arch = 121, .sms = 48};
+  for (auto& output : capacity.gemm)
+    for (auto& rate : output) rate.fill(48);
+  capacity.multi = capacity.gemm;
+  const auto plan = [&](int rows, bool row_tiles) {
+    const auto p = exl3::DefaultGemmPlan(llmp::format::Codebook::kMcg, capacity, rows, 896, 4864, 4,
+                                         exl3::Output::kF32, false, false, row_tiles);
+    EXPECT_TRUE(p.has_value()) << rows;
+    return p.value_or(exl3::GemmPlan{});
+  };
+  const auto solo = plan(1, false);
+  EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(solo.shape)), 16);
+  for (const int rows : {2, 16, 17, 33, 64, 144, 1024}) {
+    const auto p = plan(rows, false);
+    EXPECT_EQ(p.shape, solo.shape) << rows;
+    EXPECT_EQ(p.blocks, solo.blocks) << rows;
+  }
+  for (const int rows : {1, 8, 16}) {
+    EXPECT_EQ(plan(rows, true).shape, solo.shape) << rows;
+  }
+  // One pass where a tile covers the rows: 17 to 32 rows on shape 5, 33 to
+  // 48 on 6, 49 to 64 on 7. At equal passes and work the lower shape wins:
+  // 144 rows take three passes on shapes 6 and 7 alike.
+  EXPECT_EQ(plan(17, true).shape, 5);
+  EXPECT_EQ(plan(32, true).shape, 5);
+  EXPECT_EQ(plan(40, true).shape, 6);
+  EXPECT_EQ(plan(64, true).shape, 7);
+  EXPECT_EQ(plan(144, true).shape, 6);
+  const auto multi = exl3::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 64, 896,
+                                                4864, 4, exl3::Output::kF32, false, true);
+  ASSERT_TRUE(multi.has_value());
+  EXPECT_EQ(multi->shape, 7);
+  const auto multi_solo = exl3::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 64,
+                                                     896, 4864, 4, exl3::Output::kF32);
+  ASSERT_TRUE(multi_solo.has_value());
+  EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(multi_solo->shape)), 16);
 }
 
 TEST(Exl3ValidateTest, GemmOperandsMustBeAlignedAndDisjoint) {

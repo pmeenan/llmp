@@ -1703,6 +1703,17 @@ EXL3's resident-ID ExLlamaV3 comparator is substantially faster, with the
 HTTP/tokenization boundary difference and explicit no-prefix-reuse reference
 policy recorded. No broad speed parity claim follows from the batching gain.
 
+**ExLlamaV3 v1.6.6 (D2, 2026-11-07):** both EXL3 fixtures (MCG, 4.0 and
+4.5 bpw) re-gated on the v1.6.6 kernels: products of 17 to 144 rows now take
+the 32/48/64-row tiles. Held-out likelihood at 128-row chunks against
+ExLlamaV3 v1.6.6's own scores is within the registered bound (paired mean
+|Δ| 0.0046/0.0048 against the previous build's 0.0042/0.0042). The 3inst,
+mul1 and half-bit mul1 codebooks have kernel-level F64 evidence only
+(exl3_trellis_test), no model-level gate. C1/C2/C4 against the previous
+build: no cell fails, five are not proven within 1% (means −0.9% to +1.2%);
+the v1.6.6 reference is still 2.5× to 5.5× faster in wall throughput at its
+own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
+
 ## Qwen3.8 Flash Next MLX 4-bit and Selected Q4_1 MTP Drafter
 
 - **Architecture:** `qwen38` (`spec/mappings/qwen38.*`: G3 hybrid architecture with

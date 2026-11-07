@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "slice": "M3.5 D2 review round (2026-11-07)",
+  "registered": "2026-11-07, before every job of this round (d2r-*)",
+  "tile_screen_v2": {
+    "tool": "benchmarks/exl3_tile_screen.cc v2: all 27 compiled variants (integer K1-K8 of mcg, 3inst and mul1, and half-bit mul1 K1.5/2.5/3.5), F32 and F16 output, three matrices, rows 16, 17, 24, 32, 33, 40, 48, 49, 64, 65, 80, 96, 112, 128, 144, the GEMM and (896 x 4864) the multi-GEMM",
+    "correctness": "every shape's output within 2^-7 relative RMS of shape 1's (each is within 2^-8 of the exact product by exl3_trellis_test); the binary stops otherwise",
+    "run1": "calibration (d2r-tile1): per_case_bound = 1 + max(0.01, 2 x p95 of |aa/old - 1|), where aa is the old (row_tiles off) plan timed a second time, interleaved; written here before run 2",
+    "cost_rule": "keep passes counted alike (RowTileCost 1000 for every tile) unless run 1's best fitted cost improves the geometric mean of selected/old by more than 1% (then the code changes and a new run is owed)",
+    "run2_gate": "per kind (gemm, mgemm): geometric mean of selected/old over rows >= 17 <= 1.00; every case <= per_case_bound; rows 16: selection equals the old plan",
+    "per_case_bound": 1.097,
+    "multi_gemm_companion": "dropped if the mgemm kind fails run 2's gate",
+    "run1_result": "d2r-tile1 (spark, 3,240 cases): p95 of |aa/old - 1| = 0.0486, so per_case_bound = 1 + 2 x 0.0486 = 1.097; counting passes alike gives selected/old 0.4615 (geometric mean), and no fitted per-tile cost on the 500-4000 per mille grid does better (the best equals it), so RowTileCost stays 1000 for every tile; written 2026-11-07 before d2r-tile2"
+  },
+  "reference_quality": {
+    "truth": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) Model.forward over the same 803 token IDs (flash_attn_nc, float64 log-softmax), per target",
+    "native": "the final D2 runtime at prefill_chunk 128 (row tiles), and the pre-D2 runtime's d2-native3 scores (047b9961), same IDs",
+    "bounds": "per rate: |mean NLL(D2) - mean NLL(ref)| <= 0.01 nats; paired mean |D2 - ref| <= 1.10 x paired mean |pre-D2 - ref| + 0.001 nats; max |D2 - ref| <= 0.5 nats"
+  },
+  "prompt_identity": "every input_sha256 the reference screen recorded (d2-ref2) equals the SHA-256 of the int64 token IDs of transformers' apply_chat_template of the same prompt in llmp-hf-reference:20261103",
+  "serving_speed": "pre-D2 runtime against the final D2 runtime, Qwen2.5 EXL3 4.0 and 4.5, the d2 native_screen.py workload; ABBA blocks 1 to 8 in one session a rate, speed_gate's verdict after each block from the fourth, stopping when no metric is CONTINUE; the matched 1% rule is speed_gate's verdict"
+}

@@ -117,9 +117,14 @@ another host, copy the built image the same way and check its ID against
 `images/images.json`. The smoke runs mount the drivers from the worktree
 (`/llmp`), so the copies baked into the images are not the code that ran.
 
-The previous images stay as historical anchors:
+Since slice D2 (2026-11-07) llmpalooza's own ExLlamaV3 pin is the same
+v1.6.6 release, so `llmp-exl3-reference:20261103` is also the EXL3 engine's
+D-085 speed comparator (C1/C2/C4 through `exl3_screen.py`,
+[m35-d2-exllamav3](experiments/m35-d2-exllamav3/README.md)) as well as its
+quality reference. The previous images stay as historical anchors:
 `llmp-exl3-reference:20260922` (`sha256:5d405cce…`, ExLlamaV3 `6b84a21b`
-with the ARM patch) is the EXL3 parity anchor, and the
+with the ARM patch) is the parity anchor of the frozen P0/P3 bridge records
+(backend-proof-p0/p3), and the
 `vllm/vllm-openai:qwen38-flash-next` dev build (`sha256:fc120ece…`, vLLM
 `0.1.dev20073+g8e685d198`) stays the M3.5 Qwen3.8 and Llama 3.3 reference.
 

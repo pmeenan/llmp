@@ -396,6 +396,8 @@ class Call final : public SelectedCall {
   }
   Kind kind;
   bool convert_input = false;
+  // A .row_tiles declaration: the plan may take the 32/48/64-row tiles.
+  bool row_tiles = false;
   const execution::Implementation* native;
   base::Sha256Digest identity;
   std::vector<TensorRef> second_parts{};
@@ -716,6 +718,28 @@ class Source final : public kernels::SelectedSource {
         defaults_(defaults),
         canonical_(exl3::Implementations()),
         declarations_(canonical_) {
+    const auto digest_counts = [](const auto& visit) {
+      base::Sha256 hash;
+      visit([&](int count) {
+        const auto value = static_cast<std::int32_t>(count);
+        hash.Update(std::as_bytes(std::span(&value, 1)));
+      });
+      return base::ToHex(hash.Finish());
+    };
+    const std::string packed_counts = defaults_ ? digest_counts([&](const auto& add) {
+      for (const auto& table : {defaults_->gemm, defaults_->multi})
+        for (const auto& output : table)
+          for (const auto& rate : output)
+            for (const auto count : rate) add(count);
+    })
+                                                : std::string{};
+    const std::string gemv_counts = capacity_ ? digest_counts([&](const auto& add) {
+      for (const auto& rate : capacity_->blocks)
+        for (const auto& output : rate)
+          for (const auto& rows : output)
+            for (const auto count : rows) add(count);
+    })
+                                              : std::string{};
     for (auto& declaration : declarations_) {
       const auto native_name = declaration.name;
       declaration.name =
@@ -725,22 +749,17 @@ class Source final : public kernels::SelectedSource {
           generic ? "; actual-device occupancy defaults; no measured pins"
                   : std::format("; frozen profile {}, exact cache keys; ordered shared IR",
                                 ProfileName(cache));
+      // The device's counts enter the identity as one digest each, not as text:
+      // a declaration's identity is hashed at every lowering, and the full lists
+      // (756 packed counts since v1.6.6's seven shapes) made planning measurably
+      // slower (slice D2).
       if (defaults_) {
-        declaration.variant +=
-            std::format("; default occupancy arch{} SMs{}", defaults_->arch, defaults_->sms);
-        for (const auto& table : {defaults_->gemm, defaults_->multi})
-          for (const auto& output : table)
-            for (const auto& rate : output)
-              for (const auto count : rate)
-                declaration.variant += std::format("; packed={}", count);
+        declaration.variant += std::format("; default occupancy arch{} SMs{}; packed counts {}",
+                                           defaults_->arch, defaults_->sms, packed_counts);
       }
       if (capacity_) {
-        declaration.variant += std::format("; GEMV arch{} SMs{}", capacity_->arch, capacity_->sms);
-        for (const auto& rate : capacity_->blocks)
-          for (const auto& output : rate)
-            for (const auto& rows : output)
-              for (const auto count : rows)
-                declaration.variant += std::format("; occupancy={}", count);
+        declaration.variant += std::format("; GEMV arch{} SMs{}; occupancy counts {}",
+                                           capacity_->arch, capacity_->sms, gemv_counts);
       }
       if (native_name == "exl3.bias_add") {
         declaration.capability =
@@ -874,6 +893,32 @@ class Source final : public kernels::SelectedSource {
         }
       }
     }
+    // The 32/48/64-row tiles (ExLlamaV3 v1.6.6 shapes 5 to 7) as companions
+    // of the packed GEMM and multi-GEMM: past 16 rows a tile shares each
+    // decoded weight fragment across its rows: 0.46x (GEMM) and 0.47x
+    // (multi-GEMM) the 16-row passes' time on the GB10, over every compiled
+    // rate (slice D2, docs/experiments/m35-d2-exllamav3/).
+    // Their grid follows the row count, so a row's summation order does too:
+    // they are not row-invariant, and D-092 verify plans keep the plain
+    // declarations, whose plan is the same for every row count. Up to 144
+    // rows, upstream's packed range; past it the existing paths stay.
+    if (generic_ && defaults_) {
+      const auto count = declarations_.size();
+      for (std::size_t i = 0; i < count; ++i) {
+        if (canonical_[i].name != "exl3.linear.gemm" &&
+            canonical_[i].name != "exl3.multi_linear.mgemm")
+          continue;
+        auto companion = declarations_[i];
+        companion.name += ".row_tiles";
+        companion.variant += "; 32/48/64-row tiles past 16 rows, grid by row count";
+        companion.capability->row_invariant = false;
+        companion.capability->shape.min_rows = 17;
+        companion.capability->shape.max_rows = 144;
+        companion.capability->priority = 3;
+        canonical_.push_back(canonical_[i]);
+        declarations_.push_back(std::move(companion));
+      }
+    }
     // A source F32 product retains its original operand and performs the
     // native EXL3 input rounding in its own accounted scratch. The explicit
     // trellis_products rewrite can share that conversion across products; these
@@ -993,7 +1038,11 @@ class Source final : public kernels::SelectedSource {
       return Routed(node, inputs, outputs, implementation.name.ends_with(".f32_input"),
                     make(Kind::kRouted));
     }
-    if (name == "exl3.multi_linear.mgemm") return Pair(node, inputs, outputs, make(Kind::kMulti));
+    if (name == "exl3.multi_linear.mgemm") {
+      auto multi = make(Kind::kMulti);
+      multi->row_tiles = implementation.name.find(".row_tiles") != std::string::npos;
+      return Pair(node, inputs, outputs, std::move(multi));
+    }
     if (node.nout != 1 || outputs.size() != 1 || inputs.size() != 2)
       return Reject("EXL3 selected operation has an unsupported identity or arity");
     const auto& out = outputs[0];
@@ -1040,6 +1089,7 @@ class Source final : public kernels::SelectedSource {
                                                           : Kind::kFused;
     auto call = make(kind);
     call->convert_input = convert_input;
+    call->row_tiles = implementation.name.find(".row_tiles") != std::string::npos;
     call->rows = static_cast<int>(x.desc.ne(1));
     call->k = static_cast<int>(w.desc.ne(0));
     call->n = static_cast<int>(w.desc.ne(1));
@@ -1062,14 +1112,14 @@ class Source final : public kernels::SelectedSource {
     } else if (kind == Kind::kGemm) {
       const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
       const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
-      auto plan = generic_
-                      ? DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n,
-                                        call->bits, call->output, false, call->half_bit)
-                      : FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k,
-                                       call->n, call->bits, call->output, call->half_bit);
+      auto plan = generic_ ? DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k,
+                                             call->n, call->bits, call->output, false,
+                                             call->half_bit, call->row_tiles)
+                           : FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k,
+                                            call->n, call->bits, call->output, call->half_bit);
       if (!plan && defaults_)
         plan = DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n, call->bits,
-                               call->output, false, call->half_bit);
+                               call->output, false, call->half_bit, call->row_tiles);
       if (!defaults_ && UpstreamPath(call->rows) != LinearPath::kPacked)
         return Reject("EXL3 packed product is outside the approved reference routing");
       if (!plan) return Reject(plan.error());
@@ -1265,7 +1315,7 @@ class Source final : public kernels::SelectedSource {
                                  call->bits, call->output, call->half_bit);
     if (!plan && defaults_) {
       plan = DefaultMultiGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n,
-                                  call->bits, call->output, call->half_bit);
+                                  call->bits, call->output, call->half_bit, call->row_tiles);
     }
     if (!plan) return Reject(plan.error());
     call->multi_plan = *plan;

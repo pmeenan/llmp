@@ -5,13 +5,18 @@
 
 - **Repository:** [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3),
   MIT.
-- **Llmpalooza's pin:** `6b84a21b6f1e5da3f291b9e1019061f0de788279` (one commit
-  after v1.5.1, 2026-09-20; [sources.lock.json](../../third_party/sources.lock.json)).
+- **Llmpalooza's pin:** release v1.6.6, `bd1f519172406a9560bd5c90e61000691bb69a07`
+  (2026-10-31; [sources.lock.json](../../third_party/sources.lock.json)), the
+  same revision as the EXL3 reference image `llmp-exl3-reference:20261103`
+  (slice D2, 2026-11-07; before it, `6b84a21b`, one commit after v1.5.1).
   Llmpalooza compiles only the kernels its native EXL3 linear launches, from its
   own launchers (`src/kernels/exl3/`, D-053, D-080), and links that same audited kept set into the production backend, tests
-  and benchmarks (`use: product`, R6). No archive, kept source, patch or
-  license scope was expanded by the production promotion. Its changes are in
-  [third_party/patches/exllamav3/](../../third_party/patches/exllamav3/).
+  and benchmarks (`use: product`, R6). Its changes are in
+  [third_party/patches/exllamav3/](../../third_party/patches/exllamav3/),
+  all regenerated on v1.6.6. v1.6.6 adds two kept headers, `arch.cuh`
+  and `ptx_portable.cuh`, and grows the GEMM shape table from four to
+  seven shapes (32-, 48- and 64-row tiles, upstream `3bbc777`); patch
+  `0008-llmp-seven-shapes.patch` updates llmpalooza's build comments for them.
   U7d patch `0004-llmp-low-bit-instances.patch` extends the build tables to
   upstream MCG K2/K3 GEMM, multi-GEMM, GEMV and reconstruction instances;
   it changes no upstream kernel body. The four added rate headers/units
@@ -29,9 +34,8 @@
   and `exl3_comp_unit_{1,7}_cb1.cu`) and instantiating all 24 variants for GEMM,
   multi-GEMM, and reconstruction in `llmp_exl3_kernels.cu` (384 total instances).
   The pin and MIT/core terms are unchanged ([source closure](../experiments/m35-exl3-integer-complete/README.md)).
-- **Last upstream check:** 2026-09-29, master `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`
-  ("Bump to v1.5.3", 2026-09-27), by reading the files named below; nothing
-  was built.
+- **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
+  (slice D2), by regenerating every patch on it and building the kept set.
 
 ## The `register` storage class breaks NVCC with a Clang host compiler
 
@@ -45,11 +49,12 @@
   `frag_c`, `frag_c_h`, about line 217) and two in `quant/reconstruct.cu`
   (`FragB frag[2]`) carry it.
 - **Llmpalooza's workaround:** `0001-llmp-adaptations.patch` and
-  `0003-llmp-kernel-split.patch` drop the keyword. The kernels' SASS is
-  unchanged (checked against the reference build's hashes,
+  `0003-llmp-kernel-split.patch` drop the keyword. The kernels' SASS was
+  unchanged at the earlier pin (checked against the reference build's hashes,
   [licensing.md](../licensing.md)). Cost: two small hunks to rebase.
-- **Upstream master:** all four in `exl3_gemm_inner.cuh` are still there at
-  `d3739fd`; `reconstruct.cu` not checked.
+- **Upstream master:** all six are still there at v1.6.6 (`bd1f5191`):
+  the four in `exl3_gemm_inner.cuh` (now about line 227) and the two in
+  `quant/reconstruct.cu` (lines 40 and 257).
 - **Upstream refs:** none found.
 - **Proposed action:** a tiny PR removing `register` from those arrays
   (about 6 lines), noting the Clang-host failure and the unchanged SASS.
@@ -68,7 +73,14 @@
   the helpers (0001) and the wrappers and their includes (0003), and
   instantiates only the kernels it launches (0002 adds its CMake and
   `llmp/llmp_exl3_kernels.cu`).
-- **Upstream master:** not checked.
+- **Upstream master:** at v1.6.6 the helpers no longer exit: `gpu_assert`
+  and `cublas_assert` raise a Torch error through `TORCH_CHECK`, and
+  `util.cuh` now includes `<c10/util/Exception.h>` for it (`347e80c`). That
+  include makes every kernel unit that includes `util.cuh` need Torch's
+  headers, so 0001 removes it with the helpers. The three mixed files still
+  mix kernels and ATen wrappers; every upstream change to them since
+  `6b84a21` is inside the wrappers (empty-input and validation checks), so
+  0003's reduced kernel text is unchanged.
 - **Proposed action:** none by default: this is upstream's design, not a
   bug. If the owner wants a smaller patch 0003, a PR moving each file's
   kernels into a header of their own, without ATen includes, would do it.
@@ -89,8 +101,9 @@
   with an x86 check and `cpu/moe_handoff.cu` uses `yield` on AArch64. The
   other files in the reference patch (`avx2_target.cpp`, the CPU MoE and the
   CPU all-reduce) were not read.
-- **Proposed action:** none upstream. When the EXL3 reference is next
-  rebuilt, try it at a pin past `d3739fd` without the patch.
+- **Proposed action:** none. The v1.6.6 reference image
+  (`llmp-exl3-reference:20261103`) builds on a Spark without the patch
+  ([reference-comparisons.md](../reference-comparisons.md)).
 - **Links:** RE-009 in [rough-edges.md](../rough-edges.md);
   [exl3-reference](../experiments/exl3-reference/README.md).
 
@@ -106,3 +119,16 @@
   destruction and launch retirement. Scratch remains discardable. The live
   context overlap guard remains enforced, and no lock slot is borrowed from
   a peer backend or the shared pool.
+
+## Idle multi-GEMM slots indexed the input table (fixed upstream)
+
+- **Status:** fixed upstream in v1.6.6; llmpalooza takes the fix with the pin.
+- **Found:** upstream, between `6b84a21` and v1.6.6.
+- **Problem:** in `exl3_mgemm_kernel`, z-slots past `bszm` carry
+  `mat_index == -1` and still read `had_src_list[mat_index]`, one entry
+  before the table, when the caller passes the list.
+- **Upstream fix:** v1.6.6 guards the read (`had_src_list && mat_index >= 0`),
+  in `quant/exl3_gemm_kernel.cuh`. It is the only change in the multi-GEMM
+  kernels' SASS between the two pins at shapes 1 to 4 (slice D2,
+  [m35-d2-exllamav3](../experiments/m35-d2-exllamav3/README.md)).
+- **Proposed action:** none.

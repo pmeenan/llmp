@@ -1,31 +1,40 @@
 Add mul1 integer K1-K8 packed/reconstruction instances and real K2/K3/K4 GEMV.
 No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+index ffaf719..6bc694a 100644
 --- a/llmp/CMakeLists.txt
 +++ b/llmp/CMakeLists.txt
-@@ -16 +16 @@
+@@ -13,9 +13,9 @@
+ #                     kernels without CUDA types.
+ #   llmp_exl3_cuda  the EXL3 GEMM kernels (exl3_gemm_kernel and
+ #                     exl3_mgemm_kernel) for the mcg codebook at K = 2, 3, 4, 5, 6
 -#                     and 8, and 3inst at K = 2, 3 and 4, with FP16 and
 +#                     and 8, 3inst at K = 2, 3 and 4, and mul1 K = 1 to 8, with FP16 and
-@@ -18 +18 @@
+ #                     FP32 outputs and tile shapes 1 to 4: upstream's
 -#                     compilation units exl3_comp_unit_<K>_cb<0/1>.cu, unchanged.
 +#                     compilation units exl3_comp_unit_<K>_cb<0/1/2>.cu, unchanged.
-@@ -59,0 +60,3 @@
+ #                     Each defines the tables tfp_exl3_{gemm,mgemm}_kernel_
+ #                     {fp16,fp32}_b<K>_cb1[], indexed by shape, that
+ #                     comp_units/exl3_comp_unit_<K>.cuh declares. And
+@@ -57,6 +57,9 @@ if(CMAKE_CUDA_COMPILER)
+   foreach(bits IN ITEMS 2 3 4)
+     list(APPEND units "${ext}/quant/comp_units/exl3_comp_unit_${bits}_cb0.cu")
+   endforeach()
 +  foreach(bits IN ITEMS 1 2 3 4 5 6 7 8)
 +    list(APPEND units "${ext}/quant/comp_units/exl3_comp_unit_${bits}_cb2.cu")
 +  endforeach()
---- a/llmp/llmp_exl3_kernels.h
-+++ b/llmp/llmp_exl3_kernels.h
-@@ -13,2 +13,2 @@
--// rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG.
--// MCG supports K2/3/4/5/6/8, 3inst K2/3/4. GEMV supports MCG K2/3/4
-+// rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG, 2=mul1.
-+// MCG supports K2/3/4/5/6/8, 3inst K2/3/4, mul1 K1..8. GEMV supports MCG/mul1 K2/3/4
-@@ -29 +29 @@
--// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG K2/3/4 and
-+// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4 and
+   list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_kernels.cu")
+   set(architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
+   add_library(llmp_exl3_cuda STATIC ${units})
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index b1aa3e3..c1611d0 100644
 --- a/llmp/llmp_exl3_kernels.cu
 +++ b/llmp/llmp_exl3_kernels.cu
-@@ -32 +32,9 @@
+@@ -29,7 +29,15 @@ namespace cg = cooperative_groups;
+ #include "../exllamav3/exllamav3_ext/add.cu"
+ #include "llmp_exl3_kernels.h"
+ 
 -// The GEMM tables of the compiled units: 3inst (cb 0) and MCG (cb 1).
 +// The GEMM tables: 3inst (cb 0), MCG (cb 1), mul1 (cb 2).
 +EXL3_KERNEL_EXTERNS_CB(1, 2)
@@ -36,10 +45,21 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +EXL3_KERNEL_EXTERNS_CB(6, 2)
 +EXL3_KERNEL_EXTERNS_CB(7, 2)
 +EXL3_KERNEL_EXTERNS_CB(8, 2)
-@@ -49 +57 @@
+ EXL3_KERNEL_EXTERNS_CB(2, 0)
+ EXL3_KERNEL_EXTERNS_CB(3, 0)
+ EXL3_KERNEL_EXTERNS_CB(4, 0)
+@@ -46,29 +54,29 @@ namespace {
+ // Compiled codebook/rate inventory; every packed lookup shares this order.
+ struct Variant { int bits; int codebook; };
+ constexpr Variant kVariants[] = {{2, 1}, {3, 1}, {4, 1}, {5, 1}, {6, 1}, {8, 1},
 -                                 {2, 0}, {3, 0}, {4, 0}};
 +                                 {2, 0}, {3, 0}, {4, 0}, {1, 2}, {2, 2}, {3, 2}, {4, 2}, {5, 2}, {6, 2}, {7, 2}, {8, 2}};
-@@ -56,4 +64,4 @@
+ int RateIndex(int codebook, int bits) {
+     for (int i = 0; i < sizeof(kVariants) / sizeof(kVariants[0]); ++i)
+         if (kVariants[i].bits == bits && kVariants[i].codebook == codebook) return i;
+     return -1;
+ }
+ 
 -fp_exl3_gemm_kernel* const kGemmFp16[] = {tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp16_b4_cb1, tfp_exl3_gemm_kernel_fp16_b5_cb1, tfp_exl3_gemm_kernel_fp16_b6_cb1, tfp_exl3_gemm_kernel_fp16_b8_cb1, tfp_exl3_gemm_kernel_fp16_b2_cb0, tfp_exl3_gemm_kernel_fp16_b3_cb0, tfp_exl3_gemm_kernel_fp16_b4_cb0};
 -fp_exl3_gemm_kernel* const kGemmFp32[] = {tfp_exl3_gemm_kernel_fp32_b2_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1, tfp_exl3_gemm_kernel_fp32_b6_cb1, tfp_exl3_gemm_kernel_fp32_b8_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb0, tfp_exl3_gemm_kernel_fp32_b3_cb0, tfp_exl3_gemm_kernel_fp32_b4_cb0};
 -fp_exl3_mgemm_kernel* const kMgemmFp16[] = {tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp16_b5_cb1, tfp_exl3_mgemm_kernel_fp16_b6_cb1, tfp_exl3_mgemm_kernel_fp16_b8_cb1, tfp_exl3_mgemm_kernel_fp16_b2_cb0, tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp16_b4_cb0};
@@ -48,18 +68,56 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +fp_exl3_gemm_kernel* const kGemmFp32[] = {tfp_exl3_gemm_kernel_fp32_b2_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1, tfp_exl3_gemm_kernel_fp32_b6_cb1, tfp_exl3_gemm_kernel_fp32_b8_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb0, tfp_exl3_gemm_kernel_fp32_b3_cb0, tfp_exl3_gemm_kernel_fp32_b4_cb0, tfp_exl3_gemm_kernel_fp32_b1_cb2, tfp_exl3_gemm_kernel_fp32_b2_cb2, tfp_exl3_gemm_kernel_fp32_b3_cb2, tfp_exl3_gemm_kernel_fp32_b4_cb2, tfp_exl3_gemm_kernel_fp32_b5_cb2, tfp_exl3_gemm_kernel_fp32_b6_cb2, tfp_exl3_gemm_kernel_fp32_b7_cb2, tfp_exl3_gemm_kernel_fp32_b8_cb2};
 +fp_exl3_mgemm_kernel* const kMgemmFp16[] = {tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp16_b5_cb1, tfp_exl3_mgemm_kernel_fp16_b6_cb1, tfp_exl3_mgemm_kernel_fp16_b8_cb1, tfp_exl3_mgemm_kernel_fp16_b2_cb0, tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp16_b4_cb0, tfp_exl3_mgemm_kernel_fp16_b1_cb2, tfp_exl3_mgemm_kernel_fp16_b2_cb2, tfp_exl3_mgemm_kernel_fp16_b3_cb2, tfp_exl3_mgemm_kernel_fp16_b4_cb2, tfp_exl3_mgemm_kernel_fp16_b5_cb2, tfp_exl3_mgemm_kernel_fp16_b6_cb2, tfp_exl3_mgemm_kernel_fp16_b7_cb2, tfp_exl3_mgemm_kernel_fp16_b8_cb2};
 +fp_exl3_mgemm_kernel* const kMgemmFp32[] = {tfp_exl3_mgemm_kernel_fp32_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b5_cb1, tfp_exl3_mgemm_kernel_fp32_b6_cb1, tfp_exl3_mgemm_kernel_fp32_b8_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0, tfp_exl3_mgemm_kernel_fp32_b1_cb2, tfp_exl3_mgemm_kernel_fp32_b2_cb2, tfp_exl3_mgemm_kernel_fp32_b3_cb2, tfp_exl3_mgemm_kernel_fp32_b4_cb2, tfp_exl3_mgemm_kernel_fp32_b5_cb2, tfp_exl3_mgemm_kernel_fp32_b6_cb2, tfp_exl3_mgemm_kernel_fp32_b7_cb2, tfp_exl3_mgemm_kernel_fp32_b8_cb2};
-@@ -61 +69 @@
+ 
 -// Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4; [variant][fp32][mmode][cfg].
 +// Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4, mul1 K2/3/4; [variant][fp32][mmode][cfg].
-@@ -67 +75 @@
+ #define LLMP_GEMV_RATE(K, CB) \
+     {{{(const void*) exl3_gemv_kernel<K, false, CB, 0, 0, false>, (const void*) exl3_gemv_kernel<K, false, CB, 0, 1, false>}, \
+       {(const void*) exl3_gemv_kernel<K, false, CB, 1, 0, false>, (const void*) exl3_gemv_kernel<K, false, CB, 1, 1, false>}}, \
+      {{(const void*) exl3_gemv_kernel<K, true, CB, 0, 0, false>, (const void*) exl3_gemv_kernel<K, true, CB, 0, 1, false>}, \
+       {(const void*) exl3_gemv_kernel<K, true, CB, 1, 0, false>, (const void*) exl3_gemv_kernel<K, true, CB, 1, 1, false>}}}
 -const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0)};
 +const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0), LLMP_GEMV_RATE(2, 2), LLMP_GEMV_RATE(3, 2), LLMP_GEMV_RATE(4, 2)};
-@@ -70,2 +78,2 @@
+ #undef LLMP_GEMV_RATE
+ 
 -const void* const kReconstruct[] = {(const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>};
 -const void* const kReconstructHad[] = {(const void*) reconstruct_had_kernel<2, 1>, (const void*) reconstruct_had_kernel<3, 1>, (const void*) reconstruct_had_kernel<4, 1>, (const void*) reconstruct_had_kernel<5, 1>, (const void*) reconstruct_had_kernel<6, 1>, (const void*) reconstruct_had_kernel<8, 1>, (const void*) reconstruct_had_kernel<2, 0>, (const void*) reconstruct_had_kernel<3, 0>, (const void*) reconstruct_had_kernel<4, 0>};
 +const void* const kReconstruct[] = {(const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>, (const void*) reconstruct_kernel<1, 2>, (const void*) reconstruct_kernel<2, 2>, (const void*) reconstruct_kernel<3, 2>, (const void*) reconstruct_kernel<4, 2>, (const void*) reconstruct_kernel<5, 2>, (const void*) reconstruct_kernel<6, 2>, (const void*) reconstruct_kernel<7, 2>, (const void*) reconstruct_kernel<8, 2>};
 +const void* const kReconstructHad[] = {(const void*) reconstruct_had_kernel<2, 1>, (const void*) reconstruct_had_kernel<3, 1>, (const void*) reconstruct_had_kernel<4, 1>, (const void*) reconstruct_had_kernel<5, 1>, (const void*) reconstruct_had_kernel<6, 1>, (const void*) reconstruct_had_kernel<8, 1>, (const void*) reconstruct_had_kernel<2, 0>, (const void*) reconstruct_had_kernel<3, 0>, (const void*) reconstruct_had_kernel<4, 0>, (const void*) reconstruct_had_kernel<1, 2>, (const void*) reconstruct_had_kernel<2, 2>, (const void*) reconstruct_had_kernel<3, 2>, (const void*) reconstruct_had_kernel<4, 2>, (const void*) reconstruct_had_kernel<5, 2>, (const void*) reconstruct_had_kernel<6, 2>, (const void*) reconstruct_had_kernel<7, 2>, (const void*) reconstruct_had_kernel<8, 2>};
-@@ -89 +97,2 @@
+ 
+ }  // namespace
+ 
+@@ -86,7 +94,8 @@ const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32) {
+ 
+ const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg) {
+     const int index = codebook == 1 && bits >= 2 && bits <= 4 ? bits - 2 :
 -                      codebook == 0 && bits == 4 ? 3 : -1;
 +                      codebook == 0 && bits == 4 ? 3 :
 +                      codebook == 2 && bits >= 2 && bits <= 4 ? bits + 2 : -1;
+     if (index < 0 || mmode < 0 || mmode > 1 || cfg < 0 || cfg > 1) return nullptr;
+     return kGemv[index][fp32 ? 1 : 0][mmode][cfg];
+ }
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 173a095..430b8f6 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -10,8 +10,8 @@
+ //
+ // Each returns nullptr for an instance this build does not compile, so a
+ // caller's refusal, not an out-of-range table read, answers an unsupported
+-// rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG.
+-// MCG supports K2/3/4/5/6/8, 3inst K2/3/4. GEMV supports MCG K2/3/4
++// rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG, 2=mul1.
++// MCG supports K2/3/4/5/6/8, 3inst K2/3/4, mul1 K1..8. GEMV supports MCG/mul1 K2/3/4
+ // and 3inst K4 only. No implicit conversion from llmp's format enum.
+ 
+ #ifndef LLMP_EXL3_KERNELS_H_
+@@ -26,7 +26,7 @@ const void* GemmKernel(int codebook, int bits, int shape, bool fp32);
+ // exl3_mgemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the same tables.
+ const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32);
+ // exl3_gemv_kernel<bits, fp32, codebook, mmode, cfg, false>: what upstream's
+-// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG K2/3/4 and
++// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4 and
+ // 3inst K4 with shuffle extraction. mmode 0 is one row, 1 up to eight; cfg 0
+ // is the narrow configuration (512 threads), 1 the wide one (256).
+ const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg);

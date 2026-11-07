@@ -406,6 +406,15 @@ if(LLMP_CUDA)
   target_link_options(llmp_exl3_rate_screen PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  # The EXL3 GEMM's row tiles (shapes 1 to 7 of ExLlamaV3 v1.6.6) timed at
+  # each shape's default grid, which calibrates DefaultGemmPlan's row-tile
+  # costs (slice D2, docs/experiments/m35-d2-exllamav3/).
+  add_executable(llmp_exl3_tile_screen exl3_tile_screen.cc)
+  target_link_libraries(llmp_exl3_tile_screen PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+                                                      llmp_warnings)
+  target_link_options(llmp_exl3_tile_screen PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   add_executable(llmp_exl3_linear_sweep exl3_linear_sweep.cc)
   target_link_libraries(llmp_exl3_linear_sweep PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
                                                          llmp_artifact llmp_warnings)

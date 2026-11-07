@@ -16,6 +16,7 @@
 
 #include "components/step.h"
 #include "engine/component_source.h"
+#include "execution/registry.h"
 #include "expected_error.h"
 #include "families/qwen.h"
 #include "ir/graph.h"
@@ -131,6 +132,93 @@ Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int
   result.node.nout = 1;
   result.node.SetParams(ir::ProductParams{});
   return result;
+}
+
+// The production (device) source declares the 32/48/64-row tiles (ExLlamaV3
+// v1.6.6 shapes 5 to 7) as .row_tiles companions of the packed GEMM and
+// multi-GEMM for 17 to 144 rows, preferred there but not row-invariant: D-092
+// verify plans keep the plain declarations, whose plan ignores the row count.
+TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixteenRows) {
+  ex::PackedCapacity packed{.arch = 121, .sms = 48};
+  for (auto* table : {&packed.gemm, &packed.multi})
+    for (auto& output : *table)
+      for (auto& rate : output) rate.fill(48);
+  ex::GemvCapacity gemv{.arch = 121, .sms = 48};
+  for (auto& rate : gemv.blocks)
+    for (auto& output : rate)
+      for (auto& rows : output) rows.fill(48);
+  const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
+  ASSERT_TRUE(source) << source.error();
+  const auto declarations = (*source)->Implementations();
+  const auto find = [&](std::string_view name) {
+    return std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
+  };
+  for (const std::string plain : {"exl3.device.linear.gemm", "exl3.device.multi_linear.mgemm"}) {
+    const auto base = find(plain);
+    const auto tiles = find(plain + ".row_tiles");
+    ASSERT_NE(base, declarations.end()) << plain;
+    ASSERT_NE(tiles, declarations.end()) << plain;
+    EXPECT_TRUE(base->capability->row_invariant) << plain;
+    EXPECT_FALSE(tiles->capability->row_invariant) << plain;
+    EXPECT_EQ(tiles->capability->shape.min_rows, 17U) << plain;
+    EXPECT_EQ(tiles->capability->shape.max_rows, 144U) << plain;
+    EXPECT_GT(tiles->capability->priority, base->capability->priority) << plain;
+    EXPECT_EQ(tiles->capability->device.min_arch, base->capability->device.min_arch) << plain;
+    EXPECT_EQ(tiles->capability->device.max_arch, base->capability->device.max_arch) << plain;
+  }
+  // What the planner selects (Candidates() ranks as the planner does): the
+  // companion first at 17 to 144 rows, never at 16 or 145, and never for a
+  // row-invariant (D-092) query.
+  auto registry = llmp::execution::Registry::Create(declarations);
+  ASSERT_TRUE(registry.has_value());
+  const std::array<llmp::execution::OperandFormat, 3> operands{
+      llmp::execution::OperandFormat{.operand = 0,
+                                     .encoding = Encoding::kExl3Trellis,
+                                     .layout = fmt::Layout::kExl3Tiles,
+                                     .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg}},
+      llmp::execution::OperandFormat{
+          .operand = 1, .encoding = Encoding::kF16, .layout = fmt::Layout::kDense},
+      llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                     .encoding = Encoding::kF16,
+                                     .layout = fmt::Layout::kDense}};
+  for (const std::uint64_t rows : {16ULL, 17ULL, 40ULL, 128ULL, 144ULL, 145ULL}) {
+    for (const bool invariant : {false, true}) {
+      llmp::execution::CapabilityQuery q;
+      q.op = ir::Primitive(ir::Op::kMatMul);
+      q.operands = operands;
+      q.rows = rows;
+      q.k = 896;
+      q.n = 896;
+      q.arch = 121;
+      q.row_invariant = invariant;
+      const auto candidates = llmp::execution::Candidates(*registry, q);
+      // A row-invariant packed product takes at most 128 rows (AcceptsLinear).
+      if (invariant && rows > 128) {
+        EXPECT_TRUE(candidates.empty()) << rows;
+        continue;
+      }
+      ASSERT_FALSE(candidates.empty()) << rows << " " << invariant;
+      const std::string first = registry->at(candidates.front()).name;
+      const bool tiles = !invariant && rows >= 17 && rows <= 144;
+      EXPECT_EQ(first, tiles ? "exl3.device.linear.gemm.row_tiles" : "exl3.device.linear.gemm")
+          << rows << " " << invariant;
+      for (const auto i : candidates)
+        if (invariant || rows < 17 || rows > 144)
+          EXPECT_EQ(registry->at(i).name.find(".row_tiles"), std::string::npos)
+              << rows << " " << invariant;
+    }
+  }
+  EXPECT_NE(find("exl3.device.linear.gemm.row_tiles.f32_input"), declarations.end());
+  // A frozen (pinned) profile has none.
+  const auto pinned = ex::SelectedSource(ex::FrozenCache::k40G);
+  ASSERT_TRUE(pinned);
+  for (const auto& impl : (*pinned)->Implementations())
+    EXPECT_EQ(impl.name.find(".row_tiles"), std::string::npos) << impl.name;
+  // Lowering works at a row count the tiles take.
+  auto arena = kg::TensorArena::Create(128).value();
+  auto product = Make(arena.context(), 40, 384, 640, Encoding::kF32, 4);
+  EXPECT_TRUE((*source)->Lower(*find("exl3.device.linear.gemm.row_tiles"), product.node,
+                               product.inputs, product.output));
 }
 
 TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
@@ -1255,6 +1343,12 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   for (const auto& impl : impls) {
     std::string_view native_name = impl.name;
     if (native_name.ends_with(".f32_input")) native_name.remove_suffix(10);
+    if (native_name.ends_with(".row_tiles")) {
+      // The 32/48/64-row tile companions (D2), above the plain GEMM past 16 rows.
+      EXPECT_EQ(impl.capability->priority, 3);
+      EXPECT_FALSE(impl.capability->row_invariant);
+      continue;
+    }
     if (native_name == "exl3.device.linear.gemv") {
       EXPECT_EQ(impl.capability->priority, 2);
     } else if (native_name == "exl3.device.linear.gemm") {

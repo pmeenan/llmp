@@ -1,9 +1,12 @@
 Add remaining 3inst (K1, K5-K8), MCG (K1, K7) and half-integer mul1 (K1.5, K2.5, K3.5) compilation units and instances.
 No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+index 6bc694a..f96f8be 100644
 --- a/llmp/CMakeLists.txt
 +++ b/llmp/CMakeLists.txt
-@@ -13,6 +13,6 @@
+@@ -12,8 +12,8 @@
+ #                     constants, and llmp_exl3_kernels.h declares the
  #                     kernels without CUDA types.
  #   llmp_exl3_cuda  the EXL3 GEMM kernels (exl3_gemm_kernel and
 -#                     exl3_mgemm_kernel) for the mcg codebook at K = 2, 3, 4, 5, 6
@@ -12,7 +15,9 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +#                     K = 1 to 8 and half-integer mul1 at K = 1.5, 2.5 and 3.5, with FP16 and
  #                     FP32 outputs and tile shapes 1 to 4: upstream's
  #                     compilation units exl3_comp_unit_<K>_cb<0/1/2>.cu, unchanged.
-@@ -52,12 +52,15 @@
+ #                     Each defines the tables tfp_exl3_{gemm,mgemm}_kernel_
+@@ -51,15 +51,18 @@ if(CMAKE_CUDA_COMPILER)
+     string(REGEX REPLACE "(^| )-O[0-9s]( |$)" " " CMAKE_CUDA_FLAGS_${config} "${CMAKE_CUDA_FLAGS_${config}}")
    endforeach()
    set(units "")
 -  foreach(bits IN ITEMS 2 3 4 5 6 8)
@@ -25,43 +30,19 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
    endforeach()
    foreach(bits IN ITEMS 1 2 3 4 5 6 7 8)
      list(APPEND units "${ext}/quant/comp_units/exl3_comp_unit_${bits}_cb2.cu")
-+  endforeach()
+   endforeach()
 +  foreach(bits IN ITEMS 1 2 3)
 +    list(APPEND units "${ext}/quant/comp_units/exl3_comp_unit_h${bits}.cu")
-   endforeach()
++  endforeach()
    list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_kernels.cu")
---- a/llmp/llmp_exl3_kernels.h
-+++ b/llmp/llmp_exl3_kernels.h
-@@ -12,5 +12,5 @@
- // caller's refusal, not an out-of-range table read, answers an unsupported
- // rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG, 2=mul1.
--// MCG supports K2/3/4/5/6/8, 3inst K2/3/4, mul1 K1..8. GEMV supports MCG/mul1 K2/3/4
-+// All codebooks support integer K1..8; mul1 also supports half-integer K1..3. GEMV supports MCG/mul1 K2/3/4
- // and 3inst K4 only. No implicit conversion from llmp's format enum.
- 
-@@ -23,7 +23,7 @@
- // upstream's compilation units (comp_units/exl3_comp_unit_<bits>_cb<codebook>.cu);
- // shape 1 to 4.
--const void* GemmKernel(int codebook, int bits, int shape, bool fp32);
-+const void* GemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
- // exl3_mgemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the same tables.
--const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32);
-+const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
- // exl3_gemv_kernel<bits, fp32, codebook, mmode, cfg, false>: what upstream's
- // exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4 and
-@@ -32,7 +32,7 @@
- const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg);
- // reconstruct_kernel<bits, codebook, false> (quant/reconstruct.cu).
--const void* ReconstructKernel(int codebook, int bits);
-+const void* ReconstructKernel(int codebook, int bits, bool half_bit = false);
- // reconstruct_had_kernel<bits, codebook, false> (quant/reconstruct.cu).
--const void* ReconstructHadKernel(int codebook, int bits);
-+const void* ReconstructHadKernel(int codebook, int bits, bool half_bit = false);
- // had_hf_r_128_kernel (FP16) or had_ff_r_128_kernel (FP32) <pre_scale,
- // post_scale> (quant/hadamard.cu), in the three variants the linear uses:
+   set(architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
+   add_library(llmp_exl3_cuda STATIC ${units})
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+index c1611d0..6b3477a 100644
 --- a/llmp/llmp_exl3_kernels.cu
 +++ b/llmp/llmp_exl3_kernels.cu
-@@ -48,4 +48,14 @@
+@@ -47,24 +47,36 @@ EXL3_KERNEL_EXTERNS_CB(4, 1)
+ EXL3_KERNEL_EXTERNS_CB(5, 1)
  EXL3_KERNEL_EXTERNS_CB(6, 1)
  EXL3_KERNEL_EXTERNS_CB(8, 1)
 +EXL3_KERNEL_EXTERNS_CB(1, 0)
@@ -76,7 +57,7 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +EXL3_KERNEL_EXTERNS_H(3)
  
  namespace llmp_exl3 {
-@@ -53,17 +63,19 @@
+ namespace {
  
  // Compiled codebook/rate inventory; every packed lookup shares this order.
 -struct Variant { int bits; int codebook; };
@@ -105,7 +86,9 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +fp_exl3_mgemm_kernel* const kMgemmFp32[] = {tfp_exl3_mgemm_kernel_fp32_b1_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b5_cb1, tfp_exl3_mgemm_kernel_fp32_b6_cb1, tfp_exl3_mgemm_kernel_fp32_b7_cb1, tfp_exl3_mgemm_kernel_fp32_b8_cb1, tfp_exl3_mgemm_kernel_fp32_b1_cb0, tfp_exl3_mgemm_kernel_fp32_b2_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0, tfp_exl3_mgemm_kernel_fp32_b5_cb0, tfp_exl3_mgemm_kernel_fp32_b6_cb0, tfp_exl3_mgemm_kernel_fp32_b7_cb0, tfp_exl3_mgemm_kernel_fp32_b8_cb0, tfp_exl3_mgemm_kernel_fp32_b1_cb2, tfp_exl3_mgemm_kernel_fp32_b2_cb2, tfp_exl3_mgemm_kernel_fp32_b3_cb2, tfp_exl3_mgemm_kernel_fp32_b4_cb2, tfp_exl3_mgemm_kernel_fp32_b5_cb2, tfp_exl3_mgemm_kernel_fp32_b6_cb2, tfp_exl3_mgemm_kernel_fp32_b7_cb2, tfp_exl3_mgemm_kernel_fp32_b8_cb2, tfp_exl3_mgemm_kernel_fp32_h1, tfp_exl3_mgemm_kernel_fp32_h2, tfp_exl3_mgemm_kernel_fp32_h3};
  
  // Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4, mul1 K2/3/4; [variant][fp32][mmode][cfg].
-@@ -76,17 +88,17 @@
+ #define LLMP_GEMV_RATE(K, CB) \
+@@ -75,19 +87,19 @@ fp_exl3_mgemm_kernel* const kMgemmFp32[] = {tfp_exl3_mgemm_kernel_fp32_b2_cb1, t
+ const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0), LLMP_GEMV_RATE(2, 2), LLMP_GEMV_RATE(3, 2), LLMP_GEMV_RATE(4, 2)};
  #undef LLMP_GEMV_RATE
  
 -const void* const kReconstruct[] = {(const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>, (const void*) reconstruct_kernel<1, 2>, (const void*) reconstruct_kernel<2, 2>, (const void*) reconstruct_kernel<3, 2>, (const void*) reconstruct_kernel<4, 2>, (const void*) reconstruct_kernel<5, 2>, (const void*) reconstruct_kernel<6, 2>, (const void*) reconstruct_kernel<7, 2>, (const void*) reconstruct_kernel<8, 2>};
@@ -129,7 +112,9 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +    const int rate = RateIndex(codebook, bits, half_bit);
      if (rate < 0 || shape < 1 || shape > EXL3_GEMM_NUM_SHAPES) return nullptr;
      return (const void*) (fp32 ? kMgemmFp32 : kMgemmFp16)[rate][shape];
-@@ -101,11 +113,11 @@
+ }
+@@ -100,13 +112,13 @@ const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg) {
+     return kGemv[index][fp32 ? 1 : 0][mmode][cfg];
  }
  
 -const void* ReconstructKernel(int codebook, int bits) {
@@ -145,3 +130,40 @@ No upstream kernel bodies change; the existing pin and MIT/core terms apply.
 +    const int rate = RateIndex(codebook, bits, half_bit);
      return rate < 0 ? nullptr : kReconstructHad[rate];
  }
+ 
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index 430b8f6..ec97649 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -11,7 +11,7 @@
+ // Each returns nullptr for an instance this build does not compile, so a
+ // caller's refusal, not an out-of-range table read, answers an unsupported
+ // rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG, 2=mul1.
+-// MCG supports K2/3/4/5/6/8, 3inst K2/3/4, mul1 K1..8. GEMV supports MCG/mul1 K2/3/4
++// All codebooks support integer K1..8; mul1 also supports half-integer K1..3. GEMV supports MCG/mul1 K2/3/4
+ // and 3inst K4 only. No implicit conversion from llmp's format enum.
+ 
+ #ifndef LLMP_EXL3_KERNELS_H_
+@@ -22,18 +22,18 @@ namespace llmp_exl3 {
+ // exl3_gemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the tables of
+ // upstream's compilation units (comp_units/exl3_comp_unit_<bits>_cb<codebook>.cu);
+ // shape 1 to 4.
+-const void* GemmKernel(int codebook, int bits, int shape, bool fp32);
++const void* GemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+ // exl3_mgemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the same tables.
+-const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32);
++const void* MultiGemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit = false);
+ // exl3_gemv_kernel<bits, fp32, codebook, mmode, cfg, false>: what upstream's
+ // exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4 and
+ // 3inst K4 with shuffle extraction. mmode 0 is one row, 1 up to eight; cfg 0
+ // is the narrow configuration (512 threads), 1 the wide one (256).
+ const void* GemvKernel(int codebook, int bits, bool fp32, int mmode, int cfg);
+ // reconstruct_kernel<bits, codebook, false> (quant/reconstruct.cu).
+-const void* ReconstructKernel(int codebook, int bits);
++const void* ReconstructKernel(int codebook, int bits, bool half_bit = false);
+ // reconstruct_had_kernel<bits, codebook, false> (quant/reconstruct.cu).
+-const void* ReconstructHadKernel(int codebook, int bits);
++const void* ReconstructHadKernel(int codebook, int bits, bool half_bit = false);
+ // had_hf_r_128_kernel (FP16) or had_ff_r_128_kernel (FP32) <pre_scale,
+ // post_scale> (quant/hadamard.cu), in the three variants the linear uses:
+ // <true, false> on its FP16 input, <false, true> on its FP16 or FP32

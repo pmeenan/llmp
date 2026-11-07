@@ -32,7 +32,7 @@ using llmp::tests::exl3::kShapes;
 using llmp::tests::exl3::RateTables;
 
 TEST(Exl3KernelTablesTest, EveryRateHasAKernelPerShape) {
-  static_assert(kShapes == 4);
+  static_assert(kShapes == 7);
   for (const RateTables& rate : kRates) {
     SCOPED_TRACE("K=" + std::to_string(rate.bits));
     EXPECT_EQ(rate.gemm_fp16[0], nullptr);
@@ -47,8 +47,8 @@ TEST(Exl3KernelTablesTest, EveryRateHasAKernelPerShape) {
       EXPECT_NE(rate.mgemm_fp32[shape], nullptr);
     }
   }
-  // Compiled rates x 4 shapes x {GEMM, multi-GEMM} x {FP16, FP32}, all distinct.
-  EXPECT_EQ(AllKernels().size(), kRates.size() * 16U);
+  // Compiled rates x 7 shapes x {GEMM, multi-GEMM} x {FP16, FP32}, all distinct.
+  EXPECT_EQ(AllKernels().size(), kRates.size() * 28U);
 }
 
 TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
@@ -127,9 +127,11 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
 TEST(Exl3KernelTablesTest, TheHostChecksUseTheHeadersConstants) {
   namespace e = llmp::kernels::exl3;
   EXPECT_EQ(e::kShapes, EXL3_GEMM_NUM_SHAPES);
-  constexpr std::array<int, 5> kTileK{EXL3_GEMM_TILESIZE_K};
-  constexpr std::array<int, 5> kTileN{EXL3_GEMM_TILESIZE_N};
-  constexpr std::array<int, 5> kBlockDim{EXL3_GEMM_BLOCKDIM};
+  constexpr std::array<int, 8> kTileM{EXL3_GEMM_TILESIZE_M};
+  constexpr std::array<int, 8> kTileK{EXL3_GEMM_TILESIZE_K};
+  constexpr std::array<int, 8> kTileN{EXL3_GEMM_TILESIZE_N};
+  constexpr std::array<int, 8> kBlockDim{EXL3_GEMM_BLOCKDIM};
+  EXPECT_EQ(e::kTileM, kTileM);
   EXPECT_EQ(e::kTileK, kTileK);
   EXPECT_EQ(e::kTileN, kTileN);
   EXPECT_EQ(e::kBlockDim, kBlockDim);

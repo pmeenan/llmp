@@ -749,7 +749,8 @@ records every added upstream file hash, the patch and prepared-tree digest (`7dc
   - upstream's compilation units for all three codebooks (mcg, 3inst, mul1) at
     K = 1 to 8, with unchanged upstream kernel bodies. They instantiate
     `exl3_gemm_kernel` and `exl3_mgemm_kernel` for FP16 and FP32 outputs
-    at tile shapes 1 to 4;
+    at tile shapes 1 to 7 (since v1.6.6, slice D2: the 16-row shapes 1 to 4
+    and the 32-, 48- and 64-row shapes 5 to 7);
   - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005/0006/0007,
     Apache-2.0), which includes the GEMV kernel's header and the three
     sources patch 0003 reduces to their kernels, and instantiates what the
@@ -777,8 +778,8 @@ records every added upstream file hash, the patch and prepared-tree digest (`7dc
   - the quantizer and the calibration corpora.
 
 **Per-file record.** Paths are under `exllamav3/exllamav3_ext/` except
-`LICENSE`; the SHA-256 prefix is of the upstream bytes, identical to the
-commit's Git blobs. No file carries a license or copyright line of its own:
+`LICENSE`; the SHA-256 prefix is of the upstream bytes at v1.6.6 (`bd1f5191`,
+slice D2), identical to the commit's Git blobs. No file carries a license or copyright line of its own:
 all fall under the root MIT `LICENSE` (Copyright (c) 2025 Turboderp). None
 cites QTIP or any other source; the only links are to NVIDIA's PTX
 documentation.
@@ -788,27 +789,31 @@ documentation.
 | `LICENSE` | `27a32b6263fcd96c` | MIT, Copyright (c) 2025 Turboderp |
 | `quant/comp_units/exl3_comp_unit_{4,5,6,8}_cb1.cu` | `d7b2bd80d427c6f0`, `07c53ef89d7c12a4`, `564e1a8847568bdf`, `44497b3d7f670d94` | One macro each, instantiating the tables of kernels for its rate and cb 1 |
 | `quant/comp_units/exl3_comp_unit_{4,5,6,8}.cuh` | `313d479451fe5ecb`, `f377ef4dd47edca5`, `11497c8618830b9e`, `3354be2f6db645bf` | The tables' `extern` declarations |
-| `quant/exl3_gemm_kernel.cuh` | `3e94f9e1f3acb0dd` | The GEMM and multi-GEMM kernels: input Hadamard, tile loop, grid syncs |
-| `quant/exl3_gemm_inner.cuh` | `c50147d165a72627` | The tiled main loop: pipelined loads, dequantization, MMA, split-K reduction. **Patched** (0001) |
+| `quant/exl3_gemm_kernel.cuh` | `217880b27dfb4dee` | The GEMM and multi-GEMM kernels: input Hadamard, tile loop, grid syncs |
+| `quant/exl3_gemm_inner.cuh` | `1e5c025c38a7565b` | The tiled main loop: pipelined loads, dequantization, MMA, split-K reduction. **Patched** (0001) |
 | `quant/exl3_dq.cuh` | `4e48a37af4811e8e` | Trellis bit extraction and dequantization to MMA fragments |
-| `quant/codebook.cuh` | `0e3c63b323f8d3cc` | The procedural codebooks (3INST, mcg, mul1) |
+| `quant/codebook.cuh` | `de6606f17b5d29d6` | The procedural codebooks (3INST, mcg, mul1) |
 | `quant/hadamard_inner.cuh` | `8d8e437aced88735` | 128-point Hadamard transforms by warp shuffle, and activations |
-| `quant/exl3_kernel_map.cuh` | `91fa4be2b7b23cc3` | Kernel signatures, tile shapes and table macros; host selector declarations |
-| `quant/exl3_devctx.cuh` | `effb1827e9b6c61b` | Lock-area and workspace sizes; the device-context class, declared only |
-| `ptx.cuh` | `8ceacb1b321af587` | Inline PTX for MMA, `ldmatrix`, `cp.async`, barriers; a group barrier on libcu++'s `cuda::atomic_ref` |
-| `util.cuh` | `1907cea115260db7` | Half vector types and helpers; exiting CUDA and cuBLAS error checks. **Patched** (0001) |
+| `quant/exl3_kernel_map.cuh` | `92da1c479a6f6f89` | Kernel signatures, the seven-shape table and table macros, `SMEM_MAX` and the shared-memory accounting `exl3_gemm_smem_bytes()`; host selector declarations |
+| `quant/exl3_devctx.cuh` | `18eedddaa67b0260` | Lock-area and workspace sizes; the device-context class, declared only |
+| `ptx.cuh` | `d78de9b9eb23442c` | Inline PTX for MMA, `ldmatrix`, `cp.async`, barriers; a group barrier on libcu++'s `cuda::atomic_ref` |
+| `util.cuh` | `a16b8c0c897b96a1` | Half vector types and helpers; CUDA and cuBLAS error checks that raise Torch errors, with their `<c10/util/Exception.h>` include. **Patched** (0001): both removed |
 | `util.h` | `ba89ac6793bf31cf` | Min/max and debug macros; TORCH_CHECK wrappers, unused |
 | `compat.cuh` | `dd6038fa6eb8b28d` | `tanh` approximation |
-| `quant/exl3_gemv_kernel.cuh` | `cf03005caa04e5ad` | The small-m GEMV kernel (P3). Its header comment calls the structure "QTIP-style" and names QTIP's `inference.cu`: an implication, not a license statement (D-080) |
-| `quant/reconstruct.cu` | `3541a9e4bfa2fec9` | The reconstruction kernels, rotated and with both Hadamard transforms (P3). **Patched** (0003): ATen wrappers and instance tables removed, two `register`s dropped |
-| `quant/hadamard.cu` | `7df512a2d5c3c2ce` | The 128-point Hadamard kernels (P3). **Patched** (0003): ATen wrappers removed |
-| `add.cu` | `d89730c6154be633` | Element-wise adds, `add_kernel_hhh` among them, and two MoE bias adds (P3). **Patched** (0003): ATen wrappers removed |
+| `arch.cuh` | `02de42ead5036b86` | Architecture feature macros (`EXL3_SM75`) and the compile-time shared-memory size (v1.6.6) |
+| `ptx_portable.cuh` | `faf499c117d1d1f8` | Plain C++ forms of six integer PTX instructions, used only under `USE_ROCM` (v1.6.6) |
+| `quant/exl3_gemv_kernel.cuh` | `3de98e1405b29eb7` | The small-m GEMV kernel (P3). Its header comment calls the structure "QTIP-style" and names QTIP's `inference.cu`: an implication, not a license statement (D-080) |
+| `quant/reconstruct.cu` | `9dceb44b29d175fb` | The reconstruction kernels, rotated and with both Hadamard transforms (P3). **Patched** (0003): ATen wrappers and instance tables removed, two `register`s dropped |
+| `quant/hadamard.cu` | `4dfd3dde14d5fafc` | The 128-point Hadamard kernels (P3). **Patched** (0003): ATen wrappers removed |
+| `add.cu` | `7b9cf5572f6144ce` | Element-wise adds, `add_kernel_hhh` among them, and two MoE bias adds (P3). **Patched** (0003): ATen wrappers removed |
 
 **Patches** (`third_party/patches/exllamav3/`, MIT AND Apache-2.0 for
-0001, which carries upstream context; Apache-2.0 for 0002):
+0001 and 0003, which carry upstream context; Apache-2.0 for 0002 and 0004 to
+0008, llmpalooza's own files):
 - `0001` removes `util.cuh`'s `cuda_check`, `gpu_assert`,
-  `cublas_check` and `cublas_assert`, which print and call `exit()`
-  (D-066). They are inline code in a header, so a guard macro could not
+  `cublas_check` and `cublas_assert`, which printed and called `exit()` at
+  the earlier pin and at v1.6.6 raise a Torch error, with the
+  `<c10/util/Exception.h>` include v1.6.6 added for them (D-066). They are inline code in a header, so a guard macro could not
   keep them out of a unit that includes it without the macro; a tooling
   test refuses any kept file that can end the process (host exits, aborts
   and asserts; device traps and asserts). It also drops a no-op `register` from four
@@ -823,10 +828,25 @@ documentation.
   `reconstruct.cu`'s tables instantiating every rate and codebook, and drops
   two no-op `register`s. The kernels' text is unchanged.
 
-Every ExLlamaV3 function the build holds has SASS identical to its
-namesake in the P0 reference's NVCC 13.4.92 extension, the 27 the P3
-per-linear sweep launches among them
-([report](experiments/backend-proof-p3/README.md#sass)).
+At the earlier pin (`6b84a21`) every ExLlamaV3 function the build held had
+SASS identical to its namesake in the P0 reference's NVCC 13.4.92
+extension, the 27 the P3 per-linear sweep launches among them
+([report](experiments/backend-proof-p3/README.md#sass)). At v1.6.6 the
+functions common to both pins are compared with the previous build's in
+[m35-d2-exllamav3](experiments/m35-d2-exllamav3/README.md).
+`0008` (Apache-2.0) updates the build's comments for the seven-shape table.
+
+**v1.6.6 (slice D2, 2026-11-07).** The root `LICENSE` is byte-identical.
+The kept closure gains `arch.cuh` and `ptx_portable.cuh` (turboderp,
+`da7983b` to `d68e8fb`), which carry no license, copyright or SPDX line
+and name no other source; root MIT applies. The new text in kept files is
+ROCm dispatch under `USE_ROCM` (never defined by llmpalooza's build; the
+ROCm headers it names are not kept, and `tools/tests/test_sources.py`
+skips only those two includes inside such branches), Turing fallbacks under
+`EXL3_SM75`, the shared-memory accounting and the three row-tile shapes.
+The QTIP token-run comparison above was made at the earlier pin and was
+not repeated; at v1.6.6 only `quant/exl3_gemv_kernel.cuh` names QTIP, as
+before.
 
 **Comparison with QTIP and the GEMV kernel.** A token-run comparison (C
 tokens, comments removed) set every kept file against QTIP's kernel sources
