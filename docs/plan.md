@@ -206,6 +206,11 @@ D1, D2 and T9 landed; details in the audit above):
       taken with the release, MMQ ported as-is, combine-loop race ported to
       `fattn_mma_q16.cuh`. In flight in `llmp-wt/d3a`; done when every GGUF
       family passes its quality gate and Gemma decode speed holds.
+- [ ] **D3a-fa** (owner, 2026-11-07): claw back Gemma31's ~0.9% prefill
+      loss from v0.9.0's `flash_attn_ext_f16<512>` (+16%, most likely the
+      barrier upstream added with its race fix; D3a's HANDBACK.md). Find
+      whether a narrower synchronization keeps the race fixed at less cost,
+      prove it with the PDL/race tests, and send it upstream if it holds.
 - [ ] **D3b** GGML MMQ re-derivation onto the first release containing
       69ee2ecc0 (likely v0.10.0): patches 0004, 0005, 0014, 0015, 0016 and the
       parked G6c 0018 (`llmp-wt/g6c`, `HANDBACK.md`), compared with upstream's
