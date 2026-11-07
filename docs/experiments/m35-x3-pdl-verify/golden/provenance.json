@@ -1,0 +1,42 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-4-E4B-it-Q8_0.gguf",
+     "sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+     "size": 8192953472
+    }
+   ],
+   "repo": "unsloth/gemma-4-E4B-it-GGUF",
+   "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
+  }
+ ],
+ "command": "tools/reference/batch_sensitivity_golden.sh pack-k OUT (after: tokenize OUT; run-k OUT e4b window|full 4|8)",
+ "date": "2026-11-07T11:58:35Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/batch_sensitivity_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "dumper": {
+   "sha256": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+   "source": "tools/reference/batch_sensitivity.cc"
+  },
+  "ids": {
+   "sha256": "f3686ac5a3e34d4b99995bc683b8bae21714b2b20b6341b3df733f7fa4f19e37",
+   "tokenizer": "ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d065076c47042838c0675c602411b0dd4c"
+  },
+  "passage": {
+   "path": "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt",
+   "sha256": "2b27a6412d1dcca2ca8242f893d8f118e507357ed036d87fc68cd0fbba487ec3"
+  }
+ },
+ "outputs": {
+  "batch_sensitivity.json": {
+   "bytes": 19576,
+   "sha256": "ee1f7d55d63f2a92d85dace78bd2d664b34cac6cadfc171f4f968b0ee2307802"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

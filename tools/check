@@ -33,6 +33,7 @@ sys.dont_write_bytecode = True
 import argparse
 import concurrent.futures
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
@@ -242,6 +243,21 @@ def tools_tests() -> bool:
     return run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tools/tests"]) == 0
 
 
+def pdl_audit(host: str) -> bool:
+    """tools/pdl_audit.py on the Spark over the cross build's deployed runtime (RE-069).
+
+    The runtime holds every production kernel. Its objects stay here, and
+    cuobjdump, which the SDK does not pin, is the Spark's own CUDA's.
+    """
+    local = REPO / "build" / "cross"  # tools/build deploy's directory for it
+    tag = hashlib.sha256(str(local).encode()).hexdigest()[:16]
+    runtime = f".cache/llmp/deploy/cross-{tag}/src/runtime/llmp-runtime"
+    remote = ('cd "$HOME" && c="$(command -v cuobjdump || echo /usr/local/cuda/bin/cuobjdump)" && '
+              f'exec python3 - --cuobjdump "$c" {shlex.quote(runtime)}')
+    script = (REPO / "tools" / "pdl_audit.py").read_text()
+    return run(["ssh", host, remote], input=script, text=True) == 0
+
+
 def build_and_test(preset: str, host: str | None = None) -> bool:
     # Afresh: a cache entry set in build/<preset> (flags, a sanitizer, a
     # launcher) would otherwise stay in the check's build. Objects are reused.
@@ -389,7 +405,9 @@ def plan(tier: str, sdk: sdklib.Sdk | None, host: str | None = None) -> list[Ste
         return [Step(f"{preset}@{host}", what, lambda p=preset: build_and_test(p, host)) for preset, what in (
             ("cross", "the cross build's tests on the Spark, GPU tests included"),
             ("cross-asan", "ASan, UBSan and LeakSanitizer on the Spark, GPU tests included"),
-            ("cross-tsan", "ThreadSanitizer on the Spark, GPU tests included"))]
+            ("cross-tsan", "ThreadSanitizer on the Spark, GPU tests included"))] + [
+            Step(f"pdl-audit@{host}", "no memory access the runtime's SASS places before a PDL wait "
+                 "(tools/pdl_audit.py, RE-069)", lambda: pdl_audit(host))]
     steps = [
         Step("format", "clang-format --dry-run --Werror on llmpalooza's C++ and CUDA sources", lambda: check_format(sdk)),
         Step("reuse", "REUSE lint: copyright and license information for every file (D-029)",

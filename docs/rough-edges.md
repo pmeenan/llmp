@@ -28,6 +28,45 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-069: GGML's vector flash attention read its queries before their producer finished, under PDL  (2026-11-07, status: worked-around, slice X3)
+Environment: `spark`, GB10 (sm_121a), the pinned GGML (v0.6.0 with patches 0001-0016) built by
+the SDK's NVCC 13.4, programmatic dependent launch (PDL) on, as GGML builds it. GGML's kernels
+call launch_dependents first, so the next kernel may start at once, and each waits
+(griddepcontrol.wait, `ACQBULK` in SASS) before it reads its predecessor's output. Observed:
+`flash_attn_ext_vec` at two query columns a block (D128, D192, D256) loads its queries through
+`ggml_cuda_memcpy_1`. That helper's `__restrict__` const source let the compiler emit invariant
+loads (`LDG.E.128.CONSTANT`) and schedule some of them above the wait: the first column's 8 at
+D256 and 1 at D128, both columns' 12 at D192 (`cuobjdump -sass`, the Spark's system cuobjdump
+13.0; no other function in the build loads before its wait). The query rows those loads serve
+then read their queries before the kernel that wrote them had finished: every even row at D128
+and D256, every row at D192. It showed wherever the queries' producer launches straight into
+the attention: Gemma 4 E4B's KV-shared layers (24-41: Q norm/rope, then the attention). Verify
+rows 0, 2, ... parted from one-row decode by up to 16 nats while the odd rows matched, and the
+broken rows changed from run to run. With PDL off, or with the attention launched without it,
+the rows matched llama.cpp's own batch statistics. The ordinary layers were safe only because
+K/V work sat between Q and the attention. Upstream's llama.cpp PR 24030 dropped `__restrict__`
+from kernel parameters under PDL, but not from this device helper.
+Fix: patch 0017 adds `ggml_cuda_memcpy_1_ordered`, the same copy with `GGML_CUDA_RESTRICT`
+pointers (empty under PDL on Hopper and newer, a macro it defines before the helpers), and the
+vector kernel's query loads take it. A first form that dropped `__restrict__` from
+`ggml_cuda_memcpy_1` itself was charged +1.06% on Gemma 3 4B's C2 decode by a 2-block screen
+(not confirmed: the same binary drifted 4.3% between screens), so the change stays on the loads
+that read a predecessor's output.
+**The same class, not patched:** `quantize_q8_1_to_shared`'s `__restrict__` source (the vector
+kernel's quantized-K branch) and `ggml_cuda_memcpy_1`'s K, V and mask loads in the tile and MMA
+kernels also read a predecessor's output. NVCC schedules them after the wait today, so they are
+safe only by the current schedule. `tools/pdl_audit.py` is their guard: it lists every global
+access placed before a function's last `ACQBULK` (and, as warnings, kernels that trigger without
+ever waiting), and `tools/check spark` runs it over the runtime. Run it after any NVCC or GGML
+bump. `GgmlPdlOrderTest` produces the queries (and, for the vector, GQA2 and group-8 kernels,
+the keys) with a slow PDL producer and compares against a drained rerun. It failed 30 rows in 12
+cases before the patch (D128, D192 and D256 at 2-5 rows), the same in two runs, and passes
+after. It warms every kernel first: a kernel's first launch loads its module (lazy loading),
+which outlasted the producer in a first version, so its two-row cases passed unpatched.
+Look here first whenever rows of one launch disagree by parity, or results change from run to
+run with nothing else changing.
+[Upstream note](upstream/ggml.md#vector-flash-attention-loads-queries-before-its-pdl-wait).
+
 ## RE-068: GGML's tensor-core flash attention accumulates P·V in F16  (2026-11-06, status: open, owner slice G4)
 Environment: `spark`, GB10, the pinned GGML's `ggml.flash_attn_ext.mma_common`
 (`fattn-mma-f16.cuh`, `mma_tile_sizes` on Turing-class MMA: `T_C_VKQ` is `tile<16, 8, half2>`),

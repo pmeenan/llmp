@@ -23,13 +23,15 @@ rebased onto `c207070d` and then `16663580`, with this slice uncommitted.
 
 ## Verdicts
 
-The gates are per format, each against its pre-registered rule. **Nothing is
-approved yet.** The E4B gates passed before X3 found a launch-ordering race
-at the KV-shared layers (section 5), which also runs on the default decode
-and prefill path at layers 24–41. The E4B approvals wait for X3's fix and a
-re-run of these gates; X3 restores them then, and E2B's if it then passes.
-The gated inventories and spec digest stay pinned in
-`tests/unit/gemma4_small_models_test.cc` for that.
+The gates are per format, each against its pre-registered rule. The E4B
+gates passed before X3 found a launch-ordering race at the KV-shared layers
+(section 5). X3 fixed it (GGML patch 0017) and re-ran every gate below on
+its rebased build (runtime `afc46088…`, job `x3f-regate3`), reproducing each
+number to the printed digits
+([X3](../m35-x3-pdl-verify/README.md#4-re-gates-and-approvals)). **The five
+E4B GGUFs are approved; E2B is not** (it fails as below, open as F16f). The
+gated inventories and spec digest are pinned in
+`tests/unit/gemma4_small_models_test.cc`.
 
 | Format (archived) | Gate | Result |
 | --- | --- | --- |
@@ -314,11 +316,11 @@ agrees with llama.cpp (section 3). Teacher-forced solo and batched rows are
 identical. The defect is therefore in a verify unit's arithmetic or state, not
 in prefill.
 
-**Cause (X3, interim):** a launch-ordering race at the KV-shared layers. Under
-programmatic dependent launch, at layer 24 (the first KV-shared layer) the
-fused Q norm-rope launches straight into flash-attn-vec with no K/V work
-between them. Layers 0–23 are clean. Disabling PDL or the norm-rope fusions
-fixes it. X3 is fixing the kernel chain.
+**Cause (X3):** at layer 24 (the first KV-shared layer) the fused Q
+norm-rope launches straight into flash-attn-vec with no K/V work between them,
+and under programmatic dependent launch the vector kernel loaded its first
+query column before its wait. Fixed by GGML patch 0017
+([X3](../m35-x3-pdl-verify/README.md), RE-069).
 
 **Risk to the gates:** a KV-shared layer stores nothing in any step, so the
 same kernel chain runs at layers 24–41 in single-row decode and in every

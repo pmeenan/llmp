@@ -24,6 +24,14 @@
 #                                                probe at the test's probe positions, over
 #                                                prefill-chunk histories, window-sized sliding
 #                                                cache: OUT/runs/NAME.rowcount.json
+#   batch_sensitivity_golden.sh run-k OUT NAME GEOMETRY K
+#                                                as run, at ubatch K, for X3's golden (NAME e4b:
+#                                                Gemma 4 E4B Q8_0, whose KV-shared layers
+#                                                launch the query's norm/rope straight into
+#                                                the attention): OUT/runs/NAME-kK.GEOMETRY.json
+#   batch_sensitivity_golden.sh pack-k OUT       X3's golden from e4b's runs at K 4 and 8:
+#                                                OUT/golden-x3/ (docs/experiments/
+#                                                m35-x3-pdl-verify/golden/)
 #   batch_sensitivity_golden.sh pack-rowcount OUT GOLDEN
 #                                                adds row_count.json to the golden directory
 #                                                GOLDEN (a copy of the committed one) and
@@ -51,6 +59,7 @@ checkpoint() {
     gemma3) echo "ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d065076c47042838c0675c602411b0dd4c gemma-3-4b-it-qat-Q4_0.gguf" ;;
     gemma26) echo "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841 gemma-4-26B-A4B-it-UD-Q4_K_M.gguf" ;;
     gemma31) echo "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec gemma-4-31B-it-UD-Q4_K_XL.gguf" ;;
+    e4b) echo "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3 gemma-4-E4B-it-Q8_0.gguf" ;;
     *) echo "unknown model $1" >&2; exit 2 ;;
   esac
 }
@@ -101,6 +110,31 @@ case "$mode" in
       --out-dir "$out/golden" --image "$ll_image" --source-pin "$ll_pin" \
       --dumper "$here/batch_sensitivity.cc" \
       --command "tools/reference/batch_sensitivity_golden.sh pack OUT (after: tokenize OUT; run OUT gemma3|gemma26|gemma31 window|full)"
+    ;;
+  run-k)
+    name="${3:?NAME}" geometry="${4:?GEOMETRY}" k="${5:?K}"
+    case "$geometry" in window) swa=0 ;; full) swa=1 ;; *) echo "unknown geometry" >&2; exit 2 ;; esac
+    read -r rev file <<<"$(checkpoint "$name")"
+    mkdir -p "$out/runs"
+    cp "$out/ids.i32" "$out/runs/ids.i32"
+    reference "$rev" "$out/runs" measure --model "/model/$file" --ids /out/ids.i32 \
+      --rows "$rows" --ubatch "$k" --near-tie "$near_tie" --swa-full "$swa" "${regions[@]}" \
+      > "$out/runs/$name-k$k.$geometry.json"
+    cat "$out/runs/$name-k$k.$geometry.json"
+    ;;
+  pack-k)
+    mkdir -p "$out/golden-x3"
+    read -r rev file <<<"$(checkpoint e4b)"
+    read -r trev _ <<<"$(checkpoint gemma3)"
+    models=()
+    for k in 4 8; do
+      models+=(--model "e4b-k$k=$rev/$file=$out/runs/e4b-k$k.window.json=$out/runs/e4b-k$k.full.json")
+    done
+    python3 -I -B "$here/batch_sensitivity_golden.py" pack --hf-root "$archive" \
+      --ids "$out/ids.i32" --passage "$inputs/passage.txt" "${models[@]}" --ubatch-per-model \
+      --tokenizer "$trev" --out-dir "$out/golden-x3" --image "$ll_image" --source-pin "$ll_pin" \
+      --dumper "$here/batch_sensitivity.cc" \
+      --command "tools/reference/batch_sensitivity_golden.sh pack-k OUT (after: tokenize OUT; run-k OUT e4b window|full 4|8)"
     ;;
   rowcount)
     name="${3:?NAME}"

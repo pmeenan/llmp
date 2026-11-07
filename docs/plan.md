@@ -2342,11 +2342,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           against transformers.
         - **E2B Q8_0 fails** its own pre-registered PPL bound (+4.0–5.8%
           against 3.911%) with flash attention on; it passes with it off
-          (+3.8%).
-        - **No approvals.** The E4B gates ran before X3's launch-ordering
-          race was found; it also runs on the default path, so X3 restores
-          the approvals after its fix and a re-gate (E2B's too if it then
-          passes).
+          (+3.8%). Unchanged by X3's fix (E2B groups eight query heads a KV
+          head, so its attention takes the MMA kernel, not the vector one);
+          open as **F16f**.
+        - **Approvals (slice X3):** E4B Q8_0, Q4_K_M (quality gate), BF16,
+          qat UD-Q4_K_XL and google qat q4_0, after X3's GGML patch 0017 and a
+          re-gate that reproduced every number; not E2B.
         - Q4_K_M fails agreement but passes quality against transformers.
         - Found and fixed in the shared planner: a proportional rotation
           (`rotated_dims`) taken by the norm-rope-sections fusion as a whole one
@@ -2356,10 +2357,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         - **Open:**
           - E4B's group-4 attention decomposes: 32K prefill −29%, decode
             −50%, C4 −9.98% (K2).
-          - Its history-copy verify parts from decode at 4–5 nats: a launch-ordering
-            race at KV-shared layers, whose fix must re-run these gates
-            (X3). History speculation is off for per-layer-input and KV-shared
-            targets.
+          - Its history-copy verify parted from decode at 4–5 nats: GGML's
+            vector attention read its first query column before the queries'
+            producer finished, under PDL (X3, RE-069; GGML patch 0017). Fixed;
+            `KvSharedVerifyEquivalenceGpu` now gates that shape. History
+            speculation stays off for per-layer-input and KV-shared targets
+            until an S3g-style gate (free generations, speed) qualifies it.
+          - **F16f:** E2B Q8_0's PPL with flash attention on.
           - S5: a pipeline boundary between an owner and its readers (M4).
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus

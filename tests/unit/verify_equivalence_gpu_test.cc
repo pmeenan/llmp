@@ -31,11 +31,19 @@
 //   single probe's difference is one draw of a heavy-tailed distribution, so
 //   a per-probe bound would only measure agreement with llama.cpp's
 //   arithmetic).
+//
+// Gemma 4 E4B Q8_0 (slice X3, docs/experiments/m35-x3-pdl-verify), imported
+// from its staged GGUF: the same parity at 4 and at 8 rows a step, against
+// llama.cpp's ubatch-4 and ubatch-8 statistics (that experiment's golden and
+// bounds.json). Its KV-shared layers run GGML's vector attention at 2 to 16
+// rows straight after the query's norm/rope, the shape that read stale
+// queries under PDL (RE-069).
 
 #include <gtest/gtest.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +68,7 @@
 #include "base/bytes.h"
 #include "base/json.h"
 #include "base/sha256.h"
+#include "cli/import.h"
 #include "components/step.h"
 #include "engine/component_source.h"
 #include "engine/execution_contract.h"
@@ -91,6 +100,8 @@ namespace json = llmp::base::json;
 namespace golden = llmp::test_support::golden;
 
 constexpr std::string_view kExperiment = "m35-vq-verify-equivalence";
+// X3's E4B golden and bounds (docs/experiments/m35-x3-pdl-verify).
+constexpr std::string_view kX3Experiment = "m35-x3-pdl-verify";
 constexpr std::uint32_t kMaxRows = 128;
 constexpr std::uint32_t kContext = 4096;
 
@@ -104,6 +115,7 @@ struct Wave {
   std::uint32_t rows = 0;
   Kind kind = Kind::kState;
   std::vector<std::int32_t> tokens;
+  std::span<const std::int32_t> history{};  // the owner's IDs: per-layer side-row lookups
 };
 
 struct Arm {
@@ -119,7 +131,7 @@ struct Arm {
 
 Wave Chunk(std::span<const std::int32_t> ids, std::uint32_t slot, std::uint32_t past,
            std::uint32_t rows, Kind kind) {
-  Wave w{.slot = slot, .past = past, .rows = rows, .kind = kind, .tokens = {}};
+  Wave w{.slot = slot, .past = past, .rows = rows, .kind = kind, .tokens = {}, .history = ids};
   for (std::uint32_t i = 0; i < rows; ++i) w.tokens.push_back(ids[past + i]);
   return w;
 }
@@ -226,6 +238,7 @@ std::uint32_t Window(const llmp::spec::ModelSpec& spec) {
 }
 
 std::optional<fs::path> Installed(std::string_view name) {
+  if (name.starts_with('/')) return fs::path(name);  // an artifact imported by the test
   const auto id = llmp::test_support::V1IdNamed(name);
   if (!id) return std::nullopt;
   return fs::path(llmp::test_support::V1Store()) / *id;
@@ -383,7 +396,7 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
     if (auto x = runner->slots().SelectSlots(std::vector<std::uint32_t>{0, 1}); !x) return x;
     return node.WithRequest(0, runner->slots().execution(), "verify steps", [&]() -> en::Status {
       for (const Wave& w : script) {
-        std::vector<en::SegmentWork> work{{.tokens = w.tokens, .bytes = {}}};
+        std::vector<en::SegmentWork> work{{.tokens = w.tokens, .bytes = {}, .history = w.history}};
         const bool multi = w.kind == Kind::kMulti;
         const bool verify = multi && r.multi == Multi::kVerify;
         auto ran = runner->RunStep({.shape = ShapeOf(r, w),
@@ -488,8 +501,8 @@ struct Bounds {
   double spread_factor = 0;
   std::uint32_t ubatch = 0;
 };
-std::optional<Bounds> LoadBounds() {
-  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v2.json";
+std::optional<Bounds> LoadBoundsAt(std::string_view experiment, std::string_view file) {
+  const fs::path path = golden::DefaultPaths().experiments / experiment / file;
   std::ifstream in(path, std::ios::binary);
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   EXPECT_FALSE(text.empty()) << "no " << path;
@@ -497,17 +510,19 @@ std::optional<Bounds> LoadBounds() {
   std::printf("bounds %s sha256 %s\n", path.c_str(),
               llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish()).c_str());
   auto doc = json::Parse(text);
-  EXPECT_TRUE(doc.has_value()) << "bounds-v2.json does not parse";
+  EXPECT_TRUE(doc.has_value()) << path << " does not parse";
   if (!doc) return std::nullopt;
   const json::Value root = doc->root();
   const auto parity = Member(root, "parity");
+  // VQ's bounds name one ubatch; X3's several (the golden's models carry theirs).
+  const auto one = root.find("ubatch");
   if (!parity) return std::nullopt;
   return Bounds{.near_tie = Number(root, "near_tie"),
                 .mean_kl_ratio_extra = Number(*parity, "mean_kl_ratio_extra"),
                 .argmax_extra_fraction = Number(*parity, "argmax_differs_extra_fraction"),
                 .hard_extra = Number(*parity, "hard_extra"),
                 .spread_factor = Number(*parity, "spread_factor"),
-                .ubatch = static_cast<std::uint32_t>(Number(root, "ubatch"))};
+                .ubatch = one ? static_cast<std::uint32_t>(one->int64().value_or(0)) : 0U};
 }
 
 // bounds-v4's two-row check, its SHA-256 printed before what it governs runs.
@@ -552,23 +567,34 @@ class VerifyEquivalenceGpu : public testing::TestWithParam<Case> {};
 
 // ------------------------------------------------------------ parity
 
-TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
-  const Case& c = GetParam();
-  const auto bounds = LoadBounds();
+// Owner 0 verifies the golden's IDs `rows` a step, owner 1 decodes them one a
+// step; per region, the statistics of decode against verify within the
+// bounds of the reference's own ubatch-`rows` against ubatch-1 statistics.
+// `key` is the golden's model, `store` the artifact (a v1 name or a path);
+// `rows` is the bounds' ubatch, else the golden model's own (X3's golden).
+void Parity(std::string_view experiment, std::string_view bounds_file, const std::string& key,
+            const std::string& store) {
+  const auto bounds = LoadBoundsAt(experiment, bounds_file);
   ASSERT_TRUE(bounds.has_value());
-  auto doc = golden::LoadJson(kExperiment, "batch_sensitivity.json");
+  auto doc = golden::LoadJson(experiment, "batch_sensitivity.json");
   ASSERT_TRUE(doc) << doc.error();
   const json::Value root = doc->root();
   const auto settings = Member(root, "settings");
   const auto ids_value = Member(root, "ids");
   const auto models = Member(root, "models");
   ASSERT_TRUE(settings && ids_value && models);
-  const auto model = models->find(c.name);
-  ASSERT_TRUE(model.has_value()) << "the golden has no " << c.name;
+  const auto model = models->find(key);
+  ASSERT_TRUE(model.has_value()) << "the golden has no " << key;
   const auto regions = Member(*model, "regions");
   const auto full_regions = Member(*model, "swa_full_regions");
   ASSERT_TRUE(regions.has_value() && full_regions.has_value());
-  ASSERT_EQ(static_cast<std::uint32_t>(Number(*settings, "ubatch")), bounds->ubatch);
+  std::uint32_t rows = bounds->ubatch;
+  if (rows != 0) {
+    ASSERT_EQ(static_cast<std::uint32_t>(Number(*settings, "ubatch")), rows);
+  } else {
+    rows = static_cast<std::uint32_t>(Number(*model, "ubatch"));
+  }
+  ASSERT_GE(rows, 2U);
   ASSERT_EQ(Number(*settings, "near_tie"), bounds->near_tie);
   std::vector<std::int32_t> ids;
   for (std::size_t i = 0; i < ids_value->size(); ++i)
@@ -576,7 +602,7 @@ TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
   const auto count = static_cast<std::uint32_t>(Number(*settings, "rows"));
   ASSERT_EQ(ids.size(), count);
 
-  const Arm arm{.store = c.name, .rows = bounds->ubatch};
+  const Arm arm{.store = store, .rows = rows};
   const std::vector<Wave> script = Stream(ids, count, arm.rows);
   const auto got = RunScript(arm, script, Scratch());
   ASSERT_EQ(got.size(), script.size());
@@ -612,19 +638,23 @@ TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
         "%s %s: %u rows; mean KL %.4e (reference %.4e), max KL %.4e (reference %.4e), argmax "
         "differs %u (reference %.0f), hard %u (reference %.0f), largest margin %.3f (reference "
         "%.3f); reference spread %.4e / %.0f / %.0f\n",
-        c.name.c_str(), name.c_str(), s.rows, s.mean_kl(), ref_mean, s.kl_max,
-        Number(ref, "max_kl"), s.differs, ref_differs, s.hard, ref_hard, s.largest,
-        Number(ref, "largest_margin"), spread_mean, spread_differs, spread_hard);
+        key.c_str(), name.c_str(), s.rows, s.mean_kl(), ref_mean, s.kl_max, Number(ref, "max_kl"),
+        s.differs, ref_differs, s.hard, ref_hard, s.largest, Number(ref, "largest_margin"),
+        spread_mean, spread_differs, spread_hard);
     const double f = bounds->spread_factor;
     EXPECT_LE(s.mean_kl(),
               ref_mean + std::max(bounds->mean_kl_ratio_extra * ref_mean, f * spread_mean))
-        << c.name << " " << name;
+        << key << " " << name;
     EXPECT_LE(double(s.differs),
               ref_differs + bounds->argmax_extra_fraction * s.rows + f * spread_differs)
-        << c.name << " " << name;
+        << key << " " << name;
     EXPECT_LE(double(s.hard), ref_hard + bounds->hard_extra + f * spread_hard)
-        << c.name << " " << name;
+        << key << " " << name;
   }
+}
+
+TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
+  Parity(kExperiment, "bounds-v2.json", GetParam().name, GetParam().name);
 }
 
 // ------------------------------------------------------------ invariants
@@ -765,6 +795,87 @@ TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
   std::printf("%s: window %u, ring %u cells, %zu positions compared (%zu below the window)\n",
               c.name.c_str(), window, ring, at.size(), below);
 }
+
+// ------------------------------------------------------------ KV-shared layers (X3)
+
+struct CloseFile {
+  void operator()(std::FILE* file) const {
+    if (file != nullptr) (void)std::fclose(file);
+  }
+};
+
+std::string ReadAll(std::FILE* file) {
+  std::string text;
+  std::rewind(file);
+  std::array<char, 4096> buffer{};
+  while (const auto n = std::fread(buffer.data(), 1, buffer.size(), file))
+    text.append(buffer.data(), n);
+  return text;
+}
+
+// The golden model's GGUF imported into the test's scratch store: its staged
+// copy (StandingModelsDir()/models/ORG/REPO@REV8/FILE, mise run stage) if
+// present, else the archive's. The artifact directory, or nullopt.
+std::optional<fs::path> ImportedGolden(std::string_view key) {
+  auto doc = golden::LoadJson(kX3Experiment, "batch_sensitivity.json");
+  EXPECT_TRUE(doc) << (doc ? "" : doc.error());
+  if (!doc) return std::nullopt;
+  const auto model = doc->root().find("models")->find(key);
+  EXPECT_TRUE(model.has_value()) << "the golden has no " << key;
+  if (!model) return std::nullopt;
+  const std::string checkpoint(model->find("checkpoint")->string());
+  const std::string file(model->find("file")->string());
+  const std::size_t at = checkpoint.find('@');
+  const fs::path staged = fs::path(llmp::test_support::StandingModelsDir()) / "models" /
+                          (checkpoint.substr(0, at + 9)) / file;
+  const fs::path archived = fs::path("/mnt/llm/checkpoints/hf") / checkpoint / file;
+  std::error_code error;
+  const fs::path source = fs::exists(staged, error) ? staged : archived;
+  EXPECT_TRUE(fs::exists(source, error)) << "neither " << staged << " nor " << archived;
+  if (!fs::exists(source, error)) return std::nullopt;
+  const fs::path store = Scratch() / "kv-shared-store";
+  fs::create_directories(store, error);
+  fs::permissions(store, fs::perms::owner_all, fs::perm_options::replace, error);
+  const std::string from = source.string(), to = store.string();
+  const std::array<std::string_view, 3> args{from, "--store", to};
+  std::unique_ptr<std::FILE, CloseFile> out(std::tmpfile()), err(std::tmpfile());
+  EXPECT_TRUE(out && err);
+  if (!out || !err) return std::nullopt;
+  const int imported = llmp::cli::Import(args, out.get(), err.get());
+  const std::string printed = ReadAll(out.get());
+  EXPECT_EQ(imported, 0) << ReadAll(err.get());
+  const auto space = printed.find(' ');
+  EXPECT_NE(space, std::string::npos) << printed;
+  if (imported != 0 || space == std::string::npos) return std::nullopt;
+  std::printf("imported %s: %s", from.c_str(), printed.c_str());
+  return store / printed.substr(space + 1, 64);
+}
+
+struct KvSharedCase {
+  std::string key;  // the X3 golden's model: Gemma 4 E4B Q8_0 at ubatch K
+};
+
+class KvSharedVerifyEquivalenceGpu : public testing::TestWithParam<KvSharedCase> {};
+
+// Gemma 4 E4B's KV-shared layers launch the query's norm/rope straight into
+// the attention, and its multi-row steps take GGML's vector attention at 2
+// to 16 rows: the shape that raced under PDL (RE-069) and that no standing
+// gate runs. Its K-row verify against its one-row decodes, within llama.cpp's
+// own ubatch-K against ubatch-1 statistics (bounds.json, VQ's v2 rule).
+TEST_P(KvSharedVerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
+  const auto artifact = ImportedGolden(GetParam().key);
+  ASSERT_TRUE(artifact.has_value());
+  Parity(kX3Experiment, "bounds.json", GetParam().key, artifact->string());
+}
+
+INSTANTIATE_TEST_SUITE_P(Gemma4E4b, KvSharedVerifyEquivalenceGpu,
+                         testing::Values(KvSharedCase{.key = "e4b-k4"},
+                                         KvSharedCase{.key = "e4b-k8"}),
+                         [](const testing::TestParamInfo<KvSharedCase>& info) {
+                           std::string name = info.param.key;
+                           std::erase(name, '-');
+                           return name;
+                         });
 
 INSTANTIATE_TEST_SUITE_P(Gemma, VerifyEquivalenceGpu,
                          testing::Values(Case{.name = "gemma3"}, Case{.name = "gemma26"},

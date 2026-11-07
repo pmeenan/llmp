@@ -194,9 +194,13 @@
         {
           "path": "patches/ggml/0016-llmp-mmq-expert-column-groups.patch",
           "sha256": "43af3a9f698590061e70664e7ca2c8728771c0aa2a2aa28273cada9bd51b3a7f"
+        },
+        {
+          "path": "patches/ggml/0017-llmp-pdl-ordered-copies.patch",
+          "sha256": "79a7cfa69c86ce7433aec7c1e21757256525270d29a2810b2e61a1e17390ca6f"
         }
       ],
-      "tree_sha256": "0b881c59796ef7f2934c2878f814982199b97d82c105d55535a3bf1dbacdb566",
+      "tree_sha256": "c49e376c173574d2dc5faf82038198d1b233742a44596b6dc6b950de4bc68ec6",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

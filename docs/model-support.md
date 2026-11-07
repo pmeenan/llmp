@@ -185,7 +185,7 @@ are recorded separately as they complete.
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
-| [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | Imported and gated, not approved (M3.5 slice F16e): per-layer inputs and KV-shared layers; approval waits for X3's launch-ordering fix and a re-gate | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
+| [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | E4B's five gated GGUFs approved (M3.5 slices F16e, X3): per-layer inputs and KV-shared layers, C4 at 8K; E2B gated, not approved (fails its PPL bound) | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
 | [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
@@ -1515,7 +1515,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   - KV-shared layers: `attention.dense` with `kv_layer`, the state contract's
     `shared_in_stage`; the last `num_kv_shared_layers` layers read their
     type's last owning layer's K and V.
-- **Checkpoints and gates** (short phase; Q8_0 also depth):
+- **Checkpoints and gates** (short phase; Q8_0 also depth). Every gate re-ran after X3's GGML
+  patch 0017, on the rebased build that carries the approvals (main `e20f7968` plus X3, runtime `afc46088…`, job
+  `x3f-regate3`, spark), on 666-tensor imports, and reproduced the numbers below to the printed digits:
   | Source | Artifact | Gate |
   | --- | --- | --- |
   | `unsloth/gemma-4-E4B-it-GGUF@bfc15c38` Q8_0 | `b1d9b230…` (666 tensors; gated first on `724d98e3…`, 720) | vs llama.cpp, five geometries: 10 of 10 pass; reproduced on `b1d9b230…` |
@@ -1529,19 +1531,22 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   the w4a16 compressed-tensors exports (publication of `weight_shape`
   receipts; F16b). The other archived E2B and E4B formats normalize
   (`Gemma4SmallModelsTest`) but are not gated.
-- The other four E4B formats were gated on their 720-tensor imports; their
-  666-tensor inventories (shared K/V not imported) are pinned but not
-  re-gated.
-- **Approvals: none.** The E4B gates ran before X3 found a launch-ordering
-  race at the KV-shared layers, which runs on the default decode and prefill
-  path too; approval waits for X3's fix and a re-gate. The policy for
+- X3's re-gate imported Q4_K_M as `9ec0a562…`, BF16 as `f55c162d…` and the BF16
+  safetensors as `78fff840…` (666 tensors; QAT UD-Q4_K_XL and google q4_0 were 666 already).
+- **Approvals (X3):** E4B Q8_0, Q4_K_M (on its quality gate), BF16, qat
+  UD-Q4_K_XL and google qat q4_0 GGUFs, envelope C4 at 8K (`runtime/approvals.cc`; inventories
+  and spec pinned by `Gemma4SmallModelsTest`). Not E2B. The policy for
   per-layer-input targets takes 512-row prompt chunks.
 - **Decoding:** greedy and seeded sampling. History-copy speculation is off by
   default for any target with per-layer inputs or KV-shared layers (E2B and
   E4B): their multi-row verify is not qualified. E4B's history-copy verify
-  parted from single-row decode at 4.3–5.2 nats: a launch-ordering race at
-  KV-shared layers (X3, fixing it). Its fix must re-run these gates before
-  any approval.
+  parted from single-row decode at 4.3–5.2 nats because GGML's vector flash
+  attention read its first query column before the kernel writing the queries
+  had finished, under PDL (X3, [RE-069](rough-edges.md); GGML patch 0017). Since the fix,
+  E4B's teacher-forced 4- and 8-row verify rows match llama.cpp's own
+  ubatch-4/8 against ubatch-1 statistics (mean KL 1.6e-3 / 1.5e-3, no
+  argmax change above 0.5 nats, against llama.cpp's 1.9e-3 / 1.5e-3 and
+  none). No S3g-style gate (free generations, speed) has qualified a default yet.
 - **Speed:** measured on E4B Q8_0 only, against llama-server on the GB10, without
   speculation:
   - 8K prefill −4%;

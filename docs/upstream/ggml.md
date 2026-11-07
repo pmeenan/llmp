@@ -1182,6 +1182,56 @@ while historical comparisons retain their original source and image.
   The upstream MIT and llmpalooza Apache-2.0 notices remain recorded in its
   license sidecar. The archive and upstream pin are unchanged.
 
+## Vector flash attention loads queries before its PDL wait
+
+- **Pin:** `d81235049384534c167caea52b85a694f6103d14`,
+  `ggml/src/ggml-cuda/common.cuh` (`ggml_cuda_memcpy_1`) and
+  `ggml/src/ggml-cuda/fattn-vec.cuh` (its query loads); local patch 0017, after patch
+  0016 (rough edge RE-069).
+- **Gap:** under programmatic dependent launch every kernel lets its successor
+  start at once and waits (griddepcontrol.wait) before reading its
+  predecessor's output. PR 24030 made kernel parameters non-`__restrict__` for
+  that reason (`GGML_CUDA_RESTRICT`). `ggml_cuda_memcpy_1` still takes
+  `__restrict__` pointers. NVCC (13.4, sm_121a) turns `flash_attn_ext_vec`'s
+  query loads through it into invariant loads (`LDG.E.128.CONSTANT`) and, at two
+  query columns a block, schedules some above the wait: the first column's at
+  D128 and D256, both columns' at D192 (D64 and every other kernel were clean).
+  The rows those loads serve then read queries the previous kernel had not
+  finished writing, whenever that kernel produced them. In llmpalooza, Gemma 4
+  E4B's KV-shared layers launch Q's norm/rope straight into the attention. The
+  same shape arises in llama.cpp wherever a query producer precedes the vector
+  kernel at two or more rows.
+- **Same class, not yet observed:** `quantize_q8_1_to_shared`'s `__restrict__`
+  source (`fattn-common.cuh`, the vector kernel's quantized-K branch) and
+  `ggml_cuda_memcpy_1`'s K, V and mask loads in `fattn-tile.cuh`,
+  `fattn-mma-f16.cuh` and their callers also read a predecessor's output
+  through restrict-const pointers. NVCC 13.4 schedules them after the wait, so
+  they are safe only by that schedule; a compiler change could hoist them too.
+  The general repair is to keep `__restrict__` off every pointer a kernel
+  reads its predecessor's output through under PDL, not only kernel
+  parameters.
+- **Repair (local):** define `GGML_CUDA_RESTRICT` before the device helpers, add
+  `ggml_cuda_memcpy_1_ordered` (`ggml_cuda_memcpy_1` with `GGML_CUDA_RESTRICT`
+  pointers: empty under PDL on Hopper and newer, `__restrict__` otherwise), and
+  use it for the vector kernel's four query loads. Copies and arithmetic are
+  unchanged. Dropping `__restrict__` from `ggml_cuda_memcpy_1` itself also
+  fixes the race. A 2-block screen charged it +1.06% on Gemma 3 4B's
+  two-request decode, unconfirmed (the same binary drifted 4.3% between
+  screens); upstream may prefer that simpler form if it measures no cost.
+- **Controls:** `GgmlPdlOrderTest` runs a slow PDL producer (queries, or keys)
+  and then each vector entry point at 1-5 query rows, F16 and Q8_0 keys, and the
+  GQA2 and group-8 tensor-core kernels with the keys produced, compared bit for
+  bit with a rerun on a drained stream. Unpatched it failed 30 rows in 12 cases
+  (D128, D192 and D256 at 2-5 rows) in two runs; patched it passes. Kernels are
+  warmed first: a first launch loads its module, which can outlast the
+  producer. A SASS scan (`tools/pdl_audit.py`: global accesses before the last
+  `ACQBULK` in each function) finds these 5 functions unpatched and none after.
+- **Provenance:** the patch derives from the pinned prepared tree
+  `0b881c59796ef7f2934c2878f814982199b97d82c105d55535a3bf1dbacdb566`; the
+  patched tree is `c49e376c173574d2dc5faf82038198d1b233742a44596b6dc6b950de4bc68ec6`.
+  The upstream MIT and llmpalooza Apache-2.0 notices stay in its license
+  sidecar. The archive and the upstream pin are unchanged.
+
 ## Shared common-MMA owner-root variant
 
 The pending [U7a owner capability spike](../experiments/owner-attention-capability/README.md)

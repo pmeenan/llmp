@@ -69,6 +69,13 @@ groups of one expert's column tiles, so an expert's row tiles run together
 and share its activations through L2 instead of every row tile re-reading
 every expert's from DRAM (slice G6b, docs/experiments/m35-g6b-mmq-loop/).
 Each tile's arithmetic is unchanged.
+Patch 0017 adds `ggml_cuda_memcpy_1_ordered`, `ggml_cuda_memcpy_1` with
+`GGML_CUDA_RESTRICT` pointers (a macro it defines before the device helpers),
+for the vector flash attention's query loads. Under programmatic dependent
+launch on Hopper and newer, those loads then cannot become invariant loads
+that the compiler schedules above griddepcontrol.wait. Before it, the first
+query column was read before the kernel that wrote the queries had finished
+(slice X3, docs/rough-edges.md RE-069). Copies and arithmetic are unchanged.
 [licensing.md](../docs/licensing.md) records their audits.
 
 | Step | Where | Does |

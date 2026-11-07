@@ -8,8 +8,8 @@
 // owning layer's K and V (transformers' store_full_length_kv, llama.cpp's
 // n_layer_kv_from_start), every layer reading its slice of the per-layer
 // inputs, and (where gated) the gated import's native inventory and spec
-// digest, which an approval will pin once X3's race is fixed and the gates
-// re-run (README).
+// digest, which the format's approval pins (runtime/approvals.cc; gates re-run
+// after X3's GGML patch 0017, README).
 
 #include <gtest/gtest.h>
 

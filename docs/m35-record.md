@@ -2697,6 +2697,44 @@ G3's follow-up (worktree `m35/g7`). The G3 fix had cost decode up to
   once and on both arms; backlog T6.
   The report's G7 subsection (section 4c) has the tables.
 
+## X3: GGML's vector attention read its queries before their producer finished (2026-11-07)
+
+Worktree `m35/x3-fix` on main `73ba73bb`; full report in
+[experiments/m35-x3-pdl-verify](experiments/m35-x3-pdl-verify/README.md).
+
+- **Cause.** Under PDL, `flash_attn_ext_vec` at two query columns a block
+  loaded queries (invariant `LDG.CONSTANT` loads through
+  `ggml_cuda_memcpy_1`'s `__restrict__` source) above griddepcontrol.wait: the
+  first column's at D128 and D256, both columns' at D192. The rows those loads
+  serve read queries whose producer had not finished, wherever the query's
+  norm/rope launched straight into the attention: E4B's KV-shared layers
+  ([RE-069](rough-edges.md)). Not the query-head group: Llama 3.2 1B (group 4),
+  Qwen2.5 0.5B and Gemma 3 match llama.cpp's own batch statistics.
+- **Fixed.** GGML patch 0017: `ggml_cuda_memcpy_1_ordered` for the vector
+  kernel's query loads. A broad form (no `__restrict__` on
+  `ggml_cuda_memcpy_1`) was charged +1.06% on Gemma 3 C2 decode by a 2-block
+  screen (unconfirmed: the same binary drifted 4.3% between screens), so the
+  fix was scoped. The scoped screen's tool verdicts are INVALID for gemma3 and
+  gemma26 (one cached template token in every arm, a harness tolerance now
+  set) and INCOMPLETE for qwen38-gguf; X3's reading of the means is no gross
+  regression (at most +0.96%). E4B speed: patched equals unpatched.
+- **Gated.** `GgmlPdlOrderTest` (queries or keys produced, F16 and Q8_0 keys,
+  vector and tensor-core kernels, a positive control; unpatched it failed 30
+  rows in 12 cases, twice) and `KvSharedVerifyEquivalenceGpu` (E4B's K=4/8
+  verify against llama.cpp's ubatch-4/8 statistics, new golden).
+  `tools/pdl_audit.py`, run by `tools/check spark`, lists accesses a build
+  places before a PDL wait: 5 functions unpatched, 0 patched. The same class
+  remains, unobserved, in other restrict-const predecessor reads; the audit is
+  their guard.
+- **Approvals.** The re-gate on the rebased scoped build (runtime
+  `afc46088…`, job `x3f-regate3`) reproduced F16e's numbers. The five E4B GGUFs
+  (Q8_0, Q4_K_M on quality, BF16, qat UD-Q4_K_XL, google qat q4_0) are approved
+  at C4/8K. E2B fails as before (F16f). History rows stay off for
+  per-layer-input and KV-shared targets (no S3g-style gate yet).
+- **VQ invariant test on 26B-A4B:** failed on `76186b9d` with or without the
+  patch; under main's bounds-v4 it passes on the rebased tree (job
+  `x3f-final1`).
+
 ## F16e: Gemma 4 E2B and E4B text decoders (2026-11-07)
 
 Worktree `m35/f16` on main `c207070d`; full report in

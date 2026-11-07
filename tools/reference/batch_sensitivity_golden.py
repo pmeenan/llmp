@@ -27,6 +27,12 @@ the bounds in docs/experiments/m35-vq-verify-equivalence/bounds.json.
     batch_sensitivity_golden.py pack-rowcount --hf-root DIR --golden DIR --ids IDS.i32
         --model NAME=REPO@REV/FILE=ROWCOUNT.json... --out-dir DIR --dumper FILE.cc --command TEXT
 
+With ``--ubatch-per-model`` (slice X3, docs/experiments/m35-x3-pdl-verify),
+the models may run at different ubatches (a model name per ubatch, such as
+``e4b-k4`` and ``e4b-k8``): each model's record holds its ``ubatch`` and the
+shared ``settings`` do not; ``--tokenizer`` names the IDs' tokenizer checkpoint
+when no model is ``gemma3``.
+
 ``pack-rowcount`` adds ``row_count.json`` (``llmp-row-count/1``: per model,
 at each probe position, the largest |logit difference| between the first two
 rows of a 2-row and a 4-row probe over the same history, their KL and whether
@@ -72,7 +78,11 @@ def run_pack(args) -> int:
             result = json.loads(Path(run).read_text().strip().splitlines()[-1])
             if result["rows"] > len(ids) or result["swa_full"] is not swa:
                 raise SystemExit(f"{name} {geometry}: more rows than the IDs or another geometry")
-            these = {k: result[k] for k in ("rows", "ubatch", "near_tie", "n_ctx", "flash_attn")}
+            keys = ("rows", "near_tie", "n_ctx", "flash_attn") if args.ubatch_per_model else (
+                "rows", "ubatch", "near_tie", "n_ctx", "flash_attn")
+            these = {k: result[k] for k in keys}
+            if args.ubatch_per_model and results and result["ubatch"] != results["window"]["ubatch"]:
+                raise SystemExit(f"{name}: its geometries ran at different ubatches")
             if settings is None:
                 settings = these
             elif settings != these:
@@ -82,7 +92,11 @@ def run_pack(args) -> int:
                         "n_vocab": results["window"]["n_vocab"],
                         "regions": results["window"]["regions"],
                         "swa_full_regions": results["full"]["regions"]}
-        checkpoints.append(golden.archive_files(args.hf_root, repo_at_revision, [file]))
+        if args.ubatch_per_model:
+            models[name]["ubatch"] = results["window"]["ubatch"]
+        record = golden.archive_files(args.hf_root, repo_at_revision, [file])
+        if record not in checkpoints:  # one checkpoint at several ubatches (X3)
+            checkpoints.append(record)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     document = {"format": "llmp-batch-sensitivity/1", "ids": ids[:settings["rows"]],
@@ -92,7 +106,7 @@ def run_pack(args) -> int:
         out, generator=GENERATOR, command=args.command, image=args.image,
         source_pin=args.source_pin, checkpoints=checkpoints, outputs=[GOLDEN],
         inputs={"passage": {"path": PASSAGE, "sha256": golden.sha256_file(Path(args.passage))},
-                "ids": {"tokenizer": models.get("gemma3", {}).get("checkpoint"),
+                "ids": {"tokenizer": args.tokenizer or models.get("gemma3", {}).get("checkpoint"),
                         "sha256": golden.sha256_file(Path(args.ids))},
                 "dumper": {"source": "tools/reference/batch_sensitivity.cc",
                            "sha256": golden.sha256_file(Path(args.dumper))}})
@@ -154,6 +168,8 @@ def main() -> int:
     p.add_argument("--source-pin", required=True)
     p.add_argument("--dumper", required=True)
     p.add_argument("--command", required=True)
+    p.add_argument("--ubatch-per-model", action="store_true")
+    p.add_argument("--tokenizer")
     r = sub.add_parser("pack-rowcount")
     r.add_argument("--hf-root", required=True)
     r.add_argument("--golden", required=True)

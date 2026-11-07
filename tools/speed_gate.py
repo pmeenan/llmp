@@ -291,13 +291,19 @@ FAMILIES = {f.name: f for f in (
            _gemma("gemma2", GEMMA2_V1, 8192, 128, 2),
            prompt_chars=26000, cells=(1, 2), repeats=6,
            min_blocks=5, max_blocks=10),
+    # Gemma 3 and 4 26B-A4B: every chat prompt starts with the same template
+    # tokens, and the runtime reports one of them reused from an earlier
+    # request (X3's screens on main 76186b9d, jobs x3-speed1 and x3-speed2:
+    # "1 cached prompt tokens" in every run of both arms). The rest of each
+    # prompt is distinct and paid. Which change began reusing it was not traced.
     Family("gemma3", "llm", "gemma3", V1_STORE,
            _gemma("gemma3", GEMMA3_V1, 4096, 128, 2),
            prompt_chars=11500, cells=(1, 2), repeats=6,
-           min_blocks=7, max_blocks=12),
+           min_blocks=7, max_blocks=12, template_prefix_tokens=1),
     Family("gemma26", "llm", "gemma26", V1_STORE,
            _gemma("gemma26", GEMMA26_V1, 8192, 1024, 4),
-           prompt_chars=26000, cells=(1, 4), min_blocks=9, max_blocks=12),
+           prompt_chars=26000, cells=(1, 4), min_blocks=9, max_blocks=12,
+           template_prefix_tokens=1),
     Family("gemma31", "llm", "gemma31", V1_STORE,
            _gemma("gemma31", GEMMA31_V1, 8192, 256, 4),
            prompt_chars=26000, cells=(1, 4), repeats=1,

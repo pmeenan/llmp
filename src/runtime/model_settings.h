@@ -111,9 +111,11 @@ struct ArtifactFacts {
   std::vector<std::uint32_t> attention_head_dims;
   // Whether the target has per-layer side inputs (side.per_layer) or
   // KV-shared attention (attention.dense kv_layer): no multi-row verify of
-  // either is qualified (E4B's history-copy verify parted from its decode at
-  // 4.3 to 5.2 nats: a launch-ordering race at KV-shared layers, X3), so
-  // history rows stay off by default and are refused when asked.
+  // either is qualified, so history rows stay off by default and are refused
+  // when asked. E4B's verify parted from its decode at 4.3 to 5.2 nats until
+  // X3 fixed GGML's PDL race (patch 0017, RE-069); its teacher-forced verify
+  // rows now match llama.cpp's own batch statistics, but no S3g-style gate
+  // (free generations and speed) has qualified a default.
   bool unqualified_verify_components = false;
   // Set by the server from ServingOptions::diagnostic_unqualified_history_rows
   // (a measurement diagnostic, never from configuration or the artifact): an

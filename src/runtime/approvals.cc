@@ -60,6 +60,34 @@ constexpr std::array kGemma31Sources{
                   18822970304ULL},
 };
 
+// Gemma 4 E4B's GGUFs (F16e, docs/experiments/m35-f16-gemma4-e4b; re-gated
+// after X3's GGML patch 0017).
+constexpr std::array kGemma4E4bQ8Sources{
+    SourceReceipt{"gemma-4-E4B-it-Q8_0.gguf",
+                  "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+                  8192953472ULL},
+};
+constexpr std::array kGemma4E4bQ4kmSources{
+    SourceReceipt{"gemma-4-E4B-it-Q4_K_M.gguf",
+                  "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+                  4977171584ULL},
+};
+constexpr std::array kGemma4E4bBf16Sources{
+    SourceReceipt{"gemma-4-E4B-it-BF16.gguf",
+                  "38e0dba6818d18e2b41062c7b3b9083dcfddc44767078c415ff7e13661911ba5",
+                  15053097856ULL},
+};
+constexpr std::array kGemma4E4bQatQ4kxlSources{
+    SourceReceipt{"gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+                  "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3",
+                  4215695776ULL},
+};
+constexpr std::array kGemma4E4bQatQ40Sources{
+    SourceReceipt{"gemma-4-E4B_q4_0-it.gguf",
+                  "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
+                  5154941280ULL},
+};
+
 constexpr std::array kGemma26AssistantSources{
     SourceReceipt{"mtp-gemma-4-26B-A4B-it.gguf",
                   "6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b", 461766816ULL},
@@ -467,6 +495,9 @@ constexpr std::array kMtpRelayouts{
 };
 // Gemma 4 26B-A4B's routed experts gate its policy rules.
 constexpr std::array<std::string_view, 1> kGemma4Experts{"gemma4.expert_count"};
+// E4B's per-layer inputs (the mapping's gate for its policy).
+constexpr std::array<std::string_view, 1> kGemma4PerLayer{
+    "gemma4.embedding_length_per_layer_input"};
 // Gemma 4's envelope is its mapping's rule domains: the joined recipes
 // within a context of 8,192 and four owners, and beyond them the scalar
 // owners-alone route at M3's bounded admission: twelve scalar owners
@@ -476,6 +507,9 @@ constexpr std::array<std::string_view, 1> kGemma4Experts{"gemma4.expert_count"};
 // domains (ApprovedDefaultContext).
 constexpr std::uint32_t kGemma4Context = 262144;
 constexpr std::uint32_t kGemma4Owners = 12;
+// F16e's measured envelope for E4B: 8K contexts at four owners (C1 to C4).
+constexpr std::uint32_t kGemma4E4bContext = 8192;
+constexpr std::uint32_t kGemma4E4bOwners = 4;
 
 constexpr std::uint32_t kAnyOwners = std::numeric_limits<std::uint32_t>::max();
 
@@ -527,11 +561,69 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = kGemma4Context,
              .max_slots = kGemma4Owners},
-    // Gemma 4 E4B (F16e) has no approval yet: its gates passed before X3
-    // found a launch-ordering race at its KV-shared layers, so its rows
-    // (docs/experiments/m35-f16-gemma4-e4b, whose inventories and spec
-    // tests/unit/gemma4_small_models_test.cc pins) wait for X3's fix and a
-    // re-gate.
+    // Gemma 4 E4B (F16e): each format re-passed its gate on X3's GGML patch 0017
+    // (runtime afc46088…, job x3f-regate3, docs/experiments/m35-x3-pdl-verify).
+    // Envelope: C4 at 8K. Inventories and spec: gemma4_small_models_test.cc.
+    Approval{.name = "gemma-4-e4b-it-q8_0",
+             .label = "Gemma4 E4B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E4bQ8Sources,
+             .tensors = 666,
+             .inventory = "20e6fa4ddf0c34b4487dc66746f93d437102b39f0877835dc7bd2278dcfe709c",
+             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
+    Approval{.name = "gemma-4-e4b-it-q4_k_m",
+             .label = "Gemma4 E4B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E4bQ4kmSources,
+             .tensors = 666,
+             .inventory = "1d971cc86253e16f6eb1fe6a70c087a0e818508e6d47dc3305d5fe67ae48f6e9",
+             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
+    Approval{.name = "gemma-4-e4b-it-bf16",
+             .label = "Gemma4 E4B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E4bBf16Sources,
+             .tensors = 666,
+             .inventory = "6cee29d8e4c751584244598ecfe99509006da0ad34ddbc166dc0c79fa703a35d",
+             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
+    Approval{.name = "gemma-4-e4b-it-qat-ud-q4_k_xl",
+             .label = "Gemma4 E4B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E4bQatQ4kxlSources,
+             .tensors = 666,
+             .inventory = "dd589c105cbb7cb5f6459209b8829d0a8421cc75e6bedff1cfee67f05b479ae4",
+             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
+    Approval{.name = "gemma-4-e4b-it-qat-q4_0",
+             .label = "Gemma4 E4B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E4bQatQ40Sources,
+             .tensors = 666,
+             .inventory = "682fcb2c77d22d940ea9fa0df4bb220d924107d2ab3b2a9923e09a48c5dd31c5",
+             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
     Approval{.name = "mtp-gemma-4-26b-a4b-it",
              .label = "Gemma26 assistant",
              .architecture = "gemma4-assistant",

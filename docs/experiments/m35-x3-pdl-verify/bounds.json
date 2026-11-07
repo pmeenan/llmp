@@ -1,0 +1,14 @@
+{
+ "format": "llmp-verify-equivalence-bounds/2",
+ "written": "2026-11-07, before the golden's runs and before the test's first run (slice X3)",
+ "why": "The standing gates never run GGML's vector flash attention at 2 to 16 query rows, the shape that raced under PDL (RE-069). This check holds Gemma 4 E4B Q8_0's teacher-forced K-row verify against its one-row decodes to llama.cpp's own ubatch-K against ubatch-1 statistics, at K 4 and 8, under VQ's v2 rule unchanged (docs/experiments/m35-vq-verify-equivalence/bounds-v2.json): the reference's spread is its sliding cache against a cell a position, and the bounds allow twice it",
+ "ubatches": [4, 8],
+ "near_tie": 0.5,
+ "parity": {
+  "rule": "per region, with spread(x) = |x(regions) - x(swa_full_regions)| of the reference: mean_kl <= ref + max(mean_kl_ratio_extra * ref, spread_factor * spread(mean_kl)); argmax_differs <= ref + argmax_differs_extra_fraction * rows + spread_factor * spread(argmax_differs); hard <= ref + hard_extra + spread_factor * spread(hard)",
+  "mean_kl_ratio_extra": 0.1,
+  "argmax_differs_extra_fraction": 0.02,
+  "hard_extra": 2,
+  "spread_factor": 2
+ }
+}

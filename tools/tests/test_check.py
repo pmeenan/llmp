@@ -48,13 +48,19 @@ class Tiers(unittest.TestCase):
                          [*self.names("check"), "cpu-asan", "cross-asan", "reference", "package", "jobs"])
 
     def test_spark_runs_the_cross_builds_on_the_named_host_only(self):
-        self.assertEqual(self.names("spark", "s1"), ["cross@s1", "cross-asan@s1", "cross-tsan@s1"])
+        self.assertEqual(self.names("spark", "s1"),
+                         ["cross@s1", "cross-asan@s1", "cross-tsan@s1", "pdl-audit@s1"])
         with mock.patch.object(check, "run", return_value=0) as run:
             for step in check.plan("spark", None, "s1"):
                 self.assertTrue(step.run())
-        for call, preset in zip(run.call_args_list, ("cross", "cross-asan", "cross-tsan"), strict=True):
+        builds, audit = run.call_args_list[:3], run.call_args_list[3]
+        for call, preset in zip(builds, ("cross", "cross-asan", "cross-tsan"), strict=True):
             self.assertEqual([str(a) for a in call.args[0][1:]],
                              [str(check.BUILD), "test", "--locked", "--fresh", preset, "--host", "s1"])
+        # The SASS audit (RE-069) runs on the host over the deployed cross runtime.
+        self.assertEqual(audit.args[0][:2], ["ssh", "s1"])
+        self.assertIn("/src/runtime/llmp-runtime", audit.args[0][2])
+        self.assertIn("pdl_audit", audit.kwargs["input"])
 
     def test_workstation_builds_are_locked_fresh_and_local(self):
         with mock.patch.object(check, "run", return_value=1) as run:

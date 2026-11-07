@@ -963,6 +963,18 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(ggml_ext_ops_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
   llmp_gpu_gtest(ggml_ext_ops_test)
+  # GGML's vector flash attention reads its queries only after the kernel
+  # that wrote them finished, under programmatic dependent launch (X3,
+  # RE-069): a slow test-only PDL producer, then the attention, bit for bit
+  # against the same attention once the queries are in place.
+  add_executable(ggml_pdl_order_gpu_test ggml_pdl_order_gpu_test.cc ../support/pdl_slow_copy.cu)
+  target_include_directories(ggml_pdl_order_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}")
+  target_include_directories(ggml_pdl_order_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  get_target_property(pdl_architectures llmp_ggml_kernels CUDA_ARCHITECTURES)
+  set_target_properties(ggml_pdl_order_gpu_test PROPERTIES CUDA_ARCHITECTURES "${pdl_architectures}")
+  target_link_libraries(ggml_pdl_order_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
+  llmp_gpu_gtest(ggml_pdl_order_gpu_test)
 
   # Qwen3.8's formats: llmpalooza's MXFP8 and NVFP4-row operations
   # (kernels/ggml/llmp_ops.h), GGML's NVFP4 expert products over repacked
@@ -1785,7 +1797,7 @@ if(LLMP_CUDA)
   # bound, and the multi-row path's bit-exact invariants
   # (docs/experiments/m35-vq-verify-equivalence).
   add_executable(verify_equivalence_gpu_test verify_equivalence_gpu_test.cc)
-  target_link_libraries(verify_equivalence_gpu_test PRIVATE llmp_engine llmp_runner_kernels
+  target_link_libraries(verify_equivalence_gpu_test PRIVATE llmp_cli llmp_engine llmp_runner_kernels
                                                             llmp_runtime llmp_components
                                                             llmp_spec llmp_artifact llmp_json
                                                             llmp_test_golden llmp_test_v1_frozen)
