@@ -521,11 +521,16 @@ class Lowering {
   // The alias's lossy FP4-activation mode (planner::ProductPolicy
   // fp4_activations, D-130): an explicit Q4 source request on a product of
   // FP4 weights, which GGML's tile kernel then packs to FP4 on Blackwell.
-  // Without it the request stays undefined and the patched GGML keeps Q8_1.
+  // Its MXFP8 mode (mxfp8_activations, G6a): an explicit F8 request on a
+  // product of MXFP4 weights, packed to MXFP8 for the E2M1 x E4M3
+  // block-scaled MMA (patch 0015). Without either the request stays
+  // undefined and the patched GGML keeps Q8_1.
   void RequestFp4Activations(ggml_tensor* product) const {
-    if (plan_.products.fp4_activations &&
-        (product->src[0]->type == GGML_TYPE_MXFP4 || product->src[0]->type == GGML_TYPE_NVFP4))
+    const ggml_type type = product->src[0]->type;
+    if (plan_.products.fp4_activations && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4))
       ggml_prec_set_src(product, GGML_PREC_Q4, 1);
+    else if (plan_.products.mxfp8_activations && type == GGML_TYPE_MXFP4)
+      ggml_prec_set_src(product, GGML_PREC_F8, 1);
   }
 
   const LowerInput& in_;

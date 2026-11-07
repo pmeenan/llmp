@@ -457,6 +457,16 @@ TEST(ImageFamily, AMappingRefusesWhatItCannotSay) {
   auto lossy = good;
   lossy.serving = &fp4_recipe;
   EXPECT_FALSE(sp::ValidateImageMapping(lossy));
+  // MXFP8 activations (G6a) likewise.
+  llmp::planner::Policy mxfp8;
+  mxfp8.products.mxfp8_activations = true;
+  const std::string mxfp8_text = llmp::planner::ToText(mxfp8);
+  const sp::PolicyRule mxfp8_rule{.text = mxfp8_text};
+  sp::ServingRecipe mxfp8_recipe = *good.serving;
+  mxfp8_recipe.serving_rule = &mxfp8_rule;
+  auto mxfp8_mapping = good;
+  mxfp8_mapping.serving = &mxfp8_recipe;
+  EXPECT_FALSE(sp::ValidateImageMapping(mxfp8_mapping));
   const sp::PolicyRule plain_rule{.text = good.serving->serving_rule->text};
   sp::ServingRecipe plain_recipe = *good.serving;
   plain_recipe.serving_rule = &plain_rule;

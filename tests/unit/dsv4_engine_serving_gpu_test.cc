@@ -225,6 +225,12 @@ class Dsv4EngineBase : public testing::Test {
     entry.overrides["context"] = std::int64_t{shape.context};
     entry.overrides["prefill_chunk"] = std::int64_t{shape.chunk};
     entry.overrides["max_slots"] = std::int64_t{shape.slots};
+    // Diagnostic: an alias's fp4_activation_encoding for an A/B of the
+    // MXFP4 layers' activation arms (G6a); unset, the default.
+    if (const char* fp4 =
+            std::getenv("LLMP_TEST_DSV4_FP4_ACTIVATIONS");  // NOLINT(concurrency-mt-unsafe)
+        fp4 != nullptr && fp4[0] != '\0')
+      entry.overrides["fp4_activation_encoding"] = std::string(fp4);
     life->config.models.push_back(entry);
     life->options = {};  // the service's defaults
     life->options.keep_conversations = shape.keep;
@@ -1007,21 +1013,26 @@ struct TopLogit {
 // 0.42 of it). The M3 runner's own values were the anchor until GB10's
 // upstream VecQ reduction schedules (425ebf23, 4533033c, 2b3452de) moved a
 // competitor logit 2.05 from them; llama.cpp's own fused and unfused arms
-// differ by up to 1.93 on these rows. Teacher forcing preserves that
+// differ by up to 1.93 on these rows. Since G6a the rows are llama.cpp's
+// Q8_1-activation arm (GGML_CUDA_MMQ_PREC=q8, run_forced.sh unfused-q8,
+// docs/experiments/m35-g6a-mxfp8-mma/prereg-fixedprompt.json, an accepted
+// re-registration, orchestrator 2026-11-06): the FP4-activation rows it
+// replaces measured agreement with a mode D-130 judged lower quality; the
+// bounds are unchanged. Teacher forcing preserves that
 // independent conditioning even when a permitted near tie makes the current
 // engine's free generation diverge. Free generation is checked separately by
 // exact same-source replay, including every returned row and the complete
 // committed state/history.
 constexpr std::array<std::int32_t, 8> kLegacyTokens{563, 42, 509, 818, 5279, 529, 7001, 42};
 constexpr std::array<std::array<TopLogit, 2>, 8> kReference{{
-    {{{563, 30.5178F}, {42, 19.8462F}}},
-    {{{42, 39.0277F}, {62684, 22.7359F}}},
-    {{{509, 20.2417F}, {818, 19.5496F}}},
-    {{{818, 23.8826F}, {5279, 21.5330F}}},
-    {{{5279, 27.8368F}, {529, 26.5539F}}},
-    {{{529, 27.6047F}, {7001, 19.6414F}}},
-    {{{7001, 26.7954F}, {17960, 19.7746F}}},
-    {{{42, 26.2153F}, {563, 23.1771F}}},
+    {{{563, 30.7007F}, {42, 20.1354F}}},
+    {{{42, 38.9525F}, {62684, 23.1363F}}},
+    {{{509, 20.1431F}, {818, 19.6582F}}},
+    {{{818, 24.0001F}, {5279, 21.4228F}}},
+    {{{5279, 27.8781F}, {529, 26.6792F}}},
+    {{{529, 27.4902F}, {7001, 19.2145F}}},
+    {{{7001, 26.9032F}, {17960, 19.8160F}}},
+    {{{42, 26.6009F}, {563, 23.5870F}}},
 }};
 // The bounds: at most 2.0 at each watched logit (the M3 comparison's), and a
 // changed argmax only to the reference's runner-up where the reference's
@@ -1032,7 +1043,13 @@ constexpr std::array<std::array<TopLogit, 2>, 8> kReference{{
 // docs/experiments/m35-gpt-oss-120b/prereg-g1c-dsv4-neartie.json; the M3
 // rule was 0.5, an agreement margin). Applying these bounds after consuming
 // a different free-generated token would compare different conditional
-// distributions.
+// distributions. The margin is narrow under MXFP8 activations (G6a): row 7's
+// token 563 sits at |d| 1.946 of the 2.0 bound (Q8_1's worst is 1.158), about
+// the reference's own 1.93 fused/unfused spread, so a reduction-order change
+// in DSv4's two MXFP4 layers or shared components can cross it without a
+// quality change;
+// re-gate on quality (the scored passage) before treating that as a
+// regression. The test prints each arm's worst watched |d|.
 constexpr float kReferenceBound = 2.0F;
 constexpr float kNearTie = 1.93F;
 
@@ -1048,6 +1065,9 @@ TEST_F(Dsv4EngineTarget, FixedPromptHeadAndGreedyTokensMatchTheReferences) {
   ASSERT_TRUE(prefilled) << (prefilled ? "" : prefilled.error());
   // Row i predicts the next token from prompt + legacy[0:i]. Check that
   // distribution BEFORE consuming legacy[i], regardless of our own argmax.
+  float worst = 0.0F;
+  std::size_t worst_row = 0;
+  std::int32_t worst_id = 0;
   for (std::size_t row = 0; row < kLegacyTokens.size(); ++row) {
     SCOPED_TRACE(std::format("reference-conditioned row {}", row));
     ASSERT_TRUE(Finite(logits));
@@ -1058,9 +1078,25 @@ TEST_F(Dsv4EngineTarget, FixedPromptHeadAndGreedyTokensMatchTheReferences) {
     const float margin = reference[0].logit - reference[1].logit;
     EXPECT_TRUE(token == kLegacyTokens[row] || (margin <= kNearTie && token == reference[1].id))
         << "token " << token << ", the reference's " << kLegacyTokens[row] << " by " << margin;
-    for (const TopLogit& want : reference)
-      EXPECT_NEAR(logits[static_cast<std::size_t>(want.id)], want.logit, kReferenceBound)
+    for (const TopLogit& want : reference) {
+      const float got = logits[static_cast<std::size_t>(want.id)];
+      EXPECT_NEAR(got, want.logit, kReferenceBound)
           << "token " << want.id << " against the same-history reference";
+      if (std::abs(got - want.logit) > worst) {
+        worst = std::abs(got - want.logit);
+        worst_row = row;
+        worst_id = want.id;
+      }
+      std::println("FixedPrompt row {} token {}: {:.6f} against {:.4f}, |d| {:.4f}", row, want.id,
+                   got, want.logit, std::abs(got - want.logit));
+    }
+    if (row + 1 == kLegacyTokens.size()) {
+      const char* arm =
+          std::getenv("LLMP_TEST_DSV4_FP4_ACTIVATIONS");  // NOLINT(concurrency-mt-unsafe)
+      std::println("FixedPrompt worst watched |d| {:.4f} (row {} token {}; bound {}), arm {}",
+                   worst, worst_row, worst_id, kReferenceBound,
+                   arm != nullptr && arm[0] != '\0' ? arm : "default");
+    }
     if (row + 1 != kLegacyTokens.size()) {
       // Select only the forced anchor from this synthetic head. Generate's
       // second row is the unmodified real decode result after that anchor;

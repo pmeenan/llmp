@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "c0b0e34ec6637a99df558e276a6d957b3aad070d806ffac1c5135ec20c079dbc",
-  "heads.1": "c4c09a35a2cfe46b0a9b172f07e5114ba59154504b6419fd5b7b9e85946a88f1",
-  "history.0": "0c052c8ba3ae102fcd6eda266427439e9dcc9331a11efb57967b08e4ea00d860",
-  "history.1": "d34db659c8a2c5b4c12e0b43bd2d948904c2fdcdf49bc39b98c6a1b8ff748065",
-  "logits.0": "3ad4383c85efc8518123d48082403aa336b80d146dc2e78f168d7c112dcc22ad",
-  "logits.1": "36da553929f8c26ca5664defcb0b0b1432f3a47441203c55cd2cf3fe902b7379",
-  "state.0": "7c6b9d8dc575b29cc771924eedd4540cbc74f112ca2ece2dfaa7c3c86fbbe3cb:2567:35",
-  "state.1": "7c6b9d8dc575b29cc771924eedd4540cbc74f112ca2ece2dfaa7c3c86fbbe3cb:2567:35",
-  "state.2": "ef97fafd6dbc52f4e605203a5392570d348b33a5fcbd50dd2bc0207c3739e0f8:2575:35",
-  "tokens.0": "223,22,16,23,223,5528,470,201",
-  "tokens.1": "30,7562,65,31754,65,31754,65,31754"
+  "heads.0": "e9bb85176d0891bd46517ca7941ec1ea670f91e7b86fa9878a0c61e60c0fb824",
+  "heads.1": "8da3eedeec1bb2dadd0534bd054d33370ecdef9c6426f40342cee5cf282c7627",
+  "history.0": "087e0fd8d00ec9d01f5232bcf873e44459544b9d665f4938e60e55772a6c7fb7",
+  "history.1": "5ba1eb2770c0ce9c57715bdfa16d07f7ad89d7cf61b9282a7033b36813cabb1d",
+  "logits.0": "638966774d8ec295fe5aeebd414a8899cda436b934681d8ec255697e67e47697",
+  "logits.1": "4c65a5608a28a9561e68878e5dee6a5c57b3100130ee2fa97a97fb23c0b04be2",
+  "state.0": "f6b0bc7786ebed52a6ed9668192f4e2a7b0ed3a55defc0bd410b1952ef6d4551:2567:35",
+  "state.1": "f6b0bc7786ebed52a6ed9668192f4e2a7b0ed3a55defc0bd410b1952ef6d4551:2567:35",
+  "state.2": "7410c69b5281eac9bb6a53d0a284f6025199586fcb640d3b6752d7bdc71d9799:2575:35",
+  "tokens.0": "223,22,16,23,223,5528,201,223",
+  "tokens.1": "128822,223,19,16,223,2619,671,2899"
  },
  "family": "dsv4_target",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G2c tree on main f7e3f5d4, runtime 1b07e5a9; job g2c-repin). The bits moved because FP4 weights' MMQ products default to Q8_1 activations (D-130, slice G2): DeepSeek V4's blk.26 and blk.42 ffn_down_exps are MXFP4, so prefill and verify steps of 9 rows or more pack them to Q8_1 instead of FP4; the DSpark drafter keeps FP4 by default. Quality: the scored passage improves, 2.78754 nats against 2.78936 with FP4 activations (966 targets, speed_gate quality, job g2c-measure2; prereg-g2c-dsv4.json), and Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (jobs g2c-dsv4 and g2c-final; docs/experiments/m35-g2-activation-precision/README.md)."
+ "provenance": "Re-recorded 2026-11-06 on spark-b (GB10, spark-native build of the G6a tree on main 5203c8df; job g6a-repin2). The bits moved because MXFP4 weights MMQ products default to MXFP8 activations on the E2M1 x E4M3 block-scaled MMA (D-130 as amended, slice G6a): DeepSeek V4 blk.26 and blk.42 ffn_down_exps are MXFP4. Re-pin rule (G2c): scored passage 2.78305 against 2.78754 nats (g6a-dsv4q1) and FixedPrompt passes against llama.cpp q8 rows (g6a-fixed1)."
 }

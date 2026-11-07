@@ -65,6 +65,7 @@ constexpr std::array kProducts{
     ProductEntry{"d2r_experts", &ProductPolicy::d2r_experts, false},
     ProductEntry{"dense_pair", &ProductPolicy::dense_pair, true},
     ProductEntry{"fp4_activations", &ProductPolicy::fp4_activations, false},
+    ProductEntry{"mxfp8_activations", &ProductPolicy::mxfp8_activations, false},
     ProductEntry{"pair_experts", &ProductPolicy::pair_experts, true},
     ProductEntry{"pair_glu", &ProductPolicy::pair_glu, true},
     ProductEntry{"pair_glu_q8", &ProductPolicy::pair_glu_q8, true},

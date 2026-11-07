@@ -744,7 +744,8 @@ TEST(PlannerPolicyTest, ProductChoicesAreIndependentCanonicalAndKeyed) {
   EXPECT_TRUE(base.products.pair_glu_q8);
   EXPECT_FALSE(base.products.d2r_experts);
   EXPECT_FALSE(base.products.vector_floats);
-  EXPECT_FALSE(base.products.fp4_activations);  // lossy: the alias's opt-in (D-130)
+  EXPECT_FALSE(base.products.fp4_activations);    // lossy: the alias's opt-in (D-130)
+  EXPECT_FALSE(base.products.mxfp8_activations);  // the alias's choice (G6a)
   EXPECT_EQ(ToText(base), "max_decode_rows 16\n");
 
   Policy p = base;
@@ -768,6 +769,14 @@ TEST(PlannerPolicyTest, ProductChoicesAreIndependentCanonicalAndKeyed) {
   EXPECT_EQ(ParsePolicy(text_fp4).value(), p);
   EXPECT_NE(Digest(base), Digest(p));
   EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nno_product fp4_activations\n"));
+
+  p = base;
+  p.products.mxfp8_activations = true;  // the alias's choice too (G6a)
+  const auto text_mxfp8 = ToText(p);
+  EXPECT_EQ(text_mxfp8, "max_decode_rows 16\nproduct mxfp8_activations\n");
+  EXPECT_EQ(ParsePolicy(text_mxfp8).value(), p);
+  EXPECT_NE(Digest(base), Digest(p));
+  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nno_product mxfp8_activations\n"));
 
   EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nproduct unknown\n"));
   EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nno_product unknown\n"));

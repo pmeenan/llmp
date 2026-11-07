@@ -85,13 +85,18 @@ std::expected<void, KernelFailure> CheckQuantizedOperands(const ggml_tensor* wei
   if (!IsQuantizedWeightType(weights->type) || !IsF32(input) || !IsF32(out)) {
     return Rejected("a quantized product needs weights of a compiled type and F32 activations");
   }
-  // The owned quant packers provide Q8_1, and native FP4 for FP4 weights on
-  // an explicit Q4 request (the lossy per-alias mode, D-130); an undefined
+  // The owned quant packers provide Q8_1, native FP4 for FP4 weights on an
+  // explicit Q4 request (the lossy per-alias mode, D-130), and MXFP8 for
+  // MXFP4 weights on an explicit F8 request (patch 0015); an undefined
   // request packs Q8_1. New upstream precision requests must not silently
   // select an unfunded path.
   const auto precision = out->op_params[3];
-  if (precision != GGML_PREC_UNDEFINED && precision != GGML_PREC_Q4 && precision != GGML_PREC_Q8) {
+  if (precision != GGML_PREC_UNDEFINED && precision != GGML_PREC_Q4 && precision != GGML_PREC_Q8 &&
+      precision != GGML_PREC_F8) {
     return Rejected("unsupported source precision for the owned quantized activation packer");
+  }
+  if (precision == GGML_PREC_F8 && weights->type != GGML_TYPE_MXFP4) {
+    return Rejected("MXFP8 activations are packed for MXFP4 weights only");
   }
   if (AnyEmpty({weights, input, out}) || !AllSane({weights, input, out})) {
     return Rejected("a quantized product on an empty or unmeasurable tensor");

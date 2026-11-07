@@ -1,0 +1,11 @@
+{
+  "format": "llmp-g6a-fixedprompt-prereg/1",
+  "name": "G6a: Dsv4EngineTarget.FixedPrompt re-anchored on llama.cpp's Q8_1-activation arm",
+  "written": "2026-11-06, before the q8 reference rows were generated. Disclosed beforehand: with MXFP8 as MXFP4's default the test failed against the FP4-activation reference at one watched logit (row 7, token 563: 25.533 against 23.177, |d| 2.356 > 2.0; job g6a-models1); the scored passage (truth) favours MXFP8, 2.78305 against 2.78754 nats.",
+  "status": "accepted re-registration (orchestrator, 2026-11-06): the old reference rows are llama.cpp with FP4 activations, a mode D-130 judged lower quality, so the check measured agreement with a lossy arithmetic",
+  "reference": "docs/experiments/m35-f12-frozen/run_forced.sh mode unfused-q8: the same digest-pinned llama.cpp v0.6.0 image, harness, checkpoint (UD-Q2_K_XL fbbb5b93), prompt, forced tokens and watched pairs as the current anchor (unfused), with GGML_CUDA_MMQ_PREC=q8 added; the only change is the reference's activation arithmetic for MXFP4 products",
+  "unchanged": "kReferenceBound 2.0, kNearTie 1.93, kLegacyTokens and the watched token pairs",
+  "arms": "FixedPrompt run under the alias's fp4_activation_encoding = \"q8_1\" and \"mxfp8\" (LLMP_TEST_DSV4_FP4_ACTIVATIONS), same binary",
+  "rule": "If the mxfp8 arm passes against the q8 reference: MXFP8 stays MXFP4's default and the dsv4_target and dsv4_dspark frozen pins are re-recorded under G2c's rule. Otherwise MXFP8 becomes per alias (\"mxfp8\") with Q8_1 the default, and the pins stay. Both arms' numbers are reported either way.",
+  "fixed_after": "Not edited after the reference job starts; the job prints its sha256 first."
+}

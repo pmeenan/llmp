@@ -1,0 +1,450 @@
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -447,6 +447,7 @@
+         GGML_PREC_BF16      = 15,
+         GGML_PREC_F16       = 20,
+         GGML_PREC_Q8        = 30,
++        GGML_PREC_F8        = 35, // llmp: MXFP8 src1 (E4M3, one UE8M0 scale per 32) for MXFP4 weights
+         GGML_PREC_Q4        = 40,
+     };
+ 
+--- a/ggml/src/ggml-cuda/mma.cuh
++++ b/ggml/src/ggml-cuda/mma.cuh
+@@ -1291,6 +1291,32 @@
+ #endif // BLACKWELL_MMA_AVAILABLE
+     }
+ 
++#if defined(GGML_LLMP)
++    // llmp: MXFP4 weights (E2M1 in bits [5:2] of each byte) times MXFP8
++    // activations (E4M3), each with one UE8M0 scale per 32 values along K,
++    // accumulated in F32 by the block-scaled m16n8k32 MMA. Scale registers
++    // follow the FP4 MMA's thread mapping (byte 0, thread pair 0).
++    static __device__ __forceinline__ void mma_block_scaled_e2m1_e4m3(tile<16, 8, float> &     D,
++                                                                      const tile<16, 8, int> & A,
++                                                                      const tile<8, 8, int> &  B,
++                                                                      uint32_t                 a_scale,
++                                                                      uint32_t                 b_scale) {
++#ifdef BLACKWELL_MMA_AVAILABLE
++        const int * Axi = (const int *) A.x;
++        const int * Bxi = (const int *) B.x;
++        float *     Dxi = (float *) D.x;
++        asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
++            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
++            "%10, {0, 0}, %11, {0, 0};"
++            : "+f"(Dxi[0]), "+f"(Dxi[1]), "+f"(Dxi[2]), "+f"(Dxi[3])
++            : "r"(Axi[0]), "r"(Axi[1]), "r"(Axi[2]), "r"(Axi[3]), "r"(Bxi[0]), "r"(Bxi[1]), "r"(a_scale), "r"(b_scale));
++#else
++        GGML_UNUSED_VARS(D, A, B, a_scale, b_scale);
++        NO_DEVICE_CODE;
++#endif // BLACKWELL_MMA_AVAILABLE
++    }
++#endif // defined(GGML_LLMP)
++
+     static __device__ __forceinline__ void mma(
+             tile<16, 8, float> & D, const tile<16, 8, half2> & A, const tile<8, 8, half2> & B) {
+ #ifdef TURING_MMA_AVAILABLE
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -1670,6 +1670,65 @@
+     }
+ }
+ 
++#if defined(GGML_LLMP)
++// llmp: MXFP4 weights for the E2M1 x E4M3 block-scaled MMA (MXFP8 src1).
++// The tile has the Q8_1 path's geometry: each block's 32 codes widened to
++// one byte each (E2M1 in bits [5:2], the MMA's container), in their natural
++// order (ints 0-3 the low nibbles, values 0-15; ints 4-7 the high nibbles,
++// values 16-31), and in place of its float scale the block's E8M0 code,
++// which the MMA applies itself.
++template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_mxfp8(
++        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
++    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
++    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_F8) / warp_size;
++    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_F8);
++    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_F8);
++
++    int      * x_qs = (int      *)  x_tile;
++    uint32_t * x_sc = (uint32_t *) (x_qs + MMQ_TILE_NE_K*2);
++
++    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_MXFP4);
++    constexpr int nrows = warp_size / threads_per_row;
++    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
++    const int kbx  = txi / QI_MXFP4;
++    const int kqsx = txi % QI_MXFP4;
++
++#pragma unroll
++    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
++        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
++
++        if (fallback) {
++            i = min(i, i_max);
++        }
++
++        const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
++
++        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
++        const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
++
++        x_qs[i*sram_stride + k0 + 0]        = (aux_q4 & 0x0F0F0F0F) << 2;
++        x_qs[i*sram_stride + k0 + QI_MXFP4] = (aux_q4 >> 2) & 0x3C3C3C3C;
++    }
++
++    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
++    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
++    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
++
++#pragma unroll
++    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
++        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
++
++        if (fallback) {
++            i = min(i, i_max);
++        }
++
++        const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbxd;
++
++        x_sc[i*sram_stride + kbxd] = bxi->e;
++    }
++}
++#endif // defined(GGML_LLMP)
++
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
+         const char * __restrict__ x, int * __restrict__ x_tile, const int kb0, const int i_max, const int stride) {
+     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+--- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
++++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
+@@ -1169,6 +1169,70 @@
+ 
+ // ---------------------------------------------------------------------------------------------
+ 
++#if defined(GGML_LLMP)
++// llmp: MXFP4 x MXFP8 on the E2M1 x E4M3 block-scaled MMA. The Q8_1 path's
++// loop (ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma, NVIDIA branch) with the MMA
++// applying both blocks' E8M0 scales and accumulating in F32: no integer
++// partial sums and no scale epilogue. src1's tile is block_q8_1_mmq-shaped:
++// four E8M0 codes (as uint32) then 128 E4M3 values.
++template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp4_mxfp8_mma(
++        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
++    typedef tile<16, 8, int>   tile_A;
++    typedef tile< 8, 8, int>   tile_B;
++    typedef tile<16, 8, float> tile_C;
++
++    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_F8);
++    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
++    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
++    constexpr int nfrags        = MMQ_TILE_NE_K/QI8_0;
++
++    y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
++
++    const int      * x_qs = (const int      *) x;
++    const uint32_t * x_sc = (const uint32_t *) (x_qs + 2*MMQ_TILE_NE_K);
++    const int      * y_qs = (const int      *) y + 4;
++    const uint32_t * y_sc = (const uint32_t *) y;
++
++    // The scale registers' threads, as for the FP4 MMA (see
++    // https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-block-scaling).
++    const int tidx_A = threadIdx.x / 4 + (threadIdx.x % 2) * 8;
++    const int tidx_B = threadIdx.x / 4;
++
++    tile_A   A[ntx][nfrags];
++    uint32_t scaleA[ntx][nfrags];
++
++    const int i0 = (threadIdx.y/ntx)*rows_per_warp;
++
++#pragma unroll
++    for (int n = 0; n < ntx; ++n) {
++#pragma unroll
++        for (int frag = 0; frag < nfrags; ++frag) {
++            const int k0 = k00 + frag*QI8_0;
++
++            load_ldmatrix(A[n][frag], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
++            scaleA[n][frag] = x_sc[(i0 + n*tile_A::I + tidx_A)*sram_stride + k0/QI8_0];
++        }
++    }
++
++#pragma unroll
++    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
++#pragma unroll
++        for (int frag = 0; frag < nfrags; ++frag) {
++            const int k01 = frag*QI8_0;
++            tile_B B;
++            load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
++            const uint32_t scaleB = y_sc[(j0 + tidx_B)*MMQ_TILE_Y_K + k01/QI8_1];
++
++#pragma unroll
++            for (int n = 0; n < ntx; ++n) {
++                tile_C & C = *reinterpret_cast<tile_C *>(sum + (j0/tile_C::J + n)*tile_C::ne);
++                mma_block_scaled_e2m1_e4m3(C, A[n][frag], B, scaleA[n][frag], scaleB);
++            }
++        }
++    }
++}
++#endif // defined(GGML_LLMP)
++
+ // Shared MMA kernel for MXFP4 and NVFP4 on Blackwell.
+ // Both quantizations encode values as e2m1 (FP4) and produce one uint32 scale per
+ // m16n8k64 MMA call; only the PTX kind (scale_vec::2X ue8m0 vs scale_vec::4X ue4m3)
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -143,6 +143,12 @@
+                 mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q4>(ctx, args, stream);
+                 break;
+             }
++#if defined(GGML_LLMP)
++            if (prec_src1 == GGML_PREC_F8) {
++                mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_F8>(ctx, args, stream);
++                break;
++            }
++#endif
+             mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, args, stream);
+             break;
+ #endif
+@@ -199,11 +205,20 @@
+     }
+ 
+     // Q4 only for the FP4 types on Blackwell
++#if defined(GGML_LLMP)
++    GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4 || prec == GGML_PREC_F8);
++#else
+     GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
++#endif
+     const bool can_use_q4 = (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
+ #if defined(GGML_LLMP)
+     // Native dispatch owns precision: FP4 activations are a lossy opt-in, taken
+-    // only on an explicit Q4 request; an undefined request keeps Q8_1.
++    // only on an explicit Q4 request; MXFP8 activations (MXFP4 weights'
++    // E2M1 x E4M3 block-scaled MMA) only on an explicit F8 request; an
++    // undefined request keeps Q8_1.
++    if (prec == GGML_PREC_F8 && src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc)) {
++        return GGML_PREC_F8;
++    }
+     if (prec != GGML_PREC_Q4 || !can_use_q4) {
+         return GGML_PREC_Q8;
+     }
+@@ -293,6 +308,11 @@
+                 quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+                                         ne11, ne12, ne13, stream);
+ 
++#if defined(GGML_LLMP)
++            } else if (prec_src1 == GGML_PREC_F8) {
++                quantize_mmq_mxfp8_cuda(src1_d, nullptr, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded,
++                                        ne11, ne12, ne13, stream);
++#endif
+             } else {
+                 quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                                        ne11, ne12, ne13, stream);
+@@ -378,6 +398,14 @@
+                 quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
+                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+             }
++#if defined(GGML_LLMP)
++        } else if (prec_src1 == GGML_PREC_F8 && dedup_bcast) {
++            quantize_scatter_mmq_mxfp8_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), ne10,
++                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
++        } else if (prec_src1 == GGML_PREC_F8) {
++            quantize_mmq_mxfp8_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), ne10, s11, s12, s13,
++                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
++#endif
+         } else if (dedup_bcast) {
+             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -697,6 +697,15 @@
+                     ggml_cuda_mmq_vec_dot_fp4_fp4_mma<type, J, fallback>,
+                     ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+             }
++#if defined(GGML_LLMP)
++            if (prec_src1 == GGML_PREC_F8) {
++                return ggml_cuda_mmq_util_funcs(
++                    -1,
++                    ggml_cuda_mmq_load_tiles_mxfp4_mxfp8<type, J, fallback>,
++                    ggml_cuda_mmq_vec_dot_mxfp4_mxfp8_mma<type, J, fallback>,
++                    ggml_cuda_mmq_write_back_mma<type, J, fallback>);
++            }
++#endif // defined(GGML_LLMP)
+             break;
+         case GGML_TYPE_NVFP4:
+             if (prec_src1 == GGML_PREC_Q4) {
+@@ -1824,6 +1833,10 @@
+ #define DECL_MMQ_CASE_W4A4(type)                                                   \
+     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
+ 
++// llmp: MXFP4 weights with MXFP8 src1 on the E2M1 x E4M3 block-scaled MMA.
++#define DECL_MMQ_CASE_W4A8(type)                                                   \
++    template void mul_mat_q_case<type, GGML_PREC_F8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
++
+ extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
+ extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
+ extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
+@@ -1856,6 +1869,9 @@
+ extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
+ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
+ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
++#if defined(GGML_LLMP)
++extern DECL_MMQ_CASE_W4A8(GGML_TYPE_MXFP4);
++#endif
+ 
+ // -------------------------------------------------------------------------------------------------------------------------
+ 
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -554,6 +554,118 @@
+     GGML_UNUSED(n_expert_used);
+ }
+ 
++#if defined(GGML_LLMP)
++// llmp: MXFP8 src1 (GGML_PREC_F8), quantize_mmq_q8_1's grid and block
++// layout. A 32-value block's E8M0 scale is 2^ceil(log2(amax / 448)), so no
++// value exceeds E4M3's largest finite 448 (the rule of llmpalooza's MXFP8
++// products, kernels/ggml/mxfp8_quant.cuh); each value times its inverse (a
++// power of two) is rounded to the nearest E4M3, saturating.
++template <bool scatter>
++static __global__ void quantize_mmq_mxfp8(
++        const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
++        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
++        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
++    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
++
++    if (i0 >= ne0) {
++        return;
++    }
++
++    ggml_cuda_pdl_sync();
++
++    int64_t base_idx;
++    if constexpr (scatter) {
++        base_idx = (int64_t) blockIdx.x * s02; // one physical row per token
++    } else {
++        const int64_t i2  = blockIdx.z % ne2;
++        const int64_t i3  = blockIdx.z / ne2;
++        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
++        base_idx = i3*s03 + i2*s02 + i01*s01;
++    }
++
++    const float4 * x4 = (const float4 *) x;
++    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
++
++    const int64_t k_block = i0 / QK8_1_MMQ; // column block in the channel
++    const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
++
++    const float4 xi = i0 < ne00 ? x4[(base_idx + i0)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float amax = fabsf(xi.x);
++    amax = fmaxf(amax, fabsf(xi.y));
++    amax = fmaxf(amax, fabsf(xi.z));
++    amax = fmaxf(amax, fabsf(xi.w));
++
++    // 32 values per scale: 8 threads.
++#pragma unroll
++    for (int offset = 4; offset > 0; offset >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
++    }
++
++    // The exponent of amax / 448, rounded up (0 for a zero block), kept
++    // below 254 so that its inverse is a normal float.
++    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
++    uint32_t e = (bits >> 23) & 0xffu;
++    if ((bits & 0x7fffffu) != 0) {
++        ++e;
++    }
++    e = e > 253u ? 253u : e;
++    const float inverse = __uint_as_float((254u - e) << 23);
++
++    const __nv_fp8x2_storage_t lo =
++        __nv_cvt_float2_to_fp8x2(make_float2(xi.x * inverse, xi.y * inverse), __NV_SATFINITE, __NV_E4M3);
++    const __nv_fp8x2_storage_t hi =
++        __nv_cvt_float2_to_fp8x2(make_float2(xi.z * inverse, xi.w * inverse), __NV_SATFINITE, __NV_E4M3);
++    const uint32_t q = (uint32_t) lo | ((uint32_t) hi << 16);
++
++    const int nwrite = scatter ? n_expert_used : 1;
++#pragma unroll
++    for (int slot = 0; slot < nwrite; ++slot) {
++        int64_t ib;
++        if constexpr (scatter) {
++            const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
++            ib = k_block*ne1 + i;
++        } else {
++            const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
++            ib = ib0 + k_block*ne1 + blockIdx.x;
++        }
++
++        ((uint32_t *) y[ib].qs)[iqs/4] = q;
++        if (iqs % 32 == 0) {
++            ((uint32_t *) y[ib].d4)[iqs/32] = e;
++        }
++    }
++    GGML_UNUSED(n_expert_used);
++}
++
++void quantize_mmq_mxfp8_cuda(
++        const float * x, const int32_t * ids, void * vy,
++        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
++        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % 4 == 0);
++    GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
++
++    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
++    const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
++    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
++    quantize_mmq_mxfp8<false><<<num_blocks, block_size, 0, stream>>>(
++        x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
++}
++
++void quantize_scatter_mmq_mxfp8_cuda(
++        const float * x, const int32_t * ids_src1_inv, void * vy,
++        const int64_t ne00, const int64_t stride_token, const int64_t ne0,
++        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % 4 == 0);
++    GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
++
++    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
++    const dim3 num_blocks(n_tokens, block_num_y, 1);
++    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
++    quantize_mmq_mxfp8<true><<<num_blocks, block_size, 0, stream>>>(
++        x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
++}
++#endif // defined(GGML_LLMP)
++
+ void ggml_cuda_quantize_q8_1_dispatch(
+         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
+         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -82,6 +82,27 @@
+                                    int             n_expert_used,
+                                    cudaStream_t    stream);
+ 
++#if defined(GGML_LLMP)
++// llmp: src1 as MXFP8 for MXFP4 weights' block-scaled MMA (GGML_PREC_F8):
++// block_q8_1_mmq-shaped blocks of 128 E4M3 values whose d4 slots hold the
++// four 32-value blocks' E8M0 scale codes (as uint32).
++void quantize_mmq_mxfp8_cuda(
++        const float * x, const int32_t * ids, void * vy,
++        int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
++        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
++
++void quantize_scatter_mmq_mxfp8_cuda(const float *   x,
++                                     const int32_t * ids_src1_inv,
++                                     void *          vy,
++                                     int64_t         ne00,
++                                     int64_t         stride_token,
++                                     int64_t         ne0,
++                                     int64_t         n_tokens,
++                                     int64_t         nrows_dst,
++                                     int             n_expert_used,
++                                     cudaStream_t    stream);
++#endif // defined(GGML_LLMP)
++
+ void quantize_scatter_mmq_q8_1_cuda(const float *   x,
+                                     const int32_t * ids_src1_inv,
+                                     void *          vy,
+--- a/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu
++++ b/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu
+@@ -5,3 +5,7 @@
+ DECL_MMQ_CASE(GGML_TYPE_MXFP4);
+ 
+ DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
++
++#if defined(GGML_LLMP)
++DECL_MMQ_CASE_W4A8(GGML_TYPE_MXFP4);
++#endif

@@ -88,7 +88,12 @@ struct StepRule {
 // fp4_activations is the one lossy choice (AGENTS.md rule 11, D-130): FP4
 // weights' tile products may pack their activations to FP4 (W4A4) in place
 // of Q8_1. Only the alias setting `fp4_activation_encoding = "fp4"` sets it;
-// no mapping's default policy may.
+// no mapping's default policy may. mxfp8_activations (G6a, D-130 as amended)
+// packs MXFP4 weights' tile-product activations to MXFP8 (E4M3, one E8M0
+// scale per 32) for the E2M1 x E4M3 block-scaled MMA in place of Q8_1. The
+// runtime's settings set it by default for a target with FP4 weights
+// (runtime::Mxfp8Activations; the alias's "q8_1" or "fp4" turns it off), and
+// no mapping's default policy may. fp4_activations wins where both are set.
 struct ProductPolicy {
   // Measured crossover, configurable per alias. Omitted from canonical text
   // at the canonical default.
@@ -101,6 +106,7 @@ struct ProductPolicy {
   bool pair_glu_q8 = true;
   bool vector_floats = false;
   bool fp4_activations = false;
+  bool mxfp8_activations = false;
 
   bool operator==(const ProductPolicy&) const = default;
 };

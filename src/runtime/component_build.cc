@@ -369,14 +369,20 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
     }
     const auto artifact_index = hold.spec.stages[stage].artifact;
     const auto& admitted_artifact = artifact_index == 0 ? artifact : *drafter;
-    // FP4 weights' activations (D-130, Fp4Activations): Q8_1 unless the
-    // alias opts into the lossy FP4 packing; no mapping sets it. Unset, a
-    // drafter stage keeps FP4 packing: verification decides every token, so
-    // its numerics change only acceptance and speed.
+    // FP4 weights' activations (D-130 as amended by G6a, Fp4Activations and
+    // Mxfp8Activations): MXFP4 weights' at MXFP8 and NVFP4 weights' at Q8_1
+    // unless the alias chooses "q8_1" or the lossy FP4 packing; no mapping
+    // sets either. Unset, a drafter stage keeps FP4 packing: verification
+    // decides every token, so its numerics change only acceptance and speed.
     if (Fp4Activations(fp4_activation_encoding,
                        hold.spec.stages[stage].role == spec::StageRole::kDrafter,
                        HoldsFp4Weights(admitted_artifact), fp4_device))
       stage_policy->products.fp4_activations = true;
+    // Or MXFP8 activations for MXFP4 weights' block-scaled MMA (G6a).
+    else if (Mxfp8Activations(fp4_activation_encoding,
+                              hold.spec.stages[stage].role == spec::StageRole::kDrafter,
+                              HoldsMxfp4Weights(admitted_artifact), fp4_device))
+      stage_policy->products.mxfp8_activations = true;
     auto numerical = AdmittedNumerics(hold.spec, hold.sources.at(artifact_index),
                                       admitted_artifact.sources(), hold.numerical_semantics[stage],
                                       {.context = context, .slots = slots}, stage, backend);

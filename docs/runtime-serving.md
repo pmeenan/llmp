@@ -389,28 +389,39 @@ kv_cache_encoding = "q8_0"
 The selected Q8 attention also quantizes queries to Q8_1 internally. Paired
 quality reports measure that complete selected path, not cache storage alone.
 
-`[models.NAME] fp4_activation_encoding = "fp4"` explicitly selects lossy FP4
-activations (W4A4) for the products of FP4 weights (MXFP4 and NVFP4 in GGML
-block layouts) that GGML's tile kernel (`ggml.mul_mat*.mmq`) runs on a
-Blackwell GPU. The default, `"q8_1"`, packs those activations to Q8_1, as for
-every other block-quantized weight ([D-130](decisions.md)); GGML's own
-default on Blackwell is FP4. The choice is the planning policy's
-`product fp4_activations`, which no mapping may set; it changes plan
-identity, not state, and is set only on stages with FP4 weights on a device
-with FP4 tensor cores (elsewhere the key is a no-op, and the settings report
-says "no effect"). While the key is unset, drafter stages keep FP4
-activations, since verification decides every token (D-130's drafter
-clause, accepted by the owner); an explicit
-`"q8_1"` puts the drafter on Q8_1 too. The settings report's reason names
-what the target and the drafter each take. The vector kernels
-(decode up to eight rows) and llmpalooza's own FP4 kernels (the W4A4 grouped
-GEMM a ModelOpt NVFP4 checkpoint selects by its `input_scale` tensors, the
-W4A16 grouped decode) do not read it. Compositions refuse the key.
+`[models.NAME] fp4_activation_encoding` chooses how the products of FP4
+weights (MXFP4 and NVFP4 in GGML block layouts) that GGML's tile kernel
+(`ggml.mul_mat*.mmq`) runs on a Blackwell GPU pack their activations
+([D-130](decisions.md) as amended by G6a). The default, `"mxfp8"`, packs
+MXFP4 weights' activations to MXFP8 (E4M3 with one E8M0 scale per 32, fed
+to the E2M1 × E4M3 block-scaled MMA; GGML patch 0015's `GGML_PREC_F8`) and
+NVFP4 weights' to Q8_1, since no atom takes NVFP4's scales. `"q8_1"` packs
+every FP4 weight's activations to Q8_1, as for every other block-quantized
+weight. `"fp4"` explicitly selects lossy FP4 activations (W4A4); GGML's own
+default on Blackwell is FP4. The choices reach the plan as the policy's
+`product mxfp8_activations` and `product fp4_activations`, which no mapping
+may set; they change plan identity, not state, and are set only where they
+act (MXFP8 on stages with MXFP4 weights, FP4 on stages with FP4 weights,
+each on a device with FP4 tensor cores; elsewhere the key is a no-op, and
+the settings report says "no effect" or names what the weights take).
+While the key is unset, drafter stages keep FP4 activations, since
+verification decides every token (D-130's drafter clause, accepted by the
+owner); an explicit `"mxfp8"` or `"q8_1"` puts the drafter on that packing
+too. The settings report's reason names what the target and the drafter
+each take. The vector kernels (decode up to eight rows) and llmpalooza's own
+FP4 kernels (the W4A4 grouped GEMM a ModelOpt NVFP4 checkpoint selects by
+its `input_scale` tensors, the W4A16 grouped decode) do not read it.
+Compositions refuse the key.
+
 The owner made Q8_1 the default (2026-11-06): on gpt-oss-120b GGUF it
 passes the own-weights truth gate that FP4 activations fail (mean |ΔNLL|
 0.207 against 0.388; bound 0.250), and costs 18–19% of prefill
-([report](experiments/m35-g2-activation-precision/README.md); follow-up
-G6 in plan.md recovers it).
+([report](experiments/m35-g2-activation-precision/README.md)). G6a then
+made MXFP8 the default for MXFP4 weights, under the owner's G6 direction
+("Turn it on and follow up to regain speed"): it passes the same truth gate
+(0.2096 against Q8_1's 0.2069) at +3.1% prefill against Q8_1, still 16–17%
+below FP4, so G6 in plan.md stays open
+([report](experiments/m35-g6a-mxfp8-mma/README.md)).
 
 ```toml
 # Within an LLM's [models.NAME] section:

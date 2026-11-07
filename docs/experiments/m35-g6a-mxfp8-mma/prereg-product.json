@@ -1,0 +1,14 @@
+{
+  "slice": "G6a",
+  "written": "2026-11-06, before any timing of the MXFP8 product",
+  "measures": "MXFP4 weights' tile products (kg::MulMatQ: activation packing, tile kernel, stream-k fixup) under three activation packings: q8_1 (the default, D-130), fp4 (the W4A4 opt-in), mxfp8 (E4M3 with E8M0 per 32 into the E2M1 x E4M3 block-scaled MMA, GGML patch 0015)",
+  "harness": "benchmarks/fp4_activation_bench.cc (llmp_fp4_activation_bench), defaults: rows 512,1024,2048,4096; 9 samples after 2 warmups; every arm once per sample in rotating order after a 512 MiB L2-displacing write; median ms and the median of the per-sample ratio to q8_1 with its 10th/90th percentiles",
+  "shapes": [
+    "gpt-oss-120b gate_up: MXFP4 K 2880, N 2880, 128 experts, 4 per token, broadcast activation (gate and up are the same product shape)",
+    "gpt-oss-120b down: MXFP4 K 2880, N 2880, 128 experts, 4 per token, one activation row per slot",
+    "dsv4-flash down: MXFP4 K 2048, N 4096, 256 experts, 6 per token, one activation row per slot (blk.26/42 ffn_down_exps)",
+    "gpt-oss-120b dense: K 2880, N 2880 (informational; gpt-oss serves no dense MXFP4 product)"
+  ],
+  "host": "spark-b, spark-job --gpu (exclusive)",
+  "rule": "MXFP8 proceeds to the model measurement (plan step 4) only if its median vs_q8_1 is below 1.00 at M = 4096 (gpt-oss's prefill chunk) for both gpt-oss expert shapes (gate_up and down). Otherwise the product is recorded as rejected with this table and no model run follows. Every row is reported whichever way the rule falls; the DSv4 and dense rows inform generality and do not decide."
+}

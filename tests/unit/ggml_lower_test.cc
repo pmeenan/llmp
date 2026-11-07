@@ -1065,7 +1065,9 @@ TEST(GgmlLowerTest, OrdinaryWideVectorRoutingKeepsRoutedSiblingAndGroupedProduct
 // FP4 activations are the alias's lossy opt-in (D-130): only the policy's
 // fp4_activations choice puts an explicit Q4 source request on products of
 // FP4 weights; otherwise the request stays undefined, which the patched GGML
-// packs to Q8_1. Other weights never carry the request.
+// packs to Q8_1. Other weights never carry the request. The MXFP8 choice
+// (mxfp8_activations, G6a) puts an explicit F8 request on products of MXFP4
+// weights only.
 TEST(GgmlLowerTest, Fp4ActivationsAreRequestedOnlyByTheOptIn) {
   using llmp::format::Encoding;
   const auto registry = PlanningRegistry();
@@ -1074,8 +1076,10 @@ TEST(GgmlLowerTest, Fp4ActivationsAreRequestedOnlyByTheOptIn) {
   for (const auto& [encoding, layout] : {std::pair{Encoding::kMxfp4, Layout::kGgmlBlocks},
                                          std::pair{Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks},
                                          std::pair{Encoding::kQ8_0, Layout::kGgmlBlocks}})
-    for (const bool opt_in : {false, true}) {
-      SCOPED_TRACE(std::format("encoding {} opt-in {}", static_cast<int>(encoding), opt_in));
+    for (const int mode : {0, 1, 2}) {  // none, fp4_activations, mxfp8_activations
+      const bool opt_in = mode == 1;
+      const bool mxfp8 = mode == 2;
+      SCOPED_TRACE(std::format("encoding {} mode {}", static_cast<int>(encoding), mode));
       const bool fp4 = encoding == Encoding::kMxfp4 || encoding == Encoding::kNvfp4;
       ir::Builder b;
       // GGML-layout NVFP4 is admitted as expert products only
@@ -1106,9 +1110,11 @@ TEST(GgmlLowerTest, Fp4ActivationsAreRequestedOnlyByTheOptIn) {
               {.rows = static_cast<std::uint32_t>(tokens), .outputs = 0, .want_head = false}}};
       pl::Policy policy;
       policy.products.fp4_activations = opt_in;
+      policy.products.mxfp8_activations = mxfp8;
       auto plan = pl::Plan(graph->Clone(), registry, Gb10(), policy, {.shape = &shape});
       ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
       EXPECT_EQ(plan->products.fp4_activations, opt_in);
+      EXPECT_EQ(plan->products.mxfp8_activations, mxfp8);
       auto device = Device();
       device.quant =
           [](const ggml_tensor*) -> std::expected<kg::QuantMulMatPath, kg::KernelFailure> {
@@ -1120,8 +1126,9 @@ TEST(GgmlLowerTest, Fp4ActivationsAreRequestedOnlyByTheOptIn) {
       for (const auto* node : lowered->nodes) {
         if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) continue;
         ++products;
-        EXPECT_EQ(node->op_params[3], opt_in && fp4
-                                          ? static_cast<std::int32_t>(GGML_PREC_Q4)
+        EXPECT_EQ(node->op_params[3], opt_in && fp4 ? static_cast<std::int32_t>(GGML_PREC_Q4)
+                                      : mxfp8 && encoding == Encoding::kMxfp4
+                                          ? static_cast<std::int32_t>(GGML_PREC_F8)
                                           : static_cast<std::int32_t>(GGML_PREC_UNDEFINED));
       }
       EXPECT_EQ(products, dense ? 2U : 1U);

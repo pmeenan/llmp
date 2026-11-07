@@ -106,6 +106,15 @@ using format::Encoding;
 constexpr double kDefaultNmse = 1e-7;
 constexpr double kMulMatNmse = 5e-4;
 constexpr double kFp4ActivationNmse = 2e-2;
+// MXFP8 activations (E4M3 values, one E8M0 scale per 32; G6a, patch 0015):
+// round-to-nearest E4M3 keeps 3 mantissa bits, so each scaled activation's
+// relative error is at most 2^-4 and a product's error energy at most 2^-8
+// of its signal (the weights are exact in both arms): 3.90625e-3, the
+// format's bound, not a measured spread. The scale choice (amax / 448
+// rounded up to a power of two) keeps every value in range, so only
+// subnormal codes (below 2^-6 of the scale) round coarser, absolutely by at
+// most 2^-10 of the scale.
+constexpr double kMxfp8ActivationNmse = 3.90625e-3;
 constexpr double kFlashAttnNmse = 5e-4;
 constexpr double kIndexerNmse = 1e-6;
 
@@ -1026,18 +1035,26 @@ Quantized Quantize(ggml_type type, std::int64_t k, std::int64_t rows, std::uint6
 // upstream's default takes it). Undefined requests keep Q8_1 activations.
 double QuantizedBound(ggml_type type, QuantMulMatPath path, int cc,
                       ggml_prec precision = GGML_PREC_UNDEFINED) {
-  return type == GGML_TYPE_MXFP4 && path == QuantMulMatPath::kTile && cc >= 1200 &&
-                 precision == GGML_PREC_Q4
-             ? kFp4ActivationNmse
-             : kMulMatNmse;
+  const bool fp4_tile = type == GGML_TYPE_MXFP4 && path == QuantMulMatPath::kTile && cc >= 1200;
+  if (fp4_tile && precision == GGML_PREC_Q4) return kFp4ActivationNmse;
+  if (fp4_tile && precision == GGML_PREC_F8) return kMxfp8ActivationNmse;
+  return kMulMatNmse;
 }
 
 // The source precisions a product test runs: FP4 weights take both the
-// Q8_1 default and the FP4 opt-in.
+// Q8_1 default and the FP4 opt-in; MXFP4 weights also the MXFP8 activations
+// of the E2M1 x E4M3 block-scaled MMA (G6a).
 std::vector<ggml_prec> SourcePrecisions(ggml_type type) {
-  if (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4)
-    return {GGML_PREC_UNDEFINED, GGML_PREC_Q4};
+  if (type == GGML_TYPE_MXFP4) return {GGML_PREC_UNDEFINED, GGML_PREC_Q4, GGML_PREC_F8};
+  if (type == GGML_TYPE_NVFP4) return {GGML_PREC_UNDEFINED, GGML_PREC_Q4};
   return {GGML_PREC_UNDEFINED};
+}
+
+// A product test's label for its source precision.
+std::string_view PrecisionLabel(ggml_prec precision) {
+  return precision == GGML_PREC_Q4   ? " (FP4 activations)"
+         : precision == GGML_PREC_F8 ? " (MXFP8 activations)"
+                                     : "";
 }
 
 TEST_F(GgmlExtOpsTest, ProductPlansRefuseCombinedWeightBlockOffsets) {
@@ -1115,12 +1132,16 @@ TEST_F(GgmlExtOpsTest, QuantizedProductsMatchTheReferenceAsUpstreamRoutesThem) {
   const int cc = ComputeCapability();
   // DeepSeek V4 Flash UD-Q2_K_XL's weight types, with their projections' k:
   // 4096 into attention, shared-expert gate/up and expert gate/up, 2048
-  // into the down projections.
+  // into the down projections. MXFP4 also at gpt-oss's K = 2,880 (not a
+  // multiple of the tile kernel's 256-value K iteration, so its last
+  // iteration reads the zero-padded activations) over 320 rows (no whole
+  // 128-row tile, so the fallback loader runs).
   struct Case {
     ggml_type type;
     std::int64_t k;
+    std::int64_t rows = 256;  // weight rows (output channels)
   };
-  const std::array<Case, 14> cases = {{{GGML_TYPE_Q4_0, 704},
+  const std::array<Case, 15> cases = {{{GGML_TYPE_Q4_0, 704},
                                        {GGML_TYPE_Q4_1, 2816},
                                        {GGML_TYPE_Q5_0, 2816},
                                        {GGML_TYPE_Q5_1, 704},
@@ -1133,22 +1154,24 @@ TEST_F(GgmlExtOpsTest, QuantizedProductsMatchTheReferenceAsUpstreamRoutesThem) {
                                        {GGML_TYPE_Q6_K, 2048},
                                        {GGML_TYPE_IQ2_XS, 4096},
                                        {GGML_TYPE_IQ3_XXS, 2048},
-                                       {GGML_TYPE_MXFP4, 2048}}};
-  constexpr std::int64_t kRowsOut = 256;
+                                       {GGML_TYPE_MXFP4, 2048},
+                                       {GGML_TYPE_MXFP4, 2880, 320}}};
   for (const Case& test : cases) {
-    const std::string type = ggml_type_name(test.type);
-    const Quantized weights = Quantize(test.type, test.k, kRowsOut, 11);
+    const std::int64_t rows_out = test.rows;
+    const std::string type = std::string(ggml_type_name(test.type)) + " k " +
+                             std::to_string(test.k) + " rows " + std::to_string(test.rows);
+    const Quantized weights = Quantize(test.type, test.k, rows_out, 11);
     for (const std::int64_t columns : {1, 2, 4, 16, 48}) {
       std::vector<std::vector<float>> tiles;
       for (const ggml_prec precision : SourcePrecisions(test.type)) {
-        ggml_tensor* w = Place(ggml_new_tensor_2d(c(), test.type, test.k, kRowsOut), weights.bytes);
+        ggml_tensor* w = Place(ggml_new_tensor_2d(c(), test.type, test.k, rows_out), weights.bytes);
         kg::MarkRowPaddingReadable(w);
         const std::vector<float> x = Normal(12, static_cast<std::size_t>(test.k * columns));
         ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, test.k, columns), x);
         ggml_tensor* product = Place(ggml_mul_mat(c(), w, input));
         ASSERT_TRUE(ggml_prec_set_src(product, precision, 1));
-        const std::string what = type + " x " + std::to_string(columns) +
-                                 (precision == GGML_PREC_Q4 ? " (FP4 activations)" : "");
+        const std::string what =
+            type + " x " + std::to_string(columns) + std::string(PrecisionLabel(precision));
         auto path = kg::SelectMulMatQ(launch(), product);
         ASSERT_TRUE(path.has_value()) << what << ": " << path.error().detail;
         // Upstream's routing on a GB10: the vector kernel up to 8 columns.
@@ -1160,26 +1183,165 @@ TEST_F(GgmlExtOpsTest, QuantizedProductsMatchTheReferenceAsUpstreamRoutesThem) {
           Launched(kg::MulMatQ(launch(), product), what);
           EXPECT_EQ(FailedCode(kg::MulMatVecQ(launch(), product)), KernelError::kRejected) << what;
         }
-        std::vector<double> want(static_cast<std::size_t>(kRowsOut * columns));
+        std::vector<double> want(static_cast<std::size_t>(rows_out * columns));
         for (std::int64_t j = 0; j < columns; ++j) {
-          for (std::int64_t r = 0; r < kRowsOut; ++r) {
+          for (std::int64_t r = 0; r < rows_out; ++r) {
             double sum = 0.0;
             for (std::int64_t i = 0; i < test.k; ++i) {
               sum += weights.values[static_cast<std::size_t>((r * test.k) + i)] *
                      x[static_cast<std::size_t>((j * test.k) + i)];
             }
-            want[static_cast<std::size_t>((j * kRowsOut) + r)] = sum;
+            want[static_cast<std::size_t>((j * rows_out) + r)] = sum;
           }
         }
         const auto got = Download(product);
         ExpectNmse(got, want, QuantizedBound(test.type, *path, cc, precision), what);
         if (*path == QuantMulMatPath::kTile) tiles.push_back(got);
       }
-      // On Blackwell the FP4 opt-in takes the native W4A4 kernel, which
-      // rounds differently from the Q8_1 default.
-      if (tiles.size() == 2 && cc >= 1200) EXPECT_NE(tiles[0], tiles[1]) << type;
+      // On Blackwell the FP4 opt-in takes the native W4A4 kernel and the
+      // MXFP8 choice the E2M1 x E4M3 kernel, each rounding differently from
+      // the Q8_1 default (so neither silently fell back to it).
+      if (tiles.size() >= 2 && cc >= 1200) EXPECT_NE(tiles[0], tiles[1]) << type;
+      if (tiles.size() == 3 && cc >= 1200) {
+        EXPECT_NE(tiles[0], tiles[2]) << type;
+        EXPECT_NE(tiles[1], tiles[2]) << type;
+      }
     }
   }
+}
+
+// The MXFP8 packing's edge blocks (G6a, patch 0015's quantize_mmq_mxfp8),
+// through a whole tile product on MXFP4 weights against FP64 on GGML's own
+// dequantized weights. One activation row per case:
+//  - an all-zero row gives exactly 0 (e = 0, codes 0);
+//  - zero blocks between ordinary ones, blocks whose amax is exactly
+//    448 * 2^k and just above it (either side of the scale rule's boundary,
+//    which amax * fl(1/448) may round to either neighbour), tiny blocks (amax about 2^-100) and
+//    huge ones (about 2^60), alone and mixed within one row, all within the MXFP8 bound: each
+//    block's scale follows its own amax;
+//  - a NaN value: fmaxf drops it from its block's amax, it packs to E4M3 NaN
+//    and the MMA propagates it, so that row's every output is NaN (Q8_1
+//    packs it to an integer instead; neither is meaningful);
+//  - an Inf value: its block's exponent is capped at 253, Inf saturates to
+//    448 * 2^126 and its finite neighbours flush to 0, so that row's
+//    outputs overflow (some non-finite);
+// and neither non-finite row leaks into any other row's outputs.
+TEST_F(GgmlExtOpsTest, Mxfp8ActivationEdgeBlocksMatchTheReference) {
+  const int cc = ComputeCapability();
+  if (cc < 1200) GTEST_SKIP() << "MXFP8 activations take the Blackwell block-scaled MMA";
+  constexpr std::int64_t kInner = 2048;  // 64 blocks of 32
+  constexpr std::int64_t kRows = 256;
+  constexpr std::int64_t kBlock = 32;
+  constexpr std::int64_t kBlocks = kInner / kBlock;
+  enum Row : std::int64_t {
+    kZero,
+    kZeroBlocks,
+    kExactPower,
+    kAbovePower,
+    kTiny,
+    kHuge,
+    kMixed,
+    kNan,
+    kInf,
+    kPlainA,
+    kPlainB,
+    kPlainC,
+    kPlainD,
+    kPlainE,
+    kPlainF,
+    kPlainG,
+    kRowCount,  // 16: the tile kernel
+  };
+  const Quantized weights = Quantize(GGML_TYPE_MXFP4, kInner, kRows, 61);
+  std::vector<float> x = Normal(62, static_cast<std::size_t>(kInner * kRowCount));
+  const auto at = [&](std::int64_t row, std::int64_t i) -> float& {
+    return x[static_cast<std::size_t>((row * kInner) + i)];
+  };
+  // Scales a block's values so that its amax is exactly `amax`.
+  const auto set_amax = [&](std::int64_t row, std::int64_t block, float amax) {
+    float largest = 0.0f;
+    for (std::int64_t i = block * kBlock; i < (block + 1) * kBlock; ++i) {
+      largest = std::max(largest, std::fabs(at(row, i)));
+    }
+    for (std::int64_t i = block * kBlock; i < (block + 1) * kBlock; ++i) {
+      at(row, i) = at(row, i) / largest * amax;
+    }
+    // Pin the largest value exactly (the division may round it).
+    for (std::int64_t i = block * kBlock; i < (block + 1) * kBlock; ++i) {
+      if (std::fabs(at(row, i)) >= std::nextafter(amax, 0.0f)) {
+        at(row, i) = std::copysign(amax, at(row, i));
+      }
+    }
+  };
+  for (std::int64_t i = 0; i < kInner; ++i) at(kZero, i) = 0.0f;
+  for (std::int64_t b = 0; b < kBlocks; b += 3) {
+    for (std::int64_t i = b * kBlock; i < (b + 1) * kBlock; ++i) at(kZeroBlocks, i) = 0.0f;
+  }
+  for (std::int64_t b = 0; b < kBlocks; ++b) {
+    const int k = static_cast<int>(b % 9) - 4;
+    set_amax(kExactPower, b, std::ldexp(448.0f, k));
+    set_amax(kAbovePower, b, std::nextafter(std::ldexp(448.0f, k), INFINITY));
+    set_amax(kTiny, b, std::ldexp(1.0f, -100 + static_cast<int>(b % 5)));
+    set_amax(kHuge, b, std::ldexp(1.0f, 60 - static_cast<int>(b % 5)));
+    // Mixed: tiny, ordinary, zero and huge blocks side by side.
+    switch (b % 4) {
+      case 0:
+        set_amax(kMixed, b, std::ldexp(1.0f, -100));
+        break;
+      case 1:
+        set_amax(kMixed, b, 1.0f);
+        break;
+      case 2:
+        for (std::int64_t i = b * kBlock; i < (b + 1) * kBlock; ++i) at(kMixed, i) = 0.0f;
+        break;
+      default:
+        set_amax(kMixed, b, std::ldexp(1.0f, 40));
+        break;
+    }
+  }
+  at(kNan, 70) = std::numeric_limits<float>::quiet_NaN();
+  at(kInf, 70) = std::numeric_limits<float>::infinity();
+  ggml_tensor* w = Place(ggml_new_tensor_2d(c(), GGML_TYPE_MXFP4, kInner, kRows), weights.bytes);
+  kg::MarkRowPaddingReadable(w);
+  ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, kRowCount), x);
+  ggml_tensor* product = Place(ggml_mul_mat(c(), w, input));
+  ASSERT_TRUE(ggml_prec_set_src(product, GGML_PREC_F8, 1));
+  auto path = kg::SelectMulMatQ(launch(), product);
+  ASSERT_TRUE(path.has_value()) << path.error().detail;
+  ASSERT_EQ(*path, QuantMulMatPath::kTile);
+  Launched(kg::MulMatQ(launch(), product), "MXFP8 edge blocks");
+  const auto got = Download(product);
+  ASSERT_EQ(got.size(), static_cast<std::size_t>(kRows * kRowCount));
+  const auto output = [&](std::int64_t row) {
+    return std::vector<float>(got.begin() + (row * kRows), got.begin() + ((row + 1) * kRows));
+  };
+  for (std::int64_t row = 0; row < kRowCount; ++row) {
+    const std::string what = "MXFP8 edge row " + std::to_string(row);
+    const std::vector<float> out = output(row);
+    if (row == kZero) {
+      EXPECT_TRUE(std::ranges::all_of(out, [](float v) { return v == 0.0f; })) << what;
+      continue;
+    }
+    if (row == kNan) {
+      EXPECT_TRUE(std::ranges::all_of(out, [](float v) { return std::isnan(v); })) << what;
+      continue;
+    }
+    if (row == kInf) {
+      EXPECT_FALSE(std::ranges::all_of(out, [](float v) { return std::isfinite(v); })) << what;
+      continue;
+    }
+    std::vector<double> want(static_cast<std::size_t>(kRows));
+    for (std::int64_t r = 0; r < kRows; ++r) {
+      double sum = 0.0;
+      for (std::int64_t i = 0; i < kInner; ++i) {
+        sum += weights.values[static_cast<std::size_t>((r * kInner) + i)] *
+               static_cast<double>(at(row, i));
+      }
+      want[static_cast<std::size_t>(r)] = sum;
+    }
+    ExpectNmse(out, want, kMxfp8ActivationNmse, what);
+  }
+  EXPECT_FALSE(launch().faulted());
 }
 
 // Wide dense tile products take their stream-k tiles in column groups
@@ -1595,7 +1757,9 @@ TEST_F(GgmlExtOpsTest, ExpertProductsMatchTheReferenceAsUpstreamRoutesThem) {
   // DeepSeek V4's MoE at small scale: 16 experts of 64 rows, 6 selected per
   // token. Gate and up (IQ2_XS) read each token's one activation row
   // (broadcast over the selected experts); down (IQ3_XXS and MXFP4) reads
-  // one row per selected expert.
+  // one row per selected expert. MXFP4 also as gpt-oss's gate/up reads it:
+  // broadcast at K = 2,880, so the MXFP8 packing takes its scatter
+  // quantizer (one physical row per token, written to every selected slot).
   constexpr std::int64_t kExperts = 16;
   constexpr std::int64_t kUsed = 6;
   constexpr std::int64_t kOut = 64;
@@ -1604,21 +1768,22 @@ TEST_F(GgmlExtOpsTest, ExpertProductsMatchTheReferenceAsUpstreamRoutesThem) {
     std::int64_t k;
     bool broadcast;
   };
-  const std::array<Case, 8> cases = {{{GGML_TYPE_Q4_1, 2816, true},
+  const std::array<Case, 9> cases = {{{GGML_TYPE_Q4_1, 2816, true},
                                       {GGML_TYPE_Q5_0, 2816, true},
                                       {GGML_TYPE_Q5_1, 704, false},
                                       {GGML_TYPE_IQ2_XXS, 4096, true},
                                       {GGML_TYPE_Q2_K, 2048, false},
                                       {GGML_TYPE_IQ2_XS, 4096, true},
                                       {GGML_TYPE_IQ3_XXS, 2048, false},
-                                      {GGML_TYPE_MXFP4, 2048, false}}};
+                                      {GGML_TYPE_MXFP4, 2048, false},
+                                      {GGML_TYPE_MXFP4, 2880, true}}};
   for (const Case& test : cases) {
     const Quantized weights = Quantize(test.type, test.k, kOut * kExperts, 21);
     for (const std::int64_t tokens : {1, 3, 40}) {
       for (const ggml_prec precision : SourcePrecisions(test.type)) {
         const std::string what = std::string(ggml_type_name(test.type)) + " experts x " +
                                  std::to_string(tokens) + (test.broadcast ? " (broadcast)" : "") +
-                                 (precision == GGML_PREC_Q4 ? " (FP4 activations)" : "");
+                                 std::string(PrecisionLabel(precision));
         ggml_tensor* w =
             Place(ggml_new_tensor_3d(c(), test.type, test.k, kOut, kExperts), weights.bytes);
         kg::MarkRowPaddingReadable(w);
@@ -5037,16 +5202,19 @@ TEST_F(GgmlExtOpsTest, OperationsReadWriteAndDrawOnlyWhatTheyShould) {
     }
     const bool fp4 = type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
     // Mode 4: FP4 weights' ordinary preparation with the FP4-activation
-    // opt-in (D-130), whose packing draws other scratch.
-    for (const int mode : {0, 1, 2, 3, 4}) {
-      if (fp4 ? mode != 0 && mode != 4 : mode == 4) {
+    // opt-in (D-130), whose packing draws other scratch. Mode 5: MXFP4's
+    // with MXFP8 activations (G6a).
+    for (const int mode : {0, 1, 2, 3, 4, 5}) {
+      if (mode == 5 ? type != GGML_TYPE_MXFP4 : fp4 ? mode != 0 && mode != 4 : mode == 4) {
         continue;
       }
-      const bool paired = mode % 2 != 0;
+      const bool paired = mode % 2 != 0 && mode != 5;
       const bool compact = mode == 2 || mode == 3;
-      const ggml_prec precision = mode == 4 ? GGML_PREC_Q4 : GGML_PREC_UNDEFINED;
+      const ggml_prec precision = mode == 4   ? GGML_PREC_Q4
+                                  : mode == 5 ? GGML_PREC_F8
+                                              : GGML_PREC_UNDEFINED;
       check(std::string(compact ? "compact experts " : "ordinary experts ") + ggml_type_name(type) +
-                (paired ? " pair" : " one") + (mode == 4 ? " (FP4 activations)" : ""),
+                (paired ? " pair" : " one") + std::string(PrecisionLabel(precision)),
             {bytes_of(a.bytes),
              bytes_of(b.bytes),
              bytes_of(Normal(223, static_cast<std::size_t>(k * tokens))),

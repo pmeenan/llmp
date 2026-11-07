@@ -155,16 +155,17 @@ TEST(ModelSettings, LossyCacheChoiceRequiresMatchingFactsAndIsNotCalibrated) {
   EXPECT_FALSE(ResolveSettings(image_entry, image_facts, nullptr, false));
 }
 
-// FP4 weights' product activations default to Q8_1; FP4 (W4A4) is the
-// alias's explicit lossy opt-in, never calibrated, and not an image
-// pipeline's setting (D-130).
+// FP4 weights' product activations default to "mxfp8" (MXFP4's at MXFP8,
+// NVFP4's at Q8_1; D-130 as amended by G6a); FP4 (W4A4) is the alias's
+// explicit lossy opt-in, never calibrated, and not an image pipeline's
+// setting (D-130).
 TEST(ModelSettings, LossyFp4ActivationsAreAnExplicitOverride) {
   auto entry = Model("shared");
   auto facts = Facts("gemma2");
   facts.target_spec = llmp::base::Sha256Digest{};
   const auto baseline = ResolveSettings(entry, facts, nullptr, false);
   ASSERT_TRUE(baseline) << baseline.error();
-  EXPECT_EQ(baseline->fp4_activation_encoding.value, "q8_1");
+  EXPECT_EQ(baseline->fp4_activation_encoding.value, "mxfp8");
   EXPECT_EQ(baseline->fp4_activation_encoding.source, SettingSource::kDerived);
   entry.overrides["fp4_activation_encoding"] = std::string("fp4");
   const auto lossy = ResolveSettings(entry, facts, nullptr, false);
@@ -185,9 +186,11 @@ TEST(ModelSettings, LossyFp4ActivationsAreAnExplicitOverride) {
   EXPECT_FALSE(ResolveSettings(image_entry, image_facts, nullptr, false));
 }
 
-// What each stage packs (D-130), from the alias's resolved setting: unset,
-// only a drafter stage keeps FP4 (W4A4); an explicit "fp4" sets every stage
-// and an explicit "q8_1" none, the drafter included. Never set without FP4
+// What each stage packs (D-130 as amended by G6a), from the alias's resolved
+// setting: unset, a drafter stage keeps FP4 (W4A4) and every other stage
+// takes MXFP8 for MXFP4 weights; an explicit "fp4" sets FP4 on every stage,
+// an explicit "mxfp8" MXFP8 on every stage, and an explicit "q8_1" neither,
+// the drafter included. Never set without FP4
 // weights or FP4 tensor cores, so the plan identity stays the default's.
 // SealComponentSources takes exactly this per stage, so a target stage on
 // W4A4 by default, or the opt-in inverted, fails here.
@@ -198,15 +201,21 @@ TEST(ModelSettings, Fp4ActivationsFollowTheAliasAndOnlyTheDrafterKeepsFp4ByDefau
   facts.composed_spec = llmp::base::Sha256Digest{};
   facts.target_fp4_weights = true;
   facts.drafter_fp4_weights = true;
+  facts.target_mxfp4_weights = true;
+  facts.drafter_mxfp4_weights = true;
   const auto unset = ResolveSettings(entry, facts, nullptr, false);
   ASSERT_TRUE(unset) << unset.error();
   const auto& d = unset->fp4_activation_encoding;
-  EXPECT_EQ(d.value, "q8_1");
+  EXPECT_EQ(d.value, "mxfp8");
   EXPECT_EQ(d.source, SettingSource::kDerived);
-  EXPECT_THAT(d.basis, testing::HasSubstr("target's FP4 weights' activations at Q8_1"));
+  EXPECT_THAT(d.basis, testing::HasSubstr("target's MXFP4 weights' activations at MXFP8"));
   EXPECT_THAT(d.basis, testing::HasSubstr("drafter's at FP4 (W4A4)"));
   EXPECT_FALSE(Fp4Activations(d, /*drafter_stage=*/false, true, true));
   EXPECT_TRUE(Fp4Activations(d, /*drafter_stage=*/true, true, true));
+  EXPECT_TRUE(Mxfp8Activations(d, /*drafter_stage=*/false, true, true));
+  EXPECT_FALSE(Mxfp8Activations(d, /*drafter_stage=*/true, true, true));
+  EXPECT_FALSE(Mxfp8Activations(d, false, /*fp4_weights=*/false, true));
+  EXPECT_FALSE(Mxfp8Activations(d, false, true, /*fp4_device=*/false));
   // Without FP4 weights or FP4 tensor cores: never set (a no-op).
   EXPECT_FALSE(Fp4Activations(d, true, /*fp4_weights=*/false, true));
   EXPECT_FALSE(Fp4Activations(d, true, true, /*fp4_device=*/false));
@@ -220,6 +229,8 @@ TEST(ModelSettings, Fp4ActivationsFollowTheAliasAndOnlyTheDrafterKeepsFp4ByDefau
   EXPECT_TRUE(Fp4Activations(f, true, true, true));
   EXPECT_FALSE(Fp4Activations(f, false, false, true));
   EXPECT_FALSE(Fp4Activations(f, false, true, false));
+  EXPECT_FALSE(Mxfp8Activations(f, false, true, true));
+  EXPECT_FALSE(Mxfp8Activations(f, true, true, true));
 
   entry.overrides["fp4_activation_encoding"] = std::string("q8_1");
   const auto exact = ResolveSettings(entry, facts, nullptr, false);
@@ -230,12 +241,46 @@ TEST(ModelSettings, Fp4ActivationsFollowTheAliasAndOnlyTheDrafterKeepsFp4ByDefau
   EXPECT_THAT(q.basis, testing::HasSubstr("the drafter's included"));
   EXPECT_FALSE(Fp4Activations(q, false, true, true));
   EXPECT_FALSE(Fp4Activations(q, true, true, true));
+  EXPECT_FALSE(Mxfp8Activations(q, false, true, true));
+  EXPECT_FALSE(Mxfp8Activations(q, true, true, true));
+
+  // An explicit "mxfp8" (G6a): every stage, the drafter's included, never
+  // FP4; never set without FP4 weights or FP4 tensor cores.
+  entry.overrides["fp4_activation_encoding"] = std::string("mxfp8");
+  const auto mxfp8 = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(mxfp8) << mxfp8.error();
+  const auto& m = mxfp8->fp4_activation_encoding;
+  EXPECT_EQ(m.value, "mxfp8");
+  EXPECT_EQ(m.source, SettingSource::kOverride);
+  EXPECT_THAT(m.basis, testing::HasSubstr("the drafter's included"));
+  EXPECT_FALSE(Fp4Activations(m, false, true, true));
+  EXPECT_FALSE(Fp4Activations(m, true, true, true));
+  EXPECT_TRUE(Mxfp8Activations(m, false, true, true));
+  EXPECT_TRUE(Mxfp8Activations(m, true, true, true));
+  EXPECT_FALSE(Mxfp8Activations(m, false, /*fp4_weights=*/false, true));
+  EXPECT_FALSE(Mxfp8Activations(m, false, true, /*fp4_device=*/false));
 
   // Plain serving runs no drafter: the report names the target alone.
   entry.overrides.erase("fp4_activation_encoding");
   const auto plain = ResolveSettings(entry, facts, nullptr, /*plain=*/true);
   ASSERT_TRUE(plain) << plain.error();
   EXPECT_THAT(plain->fp4_activation_encoding.basis, testing::Not(testing::HasSubstr("drafter")));
+
+  // NVFP4 weights only: MXFP8 does not reach them (Mxfp8Activations is
+  // never set there), and the report says so, unset and explicit.
+  facts.target_mxfp4_weights = false;
+  facts.drafter_mxfp4_weights = false;
+  entry.overrides.erase("fp4_activation_encoding");
+  const auto nvfp4 = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(nvfp4) << nvfp4.error();
+  EXPECT_THAT(nvfp4->fp4_activation_encoding.basis,
+              testing::HasSubstr("the target's NVFP4 weights' activations at Q8_1"));
+  EXPECT_THAT(nvfp4->fp4_activation_encoding.basis, testing::Not(testing::HasSubstr("at MXFP8")));
+  entry.overrides["fp4_activation_encoding"] = std::string("mxfp8");
+  const auto nvfp4_mxfp8 = ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(nvfp4_mxfp8) << nvfp4_mxfp8.error();
+  EXPECT_THAT(nvfp4_mxfp8->fp4_activation_encoding.basis,
+              testing::StartsWith("explicit, no effect: no served stage holds MXFP4 weights"));
 
   // No FP4 weights anywhere: the opt-in is accepted and reported as no effect.
   facts.target_fp4_weights = false;

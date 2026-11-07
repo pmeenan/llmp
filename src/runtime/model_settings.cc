@@ -227,11 +227,28 @@ bool HoldsFp4Weights(const ja::Artifact& artifact) {
                              [&](const ja::ExpertArray& a) { return fp4(a.format); });
 }
 
+bool HoldsMxfp4Weights(const ja::Artifact& artifact) {
+  const auto mxfp4 = [](const std::optional<format::TensorFormat>& f) {
+    return f && f->encoding == format::Encoding::kMxfp4;
+  };
+  return std::ranges::any_of(artifact.resources(),
+                             [&](const ja::Resource& r) { return mxfp4(r.format); }) ||
+         std::ranges::any_of(artifact.expert_arrays(),
+                             [&](const ja::ExpertArray& a) { return mxfp4(a.format); });
+}
+
 bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
                     bool fp4_device) {
   if (!fp4_weights || !fp4_device) return false;
   if (choice.source == SettingSource::kOverride) return choice.value == "fp4";
   return drafter_stage;
+}
+
+bool Mxfp8Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
+                      bool fp4_device) {
+  if (!fp4_weights || !fp4_device) return false;
+  if (choice.source == SettingSource::kOverride) return choice.value == "mxfp8";
+  return !drafter_stage;
 }
 
 bool SupportsSpeculativeDrafting(const ModelSettings& settings) {
@@ -430,6 +447,8 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
     facts.context_ceiling = model.stages.front().context;
     facts.target_fp4_weights = HoldsFp4Weights(target);
     facts.drafter_fp4_weights = drafter != nullptr && HoldsFp4Weights(*drafter);
+    facts.target_mxfp4_weights = HoldsMxfp4Weights(target);
+    facts.drafter_mxfp4_weights = drafter != nullptr && HoldsMxfp4Weights(*drafter);
     facts.has_moe = std::ranges::any_of(model.stages.front().layers, [](const spec::Layer& layer) {
       return std::ranges::any_of(layer.components,
                                  [](const spec::ComponentRef& c) { return c.kind == "ffn.moe"; });
@@ -668,7 +687,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const auto fp4_choice = entry.Text("fp4_activation_encoding");
   if (facts.composition && fp4_choice)
     return Error("FP4 activation encoding is not a composition setting");
-  if (fp4_choice && *fp4_choice != "q8_1" && *fp4_choice != "fp4")
+  if (fp4_choice && *fp4_choice != "q8_1" && *fp4_choice != "fp4" && *fp4_choice != "mxfp8")
     return Error("unknown FP4 activation encoding");
   const Calibration none;
   const Calibration& cal = calibration != nullptr ? *calibration : none;
@@ -784,10 +803,10 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   }
   const bool speculative = s.speculation.value;
 
-  // FP4 weights' product activations (D-130): the value is the alias's
-  // choice; the reason says what each served stage actually packs.
+  // FP4 weights' product activations (D-130 as amended by G6a): the value
+  // is the alias's choice; the reason says what each served stage packs.
   {
-    const std::string fp4(fp4_choice.value_or("q8_1"));
+    const std::string fp4(fp4_choice.value_or("mxfp8"));
     const bool drafter_fp4 = speculative && facts.drafter_fp4_weights;
     std::string reason;
     if (!facts.target_fp4_weights && !drafter_fp4) {
@@ -797,12 +816,25 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
       reason =
           "explicit lossy FP4 activations (W4A4) override for every stage, on FP4 tensor cores "
           "(Q8_1 elsewhere); never calibrated";
+    } else if (fp4_choice && fp4 == "mxfp8") {
+      const bool any_mxfp4 =
+          facts.target_mxfp4_weights || (speculative && facts.drafter_mxfp4_weights);
+      reason = any_mxfp4
+                   ? "explicit: MXFP4 weights' activations at MXFP8 (block-scaled MMA) for every "
+                     "stage, the drafter's included, on FP4 tensor cores (NVFP4 weights and other "
+                     "devices at Q8_1)"
+                   : "explicit, no effect: no served stage holds MXFP4 weights; NVFP4 weights' "
+                     "activations at Q8_1";
     } else if (fp4_choice) {
       reason = drafter_fp4 ? "explicit: Q8_1 activations for every stage, the drafter's included"
                            : "explicit: FP4 weights' activations at Q8_1";
     } else {
-      reason = facts.target_fp4_weights ? "the target's FP4 weights' activations at Q8_1 (D-130)"
-                                        : "the target holds no FP4 weights";
+      reason = !facts.target_fp4_weights ? "the target holds no FP4 weights"
+               : facts.target_mxfp4_weights
+                   ? "the target's MXFP4 weights' activations at MXFP8 (block-scaled MMA) and "
+                     "any NVFP4 weights' at Q8_1, on FP4 tensor cores (D-130, G6a)"
+                   : "the target's NVFP4 weights' activations at Q8_1 (D-130; MXFP8 reaches "
+                     "MXFP4 weights only)";
       if (drafter_fp4)
         reason +=
             "; the drafter's at FP4 (W4A4) on FP4 tensor cores, its default (D-130; set \"q8_1\" "

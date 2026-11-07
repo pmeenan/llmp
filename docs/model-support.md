@@ -128,10 +128,10 @@ archived GGUF with such tensors changes behaviour
 
 | Checkpoint | FP4 tensors | Status |
 | --- | --- | --- |
-| gpt-oss-120b GGUF MXFP4 (`ggml-org/gpt-oss-120b-GGUF@238abdd2`) | MXFP4 experts | re-gated: passes its own-weights truth gate with Q8_1 (0.207 ≤ 0.250; FP4 0.388 fails) |
-| DeepSeek V4 Flash 0731 UD-Q2_K_XL (`unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93`), with DSpark | `blk.26` and `blk.42` `ffn_down_exps` (MXFP4); DSpark's MXFP4 tensors (drafter: FP4 kept by default) | re-gated: the scored passage improves with Q8_1 (2.78754 against 2.78936 nats), FixedPrompt passes against llama.cpp, pins re-recorded (G2c); prefill within 0.2%, C4 speculative decode +5.1% |
-| gemma-4-26B-A4B-it MXFP4_MOE (`unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48`) | 29 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
-| gpt-oss-20b MXFP4 (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`) | 72 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
+| gpt-oss-120b GGUF MXFP4 (`ggml-org/gpt-oss-120b-GGUF@238abdd2`) | MXFP4 experts | re-gated: passes its own-weights truth gate with Q8_1 (0.207 ≤ 0.250; FP4 0.388 fails); since G6a MXFP4 weights take MXFP8 activations by default, which pass it too (0.2096) at +3.1% prefill ([G6a](experiments/m35-g6a-mxfp8-mma/README.md)) |
+| DeepSeek V4 Flash 0731 UD-Q2_K_XL (`unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93`), with DSpark | `blk.26` and `blk.42` `ffn_down_exps` (MXFP4); DSpark's MXFP4 tensors (drafter: FP4 kept by default) | re-gated: the scored passage improves with Q8_1 (2.78754 against 2.78936 nats), FixedPrompt passes against llama.cpp, pins re-recorded (G2c); prefill within 0.2%, C4 speculative decode +5.1%. G6a (target MXFP8 by default): passage 2.78305 nats; FixedPrompt now anchors on llama.cpp's Q8_1-activation (`GGML_CUDA_MMQ_PREC=q8`) rows, which both arms pass (MXFP8's worst watched logit 1.946 against the 2.0 bound, a narrow margin); pins re-recorded |
+| gemma-4-26B-A4B-it MXFP4_MOE (`unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48`) | 29 MXFP4 tensors | behaviour changed, not re-gated (not approved); changed again by G6a's MXFP8 default, still not re-gated: no staged checkpoint or reference ([G6a](experiments/m35-g6a-mxfp8-mma/README.md#not-re-gated-the-other-mxfp4-checkpoints)) |
+| gpt-oss-20b MXFP4 (`ggml-org/gpt-oss-20b-GGUF@ef9b12f2`) | 72 MXFP4 tensors | behaviour changed, not re-gated (not approved); changed again by G6a's MXFP8 default, still not re-gated: no staged checkpoint or reference ([G6a](experiments/m35-g6a-mxfp8-mma/README.md#not-re-gated-the-other-mxfp4-checkpoints)) |
 | DeepSeek V4 Flash (pre-0731) UD-Q2_K_XL (`unsloth/DeepSeek-V4-Flash-GGUF@e3aa0d6a`) | 2 MXFP4 tensors | behaviour changed, not re-gated (not approved) |
 
 Mistral-Small-4-119B MXFP4_MOE is archived but import-only, so no served
@@ -682,9 +682,12 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
 
 - **FP4 activations (D-130, slice G2c):** `blk.26` and `blk.42`
   `ffn_down_exps` are MXFP4. Since G2 their MMQ products (prefill, and
-  DSpark verify steps of 9 rows or more) take Q8_1 activations by default;
+  DSpark verify steps of 9 rows or more) took Q8_1 activations by default,
+  and since G6a take MXFP8 (passage 2.78305 nats; FixedPrompt re-anchored
+  on llama.cpp's Q8_1-activation rows; [G6a](experiments/m35-g6a-mxfp8-mma/README.md#5-deepseek-v4-flash-0731-g2cs-method));
   DSpark's own MXFP4 tensors keep FP4 unless the alias sets
-  `fp4_activation_encoding = "q8_1"`. Re-gated on quality: the scored
+  `fp4_activation_encoding = "q8_1"` or `"mxfp8"`. The G2c figures below are
+  Q8_1's. Re-gated on quality: the scored
   passage improves from 2.78936 (FP4) to 2.78754 nats over 966 targets,
   FixedPrompt passes against llama.cpp, and the `dsv4_target` and
   `dsv4_dspark` pins were re-recorded (`dsv4_iq2xxs` holds no FP4 and did

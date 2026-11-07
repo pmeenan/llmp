@@ -2570,3 +2570,45 @@ Three small backlog items, one slice (worktree `m35/t234`).
   request, with the budget restored, is served. Before the fix, a variant of
   the test with the budget equal to the occupancy ended in `the completion
   failed; the runtime is stopping` (job `t234-t4c`, spark-b).
+
+## G6a: MXFP8 activations for MXFP4 weights' tile products (2026-11-06)
+
+[Report](experiments/m35-g6a-mxfp8-mma/README.md).
+
+- **Probe** ([probe.cu](experiments/m35-g6a-mxfp8-mma/probe.cu), job
+  `g6a-probe4`, spark-b). `kind::mxf8f6f4.block_scale` E2M1 × E4M3 on
+  sm_121a, with the chosen layout (E2M1 in bits [5:2], GGML's FP4 scale
+  thread map), agrees with FP64 to F32 accumulation rounding (worst
+  1.5e-7 of Σ|products|) on 64 random tiles of two K blocks per case,
+  across tiny, huge, mixed, extreme (UE8M0 bytes 0, 1, 253, 254) and zero
+  blocks, and exactly on the extreme, zero and F32-subnormal cases; the
+  other layouts err by 2.6 to 3×10⁴. It runs at 226 TFLOP/s, 0.96 of
+  INT8's 236 and half of W4A4's 452.
+- **Product** (GGML patch 0015, `GGML_PREC_F8`). The FP64 product tests
+  pass at NMSE 6.9–7.1e-4 against the format's expected bound of 2⁻⁸
+  (`g6a-gpu1`). After the review they also cover gpt-oss's K = 2,880 over
+  320 rows (the K tail and the fallback loader), the broadcast scatter
+  quantizer at K = 2,880, and edge blocks (zero, 448·2^k, tiny, huge,
+  mixed, NaN, Inf) (`g6a-gpu2`, 6/6).
+- **A/B** (`g6a-ab1`, pre-registered). Against Q8_1: 0.976 / 0.982 at
+  4,096 rows; FP4 0.70.
+- **gpt-oss-120b.**
+  - Quality (`g6a-quality2`): truth 0.2096, pass (Q8_1 0.2069, FP4 0.3881
+    FAIL); llama.cpp depth 0.481, pass.
+  - Speed (`g6a-speed1`): prefill +3.1% at 8K and 32K against Q8_1, and
+    −17.1% / −15.8% against FP4.
+- **Adopted** as MXFP4's default by the pre-registered rule (D-130
+  amended). G6 stays open.
+- **DSv4 0731** (`g6a-dsv4q1`). Passage 2.78305 against 2.78754 nats.
+- **FixedPrompt** failed one logit against the FP4-activation reference
+  (2.356 > 2.0). It was re-anchored on llama.cpp's q8 arm, an accepted
+  re-registration (orchestrator, 2026-11-06; `g6a-ref-q8`), and both arms
+  pass (`g6a-fixed1`, `g6a-models3`): worst watched |d| 1.158 for Q8_1 and
+  1.946 for MXFP8 against the 2.0 bound, a narrow margin.
+- **Pins.** `dsv4_target` and `dsv4_dspark` were re-recorded
+  (`g6a-repin2`).
+- **Gap profile** (`g6a-prof1`, reproduced by the committed profile.sh in
+  `g6a-gpu2`). The tile kernel, not the quantization; ncu counters were
+  refused (`ERR_NVGPUCTRPERM`).
+- **Not re-gated.** gpt-oss-20b and gemma-4-26B MXFP4_MOE: neither Spark
+  holds the checkpoint or a reference for it.

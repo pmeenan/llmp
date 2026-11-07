@@ -1,21 +1,21 @@
 {
  "digests": {
-  "accepted.0": "0",
-  "accepted.1": "2",
-  "drafted.0": "21",
-  "drafted.1": "15",
-  "heads.0": "c0b0e34ec6637a99df558e276a6d957b3aad070d806ffac1c5135ec20c079dbc",
-  "heads.1": "6cdbe208d785f01210cfa2646d3b88a65e6b181ea52de799da1c1e694c3c87e4",
-  "history.0": "087e0fd8d00ec9d01f5232bcf873e44459544b9d665f4938e60e55772a6c7fb7",
-  "history.1": "cce2e73bb7622809ff51440d76273b3503d170975d7df410bedfca3b9a045650",
-  "logits.0": "ed572c5ae93f13ecf8a5bcdbdde5f4a985a6b1832db806069a7dd6e6b3375bab",
-  "logits.1": "2114c6c9b6e1c11529eb0151e8d38c0789c887a23b6844585b96498a1f344f83",
-  "state.0": "493adcd5a013232d2aad5801210fe667c12c329541b54c775fac992ef022af23:2567:36",
-  "state.1": "493adcd5a013232d2aad5801210fe667c12c329541b54c775fac992ef022af23:2567:36",
-  "state.2": "6712ffcf9c3dc6cd1f7ff439aaacee9480528888af0b610bc439059ec5d7a63d:2575:36",
-  "tokens.0": "223,22,16,23,223,5528,201,5",
-  "tokens.1": "223,20,16,20,223,5528,201,5"
+  "accepted.0": "1",
+  "accepted.1": "5",
+  "drafted.0": "18",
+  "drafted.1": "6",
+  "heads.0": "e9bb85176d0891bd46517ca7941ec1ea670f91e7b86fa9878a0c61e60c0fb824",
+  "heads.1": "771ef04651ba534590f0b2d085e7f54387cb76ecf1ac38b7f4894d108590641d",
+  "history.0": "b2fd63b0c70b27a35dafc43dfa4bab4374a7db9cd5d3a49d378cf45f5498af45",
+  "history.1": "4b0eee0ad3a0331985298588b173e272096335d899e01457cd60167274c8c9b0",
+  "logits.0": "efb02e36d333c85769ab18367fd4b14502cf4e742035eed140113caf0e565c47",
+  "logits.1": "f186b9b1d9a09f379d9c6fceb83950c336df229702721bcb6ea8c431895890d5",
+  "state.0": "e9ab048bca28a28529013036493cb07622926279797d472e1612b4e8c4a6d8b1:2567:36",
+  "state.1": "e9ab048bca28a28529013036493cb07622926279797d472e1612b4e8c4a6d8b1:2567:36",
+  "state.2": "7fd31c35b90809d469bb064492a3f38f5c92bf1b194c0adc1d089e7e41d3ef60:2575:36",
+  "tokens.0": "223,22,16,23,16,22,16,22",
+  "tokens.1": "16,22,16,22,16,22,16,22"
  },
  "family": "dsv4_dspark",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G2c tree on main f7e3f5d4, runtime 1b07e5a9; job g2c-repin). The bits moved because FP4 weights' MMQ products default to Q8_1 activations (D-130, slice G2): DeepSeek V4's blk.26 and blk.42 ffn_down_exps are MXFP4, so prefill and verify steps of 9 rows or more pack them to Q8_1 instead of FP4; the DSpark drafter keeps FP4 by default. Quality: the scored passage improves, 2.78754 nats against 2.78936 with FP4 activations (966 targets, speed_gate quality, job g2c-measure2; prereg-g2c-dsv4.json), and Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (jobs g2c-dsv4 and g2c-final; docs/experiments/m35-g2-activation-precision/README.md)."
+ "provenance": "Re-recorded 2026-11-06 on spark-b (GB10, spark-native build of the G6a tree on main 5203c8df; job g6a-repin2). The bits moved because MXFP4 weights MMQ products default to MXFP8 activations on the E2M1 x E4M3 block-scaled MMA (D-130 as amended, slice G6a): DeepSeek V4 blk.26 and blk.42 ffn_down_exps are MXFP4. Re-pin rule (G2c): scored passage 2.78305 against 2.78754 nats (g6a-dsv4q1) and FixedPrompt passes against llama.cpp q8 rows (g6a-fixed1)."
 }

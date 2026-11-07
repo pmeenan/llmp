@@ -234,6 +234,16 @@ if(LLMP_CUDA)
   target_link_options(llmp_mmq_width_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  # G6a: MXFP4 weights' tile products under Q8_1, FP4 and MXFP8 activations
+  # at gpt-oss-120b's and DeepSeek V4's expert shapes
+  # (docs/experiments/m35-g6a-mxfp8-mma/).
+  add_executable(llmp_fp4_activation_bench fp4_activation_bench.cc)
+  target_include_directories(llmp_fp4_activation_bench SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_fp4_activation_bench PRIVATE llmp_ggml_kernels llmp_warnings)
+  target_link_options(llmp_fp4_activation_bench PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   # BP-F1: GGML kernels with their operands in cudaMalloc, host VMM or device VMM
   # memory, one timing block per process (docs/experiments/backend-proof-p1/).
   # Finds the SDK's cuBLAS in build/<preset>/cublas, as the GPU tests do.

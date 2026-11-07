@@ -1580,3 +1580,29 @@ at any width. Qwen3.8-27B and Muse prefill at chunk 4,096 runs 8.7% and
 Splitting a wide step into 1,024-row launches recovers slightly less. The
 rule was measured only on a GB10
 ([report](experiments/m35-k1-mmq-width/README.md)).
+
+### MXFP8 activations into the E2M1 × E4M3 block-scaled MMA — 2026-11-06 (G6a)
+
+GGML patch 0015's `GGML_PREC_F8`: MXFP4 weights' MMQ tile products pack
+their activations to MXFP8 (E4M3, E8M0 per 32) for
+`mma.sync.kind::mxf8f6f4.block_scale` E2M1 × E4M3. The MMA applies both
+scales, so there is no INT8 widening and no per-32-value scale epilogue.
+Adopted as MXFP4's default (D-130 amended).
+
+- **MMA rate.** The atom runs at about the INT8 rate on a GB10: 226
+  against 236 TFLOP/s, with W4A4's MXF4 at 452 (the committed probe).
+- **Product time.** Against Q8_1 MMQ: 0.85 at 512 rows and 0.97–0.98 at
+  4,096 (gpt-oss experts, DSv4 down, dense 0.90). FP4 is 0.70.
+- **Model.** gpt-oss-120b GGUF prefill is +3.1% at 8K/32K, still
+  −17%/−16% against FP4. Quality against the truth is within the
+  registered 0.05 noise of Q8_1's (0.2096 against 0.2069, slightly worse).
+- **Remaining gap.** The nsys trace (gate/up, 4,096 rows) puts the
+  quantization at 0.51 against 0.39 ms and the tile kernel at 10.4 against
+  7.2 ms. So the gap is the kernel's main loop: 256 values per load round
+  against FP4's 512, twice the activation bytes and half the MMA rate, at
+  246–255 registers (occupancy 1). Removing the scale epilogue bought 3%.
+  The next lead is fewer load rounds per K: packed FP4 weights in shared
+  memory unpacked after `ldmatrix`, K 512 per round, or cp.async double
+  buffering.
+- **NVFP4.** No atom takes E4M3 scales per 16 with 8-bit activations.
+- [Report](experiments/m35-g6a-mxfp8-mma/README.md).

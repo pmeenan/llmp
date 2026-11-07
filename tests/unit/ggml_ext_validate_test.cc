@@ -319,6 +319,13 @@ TEST_F(GgmlExtValidateTest, SourcePrecisionRequestsAreRefusedBeforeQuantizedPlan
         ASSERT_TRUE(ggml_prec_set_src(node, precision, 1));
         Accepted(check());
       }
+      // MXFP8 activations (patch 0015) are packed for MXFP4 weights only.
+      ASSERT_TRUE(ggml_prec_set_src(node, GGML_PREC_F8, 1));
+      if (type == GGML_TYPE_MXFP4) {
+        Accepted(check());
+      } else {
+        Refused(check());
+      }
       for (const auto precision : {GGML_PREC_F32, GGML_PREC_BF16, GGML_PREC_F16}) {
         ASSERT_TRUE(ggml_prec_set_src(node, precision, 1));
         Refused(check());

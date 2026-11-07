@@ -2237,8 +2237,20 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `vector_rows`/`max_decode_rows` applied to FP4 weights; gpt-oss's
         production prefill chunk of 4,096 (picked under FP4); and K1's
         column-group threshold, never measured for MXFP4/NVFP4.
-        - [ ] **G6a Try MXFP8 activations into mixed FP8 × FP4 block-scaled
-          MMA** (candidate for G6;
+        - [x] **G6a Try MXFP8 activations into mixed FP8 × FP4 block-scaled
+          MMA** (2026-11-06; adopted as MXFP4 weights' default, D-130
+          amended; [report](experiments/m35-g6a-mxfp8-mma/README.md)): GGML
+          patch 0015's `GGML_PREC_F8`. The atom runs at about the INT8
+          rate on sm_121 (226 TFLOP/s against INT8's 236 and W4A4's 452).
+          gpt-oss passes the truth gate (0.2096 against Q8_1's 0.2069; bound 0.250) and the
+          llama.cpp depth gate, and prefill is +3.1% at 8K/32K, still
+          −17.1%/−15.8% against FP4, so G6 stays open. The remaining gap is
+          the tile kernel's main loop (load rounds per K and the MMA rate),
+          not the quantization or the scale handling. DeepSeek V4's passage
+          is 2.78305 nats against 2.78754; NVFP4 has no matching atom
+          (recorded). gpt-oss-20b and gemma-4-26B MXFP4_MOE were not
+          re-gated: neither Spark holds the checkpoint or a reference.
+          Original task (candidate for G6;
           [Hyperkernel assessment](hyperkernel-assessment.md#1-mxfp8-activations-into-native-mixed-fp8--fp4-mma-for-fp4-weight-products-g6)).
           Quantize FP4-weight products' activations to MXFP8 (E4M3, UE8M0
           per 32) and feed `sm_120`'s `mma.sync.kind::mxf8f6f4.block_scale`

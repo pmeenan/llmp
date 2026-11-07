@@ -1,0 +1,93 @@
+{
+ "format": "llmp-f12-forced-rows/1",
+ "reference": "llama.cpp v0.6.0 (d8123504), image ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db, GGML_CUDA_DISABLE_FUSION=1, GGML_CUDA_MMQ_PREC=q8",
+ "checkpoint": "unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93 UD-Q2_K_XL",
+ "prompt": "Tokens(0, 1285) of tests/unit/dsv4_engine_serving_gpu_test.cc",
+ "forced": [
+  563,
+  42,
+  509,
+  818,
+  5279,
+  529,
+  7001,
+  42
+ ],
+ "host": "spark-b (GB10), 2026-11-06, job g6a-ref-q8, one run",
+ "rows": {
+  "unfused-q8": [
+   {
+    "row": 0,
+    "argmax": 563,
+    "top": 30.700739,
+    "watch": {
+     "563": 30.700739,
+     "42": 20.135395
+    }
+   },
+   {
+    "row": 1,
+    "argmax": 42,
+    "top": 38.952515,
+    "watch": {
+     "42": 38.952515,
+     "62684": 23.136267
+    }
+   },
+   {
+    "row": 2,
+    "argmax": 509,
+    "top": 20.143085,
+    "watch": {
+     "509": 20.143085,
+     "818": 19.658226
+    }
+   },
+   {
+    "row": 3,
+    "argmax": 818,
+    "top": 24.000103,
+    "watch": {
+     "818": 24.000103,
+     "5279": 21.422796
+    }
+   },
+   {
+    "row": 4,
+    "argmax": 5279,
+    "top": 27.878128,
+    "watch": {
+     "5279": 27.878128,
+     "529": 26.679197
+    }
+   },
+   {
+    "row": 5,
+    "argmax": 529,
+    "top": 27.490213,
+    "watch": {
+     "529": 27.490213,
+     "7001": 19.214497
+    }
+   },
+   {
+    "row": 6,
+    "argmax": 7001,
+    "top": 26.903219,
+    "watch": {
+     "7001": 26.903219,
+     "17960": 19.815958
+    }
+   },
+   {
+    "row": 7,
+    "argmax": 42,
+    "top": 26.600937,
+    "watch": {
+     "42": 26.600937,
+     "563": 23.58699
+    }
+   }
+  ]
+ }
+}

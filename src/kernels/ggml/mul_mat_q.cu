@@ -174,11 +174,17 @@ std::expected<void, KernelFailure> CheckNode(const ggml_tensor* node) {
 }
 
 // The activations' packing for this product, as the patched
-// ggml_cuda_mmq_get_prec_src1 resolves it under GGML_LLMP (patch 0001):
-// FP4 (W4A4) only on an explicit Q4 request for FP4 weights on Blackwell,
-// a lossy per-alias mode (D-130); otherwise Q8_1.
+// ggml_cuda_mmq_get_prec_src1 resolves it under GGML_LLMP (patches 0001 and
+// 0015): FP4 (W4A4) only on an explicit Q4 request for FP4 weights on
+// Blackwell, a lossy per-alias mode (D-130); MXFP8 (E2M1 x E4M3
+// block-scaled MMA) only on an explicit F8 request for MXFP4 weights on
+// Blackwell; otherwise Q8_1.
 ggml_prec PackingPrecision(const ggml_tensor* node, int cc) {
   const ggml_type type = node->src[0]->type;
+  if (node->op_params[3] == GGML_PREC_F8 && blackwell_mma_available(cc) &&
+      type == GGML_TYPE_MXFP4) {
+    return GGML_PREC_F8;
+  }
   return node->op_params[3] == GGML_PREC_Q4 && blackwell_mma_available(cc) &&
                  (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4)
              ? GGML_PREC_Q4

@@ -388,6 +388,8 @@ std::expected<void, std::string> ValidateImageMapping(const ImageMapping& m) {
   // Canonical policy text opens with max_decode_rows (planner::ParsePolicy).
   if (rule->text.find("\nproduct fp4_activations\n") != std::string_view::npos)
     return Refused("a serving rule enabling the lossy FP4 activations (D-130)");
+  if (rule->text.find("\nproduct mxfp8_activations\n") != std::string_view::npos)
+    return Refused("a serving rule enabling MXFP8 activations (G6a)");
   return {};
 }
 

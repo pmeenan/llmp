@@ -101,7 +101,9 @@ absolute difference over the 16 watched logits:
 The current engine stays within the reference's own fused-to-unfused spread
 of the unfused reference.
 
-The test now anchors on the unfused reference. It keeps the M3 bounds: 2.0 at
+The test now anchors on the unfused reference. (G6a, 2026-11-06: since then
+on the unfused reference's Q8_1-activation arm, `run_forced.sh
+unfused-q8`; [rows](../m35-g6a-mxfp8-mma/reference-rows-q8.json).) It keeps the M3 bounds: 2.0 at
 each watched logit and the 0.5 near-tie rule for a changed argmax. The M3
 runner itself lies within 0.42 of the new anchor.
 

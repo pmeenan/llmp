@@ -1,0 +1,25 @@
+{
+  "format": "llmp-g6a-model-prereg/1",
+  "name": "G6a step 4: gpt-oss-120b MXFP4 GGUF under q8_1 (default), mxfp8 (E4M3 x E2M1 block-scaled MMA) and fp4 (W4A4 opt-in) activations",
+  "written": "2026-11-06, after the product A/B (job g6a-ab1, prereg-product.json a05aba2c..., rule met: mxfp8 vs q8_1 at M 4096 0.976 gate_up, 0.982 down) and before any model run of the mxfp8 arm. Disclosed beforehand: on random N(0,1) activations the product tests measured NMSE against FP64 of 2.9e-5 (q8_1), 6.9e-4 to 7.1e-4 (mxfp8) and 1.36e-2 to 1.37e-2 (fp4) (job g6a-gpu1).",
+  "binary": "one llmp-runtime built from the G6a worktree (main f7a7b37d plus G6a); every arm from it; the job prints its sha256 first. Arm mxfp8 = F1_EXTRA_TOML 'fp4_activation_encoding = \"mxfp8\"', fp4 = '... = \"fp4\"', q8_1 = unset",
+  "inputs": {
+    "artifact": "46ce308d643a3e368ca26bdbf2d247c46298f794d901f63330d36879eb85eb7c (gpt-oss-120b-MXFP4.gguf, ggml-org@238abdd2), store ~/.local/share/llmp/m35-f4/store on spark-b",
+    "truth": "tools/reference/gpt_oss_forward.py --gguf exact forward, depth phase, fp32 variant: depth-ggufw-fp32.jsonl sha256 7f2595ab... (copied from spark to spark-b ~/.local/share/llmp/m35-g6a/ref, hash checked)",
+    "truth_bounds": "docs/experiments/m35-gpt-oss-120b/bounds-forward-ggufw-depth.json sha256 e4ff683b... (mean |dNLL| <= 0.250, hard <= 1,068, |PPL| <= 14.0841%), unchanged",
+    "llamacpp_gate": "docs/experiments/m35-gpt-oss-120b/bounds-depth.json sha256 39d88bce... (mean <= 0.563) against F4's llama.cpp v0.6.0 512-row dump reference-depth.jsonl sha256 9a8edd82...",
+    "prompts": "F4's prompts-depth.json sha256 1b465c07... (9,216 IDs, 9,215 targets); speed IDs ids2/ids.i32 sha256 9727bb91..."
+  },
+  "runs": {
+    "quality": "per arm one native depth dump at prefill chunk 4,096 (qgate.sh native, slots 1, context 10,240), scored by tools/reference/logits.py compare against the truth (truth bounds) and against the llama.cpp dump (llama.cpp gate bounds)",
+    "speed": "per arm job.sh native ... speed --depths 8192,32768 --repeats 3 (slots 1, context 40,960, chunk 4,096): prefill and decode tok/s; the arm's value is the median of its valid repeats; a repeat is invalid if its decode rate is negative or its prefill is below 60% of the arm's other repeats at that depth (G2b's cold first repeat), and is reported",
+    "order": "quality job: q8_1, mxfp8, fp4; speed job: q8_1, mxfp8, fp4, then mxfp8, q8_1 again only if the first pass's mxfp8 vs q8_1 prefill difference is under 2% at either depth (the second pass's medians are then pooled with the first's repeats)"
+  },
+  "adoption": {
+    "default": "mxfp8 becomes the default for MXFP4 weights (D-130 amended) only if (a) it passes the truth gate and the llama.cpp depth gate at chunk 4,096, (b) its truth mean |dNLL| is at most q8_1's (same run) + 0.05 (G1's measured chunk-to-chunk noise of the score), and (c) its prefill median beats q8_1's by at least 1.0% at both 8K and 32K",
+    "per_alias": "otherwise, if (c) holds and mxfp8 scores better than fp4 on the truth (mean |dNLL| lower by more than 0.05), mxfp8 stays the per-alias fp4_activation_encoding value \"mxfp8\"",
+    "reject": "otherwise the value is removed and the rejection recorded in docs/optimization-inventory.md with these numbers",
+    "dsv4": "DeepSeek V4 Flash 0731 (two MXFP4 expert-down layers) is then measured by G2c's method (speed_gate.py quality fixed passage, mean NLL; C1 prefill) with arms default and mxfp8; it informs generality and reports; it does not change the decision above unless mxfp8's NLL is worse than the default's by more than 0.01 nats, which is reported as a failure of the default claim"
+  },
+  "fixed_after": "This file is not edited after the governing jobs start; each prints its sha256 first."
+}

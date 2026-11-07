@@ -39,7 +39,7 @@ one Spark and on two.
 
 ---
 
-## D-130: FP4 weights' products take Q8_1 activations by default; FP4 activations are a per-alias opt-in (2026-11-06, status: the Q8_1 default accepted by the owner 2026-11-06; the drafter clause accepted by the owner 2026-11-06 ("Keep drafter FP4"); slice G2; applies AGENTS.md rule 11)
+## D-130: FP4 weights' products take 8-bit activations by default (MXFP8 for MXFP4 weights, Q8_1 for NVFP4); FP4 activations are a per-alias opt-in (2026-11-06, status: the Q8_1 default accepted by the owner 2026-11-06; MXFP8 for MXFP4 weights accepted under the owner's G6 direction, 2026-11-06 ("Turn it on and follow up to regain speed"), slice G6a; the drafter clause accepted by the owner 2026-11-06 ("Keep drafter FP4"); slice G2; applies AGENTS.md rule 11)
 
 **Decision.** Products of FP4 weights (MXFP4 and NVFP4 in GGML block
 layouts) that GGML's tile kernel runs pack their activations to Q8_1, as
@@ -54,6 +54,22 @@ FP4 only on that explicit request. An undefined request keeps Q8_1. The
 choice is set only where it acts (a stage with FP4 weights on a device with
 FP4 tensor cores), so elsewhere it is a no-op that leaves plan identity
 alone, and the settings report says so.
+
+**Amendment (G6a, 2026-11-06; adopted by the slice's pre-registered rule
+under the owner's G6 direction, "Turn it on and follow up to regain
+speed"; reviewed).** Products of MXFP4 weights pack their
+activations to MXFP8 (E4M3, one E8M0 scale per 32) for sm_120/121's
+E2M1 × E4M3 block-scaled MMA by default, in place of Q8_1. The lowering
+puts an explicit `GGML_PREC_F8` request on them when the plan's
+`product mxfp8_activations` is set; the runtime's settings set it on
+target stages with MXFP4 weights while the key is unset (value `"mxfp8"`),
+and no mapping may. NVFP4 weights keep Q8_1: the atom takes no E4M3 scales
+per 16. `"q8_1"` restores Q8_1 for every stage, and the drafter clause
+below is unchanged. Basis: on gpt-oss-120b GGUF at chunk 4,096 MXFP8
+scores 0.2096 against the own-weights truth (Q8_1 0.2069, bound 0.250)
+and passes the llama.cpp depth gate (0.481), with +3.1% prefill at 8K and
+32K. DeepSeek V4 0731's passage improves (2.78305 against 2.78754 nats)
+([report](experiments/m35-g6a-mxfp8-mma/README.md)).
 
 **Drafter clause (proposed by the orchestrator; accepted by the owner
 2026-11-06: "Keep drafter FP4").** While the alias

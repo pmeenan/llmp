@@ -764,10 +764,14 @@ TEST(MappingTest, InvalidMappingsAreRefused) {
   // The lossy FP4 activations are the alias's opt-in alone (D-130): a
   // mapping's policy enabling them is refused, in the canonical text
   // planner::ToText writes (planner_test's ProductChoices pins it), also
-  // past other choices; a disabled default-on choice is not.
+  // past other choices; a disabled default-on choice is not. MXFP8
+  // activations (G6a) are likewise the alias's choice.
   for (const std::string_view policy :
        {std::string_view("max_decode_rows 16\nproduct fp4_activations\n"),
         std::string_view("max_decode_rows 16\nproduct d2r_experts\nproduct fp4_activations\n"
+                         "no_product pair_glu\n"),
+        std::string_view("max_decode_rows 16\nproduct mxfp8_activations\n"),
+        std::string_view("max_decode_rows 16\nproduct d2r_experts\nproduct mxfp8_activations\n"
                          "no_product pair_glu\n")}) {
     Mapping m = good;
     const std::array rules{PolicyRule{.text = policy}};

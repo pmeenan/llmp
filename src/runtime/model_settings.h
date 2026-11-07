@@ -168,11 +168,17 @@ struct ArtifactFacts {
   // NVFP4) weights (HoldsFp4Weights): fp4_activation_encoding's reach.
   bool target_fp4_weights = false;
   bool drafter_fp4_weights = false;
+  // Whether they hold MXFP4 weights (HoldsMxfp4Weights), MXFP8's reach
+  // (G6a): NVFP4-only stages keep Q8_1 under it, and the report says so.
+  bool target_mxfp4_weights = false;
+  bool drafter_mxfp4_weights = false;
 };
 
 // Whether an artifact holds FP4 (MXFP4 or NVFP4) weights, by its tensors'
 // stored encodings.
 bool HoldsFp4Weights(const artifact::Artifact& artifact);
+// Whether it holds MXFP4 weights (Mxfp8Activations' reach).
+bool HoldsMxfp4Weights(const artifact::Artifact& artifact);
 
 struct ModelSettings;
 
@@ -292,12 +298,16 @@ struct ModelSettings {
   // Every LLM.
   Setting<std::string> kv_cache_encoding{"f16", SettingSource::kDerived,
                                          "dense-attention state default"};
-  // FP4 weights' tile products: Q8_1 activations, or the lossy FP4 (W4A4)
-  // opt-in (planner::ProductPolicy::fp4_activations, D-130).
-  // The value is the alias's choice ("q8_1" when unset); Fp4Activations
-  // says what each stage takes.
-  Setting<std::string> fp4_activation_encoding{"q8_1", SettingSource::kDerived,
-                                               "FP4 weights' activations at Q8_1"};
+  // FP4 weights' tile products (D-130 as amended by G6a): by default MXFP4
+  // weights' activations at MXFP8 for the E2M1 x E4M3 block-scaled MMA
+  // (planner::ProductPolicy::mxfp8_activations) and NVFP4 weights' at Q8_1;
+  // "q8_1" puts every FP4 weight's at Q8_1, and "fp4" is the lossy FP4
+  // (W4A4) opt-in (fp4_activations). The value is the alias's choice
+  // ("mxfp8" when unset); Fp4Activations and Mxfp8Activations say what each
+  // stage takes.
+  Setting<std::string> fp4_activation_encoding{
+      "mxfp8", SettingSource::kDerived,
+      "MXFP4 weights' activations at MXFP8, NVFP4 weights' at Q8_1"};
   Setting<std::uint32_t> context;
   Setting<bool> speculation;
   Setting<std::uint32_t> prefill_chunk;  // before the model caps it at its context
@@ -370,6 +380,18 @@ struct ModelSettings {
 // without FP4 tensor cores.
 bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
                     bool fp4_device);
+
+// Whether a stage's products of MXFP4 weights take MXFP8 activations for
+// the E2M1 x E4M3 block-scaled MMA (planner::ProductPolicy::
+// mxfp8_activations, D-130 as amended by G6a): an explicit "mxfp8" sets it
+// for every stage, an explicit "q8_1" or "fp4" for none; unset, every stage
+// but a drafter (which keeps FP4, Fp4Activations). Never set where it has
+// no effect (no FP4 weights, or a device without FP4 tensor cores). NVFP4
+// weights' products keep Q8_1 under it (the atom takes E8M0 scales per 32,
+// not NVFP4's E4M3 per 16), so the lowering requests it on MXFP4 only.
+// `fp4_weights`: the stage's artifact holds MXFP4 weights (HoldsMxfp4Weights).
+bool Mxfp8Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
+                      bool fp4_device);
 
 // The settings of `entry`, whose artifacts say `facts`, with `calibration`
 // (null: none recorded); `plain` (the commands' --plain) turns speculation
