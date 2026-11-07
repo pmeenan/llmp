@@ -358,7 +358,7 @@ downgrade a heavy-path change to the light loop on their own.
   ([test audit](experiments/test-audit/README.md) has the coverage build).
 - **At most about two streams of work at once** (D-084), each in its own
   worktree and its own copy on a Spark (synced with `rsync -rlpc
-  --exclude=.git --exclude=/build`). Check `git status` first; if there
+  --exclude=.git --exclude=/build --exclude=/.env`). Check `git status` first; if there
   are changes you didn't make, you're iterating on in-flight work, not
   starting fresh.
   When handing a warm Spark build between worktrees or bases, synchronize

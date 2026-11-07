@@ -334,7 +334,8 @@ the commit gate.
    such as a model load or a long prefill, or the work is indivisible:
    owner, 2026-11-05), and never
    copy a build directory between paths (CMake caches absolute paths; sync
-   sources with `rsync -rlpc --exclude=/build`). Job steps call
+   sources with `rsync -rlpc --exclude=/build --exclude=/.env`: the token
+   never leaves the workstation). Job steps call
    `~/.local/bin/mise`. Checkpoints come from the model archive (rule 14),
    staged on `spark` and copied to `spark-b` over the direct link. Details: docs/workflow.md
    ("Long runs on the Sparks"), docs/environment.md.
