@@ -2029,9 +2029,18 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   BF16-vs-F32 spread on every 30 s window of four clips and their concatenation (rel RMS 0.0019–0.0053 against bounds
   0.0079–0.033), the host's WAV decode and log-mel features of 16 kHz clips included; audio at
   other rates goes through the resampler, whose tower-row gate is separate and provisional (v2,
-  [report](experiments/m35-p4-audio/README.md)). **Not served:** E4B's text decoder runs and is
-  gated but not approved (slice F16e, [below](#gemma-4-e4b-and-e2b)); audio in chat and
-  `/v1/audio/transcriptions` follow in P4b.
+  [report](experiments/m35-p4-audio/README.md)). **Served (slice P4b), with one accepted
+  exception:** chat `input_audio` and `/v1/audio/transcriptions` with E4B's approved decoder
+  (F16e, X3) and its tower, gated against transformers and llama.cpp mtmd on main with X3's
+  fix. Every WER gate passes (`bounds-p4b.json`, `bounds-p4b2.json`: 16 kHz and 24/44.1/48 kHz
+  input, regenerated, batched, follow-up, the 41.5 s clip), as do the 16 kHz scores, restored and
+  continued turns and the resampled-score re-gate (`bounds-p4b3.json`): the resampler's quality
+  12 of 12, the model path 11 of 12. **Accepted exception** (orchestrator, 2026-11-07): the
+  card prompt's teacher-forced score on library at 44.1 kHz fails its pre-registered bound
+  (0.00488 against 0.00253). That bound is one BF16 run's spread, an outlier beside its sibling
+  rates (0.0107, 0.0132); the input passes the short prompt and bounds-p4b2's soxr HQ truth,
+  and every WER gate and resampler check passes. It is recorded as failed, not re-gated
+  ([report](experiments/m35-p4-audio/README.md#p4b-the-e4b-decoder-with-its-audio-tower)).
 - **Status of the others (`not implemented; C8 open`):** no other encoder or embedding component,
   mapping or runner exists besides the vision towers (P3a) and E4B's audio tower. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
   or pooler, and the EmbeddingGemma-2 pooling head), whose expected values had no generator. The

@@ -2160,9 +2160,13 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // embedding's rows followed by each embeds segment's values: a token row
   // keeps its own row, an injected row takes its value's.
   if (std::ranges::any_of(ctx.segments(), &SegmentRows::embeds)) {
-    // What else reads the tokens (a side input's lookup, an embedding that
-    // makes the streams itself) would read a placeholder's: refused.
-    if (!instances->side.empty() || flow.residual.valid() || !instances->embedding->def->row_local)
+    // What else reads the tokens would read a placeholder's: refused, but
+    // for a side input that reads the (injected) stream and defines its
+    // media rows' own lookup (per-layer inputs, slice P4b: SideRowsOf).
+    const bool sides_take_media = std::ranges::all_of(instances->side, [](const Instance& s) {
+      return s.def->side_reads_stream && s.def->side_media_rows;
+    });
+    if (!sides_take_media || flow.residual.valid() || !instances->embedding->def->row_local)
       return Refused("injected rows need a row-local embedding whose stream alone the tokens make");
     ir::Builder& b = sb.b();
     const std::uint64_t width = b.tensor(flow.stream).ne(0);

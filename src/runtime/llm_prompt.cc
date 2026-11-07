@@ -557,6 +557,7 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
     const bool empty_scorer = scoring_ && fresh_ && branch_.history_.empty() &&
                               !branch_.needs_clear_ && !model_.SpilledFor(branch_) &&
                               model_.StateUsableFor(branch_) && model_.CursorFor(branch_) == 0;
+    branch_.last_reuse_ = "nothing";
     if (!empty_scorer)
       reused = model_.ReusePrompt(branch_, tokens_, reused_, fresh_, resume_, go_on, run_.stopped,
                                   this, caller_scope_);
@@ -571,6 +572,9 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       return Fail(reused.error());
     }
     run_.end = reused_;
+    // Which reuse the prompt took, by position only (never its content).
+    model_.Say(std::format("{}: branch {} keeps {} of {} prompt tokens ({})", model_.name(),
+                           branch_.slot_, reused_, tokens_.size(), branch_.last_reuse_));
     if (scoring_) run_.published = branch_.score_rows_.published;
     if (run_.stopped) {
       Stop();

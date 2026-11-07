@@ -707,7 +707,7 @@ TEST_F(ComponentStartupGpu, NodeBackendRefusesUnservedDecisionAndMediaRoutes) {
   std::vector<float> test_pcm(1600, 0.1f);
   auto wav = llmp::base::EncodeWavPcm16(test_pcm, 16000, 1);
   ASSERT_TRUE(wav.has_value()) << wav.error();
-  trans_req.audio_bytes = std::move(*wav);
+  trans_req.audio = std::make_shared<const std::vector<std::uint8_t>>(std::move(*wav));
 
   rt::api::VideoJobRequest video_req;
   video_req.model = entry.name;

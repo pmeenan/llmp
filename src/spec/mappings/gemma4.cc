@@ -264,6 +264,14 @@ constexpr std::array kPerLayerParams = {
     FromKey("ple_input", "table_scale", kPerLayerWidth, kReal, Transform::kSqrt),
     FromKey("ple_input", "projection_scale", "embedding_length", kReal, Transform::kRsqrt),
     Real("ple_input", "input_scale", 0.70710678118654752),
+    // The token an injected media row reads its table row by: the pad
+    // token, as HF's Gemma4Model replaces multimodal IDs with
+    // pad_token_id before the per-layer lookup (slice P4b). Gemma 4's pad
+    // is 0 in every archived E2B/E4B checkpoint (GGUF
+    // tokenizer.ggml.padding_token_id, HF text_config.pad_token_id); the
+    // importer keeps tokenizer metadata auxiliary (rules.h kGgufAuxiliary),
+    // so the mapping states it rather than reads it.
+    Int("ple_input", "media_token", 0),
     FromKey("ple", "eps", kEps, kReal),
     Name("ple", "input", "ple_input"),
     FromKey("ple", "row", kPerLayerWidth, kInt),

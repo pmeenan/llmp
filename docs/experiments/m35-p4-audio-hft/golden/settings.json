@@ -1,0 +1,244 @@
+{
+ "bf16": {
+  "clips": [
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.wav",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.wav",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 367,
+    "clip": "forecast.wav",
+    "ids": 435,
+    "prompt": 383,
+    "samples": 234800,
+    "scored": 52,
+    "transcript": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+    "truth_name": "forecast"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 658,
+    "clip": "garden.wav",
+    "ids": 779,
+    "prompt": 674,
+    "samples": 421200,
+    "scored": 105,
+    "transcript": "Every spring, my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+    "truth_name": "garden"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.24000.hq16.f32",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.44100.hq16.f32",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.48000.hq16.f32",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.24000.hq16.f32",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.44100.hq16.f32",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.48000.hq16.f32",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   }
+  ],
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "instruction": "Transcribe this audio.",
+  "mode": "hf-transcribe",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1"
+ },
+ "f32": {
+  "clips": [
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.wav",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.wav",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 367,
+    "clip": "forecast.wav",
+    "ids": 435,
+    "prompt": 383,
+    "samples": 234800,
+    "scored": 52,
+    "transcript": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+    "truth_name": "forecast"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 658,
+    "clip": "garden.wav",
+    "ids": 779,
+    "prompt": 674,
+    "samples": 421200,
+    "scored": 105,
+    "transcript": "Every spring, my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+    "truth_name": "garden"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.24000.hq16.f32",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.44100.hq16.f32",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 95,
+    "clip": "lights.48000.hq16.f32",
+    "ids": 126,
+    "prompt": 111,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.24000.hq16.f32",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.44100.hq16.f32",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 5,
+    "audio_rows": 230,
+    "clip": "library.48000.hq16.f32",
+    "ids": 278,
+    "prompt": 246,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks.",
+    "truth_name": "library"
+   }
+  ],
+  "device": "cuda",
+  "dtype": "float32",
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "instruction": "Transcribe this audio.",
+  "mode": "hf-transcribe",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1"
+ }
+}

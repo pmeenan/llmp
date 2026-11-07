@@ -114,10 +114,20 @@ std::vector<std::int64_t> Utf8(std::string_view text) {
 }
 const RecipeValue kBeginText{.literal = Utf8("<|audio>")};
 const RecipeValue kEndText{.literal = Utf8("<audio|>")};
+// The model card's ASR prompt (google/gemma-4-E4B-it README, "Audio";
+// its example places it before the clip), the original-language form.
+const RecipeValue kTranscribeText{
+    .literal = Utf8("Transcribe the following speech segment in its original language. Follow "
+                    "these specific instructions for formatting the answer:\n* Only output the "
+                    "transcription, with no newlines.\n* When transcribing numbers, write the "
+                    "digits, i.e. write 1.7 and not one point seven, and write 3 instead of "
+                    "three.")};
 // 30 s at 16 kHz, and the frames one window's features hold:
 // (480000 + 160 - 321) / 160 + 1.
 constexpr auto kWindowSamples = I(480000);
 constexpr auto kMaxFrames = I(2999);
+// `wrap`: a clip's windows back to back in one wrap, as llama.cpp mtmd (the
+// one reference past 30 s) does; bounds-p4b2.json's A/B confirms it by WER.
 const std::array kInputP{P("bins", kBins),
                          P("rate", I(16000)),
                          P("frame", I(320)),
@@ -129,7 +139,10 @@ const std::array kInputP{P("bins", kBins),
                          P("window", kWindowSamples),
                          P("max_frames", kMaxFrames),
                          P("media_begin", kBeginText),
-                         P("media_end", kEndText)};
+                         P("media_end", kEndText),
+                         P("transcribe", kTranscribeText),
+                         P("transcribe_before", B(true)),
+                         P("wrap", S("clip"))};
 const RecipeNode kInput{
     .name = "input", .component_kind = "audio.input", .params = kInputP, .input = Input()};
 

@@ -14,18 +14,16 @@ first part (orchestrator's split, 2026-11-06) covers:
 - the reference generators and the pre-registered gates, and the gates'
   native runs.
 
-The E4B text decoder is not supported yet: its per-layer input embeddings
-and KV-shared layers are refused by `spec/mappings/gemma4.cc`. It is a
-separate slice (F16). The teacher-forced score gate, transcription with its
-WER, chat `input_audio`, `/v1/audio/transcriptions`, the `llmp.audio`
-report and batching beside text and image requests all follow as **P4b**,
-once F16 and this part have landed. See "Not done" below.
+P4a ran before E4B's text decoder existed (slice F16e). The teacher-forced
+score gate, transcription with its WER, chat `input_audio`,
+`/v1/audio/transcriptions`, the `llmp.audio` report and batching beside text
+requests are **P4b**, below. See "Not done" for what remains.
 
 ## Inputs and pins
 
 | Item | Identity |
 | --- | --- |
-| Tower | `unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3`, `mmproj-BF16.gguf`, from the archive. It is imported here with `llmp import … --component audio` by the `clip_audio` mapping, giving artifact `7b534e8f…` |
+| Tower | `unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3`, `mmproj-BF16.gguf`, from the archive. It is imported here with `llmp import … --component audio` by the `clip_audio` mapping, giving artifact `7b534e8f…` (P4b, with its `transcribe` and `wrap` data: `3535dccb…`) |
 | Truth | `google/gemma-4-E4B-it@ee0ef6023621cff504d758262d4e04895a5af4a2` (`model.audio_tower.*`, `model.embed_audio.*`; `processor_config.json`'s feature extractor) |
 | Clips | [`inputs/`](inputs/), spoken by Kokoro-82M (`hexgrad/Kokoro-82M@f3ff3571…`, voice `af_heart`, Apache-2.0) from texts written for this slice. Their ground truth is [`transcripts.json`](inputs/transcripts.json). Each clip was synthesized at 24 kHz and resampled to 16 kHz by soxr VHQ as 16-bit PCM: `lights` (3.8 s), `library` (9.2 s), `forecast` (14.7 s), `garden` (26.3 s). `lights.24k.wav` and `library.24k.wav` are the 24 kHz originals. The long clip is garden, 0.5 s of silence and forecast (41.5 s, two windows), assembled by the generator and the tests rather than stored |
 | Generator | [`tools/reference/audio_gemma4_golden.sh`](../../../tools/reference/audio_gemma4_golden.sh) and [`.py`](../../../tools/reference/audio_gemma4_golden.py) (`clips`, `resample`, `resample16`, `hf-encode`, `hf-encode-resampled`, `mtmd-encode`, `pack-*`), offline in `llmp-tts-reference:20261103`, `llmp-hf-reference:20261103` (transformers 5.22.1) and `llmp-llamacpp-reference:20261103` (llama.cpp `d8123504`, b11429) |
@@ -239,22 +237,303 @@ node budget).
   pipeline's first geometry for an audio input.
 - Details: [engine-components.md, "Audio encoders"](../../engine-components.md#audio-encoders).
 
-## Not done (P4b and later)
+## P4b: the E4B decoder with its audio tower
 
-- **The E4B text decoder** (slice F16).
-- **Waiting on F16:**
-  - the teacher-forced score gate against mtmd/transformers;
-  - transcription text and WER against the reference and the clips'
-    ground truth;
-  - serving: chat `input_audio` (and Anthropic's equivalent, if one
-    exists), `/v1/audio/transcriptions`, the `llmp.audio` report of the
-    applied resample and split, and audio batching beside text and image
-    requests.
+Slice P4b runs Gemma 4 E4B (its decoder, slice F16e) with its audio tower
+as one model. It is served, with one accepted exception: its pre-registered
+gates ran on main with X3's fix, and one teacher-forced score case of
+resampled input fails its bound ("Gate runs").
+
+**Design.** The model is D-129's `VisionLlm` with an audio contract
+(`VisionContract::audio`, from the stage's `audio.input`).
+
+- **Building it.** `component_build_vision.cc` builds the audio encoder's
+  first geometry: one whole window's features, `[128, 2999, 1]`, at most 750
+  rows. Each window of another length installs its own geometry, as a
+  dynamic image does.
+- **Planning a clip.** `PlanAudio` (`engine_vision.h`) plans a clip from its
+  header alone: the 16 kHz samples, the 30 s windows and each window's rows
+  and media digest. `FitAudio` then decodes, resamples and computes each
+  window's features. `KeyedPromptTokens` keys each window's rows by its
+  digest, so a later turn reuses them.
+- **Rendering.** `chat::Conversation::MediaRender` gains `audio`, `spans`
+  and `wrap_clip`: one marker per clip, each window's rows a span, each
+  window in its own `<|audio>`…`<audio|>` or the clip's in one (llama.cpp
+  mtmd's), as the encoder's `audio.input` `wrap` states (`ExpandMedia`;
+  review S2, chosen by the 41.5 s clip's WER, `bounds-p4b2.json`).
+  `ServingOptions::diagnostic_audio_wrap_clip` runs the other for the A/B.
+- **Chat requests.** `PrepareChat`'s audio branch validates clips, charges
+  the decode's peak and the intake's copy of each clip's bytes, and refuses
+  image and video parts; no fixed byte or duration cap applies (D-102). Its
+  `llmp.audio` report is the response's `llmp` member, carried where
+  `llmp.images` is.
+- **`/v1/audio/transcriptions`.** The parser makes the request one chat
+  turn (`api::TranscriptionChat`: the client's prompt, if any, then the
+  clip, its bytes shared with the request), which runs in the cohort like
+  any chat request (`Route::kAudioTranscription` is cooperative; the serial
+  `NodeBackend::TranscribeAudio` remains for a backend without a cohort).
+  `PrepareChat` adds the model's own instruction, its encoder's
+  `audio.input` `transcribe` (Gemma 4's: its model card's ASR prompt,
+  before the clip, `transcribe_before`); a model that states none refuses.
+  `Stream::End` formats the transcript (`api::TranscriptText`) in the
+  request's `response_format`; the JSON formats carry `llmp.audio`.
+  `stream` and `timestamp_granularities` are refused; `verbose_json`'s
+  `language` is the one sent, else `null`. `/v1/models` lists the model's
+  input modalities (`text`, `audio`) and `llmp.transcription`; it does not
+  claim `vision`.
+- **Per-layer inputs of injected rows.** E4B's per-layer inputs
+  (`side.per_layer`, F16e) read each row's table row by token and a
+  projection of its stream. An injected encoder row reads the media token's
+  table row (parameter `media_token`, which the Gemma 4 mapping states as
+  the constant 0, Gemma 4's pad id in every archived checkpoint: HF's
+  `Gemma4Model` swaps multimodal IDs for `pad_token_id` before this lookup.
+  Reading it from the checkpoint is a follow-up: the importer keeps
+  tokenizer keys auxiliary)
+  and its own injected stream. `ComponentDef::side_media_rows` marks such a
+  side input. `BuildStep` admits injection beside it (other side inputs
+  that read tokens are still refused), and the runner's `HistoryTakesMedia`
+  lets `VisionLlm` serve a target whose side rows read the history.
+  `StepTransaction::DeriveSideRows` matches a media key in the history to
+  its placeholder token (any step token there; tightening it to the
+  renderer's placeholder is a follow-up, review N2). Tested in
+  `ComponentsTest.PerLayerSideRowsReadTheMediaTokenForInjectedRows`.
+- **Admission.** The tower's encoder admission is
+  `gemma-4-e4b-it-audio-bf16` (`approvals.cc`: 272 tensors, inventory
+  `2da5ebf5…`, spec `c68c3673…` since the review's `transcribe` and `wrap` data; first `ce8ee6ec…`). Its gate is P4a's encoder gate.
+
+**Functional and exact tests** (`audio_serving_gpu_test`: the Q8_0 decoder
+and the tower, imported in the suite):
+
+- one model with its encoder;
+- a clip renders one span per window, with the rows and the report checked
+  (lights: 95 rows; the 41.5 s clip: 750 and 288; the 24 kHz original
+  resampled, reported `from 24000`);
+- images and FLAC are refused with 400;
+- the serial chat route and the transcription route answer;
+- batched beside a text prompt, from cleared branches with no shared-prefix
+  checkpoint, the audio prompt's answer is byte-identical on a repeat and
+  beside another text prompt of the same token length (no cross-request
+  leak at a fixed composition). The run between re-sends the audio prompt
+  unchanged (a regenerate): it restores its own turn checkpoint (243 of its
+  246 tokens) and prefills the 3-row tail joined with the peer, whose
+  1-token `<bos>` shared prefix is the one shared-prefix reuse. It is
+  printed, not gated here; its quality is `bounds-p4b2.json`'s regenerate
+  case. Each prompt logs which reuse it took (`Llm::Branch::last_reuse_`:
+  live history, turn checkpoint, shared prefix, peer pages or nothing).
+
+**Open finding (review B1): a truncated answer that follows the step
+composition.** Before X3's fix, library's transcript sometimes starts at
+its second sentence ("Visitors can borrow …"). The first report blamed a
+restored shared prefix; the reuse logs showed that the restored state was the
+audio prompt's own turn checkpoint (the `<bos>` shared prefix was the
+peer's). The discriminating runs (`p4b-b1-gpu`, spark-b, worktree base
+`e20f7968`; `AudioServingGpu.TheRestoreIsDiagnosed`, printed) put it in
+neither the restore nor prefix matching:
+
+| Run | Reuse | Answer |
+| --- | --- | --- |
+| serial (`SerialChat`), alone, fresh | nothing | truncated |
+| serial, alone, regenerated | turn checkpoint, 243 of 246 | truncated |
+| cohort of one, fresh | nothing | truncated |
+| cohort of one, regenerated | turn checkpoint, 243 of 246 | whole |
+| beside a text peer, fresh | nothing | whole |
+| beside a text peer, regenerated | turn checkpoint (peer: `<bos>`) | truncated in one run, whole in another |
+| a 203-token text prompt beside a peer, fresh, then regenerated | turn checkpoint, 200 of 203 | whole both times |
+
+The same 246-token prompt gives either answer with nothing reused,
+depending on how its prefill's steps are composed, and a text prompt does
+not part on a joined restore. That fits X3's KV-shared launch-ordering race
+(review candidate (a)). The arm with X3's patch 0017 overlaid against the
+unpatched arm (fresh alone against fresh joined, for the audio prompt and a
+text prompt of about 250 tokens) decides it.
+
+**X3 discriminator: it was X3's race** (`p4b-d-buildA`, `p4b-d-buildB`,
+`p4b-d-gpu`, spark-b; both arms the B1 code at `e20f7968`, arm B with X3's
+`0017-llmp-pdl-ordered-copies.patch` overlaid as a diagnostic in a separate
+source copy, never in this worktree; the text prompt 257 tokens):
+
+| Case | Unpatched | With 0017 |
+| --- | --- | --- |
+| serial, fresh then regenerated | whole, then truncated | whole, whole |
+| cohort of one, fresh then regenerated | whole, then truncated | whole, whole |
+| beside a peer, fresh then regenerated | whole, whole | whole, whole |
+| fresh alone against fresh joined, audio | truncated against whole | whole, equal |
+| fresh alone against fresh joined, text | equal | equal |
+| joined regenerate, text | equal | equal |
+
+Unpatched, the audio answer moves between runs and compositions (the
+cohort-of-one regenerate was whole in `p4b-b1-gpu`, truncated here), as a
+race's would; with 0017 every audio case is whole and equal, and the text
+prompt never parts. The truncation is X3's KV-shared launch-ordering race,
+not P4b's restore, chunking or injected-row prefill. The gates run on main
+once 0017 lands.
+
+Chat rendering is unit-tested in
+`StructuredContent.AudioClipsRenderOneSpanAWindow`.
+
+**P4b checks** (all on spark-b, before X3's fix):
+
+| Set | Job | Result |
+| --- | --- | --- |
+| Build, clang-format on the changed C++ files, and the touched CPU tests (`-R 'Components\|PleRows\|StepTransaction\|StructuredContent\|unit.Audio\.\|AudioBlocks\|ChatTemplate\|Transcription\|MediaIntake\|ApiChat\|Approval\|Gemma4SmallModels\|ModelSettings\|Mapping\|ImportNormalize\|Vision' -LE 'gpu\|timing'`, `--shared`) | `p4b-build7` | 552 of 552, format clean |
+| `-V -R 'AudioServingGpu\|AudioEncoderGpu\|VisionServingGpu\.\|GemmaNativeV1\|ComponentsCatalogGpu\|PleRows\|ApprovalsModels' -L 'gpu\|models'` | `p4b-gpu5`, then `p4b-gpu6` | 38 of 39, none skipped; the batching test's first-run clear needed a resident model, and after the fix it passes (`p4b-gpu6`) |
+
+The audio tower is published to the v1 store on both Sparks (`3535dccb…`; first `7b534e8f…`, replaced,
+`gemma4-e4b-audio` in `tests/unit/data/v1_frozen/v1-ids.json`), as
+`ApprovalsModels` requires of every encoder approval.
+
+**Quality gates, pre-registered** ([`bounds-p4b.json`](bounds-p4b.json),
+by [`bounds_p4b.py`](bounds_p4b.py) from transformers' own runs before any
+native run, SHA-256 `f2244773…`; `audio_quality_gpu_test`):
+
+- **Inputs.** The four 16 kHz clips, and lights and library at 24, 44.1 and
+  48 kHz ([`inputs/`](inputs/): the 44.1 and 48 kHz files are soxr VHQ
+  upsamplings of the 24 kHz originals, generator `rates`). The native side
+  resamples each file itself. Transformers reads the reference pipeline's
+  16 kHz of the same file (soxr HQ, librosa's default).
+- **Scores.** The ground-truth transcript is teacher-forced as the
+  assistant's answer through the chat route's own path, with the BF16 GGUF
+  decoder, against transformers in F32. The bound on each input is
+  transformers' own BF16-vs-F32 spread there:
+  - mean |Δnll| 0.0012–0.0104;
+  - top-1 agreement at least BF16's.
+
+  The rendered token IDs must equal transformers' (audio rows aside).
+- **WER.** The greedy transcript from `/v1/audio/transcriptions` (the
+  served Q8_0 decoder), against the clip's ground truth. The bound is the
+  worse of transformers' F32 and BF16 WERs plus their own WER apart:
+  - lights and garden 0;
+  - library 0.037 ("9" for "nine");
+  - forecast 0.044.
+
+  Transformers' transcripts are in the golden's
+  [`settings.json`](../m35-p4-audio-hft/golden/settings.json).
+- **Reference.** [`../m35-p4-audio-hft/golden/`](../m35-p4-audio-hft/golden/),
+  kept on the Sparks with the other P4 goldens.
+
+**Second pre-registration** ([`bounds-p4b2.json`](bounds-p4b2.json), by
+[`bounds_p4b2.py`](bounds_p4b2.py) from references alone before any native
+run of its gates, SHA-256 `5d0706c2…`; review S1/S2):
+
+- **`card`.** The route's own prompt (the model card's ASR prompt before
+  the clip), on the ten inputs: teacher-forced scores (mean |Δnll|
+  0.0020–0.0119, top-1 agreement at least BF16's) and the route's
+  transcript through the cohort (WER: lights and garden 0, forecast 0.044,
+  library 0.111, the card's digits, "5" and "3", counting against the
+  spelled ground truth as transformers' own do). References: transformers'
+  card-prompt runs in F32 and BF16 (`p4b-refs2`), packed as
+  [`../m35-p4-audio-hft2/golden/`](../m35-p4-audio-hft2/golden/)
+  (`p4b-pack2`).
+- **`follow`.** Library asked after an earlier turn (lights, its ground
+  truth the answer): scores (mean |Δnll| 0.0149, agreement at least 28 of
+  32) and the continued conversation's transcript (WER 0.111).
+- **`regenerate`.** Lights and library re-sent unchanged (their turn
+  checkpoints restored), alone and joined with a text peer, and their
+  ground truths teacher-forced from a restored turn: each within its card
+  bounds.
+- **`batched`.** Lights and library in one cohort, and library beside a
+  text prompt: each within its card WER bound.
+- **`long`.** The 41.5 s clip
+  ([`inputs/garden+forecast.wav`](inputs/), generator `long-clip`) both
+  ways, each window in its own wrap and the clip in one. Transformers
+  truncates at 30 s, so the reference is llama.cpp's mtmd (`p4b-refs3`:
+  `llama-mtmd-cli`, Q8_0, one wrap, the card prompt), WER 0.0145 against
+  the joined ground truths. The bound is 0.0290: mtmd's WER plus
+  transformers' card spread on the two halves. The lower WER chooses the
+  wrap (a tie: mtmd's). The mapping states mtmd's (`wrap` `clip`) until the
+  run confirms or overturns it.
+
+These are the deciding gates for resampled input (the plan's P4b item;
+P4a's tower-row v2 stays provisional).
+
+**Gate runs** (spark-b, on main with X3's patch 0017: `p4b-gate1b`,
+`p4b-gate2b`, `p4b-gate4`; scratch `gate4.out`):
+
+| Gate | Result |
+| --- | --- |
+| `bounds-p4b.json` WER (P4b's first prompt, the cohort) | pass, all ten (lights, garden 0; library 0.037; forecast 0.044) |
+| `bounds-p4b2.json` card WER: fresh, regenerated alone and joined, batched (two clips; a clip beside text) | pass, every case at its bound or under |
+| follow-up turn: scores (0.00252, bound 0.01494; agreement 29, bound 28) and WER (0.111) | pass |
+| long clip A/B: each window 0.0145, one wrap 0.0145 (mtmd 0.0145, bound 0.0290) | pass; the tie takes mtmd's one wrap, the mapping's `wrap` `clip` |
+| card scores, the 16 kHz clips and lights at every rate, fresh and restored (restored equal to fresh) | pass |
+| card scores, resampled library | **fail**, superseded by the re-gate below: 24 kHz 0.00825 (bound 0.00471), 48 kHz 0.00660 (bound 0.00617); 44.1 kHz passes (0.00995, bound 0.01186) |
+| `bounds-p4b.json` scores, the 16 kHz clips and lights at every rate | pass |
+| `bounds-p4b.json` scores, resampled library | **fail**, superseded by the re-gate below: 24 kHz 0.00379 (bound 0.00376), 44.1 kHz 0.00333 (bound 0.00265); 48 kHz passes |
+
+Every rendering equals transformers' (audio rows aside), and every top-1
+agreement meets its bound. The four failures are all library through a
+resampler, against a bound of transformers' BF16-against-F32 spread on soxr
+HQ's 16 kHz, while the native side encodes its own resampler's: the bound
+held no resampler variance. The re-gate below replaces those two score
+gates on resampled input: `audio_quality_gpu_test` gates resampled scores
+through `bounds-p4b3.json` only and prints the superseded numbers.
+
+**Resampled-score re-gate** ([`bounds-p4b3.json`](bounds-p4b3.json), by
+[`bounds_p4b3.py`](bounds_p4b3.py) `spread`, SHA-256 `26d64e7f…`,
+written from references before anything it governs ran; then
+[`bounds-p4b3-measured.json`](bounds-p4b3-measured.json), `measure`,
+`0c755c4e…`, derived by that file's rule before the native run). It covers
+the six resampled inputs and both prompts:
+
+- **(b) Resampler quality** (transformers alone; `p4b-rg-refs1`,
+  `p4b-rg-refs2`; `resamplers` and the harness
+  `benchmarks/audio_resample_dump.cc`). Two 16 kHz versions of a clip are
+  compared by the mean \|Δ log-prob\| of transformers' F32 teacher-forced
+  answer. Our resampler's distance to soxr HQ against the largest distance
+  between two reference resamplers (soxr HQ, soxr VHQ, resample_poly):
+  **12 of 12 pass**. Short prompt: 0.0002–0.0034 against 0.0042–0.0067.
+  Card prompt: 0.0010–0.0059 against 0.031–0.040. In most cases ours is
+  closer to soxr HQ than soxr VHQ is, so the resampler is fine on quality.
+- **(a) The model path** (`p4b-gate5`;
+  `AudioQualityGpu.ResampledScoresWithinTransformersOwnSpreadOnOurResampling`).
+  Native against transformers fed our resampler's own 16 kHz
+  ([`../m35-p4-audio-hft3/golden/`](../m35-p4-audio-hft3/golden/)), within
+  transformers' BF16-vs-F32 spread there: **11 of 12 pass**, every top-1
+  agreement and rendering too. Card-prompt library at 44.1 kHz fails:
+  0.00488 against 0.00253. That bound is one BF16 run's spread and the
+  outlier among its siblings: the same clip and prompt at 24 and 48 kHz have
+  spreads of 0.0107 and 0.0132. The native score on that input passes every
+  other truth: the short prompt (0.00074 against 0.00556), and
+  bounds-p4b2's soxr HQ truth on the card prompt (0.00995 against 0.01186).
+  The pre-registered bound is not loosened.
+
+**Accepted exception** (orchestrator, 2026-11-07, under rule 3: bounds and
+their exceptions are the agent's judgment, written down). The card prompt's score
+on library at 44.1 kHz is recorded as a failed case, not re-gated after
+the fact. It is accepted on this evidence:
+
+- its bound is one BF16 run's spread, an outlier beside its sibling rates;
+- the same input passes the short prompt and bounds-p4b2's soxr HQ truth;
+- every WER gate passes;
+- the resampler's quality passes 12 of 12.
+
+With it, E4B audio is served. Follow-up for future audio gates: estimate
+the precision spread from more than one sample (pooled across rates, for
+example), pre-registered. The test lists the case by prompt and input,
+prints it against its bound, and asserts it against the truths it passes
+(the short prompt in the same loop, and bounds-p4b2's soxr HQ card bound).
+On the merged tree (main `d1086596`, with D1 and T9) every `AudioQualityGpu`
+test passes (`p4b-r6-quality`, 7 of 7; the accepted case 0.00995 against
+soxr HQ's 0.01186), as do the touched gpu/models tests (`p4b-r6-gpu`, 58 of
+58) and the CPU set (`p4b-r6-cpu`, 757 of 757).
+
+**Read the bounds with care.** They are transformers' spread on
+low-entropy answer positions (15 to 105 an input), and they are tight. A
+failure has to be read for whether it measured agreement or quality
+before anything is refused (rule 11).
+
+## Not done
+
+- **Multi-sample precision spreads.** A future audio gate's precision
+  bound should pool more than one sample (across rates, for example),
+  pre-registered: the accepted exception's lesson.
+- **Audio beside images in one model.** E4B's vision tower is not built,
+  so no single model takes both; audio prompts batch with text prompts.
 - **FLAC, MP3 and Ogg decoding.** No permissive decoder is admitted to the
   source lock yet; these containers are refused honestly.
 - **The safetensors audio tower.** Only the mmproj is mapped. The
   safetensors tower needs `softplus(per_dim_scale)` folded at import and
   its convolution layout.
-- **E4B's vision tower.** It is not needed until the model is served. Its
-  clamps now have a home (`projection.spatial`), but it lacks
-  `std_bias`/`std_scale`, and its recipe is not written.
+- **E4B's vision tower.** It is needed for images on E4B (and audio beside
+  images in one model). Its clamps now have a home (`projection.spatial`),
+  but it lacks `std_bias`/`std_scale`, and its recipe is not written.

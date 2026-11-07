@@ -42,6 +42,25 @@ Every mode runs offline inside a pinned reference image
         embd.<i>.<w>.f32 (F32 [tokens, 2560], the rows the encoder's mask
         keeps) and settings.json.
 
+    audio_gemma4_golden.py rates --input WAV... --out-dir DIR
+        (llmp-tts-reference) slice P4b's resampled inputs: each 24 kHz clip
+        at 44.1 and 48 kHz (soxr VHQ, 16-bit PCM: <clip>.44k.wav,
+        <clip>.48k.wav), and every source rate's clip at 16 kHz as the
+        reference pipeline resamples it (librosa's default, soxr HQ; F32
+        samples <clip>.<rate>.hq16.f32).
+
+    audio_gemma4_golden.py hf-transcribe --model-dir DIR --input CLIP... --out-dir DIR
+                                         [--dtype float32|bfloat16] [--transcripts JSON]
+        (llmp-hf-reference) transformers' Gemma4ForConditionalGeneration on
+        the release's weights: for each clip (a 16-bit 16 kHz WAV, or F32
+        16 kHz samples .f32) the chat turn [the clip, "Transcribe this
+        audio."] rendered by its processor's chat template, then (a) the
+        teacher-forced scores of its ground-truth transcript as the
+        assistant's answer (every answer position's target log-probability
+        and top 32, float64 log-softmax) and (b) its greedy transcript (at
+        most 160 new tokens). Writes ids.<i>.i32, scores.<i>.jsonl,
+        transcripts.json and settings.json.
+
     audio_gemma4_golden.py pack --run DIR [--run DIR]... --out-dir DIR ...
         A golden (safetensors, F32) of runs' arrays with provenance.json
         (tools/reference/golden.py).
@@ -202,6 +221,36 @@ def run_resample16(args) -> int:
     return 0
 
 
+def run_resamplers(args) -> int:
+    """P4b's resampled-score re-gate: each source (lights and library at 24,
+    44.1 and 48 kHz) at 16 kHz by the three reference resamplers, F32
+    samples named <clip>.<rate>.<resampler>.f32."""
+    import math
+    import numpy as np
+    import scipy.signal
+    import soundfile as sf
+    import soxr
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    records = []
+    for path in args.input:
+        x, rate = sf.read(path, dtype="float64", always_2d=True)
+        x = x.mean(axis=1)
+        g = math.gcd(int(rate), RATE)
+        name = Path(path).name.split(".")[0]
+        for kind, y in (("soxr_hq", soxr.resample(x, rate, RATE, quality="HQ")),
+                        ("soxr_vhq", soxr.resample(x, rate, RATE, quality="VHQ")),
+                        ("poly", scipy.signal.resample_poly(x, RATE // g, int(rate) // g))):
+            np.asarray(y, "<f4").tofile(out / f"{name}.{int(rate)}.{kind}.f32")
+            records.append({"clip": name, "rate": int(rate), "resampler": kind,
+                            "samples": int(len(y))})
+    (out / "settings.json").write_text(json.dumps({"mode": "resamplers", "soxr": soxr.__version__,
+                                                   "scipy": scipy.__version__,
+                                                   "outputs": records}, sort_keys=True) + "\n")
+    print(json.dumps(records))
+    return 0
+
+
 def load_tower(model_dir: Path, device: str, dtype: str):
     import torch
     from safetensors import safe_open
@@ -287,6 +336,165 @@ def run_encode(args) -> int:
     print(json.dumps(settings, sort_keys=True))
     return 0
 
+INSTRUCTION = "Transcribe this audio."
+# The model card's ASR prompt (google/gemma-4-E4B-it README, "Audio"), its
+# original-language form, before the clip as the card's example places it:
+# what the clip_audio mapping states as the model's `transcribe` (P4b).
+CARD_ASR = ("Transcribe the following speech segment in its original language. Follow these "
+            "specific instructions for formatting the answer:\n* Only output the transcription, "
+            "with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and "
+            "not one point seven, and write 3 instead of three.")
+
+
+def run_rates(args) -> int:
+    import numpy as np
+    import soundfile as sf
+    import soxr
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    records = []
+    for path in args.input:
+        x, rate = sf.read(path, dtype="float64", always_2d=True)
+        x = x.mean(axis=1)
+        name = Path(path).name.replace(".24k.wav", "")
+        sources = {int(rate): x}
+        for target in (44100, 48000):
+            up = soxr.resample(x, rate, target, quality="VHQ")
+            write_wav16(out / f"{name}.{target // 1000}k.wav", up, target)
+            pcm = np.frombuffer((out / f"{name}.{target // 1000}k.wav").read_bytes()[44:], "<i2")
+            sources[target] = pcm.astype(np.float64) / 32768.0
+        for source_rate, samples in sources.items():
+            hq = soxr.resample(samples, source_rate, RATE, quality="HQ")
+            np.asarray(hq, "<f4").tofile(out / f"{name}.{source_rate}.hq16.f32")
+            records.append({"clip": name, "rate": source_rate, "samples_16k": int(len(hq))})
+    (out / "settings.json").write_text(json.dumps({"mode": "rates", "soxr": soxr.__version__,
+                                                   "outputs": records}, sort_keys=True) + "\n")
+    print(json.dumps(records))
+    return 0
+
+
+def read_clip(path: str):
+    import wave
+    import numpy as np
+    if "+" in path:  # clip A, half a second of silence, clip B (as `encode`)
+        parts = []
+        for k, part in enumerate(path.split("+")):
+            if k:
+                parts.append(np.zeros(RATE // 2, dtype=np.float32))
+            parts.append(read_clip(part))
+        return np.concatenate(parts).astype(np.float32)
+    if path.endswith(".f32"):
+        return np.fromfile(path, dtype="<f4").astype(np.float32)
+    with wave.open(path, "rb") as w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (RATE, 1, 2):
+            raise SystemExit(f"{path}: not 16 kHz 16-bit mono")
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    return (pcm.astype(np.float64) / 32768.0).astype(np.float32)
+
+
+def run_long_clip(args) -> int:
+    """The encoder's long clip (read_clip's `a+b`: garden, half a second of
+    silence, forecast) as one 16 kHz 16-bit WAV, for llama.cpp's mtmd."""
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for path in args.input:
+        samples = read_clip(path)
+        name = "+".join(Path(p).name.split(".")[0] for p in path.split("+"))
+        write_wav16(out / f"{name}.wav", samples, RATE)
+        print(json.dumps({"clip": name, "samples": int(len(samples))}))
+    return 0
+
+
+def run_hf_transcribe(args) -> int:
+    import math
+    import torch
+    import transformers
+    from transformers import AutoProcessor, Gemma4ForConditionalGeneration
+    model_dir = Path(args.model_dir)
+    kind = {"float32": torch.float32, "bfloat16": torch.bfloat16}[args.dtype]
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    processor = AutoProcessor.from_pretrained(model_dir)
+    model = Gemma4ForConditionalGeneration.from_pretrained(
+        model_dir, torch_dtype=kind, attn_implementation="eager").to(args.device).eval()
+    truths = {}
+    if args.transcripts:
+        for clip in json.loads(Path(args.transcripts).read_text())["clips"]:
+            truths[clip["name"]] = clip["text"]
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    records = []
+    instruction = CARD_ASR if args.instruction == "card" else INSTRUCTION
+
+    def turn(samples):
+        text = {"type": "text", "text": instruction}
+        audio = {"type": "audio", "audio": samples}
+        return {"role": "user", "content": [text, audio] if args.instruction == "card"
+                else [audio, text]}
+
+    # An earlier turn (P4b's follow-up case): its clip, and its ground
+    # truth as the assistant's answer.
+    history = []
+    if args.history:
+        prior = Path(args.history).name.split(".")[0]
+        history = [turn(read_clip(args.history)),
+                   {"role": "assistant", "content": [{"type": "text", "text": truths[prior]}]}]
+    for i, path in enumerate(args.input):
+        name = Path(path).name.split(".")[0]
+        samples = read_clip(path)
+        user = turn(samples)
+        record = {"clip": Path(path).name, "truth_name": name, "samples": int(len(samples))}
+        # (b) the greedy transcript.
+        inputs = processor.apply_chat_template(history + [user], add_generation_prompt=True,
+                                               tokenize=True, return_dict=True,
+                                               return_tensors="pt")
+        inputs = {k: (v.to(args.device, kind) if v.is_floating_point() else v.to(args.device))
+                  for k, v in inputs.items()}
+        prompt_len = int(inputs["input_ids"].shape[1])
+        with torch.no_grad():
+            generated = model.generate(**inputs, max_new_tokens=160, do_sample=False)
+        record["transcript"] = processor.decode(generated[0, prompt_len:], skip_special_tokens=True)
+        # (a) the ground truth as the answer, teacher-forced.
+        if name in truths:
+            convo = history + [user, {"role": "assistant",
+                                      "content": [{"type": "text", "text": truths[name]}]}]
+            forced = processor.apply_chat_template(convo, tokenize=True, return_dict=True,
+                                                   return_tensors="pt")
+            ids = forced["input_ids"][0]
+            (out / f"ids.{i}.i32").write_bytes(ids.numpy().astype("<i4").tobytes())
+            forced = {k: (v.to(args.device, kind) if v.is_floating_point() else v.to(args.device))
+                      for k, v in forced.items()}
+            with torch.no_grad():
+                logits = model(**forced).logits[0].double()
+            logp = torch.log_softmax(logits, dim=-1)
+            audio_id = model.config.audio_token_id
+            positions = [p for p in range(prompt_len, len(ids))]
+            with open(out / f"scores.{i}.jsonl", "w") as f:
+                for p in positions:
+                    row = logp[p - 1]
+                    top = torch.topk(row, 32)
+                    f.write(json.dumps({"position": p, "target": int(ids[p]),
+                                        "target_logprob": float(row[ids[p]]),
+                                        "top": [[int(t), float(v)] for v, t in
+                                                zip(top.values.tolist(), top.indices.tolist())]})
+                            + "\n")
+            audio = [p for p in range(len(ids)) if int(ids[p]) == audio_id]
+            record.update({"ids": int(len(ids)), "prompt": prompt_len, "scored": len(positions),
+                           "audio_rows": len(audio),
+                           "audio_first": audio[0] if audio else None})
+        records.append(record)
+        print(json.dumps(record), flush=True)
+    settings = {"generator": "tools/reference/audio_gemma4_golden.py", "mode": "hf-transcribe",
+                "transformers": transformers.__version__, "torch": torch.__version__,
+                "device": args.device, "dtype": args.dtype, "instruction": instruction,
+                "instruction_first": args.instruction == "card",
+                "history": Path(args.history).name if args.history else None, "clips": records}
+    (out / "settings.json").write_text(json.dumps(settings, sort_keys=True) + "\n")
+    (out / "transcripts.json").write_text(json.dumps(
+        {r["clip"]: r["transcript"] for r in records}, indent=1, sort_keys=True) + "\n")
+    return 0
+
+
 
 def write_safetensors(path: Path, tensors: dict) -> None:
     header, blobs, offset = {}, [], 0
@@ -327,6 +535,19 @@ def run_pack(args) -> int:
                 if len(data) != 4 * s["n_embd"] * rows:
                     raise SystemExit(f"{run}: embd.{k} has {len(data)} bytes")
                 tensors[f"{label}.embd.{k}"] = ((rows, s["n_embd"]), data)
+        elif s["mode"] == "hf-transcribe":
+            for i, clip in enumerate(s["clips"]):
+                if "ids" not in clip:
+                    continue
+                ids = np.frombuffer((run / f"ids.{i}.i32").read_bytes(), "<i4")
+                tensors[f"{label}.ids.{i}"] = ((ids.size,), ids.astype("<f4").tobytes())
+                rows = [json.loads(line) for line in (run / f"scores.{i}.jsonl").read_text().splitlines()]
+                flat = np.array([[r["position"], r["target"], r["target_logprob"]] for r in rows],
+                                dtype="<f4")
+                tensors[f"{label}.score.{i}"] = (flat.shape, flat.tobytes())
+                top = np.array([[t for t, _ in r["top"]] + [v for _, v in r["top"]] for r in rows],
+                               dtype="<f4")
+                tensors[f"{label}.top.{i}"] = (top.shape, top.tobytes())
         elif s["mode"] == "encode":
             for i, clip in enumerate(s["clips"]):
                 for w, window in enumerate(clip["windows"]):
@@ -370,6 +591,27 @@ def main() -> int:
     p = sub.add_parser("resample")
     p.add_argument("--input", nargs="*", default=[])
     p.add_argument("--out-dir", required=True)
+    p = sub.add_parser("rates")
+    p.add_argument("--input", nargs="+", required=True)
+    p.add_argument("--out-dir", required=True)
+    p = sub.add_parser("hf-transcribe")
+    p.add_argument("--model-dir", required=True)
+    p.add_argument("--input", nargs="+", required=True)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
+    p.add_argument("--transcripts", default="")
+    p.add_argument("--instruction", default="short", choices=["short", "card"],
+                   help="short: P4b's first 'Transcribe this audio.' after the clip; card: the "
+                        "model card's ASR prompt before it")
+    p.add_argument("--history", default="",
+                   help="an earlier turn's clip, its ground truth the answer (follow-up case)")
+    p = sub.add_parser("resamplers")
+    p.add_argument("--input", nargs="+", required=True)
+    p.add_argument("--out-dir", required=True)
+    p = sub.add_parser("long-clip")
+    p.add_argument("--input", nargs="+", required=True)
+    p.add_argument("--out-dir", required=True)
     p = sub.add_parser("resample16")
     p.add_argument("--input", nargs="+", required=True)
     p.add_argument("--out-dir", required=True)
@@ -394,6 +636,8 @@ def main() -> int:
     p.add_argument("--inputs-repo-dir", default="docs/experiments/m35-p4-audio/inputs")
     args = parser.parse_args()
     return {"clips": run_clips, "resample": run_resample, "resample16": run_resample16,
+            "rates": run_rates, "hf-transcribe": run_hf_transcribe, "long-clip": run_long_clip,
+            "resamplers": run_resamplers,
             "encode": run_encode,
             "pack": run_pack}[args.mode](args)
 

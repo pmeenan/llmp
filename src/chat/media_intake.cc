@@ -409,10 +409,16 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
             fallback = "audio/" + aud->format;
           }
         }
-        auto parsed = ParseMediaSource(aud->source, fallback, bounds.max_audio_bytes,
-                                       bounds.allow_remote_urls);
+        std::expected<ParsedMediaSource, std::string> parsed =
+            aud->bytes != nullptr ? std::expected<ParsedMediaSource, std::string>(ParsedMediaSource{
+                                        .media_type = fallback, .bytes = *aud->bytes})
+                                  : ParseMediaSource(aud->source, fallback, bounds.max_audio_bytes,
+                                                     bounds.allow_remote_urls);
         if (!parsed.has_value()) {
           return Refused(std::format("audio intake failed: {}", parsed.error()));
+        }
+        if (parsed->bytes.size() > bounds.max_audio_bytes) {
+          return Refused("audio intake failed: the clip is larger than the memory that holds it");
         }
         auto geom = base::InspectAudioHeader(parsed->bytes, bounds.max_audio_bytes,
                                              bounds.max_audio_duration_seconds);

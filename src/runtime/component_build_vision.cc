@@ -15,6 +15,7 @@
 #include "base/sha256.h"
 #include "engine/device_backend.h"
 #include "engine/paged_weights.h"
+#include "runtime/audio_input.h"
 #include "runtime/component_admission.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving_support.h"
@@ -42,9 +43,10 @@ struct EncoderModel {
 
 VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesystem::path store,
                                                std::string encoder, int index,
-                                               std::uint64_t startup_cap) {
-  return [&node, store = std::move(store), encoder = std::move(encoder), index,
-          cap = startup_cap]() -> std::expected<VisionEncoderParts, std::string> {
+                                               std::uint64_t startup_cap,
+                                               std::optional<bool> audio_wrap_clip) {
+  return [&node, store = std::move(store), encoder = std::move(encoder), index, cap = startup_cap,
+          audio_wrap_clip]() -> std::expected<VisionEncoderParts, std::string> {
     if (cap == 0) return Error("a vision encoder needs paid startup host memory");
     auto opened = OpenInstalled(store, encoder);
     if (!opened) return Error(opened.error());
@@ -53,7 +55,10 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
     auto stored = spec::StoredSpec(*artifact);
     if (!stored) return Error(stored.error());
     const spec::Stage& stage = stored->stages.front();
-    auto image = VisionInputOf(stage);
+    // An image encoder's input contract, or an audio encoder's (P4).
+    auto audio = AudioInputOf(stage);
+    auto image = audio ? std::expected<chat::ImageInputSpec, std::string>(chat::ImageInputSpec{})
+                       : VisionInputOf(stage);
     if (!image) return Error(image.error());
     // Compiled alone, the encoder stage is a stateless spatial stage (as a
     // composite pipeline's typed stage is, ReadPipelineAdmission).
@@ -112,17 +117,20 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
     // The first geometry: one image (the executor grows to a batch's
     // geometry as images do; a dynamic geometry's images install their own,
     // VisionLlm::Encode). Its zero pixels are measured, not run.
-    const std::uint64_t pixels = std::uint64_t{image->width} * image->height;
+    // An audio encoder's: one whole window's features [bins, frames, 1].
+    const std::uint64_t first_width = audio ? audio->mel.bins : image->width;
+    const std::uint64_t first_height = audio ? audio->max_frames : image->height;
+    const std::uint64_t pixels = first_width * first_height;
     if (pixels == 0 || pixels > UINT32_MAX)
       return Error("an image input's pixels exceed a typed owner's rows");
     const std::vector<std::byte> initial(pixels * stage.stream.width * sizeof(float));
     const bool dynamic = image->align != 0;
-    const std::array owners{
-        PipelineOwner{.rows = static_cast<std::uint32_t>(pixels),
-                      .staged = initial,
-                      .shape = dynamic ? std::optional(components::SpatialShape{
-                                             image->width, image->height, stage.stream.width, 1})
-                                       : std::nullopt}};
+    const std::array owners{PipelineOwner{
+        .rows = static_cast<std::uint32_t>(pixels),
+        .staged = initial,
+        .shape = dynamic || audio ? std::optional(components::SpatialShape{
+                                        first_width, first_height, stage.stream.width, 1})
+                                  : std::nullopt}};
     auto geometry =
         typed.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
     if (!geometry) return Error(geometry.error());
@@ -158,6 +166,8 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
     auto contract = VisionContractOf(stage, artifact->id(), static_cast<std::uint32_t>(rows),
                                      static_cast<std::uint32_t>(shape.channels));
     if (!contract) return Error(contract.error());
+    // A matched A/B's clip wrap in place of the spec's (S2's diagnostic).
+    if (audio_wrap_clip && contract->audio) contract->audio_input.wrap_clip = *audio_wrap_clip;
     contract->stage = std::move(alone_spec);
     out.contract = std::move(*contract);
 

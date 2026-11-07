@@ -205,7 +205,7 @@ bool HasStructuredContent(const Conversation& conversation) {
 }
 
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
-                                                  bool supports_tools, bool media) {
+                                                  bool supports_tools, bool media, bool audio) {
   // Bound the projection before copying or parsing. Serving funds its storage
   // from request memory (max_projection_bytes); direct callers retain the
   // render bound.
@@ -311,6 +311,7 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         text = result->text;
       } else if (std::holds_alternative<ImagePart>(part)) {
         if (!media) return fail("image content requires a multimodal renderer");
+        if (audio) return fail("this model takes audio; image content is not served");
         if (calls) {
           return fail("an image after tool use cannot be represented by this template boundary");
         }
@@ -318,7 +319,14 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         has_text = true;
         text += kMediaMarker;
       } else if (std::holds_alternative<AudioPart>(part)) {
-        return fail("audio content requires a multimodal renderer");
+        if (!media) return fail("audio content requires a multimodal renderer");
+        if (!audio) return fail("this vision model takes images; audio content is not served");
+        if (calls) {
+          return fail("audio after tool use cannot be represented by this template boundary");
+        }
+        if (m.role != Role::kUser) return fail("audio is taken in user messages only");
+        has_text = true;
+        text += kMediaMarker;
       } else if (std::holds_alternative<VideoPart>(part)) {
         return fail("video content requires a multimodal renderer");
       }

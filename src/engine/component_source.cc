@@ -786,6 +786,18 @@ StageExecutionFacts StagedStepSource::StageFacts(std::uint16_t stage) const {
       }};
 }
 
+bool ComponentStepSource::SideRowsTakeMedia(std::uint16_t stage) const {
+  // Not vacuously: a target without side rows reads no history by token
+  // here at all (its row tables are another matter, review N1).
+  return stage == o_.stage && !side_.empty() &&
+         std::ranges::all_of(side_,
+                             [](const components::Instance& s) { return s.def->side_media_rows; });
+}
+
+bool StagedStepSource::SideRowsTakeMedia(std::uint16_t stage) const {
+  return stage < stages_.size() && stages_[stage]->SideRowsTakeMedia(stage);
+}
+
 bool StagedStepSource::UsesSideRows(std::uint16_t stage) const {
   return stage < stages_.size() && stages_[stage]->UsesSideRows(stage);
 }

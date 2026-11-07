@@ -197,6 +197,11 @@ struct ChatRequest {
   // "x" at the top, "messages[].x", "messages[].content[].x",
   // "stream_options.x"; a name cut to kMaxIgnoredNameBytes at a character.
   std::vector<std::string> ignored;
+  // A transcription (/v1/audio/transcriptions, slice P4b) as a chat turn:
+  // the model's own transcription instruction (its audio encoder's
+  // audio.input `transcribe`) follows the turn's clip. A model that states
+  // none refuses it.
+  bool transcribe = false;
 };
 
 // Literal /v1/completions, with one text prompt or one exact token-ID
@@ -539,7 +544,9 @@ struct AudioWord {
 
 struct AudioTranscriptionRequest {
   std::string model;
-  std::vector<std::uint8_t> audio_bytes;
+  // The uploaded clip, shared with the chat turn that transcribes it
+  // (TranscriptionChat): never copied or re-encoded.
+  std::shared_ptr<const std::vector<std::uint8_t>> audio = nullptr;
   std::optional<std::string> language;
   std::optional<std::string> prompt;
   std::string response_format = "json";
@@ -553,6 +560,9 @@ struct AudioTranscriptionResult {
   std::string text;
   std::string language;
   double duration = 0.0;
+  // The `llmp` response object's members (P4: "audio":[...], the clip as
+  // decoded, resampled and split); empty: none.
+  std::string llmp;
   std::vector<AudioSegment> segments;
   std::vector<AudioWord> words;
 };
@@ -566,6 +576,14 @@ inline std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRe
 }
 std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     const AudioTranscriptionRequest& req, const AudioTranscriptionResult& res);
+// The chat turn that transcribes `request`'s clip (slice P4b): the user's
+// prompt, if any, then the clip, then the model's own instruction
+// (ChatRequest::transcribe); greedy unless a temperature was sent, without
+// thinking. It shares the clip's bytes.
+ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request);
+// The answer a transcription returns: the completion's text without the
+// whitespace around it.
+std::string TranscriptText(std::string_view completion);
 
 std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body,
                                                                  RequestMemory* memory = nullptr);
@@ -723,7 +741,7 @@ struct ModelInfo {
   std::string display_name = {};
   std::string description = {};
   bool image = false;          // true: an image generation pipeline
-  bool audio = false;          // true: an audio speech or transcription pipeline
+  bool audio = false;          // true: a chat model that takes audio (P4)
   bool speech = false;         // true: a speech synthesis pipeline
   bool transcription = false;  // true: an audio transcription pipeline
   bool video = false;          // true: a video generation pipeline

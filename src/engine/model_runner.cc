@@ -863,6 +863,10 @@ bool ModelRunner::ReadsHistory(std::uint16_t stage) const {
   });
 }
 
+bool ModelRunner::HistoryTakesMedia(std::uint16_t stage) const {
+  return source_->SideRowsTakeMedia(stage);
+}
+
 TapRows ModelRunner::HeldTapRows(std::uint32_t slot, std::size_t stage) const {
   const std::size_t at = (std::size_t{slot} * slots_.stages()) + stage;
   const std::uint32_t committed = slots_.positions(slot);

@@ -718,6 +718,50 @@ TEST(StructuredContent, ToolArgumentsAndIdsSurviveSourceDestruction) {
 // D-129: a vision model's images render as their wrap tokens around their
 // rows (each row the placeholder begin token), every one a marked special;
 // the template's own specials and boundaries move past them.
+// An audio model's clips (slice P4): each clip one marker, each of its
+// windows a span of its own rows between the wrap tokens; images are then
+// refused, and audio without an audio rendering is.
+TEST(StructuredContent, AudioClipsRenderOneSpanAWindow) {
+  chat::Conversation c;
+  c.messages.push_back(
+      {.role = chat::Role::kUser,
+       .content = std::vector<chat::MessagePart>{
+           chat::AudioPart{"audio/wav", "data:,never-decoded"}, chat::TextPart{"t"},
+           chat::AudioPart{"audio/wav", "data:,never-decoded"}}});
+  const chat::Conversation::MediaRender media{
+      .begin = "<sa>", .end = "<ea>", .rows = {2, 1, 1}, .audio = true, .spans = {2, 1}};
+  c.media = &media;
+  auto interpreter = chat::ChatTemplate::ForText(
+      "<s>{{ messages[0].content }}<e>",
+      {.bos = std::nullopt, .eos = std::nullopt, .control = {"<s>", "<e>"}});
+  ASSERT_TRUE(interpreter);
+  auto rendered = interpreter->Render(c);
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(rendered->text, "<s><sa><sa><sa><ea><sa><sa><ea>t<sa><sa><ea><e>");
+  EXPECT_EQ(rendered->media, (std::vector<std::size_t>{2, 6, 9}));
+  // A clip's windows in one wrap (mtmd's): back to back, one span each.
+  chat::Conversation::MediaRender one_wrap = media;
+  one_wrap.wrap_clip = true;
+  c.media = &one_wrap;
+  auto wrapped = interpreter->Render(c);
+  ASSERT_TRUE(wrapped) << wrapped.error().ToString();
+  EXPECT_EQ(wrapped->text, "<s><sa><sa><sa><sa><ea>t<sa><sa><ea><e>");
+  EXPECT_EQ(wrapped->media, (std::vector<std::size_t>{2, 4, 7}));
+  // Spans that do not add up to the rows are refused.
+  const chat::Conversation::MediaRender short_spans{
+      .begin = "<sa>", .end = "<ea>", .rows = {2, 1, 1}, .audio = true, .spans = {1, 1}};
+  c.media = &short_spans;
+  EXPECT_FALSE(interpreter->Render(c));
+  // An image to an audio model, and audio to a vision model, are refused.
+  c.media = &media;
+  c.messages[0].content = std::vector<chat::MessagePart>{chat::ImagePart{"image/png", "data:,x"}};
+  EXPECT_FALSE(interpreter->Render(c));
+  const chat::Conversation::MediaRender vision{.begin = "<si>", .end = "<ei>", .rows = {1}};
+  c.media = &vision;
+  c.messages[0].content = std::vector<chat::MessagePart>{chat::AudioPart{"audio/wav", "data:,x"}};
+  EXPECT_FALSE(interpreter->Render(c));
+}
+
 TEST(StructuredContent, VisionImagesRenderAsTheirRowsBetweenWrapTokens) {
   chat::Conversation c;
   c.messages.push_back(

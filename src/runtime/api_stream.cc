@@ -215,6 +215,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
   // still disconnect or read, and charged to the request memory by its
   // allocation, which follows it to the socket.
   std::optional<std::expected<std::string, Error>> body;
+  std::string content_type(kJson);
   MemoryCharge body_charge;
   if (!pending_.request.stream && result && !timed_out_ && !stopping_) {
     EmitLocked(text_.Finish());  // non-streaming: only local strings
@@ -230,7 +231,10 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     // The body's most: what the request memory could hold besides it.
     const std::uint64_t most = server_.memory_->capacity();
     bool funded = true;
-    if (pending_.route == Route::kMessages) {
+    if (pending_.audio_transcription) {
+      // A transcription's body (slice P4b): its formats', charged below
+      // as it goes to the socket.
+    } else if (pending_.route == Route::kMessages) {
       const auto bound = MessageJsonBytes(channel_.id, pending_.request.model, content_,
                                           tool_calls_, reasoning_view, stop_seq_view);
       std::uint64_t peak = 0;
@@ -252,7 +256,17 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     }
     if (funded) {
-      if (pending_.route == Route::kMessages) {
+      if (pending_.audio_transcription) {
+        AudioTranscriptionResult transcript;
+        transcript.text = TranscriptText(content_);
+        transcript.language = pending_.audio_transcription->language.value_or("");
+        transcript.duration = pending_.audio_transcription->duration_seconds;
+        transcript.llmp = result->media_fit;
+        auto [type, payload] =
+            FormatAudioTranscriptionResponse(*pending_.audio_transcription, transcript);
+        content_type = std::move(type);
+        body = std::expected<std::string, Error>(std::move(payload));
+      } else if (pending_.route == Route::kMessages) {
         const Finish msg_finish =
             (finish == Finish::kStop && stop_seq_view.has_value()) ? Finish::kStopSequence : finish;
         body = std::expected<std::string, Error>(
@@ -314,8 +328,11 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       return channel_.stalled ? 504 : 499;
     }
     if (!result) {
-      channel_.PutError(result.error());
-      status = result.error().status;
+      Error error = result.error();
+      // A transcription's turn content is the route's uploaded file.
+      if (pending_.audio_transcription && error.param == "messages") error.param = "file";
+      channel_.PutError(error);
+      status = error.status;
     } else {
       if (tail) {
         EmitLocked(*tail, /*digested=*/true);
@@ -358,7 +375,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
           channel_.PutError(error);
           status = error.status;
         } else {
-          channel_.PutHead(200, kJson, (*body)->size());
+          channel_.PutHead(200, content_type, (*body)->size());
           channel_.response = std::move(body_charge);
           channel_.body = std::move(**body);
           channel_.PutEnd();

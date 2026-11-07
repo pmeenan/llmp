@@ -1460,7 +1460,12 @@ from the token history (`InputKind::kSideRows`, `ComponentDef::side_rows`:
 llama.cpp's n-gram hash, equal to `Qwen38PleRows`), and exactly one
 component of each layer it lists reads it (`side_input`: `residual.ple`,
 the n-gram block before the layer's first mix, which adds to every
-stream). Three cell rules join the contracts' (`CellKey`): fixed state
+stream). A side input that reads the stream as well as its table
+(`side_reads_stream`: Gemma 4 E2B/E4B's `side.per_layer`) may also mark
+`side_media_rows`: an injected encoder row (its history a media key)
+then reads the `media_token`'s table row and its own injected stream, as
+HF's `Gemma4Model` reads `pad_token_id`'s. Only such side inputs may sit
+beside injected rows (slice P4b). Three cell rules join the contracts' (`CellKey`): fixed state
 (one cell a request rewritten whole, stored at `StateRow`), a cell per
 block of positions (whose held position is its last once complete), and a
 cell per chunk row (a drafter's streams, the rows before the chunk

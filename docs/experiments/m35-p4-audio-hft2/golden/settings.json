@@ -1,0 +1,149 @@
+{
+ "card": {
+  "clips": [
+   {
+    "audio_first": 71,
+    "audio_rows": 95,
+    "clip": "lights.wav",
+    "ids": 187,
+    "prompt": 172,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 230,
+    "clip": "library.wav",
+    "ids": 339,
+    "prompt": 307,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 367,
+    "clip": "forecast.wav",
+    "ids": 496,
+    "prompt": 444,
+    "samples": 234800,
+    "scored": 52,
+    "transcript": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon, the sun should break through and temperatures will reach about 22 degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home.",
+    "truth_name": "forecast"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 658,
+    "clip": "garden.wav",
+    "ids": 840,
+    "prompt": 735,
+    "samples": 421200,
+    "scored": 105,
+    "transcript": "Every spring my grandmother planted tomatoes, beans, and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate.",
+    "truth_name": "garden"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 95,
+    "clip": "lights.24000.hq16.f32",
+    "ids": 187,
+    "prompt": 172,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 95,
+    "clip": "lights.44100.hq16.f32",
+    "ids": 187,
+    "prompt": 172,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 95,
+    "clip": "lights.48000.hq16.f32",
+    "ids": 187,
+    "prompt": 172,
+    "samples": 60800,
+    "scored": 15,
+    "transcript": "Please turn off the kitchen lights before you go to bed tonight.",
+    "truth_name": "lights"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 230,
+    "clip": "library.24000.hq16.f32",
+    "ids": 339,
+    "prompt": 307,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 230,
+    "clip": "library.44100.hq16.f32",
+    "ids": 339,
+    "prompt": 307,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "truth_name": "library"
+   },
+   {
+    "audio_first": 71,
+    "audio_rows": 230,
+    "clip": "library.48000.hq16.f32",
+    "ids": 339,
+    "prompt": 307,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "truth_name": "library"
+   }
+  ],
+  "device": "cuda",
+  "dtype": "float32",
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "history": null,
+  "instruction": "Transcribe the following speech segment in its original language. Follow these specific instructions for formatting the answer:\n* Only output the transcription, with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.",
+  "instruction_first": true,
+  "mode": "hf-transcribe",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1"
+ },
+ "follow": {
+  "clips": [
+   {
+    "audio_first": 71,
+    "audio_rows": 325,
+    "clip": "library.wav",
+    "ids": 525,
+    "prompt": 493,
+    "samples": 146800,
+    "scored": 32,
+    "transcript": "The library opens at 9 in the morning on weekdays. Visitors can borrow up to 5 books at a time, and returns are due within 3 weeks.",
+    "truth_name": "library"
+   }
+  ],
+  "device": "cuda",
+  "dtype": "float32",
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "history": "lights.wav",
+  "instruction": "Transcribe the following speech segment in its original language. Follow these specific instructions for formatting the answer:\n* Only output the transcription, with no newlines.\n* When transcribing numbers, write the digits, i.e. write 1.7 and not one point seven, and write 3 instead of three.",
+  "instruction_first": true,
+  "mode": "hf-transcribe",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1"
+ }
+}

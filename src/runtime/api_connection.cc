@@ -1093,12 +1093,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  if (desc.requires_text_model && !model->vision) {
+  if (desc.requires_text_model && (!model->vision || !model->audio)) {
+    // Media a model does not take: images without a vision encoder, audio
+    // without an audio one (P4), video always.
     for (const Message& m : parsed->messages) {
       if (const auto* parts = m.content.parts()) {
         for (const auto& p : *parts) {
-          if (std::holds_alternative<chat::ImagePart>(p) ||
-              std::holds_alternative<chat::AudioPart>(p) ||
+          if ((std::holds_alternative<chat::ImagePart>(p) && !model->vision) ||
+              (std::holds_alternative<chat::AudioPart>(p) && !model->audio) ||
               std::holds_alternative<chat::VideoPart>(p)) {
             const std::string_view kind = std::holds_alternative<chat::ImagePart>(p)   ? "image"
                                           : std::holds_alternative<chat::AudioPart>(p) ? "audio"
@@ -1231,9 +1233,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
               !pending.charge.Add(*memory_, sizeof(Pending) + pending.request.model.capacity() +
                                                 pending.video_job_id.capacity())) {
             video_jobs_.DeleteJob(created->id);
-            channel->PutError(Refusal(
-                503, "the request memory cannot hold another queued video job",
-                "request_memory_busy"));
+            channel->PutError(Refusal(503,
+                                      "the request memory cannot hold another queued video job",
+                                      "request_memory_busy"));
           } else {
             std::string body = FormatVideoJobStatus(*created);
             MemoryCharge resp_charge;

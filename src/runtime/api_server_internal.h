@@ -176,7 +176,7 @@ inline constexpr std::array<RouteDescriptor, 13> kRouteDescriptors = {{
     {.route = Route::kAudioTranscription,
      .id_prefix = "trsc-",
      .stream_route = StreamRoute::kChatCompletions,
-     .cooperative = false,
+     .cooperative = true,
      .needs_dispatcher_slot = true,
      .requires_text_model = false,
      .allows_stream = false,
@@ -471,9 +471,9 @@ struct Server::Parse {
         auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type);
         if (raw) {
           audio_transcription = std::move(*raw);
-          ChatRequest req;
-          req.model = audio_transcription->model;
-          parsed = std::move(req);
+          // Its chat turn (sharing the clip's bytes), which the cohort runs
+          // with other requests (slice P4b: every model batches).
+          parsed = TranscriptionChat(*audio_transcription);
         } else {
           parsed = std::unexpected(raw.error());
         }

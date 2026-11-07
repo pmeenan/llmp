@@ -1,0 +1,64 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "chat_template.jinja",
+     "sha256": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+     "size": 18569
+    },
+    {
+     "path": "config.json",
+     "sha256": "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4",
+     "size": 5145
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+     "size": 15992595884
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c",
+     "size": 1689
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+     "size": 32169626
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
+     "size": 3082
+    }
+   ],
+   "repo": "google/gemma-4-E4B-it",
+   "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+  }
+ ],
+ "command": "tools/reference/audio_gemma4_golden.sh pack-hft3 OUT short=hfl-short-f32 card=hfl-card-f32",
+ "date": "2026-11-07T18:06:08Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/audio_gemma4_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "docs/experiments/m35-p4-audio/inputs/forecast.wav": "0290861d9f7668dcb5ca5b524b954cd2074fce483ee2a8c908154d69054fcee8",
+  "docs/experiments/m35-p4-audio/inputs/garden.wav": "c2f35e9838598290a34af0fe6edc4d670b2b8179fc90ce8b17e279ec02f59901",
+  "docs/experiments/m35-p4-audio/inputs/library.wav": "f68d7b5fb2edd602fdc29dad44de8235f2346141ddc29318f1f66e57f7d0d6e6",
+  "docs/experiments/m35-p4-audio/inputs/lights.wav": "298313115b51f414acd720e9aba9fb3e9486d8d6081048ebbaa10898467853fa",
+  "docs/experiments/m35-p4-audio/inputs/transcripts.json": "0dfa1591e56f967a495c7391f36e04b0e3fe8a28b519e76b160c3d0b996a5629"
+ },
+ "outputs": {
+  "audio_hft3.safetensors": {
+   "bytes": 89392,
+   "sha256": "3c2ca77bacc59f3c27ae78fd6096aa64e7b3ceb8589f6e503da5b80f660f18fe"
+  },
+  "settings.json": {
+   "bytes": 4753,
+   "sha256": "ff38c3dca9c5436e897e535bd9c9d82c506670aefe6fafac0603301f04c8f325"
+  }
+ },
+ "source_pin": "transformers==5.22.1 (llmp-hf-reference:20261103): models/gemma4 Gemma4ForConditionalGeneration, Gemma4Processor"
+}

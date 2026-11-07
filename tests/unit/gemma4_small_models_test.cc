@@ -52,7 +52,7 @@ struct Case {
 
 // The spec every gated E4B format executes.
 constexpr std::string_view kE4bSpec =
-    "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7";
+    "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f";
 
 class Gemma4SmallModelsTest : public ::testing::TestWithParam<Case> {};
 

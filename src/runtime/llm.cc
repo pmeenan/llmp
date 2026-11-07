@@ -1811,6 +1811,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                         bool fresh, bool resume, const PrefillGoOn& go_on, bool& stopped,
                         const PromptSession* prompt, std::string_view caller_scope) {
   reused = 0;
+  branch.last_reuse_ = "nothing";
   const auto now = Clock::now();
   const bool branch_expired =
       !branch.HeldByContinuation() && now - branch.history_used_.at >= retention_;
@@ -1857,6 +1858,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       }
     }
     reused = static_cast<std::uint32_t>(common);
+    branch.last_reuse_ = "live history";
     branch.history_used_ = now;
     return {};
   }
@@ -1921,6 +1923,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     std::erase_if(branch.turn_checkpoints_,
                   [&](const TurnCheckpoint& c) { return c.boundary.position > position; });
     reused = static_cast<std::uint32_t>(position);
+    branch.last_reuse_ = "turn checkpoint";
     branch.needs_clear_ = false;
     branch.history_used_ = now;
     return {};
@@ -2009,6 +2012,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             c.last_used = now;
             c.reuses = hit->reuses;
             reused = position;
+            branch.last_reuse_ = "shared prefix";
             branch.history_used_ = now;
             transfer_ok = true;
             return {};
@@ -2222,6 +2226,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
           branch.turn_checkpoints_.clear();
           reused = position;
+          branch.last_reuse_ = "shared prefix";
           branch.needs_clear_ = false;
           branch.history_used_ = now;
           transfer_ok = true;
@@ -2380,6 +2385,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                   std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
                 branch.turn_checkpoints_.clear();
                 reused = position;
+                branch.last_reuse_ = "peer pages";
                 branch.needs_clear_ = false;
                 branch.history_used_ = now;
                 return {};

@@ -437,8 +437,19 @@ std::string UsageChunkJson(std::string_view id, std::int64_t created, std::strin
 }
 
 std::string ModelJson(const ModelInfo& model, std::int64_t created) {
-  return std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp"}})",
-                     Quoted(model.name), created);
+  // A chat model's modalities (D-046's OpenRouter `architecture`), and the
+  // llmp routes beyond chat it serves (the `llmp` object, D-062).
+  std::string extra;
+  if (model.chat) {
+    std::string inputs = R"("text")";
+    if (model.vision) inputs += R"(,"image")";
+    if (model.audio) inputs += R"(,"audio")";
+    extra = std::format(
+        R"(,"architecture":{{"input_modalities":[{}],"output_modalities":["text"]}})", inputs);
+    if (model.transcription) extra += R"(,"llmp":{"transcription":true})";
+  }
+  return std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp"{}}})",
+                     Quoted(model.name), created, extra);
 }
 
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created) {

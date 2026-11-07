@@ -76,6 +76,7 @@ std::uint64_t U(const Instance& in, std::string_view name) {
 
 // ---------------------------------------------------------------- audio.input
 
+constexpr std::array<std::string_view, 2> kWraps{"window", "clip"};
 constexpr std::array kInputParams{
     Int("bins", 1, 4096),
     Int("rate", 1, 1 << 20),
@@ -97,6 +98,16 @@ constexpr std::array kInputParams{
               .most = 255},
     ParamSpec{
         .name = "media_end", .type = ParamType::kInts, .required = false, .least = 1, .most = 255},
+    // The model's own transcription instruction (UTF-8 bytes: its card's
+    // ASR prompt), and whether it precedes the clip in its turn: what
+    // /v1/audio/transcriptions asks (slice P4b). Absent: the model does not
+    // transcribe on that route.
+    ParamSpec{
+        .name = "transcribe", .type = ParamType::kInts, .required = false, .least = 1, .most = 255},
+    ParamSpec{.name = "transcribe_before", .type = ParamType::kBool, .required = false},
+    // How a clip's windows are wrapped in a prompt: each in its own
+    // media_begin/media_end, or the clip's windows back to back in one.
+    ParamSpec{.name = "wrap", .type = ParamType::kName, .required = false, .choices = kWraps},
 };
 std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialShape shape,
                                                     std::optional<SpatialShape> auxiliary) {

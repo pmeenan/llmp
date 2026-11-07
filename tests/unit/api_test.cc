@@ -42,12 +42,12 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
 #include <string>
 #include <string_view>
-#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -59,17 +59,17 @@
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
 #include "runtime/api_server.h"
-#include "runtime/decision_record.h"
-#include "spec/decision.h"
-#include "spec/mappings/clef.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/binding.h"
 #include "runtime/completion_tokens.h"
+#include "runtime/decision_record.h"
+#include "runtime/fit_memo.h"
 #include "runtime/hang_ladder.h"
 #include "runtime/http.h"
-#include "runtime/fit_memo.h"
 #include "runtime/intake_limits.h"
 #include "runtime/watchdog.h"
+#include "spec/decision.h"
+#include "spec/mappings/clef.h"
 #include "support/audio_pipeline.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/unicode.h"
@@ -2860,9 +2860,9 @@ class FakeBackend final : public api::Backend {
     }
     std::vector<llmp::test_support::AudioWindow> decoded_windows;
     const std::vector<llmp::test_support::AudioWindow>* windows = &decoded_windows;
-    if (!request.audio_bytes.empty()) {
+    if (request.audio != nullptr && !request.audio->empty()) {
       auto win_res =
-          llmp::test_support::DecodeAndWindowWav(request.audio_bytes, {.window_seconds = 30.0});
+          llmp::test_support::DecodeAndWindowWav(*request.audio, {.window_seconds = 30.0});
       if (!win_res) {
         return std::unexpected(api::Error{.status = 400,
                                           .type = "invalid_request_error",
@@ -7379,8 +7379,9 @@ TEST(DecisionRecord, OptionsFollowUpstreamAndRefuseLevelsOnlyScores) {
       llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
   ASSERT_NE(form, nullptr);
   const auto parse = [](std::string_view question) {
-    auto r = api::ParseSystemOneRequest(
-        std::string(R"({"model":"m","state":"x","questions":{"q":)") + std::string(question) + "}}");
+    auto r =
+        api::ParseSystemOneRequest(std::string(R"({"model":"m","state":"x","questions":{"q":)") +
+                                   std::string(question) + "}}");
     EXPECT_TRUE(r.has_value());
     return std::move(r->questions.at(0));
   };
@@ -7389,8 +7390,8 @@ TEST(DecisionRecord, OptionsFollowUpstreamAndRefuseLevelsOnlyScores) {
   ASSERT_EQ(noul->size(), 2U);
   EXPECT_EQ((*noul)[0].first, "true");
   EXPECT_EQ((*noul)[0].second, "\"The proposition is true or the answer is yes.\"");
-  auto array = llmp::runtime::DecisionOptions(
-      *form, parse(R"({"type":"choice","options":["b","a"]})"));
+  auto array =
+      llmp::runtime::DecisionOptions(*form, parse(R"({"type":"choice","options":["b","a"]})"));
   ASSERT_TRUE(array);
   EXPECT_EQ((*array)[0].first, "a");
   EXPECT_FALSE((*array)[0].second.has_value());  // named alone: no description
@@ -7403,8 +7404,8 @@ TEST(DecisionRecord, OptionsFollowUpstreamAndRefuseLevelsOnlyScores) {
   auto levels = llmp::runtime::DecisionOptions(*form, parse(R"({"type":"score","levels":5})"));
   ASSERT_FALSE(levels);
   EXPECT_EQ(levels.error().status, 400);
-  auto score = llmp::runtime::DecisionOptions(
-      *form, parse(R"({"type":"score","criteria":["low","high"]})"));
+  auto score =
+      llmp::runtime::DecisionOptions(*form, parse(R"({"type":"score","criteria":["low","high"]})"));
   ASSERT_TRUE(score);
   EXPECT_EQ((*score)[1].first, "1");
   EXPECT_EQ((*score)[1].second, "\"high\"");
@@ -7522,4 +7523,51 @@ TEST(FitMemo, KeepsEachKeysFitChargedToTheRequestMemory) {
     EXPECT_EQ(pool->used(), FitMemo::kEntryBytes);
   }
   EXPECT_EQ(pool->used(), 0U);  // the memo's end releases the rest
+}
+
+// /v1/audio/transcriptions (slice P4b): what it cannot do is refused, not
+// ignored; verbose_json states a language only as the client sent it; and
+// the request becomes one chat turn sharing the clip's bytes.
+TEST(AudioTranscriptionRouteTest, RefusesStreamingAndTimestampsAndStatesNoLanguageOfItsOwn) {
+  auto wav = llmp::base::EncodeWavPcm16(std::vector<float>(1600, 0.1F), 16000, 1);
+  ASSERT_TRUE(wav.has_value()) << wav.error();
+  const std::string uri = "data:audio/wav;base64," + api::Base64Encode(*wav);
+  for (const std::string extra : {R"("stream":true)", R"("timestamp_granularities":["word"])"}) {
+    SCOPED_TRACE(extra);
+    auto refused = api::ParseAudioTranscriptionRequest(
+        std::format(R"({{"model":"m","file":"{}",{}}})", uri, extra));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().status, 400);
+    EXPECT_EQ(refused.error().code, "unsupported_parameter");
+  }
+  auto parsed = api::ParseAudioTranscriptionRequest(
+      std::format(R"({{"model":"m","file":"{}","prompt":"names: Ada","temperature":0.5}})", uri));
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  ASSERT_NE(parsed->audio, nullptr);
+  EXPECT_EQ(*parsed->audio, *wav);
+  api::AudioTranscriptionRequest verbose = *parsed;
+  verbose.response_format = "verbose_json";
+  api::AudioTranscriptionResult result;
+  result.text = "hi";
+  result.duration = 0.1;
+  const auto [type, body] = api::FormatAudioTranscriptionResponse(verbose, result);
+  EXPECT_EQ(type, "application/json");
+  EXPECT_NE(body.find(R"("language":null)"), std::string::npos) << body;
+  verbose.language = "en";
+  result.language = "en";
+  const auto [type_en, body_en] = api::FormatAudioTranscriptionResponse(verbose, result);
+  EXPECT_NE(body_en.find(R"("language":"en")"), std::string::npos) << body_en;
+  const auto chat = api::TranscriptionChat(*parsed);
+  EXPECT_TRUE(chat.transcribe);
+  EXPECT_EQ(chat.temperature, 0.5);
+  EXPECT_EQ(chat.enable_thinking, false);
+  ASSERT_EQ(chat.messages.size(), 1U);
+  const auto* parts = chat.messages[0].content.parts();
+  ASSERT_NE(parts, nullptr);
+  ASSERT_EQ(parts->size(), 2U);  // the client's prompt, then the clip
+  EXPECT_EQ(std::get<llmp::chat::TextPart>((*parts)[0]).text, "names: Ada");
+  const auto& clip = std::get<llmp::chat::AudioPart>((*parts)[1]);
+  EXPECT_EQ(clip.bytes.get(), parsed->audio.get()) << "the clip is shared, not copied";
+  EXPECT_TRUE(clip.source.empty());
+  EXPECT_EQ(api::TranscriptText(" \n hello there \t\n"), "hello there");
 }

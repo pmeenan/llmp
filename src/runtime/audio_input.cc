@@ -76,6 +76,20 @@ std::expected<AudioInput, std::string> AudioInputOf(const spec::Stage& stage) {
   out.mel.mel_floor = *floor;
   out.media_begin = std::move(*begin);
   out.media_end = std::move(*end);
+  auto transcribe = Text(c, "transcribe");
+  if (!transcribe) return std::unexpected(transcribe.error());
+  out.transcribe = std::move(*transcribe);
+  if (const spec::Param* p = c.Find("wrap")) {
+    const auto* name = std::get_if<std::string>(&p->value);
+    if (name == nullptr || (*name != "window" && *name != "clip"))
+      return std::unexpected("audio.input's wrap is not window or clip");
+    out.wrap_clip = *name == "clip";
+  }
+  if (const spec::Param* p = c.Find("transcribe_before")) {
+    const auto* flag = std::get_if<bool>(&p->value);
+    if (flag == nullptr) return std::unexpected("audio.input's transcribe_before is not a flag");
+    out.transcribe_before = *flag;
+  }
   if (auto ok = chat::ValidateMelSpec(out.mel); !ok) return std::unexpected(ok.error());
   if (chat::MelFrames(out.mel.window, out.mel) > out.max_frames)
     return std::unexpected("audio.input's window holds more frames than its max_frames");

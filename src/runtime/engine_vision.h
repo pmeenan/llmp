@@ -55,6 +55,7 @@
 #include "config/node_config.h"
 #include "engine/paged_node.h"
 #include "engine/staged_execution.h"
+#include "runtime/audio_input.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/fit_memo.h"
 #include "runtime/serving.h"
@@ -88,6 +89,11 @@ struct VisionContract {
   // A JPEG may decode at a reduced DCT scale (the model's
   // image_reduced_decode; chat::ImageDecodeOptions): lossy, off by default.
   bool reduced_decode = false;
+  // An audio encoder (slice P4; its first component audio.input): its
+  // media are audio clips, each 30 s window of a clip one span of its own
+  // rows (rows: the most a window takes), `input` unused.
+  bool audio = false;
+  AudioInput audio_input{};
 };
 
 // The input contract, wrap texts and identity of `stage` (an encoder
@@ -118,10 +124,13 @@ std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& co
 chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
                                          std::uint32_t height, std::uint64_t most = 0);
 
-// One image of a request, fitted on the host.
+// One image of a request, fitted on the host, or one window of an audio
+// clip (its log-mel features: planes [bins, frames, 1], width the bins,
+// height the frames, channels 1).
 struct VisionImage {
-  std::vector<float> planes{};  // F32 [width * height, 3] (chat::PreprocessImage)
+  std::vector<float> planes{};  // F32 [width * height, channels] (chat::PreprocessImage)
   std::uint32_t pixels = 0;
+  std::uint32_t channels = 3;
   std::uint32_t width = 0, height = 0;  // its fitted size (chat::FitSizeOf)
   std::uint32_t rows = 0;               // its encoder rows (EncoderRowsOf)
   base::Sha256Digest digest{};          // the media key's digest (above)
@@ -135,6 +144,30 @@ struct VisionImage {
 // the size).
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
                                bool bidirectional, chat::FittedSize fitted);
+
+// An audio clip's spans under an audio contract, planned from its header
+// alone (no samples decoded): its source, the 16 kHz samples its resample
+// makes, and each window's frames, rows and media digest (the clip's bytes,
+// the encoder's identity, the resampler's and the window's place).
+struct AudioSpan {
+  std::uint64_t start = 0, end = 0;  // the window's resampled samples
+  std::uint32_t frames = 0, rows = 0;
+  base::Sha256Digest digest{};
+};
+struct AudioPlan {
+  chat::AudioHeader header{};
+  std::uint64_t samples = 0;  // at the encoder's rate
+  std::vector<AudioSpan> spans{};
+};
+std::expected<AudioPlan, std::string> PlanAudio(const VisionContract& contract,
+                                                std::span<const std::uint8_t> bytes);
+// The encoder rows of one window of `frames` frames (its stage's output).
+std::expected<std::uint32_t, std::string> AudioRowsOf(const VisionContract& contract,
+                                                      std::uint32_t frames);
+// The `llmp.audio` report of a clip's plan (JSON object, no outer braces'
+// key): its source rate and channels, duration, the resample applied (or
+// none) and its windows' rows.
+std::string AudioReport(const VisionContract& contract, const AudioPlan& plan);
 
 // The encoder half's build, made after the LLM's Setup on the node: its
 // typed executor's parts and the batch geometry functions over them, the
@@ -194,6 +227,10 @@ class VisionLlm final : public Llm {
   // `most` pixels when given: its detail or the context's scale) and keyed.
   // `cancelled`, when given, is polled during a JPEG's decode
   // (chat::ImageDecodeOptions::cancelled).
+  // An audio clip's windows decoded, resampled to the encoder's rate and
+  // turned into its features (chat/audio.h), one span each (PlanAudio).
+  std::expected<std::vector<VisionImage>, std::string> FitAudio(
+      std::span<const std::uint8_t> bytes, const std::function<bool()>* cancelled = nullptr) const;
   std::expected<VisionImage, std::string> Fit(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
       std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;

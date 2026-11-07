@@ -463,6 +463,24 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(pipeline_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # Gemma 4 E4B audio's quality gates against transformers (P4b,
+  # bounds-p4b.json): teacher-forced scores and transcription WER.
+  add_executable(audio_quality_gpu_test audio_quality_gpu_test.cc)
+  target_include_directories(audio_quality_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(audio_quality_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                       llmp_json llmp_test_golden
+                                                       llmp_test_v1_frozen)
+  llmp_gpu_gtest(audio_quality_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Gemma 4 E4B served with its audio tower (P4b): chat input_audio,
+  # /v1/audio/transcriptions, audio batched beside text.
+  add_executable(audio_serving_gpu_test audio_serving_gpu_test.cc)
+  target_include_directories(audio_serving_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(audio_serving_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                       llmp_json llmp_test_golden
+                                                       llmp_test_v1_frozen)
+  llmp_gpu_gtest(audio_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 4 E4B's audio tower on the GPU against HF transformers (P4): the
   # archived mmproj imported with --component audio, its stage run alone.
   add_executable(audio_encoder_gpu_test audio_encoder_gpu_test.cc)

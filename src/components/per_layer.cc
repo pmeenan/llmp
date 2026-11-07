@@ -61,6 +61,17 @@ constexpr std::array kSideParams{
     ParamSpec{.name = "table_scale", .type = ParamType::kReal, .least = 1e-30, .most = 1e6},
     ParamSpec{.name = "projection_scale", .type = ParamType::kReal, .least = 1e-30, .most = 1e6},
     ParamSpec{.name = "input_scale", .type = ParamType::kReal, .least = 1e-30, .most = 1e6},
+    // The table row an injected encoder row (a media row: its history key a
+    // media key, Llm::MediaKey) reads: the pad token's, as HF transformers'
+    // Gemma4Model replaces multimodal IDs with pad_token_id before the
+    // per-layer lookup (slice P4b); its stream half is the injected row's.
+    // Absent: token 0 (Gemma's <pad>).
+    ParamSpec{.name = "media_token",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = kInt32,
+              .fallback = 0},
 };
 enum : std::uint16_t { kTable, kProjection, kProjectionNorm };
 constexpr std::array kSideRoles{
@@ -113,13 +124,16 @@ std::expected<FragmentOut, std::string> SideEmit(Fragment& f) {
   return FragmentOut{.stream = b.Reshape(sum, Shape({d.values(), rows}))};
 }
 
-// A row's table row is its token's.
-std::expected<void, std::string> SideRowsOf(const Instance&, std::span<const std::int32_t> history,
+// A row's table row is its token's; a media row's (an injected encoder
+// row, keyed below -1) the media token's.
+std::expected<void, std::string> SideRowsOf(const Instance& in,
+                                            std::span<const std::int32_t> history,
                                             std::uint32_t position, std::span<std::int32_t> out) {
-  if (position >= history.size() || out.size() != 1 || history[position] < 0) {
+  if (position >= history.size() || out.size() != 1 || history[position] == -1) {
     return std::unexpected("per-layer rows past the history, or of another count");
   }
-  out[0] = history[position];
+  out[0] = history[position] < -1 ? static_cast<std::int32_t>(in.params.Int("media_token"))
+                                  : history[position];
   return {};
 }
 
@@ -248,6 +262,7 @@ const ComponentDef& SidePerLayer() {
       .row_local = true,
       .side_source = true,
       .side_reads_stream = true,
+      .side_media_rows = true,
       .params = kSideParams,
       .roles = kSideRoles,
       .shapes = SideShapes,

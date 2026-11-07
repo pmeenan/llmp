@@ -707,6 +707,10 @@ class Llm : public Served {
     std::string caller_scope_;
     // A possibly run failed step invalidates this branch until native clear.
     bool needs_clear_ = false;
+    // What the last ReusePrompt kept (logged once per prompt): its live
+    // history, a turn checkpoint, a shared-prefix checkpoint, a peer's live
+    // pages, or nothing.
+    std::string_view last_reuse_ = "nothing";
     // A capability never owns this issuer. Expiry rejects before payload reads.
     std::shared_ptr<const std::byte> snapshot_issuer_ = std::make_shared<const std::byte>();
     ScoreRows score_rows_;

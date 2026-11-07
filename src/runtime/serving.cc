@@ -294,7 +294,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           llm = std::make_unique<VisionLlm>(
               node_, entry, settings, roles_, index, std::move(inner_build), startup_reader_,
               ComponentVisionEncoderBuild(node_, roles_.installed, *entry.encoder, index,
-                                          startup_cap_),
+                                          startup_cap_, options_.diagnostic_audio_wrap_clip),
               layout);
         } else {
           llm = std::make_unique<Llm>(

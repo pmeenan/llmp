@@ -564,6 +564,8 @@ constexpr std::array kApprovals{
     // Gemma 4 E4B (F16e): each format re-passed its gate on X3's GGML patch 0017
     // (runtime afc46088…, job x3f-regate3, docs/experiments/m35-x3-pdl-verify).
     // Envelope: C4 at 8K. Inventories and spec: gemma4_small_models_test.cc.
+    // The spec gained side.per_layer's media_token (0, the component's prior
+    // fallback, slice P4b): the same execution, re-pinned (e739c170…).
     Approval{.name = "gemma-4-e4b-it-q8_0",
              .label = "Gemma4 E4B",
              .architecture = "gemma4",
@@ -571,7 +573,7 @@ constexpr std::array kApprovals{
              .sources = kGemma4E4bQ8Sources,
              .tensors = 666,
              .inventory = "20e6fa4ddf0c34b4487dc66746f93d437102b39f0877835dc7bd2278dcfe709c",
-             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
@@ -583,7 +585,7 @@ constexpr std::array kApprovals{
              .sources = kGemma4E4bQ4kmSources,
              .tensors = 666,
              .inventory = "1d971cc86253e16f6eb1fe6a70c087a0e818508e6d47dc3305d5fe67ae48f6e9",
-             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
@@ -595,7 +597,7 @@ constexpr std::array kApprovals{
              .sources = kGemma4E4bBf16Sources,
              .tensors = 666,
              .inventory = "6cee29d8e4c751584244598ecfe99509006da0ad34ddbc166dc0c79fa703a35d",
-             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
@@ -607,7 +609,7 @@ constexpr std::array kApprovals{
              .sources = kGemma4E4bQatQ4kxlSources,
              .tensors = 666,
              .inventory = "dd589c105cbb7cb5f6459209b8829d0a8421cc75e6bedff1cfee67f05b479ae4",
-             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
@@ -619,7 +621,7 @@ constexpr std::array kApprovals{
              .sources = kGemma4E4bQatQ40Sources,
              .tensors = 666,
              .inventory = "682fcb2c77d22d940ea9fa0df4bb220d924107d2ab3b2a9923e09a48c5dd31c5",
-             .spec = "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+             .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,
@@ -1090,6 +1092,12 @@ constexpr Approval Gemma4Vision(std::string_view name, std::span<const SourceRec
                   .spec = spec,
                   .policy = ApprovedPolicy::kNone};
 }
+// Gemma 4 E4B's audio tower (the clip_audio mapping's gemma4a projector,
+// slice P4a): its encoder gate passed against transformers within its own
+// BF16 spread (docs/experiments/m35-p4-audio).
+constexpr std::array kGemma4E4bAudioSources{SourceReceipt{
+    "mmproj-BF16.gguf", "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
+    991552320ULL}};
 // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
 // gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
 constexpr std::array kEncoderApprovals{
@@ -1120,6 +1128,15 @@ constexpr std::array kEncoderApprovals{
     Gemma4Vision("gemma-4-31b-it-qat-google-vision", kGemma31GoogleVisionSources,
                  "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
                  "e780285b54e3d430d3b095b0a893da9742c5b62a529d8f5e58460488eb83ad49"),
+    Approval{.name = "gemma-4-e4b-it-audio-bf16",
+             .label = "Gemma4Audio",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kGemma4E4bAudioSources,
+             .tensors = 272,
+             .inventory = "2da5ebf58c4bda7ad9701203235157280265cfb7acc8a254bee1de4b471864d7",
+             .spec = "c68c36737a11c3f8f1e2e3f637d2ce4792939e4b216cda6433eff5d252da33d2",
+             .policy = ApprovedPolicy::kNone},
 };
 }  // namespace
 

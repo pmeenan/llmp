@@ -14,6 +14,24 @@
 #   audio_gemma4_golden.sh hf-encode OUT NAME [DEVICE] [DTYPE]
 #                                                 transformers' feature extractor and audio
 #                                                 tower on the 16 kHz clips
+#   audio_gemma4_golden.sh rates OUT NAME         the 24 kHz clips at 44.1 and 48 kHz, and every
+#                                                 rate's 16 kHz by the reference pipeline (soxr HQ)
+#   audio_gemma4_golden.sh hf-transcribe OUT NAME DTYPE RATES_RUN [INSTRUCTION [HISTORY]]
+#                                                 transformers' whole model: teacher-forced
+#                                                 transcript scores and greedy transcripts;
+#                                                 INSTRUCTION short (default) or card (the model
+#                                                 card's ASR prompt, before the clip); HISTORY an
+#                                                 earlier turn's clip (inputs/), whose ground
+#                                                 truth answers it: then the input is library
+#   audio_gemma4_golden.sh long-clip OUT NAME     garden, 0.5 s of silence and forecast as one WAV
+#   audio_gemma4_golden.sh resamplers OUT NAME    lights and library at 24/44.1/48 kHz, each at 16 kHz
+#                                                 by soxr HQ, soxr VHQ and resample_poly (F32)
+#   audio_gemma4_golden.sh hf-score OUT NAME DTYPE INSTRUCTION SRC_RUN KIND
+#                                                 hf-transcribe on SRC_RUN's six <clip>.<rate>.KIND.f32
+#                                                 (a resampler's 16 kHz: resamplers' or llmp16's)
+#   audio_gemma4_golden.sh mtmd-transcribe OUT NAME LONG_RUN
+#                                                 llama.cpp's llama-mtmd-cli greedy transcript of
+#                                                 that clip with the card's prompt (Q8_0)
 #   audio_gemma4_golden.sh resample16 OUT NAME   the 24 kHz clips at 16 kHz by soxr VHQ and HQ and
 #                                                 resample_poly (F32), for the resampler gate v2
 #   audio_gemma4_golden.sh hf-encode-resampled OUT NAME RESAMPLE16_RUN
@@ -25,6 +43,9 @@
 #   audio_gemma4_golden.sh pack-hf OUT LABEL=NAME...      the encoder golden of hf-encode runs
 #   audio_gemma4_golden.sh pack-resample OUT NAME         the resampler golden
 #   audio_gemma4_golden.sh pack-mtmd OUT LABEL=NAME...    the mtmd rows' golden
+#   audio_gemma4_golden.sh pack-hft OUT LABEL=NAME...     hf-transcribe runs' golden (P4b);
+#                                                         pack-hft2 the card-prompt runs', pack-hft3
+#                                                         the re-gate's runs on our resampling
 #
 # Goldens land in OUT/golden/<what>/; copy each provenance.json into
 # docs/experiments/m35-p4-audio/golden/<what>/ and keep the golden itself on
@@ -81,6 +102,82 @@ case "$mode" in
     docker_run "$tts_id" "$out/runs/$name" -- resample --out-dir /out --input "${args[@]}" \
       | tail -n 1
     ;;
+  rates)
+    # P4b's resampled inputs (44.1/48 kHz of the 24 kHz clips) and the
+    # reference pipeline's 16 kHz (soxr HQ) of every source rate.
+    name="${3:?NAME}"
+    args=()
+    for clip in "${sources[@]}"; do args+=("/inputs/$clip"); done
+    docker_run "$tts_id" "$out/runs/$name" -- rates --out-dir /out --input "${args[@]}" | tail -n 1
+    ;;
+  hf-transcribe)
+    # P4b's score and transcription references: the clips at 16 kHz, and the
+    # 24/44.1/48 kHz sources as the reference pipeline resamples them.
+    name="${3:?NAME}" dtype="${4:?DTYPE}" rates_run="${5:?RATES_RUN}"
+    instruction="${6:-short}" history="${7:-}"
+    args=()
+    extra=(--instruction "$instruction")
+    if [[ -n "$history" ]]; then
+      # The follow-up case: one earlier turn, then library.
+      args=(/inputs/library.wav)
+      extra+=(--history "/inputs/$history")
+    else
+      for clip in "${clips[@]}"; do args+=("/inputs/$clip"); done
+      for clip in lights library; do
+        for rate in 24000 44100 48000; do args+=("/rates/$clip.$rate.hq16.f32"); done
+      done
+    fi
+    docker_run "$hf_id" "$out/runs/$name" -v "$archive/$hf_repo:/hf:ro" \
+      -v "$out/runs/$rates_run:/rates:ro" -- hf-transcribe --model-dir /hf --out-dir /out \
+      --device cuda --dtype "$dtype" --transcripts /inputs/transcripts.json "${extra[@]}" \
+      --input "${args[@]}"
+    ;;
+  resamplers)
+    name="${3:?NAME}"
+    args=()
+    for clip in lights library; do
+      for r in 24k 44k 48k; do args+=("/inputs/$clip.$r.wav"); done
+    done
+    docker_run "$tts_id" "$out/runs/$name" -- resamplers --out-dir /out --input "${args[@]}" \
+      | tail -n 1
+    ;;
+  hf-score)
+    name="${3:?NAME}" dtype="${4:?DTYPE}" instruction="${5:?INSTRUCTION}"
+    src="${6:?SRC_RUN}" kind="${7:?KIND}"
+    args=()
+    for clip in lights library; do
+      for rate in 24000 44100 48000; do args+=("/src/$clip.$rate.$kind.f32"); done
+    done
+    docker_run "$hf_id" "$out/runs/$name" -v "$archive/$hf_repo:/hf:ro" \
+      -v "$out/runs/$src:/src:ro" -- hf-transcribe --model-dir /hf --out-dir /out \
+      --device cuda --dtype "$dtype" --transcripts /inputs/transcripts.json \
+      --instruction "$instruction" --input "${args[@]}"
+    ;;
+  long-clip)
+    name="${3:?NAME}"
+    docker_run "$tts_id" "$out/runs/$name" -- long-clip --out-dir /out \
+      --input "/inputs/${long_clip//+/+/inputs/}" | tail -n 1
+    ;;
+  mtmd-transcribe)
+    # The 41.5 s clip through llama.cpp's own CLI (two 30 s chunks in one
+    # <|audio>...<audio|> wrap, mtmd.cpp), greedy, the card's prompt before
+    # the clip (the marker after the text).
+    name="${3:?NAME}" long_run="${4:?LONG_RUN}"
+    run_dir="$out/runs/$name"
+    mkdir -p "$run_dir"
+    prompt="$(python3 -I -c 'import importlib.util as u, sys
+s = u.spec_from_file_location("g", sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+print(m.CARD_ASR, end="")' "$here/audio_gemma4_golden.py")<__media__>"
+    sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+      --tmpfs /tmp:rw,exec,size=8g -e HOME=/tmp --shm-size 4g --gpus all \
+      -v "$archive/$gguf_repo:/model:ro" -v "$out/runs/$long_run:/clip:ro" -v "$run_dir:/out" \
+      --env LD_LIBRARY_PATH=/app --entrypoint /app/llama-mtmd-cli "$ll_id" \
+      -m "/model/$gguf_model" --mmproj "/model/$gguf_mmproj" --audio /clip/garden+forecast.wav \
+      -p "$prompt" --jinja --temp 0 -n 256 --seed 0 -c 8192 > "$run_dir/transcript.txt" \
+      2> "$run_dir/mtmd.log"
+    printf '%s\n' "$ll_pin" > "$run_dir/pin.txt"
+    cat "$run_dir/transcript.txt"
+    ;;
   resample16)
     # v2 (after the v1 resampled-path check failed): the 24 kHz clips by
     # three reference resamplers, encoded by hf-encode-resampled.
@@ -124,7 +221,7 @@ case "$mode" in
       --encoder-flash-attn "$fa" --encoder-gpu "$gpu" > "$run_dir/settings.json"
     tail -n 1 "$run_dir/settings.json"
     ;;
-  pack-hf|pack-mtmd|pack-resample)
+  pack-hf|pack-mtmd|pack-resample|pack-hft|pack-hft2|pack-hft3)
     what="${mode#pack-}"
     shift 2
     golden_dir="$out/golden/$what"
@@ -141,6 +238,12 @@ case "$mode" in
           ckpt=(--repo "$hf_repo" --files config.json processor_config.json model.safetensors
                 --verify config.json processor_config.json)
           ins=("${clips[@]/#/\/inputs\/}") ;;
+      hft|hft2|hft3) image="$hf_image" pin="transformers==5.22.1 (llmp-hf-reference:20261103): models/gemma4 Gemma4ForConditionalGeneration, Gemma4Processor"
+           ckpt=(--repo "$hf_repo" --files config.json processor_config.json model.safetensors
+                 tokenizer.json tokenizer_config.json chat_template.jinja
+                 --verify config.json processor_config.json tokenizer.json tokenizer_config.json
+                 chat_template.jinja)
+           ins=("${clips[@]/#/\/inputs\/}" /inputs/transcripts.json) ;;
       mtmd) image="$ll_image" pin="$ll_pin"
             ckpt=(--repo "$gguf_repo" --files "$gguf_model" "$gguf_mmproj")
             ins=("${clips[@]/#/\/inputs\/}") ;;

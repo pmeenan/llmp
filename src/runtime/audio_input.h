@@ -23,6 +23,12 @@ struct AudioInput {
   chat::MelSpec mel;
   std::uint32_t max_frames = 0;
   std::string media_begin, media_end;  // UTF-8; empty where the spec states none
+  // The model's transcription instruction (UTF-8; empty: none), and
+  // whether it precedes the clip.
+  std::string transcribe;
+  bool transcribe_before = false;
+  // A clip's windows in one wrap (`wrap` "clip"), not each in its own.
+  bool wrap_clip = false;
 };
 
 // `stage`'s audio.input (its first layer's first component), or why the

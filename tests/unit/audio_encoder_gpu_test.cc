@@ -43,6 +43,7 @@
 #include "chat/audio.h"
 #include "cli/import.h"
 #include "runtime/audio_input.h"
+#include "runtime/component_admission.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/serving.h"
 #include "spec/spec.h"
@@ -320,6 +321,22 @@ TEST_F(AudioEncoderGpu, TowerMatchesTransformersWithinItsPrecisionSpread) {
     EXPECT_LE(s.rel_rms, max_rel);
     EXPECT_GE(s.min_cosine, min_cos);
   }
+}
+
+// The imported tower is the approved one (runtime/approvals.cc
+// "gemma-4-e4b-it-audio-bf16"): its sources, tensors, inventory and stored
+// spec, which serving's encoder admission checks.
+TEST_F(AudioEncoderGpu, TheImportedTowerIsTheApprovedOne) {
+  auto artifact = rt::OpenInstalled(store_, id_);
+  ASSERT_TRUE(artifact) << artifact.error();
+  auto stored = sp::StoredSpec(*artifact);
+  ASSERT_TRUE(stored) << stored.error();
+  auto source = sp::SourceOf(*artifact);
+  ASSERT_TRUE(source) << source.error();
+  std::printf("architecture %s, tensors %zu, spec %s\n", artifact->model().architecture.c_str(),
+              source->tensors.size(), llmp::base::ToHex(stored->Digest()).c_str());
+  auto admitted = rt::ReadEncoderAdmission(*artifact);
+  ASSERT_TRUE(admitted) << admitted.error();
 }
 
 TEST_F(AudioEncoderGpu, AWindowDoesNotDependOnItsBatchPeer) {

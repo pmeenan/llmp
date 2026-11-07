@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <random>
@@ -40,8 +41,14 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
                         .context = l.usable_context(),
                         .render_bytes = l.render_bytes(),
                         .image = false});
-      // D-129: a vision LLM takes chat images (its encoder set up with it).
-      models.back().vision = dynamic_cast<const VisionLlm*>(&l) != nullptr;
+      // D-129: a vision LLM takes chat images (its encoder set up with it);
+      // P4: an audio encoder's takes chat audio instead, and transcribes
+      // when its encoder states the model's instruction.
+      const auto* vision = dynamic_cast<const VisionLlm*>(&l);
+      const bool audio = vision != nullptr && vision->vision().audio;
+      models.back().vision = vision != nullptr && !audio;
+      models.back().audio = audio;
+      models.back().transcription = audio && !vision->vision().audio_input.transcribe.empty();
       continue;
     }
     const bool is_image = m != nullptr ? (dynamic_cast<const Image*>(m) != nullptr)
@@ -63,6 +70,27 @@ class DummyExchange final : public api::Exchange {
   bool Reasoning(std::string_view) override { return true; }
   bool Content(std::string_view) override { return true; }
   bool Continue() override { return true; }
+};
+
+// The route's exchange with the answer's text kept: a transcription is the
+// completion's content, its reasoning dropped.
+class TranscriptExchange final : public api::Exchange {
+ public:
+  explicit TranscriptExchange(api::Exchange& inner) : inner_(inner) {}
+  bool Admit(const Admission& admission) override { return inner_.Admit(admission); }
+  bool Next(Phase phase, std::uint64_t size) override { return inner_.Next(phase, size); }
+  bool Reasoning(std::string_view) override { return inner_.Continue(); }
+  bool Content(std::string_view piece) override {
+    text.append(piece);
+    return inner_.Continue();
+  }
+  bool Continue() override { return inner_.Continue(); }
+  bool Paused() const override { return inner_.Paused(); }
+  bool timed_out() const override { return inner_.timed_out(); }
+  std::string text;
+
+ private:
+  api::Exchange& inner_;
 };
 }  // namespace
 
@@ -958,11 +986,36 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
   if (server_.Find(request.model) == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
-  // No audio-input pipeline is served yet (docs/plan.md, M3.5): the route refuses
-  // before decoding the audio.
-  return std::unexpected(
-      Failure(400, std::format("model '{}' does not support audio transcription", request.model),
-              "invalid_model_type", "model"));
+  // An audio LLM (P4) transcribes as a chat completion: the clip, then the
+  // instruction, in one user turn, its answer the transcript. The clip is
+  // decoded, resampled and split as a chat clip is (the `llmp.audio`
+  // report, in the result's `llmp`).
+  auto* model = server_.Find(request.model);
+  const auto* vision = dynamic_cast<const VisionLlm*>(model);
+  if (vision == nullptr || !vision->vision().audio)
+    return std::unexpected(
+        Failure(400, std::format("model '{}' does not support audio transcription", request.model),
+                "invalid_model_type", "model"));
+  if (request.audio == nullptr)
+    return std::unexpected(Failure(400, "the audio file is missing", "invalid_media", "file"));
+  auto header = chat::InspectAudio(*request.audio);
+  if (!header) return std::unexpected(Failure(400, header.error(), "invalid_media", "file"));
+  // The serial route (a backend whose cohort cannot take it); the
+  // dispatcher's cohort runs the same chat turn (api::TranscriptionChat).
+  TranscriptExchange transcript(exchange);
+  auto done = Complete(api::TranscriptionChat(request), transcript);
+  if (!done) {
+    api::Error error = done.error();
+    // The turn's content is the route's uploaded file.
+    if (error.param == "messages") error.param = "file";
+    return std::unexpected(std::move(error));
+  }
+  api::AudioTranscriptionResult out;
+  out.text = api::TranscriptText(transcript.text);
+  out.language = request.language.value_or("");
+  out.duration = static_cast<double>(header->frames) / static_cast<double>(header->rate);
+  out.llmp = done->media_fit;
+  return out;
 }
 
 std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(

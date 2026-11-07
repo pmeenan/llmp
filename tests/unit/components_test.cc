@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <initializer_list>
 #include <limits>
@@ -463,6 +464,42 @@ TEST(ComponentsTest, ParamsAreTypedRangedAndDefaulted) {
   bad.params.push_back(P("kv_heads", I(3)));
   std::ranges::sort(bad.params, {}, &Param::name);
   EXPECT_FALSE(MakeInstance(bad, facts, Site::kLayer, 0, 1));  // 8 heads over 3
+}
+
+// Gemma 4's per-layer inputs read a token's table row; an injected encoder
+// row (its history a media key, below -1) reads the media token's, as HF's
+// Gemma4Model reads pad_token_id's (slice P4b). -1 is no row at all.
+TEST(ComponentsTest, PerLayerSideRowsReadTheMediaTokenForInjectedRows) {
+  const auto side = [](std::vector<Param> more) {
+    std::vector<Param> p{P("eps", R(1e-6)), P("input_scale", R(0.5)),
+                         P("layers", I(3)), P("projection_scale", R(0.125)),
+                         P("row", I(32)),   P("table_scale", R(4.0))};
+    for (Param& m : more) p.push_back(std::move(m));
+    std::ranges::sort(p, {}, &Param::name);
+    return MakeInstance(C("side.per_layer", std::move(p)), {.width = 64, .context = 4096},
+                        Site::kSide, 0, 1);
+  };
+  const auto pad = side({});
+  ASSERT_TRUE(pad.has_value()) << pad.error();
+  ASSERT_NE(pad->def->side_rows, nullptr);
+  EXPECT_TRUE(pad->def->side_reads_stream && pad->def->side_media_rows);
+  const auto marked = side({P("media_token", I(7))});
+  ASSERT_TRUE(marked.has_value()) << marked.error();
+  const std::vector<std::int32_t> history{5, -2, -9, 11, -1};
+  const auto row = [&](const Instance& in,
+                       std::uint32_t at) -> std::expected<std::int32_t, std::string> {
+    std::int32_t out = -100;
+    auto done = in.def->side_rows(in, history, at, std::span(&out, 1));
+    if (!done) return std::unexpected(done.error());
+    return out;
+  };
+  EXPECT_EQ(row(*pad, 0), 5);
+  EXPECT_EQ(row(*pad, 1), 0);  // absent: Gemma's <pad>
+  EXPECT_EQ(row(*pad, 2), 0);
+  EXPECT_EQ(row(*marked, 2), 7);
+  EXPECT_EQ(row(*marked, 3), 11);
+  EXPECT_FALSE(row(*pad, 4).has_value());  // -1: no token
+  EXPECT_FALSE(row(*pad, 5).has_value());  // past the history
 }
 
 // ------------------------------------------------------------- validation

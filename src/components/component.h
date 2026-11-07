@@ -475,6 +475,10 @@ struct ComponentDef {
   // A side source that reads the embedding's output stream (Fragment::
   // stream; per-layer inputs project it), not only the tokens.
   bool side_reads_stream = false;
+  // Its side rows map a media row (an injected encoder row, its history key
+  // a media key below -1): a media prompt may inject rows into its stage
+  // (slice P4b; per-layer inputs read the pad token's row there).
+  bool side_media_rows = false;
   // It makes a stage's several streams from the embedding's output (a spec
   // ResidualStream's mixing, Site::kMixing): FragmentOut::residual.
   bool mixing = false;

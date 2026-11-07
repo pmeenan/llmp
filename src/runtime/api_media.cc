@@ -9,6 +9,7 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -941,6 +942,33 @@ std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
   return *encoded;
 }
 
+ChatRequest TranscriptionChat(const AudioTranscriptionRequest& request) {
+  ChatRequest chat;
+  chat.model = request.model;
+  // OpenAI's transcription temperature defaults to 0 (greedy).
+  chat.temperature = request.temperature;
+  chat.sent = ChatRequest::kSentTemperature;
+  chat.enable_thinking = false;
+  chat.transcribe = true;
+  std::vector<chat::MessagePart> parts;
+  // The client's prompt (a vocabulary or style hint) as its own text,
+  // before the clip; no phrasing of ours around it.
+  if (request.prompt && !request.prompt->empty())
+    parts.push_back(chat::TextPart{.text = *request.prompt});
+  parts.push_back(chat::AudioPart{
+      .media_type = "audio/wav", .source = {}, .format = "wav", .bytes = request.audio});
+  chat.messages.push_back(
+      {.role = Role::kUser, .content = chat::Content(std::move(parts)), .reasoning = {}});
+  return chat;
+}
+
+std::string TranscriptText(std::string_view completion) {
+  const auto first = completion.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos) return {};
+  const auto last = completion.find_last_not_of(" \t\r\n");
+  return std::string(completion.substr(first, last - first + 1));
+}
+
 std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     const AudioTranscriptionRequest& req, const AudioTranscriptionResult& res) {
   if (req.response_format == "text") {
@@ -978,8 +1006,13 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     return {"text/vtt", vtt};
   }
   if (req.response_format == "verbose_json") {
+    // The language only as the client stated it: the model reports none.
     std::string body = "{\"task\":\"transcribe\",\"language\":";
-    json::AppendQuoted(res.language.empty() ? "english" : res.language, body);
+    if (res.language.empty()) {
+      body += "null";
+    } else {
+      json::AppendQuoted(res.language, body);
+    }
     const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
     body += std::format(",\"duration\":{:.2f},\"text\":", duration);
     json::AppendQuoted(res.text, body);
@@ -996,12 +1029,15 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
           "2f},\"no_speech_prob\":{:.4f}}}",
           seg.temperature, seg.avg_logprob, seg.compression_ratio, seg.no_speech_prob);
     }
-    body += "]}";
+    body += "]";
+    if (!res.llmp.empty()) body += ",\"llmp\":{" + res.llmp + "}";
+    body += "}";
     return {"application/json", body};
   }
   // Default: "json"
   std::string body = "{\"text\":";
   json::AppendQuoted(res.text, body);
+  if (!res.llmp.empty()) body += ",\"llmp\":{" + res.llmp + "}";
   body += "}";
   return {"application/json", body};
 }
@@ -1219,6 +1255,11 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       } else if (name == "stream") {
         auto val = trim(payload_part);
         stream = (val == "true" || val == "1");
+      } else if (name == "timestamp_granularities[]" || name == "timestamp_granularities") {
+        return Bad(
+            "timestamp_granularities is not supported: the transcription has no word or "
+            "segment timings",
+            "timestamp_granularities", "unsupported_parameter");
       } else if (!name.empty()) {
         ignored_fields.push_back(std::move(name));
       }
@@ -1296,6 +1337,11 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
         if (v.is_bool()) {
           stream = v.boolean();
         }
+      } else if (key == "timestamp_granularities") {
+        return Bad(
+            "timestamp_granularities is not supported: the transcription has no word or "
+            "segment timings",
+            "timestamp_granularities", "unsupported_parameter");
       } else {
         if (auto err =
                 ChargeParser(memory, req_charge, sizeof(std::string) + key.size(), "ignored")) {
@@ -1329,6 +1375,9 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     return Bad("audio file payload is missing or empty", "file");
   }
 
+  if (stream)
+    return Bad("stream is not supported for transcriptions: the text is returned whole", "stream",
+               "unsupported_parameter");
   if (response_format != "json" && response_format != "text" && response_format != "srt" &&
       response_format != "verbose_json" && response_format != "vtt") {
     return Bad("response_format must be one of: json, text, srt, verbose_json, vtt",
@@ -1352,7 +1401,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
 
   AudioTranscriptionRequest req;
   req.model = std::move(model);
-  req.audio_bytes = std::move(audio_bytes);
+  req.audio = std::make_shared<const std::vector<std::uint8_t>>(std::move(audio_bytes));
   req.language = std::move(language);
   req.prompt = std::move(prompt);
   req.response_format = std::move(response_format);

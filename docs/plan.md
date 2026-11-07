@@ -2736,7 +2736,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           a Kaiser-windowed sinc resampler gated against soxr (VHQ) on the
           waveform and, v2, on the tower's rows, 30 s windows; FLAC, MP3
           and Ogg refused until a permissive decoder is admitted; the
-          `llmp.audio` report is owed with serving, P4b;
+          response's `llmp.audio` reports the decode, resample and split,
+          slice P4b;
           [report](experiments/m35-p4-audio/README.md)).
         - Video: scale each frame by the image rules. Resample the frame
           rate to the processor's fps and frame limits, and cap the frame
@@ -2783,13 +2784,20 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         extractor to 4.8e-7 ([report](experiments/m35-p4-audio/README.md)).
         The resampled path's tower-row gate (v2) is provisional: its filter
         was chosen after its bound was written, on the gate's own clips.
-        Open (P4b, after slice F16 brings up E4B's text decoder: per-layer
-        embeddings and KV-shared layers): the teacher-forced score gate
-        (also the deciding gate for resampled input: score and WER on
-        24, 44.1 and 48 kHz input against HF on the same resampled input),
-        transcription and WER, chat `input_audio`,
-        `/v1/audio/transcriptions`, `llmp.audio` and batching with text and
-        images; also the safetensors audio tower and E4B's vision tower.
+        Slice P4b, in review (served, one accepted exception: the card
+        prompt's score on library at 44.1 kHz):
+        E4B's decoder (F16e) and its tower as one model: chat
+        `input_audio`, `/v1/audio/transcriptions` through the cohort with
+        the model card's ASR prompt (model data), `llmp.audio`, audio
+        prompts batched beside text ones without a cross-request leak.
+        Gates run on main with X3 (`bounds-p4b.json`, `bounds-p4b2.json`):
+        every WER gate, the 16 kHz and lights scores, the restored and
+        continued turns, batched clips and the 41.5 s clip (one wrap)
+        pass, and the resampled-score re-gate (`bounds-p4b3.json`) passes
+        the resampler's quality 12 of 12 and the model path 11 of 12 (the
+        accepted exception). Open: multi-sample precision spreads for
+        future audio gates; audio beside images in one
+        model (E4B's vision tower); the safetensors audio tower.
       - **Intake** on the chat route: Chat Completions `image_url`,
         `input_audio` and vLLM's `video_url`, inline data only, with
         remote URL fetching off by default. Byte, pixel, frame and

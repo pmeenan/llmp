@@ -394,7 +394,13 @@ std::expected<void, StepRefusal> StepTransaction::DeriveSideRows(
     const std::uint64_t token_first = std::uint64_t{segment.past};
     if (token_first > work.history.size() || segment.rows > work.history.size() - token_first ||
         work.tokens.size() != segment.rows ||
-        !std::ranges::equal(work.tokens, work.history.subspan(token_first, segment.rows)))
+        !std::ranges::equal(
+            work.tokens, work.history.subspan(token_first, segment.rows),
+            // An injected row's history holds its media key
+            // (Llm::MediaKey, below -1) where its step token
+            // is the placeholder: its side rows are the
+            // media row's (ComponentDef::side_media_rows).
+            [](std::int32_t token, std::int32_t held) { return token == held || held < -1; }))
       return Refused("side rows require the owner's complete matching token history");
     for (std::uint32_t row = 0; row < segment.rows; ++row) {
       auto derived = runner_.source_->SideRows(shape.stage, input.component, work.history,

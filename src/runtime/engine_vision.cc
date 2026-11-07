@@ -42,6 +42,35 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                                                             std::string_view artifact,
                                                             std::uint32_t rows,
                                                             std::uint32_t width) {
+  if (auto audio = AudioInputOf(stage)) {
+    // An audio encoder (P4): its windows' rows attend causally as text (HF
+    // Gemma 4's bidirectional attention is the vision tokens' alone).
+    if (rows == 0 || width == 0) return Error("the encoder outputs no rows");
+    if (audio->media_begin.empty() || audio->media_end.empty())
+      return Error("audio.input states no text around a clip's rows");
+    VisionContract out{.begin = audio->media_begin,
+                       .end = audio->media_end,
+                       .rows = rows,
+                       .width = width,
+                       .spans = VisionSpans::kNone,
+                       .audio = true,
+                       .audio_input = *audio};
+    base::Sha256 identity;
+    identity.Update("llmp-audio-encoder-v1");
+    identity.Update(artifact);
+    const auto& m = audio->mel;
+    const std::array<std::uint64_t, 8> fields{
+        m.rate, m.bins,   m.frame,           m.hop,
+        m.fft,  m.window, audio->max_frames, (std::uint64_t{rows} << 32U) | width};
+    identity.Update(std::as_bytes(std::span(fields)));
+    const std::array<double, 3> reals{m.min_hz, m.max_hz, m.mel_floor};
+    identity.Update(std::as_bytes(std::span(reals)));
+    identity.Update(out.begin);
+    identity.Update(std::string_view("\0", 1));
+    identity.Update(out.end);
+    out.identity = identity.Finish();
+    return out;
+  }
   auto input = VisionInputOf(stage);
   if (!input) return Error(input.error());
   const auto& first = stage.layers.front().components.front();
@@ -90,6 +119,8 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
 
 components::SpatialShape EncoderInputShape(const VisionContract& contract, std::uint32_t width,
                                            std::uint32_t height) {
+  // An audio window's features: planes [bins, frames, 1].
+  if (contract.audio) return {width, height, 1, 1};
   if (contract.input.align == 0)
     return {1, std::uint64_t{contract.input.width} * contract.input.height, 3, 1};
   return {width, height, 3, 1};
@@ -112,6 +143,83 @@ std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& co
         "one image's rows",
         out->width, out->height, out->channels, out->images, fitted->width, fitted->height));
   return static_cast<std::uint32_t>(rows);
+}
+
+std::expected<std::uint32_t, std::string> AudioRowsOf(const VisionContract& contract,
+                                                      std::uint32_t frames) {
+  if (!contract.audio || !contract.stage) return Error("the encoder takes no audio");
+  if (frames == 0 || frames > contract.audio_input.max_frames)
+    return Error(std::format("an audio window of {} frames is outside the encoder's 1 to {}",
+                             frames, contract.audio_input.max_frames));
+  auto out = components::InferSpatialStage(
+      *contract.stage, EncoderInputShape(contract, contract.audio_input.mel.bins, frames));
+  if (!out) return Error(out.error());
+  const std::uint64_t rows = out->width * out->height;
+  if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
+    return Error("the encoder's output for an audio window is not its rows");
+  return static_cast<std::uint32_t>(rows);
+}
+
+std::expected<AudioPlan, std::string> PlanAudio(const VisionContract& contract,
+                                                std::span<const std::uint8_t> bytes) {
+  if (!contract.audio) return Error("the encoder takes no audio");
+  auto header = chat::InspectAudio(bytes);
+  if (!header) return Error(header.error());
+  const auto& mel = contract.audio_input.mel;
+  AudioPlan plan{.header = *header};
+  // The resampler's count (chat::Resample: ceil(n · to / from)).
+  if (header->rate == mel.rate) {
+    plan.samples = header->frames;
+  } else {
+    unsigned __int128 product = static_cast<unsigned __int128>(header->frames) * mel.rate;
+    plan.samples =
+        static_cast<std::uint64_t>(product / header->rate + (product % header->rate != 0 ? 1 : 0));
+  }
+  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  const auto windows = chat::AudioWindows(plan.samples, mel);
+  for (std::size_t w = 0; w < windows.size(); ++w) {
+    const auto frames = chat::MelFrames(windows[w].end - windows[w].start, mel);
+    if (frames == 0) {
+      // A clip too short for one frame (or a last window's few samples):
+      // a lone empty window is refused, a short trailing one is dropped.
+      if (w == 0) return Error("the audio is shorter than one feature frame");
+      continue;
+    }
+    auto rows = AudioRowsOf(contract, static_cast<std::uint32_t>(frames));
+    if (!rows) return Error(rows.error());
+    base::Sha256 key;
+    key.Update("llmp-media-audio-v1");
+    key.Update(chat::kResamplerIdentity);
+    key.Update(std::as_bytes(std::span(contract.identity)));
+    key.Update(std::as_bytes(std::span(content)));
+    const std::array<std::uint64_t, 3> place{w, windows[w].start, windows[w].end};
+    key.Update(std::as_bytes(std::span(place)));
+    plan.spans.push_back({.start = windows[w].start,
+                          .end = windows[w].end,
+                          .frames = static_cast<std::uint32_t>(frames),
+                          .rows = *rows,
+                          .digest = key.Finish()});
+  }
+  return plan;
+}
+
+std::string AudioReport(const VisionContract& contract, const AudioPlan& plan) {
+  const auto& h = plan.header;
+  const auto rate = contract.audio_input.mel.rate;
+  std::string rows;
+  for (const auto& span : plan.spans)
+    rows += std::format("{}{}", rows.empty() ? "" : ",", span.rows);
+  const std::string resampled = h.rate == rate
+                                    ? std::string("null")
+                                    : std::format(R"({{"from":{},"to":{},"resampler":"{}"}})",
+                                                  h.rate, rate, chat::kResamplerIdentity);
+  return std::format(
+      R"({{"container":"{}","rate":{},"channels":{},"bits":{},"seconds":{:.6g},"downmixed":{},)"
+      R"("resampled":{},"window_seconds":{:.6g},"windows":{},"rows":[{}]}})",
+      h.container, h.rate, h.channels, h.bits,
+      static_cast<double>(h.frames) / static_cast<double>(h.rate),
+      h.channels > 1 ? "true" : "false", resampled,
+      static_cast<double>(contract.audio_input.mel.window) / rate, plan.spans.size(), rows);
 }
 
 chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
@@ -182,8 +290,8 @@ Status VisionLlm::Setup() {
   // A target stage that reads its history by token ID (side rows, a
   // row-read table: ModelRunner::ReadsHistory) would read an image row's
   // media key (a negative ID, Llm::MediaKey) in its decode steps: refused
-  // until such stages map media keys.
-  if (runner().ReadsHistory(0))
+  // unless every such reader maps media keys (per-layer inputs: P4b).
+  if (runner().ReadsHistory(0) && !runner().HistoryTakesMedia(0))
     return Error(std::format(
         "model {}: its target reads its history by token ID, which an image's rows do not have",
         name()));
@@ -421,6 +529,40 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
       .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone, *fitted)};
 }
 
+std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
+    std::span<const std::uint8_t> bytes, const std::function<bool()>* cancelled) const {
+  if (contract_.rows == 0) return Error("a vision LLM before its setup");
+  auto plan = PlanAudio(contract_, bytes);
+  if (!plan) return Error(plan.error());
+  auto decoded = chat::DecodeAudio(bytes);
+  if (!decoded) return Error(decoded.error());
+  const auto& mel = contract_.audio_input.mel;
+  if (cancelled != nullptr && (*cancelled)()) return Error("cancelled");
+  auto samples = chat::Resample(decoded->mono, decoded->header.rate, mel.rate);
+  if (!samples) return Error(samples.error());
+  decoded->mono = {};
+  if (samples->size() != plan->samples) return Error("the resampled clip differs from its plan");
+  std::vector<VisionImage> out;
+  out.reserve(plan->spans.size());
+  for (const auto& span : plan->spans) {
+    if (cancelled != nullptr && (*cancelled)()) return Error("cancelled");
+    auto features =
+        chat::LogMelFeatures(std::span(*samples).subspan(span.start, span.end - span.start), mel);
+    if (!features) return Error(features.error());
+    const std::uint64_t values = std::uint64_t{span.frames} * mel.bins;
+    if (features->size() != values || values > UINT32_MAX)
+      return Error("an audio window's features differ from its plan");
+    out.push_back(VisionImage{.planes = std::move(*features),
+                              .pixels = static_cast<std::uint32_t>(values),
+                              .channels = 1,
+                              .width = mel.bins,
+                              .height = span.frames,
+                              .rows = span.rows,
+                              .digest = span.digest});
+  }
+  return out;
+}
+
 std::expected<std::uint32_t, std::string> VisionLlm::RowsOf(std::uint32_t width,
                                                             std::uint32_t height,
                                                             std::uint64_t most) const {
@@ -503,14 +645,15 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
   for (const VisionImage* image : images) {
     if (go_on && !go_on()) return Error("cancelled");
     if (image == nullptr || image->pixels == 0 || image->rows == 0 ||
-        image->planes.size() != std::size_t{image->pixels} * 3 ||
+        image->planes.size() != std::size_t{image->pixels} * image->channels ||
         std::uint64_t{image->width} * image->height != image->pixels)
       return Error("an image to encode is not fitted");
-    // A dynamic geometry's owner states its own planes' shape.
+    // A dynamic geometry's owner states its own planes' shape (an audio
+    // window's every one).
     const std::array owners{PipelineOwner{
         .rows = image->pixels,
         .staged = std::as_bytes(std::span(image->planes)),
-        .shape = contract_.input.align != 0
+        .shape = contract_.input.align != 0 || contract_.audio
                      ? std::optional(EncoderInputShape(contract_, image->width, image->height))
                      : std::nullopt}};
     if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());

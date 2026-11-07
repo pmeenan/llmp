@@ -86,6 +86,8 @@ struct ChatPrompt {
   std::shared_ptr<ChatTools> tools;
   std::shared_ptr<ChatOutputMemory> output_charge;
   std::vector<chat::ValidatedMediaItem> validated_media = {};
+  // The request memory validated_media's decoded audio holds (slice P4b).
+  std::shared_ptr<MemoryCharge> media_charge = {};
   std::vector<ConditioningInput> media_conditioning = {};
   // A vision LLM's images (D-129): validated_media[i]'s rows start at
   // tokens()[media_first[i]] (VisionContract::rows of them, placeholders

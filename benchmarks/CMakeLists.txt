@@ -27,6 +27,11 @@ target_link_libraries(llmp_vocab_reference PRIVATE llmp_base llmp_platform llmp_
 add_executable(llmp_qwen38_quantize_head qwen38_quantize_head.cc)
 target_link_libraries(llmp_qwen38_quantize_head PRIVATE llmp_ggml_base llmp_base llmp_warnings)
 
+# llmpalooza's resampler output as files, for slice P4b's resampled-score
+# re-gate (docs/experiments/m35-p4-audio).
+add_executable(llmp_audio_resample_dump audio_resample_dump.cc)
+target_link_libraries(llmp_audio_resample_dump PRIVATE llmp_chat llmp_warnings)
+
 # D-048's lanes: wakeup latency against polling, lane throughput, and the
 # completion board's round trip (docs/experiments/task-lanes/).
 add_executable(llmp_lanes_bench lanes_bench.cc)

@@ -349,6 +349,34 @@ the last key of a chat completion and of an Anthropic message, and of the
 streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
 (`auto`, `low`, `high`) is honoured; another value is a 400.
 
+**Audio (slice P4).**
+
+- **Input.** On an audio model, Chat Completions take OpenAI's
+  `input_audio` parts (`{"data": <base64>, "format": "wav"}`; inline only).
+  Anthropic's Messages API defines no audio content block, so none is
+  taken there.
+- **`llmp.audio`.** The second `llmp` member. For each clip it gives:
+  - its container, source rate, channels, bits and seconds;
+  - whether it was downmixed;
+  - the resample applied (`from`, `to`, `resampler`; `null` when none);
+  - the window's seconds, and the windows' count and rows.
+
+  It is placed where `llmp.images` is.
+- **`/v1/audio/transcriptions`.** Follows OpenAI's request shape: JSON or
+  `multipart/form-data` with `file`, `model`, `language`, `prompt`,
+  `response_format` (`json`, `text`, `srt`, `vtt`, `verbose_json`) and
+  `temperature`. The `json` and `verbose_json` bodies add `llmp.audio`;
+  `verbose_json`'s `language` is the one sent, else `null`. `stream=true`
+  and `timestamp_granularities` are a 400 (`unsupported_parameter`): the
+  text is returned whole and has no timings (`srt` and `vtt` hold one cue
+  over the clip). A model that does not transcribe is a 400
+  (`invalid_model_type`), and audio that cannot be decoded is a 400
+  (`invalid_media`).
+- **Discovery.** `/v1/models` entries carry D-046's
+  `architecture.input_modalities` (`"audio"` on an audio model) and
+  `output_modalities`, and `llmp.transcription` on a model that
+  transcribes.
+
 ## Shared correctness and limits
 
 M3's minimal endpoint fixed its bounds in

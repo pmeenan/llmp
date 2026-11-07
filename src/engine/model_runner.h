@@ -122,6 +122,9 @@ class StepSource : public ShapeExecutionFacts {
   // A side-table component's row IDs from the owner's complete token
   // history. Pure host work before any state admission or device writes.
   virtual bool UsesSideRows(std::uint16_t /*stage*/) const { return false; }
+  // Whether every side table of the stage maps a media row's key (an
+  // injected row's, Llm::MediaKey) in its side rows (slice P4b).
+  virtual bool SideRowsTakeMedia(std::uint16_t /*stage*/) const { return false; }
   // The intermediates a stage's verify stores for its commit, per owner.
   // Empty for a source without commit-based state. Queried once at setup.
   virtual std::expected<std::vector<CommitBuffer>, std::string> CommitBuffers(
@@ -592,6 +595,9 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // Whether `stage`'s steps read their owners' token histories (side-row
   // lookups): a step of a stage that does not needs none.
   bool ReadsHistory(std::uint16_t stage) const;
+  // Whether everything that reads the stage's history by token ID maps a
+  // media row's key (its side rows; row tables are addressed through them).
+  bool HistoryTakesMedia(std::uint16_t stage) const;
   // A step or routed flight whose end is unproven, retained until a fence of
   // the runner's stream (AcknowledgeFence, RetireAfterFence), or a row
   // table's stalled reads, until their completions are harvested.

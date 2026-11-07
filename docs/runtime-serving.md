@@ -370,6 +370,76 @@ Gemma 3 4B QAT with its SigLIP tower
 with their gemma4v towers run (slice P3a-3, in review; its gates pass as re-registered: the
 same report).
 
+### Audio encoders
+
+An `encoder` may instead be an audio tower: the GGUF mmproj imported with
+`llmp import <mmproj.gguf> --component audio` (the `clip_audio` mapping;
+slice P4). The model is the same `VisionLlm` with an audio contract
+(`VisionContract::audio`, from the stage's `audio.input`). `/v1/models`
+lists its modalities (`architecture.input_modalities` `["text","audio"]`,
+D-046's field) and, when its encoder states the model's transcription
+instruction, `llmp.transcription` (`ModelInfo::audio`, `transcription`; it
+does not claim `vision`). Image and video parts are refused (`400`).
+
+- **Intake.** A chat `input_audio` part (OpenAI's `{data, format}`, inline
+  base64 only) is validated from its header first. A clip is planned from
+  the header alone (`PlanAudio`): its samples at the encoder's rate, its
+  30 s windows and each window's encoder rows, so it costs exactly its rows
+  in the prompt. Its decode's peak (the mono samples, the resampled ones and
+  one window's features) is charged to the request memory, as is the copy
+  of its bytes intake makes; a peak the request memory cannot hold is a
+  memory refusal, not a bad clip. No fixed byte or duration cap applies
+  (D-102): the memory that holds a clip and its windows' rows in the
+  context bound it.
+- **Rendering.** Each window's rows are one span (`MediaRender::spans`).
+  The encoder's `audio.input` `wrap` states whether each window is wrapped
+  in `<|audio>`…`<audio|>` of its own (`window`) or the clip's windows sit
+  back to back in one wrap (`clip`, llama.cpp mtmd's); the 41.5 s clip's
+  WER chooses it (review S2, `bounds-p4b2.json`). The
+  rows attend causally as text (HF Gemma 4's bidirectional attention is the
+  vision tokens' alone). Each window is keyed in the history by a digest of
+  the clip's bytes, the encoder's identity, the resampler's identity and
+  the window's place, so a follow-up turn reuses it.
+- **Decoding and fitting** (`chat/audio.h`, docs/experiments/m35-p4-audio).
+  WAV is decoded (PCM 8/16/24/32-bit, float 32/64, extensible) and its
+  channels averaged. A rate other than 16 kHz is resampled by llmpalooza's
+  Kaiser-windowed sinc (rates 1 kHz to 768 kHz; outside, refused before
+  anything is sized). Long audio is split into 30 s windows, never refused
+  for its length (D-102). FLAC, MP3 and Ogg are refused until a permissive
+  decoder is admitted.
+- **The report.** The response's `llmp.audio` holds, a clip each: the
+  container, source rate, channels and bits, the seconds, whether it was
+  downmixed, the resample applied (`{"from","to","resampler"}`, or `null`),
+  the window's seconds, and the windows' count and rows.
+- **Transcription.** `/v1/audio/transcriptions` (OpenAI's shape: JSON or
+  `multipart/form-data` with `file`, `model`, `language`, `prompt`,
+  `response_format`, `temperature`) becomes one chat turn at parse
+  (`api::TranscriptionChat`): the client's prompt as text, if sent, then
+  the clip, its bytes shared with the parsed request (never re-encoded),
+  and the model's own instruction (`audio.input` `transcribe` and
+  `transcribe_before`: Gemma 4's is its model card's ASR prompt, before the
+  clip). The turn runs in the cohort like any chat request, and its answer
+  is the transcript (`api::TranscriptText`); the JSON formats carry
+  `llmp.audio`. `language` is echoed in `verbose_json` when sent (`null`
+  otherwise) and does not change the instruction. `stream=true` and
+  `timestamp_granularities` are refused (`400`, `unsupported_parameter`);
+  `srt` and `vtt` hold one cue over the whole clip.
+- **Batching.** Audio prompts, chat or transcription, take the cohort like
+  images do: each window is encoded before the prompt's first unit, and
+  its rows are injected. Each prompt logs which reuse it took (its live
+  history, a turn checkpoint, a shared prefix, a peer's pages, or
+  nothing), by position only.
+
+Gemma 4 E4B (`unsloth/gemma-4-E4B-it-GGUF`, its decoder slice F16e) is served
+with its tower: its quality gates
+(teacher-forced scores and WER against transformers, also on 24, 44.1 and
+48 kHz input, restored and continued turns, batched clips and the 41.5 s
+clip; `bounds-p4b.json`, `bounds-p4b2.json`) and the resampled-score
+re-gate pass but for one accepted exception (card-prompt library at
+44.1 kHz against a one-sample BF16 spread; docs/experiments/m35-p4-audio,
+"Gate runs"). The 41.5 s clip's A/B tied,
+so a clip's windows take one wrap (mtmd's).
+
 ## Model settings
 
 `[models.NAME] kv_cache_encoding = "q8_0"` explicitly selects lossy Q8_0 K/V

@@ -30,6 +30,10 @@ namespace {
 constexpr std::size_t kComponents = spec::kMaxComponents, kOwners = kMaxSpatialOwners,
                       kTensors = 1024;
 constexpr std::size_t kParameterChars = 64;
+// An integer list's most entries: text a model states as UTF-8 bytes (its
+// wrap tokens, audio.input's transcription instruction, slice P4b), charged
+// at this bound below.
+constexpr std::size_t kParameterInts = 1024;
 static_assert(kComponents <= std::numeric_limits<std::uint16_t>::max());
 
 std::expected<std::uint64_t, std::string> Values(SpatialShape s) {
@@ -485,9 +489,9 @@ std::expected<std::uint64_t, std::string> MetadataBound(
             __builtin_mul_overflow(name_bytes, std::uint64_t{2}, &names))
           return std::unexpected("spatial parameter metadata overflows");
         // A list of integers (image.input's wrap text, its UTF-8 bytes):
-        // at most kParameterChars of them.
+        // at most kParameterInts of them.
         if (param.type == ParamType::kInts)
-          value_bytes = std::max(value_bytes, kParameterChars * sizeof(std::int64_t) + 1);
+          value_bytes = std::max(value_bytes, kParameterInts * sizeof(std::int64_t) + 1);
         if (param.type == ParamType::kName && !param.choices.empty()) {
           std::uint64_t fallback_bytes = 0;
           if (__builtin_add_overflow(std::uint64_t{param.choices.front().size()}, std::uint64_t{1},
@@ -510,7 +514,7 @@ std::expected<std::uint64_t, std::string> MetadataBound(
              !(std::holds_alternative<std::string>(param.value) &&
                std::get<std::string>(param.value).size() <= kParameterChars) &&
              !(std::holds_alternative<std::vector<std::int64_t>>(param.value) &&
-               std::get<std::vector<std::int64_t>>(param.value).size() <= kParameterChars)))
+               std::get<std::vector<std::int64_t>>(param.value).size() <= kParameterInts)))
           return std::unexpected(
               "spatial parameters are bounded scalar numbers, flags, names or integer lists");
       for (const auto& weight : ref.weights)

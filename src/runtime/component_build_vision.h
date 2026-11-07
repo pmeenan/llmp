@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "engine/paged_node.h"
@@ -25,9 +26,12 @@ namespace llmp::runtime {
 // `encoder` (a component artifact in `store`) as model `index`'s encoder
 // half, its construction metadata paid under the node's startup execution
 // cap `startup_cap`.
+// `audio_wrap_clip`, when set, an audio encoder's clip wrap in place of its
+// spec's (ServingOptions::diagnostic_audio_wrap_clip).
 VisionEncoderBuild ComponentVisionEncoderBuild(engine::PagedNode& node, std::filesystem::path store,
                                                std::string encoder, int index,
-                                               std::uint64_t startup_cap);
+                                               std::uint64_t startup_cap,
+                                               std::optional<bool> audio_wrap_clip = {});
 
 }  // namespace llmp::runtime
 
