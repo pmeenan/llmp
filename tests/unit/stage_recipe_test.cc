@@ -9,6 +9,8 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <expected>
+#include <limits>
 #include <set>
 #include <string>
 #include <string_view>
@@ -299,6 +301,58 @@ TEST(StageRecipe, ExpandsTypedStandaloneSourceScalarAndListValues) {
   EXPECT_EQ(params[1].value, (spec::ParamValue{std::int64_t{3}}));
   ASSERT_EQ(expanded->tensors.size(), 1U);
   EXPECT_EQ(expanded->tensors[0].shape, (std::vector<std::uint64_t>{3, 2}));
+}
+
+// A parameter read from a one-element tensor (slice P4's clipped linears):
+// an infinity, or F32's largest, on the parameter's open side means no bound
+// and leaves it out; NaN or the other side's infinity is refused.
+TEST(StageRecipe, TensorValuesOpenSidesMeanNoBound) {
+  static constexpr auto one = spec::ex::I(1);
+  static constexpr std::array params{
+      spec::RecipeParam{.name = "in_channels", .value = one},
+      spec::RecipeParam{.name = "out_channels", .value = one},
+      spec::RecipeParam{
+          .name = "input_min", .value = spec::ex::R(0.0), .tensor_value = "lo", .open = -1},
+      spec::RecipeParam{
+          .name = "input_max", .value = spec::ex::R(0.0), .tensor_value = "hi", .open = 1},
+      spec::RecipeParam{
+          .name = "output_max", .value = spec::ex::R(0.0), .tensor_value = "out", .open = 1}};
+  static constexpr std::array weights{spec::RecipeWeight{.role = "weight", .tensor = "w"}};
+  static constexpr spec::RecipeNode node{.name = "p",
+                                         .component_kind = "projection.spatial",
+                                         .params = params,
+                                         .weights = weights,
+                                         .input = {.kind = spec::RecipeRefKind::kStageInput}};
+  const std::array steps{spec::RecipeStep{.kind = spec::RecipeStep::Kind::kNode, .node = &node}};
+  auto recipe = kRecipe;
+  recipe.host_ports = {};
+  recipe.exports = {};
+  recipe.steps = steps;
+  const std::array source{Tensor{.name = "lo", .dims = {1}}, Tensor{.name = "hi", .dims = {1}},
+                          Tensor{.name = "out", .dims = {1}}, Tensor{.name = "w", .dims = {1, 1}}};
+  const auto run = [&](double lo, double hi, double out) {
+    const TensorValueReader read = [=](const Tensor& t) -> std::expected<double, std::string> {
+      return t.name == "lo" ? lo : t.name == "hi" ? hi : out;
+    };
+    return ExpandStageRecipe(recipe, {}, 1U << 20U, {}, source, {}, &read);
+  };
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kMost = std::numeric_limits<float>::max();
+  auto open = run(-kInf, kInf, -kMost);
+  // -FLT_MAX as an upper bound is a real (if extreme) bound: kept.
+  ASSERT_TRUE(open) << open.error();
+  const auto& p0 = open->stage.layers[0].components[0];
+  EXPECT_EQ(p0.Find("input_min"), nullptr);
+  EXPECT_EQ(p0.Find("input_max"), nullptr);
+  ASSERT_NE(p0.Find("output_max"), nullptr);
+  EXPECT_EQ(open->value_tensors.size(), 3U);  // all three consumed
+  auto most = run(-kMost, kMost, 0.5);
+  ASSERT_TRUE(most) << most.error();
+  EXPECT_EQ(most->stage.layers[0].components[0].Find("input_min"), nullptr);
+  EXPECT_EQ(most->stage.layers[0].components[0].Find("input_max"), nullptr);
+  EXPECT_FALSE(run(kInf, 1.0, 0.5));    // +inf as a lower bound
+  EXPECT_FALSE(run(-1.0, -kInf, 0.5));  // -inf as an upper bound
+  EXPECT_FALSE(run(std::numeric_limits<double>::quiet_NaN(), 1.0, 0.5));
 }
 
 TEST(StageRecipe, SharedRawDimensionsMergeAndConflictsAreOrderIndependent) {

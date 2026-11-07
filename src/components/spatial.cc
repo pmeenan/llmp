@@ -112,14 +112,16 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   if (!bias) {
     // Without a bias: a patch embedding (ConvEmit), its kernel strided and
     // unpadded, one product a channel within kConv's node budget (8 nodes a
-    // channel and 4: three channels, RGB). Its kernel's F32 encoding is
-    // checked at emission (a role's encodings are its definition's).
-    if (in.params.Int("stride") != in.params.Int("kernel") || in.params.Int("padding") != 0 ||
-        ci * 8 + 4 > kConvMaxNodes)
+    // channel and 4: three channels, RGB); or any other geometry as one
+    // product a kernel row (9 nodes a row and 5: Gemma 4's audio
+    // subsampling, 3x3 at stride 2 padded 1, slice P4). Its kernel's F32
+    // encoding is checked at emission (a role's encodings are its
+    // definition's).
+    const bool patches = in.params.Int("stride") == in.params.Int("kernel") &&
+                         in.params.Int("padding") == 0 && ci * 8 + 4 <= kConvMaxNodes;
+    if (!patches && k * 9 + 5 > kConvMaxNodes)
       return std::unexpected(std::format(
-          "a convolution without a bias is a patch embedding of at most {} channels: stride its "
-          "kernel, no padding",
-          (kConvMaxNodes - 4) / 8));
+          "a convolution without a bias has a kernel of at most {} rows", (kConvMaxNodes - 5) / 9));
     return std::vector{defs::Role(0, {k, k, ci, co})};
   }
   return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co})};
@@ -204,11 +206,39 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
   const auto ci = static_cast<std::uint64_t>(f.instance.params.Int("in_channels"));
   const auto co = static_cast<std::uint64_t>(f.instance.params.Int("out_channels"));
-  if (params.stride != k || params.padding != 0 || f.shape.images != 1 || f.shape.width % k != 0 ||
-      f.shape.height % k != 0 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
-    return std::unexpected(
-        "a convolution without a bias is a patch embedding of an F32 kernel: stride its kernel, "
-        "no padding");
+  if (f.shape.images != 1 || b.tensor(kernel).format.encoding != format::Encoding::kF32)
+    return std::unexpected("a convolution without a bias is one image's, of an F32 kernel");
+  if (params.stride != k || params.padding != 0 || ci * 8 + 4 > kConvMaxNodes ||
+      f.shape.width % k != 0 || f.shape.height % k != 0) {
+    // im2col a kernel row: the padded input's taps of row ky for every
+    // output position, [kx, ci, px, py] (a strided view: kx and the output
+    // column step by 1 and the stride, the output row by stride rows), times
+    // that row's kernel [kx, ci, co], the rows' products summed.
+    const std::uint64_t pad = params.padding, stride = params.stride;
+    const std::uint64_t wp = f.shape.width + 2 * pad, hp = f.shape.height + 2 * pad;
+    const std::uint64_t pw = out->width, ph = out->height;
+    auto x = b.Cont(f.input);
+    if (pad != 0) {
+      ir::PadParams p{};
+      p.lo = {static_cast<std::uint32_t>(pad), static_cast<std::uint32_t>(pad), 0, 0};
+      p.hi = p.lo;
+      x = b.Pad(x, p);
+    }
+    ir::TensorId sum{};
+    for (std::uint64_t ky = 0; ky < k; ++ky) {
+      const auto taps = b.View(x, ir::ShapeOf({k, pw, ph, ci}),
+                               {4, stride * 4, wp * stride * 4, wp * hp * 4}, ky * wp * 4);
+      const auto rows_in =
+          b.Reshape(b.Cont(b.Permute(taps, {0, 2, 3, 1})), ir::ShapeOf({k * ci, pw * ph}));
+      const auto rows_w =
+          b.Reshape(b.Cont(b.View(kernel, ir::ShapeOf({k, ci, co}),
+                                  {4, k * k * 4, k * k * ci * 4, k * k * ci * co * 4}, ky * k * 4)),
+                    ir::ShapeOf({k * ci, co}));
+      const auto product = b.MatMul(rows_w, rows_in);  // [out, positions]
+      sum = ky == 0 ? product : b.Add(sum, product);
+    }
+    return SpatialValue{b.Reshape(b.Cont(b.Transpose(sum)), ir::ShapeOf({pw, ph, co, 1})), *out};
+  }
   const std::uint64_t pw = f.shape.width / k, ph = f.shape.height / k;
   const std::uint64_t plane = f.shape.width * f.shape.height;
   const auto x = b.Cont(f.input);
@@ -238,6 +268,18 @@ std::expected<SpatialValue, std::string> UpEmit(SpatialFragment& f) {
       *out};
 }
 std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
+  // Weights bound by role (a stored instance's), else the kernel and bias.
+  std::vector<float> bound_kernel, bound_bias;
+  if (io.kernel.empty() && !io.weights.empty()) {
+    auto bound = PrepareSpatialReference(io);
+    if (!bound) return std::unexpected(bound.error());
+    if (bound->weights.empty())
+      return std::unexpected("spatial convolution reference has no kernel");
+    bound_kernel = std::move(bound->weights[0]);
+    if (bound->weights.size() > 1) bound_bias = std::move(bound->weights[1]);
+    io.kernel = bound_kernel;
+    io.bias = bound_bias;
+  }
   auto out = ConvShape(io.instance, io.shape);
   const auto count = Values(io.shape);
   const auto k = static_cast<std::uint64_t>(io.instance.params.Int("kernel"));

@@ -1049,6 +1049,27 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | Wider GGML closure (M3) | llama.cpp MIT at the locked pin; widened for DeepSeek V4 Flash and Qwen3.8 Flash on 2026-09-28: the added ggml-cuda units carry no header of their own, and cite only upstream PRs, CCCL issues and the stream-k paper (arXiv 2301.03598) by reference | Done for these models' operations (lock `license.scope`), the NVFP4 MMQ instance unit Qwen3.8's A/B chose included; audit again for the image pipeline's operations. CUTLASS 4.7.1's headers became a lock component of their own for Qwen3.8's prefill ([above](#what-builds-llmpalooza)) |
 | stable-diffusion.cpp graph code (M3) | MIT at `c92d73c4`; its GGML fork's patches are separate | Audit the ported code; audit the fork's patches before any is used |
 
+## Audio test clips and decoders (slice P4)
+
+- **The clips.** P4's clips (`docs/experiments/m35-p4-audio/inputs/*.wav`)
+  are spoken by Kokoro-82M (`hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987`,
+  Apache-2.0, voice `af_heart` from the same repository, run offline in
+  `llmp-tts-reference`) from texts written for the slice. Its G2P, misaki
+  0.9.4 (MIT) with its espeak-ng fallback (GPL-3.0), ran as tools only:
+  their output, the phonemes, is not covered by their licenses, and no
+  code of theirs is incorporated. Their 16 kHz
+  copies were resampled by soxr. The audio is llmpalooza's own test data,
+  tagged Apache-2.0 in `.license` sidecars; no third-party recording is
+  incorporated.
+- **The decoders.** The host decoder (`src/chat/audio.cc`) reads RIFF WAVE
+  only and was written for the slice, so no dependency is added. FLAC,
+  MP3 and Ogg are refused until a permissive decoder (for example the
+  public-domain/MIT-0 dr_flac and dr_mp3, or stb_vorbis) is admitted to
+  the source lock with its audit.
+- **The resampler.** It is llmpalooza's own Kaiser-windowed sinc. soxr
+  (LGPL-2.1) and scipy are reference implementations only, run in the
+  reference image, never linked or copied.
+
 ## Pinned reference inventory
 
 The links below identify the exact trees inspected; moving branch names are

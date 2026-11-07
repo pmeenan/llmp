@@ -2698,7 +2698,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           conversation's first fit on later turns; [report](experiments/m35-p3a-vision/README.md#p3a-3c-server-side-image-fitting-and-libjpeg-turbo-decode)).
         - Audio: resample to the encoder's rate with the processor's own
           resampler, matched to the reference. Downmix channels as the
-          processor does. Window long audio per the model (slice P4).
+          processor does. Window long audio per the model (slice P4, first
+          part in review: WAV decoded, channels averaged as librosa does,
+          a Kaiser-windowed sinc resampler gated against soxr (VHQ) on the
+          waveform and, v2, on the tower's rows, 30 s windows; FLAC, MP3
+          and Ogg refused until a permissive decoder is admitted; the
+          `llmp.audio` report is owed with serving, P4b;
+          [report](experiments/m35-p4-audio/README.md)).
         - Video: scale each frame by the image rules. Resample the frame
           rate to the processor's fps and frame limits, and cap the frame
           count to fit context with the applied fps reported (slice P5).
@@ -2736,6 +2742,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         128 mels, 30 s per encoder window, sharing Gemma 4's tokenizer,
         template and vision. Longer audio is split into windows, not
         refused (D-102; [audio header bounds, 30s windowing, 128-mel features and WAV encoding](experiments/m35-audio-intake-and-windowing/README.md)).
+        Slice P4, first part, in review: E4B's conformer (gemma4a) imported
+        from the unsloth mmproj (`--component audio`, its clipped linears'
+        bounds read at import) and run as an encoder stage of shared
+        components, within transformers' own BF16 spread on every window
+        (tower and host path); the log-mel features match transformers'
+        extractor to 4.8e-7 ([report](experiments/m35-p4-audio/README.md)).
+        The resampled path's tower-row gate (v2) is provisional: its filter
+        was chosen after its bound was written, on the gate's own clips.
+        Open (P4b, after slice F16 brings up E4B's text decoder: per-layer
+        embeddings and KV-shared layers): the teacher-forced score gate
+        (also the deciding gate for resampled input: score and WER on
+        24, 44.1 and 48 kHz input against HF on the same resampled input),
+        transcription and WER, chat `input_audio`,
+        `/v1/audio/transcriptions`, `llmp.audio` and batching with text and
+        images; also the safetensors audio tower and E4B's vision tower.
       - **Intake** on the chat route: Chat Completions `image_url`,
         `input_audio` and vLLM's `video_url`, inline data only, with
         remote URL fetching off by default. Byte, pixel, frame and

@@ -1968,8 +1968,17 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
   `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
   `EmbeddingGemma-2` (`google/embeddinggemma-2`).
-- **Status (`not implemented; C8 open`):** no encoder or embedding component, mapping or runner
-  exists. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
+- **Gemma 4 E4B audio (slice P4, first part, in review):** the conformer tower (gemma4a) of
+  `unsloth/gemma-4-E4B-it-GGUF@bfc15c38…` `mmproj-BF16.gguf` imports with `--component audio`
+  (`spec/mappings/audio_conformer.cc`) and runs as an encoder stage, within transformers'
+  BF16-vs-F32 spread on every 30 s window of four clips and their concatenation (rel RMS 0.0019–0.0053 against bounds
+  0.0079–0.033), the host's WAV decode and log-mel features of 16 kHz clips included; audio at
+  other rates goes through the resampler, whose tower-row gate is separate and provisional (v2,
+  [report](experiments/m35-p4-audio/README.md)). **Not served:** E4B's text decoder is refused
+  (per-layer embeddings, KV-shared layers; slice F16); audio in chat and
+  `/v1/audio/transcriptions` follow in P4b.
+- **Status of the others (`not implemented; C8 open`):** no other encoder or embedding component,
+  mapping or runner exists besides the vision towers (P3a) and E4B's audio tower. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
   or pooler, and the EmbeddingGemma-2 pooling head), whose expected values had no generator. The
   earlier rounds' audio host preprocessing (WAV windowing, log-mel) is test support
   (`tests/support/audio_pipeline.{h,cc}`) and is not checked against HF's feature extractor.

@@ -7,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -196,6 +198,14 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
   io.output = std::move(out);
   return {};
 }
+constexpr ParamSpec ClampBound(std::string_view name) {
+  return {.name = name,
+          .type = ParamType::kReal,
+          .required = false,
+          .least = -static_cast<double>(std::numeric_limits<float>::max()),
+          .most = static_cast<double>(std::numeric_limits<float>::max()),
+          .fallback = 0.0};
+}
 // A pointwise source-typed projection; channels contract, WHN are rows.
 constexpr std::array kProjectionParams{
     ParamSpec{.name = "in_channels", .type = ParamType::kInt, .least = 1, .most = 65536},
@@ -226,7 +236,25 @@ constexpr std::array kProjectionParams{
               .least = 0,
               .most = 1,
               .fallback = 0},
+    // A clipped linear (HF Gemma4ClippableLinear, llama.cpp gemma4a's
+    // build_mm): the input clamped to [input_min, input_max] before the
+    // product and the output to [output_min, output_max] after its bias,
+    // before any activation; an absent bound is no bound (slice P4: a GGUF
+    // mmproj's per-linear scalars, read at import).
+    ClampBound("input_min"),
+    ClampBound("input_max"),
+    ClampBound("output_min"),
+    ClampBound("output_max"),
 };
+// [min, max] of a clamp whose absent bounds are the F32 range's.
+std::pair<float, float> ClampOf(const Instance& in, std::string_view lo, std::string_view hi) {
+  constexpr float kMost = std::numeric_limits<float>::max();
+  return {in.params.Given(lo) ? static_cast<float>(in.params.Real(lo)) : -kMost,
+          in.params.Given(hi) ? static_cast<float>(in.params.Real(hi)) : kMost};
+}
+bool Clamps(const Instance& in, std::string_view lo, std::string_view hi) {
+  return in.params.Given(lo) || in.params.Given(hi);
+}
 // MatMul's execution registry owns the format/backend capability boundary.
 // Empty encodings here means this linear role accepts any valid shared format;
 // spatial convolution roles retain their narrower source-encoding list.
@@ -271,12 +299,23 @@ std::expected<FragmentOut, std::string> ProjectionTokenEmit(Fragment& f) {
       return std::unexpected("a transposed projection's weight is not element-wise");
     weight = f.b.Cont(f.b.Transpose(weight));
   }
-  auto output = f.b.MatMul(weight, f.stream);
+  auto input = f.stream;
+  if (Clamps(f.instance, "input_min", "input_max")) {
+    const auto [lo, hi] = ClampOf(f.instance, "input_min", "input_max");
+    if (!(lo <= hi)) return std::unexpected("a clipped projection's input bounds are reversed");
+    input = f.b.Clamp(input, lo, hi);
+  }
+  auto output = f.b.MatMul(weight, input);
   if (ProjectionHasBias(f.instance)) {
     auto bias = f.Weight(1);
     if (f.b.tensor(bias).format.encoding != format::Encoding::kF32)
       bias = f.b.Convert(bias, format::Encoding::kF32);
     output = f.b.Add(output, bias);
+  }
+  if (Clamps(f.instance, "output_min", "output_max")) {
+    const auto [lo, hi] = ClampOf(f.instance, "output_min", "output_max");
+    if (!(lo <= hi)) return std::unexpected("a clipped projection's output bounds are reversed");
+    output = f.b.Clamp(output, lo, hi);
   }
   if (f.instance.params.Flag("silu")) output = f.b.Unary(output, ir::UnaryFn::kSilu);
   if (f.instance.params.Flag("gelu")) output = f.b.Unary(output, ir::UnaryFn::kGeluTanh);
@@ -295,13 +334,16 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
   if (!ProjectionHasBias(in) && io.weights.size() > 1 && !io.weights[1].empty())
     return std::unexpected("spatial projection reference has an unbound bias value");
   std::vector<double> output(static_cast<std::size_t>(out_c * io.rows()));
+  const auto [in_lo, in_hi] = ClampOf(in, "input_min", "input_max");
+  const auto [out_lo, out_hi] = ClampOf(in, "output_min", "output_max");
   for (std::uint64_t r = 0; r < io.rows(); ++r)
     for (std::uint64_t c = 0; c < out_c; ++c) {
       double value = 0;
       for (std::uint64_t k = 0; k < in_c; ++k)
-        value += io.stream[r * in_c + k] *
+        value += std::clamp<double>(io.stream[r * in_c + k], in_lo, in_hi) *
                  io.weights[0][in.params.Flag("transposed") ? c + out_c * k : k + in_c * c];
       if (ProjectionHasBias(in)) value += io.weights[1][c];
+      value = std::clamp<double>(value, out_lo, out_hi);
       if (in.params.Flag("silu")) value /= 1 + std::exp(-value);
       if (in.params.Flag("gelu"))
         value *=
@@ -343,7 +385,7 @@ std::expected<SpatialShape, std::string> ResidualSpatialShape(
 const SpatialOps kProjectionSpatial{.infer_shape = ProjectionSpatialShape,
                                     .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
                                     .reference = RunSpatialStreamReference<>,
-                                    .max_nodes = 12};
+                                    .max_nodes = 14};
 const SpatialOps kResidualSpatial{.infer_shape = ResidualSpatialShape,
                                   .emit = EmitSpatialStream<>,
                                   .reference = RunSpatialStreamReference<false>,

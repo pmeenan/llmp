@@ -1,0 +1,68 @@
+{
+ "auto": {
+  "chunks": [
+   {
+    "first": 0,
+    "rows": 1,
+    "type": "text"
+   },
+   {
+    "first": 1,
+    "rows": 95,
+    "type": "image"
+   },
+   {
+    "first": 96,
+    "rows": 2,
+    "type": "text"
+   },
+   {
+    "first": 98,
+    "rows": 230,
+    "type": "image"
+   },
+   {
+    "first": 328,
+    "rows": 2,
+    "type": "text"
+   },
+   {
+    "first": 330,
+    "rows": 367,
+    "type": "image"
+   },
+   {
+    "first": 697,
+    "rows": 2,
+    "type": "text"
+   },
+   {
+    "first": 699,
+    "rows": 658,
+    "type": "image"
+   },
+   {
+    "first": 1357,
+    "rows": 1,
+    "type": "text"
+   }
+  ],
+  "encoder_flash_attn": "auto",
+  "encoder_gpu": "on",
+  "flash_attn": "auto",
+  "images": 4,
+  "log_softmax": "float64",
+  "n_batch": 0,
+  "n_ctx": 0,
+  "n_embd": 2560,
+  "n_gpu_layers": -1,
+  "n_ubatch": 0,
+  "n_vocab": 262144,
+  "non_causal": false,
+  "placeholder": "",
+  "placeholder_id": -1,
+  "scored": 0,
+  "scored_text": false,
+  "text_batch": 512
+ }
+}

@@ -44,6 +44,17 @@ struct RecipeParam {
   std::string_view request_scalar{};
   // A parameter only some sources' stages have: emitted where this flag holds.
   const RecipeValue* when = nullptr;
+  // A parameter that is a source tensor's one value (a template: a GGUF
+  // mmproj's ClippableLinear bounds, `a.blk.{block}.attn_q.input_min`),
+  // read at import as a real (F32, F16 or BF16; slice P4). Non-empty: `value`
+  // is only its metadata estimate (a real literal), the tensor is consumed
+  // (RecipeExpansion::value_tensors) and never stored; an absent tensor leaves the parameter out.
+  std::string_view tensor_value{};
+  // A tensor value's open side: +1, a value of +inf or at least FLT_MAX means
+  // no bound (the parameter is left out: HF's unclipped ClippableLinear
+  // buffers); -1, likewise -inf or at most -FLT_MAX. Any other non-finite
+  // value (NaN, the other side's infinity) is refused.
+  std::int8_t open = 0;
 };
 
 struct RecipeWeight {
@@ -142,6 +153,9 @@ struct RecipeExpansion {
     std::string stage;
   };
   std::vector<Tensor> tensors;
+  // Source tensors read as parameter values (RecipeParam::tensor_value): the
+  // recipe consumed them, and the artifact does not store them.
+  std::vector<std::string> value_tensors;
 };
 
 }  // namespace llmp::spec

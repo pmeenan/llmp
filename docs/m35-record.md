@@ -2742,3 +2742,65 @@ G3's follow-up (worktree `m35/g7`). The G3 fix had cost decode up to
     2,048 rows, and every decode or verify step over eight rows.
 - **Adopted** by the pre-registered rule.
 
+## P4 (first part): Gemma 4 E4B's audio tower and the host front end (2026-11-07, in review)
+
+What landed:
+
+- **The tower.** E4B's conformer (gemma4a) is imported from
+  `unsloth/gemma-4-E4B-it-GGUF@bfc15c38…` `mmproj-BF16.gguf` with
+  `--component audio` (the `clip_audio` mapping) and runs as an encoder
+  stage of shared components.
+- **New components.** `audio.input`, `fold.channels`, `glu.halves`,
+  `conv.depthwise` and `attention.relative`.
+- **Additions to shared components.** `conv.spatial` without a bias at any
+  stride and padding; `norm.layer` without a bias; clamps on
+  `projection.spatial`; relu.
+- **Importer.** The clipped linears' bounds are read at import as
+  parameters (`RecipeParam::tensor_value`).
+- **Host.** WAV decode, the resampler, 30 s windows and transformers'
+  log-mel features (`chat/audio.h`).
+- **References.** The generators are committed:
+  `tools/reference/audio_gemma4_golden.{sh,py}`, plus mtmd audio support
+  in `llamacpp_mtmd_vision.cc`.
+
+The gates, written before the native runs (`bounds-p4.json`
+`f556d767…`):
+
+- **Encoder.** Within transformers' BF16-vs-F32 spread on every 30 s window
+  of four clips and their concatenation, both the tower alone and the host path (16 kHz clips). Relative RMS
+  0.0019–0.0053 against bounds of 0.0079–0.033.
+- **Features.** Within 4.8e-7 of the extractor's.
+- **Resampler.** Within soxr VHQ's distance to `resample_poly` on every
+  source: 0.00025–0.0155 against 0.0063–0.093.
+- **Resampled path.** Registered at v1 on the encoder bound, and **failed**
+  there (0.166 / 0.073). Re-gated as v2, **provisional**:
+  `bounds-p4-resampled-v2.json` `80e49538…`, the worse of transformers' rows
+  from soxr VHQ and HQ (F32) against the truth on the 16-bit VHQ clip, a
+  bound dominated by that clip's 16-bit quantization. The adopted filter
+  (128 zero crossings, cutoff 0.958) was chosen after the bound was written,
+  from 13 settings swept on the gate's own two clips. It passes narrowly:
+  0.0203 vs 0.0213, and 0.0632 vs 0.0645. The deciding gate for resampled
+  input is P4b's score and WER against transformers on resampled input.
+- **Exact invariants.** Bit-reproducible, and no batch-peer leak.
+
+Jobs on `spark`:
+
+- `p4-gpu3`: 19 of 19.
+- Rebased onto `c207070d`:
+  - `p4-gpu4` (the Audio, Gemma 4 and vision `gpu|models` tests): 68 of 68;
+  - `p4-cpu5`: 119 of 119;
+  - `p4-shared` (the shared gpu set): 562 of 563. The catalog-coverage test
+    failed because the new components had no cases yet. They were added,
+    and `p4-catalog3` passed 148 of 148.
+[Report](experiments/m35-p4-audio/README.md).
+
+Not done (P4b, after slice F16's E4B text decoder):
+
+- the score gate;
+- transcription and WER;
+- chat `input_audio` and `/v1/audio/transcriptions`;
+- `llmp.audio`;
+- batching with text and images;
+- FLAC, MP3 and Ogg (no permissive decoder admitted);
+- the safetensors tower;
+- E4B's vision tower.

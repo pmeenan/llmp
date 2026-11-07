@@ -1,0 +1,30 @@
+{
+ "clips": [
+  {
+   "name": "lights",
+   "samples_16k": 60800,
+   "seconds_24k": 3.8,
+   "text": "Please turn off the kitchen lights before you go to bed tonight."
+  },
+  {
+   "name": "library",
+   "samples_16k": 146800,
+   "seconds_24k": 9.175,
+   "text": "The library opens at nine in the morning on weekdays. Visitors can borrow up to five books at a time, and returns are due within three weeks."
+  },
+  {
+   "name": "forecast",
+   "samples_16k": 234800,
+   "seconds_24k": 14.675,
+   "text": "Tomorrow will start cloudy with a light breeze from the west. By the afternoon the sun should break through, and temperatures will reach about twenty two degrees. Expect a few showers in the evening, so keep an umbrella close if you plan to walk home."
+  },
+  {
+   "name": "garden",
+   "samples_16k": 421200,
+   "seconds_24k": 26.325,
+   "text": "Every spring my grandmother planted tomatoes, beans and sunflowers along the back fence. She kept a small notebook where she wrote down the date of each planting, how much rain had fallen that week, and which seeds had come up first. Years later, when we found the notebook in a drawer, it read like a diary of the weather and of her patience. We still plant the same three crops in the same order, and we still argue about whether the sunflowers should go on the left or the right of the gate."
+  }
+ ],
+ "model": "hexgrad/Kokoro-82M",
+ "voice": "af_heart"
+}

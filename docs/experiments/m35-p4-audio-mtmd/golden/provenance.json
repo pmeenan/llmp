@@ -1,0 +1,43 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-4-E4B-it-Q8_0.gguf",
+     "sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+     "size": 8192953472
+    },
+    {
+     "path": "mmproj-BF16.gguf",
+     "sha256": "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
+     "size": 991552320
+    }
+   ],
+   "repo": "unsloth/gemma-4-E4B-it-GGUF",
+   "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
+  }
+ ],
+ "command": "tools/reference/audio_gemma4_golden.sh pack-mtmd OUT auto=mtmd-auto",
+ "date": "2026-11-07T04:47:09Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/audio_gemma4_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "docs/experiments/m35-p4-audio/inputs/forecast.wav": "0290861d9f7668dcb5ca5b524b954cd2074fce483ee2a8c908154d69054fcee8",
+  "docs/experiments/m35-p4-audio/inputs/garden.wav": "c2f35e9838598290a34af0fe6edc4d670b2b8179fc90ce8b17e279ec02f59901",
+  "docs/experiments/m35-p4-audio/inputs/library.wav": "f68d7b5fb2edd602fdc29dad44de8235f2346141ddc29318f1f66e57f7d0d6e6",
+  "docs/experiments/m35-p4-audio/inputs/lights.wav": "298313115b51f414acd720e9aba9fb3e9486d8d6081048ebbaa10898467853fa"
+ },
+ "outputs": {
+  "audio_mtmd.safetensors": {
+   "bytes": 13824336,
+   "sha256": "b60613c4c10606267782e5a4c2782a4dc9f52b2dc538032a050769e77c769dea"
+  },
+  "settings.json": {
+   "bytes": 966,
+   "sha256": "6d27ccf2641f0f16b69a3d73646189a3dc67f98a893919904b8a1718deddff53"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

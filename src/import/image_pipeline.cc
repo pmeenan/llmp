@@ -8,7 +8,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
+#include <format>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -468,8 +470,33 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
     return std::unexpected(classified.error());
 
   const spec::ModelSpec family{};
-  auto expanded = ExpandStageRecipe(*mapping.stage_recipe, family, metadata_bytes,
-                                    component.metadata, component.tensors, component.container);
+  // A parameter read from a one-element tensor (a GGUF mmproj's clamp
+  // bounds, RecipeParam::tensor_value): its F32, F16 or BF16 value.
+  const TensorValueReader read_value = [&](const Tensor& t) -> std::expected<double, std::string> {
+    const auto encoding = t.format.encoding;
+    const std::size_t bytes =
+        encoding == format::Encoding::kF32                                          ? 4
+        : encoding == format::Encoding::kF16 || encoding == format::Encoding::kBF16 ? 2
+                                                                                    : 0;
+    if (bytes == 0 || t.extent.bytes != bytes)
+      return std::unexpected(std::format("tensor value '{}' is not one F32, F16 or BF16", t.name));
+    std::array<std::byte, 4> raw{};
+    if (auto read = component.Read(t.extent, 0, std::span(raw).first(bytes)); !read)
+      return std::unexpected(read.error().ToString());
+    std::uint32_t bits = 0;
+    if (encoding == format::Encoding::kF32) {
+      std::memcpy(&bits, raw.data(), 4);
+      return static_cast<double>(std::bit_cast<float>(bits));
+    }
+    std::uint16_t half = 0;
+    std::memcpy(&half, raw.data(), 2);
+    if (encoding == format::Encoding::kBF16)
+      return static_cast<double>(std::bit_cast<float>(std::uint32_t{half} << 16U));
+    return static_cast<double>(static_cast<float>(std::bit_cast<_Float16>(half)));
+  };
+  auto expanded =
+      ExpandStageRecipe(*mapping.stage_recipe, family, metadata_bytes, component.metadata,
+                        component.tensors, component.container, &read_value);
   if (!expanded) return Bad("cannot expand configured spatial component recipe");
   std::vector<model::ImageTensor> tensors;
   std::vector<ComponentGroup> groups;
@@ -487,8 +514,12 @@ std::expected<ComponentPlan, Error> PlanSpatialComponent(const Checkpoint& compo
   spec::ModelSpec component_spec{.pipeline = spec::PipelineKind::kImage,
                                  .stages = {std::move(expanded->stage)}};
   spec::Canonicalize(component_spec);
+  // The tensors read as parameter values are consumed, not stored.
+  std::vector<std::string_view> consumed(mapping.ignored_tensors.begin(),
+                                         mapping.ignored_tensors.end());
+  for (const auto& name : expanded->value_tensors) consumed.push_back(name);
   auto plan = image_pipeline_detail::PlanComponent(
-      component, tensors, mapping.ignored_tensors, component_spec, std::move(groups),
+      component, tensors, consumed, component_spec, std::move(groups),
       mapping.ignored_tensor_prefixes, expanded->tensors);
   if (!plan) return std::unexpected(plan.error());
   plan->mapping_architecture = std::string(mapping.architecture);

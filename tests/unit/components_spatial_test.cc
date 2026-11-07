@@ -495,13 +495,23 @@ TEST(SpatialComponentsTest, ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding) {
   auto ok = roles(three);
   ASSERT_TRUE(ok) << Failed(ok).value_or("");
   EXPECT_EQ(ok->size(), 1U);  // the kernel alone
+  // Since slice P4 any other geometry without a bias is one product a
+  // kernel row (Gemma 4's audio subsampling: 3x3 at stride 2, padded): more
+  // channels and overlapping strides take it, a kernel of more rows than
+  // kConv's node budget holds is refused.
   const auto four = ref(4, 2);
   auto wide = roles(four);
-  ASSERT_FALSE(wide);
-  EXPECT_NE(Failed(wide).value_or("").find("at most 3 channels"), std::string::npos)
-      << Failed(wide).value_or("");
+  ASSERT_TRUE(wide) << Failed(wide).value_or("");
+  EXPECT_EQ(wide->size(), 1U);
   const auto overlapping = ref(3, 1);
-  EXPECT_FALSE(roles(overlapping));
+  EXPECT_TRUE(roles(overlapping));
+  auto tall_ref = ref(3, 1);
+  for (auto& p : tall_ref.params)
+    if (p.name == "kernel") p.value = std::int64_t{4};
+  auto tall = roles(tall_ref);
+  ASSERT_FALSE(tall);
+  EXPECT_NE(Failed(tall).value_or("").find("at most 3 rows"), std::string::npos)
+      << Failed(tall).value_or("");
   // An F32 kernel builds; a BF16 one is refused at emission.
   Budget budget;  // outlives each graph it pays for
   const auto build = [&](format::Encoding encoding) {
@@ -522,7 +532,7 @@ TEST(SpatialComponentsTest, ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding) {
   EXPECT_TRUE(f32) << Failed(f32).value_or("");
   auto bf16 = build(format::Encoding::kBF16);
   ASSERT_FALSE(bf16);
-  EXPECT_NE(Failed(bf16).value_or("").find("patch embedding of an F32 kernel"), std::string::npos)
+  EXPECT_NE(Failed(bf16).value_or("").find("of an F32 kernel"), std::string::npos)
       << Failed(bf16).value_or("");
 }
 
@@ -568,12 +578,13 @@ TEST(SpatialComponentsTest, ExpandedSpatialFragmentsFitTheirBuildSpatialStepNode
             {SpatialLink{.input = 0, .auxiliary_port = 0}});
   ASSERT_TRUE(modulation) << Failed(modulation).value_or("");
   const auto projection_nodes = MaxSpatialNodes(*Find("projection.spatial", 1));
-  EXPECT_EQ(projection_nodes, 12);
+  EXPECT_EQ(projection_nodes, 14);
   ASSERT_EQ(projection->graph().nodes().size(), 13U);
-  // The budget's two transposed-weight nodes (P3a) are unused here.
+  // The budget's two transposed-weight nodes (P3a) and its input and output
+  // clamps (P4's clipped linears) are unused here.
   EXPECT_EQ(
       projection->graph().nodes().size(),
-      projection_nodes - 2 + projection->graph().inputs().size() + projection->weights().size());
+      projection_nodes - 4 + projection->graph().inputs().size() + projection->weights().size());
   EXPECT_EQ(MaxSpatialNodes(*Find("norm.channel", 1)), 18);
   EXPECT_EQ(MaxSpatialNodes(*Find("modulate.scale", 1)), 11);
 }
@@ -2558,14 +2569,15 @@ TEST(SpatialComponentsTest, FullFlowPays563ComponentsAndRefusesDecodedReferenceB
   // Eight shared projections each budget one bias-add node and one possible
   // low-precision bias-conversion node; since slice P3a each also budgets
   // its transposed weight read (two nodes); since slice P3a-3 the one
-  // norm.rms budgets its per-head path (four more nodes).
-  EXPECT_EQ(primitive_count, 32U * 122U + 137U + 16U + 8U * 2U + 4U);
+  // norm.rms budgets its per-head path (four more nodes); since slice P4
+  // each projection budgets its input and output clamps (two nodes).
+  EXPECT_EQ(primitive_count, 32U * 122U + 137U + 16U + 8U * 2U + 4U + 8U * 2U);
   const auto metadata_nodes =
       owners.size() * (primitive_count + 1) + ports.size() + 2 * mapping->links.size();
   const auto metadata_bytes =
       4096ULL * (2 * metadata_nodes + source.size() + 4 * mapping->links.size() + 16 +
                  owners.size() * mapping->exports.size() + 2 * ports.size());
-  EXPECT_EQ(metadata_bytes, 41693184U);                // P3a-3: the norm.rms budget above
+  EXPECT_EQ(metadata_bytes, 41824256U);                // P4: the projections' clamps above
   EXPECT_GT(graph->metadata_bytes(), metadata_bytes);  // normalized schema parameters are extra
   RecordProperty("full_flow_primitive_ceiling", std::to_string(primitive_count));
   RecordProperty("full_flow_metadata_bytes", std::to_string(graph->metadata_bytes()));

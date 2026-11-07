@@ -1,0 +1,24 @@
+{
+ "checkpoints": [],
+ "command": "tools/reference/audio_gemma4_golden.sh pack-resample OUT resample",
+ "date": "2026-11-07T04:47:08Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/audio_gemma4_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-tts-reference:20261103@sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
+ "inputs": {
+  "docs/experiments/m35-p4-audio/inputs/library.24k.wav": "6e24f7534454dabc5cfaf09427de76b45e4a52056773f2cfccaf2ca195cd59b1",
+  "docs/experiments/m35-p4-audio/inputs/lights.24k.wav": "ce25a6920dadf874fac8cf0e9c440fd1bc23aed5ea0e119684e1f0c7f460097a"
+ },
+ "outputs": {
+  "audio_resample.safetensors": {
+   "bytes": 4909112,
+   "sha256": "1e3b3c49b1c6d37f3c65755ec7a60ac00637dcd1ea7e477bfe5d56195f6006dc"
+  },
+  "settings.json": {
+   "bytes": 1092,
+   "sha256": "85633aaebda3b59c5e6170b1d9287596d3d78157c163b628e8239cfbabdbbeaa"
+  }
+ },
+ "source_pin": "soxr and scipy in llmp-tts-reference:20261103"
+}

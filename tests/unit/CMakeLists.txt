@@ -29,6 +29,16 @@ llmp_gtest(media_intake_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 # Chat image decoding and vision preprocessing against Pillow (slice P3a).
+# Audio on the host (slice P4): WAV decode, the resampler, windows, frames.
+add_executable(audio_test audio_test.cc)
+target_link_libraries(audio_test PRIVATE llmp_chat)
+llmp_gtest(audio_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+# Host audio against its references on the Sparks (slice P4's goldens).
+add_executable(audio_reference_test audio_reference_test.cc)
+target_include_directories(audio_reference_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(audio_reference_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_golden)
+llmp_gtest(audio_reference_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
+
 add_executable(image_preprocess_test image_preprocess_test.cc)
 target_include_directories(image_preprocess_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(image_preprocess_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_golden)
@@ -452,6 +462,15 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(pipeline_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # Gemma 4 E4B's audio tower on the GPU against HF transformers (P4): the
+  # archived mmproj imported with --component audio, its stage run alone.
+  add_executable(audio_encoder_gpu_test audio_encoder_gpu_test.cc)
+  target_include_directories(audio_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(audio_encoder_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_chat
+                                                       llmp_json llmp_test_golden
+                                                       llmp_test_v1_frozen llmp_test_artifact_writer)
+  llmp_gpu_gtest(audio_encoder_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
   target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
@@ -1468,6 +1487,11 @@ add_executable(vision_blocks_test vision_blocks_test.cc)
 target_link_libraries(vision_blocks_test PRIVATE llmp_components llmp_reference_kernels
                      llmp_test_expected)
 llmp_gtest(vision_blocks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(audio_blocks_test audio_blocks_test.cc)
+target_link_libraries(audio_blocks_test PRIVATE llmp_components llmp_reference_kernels
+                     llmp_test_expected)
+llmp_gtest(audio_blocks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(affine_scalar_test affine_scalar_test.cc)
 target_link_libraries(affine_scalar_test PRIVATE llmp_engine_core llmp_components

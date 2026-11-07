@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -544,6 +545,11 @@ struct CheckPolicy {
         if (auto ok = Reference(*ref, lexical); !ok) return std::unexpected(ok.error());
     for (const auto& param : node.params) {
       if (auto ok = CheckTemplate(param.name, lexical); !ok) return ok;
+      if (!param.tensor_value.empty()) {
+        if (auto ok = CheckTemplate(param.tensor_value, lexical); !ok) return ok;
+        if (!param.request_scalar.empty())
+          return Fail("a recipe tensor-value parameter cannot be request bound");
+      }
       if (!param.request_scalar.empty() && !spec::IsStageScalarName(param.request_scalar))
         return Fail(std::format("recipe request scalar {} is not one the runtime supplies",
                                 param.request_scalar));
@@ -818,6 +824,9 @@ struct ExpandPolicy {
   static constexpr bool kEvaluates = true;
   const Env& env;
   const Indices& indices;
+  const SourceTensorIndex* source = nullptr;
+  const TensorValueReader* read_value = nullptr;
+  std::vector<std::string> value_tensors{};
   std::uint64_t paid;
   std::uint64_t estimate = 0;
   Stage stage;
@@ -898,6 +907,35 @@ struct ExpandPolicy {
       if (!*holds) continue;
       auto key = Substitute(parameter.name, indices);
       if (!key) return std::unexpected(key.error());
+      if (!parameter.tensor_value.empty()) {
+        auto tensor_name = Substitute(parameter.tensor_value, indices);
+        if (!tensor_name) return std::unexpected(tensor_name.error());
+        if (source == nullptr) return Fail("recipe reads a tensor value without its source");
+        auto found = source->Find(*tensor_name);
+        if (!found) return std::unexpected(found.error());
+        if (*found == nullptr) continue;  // absent: the parameter is left out
+        if (read_value == nullptr || !*read_value)
+          return Fail("recipe reads a tensor value without a reader");
+        std::uint64_t elements = 1;
+        for (const auto d : (*found)->dims) elements *= d;
+        if (elements != 1)
+          return Fail(std::format("tensor value '{}' is not one element", *tensor_name));
+        auto read = (*read_value)(**found);
+        if (!read) return std::unexpected(read.error());
+        // An open side's infinity (or F32's largest) is no bound.
+        constexpr double kMost = std::numeric_limits<float>::max();
+        if ((parameter.open > 0 && *read >= kMost) || (parameter.open < 0 && *read <= -kMost)) {
+          if (!std::ranges::contains(value_tensors, *tensor_name))
+            value_tensors.push_back(std::move(*tensor_name));
+          continue;
+        }
+        if (!std::isfinite(*read))
+          return Fail(std::format("tensor value '{}' is not finite", *tensor_name));
+        component.params.push_back({.name = std::move(*key), .value = *read});
+        if (!std::ranges::contains(value_tensors, *tensor_name))
+          value_tensors.push_back(std::move(*tensor_name));
+        continue;
+      }
       auto value = Evaluate(parameter.value, env, options());
       if (!value) return std::unexpected(value.error());
       if (!*value) return Fail("recipe parameter value is absent");
@@ -1183,7 +1221,7 @@ std::expected<StageRecipePreflight, std::string> PreflightStageRecipe(
 std::expected<spec::RecipeExpansion, std::string> ExpandStageRecipe(
     const spec::StageRecipe& recipe, const spec::ModelSpec& family, std::uint64_t metadata_bytes,
     std::span<const MetaEntry> source_values, std::span<const Tensor> source_tensors,
-    std::string_view source_container) {
+    std::string_view source_container, const TensorValueReader* read_value) {
   auto preflight = PreflightStageRecipe(recipe, family, metadata_bytes, source_values,
                                         source_tensors, source_container);
   if (!preflight) return std::unexpected(preflight.error());
@@ -1192,6 +1230,8 @@ std::expected<spec::RecipeExpansion, std::string> ExpandStageRecipe(
   const RecipeEnv env(family, source_values, tensors, source_container, indices);
   ExpandPolicy expander{.env = env,
                         .indices = indices,
+                        .source = &tensors,
+                        .read_value = read_value,
                         .paid = metadata_bytes,
                         .estimate = 0,
                         .stage = {.name = std::string(recipe.name),
@@ -1248,7 +1288,8 @@ std::expected<spec::RecipeExpansion, std::string> ExpandStageRecipe(
   spec::Canonicalize(check);
   if (auto valid = spec::Validate(check); !valid) return Bad(valid.error());
   return spec::RecipeExpansion{.stage = std::move(check.stages[0]),
-                               .tensors = std::move(expander.tensors)};
+                               .tensors = std::move(expander.tensors),
+                               .value_tensors = std::move(expander.value_tensors)};
 }
 
 std::expected<std::set<std::string_view>, std::string> RecipeValueNames(

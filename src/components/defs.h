@@ -93,6 +93,12 @@ const ComponentDef& PoolAverage();
 const ComponentDef& RopeSpatial();
 const ComponentDef& GluSpatial();
 const ComponentDef& StandardizeChannel();
+// Audio encoders (audio_blocks.cc).
+const ComponentDef& AudioInput();
+const ComponentDef& FoldChannels();
+const ComponentDef& GluHalves();
+const ComponentDef& ConvDepthwise();
+const ComponentDef& AttentionRelative();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

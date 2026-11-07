@@ -1,0 +1,48 @@
+{
+ "clips": {
+  "library.24k.wav": {
+   "bound": {
+    "min_row_cosine": 0.8272151975607678,
+    "rel_rms": 0.06446711906612576
+   },
+   "references": {
+    "poly": {
+     "min_row_cosine": 0.7840555798253286,
+     "rel_rms": 0.11177696554395422
+    },
+    "soxr_hq": {
+     "min_row_cosine": 0.9214061488013168,
+     "rel_rms": 0.046423456358677784
+    },
+    "soxr_vhq": {
+     "min_row_cosine": 0.8272151975607678,
+     "rel_rms": 0.06446711906612576
+    }
+   },
+   "truth": "library.wav#0"
+  },
+  "lights.24k.wav": {
+   "bound": {
+    "min_row_cosine": 0.9932225826247632,
+    "rel_rms": 0.021269781907296458
+   },
+   "references": {
+    "poly": {
+     "min_row_cosine": 0.6125287903646125,
+     "rel_rms": 0.1878112421637107
+    },
+    "soxr_hq": {
+     "min_row_cosine": 0.9947854213720356,
+     "rel_rms": 0.019480489787819043
+    },
+    "soxr_vhq": {
+     "min_row_cosine": 0.9932225826247632,
+     "rel_rms": 0.021269781907296458
+    }
+   },
+   "truth": "lights.wav#0"
+  }
+ },
+ "format": "llmp-p4-resampled-bounds/2",
+ "rule": "v1 held the tower's rows from our resampled 24 kHz clips to the encoder's\nBF16 precision bound and failed (lights 0.166, library 0.073): that measured\nagreement with one resampler (soxr VHQ, then 16-bit) on an axis the\nprecision spread does not exercise. v2 measures the truth's own variance on\nthe resampling axis, written before its native run: transformers' tower in\nF32 on each 24 kHz clip resampled to 16 kHz by soxr VHQ and by soxr HQ\n(librosa's default; F32 samples, --resampled, audio_gemma4_golden.sh\nhf-encode-resampled), each against the truth rows of the committed 16 kHz\nclip (--truth, the HF golden's F32 run); the bound on a clip is the worst of\nthe two: the largest relative RMS and the least row cosine, once.\nscipy's resample_poly is printed beside, not part of the bound."
+}

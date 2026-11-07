@@ -17,6 +17,7 @@
 #include "components/decision_head.h"
 #include "engine/device_backend.h"
 #include "engine/paged_weights.h"
+#include "runtime/audio_input.h"
 #include "runtime/component_admission.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving_support.h"
@@ -48,6 +49,12 @@ struct TypedModel {
 std::expected<std::uint32_t, std::string> InitialRows(const spec::PipelineEdge& edge,
                                                       const spec::ModelSpec& first) {
   if (edge.kind != spec::PipelineEdgeKind::kRequest) return 1U;
+  // An audio input's first geometry: one whole window's features (P4).
+  if (auto audio = AudioInputOf(first.stages.front())) {
+    const std::uint64_t values = std::uint64_t{audio->mel.bins} * audio->max_frames;
+    if (values > UINT32_MAX) return Error("an audio input's window exceeds a typed owner's rows");
+    return static_cast<std::uint32_t>(values);
+  }
   auto image = VisionInputOf(first.stages.front());
   if (!image) return 1U;
   const std::uint64_t pixels = std::uint64_t{image->width} * image->height;
@@ -245,11 +252,16 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       }
       // A dynamic image input's first geometry is its planes (P3a-3).
       std::optional<components::SpatialShape> shape;
-      if (source->first.kind == spec::PipelineEdgeKind::kRequest)
+      if (source->first.kind == spec::PipelineEdgeKind::kRequest) {
         if (auto image = VisionInputOf(source->stages.front().stages.front());
             image && image->align != 0)
           shape = components::SpatialShape{image->width, image->height,
                                            source->stages.front().stages.front().stream.width, 1};
+        // An audio input's first geometry is its planes [bins, frames, 1]
+        // (P4); every window of fewer frames is its own owner shape.
+        if (auto audio = AudioInputOf(source->stages.front().stages.front()))
+          shape = components::SpatialShape{audio->mel.bins, audio->max_frames, 1, 1};
+      }
       const std::array owners{PipelineOwner{.rows = *rows,
                                             .staged = initial,
                                             .shape = shape,

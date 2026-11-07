@@ -39,6 +39,7 @@
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
+#include "spec/mappings/audio_conformer.h"
 #include "spec/mappings/vision_siglip.h"
 #include "spec/names.h"
 #include "spec/spec.h"
@@ -1499,7 +1500,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Cohere2Mapping(),       &mappings::KimiLinearMapping(),
       &mappings::DeepSeek2Mapping(),     &mappings::Mistral4Mapping(),
       &mappings::QwenImageVaeMapping(),  &mappings::MingTransformerMapping(),
-      &mappings::VisionClipMapping(),    &mappings::NemotronHMapping(),
+      &mappings::VisionClipMapping(),    &mappings::AudioClipMapping(),
+      &mappings::NemotronHMapping(),
       &mappings::GptOssMapping(),        &mappings::Mimo2Mapping(),
       &mappings::Llama4Mapping(),        &mappings::MuseGlimmerMapping(),
       &mappings::Eagle3Mapping(),        &mappings::Dflash2GgufMapping(),

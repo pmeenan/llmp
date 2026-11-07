@@ -1291,3 +1291,23 @@ integrated shared/model gates remain pending.
 - **Suggested change:** write `clip.use_gelu = true` for gemma4v in the
   converter (or set `FFN_GELU` for `PROJECTOR_TYPE_GEMMA4V` in
   `load_hparams`, as existing files lack the key).
+
+## mtmd: gemma4a's audio rows diverge from transformers'
+
+- **Where:** llama.cpp `d8123504`: `tools/mtmd/models/gemma4a.cpp` and the
+  audio preprocessing in `tools/mtmd/mtmd-audio.cpp` (`PROJECTOR_TYPE_GEMMA4A`).
+- **What:** on four 16 kHz clips (slice P4,
+  `docs/experiments/m35-p4-audio/README.md`), mtmd's rows of Gemma 4 E4B's
+  audio tower (unsloth `mmproj-BF16.gguf`) sit at relative RMS 0.053 to
+  0.092 and least row cosine 0.60 to 0.97 from transformers' F32
+  `Gemma4AudioModel` and audio `Gemma4MultimodalEmbedder` on the release's
+  weights. That is well outside transformers' own BF16-vs-F32 spread
+  (0.008 to 0.033). mtmd's geometries agree with each other (flash
+  attention on/off, GPU or CPU), and llmpalooza's tower, fed transformers'
+  features, is 0.002 to 0.005 from transformers.
+- **Suspected cause:** mtmd's own log-mel front end (it does not run
+  `Gemma4AudioFeatureExtractor`'s arithmetic). Not diagnosed: comparing
+  mtmd's mel features with the extractor's is the next step.
+- **Llmpalooza's handling:** transformers is the truth; mtmd is printed
+  beside the gates and does not gate.
+

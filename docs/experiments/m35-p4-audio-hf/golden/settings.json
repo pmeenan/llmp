@@ -1,0 +1,210 @@
+{
+ "bf16": {
+  "clips": [
+   {
+    "clip": "lights.wav",
+    "samples": 60800,
+    "windows": [
+     {
+      "frames": 379,
+      "padded_frames": 379,
+      "samples": 60800,
+      "start": 0,
+      "tokens": 95
+     }
+    ]
+   },
+   {
+    "clip": "library.wav",
+    "samples": 146800,
+    "windows": [
+     {
+      "frames": 917,
+      "padded_frames": 917,
+      "samples": 146800,
+      "start": 0,
+      "tokens": 230
+     }
+    ]
+   },
+   {
+    "clip": "forecast.wav",
+    "samples": 234800,
+    "windows": [
+     {
+      "frames": 1467,
+      "padded_frames": 1467,
+      "samples": 234800,
+      "start": 0,
+      "tokens": 367
+     }
+    ]
+   },
+   {
+    "clip": "garden.wav",
+    "samples": 421200,
+    "windows": [
+     {
+      "frames": 2632,
+      "padded_frames": 2632,
+      "samples": 421200,
+      "start": 0,
+      "tokens": 658
+     }
+    ]
+   },
+   {
+    "clip": "garden.wav+forecast.wav",
+    "samples": 664000,
+    "windows": [
+     {
+      "frames": 2999,
+      "padded_frames": 2999,
+      "samples": 480000,
+      "start": 0,
+      "tokens": 750
+     },
+     {
+      "frames": 1149,
+      "padded_frames": 1150,
+      "samples": 184000,
+      "start": 480000,
+      "tokens": 288
+     }
+    ]
+   }
+  ],
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "feature_extractor": {
+   "dither": 0.0,
+   "feature_size": 128,
+   "fft_length": 512,
+   "fft_overdrive": false,
+   "frame_length": 320,
+   "hop_length": 160,
+   "input_scale_factor": 1.0,
+   "max_frequency": 8000.0,
+   "mel_floor": 0.001,
+   "min_frequency": 0.0,
+   "padding_side": "right",
+   "padding_value": 0.0,
+   "per_bin_mean": null,
+   "per_bin_stddev": null,
+   "preemphasis": 0.0,
+   "preemphasis_htk_flavor": true,
+   "return_attention_mask": true,
+   "sampling_rate": 16000
+  },
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "mode": "encode",
+  "n_embd": 2560,
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1",
+  "window_samples": 480000
+ },
+ "f32": {
+  "clips": [
+   {
+    "clip": "lights.wav",
+    "samples": 60800,
+    "windows": [
+     {
+      "frames": 379,
+      "padded_frames": 379,
+      "samples": 60800,
+      "start": 0,
+      "tokens": 95
+     }
+    ]
+   },
+   {
+    "clip": "library.wav",
+    "samples": 146800,
+    "windows": [
+     {
+      "frames": 917,
+      "padded_frames": 917,
+      "samples": 146800,
+      "start": 0,
+      "tokens": 230
+     }
+    ]
+   },
+   {
+    "clip": "forecast.wav",
+    "samples": 234800,
+    "windows": [
+     {
+      "frames": 1467,
+      "padded_frames": 1467,
+      "samples": 234800,
+      "start": 0,
+      "tokens": 367
+     }
+    ]
+   },
+   {
+    "clip": "garden.wav",
+    "samples": 421200,
+    "windows": [
+     {
+      "frames": 2632,
+      "padded_frames": 2632,
+      "samples": 421200,
+      "start": 0,
+      "tokens": 658
+     }
+    ]
+   },
+   {
+    "clip": "garden.wav+forecast.wav",
+    "samples": 664000,
+    "windows": [
+     {
+      "frames": 2999,
+      "padded_frames": 2999,
+      "samples": 480000,
+      "start": 0,
+      "tokens": 750
+     },
+     {
+      "frames": 1149,
+      "padded_frames": 1150,
+      "samples": 184000,
+      "start": 480000,
+      "tokens": 288
+     }
+    ]
+   }
+  ],
+  "device": "cuda",
+  "dtype": "float32",
+  "feature_extractor": {
+   "dither": 0.0,
+   "feature_size": 128,
+   "fft_length": 512,
+   "fft_overdrive": false,
+   "frame_length": 320,
+   "hop_length": 160,
+   "input_scale_factor": 1.0,
+   "max_frequency": 8000.0,
+   "mel_floor": 0.001,
+   "min_frequency": 0.0,
+   "padding_side": "right",
+   "padding_value": 0.0,
+   "per_bin_mean": null,
+   "per_bin_stddev": null,
+   "preemphasis": 0.0,
+   "preemphasis_htk_flavor": true,
+   "return_attention_mask": true,
+   "sampling_rate": 16000
+  },
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "mode": "encode",
+  "n_embd": 2560,
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "5.22.1",
+  "window_samples": 480000
+ }
+}

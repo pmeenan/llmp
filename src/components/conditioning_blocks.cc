@@ -15,13 +15,15 @@
 
 namespace llmp::components::defs {
 namespace {
-constexpr std::array<std::string_view, 2> kElementwiseActivations{"hardtanh", "silu"};
+// hardtanh (Qwen-Image's VAE output), silu, and relu (Gemma 4's audio
+// subsampling, slice P4).
+constexpr std::array<std::string_view, 3> kElementwiseActivations{"hardtanh", "silu", "relu"};
 constexpr std::array kElementwiseActivationParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations}};
 std::expected<SpatialShape, std::string> ActivationElementwiseShape(
     const Instance& in, SpatialShape shape, std::optional<SpatialShape> auxiliary) {
   if (auxiliary || !SpatialElements(shape) ||
-      (in.params.Name("activation") != "silu" && in.params.Name("activation") != "hardtanh"))
+      !std::ranges::contains(kElementwiseActivations, in.params.Name("activation")))
     return std::unexpected("elementwise activation parameters or geometry are invalid");
   return shape;
 }
@@ -32,6 +34,7 @@ std::expected<SpatialValue, std::string> ActivationElementwiseEmit(SpatialFragme
     return std::unexpected("elementwise activation operands differ");
   const auto activation = f.instance.params.Name("activation");
   const auto value = activation == "hardtanh" ? f.builder.Clamp(f.input, -1.0F, 1.0F)
+                     : activation == "relu"   ? f.builder.Unary(f.input, ir::UnaryFn::kRelu)
                                               : f.builder.Unary(f.input, ir::UnaryFn::kSilu);
   return SpatialValue{value, *out};
 }
@@ -41,11 +44,12 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
       !io.kernel.empty() || !io.bias.empty() || !io.carry.empty())
     return std::unexpected("elementwise activation reference operands differ");
   io.output.resize(io.input.size());
+  const auto activation = io.instance.params.Name("activation");
   for (std::size_t i = 0; i < io.input.size(); ++i) {
     const auto x = static_cast<float>(io.input[i]);
-    io.output[i] = io.instance.params.Name("activation") == "hardtanh"
-                       ? std::clamp(x, -1.0F, 1.0F)
-                       : static_cast<float>(x / (1.0F + std::exp(-x)));
+    io.output[i] = activation == "hardtanh" ? std::clamp(x, -1.0F, 1.0F)
+                   : activation == "relu"   ? std::max(x, 0.0F)
+                                            : static_cast<float>(x / (1.0F + std::exp(-x)));
   }
   return {};
 }

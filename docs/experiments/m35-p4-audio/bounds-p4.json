@@ -1,0 +1,176 @@
+{
+ "beside": {
+  "hf_cpu_vs_cuda": {
+   "forecast.wav#0": {
+    "min_row_cosine": 0.9999999998197997,
+    "rel_rms": 1.583619385073899e-06,
+    "rows": 367
+   },
+   "garden.wav#0": {
+    "min_row_cosine": 0.9999999990302982,
+    "rel_rms": 3.1132904372078833e-06,
+    "rows": 658
+   },
+   "garden.wav+forecast.wav#0": {
+    "min_row_cosine": 0.9999999983252228,
+    "rel_rms": 3.464226579121232e-06,
+    "rows": 750
+   },
+   "garden.wav+forecast.wav#1": {
+    "min_row_cosine": 0.9999999999869884,
+    "rel_rms": 1.0676453207288562e-06,
+    "rows": 288
+   },
+   "library.wav#0": {
+    "min_row_cosine": 0.9999999999902303,
+    "rel_rms": 8.885156810323622e-07,
+    "rows": 230
+   },
+   "lights.wav#0": {
+    "min_row_cosine": 0.9999999999971954,
+    "rel_rms": 8.141743819074199e-07,
+    "rows": 95
+   }
+  },
+  "mtmd_auto": {
+   "forecast.wav#0": {
+    "min_row_cosine": 0.595699136309711,
+    "rel_rms": 0.08267475421534204,
+    "rows": 367
+   },
+   "garden.wav#0": {
+    "min_row_cosine": 0.6521607641961897,
+    "rel_rms": 0.0750546555130745,
+    "rows": 658
+   },
+   "library.wav#0": {
+    "min_row_cosine": 0.6843434338958347,
+    "rel_rms": 0.09179093396983615,
+    "rows": 230
+   },
+   "lights.wav#0": {
+    "min_row_cosine": 0.9743397402682581,
+    "rel_rms": 0.05315438030560177,
+    "rows": 95
+   }
+  },
+  "mtmd_cpu": {
+   "forecast.wav#0": {
+    "min_row_cosine": 0.5958567245432336,
+    "rel_rms": 0.08345362315039942,
+    "rows": 367
+   },
+   "garden.wav#0": {
+    "min_row_cosine": 0.6517553843197404,
+    "rel_rms": 0.07511988278637739,
+    "rows": 658
+   },
+   "library.wav#0": {
+    "min_row_cosine": 0.683057805943142,
+    "rel_rms": 0.09207517572012494,
+    "rows": 230
+   },
+   "lights.wav#0": {
+    "min_row_cosine": 0.9743835918163205,
+    "rel_rms": 0.05336572423957985,
+    "rows": 95
+   }
+  },
+  "mtmd_off": {
+   "forecast.wav#0": {
+    "min_row_cosine": 0.595699136309711,
+    "rel_rms": 0.08267475421534204,
+    "rows": 367
+   },
+   "garden.wav#0": {
+    "min_row_cosine": 0.6521607641961897,
+    "rel_rms": 0.0750546555130745,
+    "rows": 658
+   },
+   "library.wav#0": {
+    "min_row_cosine": 0.6843434338958347,
+    "rel_rms": 0.09179093396983615,
+    "rows": 230
+   },
+   "lights.wav#0": {
+    "min_row_cosine": 0.9743397402682581,
+    "rel_rms": 0.05315438030560177,
+    "rows": 95
+   }
+  }
+ },
+ "encoder": {
+  "experiment": "m35-p4-audio-hf",
+  "file": "audio_hf.safetensors",
+  "truth": "f32",
+  "windows": {
+   "forecast.wav#0": {
+    "min_row_cosine": 0.9780574274455528,
+    "rel_rms": 0.017092896238259214,
+    "rows": 367
+   },
+   "garden.wav#0": {
+    "min_row_cosine": 0.8019044877233744,
+    "rel_rms": 0.03133594831588405,
+    "rows": 658
+   },
+   "garden.wav+forecast.wav#0": {
+    "min_row_cosine": 0.8019044877233744,
+    "rel_rms": 0.03056816625030419,
+    "rows": 750
+   },
+   "garden.wav+forecast.wav#1": {
+    "min_row_cosine": 0.9987116772301218,
+    "rel_rms": 0.009390138179545333,
+    "rows": 288
+   },
+   "library.wav#0": {
+    "min_row_cosine": 0.9400964056751953,
+    "rel_rms": 0.033050936361041054,
+    "rows": 230
+   },
+   "lights.wav#0": {
+    "min_row_cosine": 0.9998457119021323,
+    "rel_rms": 0.007932174892656789,
+    "rows": 95
+   }
+  }
+ },
+ "features": {
+  "max_abs": 0.0001
+ },
+ "format": "llmp-p4-bounds/1",
+ "resampler": {
+  "library.24k.wav": {
+   "max_rel_rms": 0.03369857844004155,
+   "rate": 24000,
+   "samples": 146800
+  },
+  "lights.24k.wav": {
+   "max_rel_rms": 0.02750031587406028,
+   "rate": 24000,
+   "samples": 60800
+  },
+  "sweep22k": {
+   "max_rel_rms": 0.07106070695055118,
+   "rate": 22050,
+   "samples": 32000
+  },
+  "sweep48k": {
+   "max_rel_rms": 0.060942051848248587,
+   "rate": 48000,
+   "samples": 32000
+  },
+  "sweep8k": {
+   "max_rel_rms": 0.006333640692465318,
+   "rate": 8000,
+   "samples": 32000
+  },
+  "tones44k": {
+   "max_rel_rms": 0.09312814900236667,
+   "rate": 44100,
+   "samples": 32000
+  }
+ },
+ "rule": "Written before any native run, from the references' own runs\n(tools/reference/audio_gemma4_golden.py):\n\n- encoder: the truth is transformers' audio tower and embedder in F32 on\n  the release's weights (--f32, the golden); the bound on each clip's\n  window is that truth's own precision spread there, its BF16 forward\n  (--bf16, the same features) against its F32 one: relative RMS over the\n  window's rows and the least row cosine, once. A native run feeds the\n  tower the golden's features, so the gate compares the towers alone; the\n  served path (our WAV decode and log-mel features, and for the 24 kHz\n  clips our resampler as well) is held to the same bound.\n- features: our log-mel front end against transformers'\n  Gemma4AudioFeatureExtractor (F64 numpy arithmetic, F32 output): the same\n  frames, and every value within 1e-4 (a judgment bound: the values lie in\n  about [-7, 6], an F32 ulp there is under 5e-7, and both compute in F64).\n- resampler: ours against soxr (VHQ) on each source, within soxr's own\n  distance to a second reference resampler (scipy's resample_poly), the\n  relative RMS over the whole output, once; the same sample count as soxr.\n- Printed beside (not gating): transformers' CPU F32 run against its CUDA\n  F32 run, and llama.cpp mtmd's rows against the truth."
+}

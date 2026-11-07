@@ -17,6 +17,9 @@
 // Each image is read by mtmd_helper_bitmap_init_from_file (stb_image) and
 // its chunk encoded by mtmd_encode_chunk; image i's rows
 // (mtmd_get_output_embd, F32 [tokens, n_embd]) go to DIR/embd.<i>.f32.
+// An audio file (slice P4: mtmd's helper decodes WAV, FLAC and MP3 and
+// resamples to its encoder's rate) is encoded the same way, each of its
+// audio chunks one embd file in order.
 // Without --prompt, a prompt of the images' markers alone is tokenized and
 // only the encoder runs (its settings vary with --encoder-*). With --prompt
 // (a UTF-8 file holding mtmd's media marker once an image, in order), its
@@ -183,7 +186,7 @@ int main(int argc, char** argv) {
         ids.push_back(t[i]);
         text_row.push_back(true);
       }
-    } else if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    } else if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
       const std::size_t n = mtmd_input_chunk_get_n_tokens(chunk);
       if (static_cast<std::size_t>(mtmd_input_chunk_get_n_pos(chunk)) != n)
         Die("an image chunk whose positions are not one a row");
@@ -260,7 +263,8 @@ int main(int argc, char** argv) {
   llama_batch_ext* batch = score_text ? llama_batch_ext_init(ctx) : nullptr;
   for (std::size_t c = 0; c < n_chunks; ++c) {
     const mtmd_input_chunk* chunk = mtmd_input_chunks_get(chunks, c);
-    if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    if (const auto kind = mtmd_input_chunk_get_type(chunk);
+        kind == MTMD_INPUT_CHUNK_TYPE_IMAGE || kind == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
       const std::size_t n = mtmd_input_chunk_get_n_tokens(chunk);
       if (mtmd_encode_chunk(mctx, chunk) != 0) Die("mtmd_encode_chunk failed");
       const float* out = mtmd_get_output_embd(mctx);

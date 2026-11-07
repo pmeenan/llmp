@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <set>
 #include <span>
 #include <string>
@@ -62,10 +63,14 @@ std::expected<StageRecipePreflight, std::string> PreflightStageRecipe(
 // the resulting ordinary Stage is stored in an artifact. The source's tensors
 // are its checkpoint's (their raw dimensions in `source_container`'s order:
 // a GGUF's innermost first, any other's outermost first).
+// `read_value` reads a one-element source tensor's value (a recipe
+// parameter's RecipeParam::tensor_value); without it such a parameter is
+// refused.
+using TensorValueReader = std::function<std::expected<double, std::string>(const Tensor&)>;
 std::expected<spec::RecipeExpansion, std::string> ExpandStageRecipe(
     const spec::StageRecipe& recipe, const spec::ModelSpec& family, std::uint64_t metadata_bytes,
     std::span<const MetaEntry> source_values = {}, std::span<const Tensor> source_tensors = {},
-    std::string_view source_container = {});
+    std::string_view source_container = {}, const TensorValueReader* read_value = nullptr);
 
 // A source metadata value as the value language holds it (spec/expr.h): a
 // JSON null absent, a list of strings refused.

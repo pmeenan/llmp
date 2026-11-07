@@ -1,0 +1,383 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "chat/audio.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <complex>
+#include <cstring>
+#include <format>
+#include <limits>
+#include <numbers>
+#include <numeric>
+#include <optional>
+
+namespace llmp::chat {
+namespace {
+
+std::unexpected<std::string> Bad(std::string why) { return std::unexpected("audio: " + why); }
+
+// ------------------------------------------------------------------ WAV
+
+std::uint32_t U32(std::span<const std::uint8_t> b, std::size_t at, bool big) {
+  return big ? (std::uint32_t{b[at]} << 24U) | (std::uint32_t{b[at + 1]} << 16U) |
+                   (std::uint32_t{b[at + 2]} << 8U) | std::uint32_t{b[at + 3]}
+             : std::uint32_t{b[at]} | (std::uint32_t{b[at + 1]} << 8U) |
+                   (std::uint32_t{b[at + 2]} << 16U) | (std::uint32_t{b[at + 3]} << 24U);
+}
+std::uint16_t U16(std::span<const std::uint8_t> b, std::size_t at, bool big) {
+  return static_cast<std::uint16_t>(big ? (b[at] << 8U) | b[at + 1] : b[at] | (b[at + 1] << 8U));
+}
+
+constexpr std::uint16_t kPcm = 1, kFloat = 3, kExtensible = 0xFFFE;
+
+struct WavLayout {
+  AudioHeader header;
+  bool big = false;
+  std::size_t data = 0;  // the first sample's byte
+  std::uint16_t block = 0;
+};
+
+std::expected<WavLayout, std::string> ParseWav(std::span<const std::uint8_t> b) {
+  if (b.size() < 12) return Bad("too short for a RIFF header");
+  const bool riff = std::memcmp(b.data(), "RIFF", 4) == 0;
+  const bool rifx = std::memcmp(b.data(), "RIFX", 4) == 0;
+  if ((!riff && !rifx) || std::memcmp(b.data() + 8, "WAVE", 4) != 0)
+    return Bad("not a RIFF WAVE file (FLAC, MP3 and Ogg are not decoded yet)");
+  WavLayout out;
+  out.big = rifx;
+  out.header.container = "wav";
+  std::optional<std::uint16_t> format;
+  std::size_t at = 12;
+  bool have_fmt = false;
+  while (at + 8 <= b.size()) {
+    const std::uint32_t size = U32(b, at + 4, out.big);
+    const std::size_t body = at + 8;
+    const std::size_t left = b.size() - body;
+    if (std::memcmp(b.data() + at, "fmt ", 4) == 0) {
+      if (size < 16 || size > left) return Bad("a malformed fmt chunk");
+      format = U16(b, body, out.big);
+      out.header.channels = U16(b, body + 2, out.big);
+      out.header.rate = U32(b, body + 4, out.big);
+      out.block = U16(b, body + 12, out.big);
+      out.header.bits = U16(b, body + 14, out.big);
+      if (*format == kExtensible) {
+        if (size < 40) return Bad("a WAVE_FORMAT_EXTENSIBLE fmt chunk shorter than 40 bytes");
+        // The subformat GUID's first two bytes are the format tag.
+        format = U16(b, body + 24, out.big);
+      }
+      have_fmt = true;
+    } else if (std::memcmp(b.data() + at, "data", 4) == 0) {
+      if (!have_fmt) return Bad("a data chunk before its fmt chunk");
+      out.data = body;
+      // A streaming writer's size (0 or 0xFFFFFFFF) or one past the file:
+      // the whole blocks present are the data (permissive, D-109).
+      const std::uint64_t present = std::min<std::uint64_t>(size, left);
+      if (out.block == 0) return Bad("a zero block alignment");
+      out.header.frames = present / out.block;
+      break;
+    }
+    // Chunks are word aligned.
+    const std::uint64_t next = std::uint64_t{body} + size + (size & 1U);
+    if (next > b.size()) return Bad("a chunk runs past the file before the data chunk");
+    at = static_cast<std::size_t>(next);
+  }
+  if (!have_fmt || out.data == 0) return Bad("no fmt or data chunk");
+  auto& h = out.header;
+  if (h.channels == 0) return Bad("zero channels");
+  if (h.rate < kLeastAudioRate || h.rate > kMostAudioRate)
+    return Bad(std::format("a {} Hz sample rate is outside the {} to {} Hz decoded", h.rate,
+                           kLeastAudioRate, kMostAudioRate));
+  if (*format == kPcm) {
+    if (h.bits != 8 && h.bits != 16 && h.bits != 24 && h.bits != 32)
+      return Bad(std::format("{}-bit PCM is not decoded", h.bits));
+  } else if (*format == kFloat) {
+    if (h.bits != 32 && h.bits != 64)
+      return Bad(std::format("{}-bit float is not decoded", h.bits));
+    h.floating = true;
+  } else {
+    return Bad(std::format("WAVE format {:#06x} is not decoded (PCM and float are)", *format));
+  }
+  if (std::uint64_t{h.bits} / 8 * h.channels != out.block)
+    return Bad("the block alignment is not the channels' sample bytes");
+  return out;
+}
+
+double Sample(std::span<const std::uint8_t> b, std::size_t at, const WavLayout& w) {
+  const auto& h = w.header;
+  if (h.floating) {
+    if (h.bits == 32) {
+      std::uint32_t bits = U32(b, at, w.big);
+      float v = 0;
+      std::memcpy(&v, &bits, 4);
+      return v;
+    }
+    const std::uint64_t lo = U32(b, at + (w.big ? 4 : 0), w.big);
+    const std::uint64_t hi = U32(b, at + (w.big ? 0 : 4), w.big);
+    const std::uint64_t bits = (hi << 32U) | lo;
+    double v = 0;
+    std::memcpy(&v, &bits, 8);
+    return v;
+  }
+  switch (h.bits) {
+    case 8:
+      return (static_cast<int>(b[at]) - 128) / 128.0;
+    case 16:
+      return static_cast<std::int16_t>(U16(b, at, w.big)) / 32768.0;
+    case 24: {
+      const std::uint32_t v =
+          w.big ? (std::uint32_t{b[at]} << 16U) | (std::uint32_t{b[at + 1]} << 8U) | b[at + 2]
+                : std::uint32_t{b[at]} | (std::uint32_t{b[at + 1]} << 8U) |
+                      (std::uint32_t{b[at + 2]} << 16U);
+      const auto s = static_cast<std::int32_t>(v << 8U) >> 8;
+      return s / 8388608.0;
+    }
+    default:
+      return static_cast<std::int32_t>(U32(b, at, w.big)) / 2147483648.0;
+  }
+}
+
+// ------------------------------------------------------------ resampler
+
+// The filter: Kaiser-windowed sinc, ZEROS zero crossings each side of the
+// lower rate's cutoff, at ROLLOFF of its Nyquist (measured against soxr VHQ
+// in docs/experiments/m35-p4-audio, "The resampler").
+constexpr double kZeros = 128.0;
+constexpr double kBeta = 14.0;
+constexpr double kRolloff = 0.958;
+// Exact phase tables up to this many phases; past it, a table of this many
+// steps an input sample, interpolated linearly.
+constexpr std::uint64_t kExactPhases = 4096;
+// The table's bytes at most: a filter of more taps (a source rate far above
+// the target's) interpolates between fewer steps instead.
+constexpr std::uint64_t kTableBytes = std::uint64_t{32} << 20U;
+
+double BesselI0(double x) {
+  double sum = 1, term = 1;
+  const double q = x * x / 4;
+  for (int k = 1; k < 64; ++k) {
+    term *= q / (static_cast<double>(k) * k);
+    sum += term;
+    if (term < sum * 1e-17) break;
+  }
+  return sum;
+}
+
+struct Kernel {
+  double cutoff = 0;  // cycles an input sample
+  double half = 0;    // half width in input samples
+  double norm = 0;    // 1 / I0(beta)
+  double operator()(double x) const {
+    const double u = x / half;
+    if (u <= -1 || u >= 1) return 0;
+    const double a = 2 * cutoff * x;
+    const double sinc = a == 0 ? 1 : std::sin(std::numbers::pi * a) / (std::numbers::pi * a);
+    return 2 * cutoff * sinc * BesselI0(kBeta * std::sqrt(1 - u * u)) * norm;
+  }
+};
+
+// ----------------------------------------------------------------- FFT
+
+// An in-place radix-2 complex FFT of a power-of-two length.
+void Fft(std::vector<std::complex<double>>& a, const std::vector<std::complex<double>>& twiddle) {
+  const std::size_t n = a.size();
+  for (std::size_t i = 1, j = 0; i < n; ++i) {
+    std::size_t bit = n >> 1U;
+    for (; j & bit; bit >>= 1U) j ^= bit;
+    j ^= bit;
+    if (i < j) std::swap(a[i], a[j]);
+  }
+  for (std::size_t len = 2; len <= n; len <<= 1U) {
+    const std::size_t step = n / len;
+    for (std::size_t i = 0; i < n; i += len)
+      for (std::size_t k = 0; k < len / 2; ++k) {
+        const auto t = a[i + k + len / 2] * twiddle[k * step];
+        a[i + k + len / 2] = a[i + k] - t;
+        a[i + k] += t;
+      }
+  }
+}
+
+double HzToMel(double hz) { return 2595.0 * std::log10(1.0 + hz / 700.0); }
+double MelToHz(double mel) { return 700.0 * (std::pow(10.0, mel / 2595.0) - 1.0); }
+
+}  // namespace
+
+std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_t> bytes) {
+  auto w = ParseWav(bytes);
+  if (!w) return std::unexpected(w.error());
+  return w->header;
+}
+
+std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_t> bytes,
+                                                     std::uint64_t max_frames) {
+  auto w = ParseWav(bytes);
+  if (!w) return std::unexpected(w.error());
+  const auto& h = w->header;
+  if (max_frames != 0 && h.frames > max_frames)
+    return Bad(std::format("{} frames exceed the {} this request can hold", h.frames, max_frames));
+  DecodedAudio out{.header = h, .mono = {}};
+  out.mono.resize(static_cast<std::size_t>(h.frames));
+  const std::size_t bytes_per = h.bits / 8U;
+  for (std::uint64_t f = 0; f < h.frames; ++f) {
+    double sum = 0;
+    const std::size_t at = w->data + static_cast<std::size_t>(f) * w->block;
+    for (std::uint16_t c = 0; c < h.channels; ++c) {
+      const double v = Sample(bytes, at + c * bytes_per, *w);
+      if (!std::isfinite(v))
+        return Bad(std::format("frame {} holds a sample that is not a finite number", f));
+      sum += v;
+    }
+    out.mono[static_cast<std::size_t>(f)] = static_cast<float>(sum / h.channels);
+  }
+  return out;
+}
+
+std::expected<std::vector<float>, std::string> Resample(std::span<const float> samples,
+                                                        std::uint32_t from, std::uint32_t to) {
+  // The rates bound the filter and the output before anything is allocated:
+  // taps grow with from / to, the output with to / from (at most 768 times
+  // the input's samples).
+  for (const auto rate : {from, to})
+    if (rate < kLeastAudioRate || rate > kMostAudioRate)
+      return Bad(std::format("a {} Hz rate is outside the {} to {} Hz resampled", rate,
+                             kLeastAudioRate, kMostAudioRate));
+  if (from == to) return std::vector<float>(samples.begin(), samples.end());
+  const std::uint64_t g = std::gcd(from, to);
+  const std::uint64_t up = to / g, down = from / g;
+  const std::uint64_t n = samples.size();
+  std::uint64_t product = 0;
+  if (__builtin_mul_overflow(n, up, &product)) return Bad("too many samples to resample");
+  const std::uint64_t count = product / down + (product % down != 0 ? 1 : 0);
+  if (count > std::numeric_limits<std::size_t>::max() / sizeof(float))
+    return Bad("the resampled samples exceed addressable memory");
+  Kernel kernel;
+  kernel.cutoff = 0.5 * std::min(1.0, static_cast<double>(to) / from) * kRolloff;
+  kernel.half = kZeros / (2 * kernel.cutoff);
+  kernel.norm = 1.0 / BesselI0(kBeta);
+  const auto reach = static_cast<std::int64_t>(std::ceil(kernel.half)) + 1;
+  const std::size_t taps = static_cast<std::size_t>(2 * reach + 1);
+  // Phase p (output time n·down/up = base + p/up) weights input base + j
+  // for j in [-reach, reach]: kernel(p/up - j).
+  // At most kTableBytes of weights (two rows held for the interpolation).
+  const std::uint64_t affordable =
+      std::max<std::uint64_t>(kTableBytes / (sizeof(double) * taps), 3) - 1;
+  const std::uint64_t most_phases = std::min(kExactPhases, affordable);
+  const bool exact = up <= most_phases;
+  const std::uint64_t phases = exact ? up : most_phases;
+  std::vector<double> table(static_cast<std::size_t>(phases + (exact ? 0 : 1)) * taps);
+  for (std::uint64_t p = 0; p < phases + (exact ? 0 : 1); ++p)
+    for (std::size_t j = 0; j < taps; ++j)
+      table[p * taps + j] = kernel(static_cast<double>(p) / static_cast<double>(phases) -
+                                   static_cast<double>(static_cast<std::int64_t>(j) - reach));
+  std::vector<float> out(static_cast<std::size_t>(count));
+  for (std::uint64_t i = 0; i < count; ++i) {
+    // i · down might overflow for absurd lengths; count ≤ n·up bounds it.
+    const unsigned __int128 t = static_cast<unsigned __int128>(i) * down;
+    const auto base = static_cast<std::int64_t>(t / up);
+    const auto phase = static_cast<std::uint64_t>(t % up);
+    const double* w = nullptr;
+    const double* w2 = nullptr;
+    double frac = 0;
+    if (exact) {
+      w = &table[phase * taps];
+    } else {
+      const double pos =
+          static_cast<double>(phase) * static_cast<double>(phases) / static_cast<double>(up);
+      const auto lo = static_cast<std::uint64_t>(pos);
+      frac = pos - static_cast<double>(lo);
+      w = &table[lo * taps];
+      w2 = &table[(lo + 1) * taps];
+    }
+    double sum = 0;
+    for (std::size_t j = 0; j < taps; ++j) {
+      const std::int64_t k = base + static_cast<std::int64_t>(j) - reach;
+      if (k < 0 || static_cast<std::uint64_t>(k) >= n) continue;
+      const double weight = exact ? w[j] : w[j] + (w2[j] - w[j]) * frac;
+      sum += weight * samples[static_cast<std::size_t>(k)];
+    }
+    out[static_cast<std::size_t>(i)] = static_cast<float>(sum);
+  }
+  return out;
+}
+
+std::expected<void, std::string> ValidateMelSpec(const MelSpec& s) {
+  if (s.rate == 0 || s.bins == 0 || s.frame == 0 || s.hop == 0 || s.fft < s.frame ||
+      (s.fft & (s.fft - 1)) != 0 || s.fft > (1U << 16U) || s.bins > 4096 || !(s.min_hz >= 0) ||
+      !(s.max_hz > s.min_hz) || s.max_hz > s.rate / 2.0 || !(s.mel_floor > 0) ||
+      (s.window != 0 && s.window < s.frame + 1))
+    return Bad("a log-mel front end outside its bounds");
+  return {};
+}
+
+std::vector<AudioWindow> AudioWindows(std::uint64_t samples, const MelSpec& spec) {
+  std::vector<AudioWindow> out;
+  if (spec.window == 0 || samples <= spec.window) {
+    out.push_back({0, samples});
+    return out;
+  }
+  for (std::uint64_t start = 0; start < samples; start += spec.window)
+    out.push_back({start, std::min(samples, start + spec.window)});
+  return out;
+}
+
+std::uint64_t MelFrames(std::uint64_t samples, const MelSpec& spec) {
+  const std::uint64_t padded = samples + spec.frame / 2;
+  if (padded < spec.frame + 1) return 0;
+  return (padded - (spec.frame + 1)) / spec.hop + 1;
+}
+
+std::expected<std::vector<float>, std::string> LogMelFeatures(std::span<const float> samples,
+                                                              const MelSpec& spec) {
+  if (auto ok = ValidateMelSpec(spec); !ok) return std::unexpected(ok.error());
+  const std::uint64_t frames = MelFrames(samples.size(), spec);
+  const std::size_t bins = spec.fft / 2 + 1;
+  // transformers' window_function(frame): the periodic Hann window in F32.
+  std::vector<float> window(spec.frame);
+  for (std::uint32_t i = 0; i < spec.frame; ++i)
+    window[i] = static_cast<float>(0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / spec.frame));
+  // mel_filter_bank(norm=None, mel_scale="htk"): triangles between mel
+  // points spaced evenly from min to max, over the FFT bins' frequencies.
+  std::vector<double> points(spec.bins + 2);
+  const double lo = HzToMel(spec.min_hz), hi = HzToMel(spec.max_hz);
+  for (std::size_t i = 0; i < points.size(); ++i)
+    points[i] =
+        MelToHz(lo + (hi - lo) * static_cast<double>(i) / static_cast<double>(points.size() - 1));
+  std::vector<double> filters(bins * spec.bins);
+  for (std::size_t f = 0; f < bins; ++f) {
+    const double hz =
+        static_cast<double>(spec.rate / 2) * static_cast<double>(f) / static_cast<double>(bins - 1);
+    for (std::uint32_t m = 0; m < spec.bins; ++m) {
+      const double down = -(points[m] - hz) / (points[m + 1] - points[m]);
+      const double up = (points[m + 2] - hz) / (points[m + 2] - points[m + 1]);
+      filters[f * spec.bins + m] = std::max(0.0, std::min(down, up));
+    }
+  }
+  std::vector<std::complex<double>> twiddle(spec.fft / 2);
+  for (std::size_t k = 0; k < twiddle.size(); ++k)
+    twiddle[k] = std::polar(1.0, -2 * std::numbers::pi * static_cast<double>(k) / spec.fft);
+  std::vector<float> out(static_cast<std::size_t>(frames) * spec.bins);
+  std::vector<std::complex<double>> a(spec.fft);
+  std::vector<double> magnitude(bins);
+  const std::int64_t pad = spec.frame / 2;
+  for (std::uint64_t t = 0; t < frames; ++t) {
+    std::ranges::fill(a, std::complex<double>{});
+    for (std::uint32_t i = 0; i < spec.frame; ++i) {
+      const std::int64_t k = static_cast<std::int64_t>(t * spec.hop + i) - pad;
+      const float x = k < 0 ? 0.0F : samples[static_cast<std::size_t>(k)];
+      a[i] = static_cast<double>(x * window[i]);  // the product rounded to F32, as numpy's
+    }
+    Fft(a, twiddle);
+    for (std::size_t f = 0; f < bins; ++f) magnitude[f] = std::abs(a[f]);
+    for (std::uint32_t m = 0; m < spec.bins; ++m) {
+      double mel = 0;
+      for (std::size_t f = 0; f < bins; ++f) mel += magnitude[f] * filters[f * spec.bins + m];
+      out[t * spec.bins + m] = static_cast<float>(std::log(mel + spec.mel_floor));
+    }
+  }
+  return out;
+}
+
+}  // namespace llmp::chat

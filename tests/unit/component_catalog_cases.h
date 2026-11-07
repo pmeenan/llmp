@@ -886,6 +886,96 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       }},
   });
 
+  // Gemma 4's gemma4a audio tower (components/audio_blocks.cc, slice P4),
+  // and the shared blocks' additions it uses.
+  recipes.push_back({
+      .kind = "audio.input",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("audio.input", 1,
+                         {P("bins", I(2)), P("rate", I(16000)), P("frame", I(320)),
+                          P("hop", I(160)), P("fft", I(512)), P("min_hz", R(0.0)),
+                          P("max_hz", R(8000.0)), P("mel_floor", R(1e-3)),
+                          P("window", I(480000)), P("max_frames", I(4))}),
+          .owner = SpatialOwner{0, {2, 3, 1, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "fold.channels",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("fold.channels", 1, {}),
+          .owner = SpatialOwner{0, {3, 2, 2, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "glu.halves",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "sigmoid",
+          .ref = MakeRef("glu.halves", 1, {P("activation", N("sigmoid"))}),
+          .owner = SpatialOwner{0, {3, 1, 4, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "conv.depthwise",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("conv.depthwise", 1, {P("channels", I(2)), P("kernel", I(3))},
+                         {{.role = "kernel", .tensor = "dw"}}),
+          .owner = SpatialOwner{0, {5, 1, 2, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {{"dw", ir::Dense(Encoding::kF32, ir::ShapeOf({3, 2}))}},
+      }},
+  });
+  recipes.push_back({
+      .kind = "attention.relative",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("attention.relative", 1,
+                         {P("channels", I(4)), P("heads", I(2)), P("window", I(2)),
+                          P("softcap", R(5.0)), P("query_scale", R(0.7)), P("key_scale", R(1.3)),
+                          P("timescale", R(100.0))},
+                         {{.role = "query_scale", .tensor = "pds"},
+                          {.role = "relative", .tensor = "rel"}}),
+          .owner = SpatialOwner{0, {4, 1, 12, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {{"pds", ir::Dense(Encoding::kF32, ir::ShapeOf({2}))},
+                      {"rel", ir::Dense(Encoding::kF32, ir::ShapeOf({4, 4}))}},
+      }},
+  });
+  recipes.push_back({
+      .kind = "projection.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "clipped",
+          .ref = MakeRef("projection.spatial", 1,
+                         {P("in_channels", I(2)), P("out_channels", I(2)), P("input_min", R(-0.5)),
+                          P("input_max", R(0.5)), P("output_min", R(-0.25)),
+                          P("output_max", R(0.25))},
+                         {{.role = "weight", .tensor = "w"}}),
+          .owner = SpatialOwner{0, {2, 2, 2, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {{"w", ir::Dense(Encoding::kF32, ir::ShapeOf({2, 2}))}},
+      }},
+  });
+
   return recipes;
 }
 

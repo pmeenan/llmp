@@ -1,0 +1,48 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4",
+     "size": 5145
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "cfbd3d2f1cd71bd471c37fe2bf8546d5028d41e5736f64e1ca6c6b8893125503",
+     "size": 15992595884
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c",
+     "size": 1689
+    }
+   ],
+   "repo": "google/gemma-4-E4B-it",
+   "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2"
+  }
+ ],
+ "command": "tools/reference/audio_gemma4_golden.sh pack-hf OUT f32=hf-f32 bf16=hf-bf16",
+ "date": "2026-11-07T04:47:07Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/audio_gemma4_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "docs/experiments/m35-p4-audio/inputs/forecast.wav": "0290861d9f7668dcb5ca5b524b954cd2074fce483ee2a8c908154d69054fcee8",
+  "docs/experiments/m35-p4-audio/inputs/garden.wav": "c2f35e9838598290a34af0fe6edc4d670b2b8179fc90ce8b17e279ec02f59901",
+  "docs/experiments/m35-p4-audio/inputs/library.wav": "f68d7b5fb2edd602fdc29dad44de8235f2346141ddc29318f1f66e57f7d0d6e6",
+  "docs/experiments/m35-p4-audio/inputs/lights.wav": "298313115b51f414acd720e9aba9fb3e9486d8d6081048ebbaa10898467853fa"
+ },
+ "outputs": {
+  "audio_hf.safetensors": {
+   "bytes": 58680360,
+   "sha256": "b8ef047faa115ebb33351b913d130f4c2587868604bcab2b55a074e1dfd86627"
+  },
+  "settings.json": {
+   "bytes": 3923,
+   "sha256": "666997697962ae9382e8192eca0ffb0657610e6be25ede0862adf848f62144df"
+  }
+ },
+ "source_pin": "transformers==5.22.1 (llmp-hf-reference:20261103): models/gemma4 Gemma4AudioFeatureExtractor, Gemma4AudioModel, Gemma4MultimodalEmbedder"
+}

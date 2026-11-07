@@ -1,0 +1,485 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The audio encoders' own blocks (slice P4; docs/engine-components.md,
+// "Audio encoders"): what a conformer stage needs besides the shared
+// projections, norms, convolutions, activations and residuals. Written from
+// HF transformers' Gemma4AudioModel (models/gemma4/modeling_gemma4.py) and
+// checked against it and llama.cpp mtmd's gemma4a graph
+// (tools/mtmd/models/gemma4a.cpp) on real weights.
+//
+// - audio.input: the encoder's input contract. Its input is one window's
+//   log-mel features as planes [bins, frames, 1] (chat/audio.h
+//   LogMelFeatures, a frame's bins contiguous: the bytes of HF's
+//   [frames, bins] input_features); its parameters are the reference
+//   feature extractor's (rate, frame, hop, fft, mel bins and range, floor),
+//   the encoder's window in samples, and the text that wraps a clip's rows
+//   in a prompt (media_begin, media_end), which serving reads from the
+//   stored spec. Its device work is none.
+// - fold.channels: planes [w, h, C] to [h, 1, w · C], column w's channel c
+//   becoming channel w · C + c (HF Gemma4AudioSubSampleConvProjection:
+//   permute(0, 2, 3, 1) then reshape; time the sequence, frequency outermost
+//   in the features).
+// - glu.halves: the value's first half of channels times the activation
+//   of its second (nn.functional.glu over the last dimension: sigmoid).
+// - conv.depthwise: a causal depthwise 1-D convolution along the width (the
+//   sequence), each channel its own `kernel` taps over the last ones,
+//   zeros before the first (HF Gemma4AudioCausalConv1d with groups = width).
+// - attention.relative: the conformer's local self-attention with relative
+//   positions (HF Gemma4AudioAttention, Transformer-XL's terms): over the
+//   value's QKV channels, the queries scaled by `query_scale` and the
+//   learned per-dimension scale (the GGUF stores softplus(per_dim_scale)),
+//   the keys by `key_scale`; the scores q · k plus q · r(p - c), r the
+//   sinusoidal table of distances `window` .. 0 (timescales to
+//   `timescale`, sin then cos) through the learned relative projection;
+//   soft-capped at `softcap`, then each query sees the keys c <= p with
+//   p - c < window; a softmax, and the values. HF computes this over blocks
+//   of `window` queries with `2 · window` keys each (chunk 12, past horizon
+//   12, no future); every query's visible keys and their relative
+//   positions are the same, so the result is the same, computed here over
+//   the whole sequence with a window mask and Transformer-XL's shift as a
+//   strided view.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <numbers>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "components/defs.h"
+#include "components/spatial.h"
+#include "components/spatial_stream.h"
+#include "ir/op.h"
+
+namespace llmp::components::defs {
+namespace {
+
+std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("audio blocks require a layer");
+  return std::vector<RoleShape>{};
+}
+constexpr ParamSpec Int(std::string_view name, double least, double most) {
+  return {.name = name, .type = ParamType::kInt, .least = least, .most = most};
+}
+constexpr ParamSpec Real(std::string_view name, double least, double most) {
+  return {.name = name, .type = ParamType::kReal, .least = least, .most = most};
+}
+std::uint64_t U(const Instance& in, std::string_view name) {
+  return static_cast<std::uint64_t>(in.params.Int(name));
+}
+
+// ---------------------------------------------------------------- audio.input
+
+constexpr std::array kInputParams{
+    Int("bins", 1, 4096),
+    Int("rate", 1, 1 << 20),
+    Int("frame", 1, 1 << 16),
+    Int("hop", 1, 1 << 16),
+    Int("fft", 2, 1 << 16),
+    Real("min_hz", 0.0, 1.0e6),
+    Real("max_hz", 0.0, 1.0e6),
+    Real("mel_floor", 1.0e-30, 1.0e6),
+    // The encoder's window in samples (Gemma 4: 30 s), and the most frames
+    // one window's features hold (the stage's largest geometry).
+    Int("window", 1, 1LL << 32),
+    Int("max_frames", 1, 1LL << 24),
+    // The text a prompt places before and after a clip's rows, UTF-8 bytes.
+    ParamSpec{.name = "media_begin",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 1,
+              .most = 255},
+    ParamSpec{
+        .name = "media_end", .type = ParamType::kInts, .required = false, .least = 1, .most = 255},
+};
+std::expected<SpatialShape, std::string> InputShape(const Instance& in, SpatialShape shape,
+                                                    std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(shape) || shape.width != U(in, "bins") || shape.channels != 1 ||
+      shape.images != 1 || shape.height == 0 || shape.height > U(in, "max_frames"))
+    return std::unexpected(
+        "an audio input is one window's log-mel features, F32 [bins, frames, 1], at most its "
+        "window's frames");
+  return shape;
+}
+std::expected<SpatialValue, std::string> InputEmit(SpatialFragment& f) {
+  auto shape = InputShape(f.instance, f.shape, std::nullopt);
+  if (!shape || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("an audio input's operands differ");
+  return SpatialValue{f.input, *shape};
+}
+std::expected<void, std::string> InputReference(SpatialRefIO& io) {
+  auto shape = InputShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("an audio input reference's operands differ");
+  io.output.assign(io.input.begin(), io.input.end());
+  return {};
+}
+const SpatialOps kInput{InputShape, InputEmit, InputReference, 1};
+
+// -------------------------------------------------------------- fold.channels
+
+std::expected<SpatialShape, std::string> FoldShape(const Instance&, SpatialShape s,
+                                                   std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(s) || s.images != 1)
+    return std::unexpected("a channel fold takes one value");
+  return SpatialShape{s.height, 1, s.width * s.channels, 1};
+}
+std::expected<SpatialValue, std::string> FoldEmit(SpatialFragment& f) {
+  auto out = FoldShape(f.instance, f.shape, std::nullopt);
+  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("a channel fold's operands differ");
+  auto& b = f.builder;
+  const auto [w, h, c, n] = f.shape;
+  (void)n;
+  // [w, h, c] -> [c, w, h]: a row (h) of c · w values, channel fastest.
+  const auto rows = b.Reshape(b.Cont(b.Permute(f.input, {1, 2, 0, 3})), ir::ShapeOf({c * w, h}));
+  return SpatialValue{b.Reshape(b.Cont(b.Transpose(rows)), ir::ShapeOf({h, 1, c * w, 1})), *out};
+}
+std::expected<void, std::string> FoldReference(SpatialRefIO& io) {
+  auto out = FoldShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("a channel fold reference's operands differ");
+  const auto [w, h, c, n] = io.shape;
+  (void)n;
+  io.output.resize(io.input.size());
+  for (std::uint64_t y = 0; y < h; ++y)
+    for (std::uint64_t x = 0; x < w; ++x)
+      for (std::uint64_t k = 0; k < c; ++k)
+        io.output[y + h * (x * c + k)] = io.input[x + w * (y + h * k)];
+  return {};
+}
+// Permute, cont, reshape, transpose, cont, reshape.
+const SpatialOps kFold{FoldShape, FoldEmit, FoldReference, 6};
+
+// ----------------------------------------------------------------- glu.halves
+
+constexpr std::array<std::string_view, 1> kHalvesActivations{"sigmoid"};
+constexpr std::array kHalvesParams{
+    ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kHalvesActivations}};
+std::expected<SpatialShape, std::string> HalvesShape(const Instance&, SpatialShape s,
+                                                     std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(s) || s.images != 1 || s.channels % 2 != 0)
+    return std::unexpected("a halves GLU takes one value of an even channel count");
+  s.channels /= 2;
+  return s;
+}
+std::expected<SpatialValue, std::string> HalvesEmit(SpatialFragment& f) {
+  auto out = HalvesShape(f.instance, f.shape, std::nullopt);
+  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("a halves GLU's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t plane = out->width * out->height, half = plane * out->channels;
+  const auto x = b.Cont(f.input);
+  const auto shape = ir::ShapeOf({out->width, out->height, out->channels, 1});
+  const std::array<std::uint64_t, 4> strides{4, out->width * 4, plane * 4, half * 4};
+  const auto value = b.Cont(b.View(x, shape, strides, 0));
+  const auto gate = b.Cont(b.View(x, shape, strides, half * 4));
+  return SpatialValue{b.Mul(value, b.Unary(gate, ir::UnaryFn::kSigmoid)), *out};
+}
+std::expected<void, std::string> HalvesReference(SpatialRefIO& io) {
+  auto out = HalvesShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("a halves GLU reference's operands differ");
+  const std::size_t half = io.input.size() / 2;
+  io.output.resize(half);
+  for (std::size_t i = 0; i < half; ++i)
+    io.output[i] = io.input[i] / (1 + std::exp(-io.input[half + i]));
+  return {};
+}
+// Cont, two (view, cont), sigmoid, mul.
+const SpatialOps kHalves{HalvesShape, HalvesEmit, HalvesReference, 8};
+
+// ------------------------------------------------------------- conv.depthwise
+
+constexpr std::array kDepthwiseParams{Int("channels", 1, 65536), Int("kernel", 1, 64)};
+constexpr std::array kDepthwiseRoles{WeightRole{.name = "kernel", .encodings = kF32Only}};
+std::expected<std::vector<RoleShape>, std::string> DepthwiseRoles(const Instance& in) {
+  if (in.site != Site::kLayer) return std::unexpected("a depthwise convolution requires a layer");
+  return std::vector{Role(0, {U(in, "kernel"), U(in, "channels")})};
+}
+std::expected<SpatialShape, std::string> DepthwiseShape(const Instance& in, SpatialShape s,
+                                                        std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(s) || s.height != 1 || s.images != 1 ||
+      s.channels != U(in, "channels"))
+    return std::unexpected("a depthwise convolution reads a sequence [width, 1, channels]");
+  return s;
+}
+std::expected<SpatialValue, std::string> DepthwiseEmit(SpatialFragment& f) {
+  auto out = DepthwiseShape(f.instance, f.shape, std::nullopt);
+  if (!out || f.weights.size() != 1 || f.auxiliary || f.carry)
+    return std::unexpected("a depthwise convolution's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t t = out->width, c = out->channels, k = U(f.instance, "kernel");
+  // kSsmConv: sx [k - 1 + t, c], the kernel [k, c]: [c, t].
+  auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, c, 1}));
+  if (k > 1) {
+    ir::PadParams pad{};
+    pad.lo = {static_cast<std::uint32_t>(k - 1), 0, 0, 0};
+    x = b.Pad(x, pad);
+  }
+  const auto y = b.SsmConv(x, f.weights[0]);
+  return SpatialValue{
+      b.Reshape(b.Cont(b.Transpose(b.Reshape(y, ir::ShapeOf({c, t})))), ir::ShapeOf({t, 1, c, 1})),
+      *out};
+}
+std::expected<void, std::string> DepthwiseReference(SpatialRefIO& io) {
+  auto out = DepthwiseShape(io.instance, io.shape, io.auxiliary_shape);
+  auto ref = PrepareSpatialReference(io);
+  if (!out || !ref || ref->weights.size() != 1) return std::unexpected("a depthwise reference");
+  const std::uint64_t t = out->width, c = out->channels, k = U(io.instance, "kernel");
+  const auto& w = ref->weights[0];
+  if (w.size() != k * c) return std::unexpected("a depthwise reference's kernel differs");
+  io.output.assign(io.input.size(), 0.0);
+  for (std::uint64_t ch = 0; ch < c; ++ch)
+    for (std::uint64_t p = 0; p < t; ++p) {
+      double sum = 0;
+      for (std::uint64_t j = 0; j < k; ++j) {
+        const auto at = static_cast<std::int64_t>(p + j) - static_cast<std::int64_t>(k - 1);
+        if (at >= 0) sum += io.input[static_cast<std::uint64_t>(at) + t * ch] * w[j + k * ch];
+      }
+      io.output[p + t * ch] = sum;
+    }
+  return {};
+}
+// Cont, reshape, pad, conv, reshape, transpose, cont, reshape.
+const SpatialOps kDepthwise{DepthwiseShape, DepthwiseEmit, DepthwiseReference, 8};
+
+// --------------------------------------------------------- attention.relative
+
+constexpr std::array kRelativeParams{
+    Int("channels", 2, 65536),
+    Int("heads", 1, 4096),
+    // Each query sees the `window` positions ending at its own.
+    Int("window", 1, 4096),
+    Real("softcap", 1.0e-3, 1.0e6),
+    Real("query_scale", 1.0e-9, 1.0e9),
+    Real("key_scale", 1.0e-9, 1.0e9),
+    Real("timescale", 1.0, 1.0e12),
+};
+// The relative projection [width, width] (a linear: ne {in, out}) and the
+// per-dimension query scale [head width].
+constexpr std::array kRelativeRoles{
+    WeightRole{.name = "relative"},
+    WeightRole{.name = "query_scale", .encodings = kNormEncodings},
+};
+std::expected<std::vector<RoleShape>, std::string> RelativeRoles(const Instance& in) {
+  const auto width = U(in, "channels"), heads = U(in, "heads");
+  if (in.site != Site::kLayer || width % heads != 0)
+    return std::unexpected("a relative attention requires a layer and whole heads");
+  return std::vector{Role(0, {width, width}), Role(1, {width / heads})};
+}
+std::expected<SpatialShape, std::string> RelativeShape(const Instance& in, SpatialShape s,
+                                                       std::optional<SpatialShape> auxiliary) {
+  const auto heads = U(in, "heads");
+  if (auxiliary || !SpatialElements(s) || s.height != 1 || s.images != 1 ||
+      s.channels != 3 * U(in, "channels") || (s.channels / 3) % heads != 0 ||
+      (s.channels / 3) % 2 != 0 || !SpatialElements({s.width, s.width, heads, 1}) ||
+      s.width > (1U << 24U))
+    return std::unexpected("a relative attention reads QKV [width, 1, 3 · heads · head width]");
+  s.channels /= 3;
+  return s;
+}
+// 0, 1, ..., (a power of two at least n) - 1 in F32 (see vision_blocks.cc).
+ir::TensorId Iota(ir::Builder& b, std::uint64_t n) {
+  auto t = b.Fill(ir::ShapeOf({1}), 0.0F);
+  for (std::uint64_t length = 1; length < n; length *= 2)
+    t = b.Concat(t, b.Scale(t, 1.0F, static_cast<float>(length)), 0);
+  return t;
+}
+ir::TensorId First(ir::Builder& b, ir::TensorId t, std::uint64_t n) {
+  return b.Cont(b.View(t, ir::ShapeOf({n}), {4, n * 4, n * 4, n * 4}, 0));
+}
+std::expected<SpatialValue, std::string> RelativeEmit(SpatialFragment& f) {
+  auto out = RelativeShape(f.instance, f.shape, std::nullopt);
+  if (!out || f.weights.size() != 2 || f.auxiliary || f.carry)
+    return std::unexpected("a relative attention's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t t = out->width, width = out->channels, heads = U(f.instance, "heads");
+  const std::uint64_t d = width / heads, window = U(f.instance, "window"), r = window + 1;
+  const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, 3 * width}));
+  // A block of channels as [d, t, heads] (a head's dimension contiguous).
+  const std::array<std::uint64_t, 4> strides{4, t * 4, t * d * 4, t * width * 4};
+  const auto heads_of = [&](std::uint64_t block) {
+    return b.View(x, ir::ShapeOf({t, d, heads}), strides, block * t * width * 4);
+  };
+  const auto per_dim = b.Reshape(NormScale(b, f.weights[1]), ir::ShapeOf({d, 1, 1}));
+  const auto q = b.Mul(b.Scale(b.Cont(b.Permute(heads_of(0), {1, 0, 2, 3})),
+                               static_cast<float>(f.instance.params.Real("query_scale"))),
+                       per_dim);
+  const auto k = b.Scale(b.Cont(b.Permute(heads_of(1), {1, 0, 2, 3})),
+                         static_cast<float>(f.instance.params.Real("key_scale")));
+  const auto v = b.Cont(heads_of(2));   // [t, d, heads]: the keys contiguous
+  const auto content = b.MatMul(k, q);  // [keys, queries, heads]
+  // The sinusoidal table of distances window, ..., 0: [width, r], each
+  // column's sines then cosines (HF Gemma4AudioRelPositionalEncoding).
+  const std::uint64_t timescales = width / 2;
+  const double increment = std::log(f.instance.params.Real("timescale")) /
+                           static_cast<double>(std::max<std::uint64_t>(timescales - 1, 1));
+  const auto lanes = Iota(b, std::max(timescales, r));
+  const auto inv = b.Unary(b.Scale(First(b, lanes, timescales), static_cast<float>(-increment)),
+                           ir::UnaryFn::kExp);
+  const auto distance =
+      b.Scale(First(b, lanes, r), -1.0F, static_cast<float>(window));  // window - j
+  const auto grid = ir::ShapeOf({timescales, r});
+  const auto scaled = b.Mul(b.Repeat(b.Reshape(inv, ir::ShapeOf({timescales, 1})), grid),
+                            b.Repeat(b.Reshape(distance, ir::ShapeOf({1, r})), grid));
+  const auto table =
+      b.Concat(b.Unary(scaled, ir::UnaryFn::kSin), b.Unary(scaled, ir::UnaryFn::kCos), 0);
+  // Through the relative projection: [width, r] as [d, r, heads].
+  const auto projected = b.MatMul(f.weights[0], table);  // [width, r]
+  const auto rel =
+      b.Cont(b.Permute(b.Reshape(projected, ir::ShapeOf({d, heads, r})), {0, 2, 1, 3}));
+  // Each query's terms of every distance [r, queries, heads], padded by t
+  // columns: key c of query p reads column c - p + window (Transformer-XL's
+  // shift, a view of row stride r + t - 1).
+  const auto terms = b.MatMul(rel, q);
+  ir::PadParams pad{};
+  pad.hi = {static_cast<std::uint32_t>(t), 0, 0, 0};
+  const auto padded = b.Pad(terms, pad);
+  const std::uint64_t row = r + t;
+  const auto shifted =
+      b.Cont(b.View(padded, ir::ShapeOf({t, t, heads}),
+                    {4, (row - 1) * 4, row * t * 4, row * t * heads * 4}, window * 4));
+  // cap · tanh(s / cap), as HF computes it (its divide, tanh and product).
+  const auto cap = static_cast<float>(f.instance.params.Real("softcap"));
+  const auto capped =
+      b.Scale(b.Unary(b.Scale(b.Add(content, shifted), 1.0F / cap), ir::UnaryFn::kTanh), cap);
+  // Keys c <= p with p - c < window: key c of query p reads u[c - p + t - 1]
+  // of a row u of 2t values, -1e30 but at [t - window, t), as a view of row
+  // stride 2t - 1 over u repeated t times (no positions needed).
+  const std::uint64_t seen = std::min(window, t);
+  constexpr float kHidden = -1.0e30F;
+  auto u = b.Fill(ir::ShapeOf({seen}), 0.0F);
+  if (t > seen) u = b.Concat(b.Fill(ir::ShapeOf({t - seen}), kHidden), u, 0);
+  u = b.Concat(u, b.Fill(ir::ShapeOf({t}), kHidden), 0);
+  const auto rows_u = b.Repeat(b.Reshape(u, ir::ShapeOf({2 * t, 1})), ir::ShapeOf({2 * t, t}));
+  const auto mask = b.Cont(b.View(rows_u, ir::ShapeOf({t, t}),
+                                  {4, (2 * t - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
+  const auto probabilities = b.SoftMax(capped, mask, {}, {});
+  const auto attended = b.MatMul(v, probabilities);  // [d, queries, heads]
+  return SpatialValue{
+      b.Reshape(b.Cont(b.Permute(attended, {1, 0, 2, 3})), ir::ShapeOf({t, 1, width, 1})), *out};
+}
+std::expected<void, std::string> RelativeReference(SpatialRefIO& io) {
+  auto out = RelativeShape(io.instance, io.shape, io.auxiliary_shape);
+  // The weights by binding, or the two roles in role order as kernel and bias.
+  std::vector<std::vector<float>> w;
+  if (io.weights.empty()) {
+    w = {{io.kernel.begin(), io.kernel.end()}, {io.bias.begin(), io.bias.end()}};
+  } else {
+    auto ref = PrepareSpatialReference(io);
+    if (!ref) return std::unexpected(ref.error());
+    w = std::move(ref->weights);
+  }
+  if (!out || w.size() != 2 || io.input.size() != *SpatialElements(io.shape) ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("a relative attention reference's operands differ");
+  const std::uint64_t t = out->width, width = out->channels, heads = U(io.instance, "heads");
+  const std::uint64_t d = width / heads, window = U(io.instance, "window");
+  const auto& relw = w[0];
+  const auto& per_dim = w[1];
+  if (relw.size() != width * width || per_dim.size() != d)
+    return std::unexpected("a relative attention reference's weights differ");
+  const double qs = io.instance.params.Real("query_scale");
+  const double ks = io.instance.params.Real("key_scale");
+  const double cap = io.instance.params.Real("softcap");
+  const auto at = [&](std::uint64_t block, std::uint64_t p, std::uint64_t channel) {
+    return io.input[p + t * (block * width + channel)];
+  };
+  // The table: distance m's [width] row, through the projection.
+  const std::uint64_t timescales = width / 2;
+  const double increment = std::log(io.instance.params.Real("timescale")) /
+                           static_cast<double>(std::max<std::uint64_t>(timescales - 1, 1));
+  std::vector<double> rel((window + 1) * width);
+  for (std::uint64_t m = 0; m <= window; ++m) {
+    std::vector<double> e(width);
+    for (std::uint64_t i = 0; i < timescales; ++i) {
+      const double a = static_cast<double>(m) * std::exp(-static_cast<double>(i) * increment);
+      e[i] = std::sin(a);
+      e[timescales + i] = std::cos(a);
+    }
+    for (std::uint64_t o = 0; o < width; ++o) {
+      double sum = 0;
+      for (std::uint64_t i = 0; i < width; ++i) sum += relw[i + width * o] * e[i];
+      rel[m * width + o] = sum;
+    }
+  }
+  io.output.assign(t * width, 0.0);
+  std::vector<double> score(t);
+  for (std::uint64_t h = 0; h < heads; ++h)
+    for (std::uint64_t p = 0; p < t; ++p) {
+      const std::uint64_t first = p + 1 >= window ? p + 1 - window : 0;
+      double best = -INFINITY;
+      for (std::uint64_t c = first; c <= p; ++c) {
+        double s = 0;
+        for (std::uint64_t i = 0; i < d; ++i) {
+          const double qv = at(0, p, h * d + i) * qs * per_dim[i];
+          s += qv * (at(1, c, h * d + i) * ks + rel[(p - c) * width + h * d + i]);
+        }
+        score[c] = cap * std::tanh(s / cap);
+        best = std::max(best, score[c]);
+      }
+      double total = 0;
+      for (std::uint64_t c = first; c <= p; ++c) total += (score[c] = std::exp(score[c] - best));
+      for (std::uint64_t i = 0; i < d; ++i) {
+        double sum = 0;
+        for (std::uint64_t c = first; c <= p; ++c) sum += score[c] / total * at(2, c, h * d + i);
+        io.output[p + t * (h * d + i)] = sum;
+      }
+    }
+  return {};
+}
+// The scores' copies (content, shifted, capped, probabilities) and the
+// padded terms, a head each.
+std::uint64_t RelativeTemporaries(const Instance& in, SpatialShape s) {
+  return (5 * s.width + U(in, "window") + 1) * s.width * U(in, "heads");
+}
+const SpatialOps kRelative{.infer_shape = RelativeShape,
+                           .emit = RelativeEmit,
+                           .reference = RelativeReference,
+                           .max_nodes = 64,
+                           .temporary_values = RelativeTemporaries};
+
+}  // namespace
+
+const ComponentDef& AudioInput() {
+  static const ComponentDef def{
+      .kind = "audio.input", .params = kInputParams, .shapes = NoRoles, .spatial = &kInput};
+  return def;
+}
+const ComponentDef& FoldChannels() {
+  static const ComponentDef def{.kind = "fold.channels", .shapes = NoRoles, .spatial = &kFold};
+  return def;
+}
+const ComponentDef& GluHalves() {
+  static const ComponentDef def{
+      .kind = "glu.halves", .params = kHalvesParams, .shapes = NoRoles, .spatial = &kHalves};
+  return def;
+}
+const ComponentDef& ConvDepthwise() {
+  static const ComponentDef def{.kind = "conv.depthwise",
+                                .params = kDepthwiseParams,
+                                .roles = kDepthwiseRoles,
+                                .shapes = DepthwiseRoles,
+                                .spatial = &kDepthwise};
+  return def;
+}
+const ComponentDef& AttentionRelative() {
+  static const ComponentDef def{.kind = "attention.relative",
+                                .params = kRelativeParams,
+                                .roles = kRelativeRoles,
+                                .shapes = RelativeRoles,
+                                .spatial = &kRelative};
+  return def;
+}
+
+}  // namespace llmp::components::defs

@@ -3824,6 +3824,53 @@ configured spatial component, `import/image_pipeline.cc`
   as `components::StepOptions::windowed_spans`; `none` (E2B, E4B: mtmd
   decodes their rows causally) and `all` (Gemma 3, absent) otherwise.
 
+### Audio encoders
+
+An audio tower is an encoder stage of shared components too (slice P4;
+D-107), imported from a GGUF mmproj with `llmp import MMPROJ --component
+audio` by the `clip_audio` mapping (`spec/mappings/audio_conformer.cc`,
+llama.cpp's `clip` architecture read for its audio tower; the vision tower
+beside it is another component and is left out). Its projector type selects
+the topology; only `gemma4a` is mapped and any other is refused.
+
+- **The input contract is `audio.input`** (`components/audio_blocks.cc`):
+  the reference feature extractor's front end as parameters (rate, frame,
+  hop, FFT, mel bins and range, floor), the encoder's window in samples and
+  the most frames one window holds, and the text around a clip's rows
+  (`media_begin`, `media_end`). The host decodes, resamples and windows the
+  audio and computes the features (`chat/audio.h`: WAV, a Kaiser-windowed
+  sinc resampler gated against soxr, 30 s windows, transformers'
+  Gemma4AudioFeatureExtractor's log-mel); the stage takes one window's
+  features as planes `[bins, frames, 1]`, each window its own geometry.
+  `runtime::AudioInputOf` reads the contract from the stored spec, and the
+  typed pipeline's first geometry is a whole window's (`InitialRows`).
+- **Gemma 4 E2B/E4B (gemma4a, HF `Gemma4AudioModel` and the audio
+  `Gemma4MultimodalEmbedder`, llama.cpp `tools/mtmd/models/gemma4a.cpp`):**
+  two subsampling layers of `conv.spatial` (3x3, stride 2, padded 1, without
+  a bias: one product a kernel row), `norm.layer` without a bias (over the
+  channels) and `activation.elementwise` relu; `fold.channels` (frequency
+  and channels into one row a frame) and the input projection; 12 conformer
+  blocks of shared pieces: two half-step FFNs (`norm.rms`, clipped
+  `projection.spatial` up with SiLU and down, `norm.rms`, `affine.scalar`
+  0.5, `residual.spatial`), the attention (`norm.rms`, clipped Q/K/V
+  projections, two `concat.spatial`, `attention.relative`, the clipped
+  output projection, `norm.rms`, the residual), the light convolution
+  (`norm.rms`, a clipped projection to twice the width, `glu.halves`
+  sigmoid, `conv.depthwise` of 5 causal taps, `norm.rms`, SiLU, a clipped
+  projection, the residual) and the block's `norm.rms`; then the output
+  projection with its bias, an unscaled `norm.rms` and the projection into
+  the LLM's width. A clipped linear (HF `Gemma4ClippableLinear`) is
+  `projection.spatial` with `input_min`..`output_max`: the mmproj's own
+  one-element tensors, read at import as parameters
+  (`RecipeParam::tensor_value`, consumed and not stored).
+- **`attention.relative`** is HF's chunked local attention computed over
+  the whole window: q·k plus q·r(p - c) (the sinusoidal distance table
+  through the learned relative projection, Transformer-XL's shift as a
+  strided view), soft-capped, each query seeing the `window` keys ending at
+  its own (a mask built from one row and a strided view), softmax, the
+  values. HF's blocks of 12 queries with 24 keys give each query the same
+  keys and distances, so the result is the same.
+
 ## Partitioning
 
 Tensor, pipeline and expert parallelism with any number of splits, mixed

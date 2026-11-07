@@ -1,0 +1,60 @@
+{
+ "resample": {
+  "generator": "tools/reference/audio_gemma4_golden.py",
+  "mode": "resample",
+  "scipy": "1.18.0",
+  "soundfile": "0.14.0",
+  "sources": [
+   {
+    "index": 0,
+    "name": "lights.24k.wav",
+    "poly_samples": 60800,
+    "rate": 24000,
+    "samples": 91200,
+    "soxr_samples": 60800
+   },
+   {
+    "index": 1,
+    "name": "library.24k.wav",
+    "poly_samples": 146800,
+    "rate": 24000,
+    "samples": 220200,
+    "soxr_samples": 146800
+   },
+   {
+    "index": 2,
+    "name": "sweep8k",
+    "poly_samples": 32000,
+    "rate": 8000,
+    "samples": 16000,
+    "soxr_samples": 32000
+   },
+   {
+    "index": 3,
+    "name": "sweep22k",
+    "poly_samples": 32000,
+    "rate": 22050,
+    "samples": 44100,
+    "soxr_samples": 32000
+   },
+   {
+    "index": 4,
+    "name": "tones44k",
+    "poly_samples": 32000,
+    "rate": 44100,
+    "samples": 88200,
+    "soxr_samples": 32000
+   },
+   {
+    "index": 5,
+    "name": "sweep48k",
+    "poly_samples": 32000,
+    "rate": 48000,
+    "samples": 96000,
+    "soxr_samples": 32000
+   }
+  ],
+  "soxr": "1.1.0",
+  "target_rate": 16000
+ }
+}

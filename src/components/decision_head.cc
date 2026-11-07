@@ -92,7 +92,8 @@ RoleShape Scalar(std::uint16_t role) {
 ir::TensorId Wide(ir::Builder& b, ir::TensorId weight) { return NormScale(b, weight); }
 ir::TensorId Affine(ir::Builder& b, ir::TensorId x, ir::TensorId scale, ir::TensorId bias,
                     float eps) {
-  return b.Add(b.Mul(b.LayerNorm(x, eps), Wide(b, scale)), Wide(b, bias));
+  const auto scaled = b.Mul(b.LayerNorm(x, eps), Wide(b, scale));
+  return bias.valid() ? b.Add(scaled, Wide(b, bias)) : scaled;
 }
 ir::TensorId Linear(ir::Builder& b, ir::TensorId x, ir::TensorId weight,
                     ir::TensorId bias = ir::TensorId{}) {
@@ -231,7 +232,16 @@ constexpr std::array kNormParams{Int("width"), Eps(), OptionalFlag("from_channel
                                  OptionalFlag("planes", false)};
 constexpr std::array kNormRoles{WeightRole{.name = "bias", .encodings = kNormEncodings},
                                 WeightRole{.name = "weight", .encodings = kNormEncodings}};
+// Whether the instance binds a bias (a LayerNorm without one: Gemma 4's
+// audio subsampling, nn.LayerNorm(bias=False), slice P4; one built without
+// a reference, or binding no weights yet, keeps both roles).
+bool NormHasBias(const Instance& in) {
+  return !in.ref || in.ref->weights.empty() ||
+         std::ranges::any_of(in.ref->weights,
+                             [](const auto& binding) { return binding.role == "bias"; });
+}
 std::expected<std::vector<RoleShape>, std::string> NormShapes(const Instance& in) {
+  if (!NormHasBias(in)) return std::vector{Role(1, {P(in, "width")})};
   return std::vector{Role(0, {P(in, "width")}), Role(1, {P(in, "width")})};
 }
 std::expected<Shape4, std::string> NormShape(const Instance& in, Shape4 x,
@@ -254,7 +264,9 @@ std::expected<Shape4, std::string> NormShape(const Instance& in, Shape4 x,
 std::expected<SpatialValue, std::string> NormEmit(SpatialFragment& f) {
   auto out = NormShape(f.instance, f.shape,
                        f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
-  if (!out || f.weights.size() != 2) return Refuse("norm.layer operands differ");
+  if (!out || f.weights.size() != 2 || !f.weights[1].valid() ||
+      f.weights[0].valid() != NormHasBias(f.instance))
+    return Refuse("norm.layer operands differ");
   ir::TensorId x = f.input;
   if (f.instance.params.Flag("planes")) {
     // Each pixel's channels as a row, normalized, then the planes again.
@@ -279,9 +291,11 @@ std::expected<SpatialValue, std::string> NormEmit(SpatialFragment& f) {
 std::expected<void, std::string> NormReference(SpatialRefIO& io) {
   auto out = ValidateSpatialReference(io);
   auto scale = RoleValues(io, 1);
-  auto bias = RoleValues(io, 0);
-  if (!out || !scale || !bias) return Refuse("norm.layer reference operands differ");
   const auto w = P(io.instance, "width");
+  const std::vector<float> zeros(NormHasBias(io.instance) ? 0 : w, 0.0F);
+  auto bias = NormHasBias(io.instance) ? RoleValues(io, 0)
+                                       : std::expected<std::span<const float>, std::string>(zeros);
+  if (!out || !scale || !bias) return Refuse("norm.layer reference operands differ");
   if (io.instance.params.Flag("planes")) {
     const auto rows = ToChannelRows(io.input, io.shape);
     io.output = FromChannelRows(
