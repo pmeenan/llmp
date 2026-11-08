@@ -1,0 +1,415 @@
+{
+  "format": "llmp-d3a-structural-diagnosis-v1",
+  "jobs": {
+    "gemma31_functional": 590,
+    "gemma26_functional": 593,
+    "posthoc_audit": 595,
+    "initial_analysis": 596,
+    "contiguous_view_row_audit": 598
+  },
+  "runtime": {
+    "gemma31_old_timed": "8d5168913ed5d279c18ab4b2a69230ae3bb5042705c3b74500c923aad8feb909",
+    "new": "734979e285c3d55d6d3a3ff26badcd5934da13a87329581aca64f55869907435"
+  },
+  "scope": "Functional recording only, outside speed runs. The final integration does not inherit the earlier Gemma31 speed pass: its physical small-row head dispatch changed. Gemma26 verification fallbacks identify a concrete optimization target, not a timing attribution from instrumented execution.",
+  "collector_correction": {
+    "error": "Collector compared launch_recipe count to logical plan.steps. Elided logical steps need not launch.",
+    "correct_check": "selection count equals plan.steps; launch_recipe count equals physical_plan.graph_steps. All descriptor/root declarations, indexed body counts, projection/ordered hashes, unique model/plan IDs and completion mappings are separately checked.",
+    "preservation": "Original invalid stats, errors, raw records and projection digests remain unchanged. Separate corrected receipts were produced from retained complete records, without a model rerun.",
+    "audit_source_sha256": "db5872635b074480825df84c12d336c560cd793d5e641b0dabc2fad2a8da5c1e"
+  },
+  "audits": {
+    "old31": {
+      "valid_structural_proof": true,
+      "corrected_installed_plans": 141,
+      "corrected_unique_structures": 116,
+      "completed_records": 630,
+      "completed_without_installed": [],
+      "errors": [],
+      "original_false_errors": 86,
+      "original_stats_sha256": "85f681530ce30b09505db01c374d4af0e9a80a0dfa0be39455dc37fb89193131",
+      "corrected_stats_sha256": "4763abc938887ace44fd97c1bd16a8e9a587246da88871e1c5881d3fbff03058",
+      "corrected_index_sha256": "2fe0948b1d926e5f65eac5b7a4081c6b6aac508ad4a50ecf0bae8dfab211f3fa",
+      "completion_map_sha256": "12496482e08b9a1294b798aeaa5ad14c3d49ce41fd1a2adf394cc26c59d2941a"
+    },
+    "new31": {
+      "valid_structural_proof": true,
+      "corrected_installed_plans": 143,
+      "corrected_unique_structures": 116,
+      "completed_records": 630,
+      "completed_without_installed": [],
+      "errors": [],
+      "original_false_errors": 86,
+      "original_stats_sha256": "55bd6f66a9a9f8ad99959227b0ddf5e93dd205e33e84a6fd8c91a5f703ea3ba2",
+      "corrected_stats_sha256": "4d0551cb3798d7ab32f7567edef22072542c7b16482ef1b5d738a3323de9917c",
+      "corrected_index_sha256": "c1b030b7f7e66598064627ebce3f2bebe8d830a21d16597d83f3c770841fa35b",
+      "completion_map_sha256": "d85afcbb78ab08fe3cd44a74d2b51dc3e64cb31580740008660663d86df19a8d"
+    },
+    "new26": {
+      "valid_structural_proof": true,
+      "corrected_installed_plans": 87,
+      "corrected_unique_structures": 79,
+      "completed_records": 815,
+      "completed_without_installed": [],
+      "errors": [],
+      "original_false_errors": 29,
+      "original_stats_sha256": "9fd13569961dffb780103913204e405bd0e0060116d9c15b45bd9020baa143c7",
+      "corrected_stats_sha256": "fbb8846b564a2725fa3a2732f65d9f4367a8b09831225855584278e2582d1669",
+      "corrected_index_sha256": "5509c1970ead74f133b0be5e63b49f2f57da73e39caec05b1c45e3cc6daa9cd6",
+      "completion_map_sha256": "66763556d38f2c31ee6dacfb1e164751fa055451d7f4d77e75f7811633bf8350"
+    }
+  },
+  "gemma31_head182": {
+    "old_and_new_physical_contracts": {
+      "old": [
+        {
+          "installed_rows": [
+            1,
+            7
+          ],
+          "phases": [
+            0,
+            1
+          ],
+          "completed_invocations": 258,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "596a43f035496296ea47ee4bb5264487d5b0794a5a9a4cde51eed551996a2c42"
+        },
+        {
+          "installed_rows": [
+            2
+          ],
+          "phases": [
+            1
+          ],
+          "completed_invocations": 3,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "8fa6adbb57301460180fd31e381fb636577946f61faccc2d8b875050142cb2dd"
+        },
+        {
+          "installed_rows": [
+            3
+          ],
+          "phases": [
+            1
+          ],
+          "completed_invocations": 7,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "103ad399c1d5de38913af62019a6ecc0d7f553fcf128dc6918bb02e8d25f23c3"
+        },
+        {
+          "installed_rows": [
+            4
+          ],
+          "phases": [
+            1,
+            2
+          ],
+          "completed_invocations": 216,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "d71e3f94731a64cda5eb9c8302dd7914d057b58d585aa6e332c891a3ad381557"
+        },
+        {
+          "installed_rows": [
+            11
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 24,
+          "ordered_physical_implementations": [
+            "ggml.mul_mat.mmq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "20f259a2bda11799586b6e9798b271dbe39b85b1d29952554491eed980fdeee5"
+        },
+        {
+          "installed_rows": [
+            8
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 8,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "a06ef21f8122acd3727d59757074babfcb70d79358deaba6de56ad7925dc09f4"
+        },
+        {
+          "installed_rows": [
+            15
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 1,
+          "ordered_physical_implementations": [
+            "ggml.mul_mat.mmq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "9734a41abd0a4ae3c27289d872588ca37247dd801fb7a370c474e55bc35a4ce2"
+        },
+        {
+          "installed_rows": [
+            6
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 1,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "176acc8acd89ca88bbc2cc35d04c437a4705bd56e342d86d1b978722420e7555"
+        }
+      ],
+      "new": [
+        {
+          "installed_rows": [
+            1,
+            7
+          ],
+          "phases": [
+            0,
+            1
+          ],
+          "completed_invocations": 258,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.vecq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "3307af10e3681dd22ac8748602b7622d0612aba8769d9db0b32c0cf7cc6b19ea"
+        },
+        {
+          "installed_rows": [
+            2
+          ],
+          "phases": [
+            1
+          ],
+          "completed_invocations": 3,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.vecq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "54990e71bbabfbb93b821ec5b14ecc22bd3626379b6e96d9fb4b455ccb4b0a42"
+        },
+        {
+          "installed_rows": [
+            3
+          ],
+          "phases": [
+            1
+          ],
+          "completed_invocations": 7,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.vecq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "443ae98edd971b87638b8d3497de9e10ad6210c99bd53996dba8ed31251f1f70"
+        },
+        {
+          "installed_rows": [
+            4
+          ],
+          "phases": [
+            1,
+            2
+          ],
+          "completed_invocations": 216,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "d71e3f94731a64cda5eb9c8302dd7914d057b58d585aa6e332c891a3ad381557"
+        },
+        {
+          "installed_rows": [
+            11
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 24,
+          "ordered_physical_implementations": [
+            "ggml.mul_mat.mmq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "20f259a2bda11799586b6e9798b271dbe39b85b1d29952554491eed980fdeee5"
+        },
+        {
+          "installed_rows": [
+            8
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 8,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "a06ef21f8122acd3727d59757074babfcb70d79358deaba6de56ad7925dc09f4"
+        },
+        {
+          "installed_rows": [
+            15
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 1,
+          "ordered_physical_implementations": [
+            "ggml.mul_mat.mmq",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "9734a41abd0a4ae3c27289d872588ca37247dd801fb7a370c474e55bc35a4ce2"
+        },
+        {
+          "installed_rows": [
+            6
+          ],
+          "phases": [
+            2
+          ],
+          "completed_invocations": 1,
+          "ordered_physical_implementations": [
+            "llmp.q8_1",
+            "llmp.mmvq.prepared",
+            "ggml.scale",
+            "ggml.unary",
+            "ggml.scale",
+            "llmp.argmax"
+          ],
+          "physical_geometry_sha256": "176acc8acd89ca88bbc2cc35d04c437a4705bd56e342d86d1b978722420e7555"
+        }
+      ]
+    },
+    "finding": "Actual physical rows 1/2/3 use llmp.mmvq.prepared in the timed old build and llmp.vecq in the new build. Selection metadata alone still names llmp.mmvq.prepared. Rows 4/6/8/11/15 physical head contracts match; complete structural sets do not. No speed transfer is claimed.",
+    "full_comparison_sha256": "4154c9066f16198053d30b1baf544094dfaa8da3a41bac9f0df347a3fbea0474"
+  },
+  "gemma26": {
+    "all_completed_invocations": 815,
+    "weighted_phase2_products": [
+      {
+        "phase": 2,
+        "class_and_actualrows": "F32 rows11",
+        "product_invocations": 6592
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "F32 rows15",
+        "product_invocations": 206
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "F32 rows6",
+        "product_invocations": 206
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "F32 rows7",
+        "product_invocations": 206
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "I16 rows4",
+        "product_invocations": 206
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "I16 rows8",
+        "product_invocations": 3296
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "I16Prepare rows4",
+        "product_invocations": 60
+      },
+      {
+        "phase": 2,
+        "class_and_actualrows": "I16Prepare rows8",
+        "product_invocations": 960
+      }
+    ],
+    "row_derivation": "I16/F32product ABI explicitly uses read0weight,read1originalF32; actualrows=product(originalinput.shape)/weightK, allowingcontiguoushead-axisviews suchas[256,16,R,1]. Prepareseparate. UncertainGLUexamplesnotguessed.",
+    "unresolved_other_implementations": {
+      "ggml.mul_mat_geglu.mmvq_fused": 244,
+      "llmp.mul_mat.mmq_pair_dense": 575,
+      "ggml.mul_mat.mmq": 290
+    },
+    "finding": "Thirty-five completed verification invocations used F32 Q8 fallback: rows11 in32, and rows6/7/15 in1 each. Rows5/6/7 alone would cover only2of35; separately reviewed actual row9..15 quality evidence motivates the further extension. Contiguous attention output views are included; I16/F32 product rows have no unresolved joins. Logging can alter batching, so these counts are not uninstrumented timing samples.",
+    "aggregate_sha256": "4dfccb3d3ca9f6b718b7c6c355257af9de5b7dddaa5642d7cbe909ef126c80d8"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "date": "2026-11-07",
+  "hypothesis": "D512 np2 already used the combine barrier before the race fix. Remaining v090 change threads nullable KV-row gather pointer through dense tile loading. Compile-time no-row-map specialization may recover prefill cost; cause unconfirmed until matched measurement.",
+  "supersedes": "Do not adopt v1 ownership patch. Group-owned v2 was saved but build killed during configure before compiles; no timing or correctness evidence.",
+  "candidate_patch_sha256": "013535028fbcdcf4a9e190325d6f630c17163c49b9245576bb5394a378c0ff39",
+  "candidate_tree_sha256": "6841aebb5a0e95bd48d5e4489b1c6af60d95812382f5fe8ed24c2d97449d348c",
+  "change": "Trailing compile-time use_kv_rows kernel parameter; host wrapper selects true/false by dst->src[5]. Dense/sparse absent-row-map callers optimize away nullable gather. Indexed true preserves gather. All barriers/arithmetic unchanged. Q16 copy unchanged.",
+  "baseline": "Unchanged fixed v090 saved runtime4ee1d716ecbd9f4a13fd592835e8fe936c393a34ab22c0cbc0f24afa79673f10 and benchmarkbd66bdc8e2213bcca3127a88353699b50a0e8a98e27d3a092051077542ae8ea4",
+  "functional_before_timing": [
+    "Expanded original FP64 NMSE5e-4 unchanged bounds, guards, repeated D256/D512 ragged/sparse/fixup/Q16",
+    "Indexed raw D256/D512 rows1/9 versus explicit gathered dense cache including negative padded indices",
+    "PDL early-reader active positive control and slow produced Q/K D512F32/F16",
+    "racecheck0hazards/errors/warnings and synccheck0errors positive completion"
+  ],
+  "screen": "2block ABBA on same3 shapes as initial protocol; report absolute selected graph median/range and resources; D51233/1025 ncols64,np2,combine_iterations2 active specialization. Require >=2% median D512 win before model screen.",
+  "model_rule": "Original protocol addendum remains: candidate lower C1/C4 prefill versus fixed v090, report residual versus oldmain, use speed_gate confidence/CONTINUE; no claim eliminated if measurable positive residual; <=1%wall/decode regression.",
+  "library_control": "Identical pinned LD_LIBRARY_PATH for both arms and resolved dynamic dependency hashes."
+}

@@ -11,9 +11,9 @@
 // tools/reference/gemma3_mtmd_golden.py, read through support/golden.h): the
 // golden holds the prompt's IDs (the image rows its placeholder's), the
 // encoder's 256 rows llama.cpp injected, and its teacher-forced scores. The
-// bounds (bounds.json, kept in bounds-v2.json with the causal control's
-// bound) were written from llama.cpp's own spread across its
-// settings before the first native run; the test prints their SHA-256.
+// bounds-d3a.json mechanically applies I3's 2x reference-spread rule to
+// llama.cpp v0.9.0 under prereg-d3a-mtmd.json; historical bounds.json and
+// bounds-v2.json retain the v0.6.0 record. The test prints the bounds SHA-256.
 //
 // Scenarios, each on a fresh slot of one runner: the image prompt in one
 // chunk; in two (the image's rows the first chunk's last, the text after it
@@ -150,7 +150,7 @@ struct Bounds {
 };
 
 std::expected<Bounds, std::string> LoadBounds(std::string_view key) {
-  const auto path = gd::DefaultPaths().experiments / kExperiment / "bounds-v2.json";
+  const auto path = gd::DefaultPaths().experiments / kExperiment / "bounds-d3a.json";
   std::ifstream in(path);
   if (!in) return std::unexpected("no bounds file " + path.string());
   std::stringstream text;
@@ -177,7 +177,7 @@ std::expected<Bounds, std::string> LoadBounds(std::string_view key) {
 }
 
 std::expected<double, std::string> LoadControl(std::string_view key) {
-  const auto path = gd::DefaultPaths().experiments / kExperiment / "bounds-v2.json";
+  const auto path = gd::DefaultPaths().experiments / kExperiment / "bounds-d3a.json";
   std::ifstream in(path);
   std::stringstream text;
   text << in.rdbuf();

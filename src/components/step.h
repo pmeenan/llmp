@@ -12,12 +12,12 @@
 // A stage's components have ordinals (OrdinalOf): the embedding 0, then
 // its side inputs' sources and its streams' mixing, every layer's
 // components in order, the final norm and the output head.
-// A weight leaf is made once per bound tensor (a tied head reads the
-// embedding's leaf, as today's builders do), its WeightRef the first
-// component binding it; a weight of another stage's artifact (a drafter
-// reading its target's token table, spec.h WeightBinding::stage) has that
-// stage's WeightRef, so both stages' steps name one tensor. A state leaf
-// is (stage, the layer's contract tensor, layer, segment): a layer's
+// A weight leaf is reused for the same resolved WeightRef, complete parts
+// and format. Semantic aliases (such as a tied embedding and head) retain
+// separate leaves even when they name the same physical parts. Repeated
+// accesses across owners reuse that semantic leaf. A foreign-stage weight
+// keeps the source stage's resolved WeightRef, preserving owner resolution.
+// A state leaf is (stage, the layer's contract tensor, layer, segment): a layer's
 // contract is its components' contracts concatenated in order, layer 0's
 // after the embedding's.
 //

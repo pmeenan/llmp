@@ -1,0 +1,707 @@
+{
+  "status": "STOP: head gains pass but body/regression criteria fail; no model trial, retry or production adoption",
+  "jobs": {
+    "build": 480,
+    "static": 481,
+    "proof": 482,
+    "micro": 483
+  },
+  "source_hashes": {
+    "micro.cc": "74a0ea4bb2d3681db56fdb71e4bf6925fad06f3cbc0ab40dec413dec64f4ca6b",
+    "micro.diff": "d0f9adc276850fc1e65d9de19b0b7f172688767ae64111b9c7700a4fe4c3f3ef",
+    "lookahead_dispatch.h": "be5ba40e262f0852799e2e924c60be847806d19f2a991e30eeac42c6d3e1cce4",
+    "HOST-PROTOCOL.md": "8db44b3037c924009b2ba20ce1c562ae2e7e1ac48b1befd7ccc76c18e04e8c66",
+    "decode_q8_lookahead.cu": "bbf58e278cd8d21ce6b77e9762523814df787fae26141652e540f11ef1df530a",
+    "kernel.diff": "aa8140c410d443300fefb26c646bfccd7d32a4d719f7dd3f064b99df876c15cd",
+    "proof.cu": "7c6901de6bf1a9159904da67aea4d2294c177cc540e91cfe5d2a53fbfb5f2a8b",
+    "KERNEL-PROTOCOL.md": "38b251a74963bba755d1656bf59ccebbbd9d6973e4abf6a5436a90f636ebff15"
+  },
+  "objects_and_ELFs": {
+    "decode_q8_lookahead.cu.o": "891912a86d625958958a04fc422e5b567af1034da4afd8c8aa19ed6081baba1a",
+    "proof.cu.o": "e4be6e3ad5ff99ec30b363c83fa9611525cb6cb86525ed499fbc742c73219588",
+    "micro.cc.o": "395dfe85b647a7c979a98afa4329235dc25d665227eaf2225cfaf323fc1ecfd2",
+    "proof": "cdc1e3565b7254e809fcfb94c3fcd83af1a65a35d34ccfc05e8b4e6ad59274b6",
+    "micro": "c73f71e1e182b498faae6f61fb69bf4f00ac4842bfd1b672988093f42dcd217c"
+  },
+  "linked_inputs": {
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "048329e83c30d8e5bb5b2a279cb172fb712c1c7616d388ac1032e2dabb600a8b",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "007523e928236b308e9cc49cf06fd42049fe14a17b32de571087f88a60ed9e62",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "6fd7084b9a99366735b4cc596f121fe9158e9d5aa88db715fb44bc229ba59c73",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "43d2178ce4c532c6028e0d81ce1e7e842cdc5bd7516c271d2ee3870542f236a5",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "4edacd2348eb41967fb23a7b7f506af1ccacf27a1d1afd450c6a0f09fc2763f3",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "fdaac94b37c522d3333581de1fe5fb619bc09397e8b1b7749db84eebe7d3ed93",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "6a6bc24f7732190bfc567e5898693ad21d7afa61776b208323451310da533877",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "6d17f8ed5e4d03fa226cf789ba20a974975a7b5ab38d45147e12e2d5f160eeaa",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+  },
+  "linked_inputs_unchanged": true,
+  "static": {
+    "audit_rc": 0,
+    "object_sha256": "891912a86d625958958a04fc422e5b567af1034da4afd8c8aa19ed6081baba1a",
+    "functions": {
+      "16": {
+        "name": "_ZN4llmp7kernels6decode55_GLOBAL__N__c4a23ac4_22_decode_q8_lookahead_cu_aabb22b426Q8LookaheadPdlVectorKernelILi16EEEvNS1_4ArgsE",
+        "instruction_count": 1032,
+        "instruction_sha256": "6c62c7c21d418f74690567e41167717334f78823c4458cf72b9d3c0ef65ff788",
+        "wait_index": 43,
+        "trigger_index": 567,
+        "postwait_CCTL_count": 1,
+        "resources": "REG:64 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1152 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "8": {
+        "name": "_ZN4llmp7kernels6decode55_GLOBAL__N__c4a23ac4_22_decode_q8_lookahead_cu_aabb22b426Q8LookaheadPdlVectorKernelILi8EEEvNS1_4ArgsE",
+        "instruction_count": 592,
+        "instruction_sha256": "a1c74b15e7f06164cdcd955941554b9e0391bdd5be47ea81c1f9a788348b9dc8",
+        "wait_index": 39,
+        "trigger_index": 350,
+        "postwait_CCTL_count": 1,
+        "resources": "REG:48 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1152 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "4": {
+        "name": "_ZN4llmp7kernels6decode55_GLOBAL__N__c4a23ac4_22_decode_q8_lookahead_cu_aabb22b426Q8LookaheadPdlVectorKernelILi4EEEvNS1_4ArgsE",
+        "instruction_count": 360,
+        "instruction_sha256": "8abf108b8bea5e1fce00e9ee0ccde527192fff63d58304b617cbdde85a81dc64",
+        "wait_index": 37,
+        "trigger_index": 225,
+        "postwait_CCTL_count": 1,
+        "resources": "REG:48 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1152 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "2": {
+        "name": "_ZN4llmp7kernels6decode55_GLOBAL__N__c4a23ac4_22_decode_q8_lookahead_cu_aabb22b426Q8LookaheadPdlVectorKernelILi2EEEvNS1_4ArgsE",
+        "instruction_count": 248,
+        "instruction_sha256": "fb8f0f3d4d72fb7a6c15d2e254e0f86b7cf144a1dcc25695baf49ca43f29b991",
+        "wait_index": 34,
+        "trigger_index": 165,
+        "postwait_CCTL_count": 1,
+        "resources": "REG:48 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1152 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "1": {
+        "name": "_ZN4llmp7kernels6decode55_GLOBAL__N__c4a23ac4_22_decode_q8_lookahead_cu_aabb22b426Q8LookaheadPdlVectorKernelILi1EEEvNS1_4ArgsE",
+        "instruction_count": 192,
+        "instruction_sha256": "9439864240ce1322aa723403cea10cda0205a889b67d46a5c58bd94257d9e9aa",
+        "wait_index": 33,
+        "trigger_index": 137,
+        "postwait_CCTL_count": 1,
+        "resources": "REG:40 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1152 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      }
+    },
+    "bounded_prefetch_review": "Actual postwait loop CCTL is predicated by >=segs comparison, sourceahead=seg+64; initial bounded CCTL beforewait remains address-only",
+    "occupancy": "not queried; no inference from registers alone"
+  },
+  "proof": {
+    "positive_controls": 480,
+    "bit_cases": 480,
+    "replays": 1440,
+    "full_active_FP64": "PASS unchanged bound",
+    "guards": "PASS",
+    "focused_tests": 5,
+    "receipt": {
+      "proof": {
+        "rc": 0,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/q8-lookahead/proof"
+        ],
+        "seconds": 3.5975492000579834,
+        "log_sha256": "9f3c209e4084905144eae545655d2aabbf69a0e7e1f0cffceb620f30f69acb1d"
+      },
+      "focused": {
+        "rc": 0,
+        "command": [
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_gpu_test",
+          "--gtest_filter=DecodeGpuTest.VectorAndMatrixProductsOfEveryDecoder:DecodeGpuTest.ProductsAreRowInvariant:DecodeGpuTest.MatricesOfOneWeightAndGroupedEdges:DecodeGpuTest.EveryTemplateCapturesAsOneKernel:DecodeGpuTest.Q8VectorPackedAlignmentAndSignedScaleBytes"
+        ],
+        "seconds": 3.142611026763916,
+        "log_sha256": "88f7c68f824dac1a3f7e1b8f722f3b3f1b840e045f6eb7e2bf721ed9ecf5533c"
+      }
+    }
+  },
+  "micro": {
+    "cases": [
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 16.5619999,
+            "min_us": 15.1155004,
+            "max_us": 20.5565002
+          },
+          "lookahead": {
+            "median_us": 15.0859999,
+            "min_us": 14.9689997,
+            "max_us": 15.8504993
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 19.1890001,
+            "min_us": 18.9529993,
+            "max_us": 21.9385009
+          },
+          "lookahead": {
+            "median_us": 19.4454994,
+            "min_us": 19.2820001,
+            "max_us": 24.7235
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 10.9454999,
+            "min_us": 10.7554998,
+            "max_us": 11.0564996
+          },
+          "lookahead": {
+            "median_us": 10.6635001,
+            "min_us": 10.5924997,
+            "max_us": 12.3314997
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 12.4559999,
+            "min_us": 12.2335004,
+            "max_us": 14.6789998
+          },
+          "lookahead": {
+            "median_us": 11.8885003,
+            "min_us": 11.6125001,
+            "max_us": 14.9830002
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 22.7624997,
+            "min_us": 22.7025002,
+            "max_us": 25.9470008
+          },
+          "lookahead": {
+            "median_us": 23.6894991,
+            "min_us": 23.3945008,
+            "max_us": 24.2915004
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 25.3139995,
+            "min_us": 24.8610005,
+            "max_us": 30.8225006
+          },
+          "lookahead": {
+            "median_us": 27.2199996,
+            "min_us": 27.0990003,
+            "max_us": 27.6685003
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 47.7765016,
+            "min_us": 47.4754982,
+            "max_us": 52.9230013
+          },
+          "lookahead": {
+            "median_us": 48.8835014,
+            "min_us": 48.5449992,
+            "max_us": 51.6645014
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 50.0009991,
+            "min_us": 49.7155003,
+            "max_us": 52.9289991
+          },
+          "lookahead": {
+            "median_us": 54.1804992,
+            "min_us": 53.6849983,
+            "max_us": 58.203999
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 8,
+        "arms": {
+          "current8": {
+            "median_us": 110.274002,
+            "min_us": 110.260502,
+            "max_us": 117.3895
+          },
+          "lookahead": {
+            "median_us": 109.442003,
+            "min_us": 109.396003,
+            "max_us": 115.963504
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 16,
+        "arms": {
+          "current8": {
+            "median_us": 213.971004,
+            "min_us": 213.809997,
+            "max_us": 218.196005
+          },
+          "lookahead": {
+            "median_us": 213.831499,
+            "min_us": 213.733494,
+            "max_us": 213.940993
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 98.7695009,
+            "min_us": 98.6244977,
+            "max_us": 103.180498
+          },
+          "lookahead": {
+            "median_us": 95.6970006,
+            "min_us": 95.4919979,
+            "max_us": 99.1069973
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 100.596003,
+            "min_us": 99.8075008,
+            "max_us": 105.346501
+          },
+          "lookahead": {
+            "median_us": 99.7925028,
+            "min_us": 99.2449969,
+            "max_us": 103.883997
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 3423.15793,
+            "min_us": 3418.84303,
+            "max_us": 3428.7014
+          },
+          "lookahead": {
+            "median_us": 3231.18758,
+            "min_us": 3221.13299,
+            "max_us": 3242.22541
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 3403.72849,
+            "min_us": 3402.38261,
+            "max_us": 3411.43703
+          },
+          "lookahead": {
+            "median_us": 3257.2751,
+            "min_us": 3247.05505,
+            "max_us": 3269.05894
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 46.348501,
+            "min_us": 46.1975001,
+            "max_us": 49.7069992
+          },
+          "lookahead": {
+            "median_us": 46.7379987,
+            "min_us": 46.5444997,
+            "max_us": 52.104
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 47.6455018,
+            "min_us": 47.5249998,
+            "max_us": 53.8434982
+          },
+          "lookahead": {
+            "median_us": 51.1649996,
+            "min_us": 50.9440005,
+            "max_us": 54.0654995
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 103.666998,
+            "min_us": 103.487998,
+            "max_us": 109.170496
+          },
+          "lookahead": {
+            "median_us": 103.492498,
+            "min_us": 101.947002,
+            "max_us": 107.7995
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 105.304502,
+            "min_us": 104.781501,
+            "max_us": 111.7725
+          },
+          "lookahead": {
+            "median_us": 108.470999,
+            "min_us": 108.115003,
+            "max_us": 111.858502
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 5.95049979,
+            "min_us": 5.88899991,
+            "max_us": 5.97449997
+          },
+          "lookahead": {
+            "median_us": 5.35900006,
+            "min_us": 5.30700013,
+            "max_us": 5.37850009
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 7.39399996,
+            "min_us": 7.33250007,
+            "max_us": 8.88550002
+          },
+          "lookahead": {
+            "median_us": 7.82749988,
+            "min_us": 7.74649996,
+            "max_us": 7.90749956
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 49.428001,
+            "min_us": 47.967501,
+            "max_us": 53.4039997
+          },
+          "lookahead": {
+            "median_us": 48.9534996,
+            "min_us": 47.4914983,
+            "max_us": 53.4260012
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 49.1665006,
+            "min_us": 48.7819985,
+            "max_us": 54.161001
+          },
+          "lookahead": {
+            "median_us": 51.7459996,
+            "min_us": 51.4190011,
+            "max_us": 58.1475012
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 51.1640012,
+            "min_us": 48.7810001,
+            "max_us": 53.6855012
+          },
+          "lookahead": {
+            "median_us": 49.5054983,
+            "min_us": 49.1379984,
+            "max_us": 54.9925007
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 52.1635003,
+            "min_us": 52.1159992,
+            "max_us": 57.5455017
+          },
+          "lookahead": {
+            "median_us": 55.652,
+            "min_us": 55.4445013,
+            "max_us": 59.1114983
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 2697.52192,
+            "min_us": 2696.68651,
+            "max_us": 2707.30805
+          },
+          "lookahead": {
+            "median_us": 2503.8631,
+            "min_us": 2495.88251,
+            "max_us": 2506.32548
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 2672.70041,
+            "min_us": 2669.8041,
+            "max_us": 2680.16052
+          },
+          "lookahead": {
+            "median_us": 2521.20757,
+            "min_us": 2513.07344,
+            "max_us": 2530.90239
+          }
+        }
+      }
+    ],
+    "raw_samples": 364,
+    "FP64_samples": 312,
+    "max_error_over_bound": 6.644845571881258e-05,
+    "weights": [
+      {
+        "kind": "weights",
+        "k": 2112,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 25276416,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 1024,
+        "copies": 9,
+        "rotating_bytes": 27574272,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 2048,
+        "copies": 5,
+        "rotating_bytes": 30638080,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 4096,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 8192,
+        "copies": 4,
+        "rotating_bytes": 98041856,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 262144,
+        "copies": 4,
+        "rotating_bytes": 3137339392,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 4096,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 8192,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 98041856,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 512,
+        "copies": 17,
+        "rotating_bytes": 26634240,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 4096,
+        "n": 2880,
+        "copies": 4,
+        "rotating_bytes": 50135040,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 4096,
+        "copies": 4,
+        "rotating_bytes": 50135040,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 201088,
+        "copies": 4,
+        "rotating_bytes": 2461317120,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      }
+    ],
+    "decision": {
+      "head_improvement_pct_by_rows": {
+        "1": 5.607989871504415,
+        "2": 4.302734205453628
+      },
+      "body_geomean_improvement_pct": -0.9390582386527235,
+      "worst_case": {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 2,
+        "improvement_pct": -8.35883317379551
+      },
+      "passes_frozen_criteria": false
+    }
+  },
+  "micro_receipt": {
+    "rc": 0,
+    "command": [
+      "/home/pmeenan/scratch/m35-d3a/q8-lookahead/micro",
+      "--case",
+      "dense_quantized",
+      "--reps",
+      "64",
+      "--batches",
+      "7",
+      "--rows",
+      "0"
+    ],
+    "seconds": 29.286062717437744,
+    "ELF_sha256": "c73f71e1e182b498faae6f61fb69bf4f00ac4842bfd1b672988093f42dcd217c",
+    "log_sha256": "182ad62ab7fd4ce644ad9fc5be46c10d75e4ac9a2bfe127ac4116119f4e52573"
+  },
+  "raw_location": "spark:~/scratch/m35-d3a/q8-lookahead/",
+  "limitations": [
+    "Synthetic seeded Q8 weights; no model inference",
+    "Fixed 26cases/7 AB/BA batches, no sample extension"
+  ],
+  "production_unchanged": true
+}

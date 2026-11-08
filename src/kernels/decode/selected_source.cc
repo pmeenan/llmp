@@ -13,6 +13,7 @@
 
 #include "kernels/common/composite_source.h"
 #include "kernels/decode/selected_grouped.h"
+#include "kernels/decode/selected_i16.h"
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
 
@@ -33,6 +34,11 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Decod
     auto made = child(encoding);
     if (!made) return std::unexpected("a decode source failed: " + made.error());
     sources.push_back(std::move(*made));
+  }
+  if (!encoding || *encoding == format::Encoding::kQ8_0) {
+    auto prep = I16PrepareSelectedSource();
+    if (!prep) return std::unexpected(prep.error());
+    sources.push_back(std::move(*prep));
   }
   if (sources.empty()) {
     return std::unexpected("no decode sources available for requested encoding");

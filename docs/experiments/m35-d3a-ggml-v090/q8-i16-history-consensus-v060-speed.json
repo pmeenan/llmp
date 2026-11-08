@@ -1,0 +1,407 @@
+{
+  "job": 780,
+  "name": "d3a-consensus-v060-conditional9",
+  "verdict": "PASS",
+  "measured_runs": 36,
+  "excluded_primes": 1,
+  "blocks": 9,
+  "original_min_blocks": 9,
+  "original_max_blocks": 12,
+  "stopped_at9": true,
+  "invalid": [],
+  "ignored_blocks": [],
+  "problems": [],
+  "errors": [],
+  "runtimes": {
+    "old": [
+      "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+    ],
+    "new": [
+      "4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88"
+    ]
+  },
+  "diagnostics": {
+    "old": [
+      "{}"
+    ],
+    "new": [
+      "{}"
+    ]
+  },
+  "metrics": {
+    "C1.decode_tok_s": {
+      "blocks": 9,
+      "mean": -0.021011942549701023,
+      "sd": 0.006394209103656043,
+      "half_width": 0.004915015397676944,
+      "upper": -0.016096927152024078,
+      "lower": -0.025926957947377968,
+      "verdict": "PASS",
+      "old_mean": 49.59621141704625,
+      "new_mean": 50.649485326194316,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -2.0792729731862942,
+      "upper_time_change_percent": -1.5968063980350795,
+      "lower_time_change_percent": -2.5593740357192933
+    },
+    "C1.prefill_s": {
+      "blocks": 9,
+      "mean": -0.0064470878731001146,
+      "sd": 0.00734441264182125,
+      "half_width": 0.0056454051840132665,
+      "upper": -0.0008016826890868481,
+      "lower": -0.012092493057113381,
+      "verdict": "PASS",
+      "old_mean": 2.121323277776052,
+      "new_mean": 2.107695027778391,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.6426349992324879,
+      "upper_time_change_percent": -0.08013614273755766,
+      "lower_time_change_percent": -1.2019672685109855
+    },
+    "C1.wall_tok_s": {
+      "blocks": 9,
+      "mean": -0.014356901186767499,
+      "sd": 0.0038325865307455636,
+      "half_width": 0.0029459815132997567,
+      "upper": -0.011410919673467742,
+      "lower": -0.017302882700067256,
+      "verdict": "PASS",
+      "old_mean": 27.32119074283523,
+      "new_mean": 27.71628712650288,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -1.4254332324633068,
+      "upper_time_change_percent": -1.1346062058986381,
+      "lower_time_change_percent": -1.7154047487615964
+    },
+    "C4.decode_tok_s": {
+      "blocks": 9,
+      "mean": -0.004919131804285942,
+      "sd": 0.00641876269300198,
+      "half_width": 0.004933888923354189,
+      "upper": 1.475711906824724e-05,
+      "lower": -0.009853020727640131,
+      "verdict": "PASS",
+      "old_mean": 75.28172289031686,
+      "new_mean": 75.65223918366006,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.49070526898005173,
+      "upper_time_change_percent": 0.0014757227955064455,
+      "lower_time_change_percent": -0.9804638752166538
+    },
+    "C4.prefill_s": {
+      "blocks": 9,
+      "mean": -0.005190708103208074,
+      "sd": 0.00836523732497866,
+      "half_width": 0.00643007909046693,
+      "upper": 0.0012393709872588563,
+      "lower": -0.011620787193675004,
+      "verdict": "PASS",
+      "old_mean": 7.400424393385442,
+      "new_mean": 7.3620124938251035,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.5177259656949766,
+      "upper_time_change_percent": 0.12401393248665463,
+      "lower_time_change_percent": -1.155352663848532
+    },
+    "C4.wall_tok_s": {
+      "blocks": 9,
+      "mean": -0.006197620351006491,
+      "sd": 0.006124099780101222,
+      "half_width": 0.004707391364304473,
+      "upper": -0.0014902289867020184,
+      "lower": -0.010905011715310964,
+      "verdict": "PASS",
+      "old_mean": 35.65749328590149,
+      "new_mean": 35.87884098749665,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.6178454716215439,
+      "upper_time_change_percent": -0.14891191468592405,
+      "lower_time_change_percent": -1.084576762312129
+    },
+    "peak_gib": {
+      "blocks": 9,
+      "mean": 0.058084064059787326,
+      "sd": 0.014696799904903197,
+      "half_width": 0.011296940193568925,
+      "upper": 0.06938100425335625,
+      "lower": 0.0467871238662184,
+      "verdict": "INFORMATIONAL",
+      "old_mean": 40.00782161288791,
+      "new_mean": 40.0659056769477,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "GiB"
+    }
+  },
+  "record_inventory": [
+    {
+      "file": "gemma26-b01-p0-old.json",
+      "sha256": "a502384e2759f254b607290edab00757c3229f5f5f4bb7a75ca5c64317bf9e91",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b01-p1-new.json",
+      "sha256": "945b44d4cff12a8d6e7c2076b58dd1509df3a65918a3d079725eda21f56d0586",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b01-p2-new.json",
+      "sha256": "7b7e01564dc80db5fa6a747e4fb5e2a58ea9494ce897b9a8ed162e22f75d0935",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b01-p3-old.json",
+      "sha256": "5cff807b11c142dacbe92218ecd4ed4a287bd7cc7fa249e168db8f4ce30e88da",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b02-p0-old.json",
+      "sha256": "fb98a167839508121722b6bdfdad3c2e219f851895b8cefc5c38cbe2d6382233",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b02-p1-new.json",
+      "sha256": "9a4e4f03552fc2eff12dde0e512c1e2b0e54e63d6d7ade0cd5d8c22ecee6ea04",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b02-p2-new.json",
+      "sha256": "bd2ac595171efe655e34df7b4f0c41654471f199611d5179fe897fef43910df9",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b02-p3-old.json",
+      "sha256": "e21212bd3ff6c45e904da94fa284e06a1dd29bbe2b879fbac5d5eb101fc4eb80",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b03-p0-old.json",
+      "sha256": "b01e3460acf85dd2b31c96f7edf7b2764ededf71206b95b4e501f65dba87d8a8",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b03-p1-new.json",
+      "sha256": "9cb269a52305fcedf270672f836cfb810ab81b6efa216bf5354baab72a43f5e5",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b03-p2-new.json",
+      "sha256": "9574608abf81f477df8dd880a9ea12ea2e8bef826a733ec6cd568cae48ebf53a",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b03-p3-old.json",
+      "sha256": "cc06e1feb90f439bfc3b6c9487421fcc01e07c99629686b15e4c77737496cedf",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b04-p0-old.json",
+      "sha256": "e7d51d0d604bbc2d50ac455d717bd63fd0f35bffcb254d6741ab7af1b165e786",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b04-p1-new.json",
+      "sha256": "668cb0c89fec54566df8b5d756740e466f7d35a3731162cb603391713c3eca0f",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b04-p2-new.json",
+      "sha256": "f94f8f2fda3ff801f29d06a7490179f45f16eca218b7a6347be69d35adf5706c",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b04-p3-old.json",
+      "sha256": "4b4d20f09c0e22f83283d276db94de67ef3e9a0a24a2642a7ecb9e6e788d6635",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b05-p0-old.json",
+      "sha256": "7cdfe0f18ca24f526f751e91d259f7c61ce447bba04e1881f58215c62af737b0",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b05-p1-new.json",
+      "sha256": "0658b7a7c43e7a1ca9b7c8548fbdff86b7a92a4a94093646e589b75fea71ba53",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b05-p2-new.json",
+      "sha256": "6c73bdb62057bbae294b3507bc06da6861b5c84230a483ba585cd16c5088d79c",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b05-p3-old.json",
+      "sha256": "e2cd1cddafd11d43419e363007bab4b11d65239993f7c92c81c8d7f909a52ee8",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b06-p0-old.json",
+      "sha256": "16e24fc20acc322ddb301cdef24a31a9c7cd96298a8d4785ea25bddf27332330",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b06-p1-new.json",
+      "sha256": "fcbe6e8d41d55bf0ee7860e616275bcbc0620e1b063a0a3728c242fd37fbbb58",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b06-p2-new.json",
+      "sha256": "5d4e6fa29daa46d4d9b4f410bafd86b7b7153c47a2ae6e88ce1b9efe1bfe8920",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b06-p3-old.json",
+      "sha256": "7c088c250910778a68f8a9ecb390dc2afc085a2135243fd74a3661af71105727",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b07-p0-old.json",
+      "sha256": "1558feec2dbecd7eaa6db83a390c0e5822c095aebd2c12b844d41bf39c7c5fdc",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b07-p1-new.json",
+      "sha256": "6a3bc076f2a57995addd0855cc917b09dac0add4eba7561eddf46ebdd807607b",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b07-p2-new.json",
+      "sha256": "3891287fb3b44302035e0ded530bf1a2aa4a504dbdc48c209b73c443b4e2b903",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b07-p3-old.json",
+      "sha256": "ada5857f19ed3106a0c51b768421dd4caa99cfca52d8a04c10e14a08ea755af1",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b08-p0-old.json",
+      "sha256": "6ef912e4298aed42de0dabbfe7e399a947f30bcd1b640e74146281956d15a2d1",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b08-p1-new.json",
+      "sha256": "3a82c1aab66459ef6f2800f9ec78b93f7753bec27a394baba67ef9915364e871",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b08-p2-new.json",
+      "sha256": "5166d994209ba5b9cef8534fe99f6488275eafb0db08132cf3e68c1f24e1e94c",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b08-p3-old.json",
+      "sha256": "882005fc9a57e24016a853faba9955602cbc7037c4a4bd9855c8b3024f079f13",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b09-p0-old.json",
+      "sha256": "90811fe7949d6ef41eabccf7f170cd87e1ab7557fc0f930b2fd61348d856d26d",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b09-p1-new.json",
+      "sha256": "073d27acf46cf67fd53f349b1cd03bd971646100ee62be0f1aab57db5ded02ef",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b09-p2-new.json",
+      "sha256": "4d65a5fc92044fd72413e3acf28b24d2a619f3e38a22c06572110dc0d2d509e2",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b09-p3-old.json",
+      "sha256": "414fb8da410d9c68123ccffe04c459c0ff781ec93411ac02bf98b0fbc86a4487",
+      "requests": 15,
+      "completion_tokens": 1920
+    },
+    {
+      "file": "gemma26-b01p0-388aca47.json",
+      "sha256": "7dac107693a0acb9bda348a2cc3d24dbcee83f9a3331247c0a4aaaa37a928c04",
+      "requests": 15,
+      "completion_tokens": 1920
+    }
+  ],
+  "prereg_sha256": "10bdeae7a01894932c842f2e2ede3f98b148545ddc790449f1528902e29b8a0d",
+  "verdict_sha256": "bf2e9301b57df1a55f435a1924df463560d324364e0dab836b8a04270f53516d",
+  "raw_remote_root": "/home/pmeenan/scratch/m35-d3a/history-consensus-v060-speed",
+  "quality_status": "Not established by this speed gate; independent final quality remains separate.",
+  "title": "Gemma26 history-consensus final v0.6.0 speed gate",
+  "status": "Nine-block matched speed PASS; independent final quality/state and operator controls remain pending. No adoption implied.",
+  "source_review": {
+    "status": "Root reviewed0162 generic historyconsensus performance trial only; no formalquality/finalgate/adoption",
+    "patch_sha256": "0162 prefix; exact full patch binding below",
+    "patch_file_sha256": "0162e2fcf8f87901f3ff8d8cf41570c4878af06934986396de20137f1f00309b",
+    "build_receipt_sha256": "5f7d17703c5c346378504b472e96c0490ed68056406986dc4de9e08b06018e90",
+    "source_manifest_sha256": "3ed530a03ed2f88a9e8951611ed157833076f9e4626171e8af789a328afe3028",
+    "runtime_sha256": "4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88",
+    "exacttwohistorysourcebuild": "builder775 reviewedonly2sourcechanges,restcompiledunchanged; CUDAobject unchanged2bc06337",
+    "root_authorization": "one excluded272eprime+ONEABBA ordinarydefaultsameworkload, pointestimatesonly,stopafteroneblock",
+    "authorization": "Rootreviewedoneexclusive3600session: excludedoldprime+initialABBA+finite6point/validitychecker+conditionalblocks2..9; stopat9",
+    "root777review": "All6points independentlyverified;60reply/usagetuplechecks equal andall128tokens; ordinaryconfigurationunchanged"
+  },
+  "protocol": "One shared session, one excluded old-arm prime, nine complete ABBA blocks. Original 1% bounds, min9/max12 and all validity rules unchanged. First-block continuation rule was preregistered; no samples excluded; no blocks10\u201312.",
+  "root_review": "First block independently reviewed; final nine-block result returned for independent root review."
+}

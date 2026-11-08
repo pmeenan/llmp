@@ -21,6 +21,8 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "mxfp8_product_input";
     case NumericalChange::kQ8VectorReduction:
       return "q8_vector_reduction";
+    case NumericalChange::kBlock32I16ProductInput:
+      return "block32_i16_product_input";
     case NumericalChange::kNvfp4ExpertIntermediates:
       return "nvfp4_expert_intermediates";
   }

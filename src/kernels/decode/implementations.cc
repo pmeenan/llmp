@@ -71,6 +71,7 @@ constexpr std::array<Layout, kDecoderCount> kLayouts = {
     Layout::kGgmlBlocks, Layout::kGgmlBlocks,     Layout::kSplit,           Layout::kGgmlBlocks,
     Layout::kGgmlBlocks, Layout::kGgmlBlocks,     Layout::kGgmlBlocks,      Layout::kGgmlBlocks};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
+constexpr std::array<Encoding, 1> kU8 = {Encoding::kU8};
 constexpr std::array<Encoding, 1> kI32 = {Encoding::kI32};
 constexpr std::array<Layout, 1> kDense = {Layout::kDense};
 
@@ -86,7 +87,8 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 }};
 
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
-    {"vector", "vector_glu", "matrix", "matrix_fma", "grouped", "rows"};
+    {"vector", "vector_glu", "matrix",      "matrix_fma",          "grouped",
+     "rows",   "vector_i16", "prepare_i16", "prepared_i16_product"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -105,6 +107,17 @@ const execution::OperandFormat* Operand(const execution::CapabilityQuery& q, std
   const auto at = std::ranges::find(q.operands, index, &execution::OperandFormat::operand);
   return at == q.operands.end() ? nullptr : &*at;
 }
+// Preference only: ordinary capability checks still decide admission.
+// Keep F32 activations for unbatched Q8_0 products on sm_121; the v0.9.0
+// activation-requantized dense path fails its existing quality gates.
+std::uint16_t Q8VectorPriority(const execution::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  return q.arch == 121 && w && x && w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1
+             ? 16
+             : 3;
+}
+
 bool Packed(const execution::OperandFormat& o, std::uint64_t element) {
   if (!o.memory || o.ne[0] == 0) return true;
   std::uint64_t stride = element;
@@ -195,6 +208,54 @@ bool AcceptsProduct(const execution::CapabilityQuery& q) {
 bool AcceptsVector(const execution::CapabilityQuery& q) {
   return AcceptsProduct(q) && (q.policy.vector_rows == 0 || q.rows <= q.policy.vector_rows);
 }
+// Only an explicitly sealed ordinary product can select this approximate recipe.
+// In particular, default and shape-only queries must never acquire it.
+bool AcceptsI16(const execution::CapabilityQuery& q) {
+  if (!AcceptsVector(q) || q.op != ir::Primitive(ir::Op::kMatMul) ||
+      q.params.size() < sizeof(ir::ProductParams) || q.k == 0 || q.k % 32 || q.rows == 0 ||
+      q.rows > 16)
+    return false;
+  ir::ProductParams p{};
+  std::memcpy(&p, q.params.data(), sizeof(p));
+  if (p.arithmetic != ir::ProductArithmetic::kBlock32I16F32 ||
+      p.accumulate != ir::Accumulate::kDefault || p.hint != ir::ProductHint::kNone)
+    return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  return w && x && y && w->memory && x->memory && y->memory && w->ne[0] && w->ne[1] &&
+         w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && y->ne[2] == 1 &&
+         y->ne[3] == 1 && q.k == w->ne[0] && q.n == w->ne[1] && q.rows == x->ne[1] &&
+         !w->params.tensor_scale;
+}
+ir::ProductArithmetic I16Arithmetic(const execution::CapabilityQuery&) {
+  return ir::ProductArithmetic::kBlock32I16F32;
+}
+
+bool AcceptsPrepareI16(const execution::CapabilityQuery& q) {
+  if (!CompiledFor(q.arch) || q.k == 0 || q.k >= (1ULL << 30) || q.k % 32 || q.rows == 0 ||
+      q.rows > 16 || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
+    return false;
+  const auto* x = Operand(q, 0);
+  const auto* y = Operand(q, execution::kOutputOperand);
+  return x && y && x->memory && y->memory &&
+         x->ne == std::array{q.k, q.rows, std::uint64_t{1}, std::uint64_t{1}} &&
+         x->encoding == Encoding::kF32 && x->layout == Layout::kDense && ProductRows(*x) &&
+         y->encoding == Encoding::kU8 && y->layout == Layout::kDense && Packed(*y, 1) &&
+         y->ne == std::array{(q.k / 32) * ir::kI16PreparedBlockBytes, q.rows, std::uint64_t{1},
+                             std::uint64_t{1}};
+}
+bool AcceptsPreparedI16(const execution::CapabilityQuery& q) {
+  auto ordinary = q;
+  ordinary.op = ir::Primitive(ir::Op::kMatMul);
+  if (!AcceptsI16(ordinary)) return false;
+  const auto* p = Operand(q, 2);
+  return p && p->memory && p->encoding == Encoding::kU8 && p->layout == Layout::kDense &&
+         Packed(*p, 1) &&
+         p->ne == std::array{(q.k / 32) * ir::kI16PreparedBlockBytes, q.rows, std::uint64_t{1},
+                             std::uint64_t{1}};
+}
+
 bool AcceptsRows(const execution::CapabilityQuery& q) {
   if (!Accepts(q)) return false;
   const auto* w = Operand(q, 0);
@@ -242,6 +303,21 @@ std::string TemplateText(Template t, std::string_view mma) {
       return "VectorKernel<D, cols 1|2|4|8|16>: a warp per output row, 8 warps a block; each lane "
              "decodes 16-value segments at a 32-segment stride into registers and sums each input "
              "row with fmaf in k order, then a warp sum, times the tensor scale";
+    case Template::kPrepareI16:
+      return "I16 Prepare kernel only: explicit paid U8 activation [72*(K/32), rows], "
+             "align8; block {float d,uint32 padding0,int32 hi[8],lo[8]}, negative d raw-F32 "
+             "fallback; no arithmetic authority";
+    case Template::kPreparedI16Product:
+      return "I16 Dot<1> or PairDot<cols2|4|8|16> only; immutable explicit block72 payload plus live raw-X "
+             "fallback dependency; "
+             "same dual-DP4A/fixed four-warp F32 reduction as vector_i16, zero private workspace";
+    case Template::kVectorI16:
+      return "Prepare/ Dot<1> or PairDot<cols 2|4|8|16>: block32 FP32 maxabs/32512 scale; signed16 "
+             "activation codes split into signed int8 high/low planes; nonfinite/out-of-range "
+             "blocks use original F32; Q8 weights decoded on chip, dual DP4A with fixed "
+             "four-warp shared/warp reduction and F32 accumulation; PairDot reuses activation loads across two outputs without changing arithmetic; 72 bytes/block/row "
+             "caller-owned workspace aligned 8, two PDL launches: "
+             "llmp::kernels::decode::i16::(anonymous namespace)::Prepare and Dot<1>/PairDot<Cols>";
     case Template::kVectorGlu:
       return "VectorGluKernel<gate, up, cols 1|2|4|8|16>: VectorKernel's sums of the gate's and "
              "the up's rows, each times its tensor scale, then ir::GluKind's GLU in F32";
@@ -295,12 +371,26 @@ Declared Declare(const Bound& b) {
       "; segments of {} values, K a multiple of {}; accepts the build's SASS architectures, K "
       "below 2^30, N below 2^31",
       kSegment, k_multiple);
+  if (b.tmpl == Template::kVector && b.gate == DecoderId::kQ8_0Blocks) {
+    d.variant +=
+        "; priority 16 for sm_121 true 2D weight/input, otherwise 3; F32 activation "
+        "accuracy preference, subject to ordinary capability checks";
+  }
   switch (b.tmpl) {
     case Template::kVector:
+    case Template::kVectorI16:
     case Template::kMatrix:
     case Template::kMatrixFma:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
+      break;
+    case Template::kPrepareI16:
+      d.rules = {DenseRule(0, kF32), {}, {}};
+      d.rule_count = 1;
+      break;
+    case Template::kPreparedI16Product:
+      d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), DenseRule(2, kU8)};
+      d.rule_count = 3;
       break;
     case Template::kVectorGlu:
       d.rules = {WeightRule(0, b.gate), WeightRule(1, b.up), DenseRule(2, kF32)};
@@ -331,6 +421,11 @@ const std::vector<Declared>& Table() {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
+        if ((static_cast<Template>(j) == Template::kVectorI16 ||
+             static_cast<Template>(j) == Template::kPrepareI16 ||
+             static_cast<Template>(j) == Template::kPreparedI16Product) &&
+            id != DecoderId::kQ8_0Blocks)
+          continue;
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
       }
     }
@@ -359,6 +454,30 @@ Implementation Declaration(const Declared& d) {
       c.shape.max_rows = kMaxVectorRows;
       c.accepts = &AcceptsVector;
       c.priority = 3;
+      if (d.bound.gate == DecoderId::kQ8_0Blocks) c.priority_for = &Q8VectorPriority;
+      break;
+    case Template::kVectorI16:
+      c.op = ir::Primitive(ir::Op::kMatMul);
+      c.shape.max_rows = kMaxVectorRows;
+      c.shape.k_multiple = 32;
+      c.accepts = &AcceptsI16;
+      c.product_arithmetic = &I16Arithmetic;
+      // The explicit arithmetic seal and numerical proof are mandatory;
+      // allow_lossy is neither necessary nor sufficient authority.
+      c.lossy = false;
+      break;
+    case Template::kPrepareI16:
+      c.op = operation = ir::Fused(ir::FusedKind::kPrepareI16);
+      c.shape.max_rows = kMaxVectorRows;
+      c.shape.k_multiple = 32;
+      c.accepts = &AcceptsPrepareI16;
+      break;
+    case Template::kPreparedI16Product:
+      c.op = operation = ir::Fused(ir::FusedKind::kPreparedI16Product);
+      c.shape.max_rows = kMaxVectorRows;
+      c.shape.k_multiple = 32;
+      c.accepts = &AcceptsPreparedI16;
+      c.product_arithmetic = &I16Arithmetic;
       break;
     case Template::kMatrix:
       c.op = ir::Primitive(ir::Op::kMatMul);

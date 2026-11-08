@@ -1,0 +1,478 @@
+{
+  "workloads_valid": true,
+  "fixed_window": {
+    "gap_us": 250,
+    "span_ms": [
+      5,
+      100
+    ],
+    "last": 64
+  },
+  "limitations": "Nsight causal attribution, durations include PDL waits; sums are not critical-path wall costs. No window retuning.",
+  "arms": {
+    "old": {
+      "all_step_count": 423,
+      "selected_start_ns": 17361789600,
+      "selected_end_ns": 18595163264,
+      "mean": {
+        "span_ms": 18.582148,
+        "kernel_sum_ms": 23.36461465625,
+        "active_union_ms": 18.57390915625,
+        "overlap_ms": 4.7907055,
+        "idle_ms": 0.00823884375,
+        "kernel_count": 1118
+      },
+      "median": {
+        "span_ms": 18.34264,
+        "kernel_sum_ms": 22.982656,
+        "active_union_ms": 18.3348,
+        "overlap_ms": 4.6571359999999995,
+        "idle_ms": 0.007936499999999999,
+        "kernel_count": 1118.0
+      },
+      "families": {
+        "other": {
+          "count": 941,
+          "sum_ms": 11.88061565625,
+          "union_ms": 8.46385115625,
+          "first_start_ms": 0.0,
+          "last_end_ms": 18.582148
+        },
+        "old_VecQ": {
+          "count": 176,
+          "sum_ms": 8.410144,
+          "union_ms": 8.3573095,
+          "first_start_ms": 0.0091645,
+          "last_end_ms": 15.428527
+        },
+        "old_Q8_head": {
+          "count": 1,
+          "sum_ms": 3.073855,
+          "union_ms": 3.073855,
+          "first_start_ms": 15.4322175,
+          "last_end_ms": 18.506072500000002
+        }
+      },
+      "kernels": {
+        "void llmp::kernels::ggml::<unnamed>::CausalMaskKernel<unsigned short>(const int *, T1 *, long, int, int, int, int, int, int, int)": {
+          "count_per_step": 2.0,
+          "sum_ms_per_step": 0.00409,
+          "median_duration_ms": 0.002016
+        },
+        "void k_get_rows<(int)32, (int)1, &dequantize_q8_0, float>(const void *, const int *, T4 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.002035390625,
+          "median_duration_ms": 0.0019675
+        },
+        "void scale_f32<float>(const T1 *, T1 *, float, float, long)": {
+          "count_per_step": 33.0,
+          "sum_ms_per_step": 0.1640595,
+          "median_duration_ms": 0.00496
+        },
+        "void rms_norm_f32<(int)1024, (bool)1, (bool)0, (bool)0>(const float *, float *, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 121.0,
+          "sum_ms_per_step": 0.7796395,
+          "median_duration_ms": 0.004832
+        },
+        "quantize_q8_1(const float *, void *, long, long, long, long, long, unsigned int, uint3)": {
+          "count_per_step": 181.0,
+          "sum_ms_per_step": 1.3938775,
+          "median_duration_ms": 0.004608
+        },
+        "void llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)8, (int)1, (int)4, (int)1, (bool)0, (bool)0>(llmp::kernels::ggml::VecQDesc)": {
+          "count_per_step": 115.0,
+          "sum_ms_per_step": 4.366726,
+          "median_duration_ms": 0.027904
+        },
+        "void rms_norm_mul_rope_f32<(int)256, (bool)0, float>(const float *, T3 *, int, long, long, long, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, int, const int *, float, float, float, rope_corr_dims, float, const float *, const long *, int, bool)": {
+          "count_per_step": 50.0,
+          "sum_ms_per_step": 0.134654,
+          "median_duration_ms": 0.002688
+        },
+        "void rms_norm_f32<(int)256, (bool)0, (bool)0, (bool)0>(const float *, float *, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.051118,
+          "median_duration_ms": 0.001696
+        },
+        "llmp::kernels::ggml::<unnamed>::GroupedStores(llmp::kernels::ggml::<unnamed>::Stores)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.050735,
+          "median_duration_ms": 0.001312
+        },
+        "void flash_attn_ext_vec<(int)256, (int)1, (ggml_type)1, (ggml_type)1, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)": {
+          "count_per_step": 25.0,
+          "sum_ms_per_step": 1.763372,
+          "median_duration_ms": 0.06928
+        },
+        "void flash_attn_combine_results<(int)256>(const float *, const float2 *, float *, int)": {
+          "count_per_step": 25.0,
+          "sum_ms_per_step": 0.645879,
+          "median_duration_ms": 0.024608
+        },
+        "void llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)8, (int)1, (int)8, (int)1, (bool)0, (bool)0>(llmp::kernels::ggml::VecQDesc)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 2.362031,
+          "median_duration_ms": 0.071392
+        },
+        "void rms_norm_f32<(int)1024, (bool)1, (bool)1, (bool)0>(const float *, float *, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 90.0,
+          "sum_ms_per_step": 0.5976055,
+          "median_duration_ms": 0.006048
+        },
+        "void rms_norm_f32<(int)1024, (bool)0, (bool)0, (bool)0>(const float *, float *, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.160963,
+          "median_duration_ms": 0.005248
+        },
+        "void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)": {
+          "count_per_step": 60.0,
+          "sum_ms_per_step": 0.4571075,
+          "median_duration_ms": 0.008144
+        },
+        "void mul_mat_vec_f<float, float, (int)1, (int)256, (bool)0, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.386187,
+          "median_duration_ms": 0.01296
+        },
+        "void topk_moe_cuda<(int)128, (bool)0>(const float *, float *, int *, float *, int, int, float, float, topk_moe_config)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.082665,
+          "median_duration_ms": 0.002784
+        },
+        "void mul_mat_vec_q<(ggml_type)12, (int)1, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 2.7114425,
+          "median_duration_ms": 0.089024
+        },
+        "void unary_gated_op_kernel<&op_gelu, float>(const T2 *, const T2 *, T2 *, long, long, long, long)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.0333495,
+          "median_duration_ms": 0.001088
+        },
+        "void mul_mat_vec_q<(ggml_type)7, (int)1, (bool)0, (bool)1, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)": {
+          "count_per_step": 29.0,
+          "sum_ms_per_step": 1.4726515,
+          "median_duration_ms": 0.050272
+        },
+        "void k_bin_bcast<&op_repeat, float, float, float, >(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.070188,
+          "median_duration_ms": 0.0024
+        },
+        "void k_get_rows_float<float, float>(const T1 *, const int *, T2 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long)": {
+          "count_per_step": 32.0,
+          "sum_ms_per_step": 0.064889,
+          "median_duration_ms": 0.00208
+        },
+        "moe_weighted_reduction_f32(const float *, const float *, const float *, float *, long, int)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.050975,
+          "median_duration_ms": 0.001696
+        },
+        "void llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)8, (int)1, (int)4, (int)1, (bool)1, (bool)0>(llmp::kernels::ggml::VecQDesc)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 1.6097585,
+          "median_duration_ms": 0.05328
+        },
+        "void rms_norm_mul_rope_f32<(int)256, (bool)1, float>(const float *, T3 *, int, long, long, long, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, int, const int *, float, float, float, rope_corr_dims, float, const float *, const long *, int, bool)": {
+          "count_per_step": 10.0,
+          "sum_ms_per_step": 0.0362025,
+          "median_duration_ms": 0.00264
+        },
+        "void flash_attn_ext_f16<(int)512, (int)512, (int)1, (int)8, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)": {
+          "count_per_step": 5.0,
+          "sum_ms_per_step": 0.674265265625,
+          "median_duration_ms": 0.133408
+        },
+        "void flash_attn_stream_k_fixup_uniform<(int)512, (int)1, (int)8>(float *, const float2 *, int, int, int, int, int, int, uint3, uint3, uint3)": {
+          "count_per_step": 5.0,
+          "sum_ms_per_step": 0.024062,
+          "median_duration_ms": 0.004608
+        },
+        "void llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)8, (int)2, (int)4, (int)1, (bool)0, (bool)0>(llmp::kernels::ggml::VecQDesc)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.0716285,
+          "median_duration_ms": 0.071168
+        },
+        "void mul_mat_vec_q<(ggml_type)8, (int)1, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 3.073855,
+          "median_duration_ms": 3.03888
+        },
+        "void unary_op_kernel<&op_tanh, float>(const T2 *, T2 *, int)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.002673,
+          "median_duration_ms": 0.002624
+        },
+        "void llmp::kernels::ggml::<unnamed>::ArgmaxKernel<(bool)0, (bool)1>(const float *, int *, int, long)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.0659295,
+          "median_duration_ms": 0.065888
+        }
+      },
+      "summary_copies": {},
+      "terminal64_validated": true
+    },
+    "i16": {
+      "all_step_count": 424,
+      "selected_start_ns": 17758708336,
+      "selected_end_ns": 19036913200,
+      "mean": {
+        "span_ms": 19.2073425,
+        "kernel_sum_ms": 22.15512990625,
+        "active_union_ms": 19.19906590625,
+        "overlap_ms": 2.956064,
+        "idle_ms": 0.00827659375,
+        "kernel_count": 1173
+      },
+      "median": {
+        "span_ms": 18.96256,
+        "kernel_sum_ms": 21.834096,
+        "active_union_ms": 18.955008,
+        "overlap_ms": 2.8950240000000003,
+        "idle_ms": 0.007776,
+        "kernel_count": 1173.0
+      },
+      "families": {
+        "other": {
+          "count": 850,
+          "sum_ms": 9.95633840625,
+          "union_ms": 8.09326990625,
+          "first_start_ms": 0.0,
+          "last_end_ms": 19.2073425
+        },
+        "I16_Prepare": {
+          "count": 146,
+          "sum_ms": 1.0421125,
+          "union_ms": 1.0421125,
+          "first_start_ms": 0.008827,
+          "last_end_ms": 16.0410365
+        },
+        "I16_body_Dot": {
+          "count": 145,
+          "sum_ms": 6.300136,
+          "union_ms": 6.300136,
+          "first_start_ms": 0.0115025,
+          "last_end_ms": 16.0311825
+        },
+        "GGML_Q8_other": {
+          "count": 30,
+          "sum_ms": 1.691441,
+          "union_ms": 1.691441,
+          "first_start_ms": 0.4320735,
+          "last_end_ms": 16.003042
+        },
+        "old_VecQ": {
+          "count": 1,
+          "sum_ms": 0.0740955,
+          "union_ms": 0.0740955,
+          "first_start_ms": 15.869501,
+          "last_end_ms": 15.9435965
+        },
+        "I16_head_Dot": {
+          "count": 1,
+          "sum_ms": 3.0910064999999998,
+          "union_ms": 3.0910064999999998,
+          "first_start_ms": 16.0407865,
+          "last_end_ms": 19.131793000000002
+        }
+      },
+      "kernels": {
+        "void llmp::kernels::ggml::<unnamed>::CausalMaskKernel<unsigned short>(const int *, T1 *, long, int, int, int, int, int, int, int)": {
+          "count_per_step": 2.0,
+          "sum_ms_per_step": 0.004018,
+          "median_duration_ms": 0.001856
+        },
+        "void k_get_rows<(int)32, (int)1, &dequantize_q8_0, float>(const void *, const int *, T4 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.002177421875,
+          "median_duration_ms": 0.002048
+        },
+        "void scale_f32<float>(const T1 *, T1 *, float, float, unsigned int, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int)": {
+          "count_per_step": 33.0,
+          "sum_ms_per_step": 0.129002,
+          "median_duration_ms": 0.003872
+        },
+        "void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 121.0,
+          "sum_ms_per_step": 0.496376,
+          "median_duration_ms": 0.003168
+        },
+        "llmp::kernels::decode::i16::<unnamed>::Prepare(const float *, unsigned long, unsigned int, unsigned int, llmp::kernels::decode::i16::I16Block *)": {
+          "count_per_step": 146.0,
+          "sum_ms_per_step": 1.0421125,
+          "median_duration_ms": 0.002752
+        },
+        "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)1>(llmp::kernels::decode::i16::<unnamed>::DotArgs)": {
+          "count_per_step": 146.0,
+          "sum_ms_per_step": 9.3911425,
+          "median_duration_ms": 0.029984
+        },
+        "void rms_norm_mul_rope_f32<(int)256, (bool)0, float>(const float *, T3 *, int, int, int, long, long, long, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, int, const int *, float, float, float, rope_corr_dims, float, const float *, const long *, int, bool)": {
+          "count_per_step": 50.0,
+          "sum_ms_per_step": 0.115429984375,
+          "median_duration_ms": 0.002304
+        },
+        "void rms_norm_f32<(int)128, (int)1, (bool)1, (bool)0, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.050665,
+          "median_duration_ms": 0.0016
+        },
+        "llmp::kernels::ggml::<unnamed>::GroupedStores(llmp::kernels::ggml::<unnamed>::Stores)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.0511105,
+          "median_duration_ms": 0.001312
+        },
+        "void flash_attn_ext_vec<(int)256, (int)1, (ggml_type)1, (ggml_type)1, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)": {
+          "count_per_step": 25.0,
+          "sum_ms_per_step": 1.7334225,
+          "median_duration_ms": 0.068192
+        },
+        "void flash_attn_combine_results<(int)256>(const float *, const float2 *, float *, int)": {
+          "count_per_step": 25.0,
+          "sum_ms_per_step": 0.625886,
+          "median_duration_ms": 0.023744
+        },
+        "void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)1, (bool)1, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 90.0,
+          "sum_ms_per_step": 0.3930855,
+          "median_duration_ms": 0.00416
+        },
+        "void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)0, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.1264925,
+          "median_duration_ms": 0.004128
+        },
+        "void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)": {
+          "count_per_step": 60.0,
+          "sum_ms_per_step": 0.324639,
+          "median_duration_ms": 0.005472
+        },
+        "void mul_mat_vec_f<float, float, (int)1, (int)256, (bool)0, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.361912,
+          "median_duration_ms": 0.012384
+        },
+        "void topk_moe_cuda<(int)128, (bool)0>(const float *, float *, int *, float *, int, int, float, float, topk_moe_config)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.0892385,
+          "median_duration_ms": 0.002912
+        },
+        "quantize_q8_1(const float *, void *, long, long, long, long, long, unsigned int, uint3)": {
+          "count_per_step": 90.0,
+          "sum_ms_per_step": 0.1974485,
+          "median_duration_ms": 0.002272
+        },
+        "void mul_mat_vec_q<(ggml_type)12, (int)1, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 2.737522,
+          "median_duration_ms": 0.089568
+        },
+        "void unary_gated_op_kernel<&op_gelu, float>(const T2 *, const T2 *, T2 *, long, long, long, long)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.0340895,
+          "median_duration_ms": 0.001088
+        },
+        "void mul_mat_vec_q<(ggml_type)7, (int)1, (bool)0, (bool)1, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)": {
+          "count_per_step": 29.0,
+          "sum_ms_per_step": 1.4888185,
+          "median_duration_ms": 0.05072
+        },
+        "void k_bin_bcast<&op_repeat, float, float, float, >(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.0767,
+          "median_duration_ms": 0.002752
+        },
+        "void k_get_rows_float<float, float>(const T1 *, const int *, T2 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long)": {
+          "count_per_step": 32.0,
+          "sum_ms_per_step": 0.071153,
+          "median_duration_ms": 0.002432
+        },
+        "moe_weighted_reduction_f32(const float *, const float *, const float *, float *, long, int)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 0.052315,
+          "median_duration_ms": 0.001728
+        },
+        "void mul_mat_vec_q<(ggml_type)8, (int)1, (bool)1, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)": {
+          "count_per_step": 30.0,
+          "sum_ms_per_step": 1.691441,
+          "median_duration_ms": 0.056192
+        },
+        "void rms_norm_mul_rope_f32<(int)256, (bool)1, float>(const float *, T3 *, int, int, int, long, long, long, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, int, const int *, float, float, float, rope_corr_dims, float, const float *, const long *, int, bool)": {
+          "count_per_step": 10.0,
+          "sum_ms_per_step": 0.026302,
+          "median_duration_ms": 0.002528
+        },
+        "void flash_attn_ext_f16<(int)512, (int)512, (int)1, (int)8, (bool)0, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)": {
+          "count_per_step": 5.0,
+          "sum_ms_per_step": 0.6755955,
+          "median_duration_ms": 0.13451200000000002
+        },
+        "void flash_attn_stream_k_fixup_uniform<(int)512, (int)1, (int)8>(float *, const float2 *, int, int, int, int, int, int, uint3, uint3, uint3)": {
+          "count_per_step": 5.0,
+          "sum_ms_per_step": 0.024154,
+          "median_duration_ms": 0.0048
+        },
+        "void llmp::kernels::ggml::<unnamed>::VecQKernel<(ggml_type)8, (int)2, (int)4, (int)1, (bool)0, (bool)0>(llmp::kernels::ggml::VecQDesc)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.0740955,
+          "median_duration_ms": 0.073312
+        },
+        "void unary_op_kernel<&op_tanh, float>(const T2 *, T2 *, int)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.002677,
+          "median_duration_ms": 0.002592
+        },
+        "void llmp::kernels::ggml::<unnamed>::ArgmaxKernel<(bool)0, (bool)1>(const float *, int *, int, long)": {
+          "count_per_step": 1.0,
+          "sum_ms_per_step": 0.0661085,
+          "median_duration_ms": 0.06603200000000001
+        }
+      },
+      "summary_copies": {},
+      "terminal64_validated": true
+    }
+  },
+  "exposure": {
+    "old": {
+      "families": {
+        "VecQ_dense": {
+          "count": 145,
+          "sum_ms": 6.728757
+        },
+        "VecQ_GLU": {
+          "count": 30,
+          "sum_ms": 1.6097585
+        },
+        "VecQ_experts": {
+          "count": 1,
+          "sum_ms": 0.0716285
+        }
+      },
+      "mean": {}
+    },
+    "i16": {
+      "families": {},
+      "mean": {
+        "prepare_union_ms": 1.0421125,
+        "prepare_intersection_other_kernels_ms": 0.940467,
+        "prepare_exclusive_device_activity_ms": 0.1016455,
+        "head_prepare_ms": 0.0072795,
+        "head_prepare_start_ms": 16.033757,
+        "head_prepare_end_ms": 16.0410365,
+        "head_dot_start_minus_prepare_end_ms": -0.00025
+      }
+    },
+    "limitation": "Prepare exclusive-device-active time is time with no other traced CUDA kernel active, not a dependency-critical-path proof. Intersection includes PDL waiting intervals; head prepare is last ordered prepare validated against last head Dot."
+  },
+  "jobs": [
+    526,
+    527,
+    528,
+    529
+  ],
+  "provenance": {
+    "profile-summary.json": "feca656ddc1bbd889e6ca63dd9a3ddc2b9816c97c795c97f55305414ee05a43f",
+    "prepare-exposure.json": "3ea98c65fc1971561f17b9d1bec3fd1119e069fdd3a691fa13331c0f89425536"
+  }
+}

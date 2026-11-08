@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "date": "2026-11-07",
+  "classification": "Preexisting q16 copy missing upstream patch0007 empty-row guard; found during no-index validation, independently of no-index specialization.",
+  "before_job": "d3a-fa-empty-before",
+  "shape": {
+    "D": 512,
+    "rows": 65,
+    "heads": 64,
+    "kv_heads": 1,
+    "cells": 256,
+    "mask_rows": 96,
+    "all_inputs": 0,
+    "mask": "all -inf",
+    "sinks": false,
+    "output_tiles": 72,
+    "blocks": 48
+  },
+  "before": {
+    "F32_zero_outputs": 2129920,
+    "F16_zero_outputs": 786432,
+    "total_outputs": 2129920
+  },
+  "fix": "Copy exact positive-denominator conditional from patch0007 into local q16 final normalization, returning zero for nonpositive rowsum; positive-value expression unchanged.",
+  "source_sha256": "6c2cb6939870e67ef86943f503642fa61ae12a72a6cefb31b52e66e184c552cd",
+  "after": "d3a-fa-noindex-proof: both F32/Q16 return all 2,129,920 outputs exactly zero; all targeted FP64, guard, repeat, indexed and PDL tests pass. d3a-fa-noindex-sanitizers: racecheck 0 hazards/errors/warnings; synccheck 0 errors.",
+  "timing_scope": "No-index kernel screens and Gemma31 use F32 queries; q16 fix is independent, unchanged positive rowsum arithmetic."
+}

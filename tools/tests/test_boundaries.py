@@ -197,6 +197,44 @@ class Check(unittest.TestCase):
                     f"{name}:8: names ggml, which names a kernel library",
                 ])
 
+    def test_numerical_evidence_report_literals_are_provenance_not_dispatch(self):
+        name = "src/runtime/numerical_evidence.cc"
+        paths = [
+            "docs/experiments/m35-d3a-ggml-v090/q8-i16-quality-evidence.json",
+            "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows-quality-evidence.json",
+            "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows9-15-quality-evidence.json",
+            "docs/experiments/ggml/source.md",
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(self.check({name: '{ .report =\n  "' + path + '", };\n'}), [])
+        refused = [
+            '{ .implementation = "docs/experiments/ggml/source.json", };\n',
+            '{ .report = "other/experiments/ggml/source.json", };\n',
+            '{ .report = "docs/experiments/ggml/source.txt", };\n',
+            '{ .report = "docs/experiments/../ggml/source.json", };\n',
+            '{ .report = "docs/experiments/./ggml/source.json", };\n',
+            '{ .report = "docs/experiments//ggml/source.json", };\n',
+            '{ .report = "docs/experiments/ggml/source.json" + suffix, };\n',
+            'const char* other = "docs/experiments/ggml/source.json";\n',
+            'auto text = R"(.report = "docs/experiments/ggml/source.json",)";\n',
+            'int ggml_dispatch = 0;\n',
+        ]
+        for text in refused:
+            with self.subTest(text=text):
+                self.assertTrue(self.check({name: text}))
+        # The exception is tied to one table, not every report-named field.
+        self.assertTrue(self.check({"src/runtime/other.cc":
+                                    '{ .report = "docs/experiments/ggml/source.json", };\n'}))
+
+    def test_i16_quantizer_limit_is_only_allowed_in_its_algorithm(self):
+        name = "src/kernels/decode/i16_products.cu"
+        text = "return max(-32512, min(32512, q));\n"
+        with mock.patch.dict(boundaries.FILE_CONSTANTS, {name: {
+                32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A"}}):
+            self.assertEqual(self.check({name: text}), [])
+            self.assertTrue(self.check({"src/kernels/decode/other.cu": text}))
+
     def test_kernel_sources_meet_only_through_the_common_interface(self):
         self.assertEqual(self.check({
             "src/kernels/decode/a.cc": ('#include "kernels/common/selected_operation.h"\n'

@@ -1,0 +1,183 @@
+{
+ "format": "llmp-d3a-gemma31-final-prereg/1",
+ "recorded_utc": "2026-11-08T03:02:33.897357+00:00",
+ "purpose": "Final Gemma31 matched speed gate on spark-b; authorized after root verified dense-format boundary for pending Q8-only work. No timing from this session has run.",
+ "arms": {
+  "old": {
+   "runtime": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final/snapshots/old/src/runtime/llmp-runtime",
+   "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+   "dependencies": [
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libcuda.so.580.178.04",
+     "bytes": 96460560,
+     "sha256": "b11359b073ae9e49df81dc4f5c156378bd97fb9f6197ef64edc46e22c670bed4"
+    },
+    {
+     "path": "/home/pmeenan/src/llmp-wt/d3a-base/build/spark-native/lib/llmp/libcublas.so.13",
+     "bytes": 71959256,
+     "sha256": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+     "snapshot": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final/snapshots/old/lib/llmp/libcublas.so.13"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libm.so.6",
+     "bytes": 591800,
+     "sha256": "5e0391562de36de323fb9cb0f2c1b6bd6d034c840b1dac018499f5fe4ded1b4a"
+    },
+    {
+     "path": "/home/pmeenan/src/llmp-wt/d3a-base/build/spark-native/lib/llmp/libcublasLt.so.13",
+     "bytes": 648206104,
+     "sha256": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+     "snapshot": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final/snapshots/old/lib/llmp/libcublasLt.so.13"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+     "bytes": 1722920,
+     "sha256": "0f1905dc27dbc6715875c70527bc8da846a10084c9c483e9d8ff76dce8d69d0e"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+     "bytes": 203968,
+     "sha256": "390027e5f45f236bd1838bc54bf464c5ff01d260ab9f8b415ea8276641bce505"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libdl.so.2",
+     "bytes": 67440,
+     "sha256": "1c16b2692a155191c97d7fdc5ce937d37c242435f05745046a794a9832b16af4"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/librt.so.1",
+     "bytes": 67512,
+     "sha256": "93d0d5ab643b50ac1a61c2c7baf670e8aa94973fa5a2584d13db05295d5b5a0e"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libpthread.so.0",
+     "bytes": 67440,
+     "sha256": "6f1ab9e7d7de142dc5e2feaf6d19faceff0a0f40d5e225c922899f5362b8c353"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
+     "bytes": 133696,
+     "sha256": "f2d3ad2bf0b61f6bc944cc37d7b6ab7f88d2582b41ff989ca164803f56cc5f20"
+    }
+   ],
+   "source_manifest_sha256": "da3bf1aaba5d9cdd08540a98138e7fd44a6f5080ddcb71a33ec9197e030c4d00",
+   "source_lock_sha256": "dd24872033a5445325d7fb8058607d642812e8abb0d304e49b5a226c38f234ff",
+   "ggml_version": "v0.6.0",
+   "ggml_tree_sha256": "c49e376c173574d2dc5faf82038198d1b233742a44596b6dc6b950de4bc68ec6",
+   "build_receipt_sha256": "5f0652739271e195e9d26ad704c29f3de1452214d5d9d9086a16c4d443f36b2c"
+  },
+  "new": {
+   "runtime": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final/snapshots/new/src/runtime/llmp-runtime",
+   "runtime_sha256": "8d5168913ed5d279c18ab4b2a69230ae3bb5042705c3b74500c923aad8feb909",
+   "dependencies": [
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libcuda.so.580.178.04",
+     "bytes": 96460560,
+     "sha256": "b11359b073ae9e49df81dc4f5c156378bd97fb9f6197ef64edc46e22c670bed4"
+    },
+    {
+     "path": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/lib/llmp/libcublas.so.13",
+     "bytes": 71959256,
+     "sha256": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+     "snapshot": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final/snapshots/new/lib/llmp/libcublas.so.13"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libm.so.6",
+     "bytes": 591800,
+     "sha256": "5e0391562de36de323fb9cb0f2c1b6bd6d034c840b1dac018499f5fe4ded1b4a"
+    },
+    {
+     "path": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/lib/llmp/libcublasLt.so.13",
+     "bytes": 648206104,
+     "sha256": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+     "snapshot": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final/snapshots/new/lib/llmp/libcublasLt.so.13"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+     "bytes": 1722920,
+     "sha256": "0f1905dc27dbc6715875c70527bc8da846a10084c9c483e9d8ff76dce8d69d0e"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+     "bytes": 203968,
+     "sha256": "390027e5f45f236bd1838bc54bf464c5ff01d260ab9f8b415ea8276641bce505"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libdl.so.2",
+     "bytes": 67440,
+     "sha256": "1c16b2692a155191c97d7fdc5ce937d37c242435f05745046a794a9832b16af4"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/librt.so.1",
+     "bytes": 67512,
+     "sha256": "93d0d5ab643b50ac1a61c2c7baf670e8aa94973fa5a2584d13db05295d5b5a0e"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libpthread.so.0",
+     "bytes": 67440,
+     "sha256": "6f1ab9e7d7de142dc5e2feaf6d19faceff0a0f40d5e225c922899f5362b8c353"
+    },
+    {
+     "path": "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
+     "bytes": 133696,
+     "sha256": "f2d3ad2bf0b61f6bc944cc37d7b6ab7f88d2582b41ff989ca164803f56cc5f20"
+    }
+   ],
+   "source_manifest_sha256": "58c0958e1d6e6edd1f1c37e0f9bd526db8d8b1f9cfa20290cecea5389f5813af",
+   "source_lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+   "ggml_version": "v0.9.0",
+   "ggml_tree_sha256": "6841aebb5a0e95bd48d5e4489b1c6af60d95812382f5fe8ed24c2d97449d348c",
+   "build_receipt_sha256": "a6f0bb795a307016b8ad085a6ded809ddf61eb330349ade18a61b37daf3381b1"
+  }
+ },
+ "corpus": {
+  "path": "/home/pmeenan/.local/share/llmp/m36-baselines/inputs/corpus-1facc957.md",
+  "sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb"
+ },
+ "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+ "protocol": {
+  "tool": "tools/speed_gate.py frozen in session harness",
+  "family": "gemma31",
+  "cells": [
+   1,
+   4
+  ],
+  "min_blocks": 7,
+  "max_blocks": 12,
+  "first_job_blocks": 7,
+  "order": "ABBA",
+  "priming": "one old-arm prime before measured session",
+  "gate": 0.01,
+  "rule": "Existing family statistic, simultaneous confidence bounds and stopping rule unchanged. Report verdict at seven blocks; no extension before root receives CONTINUE.",
+  "old_block_reuse": false,
+  "retention": "Keep every raw run, prime, output and immutable receipt outside Git; no mixing with the previous two-block screen."
+ },
+ "plan_boundary": {
+  "direction": "Root verified current Gemma31 control and Q8-filter-only implementation/pattern count maps exactly equal at rows 1 and 8. Dense encodings Q4_K/Q5_K/Q6_K only; final Q8 work must preserve this boundary.",
+  "proof_receipt": {
+   "host": "spark",
+   "job": "d3a-plan-only-run3",
+   "ticket": 412,
+   "directory": "~/scratch/m35-d3a/f32-vector",
+   "files": [
+    "plan-only-control.log",
+    "plan-only-filter-only.log",
+    "plans-control/gemma31-rows1.jsonl",
+    "plans-control/gemma31-rows8.jsonl",
+    "plans-filter-only/gemma31-rows1.jsonl",
+    "plans-filter-only/gemma31-rows8.jsonl",
+    "filter-only-plan-summary.json",
+    "plan-only-provenance.json"
+   ]
+  }
+ },
+ "session_path": "spark-b:~/.local/share/llmp/m35-d3a/speed/gemma31-integration-final",
+ "job": {
+  "class": "exclusive --gpu",
+  "timeout_s": 7200,
+  "expected_min7_s": 4954.3,
+  "duration_basis": "Old two-block screen: eight measured runs total1366.5 s plus171.5 s prime;28/8*1366.5+171.5=4954.25 s. Estimate, not a new measurement.",
+  "needed_now": "Final performance gate required to complete D3a; no builds alongside timing."
+ },
+ "status": "pre-registered before session launch"
+}

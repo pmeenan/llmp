@@ -8,7 +8,8 @@
 // file builds with GGML's device flags (-use_fast_math, as its own units,
 // third_party/patches/ggml/0002), writes GGML's expressions for the
 // functions (op_sigmoid, ggml_cuda_op_silu_single, scale_f32's
-// scale · x + bias), reduces each norm as rms_norm_f32<1024> does, and
+// scale · x + bias), reduces each norm as rms_norm_f32 does (its float4 or
+// scalar order, rms_norm_order.cuh), and
 // writes a product that GGML computes in a node of its own and then adds
 // with __fmul_rn, which is never contracted into a multiply-add.
 
@@ -35,7 +36,9 @@
 #include "kernels/ggml/mul_mat_cublas_internal.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/mxfp8_quant.cuh"
+#include "kernels/ggml/rms_norm_order.cuh"
 #include "kernels/ggml/validate.h"
+#include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {
 namespace {
@@ -68,21 +71,18 @@ __device__ __forceinline__ float WarpSum(float x) {
   return x;
 }
 
-// rms_norm_f32<1024>'s scale of a row of n >= 1,024 floats: each thread sums
-// the squares of its columns tid, tid + 1,024, ... in order, then GGML's
+// rms_norm_f32's scale of a row of n floats, from a block of 1,024 threads:
+// each thread's sum of squares in `order` (rms_norm_order.cuh), then GGML's
 // block_reduce (a warp sum, each warp's sum through shared memory, a warp
-// sum of those), then rsqrtf(mean + eps). GGML's `tmp / ncols + eps`
-// compiles (fast math) to one multiply-add of the sum, the approximate
-// reciprocal of ncols and eps; it is written so here, since the compiler
-// would not contract it where only one thread uses the result. Every thread
-// returns it; `shared` is free again when it returns.
-__device__ float RowScale(const float* __restrict__ x, int n, float eps, float* shared) {
+// sum of those), then rsqrtf(mean + eps) as the variant compiles it
+// (RmsNormScale: a multiply-add in some variants, a multiply then an add in
+// others), written out since the compiler would not contract it the same way
+// where only one thread uses the result. Every thread returns it; `shared` is
+// free again when it returns.
+__device__ float RowScale(const float* __restrict__ x, int n, float eps, float* shared,
+                          RmsNormOrder order) {
   const int tid = static_cast<int>(threadIdx.x);
-  float tmp = 0.0f;
-  for (int col = tid; col < n; col += kNormThreads) {
-    const float xi = x[col];
-    tmp += xi * xi;
-  }
+  float tmp = RmsNormPartial(x, n, order, tid);
   tmp = WarpSum(tmp);
   if (tid % 32 == 0) {
     shared[tid / 32] = tmp;
@@ -90,8 +90,7 @@ __device__ float RowScale(const float* __restrict__ x, int n, float eps, float* 
   __syncthreads();
   tmp = WarpSum(shared[tid % 32]);
   __syncthreads();
-  const float inverse = 1.0f / static_cast<float>(n);
-  return rsqrtf(fmaf(tmp, inverse, eps));
+  return RmsNormScale(tmp, n, eps, order);
 }
 
 // res + out · (2 · sigmoid(inject / hc)), four columns a thread.
@@ -127,13 +126,13 @@ __device__ __forceinline__ nv_bfloat16 Store<nv_bfloat16>(float v) {
 template <typename T>
 __global__ void __launch_bounds__(kNormThreads)
     HcNormKernel(const float* __restrict__ x, const float* __restrict__ weight, T* __restrict__ dst,
-                 int width, int hc, float eps) {
+                 int width, int hc, float eps, RmsNormOrder order) {
   __shared__ float shared[32];
   const std::int64_t row = (static_cast<std::int64_t>(blockIdx.x) * hc) + blockIdx.y;
   const float* xr = x + (row * width);
   const float* wk = weight + (static_cast<std::int64_t>(blockIdx.y) * width);
   T* out = dst + (row * width);
-  const float scale = RowScale(xr, width, eps, shared);
+  const float scale = RowScale(xr, width, eps, shared, order);
   for (int c = static_cast<int>(threadIdx.x); c < width; c += kNormThreads) {
     out[c] = Store<T>(scale * xr[c] * wk[c]);
   }
@@ -144,7 +143,7 @@ __global__ void __launch_bounds__(kNormThreads)
 __global__ void __launch_bounds__(kNormThreads)
     HcMixKernel(const float* __restrict__ x, const float* __restrict__ weight,
                 const float* __restrict__ gate, float* __restrict__ dst, int width, int hc,
-                float eps, float inv_hc, float bias) {
+                float eps, float inv_hc, float bias, RmsNormOrder order) {
   __shared__ float shared[32];
   __shared__ float scales[kMaxStreams];
   const std::int64_t t = blockIdx.x;
@@ -152,7 +151,8 @@ __global__ void __launch_bounds__(kNormThreads)
   const float* xt = x + (t * stride);
   const float* gt = gate + (t * stride);
   for (int k = 0; k < hc; ++k) {
-    const float s = RowScale(xt + (static_cast<std::int64_t>(k) * width), width, eps, shared);
+    const float s =
+        RowScale(xt + (static_cast<std::int64_t>(k) * width), width, eps, shared, order);
     if (threadIdx.x == 0) {
       scales[k] = s;
     }
@@ -170,35 +170,33 @@ __global__ void __launch_bounds__(kNormThreads)
   }
 }
 
-// The generic schedules use the same reduction as GGML: 256 threads below
-// 1024 columns, 1024 otherwise. Wide indices and bounded grids cover complete
+// The generic schedules use the same reduction as GGML (rms_norm_order.cuh)
+// from 256 threads below 1024 columns, 1024 otherwise: at least the block
+// GGML's order takes. Wide indices and bounded grids cover complete
 // tensors; no array or launch dimension is sized by the logical stream count.
 template <int Threads>
-__device__ float HcRowScaleWide(const float* x, std::int64_t width, float eps, float* shared) {
+__device__ float HcRowScaleWide(const float* x, std::int64_t width, float eps, float* shared,
+                                RmsNormOrder order) {
   const int tid = static_cast<int>(threadIdx.x);
-  float sum = 0.0f;
-  for (std::int64_t c = tid; c < width; c += Threads) {
-    const float v = x[c];
-    sum += v * v;
-  }
+  float sum = RmsNormPartial(x, width, order, tid);
   sum = WarpSum(sum);
   if (tid % 32 == 0) shared[tid / 32] = sum;
   __syncthreads();
   sum = WarpSum(tid % 32 < Threads / 32 ? shared[tid % 32] : 0.0f);
   __syncthreads();
-  return rsqrtf(fmaf(sum, 1.0f / static_cast<float>(width), eps));
+  return RmsNormScale(sum, width, eps, order);
 }
 
 template <typename T, int Threads>
 __global__ void __launch_bounds__(Threads)
     HcNormWideKernel(const float* __restrict__ x, const float* __restrict__ weight,
                      T* __restrict__ dst, std::int64_t width, std::int64_t hc,
-                     std::int64_t stream_rows, float eps) {
+                     std::int64_t stream_rows, float eps, RmsNormOrder order) {
   __shared__ float shared[32];
   for (std::int64_t row = blockIdx.x; row < stream_rows; row += gridDim.x) {
     const float* xr = x + row * width;
     const float* wk = weight + (row % hc) * width;
-    const float scale = HcRowScaleWide<Threads>(xr, width, eps, shared);
+    const float scale = HcRowScaleWide<Threads>(xr, width, eps, shared, order);
     for (std::int64_t c = threadIdx.x; c < width; c += Threads)
       dst[row * width + c] = Store<T>(scale * xr[c] * wk[c]);
     __syncthreads();
@@ -209,7 +207,8 @@ template <int Threads>
 __global__ void __launch_bounds__(Threads)
     HcMixWideKernel(const float* __restrict__ x, const float* __restrict__ weight,
                     const float* __restrict__ gate, float* __restrict__ dst, std::int64_t width,
-                    std::int64_t hc, std::int64_t rows, float eps, float inv_hc, float bias) {
+                    std::int64_t hc, std::int64_t rows, float eps, float inv_hc, float bias,
+                    RmsNormOrder order) {
   __shared__ float shared[32];
   __shared__ float scales[kMaxStreams];
   const std::int64_t stride = width * hc;
@@ -222,7 +221,8 @@ __global__ void __launch_bounds__(Threads)
     for (std::int64_t first = 0; first < hc; first += kMaxStreams) {
       const int count = static_cast<int>(hc - first < kMaxStreams ? hc - first : kMaxStreams);
       for (int k = 0; k < count; ++k) {
-        const float scale = HcRowScaleWide<Threads>(xt + (first + k) * width, width, eps, shared);
+        const float scale =
+            HcRowScaleWide<Threads>(xt + (first + k) * width, width, eps, shared, order);
         if (threadIdx.x == 0) scales[k] = scale;
       }
       __syncthreads();
@@ -246,6 +246,14 @@ __global__ void __launch_bounds__(Threads)
 bool HcSmallSchedule(const ggml_tensor* x) {
   return x->ne[0] >= kNormThreads && x->ne[0] <= INT32_MAX - kNormThreads &&
          x->ne[1] <= kMaxStreams && x->ne[2] <= INT32_MAX;
+}
+
+// GGML's rms_norm order for the rows of x (rms_norm_order.cuh): its float4
+// variant needs x, and the multiplier the norm is fused with, 16-byte
+// aligned at every stride (ggml_cuda_is_aligned).
+RmsNormOrder NormOrder(const ggml_tensor* x, const ggml_tensor* weight) {
+  return RmsNormOrderOf(x->ne[0], detail::AlignedEverywhere(x, 16) &&
+                                      (weight == nullptr || detail::AlignedEverywhere(weight, 16)));
 }
 
 __device__ __forceinline__ float ExpertScale(const float* __restrict__ scales, std::int32_t id,
@@ -317,16 +325,17 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
                        acc.z + __fmul_rn(s.z, g), acc.w + __fmul_rn(s.w, g));
 }
 
-// gated_delta_net_cuda<128, false, false>'s recurrence, each column's
-// arithmetic as its SASS computes it (sm_121a, fast math): kv = k · S's
-// column by a multiply-add chain over each lane's rows, a warp sum,
-// delta = beta · (v - g · kv), S = g · S + k · delta, attn = q · S by the same
-// chain and sum, times the scale. Upstream gives each warp one column, so
-// 6,144 warps stream the whole sequence in several waves; here a warp keeps
-// kColumns columns in registers and reads each token's k and q once for
-// them, so one wave covers the heads. The state pointers are not
-// __restrict__: llmp.gdn.step passes the same state for both (each warp
-// reads its columns into registers before any is written, and writes only
+// gated_delta_net_cuda<128, false, false>'s recurrence at llama.cpp v0.9.0,
+// each column's arithmetic as its SASS computes it (sm_121a, fast math): a
+// warp holds kColumns columns, each in a segment of 32 / kColumns lanes
+// (lane_in_col), each lane the rows r · lanes + lane_in_col; kv = k · S's
+// column by a multiply-add chain over the lane's rows, a sum over the
+// segment's lanes (warp_reduce_sum<lanes>), delta = beta · (v - g · kv),
+// S = g · S + k · delta, attn = q · S by the same chain and sum, times the
+// scale. Upstream reads each token's k, q, v, g and beta when it needs
+// them; here they are loaded a token ahead. The state pointers are not
+// __restrict__: llmp.gdn.step passes the same state for both (each lane
+// reads its rows into registers before any is written, and writes only
 // its own).
 template <int kColumns, int kSk = 128>
 __global__ void __launch_bounds__(128)
@@ -339,34 +348,29 @@ __global__ void __launch_bounds__(128)
   // A programmatic dependent after it (the next product) may launch now and
   // fetch its weights; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
-  constexpr int kRows = kSk / 32;
+  constexpr int kLanes = 32 / kColumns;  // lanes_per_col
+  constexpr int kRows = kSk / kLanes;    // rows_per_lane
+  static_assert(32 % kColumns == 0 && kSk % kLanes == 0);
   const int lane = static_cast<int>(threadIdx.x);
+  const int lane_in_col = lane % kLanes;
   const int h = static_cast<int>(blockIdx.x);
-  const int col0 =
-      ((static_cast<int>(blockIdx.y) * blockDim.y) + static_cast<int>(threadIdx.y)) * kColumns;
+  const int col =
+      ((((static_cast<int>(blockIdx.y) * blockDim.y) + static_cast<int>(threadIdx.y)) * kColumns) +
+       (lane / kLanes));
+  const bool live = col < sv;
   const int hq = h % qk_heads;
-  float s[kColumns][kRows];
+  float s[kRows];
   const float* s0 = state_in + (static_cast<std::int64_t>(h) * kSk * sv);
 #pragma unroll
-  for (int c = 0; c < kColumns; ++c) {
-    if (col0 + c < sv) {
-#pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        s[c][r] = s0[(static_cast<std::int64_t>(col0 + c) * kSk) + (r * 32) + lane];
-      }
-    } else {
-#pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        s[c][r] = 0.0f;
-      }
-    }
+  for (int r = 0; r < kRows; ++r) {
+    s[r] = live ? s0[(static_cast<std::int64_t>(col) * kSk) + (r * kLanes) + lane_in_col] : 0.0f;
   }
   float* attn = dst + (static_cast<std::int64_t>(h) * sv);
   // Each token's inputs are loaded a token ahead, so that the loads' latency
   // overlaps the previous token's arithmetic.
   float kn[kRows];
   float qn[kRows];
-  float vn[kColumns];
+  float vn = 0.0f;
   float beta_n = 0.0f;
   float g_n = 0.0f;
   const auto load = [&](int t) {
@@ -378,13 +382,10 @@ __global__ void __launch_bounds__(128)
     g_n = g[gb];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-      kn[r] = kt[(r * 32) + lane];
-      qn[r] = qt[(r * 32) + lane];
+      kn[r] = kt[(r * kLanes) + lane_in_col];
+      qn[r] = qt[(r * kLanes) + lane_in_col];
     }
-#pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      vn[c] = (col0 + c < sv) ? vt[col0 + c] : 0.0f;
-    }
+    vn = live ? vt[col] : 0.0f;
   };
   if (tokens > 0) {
     load(0);
@@ -392,80 +393,52 @@ __global__ void __launch_bounds__(128)
   for (int t = 0; t < tokens; ++t) {
     float kr[kRows];
     float qr[kRows];
-    float vr[kColumns];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       kr[r] = kn[r];
       qr[r] = qn[r];
     }
-#pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      vr[c] = vn[c];
-    }
+    const float vr = vn;
     const float beta_t = beta_n;
     const float g_t = expf(g_n);
     if (t + 1 < tokens) {
       load(t + 1);
     }
-    float at[kColumns];
-    float kv[kColumns];
+    float kv = fmaf(kr[0], s[0], 0.0f);
 #pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      kv[c] = fmaf(kr[0], s[c][0], 0.0f);
-#pragma unroll
-      for (int r = 1; r < kRows; ++r) {
-        kv[c] = fmaf(kr[r], s[c][r], kv[c]);
-      }
+    for (int r = 1; r < kRows; ++r) {
+      kv = fmaf(kr[r], s[r], kv);
     }
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
+    for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+      kv = __fadd_rn(kv, __shfl_xor_sync(0xffffffffu, kv, offset, kLanes));
+    }
+    const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv, vr));
 #pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        kv[c] = __fadd_rn(kv[c], __shfl_xor_sync(0xffffffffu, kv[c], offset, 32));
-      }
+    for (int r = 0; r < kRows; ++r) {
+      s[r] = fmaf(g_t, s[r], __fmul_rn(kr[r], delta));
+    }
+    float at = fmaf(qr[0], s[0], 0.0f);
+#pragma unroll
+    for (int r = 1; r < kRows; ++r) {
+      at = fmaf(qr[r], s[r], at);
     }
 #pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv[c], vr[c]));
-#pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
-      }
-      at[c] = fmaf(qr[0], s[c][0], 0.0f);
-#pragma unroll
-      for (int r = 1; r < kRows; ++r) {
-        at[c] = fmaf(qr[r], s[c][r], at[c]);
-      }
+    for (int offset = kLanes / 2; offset > 0; offset >>= 1) {
+      at = __fadd_rn(at, __shfl_xor_sync(0xffffffffu, at, offset, kLanes));
     }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-#pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        at[c] = __fadd_rn(at[c], __shfl_xor_sync(0xffffffffu, at[c], offset, 32));
-      }
-    }
-    if (lane == 0) {
-#pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        if (col0 + c < sv) {
-          attn[col0 + c] = __fmul_rn(at[c], scale);
-        }
-      }
+    if (lane_in_col == 0 && live) {
+      attn[col] = __fmul_rn(at, scale);
     }
     attn += static_cast<std::int64_t>(sv) * heads;
   }
-  if (state_out == nullptr) {
+  if (state_out == nullptr || !live) {
     return;  // a verify's step: its state is the commit's to write
   }
   float* s1 = state_out + (static_cast<std::int64_t>(h) * kSk * sv);
 #pragma unroll
-  for (int c = 0; c < kColumns; ++c) {
-    if (col0 + c < sv) {
-#pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        s1[(static_cast<std::int64_t>(col0 + c) * kSk) + (r * 32) + lane] = s[c][r];
-      }
-    }
+  for (int r = 0; r < kRows; ++r) {
+    s1[(static_cast<std::int64_t>(col) * kSk) + (r * kLanes) + lane_in_col] = s[r];
   }
 }
 
@@ -815,20 +788,26 @@ __global__ void __launch_bounds__(512, 2)
   }
 }
 
-// rms_norm_f32<256>'s scale of a 128-value row held one value a thread by
-// the 128 threads of a block: its four warps' sums, then the sum over the
-// eight warps GGML's 256-thread block has (the last four hold zeros).
+// rms_norm_f32's scale of a 128-value row held one value a thread by the
+// 128 threads of a block, in its float4 order (rms_norm_order.cuh): a block
+// of 32 threads, thread t summing values 4t to 4t + 3, then one warp sum.
+// The row is a fresh, aligned intermediate in GGML's graph.
 __device__ float RowScale128(float v, float eps, float* shared) {
   const int tid = static_cast<int>(threadIdx.x);
-  float tmp = WarpSum(fmaf(v, v, 0.0f));
-  if (tid % 32 == 0) {
-    shared[tid / 32] = tmp;
+  shared[tid] = v;
+  __syncthreads();
+  if (tid < 32) {
+    const float4 q = reinterpret_cast<const float4*>(shared)[tid];
+    // The warp's shuffles order every lane's read before lane 0's write.
+    const float tmp = WarpSum(RmsNormAdd4(0.0f, q));
+    if (tid == 0) {
+      shared[0] = tmp;
+    }
   }
   __syncthreads();
-  const int lane = tid % 32;
-  tmp = WarpSum(lane < 4 ? shared[lane] : 0.0f);
-  __syncthreads();
-  return rsqrtf(fmaf(tmp, 1.0f / 128.0f, eps));
+  const float tmp = shared[0];
+  __syncthreads();  // no thread reuses shared before every thread has read it
+  return RmsNormScale(tmp, 128, eps, RmsNormOrderOf(128, true));
 }
 
 // One head of one token a block, a channel a thread: the 4-tap causal
@@ -843,7 +822,7 @@ __global__ void __launch_bounds__(128)
     GdnConvKernel(const T* __restrict__ x, const float* __restrict__ history,
                   const float* __restrict__ weight, float* __restrict__ out, int channels,
                   int qk_channels, float eps, float scale, float bias) {
-  __shared__ float shared[4];
+  __shared__ __align__(16) float shared[128];
   const int c = (static_cast<int>(blockIdx.x) * 128) + static_cast<int>(threadIdx.x);
   const int t = static_cast<int>(blockIdx.y);
   float in[4];
@@ -868,14 +847,16 @@ __global__ void __launch_bounds__(128)
   out[(static_cast<std::int64_t>(t) * channels) + c] = y;
 }
 
-// One 128-value head a warp: rms_norm_f32<256>'s scale (each warp-sized
-// quarter summed as one of its warps would, then the eight warps' sums),
-// times the weight, times the selected sigmoid(z) or SiLU(z).
+// One 128-value head a warp: rms_norm_f32's scale in its float4 order
+// (rms_norm_order.cuh: a block of 32, lane t summing values 4t to 4t + 3,
+// then one warp sum; `vec` false: its 256-thread scalar order, each
+// warp-sized quarter summed as one of its warps would, then the eight warps'
+// sums), times the weight, times the selected sigmoid(z) or SiLU(z).
 template <typename T, typename Z>
 __global__ void __launch_bounds__(256)
     GdnNormGateKernel(const float* __restrict__ o, const float* __restrict__ weight,
-                      const Z* __restrict__ z, T* __restrict__ out, int rows, float eps,
-                      bool silu) {
+                      const Z* __restrict__ z, T* __restrict__ out, int rows, float eps, bool silu,
+                      bool vec) {
   ggml_cuda_pdl_lc();  // the output product after it fetches its weights meanwhile
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int row = (static_cast<int>(blockIdx.x) * 8) + (static_cast<int>(threadIdx.x) / 32);
@@ -885,19 +866,29 @@ __global__ void __launch_bounds__(256)
   const float* x = o + (static_cast<std::int64_t>(row) * 128);
   const Z* g = z + (static_cast<std::int64_t>(row) * 128);
   float v[4];
-  float quarter[4];
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     v[k] = x[(32 * k) + lane];
-    quarter[k] = WarpSum(fmaf(v[k], v[k], 0.0f));
   }
-  const float mine = lane == 0   ? quarter[0]
-                     : lane == 1 ? quarter[1]
-                     : lane == 2 ? quarter[2]
-                     : lane == 3 ? quarter[3]
-                                 : 0.0f;
-  const float tmp = WarpSum(mine);
-  const float s = rsqrtf(fmaf(tmp, 1.0f / 128.0f, eps));
+  float tmp = 0.0f;
+  if (vec) {
+    tmp = WarpSum(RmsNormAdd4(0.0f, reinterpret_cast<const float4*>(x)[lane]));
+  } else {
+    float quarter[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      quarter[k] = WarpSum(fmaf(v[k], v[k], 0.0f));
+    }
+    const float mine = lane == 0   ? quarter[0]
+                       : lane == 1 ? quarter[1]
+                       : lane == 2 ? quarter[2]
+                       : lane == 3 ? quarter[3]
+                                   : 0.0f;
+    tmp = WarpSum(mine);
+  }
+  // The float4 order's scale (mul, then add), or the 256-thread scalar one's.
+  const float s =
+      RmsNormScale(tmp, 128, eps, vec ? RmsNormOrderOf(128, true) : RmsNormOrder{256, 1, false});
   T* dst = out + (static_cast<std::int64_t>(row) * 128);
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
@@ -1390,7 +1381,10 @@ __global__ void __launch_bounds__(256)
       __syncthreads();
       values = streams + row * width;
     }
-    const float scale = HcRowScaleWide<256>(values, width, eps, shared);
+    // Its own 256-thread scalar order at any width (a fast plan's kernel,
+    // not GGML's arithmetic).
+    const float scale =
+        HcRowScaleWide<256>(values, width, eps, shared, RmsNormOrder{256, 1, false});
     if (inverse && threadIdx.x == 0) inverse[row] = scale;
     for (std::int64_t c = threadIdx.x; c < width; c += blockDim.x)
       normed[row * width + c] = Store<nv_bfloat16>(scale * values[c] * norm[stream * width + c]);
@@ -1764,8 +1758,9 @@ __global__ void __launch_bounds__(kRouterWarps * 32)
 }
 
 // Each intermediate rounds as its own GGML F32 node. This file has
-// GGML's fast-math flags; expf/logf and the 20.0 threshold are unary.cu's
-// expressions, including their FTZ behavior. No recurrence or state write.
+// GGML's fast-math flags; expf/log1pf and the 20.0 threshold are unary.cu's
+// op_softplus (log1pf since llama.cpp v0.9.0, 74bca3950), including their FTZ
+// behavior. No recurrence or state write.
 __global__ void GdnGatesKernel(const float* __restrict__ alpha, const float* __restrict__ beta,
                                const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
                                float* __restrict__ dst, std::uint64_t heads, std::uint64_t n) {
@@ -1775,7 +1770,7 @@ __global__ void GdnGatesKernel(const float* __restrict__ alpha, const float* __r
     // The first row needs no division, including every single-row invocation.
     const auto h = i < heads ? i : i % heads;
     const float x = __fadd_rn(alpha[i], dt_bias[h]);
-    const float sp = x > 20.0f ? x : logf(1.0f + expf(x));
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
     dst[i] = __fmul_rn(sp, ssm_a[h]);
     dst[n + i] = Sigmoid(beta[i]);
   }
@@ -1821,9 +1816,10 @@ std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor*
         const auto stream_rows = x->ne[1] * x->ne[2];
         HcNormWideKernel<T, Threads>
             <<<static_cast<unsigned>(std::min<std::int64_t>(stream_rows, 65535)), Threads, 0,
-               context.stream()>>>(
-                static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
-                static_cast<T*>(node->data), x->ne[0], x->ne[1], stream_rows, LlmpOpEps(node));
+               context.stream()>>>(static_cast<const float*>(x->data),
+                                   static_cast<const float*>(node->src[1]->data),
+                                   static_cast<T*>(node->data), x->ne[0], x->ne[1], stream_rows,
+                                   LlmpOpEps(node), NormOrder(x, node->src[1]));
       };
       if (node->type == GGML_TYPE_BF16) {
         if (x->ne[0] < kNormThreads)
@@ -1844,12 +1840,13 @@ std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor*
     const auto* xs = static_cast<const float*>(x->data);
     const auto* w = static_cast<const float*>(node->src[1]->data);
     const float eps = LlmpOpEps(node);
+    const RmsNormOrder order = NormOrder(x, node->src[1]);
     if (node->type == GGML_TYPE_BF16) {
       HcNormKernel<nv_bfloat16><<<grid, kNormThreads, 0, context.stream()>>>(
-          xs, w, static_cast<nv_bfloat16*>(node->data), width, hc, eps);
+          xs, w, static_cast<nv_bfloat16*>(node->data), width, hc, eps, order);
     } else {
       HcNormKernel<float><<<grid, kNormThreads, 0, context.stream()>>>(
-          xs, w, static_cast<float*>(node->data), width, hc, eps);
+          xs, w, static_cast<float*>(node->data), width, hc, eps, order);
     }
   });
 }
@@ -1867,7 +1864,7 @@ std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* 
             static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
             static_cast<const float*>(node->src[2]->data), static_cast<float*>(node->data),
             x->ne[0], x->ne[1], x->ne[2], LlmpOpEps(node), 1.0f / static_cast<float>(x->ne[1]),
-            0.0f);
+            0.0f, NormOrder(x, node->src[1]));
       };
       if (x->ne[0] < kNormThreads)
         go.template operator()<256>();
@@ -1879,7 +1876,8 @@ std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* 
     HcMixKernel<<<static_cast<unsigned>(x->ne[2]), kNormThreads, 0, context.stream()>>>(
         static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const float*>(node->src[2]->data), static_cast<float*>(node->data),
-        static_cast<int>(x->ne[0]), hc, LlmpOpEps(node), 1.0f / static_cast<float>(hc), 0.0f);
+        static_cast<int>(x->ne[0]), hc, LlmpOpEps(node), 1.0f / static_cast<float>(hc), 0.0f,
+        NormOrder(x, node->src[1]));
   });
 }
 
@@ -2188,6 +2186,9 @@ std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_te
     const float eps = LlmpOpEps(node);
     const bool silu = LlmpOpInt(node, 1) == 1;
     const unsigned blocks = static_cast<unsigned>((rows + 7) / 8);
+    // GGML's float4 order (RmsNormOrderOf(128, aligned): a block of 32)
+    // unless the head rows or the weight are not 16-byte aligned.
+    const bool vec = NormOrder(o, node->src[1]).vec;
     cudaStream_t stream = context.stream();
     const auto launch_with = [&](const auto* z) {
       if (node->type == GGML_TYPE_I8) {
@@ -2201,10 +2202,10 @@ std::expected<void, KernelFailure> RunGdnNormGate(LaunchContext& launch, ggml_te
                                                            static_cast<int>(o->ne[1]), eps, silu);
       } else if (node->type == GGML_TYPE_BF16) {
         GdnNormGateKernel<<<blocks, 256, 0, stream>>>(
-            x, w, z, static_cast<nv_bfloat16*>(node->data), rows, eps, silu);
+            x, w, z, static_cast<nv_bfloat16*>(node->data), rows, eps, silu, vec);
       } else {
         GdnNormGateKernel<<<blocks, 256, 0, stream>>>(x, w, z, static_cast<float*>(node->data),
-                                                      rows, eps, silu);
+                                                      rows, eps, silu, vec);
       }
     };
     if (node->src[2]->type == GGML_TYPE_BF16) {

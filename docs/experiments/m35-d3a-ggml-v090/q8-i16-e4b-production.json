@@ -1,0 +1,331 @@
+{
+  "status": "PASS ordinary admitted E4B verify/decode equivalence at k4 and k8; no diagnostic numerical overrides.",
+  "jobs": {
+    "fixture_build": 579,
+    "logging_host": 581,
+    "quality": 582,
+    "analysis": 584
+  },
+  "lasting_fixture_sha256": "1f5f8e84e1b63e514c549aac9a2a2b68fd1edd83619dc5f7e69fe1491a0cf4f2",
+  "fixture_contract": "Real mapping DefaultPolicy plus AdmittedNumerics from actual artifact origins/current spec and existing paid backend construction owner. No synthetic facts, candidate switch, or bound change.",
+  "results": {
+    "4": {
+      "result": {
+        "rc": 0,
+        "seconds": 88.68120980262756,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/i16-final-e4b/verify_equivalence_gpu_test-diagnostic",
+          "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk4"
+        ],
+        "ELF_sha256": "f287002e63f183550206739b76f58d8b8dda3ef6809f145f1b730ff004431373",
+        "runtime_ELF_sha256": "734979e285c3d55d6d3a3ff26badcd5934da13a87329581aca64f55869907435",
+        "checkpoint_sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+        "checkpoint_authentication": "prior531 hash plus stable path/size/mtime from finalprereg; no redundant8GB hash",
+        "checkpoint_stability": {
+          "size": 8192953472,
+          "mtime_ns": 1794026924916715705
+        },
+        "reference_inputs_unchanged": true,
+        "log_sha256": "a91e15c98c2a64b6fb1b0cbcf5f5340ed76b40a71b40ca0cee4dd84bbaf7271d",
+        "recording_unset": true,
+        "all_diagnostic_vars_unset": true,
+        "libraries": {
+          "/home/pmeenan/scratch/m35-d3a/i16-final-e4b/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+          "/home/pmeenan/scratch/m35-d3a/i16-final-e4b/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+        }
+      },
+      "completed_count": 2560,
+      "installed_plans": 16,
+      "representative_plans": {
+        "4": {
+          "installed": {
+            "kind": "installed_plan",
+            "id": 2,
+            "stage": 0,
+            "phase": 2,
+            "rows": 4,
+            "segments": 1,
+            "host_bytes": 8159104
+          },
+          "patterns": {
+            "rms_norm_mul": 86,
+            "interleaved_norm_rope": 66,
+            "rms_norm_mul_add": 126,
+            "block32_i16_product": 259,
+            "shared_i16_inputs": 66
+          },
+          "I16_rows": {
+            "4": 415
+          },
+          "numerical_status": {
+            "MEASURED_SAME_QUALITY": 415
+          },
+          "observed_status": {
+            "BOUND_WEIGHT_REF": 415
+          },
+          "physical_nodes": 2833,
+          "physical": {
+            "kind": "physical_plan",
+            "operand_schema": 1,
+            "descriptor_count": 2833,
+            "graph_steps": 1052,
+            "routed_groups": 0,
+            "physical_roots": 1034,
+            "logical_activation_bytes": 8388608,
+            "physical_activation_bytes": 8388608,
+            "omitted_logical_bytes": 0,
+            "omitted_roots": 0,
+            "pool_bytes": 92160,
+            "lanes": 0,
+            "lane_scratch_bytes": 0,
+            "launches": 1649,
+            "routed_pinned_bytes": 0
+          },
+          "complete_physical": true,
+          "implementations": {
+            "llmp.decode.prepare_i16.q8_0.ggml_blocks": 66,
+            "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 156,
+            "llmp.decode.vector_i16.q8_0.ggml_blocks": 103
+          }
+        },
+        "1": {
+          "installed": {
+            "kind": "installed_plan",
+            "id": 5,
+            "stage": 0,
+            "phase": 1,
+            "rows": 1,
+            "segments": 1,
+            "host_bytes": 7425280
+          },
+          "patterns": {
+            "rms_norm_mul": 86,
+            "interleaved_norm_rope": 66,
+            "rms_norm_mul_add": 126,
+            "mul_mat_glu": 42,
+            "block32_i16_product": 175,
+            "shared_i16_inputs": 24
+          },
+          "I16_rows": {
+            "1": 247
+          },
+          "numerical_status": {
+            "MEASURED_SAME_QUALITY": 247
+          },
+          "observed_status": {
+            "BOUND_WEIGHT_REF": 247
+          },
+          "physical_nodes": 2791,
+          "physical": {
+            "kind": "physical_plan",
+            "operand_schema": 1,
+            "descriptor_count": 2791,
+            "graph_steps": 926,
+            "routed_groups": 0,
+            "physical_roots": 908,
+            "logical_activation_bytes": 2208768,
+            "physical_activation_bytes": 2208768,
+            "omitted_logical_bytes": 0,
+            "omitted_roots": 0,
+            "pool_bytes": 23040,
+            "lanes": 0,
+            "lane_scratch_bytes": 0,
+            "launches": 1607,
+            "routed_pinned_bytes": 0
+          },
+          "complete_physical": true,
+          "implementations": {
+            "llmp.decode.prepare_i16.q8_0.ggml_blocks": 24,
+            "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 72,
+            "llmp.decode.vector_i16.q8_0.ggml_blocks": 103
+          }
+        }
+      },
+      "quality": {
+        "across_window_and_ring": {
+          "rows": 1024,
+          "mean_KL": 0.00025668,
+          "max_KL": 0.018631,
+          "argmax_differences": 8,
+          "hard": 0
+        },
+        "below_window": {
+          "rows": 1024,
+          "mean_KL": 0.00029705,
+          "max_KL": 0.021109,
+          "argmax_differences": 7,
+          "hard": 0
+        }
+      },
+      "original_bounds_passed": true,
+      "retirement_limitation": "Original fixture completed successfully and markers retained; fixture does not print finalcatalog occupancy/explicit retirement byte counters; do not invent."
+    },
+    "8": {
+      "result": {
+        "rc": 0,
+        "seconds": 85.98431372642517,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/i16-final-e4b/verify_equivalence_gpu_test-diagnostic",
+          "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk8"
+        ],
+        "ELF_sha256": "f287002e63f183550206739b76f58d8b8dda3ef6809f145f1b730ff004431373",
+        "runtime_ELF_sha256": "734979e285c3d55d6d3a3ff26badcd5934da13a87329581aca64f55869907435",
+        "checkpoint_sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+        "checkpoint_authentication": "prior531 hash plus stable path/size/mtime from finalprereg; no redundant8GB hash",
+        "checkpoint_stability": {
+          "size": 8192953472,
+          "mtime_ns": 1794026924916715705
+        },
+        "reference_inputs_unchanged": true,
+        "log_sha256": "73512197f7bfbf05bf561bb6de38a8beadd2fa0636cfb8bfbcc18f9eba5ede7a",
+        "recording_unset": true,
+        "all_diagnostic_vars_unset": true,
+        "libraries": {
+          "/home/pmeenan/scratch/m35-d3a/i16-final-e4b/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+          "/home/pmeenan/scratch/m35-d3a/i16-final-e4b/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+        }
+      },
+      "completed_count": 2304,
+      "installed_plans": 16,
+      "representative_plans": {
+        "8": {
+          "installed": {
+            "kind": "installed_plan",
+            "id": 2,
+            "stage": 0,
+            "phase": 2,
+            "rows": 8,
+            "segments": 1,
+            "host_bytes": 8158432
+          },
+          "patterns": {
+            "rms_norm_mul": 86,
+            "interleaved_norm_rope": 66,
+            "rms_norm_mul_add": 126,
+            "block32_i16_product": 259,
+            "shared_i16_inputs": 66
+          },
+          "I16_rows": {
+            "8": 415
+          },
+          "numerical_status": {
+            "MEASURED_SAME_QUALITY": 415
+          },
+          "observed_status": {
+            "BOUND_WEIGHT_REF": 415
+          },
+          "physical_nodes": 2833,
+          "physical": {
+            "kind": "physical_plan",
+            "operand_schema": 1,
+            "descriptor_count": 2833,
+            "graph_steps": 1052,
+            "routed_groups": 0,
+            "physical_roots": 1034,
+            "logical_activation_bytes": 16777216,
+            "physical_activation_bytes": 16777216,
+            "omitted_logical_bytes": 0,
+            "omitted_roots": 0,
+            "pool_bytes": 184320,
+            "lanes": 0,
+            "lane_scratch_bytes": 0,
+            "launches": 1649,
+            "routed_pinned_bytes": 0
+          },
+          "complete_physical": true,
+          "implementations": {
+            "llmp.decode.prepare_i16.q8_0.ggml_blocks": 66,
+            "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 156,
+            "llmp.decode.vector_i16.q8_0.ggml_blocks": 103
+          }
+        },
+        "1": {
+          "installed": {
+            "kind": "installed_plan",
+            "id": 5,
+            "stage": 0,
+            "phase": 1,
+            "rows": 1,
+            "segments": 1,
+            "host_bytes": 7425280
+          },
+          "patterns": {
+            "rms_norm_mul": 86,
+            "interleaved_norm_rope": 66,
+            "rms_norm_mul_add": 126,
+            "mul_mat_glu": 42,
+            "block32_i16_product": 175,
+            "shared_i16_inputs": 24
+          },
+          "I16_rows": {
+            "1": 247
+          },
+          "numerical_status": {
+            "MEASURED_SAME_QUALITY": 247
+          },
+          "observed_status": {
+            "BOUND_WEIGHT_REF": 247
+          },
+          "physical_nodes": 2791,
+          "physical": {
+            "kind": "physical_plan",
+            "operand_schema": 1,
+            "descriptor_count": 2791,
+            "graph_steps": 926,
+            "routed_groups": 0,
+            "physical_roots": 908,
+            "logical_activation_bytes": 2208768,
+            "physical_activation_bytes": 2208768,
+            "omitted_logical_bytes": 0,
+            "omitted_roots": 0,
+            "pool_bytes": 23040,
+            "lanes": 0,
+            "lane_scratch_bytes": 0,
+            "launches": 1607,
+            "routed_pinned_bytes": 0
+          },
+          "complete_physical": true,
+          "implementations": {
+            "llmp.decode.prepare_i16.q8_0.ggml_blocks": 24,
+            "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 72,
+            "llmp.decode.vector_i16.q8_0.ggml_blocks": 103
+          }
+        }
+      },
+      "quality": {
+        "across_window_and_ring": {
+          "rows": 1024,
+          "mean_KL": 0.00025668,
+          "max_KL": 0.018631,
+          "argmax_differences": 8,
+          "hard": 0
+        },
+        "below_window": {
+          "rows": 1024,
+          "mean_KL": 0.00029705,
+          "max_KL": 0.021109,
+          "argmax_differences": 7,
+          "hard": 0
+        }
+      },
+      "original_bounds_passed": true,
+      "retirement_limitation": "Original fixture completed successfully and markers retained; fixture does not print finalcatalog occupancy/explicit retirement byte counters; do not invent."
+    }
+  },
+  "root_review": {
+    "actual_quality": "Both complete nondebug logs inspected; original bound hash052d6439 and importf273449c unchanged. Equal rounded printed statistics do not imply bit identity.",
+    "actual_plans": "Independently parsed all four representative complete row1/4/8 plans and matched completed markers. Every I16 recipient names measured evidence6d9, observed actual component/role/stage and current model semantic; no UNQUALIFIED recipients.",
+    "head_component_role": [
+      171,
+      0
+    ],
+    "source": "8f99340eb72cf5aecaf3c6481365851e94643274fdd8a2a03ca0b9f2b3ba899f",
+    "semantic": "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
+    "raw_plan_sha256": {
+      "k8-rows8-review-plan.jsonl": "a1cb80dc9d512c35a45421859d177103482f6a6b0133d3e5fbc6110ee781d3b7",
+      "k8-rows1-review-plan.jsonl": "cb1cfa97fb563b2d46a260f1a89055e7c58408ee336c8a7146955b4853fdca49",
+      "k4-rows4-review-plan.jsonl": "844bdf688fea98467ed8a0c29c8e1c6c5f995e561ba58d63e440f5a96e381c8f",
+      "k4-rows1-review-plan.jsonl": "7f755c269c82eae16de14b64ed1580a0849bb18c7b0995fd2845eb777c78b3ab"
+    }
+  }
+}

@@ -10,7 +10,16 @@
 namespace llmp::kernels::decode {
 namespace {
 
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
+constexpr DecoderKernels kQ8_0 = [] {
+  auto kernels = KernelsOf<Q8_0Blocks>();
+  kernels.by_template[static_cast<int>(Template::kVector)] =
+      &LaunchVector<Q8_0Blocks, Q8VectorPdlSchedule>;
+  return kernels;
+}();
+#else
 constexpr DecoderKernels kQ8_0 = KernelsOf<Q8_0Blocks>();
+#endif
 constexpr DecoderKernels kQ8_1 = KernelsOf<Q8_1Blocks>();
 constexpr DecoderKernels kQ8_K = KernelsOf<Q8_KBlocks>();
 

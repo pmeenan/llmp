@@ -3,6 +3,7 @@
 
 // Bounded pinned original versus registered Gemma local attention.
 // llmp_gemma_attention_bench [heads16|32] [rows1|2|4|8|16|33|1025] [segments1|2|4]
+// [dimension256|512]
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -31,24 +32,25 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context&, ggml_tensor*)
 namespace kg = llmp::kernels::ggml;
 int main(int argc, char** argv) {
   const bool common = argc == 2 && std::strcmp(argv[1], "common192") == 0;
-  int heads = 16, rows = common ? 128 : 1, segments = 1;
-  if (argc == 3 || argc == 4) {
+  int heads = 16, rows = common ? 128 : 1, segments = 1, dimension = 256;
+  if (argc == 3 || argc == 4 || argc == 5) {
     const auto parse = [](const char* s, int& value) {
       const char* end = s + std::strlen(s);
       const auto result = std::from_chars(s, end, value);
       return result.ec == std::errc{} && result.ptr == end;
     };
-    if (!parse(argv[1], heads) || !parse(argv[2], rows) || (argc == 4 && !parse(argv[3], segments)))
+    if (!parse(argv[1], heads) || !parse(argv[2], rows) ||
+        (argc >= 4 && !parse(argv[3], segments)) || (argc == 5 && !parse(argv[4], dimension)))
       return 1;
   } else if (argc != 1 && !common)
     return 1;
-  if (!common && ((heads != 16 && heads != 32) ||
+  if (!common && ((dimension != 256 && dimension != 512) || (heads != 16 && heads != 32) ||
                   (rows != 1 && rows != 2 && rows != 4 && rows != 8 && rows != 16 && rows != 33 &&
                    rows != 1025) ||
                   (segments != 1 && segments != 2 && segments != 4)))
     return 1;
-  const int d = common ? 192 : 256, cells = common ? 2048 : 1280;
-  const int kv_heads = heads / (common ? 8 : 2);
+  const int d = common ? 192 : dimension, cells = common ? 2048 : 1280;
+  const int kv_heads = heads / (common || dimension == 512 ? 8 : 2);
   constexpr int launches = 128;
   auto opened = llmp::providers::cuda::OpenDeviceExecution(0);
   if (!opened) return 1;
@@ -117,7 +119,7 @@ int main(int argc, char** argv) {
     nodes.push_back(node);
   }
   auto* node = nodes.front();
-  const bool vector = !common && kg::FlashAttnVec256Selected(launch, node);
+  const bool vector = !common && d == 256 && kg::FlashAttnVec256Selected(launch, node);
   std::uint64_t scratch = 0;
   int columns = 1;
   if (common) {
@@ -137,15 +139,26 @@ int main(int argc, char** argv) {
     auto plan = kg::PlanFlashAttnVec256(launch, node);
     if (!plan) return 1;
     scratch = plan->scratch;
+  } else if (d == 512) {
+    auto plan = kg::PlanFlashAttnMma(launch, node);
+    if (!plan) return 1;
+    scratch = plan->scratch;
+    columns = plan->columns;
+    const auto resource = kg::detail::FlashAttnMmaShape512(columns, false, 0);
+    if (!resource) return 1;
+    std::println(
+        "D512 tile{} threads{} registers{} dynamic_shared{} static_shared{} blocks_per_sm{}",
+        columns, resource->threads, resource->registers, resource->dynamic_shared_bytes,
+        resource->static_shared_bytes, resource->blocks_per_sm);
   } else {
     auto plan = kg::PlanFlashAttnMmaGqa2(launch, node);
     if (!plan) return 1;
     scratch = plan->scratch;
     columns = plan->columns;
   }
-  // Actual pinned overall selector chooses vector only at one row and one
-  // sequence on GB10; all other local cases choose group2 MMA.
-  if (!common && vector != (rows == 1)) return 1;
+  // D256's pinned overall selector chooses vector only at one row and one
+  // sequence on GB10; all other D256 local cases choose group2 MMA.
+  if (!common && d == 256 && vector != (rows == 1)) return 1;
   const auto original = [&](kg::LaunchContext& l) {
     for (auto* segment : nodes) {
       auto result = l.Run(llmp::base::Bytes(scratch), [=](ggml_backend_cuda_context& c) {
@@ -153,6 +166,8 @@ int main(int argc, char** argv) {
           ggml_cuda_flash_attn_ext_vec_case<192, GGML_TYPE_F16, GGML_TYPE_F16>(c, segment);
         else if (vector)
           ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_F16, GGML_TYPE_F16>(c, segment);
+        else if (d == 512)
+          kg::detail::FlashAttnMmaCase512(columns)(c, segment);
         else
           kg::detail::FlashAttnMmaCaseGqa2(columns)(c, segment);
       });
@@ -162,9 +177,10 @@ int main(int argc, char** argv) {
   };
   const auto selected = [&](kg::LaunchContext& l) {
     for (auto* segment : nodes) {
-      auto result = common   ? kg::FlashAttnMmaCommon(l, segment)
-                    : vector ? kg::FlashAttnVec256(l, segment)
-                             : kg::FlashAttnMmaGqa2(l, segment);
+      auto result = common     ? kg::FlashAttnMmaCommon(l, segment)
+                    : d == 512 ? kg::FlashAttnMma(l, segment)
+                    : vector   ? kg::FlashAttnVec256(l, segment)
+                               : kg::FlashAttnMmaGqa2(l, segment);
       if (!result) return result;
     }
     return std::expected<void, kg::KernelFailure>{};
@@ -214,9 +230,10 @@ int main(int argc, char** argv) {
       "graph_nodes{}/{} "
       "{}",
       d, heads, kv_heads, rows, segments, cells,
-      common   ? "common_mma"
-      : vector ? "vector"
-               : "group2",
+      common     ? "common_mma"
+      : vector   ? "vector"
+      : d == 512 ? "group8"
+                 : "group2",
       columns, scratch, peak, a->nodes(), b->nodes(), common ? "relative_RMS<=0.003" : "exact");
   const auto submission = execution->Submission(stream_id);
   if (!submission) return 1;

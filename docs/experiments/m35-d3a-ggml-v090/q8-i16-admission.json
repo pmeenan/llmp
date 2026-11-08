@@ -1,0 +1,74 @@
+{
+  "status": "Production numerical admission implemented and focused checks passed; final production model and speed gates pending.",
+  "admission": {
+    "patch_sha256": "6091ae9e752c19759dc9b02d809e2b789a3b54cae58b4623c01261502196a657",
+    "full_source_manifest_sha256": "dc1aff617de2bfe66396843e03434577f4c9b9b0ff54bd87c71dae1788690ca7",
+    "runtime_sha256": "734979e285c3d55d6d3a3ff26badcd5934da13a87329581aca64f55869907435",
+    "evidence_report": "docs/experiments/m35-d3a-ggml-v090/q8-i16-quality-evidence.json",
+    "evidence_report_sha256": "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5",
+    "unique_passing_checks": {
+      "component_admission": 98,
+      "decode_selected_rows": 22,
+      "components_sites_and_tied_leaf": 4,
+      "GDN_sigmoid_SiLU": 1
+    },
+    "new_behavior": "Real AdmittedNumerics projection selects sealed I16 under ordinary policy for head rows1,2,3,4,8; rows5,16 remain precise fallback. Separate actual multi-role attention group shares one paid preparation and preserves source/semantic/role authority. Wrongrole/component/stage/K/N/encoding refuse I16 with runnable fallback.",
+    "existing_refusal_and_compatibility_controls": [
+      "ComponentAdmissionTest.NumericalProjectionAuthenticatesAndRetainsPaidStorage: wrong semantic, invalid source format, unpaid/underpaid storage",
+      "ComponentAdmissionTest.NumericalContractsIgnoreContainerOrigin: authenticated projection and source/container provenance invariance",
+      "ComponentAdmissionGgufTest.RoutedQ8StillProjectsItsQualifiedRows: retained oldQ8 change/MatMulId, separate evidence",
+      "Existing I16NumericalProofRejectsWrongChangeRoleShapeAndStage and existing full admitted source/semantic tests in98suite remain unchanged"
+    ],
+    "history": [
+      "569 stopped on test-only unsigned component offset narrowing; explicit uint16 fixed",
+      "572 new shared-fixture assumed first projected head grant had siblings; head row-selection checks passed; fixture now retains head and separately finds real multi-role group",
+      "573 intermediate test-only build not dynamically exercised;574/575 final corrected fixture passes"
+    ],
+    "production_precision_code": "CUDA, layout, arithmetic, planner strict source/semantic/role/stage/K/N matching and routed grants unchanged from d5e60a46. Added only semantic sites and exact evidence record."
+  },
+  "spark_jobs": {
+    "build": [
+      571,
+      574
+    ],
+    "checks": [
+      572,
+      575
+    ],
+    "passed": 125,
+    "skipped": 0,
+    "review": "Root reviewed the complete admission delta and actual 98-test and corrected fixture logs. Exact 12 files integrated after native source hold released."
+  },
+  "native_before_admission": {
+    "runtime": "f211a6631e5626ba51655ce5a9693799abac4f17b4dfd957340ce24278829fc0",
+    "source_lock": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+    "build_rc": 0,
+    "passed": 166,
+    "driver": "NVIDIA GeForce RTX 3080 Ti, 595.99.02, 8.6\n",
+    "full_decoder_gpu_tests": 30,
+    "expected_skips": [
+      "GgmlPdlOrderTest.Q8VectorWaitsForProducedInputsAndWeightsInGraphsAndStreams",
+      "GgmlPdlOrderTest.I16EarlyPrepareWaitsForProducedInputsAndWeights"
+    ],
+    "skip_reason": "PDL requires sm90+; real sm86 ordinary-launch decoder tests passed. Positive PDL proof is from the Spark jobs, not these skips.",
+    "receipt_sha256": "750b9d26ac5977e3a7c812ccf1190a7a30b244f309f935159394cf00c719ff73",
+    "setup_failure": "Initial testdiscovery assumed directCPU CTestcommands; CMake4.4 uses LaunchTest wrapper. No testexecutedbefore repair; preserved tests-setup-failed.log/py.",
+    "manifest_note": "Two new joined experiment JSON/sidecar documentation files appeared during checks; fullmanifestdifference retained. No source/build/toolchain/test/golden inputs changed. Finalizer assertion preserved as documentation-only manifest event; no rerun warranted."
+  },
+  "limits": [
+    "Diagnostic independent-reference evidence supports the sealed numerical contract; final default-admission model checks and formal matched speed gates remain separate.",
+    "No golden, quality bound, CUDA arithmetic, or strict source/semantic matching changes in the admission delta."
+  ],
+  "native_admission": {
+    "build_rc": 0,
+    "build_seconds": 148.3368074069731,
+    "runtime_sha256": "ffb735daceb205e8c0b60549533820766e3cbc37065760474891bbd8e8275841",
+    "source_manifest_sha256": "525bdc91420e925e04423a2d1ef72f5a11a5cc2c101ebf158f39abfcc2806874",
+    "source_unchanged": true,
+    "passed": 125,
+    "skipped": 0,
+    "receipt_sha256": "eb57ebe70571723f0d4c8134e3c8c30b20154d56ce1855b6173fa18372f7a05f",
+    "gpu_tests": "No repeat; the prior full 30 decoder GPU checks cover the unchanged CUDA implementation.",
+    "verification": "Root read actual focused selection/site/GDN logs and admission terminal, plus source/build/closure receipts."
+  }
+}

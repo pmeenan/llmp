@@ -1,0 +1,324 @@
+{
+  "scope": "one oldexcludedprime + exactly2ABBA blocks, C1/C4; originalmin9/max12 unchanged",
+  "status": "INCOMPLETE confirmation; no automatic extension",
+  "prereg_sha256": "584f1e9ba2afcbfb579751d24458197904d8a169689c772f4ccf59bc27fee0cd",
+  "verdict": {
+    "gemma26": {
+      "verdict": "INCOMPLETE",
+      "metrics": {
+        "C1.decode_tok_s": {
+          "blocks": 2,
+          "mean": 0.03595842287000513,
+          "sd": 0.0005095293911809344,
+          "half_width": 0.004577866184143533,
+          "upper": 0.04053628905414866,
+          "lower": 0.031380556685861594,
+          "verdict": "INCOMPLETE",
+          "old_mean": 49.690829618352446,
+          "new_mean": 47.93575262772344,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.prefill_s": {
+          "blocks": 2,
+          "mean": -0.006853628480129239,
+          "sd": 0.0017829622855764671,
+          "half_width": 0.0160190224470199,
+          "upper": 0.009165393966890662,
+          "lower": -0.02287265092714914,
+          "verdict": "INCOMPLETE",
+          "old_mean": 2.118482874997426,
+          "new_mean": 2.1040126250009052,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.wall_tok_s": {
+          "blocks": 2,
+          "mean": 0.016350259885322623,
+          "sd": 0.0009716840932934168,
+          "half_width": 0.00873009453301297,
+          "upper": 0.025080354418335594,
+          "lower": 0.007620165352309654,
+          "verdict": "INCOMPLETE",
+          "old_mean": 27.3643116676675,
+          "new_mean": 26.920523398016925,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.decode_tok_s": {
+          "blocks": 2,
+          "mean": 0.028694050738823793,
+          "sd": 0.0019995381847892533,
+          "half_width": 0.017964848345323428,
+          "upper": 0.04665889908414722,
+          "lower": 0.010729202393500364,
+          "verdict": "INCOMPLETE",
+          "old_mean": 75.40989130234647,
+          "new_mean": 73.27686900734685,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.prefill_s": {
+          "blocks": 2,
+          "mean": -0.0056975217191067564,
+          "sd": 0.006249459585263904,
+          "half_width": 0.05614826190544941,
+          "upper": 0.05045074018634265,
+          "lower": -0.061845783624556165,
+          "verdict": "INCOMPLETE",
+          "old_mean": 7.373618184006773,
+          "new_mean": 7.331713909763494,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.wall_tok_s": {
+          "blocks": 2,
+          "mean": 0.00945255357102031,
+          "sd": 0.0021306375316675055,
+          "half_width": 0.019142710265018143,
+          "upper": 0.028595263836038453,
+          "lower": -0.009690156693997833,
+          "verdict": "INCOMPLETE",
+          "old_mean": 35.70917344663545,
+          "new_mean": 35.37318055248909,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "peak_gib": {
+          "blocks": 2,
+          "mean": 0.07200241088867188,
+          "sd": 0.004545116143414812,
+          "half_width": 0.04083559036254882,
+          "upper": 0.1128380012512207,
+          "lower": 0.031166820526123053,
+          "verdict": "INFORMATIONAL",
+          "old_mean": 40.01162815093994,
+          "new_mean": 40.08363056182861,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "GiB"
+        }
+      },
+      "invalid": [],
+      "ignored_blocks": [],
+      "runtimes": {
+        "old": [
+          "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+        ],
+        "new": [
+          "734979e285c3d55d6d3a3ff26badcd5934da13a87329581aca64f55869907435"
+        ]
+      },
+      "diagnostics": {
+        "old": [
+          "{}"
+        ],
+        "new": [
+          "{}"
+        ]
+      },
+      "problems": [],
+      "errors": []
+    }
+  },
+  "arms": {
+    "old": {
+      "C1.decode_tok_s": {
+        "mean": 49.690829618352446,
+        "median": 49.68256883619511,
+        "count": 4
+      },
+      "C1.prefill_s": {
+        "mean": 2.118482874997426,
+        "median": 2.1193892499723006,
+        "count": 4
+      },
+      "C1.wall_tok_s": {
+        "mean": 27.3643116676675,
+        "median": 27.369832994243282,
+        "count": 4
+      },
+      "C4.decode_tok_s": {
+        "mean": 75.40989130234647,
+        "median": 75.40333956403308,
+        "count": 4
+      },
+      "C4.prefill_s": {
+        "mean": 7.373618184006773,
+        "median": 7.377609572780784,
+        "count": 4
+      },
+      "C4.wall_tok_s": {
+        "mean": 35.70917344663545,
+        "median": 35.67594446967579,
+        "count": 4
+      },
+      "peak_gib": {
+        "mean": 40.01162815093994,
+        "median": 40.0128288269043,
+        "count": 4
+      }
+    },
+    "new": {
+      "C1.decode_tok_s": {
+        "mean": 47.93575262772344,
+        "median": 47.89818105737132,
+        "count": 4
+      },
+      "C1.prefill_s": {
+        "mean": 2.1040126250009052,
+        "median": 2.1031597499968484,
+        "count": 4
+      },
+      "C1.wall_tok_s": {
+        "mean": 26.920523398016925,
+        "median": 26.911617764897176,
+        "count": 4
+      },
+      "C4.decode_tok_s": {
+        "mean": 73.27686900734685,
+        "median": 73.34778314239367,
+        "count": 4
+      },
+      "C4.prefill_s": {
+        "mean": 7.331713909763494,
+        "median": 7.32764837826835,
+        "count": 4
+      },
+      "C4.wall_tok_s": {
+        "mean": 35.37318055248909,
+        "median": 35.373300214849,
+        "count": 4
+      },
+      "peak_gib": {
+        "mean": 40.08363056182861,
+        "median": 40.08321571350098,
+        "count": 4
+      }
+    }
+  },
+  "runs": [
+    {
+      "file": "gemma26-b01-p0-old.json",
+      "sha256": "a37d78df1b0d0c056398d469a40f2bb2e3381c683d2417181fa7d7952c4ef2e5"
+    },
+    {
+      "file": "gemma26-b01-p1-new.json",
+      "sha256": "455bbbb45cdef5fb31ca12ac7f2716009a18d5b345e2eff7a075c51af21b3c42"
+    },
+    {
+      "file": "gemma26-b01-p2-new.json",
+      "sha256": "8ba34a0d193d438845d54c62584048f8ee3854525dcd151cfb3f41745bcfac6c"
+    },
+    {
+      "file": "gemma26-b01-p3-old.json",
+      "sha256": "b3275809861f0332b48650b9cb27334f74981b4e3e66d0d68388292d612956fb"
+    },
+    {
+      "file": "gemma26-b02-p0-old.json",
+      "sha256": "fda22267ff7e93ba6898e20a1d8d01901679bc7e069fecf567d75604a5eac535"
+    },
+    {
+      "file": "gemma26-b02-p1-new.json",
+      "sha256": "d4b4bec135f0fcde7b006b25dcc29901a796252f38945b433b79e7844e3ede78"
+    },
+    {
+      "file": "gemma26-b02-p2-new.json",
+      "sha256": "de131fd117be5524b468f66bbca8cced31e0cd5c963af68ffc91b7daf1ca4645"
+    },
+    {
+      "file": "gemma26-b02-p3-old.json",
+      "sha256": "7cd3ca90ce8df254d40004c3107cd3fcd99d1369637edf8614e49456ae0d7700"
+    }
+  ],
+  "raw_out": "/home/pmeenan/scratch/m35-d3a/i16-final-speed/gemma26",
+  "verdict_process_rc": 2,
+  "jobs": {
+    "prepare": 583,
+    "models": 587,
+    "analysis": 588
+  },
+  "job_log_path": "/home/pmeenan/.local/share/llmp/jobs/d3a-i16-final-gemma26-two-blocks/log",
+  "job_log_sha256": "3646a70e6b05142a4badf4806fe8596e8b1673cb0c95e2164602db3c0581f0c0",
+  "no_extension": true,
+  "interpretation": "Valid two-block production comparison finds a material decode regression; formal INCOMPLETE below original minimum9. No extension authorized. This is not the earlier capped C1-only diagnostic workload: full C1/C4 advances C1 corpus indices to5/10 instead of1/2.",
+  "summary_receipt_sha256": "5403ac4d76322ffbba45c378baa7efe0099aaf9ae61a265ddda399e0731691db",
+  "percent_time_changes": {
+    "C1.decode_tok_s": 3.6612746212033387,
+    "C1.prefill_s": -0.6830195931678331,
+    "C1.wall_tok_s": 1.6484656860539322,
+    "C4.decode_tok_s": 2.910969095572047,
+    "C4.prefill_s": -0.5681321623637829,
+    "C4.wall_tok_s": 0.9497370054293464
+  },
+  "diagnosis": {
+    "status": "Investigation, not causal attribution",
+    "C1_all4samples_per_prompt_interval_ms": {
+      "old_prompt5": {
+        "median": 19.1905,
+        "mean": 20.6474,
+        "over30ms": 32,
+        "excess_over30ms": 329.66
+      },
+      "new_prompt5": {
+        "median": 19.061,
+        "mean": 21.0614,
+        "over30ms": 32,
+        "excess_over30ms": 598.0
+      },
+      "old_prompt10": {
+        "median": 19.1975,
+        "mean": 19.6274,
+        "over30ms": 24,
+        "excess_over30ms": 287.41
+      },
+      "new_prompt10": {
+        "median": 19.084,
+        "mean": 20.6652,
+        "over30ms": 32,
+        "excess_over30ms": 625.6
+      }
+    },
+    "intervals_per_arm_per_prompt": 508,
+    "interpretation": "Intervals are diagnostic descriptions only; the speed result retains every interval. Faster medians and larger long stalls warrant inspecting actual ngram verification paths.",
+    "first_matched_pair": {
+      "old": {
+        "plans": 94,
+        "graphs": 32,
+        "plan_seconds": 3.289,
+        "speculative_units": 162,
+        "drafted": 350,
+        "accepted": 41
+      },
+      "new": {
+        "plans": 89,
+        "graphs": 31,
+        "plan_seconds": 2.505,
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36
+      }
+    },
+    "limits": "Reduced total planning time and zero pool-blocking counters do not explain the regression; no new kernel or numerical grant is authorized from these counters alone."
+  }
+}

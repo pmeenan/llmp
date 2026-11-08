@@ -134,6 +134,13 @@ FORMAT_WORDS = frozenset({"kGgmlBlocks", "kGgmlNvfp4Blocks", "kNvfp4GgmlBlocks",
 # encoding name, the format layer's layout names, and GGUF's tokenizer keys.
 FORMAT_STRINGS = re.compile(r"^(exl3|ggml_blocks|ggml_nvfp4_blocks|exl3_tiles|exl3_trellis)$", re.IGNORECASE)
 GGUF_KEY = re.compile(r"\btokenizer\.ggml\.\w+")
+# Only this evidence table may cite safe source-relative report paths. This
+# exempts the literal's provenance data, never vendor identifiers or dispatch.
+NUMERICAL_REPORT_LITERAL = re.compile(
+    r'(?:^|[,{])\s*(?P<member>\.report)\s*=\s*"'
+    r'(?P<path>docs/experiments/[A-Za-z0-9_./-]+\.(?:json|md))"\s*(?=[,}])',
+    re.MULTILINE,
+)
 
 FAMILY_PATTERN = re.compile(
     r"(dsv4|gemma|qwen|deepseek|llama|mistral|dspark|(?<![a-z])ming|kimi|glm|mimo|nemotron|phi|cohere|minimax)",
@@ -178,6 +185,9 @@ COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # here is allowed in that file only, and an entry the file no longer needs is
 # itself a problem (check()), so the table stays exact.
 FILE_CONSTANTS: dict[str, dict[int, str]] = {
+    "src/kernels/decode/i16_products.cu": {
+        32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
+    },
     "src/kernels/decode/launch.h": {4194240: "grid y 65535 times 64 rows per tile"},
     "src/kernels/ggml/capabilities.cc": {
         1048545: "65535 grid blocks times 16, less 15 (batch grid limit)",
@@ -439,6 +449,16 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
     skipped = [range(k.start(), k.end()) for k in GGUF_KEY.finditer(strings)]
     skipped += [range(k.start(), k.end()) for k in INCLUDE.finditer(plain)]
     skipped += [range(k.start(), k.end()) for k in DEFINE.finditer(plain)]
+    if name == "src/runtime/numerical_evidence.cc":
+        for report in NUMERICAL_REPORT_LITERAL.finditer(plain):
+            path = report.group("path")
+            # The member must be real code, not text inside another literal.
+            member = report.start("member")
+            if code[member:member + len(".report")] != ".report":
+                continue
+            if any(part in ("", ".", "..") for part in path.split("/")):
+                continue
+            skipped.append(range(report.start("path"), report.end("path")))
     for m in KERNEL_WORDS.finditer(strings):
         if FORMAT_STRINGS.match(m.group(0)) or any(m.start() in span for span in skipped):
             continue

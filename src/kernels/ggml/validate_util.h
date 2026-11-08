@@ -238,10 +238,13 @@ inline bool Fits32(const ggml_tensor* tensor) {
   return true;
 }
 
-// The row kernels launch one block per row, channel and sample.
+// The row kernels (norm.cu's norm, rms_norm, l2_norm and fused rms_norm
+// launchers, rope.cu's norm-RoPE) launch a block per row and stride over the
+// channels and samples past the grid's 65,535 (fda186661, GGML 0.29); rows,
+// channels and samples are int arguments.
 inline bool FitsRowGrid(const ggml_tensor* tensor) {
-  return tensor->ne[1] <= std::numeric_limits<std::int32_t>::max() && tensor->ne[2] <= 65535 &&
-         tensor->ne[3] <= 65535;
+  constexpr std::int64_t kInt = std::numeric_limits<std::int32_t>::max();
+  return tensor->ne[1] <= kInt && tensor->ne[2] <= kInt && tensor->ne[3] <= kInt;
 }
 
 inline float ParamF32(const ggml_tensor* tensor, int index) {

@@ -59,6 +59,7 @@ bool NumericalSiteApplies(const NumericalSite& site, const Instance& instance, i
 namespace numerics {
 using format::Encoding;
 using ir::NumericalChange;
+inline constexpr std::array kI16WeightEncodings{Encoding::kQ8_0};
 inline constexpr std::array kProductAnchors{ir::Primitive(ir::Op::kMatMul)};
 inline constexpr std::array kExpertAnchors{ir::Primitive(ir::Op::kMatMulId)};
 inline constexpr std::array kNormAnchors{ir::Primitive(ir::Op::kRmsNorm)};

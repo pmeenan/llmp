@@ -1479,7 +1479,12 @@ std::expected<void, KernelFailure> HcPre(LaunchContext& launch, ggml_tensor* nod
 }
 
 std::expected<void, KernelFailure> HcPost(LaunchContext& launch, ggml_tensor* node) {
-  return RunChecked(launch, node, CheckHcPost(node), &ggml_cuda_op_dsv4_hc_post);
+  // Since llama.cpp v0.9.0 the launcher takes an optional fused gate chain;
+  // the node here is the plain hc_post.
+  return RunChecked(
+      launch, node, CheckHcPost(node), +[](ggml_backend_cuda_context& context, ggml_tensor* dst) {
+        ggml_cuda_op_dsv4_hc_post(context, dst);
+      });
 }
 
 }  // namespace llmp::kernels::ggml

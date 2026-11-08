@@ -645,17 +645,43 @@ void CompareStates(const States& got, const States& want) {
   }
 }
 
-// Fast 3-row verify uses multi-row kernels and llmp.gdn.gates, so layers past
-// the first linear recurrence have small floating-point rounding differences
-// relative to 1-row decode steps. Layer 0 on GGUF (whose projections are
-// row-invariant), the n-gram PLE history, and the pre-verify KV prefix must
-// match bit-for-bit; every committed tensor must differ from the 3-row state
-// and remain close in L2 to the single-row reference.
+// Fast 3-row verify uses multi-row kernels and llmp.gdn.gates, which are not
+// row-invariant (not a D-092 row-invariant plan): its rows differ in their
+// rounding from 1-row decode steps. The n-gram PLE history and the
+// pre-verify KV prefix must match bit for bit; every committed conv and
+// recurrent tensor must differ from the kept-whole 3-row state, and lie as
+// close to the k single-row steps' as the multi-row arithmetic itself does
+// over the same three tokens: within kAcceptSpread of the kept-whole verify's
+// distance from three single-row steps (D3a,
+// docs/experiments/m35-d3a-ggml-v090/prereg-d3a-accept.json; where that
+// arithmetic is bit-exact, so must the accepted state be).
+constexpr double kAcceptSpread = 2.0;
+
+double SquaredDistance(std::span<const std::byte> a, std::span<const std::byte> b,
+                       double* norm_sq = nullptr) {
+  double err_sq = 0.0;
+  double ref_sq = 0.0;
+  const std::size_t count = std::min(a.size(), b.size()) / sizeof(float);
+  for (std::size_t i = 0; i < count; ++i) {
+    float x = 0.0F;
+    float y = 0.0F;
+    std::memcpy(&x, a.data() + (i * sizeof(float)), sizeof(float));
+    std::memcpy(&y, b.data() + (i * sizeof(float)), sizeof(float));
+    EXPECT_TRUE(std::isfinite(x) && std::isfinite(y)) << "[" << i << "]";
+    const double diff = static_cast<double>(x) - static_cast<double>(y);
+    err_sq += diff * diff;
+    ref_sq += static_cast<double>(y) * static_cast<double>(y);
+  }
+  if (norm_sq != nullptr) *norm_sq = ref_sq;
+  return err_sq;
+}
+
 void CompareAcceptedStates(const States& got, const States& want, const States& full_three,
-                           std::string_view format_name, std::uint32_t prompt_positions,
+                           const States& single_three, std::uint32_t prompt_positions,
                            std::uint32_t total_positions) {
   ASSERT_EQ(got.size(), want.size());
   ASSERT_EQ(got.size(), full_three.size());
+  ASSERT_EQ(got.size(), single_three.size());
   for (std::size_t owner = 0; owner < want.size(); ++owner) {
     ASSERT_EQ(got[owner].size(), want[owner].size());
     for (const auto& [name, bytes] : want[owner]) {
@@ -664,8 +690,7 @@ void CompareAcceptedStates(const States& got, const States& want, const States& 
       ASSERT_EQ(found->second.size(), bytes.size()) << name;
       const auto full = full_three[owner].find(name);
       ASSERT_NE(full, full_three[owner].end()) << name;
-      if (name == "ple_conv.2" ||
-          (format_name == "gguf" && (name == "conv.0" || name == "recurrent.0"))) {
+      if (name == "ple_conv.2") {
         EXPECT_EQ(std::memcmp(found->second.data(), bytes.data(), bytes.size()), 0)
             << "owner " << owner << " exact state " << name;
       }
@@ -680,26 +705,29 @@ void CompareAcceptedStates(const States& got, const States& want, const States& 
         ASSERT_EQ(full->second.size(), bytes.size()) << name;
         EXPECT_NE(std::memcmp(found->second.data(), full->second.data(), bytes.size()), 0)
             << "owner " << owner << " state " << name << " did not roll back unaccepted rows";
-        double err_sq = 0.0;
+      }
+      if (name.starts_with("conv.") || name.starts_with("recurrent.")) {
+        const auto single = single_three[owner].find(name);
+        ASSERT_NE(single, single_three[owner].end()) << name;
+        ASSERT_EQ(single->second.size(), bytes.size()) << name;
         double ref_sq = 0.0;
-        const std::size_t count = bytes.size() / sizeof(float);
-        for (std::size_t i = 0; i < count; ++i) {
-          float a = 0.0F;
-          float b = 0.0F;
-          std::memcpy(&a, found->second.data() + (i * sizeof(float)), sizeof(float));
-          std::memcpy(&b, bytes.data() + (i * sizeof(float)), sizeof(float));
-          ASSERT_TRUE(std::isfinite(a)) << name << " [" << i << "]";
-          ASSERT_TRUE(std::isfinite(b)) << name << " [" << i << "]";
-          const double diff = static_cast<double>(a) - static_cast<double>(b);
-          err_sq += diff * diff;
-          ref_sq += static_cast<double>(b) * static_cast<double>(b);
-        }
-        if (ref_sq > 0.0) {
-          EXPECT_LT(err_sq / ref_sq, 2.5e-2) << "owner " << owner << " state " << name;
-        }
+        const double err_sq = SquaredDistance(found->second, bytes, &ref_sq);
+        const double spread_sq = SquaredDistance(full->second, single->second);
+        std::printf(
+            "owner %zu %s: accepted against single-row %.6g, verify-three against "
+            "three single-row %.6g (relative %.6g; 2.5e-2 before D3a)\n",
+            owner, name.c_str(), err_sq, spread_sq, ref_sq > 0.0 ? err_sq / ref_sq : 0.0);
+        EXPECT_LE(err_sq, kAcceptSpread * kAcceptSpread * spread_sq)
+            << "owner " << owner << " state " << name;
       }
     }
   }
+}
+
+// Three single-row steps after the 10-row prompt: the same tokens a kept-whole
+// three-row verify takes (the spread's other arm).
+std::vector<Wave> DecodeThree() {
+  return {{.units = {{0, 10}}}, {.units = {{0, 1}}}, {.units = {{0, 1}}}, {.units = {{0, 1}}}};
 }
 
 class ComponentRunnerQwen38Gpu : public testing::TestWithParam<Case> {};
@@ -800,7 +828,8 @@ TEST_P(ComponentRunnerQwen38Gpu, AcceptOneMatchesVerifyRowOne) {
   const auto got = Lowered(*target, out, PlanWaves(verify_accept));
   const auto want = Lowered(*target, out, PlanWaves(decode_one));
   const auto full_three = Lowered(*target, out, PlanWaves(verify_three));
-  CompareAcceptedStates(got.states, want.states, full_three.states, c.name, 10, 11);
+  const auto single_three = Lowered(*target, out, PlanWaves(DecodeThree()));
+  CompareAcceptedStates(got.states, want.states, full_three.states, single_three.states, 10, 11);
 }
 
 TEST_P(ComponentRunnerQwen38Gpu, AcceptTwoMatchesTwoSingleRowSteps) {
@@ -820,7 +849,8 @@ TEST_P(ComponentRunnerQwen38Gpu, AcceptTwoMatchesTwoSingleRowSteps) {
   const auto got = Lowered(*target, out, PlanWaves(verify_accept));
   const auto want = Lowered(*target, out, PlanWaves(decode_two));
   const auto full_three = Lowered(*target, out, PlanWaves(verify_three));
-  CompareAcceptedStates(got.states, want.states, full_three.states, c.name, 10, 12);
+  const auto single_three = Lowered(*target, out, PlanWaves(DecodeThree()));
+  CompareAcceptedStates(got.states, want.states, full_three.states, single_three.states, 10, 12);
 }
 
 TEST_P(ComponentRunnerQwen38Gpu, RejectsInvalidArguments) {

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <format>
 #include <memory>
 #include <vector>
 
@@ -142,13 +143,15 @@ runtime::Status CheckPromptPublication(runtime::Server& server, runtime::Llm& mo
   return {};
 }
 
+enum class PlainServingMode { kAllPlain, kScalarSpeculative };
+
 // Actual adapter oracle shared by the small-family and paged-LLM fixtures.
 // StateHash observes every initialized range; TokenCount comes from the runner,
 // rather than the requested serving option. All host observations are funded.
 template <class StateHash, class TokenCount>
 runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, std::uint32_t vocab,
                                   StateHash state_hash, TokenCount token_count,
-                                  std::array<std::uint64_t, 2> expected_device_counts = {3, 5}) {
+                                  PlainServingMode mode = PlainServingMode::kAllPlain) {
   namespace rt = runtime;
   struct HostCopies {
     engine::PagedNode& node;
@@ -191,6 +194,7 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
         }
       } prompt_cleanup{prompts};
       const auto before = token_count();
+      std::uint64_t expected_device_count = rows ? 0U : width;
       for (std::uint32_t id = 0; id < 2; ++id) {
         if (auto r = branch(id).Clear(); !r) return r;
         options[id].max_tokens = width == 2 && id == 1 ? 3 : 4;
@@ -233,8 +237,18 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
       while (!sessions.owned[0]->done()) {
         std::array<rt::Llm::GenerationSession*, 2> active{};
         std::size_t count = 0;
-        for (std::uint32_t id = 0; id < width; ++id)
-          if (!sessions.owned[id]->done()) active[count++] = sessions.owned[id].get();
+        std::size_t scalar_remaining = 0;
+        for (std::uint32_t id = 0; id < width; ++id) {
+          if (!sessions.owned[id]->done()) {
+            active[count++] = sessions.owned[id].get();
+            scalar_remaining = options[id].max_tokens - outputs[id].tokens.size();
+          }
+        }
+        // Joined waves are forced plain. A speculative scalar wave selects
+        // on the device only when one token remains, independently of how
+        // many drafts earlier waves happened to accept.
+        if (!rows && (mode == PlainServingMode::kAllPlain || count > 1 || scalar_remaining == 1))
+          expected_device_count += count;
         const bool scalar_after_departure = width == 2 && count == 1;
         auto saved_peer = state_hash(1);
         if (!saved_peer) return std::unexpected(saved_peer.error());
@@ -268,8 +282,10 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
                    branch(id).history() != expected_history[id] || *state != expected_state[id])
           return std::unexpected("row/token complete state or history differs");
       }
-      if (token_count() - before != (rows ? 0U : expected_device_counts[width - 1] + width))
-        return std::unexpected("actual device-token selection count differs");
+      if (token_count() - before != expected_device_count)
+        return std::unexpected(std::format(
+            "actual device-token selection count {} differs from expected {} (width {}, rows {})",
+            token_count() - before, expected_device_count, width, rows));
       if (width == 1) {
         const auto untouched = state_hash(1);
         if (!untouched || *untouched != *peer) return std::unexpected("scalar changed its peer");

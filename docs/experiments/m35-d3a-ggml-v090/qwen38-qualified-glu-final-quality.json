@@ -1,0 +1,86 @@
+{
+  "status": "PASS",
+  "job": 400,
+  "scope": "Whole-model independent llama.cpp comparisons at chunk512 and chunk4, ordinary production admission and original bounds",
+  "runtime_snapshot_sha256": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+  "runtime_snapshot_not_executed": "Linked client ELFs execute the model; CLI snapshot identity is source/closure provenance, not an executed CLI claim",
+  "source_files": {
+    "src/planner/pattern.cc": "5dad40100cb2a49a3aae35b8f6a19107f5b3303b769cc8b54088087356b33d5c",
+    "src/kernels/decode/i16_products.cu": "933c1363e3cb9f5195b4269a4d257029964a1135be0484adc5bc56768664d489",
+    "src/runtime/numerical_evidence.cc": "3648939716d654cf1d9af6268a55d76724c866089ff9d14d00a8848c6adefab8"
+  },
+  "evidence_sha256": "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5",
+  "environment": {},
+  "artifact": "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8",
+  "original_reference_and_inputs": {
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/oracle": "009161495ba17ef8c36d14faccc6f01431329edccf1f907f42d144c59d8eded9",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/ppl.nll.f64": "4a13e5c506998e2e693d4abcecb5bc0d8fccbeacc0c0a80dd7a873da2d3b349c",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/generated.tokens": "e04cf790ee1871b1014b5f4850b2aff6e131deec8c312e903659013d9b1369a8",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/primes.logits.f32": "dd63c7ee1a799aa78adff082c008f9d5803fb40418541b46c89b49d94077e743",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/french.logits.f32": "ae330005b3f5c057e90fe08a12b616315a91483b62ed84ab6256eac553464d2c",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/summary.json": "94dce20c0b967bba91a6cdac300119f8f9bd4c45b626c0831db54eb9928c24da",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/fibonacci.logits.f32": "c1c62f106e7cf0f26dc9801bfabdd28ee3ae5e557a1fcc60cb61d8aa8d8f3640",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/haiku.logits.f32": "0e23f8c159004810c22fba08cc49416ad1b6490e5911c1ff8feae740f52a8322",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/capital.logits.f32": "af928f30ea3f14c9965bd0ed684cf0d33a86f68caec19d6500817ae6d95c369a",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/sky.logits.f32": "916c860f9fcf0043cf2cabb3b0e91a06772051b2e165b9b4ac61ad9a77e30e76",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/ppl.nll.f64": "b9ce5e59193e1fa483f197bf6ff13ea8fb31e70afa8b6f331ce442dc1532cd29",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/generated.tokens": "e66f185ae838423c3c793b46e8c220c40eab69e661a1c96f5bd03509204a38fd",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/primes.logits.f32": "9eea3ca1982f418e44c594ddb3f04f84af92baf027dcbb734dda6bfe1c1f70bf",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/french.logits.f32": "786bf0ad03ff91b12fbfe3af0de04ba503fa44b109cde30924011a996f0d6a81",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/summary.json": "37352bc08a0ec354036a3f93666ccf2ef563fc99e93380e0fc4b1e3dd1d7c8eb",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/fibonacci.logits.f32": "b91837c910dfc531a80143af5bc2d127bbcfccda6ae34967cfbfef23c2ba2376",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/haiku.logits.f32": "a8ed2588e51b2a23ed90f71cf3227fa85f5a8fd8c24fb769015b066de58f350c",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/capital.logits.f32": "86e311bc76fa239dbcbd254f3ffff5cec67865a729548e9b83b052bba868c49e",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/sky.logits.f32": "d8292d05264d81808df19d65502e58b3a7825eab2a7b176b88d23fba7fcdf34b",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/qwen38-native/ppl.tsv": "299b9cb1ece54e68947b1ff1b5d8f2495825a347a6eb2dbc466d8edc61d12875",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/qwen38-native/prompts.tsv": "c7cb91c3a5126fa6bc1de9d010b9d0f134ec1d529704656e03e48ad96436105c",
+    "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/qwen38-gguf/compare.py": "f6943e4794868dbe485fa055df9d90fffebebe3c3fb4f3fce8e73b3f2ae35e1a"
+  },
+  "prereg_sha256": "59d2e2530e5a83719408f5f98217874170341017de7bcda2be321e575af4702e",
+  "results": [
+    {
+      "chunk": 512,
+      "pass": true,
+      "argmax": {
+        "steps": 192,
+        "equal": 186
+      },
+      "near_tie_exceptions": 6,
+      "all_exceptions_near_ties": true,
+      "scored_tokens": 3557,
+      "perplexity_relative_percent": -0.222340579480821,
+      "original_perplexity_bound_percent": 2,
+      "comparison_sha256": "59e5af24e84c67df101babed0c298aeb51c7348783716e3fd38e287b0026a96b",
+      "executed_client_ELF_sha256": "a706b69847e384dd14ef691432a9949cd3fbfad2af5d21be5e526fde50a01b9f",
+      "owned_closure": {
+        "tests/unit/qwen-full-logit-client": "a706b69847e384dd14ef691432a9949cd3fbfad2af5d21be5e526fde50a01b9f",
+        "lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+        "lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b"
+      },
+      "build_receipt_sha256": "e9755a35e091637cc5c02861013ded59a887ed76c5e9b59da7405e601610760f",
+      "build_inputs_unchanged": true
+    },
+    {
+      "chunk": 4,
+      "pass": true,
+      "argmax": {
+        "steps": 192,
+        "equal": 186
+      },
+      "near_tie_exceptions": 6,
+      "all_exceptions_near_ties": true,
+      "scored_tokens": 3557,
+      "perplexity_relative_percent": -1.1827012112150308,
+      "original_perplexity_bound_percent": 2,
+      "comparison_sha256": "2c41bfbea2d053501627accb05c673d2fb31064c3bd4e107b04f05c764c39432",
+      "executed_client_ELF_sha256": "d2b6d6c6b0783cdbb0767d69295db4a2854ea14253142add8d76a0086df1f050",
+      "owned_closure": {
+        "tests/unit/qwen-full-logit-client": "d2b6d6c6b0783cdbb0767d69295db4a2854ea14253142add8d76a0086df1f050",
+        "lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+        "lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b"
+      },
+      "build_receipt_sha256": "cf631522ff46fa3023371e01d3ce35eb749c0f39e8b299e505d0334361d2fbf7",
+      "build_inputs_unchanged": true
+    }
+  ]
+}

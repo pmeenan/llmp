@@ -1,0 +1,690 @@
+{
+  "status": "Structural comparison only; historical526old reused; no speed verdict",
+  "jobs": {
+    "capture": 553,
+    "export": 554,
+    "analysis": 555,
+    "milestones": 556
+  },
+  "approved_recipe_sha256": "1eaa788cfd04558e732637114309b7e32136017c7825380677128edec9fbb999",
+  "identities": {
+    "source_manifest": "26ae652a5532d022f1a2b01b5a09fb4a37690bdc85ff65695395ad98189791cf",
+    "runtime_sha256": "e3b3214a02698fe5c55a834cda938e99109cc9748d2c948a829a8b146d3c9871",
+    "closure": {
+      "utc": "2026-11-08T07:52:40.305216+00:00",
+      "files": {
+        "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/candidate-runtime/src/runtime/llmp-runtime": "e3b3214a02698fe5c55a834cda938e99109cc9748d2c948a829a8b146d3c9871",
+        "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/candidate-runtime/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+        "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/candidate-runtime/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+      },
+      "old_runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+      "ldd": {
+        "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/candidate-runtime/src/runtime/llmp-runtime": "\tlinux-vdso.so.1 (0x0000f1fdcdba7000)\n\tlibcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000f1fdbb340000)\n\tlibcublas.so.13 => /home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/candidate-runtime/src/runtime/../../lib/llmp/libcublas.so.13 (0x0000f1fdb6e00000)\n\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000f1fdb6d50000)\n\tlibcublasLt.so.13 => /home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/candidate-runtime/src/runtime/../../lib/llmp/libcublasLt.so.13 (0x0000f1fd89a00000)\n\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000f1fd89840000)\n\t/lib/ld-linux-aarch64.so.1 (0x0000f1fdcdb60000)\n\tlibdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000f1fdbb310000)\n\tlibrt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000f1fdbb2e0000)\n\tlibpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000f1fdbb2b0000)\n\tlibgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000f1fdb6d10000)\n",
+        "/home/pmeenan/scratch/m35-d3a/old-gemma26/old/src/runtime/llmp-runtime": "\tlinux-vdso.so.1 (0x0000fa808c288000)\n\tlibcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000fa807c220000)\n\tlibcublas.so.13 => /home/pmeenan/scratch/m35-d3a/old-gemma26/old/src/runtime/../../lib/llmp/libcublas.so.13 (0x0000fa8077c00000)\n\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000fa807c170000)\n\tlibcublasLt.so.13 => /home/pmeenan/scratch/m35-d3a/old-gemma26/old/src/runtime/../../lib/llmp/libcublasLt.so.13 (0x0000fa804a800000)\n\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000fa8077a40000)\n\t/lib/ld-linux-aarch64.so.1 (0x0000fa808c240000)\n\tlibdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000fa807c140000)\n\tlibrt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000fa807c110000)\n\tlibpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000fa807c0e0000)\n\tlibgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000fa804a7c0000)\n"
+      },
+      "individual_files_only": true
+    },
+    "actual_plan_receipt_sha256": "1741a6f8be8cff49918e67428b739b99147522b3a1883633441fe1b9355a5bb1",
+    "exact_gpu_body_proof": "538 all6 full normalized functions/resources equal original packed512, unchanged by547host binding fix"
+  },
+  "fixed_window": {
+    "gap_us": 250,
+    "span_ms": [
+      5,
+      100
+    ],
+    "last": 64
+  },
+  "workloads_valid": true,
+  "arms": {
+    "old": {
+      "mean": {
+        "span_ms": 18.582148,
+        "kernel_sum_ms": 23.36461465625,
+        "active_union_ms": 18.57390915625,
+        "overlap_ms": 4.7907055,
+        "idle_ms": 0.00823884375,
+        "kernel_count": 1118
+      },
+      "median": {
+        "span_ms": 18.34264,
+        "kernel_sum_ms": 22.982656,
+        "active_union_ms": 18.3348,
+        "overlap_ms": 4.6571359999999995,
+        "idle_ms": 0.007936499999999999,
+        "kernel_count": 1118.0
+      },
+      "families": {
+        "other": {
+          "count": 941,
+          "sum_ms": 11.88061565625,
+          "union_ms": 8.46385115625,
+          "first_start_ms": 0.0,
+          "last_end_ms": 18.582148
+        },
+        "old_VecQ": {
+          "count": 176,
+          "sum_ms": 8.410144,
+          "union_ms": 8.3573095,
+          "first_start_ms": 0.0091645,
+          "last_end_ms": 15.428527
+        },
+        "old_Q8_head": {
+          "count": 1,
+          "sum_ms": 3.073855,
+          "union_ms": 3.073855,
+          "first_start_ms": 15.4322175,
+          "last_end_ms": 18.506072500000002
+        }
+      },
+      "terminal64_validated": true
+    },
+    "shared": {
+      "mean": {
+        "span_ms": 19.3918075,
+        "kernel_sum_ms": 22.485414984375,
+        "active_union_ms": 19.383110484375,
+        "overlap_ms": 3.1023045,
+        "idle_ms": 0.008697015625,
+        "kernel_count": 1118
+      },
+      "median": {
+        "span_ms": 19.078256,
+        "kernel_sum_ms": 22.070336,
+        "active_union_ms": 19.0705435,
+        "overlap_ms": 3.015392,
+        "idle_ms": 0.007744,
+        "kernel_count": 1118.0
+      },
+      "families": {
+        "other": {
+          "count": 850,
+          "sum_ms": 10.308102484375,
+          "union_ms": 8.395358484375,
+          "first_start_ms": 0.0,
+          "last_end_ms": 19.3918075
+        },
+        "I16_Prepare": {
+          "count": 91,
+          "sum_ms": 0.963583,
+          "union_ms": 0.963583,
+          "first_start_ms": 0.00899,
+          "last_end_ms": 16.169939499999998
+        },
+        "I16_body_Dot": {
+          "count": 145,
+          "sum_ms": 6.315493,
+          "union_ms": 6.278589,
+          "first_start_ms": 0.011806,
+          "last_end_ms": 16.1597485
+        },
+        "GGML_Q8_other": {
+          "count": 30,
+          "sum_ms": 1.6769535,
+          "union_ms": 1.6769535,
+          "first_start_ms": 0.4409115,
+          "last_end_ms": 16.1316005
+        },
+        "old_VecQ": {
+          "count": 1,
+          "sum_ms": 0.075084,
+          "union_ms": 0.075084,
+          "first_start_ms": 15.996423,
+          "last_end_ms": 16.071507
+        },
+        "I16_head_Dot": {
+          "count": 1,
+          "sum_ms": 3.146199,
+          "union_ms": 3.146199,
+          "first_start_ms": 16.169684,
+          "last_end_ms": 19.315883
+        }
+      },
+      "terminal64_validated": true
+    }
+  },
+  "prepare_exposure": {
+    "sum_ms": 0.963583,
+    "exclusive_device_active_ms": 0.0699325,
+    "head_prepare_ms": 0.0075905,
+    "head_prepare_start_ms": 16.162349,
+    "head_prepare_end_ms": 16.169939499999998
+  },
+  "roles": [
+    {
+      "component_kind": "attention.dense",
+      "role": "q",
+      "product_count": 30,
+      "sum_interval_delta_ms": 0.10300199999999998,
+      "positive_interval_delta_ms": 0.10300199999999998,
+      "mean_end_delay_ms": 0.3529291166666668,
+      "sum_kernel_delta_ms": -0.10496
+    },
+    {
+      "component_kind": "attention.dense",
+      "role": "k",
+      "product_count": 30,
+      "sum_interval_delta_ms": 0.04258049999999999,
+      "positive_interval_delta_ms": 0.04349399999999999,
+      "mean_end_delay_ms": 0.35434846666666664,
+      "sum_kernel_delta_ms": 0.049912
+    },
+    {
+      "component_kind": "attention.dense",
+      "role": "v",
+      "product_count": 25,
+      "sum_interval_delta_ms": 0.027762500000000006,
+      "positive_interval_delta_ms": 0.02930950000000001,
+      "mean_end_delay_ms": 0.3433211799999997,
+      "sum_kernel_delta_ms": 0.023965499999999997
+    },
+    {
+      "component_kind": "attention.dense",
+      "role": "output",
+      "product_count": 30,
+      "sum_interval_delta_ms": 0.31783649999999997,
+      "positive_interval_delta_ms": 0.31783649999999997,
+      "mean_end_delay_ms": 0.36586843333333335,
+      "sum_kernel_delta_ms": -0.417983
+    },
+    {
+      "component_kind": "ffn.moe",
+      "role": "down",
+      "product_count": 30,
+      "sum_interval_delta_ms": 0.24003999999999992,
+      "positive_interval_delta_ms": 0.24003999999999992,
+      "mean_end_delay_ms": 0.37386976666666677,
+      "sum_kernel_delta_ms": 0.0358015
+    },
+    {
+      "component_kind": "head.linear",
+      "role": "weight",
+      "product_count": 1,
+      "sum_interval_delta_ms": 0.07858900000000002,
+      "positive_interval_delta_ms": 0.07858900000000002,
+      "mean_end_delay_ms": 0.8098104999999975,
+      "sum_kernel_delta_ms": 0.07234400000000019
+    }
+  ],
+  "layer_frontiers": [
+    {
+      "layer": 0,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 0.5024885,
+        "shared": 0.5277765
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.5024885,
+        "shared": 0.5277765
+      },
+      "interval_delta_ms": 0.025287999999999977,
+      "cumulative_end_delay_ms": 0.025287999999999977
+    },
+    {
+      "layer": 1,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 0.994665,
+        "shared": 1.044757
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4921765,
+        "shared": 0.5169805
+      },
+      "interval_delta_ms": 0.024803999999999937,
+      "cumulative_end_delay_ms": 0.050091999999999914
+    },
+    {
+      "layer": 2,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 1.479891,
+        "shared": 1.5511775
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.48522600000000005,
+        "shared": 0.5064205000000002
+      },
+      "interval_delta_ms": 0.021194500000000116,
+      "cumulative_end_delay_ms": 0.07128650000000003
+    },
+    {
+      "layer": 3,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 1.9689865,
+        "shared": 2.061306
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4890954999999999,
+        "shared": 0.5101285
+      },
+      "interval_delta_ms": 0.02103300000000008,
+      "cumulative_end_delay_ms": 0.09231950000000011
+    },
+    {
+      "layer": 4,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 2.459884,
+        "shared": 2.5670475
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4908975000000002,
+        "shared": 0.5057415000000001
+      },
+      "interval_delta_ms": 0.014843999999999857,
+      "cumulative_end_delay_ms": 0.10716349999999997
+    },
+    {
+      "layer": 5,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 3.0972595,
+        "shared": 3.2256125
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.6373754999999997,
+        "shared": 0.6585649999999998
+      },
+      "interval_delta_ms": 0.021189500000000194,
+      "cumulative_end_delay_ms": 0.12835300000000016
+    },
+    {
+      "layer": 6,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 3.589069,
+        "shared": 3.742521
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4918095,
+        "shared": 0.5169085
+      },
+      "interval_delta_ms": 0.025098999999999982,
+      "cumulative_end_delay_ms": 0.15345200000000014
+    },
+    {
+      "layer": 7,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 4.075621,
+        "shared": 4.263766
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4865520000000001,
+        "shared": 0.5212450000000004
+      },
+      "interval_delta_ms": 0.03469300000000031,
+      "cumulative_end_delay_ms": 0.18814500000000045
+    },
+    {
+      "layer": 8,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 4.567785,
+        "shared": 4.7763305
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4921639999999998,
+        "shared": 0.5125644999999999
+      },
+      "interval_delta_ms": 0.020400500000000044,
+      "cumulative_end_delay_ms": 0.2085455000000005
+    },
+    {
+      "layer": 9,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 5.0612845,
+        "shared": 5.299678
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4934995000000004,
+        "shared": 0.5233474999999999
+      },
+      "interval_delta_ms": 0.02984799999999943,
+      "cumulative_end_delay_ms": 0.23839349999999992
+    },
+    {
+      "layer": 10,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 5.5551675000000005,
+        "shared": 5.812385
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4938830000000003,
+        "shared": 0.5127069999999998
+      },
+      "interval_delta_ms": 0.018823999999999508,
+      "cumulative_end_delay_ms": 0.25721749999999943
+    },
+    {
+      "layer": 11,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 6.195269,
+        "shared": 6.472058
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.6401014999999992,
+        "shared": 0.6596729999999997
+      },
+      "interval_delta_ms": 0.01957150000000052,
+      "cumulative_end_delay_ms": 0.27678899999999995
+    },
+    {
+      "layer": 12,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 6.6885825,
+        "shared": 6.983698
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4933135000000002,
+        "shared": 0.5116400000000008
+      },
+      "interval_delta_ms": 0.01832650000000058,
+      "cumulative_end_delay_ms": 0.29511550000000053
+    },
+    {
+      "layer": 13,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 7.1801075,
+        "shared": 7.5011805
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4915250000000002,
+        "shared": 0.5174824999999998
+      },
+      "interval_delta_ms": 0.025957499999999634,
+      "cumulative_end_delay_ms": 0.32107300000000016
+    },
+    {
+      "layer": 14,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 7.6749125,
+        "shared": 8.022199
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4948049999999995,
+        "shared": 0.5210185000000003
+      },
+      "interval_delta_ms": 0.026213500000000778,
+      "cumulative_end_delay_ms": 0.34728650000000094
+    },
+    {
+      "layer": 15,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 8.1646355,
+        "shared": 8.5438945
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4897229999999997,
+        "shared": 0.5216954999999999
+      },
+      "interval_delta_ms": 0.03197250000000018,
+      "cumulative_end_delay_ms": 0.3792590000000011
+    },
+    {
+      "layer": 16,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 8.6501365,
+        "shared": 9.0589235
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.48550100000000107,
+        "shared": 0.5150290000000002
+      },
+      "interval_delta_ms": 0.02952799999999911,
+      "cumulative_end_delay_ms": 0.40878700000000023
+    },
+    {
+      "layer": 17,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 9.276653,
+        "shared": 9.71759
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.6265164999999993,
+        "shared": 0.6586664999999989
+      },
+      "interval_delta_ms": 0.03214999999999968,
+      "cumulative_end_delay_ms": 0.4409369999999999
+    },
+    {
+      "layer": 18,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 9.7690515,
+        "shared": 10.2317505
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4923985000000002,
+        "shared": 0.5141605000000009
+      },
+      "interval_delta_ms": 0.021762000000000725,
+      "cumulative_end_delay_ms": 0.46269900000000064
+    },
+    {
+      "layer": 19,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 10.2562435,
+        "shared": 10.748794
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4871920000000003,
+        "shared": 0.5170434999999998
+      },
+      "interval_delta_ms": 0.029851499999999476,
+      "cumulative_end_delay_ms": 0.4925505000000001
+    },
+    {
+      "layer": 20,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 10.744909999999999,
+        "shared": 11.261519
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.488666499999999,
+        "shared": 0.5127249999999997
+      },
+      "interval_delta_ms": 0.02405850000000065,
+      "cumulative_end_delay_ms": 0.5166090000000008
+    },
+    {
+      "layer": 21,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 11.2350005,
+        "shared": 11.7753585
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4900905000000009,
+        "shared": 0.5138394999999996
+      },
+      "interval_delta_ms": 0.023748999999998688,
+      "cumulative_end_delay_ms": 0.5403579999999994
+    },
+    {
+      "layer": 22,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 11.724058,
+        "shared": 12.286246
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4890574999999995,
+        "shared": 0.5108875000000008
+      },
+      "interval_delta_ms": 0.02183000000000135,
+      "cumulative_end_delay_ms": 0.5621880000000008
+    },
+    {
+      "layer": 23,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 12.3475265,
+        "shared": 12.945501
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.6234685000000013,
+        "shared": 0.6592549999999999
+      },
+      "interval_delta_ms": 0.03578649999999861,
+      "cumulative_end_delay_ms": 0.5979744999999994
+    },
+    {
+      "layer": 24,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 12.8348375,
+        "shared": 13.4554715
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.48731100000000005,
+        "shared": 0.5099704999999997
+      },
+      "interval_delta_ms": 0.02265949999999961,
+      "cumulative_end_delay_ms": 0.620633999999999
+    },
+    {
+      "layer": 25,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 13.3226885,
+        "shared": 13.967062
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.48785099999999915,
+        "shared": 0.5115905000000005
+      },
+      "interval_delta_ms": 0.023739500000001357,
+      "cumulative_end_delay_ms": 0.6443735000000004
+    },
+    {
+      "layer": 26,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 13.808689,
+        "shared": 14.472952
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4860004999999994,
+        "shared": 0.5058899999999991
+      },
+      "interval_delta_ms": 0.01988949999999967,
+      "cumulative_end_delay_ms": 0.664263
+    },
+    {
+      "layer": 27,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 14.297661,
+        "shared": 14.9831915
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4889720000000004,
+        "shared": 0.5102395000000008
+      },
+      "interval_delta_ms": 0.02126750000000044,
+      "cumulative_end_delay_ms": 0.6855305000000005
+    },
+    {
+      "layer": 28,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 14.7828795,
+        "shared": 15.491068
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.4852185000000002,
+        "shared": 0.5078765000000001
+      },
+      "interval_delta_ms": 0.022657999999999845,
+      "cumulative_end_delay_ms": 0.7081885000000003
+    },
+    {
+      "layer": 29,
+      "frontier": "ffn.down Dot end",
+      "end_ms": {
+        "old": 15.428527,
+        "shared": 16.1597485
+      },
+      "interval_since_previous_ffn_down_end_ms": {
+        "old": 0.6456475000000008,
+        "shared": 0.6686804999999989
+      },
+      "interval_delta_ms": 0.023032999999998083,
+      "cumulative_end_delay_ms": 0.7312214999999984
+    }
+  ],
+  "head": {
+    "ordinal": 145,
+    "step": 903,
+    "component_index": 92,
+    "component_path": "heads.output",
+    "component_kind": "head.linear",
+    "weight_role": "weight",
+    "weight_tensor": "token_embd.weight",
+    "weight_shape": [
+      2816,
+      262144
+    ],
+    "input_rows": 1,
+    "physical_input_shape": [
+      2816,
+      1,
+      1,
+      1
+    ],
+    "encoding": "q8_0",
+    "physical_weight_node": 3,
+    "selected_arithmetic": "block32_i16_f32",
+    "means": {
+      "old": {
+        "start_ms": 15.4322175,
+        "end_ms": 18.506072500000002,
+        "kernel_ms": 3.073855,
+        "interval_from_previous_dot_end_ms": 3.0775455
+      },
+      "shared": {
+        "start_ms": 16.169684,
+        "end_ms": 19.315883,
+        "kernel_ms": 3.146199,
+        "interval_from_previous_dot_end_ms": 3.1561345
+      }
+    },
+    "delta": {
+      "start_ms": 0.7374665,
+      "end_ms": 0.8098104999999975,
+      "kernel_ms": 0.07234400000000019,
+      "interval_from_previous_dot_end_ms": 0.07858900000000002
+    }
+  },
+  "limitations": [
+    "Historical526old structural comparison only",
+    "Kernel duration includesPDLwait/overlap",
+    "Positive interval deltas include all intervening work, not isolated product critical cost",
+    "Milestone end delays relative each step start are observed ordering, not dependency proof"
+  ],
+  "raw": {
+    "new": "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/nsys",
+    "old": "/home/pmeenan/scratch/m35-d3a/i16-model/nsys",
+    "joblog": "/home/pmeenan/.local/share/llmp/jobs/d3a-i16-shared-nsys/log"
+  },
+  "files_sha256": {
+    "profile-summary.json": "94777f8a558b1e38a7a0c786778dd4a8f4593ad41b8e003d8084149ddb837993",
+    "milestones.json": "1babfa39c81f4fd7105e5f3546fa96799daf63c7ccc1fc7edef7b450e74b4d32",
+    "recipe.json": "1eaa788cfd04558e732637114309b7e32136017c7825380677128edec9fbb999"
+  }
+}

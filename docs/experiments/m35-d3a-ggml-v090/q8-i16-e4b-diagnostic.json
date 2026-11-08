@@ -1,0 +1,2586 @@
+{
+  "status": "UNQUALIFIED diagnostic; unchanged real-model k4/k8 gates PASS; no production grant",
+  "root_review": "Read actual complete numeric logs and independently counted installed I16 selections and completed events: k4 8x259 row4/8x175 row1,2560 completed; k8 8x259 row8/8x175 row1,2304 completed. Reviewed scratch policy adapter and original paid execution/retirement path. No claims for unexecuted model row domains.",
+  "k8": {
+    "status": "PASS unchanged E4B k8 diagnostic, no qualification/adoption",
+    "jobs": {
+      "build": 530,
+      "model": 531
+    },
+    "actual": {
+      "job": 531,
+      "started_utc": "2026-11-08T07:09:03.942308+00:00",
+      "rc": 0,
+      "seconds": 86.40235710144043,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/i16-e4b/verify_equivalence_gpu_test-diagnostic",
+        "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk8"
+      ],
+      "ELF_sha256": "9704638117cd981c163d35e809f2fc998a99532c795b6ddd65ad90d6fd2f09a4",
+      "checkpoint_path": "/home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf",
+      "checkpoint_sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+      "input_sha256": {
+        "tests/unit/verify_equivalence_gpu_test.cc": "c1bb9416c9fca9a8b09d90d40afbe756db2d9c2b25f2337ee529d09ff2994a8f",
+        "docs/experiments/m35-x3-pdl-verify/bounds.json": "052d643999e6d522b4f34b84a31b485717b97ac0a59d735fae48be64e6abbe0f",
+        "docs/experiments/m35-x3-pdl-verify/golden/batch_sensitivity.json": "d9e1b8b6b60c5d98944735edcc96a79882535f692c3d110c717c7c94b75ffb5e",
+        "docs/experiments/m35-x3-pdl-verify/golden/provenance.json": "168f0392298b1e0a3f3241438d3a3dfc4a9ad7845b553e7c1ad1de941c1daed8",
+        "tools/reference/batch_sensitivity_golden.py": "553f3ff75eaf464f556a787938d13abcb338db0fd70f7414add0548d935427f9",
+        "tools/reference/batch_sensitivity.cc": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+        "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt": "2b27a6412d1dcca2ca8242f893d8f118e507357ed036d87fc68cd0fbba487ec3"
+      },
+      "link_inputs_unchanged": true,
+      "log_sha256": "1dc9303cecd873c0a22fc0ee9d942ec4a49ba8b9b83944a4a89947e9be458622",
+      "recording_unset": true,
+      "diagnostic_service_environment_absent": true
+    },
+    "plans": [
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 184320,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 5,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 2208768,
+          "physical_activation_bytes": 2208768,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 23040,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 580,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 184320,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 583,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 4346880,
+          "physical_activation_bytes": 4346880,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 23040,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1158,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 198144,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1161,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 6493184,
+          "physical_activation_bytes": 6493184,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1736,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 198144,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1739,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 8623104,
+          "physical_activation_bytes": 8623104,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2314,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 198144,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2317,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 10753024,
+          "physical_activation_bytes": 10753024,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2892,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 198144,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2895,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 12882944,
+          "physical_activation_bytes": 12882944,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 3470,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 16777216,
+          "physical_activation_bytes": 16777216,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 198144,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 3473,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 15012864,
+          "physical_activation_bytes": 15012864,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 4048,
+          "stage": 0,
+          "phase": 2,
+          "rows": 8,
+          "segments": 1,
+          "host_bytes": 7655864
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "8": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 18433024,
+          "physical_activation_bytes": 18433024,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 198144,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 32
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 4051,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 17142784,
+          "physical_activation_bytes": 17142784,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      }
+    ],
+    "installed_count": 16,
+    "completed_count": 2304,
+    "numeric_lines": [
+      "e4b-k8 across_window_and_ring: 1024 rows; mean KL 2.5668e-04 (reference 1.2759e-03), max KL 1.8631e-02 (reference 4.2557e-02), argmax differs 8 (reference 16), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 4.7735e-05 / 1 / 0",
+      "e4b-k8 below_window: 1024 rows; mean KL 2.9705e-04 (reference 1.4791e-03), max KL 2.1109e-02 (reference 3.8104e-02), argmax differs 7 (reference 17), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 6.1416e-05 / 3 / 0"
+    ],
+    "import_lines": [
+      "imported /home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf: published f273449c7b029fc19f32e19cf17ceb335437f175c43d5faed98c87896cfa0aed"
+    ],
+    "memory_retirement": {
+      "paid_api": "Original MapWorkspace(activations_needed,max(pool_needed,pagedExtent)), SetHostFloor(host_input+plan_floor+16MiB), node.Start(fixed+weightExtents*pagedExtent+4*stateCapacity) and NodeWithCleanup preserved; no service cap",
+      "observed_physical_plan_bytes": [
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 184320,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 2208768,
+          "pool_bytes": 23040,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 184320,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 4346880,
+          "pool_bytes": 23040,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 198144,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 6493184,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 198144,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 8623104,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 198144,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 10753024,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 198144,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 12882944,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 16777216,
+          "pool_bytes": 198144,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 15012864,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 8,
+          "phase": 2,
+          "activation_bytes": 18433024,
+          "pool_bytes": 198144,
+          "host_bytes": 7655864
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 17142784,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        }
+      ],
+      "completed_plan_invocations": 2304,
+      "limitation": "Fixture does not print final catalog occupancy or explicit retirement byte counters; do not invent them. Passing complete real fixture and completed-plan events establish its original completion path."
+    },
+    "no_grants_or_reference_bounds_changed": true
+  },
+  "k4": {
+    "status": "PASS unchanged E4B k4 diagnostic, no qualification/adoption",
+    "jobs": {
+      "build": 530,
+      "model": 532
+    },
+    "actual": {
+      "job": 532,
+      "started_utc": "2026-11-08T07:13:16.143174+00:00",
+      "rc": 0,
+      "seconds": 89.027503490448,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/i16-e4b/verify_equivalence_gpu_test-diagnostic",
+        "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk4"
+      ],
+      "ELF_sha256": "9704638117cd981c163d35e809f2fc998a99532c795b6ddd65ad90d6fd2f09a4",
+      "checkpoint_path": "/home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf",
+      "checkpoint_sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+      "input_sha256": {
+        "tests/unit/verify_equivalence_gpu_test.cc": "c1bb9416c9fca9a8b09d90d40afbe756db2d9c2b25f2337ee529d09ff2994a8f",
+        "docs/experiments/m35-x3-pdl-verify/bounds.json": "052d643999e6d522b4f34b84a31b485717b97ac0a59d735fae48be64e6abbe0f",
+        "docs/experiments/m35-x3-pdl-verify/golden/batch_sensitivity.json": "d9e1b8b6b60c5d98944735edcc96a79882535f692c3d110c717c7c94b75ffb5e",
+        "docs/experiments/m35-x3-pdl-verify/golden/provenance.json": "168f0392298b1e0a3f3241438d3a3dfc4a9ad7845b553e7c1ad1de941c1daed8",
+        "tools/reference/batch_sensitivity_golden.py": "553f3ff75eaf464f556a787938d13abcb338db0fd70f7414add0548d935427f9",
+        "tools/reference/batch_sensitivity.cc": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+        "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt": "2b27a6412d1dcca2ca8242f893d8f118e507357ed036d87fc68cd0fbba487ec3"
+      },
+      "link_inputs": "Frozen531 standalone ELF; no archives rehashed while builder owns tree",
+      "checkpoint_stat": {
+        "size": 8192953472,
+        "mtime_ns": 1794026924916715705
+      },
+      "log_sha256": "1c6ec5589b288821fefcca89e9fc0370a353cba9725a6c0ad3ecae0832d665f7",
+      "recording_unset": true,
+      "diagnostic_service_environment_absent": true
+    },
+    "plans": [
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 8388608,
+          "physical_activation_bytes": 8388608,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 92160,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 5,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 2208768,
+          "physical_activation_bytes": 2208768,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 23040,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 644,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 8388608,
+          "physical_activation_bytes": 8388608,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 92160,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 647,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 4346880,
+          "physical_activation_bytes": 4346880,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 23040,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1286,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 8388608,
+          "physical_activation_bytes": 8388608,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 99072,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1289,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 6493184,
+          "physical_activation_bytes": 6493184,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1928,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 8979456,
+          "physical_activation_bytes": 8979456,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 99072,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1931,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 8623104,
+          "physical_activation_bytes": 8623104,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2570,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 11158528,
+          "physical_activation_bytes": 11158528,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 99072,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 2573,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 10753024,
+          "physical_activation_bytes": 10753024,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 3212,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 13337600,
+          "physical_activation_bytes": 13337600,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 99072,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 3215,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 12882944,
+          "physical_activation_bytes": 12882944,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 3854,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 15516672,
+          "physical_activation_bytes": 15516672,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 99072,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 3857,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 15012864,
+          "physical_activation_bytes": 15012864,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 4496,
+          "stage": 0,
+          "phase": 2,
+          "rows": 4,
+          "segments": 1,
+          "host_bytes": 7656536
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 259,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.geglu": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "block32_i16_product": 259
+        },
+        "I16_rows": {
+          "4": 259
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 259
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 258,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 42,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 986,
+          "routed_groups": 0,
+          "physical_roots": 968,
+          "logical_activation_bytes": 17695744,
+          "physical_activation_bytes": 17695744,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 99072,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1739,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 64
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 4499,
+          "stage": 0,
+          "phase": 1,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7213352
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 2,
+          "ggml.scale": 6,
+          "ggml.mul_mat.mmvf": 99,
+          "ggml.rms_norm_mul.fused": 86,
+          "ggml.add": 1,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 175,
+          "ggml.rms_norm_mul_rope.fused": 66,
+          "ggml.rms_norm": 24,
+          "llmp.set_rows.grouped": 24,
+          "ggml.flash_attn_ext.vec_d256": 35,
+          "ggml.rms_norm_mul_add.fused": 126,
+          "ggml.mul_mat_geglu.mmvq_fused": 42,
+          "ggml.cont": 56,
+          "ggml.unary": 43,
+          "ggml.mul": 84,
+          "ggml.convert": 21,
+          "ggml.soft_max": 7,
+          "ggml.get_rows": 3
+        },
+        "patterns": {
+          "rms_norm_mul": 86,
+          "interleaved_norm_rope": 66,
+          "rms_norm_mul_add": 126,
+          "mul_mat_glu": 42,
+          "block32_i16_product": 175
+        },
+        "I16_rows": {
+          "1": 175
+        },
+        "numerical_status": {
+          "UNQUALIFIED_CANDIDATE": 175
+        },
+        "observed_status": {
+          "BOUND_WEIGHT_REF": 174,
+          "FOREIGN_STAGE_OR_COMPONENT": 1
+        },
+        "missing": {
+          "q8_vector_reduction": 84,
+          "block32_i16_product_input": 85
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 2760,
+          "graph_steps": 902,
+          "routed_groups": 0,
+          "physical_roots": 884,
+          "logical_activation_bytes": 17142784,
+          "physical_activation_bytes": 17142784,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 24832,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 1655,
+          "routed_pinned_bytes": 0
+        },
+        "completed_invocations": 256
+      }
+    ],
+    "installed_count": 16,
+    "completed_count": 2560,
+    "numeric_lines": [
+      "e4b-k4 across_window_and_ring: 1024 rows; mean KL 2.5668e-04 (reference 1.3542e-03), max KL 1.8631e-02 (reference 3.0530e-02), argmax differs 8 (reference 18), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 1.1162e-04 / 3 / 0",
+      "e4b-k4 below_window: 1024 rows; mean KL 2.9705e-04 (reference 2.1132e-03), max KL 2.1109e-02 (reference 4.2405e-01), argmax differs 7 (reference 22), hard 0 (reference 1), largest margin 0.000 (reference 0.713); reference spread 5.9143e-05 / 0 / 0"
+    ],
+    "import_lines": [
+      "imported /home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf: verified f273449c7b029fc19f32e19cf17ceb335437f175c43d5faed98c87896cfa0aed"
+    ],
+    "memory_retirement": {
+      "paid_api": "Original MapWorkspace(activations_needed,max(pool_needed,pagedExtent)), SetHostFloor(host_input+plan_floor+16MiB), node.Start(fixed+weightExtents*pagedExtent+4*stateCapacity) and NodeWithCleanup preserved; no service cap",
+      "observed_physical_plan_bytes": [
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 8388608,
+          "pool_bytes": 92160,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 2208768,
+          "pool_bytes": 23040,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 8388608,
+          "pool_bytes": 92160,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 4346880,
+          "pool_bytes": 23040,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 8388608,
+          "pool_bytes": 99072,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 6493184,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 8979456,
+          "pool_bytes": 99072,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 8623104,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 11158528,
+          "pool_bytes": 99072,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 10753024,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 13337600,
+          "pool_bytes": 99072,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 12882944,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 15516672,
+          "pool_bytes": 99072,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 15012864,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        },
+        {
+          "rows": 4,
+          "phase": 2,
+          "activation_bytes": 17695744,
+          "pool_bytes": 99072,
+          "host_bytes": 7656536
+        },
+        {
+          "rows": 1,
+          "phase": 1,
+          "activation_bytes": 17142784,
+          "pool_bytes": 24832,
+          "host_bytes": 7213352
+        }
+      ],
+      "completed_plan_invocations": 2560,
+      "limitation": "Fixture does not print final catalog occupancy or explicit retirement byte counters; do not invent them. Passing complete real fixture and completed-plan events establish its original completion path."
+    },
+    "no_grants_or_reference_bounds_changed": true
+  },
+  "role_inventory_receipt_sha256": "b21549c3792be65857239f9838f5d8c53618b69b49701ced8abbc7b30711e772",
+  "tied_head_scope": "The one FOREIGN_STAGE_OR_COMPONENT selection in each installed plan is output head recipientcomponent171 referencing stage0/component0/role0 embedding-owned data/token_embd.weight Q8[2560,262144]. Same-stage tied storage, not a foreign stage. Candidate mode is diagnostic; no owner reinterpretation or numerical grant."
+}

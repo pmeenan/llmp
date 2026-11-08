@@ -21,6 +21,7 @@ enum class NumericalChange : std::uint8_t {
   kMxfp8ProductInput,
   kQ8VectorReduction,
   kNvfp4ExpertIntermediates,
+  kBlock32I16ProductInput,
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

@@ -1,0 +1,263 @@
+{
+  "format": "llmp-q8-i16-warp-local-single-screen/1",
+  "status": "REJECTED_FIXED_R1_GUARDS; NO_EXTENSION_FULL_OR_MODEL",
+  "candidate": "warp_local_four_stream_single",
+  "source_sha256": "85236d14ea6d89a0b4c90f2b5fb6d41ddc02a162773bcb16619dbe7a425cd4b1",
+  "kernel_diff_sha256": "f4524d71e8436d01a38fe44feacddeebfcce72eb072c10a5b734872614d549fe",
+  "proof_source_sha256": "232ec640236c317505abc4f4233ae34b37f2e4b8f08802c15e3100afe346f16b",
+  "jobs": {
+    "670": "failedproofcompile missing unchanged comparatorheader, candidateCUDAcompiled; retained",
+    "671": "buildPASS",
+    "672": "staticPASS",
+    "673": "fullproofPASS",
+    "674": "sanitizerentrybuildPASS",
+    "675": "memcheckPASS0errors",
+    "676": "racecheckPASS0hazards/errors/warnings",
+    "677": "synccheckPASS0errors",
+    "678": "microhostbuildPASS",
+    "679": "microfunctionalPASS/frozenR1performanceFAIL"
+  },
+  "static": {
+    "object_sha256": "3d9b86db3a84954d2fd92bf9fc7aaeee69887a83fb1025200a5c84108cfcce1a",
+    "Prepare_and_Full_exact_baseline": true,
+    "Single": {
+      "registers": 33,
+      "instructions": 160,
+      "shared": 0,
+      "stack": 0,
+      "local": 0,
+      "calls": 0,
+      "barriers": 0,
+      "PDL_wait": 32,
+      "payload_LDG_indices": [
+        66,
+        70,
+        71,
+        73,
+        74,
+        75,
+        103,
+        108,
+        111,
+        118,
+        119
+      ],
+      "PDL_signal": 136,
+      "immutable_width16_gathers": [
+        137,
+        139,
+        140
+      ],
+      "ascending_FADD": [
+        143,
+        144,
+        145
+      ]
+    },
+    "PDL_audit_rc": 0
+  },
+  "proof": {
+    "rc": 0,
+    "seconds": 18.029324934934266,
+    "ELF_sha256": "ce20df1d64ebd564b87ec44786af5499b6169e44ea1bfa44a9b561e64ce4dda1",
+    "log_sha256": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+    "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+  },
+  "sanitizers": {
+    "memcheck": {
+      "rc": 0,
+      "seconds": 0.9373516490450129,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-single-warp/sanitizer"
+      ],
+      "ELF_sha256": "20d1dc20da73e85e0b3ca3df676ea91a5b275d6b551ac7e5e0a55d5363eaed14",
+      "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "racecheck": {
+      "rc": 0,
+      "seconds": 19.468678903998807,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "racecheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-single-warp/sanitizer"
+      ],
+      "ELF_sha256": "20d1dc20da73e85e0b3ca3df676ea91a5b275d6b551ac7e5e0a55d5363eaed14",
+      "log_sha256": "58c376eb017fe636ae8bf81bc1bd1d704bb861bceabcd195f6c2bfee2e9a7a7a",
+      "error_summary_zero": false,
+      "race_summary_zero": true,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "synccheck": {
+      "rc": 0,
+      "seconds": 0.847937167971395,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "synccheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-single-warp/sanitizer"
+      ],
+      "ELF_sha256": "20d1dc20da73e85e0b3ca3df676ea91a5b275d6b551ac7e5e0a55d5363eaed14",
+      "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    }
+  },
+  "screen": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; OPERATOR_ONLY",
+    "counts": {
+      "fixture": 2,
+      "numeric_sample": 256,
+      "numerical_control": 8,
+      "correctness": 4,
+      "timing": 56,
+      "post_timing_guards": 4,
+      "median": 8
+    },
+    "result": {
+      "rc": 0,
+      "seconds": 12.786453258013353,
+      "ELF_sha256": "c68c4707d3169736b54e5d0b1abb0676b6b71a45acd949ee7cd0cc89b764dd6f",
+      "log_sha256": "81ff35b6405fdc2939a90ff1492c37ab6fe4fe6f98df24a9d6c95dce7dac3d4c",
+      "prereg_sha256": "7db315345d91e3807eab5d2901444728b6b5eeccdc393617b9ff3b8143f4d621",
+      "production_inputs_unchanged": true
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              51.7619997,
+              56.1770014
+            ],
+            "ranges_us": [
+              [
+                51.4265001,
+                53.1505011
+              ],
+              [
+                55.6835011,
+                60.3069998
+              ]
+            ],
+            "gain_percent": -8.52942646263337,
+            "time_regression_percent": 8.52942646263337
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3206.56657,
+              3464.37001
+            ],
+            "ranges_us": [
+              [
+                3198.06862,
+                3207.59749
+              ],
+              [
+                3454.33593,
+                3470.62206
+              ]
+            ],
+            "gain_percent": -8.039859281636552,
+            "time_regression_percent": 8.039859281636552
+          }
+        ],
+        "worst_time_regression_percent": 8.52942646263337,
+        "both_R1_guard_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              51.9585013,
+              56.2780015
+            ],
+            "ranges_us": [
+              [
+                51.9394986,
+                54.164499
+              ],
+              [
+                56.1245009,
+                62.0925017
+              ]
+            ],
+            "gain_percent": -8.313365651291416,
+            "time_regression_percent": 8.313365651291416
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3209.07307,
+              3467.5014
+            ],
+            "ranges_us": [
+              [
+                3199.16654,
+                3226.44591
+              ],
+              [
+                3457.25751,
+                3489.29405
+              ]
+            ],
+            "gain_percent": -8.053052216726254,
+            "time_regression_percent": 8.053052216726254
+          }
+        ],
+        "worst_time_regression_percent": 8.313365651291416,
+        "both_R1_guard_pass": false
+      }
+    },
+    "max_error_fraction": 0.008858315638266246,
+    "decision": "R1_SCREEN_FAIL_STOP_NO_EXTENSION_FULL_OR_MODEL"
+  },
+  "provenance": {
+    "reviewed_prereg_sha256": "5c88dd64925ff7fb4dc2321f5581eb536ba78ab0ff3830f8bc5ae414b3ad1f99",
+    "authorized_prereg_sha256": "7db315345d91e3807eab5d2901444728b6b5eeccdc393617b9ff3b8143f4d621",
+    "micro_source_sha256": "1ec14eaafef93dadd65e098f27db5e4e109b56b8e7b46eceec41ef4129e31f7c",
+    "protocol_sha256": "d49b13123a16da670dc7c1a6b1bc8d77a46277773ef3b48763237d929e48bcb6",
+    "build_receipt_sha256": "d513d0a0452adac6584c54e8d64a00483273a4d47d677777c1ae727a1462b55e",
+    "static_receipt_sha256": "fac3e87e710458764bd47397450d6c2b86d1259e235916d10efdcb4a623d76bd",
+    "raw_micro_log_sha256": "81ff35b6405fdc2939a90ff1492c37ab6fe4fe6f98df24a9d6c95dce7dac3d4c"
+  },
+  "limits": [
+    "Scratch operator evidence only; no new arithmetic/model admission or production changes.",
+    "Allprior rejections remain; samefixed2%R1guards failed, no rescreen/fullsix/model.",
+    "Rawsources/logs/SASS outside repository at local i16-single-warp-review and spark ~/scratch/m35-d3a/i16-single-warp."
+  ],
+  "root_review": "Root independently recomputed56raw\u21928medians, all7batch orders,256FP64 bounds and full boolean controls; reviewed160Singleinstructions, exactPrepare/Full, proof48796 and allthree sanitizer logs."
+}

@@ -163,12 +163,21 @@ used). Adding a model follows a declarative workflow across four modules:
    reference fleet, its source receipts and spec digest are pinned in
    `src/runtime/approvals.cc`.
 
-The native GGML dependency uses llama.cpp v0.6.0 (`d8123504`, GGML
-0.26.0); its [integration checks](experiments/ggml-release-refresh/README.md)
-cover the source update. Model-quality and performance results below retain
-the source/image identities of their linked experiments. Those historical
-results do not qualify the new pin; matched new-release model comparisons
-are recorded separately as they complete.
+The native GGML dependency uses llama.cpp v0.9.0 (`cd959bae`, GGML 0.29.0)
+for D3a; its [current gates](experiments/m35-d3a-ggml-v090/README.md) retain
+source, artifact and reference identities. The final qualified shared-I16 Q8
+and history-consensus runtime passes the [Gemma26 nine-block speed gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
+on actually timed `7c98…` versus v0.6.0. The [Gemma31 seven-block gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
+passes on `4ad43…`, with reviewed guard-only transfer to `7c98…` from actual
+zero-Q8 weights and Q4/Q5 gate/up pairs; `7c98…` was not timed for Gemma31.
+All six original bounds pass in both gates. Current independent GLM/Qwen27
+and E4B k4/k8 quality checks pass unchanged references and bounds; completed
+truth/state cohorts and Gemma26's original production scoring check pass.
+All 123 unique truth/state checks pass; all ten normal frozen checks and the repaired shared checkpoint pass. D3a local integration is complete.
+Earlier screens, reference re-anchoring and rejected variants remain in the
+linked experiment record. Model-quality and performance results below keep
+their historical source/image identities and do not automatically qualify a
+new pin or source change.
 
 ## Summary
 
@@ -1505,6 +1514,16 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   nats), so greedy speculative and plain replies part
   ([VQ](experiments/m35-vq-verify-equivalence/README.md)).
 
+- **GGML v0.9.0 (D3a, 2026-11-07):** against a llama.cpp v0.9.0 reference
+  the likelihood rows, two-row check and verify parity pass after dropping
+  the scalar-norm patch. The 26B-A4B components decode passes, but its prompt
+  failed on the earlier fixed-v0.9.0 tree (max 11.21 against 9.01; mean
+  1.862 against 1.842). The later provisional Q8 candidate passes both
+  component phases; final family qualification and its Gemma26 speed gate
+  remain open (+3.66%/+2.91% C1/C4 decode time in the ordinary two-block
+  comparison against v0.6.0, formal INCOMPLETE). The 31B and its
+  assistant's frozen digests are re-recorded; 26B-A4B digests remain open ([D3a](experiments/m35-d3a-ggml-v090/README.md#the-re-gate-continuation-2026-11-07)).
+
 ## Gemma 4 E4B and E2B
 
 - **Architecture:** the `gemma4` mapping (`spec/mappings/gemma4.cc`) with two
@@ -1611,6 +1630,11 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   - **Serving controls (`dense_decoder_serving_gpu_test`):** two-slot prompt
     prefill, multi-row prompt scoring, joined decode waves, idle state spill,
     zero-step restore with bit-identical state image, and continuation pass.
+    Since D3a (GGML v0.9.0) Q4_K_M's joined wave is no longer bit-equal to
+    each owner's solo run (the generic dense mapping is not a row-invariant
+    plan); it is gated on quality instead, within twice llama.cpp v0.9.0's
+    own two-row/four-row spread on the GGUF, and passes (a fourth token
+    parts at a 0.006 near tie; [D3a](experiments/m35-d3a-ggml-v090/README.md#the-re-gate-continuation-2026-11-07)).
 
 ## Phi-3.5-mini-instruct
 

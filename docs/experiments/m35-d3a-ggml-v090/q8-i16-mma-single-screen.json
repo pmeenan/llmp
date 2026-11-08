@@ -1,0 +1,738 @@
+{
+  "format": "llmp-i16-mma-single-scratch-screen/1",
+  "status": "REJECTED_BY_FROZEN_SIX_CASE_REGRESSION_GUARD; NO_ADOPTION",
+  "jobs": {
+    "634": "buildPASS",
+    "635": "staticPASS",
+    "636": "fullproofPASS",
+    "637": "sanitizerentrybuildPASS",
+    "638": "microhostbuildPASS",
+    "639": "memcheckPASS",
+    "640": "racecheckPASS",
+    "641": "synccheckPASS",
+    "642": "allfunctionalPASS,frozenperformanceFAIL"
+  },
+  "source_manifest": {
+    "prior_MMA_source_sha256": "cf89c8680ccb620aa8878b4b1c922f90ab7cba63c257ce4cd3be0c22296dd548",
+    "prior_MMA_object_sha256": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+    "false_body_identical_modulo_whitespace": true,
+    "files": {
+      "proof.diff": "e74990640d655bb6c28ceb5b3c646f9551f36599218aab39461aa378556beba0",
+      "kernel.diff": "db4d53144cafa388f9aa7c6581d276badf42441e6b3ae797857df059d2a2d061",
+      "CONTRACT.md": "2244ac6a1a8ad777abe4a43f1f1b18e348de9e8aa216c3beb1c2a8f83fa91ba7",
+      "proof.cu": "232ec640236c317505abc4f4233ae34b37f2e4b8f08802c15e3100afe346f16b",
+      "i16_mma_single.cu": "03374eabeb8aaec449a6d4f43263e370707f82fe9afd7a68194f0204aa706e51",
+      "i16_mma.h": "21ce6b3bba23a7ef8e890d172766c2f10d85fe1baf4ca807441c4f8be3d5d24c",
+      "i16_mma_single.h": "fb89cf9bfccfaab8e4720c0ab16193ab2ae67ad07796e26a3ba222f1149c5fe0",
+      "sanitizer-entry.cu": "635dd98ea775131ad6677efb865f945741c63c7e642a1f6d966cc6d535a01b78"
+    },
+    "production_source_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0"
+  },
+  "micro_host_manifest": {
+    "micro.cc": "16e22c2a3460f3f2fb5a55d5b2967f6d3a1b3e85cf049ba5422b600cb90317ea",
+    "micro.diff": "300702049b430273f3389a69984562cb3354826654a3df0fa30e911e9e56cd8f",
+    "MICRO-PROTOCOL.md": "51860aefb24f50c343a208b09c05b50a9298f30daea5468e44c769f833ed8737"
+  },
+  "static": {
+    "unchanged": {
+      "Prepare": {
+        "instructions": true,
+        "resources": true
+      },
+      "Full": {
+        "instructions": true,
+        "resources": true
+      }
+    },
+    "audits": {
+      "single": 0
+    },
+    "functions": {
+      "Full": {
+        "resources": "REG:56 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instruction_count": 392,
+        "indices": {
+          "ACQBULK": [
+            45
+          ],
+          "PREEXIT": [
+            310
+          ],
+          "LDG": [
+            107,
+            121,
+            122,
+            124,
+            125,
+            133,
+            136,
+            137,
+            138,
+            139,
+            140,
+            141,
+            142,
+            145,
+            147,
+            150,
+            174,
+            180,
+            187,
+            188,
+            225,
+            229,
+            259,
+            263,
+            293,
+            297
+          ],
+          "STG": [
+            367,
+            369,
+            370,
+            378
+          ],
+          "LDL": [],
+          "STL": [],
+          "BAR": [
+            323
+          ],
+          "CALL": [],
+          "IMMA": [
+            161,
+            164
+          ]
+        },
+        "IMMA_instructions": [
+          "IMMA.16832.S8.S8 R12, R16.ROW, R12.COL, RZ",
+          "IMMA.16832.S8.S8 R16, R16.ROW, R38.COL, RZ"
+        ]
+      },
+      "Single": {
+        "resources": "REG:40 STACK:0 SHARED:1792 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instruction_count": 240,
+        "indices": {
+          "ACQBULK": [
+            43
+          ],
+          "PREEXIT": [
+            194
+          ],
+          "LDG": [
+            94,
+            96,
+            99,
+            100,
+            101,
+            102,
+            103,
+            104,
+            106,
+            107,
+            109,
+            110,
+            111,
+            112,
+            130,
+            138,
+            140,
+            147,
+            148,
+            178,
+            181
+          ],
+          "STG": [
+            221,
+            229
+          ],
+          "LDL": [],
+          "STL": [],
+          "BAR": [
+            204
+          ],
+          "CALL": [],
+          "IMMA": [
+            122,
+            124
+          ]
+        },
+        "IMMA_instructions": [
+          "IMMA.16832.S8.S8 R8, R12.ROW, R8.COL, RZ",
+          "IMMA.16832.S8.S8 R12, R12.ROW, R26.COL, RZ"
+        ]
+      },
+      "Prepare": {
+        "resources": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instruction_count": 344,
+        "indices": {
+          "ACQBULK": [
+            52
+          ],
+          "PREEXIT": [
+            4
+          ],
+          "LDG": [
+            61
+          ],
+          "STG": [
+            156,
+            170,
+            171
+          ],
+          "LDL": [],
+          "STL": [],
+          "BAR": [],
+          "CALL": [
+            41,
+            99,
+            115
+          ],
+          "IMMA": []
+        },
+        "IMMA_instructions": []
+      }
+    }
+  },
+  "proof": {
+    "counts": {
+      "I16_numerics": 65264,
+      "prior_numeric_comparison": 696,
+      "canonical_preparation_equality": 696,
+      "prior_MMA_full_bits": 6744,
+      "MMA_row_invariance": 696,
+      "positive_early_read": 2560,
+      "bit_equality": 2560,
+      "edge_control": 24,
+      "MMA_basis": 32
+    },
+    "max_error_over_quant_plus_round": 0.8472395262985701,
+    "result": {
+      "rc": 0,
+      "seconds": 18.045227041002363,
+      "ELF_sha256": "382c4005510231c2f3a9741a4b2f3df2e6c405a2ba87be1fa14337d007d64830",
+      "log_sha256": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+      "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+    },
+    "status": "OPERATOR_PROOF_PASS_ONLY; no model qualification"
+  },
+  "sanitizers": {
+    "memcheck": {
+      "rc": 0,
+      "seconds": 0.9465719829313457,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-single/sanitizer"
+      ],
+      "ELF_sha256": "a041cc2c3b4bb5afc5d6eadcbefc18172183a256bdeb53eae542d1f5acc3bef0",
+      "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "racecheck": {
+      "rc": 0,
+      "seconds": 19.286350509966724,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "racecheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-single/sanitizer"
+      ],
+      "ELF_sha256": "a041cc2c3b4bb5afc5d6eadcbefc18172183a256bdeb53eae542d1f5acc3bef0",
+      "log_sha256": "58c376eb017fe636ae8bf81bc1bd1d704bb861bceabcd195f6c2bfee2e9a7a7a",
+      "error_summary_zero": false,
+      "race_summary_zero": true,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "synccheck": {
+      "rc": 0,
+      "seconds": 0.8448229799978435,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "synccheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-single/sanitizer"
+      ],
+      "ELF_sha256": "a041cc2c3b4bb5afc5d6eadcbefc18172183a256bdeb53eae542d1f5acc3bef0",
+      "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    }
+  },
+  "prereg": {
+    "format": "llmp-i16-mma-micro-prereg/1",
+    "source_sha256": "16e22c2a3460f3f2fb5a55d5b2967f6d3a1b3e85cf049ba5422b600cb90317ea",
+    "protocol_sha256": "51860aefb24f50c343a208b09c05b50a9298f30daea5468e44c769f833ed8737",
+    "ELF_sha256": "b61b7cc45699d891370872ed7cfc90fb1569e11e7ac7addfc55dbf6b81d14cd4",
+    "MMA_object_sha256": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+    "production_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "arms": [
+      "canonical_DP4A",
+      "single_specialized_MMA"
+    ],
+    "shapes_K_N_rows_weight": [
+      [
+        2112,
+        2816,
+        8,
+        30
+      ],
+      [
+        4096,
+        2816,
+        8,
+        25
+      ],
+      [
+        8192,
+        2816,
+        8,
+        5
+      ],
+      [
+        2816,
+        262144,
+        8,
+        1
+      ],
+      [
+        4096,
+        2816,
+        1,
+        0
+      ],
+      [
+        2816,
+        262144,
+        1,
+        0
+      ]
+    ],
+    "iterations": 64,
+    "warmups": 2,
+    "batches": 7,
+    "order": [
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ]
+    ],
+    "criterion": "primary Dot-only weightedR8median timegain>=10%, noindividual medianregression>2% acrossALL6shapes; secondaryseparate; noextension/model/adoption",
+    "expected_counts": {
+      "timing": 168,
+      "median": 24,
+      "correctness": 12,
+      "post_timing_guards": 12,
+      "numerical_control": 24
+    },
+    "production_inputs": {
+      "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+      "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb"
+    },
+    "prior_MMA_control_object_sha256": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3"
+  },
+  "performance": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; NEW_ARITHMETIC_NOT_MODEL_QUALIFIED",
+    "result": {
+      "rc": 0,
+      "seconds": 29.83674939593766,
+      "ELF_sha256": "b61b7cc45699d891370872ed7cfc90fb1569e11e7ac7addfc55dbf6b81d14cd4",
+      "log_sha256": "a8d84d6a0fc302a816f5657bf73d607dadb0e8d8e32c9321e0d1f001a2a63781",
+      "prereg_sha256": "1475069ec64399532a6a222e7c42a5c4d5db9ff95d415772f21c51ba224affc1",
+      "production_inputs_unchanged": true
+    },
+    "counts": {
+      "fixture": 6,
+      "numeric_sample": 4352,
+      "numerical_control": 24,
+      "correctness": 12,
+      "timing": 168,
+      "post_timing_guards": 12,
+      "median": 24
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 2112,
+            "n": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              58.3419986,
+              20.2920008
+            ],
+            "ranges_us": [
+              [
+                58.2000017,
+                67.3459992
+              ],
+              [
+                20.2015005,
+                20.4025004
+              ]
+            ],
+            "gain_percent": 65.21887956028986,
+            "time_regression_percent": -65.21887956028986
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              82.4820027,
+              50.4035018
+            ],
+            "ranges_us": [
+              [
+                82.3239982,
+                94.0314978
+              ],
+              [
+                50.1299985,
+                56.0370013
+              ]
+            ],
+            "gain_percent": 38.8915155426991,
+            "time_regression_percent": -38.8915155426991
+          },
+          {
+            "k": 8192,
+            "n": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              151.943505,
+              121.025503
+            ],
+            "ranges_us": [
+              [
+                149.776995,
+                161.042005
+              ],
+              [
+                117.637999,
+                129.364505
+              ]
+            ],
+            "gain_percent": 20.348353817427068,
+            "time_regression_percent": -20.348353817427068
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5438.45415,
+              3661.19003
+            ],
+            "ranges_us": [
+              [
+                5378.85809,
+                5449.59879
+              ],
+              [
+                3621.79089,
+                3697.32404
+              ]
+            ],
+            "gain_percent": 32.67958267148394,
+            "time_regression_percent": -32.67958267148394
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              47.5915,
+              49.0499996
+            ],
+            "ranges_us": [
+              [
+                47.2860001,
+                50.8200005
+              ],
+              [
+                48.8190018,
+                53.851001
+              ]
+            ],
+            "gain_percent": -3.064622043852361,
+            "time_regression_percent": 3.064622043852361
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              3198.85039,
+              3585.09398
+            ],
+            "ranges_us": [
+              [
+                3195.95861,
+                3205.63412
+              ],
+              [
+                3581.83241,
+                3600.85654
+              ]
+            ],
+            "gain_percent": -12.07444997138487,
+            "time_regression_percent": 12.07444997138487
+          }
+        ],
+        "weighted_R8_sum_us": [
+          10010.4817005,
+          6135.165114
+        ],
+        "weighted_R8_gain_percent": 38.71258848918766,
+        "worst_six_case_time_regression_percent": 12.07444997138487,
+        "frozen_criterion_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 2112,
+            "n": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              59.0809993,
+              26.8364996
+            ],
+            "ranges_us": [
+              [
+                59.0390004,
+                65.8965036
+              ],
+              [
+                26.7065,
+                32.1259983
+              ]
+            ],
+            "gain_percent": 54.57676762755772,
+            "time_regression_percent": -54.57676762755772
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              83.9575008,
+              69.6839988
+            ],
+            "ranges_us": [
+              [
+                83.5689977,
+                85.330002
+              ],
+              [
+                69.1730008,
+                79.356499
+              ]
+            ],
+            "gain_percent": 17.000865752306915,
+            "time_regression_percent": -17.000865752306915
+          },
+          {
+            "k": 8192,
+            "n": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              152.465507,
+              147.939995
+            ],
+            "ranges_us": [
+              [
+                150.979504,
+                163.0245
+              ],
+              [
+                139.157996,
+                151.625499
+              ]
+            ],
+            "gain_percent": 2.968220215212347,
+            "time_regression_percent": -2.968220215212347
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5431.81181,
+              3669.85154
+            ],
+            "ranges_us": [
+              [
+                5386.19995,
+                5462.31127
+              ],
+              [
+                3621.49739,
+                3690.80257
+              ]
+            ],
+            "gain_percent": 32.43780034419124,
+            "time_regression_percent": -32.43780034419124
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              47.8764996,
+              52.4974987
+            ],
+            "ranges_us": [
+              [
+                47.8329994,
+                48.0185002
+              ],
+              [
+                52.1955006,
+                52.6164994
+              ]
+            ],
+            "gain_percent": -9.651915112022923,
+            "time_regression_percent": 9.651915112022923
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              3205.22594,
+              3591.20345
+            ],
+            "ranges_us": [
+              [
+                3196.12455,
+                3215.44743
+              ],
+              [
+                3582.79252,
+                3602.87404
+              ]
+            ],
+            "gain_percent": -12.042131107924337,
+            "time_regression_percent": 12.042131107924337
+          }
+        ],
+        "weighted_R8_sum_us": [
+          10065.506844,
+          6956.746473
+        ],
+        "weighted_R8_gain_percent": 30.885283962159505,
+        "worst_six_case_time_regression_percent": 12.042131107924337,
+        "frozen_criterion_pass": false
+      }
+    },
+    "numerical_samples": 4352,
+    "max_error_fraction": 0.01456194822357969,
+    "decision": "SCREEN_FAIL_STOP_NO_EXTENSION_OR_MODEL"
+  },
+  "raw_hashes": {
+    "single-sass.txt": "8f86d8ec13d1e6a492cddc4ac0ba6afc3e0e44e22b7edd7c81b06bc5ecf5e6f9",
+    "proof.log": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+    "memcheck.log": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+    "racecheck.log": "58c376eb017fe636ae8bf81bc1bd1d704bb861bceabcd195f6c2bfee2e9a7a7a",
+    "synccheck.log": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+    "micro.log": "a8d84d6a0fc302a816f5657bf73d607dadb0e8d8e32c9321e0d1f001a2a63781"
+  },
+  "limits": [
+    "No production/admission/model/golden/bound change",
+    "Same focused MMA arithmetic checked bitexact vs633; no oldDP4A/modelquality transfer",
+    "Original633 rejection preserved",
+    "R8gain alone insufficient: noindividual>2%regression onall6cases frozencriterionfailed",
+    "No new variant/extension/model authorized"
+  ],
+  "root_review": {
+    "source_report_sha256": "dbe382f543033c4b35af24901e967e1969ba83018a3afd073e2b3891e36fc0f5",
+    "raw_samples": "Retained outside Git; aggregate medians/ranges and raw-log hashes remain here.",
+    "verification": "Root reviewed the source/proof delta, exact full-kernel/preparation SASS equality, single-row instructions and resources, all 6744 prior-MMA bit comparisons, unchanged numerical bounds, actual sanitizer summaries, and recomputed all 24 medians from all 168 timing samples.",
+    "decision": "Reject: single-row regressions of 3.06% and 12.07% exceed the unchanged 2% guard. No model run or production adoption."
+  }
+}

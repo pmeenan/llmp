@@ -6,7 +6,7 @@ diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
 new file mode 100644
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,122 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -53,8 +53,8 @@ new file mode 100644
 +  "${ggml}/src/ggml-threading.cpp")
 +# ggml.c's version header, which GGML's CMake would generate: its version
 +# (ggml/CMakeLists.txt) and the pinned commit.
-+set(GGML_VERSION 0.26.0)
-+set(GGML_BUILD_COMMIT d81235049384534c167caea52b85a694f6103d14)
++set(GGML_VERSION 0.29.0)
++set(GGML_BUILD_COMMIT cd959bae99ff4bed22bef2604f45241c09bbb8c8)
 +configure_file("${ggml}/src/ggml-version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h" @ONLY)
 +target_include_directories(llmp_ggml_base PUBLIC "${ggml}/include" "${ggml}/src"
 +                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -97,6 +97,7 @@ new file mode 100644
 +    "${cuda}/fill.cu"
 +    "${cuda}/fwht.cu"
 +    "${cuda}/gated_delta_net.cu"
++    "${cuda}/gated-delta-net-mma.cu"
 +    "${cuda}/getrows.cu"
 +    "${cuda}/lightning-indexer.cu"
 +    "${cuda}/mmf.cu"

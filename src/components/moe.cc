@@ -1126,6 +1126,7 @@ const ComponentDef& FfnMoe() {
       std::string_view{"gate_up_experts"}, std::string_view{"gate_experts"},
       std::string_view{"up_experts"}, std::string_view{"down_experts"}};
   static constexpr std::array kNumericalReduceRoles{std::string_view{"down_experts"}};
+  static constexpr std::array<std::string_view, 3> kI16ProductRoles{"gate", "up", "down"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -1152,6 +1153,11 @@ const ComponentDef& FfnMoe() {
                     .anchors = numerics::kReduceAnchors,
                     .roles = kNumericalReduceRoles,
                     .encodings = numerics::kNvfp4Encoding},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "ffn.moe",

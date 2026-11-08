@@ -1,22 +1,22 @@
 {
  "digests": {
-  "accepted.0": "25",
-  "accepted.1": "11",
-  "drafted.0": "64",
-  "drafted.1": "11",
-  "heads.0": "c2053bfbd691a512ae260a05da1d79c3bfe92034e9f4d9591dc944382fa4518b",
-  "heads.1": "4e3556abba6b188c37e91d8c0f98e5a3b0a405458565f5bbc8aae80a92dfb4ec",
-  "history.0": "d3cf34bbb27d706eaa5944da7232b3d767a5dce2b995a7218a25fa3ec22339cc",
-  "history.1": "c224431aa0c07fbb9b41356244d8c431f2e4328733220a92783cd248c51f2bb6",
-  "restored.0": "e9ffef91fd7902a3c4e7b8abdb4b443a7831242f6b1e2c71dac4bb07bb0af6ac:126009344:61:191",
-  "rows.0": "48:54b6edc5f09f2ccda1044fe7ddbccca9e3c58d5e79621e8efe0f57a287b36f6c",
-  "rows.1": "16:0c718d2f36224e9eb221139e440ad8f2c176ecbccd84f1f8306b0daa9391cc80",
-  "state.0": "e9ffef91fd7902a3c4e7b8abdb4b443a7831242f6b1e2c71dac4bb07bb0af6ac:126009344:61:191",
-  "state.1": "661a56f91b5929cd6a8a19e3abbe5adf72456b371b7be42ec66057448ca2838f:126009344:61:207",
-  "steps.0": "22",
-  "tokens.0": "818,5279,529,7001,563,563,9079,236761,106,85087,236772,1852,236772,1852,236772,107,1852,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772",
-  "tokens.1": "107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772,107,236772"
+  "accepted.0": "23",
+  "accepted.1": "10",
+  "drafted.0": "69",
+  "drafted.1": "15",
+  "heads.0": "912e78c1d605caea3ffd6bdc4523507a5427e762e09a22802b10d654f89688d6",
+  "heads.1": "e22b9a3bc0d9ac7d51b832a92901983045dabccd6e08a9ce63f69dbda4b27baa",
+  "history.0": "b3cf807ad2e6de8b1dc9a98e0ba06c0cf2446422787c010451239386768a5059",
+  "history.1": "d7d8b6a5f28bf05ad4151227a7c3fe5cdf8c50c1414199f8aa29de5e9cb25238",
+  "restored.0": "b168c90cdfc54dc1f3773eef323cbea0058c8966aeaaa818144b8600550f6e51:126009344:61:191",
+  "rows.0": "48:f9338a44748eb21a476a283745d344eefb1eb851f362b425dcc7ab72d992c773",
+  "rows.1": "16:86a034e92bf24f0c806733da6a327cc9e1c3d01f204f16ac15a457b4070a5f90",
+  "state.0": "b168c90cdfc54dc1f3773eef323cbea0058c8966aeaaa818144b8600550f6e51:126009344:61:191",
+  "state.1": "06bb689e676ae52a545372a079984125d96548bd63147e469bfae14285d92eae:126009344:61:207",
+  "steps.0": "24",
+  "tokens.0": "818,5279,529,7001,563,818,5279,529,7001,563,818,669,5279,529,7001,563,236743,108,237323,237296,874,1005,21687,45518,1018,107,101,818,5279,529,7001,563,9079,236761,106,24249,563,506,5279,529,7001,236761,106,106,106,45518,107,236810",
+  "tokens.1": "236770,236761,106,45518,107,101,818,5279,529,7001,563,5213,50429,84750,106,45518"
  },
  "family": "gemma_assistant_Gemma26",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G1c tree on main 84c6375e). The bits moved because cuBLAS computes F32 products in F32 instead of TF32 and F32 weights no longer take MMF's TF32 MMA (G1/G1b/G1c, RE-067; docs/experiments/m35-gpt-oss-120b/README.md section 4b). Quality: Gemma 4 26B-A4B has no independent reference (model-support: bounded controls only); its bounded 1,070-target scored control scores 9.84957 nats against 9.92058 on main 739c0530 (job g1c-jC)."
+ "provenance": "Refreshed 2026-11-08 on Spark-b GB10 from final D3a GGML v0.9.0 and qualified original-arithmetic prepared I16/shared preparation, selected output-pair scheduling and norm/planner changes. Exact ELF hashes and recording/unset normal receipts retained with this refresh. Original independent references and bounds unchanged. Gemma2 remains bounded-controls-only; Gemma26 target independent V2 checks passed, assistant state/target verification controls passed without claiming an independent assistant oracle."
 }

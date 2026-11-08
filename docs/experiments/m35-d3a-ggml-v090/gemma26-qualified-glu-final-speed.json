@@ -1,0 +1,249 @@
+{
+  "status": "PASS final qualified-GLU-preference Gemma26 original nine-block1% speed gate; final broader qualification still open",
+  "jobs": {
+    "block1": 812,
+    "continuation": 816,
+    "focused_build": 813,
+    "planner": 814,
+    "original_scoring_test": 815
+  },
+  "timed_runtimes": {
+    "old": [
+      "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+    ],
+    "new": [
+      "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33"
+    ]
+  },
+  "new_source_manifest_sha256": "adc8d84b79e97defa78b8009edf387ac1ff5f98e8e699513ef5e6354e6cb1a29",
+  "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+  "ids_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+  "family_spec": {
+    "name": "gemma26",
+    "kind": "llm",
+    "model": "gemma26",
+    "store": "artifacts",
+    "models_toml": "[models.gemma26]\nartifact = \"a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1\"\ncontext = 8192\nprefill_chunk = 1024\nmax_slots = 4\n",
+    "prompt_chars": 26000,
+    "max_tokens": 128,
+    "cells": [
+      1,
+      4
+    ],
+    "repeats": 2,
+    "min_blocks": 9,
+    "max_blocks": 12,
+    "score_chars": 4000,
+    "template_prefix_tokens": 1,
+    "sample_seed": null
+  },
+  "runtime_env": {},
+  "protocol": {
+    "min_blocks": 9,
+    "max_blocks": 12,
+    "actual_blocks": 9,
+    "runs_per_arm": 18,
+    "excluded_old_primes": 2,
+    "sessions": "Original812block1 retained;816 new session has its own excluded old prime before blocks2\u20139.",
+    "stopping": "All six original confidence bounds PASS; no10\u201312 extension, recalibration, invalidation or selective exclusion.",
+    "work": "38records,570requests,all15requests/record\u00d7128 actual completion tokens; actual reply/counter differences retained externally."
+  },
+  "metrics": {
+    "C1.decode_tok_s": {
+      "blocks": 9,
+      "mean": -0.01674222973347834,
+      "sd": 0.003024332207196106,
+      "half_width": 0.0023247033565980736,
+      "upper": -0.014417526376880268,
+      "lower": -0.019066933090076416,
+      "verdict": "PASS",
+      "old_mean": 49.256199656734964,
+      "new_mean": 50.08762260581917,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -1.660285748992435,
+      "upper_time_change_percent": -1.4314091531663777,
+      "lower_time_change_percent": -1.8886308926016466
+    },
+    "C1.prefill_s": {
+      "blocks": 9,
+      "mean": 0.0006185855965956542,
+      "sd": 0.0049021250357719585,
+      "half_width": 0.003768100110830045,
+      "upper": 0.004386685707425699,
+      "lower": -0.003149514514234391,
+      "verdict": "PASS",
+      "old_mean": 2.1261079999999817,
+      "new_mean": 2.127421472221613,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": 0.061877696012201826,
+      "upper_time_change_percent": 0.43963212974565896,
+      "lower_time_change_percent": -0.31445599962037357
+    },
+    "C1.wall_tok_s": {
+      "blocks": 9,
+      "mean": -0.008815542777866751,
+      "sd": 0.002610246037737522,
+      "half_width": 0.0020064091210075753,
+      "upper": -0.006809133656859176,
+      "lower": -0.010821951898874325,
+      "verdict": "PASS",
+      "old_mean": 27.190259055469692,
+      "new_mean": 27.43097465620089,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.8776799810979091,
+      "upper_time_change_percent": -0.6786004033621091,
+      "lower_time_change_percent": -1.076360524200363
+    },
+    "C4.decode_tok_s": {
+      "blocks": 9,
+      "mean": -0.0029429497601448414,
+      "sd": 0.004612179590249459,
+      "half_width": 0.0035452287117050843,
+      "upper": 0.0006022789515602429,
+      "lower": -0.006488178471849926,
+      "verdict": "PASS",
+      "old_mean": 75.03548899524438,
+      "new_mean": 75.25654910909174,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.29386235285008755,
+      "upper_time_change_percent": 0.06024603579452436,
+      "lower_time_change_percent": -0.6467175689723811
+    },
+    "C4.prefill_s": {
+      "blocks": 9,
+      "mean": -0.005045410368498485,
+      "sd": 0.001590519160601214,
+      "half_width": 0.0012225790614488,
+      "upper": -0.0038228313070496856,
+      "lower": -0.006267989429947285,
+      "verdict": "PASS",
+      "old_mean": 7.401480402671344,
+      "new_mean": 7.364232446749359,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.503270366476555,
+      "upper_time_change_percent": -0.38155335897244136,
+      "lower_time_change_percent": -0.6248386562439915
+    },
+    "C4.wall_tok_s": {
+      "blocks": 9,
+      "mean": -0.006197092723285245,
+      "sd": 0.002765528543492193,
+      "half_width": 0.0021257696070976656,
+      "upper": -0.004071323116187579,
+      "lower": -0.00832286233038291,
+      "verdict": "PASS",
+      "old_mean": 35.55817456449098,
+      "new_mean": 35.779215406595235,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.617793034827984,
+      "upper_time_change_percent": -0.4063046516276695,
+      "lower_time_change_percent": -0.8288323199596684
+    },
+    "peak_gib": {
+      "blocks": 9,
+      "mean": 0.03692838880750868,
+      "sd": 0.02424455441885268,
+      "half_width": 0.018635980829958095,
+      "upper": 0.055564369637466776,
+      "lower": 0.018292407977550582,
+      "verdict": "INFORMATIONAL",
+      "old_mean": 40.02129915025499,
+      "new_mean": 40.0582275390625,
+      "runs": {
+        "old": 18,
+        "new": 18
+      },
+      "unit": "GiB"
+    }
+  },
+  "validity": {
+    "invalid": [],
+    "ignored_blocks": [],
+    "problems": [],
+    "errors": []
+  },
+  "prior_evidence": {
+    "earlier4ad_nineblock": "q8-i16-history-consensus-v060-speed.json is historical; current authority is actually timed7c98 versusdf9e.",
+    "guard_controls": "q8-i16-qualified-glu-preference.json",
+    "810_refusal": "No candidate samples; refused policy-only diagnostic request retained separately, not used here.",
+    "operator766": "Original operatorFAIL retained; separate model diagnostic progression was explicitly authorized, not reclassified."
+  },
+  "receipts": {
+    "/tmp/llmp-d3a-fa/glu-preference-continuation-review/actual/prereg.json": "1b978814f17f060291782d5df935217a7c43f3dc339e5b2b725b2e72739ec4d5",
+    "/tmp/llmp-d3a-fa/glu-preference-continuation-review/prereg-clarified-local.json": "43ac5047a8d3a6d9803c4172710f75010075019af3b5ce3ff68d06cf4385513e",
+    "/tmp/llmp-d3a-fa/glu-preference-continuation-review/verdict9.json": "b6329e2d2be1bd115e8c5c621881e8e1d65f6c8b91e1f1e4f57060ba609a4804",
+    "/tmp/llmp-d3a-fa/glu-preference-continuation-review/summary9.json": "857ec87e567997a04ca248529a8d5ab520f4a4017429f6e478926dd3b08f278e"
+  },
+  "prereg_clarification": "Preserved exact launch prereg; local clarification only corrects inherited screen prose. Commands, bounds and stopping unchanged.",
+  "record_sha256": {
+    "gemma26-b01-p0-old.json": "ef14365bb33ba22c97a3f6547a5f22cc84389954b587ee037b4a6b999e413184",
+    "gemma26-b01-p1-new.json": "5ae91b097aadd28b98a8fd2be3d740037818115470a5d39f8c1f2d23a3f121fc",
+    "gemma26-b01-p2-new.json": "5549c1ec948e9f23b968d7f10a9c9a38dcbdf22f8f9faba27b8ae8d1dfde557e",
+    "gemma26-b01-p3-old.json": "51b66dc716c2bb92d95113460a5f27cfec05468606e841ad5fc004da3a169865",
+    "gemma26-b02-p0-old.json": "467892288f1ecd14929c808ee7230ed89cd305c70ff95f9a320e8e69cbefb4a7",
+    "gemma26-b02-p1-new.json": "0ec9c55699e4c6f6118e1c73dfd3827867a058fc6a78a4716c9e8fff40c3feec",
+    "gemma26-b02-p2-new.json": "3c8a213f5c21a8e3da6f906897410f92224deb1d1f2524ecadfd013714ecb334",
+    "gemma26-b02-p3-old.json": "472bdc96cf1cb67316c290dc889f93447109164ddd1ba2a481f7bd1131af4008",
+    "gemma26-b03-p0-old.json": "049c0347fa21a2f7b14096bb9a647899db4fe417c3977fddb766df3c24c34e2f",
+    "gemma26-b03-p1-new.json": "64964f522a8b379360ff2bef8185b4845fcce41c986f493e20077dd3edcb2560",
+    "gemma26-b03-p2-new.json": "9168c2eddf2dab245278d63bfe983d6ab9a6c0e35c38614e227aaf6dea935adb",
+    "gemma26-b03-p3-old.json": "70a411fbb49432dce8e514e5eae9a17f1202c6fec92422ebbc712021b7226632",
+    "gemma26-b04-p0-old.json": "e99369b21d6f2a54022970b60c28deb6881d9ab8db72e2da07921b2cf878dd71",
+    "gemma26-b04-p1-new.json": "bb0ce7e90657218aeca54546a96cd301f7a039a264696ee26b75b600ae701db0",
+    "gemma26-b04-p2-new.json": "77c24fa8090d81a8a96c0b9df03cb4a5b8e6df9e7dab593361d1401ed44c2f1b",
+    "gemma26-b04-p3-old.json": "1952c5620e2aefb21b29bbff006a1b7322544f9df30ba210b6ddfa3494cd4b4c",
+    "gemma26-b05-p0-old.json": "0e977ff963b94148aa41a370ba228f7b0763b13c2d84d367cffbfeecf14df958",
+    "gemma26-b05-p1-new.json": "c6c6a5e40bff8bdc25ce1b6a6cb97ae391244680c76588e39dcdfda5ece35e7e",
+    "gemma26-b05-p2-new.json": "0ea53915f6153ec367584e649c6e358aedafc032089ec309b2e89a288ea3dbb3",
+    "gemma26-b05-p3-old.json": "7e516a33ca744c180528a5a807be82968615cdd37a90800ba2c6d9da4a324d1d",
+    "gemma26-b06-p0-old.json": "63ef70bf2eb48cb35be6e49015ca70b920025d685f721c97aed840c83a3f66e9",
+    "gemma26-b06-p1-new.json": "1290413a734c71edec3a0c462603ad6f010991459f12a81ad643480c07d57507",
+    "gemma26-b06-p2-new.json": "bb22d466af3b17ed4a523b869b771f897e7bd73d326cd039bd48760c0f21f2a4",
+    "gemma26-b06-p3-old.json": "a9c220d34d040d14075d6e4609d22dfcce12ff6b9e7c32ac4811ab74eb5497eb",
+    "gemma26-b07-p0-old.json": "696d7543bff280a8e60f10fc67dd67cfc32c7929e596d981469b4baff0d9d018",
+    "gemma26-b07-p1-new.json": "082ed9906364e2512f190ca2ba99f3bf1486a11f71300a3ac8abb4df5a6861c3",
+    "gemma26-b07-p2-new.json": "d04c35c2ad4d2290dfb80d21ad21f47bc82156ef1f65e8c2499cbab390760026",
+    "gemma26-b07-p3-old.json": "adb4bc1c026b9c7af4b08fbd1d98c7c517bc7ba578a9e6f07b70db0790d79f5b",
+    "gemma26-b08-p0-old.json": "92bc16cb9bbc6d65d64164c9da3798d13f4b25009b8065cca1f919538e79e9c3",
+    "gemma26-b08-p1-new.json": "36219f5287b0be17e82b93c8d78595ec000ed8e3220174bf6ea75fa394c02d29",
+    "gemma26-b08-p2-new.json": "07e86f0496f873c6ff1ca3b71b878dfc3432a6a7d106fcb45003482994eaacb6",
+    "gemma26-b08-p3-old.json": "f43cc9e9be5b40cd88c5f53e6038cc7b93b73327f620dcfba52477044412db4c",
+    "gemma26-b09-p0-old.json": "22480597904ddc071d5a6c35ddc9b0ff0ae9b41b97a43915e33b05ef87ba6b0a",
+    "gemma26-b09-p1-new.json": "abc88487a0a601f59ddab68f59335486efa338146781ae9a62734085dabc76df",
+    "gemma26-b09-p2-new.json": "2c0781831b51428c33719f95a1524e8d0b2c4548ea129a92049d81cb3aa7cc58",
+    "gemma26-b09-p3-old.json": "945fdad16ffb0a49ceba329e3ac6bc70bedba8e4f95fed8f2938533e9da7d20f",
+    "gemma26-glu-preference-b01-fixed.json": "ef7e24ae670d57c8a4de67dd191dec2778f8638dca3c021a246fc1ccd06fec25",
+    "gemma26-glu-preference-b02-continuation.json": "a165c760f32940ef939f9b31ba77354137aed8515991f1934884b1f8238e8b25"
+  },
+  "root_review": "Root independently read final actual816verdict, all-sixPASS/emptyinvalid/errors.",
+  "limits": [
+    "Speed PASS is not completion of all quality/state/frozen/shared/model work.",
+    "Raw records/replies/counters/logs remain outsideGit; no sample arrays embedded."
+  ]
+}

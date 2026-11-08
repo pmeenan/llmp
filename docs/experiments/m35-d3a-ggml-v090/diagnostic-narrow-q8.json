@@ -1,0 +1,272 @@
+{
+  "schema": "llmp-d3a-scratch-diagnostic/1",
+  "status": "DIAGNOSTIC ONLY; not adopted; formal speed gate INCOMPLETE",
+  "host": "spark",
+  "scope": "Existing F32-vector registry preference plus narrow dense Q8_0 VecQ rewrite refusal at rows1..16; ordinary GLU retained; routed products untouched; pristine engine policy and approved attention wrapper",
+  "quality": {
+    "unchanged_gates_passed": {
+      "gemma26": 0,
+      "e4bk8": 0
+    },
+    "metrics_as_logged": {
+      "gemma26": [
+        "gemma26 prompt: top 1852 (production 1852, margins 0.0000 and 0.0000), served max |logprob difference| 1.0086 (bound 9.0057), mean 0.12164 (bound 1.84223)",
+        "gemma26 decode: top 236772 (production 236772, margins 0.0000 and 0.0000), served max |logprob difference| 7.8640 (bound 10.1278), mean 1.07601 (bound 1.20887)"
+      ],
+      "e4bk8": [
+        "e4b-k8 across_window_and_ring: 1024 rows; mean KL 2.4468e-04 (reference 1.2759e-03), max KL 2.6393e-02 (reference 4.2557e-02), argmax differs 7 (reference 16), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 4.7735e-05 / 1 / 0",
+        "e4b-k8 below_window: 1024 rows; mean KL 2.2977e-04 (reference 1.4791e-03), max KL 5.4428e-03 (reference 3.8104e-02), argmax differs 6 (reference 17), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 6.1416e-05 / 3 / 0"
+      ]
+    },
+    "actual_plan_counts": {
+      "gemma26_prompt": {
+        "F32_vector": 204,
+        "ordinary_GGML_GLU": 1,
+        "routed_MMVQ": 59,
+        "routed_VecQ": 1
+      },
+      "gemma26_decode": {
+        "F32_vector": 146,
+        "ordinary_GGML_GLU": 30,
+        "routed_MMVQ": 59,
+        "routed_VecQ": 1
+      },
+      "e4b_verify_rows8": {
+        "F32_vector": 259
+      },
+      "e4b_decode_rows1": {
+        "F32_vector": 175,
+        "ordinary_GGML_GLU": 42
+      }
+    },
+    "fallback_qualification": "30 routed mul_mat_id missing-evidence diagnostics per Gemma plan also existed in filter-only control; these are fallback diagnostics, not unresolved contracts."
+  },
+  "identity": {
+    "A_runtime_sha256": "5f4f4d885ff995e58f97f30d7a30348a32cc53e0eacbe5058aaa8aca5775e95a",
+    "narrow_runtime_sha256": "723b70ef4103aa2b0aaf95c88a77af5946b42af4199129ecb66cc231fc1efc62",
+    "attention_wrapper_sha256": "5dc1aa4752f864e0396d7b7bc4c01070870f3d55031761ac9cd411366485b9ad",
+    "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+    "scratch_diff_sha256": "e3d726d3ffb761a1fee3f658c795a18b7b0a7c2a5bda25307199d1f7e306e7a8",
+    "quality_binaries": {
+      "components_gemma4_models_gpu_test-narrow-attention": "64a3546de2bdc30d2beabe2bb59fea01577c6fd197094c10a273a34e1502ead1",
+      "verify_equivalence_gpu_test-narrow-attention": "d19880ce5549058302531980017b6638a73201ad4493a7e611ec217b6322ac2f"
+    }
+  },
+  "cost_screen": {
+    "protocol": "One prime excluded, one ABBA C1 Gemma26 block; unchanged speed_gate workload/corpus/config/128 output tokens and bounds",
+    "paired_means": {
+      "old": {
+        "C1.prefill_s": 2.295035250019282,
+        "C1.decode_tok_s": 51.46697015510394,
+        "C1.wall_tok_s": 26.86574512760148,
+        "peak_gib": 38.85633850097656
+      },
+      "new": {
+        "C1.prefill_s": 2.3080417499877512,
+        "C1.decode_tok_s": 47.33772615570803,
+        "C1.wall_tok_s": 25.634034840830573,
+        "peak_gib": 38.86941719055176
+      }
+    },
+    "inverse_time_slowdown_percent": {
+      "C1.prefill_s": 0.566723320191258,
+      "C1.decode_tok_s": 8.722945385702687,
+      "C1.wall_tok_s": 4.804980153998244
+    },
+    "peak_gib_difference": 0.013078689575195312,
+    "all_records_valid": true,
+    "formal_verdict": "INCOMPLETE",
+    "comparison_limitation": "Both arms use v0.9.0; this is not the final maintenance comparison against authenticated pre-update v0.6.0."
+  },
+  "profile": {
+    "purpose": "Causal attribution only; Nsight perturbs execution; unchanged harness/runtime arguments, no extra debug logging",
+    "nsys_version": "2025.3.2.474-253236389321v0",
+    "commands": "cuda-only, cuda-graph-trace=node, sample=none, cpuctxsw=none, wait=all",
+    "workload": "One default C1 run per arm, warmup plus two measured passes; all128 output tokens and paid/cache identities match; both processes cleanly exited, zero GPU descendants after supervisor completion",
+    "fixed_window": {
+      "gap_us": 250,
+      "span_ms": [
+        5,
+        100
+      ],
+      "last": 64,
+      "exclusions": "Warmup and first measured pass excluded; terminal64 full decode signatures of final pass; no retuning"
+    },
+    "means": {
+      "A": {
+        "span_ms": 19.397178,
+        "kernel_sum_ms": 23.774909890625,
+        "active_union_ms": 19.388781890625,
+        "overlap_ms": 4.386128,
+        "idle_ms": 0.008396109375,
+        "kernel_count": 1118
+      },
+      "narrow": {
+        "span_ms": 20.6096585,
+        "kernel_sum_ms": 22.48336146875,
+        "active_union_ms": 20.57809396875,
+        "overlap_ms": 1.9052675000000001,
+        "idle_ms": 0.03156453125,
+        "kernel_count": 1027
+      }
+    },
+    "actual_product_counts_per_step": {
+      "A": {
+        "VecQ_dense": 145,
+        "VecQ_GLU": 30,
+        "VecQ_experts": 1,
+        "GGML_Q8_head": 1
+      },
+      "narrow": {
+        "F32_vector": 146,
+        "GGML_Q8_GLU": 30,
+        "VecQ_experts": 1
+      }
+    },
+    "output_head_ms": {
+      "A": 3.213832,
+      "narrow": 3.587759,
+      "delta": 0.373927
+    },
+    "per_shape_F32": [
+      {
+        "K": 2112,
+        "N": 2816,
+        "rows": 1,
+        "total_ms": 63.543968,
+        "ms_per_step": 0.9928745,
+        "count": 1920,
+        "count_per_step": 30.0,
+        "mean_kernel_ms": 0.033095816666666666
+      },
+      {
+        "K": 2816,
+        "N": 1024,
+        "rows": 1,
+        "total_ms": 5.272832,
+        "ms_per_step": 0.082388,
+        "count": 320,
+        "count_per_step": 5.0,
+        "mean_kernel_ms": 0.0164776
+      },
+      {
+        "K": 2816,
+        "N": 2048,
+        "rows": 1,
+        "total_ms": 106.311456,
+        "ms_per_step": 1.6611165,
+        "count": 3200,
+        "count_per_step": 50.0,
+        "mean_kernel_ms": 0.03322233
+      },
+      {
+        "K": 2816,
+        "N": 4096,
+        "rows": 1,
+        "total_ms": 97.979488,
+        "ms_per_step": 1.5309295,
+        "count": 1600,
+        "count_per_step": 25.0,
+        "mean_kernel_ms": 0.06123718
+      },
+      {
+        "K": 2816,
+        "N": 8192,
+        "rows": 1,
+        "total_ms": 37.40848,
+        "ms_per_step": 0.5845075,
+        "count": 320,
+        "count_per_step": 5.0,
+        "mean_kernel_ms": 0.1169015
+      },
+      {
+        "K": 2816,
+        "N": 262144,
+        "rows": 1,
+        "total_ms": 229.616576,
+        "ms_per_step": 3.587759,
+        "count": 64,
+        "count_per_step": 1.0,
+        "mean_kernel_ms": 3.587759
+      },
+      {
+        "K": 4096,
+        "N": 2816,
+        "rows": 1,
+        "total_ms": 96.129408,
+        "ms_per_step": 1.502022,
+        "count": 1600,
+        "count_per_step": 25.0,
+        "mean_kernel_ms": 0.06008088
+      },
+      {
+        "K": 8192,
+        "N": 2816,
+        "rows": 1,
+        "total_ms": 40.00656,
+        "ms_per_step": 0.6251025,
+        "count": 320,
+        "count_per_step": 5.0,
+        "mean_kernel_ms": 0.1250205
+      }
+    ],
+    "attribution_limitation": "K/N joins are conditional on matching ordered actual component decode recipes. All64 steps contain146 F32 launches and matching grid/block sequence; K is not directly recorded as a traced kernel argument.",
+    "window_limitation": "Additional strict uniformity check over terminal127 segmented steps failed because earlier signatures vary. Fixed64 remain terminal, uniform full decode signatures with no later kernels. Earlier ordinal mapping is not asserted.",
+    "terminal127_check": {
+      "A": {
+        "final127_counts": {
+          "1424": 1,
+          "1403": 1,
+          "1176": 1,
+          "1118": 118,
+          "1178": 6
+        },
+        "fixed64_equal_terminal64": true,
+        "final64_count": 64,
+        "preceding_step_count": 1424,
+        "preceding_step_span_ms": 274.068896
+      },
+      "narrow": {
+        "final127_counts": {
+          "1424": 1,
+          "1403": 1,
+          "1056": 1,
+          "1027": 118,
+          "1057": 6
+        },
+        "fixed64_equal_terminal64": true,
+        "final64_count": 64,
+        "preceding_step_count": 1424,
+        "preceding_step_span_ms": 272.668736
+      }
+    },
+    "representative_timeline": "Fixed selected-step index32 (not fastest/slowest), A-middle-step32.csv and narrow-middle-step32.csv",
+    "interpretation_limit": "Kernel sums double-count overlap. Union/overlap/idle are interval measurements; no production PDL claim or adoption follows from this receipt."
+  },
+  "jobs": {
+    "build": 421,
+    "quality": 422,
+    "runtime_link": 423,
+    "cost": 424,
+    "capture": 425,
+    "export": 426,
+    "initial_analysis": 427,
+    "strict127_check_failed": 428,
+    "overlap_analysis": 429
+  },
+  "raw_root": "spark:/home/pmeenan/scratch/m35-d3a/narrow-vecq",
+  "evidence_sha256": {
+    "build-provenance.json": "221a02393ae6e9aa3e29ba7b818d5c2d32817600fe125e1aabdd43141653bc8f",
+    "runtime-provenance.json": "6a479b22ea6c39c234f7822677c1f8c07ed65d3a174d3fceb29661a6c77f8f71",
+    "quality-receipt.json": "5f79f866bc0f41c4b9f79320214bd25d940ec4e0f3755bd6c4ac79e058964167",
+    "executed-plan-proof.json": "5708141ee0d1c94bc96619a2d590d93f5e22bd4b3d3762b6f6d90daae4b9e0d4",
+    "gemma26-cost-screen/prereg-screen.json": "01161cfc067c90fe87b9e6105a245db21b7d33b819ee30bb2e5fae658b5b9bc4",
+    "gemma26-cost-screen/summary.json": "43c2e2dffded1c7de0fcd961cff61d9d49e481315a16d24326de883d1e1d391f",
+    "gemma26-cost-screen/verdict.json": "6a189673e420d7923e11d212a3510a95b77905260d5e49714e0da448a4c1f2d5",
+    "nsys/recipe.json": "6902e529791792a5899074cb4725680f3d11753b0c225b399df20be87c8a250d",
+    "nsys/identity-before.json": "90f8cafbf800b42af5155bc5dbb194efe14d79a6fdb77e6e011404af1d8c12f6",
+    "nsys/attribution.json": "b2bf931acce87a8698729f5036ccf0ec5862b770a8277d6f129766c11f59f289",
+    "nsys/overlap.json": "d78eb58dc45515f4698c49bef40a3dd14ec4e5f29f06076c55face4d695d2b55",
+    "nsys/nsys-steps.txt": "541d24fe3e50cb47aec619f8f68c7e4192406609b53e3752261a5637ea60b3ca"
+  }
+}

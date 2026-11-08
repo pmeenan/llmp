@@ -23,7 +23,10 @@ inline constexpr std::size_t kDefaultHistoryWindow = 4096;
 
 // Suffix-matches the current request history against earlier positions within
 // `window` tokens, trying n-grams from max_ngram down to min_ngram, and proposes
-// up to `max_drafts` tokens that followed the most recent earlier match.
+// up to `max_drafts` tokens from the most recent match of the longest matching
+// n-gram, limited to the common continuation prefix of every earlier match of
+// that same n-gram within the window. A zero common prefix returns no proposals
+// without trying shorter n-grams; a unique match keeps its original continuation.
 std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t> history,
                                                     std::size_t max_drafts,
                                                     std::size_t window = kDefaultHistoryWindow,

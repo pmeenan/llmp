@@ -1048,6 +1048,15 @@ TEST_F(KvQuantTest, ChecksRefuseWhatTheKernelsWouldNotTake) {
     EXPECT_TRUE(kg::CheckFlashAttnVecQuant(attention(type, type, 128, 256, 0)));
     EXPECT_TRUE(kg::CheckFlashAttnVecQuant(attention(type, type, 128, 256, 9)));
   }
+  // An otherwise valid equal-length indexed mask must not enter a native
+  // contiguous-KV plan, regardless of the map's contents.
+  auto* indexed = attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 256, 0);
+  ASSERT_TRUE(kg::CheckFlashAttnVecQuant(indexed));
+  indexed->src[5] = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 256));
+  EXPECT_FALSE(kg::CheckFlashAttnVecQuant(indexed));
+  EXPECT_EQ(FailedCode(kg::FlashAttnVecQuant(launch(), indexed)), KernelError::kRejected);
+  indexed->src[5] = nullptr;
+  EXPECT_TRUE(kg::CheckFlashAttnVecQuant(indexed));
   // Mixed encodings, an F16 V, D 192, softcap at D 64, unpadded cells.
   for (ggml_tensor* node : {attention(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 64, 256, 0),
                             attention(GGML_TYPE_Q8_0, GGML_TYPE_F16, 64, 256, 0),

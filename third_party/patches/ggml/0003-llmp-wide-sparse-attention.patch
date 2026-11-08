@@ -8,7 +8,7 @@ helpers and MMA configuration stay upstream unchanged.
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-@@ -1787,7 +1787,7 @@
+@@ -1793,7 +1793,7 @@
  
  static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(
          const int DKQ, const int DV, const int ncols1, const int ncols2) {

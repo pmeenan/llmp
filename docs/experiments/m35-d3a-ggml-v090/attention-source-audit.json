@@ -1,0 +1,88 @@
+{
+  "v060": {
+    "archive": "/home/pmeenan/.cache/llmp/downloads/6b58785f0a82898f4c3442417ff962e2d4b231b1bee5d033902ad90b27901e14/llama.cpp-d81235049384534c167caea52b85a694f6103d14.tar.gz",
+    "archive_sha256": "6b58785f0a82898f4c3442417ff962e2d4b231b1bee5d033902ad90b27901e14",
+    "upstream": {
+      "repository": "https://github.com/ggml-org/llama.cpp",
+      "release": "https://github.com/ggml-org/llama.cpp/releases/tag/v0.6.0",
+      "tag": "v0.6.0",
+      "commit": "d81235049384534c167caea52b85a694f6103d14"
+    },
+    "kept_files": 320,
+    "LICENSE_sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+  },
+  "v090": {
+    "archive": "/home/pmeenan/.cache/llmp/downloads/fbe74146a3cdc00f706773eb233bc4aedb7d8c3c7e2122440e492a99c1ec5a76/llama.cpp-cd959bae99ff4bed22bef2604f45241c09bbb8c8.tar.gz",
+    "archive_sha256": "fbe74146a3cdc00f706773eb233bc4aedb7d8c3c7e2122440e492a99c1ec5a76",
+    "upstream": {
+      "repository": "https://github.com/ggml-org/llama.cpp",
+      "release": "https://github.com/ggml-org/llama.cpp/releases/tag/v0.9.0",
+      "tag": "v0.9.0",
+      "commit": "cd959bae99ff4bed22bef2604f45241c09bbb8c8"
+    },
+    "kept_files": 326,
+    "LICENSE_sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+  },
+  "LICENSE_byte_identical": true,
+  "added_notices": [],
+  "new_kept_files": [
+    "ggml/src/ggml-cuda/batch-get.cu",
+    "ggml/src/ggml-cuda/batch-get.cuh",
+    "ggml/src/ggml-cuda/gated-delta-net-mma.cu",
+    "ggml/src/ggml-cuda/gated-delta-net-mma.cuh",
+    "ggml/src/ggml-cuda/top-k-mask.cu",
+    "ggml/src/ggml-cuda/top-k-mask.cuh"
+  ],
+  "gated_delta_net_mma": {
+    "path": "ggml/src/ggml-cuda/gated-delta-net-mma.cu",
+    "sha256": "bda5c4530c74a62ca1993d317de852635520dde7904cb199088a5dab1e9ae751",
+    "header": [
+      "#include \"gated-delta-net-mma.cuh\"",
+      "#include \"mma.cuh\"",
+      "",
+      "#include <climits>",
+      "#include <mutex>",
+      "",
+      "namespace ggml_cuda_gated_delta_net_mma {",
+      "constexpr int D = 128;",
+      "using bf16      = nv_bfloat16;",
+      "",
+      "template <int R, int C> struct matrix {",
+      "    bf16 hi[R * C], lo[R * C];",
+      "",
+      "    static __device__ __forceinline__ int index(int r, int c) {",
+      "#ifdef GGML_USE_HIP",
+      "        return r * C + c;",
+      "#else",
+      "        return 2 * ggml_cuda_mma::swizzle<C / 2, nv_bfloat162>(r * (C / 2) + c / 2, r) + c % 2;",
+      "#endif // GGML_USE_HIP",
+      "    }",
+      "",
+      "    __device__ __forceinline__ void store2(int r, int c, float2 x) {",
+      "#ifdef GGML_USE_MUSA",
+      "        store(r, c, x.x);",
+      "        store(r, c + 1, x.y);",
+      "#else",
+      "        const int    i                            = index(r, c);",
+      "        const auto   h                            = __float22bfloat162_rn(x);",
+      "        const float2 rounded                      = __bfloat1622float2(h);",
+      "        *reinterpret_cast<nv_bfloat162 *>(hi + i) = h;",
+      "        *reinterpret_cast<nv_bfloat162 *>(lo + i) =",
+      "            __float22bfloat162_rn(make_float2(x.x - rounded.x, x.y - rounded.y));",
+      "#endif // GGML_USE_MUSA",
+      "    }",
+      ""
+    ]
+  },
+  "clean_upstream_0018_apply_check": {
+    "rc": 0,
+    "stderr": ""
+  },
+  "job": "spark:d3a-attention-provenance2 shared timeout600 rc0",
+  "compiled_new_cu": {
+    "source_path": "spark:~/src/llmp-wt/d3a/build/sources/ggml-444554daff48be74/ggml/src/ggml-cuda/gated-delta-net-mma.cu",
+    "compile_inventory": "spark:~/src/llmp-wt/d3a/build/spark-native/compile_commands.json:280",
+    "target": "sm_121a",
+    "coverage": "existing D3a source lock and license tier; upstream LICENSE identical; no added notice lines"
+  }
+}

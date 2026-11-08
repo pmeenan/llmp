@@ -129,10 +129,13 @@ class HistoryRowsGemmaGpu : public ::testing::TestWithParam<const char*> {
   }
   rt::Llm::Branch& Branch(std::uint32_t i) { return **model->branch(i); }
 
-  // The greedy owner's prompt: 200 passage tokens, then their first 150
-  // again, so its continuation copies its own history.
+  // Three complete copies establish the repeated continuation before the final
+  // partial copy, so the generated anchor can expose a real history-copy opportunity.
   std::vector<std::int32_t> Greedy() const {
-    std::vector<std::int32_t> p(passage.begin(), passage.begin() + 200);
+    std::vector<std::int32_t> p;
+    p.reserve(750);
+    for (unsigned copy = 0; copy < 3; ++copy)
+      p.insert(p.end(), passage.begin(), passage.begin() + 200);
     p.insert(p.end(), passage.begin(), passage.begin() + 150);
     return p;
   }

@@ -1,0 +1,659 @@
+{
+  "schema": 1,
+  "date": "2026-11-07",
+  "cause": "The D512 ncols=64 GB10 kernel has np=2, which already used the end-of-combine barrier before the upstream race fix. The np=1-only ownership proposal did not target it. Optional KV-row gathering introduced in v090 increased static stack usage even for callers passing no row map. Compiling separate present/absent row-map kernels keeps indexed functionality and recovers measured kernel time without changing barriers or arithmetic. A later seven-clean-block Gemma31 gate passes for the explicitly timed attention candidate; transfer to integrated ca09 is supported by completed source/actual-plan/GPU-body equivalence, without claiming that later ELF was timed.",
+  "patch_sha256": "013535028fbcdcf4a9e190325d6f630c17163c49b9245576bb5394a378c0ff39",
+  "baseline_tree_sha256": "444554daff48be749fa8a7a68a2b462c09803a06a2b0b3a5d4c7b3828021e43b",
+  "candidate_tree_sha256": "6841aebb5a0e95bd48d5e4489b1c6af60d95812382f5fe8ed24c2d97449d348c",
+  "baseline_runtime_sha256": "4ee1d716ecbd9f4a13fd592835e8fe936c393a34ab22c0cbc0f24afa79673f10",
+  "candidate_runtime_sha256": "438e56ff325efa4559afc4d79cc7e51b3df6784f7d9c6c29e3c50e65f720449a",
+  "baseline_benchmark_sha256": "bd66bdc8e2213bcca3127a88353699b50a0e8a98e27d3a092051077542ae8ea4",
+  "candidate_benchmark_sha256": "8345136b89cc6c1b6c29c9d74bc17b69b83923b7d7d397a9ba712920bf816a4d",
+  "screen": {
+    "host": "spark-b",
+    "job": "d3a-fa-noindex-screen",
+    "blocks": 2,
+    "order": "ABBA",
+    "statistic": "absolute selected graph timing, each averaged over128launches; four samples per arm",
+    "results": {
+      "16 33 1 512": {
+        "baseline_median_us": 92.186,
+        "candidate_median_us": 77.2,
+        "change_percent": -16.25626450871065,
+        "baseline_range_us": [
+          88.386,
+          93.106
+        ],
+        "baseline_samples": 4,
+        "candidate_range_us": [
+          73.449,
+          77.627
+        ],
+        "candidate_samples": 4
+      },
+      "16 1025 1 512": {
+        "baseline_median_us": 1194.4144999999999,
+        "candidate_median_us": 960.4355,
+        "change_percent": -19.5894306373541,
+        "baseline_range_us": [
+          1185.839,
+          1209.988
+        ],
+        "baseline_samples": 4,
+        "candidate_range_us": [
+          956.429,
+          966.905
+        ],
+        "candidate_samples": 4
+      },
+      "16 33 1 256": {
+        "baseline_median_us": 34.571,
+        "candidate_median_us": 33.931,
+        "change_percent": -1.8512626189580828,
+        "baseline_range_us": [
+          33.919,
+          35.083
+        ],
+        "baseline_samples": 4,
+        "candidate_range_us": [
+          32.859,
+          37.487
+        ],
+        "candidate_samples": 4
+      }
+    },
+    "raw_samples": "Outside repository: spark-b ~/.local/share/llmp/jobs/d3a-fa-noindex-screen/log; local /tmp/llmp-d3a-fa/noindex-samples.json",
+    "diagnostic_label_note": "The saved measured harness printed selectedgroup2 for D512 due to its inherited final label. Actual D512 dispatch is group8 (ncols1=8,ncols2=8), established by plan/shape and traced kernels. Integration corrects only the printed label to group8; launch and timing code are unchanged."
+  },
+  "D512_8x8_resources": {
+    "ncols": 64,
+    "nwarps": 8,
+    "cols_per_warp": 16,
+    "np": 2,
+    "combine_iterations": 2,
+    "registers_per_thread": 255,
+    "dynamic_shared_bytes": 83584,
+    "resident_blocks_per_sm": 1,
+    "baseline_static_stack_bytes": 264,
+    "candidate_noindex_static_stack_bytes": 40,
+    "candidate_indexed_static_stack_bytes": 264,
+    "local_bytes_from_cuobjdump": 0,
+    "localSizeBytes_and_SASS_counts": {
+      "baseline": {
+        "kernel": "_Z18flash_attn_ext_f16ILi512ELi512ELi8ELi8ELb0ELb0ELb0EEvPKcS1_S1_S1_S1_PKiS3_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil",
+        "localSizeBytes": 264,
+        "registers": 255,
+        "static_LDL_instructions": 271,
+        "static_STL_instructions": 343,
+        "sass_sha256": "52cd5528446cd95d064d32e3073241372d5977571c4593013d29be8d881db58d"
+      },
+      "candidate": {
+        "kernel": "_Z18flash_attn_ext_f16ILi512ELi512ELi8ELi8ELb0ELb0ELb0ELb0EEvPKcS1_S1_S1_S1_PKiS3_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil",
+        "localSizeBytes": 40,
+        "registers": 255,
+        "static_LDL_instructions": 10,
+        "static_STL_instructions": 26,
+        "sass_sha256": "ae60d728174cd260c4c4f7c604eda58a5d2df624f0d8b89d5f5c6213eaa0c1e1"
+      }
+    },
+    "interpretation": "Compiled stack/frame sizes and driver localSizeBytes are static per-thread resource properties. SASS LDL/STL counts are static instruction counts. They do not measure dynamic spill traffic, execution frequency, or bytes transferred.",
+    "inspection": {
+      "job": "spark:d3a-attention-local-sass",
+      "status": "rc0",
+      "driver": "NVIDIA GB10 580.178.04",
+      "elf_authentication": "SHA256 matched baseline/candidate benchmark hashes recorded above",
+      "raw_receipt": "spark:~/scratch/m35-d3a-fa/noindex/local-memory-sass.json",
+      "raw_sass": "spark:~/scratch/m35-d3a-fa/noindex/{baseline,candidate}-D512-8x8.sass",
+      "duplicate": "Queued spark-b:d3a-fa-local-sass canceled before admission; moved read-only inspection to Spark to avoid waiting behind full integration build."
+    }
+  },
+  "correctness": {
+    "proof_job": "d3a-fa-noindex-proof",
+    "ext_tests_passed": 4,
+    "pdl_tests_passed": 4,
+    "pdl_positive_control_words_read_early": 4096,
+    "indexed_trace": "Both false/true trailing use_kv_rows specializations executed at D256/512 cap0/4, rows1/9; nsys application/profile/stats completed successfully",
+    "sanitizer_job": "d3a-fa-noindex-sanitizers",
+    "racecheck": {
+      "hazards": 0,
+      "errors": 0,
+      "warnings": 0,
+      "tests_passed": 3
+    },
+    "synccheck": {
+      "errors": 0,
+      "tests_passed": 3
+    },
+    "pdl_audit_job": "d3a-fa-noindex-inspect",
+    "pdl_accesses_before_wait": 0,
+    "pdl_trigger_without_wait_warnings": 27,
+    "pdl_audit_scope": "No-index runtime before the independent2lineQ16emptyguard; finalintegrationaudit owed"
+  },
+  "q16_empty_guard_receipt": "attention-noindex-q16-guard.json",
+  "model": "Historical fixed-v0.9.0 two-block ABBA screen remains INCOMPLETE below seven-block minimum. Later clean-seven-block Gemma31 gate is separately recorded in whole_model_gemma31_clean7; no final-Q8-runtime timing or identical-ELF claim.",
+  "candidate_lock_sha256": "86b96b119312a8017982559612fc084965b27c628fe8329490fe8589e0f438cf",
+  "baseline_lock_sha256": "04073d2cf4ac82e811041339502804b10c73c9d1fed1e81fa1c91ea98ae87a9b",
+  "candidate_kernel_archive_sha256": "5dc1aa4752f864e0396d7b7bc4c01070870f3d55031761ac9cd411366485b9ad",
+  "ancillary_events": [
+    {
+      "time_utc": "2026-11-08T01:55:28Z",
+      "event": "Read-only 95.7 MB candidate kernel archive transfer to Spark for independently relinked quality checks; began and ended in the same UTC second; source and destination SHA-256 agree. A light inventory of 874 project source files preceded transfer. No heavy compilation, profiling, or source/build mutation on timing host. All speed samples retained."
+    }
+  ],
+  "independent_model_quality_probe": {
+    "host": "spark",
+    "candidate_kernel_archive_sha256": "5dc1aa4752f864e0396d7b7bc4c01070870f3d55031761ac9cd411366485b9ad",
+    "provenance": "~/scratch/m35-d3a/attention-quality; individually authenticated static-artifact relinks; executor report",
+    "result": "Gemma26 and E4B k8 metrics are exactly unchanged versus fixed v0.9.0 on these probes. Both still fail their existing gates; the attention optimization neither fixes nor worsens those failures. Overall D3a quality qualification remains open."
+  },
+  "whole_model_fixed_v090_screen": {
+    "verdict": "INCOMPLETE",
+    "metrics": {
+      "C1.decode_tok_s": {
+        "blocks": 2,
+        "mean": 0.002843704420442533,
+        "sd": 0.002161056713000773,
+        "half_width": 0.019416011362040526,
+        "upper": 0.02225971578248306,
+        "lower": -0.016572306941597992,
+        "verdict": "INCOMPLETE",
+        "old_mean": 10.302995309391846,
+        "new_mean": 10.273736857373343,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "slowdown"
+      },
+      "C1.prefill_s": {
+        "blocks": 2,
+        "mean": -0.0022663558652442814,
+        "sd": 0.004651671929433915,
+        "half_width": 0.04179294069009542,
+        "upper": 0.039526584824851135,
+        "lower": -0.0440592965553397,
+        "verdict": "INCOMPLETE",
+        "old_mean": 9.430740000010701,
+        "new_mean": 9.409483750001527,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "slowdown"
+      },
+      "C1.wall_tok_s": {
+        "blocks": 2,
+        "mean": 0.0006162644428503273,
+        "sd": 0.003187781438353268,
+        "half_width": 0.028640618385634562,
+        "upper": 0.02925688282848489,
+        "lower": -0.028024353942784234,
+        "verdict": "INCOMPLETE",
+        "old_mean": 5.882622975027172,
+        "new_mean": 5.8790152211944235,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "slowdown"
+      },
+      "C4.decode_tok_s": {
+        "blocks": 2,
+        "mean": 0.005268403587615704,
+        "sd": 0.002896094699031473,
+        "half_width": 0.02601995923737717,
+        "upper": 0.03128836282499287,
+        "lower": -0.020751555649761465,
+        "verdict": "INCOMPLETE",
+        "old_mean": 22.12989005861966,
+        "new_mean": 22.013549056278816,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "slowdown"
+      },
+      "C4.prefill_s": {
+        "blocks": 2,
+        "mean": -0.009531963930233284,
+        "sd": 0.0034036234734651184,
+        "half_width": 0.030579850882831938,
+        "upper": 0.021047886952598654,
+        "lower": -0.04011181481306522,
+        "verdict": "INCOMPLETE",
+        "old_mean": 35.0276729655161,
+        "new_mean": 34.69529499998316,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "slowdown"
+      },
+      "C4.wall_tok_s": {
+        "blocks": 2,
+        "mean": -0.003682442912835916,
+        "sd": 0.0021472072729366884,
+        "half_width": 0.01929158108493374,
+        "upper": 0.015609138172097824,
+        "lower": -0.022974023997769655,
+        "verdict": "INCOMPLETE",
+        "old_mean": 8.797099529737373,
+        "new_mean": 8.829543033198886,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "slowdown"
+      },
+      "peak_gib": {
+        "blocks": 2,
+        "mean": 0.059647560119628906,
+        "sd": 0.0938168617365216,
+        "half_width": 0.8428974781036376,
+        "upper": 0.9025450382232665,
+        "lower": -0.7832499179840087,
+        "verdict": "INFORMATIONAL",
+        "old_mean": 51.31406116485596,
+        "new_mean": 51.373708724975586,
+        "runs": {
+          "old": 4,
+          "new": 4
+        },
+        "unit": "GiB"
+      }
+    },
+    "invalid": [],
+    "ignored_blocks": [],
+    "runtimes": {
+      "old": [
+        "4ee1d716ecbd9f4a13fd592835e8fe936c393a34ab22c0cbc0f24afa79673f10"
+      ],
+      "new": [
+        "438e56ff325efa4559afc4d79cc7e51b3df6784f7d9c6c29e3c50e65f720449a"
+      ]
+    },
+    "diagnostics": {
+      "old": [
+        "{}"
+      ],
+      "new": [
+        "{}"
+      ]
+    },
+    "problems": [],
+    "errors": []
+  },
+  "independent_E4B_vec_resource_control": {
+    "evidence": "attention-vec-resources.json",
+    "result": "D256 F16/F16 columns1 and2, softcapfalse: old v060 and fixed v090 have identical registers, stack, local and shared resource sizes. No resource-based active-block occupancy difference; separate negative cause check, not dense-MMA performance attribution."
+  },
+  "whole_model_old_main_screen": {
+    "gemma31": {
+      "verdict": "INCOMPLETE",
+      "metrics": {
+        "C1.decode_tok_s": {
+          "blocks": 2,
+          "mean": -0.004546423965654985,
+          "sd": 0.0005657067038752942,
+          "half_width": 0.0050825911804848025,
+          "upper": 0.0005361672148298177,
+          "lower": -0.009629015146139787,
+          "verdict": "INCOMPLETE",
+          "old_mean": 10.26373730394023,
+          "new_mean": 10.310508177465426,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.prefill_s": {
+          "blocks": 2,
+          "mean": 0.006135169916886261,
+          "sd": 0.00407034804773038,
+          "half_width": 0.03657003699475066,
+          "upper": 0.042705206911636914,
+          "lower": -0.030434867077864396,
+          "verdict": "INCOMPLETE",
+          "old_mean": 9.284321000013733,
+          "new_mean": 9.341402749996632,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.wall_tok_s": {
+          "blocks": 2,
+          "mean": 5.7710490373589704e-05,
+          "sd": 0.002069542366638087,
+          "half_width": 0.018593800830462033,
+          "upper": 0.018651511320835625,
+          "lower": -0.01853609034008844,
+          "verdict": "INCOMPLETE",
+          "old_mean": 5.909597099436724,
+          "new_mean": 5.909250103461025,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.decode_tok_s": {
+          "blocks": 2,
+          "mean": 0.0013429868935158921,
+          "sd": 0.002123675346813725,
+          "half_width": 0.019080158523820234,
+          "upper": 0.020423145417336124,
+          "lower": -0.017737171630304343,
+          "verdict": "INCOMPLETE",
+          "old_mean": 22.066755716633928,
+          "new_mean": 22.037170780791037,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.prefill_s": {
+          "blocks": 2,
+          "mean": -0.002042168801586735,
+          "sd": 0.0003839711011294003,
+          "half_width": 0.003449787882647289,
+          "upper": 0.0014076190810605542,
+          "lower": -0.005491956684234025,
+          "verdict": "INCOMPLETE",
+          "old_mean": 34.72264395779348,
+          "new_mean": 34.65181174001191,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.wall_tok_s": {
+          "blocks": 2,
+          "mean": -0.0017519921868616388,
+          "sd": 0.0011092411506539008,
+          "half_width": 0.009965975744539075,
+          "upper": 0.008213983557677437,
+          "lower": -0.011717967931400713,
+          "verdict": "INCOMPLETE",
+          "old_mean": 8.833915784124706,
+          "new_mean": 8.849413486648086,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "peak_gib": {
+          "blocks": 2,
+          "mean": 0.06664371490478516,
+          "sd": 0.03896526721050366,
+          "half_width": 0.3500833950042724,
+          "upper": 0.41672710990905754,
+          "lower": -0.2834396800994872,
+          "verdict": "INFORMATIONAL",
+          "old_mean": 51.267462730407715,
+          "new_mean": 51.3341064453125,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "GiB"
+        }
+      },
+      "invalid": [],
+      "ignored_blocks": [],
+      "runtimes": {
+        "old": [
+          "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+        ],
+        "new": [
+          "438e56ff325efa4559afc4d79cc7e51b3df6784f7d9c6c29e3c50e65f720449a"
+        ]
+      },
+      "diagnostics": {
+        "old": [
+          "{}"
+        ],
+        "new": [
+          "{}"
+        ]
+      },
+      "problems": [],
+      "errors": []
+    }
+  },
+  "whole_model_status": "Historical two-block screens remain INCOMPLETE. Clean-seven Gemma31 gate PASS timed 8d versus old v0.6.0 df9e, with original flagged aggregate retained and whole block4 excluded under the preregistered objective I/O validity rule. Completed source/actual-plan/GPU-body equivalence supports transfer to integrated ca09 (same production source as 5822). Neither later ELF was timed. Final all-family quality/performance qualification and upstream submission remain open.",
+  "whole_model_gemma31_clean7": {
+    "format": "llmp-d3a-gemma31-clean-speed-result/1",
+    "status": "Gemma31 clean-seven PASS for timed 8d versus old df9e; transfer to ca09 supported by completed source/actual-plan/GPU-body equivalence, same production source as 5822; neither later ELF was timed",
+    "old_runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+    "timed_new_runtime_sha256": "8d5168913ed5d279c18ab4b2a69230ae3bb5042705c3b74500c923aad8feb909",
+    "jobs": {
+      "original": "spark-b:d3a-gemma31-final-min7 ticket305 rc0",
+      "replacement": "spark-b:d3a-gemma31-final-block8 ticket306 rc0"
+    },
+    "clean_blocks": [
+      1,
+      2,
+      3,
+      5,
+      6,
+      7,
+      8
+    ],
+    "excluded_whole_blocks": [
+      4
+    ],
+    "objective_validity_basis": "prereg-d3a-gemma31-validity-addendum.json; prohibited executable read/copy at03:53UTC duringblock4; decision before statistical look",
+    "original_aggregate_preserved": true,
+    "raw_record_root": "spark-b:/home/pmeenan/.local/share/llmp/m35-d3a/speed/gemma31-integration-final",
+    "verdict": {
+      "gemma31": {
+        "verdict": "PASS",
+        "metrics": {
+          "C1.decode_tok_s": {
+            "blocks": 7,
+            "mean": -0.004789861758944929,
+            "sd": 0.0017526646560988006,
+            "half_width": 0.0016210028491861772,
+            "upper": -0.003168858909758752,
+            "lower": -0.006410864608131106,
+            "verdict": "PASS",
+            "old_mean": 10.283917814300901,
+            "new_mean": 10.333286588054191,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "slowdown"
+          },
+          "C1.prefill_s": {
+            "blocks": 7,
+            "mean": -0.00588334328140852,
+            "sd": 0.006824669394381787,
+            "half_width": 0.0063119938515054696,
+            "upper": 0.0004286505700969497,
+            "lower": -0.01219533713291399,
+            "verdict": "PASS",
+            "old_mean": 9.364055214300086,
+            "new_mean": 9.30923507143078,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "slowdown"
+          },
+          "C1.wall_tok_s": {
+            "blocks": 7,
+            "mean": -0.005266757257886697,
+            "sd": 0.0029065664136948962,
+            "half_width": 0.0026882224283768965,
+            "upper": -0.0025785348295098,
+            "lower": -0.007954979686263594,
+            "verdict": "PASS",
+            "old_mean": 5.89445102131144,
+            "new_mean": 5.925584783820608,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "slowdown"
+          },
+          "C4.decode_tok_s": {
+            "blocks": 7,
+            "mean": -0.006123598396273187,
+            "sd": 0.005980105184033772,
+            "half_width": 0.005530874093923258,
+            "upper": -0.0005927243023499291,
+            "lower": -0.011654472490196445,
+            "verdict": "PASS",
+            "old_mean": 22.030048402893076,
+            "new_mean": 22.16518366804356,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "slowdown"
+          },
+          "C4.prefill_s": {
+            "blocks": 7,
+            "mean": -0.0014495048540732675,
+            "sd": 0.003853968981684448,
+            "half_width": 0.0035644552300673937,
+            "upper": 0.0021149503759941264,
+            "lower": -0.005013960084140661,
+            "verdict": "PASS",
+            "old_mean": 34.66840193700045,
+            "new_mean": 34.618252143355285,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "slowdown"
+          },
+          "C4.wall_tok_s": {
+            "blocks": 7,
+            "mean": -0.0034871745028191028,
+            "sd": 0.003941588267238585,
+            "half_width": 0.003645492473006414,
+            "upper": 0.0001583179701873114,
+            "lower": -0.007132666975825517,
+            "verdict": "PASS",
+            "old_mean": 8.837311715193733,
+            "new_mean": 8.868183068937686,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "slowdown"
+          },
+          "peak_gib": {
+            "blocks": 7,
+            "mean": 0.04548917497907366,
+            "sd": 0.06306077657296687,
+            "half_width": 0.058323592103582546,
+            "upper": 0.10381276708265622,
+            "lower": -0.012834417124508883,
+            "verdict": "INFORMATIONAL",
+            "old_mean": 51.29550198146275,
+            "new_mean": 51.340991156441824,
+            "runs": {
+              "old": 14,
+              "new": 14
+            },
+            "unit": "GiB"
+          }
+        },
+        "invalid": [],
+        "ignored_blocks": [],
+        "runtimes": {
+          "old": [
+            "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+          ],
+          "new": [
+            "8d5168913ed5d279c18ab4b2a69230ae3bb5042705c3b74500c923aad8feb909"
+          ]
+        },
+        "diagnostics": {
+          "old": [
+            "{}"
+          ],
+          "new": [
+            "{}"
+          ]
+        },
+        "problems": [],
+        "errors": []
+      }
+    },
+    "file_sha256": {
+      "verdict-clean7.json": "0d836ac72735f452ae250d4b1cdf16b092d1108919253fd453d7be316fd92c6f",
+      "clean7-view-receipt.json": "ca8e88d68cd177299efd48b1295b7286c6e5694d7ae02c8f21442b495b994811",
+      "verdict-min7.json": "efad676651228929cd8fd3b223b8131fff6f952586552103328302b24c4e2d35"
+    },
+    "percentage_slowdowns": {
+      "C1.decode_tok_s": {
+        "mean": -0.4778408664652869,
+        "lower": -0.639035885888018,
+        "upper": -0.3163843375602519
+      },
+      "C1.prefill_s": {
+        "mean": -0.586607030820334,
+        "lower": -1.2121275384074346,
+        "upper": 0.04287424538807817
+      },
+      "C1.wall_tok_s": {
+        "mean": -0.525291220871516,
+        "lower": -0.7923422569542437,
+        "upper": -0.2575213264113678
+      },
+      "C4.decode_tok_s": {
+        "mean": -0.6104887380012036,
+        "lower": -1.158682219024766,
+        "upper": -0.05925486760016798
+      },
+      "C4.prefill_s": {
+        "mean": -0.14484548293122157,
+        "lower": -0.5001411168292694,
+        "upper": 0.21171884610754246
+      },
+      "C4.wall_tok_s": {
+        "mean": -0.34811013712200584,
+        "lower": -0.7107289878039608,
+        "upper": 0.01583305031385419
+      }
+    },
+    "final_delta_equivalence": {
+      "status": "Source/actual-plan/GPU-body transfer evidence complete for current ca09 runtime; timed ELF remains8d, no claim ca09 was timed",
+      "root_reviewed_executed_plan": "Gemma31 short actual final plan has221vecq.dense/60vecq.glu/241vecq_inputs, zeroF32decoder; dense weight encodingsQ4_K/Q5_K/Q6_K only",
+      "required_before_transfer_claim": "Completed: 953 production source files match final-plan manifest4f140; admitted Gemma31 plan selects no F32 decoder; SASS 308 verifies all 9,202 common GPU functions identical including 424 attention. Timed ELF 8d remains distinct from ca09/5822.",
+      "actual_plan_proof": {
+        "job": "spark:d3a-final-plan-models ticket457 PASS",
+        "source_manifest_sha256": "4f140f8347397f4674cf69510b448c481c49794a5a488aad28bde64d9969014f",
+        "production_files_checked": 953,
+        "production_source_differences": [],
+        "proof": "spark:~/scratch/m35-d3a/final-integration/actual-plan-proof.json",
+        "plan_host_link_inputs": "spark:~/scratch/m35-d3a/final-integration/plan-host-link-inputs.json",
+        "binding": "Logging-only component ELF9a51263e from exact same final5822 production archives; only host option debug_plans=true. Current integrated source production hashes match saved manifest (docs differ)."
+      },
+      "final_runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+      "sass": {
+        "job": "spark-b:d3a-gemma31-final-sass-equivalence ticket308 rc0 within600s",
+        "common_functions": 9202,
+        "identical_common_functions": 9202,
+        "different_common_functions": [],
+        "attention_common_functions": 424,
+        "attention_different_functions": [],
+        "only_timed": 100,
+        "only_final": 105,
+        "name_change_scope": "Every added/removed name is generic decode::VectorKernel; final shared scheduler template adds OrdinaryVectorSchedule and fiveQ8 PDL instantiations. Gemma31 executes no genericF32 decoder.",
+        "raw": "spark-b:~/scratch/m35-d3a/integration-final/{timed.sass,final.sass,timed-sass-functions.json,final-sass-functions.json,sass-equivalence.json}",
+        "receipt_sha256": "bbe3df7b126a0967ec727314dbfff5d903772b1290d7f6c53521ab370e49c895"
+      }
+    }
+  }
+}

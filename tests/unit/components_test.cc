@@ -364,6 +364,15 @@ TEST(ComponentsTest, NumericalSitesDistinguishHcSemanticsRolesAndEncodings) {
     std::ranges::sort(ref.params, {}, &Param::name);
     auto instance = MakeInstance(ref, {.width = 4, .streams = 2}, Site::kLayer, 0, 0);
     ASSERT_TRUE(instance) << (instance ? "" : instance.error());
+    const auto i16 = std::ranges::find(def->numerical, ir::NumericalChange::kBlock32I16ProductInput,
+                                       &NumericalSite::change);
+    ASSERT_NE(i16, def->numerical.end());
+    for (const auto role : {"down", "up", "fn", "inject", "norm"})
+      for (const auto encoding : {Encoding::kQ8_0, Encoding::kQ6_K, Encoding::kF32})
+        EXPECT_EQ(
+            NumericalSiteApplies(*i16, *instance, ir::Primitive(ir::Op::kMatMul), role, encoding),
+            std::string_view(mix) == "sigmoid" && encoding == Encoding::kQ8_0 &&
+                (std::string_view(role) == "down" || std::string_view(role) == "up"));
     const auto anchor = ir::Primitive(ir::Op::kRmsNorm);
     EXPECT_EQ(NumericalSiteApplies(*norm, *instance, anchor, "norm", Encoding::kF32),
               std::string_view(mix) == "sigmoid");
@@ -2031,7 +2040,31 @@ TEST(ComponentsTest, BuildStepMakesTheGemmaStepsFromTheirSpecs) {
     EXPECT_EQ(Count(g, ir::Op::kCacheStore), m.layers * 4);
     EXPECT_EQ(Count(g, ir::Op::kMaskBuild), 4U);  // causal and window, per owner
     EXPECT_EQ(Count(g, ir::Op::kGlu), m.layers);
-    EXPECT_EQ(step->weights.size(), m.resources);  // the tied head reads the embedding's leaf
+    // One extra logical leaf preserves the tied head's semantic ownership;
+    // both leaves still name the same physical artifact part.
+    EXPECT_EQ(step->weights.size(), m.resources + 1);
+    auto instances = InstancesOf(m.spec, 0);
+    ASSERT_TRUE(instances) << instances.error();
+    ASSERT_TRUE(instances->embedding);
+    ASSERT_TRUE(instances->output);
+    std::vector<const StepWeight*> tied;
+    std::set<ir::WeightRef> refs;
+    for (const auto& weight : step->weights) {
+      // Two owners repeatedly access each role, but create only one leaf.
+      EXPECT_TRUE(refs.insert(weight.ref).second);
+      const auto* binding = std::get_if<ir::WeightRef>(&g.tensor(weight.tensor).binding);
+      ASSERT_NE(binding, nullptr);
+      EXPECT_EQ(*binding, weight.ref);
+      if (weight.parts.front().first == "token_embd.weight") tied.push_back(&weight);
+    }
+    ASSERT_EQ(tied.size(), 2U);
+    EXPECT_NE(tied[0]->tensor, tied[1]->tensor);
+    EXPECT_EQ(tied[0]->parts, tied[1]->parts);
+    EXPECT_EQ(g.tensor(tied[0]->tensor).format, g.tensor(tied[1]->tensor).format);
+    EXPECT_EQ(tied[0]->ref.component, instances->embedding->index);
+    EXPECT_EQ(tied[1]->ref.component, instances->output->index);
+    EXPECT_EQ(tied[0]->ref.role, RoleIndex(*instances->embedding->def, "table"));
+    EXPECT_EQ(tied[1]->ref.role, RoleIndex(*instances->output->def, "weight"));
     EXPECT_EQ(step->state.size(), std::size_t{m.layers} * 2 * 2);
     ASSERT_TRUE(step->logits.valid());
     EXPECT_EQ(g.tensor(step->logits).ne(1), 2U);
@@ -2724,16 +2757,66 @@ TEST(ComponentsTest, Gemma4SpecsValidateAndLayTheGemma4State) {
     EXPECT_EQ(CountIn(g, ir::Op::kCacheStore), p.layers * 4);
     EXPECT_EQ(CountIn(g, ir::Op::kRoute), p.experts != 0 ? p.layers : 0U);
     EXPECT_EQ(CountIn(g, ir::Op::kGlu), p.layers * (p.experts != 0 ? 2 : 1));
-    // The global layers' rotations read the one shared factor table.
+    // Global layers have separate semantic leaves for the same physical
+    // factor table. Joined Q/K rotations cover both owners and reuse the layer binding.
     std::size_t factored = 0;
     for (const ir::Node& n : g.nodes()) {
       if (n.key.op == ir::Op::kRope && n.nsrc > 2 && n.src[2].valid()) ++factored;
     }
     EXPECT_EQ(factored, (p.layers / 6) * 2);
-    const auto tables = std::ranges::count_if(step->weights, [](const StepWeight& w) {
-      return w.parts.front().first == "rope_freqs.weight";
-    });
-    EXPECT_EQ(tables, 1);
+    const auto instances = InstancesOf(s, 0);
+    ASSERT_TRUE(instances) << instances.error();
+    std::vector<const StepWeight*> tables;
+    for (const auto& weight : step->weights) {
+      if (!weight.parts.empty() && weight.parts.front().first == "rope_freqs.weight")
+        tables.push_back(&weight);
+    }
+    ASSERT_EQ(tables.size(), p.layers / 6);
+    std::set<ir::TensorId> semantic_leaves;
+    for (std::uint32_t layer = 0; layer < p.layers; ++layer) {
+      if (p.local(layer)) continue;
+      std::size_t bindings_in_layer = 0;
+      for (const auto& instance : instances->layers[layer]) {
+        const auto binding =
+            std::ranges::find(instance.ref->weights, "rope_freqs", &spec::WeightBinding::role);
+        if (binding == instance.ref->weights.end()) continue;
+        ++bindings_in_layer;
+        EXPECT_EQ(binding->tensor, "rope_freqs.weight");
+        const auto role = RoleIndex(*instance.def, binding->role);
+        ASSERT_TRUE(role);
+        const ir::WeightRef expected{.stage = 0,
+                                     .component = static_cast<std::uint16_t>(instance.index),
+                                     .role = *role,
+                                     .layer = layer};
+        const auto found = std::ranges::find_if(
+            tables, [&](const StepWeight* weight) { return weight->ref == expected; });
+        ASSERT_NE(found, tables.end());
+        const StepWeight& weight = **found;
+        EXPECT_TRUE(semantic_leaves.insert(weight.tensor).second);
+        EXPECT_EQ(weight.parts, tables.front()->parts);
+        ASSERT_EQ(weight.parts.size(), 1U);
+        EXPECT_EQ(weight.parts.front().second, format::PartRole::kData);
+        EXPECT_EQ(g.tensor(weight.tensor).format, g.tensor(tables.front()->tensor).format);
+        const auto* ref = std::get_if<ir::WeightRef>(&g.tensor(weight.tensor).binding);
+        ASSERT_NE(ref, nullptr);
+        EXPECT_EQ(*ref, expected);
+        std::size_t rotations = 0;
+        for (const auto& node : g.nodes()) {
+          if (node.key.op != ir::Op::kRope || node.nsrc <= 2 || node.src[2] != weight.tensor)
+            continue;
+          EXPECT_EQ(node.component, instance.index);
+          ++rotations;
+          EXPECT_EQ(node.batch, ir::Batch::kJoined);
+          const auto& output = g.tensor(node.out[0]);
+          EXPECT_EQ(output.segment, ir::kJoinedSegment);
+          EXPECT_EQ(output.format.shape.ne[2],
+                    two.segments[0].rows + two.segments[1].rows);
+        }
+        EXPECT_EQ(rotations, 2U);
+      }
+      EXPECT_EQ(bindings_in_layer, 1U);
+    }
+    EXPECT_EQ(semantic_leaves.size(), tables.size());
   }
 }
 

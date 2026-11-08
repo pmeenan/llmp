@@ -1,0 +1,413 @@
+{
+  "job": 552,
+  "scope": "one excludedprime plus oneABBA C1 only",
+  "status": "INCOMPLETE; diagnostic only, no extension/joined/adoption",
+  "arms": {
+    "old": {
+      "C1.prefill_s": {
+        "mean": 2.298956749989884,
+        "median": 2.298956749989884
+      },
+      "C1.decode_tok_s": {
+        "mean": 51.36651967889423,
+        "median": 51.36651967889423
+      },
+      "C1.wall_tok_s": {
+        "mean": 26.811415550328725,
+        "median": 26.811415550328725
+      },
+      "peak_gib": {
+        "mean": 38.91005516052246,
+        "median": 38.91005516052246
+      }
+    },
+    "new": {
+      "C1.prefill_s": {
+        "mean": 2.2802415000041947,
+        "median": 2.2802415000041947
+      },
+      "C1.decode_tok_s": {
+        "mean": 50.729157368582726,
+        "median": 50.729157368582726
+      },
+      "C1.wall_tok_s": {
+        "mean": 26.741164509643877,
+        "median": 26.741164509643877
+      },
+      "peak_gib": {
+        "mean": 39.11425971984863,
+        "median": 39.11425971984863
+      }
+    }
+  },
+  "verdict": {
+    "gemma26": {
+      "verdict": "INCOMPLETE",
+      "metrics": {
+        "C1.decode_tok_s": {
+          "blocks": 1,
+          "mean": 0.012485750793780554,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INCOMPLETE",
+          "old_mean": 51.36651967889423,
+          "new_mean": 50.729157368582726,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "slowdown"
+        },
+        "C1.prefill_s": {
+          "blocks": 1,
+          "mean": -0.008174074660918754,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INCOMPLETE",
+          "old_mean": 2.298956749989884,
+          "new_mean": 2.2802415000041947,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "slowdown"
+        },
+        "C1.wall_tok_s": {
+          "blocks": 1,
+          "mean": 0.0026236301184197853,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INCOMPLETE",
+          "old_mean": 26.811415550328725,
+          "new_mean": 26.741164509643877,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "slowdown"
+        },
+        "peak_gib": {
+          "blocks": 1,
+          "mean": 0.20420455932617188,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INFORMATIONAL",
+          "old_mean": 38.91005516052246,
+          "new_mean": 39.11425971984863,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "GiB"
+        }
+      },
+      "invalid": [],
+      "ignored_blocks": [],
+      "runtimes": {
+        "old": [
+          "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+        ],
+        "new": [
+          "e3b3214a02698fe5c55a834cda938e99109cc9748d2c948a829a8b146d3c9871"
+        ]
+      },
+      "diagnostics": {
+        "old": [
+          "{\"LLMP_DIAGNOSTIC_NODE_CAP_BYTES\": \"120259084288\", \"LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES\": \"auto\"}"
+        ],
+        "new": [
+          "{\"LLMP_DIAGNOSTIC_NODE_CAP_BYTES\": \"120259084288\", \"LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES\": \"auto\", \"LLMP_DIAGNOSTIC_TARGET_POLICY\": \"max_decode_rows 16\\ncompact_expert_min_rows 1024\\ncandidate_numerics block32_i16_product_input\\nenable owner_solo_prompts\\ndisable owner_padded_reads\\n\"}"
+        ]
+      },
+      "problems": [],
+      "errors": []
+    }
+  },
+  "work_validity": [
+    {
+      "label": "old",
+      "position": 0,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "new",
+      "position": 1,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "new",
+      "position": 2,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "old",
+      "position": 3,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "raw_sha256": {
+    "gemma26-b01-p0-old.json": "d4568cc5fcd9af94f079aaf7671cac99589cacbe18e9ba4a23e6a602a0d7e665",
+    "gemma26-b01-p1-new.json": "72f315cca60747c0baf25b38f5e44d6f0cd71a178bd34046f2ae110e74d2276c",
+    "gemma26-b01-p2-new.json": "50a042333db71c54d36c17cf85ed141da11d2e2d5adb3c28ea66c8a9c7ee7b9e",
+    "gemma26-b01-p3-old.json": "7f33c167a52a6a9ac710b78fcec41cd2216dc4f92c284dbd242910e2ebb12b42"
+  },
+  "prereg_sha256": "e533d2c05e2bfd598daccf7842ca544026b9d72cc593173cd51c4efd46f2cf45",
+  "raw_job_log": "/home/pmeenan/.local/share/llmp/jobs/d3a-i16-shared-gemma26-cost/log",
+  "retention": "Per-run measured samples, work records and logs stay in external scratch; this report retains aggregates, validity and provenance."
+}

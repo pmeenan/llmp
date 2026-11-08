@@ -1,0 +1,668 @@
+{
+  "format": "llmp-d3a-final-model-checks/1",
+  "status": "Scoped unaffected-family qualification PASS; D3a/fa and affected Q8 families remain open",
+  "source_runtime": {
+    "source_manifest_sha256": "4f140f8347397f4674cf69510b448c481c49794a5a488aad28bde64d9969014f",
+    "production_source_equality_checked_files": 953,
+    "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c"
+  },
+  "muse": {
+    "job": "spark-b:d3a-muse-final-gate ticket309",
+    "returncode": 0,
+    "receipt": {
+      "started_utc": "2026-11-08T05:15:24.863552+00:00",
+      "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+      "source_manifest": "4f140f8347397f4674cf69510b448c481c49794a5a488aad28bde64d9969014f (953 production files previously compared equal)",
+      "artifact": "322a1546bc814479d2bc870773964c2b773c0154f27ce1c6cbac152be8bc94c5",
+      "manifest_sha256": "322a1546bc814479d2bc870773964c2b773c0154f27ce1c6cbac152be8bc94c5",
+      "index_sha256": "276af3e3681e10268f4601b279386f0c7a0b9e8036b848f04591091182159713",
+      "encoding_inventory": {
+        "q4_k": 365,
+        "f32": 313,
+        "q6_k": 52,
+        "q5_k": 1
+      },
+      "q8_0_weights": 0,
+      "inputs_sha256": {
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-b2048.jsonl": "cccde98ee4cef4fd58b80ded96eb4fbd23d127a357669b3b6181a5c42b81ac8e",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-faoff.jsonl": "be879cb2a81dc6602bdb6eb7c189aee5ecc2dcdbdc78bd7aa55a17f820ecf6f9",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-b64.jsonl": "c5d8c3275724835fc0a9d7d7ea1bdd0f6ac8640b07cde0e9efada69d74bffab1",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-nvfp4-b1024.jsonl": "0457fcb9ac8a9de6c002299d5bf29629cdc7c8e6b2c78913f229496bad6d451b",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short.jsonl": "6b646a19326c42e21367b87ed75ecbb222751d2d40007a8063fccec0fb37412e",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-exl3.jsonl": "a8f38426600e2f073c929f9a30caf2803711b19b68babead1ffd6922f5685195",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-depth-b8.jsonl": "1dcff8878a7221cc968d21ec29bde06e9903e1a4874c3867fde7a6a7c6b07547",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-depth-faoff.jsonl": "c25d5e807e1493b4813f5f3cfca5b06bd09b3d933ecf70996c7c5b221e21a811",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-nvfp4-b512.jsonl": "1259d91ed9daf99f651eb62bc85c2ea365a650ec450e182fe6fa2576192fcd61",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-nvfp4-b256.jsonl": "4673ccddb12e6315c866066bc363bc63319f21d629edd365d0056bae30b752cd",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-depth-b64.jsonl": "c8b8bf7362b196ed2c1f4f41eb4a88ef35fac350923625e475db75b39ef75c54",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-short-b8.jsonl": "1d69e8198baa16113f1f365af90e822b9bf2b5cb44850da37b19bba35a4e5ae9",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-depth.jsonl": "9a62bda1752f1ea615a1304f37dc617fbbdcce4c3e8b838a22b2489931196e3a",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/reference-depth-b2048.jsonl": "64a04ff126a0f8ca4619af75a579393c4c9ae2662ce17c6b177587e6e93b326b",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/prompts-short.json": "b411a7e259116d14111f11a5261d425ffffdcd249d5be4a2cf873493a2228782",
+        "/home/pmeenan/.local/share/llmp/m35-f3/qg/prompts-depth.json": "d72906a7d2c8ea6f121508582893c4c1856f26169691e9a9321a786bb028b971",
+        "/home/pmeenan/src/llmp-wt/d3a-integration/docs/experiments/m35-muse-glimmer-30b/bounds-short.json": "d1fa1759cb145bd708ecdbafeab1da45843826ddf4981f38ac14c48bf70a693c",
+        "/home/pmeenan/src/llmp-wt/d3a-integration/docs/experiments/m35-muse-glimmer-30b/bounds-depth.json": "9acedc16d8c6ba4ed9c46cb74c3631ef6f62c0a774b3b79f7d913d8646ba9ca8",
+        "/home/pmeenan/src/llmp-wt/d3a-integration/docs/experiments/m35-muse-glimmer-30b/prereg.json": "455b74cfdb5f3aaaee3f52cd0ee4a0e698ae149cd1cfab386364485ff1482de2"
+      },
+      "prior_outputs_moved": [
+        "compare-short-final-vs-b8.json",
+        "native-depth-final.jsonl",
+        "native-depth-final-run",
+        "compare-short-final-b1-vs-b64.json",
+        "native-short-final.jsonl",
+        "native-short-final-run",
+        "compare-depth-final-vs-faoff.json",
+        "compare-short-final-vs-512.json",
+        "compare-depth-final-b1.json",
+        "compare-depth-final.json",
+        "compare-short-final-b1.json",
+        "compare-short-final-vs-b2048.json",
+        "compare-depth-final-vs-512.json",
+        "compare-short-final-b1-vs-512.json",
+        "compare-depth-final-vs-b8.json",
+        "compare-short-final-vs-faoff.json",
+        "compare-short-final-b1-vs-b8.json",
+        "compare-short-final.json",
+        "compare-depth-final-b1-vs-512.json",
+        "compare-short-final-b1-vs-b2048.json",
+        "compare-depth-final-vs-b2048.json",
+        "compare-depth-final-b1-vs-b2048.json",
+        "compare-depth-final-b1-vs-b8.json",
+        "compare-short-final-vs-b64.json",
+        "compare-short-final-b1-vs-faoff.json",
+        "compare-depth-final-vs-b64.json",
+        "compare-depth-final-b1-vs-faoff.json",
+        "compare-depth-final-b1-vs-b64.json"
+      ],
+      "recording_unset": true,
+      "commands": [
+        {
+          "command": [
+            "bash",
+            "docs/experiments/m35-muse-glimmer-30b/gate.sh",
+            "final"
+          ],
+          "rc": 0,
+          "elapsed_s": 39.00469895894639,
+          "log": "/home/pmeenan/scratch/m35-d3a/muse-final/final.log"
+        },
+        {
+          "command": [
+            "bash",
+            "docs/experiments/m35-muse-glimmer-30b/gate.sh",
+            "compare-all",
+            "-final"
+          ],
+          "rc": 0,
+          "elapsed_s": 1.6841487750643864,
+          "log": "/home/pmeenan/scratch/m35-d3a/muse-final/compare-all.log"
+        }
+      ],
+      "inputs_unchanged": true,
+      "finished_utc": "2026-11-08T05:16:05.925943+00:00",
+      "returncode": 0
+    },
+    "all_geometry_comparisons": [
+      {
+        "phase": "short",
+        "reference_geometry": "-512",
+        "pass": true,
+        "metrics": {
+          "targets": 1023,
+          "ppl_delta_pct": 0.2504038704095546,
+          "mean_abs_nll_diff": 0.04626289613707937,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 28
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-short-final-vs-512.json"
+      },
+      {
+        "phase": "short",
+        "reference_geometry": "-b8",
+        "pass": true,
+        "metrics": {
+          "targets": 1023,
+          "ppl_delta_pct": 0.17682547444892727,
+          "mean_abs_nll_diff": 0.028084616228315477,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 19
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-short-final-vs-b8.json"
+      },
+      {
+        "phase": "short",
+        "reference_geometry": "-b64",
+        "pass": true,
+        "metrics": {
+          "targets": 1023,
+          "ppl_delta_pct": 0.018909323674076717,
+          "mean_abs_nll_diff": 0.04846154771985841,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 28
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-short-final-vs-b64.json"
+      },
+      {
+        "phase": "short",
+        "reference_geometry": "-b2048",
+        "pass": true,
+        "metrics": {
+          "targets": 1023,
+          "ppl_delta_pct": -0.04739623414736771,
+          "mean_abs_nll_diff": 0.04640058171116715,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 21
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-short-final-vs-b2048.json"
+      },
+      {
+        "phase": "short",
+        "reference_geometry": "-faoff",
+        "pass": true,
+        "metrics": {
+          "targets": 1023,
+          "ppl_delta_pct": 0.14334806886824314,
+          "mean_abs_nll_diff": 0.048909043768652447,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 26
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-short-final-vs-faoff.json"
+      },
+      {
+        "phase": "depth",
+        "reference_geometry": "-512",
+        "pass": true,
+        "metrics": {
+          "targets": 9215,
+          "ppl_delta_pct": -0.13080445613568026,
+          "mean_abs_nll_diff": 0.051453526146328296,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 238
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-depth-final-vs-512.json"
+      },
+      {
+        "phase": "depth",
+        "reference_geometry": "-b8",
+        "pass": true,
+        "metrics": {
+          "targets": 9215,
+          "ppl_delta_pct": 0.03427876305137634,
+          "mean_abs_nll_diff": 0.02960748316296108,
+          "hard_mismatches": 0,
+          "near_tie_mismatches": 144
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-depth-final-vs-b8.json"
+      },
+      {
+        "phase": "depth",
+        "reference_geometry": "-b64",
+        "pass": true,
+        "metrics": {
+          "targets": 9215,
+          "ppl_delta_pct": -0.16620847295215624,
+          "mean_abs_nll_diff": 0.052213443266999386,
+          "hard_mismatches": 1,
+          "near_tie_mismatches": 256
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-depth-final-vs-b64.json"
+      },
+      {
+        "phase": "depth",
+        "reference_geometry": "-b2048",
+        "pass": true,
+        "metrics": {
+          "targets": 9215,
+          "ppl_delta_pct": -0.1462980377555545,
+          "mean_abs_nll_diff": 0.05217213640395416,
+          "hard_mismatches": 3,
+          "near_tie_mismatches": 220
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-depth-final-vs-b2048.json"
+      },
+      {
+        "phase": "depth",
+        "reference_geometry": "-faoff",
+        "pass": true,
+        "metrics": {
+          "targets": 9215,
+          "ppl_delta_pct": -0.07105009274047669,
+          "mean_abs_nll_diff": 0.05045387101726671,
+          "hard_mismatches": 2,
+          "near_tie_mismatches": 233
+        },
+        "report": "/home/pmeenan/.local/share/llmp/m35-f3/qg/compare-depth-final-vs-faoff.json"
+      }
+    ],
+    "metric_definitions": {
+      "targets": "number of teacher-forced scored tokens",
+      "ppl_delta_pct": "candidate perplexity percentage change versus named reference geometry",
+      "mean_abs_nll_diff": "mean absolute per-token negative-log-likelihood difference in nats",
+      "hard_mismatches": "argmax differences outside existing near-tie rule",
+      "near_tie_mismatches": "argmax differences classified near-tie by existing rule"
+    },
+    "prior_final_outputs": "Moved to spark-b:~/scratch/m35-d3a/muse-final/prior-final-outputs; preserve until merge cleanup"
+  },
+  "qwen2_fp16": {
+    "job": "spark-b:d3a-unaffected-qwen2-llama-final ticket310",
+    "ctest_entries_passed": 3,
+    "gtest_cases_passed": 12,
+    "bridge_cases": 10,
+    "state_cases": 2,
+    "ctest_seconds": 33.91,
+    "frozen_checks": "PASS, record mode unset, no rerecording",
+    "independent_truth": [
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/UnfusedScreen",
+        "native_mean_abs_nll_distance_to_truth": 0.019566,
+        "bridge_mean_abs_nll_distance_to_truth": 0.018508,
+        "bridge_reference_spread": 0.001566,
+        "scored_rows": 33,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/UnfusedFull",
+        "native_mean_abs_nll_distance_to_truth": 0.01364,
+        "bridge_mean_abs_nll_distance_to_truth": 0.012094,
+        "bridge_reference_spread": 0.001566,
+        "scored_rows": 83,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/FusedScreen",
+        "native_mean_abs_nll_distance_to_truth": 0.019565,
+        "bridge_mean_abs_nll_distance_to_truth": 0.018506,
+        "bridge_reference_spread": 0.001566,
+        "scored_rows": 33,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/FusedFull",
+        "native_mean_abs_nll_distance_to_truth": 0.012901,
+        "bridge_mean_abs_nll_distance_to_truth": 0.01231,
+        "bridge_reference_spread": 0.001566,
+        "scored_rows": 83,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/UnfusedHeldout",
+        "native_mean_abs_nll_distance_to_truth": 0.008788,
+        "bridge_mean_abs_nll_distance_to_truth": 0.008685,
+        "bridge_reference_spread": 0.00904,
+        "scored_rows": 584,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/FusedHeldout",
+        "native_mean_abs_nll_distance_to_truth": 0.008596,
+        "bridge_mean_abs_nll_distance_to_truth": 0.009181,
+        "bridge_reference_spread": 0.00904,
+        "scored_rows": 584,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/UnfusedRepeatedFull",
+        "native_mean_abs_nll_distance_to_truth": 0.01364,
+        "bridge_mean_abs_nll_distance_to_truth": 0.012094,
+        "bridge_reference_spread": 0.001566,
+        "scored_rows": 332,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/FusedRepeatedFull",
+        "native_mean_abs_nll_distance_to_truth": 0.012901,
+        "bridge_mean_abs_nll_distance_to_truth": 0.01231,
+        "bridge_reference_spread": 0.001566,
+        "scored_rows": 332,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/UnfusedRepeatedHeldout",
+        "native_mean_abs_nll_distance_to_truth": 0.008788,
+        "bridge_mean_abs_nll_distance_to_truth": 0.008685,
+        "bridge_reference_spread": 0.00904,
+        "scored_rows": 2336,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      },
+      {
+        "test": "Bridge/ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge/FusedRepeatedHeldout",
+        "native_mean_abs_nll_distance_to_truth": 0.008596,
+        "bridge_mean_abs_nll_distance_to_truth": 0.009181,
+        "bridge_reference_spread": 0.00904,
+        "scored_rows": 2336,
+        "rule": "native_distance <= bridge_distance + spread",
+        "pass": true
+      }
+    ]
+  },
+  "llama_q4km": {
+    "job": "spark-b:d3a-unaffected-qwen2-llama-final ticket310",
+    "exact_test": "--gtest_filter=Canaries/DenseDecoderServingGpu.ServesPromptsScoringWavesSpillAndRestoreOnSharedEngine/Llama32_1B_Q4_K_M",
+    "test_count": 1,
+    "pass": true,
+    "independent_rowcount_golden": "docs/experiments/m35-d3a-ggml-v090/golden/llama1b_rowcount.json",
+    "owners": [
+      {
+        "owner": 0,
+        "mean_kl_solo_to_joined": 0.0,
+        "mean_kl_bound": 0.000625766,
+        "max_abs_logit_difference": 0.0,
+        "max_abs_logit_bound": 0.5493
+      },
+      {
+        "owner": 1,
+        "mean_kl_solo_to_joined": 0.000148125,
+        "mean_kl_bound": 0.000625766,
+        "max_abs_logit_difference": 0.1387,
+        "max_abs_logit_bound": 0.5493
+      }
+    ]
+  },
+  "unaffected_job_receipt": {
+    "started_utc": "2026-11-08T05:17:50.696521+00:00",
+    "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+    "recording_unset": true,
+    "commands": [
+      {
+        "command": [
+          "/home/pmeenan/.local/bin/mise",
+          "run",
+          "test",
+          "--",
+          "spark-native",
+          "--locked",
+          "--",
+          "-L",
+          "models",
+          "-R",
+          "ComponentRunnerQwen2StateGpu|ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge",
+          "-V"
+        ],
+        "rc": 0,
+        "elapsed_s": 70.21250922302715,
+        "log": "/home/pmeenan/scratch/m35-d3a/unaffected-final/qwen2-fp16.log"
+      },
+      {
+        "command": [
+          "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/dense_decoder_serving_gpu_test",
+          "--gtest_filter=Canaries/DenseDecoderServingGpu.ServesPromptsScoringWavesSpillAndRestoreOnSharedEngine/Llama32_1B_Q4_K_M"
+        ],
+        "rc": 0,
+        "elapsed_s": 2.0153034419054165,
+        "log": "/home/pmeenan/scratch/m35-d3a/unaffected-final/llama-q4km.log"
+      }
+    ],
+    "finished_utc": "2026-11-08T05:19:02.924431+00:00",
+    "returncode": 0
+  },
+  "artifact_inventory": [
+    {
+      "name": "Muse",
+      "artifact": "322a1546bc814479d2bc870773964c2b773c0154f27ce1c6cbac152be8bc94c5",
+      "manifest_sha256": "322a1546bc814479d2bc870773964c2b773c0154f27ce1c6cbac152be8bc94c5",
+      "index_sha256": "276af3e3681e10268f4601b279386f0c7a0b9e8036b848f04591091182159713",
+      "q8_0_weight_names": [],
+      "output": {
+        "kind": "head.linear",
+        "params": {
+          "scale": "0.1961161345243454"
+        },
+        "version": 1,
+        "weights": [
+          {
+            "part": "data",
+            "role": "weight",
+            "tensor": "output.weight"
+          }
+        ]
+      },
+      "source": [
+        {
+          "bytes": 16756683904,
+          "name": "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+          "sha256": "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e"
+        }
+      ]
+    },
+    {
+      "name": "Llama1B_Q4_K_M",
+      "artifact": "48b0b695ec200a48f3f58bd035c6cc279e0749d9c2f324fc2302ed85e2d92976",
+      "manifest_sha256": "48b0b695ec200a48f3f58bd035c6cc279e0749d9c2f324fc2302ed85e2d92976",
+      "index_sha256": "c45b55e591e3c13311d4d8f7b5403f4d11705d4882e73b942c5ab2f0c4c2e339",
+      "q8_0_weight_names": [],
+      "output": {
+        "kind": "head.linear",
+        "params": {},
+        "version": 1,
+        "weights": [
+          {
+            "part": "data",
+            "role": "weight",
+            "tensor": "token_embd.weight"
+          }
+        ]
+      },
+      "source": [
+        {
+          "bytes": 807694464,
+          "name": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+          "sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83"
+        }
+      ]
+    },
+    {
+      "name": "Qwen2_FP16",
+      "artifact": "864ec30cff9fbb81080e9011f276612d6091d4f10ab42b045affab85e7aa2ff8",
+      "manifest_sha256": "864ec30cff9fbb81080e9011f276612d6091d4f10ab42b045affab85e7aa2ff8",
+      "index_sha256": "592e4ca9dc2cf00d30ccd456d3cc437bd15bbff9954afc77c4353211aad2ae7a",
+      "q8_0_weight_names": [],
+      "output": {
+        "kind": "head.linear",
+        "params": {},
+        "version": 1,
+        "weights": [
+          {
+            "part": "data",
+            "role": "weight",
+            "tensor": "output.weight"
+          }
+        ]
+      },
+      "source": [
+        {
+          "bytes": 1266425696,
+          "name": "qwen2.5-0.5b-instruct-fp16.gguf",
+          "sha256": "8e0ae26000627ed62de0e78e41860af70094558b9d2913385c842a6aa06cf3fc"
+        }
+      ]
+    },
+    {
+      "name": "Gemma3",
+      "artifact": "e6174d3acddbc922af86df7be0b3171b98dbf4d65cd317caf721c75f857ff70b",
+      "manifest_sha256": "3d7939db3ff6c59a99420fb40f450b757964c84ab91629a4409026c1f0a64858",
+      "index_sha256": "be24b2030a35d1c4e6b7a8eb62be6e0d6614f334f2d2d42b0b1cb19b4ca96107",
+      "q8_0_weight_names": [
+        "token_embd.weight"
+      ],
+      "output": {
+        "kind": "head.linear",
+        "params": {},
+        "version": 1,
+        "weights": [
+          {
+            "part": "data",
+            "role": "weight",
+            "tensor": "token_embd.weight"
+          }
+        ]
+      },
+      "source": [
+        {
+          "bytes": 2526080992,
+          "name": "gemma-3-4b-it-qat-Q4_0.gguf",
+          "sha256": "ee91c3e7a4ab95d8c95672f9fcb58bf236b257e9f217966bcf53a5a6df4ab49a"
+        }
+      ]
+    }
+  ],
+  "limitations": "Zero-Q8 structural independence applies to the listed standalone artifacts only. Gemma3 tied Q8 output, Gemma31 assistant, Gemma26/E4B/gptoss and other Q8 families remain held. No changed bounds, fresh frozen records or whole-task completion claim.",
+  "gemma31_target": {
+    "status": "PASS18 independent target-only checks, followed by separate PublishedFrozen PASS1 with recording unset",
+    "relink_job": "spark-b:d3a-gemma31-target-relink ticket311 rc0",
+    "target_job": "spark-b:d3a-gemma31-target-final ticket312 rc0",
+    "published_job": "spark-b:d3a-gemma31-published-final ticket313 rc0",
+    "artifact_inventory": {
+      "artifact": "090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943",
+      "resources": 833,
+      "expert_arrays": 0,
+      "encodings": {
+        "q5_k": 37,
+        "f32": 422,
+        "q4_k": 304,
+        "q6_k": 70
+      },
+      "q8_count": 0,
+      "manifest_sha256": "b29cf16db21ff94b72340d77347c531c1b7a4e5a26a3e4938aebf7439fc96cdd",
+      "index_sha256": "87e7f05fcdd842877e243781dad9aee98709ebfcfc3b1ce3c7224a697cc7852b"
+    },
+    "target_receipt": {
+      "started_utc": "2026-11-08T05:21:38.571614+00:00",
+      "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+      "recording_unset": true,
+      "expected_tests": 18,
+      "filter_assertions": [
+        {
+          "binary": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma4_serving_gpu_test",
+          "sha256": "1c376356c99a3260378e6696f8c80789d6880aa6c8e011f668f12bdbb7066c41",
+          "expected": 14,
+          "listed": 14,
+          "filter": "ApprovedProfiles/Gemma4EnvelopeServingGpu.FourOwnersInterleavedPromptsAndDeparturesKeepHeadsAndContinuations/Gemma31:ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing/Gemma31:ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing/Gemma31:ApprovedProfiles/Gemma4ServingGpu.PinnedPublicationCapacityMatchesServingSlotsNotInputChunkRows/Gemma31:ApprovedProfiles/Gemma4ServingGpu.IndependentScalarCohortsOneTwoFourEightTwelveReplaySeededTokens/Gemma31:ApprovedProfiles/Gemma4ServingGpu.OwnedSnapshotTurnRollbackSpillAndRestartContinueExactly/Gemma31:ApprovedProfiles/Gemma4ServingGpu.LiteralTeacherForcingAndChatRefusalsUseTheTargetRoute/Gemma31:ApprovedProfiles/Gemma4ServingGpu.ActualPinnedTemplateNativeInterpreterAndRendererAgree/Gemma31:ApprovedProfiles/Gemma4ServingGpu.MaximumLiteralScoringRowsInterleaveAndResumeWithoutRepeatingScores/Gemma31:ApprovedProfiles/Gemma4ServingGpu.SeededStreamResumesAfterStateSpillWhilePeerContinues/Gemma31:ApprovedProfiles/Gemma4ServingGpu.LargeTopKSamplingCapacityIsFundedAndRetiresOnEveryClose/Gemma31:ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix/Gemma31:ApprovedProfiles/Gemma4ServingGpu.CallbackStopPublishesCompletedPeerAndReleasesEachSampler/Gemma31:ApprovedProfiles/Gemma4ServingGpu.CapacityRefusalPreservesCompletedPrefixAndPeerProgress/Gemma31"
+        },
+        {
+          "binary": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/components_gemma4_models_gpu_test",
+          "sha256": "7617e46d128a060fe34434ce1728bfa37ab3536eb673b231108fa4ac7720c17a",
+          "expected": 1,
+          "listed": 1,
+          "filter": "ComponentsGemma4ModelsGpu.Gemma31MatchesTheServedModel"
+        },
+        {
+          "binary": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/verify_equivalence_gpu_test",
+          "sha256": "5bb412dbeefed13bd946830c6d9e0555e3639d04168640338195deb12a8b168d",
+          "expected": 2,
+          "listed": 2,
+          "filter": "Gemma/VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma31:Gemma/VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma31"
+        },
+        {
+          "binary": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma_native_v1_serving_gpu_test",
+          "sha256": "dca0f5ff7e64ef2c8e3118817a487afcf6e30c7371145b6030e83b11135412eb",
+          "expected": 1,
+          "listed": 1,
+          "filter": "Approved/GemmaNativeV1ServingGpu.PromptDeviceTokenPreservesStateAndContinuation/Gemma31"
+        }
+      ],
+      "runs": [
+        {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/components_gemma4_models_gpu_test",
+            "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma31MatchesTheServedModel"
+          ],
+          "rc": 0,
+          "elapsed_s": 141.36432993097696,
+          "executed": 1,
+          "log": "/home/pmeenan/scratch/m35-d3a/gemma31-target-final/components_gemma4_models_gpu_test.log"
+        },
+        {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/verify_equivalence_gpu_test",
+            "--gtest_filter=Gemma/VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma31:Gemma/VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma31"
+          ],
+          "rc": 0,
+          "elapsed_s": 287.88216885505244,
+          "executed": 2,
+          "log": "/home/pmeenan/scratch/m35-d3a/gemma31-target-final/verify_equivalence_gpu_test.log"
+        },
+        {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma4_serving_gpu_test",
+            "--gtest_filter=ApprovedProfiles/Gemma4EnvelopeServingGpu.FourOwnersInterleavedPromptsAndDeparturesKeepHeadsAndContinuations/Gemma31:ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing/Gemma31:ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing/Gemma31:ApprovedProfiles/Gemma4ServingGpu.PinnedPublicationCapacityMatchesServingSlotsNotInputChunkRows/Gemma31:ApprovedProfiles/Gemma4ServingGpu.IndependentScalarCohortsOneTwoFourEightTwelveReplaySeededTokens/Gemma31:ApprovedProfiles/Gemma4ServingGpu.OwnedSnapshotTurnRollbackSpillAndRestartContinueExactly/Gemma31:ApprovedProfiles/Gemma4ServingGpu.LiteralTeacherForcingAndChatRefusalsUseTheTargetRoute/Gemma31:ApprovedProfiles/Gemma4ServingGpu.ActualPinnedTemplateNativeInterpreterAndRendererAgree/Gemma31:ApprovedProfiles/Gemma4ServingGpu.MaximumLiteralScoringRowsInterleaveAndResumeWithoutRepeatingScores/Gemma31:ApprovedProfiles/Gemma4ServingGpu.SeededStreamResumesAfterStateSpillWhilePeerContinues/Gemma31:ApprovedProfiles/Gemma4ServingGpu.LargeTopKSamplingCapacityIsFundedAndRetiresOnEveryClose/Gemma31:ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix/Gemma31:ApprovedProfiles/Gemma4ServingGpu.CallbackStopPublishesCompletedPeerAndReleasesEachSampler/Gemma31:ApprovedProfiles/Gemma4ServingGpu.CapacityRefusalPreservesCompletedPrefixAndPeerProgress/Gemma31"
+          ],
+          "rc": 0,
+          "elapsed_s": 604.2529643239686,
+          "executed": 14,
+          "log": "/home/pmeenan/scratch/m35-d3a/gemma31-target-final/gemma4_serving_gpu_test.log"
+        },
+        {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma_native_v1_serving_gpu_test",
+            "--gtest_filter=Approved/GemmaNativeV1ServingGpu.PromptDeviceTokenPreservesStateAndContinuation/Gemma31"
+          ],
+          "rc": 0,
+          "elapsed_s": 7.479103956953622,
+          "executed": 1,
+          "log": "/home/pmeenan/scratch/m35-d3a/gemma31-target-final/gemma_native_v1_serving_gpu_test.log"
+        }
+      ],
+      "finished_utc": "2026-11-08T05:39:01.506554+00:00",
+      "returncode": 0
+    },
+    "published_receipt": {
+      "test": "Approved/GemmaNativeV1ServingGpu.PublishedMatchesFrozenRowsStateAndSpillContinuation/Gemma31",
+      "recording_unset": true,
+      "command": [
+        "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma_native_v1_serving_gpu_test",
+        "--gtest_filter=Approved/GemmaNativeV1ServingGpu.PublishedMatchesFrozenRowsStateAndSpillContinuation/Gemma31"
+      ],
+      "returncode": 0,
+      "elapsed_s": 8.517704401048832,
+      "log": "/home/pmeenan/scratch/m35-d3a/gemma31-target-final/published-gemma31.log",
+      "finished_utc": "2026-11-08T05:40:32.668100+00:00",
+      "preceding_independent_checks": "d3a-gemma31-target-final ticket312 PASS18",
+      "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c"
+    },
+    "explicit_skips": 0,
+    "same_runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+    "scope": "No assistant/drafter/cross-profile cases. All exact filters counted before inference; record mode unset; no frozen values rewritten.",
+    "meaningful_metrics": {
+      "components_prompt": {
+        "native_argmax": 818,
+        "production_argmax": 818,
+        "max_abs_logit_difference": 1.9419,
+        "mean_abs_logit_difference": 0.316
+      },
+      "verify_across_window": {
+        "scored_rows": 1024,
+        "mean_kl": 0.19029,
+        "reference_mean_kl": 0.19029,
+        "argmax_differences": 83,
+        "reference_argmax_differences": 83,
+        "hard_differences": 42,
+        "reference_hard_differences": 42
+      },
+      "verify_below_window": {
+        "scored_rows": 1024,
+        "mean_kl": 0.039985,
+        "reference_mean_kl": 0.039976,
+        "argmax_differences": 60,
+        "reference_argmax_differences": 60,
+        "hard_differences": 14,
+        "reference_hard_differences": 14
+      },
+      "two_vs_four_rows": {
+        "probes": 7,
+        "mean_kl": 0.0364654,
+        "mean_kl_bound": 0.0424853,
+        "max_abs_logit_difference": 1.9286,
+        "max_abs_logit_bound": 2.9708
+      }
+    }
+  }
+}

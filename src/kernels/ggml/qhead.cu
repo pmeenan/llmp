@@ -15,11 +15,14 @@
 #include "common.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/qhead.h"
+#include "kernels/ggml/rms_norm_order.cuh"
+#include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {
 namespace {
 
-// The locked GGML norm.cu's 256-thread reduction and normal-offset
+// The locked GGML norm.cu's reduction (rms_norm_order.cuh: its float4 or
+// scalar order, from a block at least as wide as GGML's) and normal-offset
 // rope.cu's YaRN arithmetic. YaRN: MIT licensed, Copyright (c) 2023
 // Jeffrey Quesnelle and Bowen Peng, as attributed by the locked source.
 // Stores the F32 values, or (half) the same values rounded to nearest.
@@ -30,21 +33,17 @@ template <typename T>
 __global__ void QHeadKernel(const float* x, T* dst, const std::int32_t* pos,
                             unsigned long long width, unsigned long long heads, unsigned int offset,
                             float eps, float theta_scale, float freq_scale, float ext_factor,
-                            float attn_factor, float corr0, float corr1) {
+                            float attn_factor, float corr0, float corr1, RmsNormOrder order) {
   const int tid = static_cast<int>(threadIdx.x);
   const auto row = static_cast<unsigned long long>(blockIdx.x);
   x += row * width;
   dst += row * width;
-  float tmp = 0.0f;
-  for (unsigned long long col = static_cast<unsigned long long>(tid); col < width; col += 256) {
-    const float xi = x[col];
-    tmp += xi * xi;
-  }
+  float tmp = RmsNormPartial(x, static_cast<std::int64_t>(width), order, tid);
   // CUDA dynamic shared memory has a C array declaration by ABI.
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   extern __shared__ float sums[];
   tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, sums);
-  const float scale = rsqrtf((tmp / static_cast<float>(width)) + eps);
+  const float scale = RmsNormScale(tmp, static_cast<std::int64_t>(width), eps, order);
   const int i0 = 2 * tid;
   // The separate norm's F32 store rounds before either rotated product.
   const float x0 = __fmul_rn(scale, x[i0]);
@@ -83,20 +82,18 @@ __global__ void QHeadGenericKernel(const float* x, float* dst, const std::int32_
                                    unsigned long long width, unsigned long long heads,
                                    unsigned long long rows, unsigned int offset, float eps,
                                    float theta_scale, float freq_scale, float ext_factor,
-                                   float attn_factor, float corr0, float corr1) {
+                                   float attn_factor, float corr0, float corr1,
+                                   RmsNormOrder order) {
   const auto tid = static_cast<unsigned long long>(threadIdx.x);
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   extern __shared__ float sums[];
   for (auto row = static_cast<unsigned long long>(blockIdx.x); row < rows; row += gridDim.x) {
     const float* input = x + row * width;
     float* output = dst + row * width;
-    float tmp = 0.0f;
-    for (auto col = tid; col < width; col += BlockSize) {
-      const float xi = input[col];
-      tmp += xi * xi;
-    }
+    float tmp =
+        RmsNormPartial(input, static_cast<std::int64_t>(width), order, static_cast<int>(tid));
     tmp = block_reduce<block_reduce_method::SUM, BlockSize>(tmp, sums);
-    const float scale = rsqrtf((tmp / static_cast<float>(width)) + eps);
+    const float scale = RmsNormScale(tmp, static_cast<std::int64_t>(width), eps, order);
     for (auto i0 = 2 * tid; i0 < width; i0 += 2 * BlockSize) {
       const float x0 = __fmul_rn(scale, input[i0]);
       const float x1 = __fmul_rn(scale, input[i0 + 1]);
@@ -149,23 +146,28 @@ std::expected<void, KernelFailure> RunDsv4QHead(LaunchContext& launch, ggml_tens
   const auto blocks = static_cast<unsigned>(legacy ? rows : std::min(rows, 65535ULL));
   const float corr0 = corr[0];
   const float corr1 = corr[1];
+  // GGML's order for the separate norm's rows (its float4 variant needs
+  // them 16-byte aligned at every stride): from 256 threads below 1,024
+  // columns, 1,024 otherwise, never fewer than the order's block.
+  const RmsNormOrder order =
+      RmsNormOrderOf(static_cast<std::int64_t>(width), detail::AlignedEverywhere(node->src[0], 16));
   return launch.Run(base::Bytes(0), [=](auto& context) {
     if (!legacy && width < 1024) {
       QHeadGenericKernel<256><<<blocks, 256, 32 * sizeof(float), context.stream()>>>(
           x, static_cast<float*>(dst), positions, width, heads, rows, p.offset, p.eps, theta_scale,
-          p.scale, p.extension, p.attention, corr0, corr1);
+          p.scale, p.extension, p.attention, corr0, corr1, order);
     } else if (!legacy) {
       QHeadGenericKernel<1024><<<blocks, 1024, 32 * sizeof(float), context.stream()>>>(
           x, static_cast<float*>(dst), positions, width, heads, rows, p.offset, p.eps, theta_scale,
-          p.scale, p.extension, p.attention, corr0, corr1);
+          p.scale, p.extension, p.attention, corr0, corr1, order);
     } else if (half_out) {
       QHeadKernel<half><<<blocks, 256, 32 * sizeof(float), context.stream()>>>(
           x, static_cast<half*>(dst), positions, width, heads, p.offset, p.eps, theta_scale,
-          p.scale, p.extension, p.attention, corr0, corr1);
+          p.scale, p.extension, p.attention, corr0, corr1, order);
     } else {
       QHeadKernel<float><<<blocks, 256, 32 * sizeof(float), context.stream()>>>(
           x, static_cast<float*>(dst), positions, width, heads, p.offset, p.eps, theta_scale,
-          p.scale, p.extension, p.attention, corr0, corr1);
+          p.scale, p.extension, p.attention, corr0, corr1, order);
     }
     CUDA_CHECK(cudaGetLastError());
   });

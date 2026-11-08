@@ -20,12 +20,25 @@
 #       OUT (tests/unit/data/gemma4/likelihood_rows.json): per model and
 #       row, the target's log-probability range over the geometries and
 #       every geometry's argmax
+#
+# LLMP_LL_REFERENCE picks the llama.cpp release image: v0.6.0 (the default,
+# the image the committed golden was first recorded with) or v0.9.0 (the
+# release GGML is pinned to since D3a, whose MMQ/MMVQ build the Q8_1 sums
+# from the quantized values as llmpalooza's kernels do;
+# docs/experiments/m35-d3a-ggml-v090/prereg-d3a-regate.json).
 set -euo pipefail
 umask 077
 mode="${1:?mode}" work="$(realpath "${2:?WORK}")"
 archive=/mnt/llm/checkpoints/hf
-image="llmp-llamacpp-reference:20261103"
-ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
+case "${LLMP_LL_REFERENCE:-v0.6.0}" in
+  v0.6.0) image="llmp-llamacpp-reference:20261103"
+          ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
+          ll_pin="llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)" ;;
+  v0.9.0) image="llmp-llamacpp-reference:20261107-v090"
+          ll_id="sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566"
+          ll_pin="llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110)" ;;
+  *) echo "unknown LLMP_LL_REFERENCE ${LLMP_LL_REFERENCE}" >&2; exit 2 ;;
+esac
 # The fixture's prompt (tests/unit/gemma4_serving_gpu_test.cc `prompt`).
 prompt=(2 818 5279 529 7001 563)
 
@@ -55,7 +68,7 @@ case "$mode" in
     sha256sum "$work"/*.jsonl ;;
   summarize)
     out="${3:?OUT}"
-    python3 -I - "$work" "$out" "$image@$ll_id" "${prompt[@]}" <<'EOF'
+    python3 -I - "$work" "$out" "$image@$ll_id ($ll_pin)" "${prompt[@]}" <<'EOF'
 import json, pathlib, sys
 work, out, image = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 prompt = [int(t) for t in sys.argv[4:]]

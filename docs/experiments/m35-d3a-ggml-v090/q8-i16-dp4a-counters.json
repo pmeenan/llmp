@@ -1,0 +1,232 @@
+{
+  "format": "llmp-q8-i16-dp4a-counters/1",
+  "status": "DIAGNOSTIC_ONLY; frozen656 performance rejection unchanged",
+  "host": "spark NVIDIA GB10 (GB20B), driver580.178.04",
+  "shape": {
+    "K": 2816,
+    "N": 262144,
+    "rows": 1
+  },
+  "finding": "No support for the additional-memory-traffic hypothesis: L1 load sectors fall23.24%, requests are identical and sysmem-fill sectors are approximately unchanged. Instructions rise5.51%; active warps97.47/99.05% and long-scoreboard80.11/32.74% do not establish a singular bottleneck.",
+  "diagnostic_duration_percent_change": 1.5504822366011473,
+  "controls_per_process": {
+    "FP64_samples": 128,
+    "numerical_summaries": 4,
+    "correctness": 2,
+    "final_guards": 2,
+    "self_replay": "full bits; guards and prepared bytes checked"
+  },
+  "protocol": {
+    "one_ELF_two_processes": "first exact-name matching DIRECT launch each; completed immutable inputs",
+    "replay": "kernel,4passes each",
+    "cache_control": "all",
+    "clock_control": "none",
+    "launch_count": 1,
+    "kill_option": "omitted; entire target completes",
+    "performance_gate": false
+  },
+  "jobs": {
+    "657": "host compile PASS",
+    "658": "original capture complete; post-success parser failure expecting long CSV; candidate not launched",
+    "659": "candidate capture complete; post-success parser failure comparing displayed simplified name with mangled filter"
+  },
+  "parser_resolution": "Posthoc wide-column parse verifies one kernel and12 populated requested metrics in each CSV; displayed Dot<1>/DotMma<1> correspond to anchored frozen mangled filters. No reruns.",
+  "tool": {
+    "path": "/opt/nvidia/nsight-compute/2025.3.1/ncu",
+    "version": "2025.3.1.0 build36398880",
+    "sudo": "existing noninteractive sudo; no permission/config changes",
+    "version_output_sha256": "2d9d5b790a56200c6f276274de256d1ef993da377405dd41fba702d892ba88f0",
+    "help_sha256": "2f1f20356684723fa0a331f8eb0fd28f6fc378a725629dff1ad3e3aa488013b7",
+    "verified_metric_suffix_query_sha256": "55b49645ca222a2779fadff9e17e61218720d5b33752e9e40d2af97b26627c7b"
+  },
+  "commands": {
+    "original": [
+      "sudo",
+      "-n",
+      "/opt/nvidia/nsight-compute/2025.3.1/ncu",
+      "--kernel-name-base",
+      "mangled",
+      "--kernel-name",
+      "regex:^_ZN4llmp7kernels6decode3i1648_GLOBAL__N__3528d6f4_15_i16_products_cu_f26ee61e3DotILi1EEEvNS3_7DotArgsE$",
+      "--launch-count",
+      "1",
+      "--replay-mode",
+      "kernel",
+      "--cache-control",
+      "all",
+      "--clock-control",
+      "none",
+      "--metrics",
+      "gpu__time_duration.sum,l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_miss.sum,lts__t_sectors_op_read.sum,lts__t_sectors_op_read_lookup_hit.sum,lts__t_sectors_op_read_lookup_miss.sum,lts__d_sectors_fill_sysmem.sum,smsp__inst_executed.sum,sm__warps_active.avg.pct_of_peak_sustained_active,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct",
+      "--csv",
+      "--page",
+      "raw",
+      "--log-file",
+      "stderr",
+      "/usr/bin/env",
+      "LD_LIBRARY_PATH=/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp",
+      "/home/pmeenan/scratch/m35-d3a/i16-dp4a-ncu/micro"
+    ],
+    "candidate": [
+      "sudo",
+      "-n",
+      "/opt/nvidia/nsight-compute/2025.3.1/ncu",
+      "--kernel-name-base",
+      "mangled",
+      "--kernel-name",
+      "regex:^_ZN4llmp7kernels6decode14i16_mma_single50_GLOBAL__N__0fe41270_17_i16_mma_single_cu_85042c766DotMmaILb1EEEvNS3_7DotArgsE$",
+      "--launch-count",
+      "1",
+      "--replay-mode",
+      "kernel",
+      "--cache-control",
+      "all",
+      "--clock-control",
+      "none",
+      "--metrics",
+      "gpu__time_duration.sum,l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_miss.sum,lts__t_sectors_op_read.sum,lts__t_sectors_op_read_lookup_hit.sum,lts__t_sectors_op_read_lookup_miss.sum,lts__d_sectors_fill_sysmem.sum,smsp__inst_executed.sum,sm__warps_active.avg.pct_of_peak_sustained_active,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct",
+      "--csv",
+      "--page",
+      "raw",
+      "--log-file",
+      "stderr",
+      "/usr/bin/env",
+      "LD_LIBRARY_PATH=/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp",
+      "/home/pmeenan/scratch/m35-d3a/i16-dp4a-ncu/micro"
+    ]
+  },
+  "captures": {
+    "original": {
+      "displayed_kernel": "void unnamed>::Dot<1>(unnamed>::DotArgs)",
+      "metrics": {
+        "gpu__time_duration.sum": "3669568",
+        "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "20185088",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "204734464",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum": "179930571",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_miss.sum": "24803893",
+        "lts__t_sectors_op_read.sum": "24870383",
+        "lts__t_sectors_op_read_lookup_hit.sum": "16071308",
+        "lts__t_sectors_op_read_lookup_miss.sum": "8746287",
+        "lts__d_sectors_fill_sysmem.sum": "24586675",
+        "smsp__inst_executed.sum": "193986560",
+        "sm__warps_active.avg.pct_of_peak_sustained_active": "97.47",
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": "80.11"
+      },
+      "ordinary_counts": {
+        "fixture": 1,
+        "numeric_sample": 128,
+        "numerical_control": 4,
+        "correctness": 2,
+        "timing": 28,
+        "post_timing_guards": 2,
+        "median": 4
+      },
+      "csv_sha256": "35d6d3d0dcde5794fa76ddce660f413f83e2462e72d9e7efe7ef22471de18db9",
+      "target_log_sha256": "ae10ec90779941b641d3e42cb90e733565d9cf10ba87a50e99b5b2a0faed1406",
+      "launch": {
+        "Block Size": "(128, 1, 1)",
+        "Grid Size": "(262144, 1, 1)",
+        "launch__registers_per_thread": "36",
+        "launch__registers_per_thread_allocated": "40",
+        "launch__occupancy_limit_registers": "12",
+        "launch__occupancy_limit_shared_mem": "23",
+        "launch__occupancy_limit_warps": "12",
+        "profiler__replayer_passes": "4"
+      }
+    },
+    "candidate": {
+      "displayed_kernel": "void unnamed>::DotMma<1>(unnamed>::DotArgs)",
+      "metrics": {
+        "gpu__time_duration.sum": "3726464",
+        "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum": "20185088",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "157155328",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum": "131980226",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_miss.sum": "25175102",
+        "lts__t_sectors_op_read.sum": "25151840",
+        "lts__t_sectors_op_read_lookup_hit.sum": "24766256",
+        "lts__t_sectors_op_read_lookup_miss.sum": "420087",
+        "lts__d_sectors_fill_sysmem.sum": "24564399",
+        "smsp__inst_executed.sum": "204668928",
+        "sm__warps_active.avg.pct_of_peak_sustained_active": "99.05",
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": "32.74"
+      },
+      "ordinary_counts": {
+        "fixture": 1,
+        "numeric_sample": 128,
+        "numerical_control": 4,
+        "correctness": 2,
+        "timing": 28,
+        "post_timing_guards": 2,
+        "median": 4
+      },
+      "csv_sha256": "838b1dc992b883be5a423235faec33386fe867db2b2549676bf4d3c04f99ca39",
+      "target_log_sha256": "e0a34adad73ce70e22c0a35b6eca5fc5807eb7003b9520576a05af9f4d233a7a",
+      "launch": {
+        "Block Size": "(128, 1, 1)",
+        "Grid Size": "(32768, 1, 1)",
+        "launch__registers_per_thread": "33",
+        "launch__registers_per_thread_allocated": "40",
+        "launch__occupancy_limit_registers": "12",
+        "launch__occupancy_limit_shared_mem": "28",
+        "launch__occupancy_limit_warps": "12",
+        "profiler__replayer_passes": "4"
+      }
+    }
+  },
+  "provenance": {
+    "ELF_sha256": "3dbb47e7ad5c59c20b77dcdbe9e206971b6f4934e514d4a35b79bff558710274",
+    "host_source_sha256": "4a66f8d33607124420be686539d4760f7c696f54e94fdccb631ffa0163d184f4",
+    "host_diff_sha256": "b32b64a0e51fb9f1e27211ede803a0da432d96620d47bd62b7b769ccba9144e3",
+    "protocol_sha256": "5d18cc8f8c48637eab5535c2972e87d482e6d37b17a6f34de369bffe0180834b",
+    "commands_sha256": "b21f87d00fcc10869631a0cd10d1e16169ff2e8dc54ccaefdcbca4f028456232",
+    "metrics_sha256": "5554307c02782242cb957b078958a367657171d58bf19e026364d3d2022db604",
+    "build_receipt_sha256": "48fc99f691b600e6e4a33a5e36e4615fc97a877d3515fa376f7ca02084778cb0",
+    "frozen_inputs": {
+      "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+      "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+      "/home/pmeenan/scratch/m35-d3a/i16-mma-single-dp4a/i16_mma_single.cu.o": "9613ff95dfca32ade2e3e4d57bc07b26f34631d69aabb6ae31e069ecf97d95e7"
+    },
+    "postcapture_closure": {
+      "ELF_sha256": "3dbb47e7ad5c59c20b77dcdbe9e206971b6f4934e514d4a35b79bff558710274",
+      "frozen_input_count": 33,
+      "all_unchanged": true
+    }
+  },
+  "raw_records": "External only: /tmp/llmp-d3a-fa/i16-dp4a-ncu-review and spark ~/scratch/m35-d3a/i16-dp4a-ncu; joblogs ~/.local/share/llmp/jobs/d3a-i16-dp4a-ncu{658,-candidate659}/log",
+  "limits": [
+    "Profiler duration+1.55% is diagnostic, not a speed gate; ordinary event timings under profiling are also nonqualifying.",
+    "Do not equate L2 read misses and sysmem fill or invent unavailable DRAM metrics.",
+    "Targets finished full controls; subprocess rc was not serialized before parser assertions. Both actual wrapper failures retained.",
+    "No new production arithmetic, model qualification/adoption or workload expansion."
+  ]
+}

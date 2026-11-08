@@ -950,7 +950,8 @@ std::expected<std::uint64_t, std::string> PlanReportInventory::Layout(
                   .sources = sources,
                   .outputs = outputs};
       if (node.key.op == ir::Op::kMatMul || node.key.op == ir::Op::kMatMulId ||
-          node.key == ir::Fused(ir::FusedKind::kGroupedMatMul))
+          node.key == ir::Fused(ir::FusedKind::kGroupedMatMul) ||
+          node.key == ir::Fused(ir::FusedKind::kPreparedI16Product))
         nodes[j].arithmetic = node.Params<ir::ProductParams>().arithmetic;
     }
   }
@@ -1369,7 +1370,8 @@ void StreamPlanReport(const StepPlan& plan, const execution::Registry& registry,
       }
       out.Raw("\"");
       if (key.op == ir::Op::kMatMul || key.op == ir::Op::kMatMulId ||
-          key == ir::Fused(ir::FusedKind::kGroupedMatMul)) {
+          key == ir::Fused(ir::FusedKind::kGroupedMatMul) ||
+          key == ir::Fused(ir::FusedKind::kPreparedI16Product)) {
         const auto params = plan.graph.node(id).Params<ir::ProductParams>();
         out.Raw(R"(,"product_arithmetic":)");
         out.Quoted(ir::ProductArithmeticName(params.arithmetic));

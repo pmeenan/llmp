@@ -395,6 +395,11 @@ const ComponentDef& FfnGlu() {
                     .anchors = numerics::kGluAnchors,
                     .encodings = numerics::kFloatEncodings,
                     .when = kSwiGluNumerical},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "ffn.glu",

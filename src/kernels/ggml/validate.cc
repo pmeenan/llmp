@@ -1526,6 +1526,11 @@ std::expected<void, KernelFailure> CheckConvert(const ggml_tensor* node) {
 
 static std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tensor* node,
                                                                 std::int64_t head) {
+  // Native plans fund contiguous KV storage; indexed KV needs its own contract.
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by native flash attention");
+  }
+
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node)) {
     return Rejected("not a bound flash_attn_ext node");
   }

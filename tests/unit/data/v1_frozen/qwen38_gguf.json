@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "5acb3013c1234cff96dc4efba02c04b14e08a53911c6e2e57d3f0beb4843bb95",
-  "heads.1": "387cfc9f6f0bdab6bab6f91bf2c5d139fb4cea264645475828fd7bbb785cf543",
-  "history.0": "f31ccaf4f0a2b3d1ae070225c0285ef1bac38a151aff711751c0b17b0c7cf05b",
-  "history.1": "951c5ff8ccbbd8207b63ffc12c7b1a28dfe003edc29919468c2828344d27a260",
-  "logits.0": "b55c989cdf4b0b8343be2b5e50cfe6e5aa4dc52721810ea97bc1f8de25846766",
-  "logits.1": "f4810ed670f4148db067bec0f22627c535d3b086b13ef454a16916cf9db55c0f",
-  "state.0": "15fe1c6adbcfd9c79c75f7b44386e28b39a3e8a610d09e6cf8a42f025850570a:14:64",
-  "state.1": "15fe1c6adbcfd9c79c75f7b44386e28b39a3e8a610d09e6cf8a42f025850570a:14:64",
-  "state.2": "69912eadff73d3cc45156e8511f70981562e9369e0d0c058581310429ba97612:22:64",
-  "tokens.0": "26,2496,3659,318,19181,46761,13139,1892",
-  "tokens.1": "12738,1000,2659,383,1782,11,11814,628"
+  "heads.0": "1d31802b8ded55ef1a065bdbe830d75f25cd2ee981d2a36cb9977a064a72e370",
+  "heads.1": "4c72b37e7378d86988ea26073efa73b842338795b5013d15b146abb6c497fcc8",
+  "history.0": "865af7c0658deebf006bd0eb63c2753c5c59020314d84bb0ca070e533b7e6433",
+  "history.1": "e4ead4a49fecb98b3e37925604cdd0d0fa60c03f89d3c81dfc0907a88ceb127f",
+  "logits.0": "17e7b9bb826b7e3adb9c62e1d37cfbd4d7b4a9ae5e062957f797559b47779710",
+  "logits.1": "3e09e2fa2dabfa75300a545b84ce7237b632cee84b72c37e07cc9bffce185f97",
+  "state.0": "ac37780add790e72ce043f45f1d963b204cb60f8e5f5b5985f33598de9212ef6:14:64",
+  "state.1": "ac37780add790e72ce043f45f1d963b204cb60f8e5f5b5985f33598de9212ef6:14:64",
+  "state.2": "33abda8eb51b3f9fb3abc589d06e89e38598a8a3988cd36f340993f21573962f:22:64",
+  "tokens.0": "482,158,248,242,29545,8032,15951,23870",
+  "tokens.1": "837,36688,28,19986,8,1892,10583,6681"
  },
  "family": "qwen38_gguf",
- "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G1c tree on main 84c6375e). The bits moved because cuBLAS computes F32 products in F32 instead of TF32 and F32 weights no longer take MMF's TF32 MMA (G1/G1b/G1c, RE-067; docs/experiments/m35-gpt-oss-120b/README.md section 4b). Quality: the scored passage scores 2.82131 nats against 2.84321 on main 739c0530 (996 targets, job g1c-jC); no same-weights independent reference is run by this test."
+ "provenance": "Refreshed 2026-11-08 on Spark-b GB10 from final D3a GGML v0.9.0 and qualified original-arithmetic prepared I16/shared preparation, output-pair scheduling, norm changes and qualified paired-Q8 GLU preference. Original same-GGUF b11254 fused/unfused full-logit protocol passes on final production archives at chunks512/4:192 teacher-forced rows with unchanged near-tie rule and3557 PPL targets within original2percent. Exact ELF hashes, record and recording-unset normal receipts retained; original references/bounds unchanged."
 }

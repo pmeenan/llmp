@@ -25,6 +25,7 @@
 #include "engine/execution_contract.h"
 #include "engine/model_runner.h"
 #include "expected_error.h"
+#include "families/gemma.h"
 #include "ir/builder.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/decode/operand.h"
@@ -40,6 +41,9 @@
 #include "planner/select.h"
 #include "platform/host_probe.h"
 #include "providers/device_runtime.h"
+#include "runtime/component_admission.h"
+#include "spec/mappings/gemma2.h"
+#include "spec_fixtures.h"
 
 namespace {
 namespace de = llmp::kernels::decode;
@@ -1703,4 +1707,574 @@ TEST(DecodeSelectedRows, Fp8ScaledRowsLoweringResidentAndPaged) {
   }
 }
 
+TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRanks) {
+  namespace ex = llmp::execution;
+  auto source = de::DecodeResidentSelectedSource().value();
+  auto declarations = kg::Implementations();
+  auto decoded = source->Implementations();
+  declarations.insert(declarations.end(), decoded.begin(), decoded.end());
+  auto registry = ex::Registry::Create(std::move(declarations), kg::MeasuredRanks()).value();
+  const auto vector = registry.Find("llmp.decode.vector.q8_0.ggml_blocks").value();
+  const auto& implementation = registry.at(vector);
+  ASSERT_TRUE(implementation.capability->priority_for);
+  EXPECT_NE(implementation.variant.find("priority 16 for sm_121 true 2D"), std::string::npos);
+  for (const auto& decoder : decoded)
+    EXPECT_EQ(decoder.capability->priority_for != nullptr, decoder.name == implementation.name);
+  std::array operands{ex::OperandFormat{.operand = 0,
+                                        .encoding = fmt::Encoding::kQ8_0,
+                                        .layout = fmt::Layout::kGgmlBlocks,
+                                        .ne = {256, 128, 1, 1}},
+                      ex::OperandFormat{.operand = 1,
+                                        .encoding = fmt::Encoding::kF32,
+                                        .layout = fmt::Layout::kDense,
+                                        .ne = {256, 1, 1, 1}},
+                      ex::OperandFormat{.operand = ex::kOutputOperand,
+                                        .encoding = fmt::Encoding::kF32,
+                                        .layout = fmt::Layout::kDense,
+                                        .ne = {128, 1, 1, 1}}};
+  ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                            .operands = operands,
+                            .rows = 1,
+                            .k = 256,
+                            .n = 128,
+                            .arch = 121,
+                            .features = ex::kBf16Mma,
+                            .capturable = true,
+                            .device_class = "sm_121",
+                            .device_model = "NVIDIA GB10",
+                            .multiprocessors = 48};
+  for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kQ4_K, fmt::Encoding::kQ6_K}) {
+    operands[0].encoding = encoding;
+    for (const std::uint64_t rows : std::array<std::uint64_t, 5>{1, 2, 8, 16, 17}) {
+      SCOPED_TRACE(std::format("encoding{} rows{}", static_cast<int>(encoding), rows));
+      query.rows = rows;
+      operands[1].ne[1] = operands[2].ne[1] = rows;
+      const auto candidates = ex::Candidates(registry, query);
+      ASSERT_FALSE(candidates.empty());
+      const bool expected = encoding == fmt::Encoding::kQ8_0 && rows <= 16;
+      EXPECT_EQ(candidates.front() == vector, expected);
+      EXPECT_EQ(std::ranges::contains(candidates, vector), expected);
+      if (encoding != fmt::Encoding::kQ8_0 && rows == 8)
+        EXPECT_EQ(registry.at(candidates.front()).name, "ggml.mul_mat.mmvq");
+    }
+  }
+  operands[0].encoding = fmt::Encoding::kQ8_0;
+  query.rows = operands[1].ne[1] = operands[2].ne[1] = 2;
+  for (const std::size_t dimension : {2U, 3U}) {
+    operands[0].ne[dimension] = operands[1].ne[dimension] = operands[2].ne[dimension] = 2;
+    EXPECT_EQ(implementation.capability->priority_for(query), 3U);
+    const auto batched = ex::Candidates(registry, query);
+    ASSERT_FALSE(batched.empty());
+    // Batching retains the decoder's old fallback capability, not its new preference.
+    EXPECT_TRUE(std::ranges::contains(batched, vector));
+    operands[0].ne[dimension] = operands[1].ne[dimension] = operands[2].ne[dimension] = 1;
+  }
+  query.arch = 86;
+  EXPECT_EQ(implementation.capability->priority_for(query), 3U);
+  query.arch = 121;
+  query.policy.vector_rows = 1;
+  EXPECT_FALSE(std::ranges::contains(ex::Candidates(registry, query), vector));
+  query.policy.vector_rows = 0;
+  operands[1].encoding = fmt::Encoding::kF16;
+  EXPECT_FALSE(std::ranges::contains(ex::Candidates(registry, query), vector));
+  operands[1].encoding = fmt::Encoding::kF32;
+  operands[0].layout = fmt::Layout::kDense;
+  EXPECT_FALSE(std::ranges::contains(ex::Candidates(registry, query), vector));
+  operands[0].layout = fmt::Layout::kGgmlBlocks;
+  query.k = operands[0].ne[0] = operands[1].ne[0] = 255;
+  EXPECT_FALSE(std::ranges::contains(ex::Candidates(registry, query), vector));
+}
+
+TEST(DecodeSelectedRows, AdmittedDenseQ8UsesI16WithoutRestoringVecQ) {
+  namespace rt = llmp::runtime;
+  namespace sp = llmp::spec;
+  auto weights = llmp::test_support::Gemma2Source();
+  const auto values =
+      llmp::test_support::families::Gemma2Values(llmp::test_support::families::Gemma2_2B()).value();
+  auto model = sp::Synthesize(sp::mappings::Gemma2Mapping(), weights, values).value();
+  const pl::DeviceFacts device{.device_class = "sm_121",
+                               .arch = 121,
+                               .features = llmp::execution::kBf16Mma,
+                               .device_model = "NVIDIA GB10",
+                               .multiprocessors = 48};
+  llmp::base::Sha256Digest digest{};
+  digest[0] = 1;
+  const std::array origins{
+      llmp::artifact::Source{.name = "fixture.gguf", .bytes = Bytes(1), .sha256 = digest}};
+  const auto funding = std::make_shared<const kn::ConstructionFunder>(
+      [](std::uint64_t) { return true; }, [](std::uint64_t) {});
+  const auto admit = [&](const sp::Source& stored) {
+    return rt::AdmittedNumerics(model, stored, origins, model.Digest(),
+                                {.context = 8192, .slots = 4}, 0, device, funding);
+  };
+  const auto q8_policy = admit(weights);
+  ASSERT_TRUE(q8_policy) << q8_policy.error();
+  ASSERT_TRUE(*q8_policy);
+  auto qualified = weights;
+  for (auto& tensor : qualified.tensors)
+    if (tensor.format.encoding == fmt::Encoding::kQ8_0)
+      tensor.format.encoding = fmt::Encoding::kQ6_K;
+  const auto q6_policy = admit(qualified);
+  ASSERT_TRUE(q6_policy && *q6_policy);
+  const auto grant = std::ranges::find_if((*q8_policy)->entries(), [](const auto& entry) {
+    return entry.change == pl::NumericalChange::kBlock32I16ProductInput &&
+           entry.anchor == ir::Primitive(ir::Op::kMatMul) && entry.min_rows == 1;
+  });
+  ASSERT_NE(grant, (*q8_policy)->entries().end());
+  auto source = de::DecodeResidentSelectedSource().value();
+  auto declarations = kg::Implementations();
+  auto decoded = source->Implementations();
+  declarations.insert(declarations.end(), decoded.begin(), decoded.end());
+  auto registry =
+      llmp::execution::Registry::Create(std::move(declarations), kg::MeasuredRanks()).value();
+  for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kQ6_K}) {
+    for (const std::uint64_t rows :
+         std::array<std::uint64_t, 16>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
+      ir::Builder builder;
+      builder.SetOwner(0);
+      builder.SetComponent(grant->component);
+      const auto x =
+          builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({grant->max_k, rows})));
+      const auto w =
+          builder.Weight({.encoding = encoding,
+                          .layout = fmt::Layout::kGgmlBlocks,
+                          .shape = ir::ShapeOf({grant->max_k, grant->max_n})},
+                         {.stage = 0, .component = grant->component, .role = grant->weight_role});
+      const auto product = builder.MatMul(w, x);
+      builder.Output(product);
+      auto graph = std::move(builder).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      pl::Policy policy{.numerical = encoding == fmt::Encoding::kQ8_0 ? *q8_policy : *q6_policy,
+                        .active_stage = 0};
+      const pl::SelectionView selection(registry, device, policy, false, false);
+      const auto authorized = selection.Qualification(
+          pl::NumericalChange::kQ8VectorReduction, *graph, graph->node(graph->producer(product)));
+      EXPECT_EQ(authorized.has_value(), encoding == fmt::Encoding::kQ6_K && rows <= 5);
+      const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
+      ASSERT_TRUE(plan) << plan.error().detail;
+      if (encoding == fmt::Encoding::kQ8_0) {
+        ASSERT_EQ(plan->steps.size(), 1U);
+        EXPECT_EQ(registry.at(plan->steps.front().implementation).name,
+                  rows == 16 ? "llmp.decode.vector.q8_0.ggml_blocks"
+                             : "llmp.decode.vector_i16.q8_0.ggml_blocks");
+        EXPECT_TRUE(policy.numerical_candidates.empty());
+        EXPECT_FALSE(std::ranges::any_of(plan->steps, [&](const auto& step) {
+          return registry.at(step.implementation).name.starts_with("llmp.vecq");
+        }));
+      }
+    }
+  }
+  // Real projected grants, ordinary policy: share only individually qualified
+  // sibling products. No synthetic numerical rows or candidate switch.
+  const auto sharing_grant = std::ranges::find_if((*q8_policy)->entries(), [&](const auto& entry) {
+    return entry.change == pl::NumericalChange::kBlock32I16ProductInput &&
+           entry.anchor == ir::Primitive(ir::Op::kMatMul) && entry.min_rows == 1 &&
+           std::ranges::any_of((*q8_policy)->entries(), [&](const auto& sibling) {
+             return sibling.change == entry.change && sibling.min_rows == 2 &&
+                    sibling.component == entry.component && sibling.max_k == entry.max_k &&
+                    sibling.weight_role != entry.weight_role;
+           });
+  });
+  ASSERT_NE(sharing_grant, (*q8_policy)->entries().end());
+  std::vector<const pl::NumericalQualification*> siblings;
+  for (const auto& entry : (*q8_policy)->entries())
+    if (entry.change == pl::NumericalChange::kBlock32I16ProductInput && entry.min_rows == 2 &&
+        entry.component == sharing_grant->component && entry.max_k == sharing_grant->max_k)
+      siblings.push_back(&entry);
+  ASSERT_GE(siblings.size(), 2U);
+  ir::Builder shared_builder;
+  shared_builder.SetOwner(0);
+  shared_builder.SetComponent(sharing_grant->component);
+  const auto shared_x =
+      shared_builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({sharing_grant->max_k, 2})));
+  for (const auto* entry : siblings) {
+    const auto w = shared_builder.Weight(
+        {.encoding = fmt::Encoding::kQ8_0,
+         .layout = fmt::Layout::kGgmlBlocks,
+         .shape = ir::ShapeOf({entry->max_k, entry->max_n})},
+        {.stage = 0, .component = entry->component, .role = entry->weight_role});
+    shared_builder.Output(shared_builder.MatMul(w, shared_x));
+  }
+  const auto shared_graph = std::move(shared_builder).Finish().value();
+  const pl::Policy ordinary{.numerical = *q8_policy, .active_stage = 0};
+  const auto shared_plan = pl::Plan(shared_graph.Clone(), registry, device, ordinary);
+  ASSERT_TRUE(shared_plan) << shared_plan.error().detail;
+  const auto shared =
+      std::ranges::find(shared_plan->applied, "shared_i16_inputs", &pl::Applied::pattern);
+  ASSERT_NE(shared, shared_plan->applied.end());
+  EXPECT_FALSE(shared->numerical_candidate);
+  ASSERT_EQ(shared->numerical_proofs.size(), siblings.size());
+  for (const auto& proof : shared->numerical_proofs) {
+    EXPECT_FALSE(proof.candidate);
+    EXPECT_EQ(proof.qualification.source, grant->source);
+    EXPECT_EQ(proof.qualification.semantic, grant->semantic);
+  }
+  // Wrong role/component/stage/K/N and encoding cannot inherit this grant;
+  // the real registry still provides a runnable ordinary fallback.
+  for (unsigned wrong = 0; wrong < 6; ++wrong) {
+    ir::Builder bad;
+    bad.SetOwner(0);
+    const auto component = static_cast<std::uint16_t>(grant->component + (wrong == 1 ? 100U : 0U));
+    bad.SetComponent(component);
+    const auto k = grant->max_k + (wrong == 3 ? 32U : 0U);
+    const auto n = grant->max_n + (wrong == 4 ? 1U : 0U);
+    const auto w =
+        bad.Weight({.encoding = wrong == 5 ? fmt::Encoding::kQ6_K : fmt::Encoding::kQ8_0,
+                    .layout = fmt::Layout::kGgmlBlocks,
+                    .shape = ir::ShapeOf({k, n})},
+                   {.stage = static_cast<std::uint16_t>(wrong == 2 ? 1 : 0),
+                    .component = component,
+                    .role = static_cast<std::uint16_t>(wrong == 0 ? 99 : grant->weight_role)});
+    bad.Output(bad.MatMul(w, bad.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({k, 2})))));
+    const auto bad_graph = std::move(bad).Finish().value();
+    const auto fallback = pl::Plan(bad_graph.Clone(), registry, device, ordinary);
+    ASSERT_TRUE(fallback) << fallback.error().detail;
+    EXPECT_FALSE(std::ranges::any_of(fallback->applied, [](const auto& p) {
+      return p.pattern == "block32_i16_product" || p.pattern == "shared_i16_inputs";
+    }));
+  }
+  // Attention's backing output is [head_dim, heads, rows], while its
+  // projection consumes the logical 2D reshape. Selection must inspect the
+  // view, not substitute its backing root's physical dimensions.
+  ir::Builder builder;
+  builder.SetOwner(0);
+  builder.SetComponent(grant->component);
+  const auto backing = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256, 16, 2})));
+  const auto x = builder.Reshape(backing, ir::ShapeOf({4096, 2}));
+  const auto w =
+      builder.Weight({.encoding = fmt::Encoding::kQ8_0,
+                      .layout = fmt::Layout::kGgmlBlocks,
+                      .shape = ir::ShapeOf({4096, 2816})},
+                     {.stage = 0, .component = grant->component, .role = grant->weight_role});
+  const auto product = builder.MatMul(w, x);
+  builder.Output(product);
+  auto graph = std::move(builder).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  const pl::Policy policy{.numerical = *q8_policy, .active_stage = 0};
+  const pl::SelectionView selection(registry, device, policy, false, false);
+  bool inspected = false;
+  selection.Inspect(*graph, graph->node(graph->producer(product)),
+                    [&](const llmp::execution::CapabilityQuery& query) {
+                      const auto operand = std::ranges::find_if(
+                          query.operands, [](const auto& o) { return o.operand == 1; });
+                      ASSERT_NE(operand, query.operands.end());
+                      EXPECT_EQ(operand->ne, (std::array<std::uint64_t, 4>{4096, 2, 1, 1}));
+                      inspected = true;
+                    });
+  ASSERT_TRUE(inspected);
+  const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
+  ASSERT_TRUE(plan) << plan.error().detail;
+  ASSERT_EQ(plan->steps.size(), 1U);
+  EXPECT_EQ(registry.at(plan->steps.front().implementation).name,
+            "llmp.decode.vector.q8_0.ggml_blocks");
+}
+
+TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandidatePolicy) {
+  namespace ex = llmp::execution;
+  const auto source = de::DecodeResidentSelectedSource().value();
+  auto declarations = kg::Implementations();
+  const auto decoded = source->Implementations();
+  declarations.insert(declarations.end(), decoded.begin(), decoded.end());
+  const auto registry = ex::Registry::Create(std::move(declarations), kg::MeasuredRanks()).value();
+  const auto i16 = registry.Find("llmp.decode.vector_i16.q8_0.ggml_blocks").value();
+  const auto& capability = *registry.at(i16).capability;
+  EXPECT_FALSE(capability.lossy);
+  EXPECT_TRUE(capability.launches.empty());  // Owned selected call, not GGML auxiliaries.
+  EXPECT_NE(registry.at(i16).variant.find("Prepare and Dot<1>/PairDot<Cols>"), std::string::npos);
+  const pl::DeviceFacts device{.device_class = "sm_121",
+                               .arch = 121,
+                               .features = ex::kBf16Mma,
+                               .device_model = "NVIDIA GB10",
+                               .multiprocessors = 48};
+  const auto parsed =
+      pl::ParsePolicy("max_decode_rows 16\ncandidate_numerics block32_i16_product_input\n");
+  ASSERT_TRUE(parsed) << parsed.error();
+  EXPECT_EQ(ir::ProductArithmeticName(ir::ProductArithmetic::kBlock32I16F32), "block32_i16_f32");
+  for (const auto rows : {1U, 2U, 8U, 16U, 17U}) {
+    for (const auto encoding : {fmt::Encoding::kQ8_0, fmt::Encoding::kQ4_K}) {
+      for (const auto batches : {1U, 2U}) {
+        ir::Builder builder;
+        builder.SetOwner(0);
+        builder.SetComponent(7);
+        const auto w = builder.Weight({.encoding = encoding,
+                                       .layout = fmt::Layout::kGgmlBlocks,
+                                       .shape = ir::ShapeOf({256, 128})},
+                                      kWeight);
+        const auto x =
+            builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256, rows, batches})));
+        const auto y = builder.MatMul(w, x);
+        builder.Output(y);
+        auto graph = std::move(builder).Finish();
+        ASSERT_TRUE(graph) << graph.error().detail;
+        for (const bool diagnostic : {false, true}) {
+          pl::Policy policy = diagnostic ? *parsed : pl::Policy{};
+          policy.active_stage = 0;
+          const auto plan = pl::Plan(graph->Clone(), registry, device, policy);
+          ASSERT_TRUE(plan) << plan.error().detail;
+          const bool expected =
+              diagnostic && rows <= 16 && encoding == fmt::Encoding::kQ8_0 && batches == 1;
+          const auto found =
+              std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
+          EXPECT_EQ(found != plan->applied.end(), expected);
+          EXPECT_EQ(std::ranges::any_of(
+                        plan->steps, [&](const auto& step) { return step.implementation == i16; }),
+                    expected);
+          if (expected) {
+            ASSERT_NE(found, plan->applied.end());
+            EXPECT_TRUE(found->numerical_candidate);
+            ASSERT_EQ(found->numerical_proofs.size(), 1U);
+            EXPECT_TRUE(found->numerical_proofs[0].candidate);
+            EXPECT_FALSE(plan->missing_numerical.empty());
+            const std::array weights{
+                co::StepWeight{.tensor = w, .ref = kWeight, .parts = {{"data", Role::kData}}}};
+            const kn::Addresses addresses{};
+            const auto lowered = kg::LowerStep(
+                {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights},
+                 addresses},
+                registry, {}, {.selected_source = source.get()});
+            ASSERT_TRUE(lowered) << lowered.error().detail;
+            ASSERT_EQ(lowered->selected.size(), 1U);
+            EXPECT_EQ(lowered->selected[0].call->launches(), 2U);
+            EXPECT_EQ(lowered->selected[0].call->scratch_bytes(), 72U * 8 * rows);
+            if (rows == 2) {
+              for (const auto limit : {1U, 2U}) {
+                auto limited = policy;
+                limited.vector_rows = limit;
+                const auto limited_plan = pl::Plan(graph->Clone(), registry, device, limited);
+                ASSERT_TRUE(limited_plan) << limited_plan.error().detail;
+                EXPECT_EQ(std::ranges::any_of(
+                              limited_plan->steps,
+                              [&](const auto& step) { return step.implementation == i16; }),
+                          limit == 2);
+              }
+            }
+          }
+          // A default arithmetic query must exclude the approximate recipe,
+          // even if unrelated global lossy expansion is allowed.
+          auto permissive = policy;
+          permissive.allow_lossy = true;
+          const pl::SelectionView view(registry, device, permissive, false, false);
+          const auto candidates = view.Candidates(*graph, graph->node(graph->producer(y)));
+          EXPECT_FALSE(std::ranges::contains(candidates, i16));
+        }
+      }
+    }
+  }
+}
+
+TEST(DecodeSelectedRows, I16NumericalProofRejectsWrongChangeRoleShapeAndStage) {
+  namespace ex = llmp::execution;
+  const auto source = de::DecodeResidentSelectedSource().value();
+  auto implementations = kg::Implementations();
+  const auto decoded = source->Implementations();
+  implementations.insert(implementations.end(), decoded.begin(), decoded.end());
+  const auto registry =
+      ex::Registry::Create(std::move(implementations), kg::MeasuredRanks()).value();
+  ir::Builder builder;
+  builder.SetOwner(0);
+  builder.SetComponent(kWeight.component);
+  const auto w = builder.Weight({.encoding = fmt::Encoding::kQ8_0,
+                                 .layout = fmt::Layout::kGgmlBlocks,
+                                 .shape = ir::ShapeOf({256, 128})},
+                                kWeight);
+  const auto x = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256, 2})));
+  const auto y = builder.MatMul(w, x);
+  builder.Output(y);
+  const auto graph = std::move(builder).Finish().value();
+  const auto source_hash = llmp::base::Sha256{}.Update("synthetic unit source").Finish();
+  const auto semantic = llmp::base::Sha256{}.Update("synthetic unit spec").Finish();
+  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  for (unsigned wrong = 0; wrong < 7; ++wrong) {
+    pl::NumericalQualification grant{
+        .change = pl::NumericalChange::kBlock32I16ProductInput,
+        .evidence = llmp::base::Sha256{}.Update("synthetic unit control").Finish(),
+        .source = source_hash,
+        .semantic = semantic,
+        .stage = 0,
+        .component = kWeight.component,
+        .anchor = ir::Primitive(ir::Op::kMatMul),
+        .arch = 121,
+        .min_rows = 2,
+        .max_rows = 2,
+        .max_k = 256,
+        .max_n = 128,
+        .exact_shape = true,
+        .weight_role = kWeight.role};
+    if (wrong == 0) grant.change = pl::NumericalChange::kQ8VectorReduction;
+    if (wrong == 1) ++grant.weight_role;
+    if (wrong == 2) grant.max_k *= 2;
+    if (wrong == 3) ++grant.stage;
+    if (wrong == 4) ++grant.component;
+    if (wrong == 5) grant.arch = 86;
+    const auto numerical =
+        pl::NumericalQualifications::Bind(std::array{grant}, source_hash, semantic);
+    ASSERT_TRUE(numerical) << numerical.error();
+    const pl::Policy policy{.numerical = *numerical, .active_stage = 0};
+    const pl::SelectionView view(registry, device, policy, false, false);
+    EXPECT_EQ(view.Qualification(pl::NumericalChange::kBlock32I16ProductInput, graph,
+                                 graph.node(graph.producer(y)))
+                  .has_value(),
+              wrong == 6);
+    const auto plan = pl::Plan(graph.Clone(), registry, device, policy);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const auto applied =
+        std::ranges::find(plan->applied, "block32_i16_product", &pl::Applied::pattern);
+    EXPECT_EQ(applied != plan->applied.end(), wrong == 6);
+    if (wrong == 6) {
+      ASSERT_NE(applied, plan->applied.end());
+      EXPECT_FALSE(applied->numerical_candidate);
+      ASSERT_EQ(applied->numerical_proofs.size(), 1U);
+      EXPECT_FALSE(applied->numerical_proofs[0].candidate);
+      ASSERT_EQ(plan->steps.size(), 1U);
+      EXPECT_EQ(registry.at(plan->steps[0].implementation).name,
+                "llmp.decode.vector_i16.q8_0.ggml_blocks");
+      for (const auto limit : {1U, 2U}) {
+        auto limited = policy;
+        limited.vector_rows = limit;
+        const auto limited_plan = pl::Plan(graph.Clone(), registry, device, limited);
+        ASSERT_TRUE(limited_plan) << limited_plan.error().detail;
+        EXPECT_EQ(std::ranges::any_of(
+                      limited_plan->applied,
+                      [](const auto& applied) { return applied.pattern == "block32_i16_product"; }),
+                  limit == 2);
+      }
+    }
+  }
+}
+
+TEST(DecodeSelectedRows, I16CandidateLeavesRoutedAndOrdinaryGluContractsUnchanged) {
+  namespace ex = llmp::execution;
+  const auto source = de::DecodeResidentSelectedSource().value();
+  auto implementations = kg::Implementations();
+  const auto decoded = source->Implementations();
+  implementations.insert(implementations.end(), decoded.begin(), decoded.end());
+  const auto registry =
+      ex::Registry::Create(std::move(implementations), kg::MeasuredRanks()).value();
+  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  for (const bool routed : {false, true}) {
+    ir::Builder builder;
+    builder.SetOwner(0);
+    builder.SetComponent(7);
+    const auto w =
+        builder.Weight({.encoding = fmt::Encoding::kQ8_0,
+                        .layout = fmt::Layout::kGgmlBlocks,
+                        .shape = routed ? ir::ShapeOf({256, 128, 4}) : ir::ShapeOf({256, 128})},
+                       {.stage = 0, .component = 7, .role = 0, .expert_array = routed});
+    const auto x = builder.Input(
+        ir::Dense(fmt::Encoding::kF32, routed ? ir::ShapeOf({256, 1, 2}) : ir::ShapeOf({256, 2})));
+    if (routed) {
+      const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({2, 2})));
+      builder.Output(builder.MatMulId(w, x, ids));
+    } else {
+      const std::array sources{w, w, x};
+      builder.Output(builder.Fused(ir::FusedKind::kMatMulGlu, sources,
+                                   ir::GluParams{.kind = ir::GluKind::kSwiGlu})[0]);
+    }
+    const auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const auto plain = pl::Plan(graph->Clone(), registry, device, {});
+    ASSERT_TRUE(plain) << plain.error().detail;
+    pl::Policy candidate;
+    candidate.numerical_candidates = {pl::NumericalChange::kBlock32I16ProductInput};
+    const auto diagnostic = pl::Plan(graph->Clone(), registry, device, candidate);
+    ASSERT_TRUE(diagnostic) << diagnostic.error().detail;
+    ASSERT_EQ(plain->steps.size(), diagnostic->steps.size());
+    for (std::size_t i = 0; i < plain->steps.size(); ++i)
+      EXPECT_EQ(plain->steps[i].implementation, diagnostic->steps[i].implementation);
+    EXPECT_FALSE(std::ranges::any_of(diagnostic->applied, [](const auto& applied) {
+      return applied.pattern == "block32_i16_product";
+    }));
+  }
+}
 }  // namespace
+
+TEST(DecodeSelectedRows, SharedI16RealRegistryPreservesEveryProductsQualification) {
+  namespace ex = llmp::execution;
+  const auto source = de::DecodeResidentSelectedSource().value();
+  auto implementations = kg::Implementations();
+  const auto decoded = source->Implementations();
+  implementations.insert(implementations.end(), decoded.begin(), decoded.end());
+  const auto registry =
+      ex::Registry::Create(std::move(implementations), kg::MeasuredRanks()).value();
+  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+  ir::Builder b;
+  b.SetOwner(0);
+  b.SetComponent(kWeight.component);
+  const auto raw = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({128, 4})));
+  const auto viewed = b.Reshape(raw, ir::ShapeOf({256, 2}));
+  auto norm_role = kWeight;
+  norm_role.role = 100;
+  const auto norm_weight = b.Weight(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256})), norm_role);
+  const auto normalized = b.RmsNorm(viewed, 1e-6F);
+  const auto x = b.Mul(normalized, norm_weight);
+  for (unsigned i = 0; i < 3; ++i) {
+    auto role = kWeight;
+    role.role = static_cast<std::uint16_t>(role.role + i);
+    const auto w = b.Weight({.encoding = fmt::Encoding::kQ8_0,
+                             .layout = fmt::Layout::kGgmlBlocks,
+                             .shape = ir::ShapeOf({256, 128})},
+                            role);
+    b.Output(b.MatMul(w, x));
+  }
+  b.Output(raw);  // Observable guard survives all three rewrite rounds.
+  const auto graph = std::move(b).Finish().value();
+  const auto source_hash = llmp::base::Sha256{}.Update("synthetic shared input source").Finish();
+  const auto semantic = llmp::base::Sha256{}.Update("synthetic shared input spec").Finish();
+  for (unsigned grants : {0U, 1U, 2U, 3U}) {
+    std::vector<pl::NumericalQualification> qualifications;
+    for (unsigned i = 0; i < grants; ++i)
+      qualifications.push_back(
+          {.change = pl::NumericalChange::kBlock32I16ProductInput,
+           .evidence = llmp::base::Sha256{}.Update("synthetic shared control").Finish(),
+           .source = source_hash,
+           .semantic = semantic,
+           .stage = 0,
+           .component = kWeight.component,
+           .anchor = ir::Primitive(ir::Op::kMatMul),
+           .arch = 121,
+           .min_rows = 2,
+           .max_rows = 2,
+           .max_k = 256,
+           .max_n = 128,
+           .exact_shape = true,
+           .weight_role = static_cast<std::uint16_t>(kWeight.role + i)});
+    const auto numerical = pl::NumericalQualifications::Bind(qualifications, source_hash, semantic);
+    ASSERT_TRUE(numerical) << numerical.error();
+    const pl::Policy policy{.numerical = *numerical, .active_stage = 0};
+    const auto plan = pl::Plan(graph.Clone(), registry, device, policy);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_NE(std::ranges::find(plan->applied, "rms_norm_mul", &pl::Applied::pattern),
+              plan->applied.end());
+    EXPECT_EQ(plan->graph.outputs().back(), plan->tensors.at(raw.v));
+    EXPECT_EQ(plan->graph.tensor(plan->graph.outputs().back()).shape().ne,
+              graph.tensor(raw).shape().ne);
+    const auto shared =
+        std::ranges::find(plan->applied, "shared_i16_inputs", &pl::Applied::pattern);
+    EXPECT_EQ(shared != plan->applied.end(), grants >= 2);
+    if (shared != plan->applied.end()) {
+      ASSERT_EQ(shared->numerical_proofs.size(), grants);
+      EXPECT_FALSE(shared->numerical_candidate);
+      for (const auto& proof : shared->numerical_proofs) {
+        EXPECT_FALSE(proof.candidate);
+        EXPECT_EQ(graph.node(proof.site).key, ir::Primitive(ir::Op::kMatMul));
+        EXPECT_EQ(proof.qualification.source, source_hash);
+        EXPECT_EQ(proof.qualification.semantic, semantic);
+        const auto weight = graph.node(proof.site).source(0);
+        const auto* original = std::get_if<ir::WeightRef>(&graph.tensor(weight).binding);
+        ASSERT_NE(original, nullptr);
+        EXPECT_EQ(proof.qualification.weight_role, original->role);
+        EXPECT_EQ(proof.qualification.component, original->component);
+      }
+      EXPECT_EQ(plan->steps.size(), 5U);
+      // The paid plan must have selected an explicit prepare and three dots.
+      unsigned prepares = 0, products = 0;
+      for (const auto& step : plan->steps) {
+        const auto& name = registry.at(step.implementation).name;
+        prepares += name == "llmp.decode.prepare_i16.q8_0.ggml_blocks";
+        products += name == "llmp.decode.prepared_i16_product.q8_0.ggml_blocks";
+      }
+      EXPECT_EQ(prepares, 1U);
+      EXPECT_EQ(products, grants);
+    }
+  }
+}

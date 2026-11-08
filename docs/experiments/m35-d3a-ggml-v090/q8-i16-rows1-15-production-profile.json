@@ -1,0 +1,591 @@
+{
+  "schema": "llmp-d3a-profile-observation/1",
+  "jobs": {
+    "capture": 606,
+    "export": 607,
+    "constant_fit_failure": 608,
+    "affine_extraction": 609
+  },
+  "status": "mechanical observation; no adoption or causal claim",
+  "runtime": {
+    "old": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+    "new": "00d7403a44069d797587cbb93b94e8493b2153409991d19207f80d6f43f180fa"
+  },
+  "workload": {
+    "old": {
+      "record": "/tmp/d3a-i16-rows1-15-profile-review/results/workload/primes/gemma26-profile-full-old.json",
+      "sha256": "808781bdbbd389228e8c7d89651a47dba76742c967053be7581f0fb0c490a59d",
+      "requests": 15,
+      "passes": 3,
+      "config": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "runtime_env": {},
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "primary_reply": "cd7bbfc11bf36b8b8b80cff3c27c69801c6b98d374204d4aac1a21d66b66ea38",
+      "capture": 0
+    },
+    "new": {
+      "record": "/tmp/d3a-i16-rows1-15-profile-review/results/workload/primes/gemma26-profile-full-new.json",
+      "sha256": "244a011455981f9cfccfbbb0be866a82f1418cdbf35aa52ae957e53186b9b040",
+      "requests": 15,
+      "passes": 3,
+      "config": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "runtime_env": {},
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "primary_reply": "cd7bbfc11bf36b8b8b80cff3c27c69801c6b98d374204d4aac1a21d66b66ea38",
+      "capture": 0
+    },
+    "primary_reply_equal": true
+  },
+  "prespecified_primary_zero_based_chunk_endpoint_indices": [
+    38,
+    83,
+    97,
+    106,
+    91,
+    44,
+    39,
+    40
+  ],
+  "window": "C1 measuredpass1; complementall119 otherintervals1..127; fullcapture retains warmup+C4+pass2",
+  "clock": {
+    "model": "postcapture all12anchor affine fit refining failedconstant608; fixed100us acceptance unchanged",
+    "fit": {
+      "old": {
+        "monotonic_origin_ns": 934476089357676,
+        "trace_origin_ns": 1794133147087804026,
+        "slope": 1.0000086696981654,
+        "intercept_relative_ns": -19454.692180633545,
+        "outside_bracket_residual_ns": [
+          0,
+          5767.880919517962,
+          8536.219523282174,
+          312.2583494921487,
+          2984.5908491245573,
+          0,
+          1763.275601499967,
+          0,
+          0.9546453707173441,
+          0,
+          552.0144154215151,
+          0
+        ],
+        "max_outside_bracket_residual_ns": 8536.219523282174,
+        "model": "least squares affine map over all12 midpoint anchors; integer-origin-subtracted fitting; validates against actual brackets, unchanged100us threshold"
+      },
+      "new": {
+        "monotonic_origin_ns": 934561013688233,
+        "trace_origin_ns": 1794133232012133217,
+        "slope": 1.0000079094891716,
+        "intercept_relative_ns": -21881.18040084839,
+        "outside_bracket_residual_ns": [
+          0,
+          5888.851078301457,
+          9120.162893837552,
+          818.6329535020418,
+          3569.9131293951086,
+          0,
+          2233.0311873670034,
+          0,
+          30.592319410523885,
+          0,
+          660.1809599569451,
+          552.4483301243454
+        ],
+        "max_outside_bracket_residual_ns": 9120.162893837552,
+        "model": "least squares affine map over all12 midpoint anchors; integer-origin-subtracted fitting; validates against actual brackets, unchanged100us threshold"
+      }
+    },
+    "conservative_precision_us": 100,
+    "max_observed_bracket_us": 70.416,
+    "max_observed_outside_bracket_residual_us": 9.121,
+    "restriction": "No sub100us causal interpretation; GPU event relative chronology internally exact."
+  },
+  "arms": {
+    "old": {
+      "aggregates": {
+        "primary8": {
+          "gpu": {
+            "count": 9478,
+            "sum_ns": 347462974,
+            "union_ns": 304885267,
+            "overlap_ns": 42577707,
+            "idle_ns": 26283603,
+            "span_ns": 331168870
+          },
+          "cuda_api": {
+            "count": 65741,
+            "sum_ns": 38200292,
+            "union_ns": 38200292,
+            "overlap_ns": 0,
+            "idle_ns": 292968578,
+            "span_ns": 331168870
+          }
+        },
+        "complement119": {
+          "gpu": {
+            "count": 133026,
+            "sum_ns": 2890195863,
+            "union_ns": 2288455970,
+            "overlap_ns": 601739893,
+            "idle_ns": 95871703,
+            "span_ns": 2384327673
+          },
+          "cuda_api": {
+            "count": 294899,
+            "sum_ns": 168560316,
+            "union_ns": 168560316,
+            "overlap_ns": 0,
+            "idle_ns": 2215767357,
+            "span_ns": 2384327673
+          }
+        }
+      },
+      "primary_dense_product": {
+        "count": 1648,
+        "sum_ns": 109732382,
+        "groups": [
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              2048,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 200,
+            "clipped_sum_ns": 15172768,
+            "full_event_sum_ns": 15172768
+          },
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              1024,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 400,
+            "clipped_sum_ns": 15609024,
+            "full_event_sum_ns": 15609024
+          },
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              1408,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 480,
+            "clipped_sum_ns": 27081726,
+            "full_event_sum_ns": 27081726
+          },
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              1056,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 480,
+            "clipped_sum_ns": 17915104,
+            "full_event_sum_ns": 17915104
+          },
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              4096,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 40,
+            "clipped_sum_ns": 5225760,
+            "full_event_sum_ns": 5225760
+          },
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              512,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 40,
+            "clipped_sum_ns": 939200,
+            "full_event_sum_ns": 939200
+          },
+          {
+            "name_and_launch_geometry": [
+              "void mul_mat_vec_q<(ggml_type)8, (int)8, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, bool)",
+              131072,
+              1,
+              1,
+              32,
+              2,
+              1,
+              72,
+              2048,
+              0,
+              0
+            ],
+            "count": 8,
+            "clipped_sum_ns": 27788800,
+            "full_event_sum_ns": 27788800
+          }
+        ]
+      }
+    },
+    "new": {
+      "aggregates": {
+        "primary8": {
+          "gpu": {
+            "count": 9423,
+            "sum_ns": 397081179,
+            "union_ns": 363382299,
+            "overlap_ns": 33698880,
+            "idle_ns": 26171782,
+            "span_ns": 389554081
+          },
+          "cuda_api": {
+            "count": 77647,
+            "sum_ns": 34037941,
+            "union_ns": 34037941,
+            "overlap_ns": 0,
+            "idle_ns": 355516140,
+            "span_ns": 389554081
+          }
+        },
+        "complement119": {
+          "gpu": {
+            "count": 133040,
+            "sum_ns": 2824819527,
+            "union_ns": 2296135399,
+            "overlap_ns": 528684128,
+            "idle_ns": 97513533,
+            "span_ns": 2393648932
+          },
+          "cuda_api": {
+            "count": 293016,
+            "sum_ns": 177632352,
+            "union_ns": 177632352,
+            "overlap_ns": 0,
+            "idle_ns": 2216016580,
+            "span_ns": 2393648932
+          }
+        }
+      },
+      "primary_dense_product": {
+        "count": 1648,
+        "sum_ns": 172346816,
+        "groups": [
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              4096,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 200,
+            "clipped_sum_ns": 21882144,
+            "full_event_sum_ns": 21882144
+          },
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              2048,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 400,
+            "clipped_sum_ns": 23922688,
+            "full_event_sum_ns": 23922688
+          },
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              2816,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 480,
+            "clipped_sum_ns": 42141408,
+            "full_event_sum_ns": 42141408
+          },
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              2112,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 480,
+            "clipped_sum_ns": 28396224,
+            "full_event_sum_ns": 28396224
+          },
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              8192,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 40,
+            "clipped_sum_ns": 7985472,
+            "full_event_sum_ns": 7985472
+          },
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              1024,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 40,
+            "clipped_sum_ns": 1485696,
+            "full_event_sum_ns": 1485696
+          },
+          {
+            "name_and_launch_geometry": [
+              "void llmp::kernels::decode::i16::<unnamed>::Dot<(int)8>(llmp::kernels::decode::i16::<unnamed>::DotArgs)",
+              262144,
+              1,
+              1,
+              128,
+              1,
+              1,
+              48,
+              3072,
+              0,
+              0
+            ],
+            "count": 8,
+            "clipped_sum_ns": 46533184,
+            "full_event_sum_ns": 46533184
+          }
+        ]
+      }
+    }
+  },
+  "provenance": {
+    "/tmp/d3a-i16-rows1-15-profile-review/recipe-authorized.json": {
+      "sha256": "99ed9dc1b869728020e0297aebfa287a41e3d8d22d414d00761835b8b2438a88",
+      "bytes": 11274
+    },
+    "/tmp/d3a-i16-rows1-15-profile-review/bridge-build-result.json": {
+      "sha256": "29e5b4b7c2e3805a28a909dbcd0bc875d1ceba94b83c9396411b5b7a843bb21d",
+      "bytes": 3215
+    },
+    "/tmp/d3a-i16-rows1-15-profile-review/root-affine-clock-fit.json": {
+      "sha256": "2b3946f3a2962720f59b31ea7584c8a3bb1c0eaf73afc18f66df6a5ebf655b3b",
+      "bytes": 1367
+    },
+    "/tmp/d3a-i16-rows1-15-profile-review/body-weight-shapes.json": {
+      "sha256": "dcc8c1cb02d071069ca1e961202c2a24fdaa6641fe25b38996b857e08b3a6844",
+      "bytes": 586790
+    },
+    "/tmp/d3a-i16-rows1-15-profile-review/review-manifest.json": {
+      "sha256": "26692e89d9962b4d353de5a02bd1c5d0a989bea86087f8eee07babb45ab33c43",
+      "bytes": 8099
+    },
+    "/tmp/d3a-i16-rows1-15-profile-review/extract-affine.py": {
+      "sha256": "98da57dbf731b5f4c677a9807d211173579b88b72d3c2431873997a2bd63ee16",
+      "bytes": 7332
+    }
+  },
+  "limits": [
+    "Nsight+NVTX perturb execution; this is not speed-gate evidence.",
+    "Kernel sums include PDL waits and overlap, never equated withwalltime.",
+    "CUDAAPI duration union is hostthread activity, not GPUbusytime.",
+    "RoleK/N join uses sameartifact603rows2/1 weights, not invented603rows8 execution."
+  ],
+  "launch_geometry_fields": [
+    "kernel",
+    "gridX",
+    "gridY",
+    "gridZ",
+    "blockX",
+    "blockY",
+    "blockZ",
+    "registersPerThread",
+    "staticSharedMemory",
+    "dynamicSharedMemory",
+    "localMemoryPerThread"
+  ],
+  "weight_dimensions": [
+    {
+      "k": 2112,
+      "n": 2816,
+      "kind": "ffn.moe",
+      "role": "down",
+      "count": 30
+    },
+    {
+      "k": 2816,
+      "n": 1024,
+      "kind": "attention.dense",
+      "role": "k",
+      "count": 5
+    },
+    {
+      "k": 2816,
+      "n": 2048,
+      "kind": "attention.dense",
+      "role": "k",
+      "count": 25
+    },
+    {
+      "k": 2816,
+      "n": 2048,
+      "kind": "attention.dense",
+      "role": "v",
+      "count": 25
+    },
+    {
+      "k": 2816,
+      "n": 2112,
+      "kind": "ffn.moe",
+      "role": "gate",
+      "count": 29
+    },
+    {
+      "k": 2816,
+      "n": 2112,
+      "kind": "ffn.moe",
+      "role": "up",
+      "count": 29
+    },
+    {
+      "k": 2816,
+      "n": 4096,
+      "kind": "attention.dense",
+      "role": "q",
+      "count": 25
+    },
+    {
+      "k": 2816,
+      "n": 8192,
+      "kind": "attention.dense",
+      "role": "q",
+      "count": 5
+    },
+    {
+      "k": 2816,
+      "n": 262144,
+      "kind": "head.linear",
+      "role": "weight",
+      "count": 1
+    },
+    {
+      "k": 4096,
+      "n": 2816,
+      "kind": "attention.dense",
+      "role": "output",
+      "count": 25
+    },
+    {
+      "k": 8192,
+      "n": 2816,
+      "kind": "attention.dense",
+      "role": "output",
+      "count": 5
+    }
+  ],
+  "root_review": {
+    "primary_client_span_delta_ms": 58.385211,
+    "primary_GPU_union_delta_ms": 58.497032,
+    "primary_idle_delta_ms": -0.111821,
+    "dense_product_duration_sum_delta_ms": 62.614434,
+    "interpretation": "The repeatable longer intervals contain eight-row dense Q8 products. Their summed durations increase while time without a traced kernel stays unchanged. This localizes the next scheduling experiment; PDL waits and overlap prevent equating a kernel sum with isolated compute cost."
+  },
+  "gpu_union_scope": "Union of traced kernel intervals; memcpy/memset activity is not included in this extraction. Idle means no traced kernel active, not proof of all GPU engines idle."
+}

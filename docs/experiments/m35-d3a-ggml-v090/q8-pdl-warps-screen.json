@@ -1,0 +1,1100 @@
+{
+  "status": "STOP: neither4 nor16warp variant meets preregistered criteria; no model trial or production adoption",
+  "jobs": {
+    "build": 470,
+    "SASS": 471,
+    "proof": 472,
+    "parser_setup_failure_before_GPU_or_samples": 473,
+    "host_parser_and_premeasurement_guards": 474,
+    "micro": 475
+  },
+  "provenance": {
+    "initial_sources": {
+      "PROTOCOL.md": "113c54ef7fd8261ab7cbe40d53a8dcd35a6098b6d0a486beace86cd01d5c988b",
+      "decode_q8_warps16.cu": "70a515f9492f4bc98567fb5b09cd06d4c343b0e59504bf249b858b4812d44e05",
+      "decode_q8_warps4.cu": "daffca49e07bf6abb1d68a6e4f4ac27d9179ba060950d5753a9578b011fb8b0d",
+      "decode_q8_warps8.cu": "893d167d88e8046eef00f7fd20e3f8dcde2151a5d4ea4949763eee5f2273fbd4",
+      "kernels.diff": "fb264c3d79d65d3974f3b94f45da99ffe73471b3976d9433cb54549269e389ea",
+      "micro.cc": "226771fa747822d818c976813826f0ec940c2a7da708636febcbe3871f34aa37",
+      "proof.cu": "65c6c98516405b12c68398b218b5d937ee1e06cc7028c407fc69024ff816f30a",
+      "warp_dispatch.h": "abdc73b1ebf9bdc3f82430781b38f595f6d5de880fa1ccaf59d4b36a5b54c8f7"
+    },
+    "built_objects_and_ELFs": {
+      "decode_q8_warps4.cu.o": "eeb3b21d36e8a36c996d5371d050157885745516408fc4b2bec69624d2480888",
+      "decode_q8_warps8.cu.o": "91d716bee86245a402290160ec6f4fab8be8f93be5806d73708ff4605a68ab27",
+      "decode_q8_warps16.cu.o": "ac0c0c5d8dcd3e5f73c79d61825529cdc812a51af76472b423d09fbaf6272545",
+      "proof.cu.o": "e617b3744d9f0efa60b4e90f981d5f7345fe2ed45e115dd6fe3ba327259b1f36",
+      "micro.cc.o": "22df043ad0226038242bbd856630bc84af061a652a193a158157bdf5dcb6a3e9",
+      "proof": "6071a5e9cc103dc266f68fd40d15791c292599e08b8b32a1160953bf7a345340",
+      "micro": "641b84dc436eeca3b9d228599ca4b16e9b28fb15d13ab9f74585b911b9596023"
+    },
+    "host_amendment": {
+      "source_sha256": "19e649341f509bc2aeb7540aaa3fd032933b60694bb39629440131a5df41856c",
+      "diff_sha256": "99ab32ed7bcce4f8f7ef1429970294cb57f9e57080b1e58a046e9d75d26c5ed5",
+      "manifest_sha256": "5cb4cfaf786b4cb0c509223b9f34fc2a47b84695250f9a9c3d1326ef73e147ff",
+      "commands": [
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+          "--target=aarch64-linux-gnu",
+          "-DGGML_LLMP",
+          "-DGGML_LLMP_MMQ_IQ1_S",
+          "-DGGML_LLMP_MMQ_IQ2_S",
+          "-DGGML_LLMP_MMQ_IQ2_XS",
+          "-DGGML_LLMP_MMQ_IQ2_XXS",
+          "-DGGML_LLMP_MMQ_IQ3_S",
+          "-DGGML_LLMP_MMQ_IQ3_XXS",
+          "-DGGML_LLMP_MMQ_IQ4_NL",
+          "-DGGML_LLMP_MMQ_IQ4_XS",
+          "-DGGML_LLMP_MMQ_MXFP4",
+          "-DGGML_LLMP_MMQ_NVFP4",
+          "-DGGML_LLMP_MMQ_Q2_0",
+          "-DGGML_LLMP_MMQ_Q2_K",
+          "-DGGML_LLMP_MMQ_Q3_K",
+          "-DGGML_LLMP_MMQ_Q4_0",
+          "-DGGML_LLMP_MMQ_Q4_1",
+          "-DGGML_LLMP_MMQ_Q4_K",
+          "-DGGML_LLMP_MMQ_Q5_0",
+          "-DGGML_LLMP_MMQ_Q5_1",
+          "-DGGML_LLMP_MMQ_Q5_K",
+          "-DGGML_LLMP_MMQ_Q6_K",
+          "-DGGML_LLMP_MMQ_Q8_0",
+          "-DGGML_SCHED_MAX_COPIES=4",
+          "-DLLMP_DS4_RAW_Q2_ONLY=1",
+          "-D_GLIBCXX_ASSERTIONS",
+          "-D_GNU_SOURCE",
+          "-D_XOPEN_SOURCE=600",
+          "-I/home/pmeenan/src/llmp-wt/d3a/src",
+          "-isystem",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/include",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src/ggml-cuda",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ds4-d33071284c915484/llmp/..",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ds4-d33071284c915484/llmp/../cuda/attention",
+          "-march=armv8-a",
+          "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-std=c++23",
+          "-fno-exceptions",
+          "-Wall",
+          "-Wextra",
+          "-Wpedantic",
+          "-Wshadow",
+          "-Wconversion",
+          "-Wsign-conversion",
+          "-Wnon-virtual-dtor",
+          "-Wold-style-cast",
+          "-Wimplicit-fallthrough",
+          "-Werror",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/micro.cc.o",
+          "-c",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/micro.cc"
+        ],
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+          "--target=aarch64-linux-gnu",
+          "-march=armv8-a",
+          "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-fuse-ld=bfd",
+          "-static-libstdc++",
+          "-static-libgcc",
+          "-Xlinker",
+          "--enable-new-dtags",
+          "-Xlinker",
+          "-rpath",
+          "-Xlinker",
+          "$ORIGIN/../cublas",
+          "-Xlinker",
+          "-rpath-link",
+          "-Xlinker",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/micro.cc.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/decode_q8_warps4.cu.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/decode_q8_warps8.cu.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/decode_q8_warps16.cu.o",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/micro",
+          "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs",
+          "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublas.so",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a",
+          "-lm",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs/libcuda.so",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a",
+          "-lcudadevrt",
+          "-lcudart_static",
+          "-lrt",
+          "-lpthread",
+          "-ldl"
+        ]
+      ],
+      "kernel_and_proof_objects_unchanged": {
+        "/home/pmeenan/scratch/m35-d3a/q8-warps/decode_q8_warps4.cu.o": "eeb3b21d36e8a36c996d5371d050157885745516408fc4b2bec69624d2480888",
+        "/home/pmeenan/scratch/m35-d3a/q8-warps/decode_q8_warps8.cu.o": "91d716bee86245a402290160ec6f4fab8be8f93be5806d73708ff4605a68ab27",
+        "/home/pmeenan/scratch/m35-d3a/q8-warps/decode_q8_warps16.cu.o": "ac0c0c5d8dcd3e5f73c79d61825529cdc812a51af76472b423d09fbaf6272545",
+        "/home/pmeenan/scratch/m35-d3a/q8-warps/proof.cu.o": "e617b3744d9f0efa60b4e90f981d5f7345fe2ed45e115dd6fe3ba327259b1f36",
+        "/home/pmeenan/scratch/m35-d3a/q8-warps/proof": "6071a5e9cc103dc266f68fd40d15791c292599e08b8b32a1160953bf7a345340"
+      },
+      "original_archives_unchanged": true,
+      "micro_ELF_sha256": "ccb4d6bb994a924a7484932fda6a6dfcac5684b138d2af76e6efbfc3c6627510"
+    },
+    "proof_result": {
+      "proof": {
+        "rc": 0,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/q8-warps/proof"
+        ],
+        "seconds": 1.9212391376495361,
+        "log_sha256": "bbf9e5b5aea544ec7e7887a70bacaabff8d2106a40977ee61dc4cdccd4e935e2"
+      },
+      "focused": {
+        "rc": 0,
+        "command": [
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_gpu_test",
+          "--gtest_filter=DecodeGpuTest.VectorAndMatrixProductsOfEveryDecoder:DecodeGpuTest.ProductsAreRowInvariant:DecodeGpuTest.MatricesOfOneWeightAndGroupedEdges:DecodeGpuTest.EveryTemplateCapturesAsOneKernel:DecodeGpuTest.Q8VectorPackedAlignmentAndSignedScaleBytes"
+        ],
+        "seconds": 3.306767463684082,
+        "log_sha256": "3272427a47f2926e2773fbc6e079fc6c92a4dd452dd38f55f7d2cf3ce23d8aee"
+      }
+    },
+    "micro_result": {
+      "rc": 0,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/q8-warps/micro",
+        "--case",
+        "dense_quantized",
+        "--reps",
+        "64",
+        "--batches",
+        "7",
+        "--rows",
+        "0"
+      ],
+      "seconds": 39.1860249042511,
+      "ELF_sha256": "ccb4d6bb994a924a7484932fda6a6dfcac5684b138d2af76e6efbfc3c6627510",
+      "log_sha256": "f98dc62939e350649c9aca042dc49cdacb3a3ed2d078fedc2d2f643e4fc3b2fc"
+    },
+    "static_audit_rc": 0,
+    "current8_exact_opcode_operand_identity": {
+      "16": true,
+      "8": true,
+      "4": true,
+      "2": true,
+      "1": true
+    }
+  },
+  "proof_counts": {
+    "positive_controls": 216,
+    "bit_equality_cases": 216,
+    "bit_replays": 648,
+    "unchanged_focused_tests": 5
+  },
+  "attributes": [
+    {
+      "kind": "device_limits",
+      "SMs": 48,
+      "max_threads_per_SM": 1536,
+      "registers_per_SM": 65536,
+      "max_blocks_per_SM": 24,
+      "warp_size": 32
+    },
+    {
+      "kind": "attributes",
+      "warps": 4,
+      "cols": 1,
+      "regs": 40,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 12,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 4,
+      "cols": 2,
+      "regs": 48,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 10,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 4,
+      "cols": 4,
+      "regs": 54,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 9,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 4,
+      "cols": 8,
+      "regs": 56,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 9,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 4,
+      "cols": 16,
+      "regs": 70,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 7,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 8,
+      "cols": 1,
+      "regs": 40,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 6,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 8,
+      "cols": 2,
+      "regs": 48,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 5,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 8,
+      "cols": 4,
+      "regs": 54,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 4,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 8,
+      "cols": 8,
+      "regs": 64,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 4,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 8,
+      "cols": 16,
+      "regs": 64,
+      "local_bytes": 8,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 4,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 16,
+      "cols": 1,
+      "regs": 40,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 3,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 16,
+      "cols": 2,
+      "regs": 47,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 2,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 16,
+      "cols": 4,
+      "regs": 58,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 2,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 16,
+      "cols": 8,
+      "regs": 64,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 2,
+      "binary": 121,
+      "ptx": 121
+    },
+    {
+      "kind": "attributes",
+      "warps": 16,
+      "cols": 16,
+      "regs": 64,
+      "local_bytes": 0,
+      "shared_bytes": 0,
+      "active_blocks_per_SM": 2,
+      "binary": 121,
+      "ptx": 121
+    }
+  ],
+  "micro": {
+    "cases": [
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 17.0280002,
+            "min_us": 16.9044994,
+            "max_us": 22.1554991
+          },
+          "8": {
+            "median_us": 17.2010008,
+            "min_us": 16.8660004,
+            "max_us": 17.7570004
+          },
+          "16": {
+            "median_us": 18.7855009,
+            "min_us": 17.2850005,
+            "max_us": 20.6815004
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 19.0699995,
+            "min_us": 19.0015007,
+            "max_us": 23.6959998
+          },
+          "8": {
+            "median_us": 19.4899999,
+            "min_us": 19.2549992,
+            "max_us": 21.4105006
+          },
+          "16": {
+            "median_us": 19.8414996,
+            "min_us": 19.6345001,
+            "max_us": 24.2589992
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 8.67250003,
+            "min_us": 8.58149957,
+            "max_us": 12.2130001
+          },
+          "8": {
+            "median_us": 9.05949995,
+            "min_us": 8.83399975,
+            "max_us": 12.3114996
+          },
+          "16": {
+            "median_us": 9.34050046,
+            "min_us": 9.23500024,
+            "max_us": 12.054
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 10.3085004,
+            "min_us": 10.245,
+            "max_us": 14.0904998
+          },
+          "8": {
+            "median_us": 11.4275003,
+            "min_us": 11.2965005,
+            "max_us": 13.1465001
+          },
+          "16": {
+            "median_us": 12.5139998,
+            "min_us": 12.4199996,
+            "max_us": 12.8950002
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 21.9889991,
+            "min_us": 21.7330009,
+            "max_us": 24.7440003
+          },
+          "8": {
+            "median_us": 22.388,
+            "min_us": 21.9595004,
+            "max_us": 27.7169999
+          },
+          "16": {
+            "median_us": 22.5460008,
+            "min_us": 22.2424995,
+            "max_us": 25.781
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 23.1864993,
+            "min_us": 23.054,
+            "max_us": 25.4024994
+          },
+          "8": {
+            "median_us": 23.9374992,
+            "min_us": 23.8249991,
+            "max_us": 27.9539991
+          },
+          "16": {
+            "median_us": 26.5260004,
+            "min_us": 25.9530004,
+            "max_us": 32.5970016
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 47.6674996,
+            "min_us": 47.6160012,
+            "max_us": 53.6134988
+          },
+          "8": {
+            "median_us": 48.1215008,
+            "min_us": 47.5689992,
+            "max_us": 53.4060001
+          },
+          "16": {
+            "median_us": 47.9765013,
+            "min_us": 47.7240011,
+            "max_us": 51.0294996
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 52.8809987,
+            "min_us": 49.8120002,
+            "max_us": 53.7780002
+          },
+          "8": {
+            "median_us": 51.4589995,
+            "min_us": 50.0054993,
+            "max_us": 54.4345006
+          },
+          "16": {
+            "median_us": 48.9140004,
+            "min_us": 48.8209985,
+            "max_us": 49.0544997
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 8,
+        "arms": {
+          "4": {
+            "median_us": 109.758496,
+            "min_us": 109.6325,
+            "max_us": 117.864497
+          },
+          "8": {
+            "median_us": 110.220999,
+            "min_us": 110.208496,
+            "max_us": 117.919996
+          },
+          "16": {
+            "median_us": 118.914001,
+            "min_us": 118.722998,
+            "max_us": 123.784497
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 16,
+        "arms": {
+          "4": {
+            "median_us": 232.004493,
+            "min_us": 231.812507,
+            "max_us": 232.066497
+          },
+          "8": {
+            "median_us": 214.034006,
+            "min_us": 213.906005,
+            "max_us": 220.878497
+          },
+          "16": {
+            "median_us": 231.298998,
+            "min_us": 231.264994,
+            "max_us": 237.079501
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 102.531001,
+            "min_us": 102.366,
+            "max_us": 105.958
+          },
+          "8": {
+            "median_us": 102.300003,
+            "min_us": 102.158502,
+            "max_us": 106.468998
+          },
+          "16": {
+            "median_us": 102.161497,
+            "min_us": 101.889998,
+            "max_us": 107.009999
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 103.734501,
+            "min_us": 103.712998,
+            "max_us": 103.908502
+          },
+          "8": {
+            "median_us": 103.556998,
+            "min_us": 103.325002,
+            "max_us": 103.712998
+          },
+          "16": {
+            "median_us": 108.984001,
+            "min_us": 104.485497,
+            "max_us": 110.762998
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 3440.61995,
+            "min_us": 3431.0534,
+            "max_us": 3443.6295
+          },
+          "8": {
+            "median_us": 3417.42039,
+            "min_us": 3414.4454,
+            "max_us": 3428.82848
+          },
+          "16": {
+            "median_us": 3400.09999,
+            "min_us": 3390.53607,
+            "max_us": 3408.98991
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 3423.71058,
+            "min_us": 3415.32397,
+            "max_us": 3425.82297
+          },
+          "8": {
+            "median_us": 3394.876,
+            "min_us": 3392.16161,
+            "max_us": 3428.25699
+          },
+          "16": {
+            "median_us": 3368.82901,
+            "min_us": 3364.96544,
+            "max_us": 3384.31001
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 48.2770018,
+            "min_us": 47.0014997,
+            "max_us": 51.7080016
+          },
+          "8": {
+            "median_us": 47.3599993,
+            "min_us": 47.1194983,
+            "max_us": 56.5154999
+          },
+          "16": {
+            "median_us": 47.3290011,
+            "min_us": 47.1234992,
+            "max_us": 48.8139987
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 48.018001,
+            "min_us": 47.6559997,
+            "max_us": 52.7240001
+          },
+          "8": {
+            "median_us": 48.3555011,
+            "min_us": 48.2739992,
+            "max_us": 52.3874983
+          },
+          "16": {
+            "median_us": 49.0414985,
+            "min_us": 48.8765016,
+            "max_us": 56.0010001
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 106.247999,
+            "min_us": 106.0315,
+            "max_us": 112.737998
+          },
+          "8": {
+            "median_us": 106.177002,
+            "min_us": 105.9535,
+            "max_us": 113.828503
+          },
+          "16": {
+            "median_us": 106.865004,
+            "min_us": 106.756501,
+            "max_us": 107.167497
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 106.714502,
+            "min_us": 106.546499,
+            "max_us": 109.093003
+          },
+          "8": {
+            "median_us": 106.725998,
+            "min_us": 106.593497,
+            "max_us": 114.168502
+          },
+          "16": {
+            "median_us": 105.872497,
+            "min_us": 105.728,
+            "max_us": 110.542998
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 5.24399988,
+            "min_us": 5.18549979,
+            "max_us": 9.09049995
+          },
+          "8": {
+            "median_us": 5.27499989,
+            "min_us": 5.24399988,
+            "max_us": 6.60349987
+          },
+          "16": {
+            "median_us": 5.89550007,
+            "min_us": 5.79749979,
+            "max_us": 10.2565
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 6.59100013,
+            "min_us": 6.54499978,
+            "max_us": 6.65300013
+          },
+          "8": {
+            "median_us": 7.32949981,
+            "min_us": 7.17899995,
+            "max_us": 7.38749979
+          },
+          "16": {
+            "median_us": 7.32799992,
+            "min_us": 7.29099987,
+            "max_us": 7.34099979
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 47.9434989,
+            "min_us": 47.7869995,
+            "max_us": 49.6224985
+          },
+          "8": {
+            "median_us": 48.4985001,
+            "min_us": 47.8140004,
+            "max_us": 54.3865003
+          },
+          "16": {
+            "median_us": 49.958501,
+            "min_us": 47.6379991,
+            "max_us": 52.3280017
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 48.8714986,
+            "min_us": 48.7165004,
+            "max_us": 52.9375002
+          },
+          "8": {
+            "median_us": 49.2105,
+            "min_us": 48.8495007,
+            "max_us": 56.2095009
+          },
+          "16": {
+            "median_us": 50.0545017,
+            "min_us": 50.0020012,
+            "max_us": 50.2464995
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 48.3384989,
+            "min_us": 48.0200015,
+            "max_us": 50.3425002
+          },
+          "8": {
+            "median_us": 48.1470004,
+            "min_us": 48.0615012,
+            "max_us": 51.5784994
+          },
+          "16": {
+            "median_us": 48.362501,
+            "min_us": 48.1934994,
+            "max_us": 54.3964989
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 51.9405007,
+            "min_us": 51.6499989,
+            "max_us": 55.6030013
+          },
+          "8": {
+            "median_us": 52.0825014,
+            "min_us": 51.8409982,
+            "max_us": 55.9885018
+          },
+          "16": {
+            "median_us": 49.6690013,
+            "min_us": 49.4589992,
+            "max_us": 50.3504984
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 1,
+        "arms": {
+          "4": {
+            "median_us": 2704.53548,
+            "min_us": 2697.644,
+            "max_us": 2718.42051
+          },
+          "8": {
+            "median_us": 2682.50751,
+            "min_us": 2679.92139,
+            "max_us": 2689.14795
+          },
+          "16": {
+            "median_us": 2666.23211,
+            "min_us": 2658.93841,
+            "max_us": 2675.94099
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 2,
+        "arms": {
+          "4": {
+            "median_us": 2671.26489,
+            "min_us": 2670.2199,
+            "max_us": 2672.62197
+          },
+          "8": {
+            "median_us": 2659.52849,
+            "min_us": 2656.36492,
+            "max_us": 2668.95199
+          },
+          "16": {
+            "median_us": 2614.62355,
+            "min_us": 2614.23206,
+            "max_us": 2623.11554
+          }
+        }
+      }
+    ],
+    "fp64_samples": 468,
+    "max_error_over_bound": 6.644845571881258e-05,
+    "decision": {
+      "4": {
+        "head_improvement_pct_by_rows": {
+          "1": -0.6788617539675856,
+          "2": -0.8493559116739435
+        },
+        "original_body_geomean_improvement_pct": 1.3760283687128894,
+        "worst_improvement_pct_all26": -8.396089638204508,
+        "passes_frozen_criteria": false
+      },
+      "16": {
+        "head_improvement_pct_by_rows": {
+          "1": 0.5068267296198803,
+          "2": 0.7672442233530807
+        },
+        "original_body_geomean_improvement_pct": -2.494323431940093,
+        "worst_improvement_pct_all26": -11.763036832973262,
+        "passes_frozen_criteria": false
+      }
+    }
+  },
+  "raw_location": "spark:~/scratch/m35-d3a/q8-warps/",
+  "limitations": [
+    "Synthetic seededGGMLQ8weights, no model inference; no broad throughput claim",
+    "cudaOccupancy API reports theoretical occupancy, not achieved occupancy",
+    "One7-batch fixed screen; no expansion or selection after observing results"
+  ],
+  "production_unchanged": true,
+  "static_specializations": {
+    "4": {
+      "16": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__6e1110b6_19_decode_q8_warps4_cu_d69b6af525Q8_0PdlVectorKernelWarps4ILi16ELi4EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 1040,
+        "instruction_sha256": "d4c4151a85c71c03a812d6246845562383fee25f0a032f041d13092c77a575d0"
+      },
+      "8": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__6e1110b6_19_decode_q8_warps4_cu_d69b6af525Q8_0PdlVectorKernelWarps4ILi8ELi4EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 584,
+        "instruction_sha256": "c24d6f85a3e32bc45bb09ac137f1d0adc7d994c21bd9276652b0fc5166c1b3a4"
+      },
+      "4": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__6e1110b6_19_decode_q8_warps4_cu_d69b6af525Q8_0PdlVectorKernelWarps4ILi4ELi4EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 352,
+        "instruction_sha256": "adfc3fded465d178dcdb563af0c38f25894a5da402fb439c73539fb6d267976e"
+      },
+      "2": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__6e1110b6_19_decode_q8_warps4_cu_d69b6af525Q8_0PdlVectorKernelWarps4ILi2ELi4EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 248,
+        "instruction_sha256": "c1854f2b89ab525d89001773947446cc041b04adceccbf1964082aa515a08ad7"
+      },
+      "1": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__6e1110b6_19_decode_q8_warps4_cu_d69b6af525Q8_0PdlVectorKernelWarps4ILi1ELi4EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 200,
+        "instruction_sha256": "f523c6a0ad9646b551bf97dd1cfa3e748b30ea88ec80990b71310eb240f3e608"
+      }
+    },
+    "8": {
+      "16": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__24c7af0e_19_decode_q8_warps8_cu_6d90c81425Q8_0PdlVectorKernelWarps8ILi16ELi8EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 1064,
+        "instruction_sha256": "2180b6fff4aeb677cb656446458b2b62782137868e3dc07b6c02b3a7d0f70324"
+      },
+      "8": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__24c7af0e_19_decode_q8_warps8_cu_6d90c81425Q8_0PdlVectorKernelWarps8ILi8ELi8EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 576,
+        "instruction_sha256": "bdeb9c80cceb21d28310fc8c7e0e4c4ab598b72f05f5e8361969d2085a38dd4c"
+      },
+      "4": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__24c7af0e_19_decode_q8_warps8_cu_6d90c81425Q8_0PdlVectorKernelWarps8ILi4ELi8EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 352,
+        "instruction_sha256": "bcdad73f53d392df35a89125ac1656e67cb8f81eb625cbb68bb144bb2a91d071"
+      },
+      "2": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__24c7af0e_19_decode_q8_warps8_cu_6d90c81425Q8_0PdlVectorKernelWarps8ILi2ELi8EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 248,
+        "instruction_sha256": "e585eb3e8e99f3f0fdd77b85d3647649bed06269168d1fee84765f2f099795e3"
+      },
+      "1": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__24c7af0e_19_decode_q8_warps8_cu_6d90c81425Q8_0PdlVectorKernelWarps8ILi1ELi8EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 200,
+        "instruction_sha256": "9c1b90d524b89b89274b42c5e256e7fbb93206a6906c9439a18b7c40c7fb6832"
+      }
+    },
+    "16": {
+      "16": {
+        "function": "_ZN4llmp7kernels6decode53_GLOBAL__N__e99636d3_20_decode_q8_warps16_cu_6be5233426Q8_0PdlVectorKernelWarps16ILi16ELi16EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 1024,
+        "instruction_sha256": "5603942e1622752db1f3d92fa11ce362b25de0cc71cf5818676c0aa70efdc78c"
+      },
+      "8": {
+        "function": "_ZN4llmp7kernels6decode53_GLOBAL__N__e99636d3_20_decode_q8_warps16_cu_6be5233426Q8_0PdlVectorKernelWarps16ILi8ELi16EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 576,
+        "instruction_sha256": "0c168373cefda70d2865cf5552691468784327a6625eefe028a9b4da5e824a08"
+      },
+      "4": {
+        "function": "_ZN4llmp7kernels6decode53_GLOBAL__N__e99636d3_20_decode_q8_warps16_cu_6be5233426Q8_0PdlVectorKernelWarps16ILi4ELi16EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 352,
+        "instruction_sha256": "d356098120ddbaa98133254308467ea924f2477a9f7bc70a0b1e768e3769c0bd"
+      },
+      "2": {
+        "function": "_ZN4llmp7kernels6decode53_GLOBAL__N__e99636d3_20_decode_q8_warps16_cu_6be5233426Q8_0PdlVectorKernelWarps16ILi2ELi16EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 248,
+        "instruction_sha256": "e63c59311dc990c46e6761913df26acef01ea747705af131137a624a55725a77"
+      },
+      "1": {
+        "function": "_ZN4llmp7kernels6decode53_GLOBAL__N__e99636d3_20_decode_q8_warps16_cu_6be5233426Q8_0PdlVectorKernelWarps16ILi1ELi16EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "instruction_count": 200,
+        "instruction_sha256": "17a0a2320f128aececaaa9dee88c2d36627add57d129d0f99a5f01db983f70bc"
+      }
+    }
+  },
+  "raw_static_receipt_sha256": "9008c1727156f8f38f5bd2729ad8923c17ac45c7f19ce559b8e8b177a8a6c3a8"
+}

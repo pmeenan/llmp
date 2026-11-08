@@ -333,6 +333,23 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
     auto target_weights = std::make_unique<en::PagedWeights>();
     if (auto x = target_weights->Open(*target); !x) return x;
     en::PagedWeights* tw = target_weights.get();
+    // Project the same admitted numerical facts as serving, using this test
+    // variant's actual spec and the backend's already-paid construction owner.
+    auto ordinary =
+        llmp::spec::DefaultPolicy(*mapping, values, {.context = layout->context, .slots = 2}, {});
+    if (!ordinary) return std::unexpected(ordinary.error());
+    pl::Policy policy;
+    if (!ordinary->empty()) {
+      auto parsed = pl::ParsePolicy(*ordinary);
+      if (!parsed) return std::unexpected(parsed.error());
+      policy = std::move(*parsed);
+    }
+    auto numerical = llmp::runtime::AdmittedNumerics(spec, *ts, ta->sources(), spec.Digest(),
+                                                     {.context = layout->context, .slots = 2}, 0,
+                                                     source->kernels->Backend());
+    if (!numerical) return std::unexpected(numerical.error());
+    policy.numerical = std::move(*numerical);
+    policy.active_stage = 0;
     auto stage0 = en::ComponentStepSource::Create({.spec = &spec,
                                                    .stage = 0,
                                                    .bindings = {.tensors = ts->tensors,
@@ -343,7 +360,7 @@ std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> sc
                                                    .mapping = mapping,
                                                    .values = values,
                                                    .slots = 2,
-                                                   .policy = std::nullopt,
+                                                   .policy = std::move(policy),
                                                    .backend = source->kernels->Backend()});
     if (!stage0) return std::unexpected(stage0.error());
     en::RunnerConfig config;

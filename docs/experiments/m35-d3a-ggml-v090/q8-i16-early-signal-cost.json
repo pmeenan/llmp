@@ -1,0 +1,413 @@
+{
+  "job": 565,
+  "scope": "one excludedprime plus oneABBA C1 only",
+  "status": "INCOMPLETE diagnostic; no extension/admission/joined/adoption",
+  "arms": {
+    "old": {
+      "C1.prefill_s": {
+        "mean": 2.2916410000179894,
+        "median": 2.2916410000179894
+      },
+      "C1.decode_tok_s": {
+        "mean": 51.813355764882964,
+        "median": 51.813355764882964
+      },
+      "C1.wall_tok_s": {
+        "mean": 26.973610197229302,
+        "median": 26.973610197229302
+      },
+      "peak_gib": {
+        "mean": 39.11761283874512,
+        "median": 39.11761283874512
+      }
+    },
+    "new": {
+      "C1.prefill_s": {
+        "mean": 2.3086542499950156,
+        "median": 2.3086542499950156
+      },
+      "C1.decode_tok_s": {
+        "mean": 51.65498796179813,
+        "median": 51.65498796179813
+      },
+      "C1.wall_tok_s": {
+        "mean": 26.83188477909156,
+        "median": 26.83188477909156
+      },
+      "peak_gib": {
+        "mean": 39.34943962097168,
+        "median": 39.34943962097168
+      }
+    }
+  },
+  "verdict": {
+    "gemma26": {
+      "verdict": "INCOMPLETE",
+      "metrics": {
+        "C1.decode_tok_s": {
+          "blocks": 1,
+          "mean": 0.003061186079741841,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INCOMPLETE",
+          "old_mean": 51.813355764882964,
+          "new_mean": 51.65498796179813,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "slowdown"
+        },
+        "C1.prefill_s": {
+          "blocks": 1,
+          "mean": 0.007396624181119491,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INCOMPLETE",
+          "old_mean": 2.2916410000179894,
+          "new_mean": 2.3086542499950156,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "slowdown"
+        },
+        "C1.wall_tok_s": {
+          "blocks": 1,
+          "mean": 0.005268077023401421,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INCOMPLETE",
+          "old_mean": 26.973610197229302,
+          "new_mean": 26.83188477909156,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "slowdown"
+        },
+        "peak_gib": {
+          "blocks": 1,
+          "mean": 0.2318267822265625,
+          "sd": null,
+          "half_width": null,
+          "upper": null,
+          "lower": null,
+          "verdict": "INFORMATIONAL",
+          "old_mean": 39.11761283874512,
+          "new_mean": 39.34943962097168,
+          "runs": {
+            "old": 2,
+            "new": 2
+          },
+          "unit": "GiB"
+        }
+      },
+      "invalid": [],
+      "ignored_blocks": [],
+      "runtimes": {
+        "old": [
+          "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+        ],
+        "new": [
+          "5691b2078a71befe3386a8212938f4cb56363ba2f7fce768f7879f063db567fa"
+        ]
+      },
+      "diagnostics": {
+        "old": [
+          "{\"LLMP_DIAGNOSTIC_NODE_CAP_BYTES\": \"120259084288\", \"LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES\": \"auto\"}"
+        ],
+        "new": [
+          "{\"LLMP_DIAGNOSTIC_NODE_CAP_BYTES\": \"120259084288\", \"LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES\": \"auto\", \"LLMP_DIAGNOSTIC_TARGET_POLICY\": \"max_decode_rows 16\\ncompact_expert_min_rows 1024\\ncandidate_numerics block32_i16_product_input\\nenable owner_solo_prompts\\ndisable owner_padded_reads\\n\"}"
+        ]
+      },
+      "problems": [],
+      "errors": []
+    }
+  },
+  "work_validity": [
+    {
+      "label": "old",
+      "position": 0,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "new",
+      "position": 1,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "new",
+      "position": 2,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "old",
+      "position": 3,
+      "error": null,
+      "problems": [],
+      "stop": {
+        "signal": "TERM",
+        "returncode": 0
+      },
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "passes": [
+        {
+          "warmup": true,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 6966,
+                "completion_tokens": 128,
+                "total_tokens": 7094,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7402,
+                "completion_tokens": 128,
+                "total_tokens": 7530,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "warmup": false,
+          "requests": [
+            {
+              "error": null,
+              "finish": "length",
+              "chunks": 128,
+              "usage": {
+                "prompt_tokens": 7445,
+                "completion_tokens": 128,
+                "total_tokens": 7573,
+                "prompt_tokens_details": {
+                  "cached_tokens": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "raw_sha256": {
+    "gemma26-b01-p0-old.json": "f4daad722746f4420384ced40998e9cf85fd583008c551fd0ccb386a9c786a23",
+    "gemma26-b01-p1-new.json": "c558583d785d874a0d9fe2a5562665dee95b1f86091f9f969dcc0b73c50a6c8f",
+    "gemma26-b01-p2-new.json": "39ca7a16829f22f388faa75de34c6537e9e2bbd1f066bf6e9041e242c03372ac",
+    "gemma26-b01-p3-old.json": "83c22f9cb032c8eb7c7e016fe78e961bfd89ded5882ac70aed06e7c40bc732bb"
+  },
+  "prereg_sha256": "dc9a054cf26ada98d29382aac2b662e3685a6dfb8cb7b17e9c2f023fcc1a2ba6",
+  "raw_job_log": "/home/pmeenan/.local/share/llmp/jobs/d3a-i16-early-gemma26-cost/log",
+  "decision": "Within1% point estimates justify production admission and broader final controls; one block is not a formal performance pass."
+}

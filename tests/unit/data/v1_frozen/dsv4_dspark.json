@@ -1,21 +1,21 @@
 {
  "digests": {
   "accepted.0": "1",
-  "accepted.1": "5",
+  "accepted.1": "4",
   "drafted.0": "18",
-  "drafted.1": "6",
-  "heads.0": "e9bb85176d0891bd46517ca7941ec1ea670f91e7b86fa9878a0c61e60c0fb824",
-  "heads.1": "771ef04651ba534590f0b2d085e7f54387cb76ecf1ac38b7f4894d108590641d",
-  "history.0": "b2fd63b0c70b27a35dafc43dfa4bab4374a7db9cd5d3a49d378cf45f5498af45",
-  "history.1": "4b0eee0ad3a0331985298588b173e272096335d899e01457cd60167274c8c9b0",
-  "logits.0": "efb02e36d333c85769ab18367fd4b14502cf4e742035eed140113caf0e565c47",
-  "logits.1": "f186b9b1d9a09f379d9c6fceb83950c336df229702721bcb6ea8c431895890d5",
-  "state.0": "e9ab048bca28a28529013036493cb07622926279797d472e1612b4e8c4a6d8b1:2567:36",
-  "state.1": "e9ab048bca28a28529013036493cb07622926279797d472e1612b4e8c4a6d8b1:2567:36",
-  "state.2": "7fd31c35b90809d469bb064492a3f38f5c92bf1b194c0adc1d089e7e41d3ef60:2575:36",
-  "tokens.0": "223,22,16,23,16,22,16,22",
-  "tokens.1": "16,22,16,22,16,22,16,22"
+  "drafted.1": "9",
+  "heads.0": "e65387b177bf2b8109eeddfca66fc8f96fb9496219b4659389d8cc7328041e69",
+  "heads.1": "bf93b7bb36605b2203d95323cf066358d8668545e8369bb979a3c22e5b279186",
+  "history.0": "20bf492401552f2c270d8c72db6bce432508f9ee5be4afd8d908ae43bcbbbb3f",
+  "history.1": "120f8f8093bcaaa5964aeceb2dc9e53fb5e0f7484b5cf8ed4b9f33f8c976be07",
+  "logits.0": "b64a544164c2220d797efa056404a943bada1a1456ab61e72b068f6b12236863",
+  "logits.1": "f5fff791a173be33c07c5a3a1a49a267f948edc5aef1f362eb82fd7b6b4260b3",
+  "state.0": "0fab3d30349734ec6da9068a9dea8de7721c9c21c818ac14be9b4011486616fe:2567:36",
+  "state.1": "0fab3d30349734ec6da9068a9dea8de7721c9c21c818ac14be9b4011486616fe:2567:36",
+  "state.2": "1513737a10f5bc8a788c3074363be4e8996dbea8c26db96a1cd8f68d3584b7dc:2575:36",
+  "tokens.0": "223,22,16,23,16,20,16,19",
+  "tokens.1": "16,21,16,20,16,19,16,20"
  },
  "family": "dsv4_dspark",
- "provenance": "Re-recorded 2026-11-06 on spark-b (GB10, spark-native build of the G6a tree on main 5203c8df; job g6a-repin2). The bits moved because MXFP4 weights MMQ products default to MXFP8 activations on the E2M1 x E4M3 block-scaled MMA (D-130 as amended, slice G6a): DeepSeek V4 blk.26 and blk.42 ffn_down_exps are MXFP4. Re-pin rule (G2c): scored passage 2.78305 against 2.78754 nats (g6a-dsv4q1) and FixedPrompt passes against llama.cpp q8 rows (g6a-fixed1)."
+ "provenance": "Spark 2026-11-08, final D3a qualified original-order block32 I16/PairDot plus consensus and qualified GLU preference; runtime7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33, target test ELFc2779bb851ea93325a27901cc020446bc8f5f9c16b2cdb6239853b11cbae1896. Replaces prior GGML v0.9.0 2026-11-07 frozen observations only; final independent FixedPrompt original bound2 passed worst1.499, all14 DSV4 truth/lifecycle controls passed; no independent reference or bound changes."
 }

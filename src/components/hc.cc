@@ -658,6 +658,12 @@ const ComponentDef& HcMix() {
                     .roles = kNumericalNormRoles,
                     .encodings = numerics::kFloatEncodings,
                     .when = kSigmoidNumerical},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kSigmoidRoles,
+                    .encodings = numerics::kI16WeightEncodings,
+                    .when = kSigmoidNumerical},
   };
   static const ComponentDef def{
       .kind = "hc.mix",

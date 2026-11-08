@@ -1,0 +1,1359 @@
+{
+  "format": "llmp-d3a-i16-production-quality-v1",
+  "date": "2026-11-08",
+  "status": "PASS quality and actual qualified plan controls; performance and final family regressions pending",
+  "host": "spark-b, NVIDIA GB10 sm_121, driver 580.178.04, CUDA 13.0",
+  "source_manifest_sha256": "3818e3994eb19a04a6fc5955af34df819fb0be9342afe38c7966f574160f6dde",
+  "runtime_sha256": "1df790af97e35eab7ec2c718afb6e5376c5ea8d85a5754bc6e45880bf4291348",
+  "numerical_evidence_sha256": "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5",
+  "policy": "Ordinary automatic startup and production numerical admission; no diagnostic candidate, policy or startup-cap overrides. Debug plans enabled only for quality observation. Timing is separate.",
+  "gpt": {
+    "job": 343,
+    "results": [
+      {
+        "case": "gpt-short-compare",
+        "comparison_sha256": "ca1f8808d4ec6d7d10887c8330b68c3d55c905788e1a3e59671659605868cf3b",
+        "format": "llmp-logit-compare/1",
+        "bounds": {
+          "expected_targets": 1023,
+          "near_tie": 0.5,
+          "max_hard_mismatches": 333,
+          "max_abs_ppl_delta_pct": 38.2475,
+          "max_mean_abs_nll_diff": 0.45
+        },
+        "bounds_sha256": "d101dcb8156f9b92ff4393c2d52e51edc395cd3d05ec262d3ddd9f6b26666379",
+        "driver_sha256": {
+          "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+        },
+        "candidate": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/native-short-final.jsonl",
+          "sha256": "171b9bacec43bffce5f501aa60c89a878434c05fa59ff323ef4023495c109e91",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llmpalooza",
+            "engine_pin": "llmp-runtime 1df790af97e35eab7ec2c718afb6e5376c5ea8d85a5754bc6e45880bf4291348",
+            "format": "llmp-logits/1",
+            "image": null,
+            "prompts_sha256": "a8fc1e1bab7e97f7dd86e142f8e08ac8c4dec3cb05d710b3f07a92e8a0ace216",
+            "settings": {
+              "base": "http://127.0.0.1:18927",
+              "model": "gptoss",
+              "prompt_logprobs": 20,
+              "route": "/v1/completions",
+              "server": null
+            },
+            "top_k": 20
+          }
+        },
+        "reference": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/reference-short.jsonl",
+          "sha256": "26bbd69c656960790fcd85f74394b966da33f5594d3343cecb6c13c26ca57bb5",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "llamacpp_logits.cc": "5248431ecf607d7d9cfa4a6e51c962dc3e8df696e3d78b98011c52619e0651d8",
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llama.cpp",
+            "engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+            "format": "llmp-logits/1",
+            "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+            "prompts_sha256": "a8fc1e1bab7e97f7dd86e142f8e08ac8c4dec3cb05d710b3f07a92e8a0ace216",
+            "settings": {
+              "flash_attn": "on",
+              "kv_unified": false,
+              "log_softmax": "float64",
+              "n_batch": 512,
+              "n_ctx": 1024,
+              "n_gpu_layers": -1,
+              "n_ubatch": 512,
+              "n_vocab": 201088,
+              "swa_full": false,
+              "type_k": "default",
+              "type_v": "default"
+            },
+            "top_k": 20
+          }
+        },
+        "result": {
+          "targets": 1023,
+          "candidate": {
+            "nll": 3.0367471263283883,
+            "ppl": 20.83735160109356
+          },
+          "reference": {
+            "nll": 2.964624303675371,
+            "ppl": 19.38741809133402
+          },
+          "ppl_delta_pct": 7.478734419038724,
+          "mean_abs_nll_diff": 0.3022433264888775,
+          "max_abs_nll_diff": 5.695783854916189,
+          "max_abs_nll_diff_at": [
+            0,
+            711
+          ],
+          "top1_agreement": 0.8709677419354839,
+          "greedy_mismatches": 132,
+          "near_tie_mismatches": 65,
+          "hard_mismatches": 67,
+          "topk_overlap": 0.8530303030303026
+        },
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 1023,
+            "limit": 1023,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 67,
+            "limit": 333,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 7.478734419038724,
+            "limit": 38.2475,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.3022433264888775,
+            "limit": 0.45,
+            "pass": true
+          }
+        ],
+        "pass": true
+      },
+      {
+        "case": "gpt-depth-compare",
+        "comparison_sha256": "7832d32cefb3d9a2a1687100659229d3925c095d19e55658ab3e0daf33ed08f6",
+        "format": "llmp-logit-compare/1",
+        "bounds": {
+          "expected_targets": 9215,
+          "near_tie": 0.5,
+          "max_hard_mismatches": 4203,
+          "max_abs_ppl_delta_pct": 49.2751,
+          "max_mean_abs_nll_diff": 0.563
+        },
+        "bounds_sha256": "39d88bcef2c49a97f9b6c058dc4b518c88cb9ce5db3f417233a02b34dc16a861",
+        "driver_sha256": {
+          "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+        },
+        "candidate": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/native-depth-final.jsonl",
+          "sha256": "fe8a16b4166acf30296f3e1e00f83b4fb0f9d0ec26b87d7e2478d99c5b516693",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llmpalooza",
+            "engine_pin": "llmp-runtime 1df790af97e35eab7ec2c718afb6e5376c5ea8d85a5754bc6e45880bf4291348",
+            "format": "llmp-logits/1",
+            "image": null,
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "base": "http://127.0.0.1:18927",
+              "model": "gptoss",
+              "prompt_logprobs": 20,
+              "route": "/v1/completions",
+              "server": null
+            },
+            "top_k": 20
+          }
+        },
+        "reference": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/reference-depth.jsonl",
+          "sha256": "9a8edd824329ca694aecebced6b9c756debc56086e990401380ae6325fd9bd48",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "llamacpp_logits.cc": "5248431ecf607d7d9cfa4a6e51c962dc3e8df696e3d78b98011c52619e0651d8",
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llama.cpp",
+            "engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+            "format": "llmp-logits/1",
+            "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "flash_attn": "on",
+              "kv_unified": false,
+              "log_softmax": "float64",
+              "n_batch": 512,
+              "n_ctx": 9216,
+              "n_gpu_layers": -1,
+              "n_ubatch": 512,
+              "n_vocab": 201088,
+              "swa_full": false,
+              "type_k": "default",
+              "type_v": "default"
+            },
+            "top_k": 20
+          }
+        },
+        "result": {
+          "targets": 9215,
+          "candidate": {
+            "nll": 4.394032111650792,
+            "ppl": 80.96622655822522
+          },
+          "reference": {
+            "nll": 4.153880789661824,
+            "ppl": 63.68065260398832
+          },
+          "ppl_delta_pct": 27.144153282678985,
+          "mean_abs_nll_diff": 0.5041206098629563,
+          "max_abs_nll_diff": 9.659122727898572,
+          "max_abs_nll_diff_at": [
+            0,
+            9148
+          ],
+          "top1_agreement": 0.7587628865979381,
+          "greedy_mismatches": 2223,
+          "near_tie_mismatches": 664,
+          "hard_mismatches": 1559,
+          "topk_overlap": 0.7973955507325027
+        },
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 9215,
+            "limit": 9215,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 1559,
+            "limit": 4203,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 27.144153282678985,
+            "limit": 49.2751,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.5041206098629563,
+            "limit": 0.563,
+            "pass": true
+          }
+        ],
+        "pass": true
+      },
+      {
+        "case": "gpt-own-depth",
+        "comparison_sha256": "76c10ae91e36bbb7cf7427737f777cac1f74e4b906202e78524bb8743a9f34b8",
+        "format": "llmp-logit-compare/1",
+        "bounds": {
+          "expected_targets": 9215,
+          "near_tie": 0.5,
+          "max_hard_mismatches": 1068,
+          "max_abs_ppl_delta_pct": 14.0841,
+          "max_mean_abs_nll_diff": 0.25
+        },
+        "bounds_sha256": "e4ff683bcc7ef7706b636b6e3c82b5300112de6c2da3064b4f2c65be47f2f784",
+        "driver_sha256": {
+          "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+        },
+        "candidate": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/native-depth-final.jsonl",
+          "sha256": "fe8a16b4166acf30296f3e1e00f83b4fb0f9d0ec26b87d7e2478d99c5b516693",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llmpalooza",
+            "engine_pin": "llmp-runtime 1df790af97e35eab7ec2c718afb6e5376c5ea8d85a5754bc6e45880bf4291348",
+            "format": "llmp-logits/1",
+            "image": null,
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "base": "http://127.0.0.1:18927",
+              "model": "gptoss",
+              "prompt_logprobs": 20,
+              "route": "/v1/completions",
+              "server": null
+            },
+            "top_k": 20
+          }
+        },
+        "reference": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/ref/depth-ggufw-fp32.jsonl",
+          "sha256": "7f2595abdb7055ac26f00f059cb0983b50567e524610e0722c199f9b209c689b",
+          "header": {
+            "checkpoint": "openai/gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+            "driver_sha256": {
+              "gpt_oss_forward.py": "4454f8e26f5e67b0d1603064a571663223b51a1a1ea287c0043a6950c22bbf39",
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "transformers-gpt-oss-forward-fp32",
+            "engine_pin": "transformers==5.22.1, torch==2.13.0a0+9186a08b2c.nv26.07",
+            "format": "llmp-logits/1",
+            "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "attention": "eager_attention_forward over query chunks",
+              "experts": "convert_moe_packed_tensors float32",
+              "float32_matmul_precision": "highest",
+              "gguf_weights": "/weights.gguf",
+              "log_softmax": "float64",
+              "modules": "GptOssDecoderLayer, GptOssRotaryEmbedding, GptOssRMSNorm",
+              "q_chunk": 1024,
+              "tf32": false,
+              "variant": "fp32"
+            },
+            "top_k": 20
+          }
+        },
+        "result": {
+          "targets": 9215,
+          "candidate": {
+            "nll": 4.394032111650792,
+            "ppl": 80.96622655822522
+          },
+          "reference": {
+            "nll": 4.349889739635119,
+            "ppl": 77.46992059261729
+          },
+          "ppl_delta_pct": 4.513114172394195,
+          "mean_abs_nll_diff": 0.21304116906146692,
+          "max_abs_nll_diff": 9.575113620838975,
+          "max_abs_nll_diff_at": [
+            0,
+            2559
+          ],
+          "top1_agreement": 0.8835594139989148,
+          "greedy_mismatches": 1073,
+          "near_tie_mismatches": 662,
+          "hard_mismatches": 411,
+          "topk_overlap": 0.9006511123168184
+        },
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 9215,
+            "limit": 9215,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 411,
+            "limit": 1068,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 4.513114172394195,
+            "limit": 14.0841,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.21304116906146692,
+            "limit": 0.25,
+            "pass": true
+          }
+        ],
+        "pass": true
+      },
+      {
+        "case": "gpt-row1-compare",
+        "comparison_sha256": "241ab7d4528029d82ee8236a6027c790e995bf298c3989e81004a59550af5789",
+        "format": "llmp-logit-compare/1",
+        "bounds": {
+          "expected_targets": 9215,
+          "near_tie": 0.5,
+          "max_hard_mismatches": 1068,
+          "max_abs_ppl_delta_pct": 14.0841,
+          "max_mean_abs_nll_diff": 0.25
+        },
+        "bounds_sha256": "e4ff683bcc7ef7706b636b6e3c82b5300112de6c2da3064b4f2c65be47f2f784",
+        "driver_sha256": {
+          "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+        },
+        "candidate": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/native-depth-production-row1.jsonl",
+          "sha256": "45ee296ec3b492751feafa75a7f18e24c2197b1bcd57c789f5315d55bea9a40b",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llmpalooza",
+            "engine_pin": "production default admission; actual runtime 1df790af97e35eab7ec2c718afb6e5376c5ea8d85a5754bc6e45880bf4291348",
+            "format": "llmp-logits/1",
+            "image": null,
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "base": "http://127.0.0.1:18927",
+              "model": "gptoss",
+              "prompt_logprobs": 20,
+              "route": "/v1/completions",
+              "server": null
+            },
+            "top_k": 20
+          }
+        },
+        "reference": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/ref/depth-ggufw-fp32.jsonl",
+          "sha256": "7f2595abdb7055ac26f00f059cb0983b50567e524610e0722c199f9b209c689b",
+          "header": {
+            "checkpoint": "openai/gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+            "driver_sha256": {
+              "gpt_oss_forward.py": "4454f8e26f5e67b0d1603064a571663223b51a1a1ea287c0043a6950c22bbf39",
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "transformers-gpt-oss-forward-fp32",
+            "engine_pin": "transformers==5.22.1, torch==2.13.0a0+9186a08b2c.nv26.07",
+            "format": "llmp-logits/1",
+            "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "attention": "eager_attention_forward over query chunks",
+              "experts": "convert_moe_packed_tensors float32",
+              "float32_matmul_precision": "highest",
+              "gguf_weights": "/weights.gguf",
+              "log_softmax": "float64",
+              "modules": "GptOssDecoderLayer, GptOssRotaryEmbedding, GptOssRMSNorm",
+              "q_chunk": 1024,
+              "tf32": false,
+              "variant": "fp32"
+            },
+            "top_k": 20
+          }
+        },
+        "result": {
+          "targets": 9215,
+          "candidate": {
+            "nll": 4.372081576342499,
+            "ppl": 79.20833841866812
+          },
+          "reference": {
+            "nll": 4.349889739635119,
+            "ppl": 77.46992059261729
+          },
+          "ppl_delta_pct": 2.24399071633552,
+          "mean_abs_nll_diff": 0.137285444620227,
+          "max_abs_nll_diff": 5.041743552884789,
+          "max_abs_nll_diff_at": [
+            0,
+            9040
+          ],
+          "top1_agreement": 0.9194791101465003,
+          "greedy_mismatches": 742,
+          "near_tie_mismatches": 543,
+          "hard_mismatches": 199,
+          "topk_overlap": 0.9295496473141087
+        },
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 9215,
+            "limit": 9215,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 199,
+            "limit": 1068,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 2.24399071633552,
+            "limit": 14.0841,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.137285444620227,
+            "limit": 0.25,
+            "pass": true
+          }
+        ],
+        "pass": true
+      },
+      {
+        "case": "gpt-row4-compare",
+        "comparison_sha256": "d83534210a2facf6cf59fc189feb03d799aa255e388c32ab0c4e23c74db091a6",
+        "format": "llmp-logit-compare/1",
+        "bounds": {
+          "expected_targets": 9215,
+          "near_tie": 0.5,
+          "max_hard_mismatches": 1068,
+          "max_abs_ppl_delta_pct": 14.0841,
+          "max_mean_abs_nll_diff": 0.25
+        },
+        "bounds_sha256": "e4ff683bcc7ef7706b636b6e3c82b5300112de6c2da3064b4f2c65be47f2f784",
+        "driver_sha256": {
+          "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+        },
+        "candidate": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/qg/native-depth-production-row4.jsonl",
+          "sha256": "3e171d91a19f7395bf35de24d1af97efc3bd57bd382c85bc790f84b04c571396",
+          "header": {
+            "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+            "driver_sha256": {
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "llmpalooza",
+            "engine_pin": "production default admission; actual runtime 1df790af97e35eab7ec2c718afb6e5376c5ea8d85a5754bc6e45880bf4291348",
+            "format": "llmp-logits/1",
+            "image": null,
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "base": "http://127.0.0.1:18927",
+              "model": "gptoss",
+              "prompt_logprobs": 20,
+              "route": "/v1/completions",
+              "server": null
+            },
+            "top_k": 20
+          }
+        },
+        "reference": {
+          "path": "/home/pmeenan/.local/share/llmp/m35-f4/ref/depth-ggufw-fp32.jsonl",
+          "sha256": "7f2595abdb7055ac26f00f059cb0983b50567e524610e0722c199f9b209c689b",
+          "header": {
+            "checkpoint": "openai/gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+            "driver_sha256": {
+              "gpt_oss_forward.py": "4454f8e26f5e67b0d1603064a571663223b51a1a1ea287c0043a6950c22bbf39",
+              "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+            },
+            "engine": "transformers-gpt-oss-forward-fp32",
+            "engine_pin": "transformers==5.22.1, torch==2.13.0a0+9186a08b2c.nv26.07",
+            "format": "llmp-logits/1",
+            "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+            "prompts_sha256": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760",
+            "settings": {
+              "attention": "eager_attention_forward over query chunks",
+              "experts": "convert_moe_packed_tensors float32",
+              "float32_matmul_precision": "highest",
+              "gguf_weights": "/weights.gguf",
+              "log_softmax": "float64",
+              "modules": "GptOssDecoderLayer, GptOssRotaryEmbedding, GptOssRMSNorm",
+              "q_chunk": 1024,
+              "tf32": false,
+              "variant": "fp32"
+            },
+            "top_k": 20
+          }
+        },
+        "result": {
+          "targets": 9215,
+          "candidate": {
+            "nll": 4.377797484631079,
+            "ppl": 79.66238241749328
+          },
+          "reference": {
+            "nll": 4.349889739635119,
+            "ppl": 77.46992059261729
+          },
+          "ppl_delta_pct": 2.830081414960084,
+          "mean_abs_nll_diff": 0.14297451840501366,
+          "max_abs_nll_diff": 5.088217373545575,
+          "max_abs_nll_diff_at": [
+            0,
+            6530
+          ],
+          "top1_agreement": 0.9145957677699403,
+          "greedy_mismatches": 787,
+          "near_tie_mismatches": 551,
+          "hard_mismatches": 236,
+          "topk_overlap": 0.9282094411285426
+        },
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 9215,
+            "limit": 9215,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 236,
+            "limit": 1068,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 2.830081414960084,
+            "limit": 14.0841,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.14297451840501366,
+            "limit": 0.25,
+            "pass": true
+          }
+        ],
+        "pass": true
+      }
+    ],
+    "truth": {
+      "/home/pmeenan/.local/share/llmp/m35-f4/ref/depth-ggufw-fp32.jsonl": "7f2595abdb7055ac26f00f059cb0983b50567e524610e0722c199f9b209c689b",
+      "/home/pmeenan/src/llmp-wt/d3a-integration/docs/experiments/m35-gpt-oss-120b/bounds-forward-ggufw-depth.json": "e4ff683bcc7ef7706b636b6e3c82b5300112de6c2da3064b4f2c65be47f2f784",
+      "/home/pmeenan/src/llmp-wt/d3a-integration/docs/experiments/m35-gpt-oss-120b/bounds-short.json": "d101dcb8156f9b92ff4393c2d52e51edc395cd3d05ec262d3ddd9f6b26666379",
+      "/home/pmeenan/src/llmp-wt/d3a-integration/docs/experiments/m35-gpt-oss-120b/bounds-depth.json": "39d88bcef2c49a97f9b6c058dc4b518c88cb9ce5db3f417233a02b34dc16a861",
+      "/home/pmeenan/.local/share/llmp/m35-f4/qg/reference-short.jsonl": "26bbd69c656960790fcd85f74394b966da33f5594d3343cecb6c13c26ca57bb5",
+      "/home/pmeenan/.local/share/llmp/m35-f4/qg/reference-depth.jsonl": "9a8edd824329ca694aecebced6b9c756debc56086e990401380ae6325fd9bd48",
+      "/home/pmeenan/.local/share/llmp/m35-f4/qg/prompts-short.json": "a8fc1e1bab7e97f7dd86e142f8e08ac8c4dec3cb05d710b3f07a92e8a0ace216",
+      "/home/pmeenan/.local/share/llmp/m35-f4/qg/prompts-depth.json": "1b465c07248fb208e50e4b52d47f35c1f492d05ceef88143e91bd294e8165760"
+    },
+    "execution": {
+      "runs": [
+        {
+          "name": "final",
+          "returncode": 0,
+          "seconds": 56.073279245058075
+        },
+        {
+          "name": "own-depth",
+          "returncode": 0,
+          "seconds": 0.2782695770729333
+        },
+        {
+          "name": "production-row1",
+          "returncode": 0,
+          "seconds": 196.56705911504105
+        },
+        {
+          "name": "production-row1-compare",
+          "returncode": 0,
+          "seconds": 0.2641991829732433
+        },
+        {
+          "name": "production-row4",
+          "returncode": 0,
+          "seconds": 619.8696895299945
+        },
+        {
+          "name": "production-row4-compare",
+          "returncode": 0,
+          "seconds": 0.26552817202173173
+        }
+      ],
+      "truth_unchanged": true
+    }
+  },
+  "qwen": {
+    "job": 344,
+    "artifact": "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8",
+    "oracle": "Same GGUF weights, llama.cpp b11254 8019dc563b1ecbae6b161a70c3a1359f1b206c1e, fused/unfused full F32 logits; original oracle and comparison unchanged.",
+    "rule": "All 192 teacher-forced argmax values agree or oracle margin < 2 * full-vocabulary maximum absolute difference; perplexity within 2% of unfused reference over 3557 targets.",
+    "truth": {
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/oracle": "009161495ba17ef8c36d14faccc6f01431329edccf1f907f42d144c59d8eded9",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/ppl.nll.f64": "4a13e5c506998e2e693d4abcecb5bc0d8fccbeacc0c0a80dd7a873da2d3b349c",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/generated.tokens": "e04cf790ee1871b1014b5f4850b2aff6e131deec8c312e903659013d9b1369a8",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/primes.logits.f32": "dd63c7ee1a799aa78adff082c008f9d5803fb40418541b46c89b49d94077e743",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/french.logits.f32": "ae330005b3f5c057e90fe08a12b616315a91483b62ed84ab6256eac553464d2c",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/summary.json": "94dce20c0b967bba91a6cdac300119f8f9bd4c45b626c0831db54eb9928c24da",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/fibonacci.logits.f32": "c1c62f106e7cf0f26dc9801bfabdd28ee3ae5e557a1fcc60cb61d8aa8d8f3640",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/haiku.logits.f32": "0e23f8c159004810c22fba08cc49416ad1b6490e5911c1ff8feae740f52a8322",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/capital.logits.f32": "af928f30ea3f14c9965bd0ed684cf0d33a86f68caec19d6500817ae6d95c369a",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/fused/sky.logits.f32": "916c860f9fcf0043cf2cabb3b0e91a06772051b2e165b9b4ac61ad9a77e30e76",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/ppl.nll.f64": "b9ce5e59193e1fa483f197bf6ff13ea8fb31e70afa8b6f331ce442dc1532cd29",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/generated.tokens": "e66f185ae838423c3c793b46e8c220c40eab69e661a1c96f5bd03509204a38fd",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/primes.logits.f32": "9eea3ca1982f418e44c594ddb3f04f84af92baf027dcbb734dda6bfe1c1f70bf",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/french.logits.f32": "786bf0ad03ff91b12fbfe3af0de04ba503fa44b109cde30924011a996f0d6a81",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/summary.json": "37352bc08a0ec354036a3f93666ccf2ef563fc99e93380e0fc4b1e3dd1d7c8eb",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/fibonacci.logits.f32": "b91837c910dfc531a80143af5bc2d127bbcfccda6ae34967cfbfef23c2ba2376",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/haiku.logits.f32": "a8ed2588e51b2a23ed90f71cf3227fa85f5a8fd8c24fb769015b066de58f350c",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/capital.logits.f32": "86e311bc76fa239dbcbd254f3ffff5cec67865a729548e9b83b052bba868c49e",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/output/unfused/sky.logits.f32": "d8292d05264d81808df19d65502e58b3a7825eab2a7b176b88d23fba7fcdf34b",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/qwen38-native/ppl.tsv": "299b9cb1ece54e68947b1ff1b5d8f2495825a347a6eb2dbc466d8edc61d12875",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/qwen38-native/prompts.tsv": "c7cb91c3a5126fa6bc1de9d010b9d0f134ec1d529704656e03e48ad96436105c",
+      "/home/pmeenan/scratch/m35-d3a/qwen-i16-original-oracle/qwen38-gguf/compare.py": "f6943e4794868dbe485fa055df9d90fffebebe3c3fb4f3fce8e73b3f2ae35e1a"
+    },
+    "execution": [
+      {
+        "chunk": "512",
+        "returncode": 0,
+        "seconds": 30.635547892889008,
+        "comparison_returncode": 0,
+        "truth_unchanged": true,
+        "closure_unchanged": true
+      },
+      {
+        "chunk": "4",
+        "returncode": 0,
+        "seconds": 218.58340335602406,
+        "comparison_returncode": 0,
+        "truth_unchanged": true,
+        "closure_unchanged": true
+      }
+    ],
+    "results": [
+      {
+        "chunk": 512,
+        "comparison_sha256": "fd02b09a8a584e1457f2301937ebc6e396ccb4be42b77cadae2efb45ce991721",
+        "argmax": {
+          "steps": 192,
+          "equal": 185
+        },
+        "near_ties": 7,
+        "all_exceptions_near_ties": true,
+        "ppl_reference": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.70923,
+          "ppl": 15.0177,
+          "seconds": 7.13689
+        },
+        "ppl_candidate": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.7070036242179834,
+          "ppl": 14.984309558795308
+        },
+        "ppl_relative_to_unfused": -0.00222340579480821,
+        "mean_abs_nll_difference": 0.1368554058694021,
+        "max_abs_nll_difference": 2.054589627002681,
+        "client_closure": {
+          "/home/pmeenan/scratch/m35-d3a/qwen-production-client-512/closure/tests/unit/qwen-full-logit-client": "8ff4d8e4441ff178d420532f27ee6116c12fc68837ef8dada4ea44c24b2a8dab",
+          "/home/pmeenan/scratch/m35-d3a/qwen-production-client-512/closure/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+          "/home/pmeenan/scratch/m35-d3a/qwen-production-client-512/closure/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b"
+        }
+      },
+      {
+        "chunk": 4,
+        "comparison_sha256": "ec0c7470b196195e2465626eb797d2d0fd2b42fd2bb1903a835a05923e13cb1c",
+        "argmax": {
+          "steps": 192,
+          "equal": 186
+        },
+        "near_ties": 6,
+        "all_exceptions_near_ties": true,
+        "ppl_reference": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.70923,
+          "ppl": 15.0177,
+          "seconds": 7.13689
+        },
+        "ppl_candidate": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.697331997844165,
+          "ppl": 14.84008548020336
+        },
+        "ppl_relative_to_unfused": -0.011827012112150308,
+        "mean_abs_nll_difference": 0.17885038130337563,
+        "max_abs_nll_difference": 2.9700212070825174,
+        "client_closure": {
+          "/home/pmeenan/scratch/m35-d3a/qwen-production-client-4/closure/tests/unit/qwen-full-logit-client": "3bed735a82a0fff431a027cb16e4d48e75f62e73adc2170f6a10c56cfdaf8000",
+          "/home/pmeenan/scratch/m35-d3a/qwen-production-client-4/closure/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+          "/home/pmeenan/scratch/m35-d3a/qwen-production-client-4/closure/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b"
+        }
+      }
+    ]
+  },
+  "actual_plans": [
+    {
+      "file": "gpt-quality/production-row1-plans-representative-rows1.jsonl",
+      "sha256": "f6143b607d505cb13ece12270c0d0b6386b5cce0bb091b18b232b198afe3e02a",
+      "header": {
+        "kind": "installed_plan",
+        "id": 1,
+        "stage": 0,
+        "phase": 4,
+        "rows": 1,
+        "segments": 1,
+        "host_bytes": 7315871
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "eb9e3f4a7b1471d64e8d1d6f562d0946f89cd6dd9797a66fb188fa0dc1cd5e4d",
+        "graph": "67340fa14e74a87e8504aeb0520d98a24c45a89adb4c5a1a0e9d15f1871373a6",
+        "policy": "42292c810303429f82894e406390d59f8059921ae7eab203df97fa85cb3bbcc7",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 1087,
+        "activation_bytes": 815872,
+        "missing_numerical_qualifications": 0
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 2968,
+        "graph_steps": 1087,
+        "routed_groups": 0,
+        "physical_roots": 1056,
+        "logical_activation_bytes": 815872,
+        "physical_activation_bytes": 815872,
+        "omitted_logical_bytes": 0,
+        "omitted_roots": 0,
+        "pool_bytes": 67584,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 1557,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 145,
+      "numerical_recipient_records": 253,
+      "recipient_rows": {
+        "1": 253
+      },
+      "sources": [
+        "9e7622111adfc0baaeb0e42c7e241c8b8b9a848c6f77133e1ad84b9b162471b9"
+      ],
+      "semantics": [
+        "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78"
+      ],
+      "missing_opportunities": []
+    },
+    {
+      "file": "gpt-quality/production-row4-plans-representative-rows4.jsonl",
+      "sha256": "be51d1f5fcbba6805f01742aebfd1e12425975e450144cfefbad4ce9055d1a45",
+      "header": {
+        "kind": "completed_plan",
+        "id": 0,
+        "sequence": 1,
+        "transient": true,
+        "stage": 0,
+        "phase": 4,
+        "rows": 4,
+        "path": 0
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "ba93b56362d8f16ba3563a35d371df510dbf072915fe022adf4aff51beefb92f",
+        "graph": "69223e351317d0eefedf7d6ef351cb82ef7cc4d25717d0245b0141172ea8b52d",
+        "policy": "42292c810303429f82894e406390d59f8059921ae7eab203df97fa85cb3bbcc7",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 1087,
+        "activation_bytes": 3263488,
+        "missing_numerical_qualifications": 0
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 2968,
+        "graph_steps": 1087,
+        "routed_groups": 0,
+        "physical_roots": 1056,
+        "logical_activation_bytes": 3263488,
+        "physical_activation_bytes": 3263488,
+        "omitted_logical_bytes": 0,
+        "omitted_roots": 0,
+        "pool_bytes": 202752,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 1557,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 145,
+      "numerical_recipient_records": 253,
+      "recipient_rows": {
+        "4": 253
+      },
+      "sources": [
+        "9e7622111adfc0baaeb0e42c7e241c8b8b9a848c6f77133e1ad84b9b162471b9"
+      ],
+      "semantics": [
+        "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78"
+      ],
+      "missing_opportunities": []
+    },
+    {
+      "file": "qwen-quality/plans-4-representative-rows1.jsonl",
+      "sha256": "234ae010dffd3c50c21ee63c55306137ecd7e7f8c5e4392c5716436d8cb790de",
+      "header": {
+        "kind": "installed_plan",
+        "id": 38,
+        "stage": 0,
+        "phase": 1,
+        "rows": 1,
+        "segments": 1,
+        "host_bytes": 14805803
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "a674e6e4e7928ebcb8cfb97b0c6ca65becefd635ad769ffc9708058dd9a12097",
+        "graph": "0730c736db7c42b752b3715be54f8ceaf0a5c7a11362a7d1473313163be8d76f",
+        "policy": "07ce343e548d71c8d969b78a5485bb6bf5fefd75bf8c334e150e18d6fb835ec9",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 2024,
+        "activation_bytes": 1006592,
+        "missing_numerical_qualifications": 2
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 4255,
+        "graph_steps": 2024,
+        "routed_groups": 0,
+        "physical_roots": 1957,
+        "logical_activation_bytes": 1006592,
+        "physical_activation_bytes": 1006592,
+        "omitted_logical_bytes": 12292,
+        "omitted_roots": 3,
+        "pool_bytes": 399360,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 2280,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 246,
+      "numerical_recipient_records": 250,
+      "recipient_rows": {
+        "1": 250
+      },
+      "sources": [
+        "0561144db4df87979ec2b0fcb3580f415391ee2cd11853606ede3e898f83f0e4"
+      ],
+      "semantics": [
+        "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb"
+      ],
+      "missing_opportunities": [
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "mul_mat"
+        },
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "fused.mul_mat_glu"
+        }
+      ]
+    },
+    {
+      "file": "qwen-quality/plans-4-representative-rows2.jsonl",
+      "sha256": "3ce1480816c13b36fed46206af40269e1bdacd04e673ecd4653e5a5cea209be6",
+      "header": {
+        "kind": "installed_plan",
+        "id": 321,
+        "stage": 0,
+        "phase": 0,
+        "rows": 2,
+        "segments": 1,
+        "host_bytes": 14823275
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "4eedb86e1775ac487e0dbbdbf2ed330c5199cd6c89cdb423a7d7756d63fecb1e",
+        "graph": "ac7c111ab0671d6f779891250eec9d872d4bc44d5393cacd1996f33cdf60b87f",
+        "policy": "07ce343e548d71c8d969b78a5485bb6bf5fefd75bf8c334e150e18d6fb835ec9",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 2027,
+        "activation_bytes": 1006592,
+        "missing_numerical_qualifications": 1
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 4256,
+        "graph_steps": 2027,
+        "routed_groups": 0,
+        "physical_roots": 1960,
+        "logical_activation_bytes": 1006592,
+        "physical_activation_bytes": 1006592,
+        "omitted_logical_bytes": 12296,
+        "omitted_roots": 3,
+        "pool_bytes": 798720,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 2281,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 248,
+      "numerical_recipient_records": 254,
+      "recipient_rows": {
+        "2": 252,
+        "1": 2
+      },
+      "sources": [
+        "0561144db4df87979ec2b0fcb3580f415391ee2cd11853606ede3e898f83f0e4"
+      ],
+      "semantics": [
+        "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb"
+      ],
+      "missing_opportunities": [
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "mul_mat"
+        }
+      ]
+    },
+    {
+      "file": "qwen-quality/plans-4-representative-rows3.jsonl",
+      "sha256": "be3ce0fcd50290092f8475434db9ec73a22c463dbae193d904ddec617774e652",
+      "header": {
+        "kind": "installed_plan",
+        "id": 222,
+        "stage": 0,
+        "phase": 0,
+        "rows": 3,
+        "segments": 1,
+        "host_bytes": 14823275
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "e2b544ed8bd00fedcda4eb4f0159ad6cfa62e74793283614783a82d33f705968",
+        "graph": "a462948772685bf9d23f83057d13e849a40fef488cf16bd9da34ef295a16f660",
+        "policy": "07ce343e548d71c8d969b78a5485bb6bf5fefd75bf8c334e150e18d6fb835ec9",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 2027,
+        "activation_bytes": 1172736,
+        "missing_numerical_qualifications": 1
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 4256,
+        "graph_steps": 2027,
+        "routed_groups": 0,
+        "physical_roots": 1960,
+        "logical_activation_bytes": 1172736,
+        "physical_activation_bytes": 1160448,
+        "omitted_logical_bytes": 12300,
+        "omitted_roots": 3,
+        "pool_bytes": 3194880,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 2281,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 248,
+      "numerical_recipient_records": 254,
+      "recipient_rows": {
+        "3": 252,
+        "1": 2
+      },
+      "sources": [
+        "0561144db4df87979ec2b0fcb3580f415391ee2cd11853606ede3e898f83f0e4"
+      ],
+      "semantics": [
+        "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb"
+      ],
+      "missing_opportunities": [
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "mul_mat"
+        }
+      ]
+    },
+    {
+      "file": "qwen-quality/plans-4-representative-rows4.jsonl",
+      "sha256": "3166bd9f8ada1b5b7f57cf4481447724c30561ca13c9ee30edf4ce41b975bd07",
+      "header": {
+        "kind": "installed_plan",
+        "id": 1,
+        "stage": 0,
+        "phase": 0,
+        "rows": 4,
+        "segments": 1,
+        "host_bytes": 14739018
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "a7addcba430dadf140c710bfff331ca229359ab4062947bf36d5b2621ea9ef8c",
+        "graph": "4960dee30d4b3b1f2c043180e1fc1bf047ed295bf69c15fc4b1075bac13edc94",
+        "policy": "07ce343e548d71c8d969b78a5485bb6bf5fefd75bf8c334e150e18d6fb835ec9",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 2083,
+        "activation_bytes": 1422336,
+        "missing_numerical_qualifications": 1
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 4277,
+        "graph_steps": 2083,
+        "routed_groups": 0,
+        "physical_roots": 2015,
+        "logical_activation_bytes": 1422336,
+        "physical_activation_bytes": 1410048,
+        "omitted_logical_bytes": 12304,
+        "omitted_roots": 3,
+        "pool_bytes": 3194880,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 2332,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 243,
+      "numerical_recipient_records": 249,
+      "recipient_rows": {
+        "4": 249
+      },
+      "sources": [
+        "0561144db4df87979ec2b0fcb3580f415391ee2cd11853606ede3e898f83f0e4"
+      ],
+      "semantics": [
+        "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb"
+      ],
+      "missing_opportunities": [
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "mul_mat"
+        }
+      ]
+    },
+    {
+      "file": "qwen-quality/plans-512-representative-rows1.jsonl",
+      "sha256": "496d0c756bd7dec9a81941bbcb3f838117d4c8af8bf41ba6e375188cba206efd",
+      "header": {
+        "kind": "installed_plan",
+        "id": 5,
+        "stage": 0,
+        "phase": 1,
+        "rows": 1,
+        "segments": 1,
+        "host_bytes": 14805803
+      },
+      "plan": {
+        "kind": "plan",
+        "version": 1,
+        "primitive": "a674e6e4e7928ebcb8cfb97b0c6ca65becefd635ad769ffc9708058dd9a12097",
+        "graph": "0730c736db7c42b752b3715be54f8ceaf0a5c7a11362a7d1473313163be8d76f",
+        "policy": "07ce343e548d71c8d969b78a5485bb6bf5fefd75bf8c334e150e18d6fb835ec9",
+        "registry": "fb774f5de521e548be1d8ad770ede5eb7bdac8564b89a28d33acc7dbecd844f0",
+        "steps": 2024,
+        "activation_bytes": 1006592,
+        "missing_numerical_qualifications": 2
+      },
+      "physical_plan": {
+        "kind": "physical_plan",
+        "operand_schema": 1,
+        "descriptor_count": 4255,
+        "graph_steps": 2024,
+        "routed_groups": 0,
+        "physical_roots": 1957,
+        "logical_activation_bytes": 1006592,
+        "physical_activation_bytes": 1006592,
+        "omitted_logical_bytes": 12292,
+        "omitted_roots": 3,
+        "pool_bytes": 399360,
+        "lanes": 0,
+        "lane_scratch_bytes": 0,
+        "launches": 2280,
+        "routed_pinned_bytes": 0
+      },
+      "selected_i16_products": 246,
+      "numerical_recipient_records": 250,
+      "recipient_rows": {
+        "1": 250
+      },
+      "sources": [
+        "0561144db4df87979ec2b0fcb3580f415391ee2cd11853606ede3e898f83f0e4"
+      ],
+      "semantics": [
+        "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb"
+      ],
+      "missing_opportunities": [
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "mul_mat"
+        },
+        {
+          "kind": "missing_numerical_qualification",
+          "change": "q8_vector_reduction",
+          "device_arch": 121,
+          "reason": "no matching numerical evidence",
+          "component": 20,
+          "anchor": "fused.mul_mat_glu"
+        }
+      ]
+    }
+  ],
+  "limitations": [
+    "Representative complete plans cover the recorded shapes, not every possible model shape. Repeated numerical recipient records include shared-preparation proofs and are not a unique-product count.",
+    "GPT row4 is eager transient scoring: completed_plan precedes its typed plan inventory; it is not an installed cached plan.",
+    "Qwen reports 1 or 2 missing q8_vector_reduction opportunities in component20. The corresponding ordinary fallbacks are selected; all selected block32_i16 products have measured evidence. No diagnostic UNQUALIFIED I16 candidate is selected.",
+    "Successful Qwen process completion requires successful Server::TearDown followed by release of the paid observations while the catalog remains alive. This harness prints no final allocation-failure or catalog-byte counter; no zero-byte/counter claim is inferred.",
+    "Inference durations are job provenance only, not matched speed measurements."
+  ],
+  "lifecycle": [
+    {
+      "file": "gpt-quality/production-row1-plans-lifecycle.log",
+      "sha256": "8c2e332aeecb597ca2b16047d53092dcd9870249cc774ea56d0e5c841d6d72a7",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 1486792213,
+        "shared_activation_bytes": 2097152,
+        "shared_scratch_bytes": 2097152,
+        "largest_active_footprint_bytes": 63518539776,
+        "host_input_bytes": 10140672,
+        "plan_floor_bytes": 7317175,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 124895182848,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 415236096,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "final_runner": {
+        "plans": 36,
+        "graphs": 36,
+        "plan_host_bytes": 263371356,
+        "graph_bytes": 918355968,
+        "reclaimed_plans": 0,
+        "reclaimed_graphs": 0,
+        "runs": {
+          "eager": 36,
+          "captured": 36,
+          "replayed": 9144,
+          "refused": 0
+        },
+        "coverage": {
+          "tensors": 30474,
+          "violations": 0
+        },
+        "lookahead": {
+          "attempted": 0,
+          "built": 0,
+          "cached": 0,
+          "refused": 0,
+          "captured_ahead": 0,
+          "captured_first": 0,
+          "dropped_ahead": 0,
+          "prepared": 0
+        },
+        "activations": 2097152,
+        "pool": 2097152,
+        "host_inputs": 2097152,
+        "plan_floor": 7317175
+      },
+      "positive_completed_invocations": 9216,
+      "completed_markers_sha256": "796783c73a0adae004f922e8ce65c4e84c18743048f45df55a2fe04ab635b282"
+    },
+    {
+      "file": "gpt-quality/production-row4-plans-lifecycle.log",
+      "sha256": "c3c2c79a5603b55a9158e3467e0db26148ffd6892b51732dbac225ea6128d766",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 1486792213,
+        "shared_activation_bytes": 2097152,
+        "shared_scratch_bytes": 2097152,
+        "largest_active_footprint_bytes": 63518539776,
+        "host_input_bytes": 10140672,
+        "plan_floor_bytes": 7317175,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 124883505152,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 415236096,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "final_runner": {
+        "plans": 0,
+        "graphs": 0,
+        "plan_host_bytes": 0,
+        "graph_bytes": 0,
+        "reclaimed_plans": 0,
+        "reclaimed_graphs": 0,
+        "runs": {
+          "eager": 2304,
+          "captured": 0,
+          "replayed": 0,
+          "refused": 0
+        },
+        "coverage": {
+          "tensors": 1942720,
+          "violations": 0
+        },
+        "lookahead": {
+          "attempted": 0,
+          "built": 0,
+          "cached": 0,
+          "refused": 0,
+          "captured_ahead": 0,
+          "captured_first": 0,
+          "dropped_ahead": 0,
+          "prepared": 0
+        },
+        "activations": 2097152,
+        "pool": 2097152,
+        "host_inputs": 2097152,
+        "plan_floor": 7317175
+      },
+      "positive_completed_invocations": 2304,
+      "completed_markers_sha256": "b270b011cf7fda5471c12ffef1cca9e921c7ed4c7a08d694cb45d1bde0181546"
+    },
+    {
+      "file": "qwen-quality/plans-4-lifecycle.log",
+      "sha256": "59733cdfcd85211d8f695249613afe8480bb1f1f1c68b86792c60082f7ff6a18",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 1898455309,
+        "shared_activation_bytes": 2097152,
+        "shared_scratch_bytes": 4194304,
+        "largest_active_footprint_bytes": 53399781376,
+        "host_input_bytes": 12029952,
+        "plan_floor_bytes": 15329927,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 124886065152,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 379584512,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "positive_completed_invocations": 1174,
+      "completed_markers_sha256": "309ac47f4f66a690b5e111183b224db29dc7c1a6ff446f0ca8de5b47e78cb758"
+    },
+    {
+      "file": "qwen-quality/plans-512-lifecycle.log",
+      "sha256": "ba2e0ddffb689dbe3717c72ff0919e51f88de0031255e9326621981379adc83c",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 2203022477,
+        "shared_activation_bytes": 159383552,
+        "shared_scratch_bytes": 18874368,
+        "largest_active_footprint_bytes": 53399781376,
+        "host_input_bytes": 12029952,
+        "plan_floor_bytes": 15148519,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 124598894592,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 379584512,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "positive_completed_invocations": 199,
+      "completed_markers_sha256": "984cf1b697d5e2ec07c936de6814a743627a2a0ac2ff6e49f636a66820c1225a"
+    }
+  ]
+}

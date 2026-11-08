@@ -1,0 +1,212 @@
+{
+  "format": "llmp-d3a-i16-rows1-15-production-speed-v1",
+  "date": "2026-11-08",
+  "host": "spark",
+  "job": 604,
+  "scope": "one oldexcludedprime + exactlyONE ABBA block, C1/C4; originalmin9/max12 unchanged",
+  "verdict": "INCOMPLETE",
+  "decision": "Do not extend this screen. Exact-row admission did not remove the observed ordinary-serving slowdown; investigate actual long intervals and GPU/API timeline.",
+  "prereg_sha256": "4def27fe3226ecfa35fd9ef31518cbcef4295f72fecf403d179dfac5a252f97e",
+  "runtimes": {
+    "old": [
+      "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+    ],
+    "new": [
+      "00d7403a44069d797587cbb93b94e8493b2153409991d19207f80d6f43f180fa"
+    ]
+  },
+  "diagnostics": {
+    "old": [
+      "{}"
+    ],
+    "new": [
+      "{}"
+    ]
+  },
+  "metrics": {
+    "C1.decode_tok_s": {
+      "blocks": 1,
+      "mean": 0.03701287602827058,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INCOMPLETE",
+      "old_mean": 50.166414968000346,
+      "new_mean": 48.343554423698514,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "slowdown",
+      "percent_time_change": 3.7706382288850593
+    },
+    "C1.prefill_s": {
+      "blocks": 1,
+      "mean": -0.0016491177610609676,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INCOMPLETE",
+      "old_mean": 2.1077114999934565,
+      "new_mean": 2.104238500003703,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "slowdown",
+      "percent_time_change": -0.16477587135451666
+    },
+    "C1.wall_tok_s": {
+      "blocks": 1,
+      "mean": 0.019274794354972022,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INCOMPLETE",
+      "old_mean": 27.57217708987362,
+      "new_mean": 27.04581807332115,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "slowdown",
+      "percent_time_change": 1.9461752464854598
+    },
+    "C4.decode_tok_s": {
+      "blocks": 1,
+      "mean": 0.021777428063702007,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INCOMPLETE",
+      "old_mean": 76.03130964632058,
+      "new_mean": 74.3934422696374,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "slowdown",
+      "percent_time_change": 2.201628701017433
+    },
+    "C4.prefill_s": {
+      "blocks": 1,
+      "mean": -0.0011546784210855466,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INCOMPLETE",
+      "old_mean": 7.33704192948062,
+      "new_mean": 7.328574894781923,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "slowdown",
+      "percent_time_change": -0.115401203646881
+    },
+    "C4.wall_tok_s": {
+      "blocks": 1,
+      "mean": 0.00759514112297772,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INCOMPLETE",
+      "old_mean": 35.95153071485195,
+      "new_mean": 35.67950809822715,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "slowdown",
+      "percent_time_change": 0.762405736861349
+    },
+    "peak_gib": {
+      "blocks": 1,
+      "mean": 0.08035850524902344,
+      "sd": null,
+      "half_width": null,
+      "upper": null,
+      "lower": null,
+      "verdict": "INFORMATIONAL",
+      "old_mean": 40.01835060119629,
+      "new_mean": 40.09870910644531,
+      "runs": {
+        "old": 2,
+        "new": 2
+      },
+      "unit": "GiB"
+    }
+  },
+  "invalid": [],
+  "errors": [],
+  "problems": [],
+  "run_hashes": [
+    {
+      "file": "gemma26-b01-p0-old.json",
+      "sha256": "22c928f31c0d5a1a9408e02463d685dd15a1f67d59d4bc3e79e879b4f8987b20"
+    },
+    {
+      "file": "gemma26-b01-p1-new.json",
+      "sha256": "01027c270f48454451162f9f04b715a33c4ce7a6fef278caa02de8c0f72f5230"
+    },
+    {
+      "file": "gemma26-b01-p2-new.json",
+      "sha256": "37bd51048e16dc44cdfcb5866e35aec248da45160369bc05dcf416d2cb43e824"
+    },
+    {
+      "file": "gemma26-b01-p3-old.json",
+      "sha256": "d4fdfdb867c4346fa25891965219337c7ae7b468448e05f1596eeab62142eee1"
+    }
+  ],
+  "workload": {
+    "context": 8192,
+    "chunk": 1024,
+    "max_slots": 4,
+    "cells": [
+      1,
+      4
+    ],
+    "completion_tokens_per_request": 128,
+    "prompt_chars": 26000,
+    "measured_passes": 2,
+    "warmup_passes": 1,
+    "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+    "all_paid_prompt_indices_token_counts_and_configuration_equal": true
+  },
+  "actual_work": {
+    "old_both_runs": {
+      "speculative_units": 162,
+      "drafted": 350,
+      "accepted": 41,
+      "greedy_tokens": 1717,
+      "joined_units": 1483
+    },
+    "new_both_runs": {
+      "speculative_units": 157,
+      "drafted": 355,
+      "accepted": 36,
+      "greedy_tokens": 1727,
+      "joined_units": 1486
+    },
+    "prefill_steps_all": 56,
+    "prefill_rows_all": 102433,
+    "discarded_all": 0,
+    "pool_blocked_all": 0,
+    "pool_refused_all": 0,
+    "coverage_violations_all": 0
+  },
+  "interpretation": [
+    "The metric mean field is a log time ratio, not a percent; percent_time_change uses 100*expm1(mean).",
+    "Identical paid output-token counts do not mean identical speculative work. The second measured C1 reply and one C4 reply differ in content hash; speculative acceptance differs.",
+    "The first measured C1 reply hash is identical across all four runs. Its new-minus-old decode interval sum is +56.084 ms. Eight same-index intervals explain +66.5245 ms while the remaining intervals improve in aggregate.",
+    "C1 steady interval medians improve marginally. Total plan-construction time is lower and no pool wait occurs; these aggregate counters do not identify the cause of individual stalls.",
+    "No formal gate pass and no timing transfer to a later source or runtime."
+  ]
+}

@@ -1,0 +1,706 @@
+{
+  "purpose": "Causal profile of measured final candidate vs authenticated old v060 decode gap; not a speed gate",
+  "validation": {
+    "jobs": {
+      "captures": 465,
+      "export": 466,
+      "analysis": 467,
+      "counts": 468,
+      "copy_classification": 469
+    },
+    "workload_problems": [],
+    "workload_records": [
+      {
+        "label": "new",
+        "runtime_sha256": "5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962",
+        "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+        "error": null,
+        "problems": [],
+        "descendant_returncode": 0,
+        "passes": 3
+      },
+      {
+        "label": "old",
+        "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+        "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+        "error": null,
+        "problems": [],
+        "descendant_returncode": 0,
+        "passes": 3
+      }
+    ],
+    "fixed_window": {
+      "last": 64,
+      "gap_us": 250,
+      "span_ms": [
+        5,
+        100
+      ],
+      "warmup_and_first_measured_pass_excluded": true,
+      "window_retuned": false
+    },
+    "limitations": [
+      "Nsight perturbs execution; causal attribution, not speed gate",
+      "Per-shape dimensions conditional on executed recipe order plus exact count/grid/block checks",
+      "Kernel duration sums and family envelopes are not individual critical path contributions",
+      "Full terminal127 uniformity fails earlier transient signatures; fixedlast64 homogeneous and terminal"
+    ],
+    "receipt_sha256": {
+      "recipe.json": "bc7306c5123d0d406504140f3cac4a69c317cbfaa34cd51a9f9eaf2e986c11b2",
+      "attribution.json": "cef5f7edeea97fa9d54947b038795e837853d3deb5813c5afd2795e7f6a7fe74",
+      "overlap.json": "da09156a970f253750fcb384a2b59e5ebd19047e391348b358f1d9e774e7972d",
+      "launch-copy-head.json": "9bf74531780a9bc0af074b61bc85f6dc2515c47778800cbe1815446478cc23af"
+    }
+  },
+  "arms": {
+    "old": {
+      "mean": {
+        "span_ms": 19.271831,
+        "kernel_sum_ms": 24.196998,
+        "active_union_ms": 19.263483,
+        "overlap_ms": 4.933515,
+        "idle_ms": 0.008348,
+        "kernel_count": 1118
+      },
+      "families": {
+        "other": {
+          "count": 671,
+          "sum_ms": 6.041039,
+          "union_ms": 4.102635,
+          "first_start_ms": 0.0,
+          "last_end_ms": 19.271831,
+          "envelope_span_ms": 19.271831
+        },
+        "activation_quantize": {
+          "count": 181,
+          "sum_ms": 1.433127,
+          "union_ms": 1.433127,
+          "first_start_ms": 0.008955,
+          "last_end_ms": 16.0606055,
+          "envelope_span_ms": 16.0516505
+        },
+        "VecQ_dense": {
+          "count": 145,
+          "sum_ms": 7.0498605,
+          "union_ms": 7.021049,
+          "first_start_ms": 0.0096255,
+          "last_end_ms": 16.0447755,
+          "envelope_span_ms": 16.03515
+        },
+        "other_products": {
+          "count": 89,
+          "sum_ms": 4.79728,
+          "union_ms": 4.79728,
+          "first_start_ms": 0.2672935,
+          "last_end_ms": 15.8833155,
+          "envelope_span_ms": 15.616022000000001
+        },
+        "VecQ_glu": {
+          "count": 30,
+          "sum_ms": 1.6545805,
+          "union_ms": 1.6545805,
+          "first_start_ms": 0.4390105,
+          "last_end_ms": 16.017787,
+          "envelope_span_ms": 15.5787765
+        },
+        "VecQ_experts": {
+          "count": 1,
+          "sum_ms": 0.0740405,
+          "union_ms": 0.0740405,
+          "first_start_ms": 15.88442,
+          "last_end_ms": 15.9584605,
+          "envelope_span_ms": 0.0740405
+        },
+        "GGML_Q8_head": {
+          "count": 1,
+          "sum_ms": 3.1470705,
+          "union_ms": 3.1470705,
+          "first_start_ms": 16.048529,
+          "last_end_ms": 19.1955995,
+          "envelope_span_ms": 3.1470705
+        }
+      },
+      "head_and_F32_mean": {
+        "head_count": 1.0,
+        "head_ms": 3.1470705,
+        "head_start_ms": 16.048529,
+        "head_end_ms": 19.1955995,
+        "F32_body_count": 0.0,
+        "F32_body_sum_ms": 0.0
+      },
+      "API_and_copies": {
+        "CUPTI_ACTIVITY_KIND_RUNTIME": {
+          "rows": 140891,
+          "names": {
+            "cudaEventRecord_v3020": 127,
+            "cuCtxSetCurrent": 70414,
+            "cuEventRecord": 64,
+            "cuEventQuery": 70223,
+            "cudaGraphLaunch_v10000": 63
+          }
+        },
+        "CUPTI_ACTIVITY_KIND_DRIVER": {
+          "rows": 0
+        },
+        "CUPTI_ACTIVITY_KIND_MEMCPY": {
+          "rows": 378,
+          "names": {},
+          "total_bytes": 2016,
+          "copy_kind_counts": {
+            "2": 63,
+            "1": 315
+          },
+          "intersecting_step_spans": 0,
+          "start_inside_step_spans": 0
+        },
+        "CUPTI_ACTIVITY_KIND_MEMSET": {
+          "rows": 0,
+          "names": {}
+        }
+      },
+      "per_kernel": {
+        "VecQKernel<unnamed> g2816": {
+          "ms_per_step": 3.3110665,
+          "count_per_step": 60.0
+        },
+        "mul_mat_vec_q<(ggml_type)8> g262144": {
+          "ms_per_step": 3.1470705,
+          "count_per_step": 1.0
+        },
+        "mul_mat_vec_q<(ggml_type)12> g1408": {
+          "ms_per_step": 2.8695385,
+          "count_per_step": 30.0
+        },
+        "flash_attn_ext_vec<(int)256> g1": {
+          "ms_per_step": 1.769681,
+          "count_per_step": 25.0
+        },
+        "VecQKernel<unnamed> g2112": {
+          "ms_per_step": 1.6545805,
+          "count_per_step": 30.0
+        },
+        "VecQKernel<unnamed> g4096": {
+          "ms_per_step": 1.604668,
+          "count_per_step": 25.0
+        },
+        "rms_norm_f32<(int)1024> g1": {
+          "ms_per_step": 1.576341,
+          "count_per_step": 241.0
+        },
+        "mul_mat_vec_q<(ggml_type)7> g704": {
+          "ms_per_step": 1.5148695,
+          "count_per_step": 29.0
+        },
+        "VecQKernel<unnamed> g2048": {
+          "ms_per_step": 1.463411,
+          "count_per_step": 50.0
+        },
+        "quantize_q8_1 g12": {
+          "ms_per_step": 0.690725,
+          "count_per_step": 91.0
+        },
+        "flash_attn_ext_f16<(int)512> g96": {
+          "ms_per_step": 0.6784975,
+          "count_per_step": 5.0
+        },
+        "flash_attn_combine_results<(int)256> g1": {
+          "ms_per_step": 0.6542525,
+          "count_per_step": 25.0
+        },
+        "quantize_q8_1 g16": {
+          "ms_per_step": 0.6246765,
+          "count_per_step": 25.0
+        },
+        "VecQKernel<unnamed> g8192": {
+          "ms_per_step": 0.589344,
+          "count_per_step": 5.0
+        },
+        "k_bin_bcast<&op_mul> g11": {
+          "ms_per_step": 0.482771,
+          "count_per_step": 60.0
+        },
+        "mul_mat_vec_f<float> g128": {
+          "ms_per_step": 0.412872,
+          "count_per_step": 30.0
+        },
+        "scale_f32<float> g11": {
+          "ms_per_step": 0.1668305,
+          "count_per_step": 31.0
+        },
+        "rms_norm_mul_rope_f32<(int)256> g16": {
+          "ms_per_step": 0.1171865,
+          "count_per_step": 30.0
+        },
+        "topk_moe_cuda<(int)128> g1": {
+          "ms_per_step": 0.082838,
+          "count_per_step": 30.0
+        },
+        "VecQKernel<unnamed> g1024": {
+          "ms_per_step": 0.081371,
+          "count_per_step": 5.0
+        },
+        "k_bin_bcast<&op_repeat> g1": {
+          "ms_per_step": 0.0785615,
+          "count_per_step": 30.0
+        },
+        "VecQKernel<unnamed> g1408": {
+          "ms_per_step": 0.0740405,
+          "count_per_step": 1.0
+        },
+        "k_get_rows_float<float> g8": {
+          "ms_per_step": 0.0685735,
+          "count_per_step": 30.0
+        },
+        "ArgmaxKernel<unnamed> g1": {
+          "ms_per_step": 0.0658185,
+          "count_per_step": 1.0
+        },
+        "quantize_q8_1 g10": {
+          "ms_per_step": 0.060281,
+          "count_per_step": 30.0
+        },
+        "moe_weighted_reduction_f32 g1": {
+          "ms_per_step": 0.051224,
+          "count_per_step": 30.0
+        },
+        "GroupedStores<unnamed> g8": {
+          "ms_per_step": 0.048945,
+          "count_per_step": 25.0
+        },
+        "rms_norm_mul_rope_f32<(int)256> g8": {
+          "ms_per_step": 0.0467665,
+          "count_per_step": 25.0
+        },
+        "rms_norm_f32<(int)256> g8": {
+          "ms_per_step": 0.041676,
+          "count_per_step": 25.0
+        },
+        "quantize_q8_1 g4": {
+          "ms_per_step": 0.0336985,
+          "count_per_step": 30.0
+        },
+        "unary_gated_op_kernel<&op_gelu> g22": {
+          "ms_per_step": 0.0336625,
+          "count_per_step": 30.0
+        },
+        "quantize_q8_1 g32": {
+          "ms_per_step": 0.023746,
+          "count_per_step": 5.0
+        },
+        "flash_attn_stream_k_fixup_uniform<(int)512> g2": {
+          "ms_per_step": 0.023574,
+          "count_per_step": 5.0
+        },
+        "rms_norm_mul_rope_f32<(int)256> g2": {
+          "ms_per_step": 0.0116145,
+          "count_per_step": 5.0
+        },
+        "GroupedStores<unnamed> g4": {
+          "ms_per_step": 0.0097845,
+          "count_per_step": 5.0
+        },
+        "rms_norm_f32<(int)256> g2": {
+          "ms_per_step": 0.0094505,
+          "count_per_step": 5.0
+        },
+        "scale_f32<float> g1024": {
+          "ms_per_step": 0.009248,
+          "count_per_step": 2.0
+        },
+        "k_get_rows_float<float> g1": {
+          "ms_per_step": 0.0045265,
+          "count_per_step": 2.0
+        },
+        "CausalMaskKernel<unnamed> g960": {
+          "ms_per_step": 0.002817,
+          "count_per_step": 1.0
+        },
+        "unary_op_kernel<&op_tanh> g1024": {
+          "ms_per_step": 0.002789,
+          "count_per_step": 1.0
+        },
+        "k_get_rows<(int)32> g1": {
+          "ms_per_step": 0.0023175,
+          "count_per_step": 1.0
+        },
+        "CausalMaskKernel<unnamed> g256": {
+          "ms_per_step": 0.001292,
+          "count_per_step": 1.0
+        }
+      }
+    },
+    "final": {
+      "mean": {
+        "span_ms": 19.754775,
+        "kernel_sum_ms": 24.332087484375,
+        "active_union_ms": 19.745706484375,
+        "overlap_ms": 4.586381,
+        "idle_ms": 0.009068515625,
+        "kernel_count": 1027
+      },
+      "families": {
+        "other": {
+          "count": 671,
+          "sum_ms": 6.644063984375,
+          "union_ms": 4.413594984375,
+          "first_start_ms": 0.0,
+          "last_end_ms": 19.754775,
+          "envelope_span_ms": 19.754775
+        },
+        "F32_vector": {
+          "count": 146,
+          "sum_ms": 11.0385965,
+          "union_ms": 10.8576695,
+          "first_start_ms": 0.009139,
+          "last_end_ms": 19.6783395,
+          "envelope_span_ms": 19.6692005
+        },
+        "other_products": {
+          "count": 89,
+          "sum_ms": 4.6767375,
+          "union_ms": 4.6767375,
+          "first_start_ms": 0.278023,
+          "last_end_ms": 16.0949545,
+          "envelope_span_ms": 15.816931499999999
+        },
+        "activation_quantize": {
+          "count": 90,
+          "sum_ms": 0.1982455,
+          "union_ms": 0.1982455,
+          "first_start_ms": 0.2928985,
+          "last_end_ms": 16.176264,
+          "envelope_span_ms": 15.8833655
+        },
+        "GGML_Q8_GLU": {
+          "count": 30,
+          "sum_ms": 1.700887,
+          "union_ms": 1.700887,
+          "first_start_ms": 0.446287,
+          "last_end_ms": 16.229585,
+          "envelope_span_ms": 15.783298
+        },
+        "VecQ_experts": {
+          "count": 1,
+          "sum_ms": 0.073557,
+          "union_ms": 0.073557,
+          "first_start_ms": 16.0960005,
+          "last_end_ms": 16.1695575,
+          "envelope_span_ms": 0.073557
+        }
+      },
+      "head_and_F32_mean": {
+        "head_count": 1.0,
+        "head_ms": 3.417473,
+        "head_start_ms": 16.2608665,
+        "head_end_ms": 19.6783395,
+        "F32_body_count": 145.0,
+        "F32_body_sum_ms": 7.6211235
+      },
+      "API_and_copies": {
+        "CUPTI_ACTIVITY_KIND_RUNTIME": {
+          "rows": 147622,
+          "names": {
+            "cudaEventRecord_v3020": 127,
+            "cuCtxSetCurrent": 73779,
+            "cuEventRecord": 64,
+            "cuEventQuery": 73589,
+            "cudaGraphLaunch_v10000": 63
+          }
+        },
+        "CUPTI_ACTIVITY_KIND_DRIVER": {
+          "rows": 0
+        },
+        "CUPTI_ACTIVITY_KIND_MEMCPY": {
+          "rows": 378,
+          "names": {},
+          "total_bytes": 2016,
+          "copy_kind_counts": {
+            "2": 63,
+            "1": 315
+          },
+          "intersecting_step_spans": 0,
+          "start_inside_step_spans": 0
+        },
+        "CUPTI_ACTIVITY_KIND_MEMSET": {
+          "rows": 0,
+          "names": {}
+        }
+      },
+      "per_kernel": {
+        "VectorKernel<llmp::kernels::decode::Q8_0Blocks> g352": {
+          "ms_per_step": 3.6302645,
+          "count_per_step": 60.0
+        },
+        "VectorKernel<llmp::kernels::decode::Q8_0Blocks> g32768": {
+          "ms_per_step": 3.417473,
+          "count_per_step": 1.0
+        },
+        "mul_mat_vec_q<(ggml_type)12> g1408": {
+          "ms_per_step": 2.7792425,
+          "count_per_step": 30.0
+        },
+        "flash_attn_ext_vec<(int)256> g1": {
+          "ms_per_step": 1.905765,
+          "count_per_step": 25.0
+        },
+        "VectorKernel<llmp::kernels::decode::Q8_0Blocks> g256": {
+          "ms_per_step": 1.715671,
+          "count_per_step": 50.0
+        },
+        "mul_mat_vec_q<(ggml_type)8> g2112": {
+          "ms_per_step": 1.700887,
+          "count_per_step": 30.0
+        },
+        "VectorKernel<llmp::kernels::decode::Q8_0Blocks> g512": {
+          "ms_per_step": 1.5992365,
+          "count_per_step": 25.0
+        },
+        "rms_norm_f32<(int)1024> g1": {
+          "ms_per_step": 1.5553665,
+          "count_per_step": 241.0
+        },
+        "mul_mat_vec_q<(ggml_type)7> g704": {
+          "ms_per_step": 1.498788,
+          "count_per_step": 29.0
+        },
+        "flash_attn_combine_results<(int)256> g1": {
+          "ms_per_step": 0.793923,
+          "count_per_step": 25.0
+        },
+        "flash_attn_ext_f16<(int)512> g96": {
+          "ms_per_step": 0.678428,
+          "count_per_step": 5.0
+        },
+        "VectorKernel<llmp::kernels::decode::Q8_0Blocks> g1024": {
+          "ms_per_step": 0.5852445,
+          "count_per_step": 5.0
+        },
+        "k_bin_bcast<&op_mul> g11": {
+          "ms_per_step": 0.548245,
+          "count_per_step": 60.0
+        },
+        "mul_mat_vec_f<float> g128": {
+          "ms_per_step": 0.398707,
+          "count_per_step": 30.0
+        },
+        "rms_norm_mul_rope_f32<(int)256> g16": {
+          "ms_per_step": 0.3228165,
+          "count_per_step": 30.0
+        },
+        "quantize_q8_1 g12": {
+          "ms_per_step": 0.1645425,
+          "count_per_step": 60.0
+        },
+        "scale_f32<float> g11": {
+          "ms_per_step": 0.1517415,
+          "count_per_step": 31.0
+        },
+        "VectorKernel<llmp::kernels::decode::Q8_0Blocks> g128": {
+          "ms_per_step": 0.090707,
+          "count_per_step": 5.0
+        },
+        "topk_moe_cuda<(int)128> g1": {
+          "ms_per_step": 0.088792,
+          "count_per_step": 30.0
+        },
+        "flash_attn_stream_k_fixup_uniform<(int)512> g2": {
+          "ms_per_step": 0.0798395,
+          "count_per_step": 5.0
+        },
+        "k_bin_bcast<&op_repeat> g1": {
+          "ms_per_step": 0.079021,
+          "count_per_step": 30.0
+        },
+        "VecQKernel<unnamed> g1408": {
+          "ms_per_step": 0.073557,
+          "count_per_step": 1.0
+        },
+        "k_get_rows_float<float> g8": {
+          "ms_per_step": 0.0681,
+          "count_per_step": 30.0
+        },
+        "ArgmaxKernel<unnamed> g1": {
+          "ms_per_step": 0.066004,
+          "count_per_step": 1.0
+        },
+        "rms_norm_mul_rope_f32<(int)256> g8": {
+          "ms_per_step": 0.0596505,
+          "count_per_step": 25.0
+        },
+        "moe_weighted_reduction_f32 g1": {
+          "ms_per_step": 0.051308,
+          "count_per_step": 30.0
+        },
+        "rms_norm_f32<(int)128> g8": {
+          "ms_per_step": 0.0489345,
+          "count_per_step": 25.0
+        },
+        "GroupedStores<unnamed> g8": {
+          "ms_per_step": 0.0462045,
+          "count_per_step": 25.0
+        },
+        "quantize_q8_1 g4": {
+          "ms_per_step": 0.033703,
+          "count_per_step": 30.0
+        },
+        "unary_gated_op_kernel<&op_gelu> g22": {
+          "ms_per_step": 0.0334375,
+          "count_per_step": 30.0
+        },
+        "rms_norm_mul_rope_f32<(int)256> g2": {
+          "ms_per_step": 0.013997,
+          "count_per_step": 5.0
+        },
+        "scale_f32<float> g1024": {
+          "ms_per_step": 0.0111055,
+          "count_per_step": 2.0
+        },
+        "rms_norm_f32<(int)128> g2": {
+          "ms_per_step": 0.0107155,
+          "count_per_step": 5.0
+        },
+        "GroupedStores<unnamed> g4": {
+          "ms_per_step": 0.010337,
+          "count_per_step": 5.0
+        },
+        "k_get_rows_float<float> g1": {
+          "ms_per_step": 0.0103275,
+          "count_per_step": 2.0
+        },
+        "unary_op_kernel<&op_tanh> g1024": {
+          "ms_per_step": 0.0034225,
+          "count_per_step": 1.0
+        },
+        "CausalMaskKernel<unnamed> g960": {
+          "ms_per_step": 0.0028,
+          "count_per_step": 1.0
+        },
+        "k_get_rows<(int)32> g1": {
+          "ms_per_step": 0.002460984375,
+          "count_per_step": 1.0
+        },
+        "CausalMaskKernel<unnamed> g256": {
+          "ms_per_step": 0.001321,
+          "count_per_step": 1.0
+        }
+      }
+    }
+  },
+  "F32_per_shape": [
+    {
+      "K": 2112,
+      "N": 2816,
+      "rows": 1,
+      "total_ms": 61.953184,
+      "ms_per_step": 0.9680185,
+      "count": 1920,
+      "count_per_step": 30.0,
+      "mean_kernel_ms": 0.032267283333333334
+    },
+    {
+      "K": 2816,
+      "N": 1024,
+      "rows": 1,
+      "total_ms": 5.805248,
+      "ms_per_step": 0.090707,
+      "count": 320,
+      "count_per_step": 5.0,
+      "mean_kernel_ms": 0.0181414
+    },
+    {
+      "K": 2816,
+      "N": 2048,
+      "rows": 1,
+      "total_ms": 109.802944,
+      "ms_per_step": 1.715671,
+      "count": 3200,
+      "count_per_step": 50.0,
+      "mean_kernel_ms": 0.03431342
+    },
+    {
+      "K": 2816,
+      "N": 4096,
+      "rows": 1,
+      "total_ms": 102.351136,
+      "ms_per_step": 1.5992365,
+      "count": 1600,
+      "count_per_step": 25.0,
+      "mean_kernel_ms": 0.06396946
+    },
+    {
+      "K": 2816,
+      "N": 8192,
+      "rows": 1,
+      "total_ms": 37.455648,
+      "ms_per_step": 0.5852445,
+      "count": 320,
+      "count_per_step": 5.0,
+      "mean_kernel_ms": 0.1170489
+    },
+    {
+      "K": 2816,
+      "N": 262144,
+      "rows": 1,
+      "total_ms": 218.718272,
+      "ms_per_step": 3.417473,
+      "count": 64,
+      "count_per_step": 1.0,
+      "mean_kernel_ms": 3.417473
+    },
+    {
+      "K": 4096,
+      "N": 2816,
+      "rows": 1,
+      "total_ms": 130.201728,
+      "ms_per_step": 2.034402,
+      "count": 1600,
+      "count_per_step": 25.0,
+      "mean_kernel_ms": 0.08137608
+    },
+    {
+      "K": 8192,
+      "N": 2816,
+      "rows": 1,
+      "total_ms": 40.182016,
+      "ms_per_step": 0.627844,
+      "count": 320,
+      "count_per_step": 5.0,
+      "mean_kernel_ms": 0.1255688
+    }
+  ],
+  "mapping": {
+    "status": "MATCHED_CONDITIONAL_ON_RECIPE_ORDER",
+    "errors": [],
+    "method": "ordered actual component decode recipes; validates launch count/grid/block; K inferred from recipe sequence, not directly traced kernel argument"
+  },
+  "window_check": {
+    "old": {
+      "final127_counts": {
+        "1424": 1,
+        "1403": 1,
+        "1176": 1,
+        "1118": 118,
+        "1178": 6
+      },
+      "fixed64_equal_terminal64": true,
+      "final64_count": 64,
+      "preceding_step_count": 1424,
+      "preceding_step_span_ms": 273.444096
+    },
+    "final": {
+      "final127_counts": {
+        "1424": 1,
+        "1403": 1,
+        "1056": 1,
+        "1027": 118,
+        "1057": 6
+      },
+      "fixed64_equal_terminal64": true,
+      "final64_count": 64,
+      "preceding_step_count": 1424,
+      "preceding_step_span_ms": 267.833312
+    }
+  },
+  "raw_location": "spark:~/scratch/m35-d3a/old-gemma26/nsys/",
+  "source_unchanged": true
+}

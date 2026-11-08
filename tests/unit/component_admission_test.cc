@@ -297,6 +297,13 @@ INSTANTIATE_TEST_SUITE_P(
                      "fc4ddbe599ecf50d4a373f37455318cf5dd99fd30d30639d71a2d3817f5ea000")),
     [](const testing::TestParamInfo<InventoryCase>& info) { return info.param.name; });
 
+// Positive admission/payment fixtures use a still-qualified dense encoding.
+// This changes only descriptor test data, not grants or production artifacts.
+void UseQualifiedDenseEncoding(sp::Source& source) {
+  for (auto& tensor : source.tensors)
+    if (tensor.format.encoding == fm::Encoding::kQ8_0) tensor.format.encoding = fm::Encoding::kQ6_K;
+}
+
 class NumericalOwner final {
  public:
   bool Charge(std::uint64_t bytes) const {
@@ -329,6 +336,7 @@ llmp::planner::DeviceFacts NumericalDevice() {
 // Grants come from component contracts and evidence alone: no approval
 // argument exists, and the source's container changes nothing.
 TEST_F(ComponentAdmissionTest, NumericalContractsIgnoreContainerOrigin) {
+  UseQualifiedDenseEncoding(source);
   auto owner = std::make_shared<NumericalOwner>();
   const auto funder = NumericalFunder(owner);
   const auto semantic = model.Digest();
@@ -352,7 +360,7 @@ TEST_F(ComponentAdmissionTest, NumericalContractsIgnoreContainerOrigin) {
 
 // Two evidence records grant one product at one encoding and row only where
 // the review found (F8, S-F5): the Qwen GGUF vector record and the final
-// DeepSeek record share Q6_K and Q8_0 block products at rows 1-4. Both
+// DeepSeek record share Q6_K block products at rows 1-4. Both
 // grants are kept, in a total order that puts the incumbent recipe's first
 // (ProjectNumerics), so a plan attributes the same evidence and status in
 // every build (ExpectDefinedAttribution). Any other overlap is new and
@@ -402,7 +410,7 @@ TEST(NumericalEvidenceTableTest, RecordsOverlapOnlyAtTheKnownBlockProductRows) {
           if (std::ranges::contains(y.rows, row)) overlaps.push_back({a, b, encoding, row});
       }
     }
-  ASSERT_EQ(overlaps.size(), 8U);
+  ASSERT_EQ(overlaps.size(), 4U);
   const auto& first = table[overlaps.front().first];
   const auto& second = table[overlaps.front().second];
   EXPECT_EQ(first.semantic, "product.block32_q8");
@@ -413,13 +421,14 @@ TEST(NumericalEvidenceTableTest, RecordsOverlapOnlyAtTheKnownBlockProductRows) {
   for (const auto& overlap : overlaps) {
     EXPECT_EQ(overlap.first, overlaps.front().first);
     EXPECT_EQ(overlap.second, overlaps.front().second);
-    EXPECT_TRUE(overlap.encoding == fm::Encoding::kQ6_K || overlap.encoding == fm::Encoding::kQ8_0);
+    EXPECT_EQ(overlap.encoding, fm::Encoding::kQ6_K);
     EXPECT_GE(overlap.row, 1U);
     EXPECT_LE(overlap.row, 4U);
   }
 }
 
 TEST_F(ComponentAdmissionTest, MissingDeviceOrEncodingEvidenceKeepsExactPathWithoutPayment) {
+  UseQualifiedDenseEncoding(source);
   auto owner = std::make_shared<NumericalOwner>();
   const auto funder = NumericalFunder(owner);
   const auto semantic = model.Digest();
@@ -439,7 +448,7 @@ TEST_F(ComponentAdmissionTest, MissingDeviceOrEncodingEvidenceKeepsExactPathWith
   }
   EXPECT_EQ(owner->charges, 0U);
   for (auto& tensor : source.tensors)
-    if (tensor.format.encoding == fm::Encoding::kQ8_0) tensor.format.encoding = fm::Encoding::kQ2_0;
+    if (tensor.format.encoding == fm::Encoding::kQ6_K) tensor.format.encoding = fm::Encoding::kQ2_0;
   auto uncovered =
       rt::AdmittedNumerics(model, source, origins, semantic, {.context = 8192, .slots = 4}, 0,
                            NumericalDevice(), funder);
@@ -449,6 +458,7 @@ TEST_F(ComponentAdmissionTest, MissingDeviceOrEncodingEvidenceKeepsExactPathWith
 }
 
 TEST_F(ComponentAdmissionTest, NumericalProjectionAuthenticatesAndRetainsPaidStorage) {
+  UseQualifiedDenseEncoding(source);
   auto owner = std::make_shared<NumericalOwner>();
   auto funder = NumericalFunder(owner);
   const auto semantic = model.Digest();
@@ -487,6 +497,7 @@ TEST_F(ComponentAdmissionTest, NumericalProjectionAuthenticatesAndRetainsPaidSto
 // grants under the admitted identity, which a Q8_0 alias was once refused
 // ("numerical semantic identity differs"). Any other change is still refused.
 TEST_F(ComponentAdmissionTest, AliasQ8KvEncodingKeepsTheAdmittedNumericalIdentity) {
+  UseQualifiedDenseEncoding(source);
   auto owner = std::make_shared<NumericalOwner>();
   const auto funder = NumericalFunder(owner);
   const auto semantic = model.Digest();
@@ -730,7 +741,7 @@ TEST(ComponentAdmissionModelOptTest, GdnMxfp8ResultRoundingReachesTheRegisteredR
   }
 }
 
-TEST(ComponentAdmissionGgufTest, MixedExpertsAndPleBindOnlyTheirObservedSites) {
+TEST(ComponentAdmissionGgufTest, MixedExpertsStayQualifiedWhileDenseQ8PleHasNoGrant) {
   namespace co = llmp::components;
   namespace pl = llmp::planner;
   auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
@@ -797,7 +808,8 @@ TEST(ComponentAdmissionGgufTest, MixedExpertsAndPleBindOnlyTheirObservedSites) {
           EXPECT_EQ(grant.max_n, tensor->format.shape.ne[1]);
           EXPECT_TRUE(grant.exact_dimensions);
         }
-        EXPECT_EQ(vector_rows, 4U);
+        // Dense Q8_0 PLE grants were withdrawn; routed IQ3_S remains qualified.
+        EXPECT_EQ(vector_rows, mixed ? 4U : 0U);
       }
     }
   }
@@ -2080,6 +2092,148 @@ TEST(PipelineAdmissionTest, OneArtifactUnderTwoRolesIsRefused) {
   const auto later = rt::ReadPipelineAdmission(distinct, both);
   ASSERT_FALSE(later);
   EXPECT_EQ(later.error().find("name one artifact"), std::string::npos) << later.error();
+}
+
+TEST(NumericalEvidenceTableTest, DenseQ8WithdrawalPreservesRoutedEvidence) {
+  bool routed_q8 = false;
+  for (const auto& record : rt::ComponentNumericalEvidenceTable()) {
+    if (record.change != pl::NumericalChange::kQ8VectorReduction) continue;
+    if (record.semantic == "product.block32_q8")
+      EXPECT_FALSE(std::ranges::contains(record.encodings, fm::Encoding::kQ8_0));
+    if (record.semantic == "product.selected_block32_q8" &&
+        std::ranges::contains(record.encodings, fm::Encoding::kQ8_0))
+      routed_q8 = true;
+  }
+  EXPECT_TRUE(routed_q8);
+}
+
+TEST_F(ComponentAdmissionTest, I16ProjectionUsesIndependentEvidenceAndSeparateRows) {
+  const auto owner = std::make_shared<NumericalOwner>();
+  const auto facts =
+      rt::AdmittedNumerics(model, source, origins, model.Digest(), {.context = 8192, .slots = 4}, 0,
+                           NumericalDevice(), NumericalFunder(owner));
+  ASSERT_TRUE(facts && *facts);
+  const auto instances = llmp::components::InstancesOf(model, 0).value();
+  ASSERT_TRUE(instances.output);
+  bool head = false;
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.change != pl::NumericalChange::kBlock32I16ProductInput) continue;
+    EXPECT_EQ(grant.min_rows, grant.max_rows);
+    EXPECT_TRUE(std::ranges::contains(std::array{1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL,
+                                                 9ULL, 10ULL, 11ULL, 12ULL, 13ULL, 14ULL, 15ULL},
+                                      grant.min_rows));
+    EXPECT_TRUE(grant.exact_dimensions);
+    EXPECT_EQ(grant.anchor, llmp::ir::Primitive(llmp::ir::Op::kMatMul));
+    EXPECT_EQ(grant.stage, 0);
+    if (grant.component == instances.output->index) {
+      EXPECT_EQ(grant.weight_role,
+                llmp::components::RoleIndex(*instances.output->def, "weight").value());
+      head = true;
+    }
+  }
+  EXPECT_TRUE(head);
+  const auto table = rt::ComponentNumericalEvidenceTable();
+  const auto record = std::ranges::find(table, pl::NumericalChange::kBlock32I16ProductInput,
+                                        &rt::ComponentNumericalEvidence::change);
+  ASSERT_NE(record, table.end());
+  EXPECT_EQ(record->semantic, "product.block32_i16");
+  EXPECT_EQ(record->digest, "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5");
+  EXPECT_EQ(std::vector(record->rows.begin(), record->rows.end()),
+            (std::vector<std::uint64_t>{1, 2, 3, 4, 8}));
+  EXPECT_EQ(std::vector(record->encodings.begin(), record->encodings.end()),
+            (std::vector{fm::Encoding::kQ8_0}));
+  // Additional exact rows have distinct evidence; the accepted original row
+  // record and its digest remain unchanged.
+  const auto additional = std::ranges::find(
+      table, "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows-quality-evidence.json",
+      &rt::ComponentNumericalEvidence::report);
+  ASSERT_NE(additional, table.end());
+  EXPECT_EQ(additional->change, record->change);
+  EXPECT_EQ(additional->semantic, record->semantic);
+  EXPECT_EQ(additional->device_class, record->device_class);
+  EXPECT_EQ(additional->device_model, record->device_model);
+  EXPECT_EQ(additional->arch, record->arch);
+  EXPECT_EQ(additional->multiprocessors, record->multiprocessors);
+  EXPECT_EQ(std::vector(additional->encodings.begin(), additional->encodings.end()),
+            std::vector(record->encodings.begin(), record->encodings.end()));
+  EXPECT_EQ(std::vector(additional->rows.begin(), additional->rows.end()),
+            (std::vector<std::uint64_t>{5, 6, 7}));
+  EXPECT_EQ(additional->digest, "db8bd69a3ef2ab93615aa65d8e94c663195168a7baefcadadfd3778af3cdb961");
+  const auto further = std::ranges::find(
+      table, "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows9-15-quality-evidence.json",
+      &rt::ComponentNumericalEvidence::report);
+  ASSERT_NE(further, table.end());
+  EXPECT_EQ(further->change, record->change);
+  EXPECT_EQ(further->semantic, record->semantic);
+  EXPECT_EQ(further->device_class, record->device_class);
+  EXPECT_EQ(further->device_model, record->device_model);
+  EXPECT_EQ(further->arch, record->arch);
+  EXPECT_EQ(further->multiprocessors, record->multiprocessors);
+  EXPECT_EQ(std::vector(further->encodings.begin(), further->encodings.end()),
+            std::vector(record->encodings.begin(), record->encodings.end()));
+  EXPECT_EQ(std::vector(further->rows.begin(), further->rows.end()),
+            (std::vector<std::uint64_t>{9, 10, 11, 12, 13, 14, 15}));
+  EXPECT_EQ(further->digest, "dfb7f434c8f6ab8d0a367702df3020b809fade640783ee28f8762f14acb2fc90");
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.change != pl::NumericalChange::kBlock32I16ProductInput) continue;
+    EXPECT_EQ(llmp::base::ToHex(grant.evidence),
+              grant.min_rows >= 9 ? further->digest
+                                  : (grant.min_rows >= 5 && grant.min_rows <= 7 ? additional->digest
+                                                                                : record->digest));
+    EXPECT_LE(grant.max_rows, 15U);
+  }
+  for (unsigned wrong = 0; wrong < 4; ++wrong) {
+    auto device = NumericalDevice();
+    if (wrong == 0) device.arch = 86;
+    if (wrong == 1) device.device_class = "sm_86";
+    if (wrong == 2) device.device_model = "another model";
+    if (wrong == 3) device.multiprocessors = 47;
+    EXPECT_FALSE(rt::EvidenceDeviceMatches(*record, device));
+  }
+}
+
+TEST(ComponentAdmissionGgufTest, RoutedQ8StillProjectsItsQualifiedRows) {
+  namespace co = llmp::components;
+  auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
+  const auto bound = llmp::import::NormalizationBound(checkpoint).value();
+  auto normalized =
+      llmp::import::Normalize(std::move(checkpoint), {bound.metadata_bytes, bound.work_units});
+  ASSERT_TRUE(normalized) << normalized.error().ToString();
+  auto source = normalized->canonical();
+  const auto& model = normalized->spec();
+  const auto instances = co::InstancesOf(model, 0).value();
+  bool checked = false;
+  for (const auto& layer : instances.layers) {
+    for (const auto& instance : layer) {
+      if (instance.ref->kind != "ffn.moe" || checked) continue;
+      const auto binding =
+          std::ranges::find(instance.ref->weights, "gate_experts", &sp::WeightBinding::role);
+      if (binding == instance.ref->weights.end()) continue;
+      const auto tensor =
+          std::ranges::find(source.tensors, binding->tensor, &sp::SourceTensor::name);
+      ASSERT_NE(tensor, source.tensors.end());
+      tensor->format.encoding = fm::Encoding::kQ8_0;
+      const auto role = co::RoleIndex(*instance.def, binding->role).value();
+      auto owner = std::make_shared<NumericalOwner>();
+      const auto facts = rt::AdmittedNumerics(model, source, Origins(), model.Digest(),
+                                              {.context = 8192, .slots = 4}, 0, NumericalDevice(),
+                                              NumericalFunder(owner));
+      ASSERT_TRUE(facts && *facts);
+      unsigned rows = 0;
+      for (const auto& grant : (*facts)->entries()) {
+        if (grant.component != instance.index || grant.weight_role != role) continue;
+        EXPECT_EQ(grant.anchor, llmp::ir::Primitive(llmp::ir::Op::kMatMulId));
+        EXPECT_EQ(grant.change, pl::NumericalChange::kQ8VectorReduction);
+        EXPECT_EQ(grant.min_rows, grant.max_rows);
+        EXPECT_GE(grant.min_rows, 1U);
+        EXPECT_LE(grant.max_rows, 4U);
+        ++rows;
+      }
+      EXPECT_EQ(rows, 4U);
+      checked = true;
+    }
+  }
+  EXPECT_TRUE(checked);
 }
 
 }  // namespace

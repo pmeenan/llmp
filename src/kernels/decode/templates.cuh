@@ -114,7 +114,64 @@ __device__ __forceinline__ void Accumulate(const Args& a, std::uint32_t seg, con
   }
 }
 
-template <class D, int Cols>
+// Scheduling is independent of the shared load/FMA/reduction implementation.
+struct OrdinaryVectorSchedule {
+  static constexpr bool kProgrammatic = false;
+  __device__ static void Before(const Args&, std::uint32_t, std::uint32_t) {}
+  __device__ static void After() {}
+};
+
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
+struct Q8_0PdlWideBlocks {
+  __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
+    const std::uint8_t* block =
+        p.data + (row * p.row_bytes) + (static_cast<std::uint64_t>(seg / 2U) * kQ8_0BlockBytes);
+    const auto* half = reinterpret_cast<const unsigned short*>(block);
+    const float d = __half2float(__ushort_as_half(__ldg(half)));
+    const std::uint8_t* q = block + 2 + ((seg & 1U) * 16U);
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(q);
+    const auto* aligned = reinterpret_cast<const std::uint32_t*>(address & ~std::uintptr_t{3});
+    const unsigned shift = static_cast<unsigned>((address & 2U) * 8U);
+    // floor(q/4)*4 is either q or q-2; q-2 remains inside this block.
+    // Four aligned words plus q[14..15] cover exactly the requested segment.
+    const std::uint32_t words[5] = {__ldg(aligned), __ldg(aligned + 1), __ldg(aligned + 2),
+                                    __ldg(aligned + 3),
+                                    __ldg(reinterpret_cast<const unsigned short*>(q + 14))};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t packed = __funnelshift_r(words[i], words[i + 1], shift);
+      v[4 * i] = d * static_cast<float>(static_cast<std::int8_t>(packed & 0xFFU));
+      v[(4 * i) + 1] = d * static_cast<float>(static_cast<std::int8_t>((packed >> 8U) & 0xFFU));
+      v[(4 * i) + 2] = d * static_cast<float>(static_cast<std::int8_t>((packed >> 16U) & 0xFFU));
+      v[(4 * i) + 3] = d * static_cast<float>(static_cast<std::int8_t>(packed >> 24U));
+    }
+  }
+};
+
+struct Q8VectorPdlSchedule {
+  static constexpr bool kProgrammatic = true;
+  __device__ static void Before(const Args& a, std::uint32_t row, std::uint32_t lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Prefetch addresses only; operand values must remain behind the wait.
+    if (lane < a.w.k / kSegment) {
+      const auto* first = a.w.data + row * a.w.row_bytes +
+                          static_cast<std::uint64_t>(lane / 2U) * kQ8_0BlockBytes + 2U +
+                          (lane & 1U) * kSegment;
+      asm volatile("prefetch.global.L2 [%0];" : : "l"(first));
+    }
+    cudaGridDependencySynchronize();
+#endif
+    asm volatile("" : : : "memory");
+  }
+  __device__ static void After() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+  }
+};
+#endif
+
+template <class D, int Cols, class Schedule = OrdinaryVectorSchedule>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
@@ -123,6 +180,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
   }
   const std::uint32_t row = a.first + n;
   const std::uint32_t segs = a.w.k / kSegment;
+  Schedule::Before(a, row, lane);
   float acc[Cols];
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
@@ -130,9 +188,18 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
   }
   for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
     Values w;
-    D::Load(a.w, row, seg, w);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
+    if constexpr (std::is_same_v<Schedule, Q8VectorPdlSchedule>) {
+      static_assert(std::is_same_v<D, Q8_0Blocks>);
+      Q8_0PdlWideBlocks::Load(a.w, row, seg, w);
+    } else
+#endif
+    {
+      D::Load(a.w, row, seg, w);
+    }
     Accumulate<Cols>(a, seg, w, acc);
   }
+  Schedule::After();
   const float scale = RowScale(a.w, row);
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
@@ -478,23 +545,51 @@ inline Status Launched(const char* what) {
 
 inline unsigned Blocks(std::uint32_t count, std::uint32_t per) { return (count + per - 1) / per; }
 
-template <class D>
-Status LaunchVector(const Args& a, Stream stream) {
+template <class D, int Cols, class Schedule>
+Status LaunchVectorColumns(const Args& a, Stream stream) {
   const dim3 grid(Blocks(a.outputs, kVectorWarps));
   const dim3 block(kVectorWarps * 32);
   auto* s = static_cast<cudaStream_t>(stream);
-  if (a.rows <= 1) {
-    VectorKernel<D, 1><<<grid, block, 0, s>>>(a);
-  } else if (a.rows <= 2) {
-    VectorKernel<D, 2><<<grid, block, 0, s>>>(a);
-  } else if (a.rows <= 4) {
-    VectorKernel<D, 4><<<grid, block, 0, s>>>(a);
-  } else if (a.rows <= 8) {
-    VectorKernel<D, 8><<<grid, block, 0, s>>>(a);
-  } else {
-    VectorKernel<D, 16><<<grid, block, 0, s>>>(a);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
+  if constexpr (Schedule::kProgrammatic) {
+    static_assert(std::is_same_v<D, Q8_0Blocks>);
+    cudaFuncAttributes attributes{};
+    const cudaError_t queried = cudaFuncGetAttributes(&attributes, VectorKernel<D, Cols, Schedule>);
+    if (queried != cudaSuccess) {
+      return std::unexpected(std::string("llmp.decode.vector.pdl attributes: ") +
+                             cudaGetErrorString(queried));
+    }
+    // Both the binary and PTX must contain the device-side wait.
+    if (attributes.binaryVersion >= 90 && attributes.ptxVersion >= 90) {
+      cudaLaunchAttribute attribute{};
+      attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attribute.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t config{};
+      config.gridDim = grid;
+      config.blockDim = block;
+      config.stream = s;
+      config.attrs = &attribute;
+      config.numAttrs = 1;
+      const cudaError_t launched = cudaLaunchKernelEx(&config, VectorKernel<D, Cols, Schedule>, a);
+      if (launched != cudaSuccess) {
+        return std::unexpected(std::string("llmp.decode.vector.pdl launch: ") +
+                               cudaGetErrorString(launched));
+      }
+      return Launched("llmp.decode.vector.pdl");
+    }
   }
+#endif
+  VectorKernel<D, Cols><<<grid, block, 0, s>>>(a);
   return Launched("llmp.decode.vector");
+}
+
+template <class D, class Schedule = OrdinaryVectorSchedule>
+Status LaunchVector(const Args& a, Stream stream) {
+  if (a.rows <= 1) return LaunchVectorColumns<D, 1, Schedule>(a, stream);
+  if (a.rows <= 2) return LaunchVectorColumns<D, 2, Schedule>(a, stream);
+  if (a.rows <= 4) return LaunchVectorColumns<D, 4, Schedule>(a, stream);
+  if (a.rows <= 8) return LaunchVectorColumns<D, 8, Schedule>(a, stream);
+  return LaunchVectorColumns<D, 16, Schedule>(a, stream);
 }
 
 template <class DG, class DU>

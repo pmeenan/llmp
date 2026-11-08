@@ -79,6 +79,11 @@ std::string_view FlashAttnVecQuantName(ggml_type k_type) {
 }
 
 std::expected<void, KernelFailure> CheckFlashAttnVecQuant(const ggml_tensor* node) {
+  // Native plans fund contiguous KV storage; indexed KV needs its own contract.
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by native flash attention");
+  }
+
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node)) {
     return Rejected("not a bound flash_attn_ext node");
   }

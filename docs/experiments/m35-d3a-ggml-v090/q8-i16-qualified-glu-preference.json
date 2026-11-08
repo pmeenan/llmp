@@ -1,0 +1,139 @@
+{
+  "status": "Reviewed guard, native and Spark planner controls PASS; original isolated production scoring test PASS. One-block speed support remains formally INCOMPLETE.",
+  "selection_change": "After confirming GLU fusion is implemented, retain both primitive products when existing I16 matcher accepts both and each has real numerical qualification. Disabled I16 or candidate-only authority never suppresses fusion. Q4/unsupported/backend-missing cases retain fusion. Round 1 seals existing I16 arithmetic; round 2 shares preparation; primitive GeGLU remains.",
+  "source": {
+    "status": "Root-authorized canonical application only; main untouched; no build/tests",
+    "files": [
+      {
+        "path": "src/planner/pattern.cc",
+        "before": "a98f838b87a2c88bc2f72f4d3e5c5cf0d987eb03c8d41101d06008f2af8d59dd",
+        "after": "5dad40100cb2a49a3aae35b8f6a19107f5b3303b769cc8b54088087356b33d5c"
+      },
+      {
+        "path": "tests/unit/planner_test.cc",
+        "before": "6c58423fc3c59293d0a8ed40bd00dde357947aab360bc043af04ab2a29b7414f",
+        "after": "420b9b91a651b46593e5e0218e0fcb653987e12574eae449143adc0d699ec4b9"
+      }
+    ],
+    "patch_sha256": "e7f16c4662045628378f6291b5a859f5c65b0d01f0d814a7287d1ca0d3b0c22d",
+    "prior_patch_sha256": "94165534915ad9679327a1de8c259b9c910a971788790d7d76729eea97a0afec",
+    "test_correction": "Up WeightRef.component=2 matches up product component2; gate W(0).component1 matches gate component1."
+  },
+  "main_native": {
+    "build_targets": [
+      "llmp-runtime",
+      "planner_test"
+    ],
+    "build_rc": 0,
+    "hostlock": "shared",
+    "timeouts_seconds": {
+      "build": 600,
+      "checks": 600
+    },
+    "runtime_sha256": "583d1b07d0de4c169f843fb86541f4d86439e90879dadba145dc9777f37c2549",
+    "planner_ELF_sha256": "23216e8de7b31e5206ee226818c5275b734fb3c4fcbbbf4dd760e2325ac8e552",
+    "pattern_sha256": "5dad40100cb2a49a3aae35b8f6a19107f5b3303b769cc8b54088087356b33d5c",
+    "test_source_sha256": "420b9b91a651b46593e5e0218e0fcb653987e12574eae449143adc0d699ec4b9",
+    "test_count": 6,
+    "failures": 0,
+    "skips": 0,
+    "seconds": 1.71,
+    "tests": [
+      "unit.PlannerPatternTest.QuantizedGluAuthenticatesBothProductsAndPreparedCompoundOperands",
+      "unit.PlannerPatternTest.GateAndUpProductsJoinTheirGlu",
+      "unit.PlannerPatternTest.QualifiedI16ProductsTakePrecedenceOverGluFusion",
+      "unit.PlannerPatternCoverageTest.PairedAndFloatingGluPreserveSharedInputAndVisibleProducts",
+      "unit.PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority",
+      "unit.PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts"
+    ],
+    "build_log_sha256": "5b7bcebd02565b92b4e4e93f439d0ba4f248f36afe5b26d0e6d714a5077f3554",
+    "check_log_sha256": "d0b3ba42138b20ff83212a444445ee9a28b7e62b38644bf7cbb2a4861d81d130",
+    "XML_sha256": "b2ae58cc6be030d335aeac33e1d34ef8dd39557299ca60dc9f5925e17a105253",
+    "no_broad_repeat": true
+  },
+  "diagnostic809": {
+    "status": "Isolated logging/policy diagnostic PASS; not production-fixed qualification",
+    "policy_change": "disable mul_mat_glu only, actual admitted numerical authority retained",
+    "test_rc": 0,
+    "score_logprob": -15.236199413270498,
+    "prefill_logprob": -15.236198260401217,
+    "absolute_difference": 1.1528692809292806e-06,
+    "prior_absolute_difference": 0.10607091061263141,
+    "unchanged_bound": 0.05,
+    "receipt_sha256": "bc62a6432caaee433396c27e6897a9e149725578684a4e0508f076030387340b"
+  },
+  "startup_failure810": {
+    "status": "Preserved; candidate never inferred, no evaluable ABBA",
+    "reason": "Policy-only diagnostic CLI request refused without complete paid startup tuple; no cap added/retry under this recipe",
+    "candidate_requests": 0,
+    "receipt_sha256": "e57b912214ce67b194b1cca5400e7624994917c546d3007978c37e9fee255c80"
+  },
+  "screen812": {
+    "status": "Prospective support PASS; original formal verdict INCOMPLETE",
+    "one_excluded_old_prime": 1,
+    "ABBA_blocks": 1,
+    "measured_runs": 4,
+    "all_requests_per_run": 15,
+    "tokens_per_request": 128,
+    "ordinary_environment": {},
+    "time_change_percent": {
+      "C1.decode_tok_s": -1.1512715957836317,
+      "C1.prefill_s": 0.025102950012567682,
+      "C1.wall_tok_s": -0.6203057606604556,
+      "C4.decode_tok_s": -0.40668568131904115,
+      "C4.prefill_s": -0.6882427658413626,
+      "C4.wall_tok_s": -0.764784686083575
+    },
+    "validity": {
+      "invalid": [],
+      "ignored_blocks": [],
+      "problems": [],
+      "errors": []
+    },
+    "receipt_sha256": "a9e4b4eb2a7d929cb11e23498172ff4158afc936ce07d6f3be4da906ee74d6df",
+    "raw_record_sha256": {
+      "/home/pmeenan/scratch/m35-d3a/glu-preference-speed/gemma26/runs/gemma26-b01-p0-old.json": "ef14365bb33ba22c97a3f6547a5f22cc84389954b587ee037b4a6b999e413184",
+      "/home/pmeenan/scratch/m35-d3a/glu-preference-speed/gemma26/runs/gemma26-b01-p2-new.json": "5549c1ec948e9f23b968d7f10a9c9a38dcbdf22f8f9faba27b8ae8d1dfde557e",
+      "/home/pmeenan/scratch/m35-d3a/glu-preference-speed/gemma26/runs/gemma26-b01-p1-new.json": "5ae91b097aadd28b98a8fd2be3d740037818115470a5d39f8c1f2d23a3f121fc",
+      "/home/pmeenan/scratch/m35-d3a/glu-preference-speed/gemma26/runs/gemma26-b01-p3-old.json": "51b66dc716c2bb92d95113460a5f27cfec05468606e841ad5fc004da3a169865",
+      "/home/pmeenan/scratch/m35-d3a/glu-preference-speed/gemma26/primes/gemma26-glu-preference-b01-fixed.json": "ef7e24ae670d57c8a4de67dd191dec2778f8638dca3c021a246fc1ccd06fec25"
+    }
+  },
+  "family_impact": {
+    "Gemma31": "No Q8 weights in actual artifact; paired GLU weights Q4_K/Q5_K cannot satisfy the new guard. Guard-only transfer reviewed separately.",
+    "Qwen27": "Pending actual spec/index metadata; artifact includes Q8_0 so no name-based no-impact inference.",
+    "receipt_sha256": "f118d19c4fe8b0fddf22e8846e887b22ebc9b3e0af890d0d43e4c10ede5433d5"
+  },
+  "remaining": "Final truth/state completion still requires57 pending controls plus appropriate affected retests,10 frozen cases, GLM/Qwen/shared checks and final formal speed review. No task completion/adoption claim.",
+  "raw_external": "/tmp/llmp-d3a-fa/i16-qualified-glu-review",
+  "spark_planner814": {
+    "rc": 0,
+    "seconds": 0.008477041032165289,
+    "ELF_sha256": "e20df6d3352e71ffafb17cd3974b4e47a7b46c109e111677a518e858e57b9e9d",
+    "tests": 6,
+    "failures": 0,
+    "skipped": 0,
+    "log_sha256": "12eef5cd0510130ff5d3594c9ab22e24d886a6bc46dec6902cca6468763d6321",
+    "receipt_sha256": "d72f154c1c5dd028773dffbb50e6e987281868dbf0aebc7662be1128d4164a35"
+  },
+  "production_model815": {
+    "rc": 0,
+    "seconds": 4.743953172001056,
+    "ELF_sha256": "afbb16f5eefe43a43a8eb495b0c625cdb27542fa96551f8ad43a27ccb6c0381a",
+    "tests": 1,
+    "failures": 0,
+    "skipped": 0,
+    "log_sha256": "e67b2c696886cf5c283a07ab31e505ec86bba399891ce523be43a454df6250e3",
+    "runtime_sha256": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+    "test": "ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix/Gemma26",
+    "diagnostic_override": false,
+    "references_and_bounds": "Original independent llama.cpp comparisons and native0.05 self-consistency assertion unchanged.",
+    "receipt_sha256": "1e8c8f55f12784c1a06358944795a27e2347886efdaf41eb57fefe3e74f3d70e",
+    "XML_sha256": "863ae7de9e800f8697a04818c0f8e946ec3559504cf8aba953eb1bf36f362e7c"
+  },
+  "additional_E4B_model378": {
+    "report": "final-truth-state-controls.json",
+    "status": "PASS both original independent k4/k8 controls, unchanged bounds, no skips",
+    "receipt_sha256": "57107b30f5d49f8cb66cb080a3395d31b16a67cc2848cdb1cd46d1481a1336f9"
+  }
+}

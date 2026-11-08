@@ -1,0 +1,10 @@
+{
+ "format": "llmp-d3a-gemma31-final-addendum/1",
+ "recorded_utc": "2026-11-08T03:09:59.800877+00:00",
+ "recorded_after": "Old-arm prime completed; measured block1 running. Original sealed preregistration is preserved unchanged.",
+ "parent": "prereg-d3a-gemma31-final.json",
+ "correction": "The planning helper used for control/filter count-map equality omitted AdmittedNumerics stage_policy.numerical and observed_model_spec. Its maps are supporting evidence, not full admitted production fusion-policy evidence.",
+ "evidence": "spark:~/scratch/m35-d3a/f32-vector/planning-helper-limitation.json",
+ "boundary": "Gemma31 dense weights are Q4_K/Q5_K/Q6_K. None has a capable decoder for the proposed Q8-only filter, so that filter cannot select those products. This structural format predicate supports the unchanged-Gemma31 scope independently of the limited helper maps.",
+ "scope": "No threshold, workload, runtime identity, sample, schedule or stopping-rule change. No timing-based production decision. Root notified immediately."
+}

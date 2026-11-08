@@ -1,0 +1,292 @@
+{
+  "schema": "llmp-d3a-scratch-diagnostic/1",
+  "status": "SCRATCH ONLY; proof and unchanged quality passed; one-block cost screen complete INCOMPLETE; no adoption",
+  "purpose": "Exact original Q8_0 F32 vector arithmetic/mapping with address-only prefetch plus CUDA PDL wait/trigger, retaining narrow selector and ordinary GLU; test lost-overlap hypothesis",
+  "guard": {
+    "native_cuda_only": true,
+    "architecture": "PDL only when BOTH cudaFuncGetAttributes binaryVersion and ptxVersion >=90; either older falls back to original ordinary LaunchVector; query/launch errors propagate",
+    "observed_attributes": [
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi16EEEvNS1_4ArgsE",
+        "binaryVersion": 121,
+        "ptxVersion": 121,
+        "numRegs": 64,
+        "localSizeBytes": 8,
+        "maxThreadsPerBlock": 256
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi8EEEvNS1_4ArgsE",
+        "binaryVersion": 121,
+        "ptxVersion": 121,
+        "numRegs": 64,
+        "localSizeBytes": 0,
+        "maxThreadsPerBlock": 256
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi4EEEvNS1_4ArgsE",
+        "binaryVersion": 121,
+        "ptxVersion": 121,
+        "numRegs": 48,
+        "localSizeBytes": 0,
+        "maxThreadsPerBlock": 256
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi2EEEvNS1_4ArgsE",
+        "binaryVersion": 121,
+        "ptxVersion": 121,
+        "numRegs": 46,
+        "localSizeBytes": 0,
+        "maxThreadsPerBlock": 256
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi1EEEvNS1_4ArgsE",
+        "binaryVersion": 121,
+        "ptxVersion": 121,
+        "numRegs": 40,
+        "localSizeBytes": 0,
+        "maxThreadsPerBlock": 256
+      }
+    ]
+  },
+  "identity": {
+    "source_sha256": "5ba0c8a52e6eb2ad958208f15d97f660769c96ab2d350b8015139b874f2b48a2",
+    "kernel_diff_sha256": "1e40e5c088b5f20017070c95c4dd33a0c320d5913cbf80b8d3c79a95caa2a4b5",
+    "object_sha256": "570751b72c5483ce76c1ecc74f9d2e6a630f59b9f9b589c452c42ce856e7dda8",
+    "original_decoder_archive_sha256": "4b3b2687950bf7d290286a710afb95e7e3c35d577fb6e7b56892e0eba95f7570",
+    "copied_decoder_archive_sha256": "b18127c133c580d2d95070cbfe956f5f297c3c231f4026864038d59990cef92d",
+    "unchanged_archive_members": 11,
+    "original_source_archive_unchanged": true,
+    "proof_source_sha256": "9756230d27ef20e3f963fa71f99e45f42ac800302d1a21db1024a0e23afdcb54",
+    "proof_object_sha256": "e82218e447efb67ba4e93583b0c4490a7402bfda93de0149ec90cdcd7b92c405",
+    "proof_ELF_sha256": "aebc97f886a83280e846a19c027169d0dd67846d0c71217cf4bcad785a6e3acc",
+    "focused_source_sha256": "142e8d560f289db0773d282f41d96e7b42f08f8cc8cd0d8529657c606eeefc45",
+    "focused_object_sha256": "8cd740a41aed7bc3d6cf921d4095ec0cbe3b1ff138bdb91f1a1240f78b3e29bb",
+    "focused_ELF_sha256": "c7ae4f0c9e4cd9ea018e376fa8028fdef667bcee01272583929f1e2e0414c660",
+    "model_ELFs": {
+      "components_gemma4_models_gpu_test-pdl-narrow-attention": "1c03a705a9f6ea4d31fddc1754b0809ff409dc914dc7a5f2af68f599a7faf898",
+      "verify_equivalence_gpu_test-pdl-narrow-attention": "3d78bdfbcf782e4d4e95662dc2a6d6fe661d6bcc86f990ee6e04590c8df82c56",
+      "llmp-runtime-pdl-narrow-attention": "7081b8f1bbca75fb94ef0dcccb8968a862200cfc57936e975991d13f2893499e"
+    },
+    "model_closure": "Only copied decode_q8_0.cu.o changes versus narrow723b70ef; same narrow execution/planner, pristine engine and approved attention wrapper"
+  },
+  "proof": {
+    "result": "PASS",
+    "K": [
+      32,
+      96,
+      128,
+      160,
+      2816
+    ],
+    "rows": [
+      1,
+      2,
+      3,
+      4,
+      8,
+      16
+    ],
+    "positive_controls": {
+      "False": 60,
+      "True": 60
+    },
+    "all_positive_old_words_equal_tested_words": true,
+    "positive_produced_inputs": [
+      "X",
+      "packed W"
+    ],
+    "bit_equality_cases": 120,
+    "replays_per_case": 3,
+    "total_bit_equality_replays": 360,
+    "direct_graph_case_counts": {
+      "direct": 60,
+      "captured_graph": 60
+    },
+    "reference": "Original ordinary LaunchVector<Q8_0Blocks> on completed final data; all output words including guards bit-equal",
+    "boundaries": "Initial/reset uploads complete before chains; delayed producer triggers early then spins4000000cycles; direct nonblocking and captured graph cases; first3/outputs11, nonmultiple8 outputs, K tails, pitched x/y, guards",
+    "exclusive_job_reason": "Deliberate PDL early-overlap stress positive control depends on scheduling availability; combined tiny functional controls share same exclusive job"
+  },
+  "focused_checks": {
+    "passed": 5,
+    "names": [
+      "VectorAndMatrixProductsOfEveryDecoder",
+      "ProductsAreRowInvariant",
+      "MatricesOfOneWeightAndGroupedEdges",
+      "EveryTemplateCapturesAsOneKernel",
+      "Q8PdlTailsPitchesGuardsAndRowInvariance"
+    ],
+    "q8_tail_pitch_guard_cases": 25,
+    "largest_error_fraction_of_existing_F32_bound": 0.0341343594,
+    "metric_warning": "0.0341343594 is a dimensionless fraction of unchanged bound, NOT absolute error"
+  },
+  "static_audit": {
+    "result": "PASS",
+    "functions": 5,
+    "global_accesses_before_wait": 0,
+    "trigger_without_wait_warnings": 0,
+    "ordinary_no_PDL_functions_not_judged": 49,
+    "each_specialization": "One ACQBULK wait and one PREEXIT trigger; before wait only parameter loads, address arithmetic, and address-only CCTL.E.PF2 prefetch",
+    "Cols16_local_spill": "8bytes own row index, including local prewait store; not tensor input/weight access; no throughput claim",
+    "registers_cols1_2_4_8_16": [
+      40,
+      46,
+      48,
+      64,
+      64
+    ],
+    "driver_local_bytes_cols1_2_4_8_16": [
+      0,
+      0,
+      0,
+      0,
+      8
+    ],
+    "static_function_details": [
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi16EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "local_loads": 1,
+        "local_stores": 1
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi8EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "local_loads": 0,
+        "local_stores": 0
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi4EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "local_loads": 0,
+        "local_stores": 0
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi2EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "local_loads": 0,
+        "local_stores": 0
+      },
+      {
+        "mangled": "_ZN4llmp7kernels6decode47_GLOBAL__N__4d217ccc_14_decode_q8_0_cu_c8ec2de519Q8_0PdlVectorKernelILi1EEEvNS1_4ArgsE",
+        "waits": 1,
+        "triggers": 1,
+        "local_loads": 0,
+        "local_stores": 0
+      }
+    ],
+    "attribute_query_note": "Initial job432 used wrong driver enum IDs and was superseded by433; authoritative pinned CUDA enum PTX5/BINARY6, actual fatbin values121/121 all5; no kernels launched by query"
+  },
+  "quality": {
+    "status": "PASS",
+    "job": 439,
+    "results": {
+      "gemma26": 0,
+      "e4bk8": 0
+    },
+    "metrics_as_logged": {
+      "gemma26": [
+        "gemma26 prompt: top 1852 (production 1852, margins 0.0000 and 0.0000), served max |logprob difference| 1.0086 (bound 9.0057), mean 0.12164 (bound 1.84223)",
+        "gemma26 decode: top 236772 (production 236772, margins 0.0000 and 0.0000), served max |logprob difference| 7.8640 (bound 10.1278), mean 1.07601 (bound 1.20887)"
+      ],
+      "e4bk8": [
+        "e4b-k8 across_window_and_ring: 1024 rows; mean KL 2.4468e-04 (reference 1.2759e-03), max KL 2.6393e-02 (reference 4.2557e-02), argmax differs 7 (reference 16), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 4.7735e-05 / 1 / 0",
+        "e4b-k8 below_window: 1024 rows; mean KL 2.2977e-04 (reference 1.4791e-03), max KL 5.4428e-03 (reference 3.8104e-02), argmax differs 6 (reference 17), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 6.1416e-05 / 3 / 0"
+      ]
+    },
+    "actual_plans": "All selected implementation and pattern counts equal non-PDL narrow, both Gemma26 plans and all16E4B plans; raw numerical recipe metadata retained",
+    "actual_counts": {
+      "Gemma26_prompt": {
+        "F32_vector": 204,
+        "ordinary_GGML_GLU": 1,
+        "routed_MMVQ": 59,
+        "routed_VecQ": 1
+      },
+      "Gemma26_decode": {
+        "F32_vector": 146,
+        "ordinary_GGML_GLU": 30,
+        "routed_MMVQ": 59,
+        "routed_VecQ": 1
+      },
+      "E4B_verify": {
+        "F32_vector": 259
+      },
+      "E4B_decode": {
+        "F32_vector": 175,
+        "ordinary_GGML_GLU": 42
+      }
+    }
+  },
+  "cost": {
+    "status": "COMPLETE; diagnostic only, formal verdict INCOMPLETE",
+    "job": 440,
+    "comparison": {
+      "old": "A normal attention 5f4f4d885ff995e58f97f30d7a30348a32cc53e0eacbe5058aaa8aca5775e95a",
+      "new": "PDL Q8 vector, narrow dense guard, pristine engine, same attention 7081b8f1bbca75fb94ef0dcccb8968a862200cfc57936e975991d13f2893499e"
+    },
+    "protocol": "One excluded prime plus one ABBA C1 block; same corpus/config/default128tokens/paid work, unchanged speed_gate thresholds",
+    "paired_means": {
+      "old": {
+        "C1.prefill_s": 2.2722150000045076,
+        "C1.decode_tok_s": 51.823489654994376,
+        "C1.wall_tok_s": 27.088451149103694,
+        "peak_gib": 38.84082221984863
+      },
+      "new": {
+        "C1.prefill_s": 2.282860500010429,
+        "C1.decode_tok_s": 48.162601417808865,
+        "C1.wall_tok_s": 25.998022282288755,
+        "peak_gib": 38.89699172973633
+      }
+    },
+    "inverse_time_slowdown_percent": {
+      "C1.prefill_s": 0.46850760187307117,
+      "C1.decode_tok_s": 7.601101538157025,
+      "C1.wall_tok_s": 4.1942762221486305
+    },
+    "peak_gib_difference": 0.05616950988769531,
+    "all_records_valid": true,
+    "workload_problems": [],
+    "formal_verdict": "INCOMPLETE",
+    "old_comparison_not_done": "Fixed-v090 A comparator only; final pre-update v060 comparison remains unrun"
+  },
+  "jobs": {
+    "archive_build": 430,
+    "static_audit": 431,
+    "attribute_query_superseded": 432,
+    "attribute_query_corrected": 433,
+    "proof_build": 434,
+    "focused_build": 435,
+    "exclusive_controls": 436,
+    "coordinated_import_other_owner": 437,
+    "model_relink": 438,
+    "quality": 439,
+    "cost": 440
+  },
+  "raw_root": "spark:/home/pmeenan/scratch/m35-d3a/q8-pdl",
+  "provenance_sha256": {
+    "archive-build-receipt.json": "fa185120b96eae6fa1501895416467526b259122f4faeaee876f2c5bf9d8cae6",
+    "static-proof-receipt.json": "de33376022bf6c2bcde8a9f2fb222594b52305f9cb9f8d404fc51d991e2f7c1c",
+    "function-attributes.json": "0ff18ecd8fc56b851f88a0b37f81c990aa02b76a024f6ac157667d44382d1e82",
+    "proof-build-receipt.json": "1355f4217589431ba4d4ee16a0d48a0f70f97498922cce71c1e14fc383cc849c",
+    "focused-build-receipt.json": "204b31fe8826c485ac8d5fc4022826eb82f16d6965db7a0eeb2eff321e2c71a3",
+    "controls-result.json": "fabab1c57323e3c832ea8d4db61f13cbef695798e94fa3585ff817ee0bfdb52d",
+    "proof-summary.json": "d99a91fc78b87f5ec87f33e3ddbbbcba0b84b8cbbded133700b44487d80125df",
+    "model-link-receipt.json": "0e484d7b9e1a0d8d1d3bff6c35e3098e4acae725d668251b21cc27fa9583dcad",
+    "pdl-audit.txt": "67776053cd4b0c8eb25a849c44bb8a356041cf42f23f2150d4d798f0382baa14",
+    "resources.txt": "bda4b789786152fc4da27f92e0c4ad74802d99a888afbae5006d3e85c61f2480",
+    "sass.txt": "f591dbaf15ec1fb1a97edefae87a3490518684175ebe4fc0e182ecfc978d0cf9",
+    "proof.log": "aa9b2aac2e0739d5e610eae28ea93eef4eb1ff1126abdd67e75ba64c9b2837a8",
+    "focused.log": "222dd771eadb09543a5ba65e529f2551f4183909bf63f2d1407ef6f4fbd63cb5",
+    "gemma26.log": "d9518c4079e2300ac0541361f2971a7407a6c4cad30bd926b65cc89cc0bbf8f9",
+    "e4bk8.log": "86e4989b3f1c518b3caa0dc218a876c00bcec8bbe7f3979d2d1c55ac4ee2fa19",
+    "model-results.json": "6efe1e0f6703aaaf3e0667960cf6abb63f3605309f891df58fec3ca084473cd0",
+    "executed-plan-proof.json": "5708141ee0d1c94bc96619a2d590d93f5e22bd4b3d3762b6f6d90daae4b9e0d4",
+    "gemma26-cost-screen/prereg-screen.json": "69801d36a230628cae6c3db85747fb19ca8f4f85402fb6e45701afdfdcdaad8b",
+    "gemma26-cost-screen/summary.json": "b3f7a539a5c721583ce45044d779ef16a5ace991ec600d1c230a3c886fc35f9c",
+    "gemma26-cost-screen/verdict.json": "6f140cfb6e2dedf17acc10a98c0d09587f3582bc1077cbc36dbab34c9e0e7a8d"
+  }
+}

@@ -1,0 +1,694 @@
+{
+  "status": "STOP: candidate fails frozen performance criteria; no model trial, retry or production adoption",
+  "jobs": {
+    "build": 476,
+    "static": 477,
+    "proof": 478,
+    "micro": 479
+  },
+  "source_hashes": {
+    "micro.cc": "ac67aaa0129fa5562be278520e5dbe4e96b5fb33bba632cb632caac7856142af",
+    "micro.diff": "663eda5564d7ef9e9c340c0998b7750ccc17c444439ef00b971fe88f05a25a67",
+    "paired_dispatch.h": "37cf9977351b5cd034b43a4967879bf00664b37fc2ca24e51d190b5814f37810",
+    "HOST-PROTOCOL.md": "696d71a6e24ab3ae7d08c2365ef2ed5e8639dfae968f39b834cf80710fac4c4f",
+    "decode_q8_paired.cu": "281b46746f27a4db385635912a14df57f0aa843ae92b0289b9dfd938b951e9de",
+    "proof.cu": "b15fd54e110ae4202777246eb9843955e1cbb90baab54d41d8b8ce1fcd1c048e",
+    "kernel.diff": "1be784295dbab588260a2bd50edc03593f4e6cda3eb731b6b79520d5c070d59a",
+    "proof.diff": "bb8e46c75e026437f9f719f1b7ff3d98bb9610468fb66b1304e6de77f8a635ff",
+    "KERNEL-PROOF.md": "85041a0022517f39421c82c5233fc08578090c011a7ed08bb95e3ec601157626"
+  },
+  "objects_and_ELFs": {
+    "decode_q8_paired.cu.o": "58fa94a296bbc91953a88e9fa41206818f02e1c0ed366be1f897b2657556cc88",
+    "proof.cu.o": "a91ab9ae9b13a32278726ca47b770f878d0bee6043936fa867d48a5c9f95e0da",
+    "micro.cc.o": "9b6c9d2cf567cc5de0648772bd117f12d7ecc7f9b883aa5b6ca4cf443c4f5a1a",
+    "proof": "fe414555b79e6d1ce6d6814de8b2c470bad591c32725e2bcfda204ef962bcac3",
+    "micro": "21955484efef7daf564a378325887a127ee31e7bd88af6e2699a79d7f7001445"
+  },
+  "linked_inputs": {
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "048329e83c30d8e5bb5b2a279cb172fb712c1c7616d388ac1032e2dabb600a8b",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "007523e928236b308e9cc49cf06fd42049fe14a17b32de571087f88a60ed9e62",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "6fd7084b9a99366735b4cc596f121fe9158e9d5aa88db715fb44bc229ba59c73",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "43d2178ce4c532c6028e0d81ce1e7e842cdc5bd7516c271d2ee3870542f236a5",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "4edacd2348eb41967fb23a7b7f506af1ccacf27a1d1afd450c6a0f09fc2763f3",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "fdaac94b37c522d3333581de1fe5fb619bc09397e8b1b7749db84eebe7d3ed93",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "6a6bc24f7732190bfc567e5898693ad21d7afa61776b208323451310da533877",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "6d17f8ed5e4d03fa226cf789ba20a974975a7b5ab38d45147e12e2d5f160eeaa",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+    "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+  },
+  "linked_inputs_unchanged": true,
+  "static": {
+    "audit_rc": 0,
+    "object_sha256": "58fa94a296bbc91953a88e9fa41206818f02e1c0ed366be1f897b2657556cc88",
+    "current8_baseline": {
+      "2": {
+        "X_float4_LDG128_count": 8,
+        "instruction_count": 248
+      },
+      "1": {
+        "X_float4_LDG128_count": 4,
+        "instruction_count": 200
+      }
+    },
+    "paired": {
+      "2": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__94486d51_19_decode_q8_paired_cu_74aeb67b23Q8PairedPdlVectorKernelILi2EEEvNS1_4ArgsE",
+        "instruction_count": 536,
+        "instruction_sha256": "8cde031e854c74312e765e2632f9333c5ffadbc4260c3b46d10e6b00094ca38e",
+        "wait_index": 41,
+        "trigger_index": 268,
+        "X_float4_LDG128_count": 8
+      },
+      "1": {
+        "function": "_ZN4llmp7kernels6decode52_GLOBAL__N__94486d51_19_decode_q8_paired_cu_74aeb67b23Q8PairedPdlVectorKernelILi1EEEvNS1_4ArgsE",
+        "instruction_count": 328,
+        "instruction_sha256": "b2dfe2073975d10b5774fa52eb5e64448c4725e7579675d6f3b0ba262eeb0689",
+        "wait_index": 38,
+        "trigger_index": 218,
+        "X_float4_LDG128_count": 4
+      }
+    },
+    "registers_by_cols": {
+      "1": 48,
+      "2": 64
+    },
+    "local_stack_shared_bytes": 0,
+    "occupancy": "not queried; no inference from registers alone"
+  },
+  "proof": {
+    "positive_controls": 480,
+    "bit_cases": 480,
+    "replays": 1440,
+    "full_active_FP64": "PASS using unchanged bound inside proof",
+    "guards": "PASS",
+    "focused_tests": 5,
+    "receipt": {
+      "proof": {
+        "rc": 0,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/q8-paired/proof"
+        ],
+        "seconds": 3.6426937580108643,
+        "log_sha256": "9f3c209e4084905144eae545655d2aabbf69a0e7e1f0cffceb620f30f69acb1d"
+      },
+      "focused": {
+        "rc": 0,
+        "command": [
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_gpu_test",
+          "--gtest_filter=DecodeGpuTest.VectorAndMatrixProductsOfEveryDecoder:DecodeGpuTest.ProductsAreRowInvariant:DecodeGpuTest.MatricesOfOneWeightAndGroupedEdges:DecodeGpuTest.EveryTemplateCapturesAsOneKernel:DecodeGpuTest.Q8VectorPackedAlignmentAndSignedScaleBytes"
+        ],
+        "seconds": 3.185945510864258,
+        "log_sha256": "68f696f572b820e69a4e3fa847ea08ae4efce8c3e84f5be5638e882716416474"
+      }
+    }
+  },
+  "micro": {
+    "cases": [
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 15.3919999,
+            "min_us": 15.3240003,
+            "max_us": 15.47
+          },
+          "paired": {
+            "median_us": 16.2265003,
+            "min_us": 16.0520002,
+            "max_us": 16.3720008
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 19.0229993,
+            "min_us": 18.8755002,
+            "max_us": 19.4930006
+          },
+          "paired": {
+            "median_us": 16.6595001,
+            "min_us": 16.3794998,
+            "max_us": 21.8055006
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 11.2669999,
+            "min_us": 11.1410003,
+            "max_us": 11.345
+          },
+          "paired": {
+            "median_us": 13.1844999,
+            "min_us": 12.9749998,
+            "max_us": 13.2245002
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 12.5094997,
+            "min_us": 12.3715,
+            "max_us": 13.9380004
+          },
+          "paired": {
+            "median_us": 13.6780003,
+            "min_us": 13.5399997,
+            "max_us": 19.6864996
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 21.2709997,
+            "min_us": 21.0260004,
+            "max_us": 24.2145006
+          },
+          "paired": {
+            "median_us": 22.4974994,
+            "min_us": 22.2730003,
+            "max_us": 27.3499992
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 23.2005008,
+            "min_us": 23.0570007,
+            "max_us": 26.4660008
+          },
+          "paired": {
+            "median_us": 22.9074992,
+            "min_us": 22.6415005,
+            "max_us": 26.5964996
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 48.4745018,
+            "min_us": 47.5529991,
+            "max_us": 53.3419997
+          },
+          "paired": {
+            "median_us": 50.2755009,
+            "min_us": 48.9694998,
+            "max_us": 54.9420007
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 50.4579991,
+            "min_us": 50.3490008,
+            "max_us": 51.5545011
+          },
+          "paired": {
+            "median_us": 48.9879996,
+            "min_us": 48.7929992,
+            "max_us": 49.1805002
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 8,
+        "arms": {
+          "current8": {
+            "median_us": 110.276498,
+            "min_us": 110.207997,
+            "max_us": 113.573998
+          },
+          "paired": {
+            "median_us": 110.276498,
+            "min_us": 110.1515,
+            "max_us": 117.829502
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 16,
+        "arms": {
+          "current8": {
+            "median_us": 213.939503,
+            "min_us": 213.845998,
+            "max_us": 214.283004
+          },
+          "paired": {
+            "median_us": 213.878006,
+            "min_us": 213.6195,
+            "max_us": 214.029998
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 101.866998,
+            "min_us": 101.553001,
+            "max_us": 102.922
+          },
+          "paired": {
+            "median_us": 104.707003,
+            "min_us": 104.589999,
+            "max_us": 110.183999
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 103.009999,
+            "min_us": 102.821998,
+            "max_us": 108.466998
+          },
+          "paired": {
+            "median_us": 102.701999,
+            "min_us": 102.449998,
+            "max_us": 106.489502
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 3423.38705,
+            "min_us": 3402.55451,
+            "max_us": 3442.58094
+          },
+          "paired": {
+            "median_us": 3433.02011,
+            "min_us": 3424.51048,
+            "max_us": 3457.36957
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 3389.15849,
+            "min_us": 3380.9886,
+            "max_us": 3398.42796
+          },
+          "paired": {
+            "median_us": 3368.18957,
+            "min_us": 3364.9385,
+            "max_us": 3383.06904
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 47.4025011,
+            "min_us": 47.2260006,
+            "max_us": 52.3599982
+          },
+          "paired": {
+            "median_us": 48.1954999,
+            "min_us": 48.1089987,
+            "max_us": 50.1100011
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 48.3679995,
+            "min_us": 48.1100008,
+            "max_us": 55.2259982
+          },
+          "paired": {
+            "median_us": 47.967501,
+            "min_us": 47.4844985,
+            "max_us": 52.3734987
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 101.712003,
+            "min_us": 101.5535,
+            "max_us": 108.009502
+          },
+          "paired": {
+            "median_us": 111.093,
+            "min_us": 110.909998,
+            "max_us": 116.965003
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 102.849498,
+            "min_us": 102.364004,
+            "max_us": 109.784499
+          },
+          "paired": {
+            "median_us": 106.904998,
+            "min_us": 106.595002,
+            "max_us": 112.652503
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 6.06600009,
+            "min_us": 6.00549998,
+            "max_us": 6.10399991
+          },
+          "paired": {
+            "median_us": 8.48350022,
+            "min_us": 8.4180003,
+            "max_us": 8.61299969
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 7.62199983,
+            "min_us": 7.49399979,
+            "max_us": 11.2854997
+          },
+          "paired": {
+            "median_us": 10.21,
+            "min_us": 10.1779997,
+            "max_us": 12.2765005
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 47.4914983,
+            "min_us": 47.2499989,
+            "max_us": 50.7639982
+          },
+          "paired": {
+            "median_us": 48.5959984,
+            "min_us": 48.5294983,
+            "max_us": 55.3674996
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 48.5275015,
+            "min_us": 48.37,
+            "max_us": 52.889999
+          },
+          "paired": {
+            "median_us": 47.8399992,
+            "min_us": 47.7139987,
+            "max_us": 49.0725003
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 47.9050018,
+            "min_us": 47.7524996,
+            "max_us": 49.7570001
+          },
+          "paired": {
+            "median_us": 51.1390008,
+            "min_us": 50.9440005,
+            "max_us": 58.7784983
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 51.7640002,
+            "min_us": 51.5525006,
+            "max_us": 53.3200018
+          },
+          "paired": {
+            "median_us": 49.268499,
+            "min_us": 49.1530001,
+            "max_us": 55.3099997
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 1,
+        "arms": {
+          "current8": {
+            "median_us": 2719.91491,
+            "min_us": 2711.67207,
+            "max_us": 2735.25095
+          },
+          "paired": {
+            "median_us": 2773.86856,
+            "min_us": 2771.46697,
+            "max_us": 2781.15606
+          }
+        }
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 2,
+        "arms": {
+          "current8": {
+            "median_us": 2693.50195,
+            "min_us": 2686.93709,
+            "max_us": 2713.47761
+          },
+          "paired": {
+            "median_us": 2646.28196,
+            "min_us": 2641.6831,
+            "max_us": 2648.67258
+          }
+        }
+      }
+    ],
+    "raw_samples": 364,
+    "FP64_samples": 312,
+    "max_error_over_bound": 6.644845571881258e-05,
+    "weights": [
+      {
+        "kind": "weights",
+        "k": 2112,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 25276416,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 1024,
+        "copies": 9,
+        "rotating_bytes": 27574272,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 2048,
+        "copies": 5,
+        "rotating_bytes": 30638080,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 4096,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 8192,
+        "copies": 4,
+        "rotating_bytes": 98041856,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 262144,
+        "copies": 4,
+        "rotating_bytes": 3137339392,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 4096,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 8192,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 98041856,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 512,
+        "copies": 17,
+        "rotating_bytes": 26634240,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 4096,
+        "n": 2880,
+        "copies": 4,
+        "rotating_bytes": 50135040,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 4096,
+        "copies": 4,
+        "rotating_bytes": 50135040,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 201088,
+        "copies": 4,
+        "rotating_bytes": 2461317120,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      }
+    ],
+    "decision": {
+      "head_improvement_pct_by_rows": {
+        "1": -0.28138974236056047,
+        "2": 0.6187057956088649
+      },
+      "body_geomean_improvement_pct": -2.726020154420228,
+      "worst_case": {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 1,
+        "improvement_pct": -39.85328213208119
+      },
+      "passes_frozen_criteria": false
+    }
+  },
+  "micro_receipt": {
+    "rc": 0,
+    "command": [
+      "/home/pmeenan/scratch/m35-d3a/q8-paired/micro",
+      "--case",
+      "dense_quantized",
+      "--reps",
+      "64",
+      "--batches",
+      "7",
+      "--rows",
+      "0"
+    ],
+    "seconds": 29.815679788589478,
+    "ELF_sha256": "21955484efef7daf564a378325887a127ee31e7bd88af6e2699a79d7f7001445",
+    "log_sha256": "d923cdc730ab523627b388d484651bc190e7ad61ddbd6b401caf27ecdd6f7660"
+  },
+  "raw_location": "spark:~/scratch/m35-d3a/q8-paired/",
+  "limitations": [
+    "Synthetic seeded Q8 weights; no model inference",
+    "StaticXload count perpair:4/8 versusbaseline4/8 peroutput; does not prove dynamic traffic reduction",
+    "Fixed26cases7AB/BA batches, no sample extension"
+  ],
+  "production_unchanged": true
+}

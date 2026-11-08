@@ -11,6 +11,13 @@ namespace llmp::runtime {
 namespace {
 using format::Encoding;
 using ir::NumericalChange;
+constexpr std::array kI16Weights{Encoding::kQ8_0};
+constexpr std::array kI16Rows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+                              std::uint64_t{4}, std::uint64_t{8}};
+constexpr std::array kAdditionalI16Rows{std::uint64_t{5}, std::uint64_t{6}, std::uint64_t{7}};
+constexpr std::array kFurtherI16Rows{std::uint64_t{9},  std::uint64_t{10}, std::uint64_t{11},
+                                     std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14},
+                                     std::uint64_t{15}};
 constexpr std::array kF32{Encoding::kF32};
 constexpr std::array kBf16{Encoding::kBF16};
 constexpr std::array kMxfp8{Encoding::kMxfp8};
@@ -31,8 +38,10 @@ constexpr std::string_view kImageNumericalEvidence =
 // 40803567725558418f1993e1c50948870d92ea7022fea40151846334fbd03d70.
 // Its manifest pins the same three source shards as the report. Keep the
 // IQ3_S evidence in selected products, not unrelated dense products.
-constexpr std::array kQwenBlock{Encoding::kQ6_K, Encoding::kQ8_0, Encoding::kIQ2_S,
-                                Encoding::kIQ4_NL};
+// v0.9.0 dense Q8_0 activation requantization fails the existing Gemma26
+// and E4B quality gates. Prior dense grants do not qualify that arithmetic;
+// selected-expert evidence and every routed grant remain unchanged.
+constexpr std::array kQwenBlock{Encoding::kQ6_K, Encoding::kIQ2_S, Encoding::kIQ4_NL};
 constexpr std::array kQwenExpert{Encoding::kQ6_K, Encoding::kQ8_0, Encoding::kIQ2_S,
                                  Encoding::kIQ4_NL, Encoding::kIQ3_S};
 constexpr std::array kVectorRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
@@ -42,8 +51,7 @@ constexpr std::array kVectorRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64
 // index.json sha256 4f84772b3cfa5912e6a5ece00f438b9b8ac330679dd848a1896810f7d48a8e80,
 // spec.json sha256 ddaaa1d38bd6a501b9ef891bc0f639a70f41b19ff85a85674be5d77470e7a8e8.
 // Dense and selected-expert role inventories are deliberately separate.
-constexpr std::array kFinalProduct{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ6_K,
-                                   Encoding::kQ8_0};
+constexpr std::array kFinalProduct{Encoding::kQ4_K, Encoding::kQ5_K, Encoding::kQ6_K};
 constexpr std::array kFinalExpert{Encoding::kIQ2_XS, Encoding::kIQ3_XXS, Encoding::kMxfp4};
 constexpr std::array kFinalRows{std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
                                 std::uint64_t{4}, std::uint64_t{5}};
@@ -60,6 +68,44 @@ constexpr std::string_view kVectorDigest =
 // Device facts are explicit in every record. Nothing derives evidence from
 // an architecture number or treats a missing device as the historical Spark.
 constexpr std::array kEvidence{
+    // Independent report records per-model observations separately from the
+    // fixed per-row arithmetic/row-invariance transfer; no all-roles cross-product claim.
+    ComponentNumericalEvidence{
+        .change = NumericalChange::kBlock32I16ProductInput,
+        .semantic = "product.block32_i16",
+        .report = "docs/experiments/m35-d3a-ggml-v090/q8-i16-quality-evidence.json",
+        .digest = "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kI16Weights,
+        .rows = kI16Rows},
+    // Separate independent joined-quality evidence for exact rows 5, 6, and 7.
+    ComponentNumericalEvidence{
+        .change = NumericalChange::kBlock32I16ProductInput,
+        .semantic = "product.block32_i16",
+        .report = "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows-quality-evidence.json",
+        .digest = "db8bd69a3ef2ab93615aa65d8e94c663195168a7baefcadadfd3778af3cdb961",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kI16Weights,
+        .rows = kAdditionalI16Rows},
+    // Separate joined-quality body-row observations and explicit per-row role transfer.
+    ComponentNumericalEvidence{
+        .change = NumericalChange::kBlock32I16ProductInput,
+        .semantic = "product.block32_i16",
+        .report =
+            "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows9-15-quality-evidence.json",
+        .digest = "dfb7f434c8f6ab8d0a367702df3020b809fade640783ee28f8762f14acb2fc90",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kI16Weights,
+        .rows = kFurtherI16Rows},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16HyperConnectionIntermediates,
                                .semantic = "hc.sigmoid_per_stream_norm",
                                .report = kNativeReport,

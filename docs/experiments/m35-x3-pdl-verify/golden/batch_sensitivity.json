@@ -2057,23 +2057,23 @@
    "n_vocab": 262144,
    "regions": {
     "across_window_and_ring": {
-     "argmax_differs": 19,
+     "argmax_differs": 18,
      "end": 2048,
      "first": 1024,
-     "hard": 1,
-     "largest_margin": 0.5686779022216797,
-     "max_kl": 0.14930348736444599,
-     "mean_kl": 0.0015926656593164364,
+     "hard": 0,
+     "largest_margin": 0,
+     "max_kl": 0.030530499241356136,
+     "mean_kl": 0.0013542189621830814,
      "rows": 1024
     },
     "below_window": {
-     "argmax_differs": 12,
+     "argmax_differs": 22,
      "end": 1024,
      "first": 0,
-     "hard": 0,
-     "largest_margin": 0,
-     "max_kl": 0.4703213702095403,
-     "mean_kl": 0.001945875067538631,
+     "hard": 1,
+     "largest_margin": 0.7133355140686035,
+     "max_kl": 0.424053907489,
+     "mean_kl": 0.0021132074499900892,
      "rows": 1024
     }
    },
@@ -2082,20 +2082,20 @@
      "argmax_differs": 15,
      "end": 2048,
      "first": 1024,
-     "hard": 1,
-     "largest_margin": 0.6583833694458008,
-     "max_kl": 0.08197621670994441,
-     "mean_kl": 0.0016222209447282765,
+     "hard": 0,
+     "largest_margin": 0,
+     "max_kl": 0.03090036184000226,
+     "mean_kl": 0.0014658411158445087,
      "rows": 1024
     },
     "below_window": {
-     "argmax_differs": 9,
+     "argmax_differs": 22,
      "end": 1024,
      "first": 0,
-     "hard": 0,
-     "largest_margin": 0,
-     "max_kl": 0.4703213702095403,
-     "mean_kl": 0.002029455319357341,
+     "hard": 1,
+     "largest_margin": 0.7133355140686035,
+     "max_kl": 0.424053907489,
+     "mean_kl": 0.002054064504628322,
      "rows": 1024
     }
    },
@@ -2107,45 +2107,45 @@
    "n_vocab": 262144,
    "regions": {
     "across_window_and_ring": {
-     "argmax_differs": 21,
+     "argmax_differs": 16,
      "end": 2048,
      "first": 1024,
      "hard": 0,
      "largest_margin": 0,
-     "max_kl": 0.17771774115684352,
-     "mean_kl": 0.0016659318523030056,
+     "max_kl": 0.04255686127382291,
+     "mean_kl": 0.0012758648401716944,
      "rows": 1024
     },
     "below_window": {
-     "argmax_differs": 19,
+     "argmax_differs": 17,
      "end": 1024,
      "first": 0,
      "hard": 0,
      "largest_margin": 0,
-     "max_kl": 0.030912952164762718,
-     "mean_kl": 0.0015143898915767665,
+     "max_kl": 0.03810389709358441,
+     "mean_kl": 0.0014791132878580028,
      "rows": 1024
     }
    },
    "swa_full_regions": {
     "across_window_and_ring": {
-     "argmax_differs": 21,
+     "argmax_differs": 17,
      "end": 2048,
      "first": 1024,
      "hard": 0,
      "largest_margin": 0,
-     "max_kl": 0.06984662748332753,
-     "mean_kl": 0.0016053957008257444,
+     "max_kl": 0.030795876060709465,
+     "mean_kl": 0.0013235994582386206,
      "rows": 1024
     },
     "below_window": {
-     "argmax_differs": 16,
+     "argmax_differs": 14,
      "end": 1024,
      "first": 0,
      "hard": 0,
      "largest_margin": 0,
-     "max_kl": 0.050028936844935756,
-     "mean_kl": 0.0015034971972733811,
+     "max_kl": 0.04936750579461111,
+     "mean_kl": 0.0015405296443597141,
      "rows": 1024
     }
    },

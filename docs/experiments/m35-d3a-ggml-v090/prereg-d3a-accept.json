@@ -1,0 +1,14 @@
+{
+ "slice": "D3a (GGML v0.6.0 to v0.9.0), continuation",
+ "written": "2026-11-07, after prereg-d3a-regate.json (sha256 6700892a...) and before any run of the tests below under this rule; a separate file so prereg-d3a-regate.json stays unchanged after its reference job (d3a-ref090b) started",
+ "spread_factor": 2,
+ "gates": {
+  "qwen38_accept_states": {
+   "test": "Qwen38/ComponentRunnerQwen38Gpu.AcceptOneMatchesVerifyRowOne/*, AcceptTwoMatchesTwoSingleRowSteps/* (modelopt, gguf)",
+   "replaces": "(1) bit equality of the GGUF's layer-0 conv.0 and recurrent.0 between a three-row verify accepted at k and k single-row steps; (2) a fixed 2.5e-2 on every conv/recurrent tensor's squared relative L2 distance between the two. (1) held because upstream MMVQ computed a Q6_K product of K 2,560 (blk.0.attn_qkv) with the same four warps for one and three columns on the GB10; v0.9.0's 2744e48d1 gives Q6_K two ints a thread (VDR 2), so the one-column launch now takes the halved-iteration eight-warp schedule (mmvq.cu should_halve_iters: 10 blocks, 8 a 4-warp pass, idle 0) and its sums are added in another order. The fast verify plan is not a row-invariant plan (D-092's row-invariant products are llmp.mmvq.rows, which this plan does not select), so the equality was a coincidence of the schedule, not an invariant (rule 11). (2) was not derived from any reference; the modelopt case now reads 0.0300 and 0.0338 at recurrent.45/46 (job d3a-models-other-r2)",
+   "truth": "the same test's own measurement of the axis: a three-row verify kept whole against three single-row steps from the same prompt state (the multi-row arithmetic's spread over the same three tokens), run in the same test",
+   "rule": "for every conv.* and recurrent.* tensor: ||accepted - single_k||^2 <= spread_factor^2 * ||verify_three - single_three||^2 (where the multi-row arithmetic is bit-exact the accepted state must be too); the accepted state still differs from the kept-whole verify's; ple_conv.2 and the KV prompt prefix stay bit for bit. The old ratio is printed for information",
+   "disclosure": "seen: the modelopt ratios above and the GGUF layer-0 mismatch; not seen: any verify-three against single-three spread"
+  }
+ }
+}

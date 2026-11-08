@@ -1,0 +1,361 @@
+{
+  "format": "llmp-i16-constant-group4-scratch-screen/1",
+  "status": "REJECTED_BY_FROZEN_PERFORMANCE_SCREEN; NO_ADOPTION",
+  "source_manifest": {
+    "production_source_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "files": {
+      "CONTRACT.md": "3c742f392c4e8457dd4a3c3b232e0b8eb4b21fa95390d967d98d72c4160bc7e2",
+      "constant-refinement.diff": "c97c7b330f90d22e5b8d8a123b278b824f2facbf242af9fe7861cb7e13c10872",
+      "proof.cu": "4b790364f715fbf9db9b81c0b7aa82a66b639ed3f98059a13fec0e4720ae21dd",
+      "batch_constant.cu": "bb20c078d6394c299c44ccca2979ec14f58cc793a15c5c3cf215bcd4b890b52a",
+      "batch_constant.h": "c02d000491e111db905e92cbe387fde18e58517116f4797bf601542f036f0fb6"
+    }
+  },
+  "host_manifest": {
+    "micro.cc": "fcca4ab45bced6d49e1cef3dd79f0a9e0249758dea746873842045ff70f894ce",
+    "MICRO-PROTOCOL.md": "bf25f43bdbece4ef8ffdc94ac1bbec1a085d890e2b32d021ea4315f82e200d4a"
+  },
+  "validation": {
+    "jobs": {
+      "build617": "PASS",
+      "static618": "PASS",
+      "proof619": "PASS"
+    },
+    "build": 4.394880431937054,
+    "proof": {
+      "rc": 0,
+      "seconds": 17.540078511927277,
+      "ELF_sha256": "7fa9b0371f1a3dec4f3f3c78717d18004d857be9d009770f934e054d4c741fa2",
+      "log_sha256": "b890a21b9ae821ec1a4ef3c2c26fa08308d72c83a35e096767035ec7272a2ba1",
+      "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+    },
+    "proof_counts": {
+      "I16_numerics": 61456,
+      "prior_i16_equality": 664,
+      "positive_early_read": 2560,
+      "bit_equality": 2560,
+      "edge_control": 24
+    },
+    "api_markers": [
+      "split=0",
+      "split=1"
+    ],
+    "unchanged": {
+      "batch_constant": {
+        "Prepare": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot1": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot2": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot4": {
+          "instructions": true,
+          "resources": true
+        }
+      }
+    },
+    "grouped": {
+      "GroupedDot4Groups4": {
+        "resources": "REG:48 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instructions": 504,
+        "wait": [
+          31
+        ],
+        "trigger": [
+          326
+        ],
+        "payload_LDG_range": [
+          61,
+          293
+        ],
+        "MUFU_RCP": 0,
+        "pdl_audit_rc": 0
+      },
+      "GroupedDot4Groups3": {
+        "resources": "REG:48 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instructions": 504,
+        "wait": [
+          31
+        ],
+        "trigger": [
+          326
+        ],
+        "payload_LDG_range": [
+          61,
+          293
+        ],
+        "MUFU_RCP": 0,
+        "pdl_audit_rc": 0
+      },
+      "GroupedDot4Groups2": {
+        "resources": "REG:48 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instructions": 504,
+        "wait": [
+          31
+        ],
+        "trigger": [
+          326
+        ],
+        "payload_LDG_range": [
+          61,
+          293
+        ],
+        "MUFU_RCP": 0,
+        "pdl_audit_rc": 0
+      }
+    },
+    "production_source_unchanged": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "production_object_unchanged": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "micro_status": "Completed later by jobs620/621; see performance"
+  },
+  "performance": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS",
+    "result": {
+      "rc": 0,
+      "seconds": 20.831089020939544,
+      "ELF_sha256": "f0a714a1221b37b7e276034948b7d68aa2f4f9ac48c1866dad8705315712731b",
+      "log_sha256": "1e2d5a36b46b50e2c72aa4faca0ec5bf72ce354be66b43c782eab8417095fc6f",
+      "prereg_sha256": "0793d700cefe72cbebded69a08ffce9613ece29aadc3d1c4e655ac244a204ae0",
+      "production_inputs_unchanged": true
+    },
+    "counts": {
+      "fixture": 4,
+      "correctness": 8,
+      "timing": 112,
+      "post_timing_guards": 8,
+      "median": 16
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 2112,
+            "n": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              58.6455017,
+              49.4984984
+            ],
+            "ranges_us": [
+              [
+                58.4710017,
+                63.6750013
+              ],
+              [
+                49.4289994,
+                56.6040017
+              ]
+            ],
+            "gain_percent": 15.597109812089805,
+            "time_regression_percent": -15.597109812089805
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              83.9084983,
+              86.994499
+            ],
+            "ranges_us": [
+              [
+                83.7780014,
+                91.2370011
+              ],
+              [
+                86.8050009,
+                87.0864987
+              ]
+            ],
+            "gain_percent": -3.677816624683894,
+            "time_regression_percent": 3.677816624683894
+          },
+          {
+            "k": 8192,
+            "n": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              149.635494,
+              158.256501
+            ],
+            "ranges_us": [
+              [
+                149.187997,
+                161.387995
+              ],
+              [
+                157.612503,
+                158.420995
+              ]
+            ],
+            "gain_percent": -5.761338282479955,
+            "time_regression_percent": 5.761338282479955
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5400.02203,
+              5928.02858
+            ],
+            "ranges_us": [
+              [
+                5381.96564,
+                5402.66848
+              ],
+              [
+                5909.33657,
+                5940.04297
+              ]
+            ],
+            "gain_percent": -9.777859184030024,
+            "time_regression_percent": 9.777859184030024
+          }
+        ],
+        "weighted_sum_us": [
+          10005.277008500001,
+          10379.128512
+        ],
+        "weighted_gain_percent": -3.7365432579467006,
+        "worst_case_time_regression_percent": 9.777859184030024,
+        "frozen_criterion_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 2112,
+            "n": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              59.4915003,
+              50.627999
+            ],
+            "ranges_us": [
+              [
+                59.390001,
+                66.5204972
+              ],
+              [
+                50.5260006,
+                59.5199987
+              ]
+            ],
+            "gain_percent": 14.898769160810687,
+            "time_regression_percent": -14.898769160810687
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              85.4080021,
+              87.6355022
+            ],
+            "ranges_us": [
+              [
+                85.2515027,
+                91.8935016
+              ],
+              [
+                87.475501,
+                92.5145
+              ]
+            ],
+            "gain_percent": -2.6080695546442323,
+            "time_regression_percent": 2.6080695546442323
+          },
+          {
+            "k": 8192,
+            "n": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              151.335001,
+              159.026995
+            ],
+            "ranges_us": [
+              [
+                151.169494,
+                160.964504
+              ],
+              [
+                158.901498,
+                159.077004
+              ]
+            ],
+            "gain_percent": -5.082759407389159,
+            "time_regression_percent": 5.082759407389159
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5438.62391,
+              5983.14667
+            ],
+            "ranges_us": [
+              [
+                5433.72726,
+                5440.74917
+              ],
+              [
+                5966.61901,
+                5996.98019
+              ]
+            ],
+            "gain_percent": -10.012142207494534,
+            "time_regression_percent": 10.012142207494534
+          }
+        ],
+        "weighted_sum_us": [
+          10115.243976500002,
+          10488.009170000001
+        ],
+        "weighted_gain_percent": -3.685182427295053,
+        "worst_case_time_regression_percent": 10.012142207494534,
+        "frozen_criterion_pass": false
+      }
+    },
+    "decision": "SCREEN_FAIL; STOP_NO_EXTENSION_OR_MODEL"
+  },
+  "limits": [
+    "Scratch-only scheduling candidate, production unchanged",
+    "Original dynamic grouping615 rejected/partial fixture failure retained separately",
+    "No full model run, no threshold change, no extension",
+    "SASS registers/resources static, no measured occupancy claim"
+  ],
+  "files": {
+    "proof.log": "b890a21b9ae821ec1a4ef3c2c26fa08308d72c83a35e096767035ec7272a2ba1",
+    "static-result.json": "15f67b3afd4c317f1e7eee0a3a2fa69a5d707a501f63deb022370b1d9801e68a",
+    "micro.log": "1e2d5a36b46b50e2c72aa4faca0ec5bf72ce354be66b43c782eab8417095fc6f",
+    "micro-prereg.json": "0793d700cefe72cbebded69a08ffce9613ece29aadc3d1c4e655ac244a204ae0",
+    "micro-result.json": "4294178ac2267574bde969009c90686a4c0df532266634b547fc4898a69a2ed9"
+  },
+  "root_review": {
+    "raw_sample_counts": {
+      "fixture": 4,
+      "correctness": 8,
+      "timing": 112,
+      "post_timing_guards": 8,
+      "median": 16
+    },
+    "all_medians_recomputed": true,
+    "raw_samples_retained_outside_repository": "/tmp/llmp-d3a-fa/i16-batch-constant-review/micro.log",
+    "source_report_sha256": "ff920ab5e355f8eaafe490b95390a051981e2744d5ca2b3649f86d462b7cbae9"
+  }
+}

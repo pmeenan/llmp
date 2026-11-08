@@ -1,20 +1,20 @@
 {
  "digests": {
-  "continued.0": "194c74643963715c77548ed900e53f947f40a3e414ee4a3b760f80c8c87af293",
-  "continued.1": "f5c9c0fffee08ed947234e37815bc0fd7ba2d73228bd04de22571904308d9cd4",
-  "heads.0": "10c2252c219d3eaa0abc070898fd38e1c744a79ca5822fe9b6b3a34f317f58e4",
-  "heads.1": "afec141a6ec46a3775c215b38b7cc41735cf81157adbf7970032d6ac463f4dd5",
+  "continued.0": "246813f6f9dca4044a8605136553d2dcb559e7d0f7bfb4d0d133a6abd49b23a4",
+  "continued.1": "35acfe00cbe0a8cfd0fd31a55dbda691ce3c1fa819584e1d1f2b7aaab6cb7794",
+  "heads.0": "f5d1566ca32b798699a1011777f0a0c9575d923cda40bdfe9b6bd05a8adc9105",
+  "heads.1": "071ebf5c6eb214694350785d6ec47b3906c5e4bae12977f51866fac60ad8a704",
   "history.0": "34934b56a74ca1a5db9d2de7294fcba041f076a3958025a0a2cbb2ad85c53ea7",
-  "history.1": "ce4de27fdc7e45d4bbf249be3d03812788bd9fbeeaaf8d2eb37d91807e46789e",
-  "logits.0": "7ee41888305e90e20e8486eae840ed2a42a3ea356285821be606413fdd202a3e",
-  "logits.1": "9d6b341e0daa1ae504f9c922db4f82137f2f571aa6519b430f4d8d028d4e71f8",
-  "resumed.0": "9fb96fdeb79fdb3b261dc449802ffdcedd211593890c85e0b9495d32cb19e01f",
-  "resumed.1": "8a41250c1434122841382d2f4392a2636cb19eec511606bde364c0e2ae8df807",
-  "state.0": "5aef604b1b312be6924722702449b1c0417df69459e9c38e8d11fe24c55f2409",
-  "state.1": "c698cee79f2f1cd533637b755dbe82bcd2899142e3f3aac41f626aede0412417",
+  "history.1": "9ce681dc788fcdb6ded77de30e8840533ed5901c1aa90268321dfb245f035a13",
+  "logits.0": "7ffb8441a6b6464e077559abd041a7bfa2f1b7d6c14fd5ea0e7db5eee4771059",
+  "logits.1": "c46b2c97d1caca1a3ad60b8139d6464276eff1b23e59266479fa6d791e700f7a",
+  "resumed.0": "4d6dc0ea786ca0a1c1547d479e14c12fa6ae0ac504c7a0acc9693d2e5756f924",
+  "resumed.1": "882cf71bfe0bbe4d752f47315a2bff7f3e71565498d0d6f3f5ad3d266d963212",
+  "state.0": "443f275fcf6924775e45f71a5158db0f152b30346b131a7470cca4971e89baad",
+  "state.1": "6edcde19da66d4c893e412358c2881b158804f6f22128acf203c40cada793d54",
   "tokens.0": "235322,235279,235313,591",
-  "tokens.1": "529,563,818,5279"
+  "tokens.1": "529,235262,818,5279"
  },
  "family": "gemma_Gemma2",
- "provenance": "Recorded 2026-10-18 on spark-c4e2 (GB10), integrated R8+R7 source manifest 1b0cab3369b4b8c195ccb4b581f4338be752b484f8b7a19431577204e1a18e03, from the original two-owner frozen fixture (.0/.1 identify owners). Changed selected reductions preserve the original finite-head, completed generation, prefix-reuse, spill/restore, checkpoint/restart and retirement checks. Bounded 1070-target and both fixed-reply controls match final R6 for Gemma2/26, or the independently retained historical accepted1facc957 Gemma3 record. Original per-key failures and raw Gemma3 final-R6 pair failure remain external evidence; no threshold, grant, token/state assertion or source encoding was relaxed. Owner-0 float digests (heads.0, logits.0, state.0, continued.0, resumed.0) updated 2026-10-19 on spark-56f5 (GB10) for R10 WaveComposer::CanJoinPrefill joining unequal-length JoinedPrompts({7, 11}) into one 18-row mmq step; tokens.0, history.0 and all .1 digests unchanged."
+ "provenance": "Refreshed 2026-11-08 on Spark-b GB10 from final D3a GGML v0.9.0 and qualified original-arithmetic prepared I16/shared preparation, selected output-pair scheduling and norm/planner changes. Exact ELF hashes and recording/unset normal receipts retained with this refresh. Original independent references and bounds unchanged. Gemma2 remains bounded-controls-only; Gemma26 target independent V2 checks passed, assistant state/target verification controls passed without claiming an independent assistant oracle."
 }

@@ -631,6 +631,11 @@ const ComponentDef& ResidualPle() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kProductRoles,
                     .encodings = kProductEncodings},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "residual.ple",

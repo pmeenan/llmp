@@ -3132,3 +3132,269 @@ round registered `bounds-r2.json` before its jobs.
   DenseDecoder, DensePromptPublication, ComponentsQwen2 and RoutedComponent
   suites; workstation `gpu-discrete` 24/24 and `Exl3SelectedTest` 7/7.
 - **Not run.** The `cpu` preset and the full shared set.
+## D3a: GGML v0.9.0 (2026-11-07, in review)
+
+Worktree `m35/d3a`. The GGML pin moves from llama.cpp v0.6.0 to v0.9.0
+(`cd959bae`), every patch regenerated; details, gates and results in
+[m35-d3a-ggml-v090](experiments/m35-d3a-ggml-v090/README.md), registered in
+`prereg-d3a.json` before the native runs and, for the re-gates,
+`prereg-d3a-regate.json`, `prereg-d3a-accept.json` and `prereg-d3a-x3.json`
+before theirs.
+- **Pass.** The GGML suites on a GB10; the shared `-L gpu -LE models|timing`
+  set after the fixes below (`d3a-b3-gpu1`, then `d3a-b3-t2`, spark); the PDL
+  SASS audit (`d3a-pdl-audit2`, on the 0018 tree); sm_86 (workstation RTX
+  3080 Ti, `gpu-discrete`: 238 of 242, the four Qwen3.8 decode-proof cases
+  need artifacts the workstation does not hold). Q-gates against their
+  committed bounds (on the 0018 tree): GLM-4.7-Flash 10/10, gpt-oss-120b,
+  Muse Glimmer Q4_K_M, Gemma 4 E4B Q8_0 10/10, Qwen3.8-27B Q4_K_M. Against
+  llama.cpp v0.9.0: the Gemma 4 likelihood rows, the VQ parity for all three
+  models (the 31B equal to llama.cpp to the printed digit again: 0.039985
+  against 0.039976), the two-row check, the Llama 3.2 1B Q4_K_M joined wave,
+  the Qwen3.8 quant head and accept tests, DeepSeek V4 FixedPrompt, the Qwen2
+  FP16 control's truth gate, the 26B-A4B components decode.
+- **Patch 0018 dropped.** It kept GGML's scalar `rms_norm` rows, so
+  llmpalooza's norms summed in another order than llama.cpp v0.9.0's float4
+  rows: that, not the Q8_1 sums, was the 31B's 0.0962. The fused kernels
+  bit-equal to `rms_norm` (DeepSeek V4 HC norm, post-norm and Q head;
+  Qwen3.8 HC norm and mix, GDN norms) take v0.9.0's order from
+  `src/kernels/ggml/rms_norm_order.cuh`; the GDN step follows v0.9.0's
+  four-columns-a-warp recurrence and the gates its `log1pf` softplus.
+- **Frozen digests** re-recorded after their gates passed: DeepSeek V4
+  target, DSpark, IQ2_XXS, Qwen3.8 GGUF, Qwen2 FP16 (`d3a-b3-freeze2`),
+  Gemma 2, Gemma 4 31B and its assistant (`d3a-b3-freeze`). Not: Gemma 3,
+  Gemma 4 26B-A4B and its assistant.
+- **Historical failures (pre-integration).** Gemma26 components and E4B k8
+  failed the earlier fixed-v0.9.0 integration. The final provisional
+  Q8 metadata/PDL/packed-load candidate passes their canonical gates
+  unchanged (job 456); full family and speed qualification is pending. The mtmd, dense-Q8 and DSpark failures
+  in this historical list have since been resolved (current status below).
+  `ComponentsGemma4ModelsGpu.Gemma26` prompt (max 11.21 >
+  9.01, mean 1.862 > 1.842; the decode passes; the 26B-A4B's prompt is not
+  computed as llama.cpp computes it, and its near-tie routing moves the
+  draw), X3's E4B k8 verify against its v0.9.0 golden (mean KL 1.472e-3 >
+  1.403e-3 across, 1.675e-3 > 1.627e-3 below), `InjectedRowsGpu.Gemma3Image`
+  against v0.6.0's mtmd (p99 1.023 > 0.855; no v0.9.0 mtmd golden),
+  `DenseDecoderServingGpu…/Llama32_1B_Q8_0` (joined fourth token differs from
+  solo; the Q4_K_M quality rule does not cover Q8_0),
+  `Dsv4EngineDspark.JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens` (one
+  greedy token in a forced-speculative wave); jobs `d3a-b3-gemma1`,
+  `d3a-b3-freeze`, `d3a-b3-other` (spark).
+- **Speed** (`tools/speed_gate.py`, old = main `0bcb0c7a`): Qwen3.8 GGUF and
+  gpt-oss within 1% at two blocks on the temporary scalar-rms-norm patch
+  tree (that patch was later dropped). After its removal, Gemma 4 31B
+  prefill is +0.92% / +0.94% (C1/C4, two blocks,
+  `d3a-b3-speed-gemma31`); the scalar-norm tree's seven blocks had been
+  CONTINUE at +1.01% / +1.19%. nsys
+  (`d3a-b3-nsys`) puts the gap in upstream's `flash_attn_ext_f16<512>`
+  (+16%). The initial combine-race-barrier attribution was wrong: this GB10
+  D512 geometry has `np=2`, which already had that barrier before
+  1bb2b9fcb. An `np=1` ownership experiment did not affect this path and was
+  discarded. All upstream correctness barriers remain unchanged.
+- **Attention kernel recovery.** New patch 0018 specializes on presence of
+  `KV_rows`, preserving indexed gathering while compiling it away for
+  ordinary dense callers. The D512 8-query/GQA8 kernel retains 255 registers
+  and the same residency; static stack falls from 264 to 40 bytes (indexed
+  specialization: 264). Driver local bytes also fall 264→40, static SASS
+  `LDL`/`STL` counts 271/343→10/26; dynamic spill traffic was not measured.
+  Two ABBA blocks on `spark-b` lower selected graph
+  medians by 16.26% at 33 query rows and 19.59% at 1,025 rows. This is kernel
+  evidence, separate from whole-model recovery. Two matched Gemma31 ABBA
+  blocks against fixed v0.9.0 lower C1/C4 prefill means by 0.23%/0.95%;
+  decode slowdown means are 0.28%/0.53%, wall +0.06%/-0.37%. The verdict is
+  INCOMPLETE below the registered seven-block minimum, with wide confidence
+  bounds. Against old main, the two-block C1/C4 prefill residual means
+  are +0.62%/-0.20%, with confidence intervals [-3.00%, +4.36%]/
+  [-0.55%, +0.14%]. Neither full-gate passage nor elimination of the prior
+  penalty was established by those two-block screens. The later seven-clean-
+  block gate passes for timed `8d516891…`; source/actual-plan/GPU-body
+  equivalence supports transfer to `ca09cec7…` (same production source as
+  `5822e4cf…`). Exact scope and block-4 exclusion are recorded below. The expanded
+  FP64/guard/ragged/fixup/indexed controls and PDL tests pass; racecheck has
+  zero hazards/errors/warnings, synccheck zero errors. A bounded empty-row
+  control also exposed the local Q16 copy's missing patch-0007 direct-store
+  guard; mirroring that exact conditional makes F32 and Q16 outputs all
+  zero. [Evidence](experiments/m35-d3a-ggml-v090/attention-noindex-results.json),
+  [Q16 regression](experiments/m35-d3a-ggml-v090/attention-noindex-q16-guard.json).
+- **Pre-I16 integration checks.** The v0.9.0 mtmd reference, dense Q8
+  row-count rule and explicit last-token DSpark counter fix now pass their
+  targeted checks. Native GPU aggregate: 221 executed passes, 25 explicit
+  architecture skips; shared aggregate: 4,678 executed passes, one existing
+  disabled timing test. Qhead and runtime PDL checks pass. Final affected
+  model batches and unresolved frozen records remain pending. The final
+  provisional metadata/shared-PDL/packed-load candidate is built on source
+  manifest `4f140f83…`, runtime `5822e4cf…`. Spark focused checks pass
+  268/268 across nine targets with no skips; lasting PDL checks pass 5/5.
+  The canonical Gemma26 and E4B k8 gates pass unchanged bounds, as do E4B's
+  ten existing Q8 short/depth reference comparisons (458). Four other
+  approved E4B formats pass six existing short comparisons (459), with
+  unchanged inputs and bounds. Actual plans preserve
+  routed products and GLU; Gemma31 uses zero Q8 F32 vectors. Native targeted
+  decoder/admission/selection/rank checks pass, with sm86 PDL stress
+  explicitly skipped. Final affected-family, speed and frozen-record gates
+  remain pending; earlier scratch slowdowns are not final model results.
+  [Final validation](experiments/m35-d3a-ggml-v090/final-integration-checks.json)
+  retains exact identities, setup failures and proof limits.
+
+- **Dense Q8 precision and scheduling (2026-11-08, in progress).** The
+  explicit block32 signed16 candidate passes unchanged independent Gemma26,
+  E4B k4/k8, gpt-oss depth and Qwen GGUF full-logit/likelihood comparisons.
+  Shared preparation preserves individual product ownership and paid storage;
+  logical tied-weight leaves now retain their own role while sharing physical
+  resources. Moving the preparation launch signal to entry passes delayed
+  producer, graph replay, NaN-poison and static load-order checks. An earlier
+  one-block Gemma26 C1 comparison measures +0.306% decode time, +0.740%
+  prefill time and +0.527% overall time per output token, with +0.232 GiB
+  peak memory; it remains formally INCOMPLETE. Production numerical admission
+  passes 125 focused checks on Spark and native. Ordinary-admission Gemma26
+  canonical/joined, E4B k4/k8, GPT short/depth and Qwen chunk512/chunk4
+  independent quality controls pass. The later ordinary C1/C4 run exposes
+  +3.66%/+2.91% decode time (two blocks, formal INCOMPLETE); the C1-only
+  diagnostic does not transfer to that workload. Actual completed plans
+  select F32 fallbacks for verification rows outside the initial grant.
+  Separate independent evidence and focused checks now admit exact I16 rows
+  1–15; the final rows pass 144 focused Spark checks and unchanged canonical
+  and joined-short Gemma26 gates. Their ordinary screen still finds
+  +3.77%/+2.20% C1/C4 decode time in one block (formal INCOMPLETE).
+  Matched traces locate the remaining pauses in eight-row dense Q8 products.
+  Smaller row groups and a constant-index revision both fail their speed
+  screens, with no production adoption. Direct integer tensor cores pass
+  operator and sanitizer controls and cut weighted eight-row product time
+  by 38.07%, but single-row regressions reject the candidate. The
+  [same-order single-row specialization](experiments/m35-d3a-ggml-v090/q8-i16-mma-single-screen.json)
+  passes the strengthened numerical, delayed-input and sanitizer controls,
+  including 6,744 exact prior-MMA output/preparation comparisons. Its weighted
+  eight-row time improves 38.71%, but single-row body/head regressions of
+  3.06%/12.07% fail the fixed 2% guard, so it is not adopted. The
+  [address-only prefetch32 screen](experiments/m35-d3a-ggml-v090/q8-i16-mma-prefetch-screen.json)
+  also fails: single-row body/head time rises 27.10%/37.92%; no adoption or
+  expanded test/model run. The [four-lane DP4A screen](experiments/m35-d3a-ggml-v090/q8-i16-mma-dp4a-screen.json)
+  also fails: body/head +3.642%/+8.394%; no adoption, full-six expansion or
+  model run. The [tiled-K screen](experiments/m35-d3a-ggml-v090/q8-i16-ktiles-screen.json) also fails:
+  body/head +9.676%/+10.131%, with proof and sanitizers passing; no adoption,
+  expansion or model run. The [warp-local single-row screen](experiments/m35-d3a-ggml-v090/q8-i16-warp-single-screen.json) also fails:
+  body/head time rises 8.529%/8.040%, despite passing the unchanged proof
+  and sanitizer controls. There is no adoption, expansion or model run. The [full-lane screen](experiments/m35-d3a-ggml-v090/q8-i16-lane-single-screen.json) fails too:
+  body/head +10.912%/+13.727%; no full-six screen, model run or adoption.
+  The [original-partial multirow MMA screen](experiments/m35-d3a-ggml-v090/q8-i16-partial8-screen.json)
+  matches production output bits and passes unchanged numerical, delayed-input
+  and sanitizer controls, but fails both fixed R8 guards: body/head time rises
+  24.605%/18.341%. No expansion, model run or adoption follows. The [original-arithmetic single-row screen](experiments/m35-d3a-ggml-v090/q8-i16-warp-original-screen.json)
+  also matches production bits but fails: body/head time rises 13.438%/5.061%,
+  and the frozen 25:1 weighted cost rises 7.505% instead of gaining 3%.
+  No extension, allrows build, model run or adoption follows. The [eight-lane DP4A screen](experiments/m35-d3a-ggml-v090/q8-i16-dp4a8-screen.json)
+  also fails both fixed R1 guards: body/head time rises 13.233%/6.518%,
+  despite passing the unchanged 633-comparator proof and sanitizers.
+  No full-six build, model run or adoption follows. The [32-stream screen](experiments/m35-d3a-ggml-v090/q8-i16-stream32-screen.json)
+  passes its new exact host arithmetic oracle, original numerical bounds and
+  sanitizers. Its full-six weighted R8 gain is 18.030%, but K4096/N2816/R8
+  regresses 3.119%, exceeding the fixed 2% guard. It is rejected; no model
+  run or adoption follows. The [eight-warp variant](experiments/m35-d3a-ggml-v090/q8-i16-stream32-w8-screen.json)
+  preserves that arithmetic and passes the full-six screen: 31.610% weighted
+  R8 gain, with a worst-case 1.429% regression. The subsequent
+  [model check](experiments/m35-d3a-ggml-v090/q8-i16-stream32-w8-model-rejection.json) rejects it: Gemma26
+  decode mean logprob error is 1.47737 against the unchanged 1.20887 bound.
+  Actual candidate execution is confirmed; no further quality or timing
+  runs follow. The earlier collector environment failure is recorded separately.
+  The [original-arithmetic B-masked screen](experiments/m35-d3a-ggml-v090/q8-i16-partial8-bmasked-w8-screen.json)
+  passes exact-bit controls but rejects both R8 cases (+46.14%/+31.98%);
+  no full-six screen or model run follows.
+  The [original-arithmetic output-pair screen](experiments/m35-d3a-ggml-v090/q8-i16-output-pair-screen.json)
+  passes full-six timing (14.73% weighted R8 gain, worst +0.726%).
+  The [ordinary model screen](experiments/m35-d3a-ggml-v090/q8-i16-output-pair-gemma26-speed.json) is INCOMPLETE after one ABBA:
+  C1/C4 decode time +2.891%/+1.298%, with the same observed replies and
+  generation counters as prior I16. No full quality transfer, standalone
+  proof/sanitizers or adoption follows. The [output-quad screen](experiments/m35-d3a-ggml-v090/q8-i16-output-quad-screen.json)
+  rejects both R8 cases (+3.641%/+3.734%); no full-six, proof or model run follows. The [loop screen](experiments/m35-d3a-ggml-v090/q8-i16-output-loop-screen.json) gains 26.52% on weighted R8
+  products but fails the R1 guard (+3.518%). Its R1 path calls the identical
+  original kernel; root separately authorized an ordinary model diagnostic,
+  [now INCOMPLETE](experiments/m35-d3a-ggml-v090/q8-i16-output-pair-loop-gemma26-speed.json):
+  C1/C4 decode +2.703%/+0.927%, retaining the failed operator guard. C1
+  prompt5/prompt10 spans differ by +20.054/+114.036 ms; prompt10 replies
+  and work differ, so long intervals do not establish same-work causality
+  or verification counts. Full quality transfer and standalone proof/sanitizers
+  remain pending; no adoption is claimed. The [historical pass2 profile](experiments/m35-d3a-ggml-v090/q8-i16-gemma26-historical-pass2-profile.json) observes six old/eight new wide-template bursts
+  on historical `df9e`/`00d` runtimes, not current timing transfer. The [two-R15 screen](experiments/m35-d3a-ggml-v090/q8-i16-output-pair-loop-r15-screen.json)
+  passes both operator cases (−26.40%/−34.12% Dot time), without model qualification.
+  The [history-zero cost diagnostic](experiments/m35-d3a-ggml-v090/q8-i16-history-zero-cost-diagnostic.json) reduces C1/C4 decode time 7.13%/1.40%
+  against default bookends with identical observed replies; it intentionally changes configuration/work
+  and does not qualify a gate, disable the default or grant adoption.
+  The [history-consensus diagnostic](experiments/m35-d3a-ggml-v090/q8-i16-history-consensus-speed.json) improves C1/C4 decode time 3.875%/0.771% versus prior pair-loop `272e`, with identical observed replies/usage/finish and drafted 355→227, accepted 36→33. One ABBA remains INCOMPLETE; it preserves 766 FAIL and has completed the useful-history control; the subsequent gate and remaining checks are recorded below.
+  The [final pair-loop controls](experiments/m35-d3a-ggml-v090/q8-i16-output-pair-loop-final-controls.json) pass full original-output comparisons and all three sanitizers; the failed micro guard remains unchanged.
+  The [qualified-product GLU preference](experiments/m35-d3a-ggml-v090/q8-i16-qualified-glu-preference.json)
+  passes six native planner controls. Its ordinary one-ABBA screen supports
+  continuation (C1/C4 decode −1.151%/−0.407%), formally INCOMPLETE. The isolated
+  fusion-off diagnostic passes the original scoring bound; the production-fixed
+  test now passes unchanged (815); the refused policy-only startup is preserved separately.
+  The [additional E4B k4/k8 guard checks](experiments/m35-d3a-ggml-v090/final-truth-state-controls.json) pass both independent original reference controls with unchanged bounds; these two checks are separate from the original 57.
+  [Final B controls](experiments/m35-d3a-ggml-v090/final-truth-state-controls.json) pass all original 57, including B43 and DSV4 14. The separate 17 guard attempts pass; 15 repeat initial checks.
+  [Current truth/state controls](experiments/m35-d3a-ggml-v090/final-truth-state-controls.json)
+  record 64/64 unique passes after original production scoring test 815 passes unchanged;
+  the earlier native self-consistency failure (0.106071 > 0.05) is retained separately
+  from passed independent llama.cpp comparisons. The same I16 head is selected; the first observed body
+  difference starts at row gather (component 88), then final FFN (component 89), the isolated GLU diagnostic and production guard fix are recorded above. Earlier
+  harness failures are retained; repaired history and isolated owner controls pass.
+  [Main native verification](experiments/m35-d3a-ggml-v090/final-main-native-checks.json) passes 581 unique checks; 27 explicit architecture skips remain skips. Final family qualification is complete.
+  [GLM final quality](experiments/m35-d3a-ggml-v090/glm-qualified-glu-final-quality.json) passes both native phases and all ten unchanged independent short/depth comparisons on actual `7c98…`; all 123 unique truth/state checks pass; all ten normal frozen checks and the repaired shared checkpoint pass.
+  The [final qualified-GLU Gemma26 gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
+  passes nine blocks on actually timed `7c98…` versus v0.6.0: C1/C4 decode
+  −1.660%/−0.294%, prefill +0.062%/−0.503%, wall −0.878%/−0.618%,
+  all six upper bounds below 1%, peak +0.036928 GiB. All 36 measured runs and
+  two excluded old primes are valid; block 1 is retained, with no blocks 10–12.
+  The earlier `4ad43…` nine-block result below is historical.
+  The [fresh nine-block Gemma26 gate](experiments/m35-d3a-ggml-v090/q8-i16-history-consensus-v060-speed.json)
+  passes against authenticated v0.6.0: C1/C4 decode −2.079%/−0.491%, prefill
+  −0.643%/−0.518%, wall −1.425%/−0.618%; all six upper bounds are below 1%.
+  Peak memory rises 0.058 GiB. All 36 measured runs and the excluded old prime
+  are valid, with ordinary startup and unchanged workload. The failed 766
+  operator guard remains FAIL; quality/state remain pending, with no adoption claim.
+  The [fresh Gemma31 consensus gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
+  passes seven blocks on timed `4ad43…` versus v0.6.0: C1/C4 decode
+  −0.610%/−1.508%, prefill −0.249%/−0.254%, all six upper bounds below 1%,
+  peak +0.012617 GiB. All 28 measured runs and two excluded old primes are valid;
+  setup/checker failures retain their original records, with no exclusions or
+  blocks 8–12. Root accepts guard-only transfer to `7c98…` because the actual
+  artifact has no Q8 weights and its 59 GLU pairs are Q4/Q5; `7c98…` was not timed.
+  Gemma26's final changed-runtime gate and all required local checks pass; manual upstream submission remains separate and open.
+  The [new useful-history control](experiments/m35-d3a-ggml-v090/q8-history-consensus-useful-workload-screen.json) retains default `history_rows = 7`:
+  Gemma26 C1/C2/C4 time −0.376%/−0.105%/−0.297%, Gemma31 −0.152%/+0.218%/+1.358%
+  versus default bookends. The automatic ≤1% launch condition fails at Gemma31 C4.
+  That point lies within the observed 3.13% baseline TPS spread; the root separately
+  authorized a fresh strict gate without waiving its 1% bound. Output and natural-stop
+  differences remain recorded; this control is not a historical replay, formal pass or adoption.
+  The [head counter
+  comparison](experiments/m35-d3a-ggml-v090/q8-i16-dp4a-counters.json) finds 23.24% fewer
+  L1 load sectors, identical requests and approximately unchanged sysmem fill, with 5.51%
+  more instructions. It does not support additional memory traffic or establish a singular
+  bottleneck; its +1.55% profiler duration is not a speed gate.
+  Fresh independent model evidence remains required for any new reduction.
+  Final model/performance checks remain in progress.
+  [Quality evidence](experiments/m35-d3a-ggml-v090/q8-i16-quality-evidence.json),
+  [scheduling screen](experiments/m35-d3a-ggml-v090/q8-i16-early-signal-cost.json),
+  [production controls](experiments/m35-d3a-ggml-v090/q8-i16-gpt-qwen-production.json).
+
+- **Gemma31 attention speed gate.** Seven clean blocks pass for timed
+  runtime `8d516891…` versus authenticated v0.6.0 `df9e6628…`; C1/C4
+  prefill means −0.587%/−0.145%, upper bounds +0.043%/+0.212%, and decode
+  and wall pass. Blocks 1/2/3/5/6/7/8 exclude whole block 4 under the
+  preregistered objective I/O rule; original flagged results are retained.
+  Transfer to integrated `ca09cec7…` is supported by completed source,
+  admitted-plan and GPU-body equivalence: 953 production files match the
+  `5822e4cf…` candidate, Gemma31 uses zero Q8 F32 vectors, and all 9,202
+  common GPU functions (424 attention) are instruction-identical. Neither
+  later ELF was timed. Build 307 compiled/linked successfully but its job
+  rc1 records the stricter whole-archive comparison failure from changed
+  host dispatch/module metadata; SASS job 308 passed. [Evidence](experiments/m35-d3a-ggml-v090/attention-noindex-results.json).
+  Later I16 integration changes the physical Q5_K head dispatch, so that
+  earlier pass is not transferred. The final runtime's independent
+  likelihood and joined-short gates pass. Its [fresh seven-block gate](experiments/m35-d3a-ggml-v090/gemma31-final-production-speed.json)
+  passes for frozen `e45892f6…` versus v0.6.0: C1/C4 decode
+  −0.460%/+0.024%, prefill −0.004%/−0.113%, with +0.093 GiB peak memory.
+  All six original upper bounds are below 1%; 28 measured runs and two
+  excluded old primes are valid. Future final-source equivalence remains
+  owed; this does not transfer the old `8d516891…` result or close D3a.
+- **D3a status at pause (2026-11-07 ~19:00, builder 3).** Code and docs
+  uncommitted in `m35/d3a`; remaining: the open failures above, CHANGELOG and
+  model-support wording for the dropped 0018, a final shared-set rerun.
+  HANDBACK.md in the worktree has the detail.
+- **Not D3a.** `DecisionServingGpu.*` (spark-b's store has no Clef
+  composition) and `GlmChat` (the GLM GGUF is not staged on spark-b).

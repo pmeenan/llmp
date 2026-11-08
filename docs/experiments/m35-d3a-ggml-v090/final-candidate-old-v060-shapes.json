@@ -1,0 +1,256 @@
+{
+  "fixed_window": {
+    "last_steps": 64,
+    "gap_us": 250,
+    "span_ms": [
+      5,
+      100
+    ]
+  },
+  "final_recipe_count": 146,
+  "actual_input_rows": {
+    "all_body": 1,
+    "head": 1
+  },
+  "arms": {
+    "old": {
+      "mapping_errors": [],
+      "mapping": "conditional ordered N-grid+template counterpart; no old K argument capture",
+      "groups": [
+        {
+          "weight_K": 2112,
+          "weight_N": 2816,
+          "input_rows": 1,
+          "launches_total": 1920,
+          "launches_per_step": 30.0,
+          "total_kernel_ms_64steps": 55.991648,
+          "mean_sum_kernel_ms_per_step": 0.8748695,
+          "median_sum_kernel_ms_per_step": 0.864192,
+          "median_launch_ms": 0.028992,
+          "min_launch_ms": 0.026048,
+          "max_launch_ms": 0.139936
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 1024,
+          "input_rows": 1,
+          "launches_total": 320,
+          "launches_per_step": 5.0,
+          "total_kernel_ms_64steps": 5.207744,
+          "mean_sum_kernel_ms_per_step": 0.081371,
+          "median_sum_kernel_ms_per_step": 0.080656,
+          "median_launch_ms": 0.016416,
+          "min_launch_ms": 0.014336,
+          "max_launch_ms": 0.024512
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 2048,
+          "input_rows": 1,
+          "launches_total": 3200,
+          "launches_per_step": 50.0,
+          "total_kernel_ms_64steps": 93.658304,
+          "mean_sum_kernel_ms_per_step": 1.463411,
+          "median_sum_kernel_ms_per_step": 1.445408,
+          "median_launch_ms": 0.028928,
+          "min_launch_ms": 0.024832,
+          "max_launch_ms": 0.076704
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 4096,
+          "input_rows": 1,
+          "launches_total": 1600,
+          "launches_per_step": 25.0,
+          "total_kernel_ms_64steps": 102.698752,
+          "mean_sum_kernel_ms_per_step": 1.604668,
+          "median_sum_kernel_ms_per_step": 1.5886239999999998,
+          "median_launch_ms": 0.064128,
+          "min_launch_ms": 0.054496,
+          "max_launch_ms": 0.240896
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 8192,
+          "input_rows": 1,
+          "launches_total": 320,
+          "launches_per_step": 5.0,
+          "total_kernel_ms_64steps": 37.718016,
+          "mean_sum_kernel_ms_per_step": 0.589344,
+          "median_sum_kernel_ms_per_step": 0.58312,
+          "median_launch_ms": 0.118272,
+          "min_launch_ms": 0.104416,
+          "max_launch_ms": 0.266528
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 262144,
+          "input_rows": 1,
+          "launches_total": 64,
+          "launches_per_step": 1.0,
+          "total_kernel_ms_64steps": 201.412512,
+          "mean_sum_kernel_ms_per_step": 3.1470705,
+          "median_sum_kernel_ms_per_step": 3.04192,
+          "median_launch_ms": 3.04192,
+          "min_launch_ms": 3.02336,
+          "max_launch_ms": 3.453056
+        },
+        {
+          "weight_K": 4096,
+          "weight_N": 2816,
+          "input_rows": 1,
+          "launches_total": 1600,
+          "launches_per_step": 25.0,
+          "total_kernel_ms_64steps": 119.80672,
+          "mean_sum_kernel_ms_per_step": 1.87198,
+          "median_sum_kernel_ms_per_step": 1.821568,
+          "median_launch_ms": 0.074048,
+          "min_launch_ms": 0.065152,
+          "max_launch_ms": 0.184992
+        },
+        {
+          "weight_K": 8192,
+          "weight_N": 2816,
+          "input_rows": 1,
+          "launches_total": 320,
+          "launches_per_step": 5.0,
+          "total_kernel_ms_64steps": 36.109888,
+          "mean_sum_kernel_ms_per_step": 0.564217,
+          "median_sum_kernel_ms_per_step": 0.56176,
+          "median_launch_ms": 0.113152,
+          "min_launch_ms": 0.10528,
+          "max_launch_ms": 0.13664
+        }
+      ]
+    },
+    "final": {
+      "mapping_errors": [],
+      "mapping": "validated final recipe order",
+      "groups": [
+        {
+          "weight_K": 2112,
+          "weight_N": 2816,
+          "input_rows": 1,
+          "launches_total": 1920,
+          "launches_per_step": 30.0,
+          "total_kernel_ms_64steps": 61.953184,
+          "mean_sum_kernel_ms_per_step": 0.9680185,
+          "median_sum_kernel_ms_per_step": 0.961152,
+          "median_launch_ms": 0.032384,
+          "min_launch_ms": 0.027712,
+          "max_launch_ms": 0.083424
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 1024,
+          "input_rows": 1,
+          "launches_total": 320,
+          "launches_per_step": 5.0,
+          "total_kernel_ms_64steps": 5.805248,
+          "mean_sum_kernel_ms_per_step": 0.090707,
+          "median_sum_kernel_ms_per_step": 0.0892,
+          "median_launch_ms": 0.018223999999999997,
+          "min_launch_ms": 0.01552,
+          "max_launch_ms": 0.051008
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 2048,
+          "input_rows": 1,
+          "launches_total": 3200,
+          "launches_per_step": 50.0,
+          "total_kernel_ms_64steps": 109.802944,
+          "mean_sum_kernel_ms_per_step": 1.715671,
+          "median_sum_kernel_ms_per_step": 1.7002719999999998,
+          "median_launch_ms": 0.032768,
+          "min_launch_ms": 0.026272,
+          "max_launch_ms": 0.083616
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 4096,
+          "input_rows": 1,
+          "launches_total": 1600,
+          "launches_per_step": 25.0,
+          "total_kernel_ms_64steps": 102.351136,
+          "mean_sum_kernel_ms_per_step": 1.5992365,
+          "median_sum_kernel_ms_per_step": 1.590176,
+          "median_launch_ms": 0.063344,
+          "min_launch_ms": 0.055232,
+          "max_launch_ms": 0.1368
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 8192,
+          "input_rows": 1,
+          "launches_total": 320,
+          "launches_per_step": 5.0,
+          "total_kernel_ms_64steps": 37.455648,
+          "mean_sum_kernel_ms_per_step": 0.5852445,
+          "median_sum_kernel_ms_per_step": 0.5792,
+          "median_launch_ms": 0.115984,
+          "min_launch_ms": 0.110784,
+          "max_launch_ms": 0.280896
+        },
+        {
+          "weight_K": 2816,
+          "weight_N": 262144,
+          "input_rows": 1,
+          "launches_total": 64,
+          "launches_per_step": 1.0,
+          "total_kernel_ms_64steps": 218.718272,
+          "mean_sum_kernel_ms_per_step": 3.417473,
+          "median_sum_kernel_ms_per_step": 3.380144,
+          "median_launch_ms": 3.380144,
+          "min_launch_ms": 3.341344,
+          "max_launch_ms": 3.84848
+        },
+        {
+          "weight_K": 4096,
+          "weight_N": 2816,
+          "input_rows": 1,
+          "launches_total": 1600,
+          "launches_per_step": 25.0,
+          "total_kernel_ms_64steps": 130.201728,
+          "mean_sum_kernel_ms_per_step": 2.034402,
+          "median_sum_kernel_ms_per_step": 1.999344,
+          "median_launch_ms": 0.080416,
+          "min_launch_ms": 0.073152,
+          "max_launch_ms": 0.229824
+        },
+        {
+          "weight_K": 8192,
+          "weight_N": 2816,
+          "input_rows": 1,
+          "launches_total": 320,
+          "launches_per_step": 5.0,
+          "total_kernel_ms_64steps": 40.182016,
+          "mean_sum_kernel_ms_per_step": 0.627844,
+          "median_sum_kernel_ms_per_step": 0.6262239999999999,
+          "median_launch_ms": 0.125312,
+          "min_launch_ms": 0.118816,
+          "max_launch_ms": 0.147264
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "GPU kernel duration includes dependency-wait time and resource/overlap effects; not pure arithmetic cost",
+    "Final K/N/input rows mapped by validated executed recipe order, count/grid/block checks; arguments are not traced",
+    "Old dense products matched conditionally by ordered145 launches, exactN grid andQ8R1W4-or-8P1 template; K and semantic identity inherited from corresponding final graph recipe, not directly observed in old trace",
+    "No duration sum interpreted as additive critical path contribution"
+  ],
+  "analysis_jobs": {
+    "484": "setup assertion mistakenly treated physical attention heads as token rows; stopped before traces analysis",
+    "485": "overly narrow old W4 matcher omitted30 W8 products; stopped before result",
+    "486": "PASS all64 steps/all8 groups with validatedW4orW8 geometry"
+  },
+  "vecq_source_sha256": "4ba8f171a5b0fe2a25c0808c4ca873690bda219f7d88b0218f5ac012fe2668d1",
+  "vecq_source_identity": "Authenticated workstation d3a-base and integration vecq.cu byteidentical; Launch rows_per_block=R when warpRowsfalse, block(32,W)",
+  "input_rows_derivation": "Product input rows=product(physical input extents)/weightK, outputshape[1]==1; Cols1 in traced F32 kernel. Attention physical16heads flattened into K.",
+  "input_receipt_sha256": {
+    "/home/pmeenan/scratch/m35-d3a/final-integration/actual-plan-proof.json": "493620d2632cca2f718156f2ad4c5d4a4406765d155c33687d3ef6559b4f0e0a",
+    "/home/pmeenan/scratch/m35-d3a/old-gemma26/nsys/attribution.json": "cef5f7edeea97fa9d54947b038795e837853d3deb5813c5afd2795e7f6a7fe74",
+    "/home/pmeenan/scratch/m35-d3a/old-gemma26/nsys/overlap.json": "da09156a970f253750fcb384a2b59e5ebd19047e391348b358f1d9e774e7972d"
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "v060": {
+    "binary": "/home/pmeenan/scratch/m35-d3a/baseline-v060/bin/components_gemma4_models_gpu_test",
+    "sha256": "1bff384a3b0409abd59e2cd87e2cc3fb00e45d84a42ff5dfefb2834d6e05a5ef",
+    "specializations": [
+      {
+        "columns": 2,
+        "mangled": "_Z18flash_attn_ext_vecILi256ELi2EL9ggml_type1ELS0_1ELb0EEvPKcS2_S2_S2_S2_PKiPfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil",
+        "resources": {
+          "REG": 255,
+          "STACK": 272,
+          "SHARED": 17920,
+          "LOCAL": 0,
+          "CONSTANT[0]": 1104
+        }
+      },
+      {
+        "columns": 1,
+        "mangled": "_Z18flash_attn_ext_vecILi256ELi1EL9ggml_type1ELS0_1ELb0EEvPKcS2_S2_S2_S2_PKiPfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil",
+        "resources": {
+          "REG": 234,
+          "STACK": 0,
+          "SHARED": 17664,
+          "LOCAL": 0,
+          "CONSTANT[0]": 1104
+        }
+      }
+    ]
+  },
+  "v090": {
+    "binary": "/home/pmeenan/scratch/m35-d3a/attention-quality/bin/components_gemma4_models_gpu_test-control",
+    "sha256": "8626703ae9452b5139084537b4045f01130db5a6f53ed039da23bc6917d27340",
+    "specializations": [
+      {
+        "columns": 2,
+        "mangled": "_Z18flash_attn_ext_vecILi256ELi2EL9ggml_type1ELS0_1ELb0EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil",
+        "resources": {
+          "REG": 255,
+          "STACK": 272,
+          "SHARED": 17920,
+          "LOCAL": 0,
+          "CONSTANT[0]": 1112
+        }
+      },
+      {
+        "columns": 1,
+        "mangled": "_Z18flash_attn_ext_vecILi256ELi1EL9ggml_type1ELS0_1ELb0EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiiil",
+        "resources": {
+          "REG": 234,
+          "STACK": 0,
+          "SHARED": 17664,
+          "LOCAL": 0,
+          "CONSTANT[0]": 1112
+        }
+      }
+    ]
+  },
+  "job": "spark:d3a-attention-vec-resources shared timeout600 rc0",
+  "conclusion": "Matching registers, stack, shared, local resources; no resource-based active-block difference. Constant parameter bytes grow8 for added unused KV_rows pointer; no SASS dump warranted."
+}

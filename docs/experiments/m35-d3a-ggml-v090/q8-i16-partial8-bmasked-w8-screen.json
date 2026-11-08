@@ -1,0 +1,291 @@
+{
+  "status": "REJECTED: job745 two-R8 screen exceeds fixed2% regression guard; no extension/full6/model/adoption",
+  "candidate": "Original-arithmetic partial8 B-masked MMA, eight warps",
+  "source": {
+    "candidate_CU_sha256": "f1fffb3e90539c15e857284702ca57d36a6722f0a7ef2220874307ea21f45983",
+    "candidate_header_sha256": "83a6c54c57889fcb5c884fe949e31815347483b45e85d4e86d09e3dd223cdf6e",
+    "candidate_object": {
+      "path": "/home/pmeenan/scratch/m35-d3a/i16-mma-partial8-bmask-w8/i16_mma_partial8_bmask_w8.cu.o",
+      "sha256": "e1206ce171379759f5701178a26dcf06b1b3ec4271bf98c1b264c7a0967e138a"
+    },
+    "namespace": "llmp::kernels::decode::i16_mma_partial8_bmask_w8",
+    "kernel_patch_sha256": "694e954b5362e45b4e5b1d63b236ab5a26971cf44686c309413ad2209c664e78",
+    "shared_storage_patch_sha256": "8c441b1bdb8c13d245a9034c60e255dc3efb5dd5be2670ff9f9ca954a00d1b48"
+  },
+  "comparator": {
+    "source_identity": "original production31f3, archived before rejected stream32 W8 overlay",
+    "object": {
+      "path": "/home/pmeenan/scratch/m35-d3a/i16-w8-production-diagnostic/pre-overlay-20261108T133513Z/objects/i16_products.cu.o",
+      "sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752"
+    },
+    "preserved_runtime_sha256": "00d7403a44069d797587cbb93b94e8493b2153409991d19207f80d6f43f180fa",
+    "excluded_comparators": [
+      "rejected stream32 W8 new-arithmetic candidate",
+      "prior633 fourstream full32 arithmetic"
+    ],
+    "arithmetic": "Original production128-stream, eight-value FP32 partial order; no new32-stream reduction contract. Literal original Single Dot<1> and preparation retained.",
+    "source_CU_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "header_sha256": "9ffa4b48354e6ae57bac57894a1b53d082144211b6cd2b5c805efc0e436e6da1"
+  },
+  "static": {
+    "masked_MMA": {
+      "registers": 174,
+      "shared_bytes": 15360,
+      "stack_bytes": 0,
+      "local_bytes": 0,
+      "instruction_count": 4144,
+      "IMMA_instructions": 32,
+      "uniform_barriers": 7,
+      "local_loads": 0,
+      "local_stores": 0
+    },
+    "preparation_instructions_and_resources_equal": {
+      "instructions": true,
+      "resources": true
+    },
+    "PDL_audit_rc": 0,
+    "scope": "Resource/static code inspection, not runtime model performance or qualification."
+  },
+  "functional": {
+    "job": 744,
+    "status": "PASS",
+    "proof_rc": 0,
+    "proof_seconds": 18.83772696496453,
+    "proof_ELF_sha256": "5302f3324503b3a86aa9e3090f9da4c14107c4ada5b228a8ab2793bda92f3c6a",
+    "sanitizer_ELF_sha256": "80214d49bed1bd1577aaad727eb3df6bb63f36c212ae94d3c1abe2140960693a",
+    "proof_source_sha256": "7e64d52dcf81385834d1fae9cb93c1762c4c9edbe128ac86ca81f0f5c6896502",
+    "sanitizer_source_sha256": "49d333a4cd1f25a43352b84f1b3cf49a9bc505c384528d73fa1eb5240add47e1",
+    "exact_production_output_comparison": {
+      "comparison_records": 6744,
+      "finite_output_bits": 130528,
+      "nonfinite_classifications": 256,
+      "guard_words": 282016,
+      "nonfinite_rule": "NaN/Inf classification and infinity sign, not NaN payload equality",
+      "inactive_output_and_prepared_payload_guards": "Exact bytes across existing controls",
+      "coverage_enumeration": {
+        "canonical_comparisons": 696,
+        "extra_single_comparisons": 6048,
+        "total_records": 6744,
+        "finite_outputs": 130528,
+        "nonfinite_classifications": 256,
+        "active_outputs": 130784
+      },
+      "guard_enumeration": {
+        "normal": 257120,
+        "basis": 9536,
+        "edge": 15360,
+        "total": 282016
+      }
+    },
+    "independent_FP64_outputs": 65264,
+    "positive_delayed_read_controls": 2560,
+    "replay_cases": 7680,
+    "row_invariance_cases": 696,
+    "edge_controls": 24,
+    "basis_controls": 32,
+    "canonical_preparation_equality_cases": 696,
+    "existing_numeric_bounds_and_controls_unchanged": true,
+    "sanitizers": {
+      "memcheck": {
+        "rc": 0,
+        "seconds": 1.617146509932354,
+        "log_sha256": "5dbaff9e13ba8ebc0957cac87da8446b9007d539127f1cbb433e87eced08e739",
+        "inputs_unchanged": true,
+        "warnings": [],
+        "verified_zero": "errors"
+      },
+      "synccheck": {
+        "rc": 0,
+        "seconds": 1.5657481360249221,
+        "log_sha256": "5dbaff9e13ba8ebc0957cac87da8446b9007d539127f1cbb433e87eced08e739",
+        "inputs_unchanged": true,
+        "warnings": [],
+        "verified_zero": "errors"
+      },
+      "racecheck": {
+        "rc": 0,
+        "seconds": 20.284377545001917,
+        "log_sha256": "82de17a7c544f30d08dd0af61a97b78a0e61d1879d87fc2d8dc22b0ac910b472",
+        "inputs_unchanged": true,
+        "warnings": [],
+        "verified_zero": "races"
+      }
+    },
+    "proof_log_sha256": "220e426bde6533a69bfb0d41662f19b877ce91f49f842072ba89a70c5c4cc0cd",
+    "scope": "Bounded operator controls only; exact bits observed on enumerated fixtures do not independently grant real-model quality or admission."
+  },
+  "closure": {
+    "owned_library_hashes": {
+      "owned_library:libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+      "owned_library:libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+    },
+    "explicit_owned_LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-w8-production-diagnostic/pre-overlay-20261108T133513Z/runtime/lib/llmp",
+    "all_dynamic_receipt_ELF_hashes": {
+      "proof": "5302f3324503b3a86aa9e3090f9da4c14107c4ada5b228a8ab2793bda92f3c6a",
+      "sanitizer": "80214d49bed1bd1577aaad727eb3df6bb63f36c212ae94d3c1abe2140960693a",
+      "micro": "bd41d5e0ecc468c0d07410fd691753b13a9226a4581bb5c9353037102a2b45e3"
+    },
+    "inputs_unchanged": true,
+    "comparison_baseline_preservation_receipt_sha256": "72f36dc22dc0ced28fbf4bfdbd2e0f3754e1a7fa2b0e6b49c8bb9913f70e7746"
+  },
+  "timing": {
+    "two_R8": {
+      "job": 745,
+      "execution_rc": 0,
+      "seconds": 22.82262437895406,
+      "ELF_sha256": "bd41d5e0ecc468c0d07410fd691753b13a9226a4581bb5c9353037102a2b45e3",
+      "prereg_sha256": "6013a0414b1125003b80fd6de8a7900c39829b9e79aa6f92ddac0b778e197f42",
+      "raw_timing_sha256": "b7c164bca22c9c4505e2f1837a554b5a4b8edea056474585881ec7daa2970044",
+      "counts": {
+        "fixture": 2,
+        "numeric_sample": 2048,
+        "numerical_control": 8,
+        "correctness": 4,
+        "timing": 56,
+        "post_timing_guards": 4,
+        "median": 8
+      },
+      "production_inputs_unchanged": true,
+      "primary": "Dot only",
+      "secondary": "Prepare plus Dot",
+      "modes": {
+        "Dot_only": {
+          "cases": [
+            {
+              "K": 4096,
+              "N": 2816,
+              "rows": 8,
+              "medians_us": [
+                87.5215009,
+                127.906993
+              ],
+              "ranges_us": [
+                [
+                  82.006,
+                  94.8150009
+                ],
+                [
+                  127.765507,
+                  135.077506
+                ]
+              ],
+              "time_regression_percent": 46.143509520184644
+            },
+            {
+              "K": 2816,
+              "N": 262144,
+              "rows": 8,
+              "medians_us": [
+                5444.00835,
+                7185.06908
+              ],
+              "ranges_us": [
+                [
+                  5388.06629,
+                  5466.57228
+                ],
+                [
+                  7115.12661,
+                  7207.31449
+                ]
+              ],
+              "time_regression_percent": 31.981228133127317
+            }
+          ],
+          "both_primary_pass": false
+        },
+        "Prepare_plus_Dot": {
+          "cases": [
+            {
+              "K": 4096,
+              "N": 2816,
+              "rows": 8,
+              "medians_us": [
+                83.6315006,
+                130.361497
+              ],
+              "ranges_us": [
+                [
+                  83.4295005,
+                  92.4779996
+                ],
+                [
+                  129.989505,
+                  142.996505
+                ]
+              ],
+              "time_regression_percent": 55.87607069673939
+            },
+            {
+              "K": 2816,
+              "N": 262144,
+              "rows": 8,
+              "medians_us": [
+                5424.69835,
+                7184.15022
+              ],
+              "ranges_us": [
+                [
+                  5397.67694,
+                  5447.74008
+                ],
+                [
+                  7118.17217,
+                  7200.9387
+                ]
+              ],
+              "time_regression_percent": 32.43409598987197
+            }
+          ],
+          "both_primary_pass": false
+        }
+      },
+      "fixed_regression_guard_percent": 2,
+      "outcome": "TWO_R8_FAIL_STOP_NO_EXTENSION_FULL6_OR_MODEL",
+      "raw_scope": "56 actual timing records,8 arm medians,2048 FP64 checks,8 numerical summaries,4 full-output bit checks and4 post-timing guard checks; no raw samples embedded"
+    },
+    "full_six": null,
+    "outcome": "REJECTED; both primary cases exceed unchanged2% guard; no extension or full-six/model run",
+    "protocol": "TwoR8 K4096/N2816 and K2816/N262144; fixed64 launches/2warmups/7 alternating AB/BA batches, completed initialization, rotating weights above L2, full actual large-shape output checks before timing; both case regressions<=2%. Root review required before full6; full6 weightedR8>=10% and every case<=2% unchanged."
+  },
+  "authority": {
+    "production_adoption": false,
+    "model_runs": false,
+    "numerical_grants_changed": false,
+    "timing_pass_claim": false,
+    "independent_model_transfer_claim": false
+  },
+  "external_raw": {
+    "source_static_directory": "/home/pmeenan/scratch/m35-d3a/i16-mma-partial8-bmask-w8",
+    "proof_sanitizer_directory": "/home/pmeenan/scratch/m35-d3a/i16-bmasked",
+    "retention": "Full logs/instruction arrays/coverage records remain outside repository."
+  },
+  "receipt_hashes": {
+    "i16-mma-partial8-bmask-w8-review/build-result.json": "eed042b60897ddafa261d74f4175a2abd02731effbc6be276e3ba26babcb61af",
+    "i16-mma-partial8-bmask-w8-review/static-result.json": "31aa3bead7122951bf0af84dad129362ac91d4c8c2c301f7b2d0a304fc0623b5",
+    "i16-mma-partial8-bmask-w8-review/manifest.json": "2bc22682ab3fdcd7f0b0af06ee974823fa9c93d3e0d14dd59280facc1fa6014a",
+    "i16-bmasked-controls-review/build-result.json": "08686895299d21b8e9245c7c1137aea41738f7838282ba283dfcb8a955f29026",
+    "i16-bmasked-controls-review/authorized-build-freeze.json": "ba93bd148546b4e33a6d20b2a06608cec0e20b21be7ac8715636167df4b7090b",
+    "i16-bmasked-controls-review/proof-result.json": "a05c5711b2b81f2aa5fcb64a930bec2f6111128ea65b6399bdb08f325b1b57ac",
+    "i16-bmasked-controls-review/functional-sequence-result.json": "f98583fda2e9fda6b6df5d6ec39625e29ad0739cd3abd52b8591dbabfc1c7dd1",
+    "i16-bmasked-controls-review/coverage-audit.json": "aac6cd873b9e6e9d485515b12eae3e95d9d7bb244fd0e3958c22d59f222c9530",
+    "i16-bmasked-controls-review/dynamic-closure-result.json": "fe408b48b7daa4f43602ce2147f77a1d94732bb23676031225aa27669fc0256d",
+    "i16-bmasked-controls-review/memcheck-result.json": "c4a33358d200181bd07b15ddddecf66700e2cd03aac6dcf4b813091c02939e8e",
+    "i16-bmasked-controls-review/synccheck-result.json": "ddcdd4defd83e370a68d072857dede55d5544465499d0e29b8217981180d04b9",
+    "i16-bmasked-controls-review/racecheck-result.json": "7b66e553ba12e4b94c625db0f79383223ecdf1e83977b534a5732756f2a8c35d",
+    "/tmp/llmp-d3a-fa/i16-bmasked-controls-review/micro-result.json": "a96802a4e937728571b57f7f5cac749b1231c27cb2fbc8151d0572e60072da52",
+    "/tmp/llmp-d3a-fa/i16-bmasked-controls-review/micro-summary.json": "906c4f5b0119d0599f9710ca0d8d6dcf5ed7a028aa9e86942677338b37ea7a46"
+  },
+  "environment": {
+    "host": "spark",
+    "gpu": "NVIDIA GB10",
+    "gpu_uuid": "GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559",
+    "driver": "580.178.04",
+    "sdk": "aarch64-8486b6bf58a61039",
+    "target": "sm_121a",
+    "l2_bytes": 25165824,
+    "weights_seed": 20261108,
+    "activation_seed": 20261109,
+    "runner_environment": "Inherited LLMP_*, F1_RUNTIME_ENV and LD_LIBRARY_PATH scrubbed; explicit preserved owned-library path only."
+  }
+}

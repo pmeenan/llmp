@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "candidate": "v1 np=1 only",
+  "disposition": "Rejected for D512 recovery: benchmark D512 ncols1=8,ncols2=8,ncols=64,nwarps=8,cols_per_warp=16,np=2; changed path inactive. Observed small shifts cannot be attributed to optimization.",
+  "correctness": "Expanded FP64/guard/repeat cases and all PDL cases pass; racecheck0 hazards/errors/warnings; synccheck0errors",
+  "jobs": [
+    "d3a-fa-build",
+    "d3a-fa-correctness",
+    "d3a-fa-abba-screen",
+    "d3a-fa-sanitizers"
+  ],
+  "samples_us": {
+    "D512_rows33": {
+      "baseline": [
+        89.185
+      ],
+      "candidate": [
+        86.9155
+      ],
+      "statistic": "median of four selected graph samples; full samples in results below"
+    },
+    "D512_rows1025": {
+      "baseline_median": 1190.8945,
+      "candidate_median": 1190.8495
+    },
+    "D256_rows33": {
+      "baseline_median": 37.2055,
+      "candidate_median": 34.837
+    }
+  },
+  "all_selected_graph_samples_us": {
+    "16 33 1 512 A": [
+      90.53,
+      87.17,
+      91.115,
+      87.84
+    ],
+    "16 1025 1 512 A": [
+      1181.779,
+      1190.079,
+      1200.812,
+      1191.71
+    ],
+    "16 33 1 256 A": [
+      36.703,
+      34.811,
+      37.708,
+      39.322
+    ],
+    "16 33 1 512 B": [
+      91.01,
+      86.516,
+      87.3,
+      86.531
+    ],
+    "16 1025 1 512 B": [
+      1185.167,
+      1188.443,
+      1193.256,
+      1205.695
+    ],
+    "16 33 1 256 B": [
+      34.812,
+      34.814,
+      34.86,
+      37.225
+    ]
+  }
+}

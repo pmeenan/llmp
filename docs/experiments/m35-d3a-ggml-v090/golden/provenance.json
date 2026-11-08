@@ -1,0 +1,84 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+     "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f",
+     "size": 16947541728
+    }
+   ],
+   "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+   "revision": "c099eb48e663fd284577b04978a94ffccb261841"
+  },
+  {
+   "files": [
+    {
+     "path": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+     "size": 807694464
+    },
+    {
+     "path": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "sha256": "432f310a77f4650a88d0fd59ecdd7cebed8d684bafea53cbff0473542964f0c3",
+     "size": 1321083008
+    }
+   ],
+   "repo": "bartowski/Llama-3.2-1B-Instruct-GGUF",
+   "revision": "067b946cf014b7c697f3654f621d577a3e3afd1c"
+  }
+ ],
+ "command": "LLMP_LL_REFERENCE=v0.9.0 tools/reference/gemma4_components_golden.sh pack WORK VQ_OUT OUT_DIR (after: run WORK; batch_sensitivity_golden.sh tokenize-model VQ_OUT llama1b; rowcount VQ_OUT llama1b)",
+ "date": "2026-11-07T19:44:40Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/d3a_regate_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261107-v090@sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566",
+ "inputs": {
+  "components": {
+   "decode_token": 1852,
+   "dumper": "tools/reference/llamacpp_logits.cc",
+   "dumper_sha256": "4d5dee9f31f85d322bd65cb6bd0eac1da392454f0e41f6e6248806c931256e80",
+   "prompt": [
+    2,
+    818
+   ]
+  },
+  "rowcount": {
+   "dumper": "tools/reference/batch_sensitivity.cc",
+   "dumper_sha256": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+   "ids": {
+    "sha256": "794613ffd363d0ee6f36394e00321f22d4ef3825f6e2bd4752778292405454b9",
+    "tokenizer": "bartowski/Llama-3.2-1B-Instruct-GGUF@067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+   },
+   "passage": "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt"
+  },
+  "rowcount_q8": {
+   "dumper": "tools/reference/batch_sensitivity.cc",
+   "dumper_sha256": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+   "ids": {
+    "sha256": "794613ffd363d0ee6f36394e00321f22d4ef3825f6e2bd4752778292405454b9",
+    "tokenizer": "bartowski/Llama-3.2-1B-Instruct-GGUF@067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q8_0.gguf"
+   },
+   "passage": "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt",
+   "protocol": "../prereg-d3a-dense-q8.json",
+   "job": "spark:d3a-dense-q8-reference",
+   "command": "LLMP_LL_REFERENCE=v0.9.0 tools/reference/batch_sensitivity_golden.sh tokenize-model OUT llama1b-q8; rowcount OUT llama1b-q8"
+  }
+ },
+ "outputs": {
+  "gemma26_components.safetensors": {
+   "bytes": 4194768,
+   "sha256": "effcf7d82eb41184061a9a0e044489a2cb4eca8bd6d12fa99fc39575ae5d8318"
+  },
+  "llama1b_rowcount.json": {
+   "bytes": 1215,
+   "sha256": "2b5f8bba01ae26db73fb6c6bb4730cb5142bb57ff8f4213095134bc0abbcc66a"
+  },
+  "llama1b_q8_rowcount.json": {
+   "bytes": 1728,
+   "sha256": "c91e888a1aef1421658ad8b26a8da5e175e9005809526ed6f44fd16093c6ecb1"
+  }
+ },
+ "source_pin": "llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110)"
+}

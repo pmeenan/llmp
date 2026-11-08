@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <random>
@@ -60,6 +61,7 @@
 #include "ir/builder.h"
 #include "ir/op.h"
 #include "kernels/decode/grouped_route.h"
+#include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_products.h"
@@ -466,6 +468,259 @@ TEST_F(DecodeGpuTest, VectorAndMatrixProductsOfEveryDecoder) {
                   std::string(decode::DecoderName(id)).c_str(), worst);
     }
   }
+}
+
+// This is a distinct approximate arithmetic contract. It does not reuse or
+// relax the exact F32 decoder bounds above.
+TEST_F(DecodeGpuTest, I16WorkspaceCaptureGuardsAndIndependentPrecision) {
+  for (const std::uint64_t k : {32ULL, 160ULL, 2816ULL}) {
+    const auto w = Upload(MakeWeight(DecoderId::kQ8_0Blocks, k, 17, 1, rng_));
+    for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL, 9ULL, 10ULL,
+                                     11ULL, 12ULL, 13ULL, 14ULL, 15ULL, 16ULL}) {
+      SCOPED_TRACE(std::format("K{} rows{}", k, rows));
+      const auto x = MakeInputs(rows, k, rng_);
+      const std::uint64_t pitch = 12, outputs = 11;
+      const std::vector<float> poison(static_cast<std::size_t>(rows * pitch + 2),
+                                      std::numeric_limits<float>::quiet_NaN());
+      const Buffer y(poison);
+      decode::Product p{.weight = w->weight(),
+                        .first = 3,
+                        .outputs = outputs,
+                        .x = x.device->as<float>(),
+                        .rows = rows,
+                        .x_stride = x.stride,
+                        .y = y.as<float>() + 1,
+                        .y_stride = pitch};
+      const auto bytes = decode::i16::WorkspaceBytes(p);
+      ASSERT_TRUE(bytes) << bytes.error();
+      EXPECT_EQ(*bytes, 72U * (k / 32) * rows);
+      const Buffer scratch(static_cast<std::size_t>(*bytes + 16));
+      scratch.Fill(0xa5);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // completed setup before capture
+      auto* workspace = scratch.as<std::byte>() + 8;
+      cudaGraph_t graph = nullptr;
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+      for (const auto bad : {0U, 1U, 2U, 3U, 4U}) {
+        ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+        auto q = p;
+        if (bad == 3) q.y = const_cast<float*>(q.x);
+        if (bad == 4) q.y = static_cast<float*>(const_cast<void*>(q.weight.parts[0].address));
+        const auto result = decode::i16::Run(q,
+                                             workspace + (bad == 1   ? 1
+                                                          : bad == 2 ? 4
+                                                                     : 0),
+                                             bad == 0 ? *bytes - 1 : *bytes, stream);
+        EXPECT_FALSE(result);
+        ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+        std::size_t nodes = 0;
+        ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+        EXPECT_EQ(nodes, 0U);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      }
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+      const auto status = decode::i16::Run(p, workspace, *bytes, stream);
+      ASSERT_TRUE(status) << status.error();
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      std::size_t nodes = 0;
+      ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+      EXPECT_EQ(nodes, 2U);
+      cudaGraphExec_t executable = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(executable, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const auto actual = y.Get<float>();
+      const auto storage = scratch.Get<std::byte>();
+      for (std::size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(storage[i], std::byte{0xa5});
+        EXPECT_EQ(storage[storage.size() - 1 - i], std::byte{0xa5});
+      }
+      EXPECT_TRUE(std::isnan(actual.front()));
+      EXPECT_TRUE(std::isnan(actual.back()));
+      for (std::uint64_t t = 0; t < rows; ++t) {
+        std::vector<double> reconstructed(static_cast<std::size_t>(k));
+        for (std::uint64_t b = 0; b < k / 32; ++b) {
+          decode::i16::I16Block block{};
+          std::memcpy(&block, storage.data() + 8 + (t * (k / 32) + b) * sizeof(block),
+                      sizeof(block));
+          ASSERT_NE(block.d, -1.F);  // normal random fixture must not escape through fallback
+          EXPECT_EQ(block.padding, 0U);
+          float amax = 0;
+          for (std::uint64_t j = 0; j < 32; ++j)
+            amax = std::max(amax, std::abs(x.row(t)[b * 32 + j]));
+          for (std::uint64_t j = 0; j < 32; ++j) {
+            const auto high = static_cast<std::int8_t>(
+                (static_cast<std::uint32_t>(block.hi[j / 4]) >> ((j % 4) * 8)) & 255U);
+            const auto low = static_cast<std::int8_t>(
+                (static_cast<std::uint32_t>(block.lo[j / 4]) >> ((j % 4) * 8)) & 255U);
+            EXPECT_NE(high, -128);
+            const int q = 256 * static_cast<int>(high) + static_cast<int>(low);
+            EXPECT_LE(std::abs(q), 32512);
+            const double xr = static_cast<double>(block.d) * q;
+            reconstructed[b * 32 + j] = xr;
+            EXPECT_LE(std::abs(xr - x.row(t)[b * 32 + j]),
+                      static_cast<double>(amax) / (2 * 32512) + 16 * 0x1p-23 * amax);
+          }
+        }
+        for (std::uint64_t n = 0; n < outputs; ++n) {
+          double exact = 0, error = 0, magnitude = 0, weights = 0;
+          for (std::uint64_t j = 0; j < k; ++j) {
+            const double weight = w->row(0, 3 + n)[j];
+            exact += weight * x.row(t)[j];
+            error += std::abs(weight * (reconstructed[j] - x.row(t)[j]));
+            magnitude += std::abs(weight * reconstructed[j]);
+            weights += std::abs(weight);
+          }
+          const double bound =
+              error + static_cast<double>(k + 16) * 0x1p-24 * magnitude + 0x1p-24 * weights;
+          ASSERT_TRUE(std::isfinite(actual[1 + t * pitch + n]));
+          EXPECT_LE(std::abs(actual[1 + t * pitch + n] - exact), bound);
+        }
+        EXPECT_TRUE(std::isnan(actual[1 + t * pitch + outputs]));
+      }
+      // Explicit graph activation has the same payload and dot body as the
+      // original paid two-launch call, but each selected operation owns one.
+      const Buffer separate(static_cast<std::size_t>(*bytes + 16));
+      separate.Fill(0xa5);
+      const Buffer split_y(poison);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      auto split = p;
+      split.y = split_y.as<float>() + 1;
+      auto* payload = separate.as<std::byte>() + 8;
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+      const auto prepared = decode::i16::RunPrepare(
+          {.x = p.x, .k = k, .rows = rows, .stride = p.x_stride}, payload, *bytes, stream);
+      ASSERT_TRUE(prepared) << prepared.error();
+      const auto product = decode::i16::RunPrepared(split, payload, *bytes, stream);
+      ASSERT_TRUE(product) << product.error();
+      cudaGraph_t split_graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &split_graph), cudaSuccess);
+      std::size_t split_nodes = 0;
+      ASSERT_EQ(cudaGraphGetNodes(split_graph, nullptr, &split_nodes), cudaSuccess);
+      EXPECT_EQ(split_nodes, 2U);
+      cudaGraphExec_t split_exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&split_exec, split_graph, nullptr, nullptr, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(split_exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const auto split_actual = split_y.Get<float>();
+      ASSERT_EQ(split_actual.size(), actual.size());
+      EXPECT_EQ(std::memcmp(split_actual.data(), actual.data(), actual.size() * sizeof(float)), 0);
+      EXPECT_EQ(separate.Get<std::byte>(), storage);
+      // Each row independently pays a valid one-row workspace and keeps the
+      // original input/output pitches. Both APIs must reproduce the batch's
+      // exact activation planes and output bits, including untouched guards.
+      const auto row_bytes = *bytes / rows;
+      for (std::uint64_t t = 0; t < rows; ++t) {
+        SCOPED_TRACE(std::format("independent row{}", t));
+        const Buffer one_y(poison), one_split_y(poison);
+        const Buffer one_scratch(static_cast<std::size_t>(row_bytes + 16));
+        const Buffer one_split_scratch(static_cast<std::size_t>(row_bytes + 16));
+        one_scratch.Fill(0xa5);
+        one_split_scratch.Fill(0xa5);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        auto one = p;
+        one.x = p.x + t * p.x_stride;
+        one.rows = 1;
+        one.y = one_y.as<float>() + 1 + t * pitch;
+        const auto one_bytes = decode::i16::WorkspaceBytes(one);
+        ASSERT_TRUE(one_bytes) << one_bytes.error();
+        ASSERT_EQ(*one_bytes, row_bytes);
+        auto* one_payload = one_scratch.as<std::byte>() + 8;
+        const auto one_status = decode::i16::Run(one, one_payload, row_bytes, stream);
+        ASSERT_TRUE(one_status) << one_status.error();
+        auto single_split = one;
+        single_split.y = one_split_y.as<float>() + 1 + t * pitch;
+        auto* single_payload = one_split_scratch.as<std::byte>() + 8;
+        const auto single_prepare =
+            decode::i16::RunPrepare({.x = one.x, .k = k, .rows = 1, .stride = one.x_stride},
+                                    single_payload, row_bytes, stream);
+        ASSERT_TRUE(single_prepare) << single_prepare.error();
+        const auto single_product =
+            decode::i16::RunPrepared(single_split, single_payload, row_bytes, stream);
+        ASSERT_TRUE(single_product) << single_product.error();
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        auto expected = poison;
+        std::memcpy(expected.data() + 1 + t * pitch, actual.data() + 1 + t * pitch,
+                    static_cast<std::size_t>(outputs * sizeof(float)));
+        const auto one_actual = one_y.Get<float>();
+        const auto single_actual = one_split_y.Get<float>();
+        EXPECT_EQ(std::memcmp(one_actual.data(), expected.data(), expected.size() * sizeof(float)),
+                  0);
+        EXPECT_EQ(
+            std::memcmp(single_actual.data(), expected.data(), expected.size() * sizeof(float)), 0);
+        const auto one_storage = one_scratch.Get<std::byte>();
+        EXPECT_EQ(one_split_scratch.Get<std::byte>(), one_storage);
+        EXPECT_EQ(std::memcmp(one_storage.data() + 8, storage.data() + 8 + t * row_bytes,
+                              static_cast<std::size_t>(row_bytes)),
+                  0);
+        for (std::size_t i = 0; i < 8; ++i) {
+          EXPECT_EQ(one_storage[i], std::byte{0xa5});
+          EXPECT_EQ(one_storage[one_storage.size() - 1 - i], std::byte{0xa5});
+        }
+      }
+      ASSERT_EQ(cudaGraphExecDestroy(split_exec), cudaSuccess);
+      ASSERT_EQ(cudaGraphDestroy(split_graph), cudaSuccess);
+      ASSERT_EQ(cudaGraphExecDestroy(executable), cudaSuccess);
+      ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, I16SeparatePreparationRetainsRawFallbackBlocks) {
+  constexpr std::uint64_t k = 160, rows = 2, outputs = 11;
+  const auto w = Upload(MakeWeight(DecoderId::kQ8_0Blocks, k, 17, 1, rng_));
+  std::vector<float> host(static_cast<std::size_t>(k * rows), 0.F);
+  for (std::uint64_t row = 0; row < rows; ++row) {
+    host[row * k] = 127.F;          // normal, exact scale
+    host[row * k + 32] = 0x1p110F;  // outside admitted scale range
+    host[row * k + 64] = std::numeric_limits<float>::denorm_min();
+    if (row == 0) host[row * k + 96] = std::numeric_limits<float>::quiet_NaN();
+  }
+  const Buffer x(host);
+  const std::vector<float> sentinel(static_cast<std::size_t>(rows * outputs + 2), 123.F);
+  const Buffer y(sentinel), split_y(sentinel);
+  decode::Product product{.weight = w->weight(),
+                          .first = 3,
+                          .outputs = outputs,
+                          .x = x.as<float>(),
+                          .rows = rows,
+                          .x_stride = k,
+                          .y = y.as<float>() + 1,
+                          .y_stride = outputs};
+  const auto bytes = decode::i16::WorkspaceBytes(product).value();
+  const Buffer original(static_cast<std::size_t>(bytes + 16));
+  const Buffer separate(static_cast<std::size_t>(bytes + 16));
+  original.Fill(0xa5);
+  separate.Fill(0xa5);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_TRUE(decode::i16::Run(product, original.as<std::byte>() + 8, bytes, stream));
+  ASSERT_TRUE(decode::i16::RunPrepare({.x = product.x, .k = k, .rows = rows, .stride = k},
+                                      separate.as<std::byte>() + 8, bytes, stream));
+  product.y = split_y.as<float>() + 1;
+  ASSERT_TRUE(decode::i16::RunPrepared(product, separate.as<std::byte>() + 8, bytes, stream));
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  const auto a = y.Get<float>(), b = split_y.Get<float>();
+  EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0);
+  EXPECT_EQ(a.front(), 123.F);
+  EXPECT_EQ(a.back(), 123.F);
+  for (std::uint64_t i = 0; i < outputs; ++i) {
+    EXPECT_TRUE(std::isnan(a[1 + i]));
+    EXPECT_TRUE(std::isfinite(a[1 + outputs + i]));
+  }
+  const auto storage = separate.Get<std::byte>();
+  EXPECT_EQ(storage, original.Get<std::byte>());
+  for (std::uint64_t row = 0; row < rows; ++row)
+    for (std::uint64_t block = 0; block < k / 32; ++block) {
+      decode::i16::I16Block actual{};
+      std::memcpy(&actual, storage.data() + 8 + (row * (k / 32) + block) * sizeof(actual),
+                  sizeof(actual));
+      EXPECT_EQ(actual.d == -1.F, block == 1 || block == 2 || (block == 3 && row == 0));
+      EXPECT_EQ(actual.padding, 0U);
+    }
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 // An input row's outputs do not depend on the other rows (D-092).
@@ -992,7 +1247,7 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
   const auto no_mma = static_cast<std::size_t>(
       std::ranges::count_if(kDecoders, [](DecoderId id) { return !decode::DecoderHasMma(id); }));
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 7 - no_mma);
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 - no_mma);  // one sealed Q8 I16 recipe
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -2643,6 +2898,73 @@ TEST_F(DecodeGpuTest, Fp8ScaledMixedGroupedRouting) {
         const auto dot = DotOf(w->row(static_cast<std::uint64_t>(e), kFirst + j), x.row(t), k);
         EXPECT_LE(std::abs(got_y[p * y_stride + j] - dot.sum), Bound(dot, Tolerance(id, true, k)));
       }
+    }
+  }
+}
+
+// Basis inputs expose each decoded byte through the real vector module. Exact
+// finite half scales times signed bytes are exactly representable in F32.
+TEST_F(DecodeGpuTest, Q8VectorPackedAlignmentAndSignedScaleBytes) {
+  constexpr std::array<std::uint16_t, 8> scales{0x3c00, 0xbc00, 0x0001, 0x7bff,
+                                                0x0000, 0x8000, 0x8001, 0xfbff};
+  constexpr std::uint64_t n = 8, rows = 16, guard = 16, stride = 12;
+  for (const std::uint64_t blocks : {1U, 2U, 3U}) {
+    const auto k = blocks * 32;
+    for (const std::size_t offset : {0U, 2U}) {
+      SCOPED_TRACE(std::format("blocks={} offset={}", blocks, offset));
+      std::vector<std::uint8_t> bytes(static_cast<std::size_t>(n * blocks * 34) + offset, 0x6d);
+      for (std::uint64_t output = 0; output < n; ++output) {
+        for (std::uint64_t block = 0; block < blocks; ++block) {
+          const auto base = offset + static_cast<std::size_t>((output * blocks + block) * 34);
+          const auto scale = scales[static_cast<std::size_t>((output + block) % scales.size())];
+          std::memcpy(bytes.data() + base, &scale, sizeof scale);
+          for (std::size_t q = 0; q < 32; ++q)
+            bytes[base + 2 + q] =
+                static_cast<std::uint8_t>((q * 127 + output * 61 + block * 17) & 255U);
+        }
+      }
+      Buffer weights(bytes);
+      const std::array parts{decode::DevicePart{
+          PartRole::kData, weights.as<std::uint8_t>() + offset, bytes.size() - offset}};
+      const format::TensorFormat format{.encoding = Encoding::kQ8_0,
+                                        .layout = Layout::kGgmlBlocks,
+                                        .shape = format::ShapeOf(std::array{k, n}).value()};
+      for (std::uint64_t first_k = 0; first_k < k; first_k += rows) {
+        std::vector<float> inputs(static_cast<std::size_t>(rows * (k + 4)), 0.0f);
+        for (std::uint64_t row = 0; row < rows; ++row)
+          inputs[static_cast<std::size_t>(row * (k + 4) + first_k + row)] = 1.0f;
+        Buffer x(inputs), y(static_cast<std::size_t>((2 * guard + rows * stride) * sizeof(float)));
+        y.Fill(0xa5);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const decode::Product product{.weight = {.format = format, .parts = parts},
+                                      .outputs = n,
+                                      .x = x.as<float>(),
+                                      .rows = rows,
+                                      .x_stride = k + 4,
+                                      .y = y.as<float>() + guard,
+                                      .y_stride = stride};
+        ASSERT_TRUE(decode::RunVector(product, nullptr).has_value());
+        const auto result = y.Get<float>();
+        for (std::size_t i = 0; i < result.size(); ++i) {
+          const bool active = i >= guard && i < guard + rows * stride && (i - guard) % stride < n;
+          if (!active) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(result[i]), 0xa5a5a5a5U);
+            continue;
+          }
+          const auto output = (i - guard) % stride;
+          const auto element = first_k + (i - guard) / stride;
+          const auto base = offset + (output * blocks + element / 32) * 34;
+          std::uint16_t scale;
+          std::memcpy(&scale, bytes.data() + base, sizeof scale);
+          const auto quant = std::bit_cast<std::int8_t>(bytes[base + 2 + element % 32]);
+          float expected = ggml_fp16_to_fp32(scale) * static_cast<float>(quant);
+          // The vector reduction adds positive zero to signed zero products.
+          if (expected == 0.0f) expected = 0.0f;
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(result[i]),
+                    std::bit_cast<std::uint32_t>(expected));
+        }
+      }
+      EXPECT_EQ(weights.Get<std::uint8_t>(), bytes);
     }
   }
 }

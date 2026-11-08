@@ -1,0 +1,340 @@
+{
+  "status": "INCOMPLETE one-block ordinary-production speed screen; no qualification/pass/adoption claim",
+  "job": 756,
+  "order": "One excluded OLD prime plus OLD NEW NEW OLD,4valid samples,no exclusions",
+  "protocol": {
+    "formal_min_blocks": 9,
+    "formal_max_blocks": 12,
+    "extension": "None; stop after one block for root review",
+    "config": {
+      "context": 8192,
+      "chunk": 1024,
+      "slots": 4,
+      "cells": [
+        1,
+        4
+      ],
+      "tokens": 128
+    },
+    "family_spec": {
+      "name": "gemma26",
+      "kind": "llm",
+      "model": "gemma26",
+      "store": "artifacts",
+      "models_toml": "[models.gemma26]\nartifact = \"a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1\"\ncontext = 8192\nprefill_chunk = 1024\nmax_slots = 4\n",
+      "prompt_chars": 26000,
+      "max_tokens": 128,
+      "cells": [
+        1,
+        4
+      ],
+      "repeats": 2,
+      "min_blocks": 9,
+      "max_blocks": 12,
+      "score_chars": 4000,
+      "template_prefix_tokens": 1,
+      "sample_seed": null
+    },
+    "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+    "runtime_env": {},
+    "budget": "Ordinary automatic startup/node admission; no diagnostic/cap/candidate policy",
+    "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "ids_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+    "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb"
+  },
+  "identity": {
+    "old_runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+    "new_runtime_sha256": "4a0addd4351e5bf6be30bf664336b89833a299852e51fa7357c5710dd58b8fcc",
+    "new_source_manifest_sha256": "734b58051b40ce23982cc8775d8bd4060e466cc5cc0b25967a6a793cdbc03ee9",
+    "snapshot_receipt_sha256": "1c7c4b87a0ad4864c47986778d68748742a5e4f798efb49a34a04bf714825809",
+    "source_review_sha256": "9bde450c53d4fe14af55aa270a76b95e1a9ceecceb59e14a848f48e709a2fa06",
+    "candidate": "Original-arithmetic output-pair DP4A; existing grants unchanged"
+  },
+  "metrics": {
+    "C1.decode_tok_s": {
+      "old_mean": 49.99415365112533,
+      "new_mean": 48.589493262194225,
+      "log_mean": 0.028498752100406265,
+      "time_change_percent": 2.8908726858940526,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C1.prefill_s": {
+      "old_mean": 2.082839749986306,
+      "new_mean": 2.08860725001432,
+      "log_mean": 0.002765229285237724,
+      "time_change_percent": 0.27690560582263046,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C1.wall_tok_s": {
+      "old_mean": 27.665926632335495,
+      "new_mean": 27.212416448973606,
+      "log_mean": 0.01652821430387782,
+      "time_change_percent": 1.6665560892479725,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C4.decode_tok_s": {
+      "old_mean": 75.93595882889305,
+      "new_mean": 74.9625851493865,
+      "log_mean": 0.012901213684457668,
+      "time_change_percent": 1.2984793381482174,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C4.prefill_s": {
+      "old_mean": 7.304981558234431,
+      "new_mean": 7.260228549741441,
+      "log_mean": -0.006145211637519375,
+      "time_change_percent": -0.6126368442715968,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C4.wall_tok_s": {
+      "old_mean": 35.98729191488833,
+      "new_mean": 35.95806904680249,
+      "log_mean": 0.000812362862658837,
+      "time_change_percent": 0.08126929187382004,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "peak_gib": {
+      "old_mean": 40.18940544128418,
+      "new_mean": 40.51148223876953,
+      "log_mean": null,
+      "time_change_percent": null,
+      "peak_delta_GiB": 0.32207679748535156,
+      "verdict": "INFORMATIONAL"
+    }
+  },
+  "metric_definition": "log_mean is paired natural-log time ratio; time_change_percent=100*expm1(log_mean), positive means slower. Throughput metrics are converted to time before comparison; peak is absolute GiB difference. One block has no confidence interval or pass.",
+  "validity": {
+    "all_paid_work_equal": true,
+    "all_config_equal": true,
+    "all_ordinary": true,
+    "all_work_valid": true,
+    "oldprime_errors": [],
+    "four_steps_posthashes_valid": true
+  },
+  "generation_work": [
+    {
+      "position": 0,
+      "arm": "old",
+      "756": {
+        "speculative_units": 162,
+        "drafted": 350,
+        "accepted": 41,
+        "greedy_tokens": 1717,
+        "joined_units": 1483,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "604": {
+        "speculative_units": 162,
+        "drafted": 350,
+        "accepted": 41,
+        "greedy_tokens": 1717,
+        "joined_units": 1483,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "generation_fields_equal_to604": true,
+      "604_log_sha256": "ffa0437f051b5c6bc53d8fe5fcbc818a7c0cdd9c0c30cfef494319f20b915a4d"
+    },
+    {
+      "position": 1,
+      "arm": "new",
+      "756": {
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "604": {
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "generation_fields_equal_to604": true,
+      "604_log_sha256": "8d4fa35a7c5f840b905f18ac525a5d9ca8394fc530ffe384ffee86af6023027b"
+    },
+    {
+      "position": 2,
+      "arm": "new",
+      "756": {
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "604": {
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "generation_fields_equal_to604": true,
+      "604_log_sha256": "8c0dc11db35708623b52f30ebfadeef583737c42d7868f9278326cd836bac093"
+    },
+    {
+      "position": 3,
+      "arm": "old",
+      "756": {
+        "speculative_units": 162,
+        "drafted": 350,
+        "accepted": 41,
+        "greedy_tokens": 1717,
+        "joined_units": 1483,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "604": {
+        "speculative_units": 162,
+        "drafted": 350,
+        "accepted": 41,
+        "greedy_tokens": 1717,
+        "joined_units": 1483,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "generation_fields_equal_to604": true,
+      "604_log_sha256": "a5dd290588f723f9a3acb69a80c26b34480272e71e1efcee80f9f0d5ff953fd3"
+    }
+  ],
+  "reply_comparison": {
+    "756_within_old": {
+      "requests": 15,
+      "reply_matches": 15,
+      "reply_differences": [],
+      "non_reply_work_equal": true
+    },
+    "756_within_new": {
+      "requests": 15,
+      "reply_matches": 15,
+      "reply_differences": [],
+      "non_reply_work_equal": true
+    },
+    "756_old_vs_new": {
+      "requests": 15,
+      "reply_matches": 13,
+      "reply_differences": [
+        {
+          "pass_index": 1,
+          "cell": "C4",
+          "request_index": 2,
+          "prompt_index": 8,
+          "left": "0f875dc2a0c36efed399ad03766bad4d5e067a06a8a19ed4c436c69ff359830e",
+          "right": "4cabe3d46d186433727de6dc8eaf771e3769af108762211e93981b8876cf6794"
+        },
+        {
+          "pass_index": 2,
+          "cell": "C1",
+          "request_index": 0,
+          "prompt_index": 10,
+          "left": "6337ec87e96ae287e8cea6dafa7839d0f3ccb72b33b28e11b907986b8d72d9e8",
+          "right": "9b25903b05f45612f0a980e47a51ee0364c011131fb5f60df3460f7cb7792371"
+        }
+      ],
+      "non_reply_work_equal": true
+    },
+    "604_within_new": {
+      "requests": 15,
+      "reply_matches": 15,
+      "reply_differences": [],
+      "non_reply_work_equal": true
+    },
+    "756_vs604_by_position": {
+      "0": {
+        "requests": 15,
+        "reply_matches": 15,
+        "reply_differences": [],
+        "non_reply_work_equal": true
+      },
+      "1": {
+        "requests": 15,
+        "reply_matches": 15,
+        "reply_differences": [],
+        "non_reply_work_equal": true
+      },
+      "2": {
+        "requests": 15,
+        "reply_matches": 15,
+        "reply_differences": [],
+        "non_reply_work_equal": true
+      },
+      "3": {
+        "requests": 15,
+        "reply_matches": 15,
+        "reply_differences": [],
+        "non_reply_work_equal": true
+      }
+    }
+  },
+  "reply_comparison_interpretation": "All15 requests per sample include warmup and both measured passes, C1+C4. Every756 sample matches corresponding604 arm/position hashes and literal paidwork fields; both756 NEW samples match original00d604 NEW exactly on these observations. Old-vs-new2/15 differences preexist604; no new outputpair reply divergence observed. This is not independent full-logit quality proof.",
+  "paid_work_hashes": [
+    "becadedd5724dec192074edddd81801a9fb6554a29cd31895f6352cbfd6cf6a8"
+  ],
+  "qualification_limits": {
+    "standalone_proof_run": false,
+    "standalone_sanitizer_runs": false,
+    "model_quality_transfer": false,
+    "speed_gate_pass": false,
+    "operator_report_numbers_changed": false,
+    "scope": "Only exact one-block Gemma26 workload observed. No additional model run, statistical extension or production adoption authorized."
+  },
+  "receipts": {
+    "result-strict.json": "b227cc9bb816a59964c224a9c0893b78cb52003190b2c78cacbe216795af4f4e",
+    "verdict-strict.json": "c05880a6973560d72649738b2ac2c0cd64010e9766c42d88901937bc5f626d1c",
+    "compact-result.json": "66f2fc002ff49f47ffafb70aee36c5e41c3f6f5202fc572056bda570b77faf84",
+    "job756.log": "35717ef09f8e9da95574d1eeef688cd889a28651946ee080bca620bc209cf53c",
+    "prereg-authorized.json": "96ff7201075a5f682473bb30c011c28b56f17b5b5d2c35c45faa1301333988a8",
+    "reply-comparison604-local.json": "31163d0ed7015864611f30e19836123659611b117ea324957f481b9b90963aaa"
+  },
+  "raw_external": "Spark ~/scratch/m35-d3a/i16-outputpair-gemma26-speed; retained local /tmp/d3a-outputpair-gemma26-speed/actual/gemma26; no raw samples embedded"
+}

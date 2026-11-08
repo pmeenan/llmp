@@ -78,9 +78,9 @@
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
-#include "providers/device_runtime.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+#include "providers/device_runtime.h"
 
 namespace {
 
@@ -1478,9 +1478,9 @@ TEST_F(GgmlExtOpsTest, TheLauncherGroupsWideDenseProductsByTheDevicesL2) {
   const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
   ASSERT_TRUE(facts.has_value());
   ASSERT_GT(facts->l2_cache_bytes, 0U) << "the device reports no L2";
-  const int expected = kg::MmqColumnGroupRule(
-      static_cast<std::int64_t>(facts->l2_cache_bytes), facts->multiprocessors, column_tiles,
-      kTileColumns, kInner, kg::kMmqQ81BytesPer128, true, 0);
+  const int expected = kg::MmqColumnGroupRule(static_cast<std::int64_t>(facts->l2_cache_bytes),
+                                              facts->multiprocessors, column_tiles, kTileColumns,
+                                              kInner, kg::kMmqQ81BytesPer128, true, 0);
   EXPECT_EQ(group, expected) << "the launcher's L2 or SM count is not the device's";
   const std::int64_t sweep = column_tiles * kTileColumns * kInner * kg::kMmqQ81BytesPer128 / 128;
   if (2 * sweep > static_cast<std::int64_t>(facts->l2_cache_bytes) && facts->multiprocessors >= 6) {
@@ -1540,7 +1540,7 @@ TEST(GgmlMmqColumnGroup, TheRuleGroupsPastHalfTheL2InAThirdOfTheSms) {
   EXPECT_EQ(rule(kL2, 48, 35, kFp4), 16);
   EXPECT_EQ(rule(0, 48, 64, kQ8), 64);
   EXPECT_EQ(rule(kL2, 48, 64, kQ8, false), 64);
-  EXPECT_EQ(rule(kL2, 5, 64, kQ8), 64);   // 5 / 3 = 1 tile: upstream's order
+  EXPECT_EQ(rule(kL2, 5, 64, kQ8), 64);  // 5 / 3 = 1 tile: upstream's order
   EXPECT_EQ(rule(kL2, 6, 64, kQ8), 2);
   EXPECT_EQ(rule(kL2, 132, 40, kQ8), 40);  // 44 >= 40 tiles: upstream's order
   EXPECT_EQ(rule(kL2, 132, 45, kQ8), 44);
@@ -4681,6 +4681,7 @@ struct Attention {
   std::int32_t n_kv_max{};  // > 0: at most this many unmasked cells per row
   const char* name{};
   int sparse_pattern = 0;  // 0: random, 1: identical lists, 2: disjoint lists
+  bool empty_last = false;
 };
 
 TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
@@ -4688,7 +4689,7 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
   // V, with sinks; one row, a few, a chunk, and one row over a long
   // compressed cache whose mask leaves at most 256 cells (sparse). Qwen3.8:
   // D = 256, 24 heads over 2 KV heads.
-  const std::array<Attention, 15> cases = {{
+  const std::array<Attention, 16> cases = {{
       {512, 64, 1, 1, 512, true, 0, "deepseek decode"},
       {512, 64, 1, 3, 512, true, 0, "deepseek 3 rows"},
       {512, 64, 1, 9, 768, true, 0, "deepseek 9 rows"},
@@ -4704,127 +4705,248 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
       {512, 64, 1, 17, 4096, true, 128, "D512 disjoint lists and dummy cells", 2},
       {256, 24, 2, 13, 4096, false, 128, "D256 overlapping lists and finite bias", 1},
       {256, 24, 2, 17, 4096, false, 128, "D256 disjoint lists and dummy cells", 2},
+      {512, 8, 1, 17, 4096, false, 128, "D512 sparse empty tail without sinks", 0, true},
   }};
   const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
-  for (const Attention& test : cases) {
-    const bool shared_kv = test.kv_heads == 1;
-    const std::vector<float> q = Normal(161, n(test.head * test.rows * test.heads));
-    const std::vector<ggml_fp16_t> k16 =
-        Halves(Normal(162, n(test.head * test.cells * test.kv_heads)));
-    const std::vector<ggml_fp16_t> v16 =
-        shared_kv ? k16 : Halves(Normal(163, n(test.head * test.cells * test.kv_heads)));
-    // A causal mask over the cache's last rows, or for the sparse case 256
-    // chosen cells per row.
-    std::vector<float> mask(n(test.cells * test.rows), -std::numeric_limits<float>::infinity());
-    std::mt19937 random(164);  // NOLINT(bugprone-random-generator-seed): reproducible
-    for (std::int64_t r = 0; r < test.rows; ++r) {
-      if (test.n_kv_max > 0) {
-        if (test.sinks && test.rows > 1 && r == test.rows - 1) {
-          continue;  // a tile with no visible cells must still produce zeros
-        }
-        std::vector<std::int64_t> chosen(n(test.cells));
-        std::ranges::iota(chosen, 0);
-        if (test.sparse_pattern == 0) {
-          std::shuffle(chosen.begin(), chosen.end(), random);
-        }
-        const auto count = test.sparse_pattern == 0 ? test.n_kv_max : test.n_kv_max - (r % 17);
-        for (std::int64_t i = 0; i < count; ++i) {
-          const auto cell = test.sparse_pattern == 2 ? ((r % 8) * test.n_kv_max) + i : chosen[n(i)];
-          mask[n((r * test.cells) + cell)] =
-              test.sparse_pattern == 0 ? 0.0f : -static_cast<float>((r + i) % 7) / 8.0f;
-        }
-      } else {
-        const std::int64_t visible = test.cells - test.rows + r + 1 - 37;
-        for (std::int64_t cell = 0; cell < visible; ++cell) {
-          mask[n((r * test.cells) + cell)] = 0.0f;
-        }
-      }
-    }
-    const std::vector<ggml_fp16_t> mask16 = Halves(mask);
-    const std::vector<float> sinks = Normal(165, n(test.heads));
-    ggml_tensor* tq =
-        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, test.head, test.rows, test.heads, 1), q);
-    ggml_tensor* tk =
-        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.head, test.cells, test.kv_heads, 1), k16);
-    ggml_tensor* tv =
-        shared_kv
-            ? tk
-            : Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.head, test.cells, test.kv_heads, 1),
-                    v16);
-    ggml_tensor* tm =
-        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.cells, test.rows, 1, 1), mask16);
-    const float scale = 1.0f / std::sqrt(static_cast<float>(test.head));
-    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0f, 0.0f);
-    if (test.sinks) {
-      ggml_flash_attn_ext_add_sinks(
-          node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, test.heads), sinks));
-    }
-    if (test.n_kv_max > 0) {
-      ggml_flash_attn_ext_set_n_kv_max(node, test.n_kv_max);
-    }
-    Place(node);
-    const auto original = kg::PlanFlashAttnMma(launch(), node);
-    ASSERT_TRUE(original.has_value()) << test.name;
-    EXPECT_EQ(original->sparse, test.n_kv_max > 0 && test.head == 512) << test.name;
-    if (original->sparse) {
-      EXPECT_EQ(original->columns, 1) << test.name;
-    }
-    const auto plan = kg::PlanFlashAttnMma(launch(), node, true);
-    ASSERT_TRUE(plan.has_value()) << test.name << ": " << plan.error().detail;
-    EXPECT_EQ(plan->sparse, test.n_kv_max > 0) << test.name;
-    EXPECT_EQ(plan->columns, test.n_kv_max > 0 ? (test.rows > 4 ? 8 : 1)
-                             : test.rows <= 1  ? 1
-                             : test.rows <= 2  ? 2
-                             : test.rows <= 4  ? 4
-                                               : 8)
-        << test.name;
-    launch().ResetScratchPeak();
-    Launched(kg::FlashAttnMma(launch(), node, true), test.name);
-    EXPECT_LE(launch().scratch_peak().value(), plan->scratch) << test.name;
-    const auto got = Download(node);
-
-    // FP64 reference over the F16 K and V; the output is [D, heads, rows].
-    std::vector<double> want(n(test.head * test.heads * test.rows));
-    const std::int64_t gqa = test.heads / test.kv_heads;
-    std::vector<double> logits(n(test.cells));
-    for (std::int64_t h = 0; h < test.heads; ++h) {
-      const std::int64_t kh = h / gqa;
+  for (const bool q16 : {false, true}) {
+    for (const Attention& test : cases) {
+      // Exercise the experimental D512 Q16 copy on dense and sparse cases.
+      if (q16 && test.head != 512) continue;
+      SCOPED_TRACE(q16 ? "F16 queries" : "F32 queries");
+      const bool shared_kv = test.kv_heads == 1;
+      const auto q_raw = Normal(161, n(test.head * test.rows * test.heads));
+      const auto q = q16 ? Widen(Halves(q_raw)) : q_raw;
+      const std::vector<ggml_fp16_t> k16 =
+          Halves(Normal(162, n(test.head * test.cells * test.kv_heads)));
+      const std::vector<ggml_fp16_t> v16 =
+          shared_kv ? k16 : Halves(Normal(163, n(test.head * test.cells * test.kv_heads)));
+      // A causal mask over the cache's last rows, or for the sparse case 256
+      // chosen cells per row.
+      std::vector<float> mask(n(test.cells * test.rows), -std::numeric_limits<float>::infinity());
+      std::mt19937 random(164);  // NOLINT(bugprone-random-generator-seed): reproducible
       for (std::int64_t r = 0; r < test.rows; ++r) {
-        double max = test.sinks ? static_cast<double>(sinks[n(h)])
-                                : -std::numeric_limits<double>::infinity();
-        for (std::int64_t cell = 0; cell < test.cells; ++cell) {
-          const float m = ggml_fp16_to_fp32(mask16[n((r * test.cells) + cell)]);
-          if (std::isinf(m)) {
-            logits[n(cell)] = -std::numeric_limits<double>::infinity();
-            continue;
+        if (test.n_kv_max > 0) {
+          if ((test.sinks || test.empty_last) && test.rows > 1 && r == test.rows - 1) {
+            continue;  // a tile with no visible cells must still produce zeros
           }
-          double dot = 0.0;
-          for (std::int64_t d = 0; d < test.head; ++d) {
-            dot += static_cast<double>(q[n((((h * test.rows) + r) * test.head) + d)]) *
-                   ggml_fp16_to_fp32(k16[n((((kh * test.cells) + cell) * test.head) + d)]);
+          std::vector<std::int64_t> chosen(n(test.cells));
+          std::ranges::iota(chosen, 0);
+          if (test.sparse_pattern == 0) {
+            std::shuffle(chosen.begin(), chosen.end(), random);
           }
-          logits[n(cell)] = (dot * scale) + m;
-          max = std::max(max, logits[n(cell)]);
-        }
-        double sum = test.sinks ? std::exp(static_cast<double>(sinks[n(h)]) - max) : 0.0;
-        std::vector<double> out(n(test.head));
-        for (std::int64_t cell = 0; cell < test.cells; ++cell) {
-          if (std::isinf(logits[n(cell)])) {
-            continue;
+          const auto count = test.sparse_pattern == 0 ? test.n_kv_max : test.n_kv_max - (r % 17);
+          for (std::int64_t i = 0; i < count; ++i) {
+            const auto cell =
+                test.sparse_pattern == 2 ? ((r % 8) * test.n_kv_max) + i : chosen[n(i)];
+            mask[n((r * test.cells) + cell)] =
+                test.sparse_pattern == 0 ? 0.0f : -static_cast<float>((r + i) % 7) / 8.0f;
           }
-          const double p = std::exp(logits[n(cell)] - max);
-          sum += p;
-          for (std::int64_t d = 0; d < test.head; ++d) {
-            out[n(d)] +=
-                p * ggml_fp16_to_fp32(v16[n((((kh * test.cells) + cell) * test.head) + d)]);
+        } else {
+          const std::int64_t visible = test.cells - test.rows + r + 1 - 37;
+          for (std::int64_t cell = 0; cell < visible; ++cell) {
+            mask[n((r * test.cells) + cell)] = 0.0f;
           }
-        }
-        for (std::int64_t d = 0; d < test.head; ++d) {
-          want[n((((r * test.heads) + h) * test.head) + d)] = out[n(d)] / sum;
         }
       }
+      const std::vector<ggml_fp16_t> mask16 = Halves(mask);
+      const std::vector<float> sinks = Normal(165, n(test.heads));
+      ggml_tensor* tq =
+          q16 ? Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.head, test.rows, test.heads, 1),
+                      Halves(q))
+              : Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, test.head, test.rows, test.heads, 1),
+                      q);
+      ggml_tensor* tk = Place(
+          ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.head, test.cells, test.kv_heads, 1), k16);
+      ggml_tensor* tv = shared_kv ? tk
+                                  : Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.head,
+                                                             test.cells, test.kv_heads, 1),
+                                          v16);
+      ggml_tensor* tm =
+          Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.cells, test.rows, 1, 1), mask16);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(test.head));
+      ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0f, 0.0f);
+      if (test.sinks) {
+        ggml_flash_attn_ext_add_sinks(
+            node, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, test.heads), sinks));
+      }
+      if (test.n_kv_max > 0) {
+        ggml_flash_attn_ext_set_n_kv_max(node, test.n_kv_max);
+      }
+      constexpr std::size_t guard_bytes = 256;
+      const auto output_address = Allocate(ggml_nbytes(node) + 2 * guard_bytes);
+      ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(output_address), 0xa5,
+                           ggml_nbytes(node) + 2 * guard_bytes),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      TensorArena::Bind(node, output_address + guard_bytes);
+      const auto original = kg::PlanFlashAttnMma(launch(), node);
+      ASSERT_TRUE(original.has_value()) << test.name;
+      EXPECT_EQ(original->sparse, test.n_kv_max > 0 && test.head == 512) << test.name;
+      if (original->sparse) {
+        EXPECT_EQ(original->columns, 1) << test.name;
+      }
+      const auto plan = kg::PlanFlashAttnMma(launch(), node, true);
+      ASSERT_TRUE(plan.has_value()) << test.name << ": " << plan.error().detail;
+      EXPECT_EQ(plan->sparse, test.n_kv_max > 0) << test.name;
+      EXPECT_EQ(plan->columns, test.n_kv_max > 0 ? (test.rows > 4 ? 8 : 1)
+                               : test.rows <= 1  ? 1
+                               : test.rows <= 2  ? 2
+                               : test.rows <= 4  ? 4
+                                                 : 8)
+          << test.name;
+      launch().ResetScratchPeak();
+      Launched(kg::FlashAttnMma(launch(), node, true), test.name);
+      EXPECT_LE(launch().scratch_peak().value(), plan->scratch) << test.name;
+      const auto got = Download(node);
+      // Repeated launches exercise shared alias reuse across KV/query tiles,
+      // including partial tiles and the grid's fixup seams.
+      for (int repeat = 0; repeat < 4; ++repeat) {
+        Launched(kg::FlashAttnMma(launch(), node, true), test.name);
+      }
+      EXPECT_EQ(got, Download(node)) << test.name;
+      std::array<std::uint8_t, guard_bytes> prefix{}, suffix{};
+      ASSERT_EQ(cudaMemcpy(prefix.data(), reinterpret_cast<void*>(output_address), guard_bytes,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(suffix.data(),
+                     reinterpret_cast<void*>(output_address + guard_bytes + ggml_nbytes(node)),
+                     guard_bytes, cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      EXPECT_TRUE(std::ranges::all_of(prefix, [](auto v) { return v == 0xa5; })) << test.name;
+      EXPECT_TRUE(std::ranges::all_of(suffix, [](auto v) { return v == 0xa5; })) << test.name;
+
+      // FP64 reference over the F16 K and V; the output is [D, heads, rows].
+      std::vector<double> want(n(test.head * test.heads * test.rows));
+      const std::int64_t gqa = test.heads / test.kv_heads;
+      std::vector<double> logits(n(test.cells));
+      for (std::int64_t h = 0; h < test.heads; ++h) {
+        const std::int64_t kh = h / gqa;
+        for (std::int64_t r = 0; r < test.rows; ++r) {
+          double max = test.sinks ? static_cast<double>(sinks[n(h)])
+                                  : -std::numeric_limits<double>::infinity();
+          for (std::int64_t cell = 0; cell < test.cells; ++cell) {
+            const float m = ggml_fp16_to_fp32(mask16[n((r * test.cells) + cell)]);
+            if (std::isinf(m)) {
+              logits[n(cell)] = -std::numeric_limits<double>::infinity();
+              continue;
+            }
+            double dot = 0.0;
+            for (std::int64_t d = 0; d < test.head; ++d) {
+              dot += static_cast<double>(q[n((((h * test.rows) + r) * test.head) + d)]) *
+                     ggml_fp16_to_fp32(k16[n((((kh * test.cells) + cell) * test.head) + d)]);
+            }
+            logits[n(cell)] = (dot * scale) + m;
+            max = std::max(max, logits[n(cell)]);
+          }
+          double sum = test.sinks ? std::exp(static_cast<double>(sinks[n(h)]) - max) : 0.0;
+          std::vector<double> out(n(test.head));
+          for (std::int64_t cell = 0; cell < test.cells; ++cell) {
+            if (std::isinf(logits[n(cell)])) {
+              continue;
+            }
+            const double p = std::exp(logits[n(cell)] - max);
+            sum += p;
+            for (std::int64_t d = 0; d < test.head; ++d) {
+              out[n(d)] +=
+                  p * ggml_fp16_to_fp32(v16[n((((kh * test.cells) + cell) * test.head) + d)]);
+            }
+          }
+          for (std::int64_t d = 0; d < test.head; ++d) {
+            want[n((((r * test.heads) + h) * test.head) + d)] = sum > 0 ? out[n(d)] / sum : 0;
+          }
+        }
+      }
+      ExpectNmse(got, want, kFlashAttnNmse, test.name);
     }
-    ExpectNmse(got, want, kFlashAttnNmse, test.name);
+  }
+}
+
+TEST_F(GgmlExtOpsTest, TensorCoreEmptyRowsWithoutSinksAreExactlyZero) {
+  constexpr int d = 512, heads = 64, cells = 256;
+  int multiprocessors = 0;
+  ASSERT_EQ(
+      cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, launch().device()),
+      cudaSuccess);
+  const int rows = std::max(65, 8 * (multiprocessors / 8 + 1) + 1);
+  const int mask_rows = (rows + 31) / 32 * 32;
+  for (const bool q16 : {false, true}) {
+    auto* q = q16 ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, d, rows, heads),
+                          std::vector<ggml_fp16_t>(static_cast<std::size_t>(d * rows * heads),
+                                                   ggml_fp32_to_fp16(0)))
+                  : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, rows, heads),
+                          std::vector<float>(static_cast<std::size_t>(d * rows * heads), 0));
+    auto* kv = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d, cells),
+                     std::vector<ggml_fp16_t>(d * cells, ggml_fp32_to_fp16(0)));
+    auto* mask =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, cells, mask_rows),
+              std::vector<ggml_fp16_t>(static_cast<std::size_t>(cells * mask_rows),
+                                       ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity())));
+    auto* node = Place(ggml_flash_attn_ext(c(), q, kv, kv, mask, 0.125f, 0, 0));
+    const auto plan = kg::PlanFlashAttnMma(launch(), node);
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->columns, 8);
+    const int output_tiles = ((rows + 7) / 8) * (heads / 8);
+    std::printf("empty rows Q%s: output_tiles%d blocks%d; full tiles reach inline normalization\n",
+                q16 ? "16" : "32", output_tiles, plan->blocks);
+    ASSERT_GE(output_tiles, plan->blocks);
+    Launched(kg::FlashAttnMma(launch(), node), "all masked no-sinks rows");
+    const auto got = Download(node);
+    EXPECT_EQ(std::ranges::count(got, 0.0f), static_cast<std::ptrdiff_t>(got.size()))
+        << (q16 ? "F16 queries" : "F32 queries");
+  }
+}
+
+// The raw upstream indexed entry point remains available even though the
+// native checked API does not expose KV-row maps yet. Compare its actual
+// gather with identical bytes materialized into a contiguous dense cache.
+TEST_F(GgmlExtOpsTest, TensorCoreIndexedRowsMatchExplicitlyGatheredDenseCache) {
+  constexpr int cells = 512, selected = 256, heads = 8;
+  for (const float softcap : {0.0f, 4.0f}) {
+    for (const int d : {256, 512}) {
+      for (const int rows : {1, 9}) {
+        SCOPED_TRACE(std::format("D{} rows{} cap{}", d, rows, softcap));
+        auto q = Normal(616, static_cast<std::size_t>(d * rows * heads));
+        auto k = Halves(Normal(617, static_cast<std::size_t>(d * cells)));
+        auto v = Halves(Normal(618, static_cast<std::size_t>(d * cells)));
+        std::vector<std::int32_t> indices(selected);
+        std::vector<ggml_fp16_t> gathered_k(static_cast<std::size_t>(d * selected));
+        std::vector<ggml_fp16_t> gathered_v(gathered_k.size());
+        constexpr int mask_rows = 32;
+        std::vector<ggml_fp16_t> mask(static_cast<std::size_t>(selected * mask_rows),
+                                      ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity()));
+        for (int i = 0; i < selected; ++i) {
+          indices[static_cast<std::size_t>(i)] = i % 13 == 0 ? -1 : (i * 37 + 11) % cells;
+          const int source = std::max(indices[static_cast<std::size_t>(i)], 0);
+          std::copy_n(k.begin() + source * d, d, gathered_k.begin() + i * d);
+          std::copy_n(v.begin() + source * d, d, gathered_v.begin() + i * d);
+          for (int r = 0; r < rows; ++r) {
+            mask[static_cast<std::size_t>(r * selected + i)] = ggml_fp32_to_fp16(
+                indices[static_cast<std::size_t>(i)] < 0 ? -std::numeric_limits<float>::infinity()
+                                                         : -float((r + i) % 5) / 8);
+          }
+        }
+        auto* tq = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, rows, heads), q);
+        auto* tk = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d, cells), k);
+        auto* tv = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d, cells), v);
+        auto* gk = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d, selected), gathered_k);
+        auto* gv = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, d, selected), gathered_v);
+        auto* tm = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, selected, mask_rows), mask);
+        auto* ti = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, selected), indices);
+        auto* indexed =
+            Place(ggml_flash_attn_ext_rows(c(), tq, tk, tv, tm, ti, 0.125f, 0, softcap));
+        auto* dense = Place(ggml_flash_attn_ext(c(), tq, gk, gv, tm, 0.125f, 0, softcap));
+        const auto run = d == 512 ? kg::detail::FlashAttnMmaCase512(rows == 1 ? 1 : 8)
+                                  : kg::detail::FlashAttnMmaCase256(rows == 1 ? 1 : 8);
+        ASSERT_NE(run, nullptr);
+        for (auto* node : {dense, indexed}) {
+          Launched(launch().Run(Bytes(kWorkspace),
+                                [=](ggml_backend_cuda_context& context) { run(context, node); }),
+                   "indexed/dense raw case");
+        }
+        EXPECT_EQ(Download(indexed), Download(dense));
+      }
+    }
   }
 }
 
@@ -5149,6 +5271,31 @@ TEST_F(GgmlExtOpsTest, FlashAttentionChecksRefuseWhatTheKernelsWouldNotTake) {
     ggml_tensor* mask = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, cells, 2, 1, 1));
     return Place(ggml_flash_attn_ext(c(), q, k, k, mask, 0.1f, max_bias, 0.0f));
   };
+  // The old shape contract also accepts an equal-length indexed mask.
+  // Native implementations must refuse the map before funding or launching.
+  const auto rejects_indexed = [&](ggml_tensor* node, const auto check) {
+    SCOPED_TRACE(std::format("head {} query heads {} KV heads {}", node->src[0]->ne[0],
+                             node->src[0]->ne[2], node->src[1]->ne[2]));
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    const auto valid = check(node);
+    ASSERT_TRUE(valid) << (valid ? "" : valid.error().detail);
+    node->src[5] = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 256));
+    EXPECT_EQ(FailedCode(check(node)), KernelError::kRejected);
+    node->src[5] = nullptr;
+    EXPECT_TRUE(check(node));
+  };
+  rejects_indexed(build(512, 64, 1, 256, 0.0f), kg::CheckFlashAttnMma);
+  rejects_indexed(build(256, 8, 4, 256, 0.0f), kg::CheckFlashAttnMmaGqa2);
+  rejects_indexed(build(128, 4, 4, 256, 0.0f), kg::CheckFlashAttnMma128);
+  rejects_indexed(build(64, 4, 2, 256, 0.0f), kg::CheckFlashAttnVec);
+  rejects_indexed(build(256, 4, 2, 256, 0.0f), kg::CheckFlashAttnVec256);
+  auto* mla_q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 576, 2, 4));
+  auto* mla_k = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, 576, 256, 1));
+  auto* mla_v = ggml_view_3d(c(), mla_k, 512, 256, 1, mla_k->nb[1], mla_k->nb[2], 0);
+  TensorArena::Bind(mla_v, reinterpret_cast<std::uint64_t>(mla_k->data));
+  auto* mla_mask = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, 256, 2));
+  auto* mla = Place(ggml_flash_attn_ext(c(), mla_q, mla_k, mla_v, mla_mask, 0.1f, 0, 0));
+  rejects_indexed(mla, kg::CheckFlashAttnMmaMla);
   EXPECT_TRUE(kg::CheckFlashAttnMma(build(512, 64, 1, 256, 0.0f)).has_value());
   EXPECT_TRUE(kg::CheckFlashAttnMma(build(256, 24, 2, 256, 0.0f)).has_value());
   // Head sizes without these kernels, ALiBi, unpadded cells, and a query

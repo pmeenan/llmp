@@ -576,6 +576,7 @@ const ComponentDef& AttentionGdn() {
   // The stored matrices are MXFP8; BF16 names their rounded results.
   static constexpr std::array kBf16ResultRoles{std::string_view{"qkv"}, std::string_view{"gate"}};
   static constexpr std::array kBf16ResultWeights{format::Encoding::kMxfp8};
+  static constexpr std::array<std::string_view, 2> kI16ProductRoles{"qkv", "gate"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -594,6 +595,12 @@ const ComponentDef& AttentionGdn() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kBf16ResultRoles,
                     .encodings = kBf16ResultWeights,
+                    .when = kSigmoidGate},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings,
                     .when = kSigmoidGate},
   };
   static const ComponentDef def{

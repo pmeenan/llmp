@@ -401,6 +401,7 @@ std::optional<ggml_type> TypeOf(Encoding e) {
       return GGML_TYPE_BF16;
     case Encoding::kF64:
       return GGML_TYPE_F64;
+    case Encoding::kU8:  // Opaque byte payloads have no signed arithmetic in GGML.
     case Encoding::kI8:
       return GGML_TYPE_I8;
     case Encoding::kI16:
@@ -2339,7 +2340,9 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     SelectedOperand operand{
         .id = tensor, .desc = p_.tensor(tensor), .tensor = Ref(made), .parts = {}};
     if (made == nullptr) return Refused("a selected-source input was not made");
-    if (((n.key == ir::Primitive(Op::kMatMul) && i == 0) ||
+    if ((((n.key == ir::Primitive(Op::kMatMul) ||
+           n.key == ir::Fused(FusedKind::kPreparedI16Product)) &&
+          i == 0) ||
          (n.key == ir::Fused(FusedKind::kMatMulGlu) && i < 2))) {
       if (const auto whole = WholeWeightReshape(tensor)) {
         ggml_tensor* whole_made = made_.at(whole->v);

@@ -854,8 +854,10 @@ constexpr std::array<std::uint32_t, 6> kLayer3Ids{0x00000068U, 0x000000ebU, 0x00
 constexpr std::array<std::uint32_t, 6> kLayer3Weights{0x3ecba768U, 0x3e8ec504U, 0x3e6a5856U,
                                                       0x3e5de4f6U, 0x3e479160U, 0x3e3b587bU};
 
+// The GGML primitive recipe's bits, re-recorded at llama.cpp v0.9.0 (D3a):
+// its softplus is log1pf(expf(x)) since 74bca3950, which moves them by ulps.
 constexpr std::array<std::uint32_t, 6> kLayer3WeightsPrimitive{
-    0x3ecba768U, 0x3e8ec504U, 0x3e6a5856U, 0x3e5de4f6U, 0x3e479160U, 0x3e3b587bU};
+    0x3ecba76aU, 0x3e8ec504U, 0x3e6a5856U, 0x3e5de4f7U, 0x3e47915cU, 0x3e3b587bU};
 
 constexpr std::array<std::uint32_t, 256> kLayer8Logits{
     0xc083e7ccU, 0xbf7ad53aU, 0xc04b88e6U, 0xc07cdc98U, 0xc0363f9aU, 0xc005656aU, 0xc0468230U,
@@ -941,8 +943,9 @@ constexpr std::array<std::uint32_t, 6> kLayer8Ids{0x0000006eU, 0x00000049U, 0x00
 constexpr std::array<std::uint32_t, 6> kLayer8Weights{0x3eabd037U, 0x3e8cf20cU, 0x3e9b488dU,
                                                       0x3e758d5cU, 0x3e3a36bbU, 0x3e28263fU};
 
+// Re-recorded at llama.cpp v0.9.0 (D3a), as kLayer3WeightsPrimitive.
 constexpr std::array<std::uint32_t, 6> kLayer8WeightsPrimitive{
-    0x3eabd038U, 0x3e8cf20dU, 0x3e9b488eU, 0x3e758d5eU, 0x3e3a36bcU, 0x3e282640U};
+    0x3eabd038U, 0x3e8cf20dU, 0x3e9b488eU, 0x3e758d60U, 0x3e3a36bbU, 0x3e28263fU};
 
 TEST_F(GgmlBiasedRouteGpu, CompleteCapturedAndMultirowNativeRouteMatchesLegacyAndChangedReplay) {
   auto& owner = *paid->gpu;
@@ -1066,7 +1069,9 @@ TEST_F(GgmlBiasedRouteGpu, CompleteCapturedAndMultirowNativeRouteMatchesLegacyAn
               scenario.captured == 3 ? kLayer3WeightsPrimitive : kLayer8WeightsPrimitive;
           EXPECT_TRUE(std::ranges::equal(ids, expected_ids));
           EXPECT_TRUE(std::ranges::equal(weights, expected));
-          EXPECT_TRUE(std::ranges::equal(actual, native ? expected : primitive));
+          const auto& reference = native ? expected : primitive;
+          EXPECT_EQ(std::vector<std::uint32_t>(actual.begin(), actual.end()),
+                    std::vector<std::uint32_t>(reference.begin(), reference.end()));
           if (!native && scenario.captured == 8) EXPECT_NE(actual, weights);
         }
       }
@@ -1119,8 +1124,10 @@ TEST_F(GgmlHcPostGpu, SelectedHashRouteMatchesAllLegacyBitsAndSeparatesPrimitive
   const std::vector<std::int32_t> captured_ids{90, 239, 52, 116, 20, 204};
   const std::vector<std::uint32_t> legacy_bits{0x3eba2bccU, 0x3e948d3cU, 0x3ebec02bU,
                                                0x3e776d82U, 0x3de76a46U, 0x3df3d5ecU};
-  const std::vector<std::uint32_t> primitive_bits{0x3eba2bcbU, 0x3e948d3bU, 0x3ebec029U,
-                                                  0x3e776d80U, 0x3de76a42U, 0x3df3d5e8U};
+  // The GGML primitive recipe's bits, re-recorded at llama.cpp v0.9.0 (D3a):
+  // its softplus is log1pf(expf(x)) since 74bca3950, which moves them by ulps.
+  const std::vector<std::uint32_t> primitive_bits{0x3eba2bccU, 0x3e948d3bU, 0x3ebec02bU,
+                                                  0x3e776d84U, 0x3de76a41U, 0x3df3d5e4U};
   for (const unsigned scenario : {0U, 1U, 2U, 3U}) {
     SCOPED_TRACE(scenario);
     const std::uint32_t rows = scenario == 0 ? 1U : 3U;

@@ -293,6 +293,8 @@
 namespace llmp::ir {
 
 inline constexpr std::uint32_t kOpSetVersion = 1;
+// Opaque block32 signed16 preparation payload; schema in op_traits.inc.
+inline constexpr std::uint64_t kI16PreparedBlockBytes = 72;
 
 enum class Op : std::uint16_t {
 #define LLMP_PRIMITIVE(op, ...) op,
@@ -437,6 +439,7 @@ enum class ProductArithmetic : std::uint8_t {
   kBf16F32,          // BF16 RNE input, F32 accumulation, declared output storage
   kBlock32Q8SumF32,  // Block32 max-abs, FP16 scale/sum, roundf int8,
                      // pad512 zero tail and original vector reduction into F32
+  kBlock32I16F32,    // FP32 maxabs/32512, signed16 planes, fixed scalar DP4A reduction
 };
 std::string_view ProductArithmeticName(ProductArithmetic arithmetic);
 struct ProductParams {

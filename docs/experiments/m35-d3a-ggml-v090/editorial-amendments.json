@@ -1,0 +1,70 @@
+{
+  "format": "llmp-numerical-evidence-editorial-amendments/1",
+  "reason": "Both supplemental records inherited an exclusion contradicting their alreadyexplicit rowsets. Correct only that exclusion and current compiled/report-test identity consumers.",
+  "amendments": [
+    {
+      "report": "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows-quality-evidence.json",
+      "prior_sha256": "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f",
+      "amended_sha256": "db8bd69a3ef2ab93615aa65d8e94c663195168a7baefcadadfd3778af3cdb961",
+      "exact_one_string_diff": {
+        "old": "No rows5,6,7,9..16 or unbounded row interval",
+        "new": "No rows outside {5,6,7} or unbounded row interval"
+      },
+      "changed_lines": 1,
+      "effect": "Editorial correction of inherited exclusion to its alreadyexplicit exactrowset; no measurements, rows, semantics, qualitybounds or qualificationcoverage changed."
+    },
+    {
+      "report": "docs/experiments/m35-d3a-ggml-v090/q8-i16-additional-rows9-15-quality-evidence.json",
+      "prior_sha256": "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33",
+      "amended_sha256": "dfb7f434c8f6ab8d0a367702df3020b809fade640783ee28f8762f14acb2fc90",
+      "exact_one_string_diff": {
+        "old": "No rows5,6,7,9..16 or unbounded row interval",
+        "new": "No rows outside {9,10,11,12,13,14,15} or unbounded row interval"
+      },
+      "changed_lines": 1,
+      "effect": "Editorial correction of inherited exclusion to its alreadyexplicit exactrowset; no measurements, rows, semantics, qualitybounds or qualificationcoverage changed."
+    }
+  ],
+  "current_identity_consumers": [
+    "src/runtime/numerical_evidence.cc: matching ComponentNumericalEvidence.digest literals only",
+    "tests/unit/component_admission_test.cc: matching currentdigest EXPECT_EQ literals only"
+  ],
+  "preserved_authorities": {
+    "original_report": "docs/experiments/m35-d3a-ggml-v090/q8-i16-quality-evidence.json",
+    "original_sha256": "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5"
+  },
+  "historical_identity_rule": "All historical raw logs, job/plan/prereg/source/ELF/report receipt identity references remain unchanged. Prior report bytes are recoverable exactly by replacing the single amended string with the recorded old string; prior SHA validates reconstruction. New ordinary plans/builds will carry the amended currentauthority digests; this is not a new measurement or retroactive relabeling.",
+  "scope": "No numericalclaim, evidence rows, source/semantic/role/device binding or bounds relaxed; no blanket historicalhash replacement.",
+  "code_file_changes": [
+    {
+      "file": "src/runtime/numerical_evidence.cc",
+      "prior_sha256": "ffe5e003a33048b74afa3ffcfd609e05caefa78a3b82f8e5db4fe06758acf13c",
+      "amended_sha256": "3648939716d654cf1d9af6268a55d76724c866089ff9d14d00a8848c6adefab8",
+      "only_replacements": [
+        {
+          "old": "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f",
+          "new": "db8bd69a3ef2ab93615aa65d8e94c663195168a7baefcadadfd3778af3cdb961"
+        },
+        {
+          "old": "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33",
+          "new": "dfb7f434c8f6ab8d0a367702df3020b809fade640783ee28f8762f14acb2fc90"
+        }
+      ]
+    },
+    {
+      "file": "tests/unit/component_admission_test.cc",
+      "prior_sha256": "2fa20f9ddad7dac0b90973aa64afbcf1dfc1d9ddac53b7e88aa4ce55cc9022fc",
+      "amended_sha256": "39dd16e8adeeefec132aa191e3cb4c93f42954eadd2eb792b77eba4e13f4934d",
+      "only_replacements": [
+        {
+          "old": "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f",
+          "new": "db8bd69a3ef2ab93615aa65d8e94c663195168a7baefcadadfd3778af3cdb961"
+        },
+        {
+          "old": "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33",
+          "new": "dfb7f434c8f6ab8d0a367702df3020b809fade640783ee28f8762f14acb2fc90"
+        }
+      ]
+    }
+  ]
+}

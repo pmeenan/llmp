@@ -1,0 +1,2074 @@
+{
+  "status": "Frozen performance criteria FAIL; no model trial/adoption/production change",
+  "proof_provenance": {
+    "status": "Warp-per-output I16 static+dynamic proof PASS; timing pending root review",
+    "jobs": {
+      "build": 504,
+      "static": 505,
+      "dynamic": 506
+    },
+    "build": {
+      "sources": {
+        "micro.cc": "9beb043973ed7f7170637d7db522538f528c43ad0a5d6400337ae6cbdc7d9f60",
+        "micro.diff": "9c3168f908e0439a2407ae42b7c8f4f367d58c59688be80c3de8ef9fb6c0b46f",
+        "HOST-PROTOCOL.md": "55c17cbfa8dc4ef1a137edfd206b6df0a305d0cc04fe4e48faa36e0a3a51d9a0",
+        "i16_warp_q8.h": "86fd8e0e637cf9a81607e85043e41f5d2e4300df788ddbd6e9097922544e0356",
+        "i16_warp_q8.cu": "c2dc7b8641e53a4a3e31984616eb794c2cb6e0a623a7d86573ce5167f27e2e64",
+        "proof.cu": "1a14697c3b867dbf06da148a1c90aedad00426faf6343d37903209f6cb521ebc",
+        "CONTRACT.md": "4e48042082f1734d9b5e46d2d66e84df79cf44c6689b8a234791e99b866df317",
+        "kernel-proof.diff": "4044ab2c0d326cd74af9e6a58de7616aaa525e64660977ad6bfe4b80a8faf5aa"
+      },
+      "commands": [
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+          "-forward-unknown-to-host-compiler",
+          "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+          "-D_GLIBCXX_ASSERTIONS",
+          "-I/home/pmeenan/src/llmp-wt/d3a/src",
+          "-isystem",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+          "--target-directory",
+          "sbsa-linux",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-std=c++23",
+          "--generate-code=arch=compute_121a,code=[sm_121a]",
+          "-Xcompiler=-fno-exceptions",
+          "-Werror=all-warnings",
+          "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+          "-x",
+          "cu",
+          "-c",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/i16_warp_q8.cu",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/i16_warp_q8.cu.o"
+        ],
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+          "-forward-unknown-to-host-compiler",
+          "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+          "-D_GLIBCXX_ASSERTIONS",
+          "-I/home/pmeenan/src/llmp-wt/d3a/src",
+          "-isystem",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+          "--target-directory",
+          "sbsa-linux",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-std=c++23",
+          "--generate-code=arch=compute_121a,code=[sm_121a]",
+          "-Xcompiler=-fno-exceptions",
+          "-Werror=all-warnings",
+          "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+          "-x",
+          "cu",
+          "-c",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/proof.cu",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/proof.cu.o"
+        ],
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+          "--target=aarch64-linux-gnu",
+          "-DGGML_LLMP",
+          "-DGGML_LLMP_MMQ_IQ1_S",
+          "-DGGML_LLMP_MMQ_IQ2_S",
+          "-DGGML_LLMP_MMQ_IQ2_XS",
+          "-DGGML_LLMP_MMQ_IQ2_XXS",
+          "-DGGML_LLMP_MMQ_IQ3_S",
+          "-DGGML_LLMP_MMQ_IQ3_XXS",
+          "-DGGML_LLMP_MMQ_IQ4_NL",
+          "-DGGML_LLMP_MMQ_IQ4_XS",
+          "-DGGML_LLMP_MMQ_MXFP4",
+          "-DGGML_LLMP_MMQ_NVFP4",
+          "-DGGML_LLMP_MMQ_Q2_0",
+          "-DGGML_LLMP_MMQ_Q2_K",
+          "-DGGML_LLMP_MMQ_Q3_K",
+          "-DGGML_LLMP_MMQ_Q4_0",
+          "-DGGML_LLMP_MMQ_Q4_1",
+          "-DGGML_LLMP_MMQ_Q4_K",
+          "-DGGML_LLMP_MMQ_Q5_0",
+          "-DGGML_LLMP_MMQ_Q5_1",
+          "-DGGML_LLMP_MMQ_Q5_K",
+          "-DGGML_LLMP_MMQ_Q6_K",
+          "-DGGML_LLMP_MMQ_Q8_0",
+          "-DGGML_SCHED_MAX_COPIES=4",
+          "-DLLMP_DS4_RAW_Q2_ONLY=1",
+          "-D_GLIBCXX_ASSERTIONS",
+          "-D_GNU_SOURCE",
+          "-D_XOPEN_SOURCE=600",
+          "-I/home/pmeenan/src/llmp-wt/d3a/src",
+          "-isystem",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/include",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src/ggml-cuda",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ds4-d33071284c915484/llmp/..",
+          "-isystem",
+          "/home/pmeenan/src/llmp-wt/d3a/build/sources/ds4-d33071284c915484/llmp/../cuda/attention",
+          "-march=armv8-a",
+          "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-std=c++23",
+          "-fno-exceptions",
+          "-Wall",
+          "-Wextra",
+          "-Wpedantic",
+          "-Wshadow",
+          "-Wconversion",
+          "-Wsign-conversion",
+          "-Wnon-virtual-dtor",
+          "-Wold-style-cast",
+          "-Wimplicit-fallthrough",
+          "-Werror",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/micro.cc.o",
+          "-c",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/micro.cc"
+        ],
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+          "--target=aarch64-linux-gnu",
+          "-march=armv8-a",
+          "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-fuse-ld=bfd",
+          "-static-libstdc++",
+          "-static-libgcc",
+          "-Xlinker",
+          "--enable-new-dtags",
+          "-Xlinker",
+          "-rpath",
+          "-Xlinker",
+          "$ORIGIN/../cublas",
+          "-Xlinker",
+          "-rpath-link",
+          "-Xlinker",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/proof.cu.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/i16_warp_q8.cu.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/prior-i16_q8.cu.o",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/proof",
+          "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs",
+          "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublas.so",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a",
+          "-lm",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs/libcuda.so",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a",
+          "-lcudadevrt",
+          "-lcudart_static",
+          "-lrt",
+          "-lpthread",
+          "-ldl"
+        ],
+        [
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+          "--target=aarch64-linux-gnu",
+          "-march=armv8-a",
+          "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+          "-O2",
+          "-g",
+          "-DNDEBUG",
+          "-fuse-ld=bfd",
+          "-static-libstdc++",
+          "-static-libgcc",
+          "-Xlinker",
+          "--enable-new-dtags",
+          "-Xlinker",
+          "-rpath",
+          "-Xlinker",
+          "$ORIGIN/../cublas",
+          "-Xlinker",
+          "-rpath-link",
+          "-Xlinker",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/micro.cc.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/i16_warp_q8.cu.o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/prior-i16_q8.cu.o",
+          "-o",
+          "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/micro",
+          "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs",
+          "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublas.so",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a",
+          "-lm",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a",
+          "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs/libcuda.so",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a",
+          "-lcudadevrt",
+          "-lcudart_static",
+          "-lrt",
+          "-lpthread",
+          "-ldl"
+        ]
+      ],
+      "inputs": {
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "048329e83c30d8e5bb5b2a279cb172fb712c1c7616d388ac1032e2dabb600a8b",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "007523e928236b308e9cc49cf06fd42049fe14a17b32de571087f88a60ed9e62",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "6fd7084b9a99366735b4cc596f121fe9158e9d5aa88db715fb44bc229ba59c73",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "43d2178ce4c532c6028e0d81ce1e7e842cdc5bd7516c271d2ee3870542f236a5",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "4edacd2348eb41967fb23a7b7f506af1ccacf27a1d1afd450c6a0f09fc2763f3",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "fdaac94b37c522d3333581de1fe5fb619bc09397e8b1b7749db84eebe7d3ed93",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "6a6bc24f7732190bfc567e5898693ad21d7afa61776b208323451310da533877",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "6d17f8ed5e4d03fa226cf789ba20a974975a7b5ab38d45147e12e2d5f160eeaa",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+      },
+      "outputs": {
+        "i16_warp_q8.cu.o": "7722876639233ecfadf15aeb09fca7742f4a6355d8bd1673761d6823004858d0",
+        "proof.cu.o": "156f83aa3c415f02b6ca83d4d26d8fcfbe24191e3ab6625da46bf85062835250",
+        "micro.cc.o": "e83fdf4237b38eee6829fe0597f6292cc9b6fa27927594a58954a70da8378e2a",
+        "proof": "e1a47d5b8be98ca641c30c1995b73aeb404968d8410db8e15a6ff5156aeffdf6",
+        "micro": "463da8019ff573491a73575c6f9f12e99b57aad00e99a66fd7ae7a15900b7b1f"
+      },
+      "prior_identity": {
+        "object_sha256": "365191fa9d1ff7159d066203384ccbdbab80030f52f099cf736359ee03477805",
+        "header_sha256": "905b21da8aaa619bb052f5229b570339a8bc750d8bc17ebd96f17e2f3615f0e0",
+        "source_build_receipt_sha256": "7afcc2544a652a35e29b982a524af963ae814d20788b624d0e7a0c4d018a31d7"
+      },
+      "inputs_unchanged": true
+    },
+    "prior_I16_identity": {
+      "object_sha256": "365191fa9d1ff7159d066203384ccbdbab80030f52f099cf736359ee03477805",
+      "header_sha256": "905b21da8aaa619bb052f5229b570339a8bc750d8bc17ebd96f17e2f3615f0e0",
+      "source_build_receipt_sha256": "7afcc2544a652a35e29b982a524af963ae814d20788b624d0e7a0c4d018a31d7"
+    },
+    "static": {
+      "audit_rc": 0,
+      "object_sha256": "7722876639233ecfadf15aeb09fca7742f4a6355d8bd1673761d6823004858d0",
+      "functions": {
+        "dot_cols16": {
+          "name": "_ZN4llmp7kernels6decode16i16_warp_scratch47_GLOBAL__N__6314d932_14_i16_warp_q8_cu_70f0453c3DotILi16EEEvNS3_7DotArgsE",
+          "resources": "REG:64 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "instruction_count": 1456,
+          "instruction_sha256": "31a7df9eb00e39403c4cc3205fb5a0a29bbdab7e93d5ab78975e77df3481ae65",
+          "wait_indices": [
+            39
+          ],
+          "signal_indices": [
+            1051
+          ],
+          "global_load_indices": [
+            66,
+            68,
+            70,
+            71,
+            86,
+            92,
+            93,
+            94,
+            95,
+            96,
+            97,
+            98,
+            99,
+            126,
+            127,
+            142,
+            147,
+            148,
+            163,
+            164,
+            165,
+            166,
+            167,
+            168,
+            169,
+            170,
+            201,
+            206,
+            207,
+            222,
+            223,
+            224,
+            225,
+            226,
+            227,
+            228,
+            229,
+            260,
+            265,
+            266,
+            283,
+            284,
+            285,
+            286,
+            287,
+            288,
+            289,
+            290,
+            321,
+            326,
+            327,
+            342,
+            343,
+            344,
+            345,
+            346,
+            347,
+            348,
+            349,
+            380,
+            385,
+            386,
+            403,
+            404,
+            405,
+            406,
+            407,
+            408,
+            409,
+            410,
+            441,
+            446,
+            447,
+            464,
+            465,
+            466,
+            467,
+            468,
+            469,
+            470,
+            471,
+            502,
+            507,
+            508,
+            525,
+            526,
+            527,
+            528,
+            529,
+            530,
+            531,
+            532,
+            563,
+            568,
+            569,
+            584,
+            585,
+            586,
+            587,
+            588,
+            589,
+            590,
+            591,
+            622,
+            627,
+            628,
+            645,
+            646,
+            647,
+            648,
+            649,
+            650,
+            651,
+            652,
+            683,
+            688,
+            689,
+            706,
+            707,
+            708,
+            709,
+            710,
+            711,
+            712,
+            713,
+            744,
+            749,
+            750,
+            767,
+            768,
+            769,
+            770,
+            771,
+            772,
+            773,
+            774,
+            805,
+            810,
+            811,
+            828,
+            829,
+            830,
+            831,
+            832,
+            833,
+            834,
+            835,
+            866,
+            871,
+            872,
+            889,
+            890,
+            891,
+            892,
+            893,
+            894,
+            895,
+            896,
+            927,
+            932,
+            933,
+            950,
+            951,
+            952,
+            953,
+            954,
+            955,
+            956,
+            957,
+            988,
+            993,
+            994,
+            1011,
+            1012,
+            1013,
+            1014,
+            1015,
+            1016,
+            1017,
+            1018
+          ],
+          "global_store_indices": [
+            1070,
+            1093,
+            1112,
+            1136,
+            1157,
+            1185,
+            1211,
+            1237,
+            1258,
+            1287,
+            1313,
+            1339,
+            1365,
+            1391,
+            1417,
+            1442
+          ],
+          "first_global_load_index": 66,
+          "last_global_load_index": 1018,
+          "all_global_loads_after_wait": true,
+          "global_loads_after_signal": []
+        },
+        "dot_cols8": {
+          "name": "_ZN4llmp7kernels6decode16i16_warp_scratch47_GLOBAL__N__6314d932_14_i16_warp_q8_cu_70f0453c3DotILi8EEEvNS3_7DotArgsE",
+          "resources": "REG:48 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "instruction_count": 752,
+          "instruction_sha256": "7d7a949c5fb9b42cf9dc04a659c90345305be6c42c5d73f8826eba959d1b3852",
+          "wait_indices": [
+            34
+          ],
+          "signal_indices": [
+            558
+          ],
+          "global_load_indices": [
+            59,
+            61,
+            63,
+            64,
+            79,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            92,
+            119,
+            120,
+            135,
+            140,
+            141,
+            156,
+            157,
+            158,
+            159,
+            160,
+            161,
+            162,
+            163,
+            194,
+            199,
+            200,
+            215,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221,
+            222,
+            253,
+            258,
+            259,
+            276,
+            277,
+            278,
+            279,
+            280,
+            281,
+            282,
+            283,
+            314,
+            319,
+            320,
+            335,
+            336,
+            337,
+            338,
+            339,
+            340,
+            341,
+            342,
+            373,
+            378,
+            379,
+            396,
+            397,
+            398,
+            399,
+            400,
+            401,
+            402,
+            403,
+            434,
+            439,
+            440,
+            457,
+            458,
+            459,
+            460,
+            461,
+            462,
+            463,
+            464,
+            495,
+            500,
+            501,
+            518,
+            519,
+            520,
+            521,
+            522,
+            523,
+            524,
+            525
+          ],
+          "global_store_indices": [
+            578,
+            597,
+            620,
+            644,
+            665,
+            689,
+            715,
+            740
+          ],
+          "first_global_load_index": 59,
+          "last_global_load_index": 525,
+          "all_global_loads_after_wait": true,
+          "global_loads_after_signal": []
+        },
+        "dot_cols4": {
+          "name": "_ZN4llmp7kernels6decode16i16_warp_scratch47_GLOBAL__N__6314d932_14_i16_warp_q8_cu_70f0453c3DotILi4EEEvNS3_7DotArgsE",
+          "resources": "REG:47 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "instruction_count": 400,
+          "instruction_sha256": "ef3f98610c77f7946901e0c96e8e8f5d7987d4953994cd1290f8cbd26e2b13e7",
+          "wait_indices": [
+            31
+          ],
+          "signal_indices": [
+            304
+          ],
+          "global_load_indices": [
+            51,
+            53,
+            56,
+            57,
+            73,
+            79,
+            80,
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            113,
+            114,
+            129,
+            134,
+            135,
+            148,
+            149,
+            150,
+            151,
+            152,
+            153,
+            154,
+            155,
+            186,
+            191,
+            192,
+            205,
+            206,
+            207,
+            208,
+            209,
+            210,
+            211,
+            212,
+            243,
+            248,
+            249,
+            264,
+            265,
+            266,
+            267,
+            268,
+            269,
+            270,
+            271
+          ],
+          "global_store_indices": [
+            324,
+            343,
+            362,
+            384
+          ],
+          "first_global_load_index": 51,
+          "last_global_load_index": 271,
+          "all_global_loads_after_wait": true,
+          "global_loads_after_signal": []
+        },
+        "dot_cols2": {
+          "name": "_ZN4llmp7kernels6decode16i16_warp_scratch47_GLOBAL__N__6314d932_14_i16_warp_q8_cu_70f0453c3DotILi2EEEvNS3_7DotArgsE",
+          "resources": "REG:39 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "instruction_count": 232,
+          "instruction_sha256": "a1130099e967985ade05c5140487c5f6d149c3327703a7ae37c49685f30fa9c7",
+          "wait_indices": [
+            30
+          ],
+          "signal_indices": [
+            183
+          ],
+          "global_load_indices": [
+            47,
+            49,
+            51,
+            52,
+            68,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            108,
+            109,
+            124,
+            129,
+            130,
+            143,
+            144,
+            145,
+            146,
+            147,
+            148,
+            149,
+            150
+          ],
+          "global_store_indices": [
+            201,
+            221
+          ],
+          "first_global_load_index": 47,
+          "last_global_load_index": 150,
+          "all_global_loads_after_wait": true,
+          "global_loads_after_signal": []
+        },
+        "dot_cols1": {
+          "name": "_ZN4llmp7kernels6decode16i16_warp_scratch47_GLOBAL__N__6314d932_14_i16_warp_q8_cu_70f0453c3DotILi1EEEvNS3_7DotArgsE",
+          "resources": "REG:35 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "instruction_count": 152,
+          "instruction_sha256": "2575ad797134124c41e404e33a6b78f214bb0083cf95d83d0e57fff65a8baa16",
+          "wait_indices": [
+            28
+          ],
+          "signal_indices": [
+            122
+          ],
+          "global_load_indices": [
+            52,
+            56,
+            57,
+            58,
+            59,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            104,
+            105
+          ],
+          "global_store_indices": [
+            139
+          ],
+          "first_global_load_index": 52,
+          "last_global_load_index": 105,
+          "all_global_loads_after_wait": true,
+          "global_loads_after_signal": []
+        },
+        "prepare": {
+          "name": "_ZN4llmp7kernels6decode16i16_warp_scratch47_GLOBAL__N__6314d932_14_i16_warp_q8_cu_70f0453c7PrepareEPKfmjjPNS2_8I16BlockE",
+          "resources": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "instruction_count": 344,
+          "instruction_sha256": "4b71822c37fbd64a2bf6648f78ff6b617986eb3d4f824f0cc89dff1b1ad8501b",
+          "wait_indices": [
+            51
+          ],
+          "signal_indices": [
+            161
+          ],
+          "global_load_indices": [
+            60
+          ],
+          "global_store_indices": [
+            165,
+            170,
+            171
+          ],
+          "first_global_load_index": 60,
+          "last_global_load_index": 60,
+          "all_global_loads_after_wait": true,
+          "global_loads_after_signal": []
+        }
+      },
+      "sources": {
+        "i16_warp_q8.cu": "c2dc7b8641e53a4a3e31984616eb794c2cb6e0a623a7d86573ce5167f27e2e64",
+        "i16_warp_q8.h": "86fd8e0e637cf9a81607e85043e41f5d2e4300df788ddbd6e9097922544e0356"
+      }
+    },
+    "proof": {
+      "rc": 0,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/proof"
+      ],
+      "seconds": 3.6790337562561035,
+      "proof_ELF_sha256": "e1a47d5b8be98ca641c30c1995b73aeb404968d8410db8e15a6ff5156aeffdf6",
+      "log_sha256": "e411d6439d128d5aad2aa8b5683d77c9cde6bbfabaee810f968c6ab615c6efe0",
+      "counts": {
+        "I16_numerics": 7778,
+        "prior_i16_logical_planes": 132,
+        "positive_early_read": 480,
+        "bit_equality": 480,
+        "edge_control": 12
+      },
+      "max_error_over_quant_plus_round": 0.1445663966905186,
+      "edge_controls": [
+        {
+          "kind": "edge_control",
+          "case": "zero",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "tiny",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "huge",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "lower_endpoint",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "upper_endpoint",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "small_tail_normal",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "signed_split_exact",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "NaN",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "positive_infinity",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "negative_infinity",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "mixed_infinities",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        },
+        {
+          "kind": "edge_control",
+          "case": "mixed_safe_fallback",
+          "classification": true,
+          "workspace_guards": true,
+          "all8invalid_bindings_refuse_without_work": true
+        }
+      ]
+    },
+    "actual_edge_and_summary": [
+      "{\"kind\":\"edge_control\",\"case\":\"zero\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"tiny\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"huge\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"lower_endpoint\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"upper_endpoint\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"small_tail_normal\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"signed_split_exact\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"NaN\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"positive_infinity\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"negative_infinity\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"mixed_infinities\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "{\"kind\":\"edge_control\",\"case\":\"mixed_safe_fallback\",\"classification\":true,\"workspace_guards\":true,\"all8invalid_bindings_refuse_without_work\":true}",
+      "I16 Q8 PDL/numerical proof PASS: 480 direct/graph positive controls, 480 direct/graph cases, 1440 bit-equality replays"
+    ],
+    "limitations": [
+      "New dot reduction order; independentFP64bounds, NOcrossalgorithmoutputbitequality claim",
+      "Prepared logical planes remain bitidentical to priorI16 and newpadding0",
+      "No model/reference bound changes or model inference",
+      "No performance claim before frozen screen"
+    ],
+    "raw_location": "spark:~/scratch/m35-d3a/q8-i16-warp/",
+    "production_unchanged": true
+  },
+  "micro_job": 507,
+  "micro_result": {
+    "rc": 0,
+    "command": [
+      "/home/pmeenan/scratch/m35-d3a/q8-i16-warp/micro",
+      "--case",
+      "dense_quantized",
+      "--reps",
+      "64",
+      "--batches",
+      "7",
+      "--rows",
+      "0"
+    ],
+    "seconds": 31.727628469467163,
+    "ELF_sha256": "463da8019ff573491a73575c6f9f12e99b57aad00e99a66fd7ae7a15900b7b1f",
+    "log_sha256": "9085147660bebc9c0ce1b09815f3724ff2253fb61f229632d5069a73c9bc8f5a"
+  },
+  "micro": {
+    "cases": [
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 15.5530004,
+            "min_us": 15.4539999,
+            "max_us": 18.8654996
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 16.3049996,
+            "min_us": 16.2495002,
+            "max_us": 20.459
+          }
+        },
+        "candidate_to_current_ratio": 1.0483507478081207,
+        "improvement_percent": -4.835074780812065
+      },
+      {
+        "shape": "Q8_0 K2112 N2816",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 19.0114994,
+            "min_us": 18.9139992,
+            "max_us": 24.0575001
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 19.5875,
+            "min_us": 19.5560008,
+            "max_us": 22.8585005
+          }
+        },
+        "candidate_to_current_ratio": 1.0302974840585166,
+        "improvement_percent": -3.029748405851662
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 10.0389998,
+            "min_us": 9.90699977,
+            "max_us": 10.1279998
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 11.4425002,
+            "min_us": 11.4045003,
+            "max_us": 11.5069998
+          }
+        },
+        "candidate_to_current_ratio": 1.139804804060261,
+        "improvement_percent": -13.980480406026107
+      },
+      {
+        "shape": "Q8_0 K2816 N1024",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 12.0289996,
+            "min_us": 11.7039997,
+            "max_us": 16.0364993
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 12.5010004,
+            "min_us": 12.3624997,
+            "max_us": 15.0100002
+          }
+        },
+        "candidate_to_current_ratio": 1.0392385747523012,
+        "improvement_percent": -3.923857475230119
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 21.7905007,
+            "min_us": 21.5674993,
+            "max_us": 26.8740002
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 22.5134995,
+            "min_us": 22.3335009,
+            "max_us": 23.3079996
+          }
+        },
+        "candidate_to_current_ratio": 1.0331795404774706,
+        "improvement_percent": -3.3179540477470626
+      },
+      {
+        "shape": "Q8_0 K2816 N2048",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 23.4375,
+            "min_us": 22.8349995,
+            "max_us": 27.9239994
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 23.2149996,
+            "min_us": 23.0909996,
+            "max_us": 24.9869991
+          }
+        },
+        "candidate_to_current_ratio": 0.9905066495999999,
+        "improvement_percent": 0.94933504000001
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 46.9475016,
+            "min_us": 46.7555001,
+            "max_us": 49.9725007
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 47.2815,
+            "min_us": 47.1985005,
+            "max_us": 52.1190017
+          }
+        },
+        "candidate_to_current_ratio": 1.007114295513438,
+        "improvement_percent": -0.7114295513438007
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 49.0490012,
+            "min_us": 48.8689989,
+            "max_us": 49.2280014
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 49.1550006,
+            "min_us": 48.9530005,
+            "max_us": 50.241001
+          }
+        },
+        "candidate_to_current_ratio": 1.0021610919163835,
+        "improvement_percent": -0.2161091916383473
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 8,
+        "arms": {
+          "currentF32": {
+            "median_us": 110.244498,
+            "min_us": 110.211,
+            "max_us": 117.693499
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 93.1740031,
+            "min_us": 93.0565,
+            "max_us": 93.3675021
+          }
+        },
+        "candidate_to_current_ratio": 0.8451578517777821,
+        "improvement_percent": 15.484214822221787
+      },
+      {
+        "shape": "Q8_0 K2816 N4096",
+        "rows": 16,
+        "arms": {
+          "currentF32": {
+            "median_us": 214.049503,
+            "min_us": 213.935494,
+            "max_us": 221.509501
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 180.914998,
+            "min_us": 180.858493,
+            "max_us": 180.953503
+          }
+        },
+        "candidate_to_current_ratio": 0.8452016728111721,
+        "improvement_percent": 15.479832718882792
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 98.7875015,
+            "min_us": 98.5895023,
+            "max_us": 102.637999
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 97.7270007,
+            "min_us": 97.6829976,
+            "max_us": 98.7605006
+          }
+        },
+        "candidate_to_current_ratio": 0.9892648282029888,
+        "improvement_percent": 1.0735171797011223
+      },
+      {
+        "shape": "Q8_0 K2816 N8192",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 100.559004,
+            "min_us": 100.2445,
+            "max_us": 102.366
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 99.0075022,
+            "min_us": 98.8069996,
+            "max_us": 107.4965
+          }
+        },
+        "candidate_to_current_ratio": 0.9845712294445558,
+        "improvement_percent": 1.5428770555444227
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 3428.64442,
+            "min_us": 3419.81602,
+            "max_us": 3452.53849
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 3298.6474,
+            "min_us": 3288.13291,
+            "max_us": 3306.87189
+          }
+        },
+        "candidate_to_current_ratio": 0.962085009678548,
+        "improvement_percent": 3.791499032145196
+      },
+      {
+        "shape": "Q8_0 K2816 N262144",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 3406.43454,
+            "min_us": 3403.87201,
+            "max_us": 3413.02156
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 3301.62907,
+            "min_us": 3290.66157,
+            "max_us": 3308.64406
+          }
+        },
+        "candidate_to_current_ratio": 0.9692330885066706,
+        "improvement_percent": 3.076691149332944
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 47.7055013,
+            "min_us": 46.5810001,
+            "max_us": 52.1599986
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 47.6785004,
+            "min_us": 47.2190008,
+            "max_us": 54.4325002
+          }
+        },
+        "candidate_to_current_ratio": 0.9994340086727062,
+        "improvement_percent": 0.05659913272938466
+      },
+      {
+        "shape": "Q8_0 K4096 N2816",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 48.0705015,
+            "min_us": 47.9804985,
+            "max_us": 52.3319989
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 50.9634987,
+            "min_us": 50.7280007,
+            "max_us": 57.2619997
+          }
+        },
+        "candidate_to_current_ratio": 1.060182380248311,
+        "improvement_percent": -6.018238024831102
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 104.332,
+            "min_us": 103.290997,
+            "max_us": 109.878503
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 103.401497,
+            "min_us": 102.276497,
+            "max_us": 108.2725
+          }
+        },
+        "candidate_to_current_ratio": 0.991081326917916,
+        "improvement_percent": 0.891867308208405
+      },
+      {
+        "shape": "Q8_0 K8192 N2816",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 105.4205,
+            "min_us": 105.003998,
+            "max_us": 117.873497
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 108.313002,
+            "min_us": 108.135,
+            "max_us": 113.492496
+          }
+        },
+        "candidate_to_current_ratio": 1.0274377564136008,
+        "improvement_percent": -2.74377564136008
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 5.57200005,
+            "min_us": 5.504,
+            "max_us": 5.60599985
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 6.88300002,
+            "min_us": 6.82750018,
+            "max_us": 7.00999983
+          }
+        },
+        "candidate_to_current_ratio": 1.2352835531650794,
+        "improvement_percent": -23.52835531650794
+      },
+      {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 7.35649979,
+            "min_us": 7.29699992,
+            "max_us": 8.37249961
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 11.8485,
+            "min_us": 11.8425004,
+            "max_us": 14.4044999
+          }
+        },
+        "candidate_to_current_ratio": 1.6106165076095245,
+        "improvement_percent": -61.061650760952446
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 47.6429984,
+            "min_us": 47.5759991,
+            "max_us": 52.6789986
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 48.5104993,
+            "min_us": 48.0685011,
+            "max_us": 53.9475009
+          }
+        },
+        "candidate_to_current_ratio": 1.0182083607063654,
+        "improvement_percent": -1.8208360706365445
+      },
+      {
+        "shape": "Q8_0 K4096 N2880",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 48.7719998,
+            "min_us": 48.6274995,
+            "max_us": 51.8715009
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 51.1045009,
+            "min_us": 50.9774983,
+            "max_us": 57.7794984
+          }
+        },
+        "candidate_to_current_ratio": 1.047824594225476,
+        "improvement_percent": -4.7824594225476025
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 47.5545004,
+            "min_us": 47.3425016,
+            "max_us": 52.8919995
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 48.1645018,
+            "min_us": 48.0805002,
+            "max_us": 55.5399992
+          }
+        },
+        "candidate_to_current_ratio": 1.0128274168557976,
+        "improvement_percent": -1.282741685579758
+      },
+      {
+        "shape": "Q8_0 K2880 N4096",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 50.7205017,
+            "min_us": 50.2820015,
+            "max_us": 55.8260009
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 50.4809991,
+            "min_us": 50.4380018,
+            "max_us": 51.8379994
+          }
+        },
+        "candidate_to_current_ratio": 0.995277992291626,
+        "improvement_percent": 0.4722007708374054
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 1,
+        "arms": {
+          "currentF32": {
+            "median_us": 2701.97845,
+            "min_us": 2700.39797,
+            "max_us": 2710.36911
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 2547.95456,
+            "min_us": 2547.11056,
+            "max_us": 2564.35752
+          }
+        },
+        "candidate_to_current_ratio": 0.942995885107818,
+        "improvement_percent": 5.7004114892182045
+      },
+      {
+        "shape": "Q8_0 K2880 N201088",
+        "rows": 2,
+        "arms": {
+          "currentF32": {
+            "median_us": 2684.2711,
+            "min_us": 2674.49093,
+            "max_us": 2692.47842
+          },
+          "warp_i16_prepare_and_dot": {
+            "median_us": 2563.85756,
+            "min_us": 2554.41642,
+            "max_us": 2569.67449
+          }
+        },
+        "candidate_to_current_ratio": 0.9551410660420998,
+        "improvement_percent": 4.485893395790019
+      }
+    ],
+    "raw_samples": 364,
+    "FP64_samples": 312,
+    "max_error_over_quant_plus_round": 0.012483892353406053,
+    "weights": [
+      {
+        "kind": "weights",
+        "k": 2112,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 25276416,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 1024,
+        "copies": 9,
+        "rotating_bytes": 27574272,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 2048,
+        "copies": 5,
+        "rotating_bytes": 30638080,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 4096,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 8192,
+        "copies": 4,
+        "rotating_bytes": 98041856,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2816,
+        "n": 262144,
+        "copies": 4,
+        "rotating_bytes": 3137339392,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 4096,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 8192,
+        "n": 2816,
+        "copies": 4,
+        "rotating_bytes": 98041856,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 512,
+        "copies": 17,
+        "rotating_bytes": 26634240,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 4096,
+        "n": 2880,
+        "copies": 4,
+        "rotating_bytes": 50135040,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 4096,
+        "copies": 4,
+        "rotating_bytes": 50135040,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      },
+      {
+        "kind": "weights",
+        "k": 2880,
+        "n": 201088,
+        "copies": 4,
+        "rotating_bytes": 2461317120,
+        "l2_bytes": 25165824,
+        "seed": 20261108
+      }
+    ],
+    "decision": {
+      "head_improvement_pct_by_rows": {
+        "1": 3.791499032145196,
+        "2": 3.076691149332944
+      },
+      "body_geomean_improvement_pct": -2.3734661826653847,
+      "worst_case": {
+        "shape": "Q8_0 K2880 N512",
+        "rows": 2,
+        "improvement_pct": -61.061650760952446
+      },
+      "passes_frozen_criteria": false
+    },
+    "reconstruction": [
+      {
+        "kind": "reconstruction",
+        "k": 2112,
+        "n": 2816,
+        "rows": 1,
+        "normal_blocks": 66,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2112,
+        "n": 2816,
+        "rows": 2,
+        "normal_blocks": 132,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.2206902182661e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 1024,
+        "rows": 1,
+        "normal_blocks": 88,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 1024,
+        "rows": 2,
+        "normal_blocks": 176,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 2048,
+        "rows": 1,
+        "normal_blocks": 88,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 2048,
+        "rows": 2,
+        "normal_blocks": 176,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 4096,
+        "rows": 1,
+        "normal_blocks": 88,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 4096,
+        "rows": 2,
+        "normal_blocks": 176,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 4096,
+        "rows": 8,
+        "normal_blocks": 704,
+        "fallback_blocks": 0,
+        "max_abs_error": 6.422091973945498e-05,
+        "max_amax_relative_error": 1.540125091852564e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 4096,
+        "rows": 16,
+        "normal_blocks": 1408,
+        "fallback_blocks": 0,
+        "max_abs_error": 6.562593625858426e-05,
+        "max_amax_relative_error": 1.540125091852564e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 8192,
+        "rows": 1,
+        "normal_blocks": 88,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 8192,
+        "rows": 2,
+        "normal_blocks": 176,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 262144,
+        "rows": 1,
+        "normal_blocks": 88,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2816,
+        "n": 262144,
+        "rows": 2,
+        "normal_blocks": 176,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 4096,
+        "n": 2816,
+        "rows": 1,
+        "normal_blocks": 128,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.2206902182661e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 4096,
+        "n": 2816,
+        "rows": 2,
+        "normal_blocks": 256,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 8192,
+        "n": 2816,
+        "rows": 1,
+        "normal_blocks": 256,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 8192,
+        "n": 2816,
+        "rows": 2,
+        "normal_blocks": 512,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540125091852564e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2880,
+        "n": 512,
+        "rows": 1,
+        "normal_blocks": 90,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2880,
+        "n": 512,
+        "rows": 2,
+        "normal_blocks": 180,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 4096,
+        "n": 2880,
+        "rows": 1,
+        "normal_blocks": 128,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.2206902182661e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 4096,
+        "n": 2880,
+        "rows": 2,
+        "normal_blocks": 256,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2880,
+        "n": 4096,
+        "rows": 1,
+        "normal_blocks": 90,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2880,
+        "n": 4096,
+        "rows": 2,
+        "normal_blocks": 180,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2880,
+        "n": 201088,
+        "rows": 1,
+        "normal_blocks": 90,
+        "fallback_blocks": 0,
+        "max_abs_error": 4.7150737373158336e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      },
+      {
+        "kind": "reconstruction",
+        "k": 2880,
+        "n": 201088,
+        "rows": 2,
+        "normal_blocks": 180,
+        "fallback_blocks": 0,
+        "max_abs_error": 5.616701673716307e-05,
+        "max_amax_relative_error": 1.540044048486441e-05
+      }
+    ],
+    "max_amax_relative_reconstruction_error": 1.540125091852564e-05,
+    "prior_I16_comparisons": [
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2112,
+        "n": 2816,
+        "rows": 1,
+        "logical_blocks": 66,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2112,
+        "n": 2816,
+        "rows": 2,
+        "logical_blocks": 132,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 1024,
+        "rows": 1,
+        "logical_blocks": 88,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 1024,
+        "rows": 2,
+        "logical_blocks": 176,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 2048,
+        "rows": 1,
+        "logical_blocks": 88,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 2048,
+        "rows": 2,
+        "logical_blocks": 176,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 4096,
+        "rows": 1,
+        "logical_blocks": 88,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 4096,
+        "rows": 2,
+        "logical_blocks": 176,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 4096,
+        "rows": 8,
+        "logical_blocks": 704,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 4096,
+        "rows": 16,
+        "logical_blocks": 1408,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 8192,
+        "rows": 1,
+        "logical_blocks": 88,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 8192,
+        "rows": 2,
+        "logical_blocks": 176,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 262144,
+        "rows": 1,
+        "logical_blocks": 88,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2816,
+        "n": 262144,
+        "rows": 2,
+        "logical_blocks": 176,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 4096,
+        "n": 2816,
+        "rows": 1,
+        "logical_blocks": 128,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 4096,
+        "n": 2816,
+        "rows": 2,
+        "logical_blocks": 256,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 8192,
+        "n": 2816,
+        "rows": 1,
+        "logical_blocks": 256,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 8192,
+        "n": 2816,
+        "rows": 2,
+        "logical_blocks": 512,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2880,
+        "n": 512,
+        "rows": 1,
+        "logical_blocks": 90,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2880,
+        "n": 512,
+        "rows": 2,
+        "logical_blocks": 180,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 4096,
+        "n": 2880,
+        "rows": 1,
+        "logical_blocks": 128,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 4096,
+        "n": 2880,
+        "rows": 2,
+        "logical_blocks": 256,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2880,
+        "n": 4096,
+        "rows": 1,
+        "logical_blocks": 90,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2880,
+        "n": 4096,
+        "rows": 2,
+        "logical_blocks": 180,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2880,
+        "n": 201088,
+        "rows": 1,
+        "logical_blocks": 90,
+        "padding_zero": true
+      },
+      {
+        "kind": "prior_I16_planes_equality",
+        "k": 2880,
+        "n": 201088,
+        "rows": 2,
+        "logical_blocks": 180,
+        "padding_zero": true
+      }
+    ]
+  },
+  "precision_contract": "Changed reduction order independentlyFP64checked; priorpreparedplanes identical, no prioroutputbitequality claim",
+  "individual_prepare_dot_durations": "Not measured separately; both inside every timed iteration",
+  "raw_location": "spark:~/scratch/m35-d3a/q8-i16-warp/",
+  "production_unchanged": true
+}

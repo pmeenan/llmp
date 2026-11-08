@@ -1,0 +1,264 @@
+{
+  "job": "d3a-gptoss-final-min2",
+  "ticket": 315,
+  "sample_supervisor_rc": 0,
+  "verdict_command_rc": 2,
+  "raw_verdict": {
+    "gptoss": {
+      "verdict": "INCOMPLETE",
+      "metrics": {
+        "C1.decode_tok_s": {
+          "blocks": 2,
+          "mean": 0.02538460735553743,
+          "sd": 0.0002321340355830465,
+          "half_width": 0.0020856079552573673,
+          "upper": 0.027470215310794795,
+          "lower": 0.023298999400280063,
+          "verdict": "INCOMPLETE",
+          "old_mean": 53.764193869843396,
+          "new_mean": 52.41660136156036,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.prefill_s": {
+          "blocks": 2,
+          "mean": 0.0016878932701421406,
+          "sd": 0.007931034728002006,
+          "half_width": 0.07125637169318001,
+          "upper": 0.07294426496332215,
+          "lower": -0.06956847842303787,
+          "verdict": "INCOMPLETE",
+          "old_mean": 2.90467712499958,
+          "new_mean": 2.9096123749914113,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.wall_tok_s": {
+          "blocks": 2,
+          "mean": 0.012437038209889697,
+          "sd": 0.004576768780649096,
+          "half_width": 0.04111997344258656,
+          "upper": 0.053557011652476255,
+          "lower": -0.028682935232696865,
+          "verdict": "INCOMPLETE",
+          "old_mean": 24.302299605420618,
+          "new_mean": 24.002055877120565,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.decode_tok_s": {
+          "blocks": 2,
+          "mean": 0.002632271547763199,
+          "sd": 0.001096552411790409,
+          "half_width": 0.009851973785931783,
+          "upper": 0.012484245333694983,
+          "lower": -0.0072197022381685835,
+          "verdict": "INCOMPLETE",
+          "old_mean": 86.48900399062856,
+          "new_mean": 86.26170626618696,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.prefill_s": {
+          "blocks": 2,
+          "mean": -0.0028647029028654974,
+          "sd": 0.006265922089909565,
+          "half_width": 0.05629616925805376,
+          "upper": 0.053431466355188265,
+          "lower": -0.05916087216091925,
+          "verdict": "INCOMPLETE",
+          "old_mean": 10.985489585378673,
+          "new_mean": 10.954034807116841,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.wall_tok_s": {
+          "blocks": 2,
+          "mean": 0.001376971460963935,
+          "sd": 0.00390984409529691,
+          "half_width": 0.03512798943285516,
+          "upper": 0.0365049608938191,
+          "lower": -0.03375101797189122,
+          "verdict": "INCOMPLETE",
+          "old_mean": 30.364669158383748,
+          "new_mean": 30.32288005481134,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "peak_gib": {
+          "blocks": 2,
+          "mean": 0.05143547058105469,
+          "sd": 0.052073274272179795,
+          "half_width": 0.4678522682189941,
+          "upper": 0.5192877388000487,
+          "lower": -0.41641679763793943,
+          "verdict": "INFORMATIONAL",
+          "old_mean": 114.05176067352295,
+          "new_mean": 114.103196144104,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "GiB"
+        }
+      },
+      "invalid": [],
+      "ignored_blocks": [],
+      "runtimes": {
+        "old": [
+          "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+        ],
+        "new": [
+          "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c"
+        ]
+      },
+      "diagnostics": {
+        "old": [
+          "{}"
+        ],
+        "new": [
+          "{}"
+        ]
+      },
+      "problems": [],
+      "errors": []
+    }
+  },
+  "median_metrics": {
+    "C1.decode_tok_s": {
+      "old": 53.700365823934085,
+      "new": 52.458557406104205,
+      "median_inverse_time_slowdown_pct": 2.3672180083346817
+    },
+    "C1.prefill_s": {
+      "old": 2.9035032499814406,
+      "new": 2.908181750011863,
+      "median_inverse_time_slowdown_pct": 0.16113293589226085
+    },
+    "C1.wall_tok_s": {
+      "old": 24.29997240702694,
+      "new": 24.017535909251023,
+      "median_inverse_time_slowdown_pct": 1.1759595107636578
+    },
+    "C4.decode_tok_s": {
+      "old": 86.43790490908957,
+      "new": 86.37955656051099,
+      "median_inverse_time_slowdown_pct": 0.06754879383723544
+    },
+    "C4.prefill_s": {
+      "old": 10.973762095265556,
+      "new": 10.94752604473615,
+      "median_inverse_time_slowdown_pct": -0.23907981876811757
+    },
+    "C4.wall_tok_s": {
+      "old": 30.367469727202952,
+      "new": 30.320929965126325,
+      "median_inverse_time_slowdown_pct": 0.15349054969671094
+    },
+    "peak_gib": {
+      "old": 114.06855392456055,
+      "new": 114.10365676879883,
+      "median_inverse_time_slowdown_pct": null
+    }
+  },
+  "sample_errors": 0,
+  "sample_problems": 0,
+  "sample_elapsed_s": [
+    79.81200068804901,
+    79.94223924702965,
+    79.50224304804578,
+    79.94835668092128,
+    79.21364941098727,
+    79.3538778310176,
+    79.65303121099714,
+    78.99605756707024
+  ],
+  "prereg_sha256": "bd50ffdd191effaf4a84f133d7d0ae012669981ec60fc68ebb1f8daba74a9bf2",
+  "raw_root": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final",
+  "stopping": "Stopped after exactly2blocks; no automatic extension",
+  "provenance": {
+    "format": "llmp-d3a-gptoss-final-speed-prereg/1",
+    "recorded_utc": "2026-11-08T06:12:15.871450+00:00",
+    "source_lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+    "source_production_manifest": "4f140f8347397f4674cf69510b448c481c49794a5a488aad28bde64d9969014f; ca09 same production source as5822",
+    "artifact": "46ce308d643a3e368ca26bdbf2d247c46298f794d901f63330d36879eb85eb7c",
+    "artifact_manifest_sha256": "46ce308d643a3e368ca26bdbf2d247c46298f794d901f63330d36879eb85eb7c",
+    "artifact_index_sha256": "0b033f56a014c99298037bc27131ddc6bdb459e37f9c76fa9f37c96d381cbc59",
+    "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "v1_map_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+    "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+    "steps_sha256": "697f4106cdb96f85da9beb9c48c1b973b5448d5e8cde79c524384779ad81a0d3",
+    "protocol": "Original D3a two-block matched1%confirmation: one excluded prime+8ABBA samples, C1/C4 ctx10240 chunk4096 slots4,128tokens,26000promptchars,default MXFP8 activations. No old block mixing. Full registered gate only when two-block result within1%of line or worse, after root review.",
+    "supervision": {
+      "mode": "exclusive",
+      "timeout_s": 1800,
+      "step_timeout_s": 300
+    },
+    "expected_duration_s": 716,
+    "timing_host_rule": "No ancillary host reads,hashes,copies,builds or source mutations during admitted timing; installed wait only",
+    "host": "spark-b",
+    "arms": {
+      "old": {
+        "runtime": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/old/src/runtime/llmp-runtime",
+        "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+        "files": [
+          {
+            "relative": "src/runtime/llmp-runtime",
+            "sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+            "bytes": 454669000
+          },
+          {
+            "relative": "lib/llmp/libcublas.so.13",
+            "sha256": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+            "bytes": 71959256
+          },
+          {
+            "relative": "lib/llmp/libcublasLt.so.13",
+            "sha256": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+            "bytes": 648206104
+          }
+        ]
+      },
+      "new": {
+        "runtime": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/new/src/runtime/llmp-runtime",
+        "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+        "files": [
+          {
+            "relative": "src/runtime/llmp-runtime",
+            "sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+            "bytes": 502203560
+          },
+          {
+            "relative": "lib/llmp/libcublas.so.13",
+            "sha256": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+            "bytes": 71959256
+          },
+          {
+            "relative": "lib/llmp/libcublasLt.so.13",
+            "sha256": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+            "bytes": 648206104
+          }
+        ]
+      }
+    },
+    "runtime_resolution": "Both snapshots resolve their own recorded identical cuBLAS files by RUNPATH; LD_LIBRARY_PATH unset."
+  }
+}

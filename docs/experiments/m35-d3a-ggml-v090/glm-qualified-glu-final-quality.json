@@ -1,0 +1,821 @@
+{
+  "status": "PASS both native phases and all ten original independent comparisons",
+  "jobs": {
+    "preflight": 817,
+    "controls": 818
+  },
+  "runtime_sha256": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+  "actual_execution": true,
+  "record_mode": false,
+  "candidate_policy": false,
+  "native_phases": 2,
+  "comparisons": [
+    {
+      "name": "compare-depth-d3a-final-glu-preference-7c98-vs-512.json",
+      "receipt_sha256": "56efe7b2beef71ca19964dfc8e2e28336590c2f8de7db42831a2d82ffcacb44a",
+      "bounds": {
+        "expected_targets": 9215,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 24,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.088
+      },
+      "bounds_sha256": "8e5470d7e49e002413524f79bd2966b4ae59dd7917303464a9c93ab0d1c9fe75",
+      "candidate_sha256": "644023827aa3d09d5277df9ef739f9e2b1120e01d60d85caab7566e92956fd82",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "9cf0156bfcbe7f93c9b02d7989e5ee55556d718637434705e7e0bf029eb1bb12",
+      "reference_sha256": "2f57cff877dabca89e07020d0286818e531d191b509ea6b9c1ce8c847e31058e",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 512,
+        "n_ctx": 9216,
+        "n_gpu_layers": -1,
+        "n_ubatch": 512,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 9215,
+        "candidate": {
+          "nll": 2.918961882056874,
+          "ppl": 18.522049403959425
+        },
+        "reference": {
+          "nll": 2.9194443020715313,
+          "ppl": 18.530986966960665
+        },
+        "ppl_delta_pct": -0.04823036688318405,
+        "mean_abs_nll_diff": 0.07010012190729548,
+        "max_abs_nll_diff": 1.9785155130521073,
+        "top1_agreement": 0.9609332609875203,
+        "greedy_mismatches": 360,
+        "near_tie_mismatches": 356,
+        "hard_mismatches": 4,
+        "topk_overlap": 0.9588225718936034
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 4,
+          "limit": 24,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.04823036688318405,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.07010012190729548,
+          "limit": 0.088,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-depth-d3a-final-glu-preference-7c98-vs-b2048.json",
+      "receipt_sha256": "d6c0cf1144fdfc272452a060a3f506ba2c4de2d05f6efa49f2aa58eccc7f2535",
+      "bounds": {
+        "expected_targets": 9215,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 24,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.088
+      },
+      "bounds_sha256": "8e5470d7e49e002413524f79bd2966b4ae59dd7917303464a9c93ab0d1c9fe75",
+      "candidate_sha256": "644023827aa3d09d5277df9ef739f9e2b1120e01d60d85caab7566e92956fd82",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "9cf0156bfcbe7f93c9b02d7989e5ee55556d718637434705e7e0bf029eb1bb12",
+      "reference_sha256": "45ea19405098f03b589a8efeb134b836248cbde323c4ac16d8589dc7d28ffdb1",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 2048,
+        "n_ctx": 9216,
+        "n_gpu_layers": -1,
+        "n_ubatch": 2048,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 9215,
+        "candidate": {
+          "nll": 2.918961882056874,
+          "ppl": 18.522049403959425
+        },
+        "reference": {
+          "nll": 2.9170481366036904,
+          "ppl": 18.486636812280096
+        },
+        "ppl_delta_pct": 0.19155778327297757,
+        "mean_abs_nll_diff": 0.06998584991981166,
+        "max_abs_nll_diff": 1.0576972972168583,
+        "top1_agreement": 0.9560499186109603,
+        "greedy_mismatches": 405,
+        "near_tie_mismatches": 401,
+        "hard_mismatches": 4,
+        "topk_overlap": 0.9586543678784089
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 4,
+          "limit": 24,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.19155778327297757,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06998584991981166,
+          "limit": 0.088,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-depth-d3a-final-glu-preference-7c98-vs-b64.json",
+      "receipt_sha256": "f25c87a4fdd631f7dbf183ac79af114df721d059ada8a5c46f8a71c3a477edef",
+      "bounds": {
+        "expected_targets": 9215,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 24,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.088
+      },
+      "bounds_sha256": "8e5470d7e49e002413524f79bd2966b4ae59dd7917303464a9c93ab0d1c9fe75",
+      "candidate_sha256": "644023827aa3d09d5277df9ef739f9e2b1120e01d60d85caab7566e92956fd82",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "9cf0156bfcbe7f93c9b02d7989e5ee55556d718637434705e7e0bf029eb1bb12",
+      "reference_sha256": "1cc3069853e1185527a44b180823bec6384ffbc53567c25211824199ba546269",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 64,
+        "n_ctx": 9216,
+        "n_gpu_layers": -1,
+        "n_ubatch": 64,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 9215,
+        "candidate": {
+          "nll": 2.918961882056874,
+          "ppl": 18.522049403959425
+        },
+        "reference": {
+          "nll": 2.917441015344333,
+          "ppl": 18.493901245796927
+        },
+        "ppl_delta_pct": 0.15220238168458522,
+        "mean_abs_nll_diff": 0.06786724739498831,
+        "max_abs_nll_diff": 1.1186232209143867,
+        "top1_agreement": 0.9562669560499186,
+        "greedy_mismatches": 403,
+        "near_tie_mismatches": 396,
+        "hard_mismatches": 7,
+        "topk_overlap": 0.9590775908843815
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 7,
+          "limit": 24,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.15220238168458522,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06786724739498831,
+          "limit": 0.088,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-depth-d3a-final-glu-preference-7c98-vs-b8.json",
+      "receipt_sha256": "8ee85249e20084fca60ccc493a89b25f52b2edde8eb0570096d24b3091928774",
+      "bounds": {
+        "expected_targets": 9215,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 24,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.088
+      },
+      "bounds_sha256": "8e5470d7e49e002413524f79bd2966b4ae59dd7917303464a9c93ab0d1c9fe75",
+      "candidate_sha256": "644023827aa3d09d5277df9ef739f9e2b1120e01d60d85caab7566e92956fd82",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "9cf0156bfcbe7f93c9b02d7989e5ee55556d718637434705e7e0bf029eb1bb12",
+      "reference_sha256": "6418e9630826690acddbd15ac675f5b8760113a83e0ac7c630f31a6a95dbaa45",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 8,
+        "n_ctx": 9216,
+        "n_gpu_layers": -1,
+        "n_ubatch": 8,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 9215,
+        "candidate": {
+          "nll": 2.918961882056874,
+          "ppl": 18.522049403959425
+        },
+        "reference": {
+          "nll": 2.9195431532943967,
+          "ppl": 18.5328188682246
+        },
+        "ppl_delta_pct": -0.05811023321249387,
+        "mean_abs_nll_diff": 0.06926824120663093,
+        "max_abs_nll_diff": 2.2326069264809174,
+        "top1_agreement": 0.9599565925122083,
+        "greedy_mismatches": 369,
+        "near_tie_mismatches": 363,
+        "hard_mismatches": 6,
+        "topk_overlap": 0.9587954422137352
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 6,
+          "limit": 24,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.05811023321249387,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06926824120663093,
+          "limit": 0.088,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-depth-d3a-final-glu-preference-7c98-vs-faoff.json",
+      "receipt_sha256": "536013eb54598d012a3f265657e54e4f4b42b25465048e46380cbcb2754db0ce",
+      "bounds": {
+        "expected_targets": 9215,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 24,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.088
+      },
+      "bounds_sha256": "8e5470d7e49e002413524f79bd2966b4ae59dd7917303464a9c93ab0d1c9fe75",
+      "candidate_sha256": "644023827aa3d09d5277df9ef739f9e2b1120e01d60d85caab7566e92956fd82",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "9cf0156bfcbe7f93c9b02d7989e5ee55556d718637434705e7e0bf029eb1bb12",
+      "reference_sha256": "fb1900d56e263ab8c156a43e4d73a95f5efdaf5246c23ce5a54db37955feb685",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "off",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 512,
+        "n_ctx": 9216,
+        "n_gpu_layers": -1,
+        "n_ubatch": 512,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 9215,
+        "candidate": {
+          "nll": 2.918961882056874,
+          "ppl": 18.522049403959425
+        },
+        "reference": {
+          "nll": 2.919024562461966,
+          "ppl": 18.52321040990498
+        },
+        "ppl_delta_pct": -0.0062678440716390504,
+        "mean_abs_nll_diff": 0.06938317292387187,
+        "max_abs_nll_diff": 1.8866864478487368,
+        "top1_agreement": 0.9587628865979382,
+        "greedy_mismatches": 380,
+        "near_tie_mismatches": 373,
+        "hard_mismatches": 7,
+        "topk_overlap": 0.9590884427563258
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 9215,
+          "limit": 9215,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 7,
+          "limit": 24,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.0062678440716390504,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06938317292387187,
+          "limit": 0.088,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-short-d3a-final-glu-preference-7c98-vs-512.json",
+      "receipt_sha256": "157297267dc3b1bd8635170e9749e7e27efe06c2cec3aa875e0401c526c03285",
+      "bounds": {
+        "expected_targets": 1023,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 3,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.086
+      },
+      "bounds_sha256": "15362d53d3aedd6981fe175893b4a3abd24543d900b7da6317e6331ede8efe1e",
+      "candidate_sha256": "1c97712954685bfbf9a1ce38b7b3d7e7f32890ce87cb717506c26622676f6846",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "f3b8564c50afa0fbe88a783bbfc01ae1750862229a8da48ba621093994a1cd15",
+      "reference_sha256": "899240a5139b67c2814311561596ccfdfc105c925116409d8b129e741afe695b",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 512,
+        "n_ctx": 1024,
+        "n_gpu_layers": -1,
+        "n_ubatch": 512,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 1023,
+        "candidate": {
+          "nll": 2.6778094474437752,
+          "ppl": 14.553178850375655
+        },
+        "reference": {
+          "nll": 2.681585799883981,
+          "ppl": 14.60824068384898
+        },
+        "ppl_delta_pct": -0.37692309885201114,
+        "mean_abs_nll_diff": 0.065598182474166,
+        "max_abs_nll_diff": 0.7558066198996798,
+        "top1_agreement": 0.9696969696969697,
+        "greedy_mismatches": 31,
+        "near_tie_mismatches": 31,
+        "hard_mismatches": 0,
+        "topk_overlap": 0.9566471163245426
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 0,
+          "limit": 3,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.37692309885201114,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.065598182474166,
+          "limit": 0.086,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-short-d3a-final-glu-preference-7c98-vs-b2048.json",
+      "receipt_sha256": "e3e62a1f085c5686117257b9fe7f04c2bc80bc7e2479c49684562596295ae44b",
+      "bounds": {
+        "expected_targets": 1023,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 3,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.086
+      },
+      "bounds_sha256": "15362d53d3aedd6981fe175893b4a3abd24543d900b7da6317e6331ede8efe1e",
+      "candidate_sha256": "1c97712954685bfbf9a1ce38b7b3d7e7f32890ce87cb717506c26622676f6846",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "f3b8564c50afa0fbe88a783bbfc01ae1750862229a8da48ba621093994a1cd15",
+      "reference_sha256": "7c3ca1ef112be157fc4e7b59f2d891b0887d6d594aaae2715ed9d68d21113e66",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 2048,
+        "n_ctx": 1024,
+        "n_gpu_layers": -1,
+        "n_ubatch": 2048,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 1023,
+        "candidate": {
+          "nll": 2.6778094474437752,
+          "ppl": 14.553178850375655
+        },
+        "reference": {
+          "nll": 2.679721262802598,
+          "ppl": 14.581028454389232
+        },
+        "ppl_delta_pct": -0.19099890039095957,
+        "mean_abs_nll_diff": 0.06394451109890964,
+        "max_abs_nll_diff": 0.6942280236321343,
+        "top1_agreement": 0.9706744868035191,
+        "greedy_mismatches": 30,
+        "near_tie_mismatches": 30,
+        "hard_mismatches": 0,
+        "topk_overlap": 0.9568426197458524
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 0,
+          "limit": 3,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.19099890039095957,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06394451109890964,
+          "limit": 0.086,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-short-d3a-final-glu-preference-7c98-vs-b64.json",
+      "receipt_sha256": "c510edeae4a53204a02976c0d4f2287ab928b1ce0a5f83cb55122dc3d8d1206f",
+      "bounds": {
+        "expected_targets": 1023,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 3,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.086
+      },
+      "bounds_sha256": "15362d53d3aedd6981fe175893b4a3abd24543d900b7da6317e6331ede8efe1e",
+      "candidate_sha256": "1c97712954685bfbf9a1ce38b7b3d7e7f32890ce87cb717506c26622676f6846",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "f3b8564c50afa0fbe88a783bbfc01ae1750862229a8da48ba621093994a1cd15",
+      "reference_sha256": "75128ac3e3dcd8ef5cf622e808775aa2a1eabf3c1afd778937ccbb243215667a",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 64,
+        "n_ctx": 1024,
+        "n_gpu_layers": -1,
+        "n_ubatch": 64,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 1023,
+        "candidate": {
+          "nll": 2.6778094474437752,
+          "ppl": 14.553178850375655
+        },
+        "reference": {
+          "nll": 2.6776397808093755,
+          "ppl": 14.550709870957931
+        },
+        "ppl_delta_pct": 0.016968102859715728,
+        "mean_abs_nll_diff": 0.06371087241950908,
+        "max_abs_nll_diff": 0.6788947027423253,
+        "top1_agreement": 0.9608993157380255,
+        "greedy_mismatches": 40,
+        "near_tie_mismatches": 40,
+        "hard_mismatches": 0,
+        "topk_overlap": 0.9553763440860282
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 0,
+          "limit": 3,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.016968102859715728,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06371087241950908,
+          "limit": 0.086,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-short-d3a-final-glu-preference-7c98-vs-b8.json",
+      "receipt_sha256": "da2401933386b109787d77ca2a01598f1190408f7511de4d52ef0a5384e9e5a6",
+      "bounds": {
+        "expected_targets": 1023,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 3,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.086
+      },
+      "bounds_sha256": "15362d53d3aedd6981fe175893b4a3abd24543d900b7da6317e6331ede8efe1e",
+      "candidate_sha256": "1c97712954685bfbf9a1ce38b7b3d7e7f32890ce87cb717506c26622676f6846",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "f3b8564c50afa0fbe88a783bbfc01ae1750862229a8da48ba621093994a1cd15",
+      "reference_sha256": "dc8c36199984e34cc4f09d30961d407ae3c2d06f8e167980d7983910d80f98d4",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "on",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 8,
+        "n_ctx": 1024,
+        "n_gpu_layers": -1,
+        "n_ubatch": 8,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 1023,
+        "candidate": {
+          "nll": 2.6778094474437752,
+          "ppl": 14.553178850375655
+        },
+        "reference": {
+          "nll": 2.6810928706411645,
+          "ppl": 14.601041629287835
+        },
+        "ppl_delta_pct": -0.32780386582949017,
+        "mean_abs_nll_diff": 0.06449578796969756,
+        "max_abs_nll_diff": 0.8541222714237673,
+        "top1_agreement": 0.9706744868035191,
+        "greedy_mismatches": 30,
+        "near_tie_mismatches": 30,
+        "hard_mismatches": 0,
+        "topk_overlap": 0.9577712609970743
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 0,
+          "limit": 3,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.32780386582949017,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.06449578796969756,
+          "limit": 0.086,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    {
+      "name": "compare-short-d3a-final-glu-preference-7c98-vs-faoff.json",
+      "receipt_sha256": "8a83fdff5a07039886ee83b175683f86e056a8b2800cf26291840e9815893a55",
+      "bounds": {
+        "expected_targets": 1023,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 3,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.086
+      },
+      "bounds_sha256": "15362d53d3aedd6981fe175893b4a3abd24543d900b7da6317e6331ede8efe1e",
+      "candidate_sha256": "1c97712954685bfbf9a1ce38b7b3d7e7f32890ce87cb717506c26622676f6846",
+      "candidate_checkpoint": "unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/GLM-4.7-Flash-Q8_0.gguf",
+      "prompts_sha256": "f3b8564c50afa0fbe88a783bbfc01ae1750862229a8da48ba621093994a1cd15",
+      "reference_sha256": "cc91dc33d828a60da5ddd2f4b3d4a45b359fb4c74779b3aa6d3b4ee37c84fe96",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_settings": {
+        "flash_attn": "off",
+        "kv_unified": false,
+        "log_softmax": "float64",
+        "n_batch": 512,
+        "n_ctx": 1024,
+        "n_gpu_layers": -1,
+        "n_ubatch": 512,
+        "n_vocab": 154880,
+        "swa_full": false,
+        "type_k": "default",
+        "type_v": "default"
+      },
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 1023,
+        "candidate": {
+          "nll": 2.6778094474437752,
+          "ppl": 14.553178850375655
+        },
+        "reference": {
+          "nll": 2.6820001038843944,
+          "ppl": 14.614294190312684
+        },
+        "ppl_delta_pct": -0.41818878928507885,
+        "mean_abs_nll_diff": 0.0643499194365084,
+        "max_abs_nll_diff": 0.8894169603600446,
+        "top1_agreement": 0.9687194525904204,
+        "greedy_mismatches": 32,
+        "near_tie_mismatches": 32,
+        "hard_mismatches": 0,
+        "topk_overlap": 0.9567937438905249
+      },
+      "checks": [
+        {
+          "bound": "expected_targets",
+          "value": 1023,
+          "limit": 1023,
+          "pass": true
+        },
+        {
+          "bound": "max_hard_mismatches",
+          "value": 0,
+          "limit": 3,
+          "pass": true
+        },
+        {
+          "bound": "max_abs_ppl_delta_pct",
+          "value": 0.41818878928507885,
+          "limit": 2.0,
+          "pass": true
+        },
+        {
+          "bound": "max_mean_abs_nll_diff",
+          "value": 0.0643499194365084,
+          "limit": 0.086,
+          "pass": true
+        }
+      ],
+      "pass": true
+    }
+  ],
+  "original_bounds_unchanged": true,
+  "all_executed_pins_unchanged": true,
+  "summary_sha256": "ce87f8fbd3e85e0f9b6be3aeeceb73ef0aaf486216b4634d80df7d96c5d762e6",
+  "limits": [
+    "No raw token rows, log bodies or mismatch examples embedded.",
+    "This is GLM quality evidence, not a speed or global D3a completion claim."
+  ]
+}

@@ -1,0 +1,305 @@
+{
+  "format": "llmp-q8-i16-partial8-screen/1",
+  "status": "REJECTED_FIXED_TWO_R8_GUARDS; NO_EXTENSION_FULL_OR_MODEL",
+  "candidate": "masked_MMA_production_eight_value_partials",
+  "source_sha256": "369cb4060cbd24a1f855fe9c01e32f659bbf55b0e7075c8d8bfbb2da5ea4419d",
+  "reviewed_source_before_unused_annotation": "cb6868d535bacefc4932d973d1522e479752f8d4642988f1535c5fb753b21536",
+  "unused_annotation_diff_sha256": "4ef80c3e3361247ffaf38d96876e425e7b2c23aa92da7e6c434c06fb53c72dbd",
+  "jobs": {
+    "689": "buildfailedunusedWeightWords beforeobject; retained",
+    "690": "buildPASS annotationonly",
+    "691": "staticPASS",
+    "692": "productioncomparatorproofPASS",
+    "693": "sanitizerentrybuildPASS",
+    "694": "memcheckPASS0errors",
+    "695": "racecheckPASS0hazards/errors/warnings",
+    "696": "synccheckPASS0errors",
+    "697": "microhostbuildPASS",
+    "698": "allfunctionalPASS/fixedtwoR8speedFAIL"
+  },
+  "static": {
+    "object_sha256": "018f704f449d889355555f588b43b0e46382f4d189fd767262b115cf7acf63e3",
+    "Prepare_exact_production": true,
+    "MaskedMma": {
+      "registers": 116,
+      "instructions": 1984,
+      "shared": 13312,
+      "stack": 0,
+      "local": 0,
+      "calls": 0,
+      "IMMA_count": 16,
+      "wait": 138,
+      "payload_LDG_minmax": [
+        218,
+        1680
+      ],
+      "signal": 1693,
+      "barrier": 1710
+    },
+    "row1": "source forwards i16::RunPrepared to linked frozen9b2",
+    "PDL_audit_rc": 0
+  },
+  "proof": {
+    "result": {
+      "rc": 0,
+      "seconds": 18.16330682800617,
+      "ELF_sha256": "a40aa8ba1856d5cca54b95a788dbe98ea8a3df2a0eebeec5eb7b8cbf1cc6e7c0",
+      "log_sha256": "05b89bf1590207a53c0fd85ae68f215f56fed8e9a64352181615b89f88f22abc",
+      "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+    },
+    "counts": {
+      "FP64": 65264,
+      "production_DP4A_full_bits": 6744,
+      "row_invariance": 696,
+      "canonical_preparation": 696,
+      "prior_numeric_comparisons_all_difference_zero": 696,
+      "positive_early_read": 2560,
+      "dependency_cases": 2560,
+      "replays_per_case": 3,
+      "edges": 24,
+      "basis": 32
+    },
+    "max_total_bound_fraction": 0.8485330217585679
+  },
+  "sanitizers": {
+    "memcheck": {
+      "rc": 0,
+      "seconds": 1.0317264939658344,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-partial8/sanitizer"
+      ],
+      "ELF_sha256": "0a3544cae8440715a9516e6daecd96224ee737c886dfc91840bbd79b0dc20ae0",
+      "log_sha256": "24fad86132912887c8ab57b0ec80ec94a684af422de1598d5a3a6a579a7a712e",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "racecheck": {
+      "rc": 0,
+      "seconds": 18.73431608406827,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "racecheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-partial8/sanitizer"
+      ],
+      "ELF_sha256": "0a3544cae8440715a9516e6daecd96224ee737c886dfc91840bbd79b0dc20ae0",
+      "log_sha256": "fa18f4e75b8d6ae859c198b9a1bce62d1895ad95836228bb77178105485f353c",
+      "error_summary_zero": false,
+      "race_summary_zero": true,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "synccheck": {
+      "rc": 0,
+      "seconds": 0.7968020639382303,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "synccheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-partial8/sanitizer"
+      ],
+      "ELF_sha256": "0a3544cae8440715a9516e6daecd96224ee737c886dfc91840bbd79b0dc20ae0",
+      "log_sha256": "24fad86132912887c8ab57b0ec80ec94a684af422de1598d5a3a6a579a7a712e",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    }
+  },
+  "screen": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; OPERATOR_ONLY",
+    "counts": {
+      "fixture": 2,
+      "numeric_sample": 2048,
+      "numerical_control": 8,
+      "correctness": 4,
+      "timing": 56,
+      "post_timing_guards": 4,
+      "median": 8
+    },
+    "result": {
+      "rc": 0,
+      "seconds": 20.87750197900459,
+      "ELF_sha256": "86d08943813bdc6c192d5bfbd687d39b299fb9c930e5b610f12c80e3dcbc02ae",
+      "log_sha256": "352de3a7578a19cb7f2517e75eb962dac7248da8f88fff57830410d1b0aa7bb4",
+      "prereg_sha256": "72f383b9d2b5c7c823033758830aba5b13ec5f7a66ee9e992ef8a14dd8419f75",
+      "production_inputs_unchanged": true
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "medians_us": [
+              83.825998,
+              104.451001
+            ],
+            "ranges_us": [
+              [
+                83.5575014,
+                97.3289981
+              ],
+              [
+                104.331501,
+                118.097
+              ]
+            ],
+            "gain_percent": -24.60454213739276,
+            "time_regression_percent": 24.60454213739276
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "medians_us": [
+              5421.98658,
+              6416.44955
+            ],
+            "ranges_us": [
+              [
+                5407.03678,
+                5430.1219
+              ],
+              [
+                6390.028,
+                6419.70634
+              ]
+            ],
+            "gain_percent": -18.341302681719295,
+            "time_regression_percent": 18.341302681719295
+          }
+        ],
+        "worst_time_regression_percent": 24.60454213739276,
+        "both_R8_guard_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "medians_us": [
+              85.2190033,
+              105.924003
+            ],
+            "ranges_us": [
+              [
+                85.1425007,
+                98.5504985
+              ],
+              [
+                105.6315,
+                116.810001
+              ]
+            ],
+            "gain_percent": -24.296223727366684,
+            "time_regression_percent": 24.296223727366684
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "medians_us": [
+              5432.29818,
+              6374.33004
+            ],
+            "ranges_us": [
+              [
+                5406.56757,
+                5452.72303
+              ],
+              [
+                6348.51122,
+                6400.91228
+              ]
+            ],
+            "gain_percent": -17.34131354328565,
+            "time_regression_percent": 17.34131354328565
+          }
+        ],
+        "worst_time_regression_percent": 24.296223727366684,
+        "both_R8_guard_pass": false
+      }
+    },
+    "max_error_fraction": 0.009433497447149617,
+    "decision": "R8_SCREEN_FAIL_STOP_NO_EXTENSION_FULL_OR_MODEL"
+  },
+  "provenance": {
+    "reviewed_prereg_sha256": "21540617acf0fd6660319482b06394a36865b2d07e35fc49780c917e3a177b33",
+    "authorized_prereg_sha256": "72f383b9d2b5c7c823033758830aba5b13ec5f7a66ee9e992ef8a14dd8419f75",
+    "host_source_sha256": "b831fd715e51e8680bfdbb1e1f8c5deb66f9a8b70a8a58ab6fe107a1a755f975",
+    "protocol_sha256": "c9499cdd68e76bda50f482ebc72c8d9bf5193e5332ca817f51f19a380f8c4ddc",
+    "build_receipt_sha256": "a0fa914340a664d4548d63aab5fc2479866540d0e925a3ceeade966b0c409517",
+    "static_receipt_sha256": "294520ce7ab6913760549e0cb9d66ea03cdbb42b64cc94a5e55cc070f6a0de86",
+    "micro_build_receipt_sha256": "6cb1fd55fe83b425dd3f1d72910e20c68c08ec334f0f35490065a91d2e515f74",
+    "raw_log_sha256": "352de3a7578a19cb7f2517e75eb962dac7248da8f88fff57830410d1b0aa7bb4"
+  },
+  "limits": [
+    "Scratch only; no production/kernel/bounds/admission change.",
+    "Samefixed2%twoR8guardFAIL; no fullsix/models/adoption.",
+    "Local postprocessor initially retainedrows1 selector and asserted; corrected posthocrows8, no GPU rerun.",
+    "Rawlogs/sources/samples remainoutsideGit in local i16-mma-partial8-review and spark ~/scratch/m35-d3a/i16-mma-partial8."
+  ],
+  "performance_cause": "No causal attribution to register/shared footprint; resource inventory only.",
+  "baseline": {
+    "production_source_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "production_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752"
+  },
+  "protocol": {
+    "host": "spark NVIDIA GB10",
+    "actual_micro_L2_bytes": 25165824,
+    "batches": 7,
+    "order": "alternatingAB/BA",
+    "launches_per_graph": 64,
+    "warmups_per_arm": 2,
+    "fixtures": [
+      {
+        "kind": "fixture",
+        "k": 4096,
+        "n": 2816,
+        "rows": 8,
+        "weight_count": 0,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "weights_seed": 20261108,
+        "x_seed": 20261109
+      },
+      {
+        "kind": "fixture",
+        "k": 2816,
+        "n": 262144,
+        "rows": 8,
+        "weight_count": 0,
+        "copies": 4,
+        "rotating_bytes": 3137339392,
+        "l2_bytes": 25165824,
+        "weights_seed": 20261108,
+        "x_seed": 20261109
+      }
+    ],
+    "primary": "Dotonly; same canonical completed immutable prepared input forbotharms",
+    "secondary": "Prepare+Dot; both paid insideeveryiteration; reportedseparately",
+    "first_screen": "BOTH primary case median time regressions<=2%; failurestop",
+    "prospective_fullsix": "onlyrootreview; weightedR8gain>=10%and everycase<=2%regression; notrun"
+  }
+}

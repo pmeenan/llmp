@@ -18,14 +18,14 @@
   }
  ],
  "command": "tools/reference/gemma3_mtmd_golden.sh pack OUT on512 (after: run OUT on512)",
- "date": "2026-11-04T18:25:01Z",
+ "date": "2026-11-08T01:15:26Z",
  "format": "llmp-golden-provenance/1",
  "generator": "tools/reference/gemma3_mtmd_golden.py",
- "host": "spark-56f5",
- "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261107-v090@sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566",
  "inputs": {
   "binary": {
-   "sha256": "79188d57102c2dbe4e49d8fe7b104839734ae62e24c1b3b1e913a64deb329ea4",
+   "sha256": "3346bbf9d8e6f6c156c19a8d476f4d040108895c6cf17496428b83a91284245c",
    "source": "tools/reference/llamacpp_mtmd.cc"
   },
   "image_file": {
@@ -74,8 +74,8 @@
  "outputs": {
   "gemma3_mtmd.safetensors": {
    "bytes": 2645820,
-   "sha256": "0b24a9d58e9a6f9f1d2f2edbf30af7fe7894b8be36c82e377f78da4f44c5205e"
+   "sha256": "74faf57689a01d4b013129ff56342db4c309581043a9fa64419741125c8da883"
   }
  },
- "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+ "source_pin": "llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110)"
 }

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT AND Apache-2.0
 
 // The locked GGML arithmetic of dsv4-hc.cu's HC post and norm.cu's
-// rms_norm_f32<1024> over the flattened 16384 columns, followed by the F16
+// rms_norm_f32 over the flattened 16384 columns (its float4 variant, 1,024
+// threads of four float4s each, rms_norm_order.cuh), followed by the F16
 // rounding of convert.cu's F32-to-F16 conversion, which the cuBLAS product
 // otherwise applies to the F32 normalized tensor (or, for F32 mixing
 // weights, rms_norm's F32 output as it is).
@@ -13,15 +14,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <type_traits>
 
 #include "base/bytes.h"
 #include "common.cuh"
-#include "kernels/ggml/legacy_row_geometry.h"
 #include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/legacy_row_geometry.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/rms_norm_order.cuh"
 #include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {
@@ -29,8 +32,28 @@ namespace {
 
 constexpr int kThreads = kHcNormThreads;
 constexpr int kPerThread = kHcNormPerThread;
+static_assert(RmsNormOrderOf(kHcNormColumns, true).block == kThreads &&
+              RmsNormOrderOf(kHcNormColumns, true).vpt * 4 == kPerThread &&
+              RmsNormOrderOf(kHcNormColumns, true).vec);
 
-// Native rms_norm's reduction (ascending tid + j * 1024 local FMA sums,
+// Value j of a thread: column 4 · (tid + (j / 4) · 1024) + j % 4, the
+// float4 variant's (rms_norm_order.cuh).
+__device__ __forceinline__ int ColumnOf(int tid, int j) {
+  return (4 * (tid + ((j / 4) * kThreads))) + (j % 4);
+}
+
+// The float4 variant's per-thread sum of a thread's sixteen values.
+__device__ __forceinline__ float SumOf(const float (&value)[kPerThread]) {
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kPerThread / 4; ++k) {
+    sum = RmsNormAdd4(sum, make_float4(value[(4 * k) + 0], value[(4 * k) + 1], value[(4 * k) + 2],
+                                       value[(4 * k) + 3]));
+  }
+  return sum;
+}
+
+// Native rms_norm's reduction (the float4 variant's per-thread sums,
 // block_reduce<SUM, 1024>, mean, rsqrt) and F32 scale * x: stored as is
 // (T float, rms_norm's own output), or then RN F16 (T half).
 template <typename T>
@@ -43,9 +66,9 @@ __device__ __forceinline__ void NormalizeTo(const float (&value)[kPerThread], fl
   for (int j = 0; j < kPerThread; ++j) {
     const float y = __fmul_rn(scale, value[j]);
     if constexpr (std::is_same_v<T, half>) {
-      out[tid + (j * kThreads)] = __float2half_rn(y);
+      out[ColumnOf(tid, j)] = __float2half_rn(y);
     } else {
-      out[tid + (j * kThreads)] = y;
+      out[ColumnOf(tid, j)] = y;
     }
   }
 }
@@ -58,14 +81,11 @@ __global__ __launch_bounds__(kThreads) void HcNormF16Kernel(const float* x, T* n
   x += row * 16384;
   normalized += row * 16384;
   float value[kPerThread];
-  float sum = 0.0f;
 #pragma unroll
   for (int j = 0; j < kPerThread; ++j) {
-    const float v = x[tid + (j * kThreads)];
-    value[j] = v;
-    sum = __fmaf_rn(v, v, sum);
+    value[j] = x[ColumnOf(tid, j)];
   }
-  NormalizeTo(value, sum, epsilon, normalized, tid);
+  NormalizeTo(value, SumOf(value), epsilon, normalized, tid);
 }
 
 // With kExperts, x is formed here: the ordered six-slot reduction of
@@ -87,7 +107,7 @@ __global__ __launch_bounds__(kThreads) void HcPostNormF16Kernel(
   float xs[4];
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
-    const int feature = tid + (m * kThreads);
+    const int feature = (4 * tid) + m;  // ColumnOf(tid, j) % 4096 for j % 4 == m
     if constexpr (kExperts) {
       const float* d = down + (row * 6 * 4096) + feature;
       const float* w = route + (row * 6);
@@ -118,16 +138,15 @@ __global__ __launch_bounds__(kThreads) void HcPostNormF16Kernel(
   for (int m = 0; m < 4; ++m) {
 #pragma unroll
     for (int source = 0; source < 4; ++source) {
-      res[m][source] = residual[tid + (m * kThreads) + (source * 4096)];
+      res[m][source] = residual[(4 * tid) + m + (source * 4096)];
     }
   }
   float value[kPerThread];
-  float sum = 0.0f;
 #pragma unroll
   for (int j = 0; j < kPerThread; ++j) {
-    const int col = tid + (j * kThreads);
+    const int col = ColumnOf(tid, j);
     const int m = j % 4;
-    const int destination = j / 4;
+    const int destination = j / 4;  // col / 4096
     // The separate post producer's F32 value: its product, then the four
     // source-ordered FMAs (the screened HC-post/RMS fusion's order).
     float v = __fmul_rn(xs[m], pw[destination]);
@@ -137,9 +156,8 @@ __global__ __launch_bounds__(kThreads) void HcPostNormF16Kernel(
     }
     value[j] = v;
     expanded[col] = v;
-    sum = __fmaf_rn(v, v, sum);
   }
-  NormalizeTo(value, sum, epsilon, normalized, tid);
+  NormalizeTo(value, SumOf(value), epsilon, normalized, tid);
 }
 
 // The norm's rows as the kernels take them: half for F16, float for F32.
@@ -156,20 +174,16 @@ template <int kBlock, typename T>
 __global__ __launch_bounds__(kBlock) void GenericHcNormF16Kernel(const float* __restrict__ x,
                                                                  T* __restrict__ normalized,
                                                                  std::size_t cols, std::size_t rows,
-                                                                 float epsilon) {
+                                                                 float epsilon,
+                                                                 RmsNormOrder order) {
   extern __shared__ float sums[];
   const auto tid = static_cast<std::size_t>(threadIdx.x);
   for (std::size_t row = blockIdx.x; row < rows; row += gridDim.x) {
     const float* __restrict__ xr = x + (row * cols);
     T* __restrict__ nr = normalized + (row * cols);
-    float sum = 0.0f;
-    for (std::size_t col = tid; col < cols; col += kBlock) {
-      const float v = xr[col];
-      sum += v * v;
-    }
+    float sum = RmsNormPartial(xr, static_cast<std::int64_t>(cols), order, static_cast<int>(tid));
     sum = block_reduce<block_reduce_method::SUM, kBlock>(sum, sums);
-    const float mean = sum / static_cast<float>(cols);
-    const float scale = rsqrtf(mean + epsilon);
+    const float scale = RmsNormScale(sum, static_cast<std::int64_t>(cols), epsilon, order);
     for (std::size_t col = tid; col < cols; col += kBlock) {
       const float y = scale * xr[col];
       if constexpr (std::is_same_v<T, half>) {
@@ -188,7 +202,7 @@ template <int kBlock, typename T>
 __global__ __launch_bounds__(kBlock) void GenericHcPostNormF16Kernel(
     const float* __restrict__ x, const float* __restrict__ residual, const float* __restrict__ post,
     const float* __restrict__ comb, float* __restrict__ expanded, T* __restrict__ normalized,
-    std::size_t width, std::size_t streams, std::size_t rows, float epsilon) {
+    std::size_t width, std::size_t streams, std::size_t rows, float epsilon, RmsNormOrder order) {
   extern __shared__ float sums[];
   const auto tid = static_cast<std::size_t>(threadIdx.x);
   const std::size_t flat = width * streams;
@@ -200,8 +214,9 @@ __global__ __launch_bounds__(kBlock) void GenericHcPostNormF16Kernel(
     const float* __restrict__ cr = comb + (row * comb_stride);
     float* __restrict__ er = expanded + (row * flat);
     T* __restrict__ nr = normalized + (row * flat);
-    float sum = 0.0f;
-    for (std::size_t col = tid; col < flat; col += kBlock) {
+    // The post's value of a column, written to the expanded streams; the
+    // norm's sum in GGML's order over them (rms_norm_order.cuh).
+    const auto post_value = [&](std::size_t col) {
       const std::size_t feature = col % width;
       const std::size_t destination = col / width;
       float v = xr[feature] * pr[destination];
@@ -209,11 +224,31 @@ __global__ __launch_bounds__(kBlock) void GenericHcPostNormF16Kernel(
         v += rr[feature + (source * width)] * cr[destination + (source * streams)];
       }
       er[col] = v;
-      sum += v * v;
+      return v;
+    };
+    float sum = 0.0f;
+    if (order.vec) {
+      const std::size_t n4 = flat / 4;
+      for (int k = 0; k < order.vpt; ++k) {
+        const std::size_t i = tid + (static_cast<std::size_t>(k) * order.block);
+        if (tid < static_cast<std::size_t>(order.block) && i < n4) {
+          const float a = post_value((4 * i) + 0);
+          const float b = post_value((4 * i) + 1);
+          const float c = post_value((4 * i) + 2);
+          const float d = post_value((4 * i) + 3);
+          sum = RmsNormAdd4(sum, make_float4(a, b, c, d));
+        }
+      }
+    } else {
+      for (std::size_t col = tid; col < flat; col += static_cast<std::size_t>(order.block)) {
+        const float v = post_value(col);
+        sum += v * v;
+      }
     }
+    // block_reduce's barrier makes every thread's expanded values visible
+    // to the block before the normalization reads them back.
     sum = block_reduce<block_reduce_method::SUM, kBlock>(sum, sums);
-    const float mean = sum / static_cast<float>(flat);
-    const float scale = rsqrtf(mean + epsilon);
+    const float scale = RmsNormScale(sum, static_cast<std::int64_t>(flat), epsilon, order);
     for (std::size_t col = tid; col < flat; col += kBlock) {
       const float y = scale * er[col];
       if constexpr (std::is_same_v<T, half>) {
@@ -252,14 +287,16 @@ std::expected<void, KernelFailure> RunDsv4HcNormF16(LaunchContext& launch, ggml_
   }
 
   const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(rows, 65535));
+  const RmsNormOrder order =
+      RmsNormOrderOf(static_cast<std::int64_t>(cols), detail::AlignedEverywhere(norm->src[0], 16));
   return launch.Run(base::Bytes(0), [=](auto& context) {
     WithRows(norm, [&](auto* normalized) {
       if (cols < 1024) {
         GenericHcNormF16Kernel<256><<<grid, 256, 32 * sizeof(float), context.stream()>>>(
-            x, normalized, cols, rows, epsilon);
+            x, normalized, cols, rows, epsilon, order);
       } else {
         GenericHcNormF16Kernel<1024><<<grid, 1024, 32 * sizeof(float), context.stream()>>>(
-            x, normalized, cols, rows, epsilon);
+            x, normalized, cols, rows, epsilon, order);
       }
     });
     CUDA_CHECK(cudaGetLastError());
@@ -298,14 +335,17 @@ std::expected<void, KernelFailure> RunDsv4HcPostNormF16(LaunchContext& launch, g
   }
 
   const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(rows, 65535));
+  // The norm's input is the post's output, flattened.
+  const RmsNormOrder order =
+      RmsNormOrderOf(static_cast<std::int64_t>(flat), detail::AlignedEverywhere(post, 16));
   return launch.Run(base::Bytes(0), [=](auto& context) {
     WithRows(norm, [&](auto* normalized) {
       if (flat < 1024) {
         GenericHcPostNormF16Kernel<256><<<grid, 256, 32 * sizeof(float), context.stream()>>>(
-            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon);
+            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon, order);
       } else {
         GenericHcPostNormF16Kernel<1024><<<grid, 1024, 32 * sizeof(float), context.stream()>>>(
-            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon);
+            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon, order);
       }
     });
     CUDA_CHECK(cudaGetLastError());

@@ -1,0 +1,111 @@
+{
+  "status": "One-ABBA diagnostic point estimates; formal INCOMPLETE, not adoption or final migration verdict",
+  "job": 777,
+  "comparison": "consensus4ad43 versus prior pair-loop272e, NOT oldv060",
+  "identities": {
+    "baseline_runtime_sha256": "272e0896564f4e5bee3d3c44986e96250d5dbd7d3e72581699ffbd798261a89c",
+    "new_runtime_sha256": "4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88",
+    "new_source_manifest_sha256": "3ed530a03ed2f88a9e8951611ed157833076f9e4626171e8af789a328afe3028",
+    "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "ids_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+    "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+    "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f"
+  },
+  "configuration": {
+    "context": 8192,
+    "chunk": 1024,
+    "slots": 4,
+    "cells": [
+      1,
+      4
+    ],
+    "tokens": 128
+  },
+  "protocol": "same d673 harness warmup+two measuredpasses,15 real128-token requests, cells1,4; no changed corpus/artifact/prompt/tokenbounds",
+  "metrics": {
+    "C1.prefill_s": {
+      "baseline_mean": 2.107416250015376,
+      "candidate_mean": 2.099675000004936,
+      "time_change_percent": -0.36733369643436875
+    },
+    "C1.decode_tok_s": {
+      "baseline_mean": 48.65767728137418,
+      "candidate_mean": 50.61941412886135,
+      "time_change_percent": -3.875463359756004
+    },
+    "C1.wall_tok_s": {
+      "baseline_mean": 27.1242184753398,
+      "candidate_mean": 27.755722770039142,
+      "time_change_percent": -2.275221942269212
+    },
+    "C4.prefill_s": {
+      "baseline_mean": 7.37324552424252,
+      "candidate_mean": 7.333798236009898,
+      "time_change_percent": -0.5350057597149571
+    },
+    "C4.decode_tok_s": {
+      "baseline_mean": 75.27443537317754,
+      "candidate_mean": 75.85934077997658,
+      "time_change_percent": -0.7710394010613686
+    },
+    "C4.wall_tok_s": {
+      "baseline_mean": 35.74244665834875,
+      "candidate_mean": 36.03092018316552,
+      "time_change_percent": -0.8006276924105715
+    },
+    "peak_gib": {
+      "baseline_mean": 40.114397048950195,
+      "candidate_mean": 40.058963775634766,
+      "delta_GiB": -0.05543327331542969
+    }
+  },
+  "controls": {
+    "all_work_valid": true,
+    "all_replies_usage_finish_equal": true,
+    "root_independent_audit": "all6points and60reply/usage/finish tuples checked against retained raw",
+    "four_measured_runs_each_requests": 15
+  },
+  "history_counters": {
+    "baseline": {
+      "speculative_units": 157,
+      "drafted": 355,
+      "accepted": 36,
+      "discarded": 0,
+      "greedy_tokens": 1727,
+      "joined_units": 1486
+    },
+    "candidate": {
+      "speculative_units": 133,
+      "drafted": 227,
+      "accepted": 33,
+      "discarded": 0,
+      "greedy_tokens": 1754,
+      "joined_units": 1490
+    },
+    "within_arm_repeats_identical": true
+  },
+  "provenance": {
+    "quick-result.json": {
+      "external_path": "/tmp/d3a-history-consensus-speed-review/quick-result.json",
+      "sha256": "0cd12e1b1aed39b2d979cbdede6ff1381f471d0ce8211279763ddfecefe5d731"
+    },
+    "prereg-authorized.json": {
+      "external_path": "/tmp/d3a-history-consensus-speed-review/prereg-authorized.json",
+      "sha256": "b6ed935f36cb3667abbe483519494dd5a542779783e5e84bba878229514cf179"
+    },
+    "snapshot-receipt.json": {
+      "external_path": "/tmp/d3a-history-consensus-speed-review/snapshot-receipt.json",
+      "sha256": "e518b6751e4e4b99ce7810ec4be5adf7aa460a31920637f8b983475ea1ef5a41"
+    },
+    "source-review.json": {
+      "external_path": "/tmp/d3a-history-consensus-speed-review/source-review.json",
+      "sha256": "9ebc764d85f03c1c38a57f516024d7a0d9e7ba4e357b0dfd29c228235c8ce62a"
+    }
+  },
+  "limitations": [
+    "Micro766 formal R1 guard FAIL retained; no threshold change.",
+    "Prior oldv060 comparison770 remains +2.703%/+0.927%; fresh oldv0604ad comparison pending.",
+    "Useful-history workload, final quality/state/native checks and final gates pending; no task completion."
+  ],
+  "raw": "Full individual run records/logs remain external; no samples or reply hashes copied here."
+}

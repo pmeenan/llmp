@@ -1117,6 +1117,67 @@ TEST(AcceptanceProfile, CausalConfidenceAdmissionIsIndependentOfFutureDrafts) {
   EXPECT_EQ(ex::AdmitCausalConfidence(conf_geom, 0.1F, 0.7F), 1U);
 }
 
+TEST(HistoryDrafts, ConsensusKeepsUniqueMatchAndProposalMetadata) {
+  const std::vector<std::int32_t> history = {1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4};
+  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 2, 4096, 4, 4);
+  ASSERT_EQ(proposals.size(), 2U);
+  EXPECT_EQ(proposals[0].token, 8);
+  EXPECT_EQ(proposals[1].token, 9);
+  for (const auto& proposal : proposals) {
+    EXPECT_EQ(proposal.source, ex::ProposalSource::kHistoryCopy);
+    EXPECT_FLOAT_EQ(proposal.confidence, 1.0F);
+  }
+}
+
+TEST(HistoryDrafts, ConsensusKeepsSeveralAgreeingContinuations) {
+  const std::vector<std::int32_t> history = {1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4, 8, 9,
+                                             0, 1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4};
+  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 2, 4096, 4, 4);
+  ASSERT_EQ(proposals.size(), 2U);
+  EXPECT_EQ(proposals[0].token, 8);
+  EXPECT_EQ(proposals[1].token, 9);
+}
+
+TEST(HistoryDrafts, ConsensusTruncatesAtFirstContinuationDisagreement) {
+  const std::vector<std::int32_t> history = {1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4, 8, 6, 0, 1, 2, 3, 4};
+  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 2, 4096, 4, 4);
+  ASSERT_EQ(proposals.size(), 1U);
+  EXPECT_EQ(proposals[0].token, 8);
+  const auto one = ex::ProposeHistoryCopyDrafts(history, 1, 4096, 4, 4);
+  ASSERT_EQ(one.size(), 1U);
+  EXPECT_EQ(one[0].token, proposals[0].token);
+}
+
+TEST(HistoryDrafts, AmbiguousLongestMatchDoesNotUseShorterRecentContinuation) {
+  // The longest matches continue with 7 and 8. A newer short-only match continues 9.
+  // Ambiguity at the longest length must refuse, not select that shorter source.
+  const std::vector<std::int32_t> history = {1, 2, 3, 4, 8, 0, 1, 2, 3, 4, 7,
+                                             0, 2, 3, 4, 9, 0, 1, 2, 3, 4};
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, 4096, 4, 3).empty());
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 1, 4096, 4, 3).empty());
+}
+
+TEST(HistoryDrafts, ConsensusExcludesMatchesOutsideWindow) {
+  const std::vector<std::int32_t> history = {1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4, 7, 6, 0, 1, 2, 3, 4};
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, 4096, 4, 4).empty());
+  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 2, 11, 4, 4);
+  ASSERT_EQ(proposals.size(), 2U);
+  EXPECT_EQ(proposals[0].token, 7);
+  EXPECT_EQ(proposals[1].token, 6);
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, 4, 4, 4).empty());
+}
+
+TEST(HistoryDrafts, OverlappingMatchesRespectAvailableContinuationAndBudget) {
+  const std::vector<std::int32_t> history = {5, 5, 5, 5, 5, 5};
+  const auto many = ex::ProposeHistoryCopyDrafts(history, 7, 4096, 4, 4);
+  const auto one = ex::ProposeHistoryCopyDrafts(history, 1, 4096, 4, 4);
+  ASSERT_EQ(many.size(), 1U);  // Most recent match overlaps suffix, leaving only one token.
+  ASSERT_EQ(one.size(), 1U);
+  EXPECT_EQ(many[0].token, 5);
+  EXPECT_EQ(one[0].token, many[0].token);
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 0, 4096, 4, 4).empty());
+}
+
 TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
   // 1. ProposeHistoryCopyDrafts with 4-gram repetition.
   const std::vector<std::int32_t> history = {

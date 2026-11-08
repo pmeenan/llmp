@@ -555,15 +555,40 @@ TEST_F(GgmlKernelsTest, WhatDoesNotFitIsRefusedAndALaunchErrorIsAFault) {
   EXPECT_EQ(FailedCode(launch->Run(Bytes(1), [](ggml_backend_cuda_context&) {})),
             KernelError::kRejected);
 
-  // 70,000 channels exceed the row kernel's grid (65,535).
+  // 70,000 channels: past the grid's 65,535 in y, which GGML's row kernels
+  // stride over since fda186661 (v0.9.0), so the check admits them and every
+  // channel is normalized (one element each: x / sqrt(x^2 + eps)).
   constexpr std::int64_t kChannels = 70000;
   const std::uint64_t rows = Allocate(Memory::kDeviceVmm, kChannels * sizeof(float));
-  auto arena = TensorArena::Create(4).value();
+  const std::uint64_t normed = Allocate(Memory::kDeviceVmm, kChannels * sizeof(float));
+  auto arena = TensorArena::Create(8).value();
   ggml_tensor* x = ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, 1, 1, kChannels);
   TensorArena::Bind(x, rows);
   ggml_tensor* norm = ggml_rms_norm(arena.context(), x, kEps);
-  TensorArena::Bind(norm, rows);
-  EXPECT_EQ(FailedCode(llmp::kernels::ggml::RmsNorm(*launch, norm)), KernelError::kRejected);
+  TensorArena::Bind(norm, normed);
+  std::vector<float> values(kChannels);
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<float>(static_cast<int>(i % 7) - 3) + 0.5f;
+  }
+  Upload(rows, values.data(), values.size() * sizeof(float));
+  ASSERT_TRUE(llmp::kernels::ggml::RmsNorm(*launch, norm).has_value());
+  const std::vector<float> channels_normed = Download(normed, kChannels);
+  ASSERT_EQ(channels_normed.size(), values.size());
+  std::size_t wrong = 0;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    const double v = values[i];
+    if (!std::isfinite(channels_normed[i]) ||
+        std::fabs(channels_normed[i] - v / std::sqrt((v * v) + kEps)) > 1e-5)
+      ++wrong;
+  }
+  EXPECT_EQ(wrong, 0U);
+  // Past the row kernels' 32-bit element indexing: refused.
+  ggml_tensor* wide =
+      ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, 1, 1, std::int64_t{1} << 31);
+  TensorArena::Bind(wide, rows);
+  ggml_tensor* wide_norm = ggml_rms_norm(arena.context(), wide, kEps);
+  TensorArena::Bind(wide_norm, normed);
+  EXPECT_EQ(FailedCode(llmp::kernels::ggml::RmsNorm(*launch, wide_norm)), KernelError::kRejected);
   EXPECT_FALSE(launch->faulted());
 
   // Operands GGML's launchers would abort on, or index past: none is
@@ -654,10 +679,16 @@ TEST_F(GgmlKernelsTest, WhatDoesNotFitIsRefusedAndALaunchErrorIsAFault) {
   EXPECT_EQ(FailedCode(llmp::kernels::ggml::RmsNorm(*launch, stale_norm)), KernelError::kRejected);
   EXPECT_FALSE(launch->faulted());
 
-  // GGML's launcher itself, past the check: the launch fails, and the
-  // error comes back instead of aborting the process.
-  const auto failed = launch->Run(Bytes(0), [norm](ggml_backend_cuda_context& context) {
-    ggml_cuda_op_rms_norm(context, norm);
+  // GGML's launcher itself, past the check: a norm of no rows launches an
+  // empty grid, which CUDA refuses, and the error comes back instead of
+  // aborting the process. (Until v0.9.0 the 70,000 channels above did it,
+  // past the check; fda186661 clamped the grid.)
+  ggml_tensor* no_rows = ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, kWidth, 0, 1);
+  TensorArena::Bind(no_rows, rows);
+  ggml_tensor* empty_norm = ggml_rms_norm(arena.context(), no_rows, kEps);
+  TensorArena::Bind(empty_norm, rows);
+  const auto failed = launch->Run(Bytes(0), [empty_norm](ggml_backend_cuda_context& context) {
+    ggml_cuda_op_rms_norm(context, empty_norm);
   });
   ASSERT_FALSE(failed.has_value());
   EXPECT_EQ(failed.error().error, KernelError::kUnknown);

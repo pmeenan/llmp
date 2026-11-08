@@ -350,7 +350,7 @@ std::expected<void, VerifyError> CheckProduct(const Ctx& c, const TensorDesc& a)
   LLMP_TRY(Zero(c, 2, 2));
   LLMP_TRY(Zero(c, 5, 3));
   if (static_cast<std::uint8_t>(p.arithmetic) >
-      static_cast<std::uint8_t>(ProductArithmetic::kBlock32Q8SumF32))
+      static_cast<std::uint8_t>(ProductArithmetic::kBlock32I16F32))
     return Fail(GraphError::kParams, c, "an unknown product arithmetic recipe");
   if (static_cast<std::uint8_t>(p.accumulate) > static_cast<std::uint8_t>(Accumulate::kF32) ||
       static_cast<std::uint8_t>(p.hint) > static_cast<std::uint8_t>(ProductHint::kHadamard)) {
@@ -701,6 +701,38 @@ Out InferPrepare(const Ctx& c) {
   }
   t.nb = NaturalStrides(t.format);
   return One(t, false);
+}
+
+Out InferPrepareI16(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  const auto& x = *c.src(0);
+  LLMP_TRY(Want(x.format.encoding == Encoding::kF32 && x.format.layout == format::Layout::kDense &&
+                    x.ne(0) > 0 && x.ne(0) < (1ULL << 30) && x.ne(0) % 32 == 0 && x.ne(1) > 0 &&
+                    x.ne(1) <= 16 && x.ne(2) == 1 && x.ne(3) == 1,
+                c, "I16 preparation requires true2D F32 rows1..16 and block32 K below2^30"));
+  return One(Fresh(S((x.ne(0) / 32) * kI16PreparedBlockBytes, x.ne(1)), Encoding::kU8), false);
+}
+Out InferPreparedI16Product(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  LLMP_TRY(FloatSrc(c, 1));
+  LLMP_TRY(Readable(c, 2));
+  const auto& w = *c.src(0);
+  const auto& x = *c.src(1);
+  const auto& p = *c.src(2);
+  const auto params = c.params<ProductParams>();
+  LLMP_TRY(Want(
+      params.arithmetic == ProductArithmetic::kBlock32I16F32 &&
+          params.accumulate == Accumulate::kDefault && params.hint == ProductHint::kNone &&
+          w.format.encoding == Encoding::kQ8_0 &&
+          format::IsSinglePartBlockOrDense(w.format.layout) &&
+          x.format.encoding == Encoding::kF32 && x.format.layout == format::Layout::kDense &&
+          w.ne(0) > 0 && w.ne(0) < (1ULL << 30) && w.ne(0) % 32 == 0 && w.ne(1) > 0 &&
+          w.ne(1) < (1ULL << 31) && w.ne(2) == 1 && w.ne(3) == 1 && x.ne(0) == w.ne(0) &&
+          x.ne(1) > 0 && x.ne(1) <= 16 && x.ne(2) == 1 && x.ne(3) == 1 &&
+          p.format.encoding == Encoding::kU8 && p.format.layout == format::Layout::kDense &&
+          p.shape().ne == S((x.ne(0) / 32) * kI16PreparedBlockBytes, x.ne(1)).ne && IsContiguous(p),
+      c, "prepared I16 product requires its sealed arithmetic and exact block72 payload"));
+  return FloatResult(S(w.ne(1), x.ne(1)), Encoding::kF32);
 }
 
 Out InferExpertSort(const Ctx& c) {
@@ -1931,7 +1963,9 @@ Out InferFused(const Ctx& c) {
 #define LLMP_FUSED(kind, name, params, required, max, infer, validate, layout, partition, \
                    decomposes, handler, ref, ...)                                         \
   static_assert((infer != &InferInvalid && infer != &InferBatchKey) ==                    \
-                (ReferencePath::ref != ReferencePath::kNone));
+                (ReferencePath::ref != ReferencePath::kNone ||                            \
+                 FusedKind::kind == FusedKind::kPrepareI16 ||                             \
+                 FusedKind::kind == FusedKind::kPreparedI16Product));
 #include "ir/op_traits.inc"
 #undef LLMP_PRIMITIVE
 #undef LLMP_FUSED
@@ -1985,7 +2019,8 @@ std::expected<Inferred, VerifyError> Infer(OpKey key,
   if (!traits) return Fail(GraphError::kParams, c, "an op outside op set v1");
   // Invalid-as-node fused keys keep their parameter error below. Valid keys
   // share static bounds; decompositions refine parameter-dependent arities.
-  if (traits->reference != ReferencePath::kNone) {
+  if (traits->reference != ReferencePath::kNone || key == Fused(FusedKind::kPrepareI16) ||
+      key == Fused(FusedKind::kPreparedI16Product)) {
     LLMP_TRY(Arity(c, traits->required_sources, traits->max_sources));
   }
   const auto& dispatch = key.op == Op::kFused

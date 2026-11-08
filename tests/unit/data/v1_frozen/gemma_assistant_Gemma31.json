@@ -4,19 +4,19 @@
   "accepted.1": "11",
   "drafted.0": "35",
   "drafted.1": "11",
-  "heads.0": "1aa0d8c7fdd73eff975c57cbec7886b8e7dc6ce641aa3b5cc49c44f5836f16e2",
-  "heads.1": "3b6b200131d83a8ce785005336c84c335b7f07f108c3e789a77868139b2eca6d",
+  "heads.0": "5f2c1aa405a2b2d5a90c9cd49c585de183d8bc82c466f446028cca4a6e9b3a9d",
+  "heads.1": "ab34377036b773d268e136c3619ab79135cf31f50c1acc68f8864ed9e4c712b5",
   "history.0": "aa57c583dd6542a250a137547b49970c2294271ca8310ea21fc0f082488755c1",
   "history.1": "830866e8bab9db1c4fbc1a0aac58e9383540c1af1e0e8b8c7bfa35d93c8bb58e",
-  "restored.0": "eb23c03a765f3935fa13ef51cbbf4efce66ff5038bf06e036e5395ff252d692b:252002304:121:191",
-  "rows.0": "48:28f75173f799b961d2ea5d6ae2daa3753ef9d1666757155922e3d87482c1e9e0",
-  "rows.1": "16:5a21ce277808e7eb2dc1b688c7b3c547e8780eff8b84243e6016ed014cbde50f",
-  "state.0": "eb23c03a765f3935fa13ef51cbbf4efce66ff5038bf06e036e5395ff252d692b:252002304:121:191",
-  "state.1": "3951f7cbfd3d7b087624187bb236ab20afd31be4c0e407be069ecc00fdd79483:252002304:121:207",
+  "restored.0": "9d96f44e683a9c334b451d5010c8e2cf43a85b88e1b2b4d0805148b9e09f0bd7:252002304:121:191",
+  "rows.0": "48:887a05be4cf45db894d60b8bdb277e09e83ae763555f26ee3639f3a8fed14533",
+  "rows.1": "16:6db012d9030f35bdb49e68265199337225d4dd0d72f1f77e2c0b36412c228cf0",
+  "state.0": "9d96f44e683a9c334b451d5010c8e2cf43a85b88e1b2b4d0805148b9e09f0bd7:252002304:121:191",
+  "state.1": "2d0cda51741930ba6ff62c20f09762f82dbf407211dc82f49bba0ceb533ef587:252002304:121:207",
   "steps.0": "12",
   "tokens.0": "818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529",
   "tokens.1": "7001,563,818,5279,529,7001,563,818,5279,529,7001,563,818,5279,529,7001"
  },
  "family": "gemma_assistant_Gemma31",
- "provenance": "Recorded 2026-10-18 on spark-c4e2 (GB10), integrated R8+R7 source manifest 1b0cab3369b4b8c195ccb4b581f4338be752b484f8b7a19431577204e1a18e03. Only initial prefill head and first 48 generation-logit rows change under the selected reductions; complete token/history/draft/accept/step counts, continuation head/rows and all state/spill/restore values remain exact. The existing assistant served-quality control reproduces all 1070 plain target scores; the 31B fixed replies also match, while 26B replies are recorded separately under the existing rule. Original failed assertions and bounded review are retained externally; no numerical grant or assertion is relaxed."
+ "provenance": "spark 2026-11-07, D3a (m35/d3a over 0bcb0c7a, builder 3): GGML v0.9.0 cd959bae with the float4 rms_norm order (623c16393; patch 0018 dropped, src/kernels/ggml/rms_norm_order.cuh), 8fc037672 Q8_1 sums, 2744e48d1 MMVQ VDR 2, 74bca3950 log1pf softplus; gates passed on the same tree (job d3a-b3-gemma1): VerifyEquivalenceGpu (Gemma 4 31B below the window 0.039985 against llama.cpp v0.9.0 0.039976), Gemma4ServingGpu.CompleteLikelihoodRows (31B), ComponentsGemma4ModelsGpu.Gemma31, and every other Gemma 2 and Gemma 31B models test; docs/experiments/m35-d3a-ggml-v090"
 }

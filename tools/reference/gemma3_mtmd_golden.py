@@ -19,6 +19,7 @@ llama.cpp's own spread across its settings.
                            --prompt FILE --out-dir DIR --image IMAGE@DIGEST --source-pin PIN
                            --binary-sha256 HEX --command TEXT
     gemma3_mtmd_golden.py variance --run NAME=DIR... --reference NAME --near-tie X --out FILE
+    gemma3_mtmd_golden.py bounds --variance FILE --template FILE --prereg FILE --out FILE
 
 ``image`` writes the committed input, a 448x336 RGB PNG drawn by a fixed rule
 (no randomness): a white background, a red circle on the left, a blue square
@@ -212,6 +213,45 @@ def run_variance(args) -> int:
     return 0
 
 
+def run_bounds(args) -> int:
+    """Apply the pre-registered I3 2x worst reference-spread rule verbatim."""
+    variance_path = Path(args.variance)
+    variance = json.loads(variance_path.read_text())
+    template = json.loads(Path(args.template).read_text())
+    pairs = list(variance["pairs"].values())
+    expected = {f"{name}_vs_on512" for name in
+                ("off512", "on16", "off16", "on7", "off7", "on512b")}
+    if set(variance["pairs"]) != expected or variance["near_tie"] != 0.05:
+        raise SystemExit("expected the six pre-registered comparisons at near_tie 0.05")
+    metrics = {
+        "mean_abs_nll_diff": ("abs_nll_diff", "mean"),
+        "p99_abs_nll_diff": ("abs_nll_diff", "p99"),
+        "mean_topk_diff": ("topk_max_abs_logprob_diff", "mean"),
+        "p99_topk_diff": ("topk_max_abs_logprob_diff", "p99"),
+    }
+    limits = {name: 2 * max(pair[group][stat] for pair in pairs)
+              for name, (group, stat) in metrics.items()}
+    limits["max_hard_mismatches"] = 2 * max(pair["hard_mismatches"] for pair in pairs)
+    template["format"] = "llmp-i3-injection-bounds/d3a-1"
+    template["written"] = "D3a v0.9.0 reference; mechanically derived under prereg-d3a-mtmd.json"
+    template["provenance"] = {
+        "reference": "llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8",
+        "variance_sha256": golden.sha256_file(variance_path),
+        "prereg_sha256": golden.sha256_file(Path(args.prereg)),
+        "formula": "each bound = exactly 2 times the worst statistic across all six reference pairs",
+        "generator": "tools/reference/gemma3_mtmd_golden.py bounds",
+    }
+    for key in ("solo", "batched"):
+        template[key].update(limits)
+        template[key]["why"] = template["provenance"]["formula"]
+    template["controls"]["no_injection_must_exceed"] = "the solo mean_abs_nll_diff bound"
+    template["controls"]["causal_image_must_exceed_mean_abs_nll_diff"] = limits["mean_abs_nll_diff"]
+    template["controls"]["causal_image_why"] = "unchanged I3-v2 rule: must exceed the solo mean bound"
+    Path(args.out).write_text(json.dumps(template, indent=1) + "\n")
+    print(json.dumps(limits, sort_keys=True))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -226,8 +266,11 @@ def main() -> int:
     p.add_argument("--reference", required=True)
     p.add_argument("--near-tie", type=float, required=True)
     p.add_argument("--out", required=True)
+    p = sub.add_parser("bounds")
+    for name in ("variance", "template", "prereg", "out"):
+        p.add_argument(f"--{name}", required=True)
     args = parser.parse_args()
-    return {"image": run_image, "pack": run_pack, "variance": run_variance}[args.mode](args)
+    return {"image": run_image, "pack": run_pack, "variance": run_variance, "bounds": run_bounds}[args.mode](args)
 
 
 if __name__ == "__main__":

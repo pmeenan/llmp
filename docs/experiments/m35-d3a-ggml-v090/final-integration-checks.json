@@ -1,0 +1,336 @@
+{
+  "status": "canonical key gates qualified; final all-family, speed and frozen validation pending",
+  "scope": "Provisional integrated candidate; no model performance claim or completed milestone claim",
+  "source": {
+    "manifest_sha256": "4f140f8347397f4674cf69510b448c481c49794a5a488aad28bde64d9969014f",
+    "lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+    "runtime_sha256": "5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962",
+    "code_unchanged": true,
+    "q8_sources": {
+      "src/kernels/decode/templates.cuh": "ff22ce8ecc76ff4776dc8c1e1b04f0b67a72346d2e6178f4f9a2cf4008ef1d74",
+      "src/kernels/decode/decode_q8_0.cu": "5c7dff704fced6ffe763aa4ac44d572a757ce2a3e4f88e61df815f734705f1af"
+    }
+  },
+  "spark": {
+    "build_rc": 0,
+    "build_receipt_sha256": "b2d1b4807472e25fce7f1831aa1d121ebcdd07ad7fb0081cf8f7e9d2f55ff1a7",
+    "focused": {
+      "targets": 9,
+      "tests_passed": 268,
+      "skips": 0,
+      "counts": {
+        "decode_selected_rows_test": 18,
+        "component_admission_test": 97,
+        "ggml_measured_ranks_test": 2,
+        "plan_record_test": 3,
+        "decode_gpu_test": 28,
+        "kv_quant_gpu_test": 10,
+        "ggml_kernels_test": 8,
+        "ggml_ext_ops_test": 100,
+        "qwen38_quant_head_test": 2
+      }
+    },
+    "lasting_PDL_stress": {
+      "tests_passed": 5,
+      "skips": 0,
+      "rc": 0
+    },
+    "machine_code": {
+      "audit_rc": 0,
+      "prewait_tensor_accesses": 0,
+      "Q8_cols": [
+        1,
+        2,
+        4,
+        8,
+        16
+      ],
+      "wait_trigger_each": [
+        1,
+        1
+      ],
+      "registers": [
+        40,
+        48,
+        54,
+        64,
+        64
+      ],
+      "stack_bytes": [
+        0,
+        0,
+        0,
+        0,
+        8
+      ],
+      "normalized_opcode_operand_equality_to_accepted_packed_scratch": true,
+      "object_sha256": "f217c85af061fc5a3fce7c2c9d6ff62f20f5fc0be435384e485664d549209e69",
+      "sass_sha256": "ad11655cd52166f22fea210a0406845aa60e9f98bc793e976e66dae358b9036c",
+      "warning_count": 27,
+      "warnings_resolution": "Root independently inspected current launch sites; ordinary non-PDL predecessor ordering; see pdl-warning-review receipt. Not counted as numerical successes.",
+      "ordinary_functions_without_PDL_not_judged": 5394
+    },
+    "canonical_key_quality": {
+      "gemma26-canonical": {
+        "rc": 0,
+        "ELF_sha256": "9c27d4ae29b27b0197616c24692790230aba356004a54d786bbaeb44949abb9d",
+        "log_sha256": "4e44457e4827cb47e0d8eb34b2c0ecdacc86be66fbc322a47f7ad1016449c059",
+        "command": [
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/components_gemma4_models_gpu_test",
+          "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel"
+        ],
+        "bounds": "unchanged"
+      },
+      "e4bk8-canonical": {
+        "rc": 0,
+        "ELF_sha256": "76d5aeba05bb1040d2a7c88ae99780afd26a7f0ea0f518a29d0c5a9dd2f35259",
+        "log_sha256": "f26ba21c5a5eb8eb200988b380dacf970ccb8352e381d84f0201995348402331",
+        "command": [
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/verify_equivalence_gpu_test",
+          "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk8"
+        ],
+        "bounds": "unchanged"
+      }
+    },
+    "actual_plan_proof": {
+      "logging_models_passed": 3,
+      "scratch_narrow_count_equality": {
+        "Gemma26_plans": 2,
+        "E4Bk8_plans": 16,
+        "selection_and_pattern_counts_equal": true
+      },
+      "Gemma26": {
+        "F32_vector_counts": [
+          204,
+          146
+        ],
+        "routed_mmvq_counts": [
+          59,
+          59
+        ],
+        "routed_vecq_experts_counts": [
+          1,
+          1
+        ]
+      },
+      "E4Bk8": {
+        "verify_plans": 8,
+        "decode_plans": 8,
+        "verify_F32_each": 259,
+        "decode_F32_each": 175,
+        "ordinary_GLU_each": 42
+      },
+      "Gemma31": {
+        "F32_vector": 0,
+        "qualification_limit": "No Q4_K/Q5_K/Q6_K F32 decoder; no claim that Gemma31 tested an F32 path.",
+        "vecq_GLU": 60,
+        "vecq_dense_products": 221
+      }
+    },
+    "E4B_existing_truth": {
+      "short_comparisons": 5,
+      "depth_comparisons": 5,
+      "all_pass": true,
+      "seconds": 35.58580303192139,
+      "inputs_unchanged": true,
+      "runtime_sha256": "5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962",
+      "bounds": "unchanged existing gates"
+    },
+    "E4B_other_formats_existing_truth": {
+      "artifact_by_format": {
+        "BF16": "f55c162d2d7b8743dfe0635664b84dd37e61aec2a572eb2c34737e5be5333efe",
+        "Q4_K_M": "9ec0a562dfd470c007974cf158b3ac5251707439fe2926b6eccacb931f1fa166",
+        "QAT_Q4_K_XL": "248bf443e169a4742ca6bc5f9be6fd5c9a1a2941db3e23b8e818f760ff86f5e5",
+        "GOOGLE_Q4_0": "683d6200dd83b2e4d1c35f5e74d3791d235c027ac72a4ed6a6abaac83e785201"
+      },
+      "artifact_identity_source": "Actual F16_ARTIFACT environment assignments in retained e4b-formats.py; existing current approved import receipt",
+      "runtime": {
+        "path": "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/runtime/llmp-runtime",
+        "sha256": "5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962"
+      },
+      "inputs_unchanged": true,
+      "seconds": 23.55738115310669,
+      "bounds": "unchanged respective existing short gates; Q4_K_M is HF quality-only, BF16 checks llama.cpp/HF BF16/HF F32, QAT/google each own llama.cpp reference",
+      "comparisons": [
+        {
+          "format": "BF16",
+          "reference": "/home/pmeenan/.local/share/llmp/m35-f16/qg-BF16/reference-short.jsonl",
+          "bounds": "bounds-short.json",
+          "rc": 0,
+          "comparison_summary": "reference-short pass 1023 -0.1149 0.04447 1 19",
+          "log_sha256": "b247364daff03cd55bc8ac05fb96e89502cd110c1fa017ea4d9b4e798bb907ca"
+        },
+        {
+          "format": "BF16",
+          "reference": "/home/pmeenan/.local/share/llmp/m35-f16/qg-hf/reference-short-bf16.jsonl",
+          "bounds": "bounds-short-hf.json",
+          "rc": 0,
+          "comparison_summary": "reference-short-bf16 pass 1023 -0.4139 0.09076 4 19",
+          "log_sha256": "632a11baf0f022f843202db534825ed29509deaaa799edc51bd320c4401b2ff7"
+        },
+        {
+          "format": "BF16",
+          "reference": "/home/pmeenan/.local/share/llmp/m35-f16/qg-hf/reference-short-f32.jsonl",
+          "bounds": "bounds-short-hf.json",
+          "rc": 0,
+          "comparison_summary": "reference-short-f32 pass 1023 -0.1003 0.03129 0 19",
+          "log_sha256": "3c75294052b57e9a5a31d3cfda810b30151ff193093e4bede0f65c41bc022ef1"
+        },
+        {
+          "format": "Q4_K_M",
+          "reference": "/home/pmeenan/.local/share/llmp/m35-f16/qg-hf/reference-short-bf16.jsonl",
+          "bounds": "bounds-short-q4km-quality.json",
+          "rc": 0,
+          "comparison_summary": "reference-short-bf16 pass 1023 9.9484 0.76615 146 22",
+          "log_sha256": "300f1dc5cd5d6af44620df31ab6675eb7a8fb48708d805aff8468218d1195f60"
+        },
+        {
+          "format": "QAT_Q4_K_XL",
+          "reference": "/home/pmeenan/.local/share/llmp/m35-f16/qg-QAT_Q4_K_XL/reference-short.jsonl",
+          "bounds": "bounds-short.json",
+          "rc": 0,
+          "comparison_summary": "reference-short pass 1023 -0.6372 0.12818 7 27",
+          "log_sha256": "d8d4b5dd073b7fd0765680271ab98b6024e3ac044e068cd597888afb683a86b4"
+        },
+        {
+          "format": "GOOGLE_Q4_0",
+          "reference": "/home/pmeenan/.local/share/llmp/m35-f16/qg-GOOGLE_Q4_0/reference-short.jsonl",
+          "bounds": "bounds-short.json",
+          "rc": 0,
+          "comparison_summary": "reference-short pass 1023 -0.3336 0.07923 1 19",
+          "log_sha256": "5aa31edf2af95348d923ba529f337327406ffc89f0b9fac7f8b77a6bcc07e982"
+        }
+      ]
+    }
+  },
+  "native": {
+    "host": "RTX3080Ti sm86, NVIDIA595.99.02",
+    "build_seconds": 56.66,
+    "ranks_passed": 2,
+    "admission_passed": 97,
+    "full_decode_passed": 28,
+    "full_selected_rows_passed": 21,
+    "additional_rank_consumers_passed": 3,
+    "format": "10touched C++ files pinned LLVM22 dry-run/Werror PASS",
+    "source_hashes_unchanged": true,
+    "PDL_stress": "explicit sm90+ skip; ordinary sm86 decoder fallback checks passed",
+    "SASS": "tooling unavailable on workstation; final shared-refactor Spark audit used",
+    "provenance_path": "/tmp/llmp-d3a-fa/native-final/receipt.json",
+    "provenance_sha256": "e22371fb9fd9f9b4aca509c72c97de62400900206fe223a0cc9491b4cee91d05"
+  },
+  "retained_failures": {
+    "native_runner": "tests.log omitted LLMP_TEST_DATA; tests2.log misstated path; both aborted fixture setup before real checks. tests3.log reran with actual configured environment and passed. No source fix.",
+    "spark_prepare": "Job450 configure stopped before compilation due to unprepared source receipts. Explicit mise run prepare then job451 successful. Log spark:~/.local/share/llmp/jobs/d3a-final-integrated-build/log. Validation setup history, not a test failure.",
+    "classification": "Runner fixture-environment aborts and prepare prerequisite are setup history/limitations, not assertion failures in validated final tests."
+  },
+  "receipt_sources": {
+    "build-result.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/build-result.json",
+      "sha256": "06bb2c9d6248e465314cfa546da5cee69db161ad36629e52db2320f8dc67e99f"
+    },
+    "focused-result.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/focused-result.json",
+      "sha256": "e578727d80059651d02018f7dac94433c10c9fea45b1e445defddd4cbf5862cb"
+    },
+    "pdl-stress-result.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/pdl-stress-result.json",
+      "sha256": "f129a64d61e0f26d05493833c5ed74a378a2b05615d4a8fb26e9c7e4b0237e2a"
+    },
+    "sass-result.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/sass-result.json",
+      "sha256": "cab91bec195815fda9483357bc803db961cf05d99b729c6d46ad6f05851f422d"
+    },
+    "q8-machine-code-proof.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/q8-machine-code-proof.json",
+      "sha256": "493c43d3f1b5abbe7212719c7f44f3b1d1be3fcd4f3ddef50a5c0a3d3e69d82e"
+    },
+    "pdl-warning-review.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/pdl-warning-review.json",
+      "sha256": "78f55d4e3b1d35ff95aefb84c326e62d74b13a370f0e144496132830c05b7cbd"
+    },
+    "key-quality-result.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/key-quality-result.json",
+      "sha256": "6d91d3a0b72f19b55ee994a8e122c8442a3e0866a20122c9ed29931527bb229f"
+    },
+    "plan-models-result.json": {
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/plan-models-result.json",
+      "sha256": "724e201b8e2fe96b4aeebd6f920bb26ebb2ea3acde8654ce57ba16b8ab5f0cfc"
+    },
+    "e4b-truth-result.json": {
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/e4b-truth-result.json",
+      "sha256": "de9c0f944a0f4505a8f49679e79fdd6cde7a4397f0dd0cb810496e0a17175be3"
+    },
+    "actual-plan-comparison.json": {
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/actual-plan-comparison.json",
+      "sha256": "0407d1bab4bc74e2c203de6b51de5f56c9e991c4edde5467659cd381b664dedd"
+    },
+    "actual-plan-proof.json": {
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/actual-plan-proof.json",
+      "sha256": "493620d2632cca2f718156f2ad4c5d4a4406765d155c33687d3ef6559b4f0e0a"
+    },
+    "e4b-formats-result.json": {
+      "host": "spark",
+      "path": "/home/pmeenan/scratch/m35-d3a/final-integration/e4b-formats-result.json",
+      "sha256": "4158db684f3e37af79eb713f2427d4f9e7f60a1170ee8ecf652515674f97f2b4"
+    }
+  },
+  "pending": [
+    "all-family affected model validation",
+    "matched final model speed qualification",
+    "frozen final-source validation"
+  ],
+  "limits": [
+    "Focused synthetic/FP64 checks do not independently qualify model families.",
+    "Only named canonical Gemma26 and E4B k8 quality gates qualified here.",
+    "No performance inference from test timings or static load counts."
+  ],
+  "jobs": {
+    "450": {
+      "name": "d3a-final-integrated-build",
+      "result": "prepare prerequisite missing; configure stopped before compile, not a test failure",
+      "log": "spark:~/.local/share/llmp/jobs/d3a-final-integrated-build/log"
+    },
+    "451": "d3a-final-integrated-build2 PASS after explicit prepare",
+    "452": "focused PASS268",
+    "453": "SASS PASS",
+    "454": "lasting PDL PASS5",
+    "455": "logging host build PASS",
+    "456": "canonical key quality PASS2",
+    "457": "logging actual plans PASS3",
+    "458": "existing E4B short/depth reference truth PASS10 comparisons",
+    "459": "existing E4B BF16/Q4_K_M/QAT_Q4_K_XL/GOOGLE_Q4_0 standalone short gates PASS6 comparisons"
+  },
+  "spark_b": {
+    "focused_build": {
+      "job": "d3a-integration-final-focused-build",
+      "ticket": 307,
+      "compile_link": "PASS,48 actions",
+      "job_rc": 1,
+      "post_build_comparison": "Whole GGML kernels archive changed with host capabilities/step_program/module_digest objects; no GGML CUDA object rebuilt. Other 3 GGML archives byte-identical. This rc1 is not a compile/test failure.",
+      "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c"
+    },
+    "sass_equivalence": {
+      "job": "d3a-gemma31-final-sass-equivalence",
+      "ticket": 308,
+      "job_rc": 0,
+      "common_functions": 9202,
+      "identical_common_functions": 9202,
+      "different_common_functions": 0,
+      "attention_common_functions": 424,
+      "attention_different_functions": 0,
+      "only_timed_names": 100,
+      "only_final_names": 105,
+      "name_change_scope": "All added/removed names are generic decode::VectorKernel; Gemma31 selects none of this decoder.",
+      "raw_receipt": "spark-b:~/scratch/m35-d3a/integration-final/sass-equivalence.json",
+      "receipt_sha256": "bbe3df7b126a0967ec727314dbfff5d903772b1290d7f6c53521ab370e49c895"
+    },
+    "gemma31_transfer": "Completed source/admitted-plan/GPU-body equivalence for ca09, 953 production files same as 5822; timed ELF 8d remains distinct. Original flagged 7 and clean 7 records retained."
+  }
+}

@@ -7,10 +7,19 @@
 // standing models directory's references/qwen-q4-head/operand-fixture-v2
 // (LLMP_TEST_MODELS, else $HOME/.local/share/llmp, as v1_frozen.h's
 // StandingModelsDir), or LLMP_Q4_HEAD_FIXTURE; a models run without it fails.
-// v2 is v1 (docs/experiments/qwen38-quantized-draft-head/) with its two
+// v2 was v1 (docs/experiments/qwen38-quantized-draft-head/) with its two
 // expected head files re-recorded from these kernels after GB10's upstream
 // scalar VecQ schedule for Q4_1 (4533033c) moved them by at most 1.9e-6 with
-// every argmax unchanged (docs/experiments/m35-f12-frozen/README.md).
+// every argmax unchanged (docs/experiments/m35-f12-frozen/README.md). v3 is
+// v2 with the two re-recorded again (D3a, GGML v0.9.0: upstream 8fc037672's
+// Q8_1 quantizer stores d * sum(q), not sum(x), as the block sum Q4_1's
+// product reads; docs/experiments/m35-d3a-ggml-v090/README.md), by this
+// test's record mode: LLMP_Q4_HEAD_RECORD=DIR (with LLMP_Q4_HEAD_FIXTURE the
+// v2 directory) authenticates the six input operands, writes the two head
+// files from the one-column kernels to DIR and prints their SHA-256s.
+// Whatever the recorded files hold, each joined column is checked against
+// its own one-column run bit for bit first: that is the row invariance the
+// fast verify relies on (D-092).
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -20,6 +29,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -53,10 +63,10 @@ struct Operand {
 constexpr std::array<Operand, 8> kFixture{{
     {"changed.drafts.i32", "22a5e793639fadd15bfa5b576b650da43b86e7f156dc6768c6cc9aa94e0bfc85"},
     {"changed.inputs.f32", "2d23849502549394d398b19150da6113ac600d2a2d0cdc22c06c80a0011df3b0"},
-    {"changed.logits.f32", "24a456336cd65c3a19176fd8f43ba57f195a6b8f9356c86836bb969f37a920b3"},
+    {"changed.logits.f32", "de17bce2bb212b4713f08420f819d4bb92fc9ec9846bd68dd08cdf4ce599703a"},
     {"first.drafts.i32", "cf5ee42bff610642f1c599365bde44911bade35b6830e845611d01024aa07977"},
     {"first.inputs.f32", "62c81e30104247cdffc8033b13bb0402e29fffb02a471ec46d412ebe10b9079a"},
-    {"first.logits.f32", "e54fa85d073357114c871ac01d717267c3962aad5803e548f2f31ef38c2e4531"},
+    {"first.logits.f32", "826928ff46e7370fb8ebaccde2802f41bc6707e3a6573a995103a05b1006bc13"},
     {"head.ids.i32", "cfbfa2466c5c2b0246cdf62ca0ca2b6e7b94f72091fe650f62004909b1ac14b3"},
     {"head.q4_1", "18a5c8af022b5edd7ef0e13d624aa5c386349a6ea4245e4f313ffdc82990b51b"},
 }};
@@ -70,7 +80,20 @@ std::filesystem::path FixtureDir() {
                                      : home != nullptr
                                          ? std::filesystem::path(home) / ".local/share/llmp"
                                          : std::filesystem::path();
-  return base / "references/qwen-q4-head/operand-fixture-v2";
+  return base / "references/qwen-q4-head/operand-fixture-v3";
+}
+
+// Record mode's output directory, or empty.
+std::filesystem::path RecordDir() {
+  const char* path = std::getenv("LLMP_Q4_HEAD_RECORD");  // NOLINT(concurrency-mt-unsafe)
+  return path != nullptr && path[0] != '\0' ? std::filesystem::path(path) : std::filesystem::path();
+}
+bool Recorded(std::string_view name) { return name.ends_with(".logits.f32"); }
+
+std::string Sha256Of(std::span<const std::byte> bytes) {
+  llmp::base::Sha256 hash;
+  hash.Update(bytes);
+  return llmp::base::ToHex(hash.Finish());
 }
 
 class Qwen38QuantHeadTest : public ::testing::Test {
@@ -89,6 +112,8 @@ class Qwen38QuantHeadTest : public ::testing::Test {
     ASSERT_TRUE(std::filesystem::is_directory(fixture))
         << "no selected-head operand fixture at " << fixture << " (LLMP_Q4_HEAD_FIXTURE)";
     for (const Operand& operand : kFixture) {
+      // Record mode re-records the head files: only the inputs are pinned.
+      if (!RecordDir().empty() && Recorded(operand.name)) continue;
       std::ifstream file(fixture / operand.name, std::ios::binary);
       ASSERT_TRUE(file) << "no operand " << operand.name << " in " << fixture;
       llmp::base::Sha256 hash;
@@ -204,6 +229,9 @@ class Qwen38QuantHeadTest : public ::testing::Test {
     return values;
   }
   void CheckPrefixes(std::span<const std::int64_t> prefixes);
+  // Record mode: the full head of every column of `inputs`, each from its own
+  // one-column product, column-major as the fixture stores it.
+  std::vector<float> RecordHeads(ggml_tensor* w, std::span<const float> inputs);
   void Same(std::span<const float> got, std::span<const float> want) {
     ASSERT_EQ(got.size(), want.size());
     ASSERT_FALSE(got.empty());
@@ -211,6 +239,25 @@ class Qwen38QuantHeadTest : public ::testing::Test {
     EXPECT_EQ(std::memcmp(got.data(), want.data(), got.size_bytes()), 0);
   }
 };
+
+std::vector<float> Qwen38QuantHeadTest::RecordHeads(ggml_tensor* w, std::span<const float> inputs) {
+  std::vector<float> heads;
+  auto* c = arena->context();
+  for (std::int64_t column = 0; column < kColumns; ++column) {
+    auto* x = Place(ggml_new_tensor_2d(c, GGML_TYPE_F32, kWidth, 1));
+    EXPECT_EQ(cudaMemcpy(x->data, inputs.data() + column * kWidth, kWidth * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    auto* q8 = Place(kg::QuantizeQ8(c, x));
+    auto* head = Place(kg::VecQ(c, w, q8, nullptr, 1, false));
+    EXPECT_TRUE(kg::CheckVecQ(head));
+    EXPECT_TRUE(kg::RunQuantizeQ8(*launch, q8));
+    EXPECT_TRUE(kg::RunVecQ(*launch, head));
+    const auto values = Download(head);
+    heads.insert(heads.end(), values.begin(), values.end());
+  }
+  return heads;
+}
 
 void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) {
   const auto weights = Read<std::byte>("head.q4_1", 75475200);
@@ -221,12 +268,38 @@ void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) 
   const auto changed_drafts = Read<std::int32_t>("changed.drafts.i32", kColumns);
   ASSERT_EQ(first_drafts.size(), kColumns);
   ASSERT_EQ(changed_drafts.size(), kColumns);
-  const auto first_heads = Read<float>("first.logits.f32", kRows * kColumns);
-  const auto changed_heads = Read<float>("changed.logits.f32", kRows * kColumns);
   ASSERT_EQ(weights.size(), 75475200U);
-  ASSERT_EQ(ids.size(), kRows);
   ASSERT_EQ(first.size(), kWidth * kColumns);
   ASSERT_EQ(changed.size(), first.size());
+  auto* c = arena->context();
+  auto* parent = Place(ggml_new_tensor_2d(c, GGML_TYPE_Q4_1, kWidth, kRows));
+  ASSERT_EQ(parent->nb[1], 1600U);
+  ASSERT_EQ(cudaMemcpy(parent->data, weights.data(), weights.size(), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  if (const auto record = RecordDir(); !record.empty()) {
+    std::filesystem::create_directories(record);
+    for (const auto& [name, inputs] :
+         {std::pair{"first.logits.f32", &first}, std::pair{"changed.logits.f32", &changed}}) {
+      const auto heads = RecordHeads(parent, *inputs);
+      ASSERT_EQ(heads.size(), static_cast<std::size_t>(kRows * kColumns));
+      const auto bytes = std::as_bytes(std::span(heads));
+      std::ofstream out(record / name, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(out.good()) << "writing " << (record / name);
+      out.close();
+      std::printf("recorded %s %s\n", name, Sha256Of(bytes).c_str());
+    }
+    for (const Operand& operand : kFixture) {
+      if (Recorded(operand.name)) continue;
+      std::filesystem::copy_file(fixture / operand.name, record / operand.name,
+                                 std::filesystem::copy_options::overwrite_existing);
+    }
+    fixture = record;  // the rest of the test checks the new files
+  }
+  const auto first_heads = Read<float>("first.logits.f32", kRows * kColumns);
+  const auto changed_heads = Read<float>("changed.logits.f32", kRows * kColumns);
+  ASSERT_EQ(ids.size(), kRows);
   ASSERT_EQ(first_heads.size(), kRows * kColumns);
   ASSERT_EQ(changed_heads.size(), first_heads.size());
   ASSERT_NE(first, changed);
@@ -244,11 +317,6 @@ void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) 
     ASSERT_LT(ids[i], 248320);
     if (i) ASSERT_LT(ids[i - 1], ids[i]);
   }
-  auto* c = arena->context();
-  auto* parent = Place(ggml_new_tensor_2d(c, GGML_TYPE_Q4_1, kWidth, kRows));
-  ASSERT_EQ(parent->nb[1], 1600U);
-  ASSERT_EQ(cudaMemcpy(parent->data, weights.data(), weights.size(), cudaMemcpyHostToDevice),
-            cudaSuccess);
   for (const auto rows : prefixes) {
     ASSERT_GE(rows, 1);
     ASSERT_LE(rows, kRows);
@@ -296,13 +364,20 @@ void Qwen38QuantHeadTest::CheckPrefixes(std::span<const std::int64_t> prefixes) 
         }
         const std::span<const float> want(prefix_heads);
         const auto got = Download(joint);
-        Same(got, want);
         OutputGuards(joint);
         for (std::size_t column = 0; column < scalar.size(); ++column) {
           EXPECT_TRUE(kg::RunQuantizeQ8(*launch, scalar_q8[column]));
           EXPECT_TRUE(kg::RunVecQ(*launch, scalar[column]));
           const auto alone = Download(scalar[column]);
           OutputGuards(scalar[column]);
+          // The invariant: the joined column is its one-column product.
+          if (got.size() == want.size()) {
+            SCOPED_TRACE("joined against one-column");
+            Same(std::span<const float>(got).subspan(column * static_cast<std::size_t>(rows),
+                                                     static_cast<std::size_t>(rows)),
+                 alone);
+          }
+          SCOPED_TRACE("one-column against the recorded heads");
           Same(alone, want.subspan(column * static_cast<std::size_t>(rows),
                                    static_cast<std::size_t>(rows)));
           if (alone.size() != static_cast<std::size_t>(rows) || got.size() != want.size()) continue;

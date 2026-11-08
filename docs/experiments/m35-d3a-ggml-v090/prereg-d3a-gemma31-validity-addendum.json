@@ -1,0 +1,83 @@
+{
+  "format": "llmp-d3a-gemma31-validity-addendum/1",
+  "recorded_utc": "2026-11-08T03:57:56+00:00",
+  "decision_before_performance_statistical_look": true,
+  "root_instruction": "Finish original seven blocks and report the scheduled aggregate flagged, not a clean qualification. Block4 is compromised by prohibited timing-host bulk I/O. Preserve every raw sample and original aggregate. Prepare one fresh ABBA block8 to obtain seven unaffected blocks1/2/3/5/6/7/8. Exclude entire block4 for this objective validity reason, never selected by performance. Root reviews extension recipe before launch. No bounds/stopping threshold change.",
+  "objective_event": {
+    "schema": "llmp-speed-ancillary-event/1",
+    "status": "Disclosed protocol deviation; no samples altered or excluded; root decides qualification",
+    "host": "spark-b",
+    "source": "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/src/cli/llmp",
+    "destination": "spark:/home/pmeenan/scratch/m35-d3a/final-e4b-import/current-importer/llmp",
+    "bytes": 86503488,
+    "sha256": "8918763ece06fb4f4777ec1082c0fa97d5e3536bafcf4f03a0924479d7242fe2",
+    "inspection": {
+      "command": "ls -l, sha256sum, ldd of source executable",
+      "tool_call_utc": "2026-11-08T03:53:07.910Z",
+      "completed_utc": "2026-11-08T03:53:08.393Z",
+      "process_duration_s": 0.293780332
+    },
+    "transfer": {
+      "method": "SSH cat from spark-b via workstation pipe to SSH cat on spark; individual executable only",
+      "tool_call_utc": "2026-11-08T03:53:19.934Z",
+      "completed_utc": "2026-11-08T03:53:21.420Z",
+      "process_duration_s": 1.28700295
+    },
+    "overlapping_record": {
+      "file": "gemma31-b04-p3-old.json",
+      "block": 4,
+      "position_zero_based": 3,
+      "label": "old",
+      "started_unix": 1794109878.8768296,
+      "elapsed_s": 171.12565870105755,
+      "start_utc": "2026-11-08T03:51:18.876830+00:00",
+      "end_utc": "2026-11-08T03:54:10.002488+00:00"
+    },
+    "cause": "Agent incorrectly treated single executable copy as light staging despite timing-host bulk-I/O prohibition. Copy unnecessary: stored optional default was later proved equivalent.",
+    "cleanup": "Unused destination executable deleted at03:56:01UTC before root instruction to preserve arrived; original source executable remains intact. No further source executable read/copy permitted during timing.",
+    "evidence": "Codex session rollout-2026-11-07T20-12-04-01a1b8b6-6a57-7221-ae30-d8b2812ffd84.jsonl exact command execution receipts; no performance-statistical look taken."
+  },
+  "original_aggregate": {
+    "blocks": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "status": "Scheduled seven-block aggregate retained and reported with protocol-deviation flag; not clean qualification"
+  },
+  "clean_aggregate": {
+    "blocks": [
+      1,
+      2,
+      3,
+      5,
+      6,
+      7,
+      8
+    ],
+    "exclude_whole_blocks": [
+      4
+    ],
+    "selection_basis": "Objectively timestamped prohibited executable SHA/read/copy during block4, declared before statistical look",
+    "method": "After block8, create separate view with unmodified JSON records for listed blocks and original priming records. Run same sealed speed_gate verdict; original records and original seven-block verdict retained. No sample renumbering or metric changes."
+  },
+  "extension": {
+    "block": 8,
+    "steps": "plan/block08-01.steps",
+    "steps_sha256": "85a836e131011e3cd1ad251a7136d68c545bbbf6af30cf1415c58730ebeddb93",
+    "measurements": 4,
+    "priming_runs": 1,
+    "same_runtime_identities": true,
+    "same_corpus": true,
+    "same_ABBA_order": true,
+    "expected_s": 855,
+    "estimate_basis": "Five runtime loads/runs around171s each from duration-only receipts",
+    "timeout_s": 1800,
+    "launch_status": "Prepared, awaiting root recipe approval"
+  },
+  "protocol_unchanged": "Existing 1% non-inferiority bounds, corpus, workloads, runtime/dependency snapshots and min7/max12 rule unchanged. Additional statistical extension after clean seven requires root direction; this block replaces an objectively compromised block rather than seeking a favorable metric."
+}

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "base/sha256.h"
+#include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
@@ -51,6 +52,10 @@ struct ActivationGeometry {
 struct SingleGeometry : ActivationGeometry {
   WeightGeometry weight;
   Template tmpl = Template::kVector;
+  TensorRef prepared{};
+  std::array<std::int64_t, 4> p_ne{};
+  std::array<std::uint64_t, 4> p_nb{};
+  std::uint64_t p_bytes = 0;
 };
 struct GluGeometry : ActivationGeometry {
   WeightGeometry gate;
@@ -121,8 +126,11 @@ using ProductGeometry = std::variant<SingleGeometry, GluGeometry>;
 std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node& node,
                                                    std::span<const SelectedOperand> inputs,
                                                    std::span<const SelectedOperand> outputs) {
-  if (node.key != ir::Primitive(ir::Op::kMatMul) || node.nsrc != 2 || node.nout != 1 ||
-      inputs.size() != 2 || outputs.size() != 1)
+  const bool prepared = tmpl == Template::kPreparedI16Product;
+  if (node.key != (prepared ? ir::Fused(ir::FusedKind::kPreparedI16Product)
+                            : ir::Primitive(ir::Op::kMatMul)) ||
+      node.nsrc != (prepared ? 3 : 2) || node.nout != 1 || inputs.size() != (prepared ? 3U : 2U) ||
+      outputs.size() != 1)
     return Reject("selected product requires one two-input MatMul");
   const auto& w = inputs[0];
   const auto& x = inputs[1];
@@ -148,7 +156,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
   g.batches2 = x.desc.ne(2);
   g.batches3 = x.desc.ne(3);
 
-  if (tmpl == Template::kVector) {
+  if (tmpl == Template::kVector || tmpl == Template::kVectorI16 ||
+      tmpl == Template::kPreparedI16Product) {
     if (g.rows < 1 || g.rows > kMaxVectorRows)
       return Reject("vector product requires 1 to 16 rows");
   } else {
@@ -161,6 +170,19 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
       y.desc.shape().ne != ir::ShapeOf({g.outputs, g.rows, g.batches2, g.batches3}).ne ||
       ir::Elements(y.desc.shape()) != g.outputs * (total_x_elems / g.k))
     return Reject("selected product output y must be contiguous F32 matching N and rows");
+
+  const auto arithmetic = node.Params<ir::ProductParams>().arithmetic;
+  if (tmpl == Template::kVectorI16 || prepared) {
+    const auto params = node.Params<ir::ProductParams>();
+    if (arithmetic != ir::ProductArithmetic::kBlock32I16F32 ||
+        params.accumulate != ir::Accumulate::kDefault || params.hint != ir::ProductHint::kNone ||
+        DecoderOf(g.weight.format) != DecoderId::kQ8_0Blocks || g.k == 0 || g.k % 32 ||
+        g.k >= (1ULL << 30) || g.outputs >= (1ULL << 31) || g.batches2 != 1 || g.batches3 != 1 ||
+        g.weight.format.shape.ne[2] != 1 || g.weight.format.shape.ne[3] != 1)
+      return Reject("I16 product requires its explicit arithmetic and ordinary 2D Q8 geometry");
+  } else if (arithmetic != ir::ProductArithmetic::kImplementation) {
+    return Reject("ordinary decode product does not implement explicit I16 arithmetic");
+  }
 
   g.x = x.tensor;
   g.y = y.tensor;
@@ -176,6 +198,21 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     return Reject("selected product activation dimensions or strides differ");
   if (x.desc.ne(2) % g.weight.format.shape.ne[2] || x.desc.ne(3) % g.weight.format.shape.ne[3])
     return Reject("selected product weight batches do not broadcast to input");
+  if (prepared) {
+    const auto& payload = inputs[2];
+    g.p_bytes = (g.k / 32) * g.rows * sizeof(i16::I16Block);
+    if (payload.desc.format.encoding != format::Encoding::kU8 ||
+        payload.desc.format.layout != format::Layout::kDense ||
+        payload.desc.shape().ne != ir::ShapeOf({(g.k / 32) * sizeof(i16::I16Block), g.rows}).ne ||
+        !ir::IsContiguous(payload.desc) || !payload.parts.empty() || !payload.tensor)
+      return Reject("prepared I16 payload requires its exact dense byte schema");
+    g.prepared = payload.tensor;
+    const auto pf = g.prepared.facts();
+    if (pf.type != StorageType::kI8 || !pf.contiguous || !Matches(payload.desc, pf))
+      return Reject("prepared I16 physical payload differs");
+    g.p_ne = pf.ne;
+    g.p_nb = pf.nb;
+  }
   return g;
 }
 
@@ -254,6 +291,23 @@ std::uint64_t MatrixAt(const WeightGeometry& w, std::uint64_t b2, std::uint64_t 
   return b2 / (x2 / w2) + (b3 / (x3 / w3)) * w2;
 }
 
+std::expected<void, Failure> CurrentPrepared(const SingleGeometry& g) {
+  if (g.tmpl != Template::kPreparedI16Product) return {};
+  if (!g.prepared) return Reject("prepared I16 payload is absent");
+  const auto p = g.prepared.facts();
+  if (!p.current || !p.extent || p.type != StorageType::kI8 || !p.contiguous || p.ne != g.p_ne ||
+      p.nb != g.p_nb || p.bytes < g.p_bytes || *p.extent < g.p_bytes || AddressOf(p) == 0 ||
+      AddressOf(p) % alignof(i16::I16Block))
+    return Reject("prepared I16 payload binding changed");
+  std::array<TensorRef, format::PartList::kMax + 3> all{};
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < g.weight.count; ++i) all[count++] = g.weight.parts[i];
+  all[count++] = g.x;
+  all[count++] = g.prepared;
+  all[count++] = g.y;
+  return Disjoint(std::span(all).first(count));
+}
+
 class Runtime final : public SelectedLaunch {
  public:
   Runtime(const SelectedSource* owner, providers::NativeStream stream)
@@ -265,8 +319,8 @@ class Runtime final : public SelectedLaunch {
 
 class BoundCall final : public BoundSelectedCall {
  public:
-  BoundCall(Runtime& runtime, ProductGeometry geometry)
-      : runtime_(runtime), geometry_(std::move(geometry)) {}
+  BoundCall(Runtime& runtime, ProductGeometry geometry, SelectedWorkspace workspace)
+      : runtime_(runtime), geometry_(std::move(geometry)), workspace_(workspace) {}
 
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -279,6 +333,7 @@ class BoundCall final : public BoundSelectedCall {
     void* const y_data = (*activations)[1];
     if (std::holds_alternative<SingleGeometry>(geometry_)) {
       const auto& g = std::get<SingleGeometry>(geometry_);
+      if (auto valid = CurrentPrepared(g); !valid) return valid;
       const auto parts = BindWeightParts(g.weight);
       if (!parts) return std::unexpected(parts.error());
       for (std::uint64_t b3 = 0; b3 < g.batches3; ++b3) {
@@ -298,7 +353,12 @@ class BoundCall final : public BoundSelectedCall {
               .y_stride = g.outputs,
           };
           Status status;
-          if (g.tmpl == Template::kVector) {
+          if (g.tmpl == Template::kVectorI16) {
+            status = i16::Run(p, reinterpret_cast<void*>(workspace_.base), workspace_.bytes,
+                              stream.handle);
+          } else if (g.tmpl == Template::kPreparedI16Product) {
+            status = i16::RunPrepared(p, g.prepared.facts().data, g.p_bytes, stream.handle);
+          } else if (g.tmpl == Template::kVector) {
             status = RunVector(p, stream.handle);
           } else if (g.tmpl == Template::kMatrix) {
             status = RunMatrix(p, MatrixPath::kMma, stream.handle);
@@ -353,20 +413,29 @@ class BoundCall final : public BoundSelectedCall {
  private:
   Runtime& runtime_;
   ProductGeometry geometry_;
+  const SelectedWorkspace workspace_;
 };
 
 class Call final : public SelectedCall {
  public:
   Call(const SelectedSource* owner, ProductGeometry geometry, base::Sha256Digest identity)
       : SelectedCall(owner), geometry_(std::move(geometry)), identity_(identity) {}
-  std::uint64_t scratch_bytes() const override { return 0; }
+  std::uint64_t scratch_bytes() const override {
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && g->tmpl == Template::kVectorI16)
+      return (g->k / 32) * g->rows * sizeof(i16::I16Block);
+    return 0;
+  }
   std::uint64_t host_bytes() const override { return sizeof(Call) + sizeof(BoundCall) + 128; }
   std::uint64_t launches() const override {
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && g->tmpl == Template::kVectorI16)
+      return 2;
     return std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
-      SelectedWorkspace) const override {
+      SelectedWorkspace workspace) const override {
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_)
       return Reject("selected product source or implementation identity changed");
     const auto bound = decode::Bind(implementation);
@@ -378,6 +447,7 @@ class Call final : public SelectedCall {
       const auto& g = std::get<SingleGeometry>(geometry_);
       if (bound->tmpl != g.tmpl || DecoderOf(g.weight.format) != bound->gate)
         return Reject("selected product implementation template mismatch");
+      if (auto valid = CurrentPrepared(g); !valid) return std::unexpected(valid.error());
       auto parts = BindWeightParts(g.weight);
       if (!parts) return std::unexpected(parts.error());
       std::array<TensorRef, 6> all{};
@@ -389,6 +459,17 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
+      if (g.tmpl == Template::kVectorI16) {
+        const auto bytes = scratch_bytes();
+        if (workspace.base == 0 || workspace.base % alignof(i16::I16Block) ||
+            workspace.bytes < bytes || bytes > UINT64_MAX - workspace.base)
+          return Reject("I16 product workspace is absent, misaligned, short or overflows");
+        for (const auto tensor : std::span(all).first(all_count)) {
+          const auto f = tensor.facts();
+          if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
+            return Reject("I16 product workspace overlaps operands");
+        }
+      }
     } else {
       const auto& g = std::get<GluGeometry>(geometry_);
       if (bound->tmpl != Template::kVectorGlu || DecoderOf(g.gate.format) != bound->gate ||
@@ -409,7 +490,7 @@ class Call final : public SelectedCall {
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
     }
-    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_);
+    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, workspace);
   }
 
  private:
@@ -424,7 +505,8 @@ class Source final : public SelectedSource {
     base::Sha256 hash;
     hash.Update("llmp-native-split-products-v1");
     hash.Update(
-        "checked-weights;all-decoders;batched-broadcast;vector-vector_glu-matrix-matrix_fma");
+        "checked-weights;all-decoders;batched-broadcast;vector-vector_glu-matrix-matrix_fma;sealed-"
+        "i16-workspace72-align8-two-launches");
     for (const auto& impl : implementations_) {
       const auto implementation = execution::IdentityOf(impl);
       hash.Update(std::as_bytes(std::span(implementation)));
@@ -453,8 +535,9 @@ class Source final : public SelectedSource {
 
     const auto bound = decode::Bind(implementation);
     if (!bound) return Reject("product declaration has no decoder");
-    if (bound->tmpl == Template::kVector) {
-      auto geom = ShapeSingle(Template::kVector, node, inputs, outputs);
+    if (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
+        bound->tmpl == Template::kVectorI16) {
+      auto geom = ShapeSingle(bound->tmpl, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
@@ -505,7 +588,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
   for (const auto& impl : implementations) {
     const auto bound = decode::Bind(impl);
     if (bound &&
-        (bound->tmpl == Template::kVector || bound->tmpl == Template::kVectorGlu ||
+        (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
+         bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu ||
          bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);

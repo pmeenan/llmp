@@ -1,16 +1,3 @@
-diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
---- a/ggml/src/ggml.c
-+++ b/ggml/src/ggml.c
-@@ -4023,7 +4023,8 @@
-     GGML_ASSERT(b->ne[2] % c->ne[1] == 0);
-     GGML_ASSERT(b->ne[3] % c->ne[2] == 0);
-     GGML_ASSERT(c->ne[3] == 1);
--    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16);
-+    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 ||
-+                (b->type == GGML_TYPE_BF16 && a->type == GGML_TYPE_BF16));
-     GGML_ASSERT(c->type == GGML_TYPE_I64 || c->type == GGML_TYPE_I32);
- 
-     GGML_ASSERT(ggml_is_contiguous_rows(a));
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
@@ -54,3 +41,16 @@ diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
      } else {
          GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
      }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4075,7 +4075,8 @@
+     GGML_ASSERT(b->ne[2] % c->ne[1] == 0);
+     GGML_ASSERT(b->ne[3] % c->ne[2] == 0);
+     GGML_ASSERT(c->ne[3] == 1);
+-    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16);
++    GGML_ASSERT(b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 ||
++                (b->type == GGML_TYPE_BF16 && a->type == GGML_TYPE_BF16));
+     GGML_ASSERT(c->type == GGML_TYPE_I64 || c->type == GGML_TYPE_I32);
+ 
+     GGML_ASSERT(ggml_is_contiguous_rows(a));

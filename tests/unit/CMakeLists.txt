@@ -448,7 +448,8 @@ if(LLMP_CUDA)
   # and EXL3 4.0) served on the shared engine under kDefaultServingRecipe.
   add_executable(dense_decoder_serving_gpu_test dense_decoder_serving_gpu_test.cc)
   target_link_libraries(dense_decoder_serving_gpu_test PRIVATE llmp_runtime_serving
-                                                               llmp_test_v1_frozen)
+                                                               llmp_test_v1_frozen
+                                                               llmp_test_golden)
   llmp_gpu_gtest(dense_decoder_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
@@ -981,7 +982,17 @@ if(LLMP_CUDA)
   target_include_directories(ggml_ext_ops_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(ggml_ext_ops_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
-  llmp_gpu_gtest(ggml_ext_ops_test)
+  # On a discrete GPU too (`gpu-discrete`, D-082): the cases that check
+  # against an FP64 or host reference, or skip with their reason where the
+  # operation is GB10- or Blackwell-only. Excepted: the ones that hold the
+  # GB10's own schedule or recipe (column-group bits, the D2R product, the
+  # funded Gemma attention specializations, the GB10 timing screen).
+  llmp_gpu_gtest(ggml_ext_ops_test DISCRETE ALL
+                   DISCRETE_EXCEPT GgmlExtOpsTest.WideTileProductsInColumnGroupsMatchTheReference
+                                   GgmlExtOpsTest.RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch
+                                   GgmlExtOpsTest.GemmaLocalAttentionPreservesIndependentRingMasksAndPlansScratch
+                                   GgmlExtOpsTest.Gemma2SoftcapUsesFundedSpecializationsAndMatchesFp64
+                                   GgmlExtOpsTest.ScheduleProductsCrossFamilyScreen)
   # GGML's vector flash attention reads its queries only after the kernel
   # that wrote them finished, under programmatic dependent launch (X3,
   # RE-069): a slow test-only PDL producer, then the attention, bit for bit
@@ -992,7 +1003,7 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   get_target_property(pdl_architectures llmp_ggml_kernels CUDA_ARCHITECTURES)
   set_target_properties(ggml_pdl_order_gpu_test PROPERTIES CUDA_ARCHITECTURES "${pdl_architectures}")
-  target_link_libraries(ggml_pdl_order_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
+  target_link_libraries(ggml_pdl_order_gpu_test PRIVATE llmp_ggml_kernels llmp_decode_kernels llmp_cuda_device_memory)
   llmp_gpu_gtest(ggml_pdl_order_gpu_test)
 
   # Qwen3.8's formats: llmpalooza's MXFP8 and NVFP4-row operations
@@ -1293,8 +1304,9 @@ if(LLMP_CUDA)
 
   add_executable(decode_selected_rows_test decode_selected_rows_test.cc)
   target_link_libraries(decode_selected_rows_test PRIVATE llmp_ggml_kernels llmp_decode_selected llmp_engine
-                                                         llmp_test_artifact_writer)
+                                                         llmp_runtime llmp_test_artifact_writer)
   llmp_gpu_gtest(decode_selected_rows_test
+                ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}"
                 DISCRETE DecodeSelectedRows.CompletePartsKeepOriginalLogicalShapeAndBoundedPhysicalSlots
                          DecodeSelectedRows.MissingDuplicateGeometryAndUncheckedIdsRefuse
                          DecodeSelectedRows.LoweringRequiresTheDirectSideInputAndPagedComponent
@@ -1765,7 +1777,8 @@ if(LLMP_CUDA)
   target_link_libraries(components_gemma4_models_gpu_test PRIVATE llmp_runtime_serving
                                                                   llmp_components
                                                                   llmp_reference_kernels llmp_spec
-                                                                  llmp_artifact llmp_test_v1_frozen)
+                                                                  llmp_artifact llmp_test_v1_frozen
+                                                                  llmp_test_golden)
   llmp_gpu_gtest(components_gemma4_models_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 

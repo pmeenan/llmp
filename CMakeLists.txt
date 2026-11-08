@@ -197,11 +197,13 @@ endfunction()
 # it to list its tests: they are read from its sources (gtest_add_tests).
 # It finds the SDK's cuBLAS through llmp_cublas_runpath.
 # ENVIRONMENT sets its tests' environment; MODELS marks model-file tests;
+# DISCRETE_EXCEPT removes tests from DISCRETE ALL (ones that hold a GB10's
+# schedule or launches rather than an independent reference).
 # TIMING names the tests (as DISCRETE does) that assert wall-clock or CPU
 # bounds, label `timing`: they run only in exclusive Spark jobs
 # (docs/workflow.md, "Long runs on the Sparks").
 function(llmp_gpu_gtest target)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "MODELS" "" "DISCRETE;ENVIRONMENT;TIMING")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "MODELS" "" "DISCRETE;DISCRETE_EXCEPT;ENVIRONMENT;TIMING")
   if(arg_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR "llmp_gpu_gtest(${target}): unexpected ${arg_UNPARSED_ARGUMENTS}")
   endif()
@@ -222,6 +224,12 @@ function(llmp_gpu_gtest target)
   set(discrete "")
   if(arg_DISCRETE STREQUAL "ALL")
     set(discrete ${tests})
+    foreach(name IN LISTS arg_DISCRETE_EXCEPT)
+      if(NOT "unit.${name}" IN_LIST tests)
+        message(FATAL_ERROR "llmp_gpu_gtest(${target}): no test ${name}")
+      endif()
+      list(REMOVE_ITEM discrete "unit.${name}")
+    endforeach()
   else()
     foreach(name IN LISTS arg_DISCRETE)
       if(NOT "unit.${name}" IN_LIST tests)

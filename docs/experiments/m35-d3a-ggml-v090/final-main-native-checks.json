@@ -1,0 +1,286 @@
+{
+  "status": "PASS after one test-description literal repair; no production changes",
+  "native_build": {
+    "prepare_rc": 0,
+    "build_rc": 0,
+    "actions": 666,
+    "build_target_count": 24,
+    "source_changes_since_manifest": [],
+    "runtime_sha256": "0f98b94c30d0510768cc7aa7190923ef7c64fe4eb898dda45ab09c862e671175",
+    "cuda_source_sha256": "933c1363e3cb9f5195b4269a4d257029964a1135be0484adc5bc56768664d489",
+    "history_fixture_sha256": "7717776f55b43c7cf2cf1505f74f4159398ba6707e027dda23807bd84d4606e8",
+    "source_manifest_sha256": "112699f3138979222a8c4bd3ca00bf409045f7300921968b30d16eeeb72c4bad",
+    "lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+    "ldd": "\tlinux-vdso.so.1 (0x00007cb30ee1c000)\n\tlibcuda.so.1 => /usr/lib/x86_64-linux-gnu/libcuda.so.1 (0x00007cb2f5000000)\n\tlibcublas.so.13 => /home/pmeenan/src/llmp/build/native/src/runtime/../../lib/llmp/libcublas.so.13 (0x00007cb2f1600000)\n\tlibm.so.6 => /usr/lib/x86_64-linux-gnu/libm.so.6 (0x00007cb2f14da000)\n\tlibcublasLt.so.13 => /home/pmeenan/src/llmp/build/native/src/runtime/../../lib/llmp/libcublasLt.so.13 (0x00007cb2c9e00000)\n\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x00007cb2c9a00000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007cb30ee1e000)\n\tlibpthread.so.0 => /usr/lib/x86_64-linux-gnu/libpthread.so.0 (0x00007cb30edf6000)\n\tlibdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x00007cb30edf1000)\n\tlibrt.so.1 => /usr/lib/x86_64-linux-gnu/librt.so.1 (0x00007cb30edec000)\n\tlibgcc_s.so.1 => /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007cb30edbe000)\n",
+    "commands": "Authorized RECIPE.txt native locked24targets under hostlockshared timeout3600; main cache only, no copied build tree.",
+    "notes": [
+      "Root-authorized history fixture compiled at action656 after main update; manifest-listed sources currently match frozen inventory.",
+      "Full gitdiff whitespace warning consists of15 unified-diff context lines within GGML.patch syntax; root scoped nonpatch check passed.",
+      "No native model tests executed."
+    ]
+  },
+  "initial_focused": {
+    "rc": 8,
+    "seconds": 209.83033802593127,
+    "argv": [
+      "/home/pmeenan/.local/share/llmp/sdk/x86_64-8486b6bf58a61039/bin/ctest",
+      "--test-dir",
+      "/home/pmeenan/src/llmp/build/native",
+      "--tests-from-file",
+      "/tmp/llmp-d3a-fa/final-main-native/selected-registrations.txt",
+      "--output-junit",
+      "/tmp/llmp-d3a-fa/final-main-native/ctest-results.xml",
+      "-V",
+      "--timeout",
+      "600"
+    ],
+    "registration_count": 608,
+    "registration_sha256": "bd9a4dd304e7c70849650b2a9923635bcea691cee5dfaee0bf809b793779d180",
+    "runtime_sha256": "0f98b94c30d0510768cc7aa7190923ef7c64fe4eb898dda45ab09c862e671175",
+    "log_sha256": "d7b02babe262ec803351e93ba37739e300510b7640f2e38d6a814d76e6e991b9",
+    "source_manifest_sha256": "112699f3138979222a8c4bd3ca00bf409045f7300921968b30d16eeeb72c4bad",
+    "environment": "Inherited diagnostic/record/F1/LD scrubbed; actual CTest registration ENV and per-test commands preserved.",
+    "models": "not run"
+  },
+  "coverage": {
+    "registrations": 608,
+    "initial_passed": 580,
+    "architecture_skips": 27,
+    "initial_failures": 1,
+    "repaired_registration": "unit.DecodeSelectedRows.I16RealRegistryRequiresSealedArithmeticAndExplicitCandidatePolicy",
+    "target_only_rebuild_rc": 0,
+    "repaired_registration_rc": 0,
+    "final_passed_unique": 581,
+    "skips_not_passes": 27,
+    "models": 0
+  },
+  "repair": {
+    "source_sha256": "55a1afa97e203e2d621187c28f6839c8e1a5f1a55a7555ba17bf5d3d23b43fb2",
+    "patch_sha256": "3e7643e753332b48beb5edeb44aab658a4002e033c4226ce5e11f589f5e469f7",
+    "old_expected": "Prepare and Dot<Cols>",
+    "new_expected": "Prepare and Dot<1>/PairDot<Cols>",
+    "log_sha256": "068ba399fd4451b0c16b71685de0f2ab96072fbc09f540c37cd91b2bec43aa04",
+    "xml_sha256": "14efb622576d8d81e8239be0f6348abfc177a1e6f70e0c70ba42d21171263559",
+    "test_ELF_sha256": "e563c1593a44f960abbe8658e78346558bb228109d207fdd2613ee63617d78c6"
+  },
+  "skips": [
+    {
+      "name": "unit.GgmlExtOpsTest.Mxfp8ActivationEdgeBlocksMatchTheReference",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:1231: Skipped",
+        "MXFP8 activations take the Blackwell block-scaled MMA",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.EightStreamMmaMatchesTwoFourRootCohortPartitionsExactly",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:3946: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.TwelveStreamMmaMatchesThreeFourRootCohortPartitionsExactly",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:4067: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Ds4HcaPlansItsWholeScratchRefusesCaptureAndPreservesOwnRepeats",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:4958: Skipped",
+        "the measured ds4 HCA arm is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.OwnerAttentionIgnoresOnlySingletonStrides",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:5801: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.GemmaMultirowOwnerRootsMatchPackedMmaEagerAndChangedReplay",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:5896: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.GemmaLargerMultirowOwnersMatchPackedMmaEagerAndChangedReplay",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:5896: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.GemmaLargestMultirowMaskMatchesPackedMmaEagerAndChangedReplay",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:5896: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma512QueryTilesMatchPackedMmaEagerAndChangedReplay",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:5896: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma512LargestMaskMatchesPackedMmaEagerAndChangedReplay",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:5896: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3PrefillCommonOperandsExposePackedAndSplitMmaGeometry",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6119: Skipped",
+        "GB10 prefill diagnostic",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3UnequalOwnerPaddingMatchesTheFundedCommonStream",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6508: Skipped",
+        "GB10 two-owner control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma4UnequalOwnerPaddingMatchesBothHeadDimensions",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6513: Skipped",
+        "GB10 two-owner control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma4BoundedOwnerRootsMatchBothHeadDimensionsAndThePaddedOracle",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6521: Skipped",
+        "GB10 two-owner control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma2PackedPrefillMatchesTheSoftcappedPhysicalStream",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:7125: Skipped",
+        "GB10 softcap50 packed prefill control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma2UnequalOwnerPaddingMatchesTheSoftcappedCommonStream",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:7325: Skipped",
+        "GB10 two-owner control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma2BoundedOwnerRootsMatchThePaddedOracleAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:7331: Skipped",
+        "GB10 two-owner control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3BoundedOwnerRootsMatchThePaddedOracleAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:7331: Skipped",
+        "GB10 two-owner control",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3ThreeRealRootsMatchWholePhysicalStreamAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6830: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3FourRealRootsMatchWholePhysicalStreamAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6830: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.TwoAndThreeRealRootsMatchWholePhysicalStreamMmaExactly",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6830: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma2SoftcapOwnersMatchWholePhysicalStreamAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:6830: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3GroupedWholeAndPartialRootsMatchThePhysicalCohortAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:7618: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.Gemma3WholeTwelveBoundedRootsMatchPaddedCohortAndFp64",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:7932: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlExtOpsTest.PartialPhysicalStreamsMatchOffsetFilteredRealRootGroupsExactly",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_ext_ops_test.cc:8285: Skipped",
+        "Owner implementation is GB10 only",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlPdlOrderTest.Q8VectorWaitsForProducedInputsAndWeightsInGraphsAndStreams",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_pdl_order_gpu_test.cc:336: Skipped",
+        "PDL stress requires sm90+; ordinary decoder tests cover fallback",
+        ""
+      ]
+    },
+    {
+      "name": "unit.GgmlPdlOrderTest.I16EarlyPrepareWaitsForProducedInputsAndWeights",
+      "reason_lines": [
+        "/home/pmeenan/src/llmp/tests/unit/ggml_pdl_order_gpu_test.cc:471: Skipped",
+        "PDL stress requires sm90+; ordinary decoder tests cover fallback",
+        ""
+      ]
+    }
+  ],
+  "execution": "Workstation RTX3080Ti actual driver, hostlock shared, main owncache, exact generatedCTest commands/ENV/isolation. sm121+sm86 native compilation. No build-directory copy.",
+  "raw_receipts": "/tmp/llmp-d3a-fa/final-main-native"
+}

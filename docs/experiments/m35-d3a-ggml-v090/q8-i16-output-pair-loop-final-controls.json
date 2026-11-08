@@ -1,0 +1,151 @@
+{
+  "status": "PASS final original-arithmetic pair-loop operator controls; no model qualification inferred",
+  "jobs": {
+    "781": "host-only proof/sanitizer build",
+    "782": "full proof",
+    "783": "memcheck",
+    "784": "racecheck",
+    "785": "synccheck"
+  },
+  "candidate": {
+    "source_sha256": "978c079b5c7dbd39fd086376304a6f50b4d75bfbc8940b08f27851823be084ab",
+    "scratch_object_sha256": "faeea8441acd5c05321c18641c446a381f21ea987c6535c3b10ffec4b3547692",
+    "canonical_CUDA_sha256": "933c1363e3cb9f5195b4269a4d257029964a1135be0484adc5bc56768664d489",
+    "integrated_object_sha256": "2bc06337af2ff3850de6385b2d6f231823a1c2813fb9dd3d34e76e30a028cdf6",
+    "production_comparator_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "physical_equivalence": "768 full instructions/resources exact for all4PairDot buckets; Prepare/Dot1 exactoriginal9b2"
+  },
+  "proof": {
+    "rc": 0,
+    "seconds": 18.34371388598811,
+    "command": [
+      "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair-loop-controls/proof"
+    ],
+    "log_sha256": "220e426bde6533a69bfb0d41662f19b877ce91f49f842072ba89a70c5c4cc0cd",
+    "inputs_unchanged": true,
+    "ELFs": {
+      "proof": "9d4845023279a5c3bd75c0b3b8b04b90f3d8d7cf2e3b6781b8dcf0cb0ea4819a",
+      "sanitizer": "c987a52708c8a985b054a4615cfe3b7b578f6bb2793ca8b57d2b61e918b31e7c"
+    },
+    "counts": {
+      "I16_numerics": 65264,
+      "prior_numeric_comparison": 696,
+      "canonical_preparation_equality": 696,
+      "production_output_coverage": 6744,
+      "production_DP4A_full_bits": 6744,
+      "MMA_row_invariance": 696,
+      "positive_early_read": 2560,
+      "bit_equality": 2560,
+      "edge_control": 24,
+      "MMA_basis": 32
+    },
+    "production_coverage": {
+      "finite_bits": 130528,
+      "nonfinite_classifications": 256,
+      "guard_words": 282016
+    },
+    "coverage_records": 6744,
+    "expected_coverage_matches": true,
+    "status": "PASS"
+  },
+  "FP64_max_total_bound_fraction": 0.8485330217585679,
+  "sanitizers": {
+    "memcheck": {
+      "rc": 0,
+      "seconds": 0.9305004830239341,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair-loop-controls/sanitizer"
+      ],
+      "log_sha256": "5dbaff9e13ba8ebc0957cac87da8446b9007d539127f1cbb433e87eced08e739",
+      "inputs_unchanged": true,
+      "ELFs": {
+        "proof": "9d4845023279a5c3bd75c0b3b8b04b90f3d8d7cf2e3b6781b8dcf0cb0ea4819a",
+        "sanitizer": "c987a52708c8a985b054a4615cfe3b7b578f6bb2793ca8b57d2b61e918b31e7c"
+      },
+      "zero_summary": true,
+      "instrumentation_warnings": [],
+      "status": "PASS"
+    },
+    "racecheck": {
+      "rc": 0,
+      "seconds": 19.04031244898215,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "racecheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair-loop-controls/sanitizer"
+      ],
+      "log_sha256": "82de17a7c544f30d08dd0af61a97b78a0e61d1879d87fc2d8dc22b0ac910b472",
+      "inputs_unchanged": true,
+      "ELFs": {
+        "proof": "9d4845023279a5c3bd75c0b3b8b04b90f3d8d7cf2e3b6781b8dcf0cb0ea4819a",
+        "sanitizer": "c987a52708c8a985b054a4615cfe3b7b578f6bb2793ca8b57d2b61e918b31e7c"
+      },
+      "zero_summary": true,
+      "instrumentation_warnings": [],
+      "status": "PASS"
+    },
+    "synccheck": {
+      "rc": 0,
+      "seconds": 0.9199038629885763,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "synccheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair-loop-controls/sanitizer"
+      ],
+      "log_sha256": "5dbaff9e13ba8ebc0957cac87da8446b9007d539127f1cbb433e87eced08e739",
+      "inputs_unchanged": true,
+      "ELFs": {
+        "proof": "9d4845023279a5c3bd75c0b3b8b04b90f3d8d7cf2e3b6781b8dcf0cb0ea4819a",
+        "sanitizer": "c987a52708c8a985b054a4615cfe3b7b578f6bb2793ca8b57d2b61e918b31e7c"
+      },
+      "zero_summary": true,
+      "instrumentation_warnings": [],
+      "status": "PASS"
+    }
+  },
+  "provenance": {
+    "build-result.json": {
+      "external_path": "/tmp/llmp-d3a-fa/i16-dp4a-output-pair-loop-controls-review/build-result.json",
+      "sha256": "8a5e2a0c36decbb98e81cb35c85076e08198250c705e37c8c4013c1830804178"
+    },
+    "authorized-build-freeze.json": {
+      "external_path": "/tmp/llmp-d3a-fa/i16-dp4a-output-pair-loop-controls-review/authorized-build-freeze.json",
+      "sha256": "d0c1e2ce63c8e437b4026df177dee07371b83812fe3d74abfeaa2702caefaf0a"
+    },
+    "execution-freeze.json": {
+      "external_path": "/tmp/llmp-d3a-fa/i16-dp4a-output-pair-loop-controls-review/execution-freeze.json",
+      "sha256": "60b8b28eef3415b6b0b39ce2aa024b96c206538b2f1a197b1290a735c1fc3bc8"
+    },
+    "root-source-review.json": {
+      "external_path": "/tmp/llmp-d3a-fa/i16-dp4a-output-pair-loop-controls-review/root-source-review.json",
+      "sha256": "4857d9b4c256c65dbf89108fd3fce6ae1e2b3ba887c67ca6c4a2e21612a788cd"
+    },
+    "queue-result.json": {
+      "external_path": "/tmp/llmp-d3a-fa/i16-dp4a-output-pair-loop-controls-review/queue-result.json",
+      "sha256": "b9f16147019e94f22ef7fac79031857711b5ffb6adbce2771c7ea91ab5f66548"
+    }
+  },
+  "limits": [
+    "No new cases or changed numerical bounds. Original archived731 comparator/link closure authenticated once during shared host build.",
+    "GPU checks guard actualELFs/owned dynamic libraries/receipts/small source pins, not static archives.",
+    "Historical micro766 guardFAIL retained; no reclassification or adoption from operatorcontrols.",
+    "Raw proof/sanitizer logs remain external; no samples copied into this aggregate."
+  ]
+}

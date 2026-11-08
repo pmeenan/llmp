@@ -378,7 +378,7 @@ struct Pattern {
   bool opt_in = false;
   std::optional<NumericalChange> numerical_change{};
   // The rewrite's round: round 0 matches the step's primitive graph, round
-  // 1 round 0's result (a pattern over another's fused nodes).
+  // 1 round 0's result; round2 consumes individually sealed/qualified products.
   std::uint8_t round = 0;
 };
 

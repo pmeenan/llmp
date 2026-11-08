@@ -1,0 +1,534 @@
+{
+  "status": "UNQUALIFIED I16 diagnostic: source and focused checks plus Gemma26 canonical quality PASS; model speed and production admission pending",
+  "implementation": {
+    "status": "SOURCE/FOCUSED-CHECK HANDOFF ONLY; UNQUALIFIED real-model diagnostic, no production grant/adoption",
+    "created_utc": "2026-11-08T06:49:38.050691+00:00",
+    "worktree": "/home/pmeenan/src/llmp-wt/d3a-i16",
+    "base_commit": "e8fd6389",
+    "branch": "m35/d3a-i16",
+    "initial_inherited_manifest_sha256": "e22859d90b94fa83cd7d2cc63265ec8217cb173974d593cf082b8b5b3e2c8908",
+    "final_source_manifest_sha256": "54423960305eb741d5b47c771b25caee9829d8c6a0552ab9a713712811799491",
+    "patch_sha256": "52c79d08710f582cd02300ebaab5a83550db04bb92d31a04da09f8bed73c9604",
+    "changed_files": [
+      "src/ir/infer.cc",
+      "src/ir/numerics.cc",
+      "src/ir/numerics.h",
+      "src/ir/op.cc",
+      "src/ir/op.h",
+      "src/kernels/decode/CMakeLists.txt",
+      "src/kernels/decode/i16_products.cu",
+      "src/kernels/decode/i16_products.h",
+      "src/kernels/decode/implementations.cc",
+      "src/kernels/decode/launch.h",
+      "src/kernels/decode/selected_products.cc",
+      "src/planner/pattern.cc",
+      "src/planner/policy.cc",
+      "src/planner/select.cc",
+      "tests/unit/decode_gpu_test.cc",
+      "tests/unit/decode_selected_products_test.cc",
+      "tests/unit/decode_selected_rows_test.cc",
+      "tests/unit/planner_test.cc"
+    ],
+    "production_runtime_sha256": "253ee057d573a4c92e134d58ef0c270450be3c1bea3086cf4e7169f2c63a0935",
+    "decode_archive_sha256": "4a056ff7d6e0e2caa61cfc5af5c340dabb2b41c88722366e4b0e951f9daacbc7",
+    "numerical_change": "block32_i16_product_input",
+    "product_arithmetic": "block32_i16_f32",
+    "pattern": "block32_i16_product",
+    "implementation": "llmp.decode.vector_i16.q8_0.ggml_blocks",
+    "authority": "No ComponentNumericalEvidence rows or component numerical-site grants added; explicit diagnostic candidate policy only. Default registry refuses missing/default/wrong arithmetic. No allow_lossy authorization.",
+    "scratch": {
+      "bytes": "72*(K/32)*rows",
+      "alignment": 8,
+      "launches": 2,
+      "persistent": 0,
+      "scope": "true2D ordinary Q8_0/F32/F32 MatMul rows1..16; vector_rows honored; routed/GLU policies unchanged"
+    },
+    "checked": {
+      "planner": {
+        "job": 516,
+        "pass": 129,
+        "receipt": "focused516-result.json"
+      },
+      "admission": {
+        "job": 516,
+        "pass": 97,
+        "receipt": "focused516-result.json"
+      },
+      "selected_products": {
+        "job": 516,
+        "pass": 18,
+        "receipt": "focused516-result.json"
+      },
+      "selected_rows": {
+        "job": 521,
+        "pass": 21,
+        "receipt": "rows-result.json",
+        "log": "decode_selected_rows_final.log"
+      },
+      "decode_GPU": {
+        "job": 518,
+        "pass": 28,
+        "initial_inventory_failure": 1,
+        "receipt": "gpu518-result.json",
+        "log": "decode_gpu_test518.log",
+        "new_I16_capture_precision_refusal_guards": "PASS; independent activation reconstruction and FP64 quantization+rounding bounds unchanged",
+        "narrow_count_fix_rerun": {
+          "job": 522,
+          "pass": 1,
+          "receipt": "declaration-result.json",
+          "log": "decode_declaration_final.log"
+        },
+        "qualification": "29 unique checks covered by28 passed controls plus corrected declaration rerun; not a single29/29 rerun"
+      },
+      "format": "Pinned clang-format22.1.8 dry-run/Werror PASS17 touched C++ files; CMake diff reviewed; no mutation"
+    },
+    "machine_code": {
+      "job": 512,
+      "receipt": "spark:~/scratch/m35-d3a/i16-model/GPU-body-equivalence.json",
+      "six_GPU_bodies_and_resources_equal_to_packed503": true,
+      "integrated_object_sha256": "5c1843bbfbc339c879dab412bcbe31db72b51cccdc7494361431e2dacad2054a",
+      "accepted_object_sha256": "ee24d21a199f3fb551e05f0398925894080b10f8f8ce8fdececb04c5ee48eb10",
+      "source_token_equivalence_receipt": "kernel-equivalence.json",
+      "PDL_audit": "six entries,0 prewait operand accesses,0 trigger-without-wait,0 unjudged; all six body/resource comparisons equal",
+      "architecture": "sm121; no native sm86 run in this diagnostic slice"
+    },
+    "retained_history": [
+      {
+        "job": 509,
+        "result": "Build8targets PASS138.867s; initial sourcefreeze"
+      },
+      {
+        "job": 510,
+        "result": "test tightening hostbuild PASS"
+      },
+      {
+        "job": 511,
+        "result": "planner127PASS/1 missingmatchercoverage inventory failure; later tests not run; actual failedlog retained planner_test511.log"
+      },
+      {
+        "job": 513,
+        "result": "reviewed policy.vector_rows fix and meaningful plannercoverage controls;8targethostrebuild PASS30.338s; CUDA unchanged"
+      },
+      {
+        "job": 514,
+        "result": "planner129/admission97PASS; products17PASS/1 newfakefixture teardown failure; corrected by explicit fence retirement; actualfailedlog retained decode_selected_products_test514.log"
+      },
+      {
+        "job": 515,
+        "result": "fixture-only products hostbuild PASS"
+      },
+      {
+        "job": 516,
+        "result": "planner129/admission97/products18PASS; rows20PASS/1 noncanonical testpolicy text failure; laterGPU not run; actualfailedlog retained decode_selected_rows_test516.log"
+      },
+      {
+        "job": 517,
+        "result": "canonical max_decode_rows prefix fixture hostbuild PASS"
+      },
+      {
+        "job": 518,
+        "result": "decodeGPU28PASS/1 expecteddeclarationcount125 versus126; no numerical failure"
+      },
+      {
+        "job": 520,
+        "result": "declaration inventory count hostbuild PASS"
+      },
+      {
+        "job": 521,
+        "result": "selectedrows21PASS"
+      },
+      {
+        "job": 522,
+        "result": "declaration1PASS"
+      }
+    ],
+    "limitations": [
+      "Packed503 frozen micro performance remains FAIL; this source is a separately authorized UNQUALIFIED real-model diagnostic, not a reclassification.",
+      "No model quality or speed qualification claimed in this handoff; root authorized executor next diagnostic after reviewing logs.",
+      "Main/integration/old worktrees untouched; no commits; no source/lock/golden/model evidence modifications outside isolated worktree.",
+      "Remote warm closure frozen after513; subsequent changes were test-only. Immutable5822control preserved by508."
+    ],
+    "receipts_sha256": {
+      "build-result.json": "43a37d416d48a870fef5a51c18c3e11235ddc9ca5b120806b23936171069028e",
+      "build509-result.json": "43a37d416d48a870fef5a51c18c3e11235ddc9ca5b120806b23936171069028e",
+      "declaration-build-result.json": "1be004d82bf021cdbf31f5e390ab1b34fc6c7b60e0bc04fa0302c87ea9268d6f",
+      "declaration-result.json": "b04d5f98b050e708ab4646bd2f57c1304668ff2a8dad60f695b6023fc85fb18c",
+      "fixture-build-result.json": "ae1215bd474312a52927eb6ba04f7ae6dc0fbc4166d7ab63b93757110a3deb28",
+      "fixture2-build-result.json": "33752fd11381133477ec30b0b174fc254300707f3a90f7d407b9a2bb96bed30d",
+      "focused-result.json": "e400375d4d350de0759b13921e41f074e86bc01429474b4dbf557783f0bc684a",
+      "focused511-result.json": "760183a4485aadad4f1d7ac3c5e5cf30778de72f26d7929b29d4ac1af5311575",
+      "focused514-result.json": "eedcc7a46da7e9a06b7f23be633e7b3fc63305e972009fa6ad99218478676f36",
+      "focused516-result.json": "e400375d4d350de0759b13921e41f074e86bc01429474b4dbf557783f0bc684a",
+      "gpu-result.json": "313739b2f581783c61722756791a60f447b283cc42265b39fcac4f9ccc0b1ab2",
+      "gpu518-result.json": "313739b2f581783c61722756791a60f447b283cc42265b39fcac4f9ccc0b1ab2",
+      "rebuild-result.json": "eb7c218fe7ab709ba6d0aef20e987a17af8aaba77f541e16692f53f08d17560e",
+      "rows-result.json": "4affc2705c554ef4453f7cbe53c460c15dc2524921913bbd84677b6b188cba79",
+      "tighten-build-result.json": "60b81c2d9edc0d4fa76b0dbbc9f7b6473efea933ab4611f12ba839a5536c6cef"
+    }
+  },
+  "gemma26_quality": {
+    "status": "PASS diagnostic quality; no speed authorization",
+    "job": 523,
+    "result": {
+      "rc": 0,
+      "seconds": 51.29861497879028,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/i16-model/components_gemma4_models_gpu_test-diagnostic",
+        "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel"
+      ],
+      "environment": {
+        "LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES": "auto",
+        "LLMP_DIAGNOSTIC_NODE_CAP_BYTES": "120259084288",
+        "LLMP_DIAGNOSTIC_TARGET_POLICY": "max_decode_rows 16\ncompact_expert_min_rows 1024\ncandidate_numerics block32_i16_product_input\nenable owner_solo_prompts\ndisable owner_padded_reads\n",
+        "LLMP_TEST_DATA": "/home/pmeenan/src/llmp-wt/d3a/tests/unit/data",
+        "LLMP_TEST_SCRATCH": "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/scratch",
+        "LD_LIBRARY_PATH": "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/cublas"
+      },
+      "ELF_sha256": "a3ad5deea3aaa093d6505947742ef4fc6b74ec218bb667df148d1dd303d13303",
+      "log_sha256": "17cb2a221d9a1302406286c92bc1ed3e0a1ee249a1b3e6dc8d2d99149d563554",
+      "recording_unset": true,
+      "reference_inputs_unchanged": true,
+      "speed_authorized": false
+    },
+    "plans": [
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1,
+          "stage": 0,
+          "phase": 0,
+          "rows": 2,
+          "segments": 1,
+          "host_bytes": 7917063
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 1,
+          "ggml.scale": 33,
+          "ggml.rms_norm_mul.fused": 121,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 204,
+          "ggml.rms_norm_mul_rope.fused": 60,
+          "ggml.rms_norm": 60,
+          "llmp.set_rows.grouped": 30,
+          "ggml.flash_attn_ext.vec_d256": 25,
+          "ggml.rms_norm_mul_add.fused": 90,
+          "ggml.mul": 60,
+          "ggml.mul_mat.mmvf": 30,
+          "ggml.topk_moe.route.fused": 30,
+          "ggml.mul_mat_id.mmvq": 59,
+          "ggml.geglu": 59,
+          "ggml.repeat": 30,
+          "ggml.get_rows": 32,
+          "ggml.topk_moe.scaled_reduce.fused": 30,
+          "ggml.flash_attn_ext.mma": 5,
+          "llmp.q8_1": 1,
+          "llmp.vecq.experts": 1,
+          "ggml.mul_mat_geglu.mmvq_fused": 1,
+          "ggml.unary": 1
+        },
+        "patterns": {
+          "rms_norm_mul": 121,
+          "interleaved_norm_rope": 60,
+          "rms_norm_mul_add": 90,
+          "mul_mat_glu": 1,
+          "block32_i16_product": 204,
+          "vecq_inputs": 1
+        },
+        "missing_numerical_qualifications": {
+          "q8_vector_reduction": 61,
+          "block32_i16_product_input": 61
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 3461,
+          "graph_steps": 965,
+          "routed_groups": 0,
+          "physical_roots": 970,
+          "logical_activation_bytes": 2097152,
+          "physical_activation_bytes": 2097152,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 266240,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 2372,
+          "routed_pinned_bytes": 0
+        },
+        "completed": {
+          "kind": "completed_plan",
+          "id": 1,
+          "sequence": 1,
+          "transient": false,
+          "stage": 0,
+          "phase": 0,
+          "rows": 2,
+          "path": 0
+        }
+      },
+      {
+        "installed": {
+          "kind": "installed_plan",
+          "id": 4,
+          "stage": 0,
+          "phase": 0,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7611055
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 1,
+          "ggml.scale": 33,
+          "ggml.rms_norm_mul.fused": 121,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 146,
+          "ggml.rms_norm_mul_rope.fused": 60,
+          "ggml.rms_norm": 60,
+          "llmp.set_rows.grouped": 30,
+          "ggml.flash_attn_ext.vec_d256": 25,
+          "ggml.rms_norm_mul_add.fused": 90,
+          "ggml.mul": 60,
+          "ggml.mul_mat.mmvf": 30,
+          "ggml.topk_moe.route.fused": 30,
+          "ggml.mul_mat_id.mmvq": 59,
+          "ggml.geglu": 30,
+          "ggml.repeat": 30,
+          "ggml.get_rows": 32,
+          "ggml.topk_moe.scaled_reduce.fused": 30,
+          "ggml.mul_mat_geglu.mmvq_fused": 30,
+          "ggml.flash_attn_ext.mma": 5,
+          "llmp.q8_1": 1,
+          "llmp.vecq.experts": 1,
+          "ggml.unary": 1
+        },
+        "patterns": {
+          "rms_norm_mul": 121,
+          "interleaved_norm_rope": 60,
+          "rms_norm_mul_add": 90,
+          "mul_mat_glu": 30,
+          "block32_i16_product": 146,
+          "vecq_inputs": 1
+        },
+        "missing_numerical_qualifications": {
+          "q8_vector_reduction": 90,
+          "block32_i16_product_input": 61
+        },
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 3461,
+          "graph_steps": 907,
+          "routed_groups": 0,
+          "physical_roots": 912,
+          "logical_activation_bytes": 2097152,
+          "physical_activation_bytes": 2097152,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 132096,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 2314,
+          "routed_pinned_bytes": 0
+        },
+        "completed": {
+          "kind": "completed_plan",
+          "id": 4,
+          "sequence": 2,
+          "transient": false,
+          "stage": 0,
+          "phase": 0,
+          "rows": 1,
+          "path": 0
+        }
+      }
+    ],
+    "verbatim_metrics": [
+      "gemma26 prompt: llama.cpp geometry 0 against the reference: max |logprob difference| 3.9887, mean 0.61992",
+      "gemma26 prompt: served against llama.cpp geometry 0: max |logprob difference| 4.0461, mean 0.66089",
+      "gemma26 prompt: llama.cpp geometry 1 against the reference: max |logprob difference| 4.5028, mean 0.92111",
+      "gemma26 prompt: served against llama.cpp geometry 1: max |logprob difference| 4.3498, mean 0.85733",
+      "gemma26 prompt: top 1852 (production 1852, margins 0.0000 and 0.0000), served max |logprob difference| 1.0974 (bound 9.0057), mean 0.16296 (bound 1.84223)",
+      "gemma26 decode: llama.cpp geometry 0 against the reference: max |logprob difference| 2.1573, mean 0.30031",
+      "gemma26 decode: served against llama.cpp geometry 0: max |logprob difference| 3.0545, mean 0.30598",
+      "gemma26 decode: llama.cpp geometry 1 against the reference: max |logprob difference| 5.0639, mean 0.60443",
+      "gemma26 decode: served against llama.cpp geometry 1: max |logprob difference| 5.0465, mean 0.56100",
+      "gemma26 decode: top 236772 (production 236772, margins 0.0000 and 0.0000), served max |logprob difference| 1.5429 (bound 10.1278), mean 0.27702 (bound 1.20887)"
+    ],
+    "verbatim_payment_and_warning": [
+      "llmp-runtime: model gemma: plans {\"measured_shapes\":6,\"max_primitive_fallbacks\":0,\"max_available_fast_fallbacks\":0,\"max_decode_expansion_rules\":0,\"max_missing_numerical_qualifications\":151,\"max_unqualified_numerical_candidates\":206,\"max_logical_activation_bytes\":25963264,\"max_physical_activation_bytes\":25963264,\"max_omitted_logical_bytes\":0,\"max_omitted_roots\":0,\"warning\":\"UNQUALIFIED CANDIDATE arithmetic is active; results are diagnostic only\"}",
+      "llmp-runtime: automatic startup: parser loan retired; 1081812579 retained host bytes",
+      "llmp-runtime: allocation guard: {\"format\":\"llmp-wave-startup-guard-v1\",\"fixed_catalog_bytes\":1531746533,\"shared_activation_bytes\":33554432,\"shared_scratch_bytes\":10485760,\"largest_active_footprint_bytes\":17047748608,\"host_input_bytes\":38797312,\"plan_floor_bytes\":7926023,\"uncounted_margin_bytes\":6442450944,\"available_after_fixed_bytes\":124494733312,\"available_known\":true,\"guard_passed\":true,\"registered_state_virtual_extent_bytes\":398458880,\"request_memory_bytes\":268435456,\"native_token_history_bytes\":0}",
+      "llmp-runtime: diagnostic budget cap: dynamic=119267956965 selected=119267131392 bytes; requested=120259084288 bytes",
+      "llmp-runtime: diagnostic final backing creates: {\"retired\":true,\"reserve_attempts\":8189,\"reserve_failures\":0,\"ordinary_attempts\":0,\"ordinary_failures\":0,\"last_failure_monotonic_ns\":0,\"harvest\":{\"indices\":50759,\"pop_locks\":49999}}"
+    ],
+    "selection_comparison_to_final5822": {
+      "source": "prior reviewed final integrated plan proof457",
+      "prompt": {
+        "new_i16": 204,
+        "prior_f32": 204,
+        "ordinary_fused_glu_both": 1,
+        "routed_mmvq_both": 59,
+        "vecq_experts_both": 1,
+        "vecq_inputs_both": 1
+      },
+      "decode": {
+        "new_i16": 146,
+        "prior_f32": 146,
+        "ordinary_fused_glu_both": 30,
+        "routed_mmvq_both": 59,
+        "vecq_experts_both": 1,
+        "vecq_inputs_both": 1
+      }
+    },
+    "limitations": [
+      "Candidate explicitly UNQUALIFIED; no production evidence grant",
+      "Implementation Run queues prepare then dot, authenticated six GPU bodies equal accepted packed proof512",
+      "Debug logging enabled; this is quality/selection diagnostic, not timing",
+      "No additional model run or speed authorized"
+    ]
+  },
+  "quality_preregistration_sha256": "3a33e260d88f5a8073082adbf30a282433d0acf591f42f6d0a4fdcd2cc940b2d",
+  "quality_provenance": {
+    "original_host_sha256": "28586f172adcf92e42993e2b35579842d8daa27d8ce1ed8012d11df10976bacf",
+    "diagnostic_host_sha256": "b423253935409d684a0a24bfa5255a2add7dd6491adfd54c56a5a2f3a0e15bfd",
+    "quality_inputs_sha256": {
+      "tests/unit/components_gemma4_models_gpu_test.cc": "28586f172adcf92e42993e2b35579842d8daa27d8ce1ed8012d11df10976bacf",
+      "tests/unit/data/v1_frozen/v1-ids.json": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+      "docs/experiments/m35-d3a-ggml-v090/golden/gemma26_components.safetensors": "effcf7d82eb41184061a9a0e044489a2cb4eca8bd6d12fa99fc39575ae5d8318",
+      "docs/experiments/m35-d3a-ggml-v090/golden/provenance.json": "ef40f98276acdc6121621740db3642b45691388edaea653f18c8c180cda56c27",
+      "tools/reference/images/images.json": "a3689c6030ee3037ab2c8f55a03a22bd2d66872b37dffc3efa3d17bff14b570c",
+      "src/spec/mappings/gemma4.cc": "c00e4725eef3d3e05b78dee49ceb334afcecc85a19ac37c0f9a49470e6e4fe08"
+    },
+    "runtime_ELF_sha256": "253ee057d573a4c92e134d58ef0c270450be3c1bea3086cf4e7169f2c63a0935",
+    "source_lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+    "libraries": {
+      "libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+      "libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+    }
+  },
+  "root_review": "Full source and targeted policy.vector_rows fix reviewed; actual logs and selected-plan records independently read. Packed503 micro verdict remains FAIL. No existing model quality or speed bounds changed, no numerical production grants.",
+  "actual_role_inventory": {
+    "status": "READ-ONLY actual523 selection inventory; no grants",
+    "method": "selection.step joins launch_recipe.step; physical reads[0] weight shape joins component ordinal via spec EachComponent and artifact weight role/index format. Equal-shape roles resolved by tracked emitter q,k,v and gate,up order.",
+    "spec_sha256": "192b6aabb06a3aed27642931b9a34a446ec1ad131b4b5c4734584d36aadbcb05",
+    "index_sha256": "417e2bec84b8443b053cb404d20268f31ae3da7c31a90524cc1dbe1663965501",
+    "sources": [
+      "src/spec/spec.h EachComponent",
+      "src/components/step.cc SetComponent(instance.index)",
+      "src/components/attention.cc q,k,v emission",
+      "src/components/moe.cc EmitGlu gate,up,down"
+    ],
+    "no_grants_added": true,
+    "plans": [
+      {
+        "plan_rows": 2,
+        "count": 204,
+        "groups": [
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "k",
+            "actual_input_rows": 2,
+            "count": 30
+          },
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "output",
+            "actual_input_rows": 2,
+            "count": 30
+          },
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "q",
+            "actual_input_rows": 2,
+            "count": 30
+          },
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "v",
+            "actual_input_rows": 2,
+            "count": 25
+          },
+          {
+            "component_kind": "ffn.moe",
+            "weight_role": "down",
+            "actual_input_rows": 1,
+            "count": 1
+          },
+          {
+            "component_kind": "ffn.moe",
+            "weight_role": "down",
+            "actual_input_rows": 2,
+            "count": 29
+          },
+          {
+            "component_kind": "ffn.moe",
+            "weight_role": "gate",
+            "actual_input_rows": 2,
+            "count": 29
+          },
+          {
+            "component_kind": "ffn.moe",
+            "weight_role": "up",
+            "actual_input_rows": 2,
+            "count": 29
+          },
+          {
+            "component_kind": "head.linear",
+            "weight_role": "weight",
+            "actual_input_rows": 1,
+            "count": 1
+          }
+        ]
+      },
+      {
+        "plan_rows": 1,
+        "count": 146,
+        "groups": [
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "k",
+            "actual_input_rows": 1,
+            "count": 30
+          },
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "output",
+            "actual_input_rows": 1,
+            "count": 30
+          },
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "q",
+            "actual_input_rows": 1,
+            "count": 30
+          },
+          {
+            "component_kind": "attention.dense",
+            "weight_role": "v",
+            "actual_input_rows": 1,
+            "count": 25
+          },
+          {
+            "component_kind": "ffn.moe",
+            "weight_role": "down",
+            "actual_input_rows": 1,
+            "count": 30
+          },
+          {
+            "component_kind": "head.linear",
+            "weight_role": "weight",
+            "actual_input_rows": 1,
+            "count": 1
+          }
+        ]
+      }
+    ]
+  },
+  "gemma26_speed": {
+    "report": "q8-i16-gemma26-cost.json",
+    "job": 525,
+    "verdict": "INCOMPLETE",
+    "paired_decode_slowdown": 0.012256141847072174,
+    "production_adopted": false
+  }
+}

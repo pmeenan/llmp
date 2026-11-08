@@ -1,6 +1,6 @@
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -447,6 +447,7 @@
+@@ -450,6 +450,7 @@
          GGML_PREC_BF16      = 15,
          GGML_PREC_F16       = 20,
          GGML_PREC_Q8        = 30,
@@ -10,7 +10,7 @@
  
 --- a/ggml/src/ggml-cuda/mma.cuh
 +++ b/ggml/src/ggml-cuda/mma.cuh
-@@ -1291,6 +1291,32 @@
+@@ -1303,6 +1303,32 @@
  #endif // BLACKWELL_MMA_AVAILABLE
      }
  
@@ -45,7 +45,7 @@
  #ifdef TURING_MMA_AVAILABLE
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
-@@ -1670,6 +1670,65 @@
+@@ -1724,6 +1724,67 @@
      }
  }
  
@@ -57,7 +57,9 @@
 +// values 16-31), and in place of its float scale the block's E8M0 code,
 +// which the MMA applies itself.
 +template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_mxfp8(
-+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
++        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
++    GGML_UNUSED(x_gate);
++
 +    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
 +    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_F8) / warp_size;
 +    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_F8);
@@ -108,9 +110,9 @@
 +}
 +#endif // defined(GGML_LLMP)
 +
- template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
-         const char * __restrict__ x, int * __restrict__ x_tile, const int kb0, const int i_max, const int stride) {
-     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
+         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kb0, const int i_max, const int stride) {
+     GGML_UNUSED(x_gate);
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 @@ -1169,6 +1169,70 @@
@@ -130,7 +132,7 @@
 +    typedef tile<16, 8, float> tile_C;
 +
 +    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_F8);
-+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
++    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_F8);
 +    constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
 +    constexpr int nfrags        = MMQ_TILE_NE_K/QI8_0;
 +
@@ -196,10 +198,10 @@
 +                break;
 +            }
 +#endif
-             mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, args, stream);
+             mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
              break;
  #endif
-@@ -199,11 +205,20 @@
+@@ -198,11 +204,20 @@
      }
  
      // Q4 only for the FP4 types on Blackwell
@@ -221,7 +223,7 @@
      if (prec != GGML_PREC_Q4 || !can_use_q4) {
          return GGML_PREC_Q8;
      }
-@@ -293,6 +308,11 @@
+@@ -365,6 +380,11 @@
                  quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                          ne11, ne12, ne13, stream);
  
@@ -233,7 +235,7 @@
              } else {
                  quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
-@@ -378,6 +398,14 @@
+@@ -441,6 +461,14 @@
                  quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                          ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
              }
@@ -250,9 +252,9 @@
                                      /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -697,6 +697,15 @@
+@@ -732,6 +732,15 @@
                      ggml_cuda_mmq_vec_dot_fp4_fp4_mma<type, J, fallback>,
-                     ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+                     ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
              }
 +#if defined(GGML_LLMP)
 +            if (prec_src1 == GGML_PREC_F8) {
@@ -260,13 +262,13 @@
 +                    -1,
 +                    ggml_cuda_mmq_load_tiles_mxfp4_mxfp8<type, J, fallback>,
 +                    ggml_cuda_mmq_vec_dot_mxfp4_mxfp8_mma<type, J, fallback>,
-+                    ggml_cuda_mmq_write_back_mma<type, J, fallback>);
++                    ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
 +            }
 +#endif // defined(GGML_LLMP)
              break;
          case GGML_TYPE_NVFP4:
              if (prec_src1 == GGML_PREC_Q4) {
-@@ -1824,6 +1833,10 @@
+@@ -1868,6 +1877,10 @@
  #define DECL_MMQ_CASE_W4A4(type)                                                   \
      template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
  
@@ -277,7 +279,7 @@
  extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
  extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
  extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
-@@ -1856,6 +1869,9 @@
+@@ -1900,6 +1913,9 @@
  extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
  extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
  extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
@@ -289,7 +291,7 @@
  
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
-@@ -554,6 +554,118 @@
+@@ -556,6 +556,118 @@
      GGML_UNUSED(n_expert_used);
  }
  

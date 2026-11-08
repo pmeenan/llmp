@@ -56,8 +56,9 @@ const char* OtherName(std::uint32_t profile) { return profile == 26 ? "gemma31" 
 
 // One row of llama.cpp's teacher-forced scores of the fixture prompt
 // (tests/unit/data/gemma4/likelihood_rows.json, written by
-// tools/reference/gemma4_likelihood_golden.sh): the target, its
-// log-probability's range over the batch geometries and their argmaxes.
+// LLMP_LL_REFERENCE=v0.9.0 tools/reference/gemma4_likelihood_golden.sh since
+// D3a, prereg-d3a-regate.json): the target, its log-probability's range over
+// the batch geometries and their argmaxes.
 struct TruthRow {
   std::int32_t target = 0;
   double min = 0, max = 0;

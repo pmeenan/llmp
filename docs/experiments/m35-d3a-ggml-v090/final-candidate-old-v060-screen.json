@@ -1,0 +1,111 @@
+{
+  "arms": {
+    "old": "Authenticated pre-update v060 df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+    "new": "Canonical final integrated production 5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962"
+  },
+  "paired_means": {
+    "old": {
+      "C1.prefill_s": 2.2795762500027195,
+      "C1.decode_tok_s": 51.555170895537735,
+      "C1.wall_tok_s": 26.978509848731903,
+      "peak_gib": 38.76479911804199
+    },
+    "new": {
+      "C1.prefill_s": 2.2768612499930896,
+      "C1.decode_tok_s": 49.47596707339639,
+      "C1.wall_tok_s": 26.408484136820086,
+      "peak_gib": 39.01384353637695
+    }
+  },
+  "slowdown_percent": {
+    "C1.prefill_s": -0.11910108335383995,
+    "C1.decode_tok_s": 4.202452109843335,
+    "C1.wall_tok_s": 2.158494629826407
+  },
+  "peak_gib_difference": 0.24904441833496094,
+  "verdict_exit": 2,
+  "workload_problems": [],
+  "records": [
+    {
+      "position": 0,
+      "label": "old",
+      "metrics": {
+        "C1.prefill_s": 2.2964505000272766,
+        "C1.decode_tok_s": 51.46910481171145,
+        "C1.wall_tok_s": 26.861278201678708,
+        "peak_gib": 38.68793869018555
+      },
+      "error": null,
+      "problems": [],
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+      "passes": 3
+    },
+    {
+      "position": 1,
+      "label": "new",
+      "metrics": {
+        "C1.prefill_s": 2.2730720000108704,
+        "C1.decode_tok_s": 49.34484950239286,
+        "C1.wall_tok_s": 26.39092408782119,
+        "peak_gib": 39.08687210083008
+      },
+      "error": null,
+      "problems": [],
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "runtime_sha256": "5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962",
+      "passes": 3
+    },
+    {
+      "position": 2,
+      "label": "new",
+      "metrics": {
+        "C1.prefill_s": 2.2806504999753088,
+        "C1.decode_tok_s": 49.60708464439992,
+        "C1.wall_tok_s": 26.42604418581898,
+        "peak_gib": 38.94081497192383
+      },
+      "error": null,
+      "problems": [],
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "runtime_sha256": "5822e4cff861dcc34902655abd3b71d264d08d9628d356458759469f767ca962",
+      "passes": 3
+    },
+    {
+      "position": 3,
+      "label": "old",
+      "metrics": {
+        "C1.prefill_s": 2.2627019999781623,
+        "C1.decode_tok_s": 51.64123697936402,
+        "C1.wall_tok_s": 27.0957414957851,
+        "peak_gib": 38.84165954589844
+      },
+      "error": null,
+      "problems": [],
+      "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+      "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+      "passes": 3
+    }
+  ],
+  "prime": [
+    {
+      "error": null,
+      "problems": [],
+      "metrics": {
+        "C1.prefill_s": 2.3067709999741055,
+        "C1.decode_tok_s": 51.333818388250556,
+        "C1.wall_tok_s": 26.758656554439362,
+        "peak_gib": 37.03622817993164
+      }
+    }
+  ],
+  "status": "Diagnostic one-block screen; INCOMPLETE formal verdict; no further blocks authorized",
+  "job": {
+    "name": "d3a-final-old-gemma26-screen",
+    "ticket": 464,
+    "rc": 0
+  },
+  "provenance_receipt": "spark:~/scratch/m35-d3a/old-gemma26/snapshot-provenance.json",
+  "raw_records": "spark:~/scratch/m35-d3a/old-gemma26/integrated-screen/",
+  "limitation": "One prime excluded plus one ABBA C1 block, fixed existing workload. Additional matched Nsight capture authorized to investigate measured gap; no adoption implied."
+}

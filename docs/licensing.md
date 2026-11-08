@@ -487,6 +487,21 @@ permissive license, which subsumes it.
 No whole-vendor-tree, complete-image or redistribution clearance follows from
 root MIT.
 
+## GGML v0.9.0 refresh (D3a, M3.5)
+
+Checked 2026-11-07: the native source lock advances from v0.6.0 to official
+[v0.9.0](https://github.com/ggml-org/llama.cpp/releases/tag/v0.9.0), peeled
+commit `cd959bae99ff4bed22bef2604f45241c09bbb8c8` (annotated tag `c4261a74`),
+GGML 0.29.0. The commit archive is 39,051,525 bytes, SHA-256
+`fbe74146a3cdc00f706773eb233bc4aedb7d8c3c7e2122440e492a99c1ec5a76` (two
+downloads, identical); it holds 4,054 regular files. The root `LICENSE` is
+byte-identical (SHA-256 `94f29bbe…`), no line added to the kept tree since
+v0.6.0 carries a copyright, SPDX or license term, and the compiled set's only
+third-party notice is still the YaRN one in `rope.cu` (lines 20-21). The
+compiled set adds upstream's `gated-delta-net-mma.cu` (root MIT), which
+`gated_delta_net.cu` now calls. Llmpalooza's local ports of GGML text
+(`src/kernels/ggml/`) keep their `MIT AND Apache-2.0` tags.
+
 ## GGML release refresh (M3.5)
 
 Checked 2026-10-06: the native source lock advances from llama.cpp b10964

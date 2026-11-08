@@ -1,0 +1,367 @@
+{
+  "scope": "Scratch-only Q8_0 product cost screen; no production selector/decoder changes, no whole-model speed or quality qualification. Unsupported Q4_K case removed before any timing.",
+  "host": "spark / NVIDIA GB10",
+  "jobs": {
+    "build": "d3a-densequant-build5 shared timeout600 rc0",
+    "screen": "d3a-densequant-screen5 exclusive timeout600 rc0"
+  },
+  "provenance": {
+    "kind": "provenance",
+    "device": "NVIDIA GB10",
+    "arch": 121,
+    "sms": 48,
+    "driver": 13000,
+    "runtime": 13040,
+    "reps": 64,
+    "batches": 7,
+    "case": "dense_quantized",
+    "rows_filter": 0
+  },
+  "weights": {
+    "kind": "dense_quantized_weights",
+    "encoding": "q8_0",
+    "k": 2816,
+    "n": 4096,
+    "copies": 4,
+    "weight_bytes": 12255232,
+    "rotating_bytes": 49020928,
+    "l2_bytes": 25165824,
+    "seed": 20261108
+  },
+  "rows": {
+    "1": {
+      "normal_implementations": [
+        "llmp.q8_1",
+        "llmp.mmvq.prepared"
+      ],
+      "candidate_implementation": "existing decode::RunVector q8_0.ggml_blocks",
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 1,
+        "all_finite": true,
+        "relative_rms": 0.00529850244,
+        "max_abs": 0.990406036
+      },
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.22392948,
+        "vector_max_abs_error": 8.25203639e-06
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 49.9190018,
+          "min_us": 48.7670004,
+          "max_us": 53.3045009
+        },
+        "f32_vector": {
+          "samples": 7,
+          "median_us": 54.8529997,
+          "min_us": 54.7145009,
+          "max_us": 58.3579987
+        }
+      },
+      "vector_slowdown_percent": 9.884007536384676
+    },
+    "2": {
+      "normal_implementations": [
+        "llmp.q8_1",
+        "llmp.mmvq.prepared"
+      ],
+      "candidate_implementation": "existing decode::RunVector q8_0.ggml_blocks",
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 2,
+        "all_finite": true,
+        "relative_rms": 0.00525037516,
+        "max_abs": 1.28038788
+      },
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.444634001,
+        "vector_max_abs_error": 1.33939029e-05
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 50.4840016,
+          "min_us": 50.3959991,
+          "max_us": 53.5530001
+        },
+        "f32_vector": {
+          "samples": 7,
+          "median_us": 57.9565018,
+          "min_us": 57.5855002,
+          "max_us": 67.1095029
+        }
+      },
+      "vector_slowdown_percent": 14.80171928367897
+    },
+    "8": {
+      "normal_implementations": [
+        "llmp.q8_1",
+        "llmp.mmvq.prepared"
+      ],
+      "candidate_implementation": "existing decode::RunVector q8_0.ggml_blocks",
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 8,
+        "all_finite": true,
+        "relative_rms": 0.0053645735,
+        "max_abs": 1.28038406
+      },
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.223933295,
+        "vector_max_abs_error": 9.52949793e-06
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 53.7604988,
+          "min_us": 53.6794998,
+          "max_us": 53.7780002
+        },
+        "f32_vector": {
+          "samples": 7,
+          "median_us": 114.881501,
+          "min_us": 114.834502,
+          "max_us": 122.242503
+        }
+      },
+      "vector_slowdown_percent": 113.69128554290869
+    },
+    "16": {
+      "normal_implementations": [
+        "ggml.mul_mat.mmq"
+      ],
+      "candidate_implementation": "existing decode::RunVector q8_0.ggml_blocks",
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 16,
+        "all_finite": true,
+        "relative_rms": 0.0053267603,
+        "max_abs": 1.28173447
+      },
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.231366232,
+        "vector_max_abs_error": 1.31491523e-05
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 70.9505007,
+          "min_us": 70.2710003,
+          "max_us": 74.7224987
+        },
+        "f32_vector": {
+          "samples": 7,
+          "median_us": 236.625493,
+          "min_us": 223.119006,
+          "max_us": 315.761
+        }
+      },
+      "vector_slowdown_percent": 233.50785500517262
+    }
+  },
+  "protocol": {
+    "densequant-protocol.json": {
+      "sha256": "5bdd56d1db61d86012a589dbcb3c69f1e31d24dd72252f3fdf5e0696625a997d",
+      "content": {
+        "purpose": "Bounded scratch product screen for existing F32-activation decode::RunVector versus unchanged normal GGML planner including activation quantization. No production selector change or model-level speed claim.",
+        "cases": [
+          {
+            "encoding": "q8_0",
+            "K": 2816,
+            "N": 4096,
+            "role": "Gemma26 representative projection requested by root"
+          },
+          {
+            "encoding": "q4_k",
+            "K": 5376,
+            "N": 21504,
+            "role": "Gemma31 blk.0.ffn_gate.weight / ffn_up.weight",
+            "index_sha256": "87e7f05fcdd842877e243781dad9aee98709ebfcfc3b1ce3c7224a697cc7852b",
+            "artifact": "090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943",
+            "weight_bytes": 65028096
+          }
+        ],
+        "rows": [
+          1,
+          2,
+          8,
+          16
+        ],
+        "data": "Gaussian F32 weight source seed20261108, one GGML CPU quantize_chunk per complete matrix; four identical independent packed device copies rotating launch modulo4. Seed20261109 F32 inputs. No model payload copied.",
+        "memory": "Assert four packed copies exceed actual device L2; print extents/L2; fixed512MiB launch workspace from existing harness. No expanded GPU weights.",
+        "timing": "Two graph warmups per arm, stream synchronization; 64 complete products per graph; seven batches, arm order AB,BA,AB,BA,AB,BA,AB using same stream CUDAevents. Report seven raw samples per arm, median/range and candidate/planner ratio. CPU data generation, quantization, captures, uploads and correctness checks excluded. Planner graph includes its activation quantization and chosen kernels; print resolved route.",
+        "numerical": "Require every output finite. Report full-output arm relative RMS/maxabs, and first/last input row with output0,N/3,N-1 against pinned CPU dequantized weights and FP64 dot. Errors informational, no bitexact requirement and no new quality qualification.",
+        "stop": "Stop nonmechanical build/functional failure and report root. One shared hostTU compile/link using existing closure, no CUDA rebuild; one exclusive Spark GPU job timeout600. No expansion until root reviews.",
+        "interpretation": "Per-shape cost screen only. Compare medians and overlapping ranges; do not infer whole-model impact or formal1% gate. Root chooses dispatch direction using these measurements and existing model quality probes. Preserve frozen existing performance controls.",
+        "raw_output": "outside repository under spark:~/scratch/m35-d3a/densequant-screen"
+      }
+    },
+    "densequant-protocol-addendum.json": {
+      "sha256": "3f7156e68457d7dd582e8b774719fbbf3ab9cd08751c6230beb934314fce0137",
+      "content": {
+        "before_any_timing": true,
+        "normal_planner": "Root review requires registry kg::MeasuredRanks() and actual cudaDeviceProp device_model/SMcount so measured MMVQ rowbands match production; prior scratchregistry omitted measuredranks. ScratchBuilder SetOwner(0) supplies exact owned spatial graph port. No arithmetic/data/timing protocol change.",
+        "attempts": "Build1 failed mechanical JSON format braces; fixed build2 passed. Screen2 failed first Q8rows1 LowerStep on joinedowner input before ANY timing. Build3 addsOwner0; queued screen3 canceled BEFOREADMISSION for required measuredranks/devicefacts correction. Only final measured-comparator retry eligible."
+      }
+    },
+    "densequant-protocol-q8-only.json": {
+      "sha256": "d375bf9bbf5d0d600795609d1d084dc848b595a090b3669e32939ac0107e3077",
+      "content": {
+        "purpose": "Root-approved scope correction before any measurements: only supported existing Q8_0 F32 decoder is screened. Original Q4_K shape was authenticated but has no existing F32 decode.vector implementation and is REMOVED; no decoder added.",
+        "cases": [
+          {
+            "encoding": "q8_0",
+            "K": 2816,
+            "N": 4096
+          }
+        ],
+        "rows": [
+          1,
+          2,
+          8,
+          16
+        ],
+        "normal_planner": "kg::Implementations with kg::MeasuredRanks(), actual device_model/multiprocessors/arch, explicit single-owner graph port. LowerStep first measures exact physical extent with activations0 then allocates and lowers bound addresses; both outside capture/timing.",
+        "unchanged_protocol": "Four packed device copies assert >actualL2; one CPU quantization per matrix, seeded Gaussian F32 inputs, graphs64launches, seven alternating batches, two warmups perarm; all-output finite and pair numerical error, six FP64 sample errors. No production selector change or CUDA rebuild. Timing informational product cost only.",
+        "previous_attempts": "Build1 JSON brace compiletypo fixed. Screen2 joinedowner input rejection, screen4 physicalextent rejection; each before ANY timing. Screen3 canceled beforeadmission for production measuredranks correction. Zero timing samples from allpriorattempts."
+      }
+    }
+  },
+  "source_sha256": "3be70cbb4a0de71d82b0de377e7551582960629376b343673adc7705b750a9c9",
+  "binary_sha256": "db261301ad3ede3beda6257dae45ec1f81b7a873f9959fef09ffbfcdc0cbc78a",
+  "archive_inputs": {
+    "src/kernels/ggml/libllmp_ggml_kernels.a": {
+      "sha256": "15faf3f877059c26c9e89305aa511ddaba5028346b2b17cf4339d26bdebecbfa",
+      "bytes": 83053008
+    },
+    "src/kernels/decode/libllmp_decode_kernels.a": {
+      "sha256": "4b3b2687950bf7d290286a710afb95e7e3c35d577fb6e7b56892e0eba95f7570",
+      "bytes": 18429612
+    },
+    "src/planner/libllmp_planner.a": {
+      "sha256": "d7825533394a6c7ef461acf248d2f47537898be96e1ce1f909619f9d4612f29a",
+      "bytes": 25782722
+    },
+    "src/kernels/ggml/libllmp_ggml_tensors.a": {
+      "sha256": "f10b60694d18873e13b538689eda3caee3db0ef73e7c5b8a59e789577661e673",
+      "bytes": 21652240
+    },
+    "src/kernels/ggml/libllmp_ggml_support.a": {
+      "sha256": "32c184464d24e139381d03f0097f4481b91768ecdfd59fbed44c4079795a440f",
+      "bytes": 549226
+    },
+    "third_party/ds4-4802db0e251a3e2f/lib/libllmp_ds4_d2r.a": {
+      "sha256": "6bcabc8e61cbbd4a503334d20bd2d7ea5210033e1f4fa9b260927851b3e8d844",
+      "bytes": 255526
+    },
+    "third_party/ggml-444554daff48be74/lib/libllmp_ggml_cuda.a": {
+      "sha256": "24bf71aef1cb76cca3c6bf0979e2030f87a5ce0612fda3ff35629b460352bcce",
+      "bytes": 94742266
+    },
+    "third_party/ggml-444554daff48be74/lib/libllmp_ggml_base.a": {
+      "sha256": "8f55d06afc2297dcde7643420075ccd0bff51efd4311b80bad949e666c23caf0",
+      "bytes": 4080264
+    },
+    "third_party/ds4-4802db0e251a3e2f/lib/libllmp_ds4_hca.a": {
+      "sha256": "f18d8587cf3754a5816b1ec71b4499bebc922fd1b39c262e4581b879f2f04598",
+      "bytes": 281742
+    },
+    "src/providers/cuda/libllmp_cuda_device_runtime.a": {
+      "sha256": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "bytes": 912766
+    },
+    "src/providers/cuda/libllmp_cuda_device_memory.a": {
+      "sha256": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "bytes": 1733682
+    },
+    "src/kernels/ggml/libllmp_ggml_cutlass.a": {
+      "sha256": "5f9714d57f38fe4bcfa2203d6da9c8255ea689aa42bc08e8de8d33b1ec12cba2",
+      "bytes": 3592004
+    },
+    "src/kernels/common/libllmp_step_common.a": {
+      "sha256": "4edacd2348eb41967fb23a7b7f506af1ccacf27a1d1afd450c6a0f09fc2763f3",
+      "bytes": 3139342
+    },
+    "src/execution/libllmp_execution.a": {
+      "sha256": "fdaac94b37c522d3333581de1fe5fb619bc09397e8b1b7749db84eebe7d3ed93",
+      "bytes": 6383854
+    },
+    "src/memory/libllmp_memory.a": {
+      "sha256": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "bytes": 3153802
+    },
+    "src/execution/libllmp_sampling.a": {
+      "sha256": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "bytes": 649634
+    },
+    "src/components/libllmp_components.a": {
+      "sha256": "a2802eeb8bef127ac0bfc121815885c6f9ab2ebe26ae6856891855cd58d870da",
+      "bytes": 43371270
+    },
+    "src/spec/libllmp_spec.a": {
+      "sha256": "0c32f61ea7390091fc23625b24372b67c8b9dee56195953701d74ff70155b712",
+      "bytes": 30830132
+    },
+    "src/model/libllmp_model.a": {
+      "sha256": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "bytes": 4773982
+    },
+    "src/ir/libllmp_ir.a": {
+      "sha256": "6d17f8ed5e4d03fa226cf789ba20a974975a7b5ab38d45147e12e2d5f160eeaa",
+      "bytes": 11083676
+    },
+    "src/catalog/libllmp_catalog.a": {
+      "sha256": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "bytes": 2015620
+    },
+    "src/artifact/libllmp_artifact.a": {
+      "sha256": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "bytes": 6892136
+    },
+    "src/format/libllmp_format.a": {
+      "sha256": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "bytes": 593664
+    },
+    "src/base/libllmp_gguf.a": {
+      "sha256": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "bytes": 969706
+    },
+    "src/platform/libllmp_platform.a": {
+      "sha256": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "bytes": 9756288
+    },
+    "src/base/libllmp_report.a": {
+      "sha256": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "bytes": 758562
+    },
+    "src/providers/libllmp_device_memory.a": {
+      "sha256": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "bytes": 1208992
+    },
+    "src/base/libllmp_base.a": {
+      "sha256": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "bytes": 2755780
+    },
+    "src/base/libllmp_json.a": {
+      "sha256": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+      "bytes": 1117116
+    }
+  },
+  "normal_planner_contract": "kg::Implementations()+kg::MeasuredRanks(), actual CUDA device model/SM/arch; explicit owner0; exact two-pass physical LowerStep extent allocation outside capture/timing.",
+  "raw_evidence": {
+    "log": "spark:~/.local/share/llmp/jobs/d3a-densequant-screen5/log",
+    "scratch": "spark:~/scratch/m35-d3a/densequant-screen",
+    "local": "/tmp/llmp-d3a-fa/densequant-screen5.log"
+  },
+  "conclusion": "The existing Q8_0 F32-activation vector is more accurate on sampled dot products but costs roughly 10%,15%,114%,234% at rows1,2,8,16 for this shape. Per-product screen only; root chooses production direction with actual model gates."
+}

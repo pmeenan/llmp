@@ -1444,7 +1444,9 @@ TEST(IrTest, EveryFusedKindAndCompositeDecomposes) {
   // Every fused kind but grouped_stores, a batch key that is never a node.
   for (std::uint16_t k = 1; k <= static_cast<std::uint16_t>(kLastFusedKind); ++k) {
     EXPECT_EQ(HasDecomposition(Fused(static_cast<FusedKind>(k))),
-              static_cast<FusedKind>(k) != FusedKind::kGroupedStores)
+              static_cast<FusedKind>(k) != FusedKind::kGroupedStores &&
+                  static_cast<FusedKind>(k) != FusedKind::kPrepareI16 &&
+                  static_cast<FusedKind>(k) != FusedKind::kPreparedI16Product)
         << k;
   }
   EXPECT_FALSE(HasDecomposition(Fused(FusedKind::kNone)));
@@ -1916,6 +1918,69 @@ TEST(IrTest, InverseRopeGroupedMatMulDecomposesMultipartRowAddressableWeights) {
     if (n.key == Primitive(Op::kMatMul)) saw_matmul = true;
   }
   EXPECT_TRUE(saw_matmul);
+}
+
+TEST(IrI16, DirectOpaqueOpsRejectMissingExtraAndUnexpectedParameters) {
+  for (const auto kind : {FusedKind::kPrepareI16, FusedKind::kPreparedI16Product}) {
+    const unsigned required = kind == FusedKind::kPrepareI16 ? 1U : 3U;
+    for (const unsigned count : {0U, required - 1, required + 1}) {
+      Builder b;
+      const auto x = b.Input(F32({64, 2}));
+      const std::vector<TensorId> sources(count, x);
+      b.Fused(kind, sources, ProductParams{.arithmetic = ProductArithmetic::kBlock32I16F32});
+      EXPECT_FALSE(b.ok());
+      EXPECT_EQ(ErrorOf(b), GraphError::kArity);
+    }
+  }
+  Builder b;
+  const auto x = b.Input(F32({64, 2}));
+  b.Fused(FusedKind::kPrepareI16, std::array{x}, std::uint32_t{1});
+  EXPECT_FALSE(b.ok());
+  EXPECT_EQ(ErrorOf(b), GraphError::kParams);
+}
+
+TEST(IrI16, OpaquePreparedBytesAreNotFloatingArithmetic) {
+  Builder b;
+  const auto x = b.Input(F32({64, 2}));
+  const auto p = b.Fused(FusedKind::kPrepareI16, std::array{x})[0];
+  b.Add(p, p);
+  EXPECT_FALSE(b.ok());
+}
+
+TEST(IrI16, OpaquePreparationHasExactSchemaAndNoSurrogateDecomposition) {
+  for (unsigned bad = 0; bad < 8; ++bad) {
+    SCOPED_TRACE(bad);
+    Builder b;
+    const auto x = b.Input(F32({64, 2}));
+    const auto p = b.Fused(FusedKind::kPrepareI16, std::array{x})[0];
+    EXPECT_EQ(b.tensor(p).format.encoding, Encoding::kU8);
+    EXPECT_EQ(b.tensor(p).shape().ne, ShapeOf({144, 2}).ne);
+    auto payload = p;
+    if (bad == 1) payload = b.Input(Dense(Encoding::kI8, ShapeOf({144, 2})));
+    if (bad == 2) payload = b.Input(Dense(Encoding::kU8, ShapeOf({143, 2})));
+    if (bad == 3) payload = b.Input(Dense(Encoding::kU8, ShapeOf({144, 1})));
+    const auto w = b.Weight({.encoding = Encoding::kQ8_0,
+                             .layout = bad == 6   ? Layout::kSplit
+                                       : bad == 7 ? Layout::kDense
+                                                  : Layout::kGgmlBlocks,
+                             .shape = ShapeOf({64, 32})},
+                            WeightRef{});
+    ProductParams params{.arithmetic = ProductArithmetic::kBlock32I16F32};
+    if (bad == 4) params.arithmetic = ProductArithmetic::kImplementation;
+    if (bad == 5) params.accumulate = Accumulate::kF32;
+    const auto y = b.Fused(FusedKind::kPreparedI16Product, std::array{w, x, payload}, params)[0];
+    if (bad) {
+      EXPECT_FALSE(b.ok());
+      continue;
+    }
+    b.Output(y);
+    EXPECT_TRUE(std::move(b).Finish());
+  }
+  for (const auto kind : {FusedKind::kPrepareI16, FusedKind::kPreparedI16Product}) {
+    EXPECT_FALSE(HasDecomposition(Fused(kind)));
+    ASSERT_NE(Traits(Fused(kind)), nullptr);
+    EXPECT_EQ(Traits(Fused(kind))->reference, ReferencePath::kNone);
+  }
 }
 
 }  // namespace

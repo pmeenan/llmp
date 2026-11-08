@@ -1,0 +1,126 @@
+{
+  "status": "REJECTED: both two-R8 primary regressions exceed fixed2% guard",
+  "job": 760,
+  "candidate": "Original-arithmetic DP4A output-quad scheduling",
+  "source_manifest": {
+    "base_sha256": "b61463d3a472ad386479e6422bef9de70c7cebda0a1a9d92848c4552be98f84a",
+    "files": {
+      "i16_dp4a_output_quad.cu": "f0b5d2057be9dd211c418c284e5093e0c816e34bdad30b541c3c4d007cdaed3b",
+      "i16_dp4a_output_quad.h": "68d4dac554306f7c6a1cfaae1e071b9f587c3cfe44577cb763179dceb1472620",
+      "kernel.diff": "0ba44a64589c0dc4f4cf4603ccc517f5b3019fa9b656f06560680b17e3b92f0b",
+      "CONTRACT.md": "f4b30a950fa349a5a154f4e3bd8d5136b6b2f1144bc93901dfeabcea49b89b41"
+    }
+  },
+  "candidate_object_sha256": "ba57a96228ef521936e45fff3c2ec4c60fdfa54e6f8c6f1aff2f37898efa316a",
+  "baseline_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+  "baseline_identity": "Archived original production31f3/9b2; not rejected W8 arithmetic",
+  "execution": {
+    "rc": 0,
+    "seconds": 20.485579452011734,
+    "ELF_sha256": "15015746c1d2b7e856753ad34425a74beb306a60a60975ce245937f50cde1480",
+    "log_sha256": "64d60dcb5e79e3be5d6a2d6a82dd3332e10c37e4bc194f5f84616cecb5bcf8d4",
+    "prereg_sha256": "2f8408125da06574f31cbc14c5e796e88e4e5a55fceedb867cfd8588818b25b4",
+    "production_inputs_unchanged": true,
+    "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+    "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only"
+  },
+  "protocol": {
+    "shapes": [
+      [
+        4096,
+        2816,
+        8
+      ],
+      [
+        2816,
+        262144,
+        8
+      ]
+    ],
+    "iterations": 64,
+    "warmups": 2,
+    "batches": 7,
+    "order": "AB/BA alternating",
+    "criterion": "BOTH primaryDot-only median regressions<=2%; failstop/noextension; rootreview required full6",
+    "fulloutput_controls": "exactproduction finiteoutput+guardbytes beforetiming, unchangedhost"
+  },
+  "counts": {
+    "fixture": 2,
+    "numeric_sample": 2048,
+    "numerical_control": 8,
+    "correctness": 4,
+    "timing": 56,
+    "post_timing_guards": 4,
+    "median": 8
+  },
+  "embedded_validation": "Actual timed-shape2048 FP64 checks,8 numerical summaries,4 fulloutput-bit checks,4 post-timing guards pass; no complete standalone proof/sanitizer or independent model claim.",
+  "modes": {
+    "primary": {
+      "cases": [
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "medians_us": [
+            82.6115012,
+            85.6195018
+          ],
+          "regression_percent": 3.6411402241894875
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "medians_us": [
+            5441.08486,
+            5644.238
+          ],
+          "regression_percent": 3.7336881380673814
+        }
+      ]
+    },
+    "secondary": {
+      "cases": [
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "medians_us": [
+            84.0215012,
+            89.4209966
+          ],
+          "regression_percent": 6.426325789094567
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "medians_us": [
+            5455.96361,
+            5661.13377
+          ],
+          "regression_percent": 3.760475227949711
+        }
+      ]
+    }
+  },
+  "decision": "Stop: primary body+3.6411402241894875%,head+3.7336881380673814%; no extension/full-six/proof/sanitizer/model/adoption",
+  "authority": {
+    "full6_run": false,
+    "standalone_proof_run": false,
+    "standalone_sanitizer_run": false,
+    "model_run": false,
+    "model_quality_transfer": false,
+    "production_adoption": false
+  },
+  "external_raw": "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-quad-controls; local retained micro.log; raw samples/closure arrays excluded from aggregate",
+  "receipt_hashes": {
+    "i16-dp4a-output-quad-controls-review/micro-summary.json": "670089b5578192de3e9d50f5b0dbb3500844672fe16fe61ab7919444d045597c",
+    "i16-dp4a-output-quad-controls-review/micro-result.json": "66ab56512b481cf53569b2908663ff965d1be254428fe6b6e097fdbcfe2e258e",
+    "i16-dp4a-output-quad-controls-review/micro-prereg.json": "2f8408125da06574f31cbc14c5e796e88e4e5a55fceedb867cfd8588818b25b4",
+    "i16-dp4a-output-quad-controls-review/micro.log": "64d60dcb5e79e3be5d6a2d6a82dd3332e10c37e4bc194f5f84616cecb5bcf8d4",
+    "i16-dp4a-output-quad-review/manifest.json": "29d5acf55a3fb8f76cfc499ed7bb6ba386bb9f7897c550d5f502918db49790b2",
+    "i16-dp4a-output-quad-review/build-result.json": "98fa015e99bc48db9e34676bf1740c9ebc8eb5d96bae23f7f259039d5d7e2aab",
+    "i16-dp4a-output-quad-review/static-result.json": "e354ce38f6817f2de5ad8a2af0402fc71c12eb4f56be7bb221e0aca1d9792850"
+  }
+}

@@ -448,13 +448,10 @@ TEST_F(Dsv4EngineTarget, PlainTokensAndRowsAgreeOnTheEngine) {
   EXPECT_EQ(Engine().runner().coverage().violations, 0U);
 }
 
-// The same with DSpark configured and its joined waves forced plain (the
-// token-only C2 waves): a lone owner speculates, so only the joined waves
-// and a speculative step with one row left (plain, Llm::
-// RunPreparedGenerationWave) choose on the device. The lone owner's
-// first step keeps two of its three rows on this prompt (greedy decoding is
-// deterministic, so is the count): one device token; the joined pair's two
-// waves of two and the owner left alone for its last row: five.
+// With DSpark configured and joined waves forced plain, joined active
+// owners select on the device. Scalar waves speculate unless only one token
+// remains; the helper derives the exact device count from this declared mode
+// and each wave's remaining work, independently of draft acceptance.
 TEST_F(Dsv4EngineDspark, PlainTokensAndRowsAgreeWithDspark) {
   Shape shape;
   shape.drafter = true;
@@ -464,7 +461,8 @@ TEST_F(Dsv4EngineDspark, PlainTokensAndRowsAgreeWithDspark) {
   EXPECT_EQ(model->logit_width(), kVocab);
   const auto r = llmp::test::CheckPlainServing(
       *life->server, *model, kVocab, [&](std::uint32_t id) { return StateHash(id); },
-      [&] { return Engine().counts().greedy_tokens; }, {1, 5});
+      [&] { return Engine().counts().greedy_tokens; },
+      llmp::test::PlainServingMode::kScalarSpeculative);
   ASSERT_TRUE(r) << (r ? "" : r.error());
   EXPECT_EQ(Engine().runner().coverage().violations, 0U);
 }
@@ -688,12 +686,21 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
       sessions.owned[i] = std::move(*opened);
     }
     const auto before = Engine().counts();
+    std::uint64_t expected_greedy_tokens = 0;
     for (unsigned wave = 0; wave < 48 && (!sessions.owned[0]->done() || !sessions.owned[1]->done());
          ++wave) {
       std::array<rt::Llm::GenerationSession*, 2> active{};
       std::size_t count = 0;
       for (auto& s : sessions.owned)
         if (!s->done()) active[count++] = s.get();
+      // RunPreparedGenerationWave uses RunPlain for the last owner's final
+      // token, even in forced speculative mode; only device choice counts it.
+      if (device && count == 1) {
+        for (std::size_t i = 0; i < sessions.owned.size(); ++i)
+          if (active[0] == sessions.owned[i].get() &&
+              out[i].tokens.size() == options[i].max_tokens - 1)
+            ++expected_greedy_tokens;
+      }
       const auto ran = Engine().RunGenerationWave(std::span(active).first(count));
       ASSERT_TRUE(ran) << "wave " << wave << ": " << (ran ? "" : ran.error());
     }
@@ -701,7 +708,7 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
     EXPECT_GT(after.joined_waves, before.joined_waves);
     EXPECT_GT(after.speculative_units, before.speculative_units);
     EXPECT_GT(after.drafted, before.drafted);
-    EXPECT_EQ(after.greedy_tokens, before.greedy_tokens);
+    EXPECT_EQ(after.greedy_tokens - before.greedy_tokens, expected_greedy_tokens);
     for (std::uint32_t i = 0; i < 2; ++i) {
       ASSERT_TRUE(sessions.owned[i]->done());
       ASSERT_TRUE(sessions.owned[i]->Finish());
@@ -764,6 +771,7 @@ TEST_F(Dsv4EngineDspark, TheConfidenceHeadScoresEachDraftRowOnTheDevice) {
   options.stop = false;
   rt::Generation out;
   const auto before = Engine().counts();
+  std::uint64_t expected_judged = 0, expected_unjudged = 0;
   {
     SessionSet<rt::Llm::GenerationSession, 1> sessions;
     auto session = Branch(0).BeginGeneration(last, options, out);
@@ -771,8 +779,15 @@ TEST_F(Dsv4EngineDspark, TheConfidenceHeadScoresEachDraftRowOnTheDevice) {
     sessions.owned[0] = std::move(*session);
     for (unsigned wave = 0; wave < 192 && !sessions.owned[0]->done(); ++wave) {
       std::array<rt::Llm::GenerationSession*, 1> active{sessions.owned[0].get()};
+      const auto remaining = options.max_tokens - out.tokens.size();
+      ASSERT_GT(remaining, 0U);
+      const auto drafted_before = Engine().counts().drafted;
       const auto ran = Engine().RunGenerationWave(active);
       ASSERT_TRUE(ran) << "wave " << wave << ": " << (ran ? "" : ran.error());
+      const auto drafted_now = Engine().counts().drafted - drafted_before;
+      const auto judged = std::min<std::uint64_t>(drafted_now, remaining - 1);
+      expected_judged += judged;
+      expected_unjudged += drafted_now - judged;
     }
     ASSERT_TRUE(sessions.owned[0]->done());
   }
@@ -808,12 +823,13 @@ TEST_F(Dsv4EngineDspark, TheConfidenceHeadScoresEachDraftRowOnTheDevice) {
     accepted += a;
   }
   ASSERT_GT(records, 0U);
-  // The records hold the judged rows: every verified draft but those of the
-  // reply's last verify past its 96th token (a full-block verify judges only
-  // the rows the reply may still emit), fewer than a block.
+  // Each verify judges at most the remaining reply rows after its anchor.
+  // Rejections can produce several clipped tail verifies; account for each
+  // wave rather than assuming all unjudged drafts belong to the last one.
   const std::uint64_t drafted = after.drafted - before.drafted;
   EXPECT_LE(rows, drafted);
-  EXPECT_LT(drafted - rows, 3U);
+  EXPECT_EQ(rows, expected_judged);
+  EXPECT_EQ(drafted - rows, expected_unjudged);
   EXPECT_EQ(accepted, after.accepted - before.accepted);
   ASSERT_GT(count[0], 0U) << "no refused draft in " << records << " verifies";
   ASSERT_GT(count[1], 0U) << "no accepted draft in " << records << " verifies";

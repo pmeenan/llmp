@@ -1051,6 +1051,7 @@ const ComponentDef& HeadLinear() {
   static constexpr std::array kNumericalProductRoles{
       std::string_view{"weight"}, std::string_view{"projection"}, std::string_view{"markov_w1"},
       std::string_view{"markov_w2"}};
+  static constexpr std::array<std::string_view, 1> kI16ProductRoles{"weight"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -1062,6 +1063,11 @@ const ComponentDef& HeadLinear() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
                     .encodings = numerics::kPreparedWeightEncodings},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "head.linear",

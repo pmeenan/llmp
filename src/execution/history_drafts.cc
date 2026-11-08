@@ -34,9 +34,28 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
       if (std::equal(suffix.begin(), suffix.end(), candidate.begin())) {
         const std::size_t match_end = static_cast<std::size_t>(j);
         const std::size_t available = total - (match_end + 1);
-        const std::size_t count = std::min(max_drafts, available);
+        std::size_t count = std::min(max_drafts, available);
         if (count == 0) {
           continue;
+        }
+        // Older matches end earlier, so each has at least this many continuation tokens.
+        // Keep the most recent continuation only where every same-length match agrees.
+        for (std::ptrdiff_t older = j - 1; older >= j_min; --older) {
+          const auto earlier = history.subspan(
+              static_cast<std::size_t>(older - static_cast<std::ptrdiff_t>(n) + 1), n);
+          if (!std::equal(suffix.begin(), suffix.end(), earlier.begin())) {
+            continue;
+          }
+          const std::size_t continuation = static_cast<std::size_t>(older) + 1;
+          std::size_t common = 0;
+          while (common < count &&
+                 history[match_end + 1 + common] == history[continuation + common]) {
+            ++common;
+          }
+          count = common;
+          if (count == 0) {
+            return {};  // Ambiguous longest n-gram: do not retry a shorter match.
+          }
         }
         std::vector<DraftProposal> proposals;
         proposals.reserve(count);

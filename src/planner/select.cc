@@ -361,8 +361,14 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
       case FusedKind::kMatMulIdGlu:
       case FusedKind::kMoeExperts:
         return Product(s0, At(sources, 2));
+      case FusedKind::kPreparedI16Product:
       case FusedKind::kMatMulAdd:
         return Product(s0, At(sources, 1));
+      case FusedKind::kPrepareI16:
+        return s0 == nullptr ? QueryShape{}
+                             : QueryShape{.rows = s0->ne(1),
+                                          .k = s0->ne(0),
+                                          .n = (s0->ne(0) / 32) * ir::kI16PreparedBlockBytes};
       case FusedKind::kPreparedProducts:
         return sources.empty() ? QueryShape{} : Product(s0, sources.back());
       case FusedKind::kStateBankAttention: {
@@ -772,6 +778,7 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     return std::nullopt;
   QueryShape shape = Shape(graph, node, node.key);
   auto anchor = node.key;
+  if (node.key == ir::Fused(FusedKind::kPreparedI16Product)) anchor = ir::Primitive(Op::kMatMul);
   if (NumericalOperands(node) == 2) {
     // The fused output has no independent authority for its second product.
     // Project each product's actual K/N from that operand, with the shared
@@ -781,10 +788,12 @@ std::optional<NumericalQualification> SelectionView::Qualification(
     shape.k = weight.ne(0);
     shape.n = weight.ne(1);
   }
-  const bool product_node = node.key == ir::Primitive(Op::kMatMul) ||
+  const bool product_node = node.key == ir::Fused(FusedKind::kPreparedI16Product) ||
+                            node.key == ir::Primitive(Op::kMatMul) ||
                             node.key == ir::Primitive(Op::kMatMulId) ||
                             NumericalOperands(node) == 2;
-  const bool product_contract = (change == NumericalChange::kQ8VectorReduction ||
+  const bool product_contract = (change == NumericalChange::kBlock32I16ProductInput ||
+                                 change == NumericalChange::kQ8VectorReduction ||
                                  change == NumericalChange::kMxfp8ProductInput) &&
                                 product_node;
   const auto weight = ResolveWeightOperand(graph, node, weight_operand);

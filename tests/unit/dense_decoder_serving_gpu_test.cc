@@ -35,11 +35,13 @@
 #include <utility>
 #include <vector>
 
+#include "base/json.h"
 #include "base/sha256.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
 #include "plain_token_serving_checks.h"
 #include "runtime/serving.h"
+#include "support/golden.h"
 #include "v1_frozen.h"
 
 namespace {
@@ -75,6 +77,96 @@ constexpr std::array<Profile, 11> kProfiles{{
     {"Qwen2_EXL3_4_5_C2", "qwen2-exl3-4.5", 151936, 2, true, 151665},
     {"Qwen2_EXL3_4_5_C4", "qwen2-exl3-4.5", 151936, 4, true, 151665},
 }};
+
+// D3a: the generic dense mapping does not promise owner_row_invariant.
+// The two Llama formats use their own llama.cpp v0.9.0 row-count spreads
+// under prereg-d3a-regate.json and prereg-d3a-dense-q8.json; other profiles
+// keep token equality. Both rules retain the same spread and near-tie factors.
+struct JoinedSpread {
+  std::string_view profile;
+  std::string_view golden;
+  std::string_view model;
+};
+constexpr std::array<JoinedSpread, 2> kJoinedSpreads{{
+    {"Llama32_1B_Q4_K_M", "llama1b_rowcount.json", "llama1b"},
+    {"Llama32_1B_Q8_0", "llama1b_q8_rowcount.json", "llama1b-q8"},
+}};
+constexpr double kSpreadFactor = 2.0;
+constexpr double kNearTie = 0.5;
+
+std::vector<double> LogSoftmax(std::span<const float> row) {
+  const double top = *std::ranges::max_element(row);
+  double total = 0.0;
+  for (const float x : row) total += std::exp(static_cast<double>(x) - top);
+  const double shift = top + std::log(total);
+  std::vector<double> out(row.size());
+  for (std::size_t j = 0; j < row.size(); ++j) out[j] = static_cast<double>(row[j]) - shift;
+  return out;
+}
+
+// The joined generation against the solo one under the rule above.
+void ExpectJoinedWithinReferenceSpread(const rt::Generation& joined, const rt::Generation& solo,
+                                       std::uint32_t owner, const JoinedSpread& spread) {
+  namespace json = llmp::base::json;
+  auto rc = llmp::test_support::golden::LoadJson("m35-d3a-ggml-v090", spread.golden);
+  ASSERT_TRUE(rc) << rc.error();
+  const auto models = rc->root().find("models");
+  ASSERT_TRUE(models.has_value());
+  const auto model = models->find(spread.model);
+  ASSERT_TRUE(model.has_value());
+  const auto positions = model->find("positions");
+  ASSERT_TRUE(positions.has_value());
+  ASSERT_GT(positions->size(), 0U);
+  double ref_kl = 0.0;
+  double ref_max = 0.0;
+  for (std::size_t i = 0; i < positions->size(); ++i) {
+    const json::Value probe = positions->at(i);
+    const auto kl = probe.find("kl");
+    const auto max_abs = probe.find("max_abs");
+    ASSERT_TRUE(kl.has_value() && max_abs.has_value());
+    ref_kl += kl->float64().value_or(NAN) / 2.0;  // summed over the probe's two rows
+    ref_max = std::max(ref_max, max_abs->float64().value_or(NAN));
+  }
+  ref_kl /= static_cast<double>(positions->size());
+  ASSERT_TRUE(std::isfinite(ref_kl) && std::isfinite(ref_max));
+  ASSERT_EQ(joined.tokens.size(), solo.tokens.size());
+  ASSERT_EQ(joined.logits.size(), joined.tokens.size());
+  ASSERT_EQ(solo.logits.size(), solo.tokens.size());
+  double kl = 0.0;
+  double worst = 0.0;
+  std::size_t rows = 0;
+  for (std::size_t i = 0; i < joined.tokens.size(); ++i) {
+    // Row i chose token i from the same history while tokens 0..i-1 agree.
+    const auto& a = solo.logits[i];
+    const auto& b = joined.logits[i];
+    ASSERT_EQ(a.size(), b.size());
+    const auto p = LogSoftmax(a);
+    const auto q = LogSoftmax(b);
+    double row_kl = 0.0;
+    for (std::size_t v = 0; v < a.size(); ++v) {
+      row_kl += std::exp(p[v]) * (p[v] - q[v]);
+      worst = std::max(worst, std::fabs(static_cast<double>(a[v]) - b[v]));
+    }
+    kl += row_kl;
+    ++rows;
+    if (joined.tokens[i] != solo.tokens[i]) {
+      const auto s = static_cast<std::size_t>(solo.tokens[i]);
+      const auto j = static_cast<std::size_t>(joined.tokens[i]);
+      std::printf("owner %u row %zu: solo %d joined %d, gaps %.4f (solo row) and %.4f (joined)\n",
+                  owner, i, solo.tokens[i], joined.tokens[i], a[s] - a[j], b[j] - b[s]);
+      EXPECT_LE(a[s] - a[j], kNearTie) << "owner " << owner << " row " << i;
+      EXPECT_LE(b[j] - b[s], kNearTie) << "owner " << owner << " row " << i;
+      break;
+    }
+  }
+  kl /= static_cast<double>(rows);
+  std::printf(
+      "owner %u: %zu rows, mean KL(solo || joined) %.6g (bound %.6g), max |logit "
+      "difference| %.4f (bound %.4f); reference mean row KL %.6g, largest %.4f\n",
+      owner, rows, kl, kSpreadFactor * ref_kl, worst, kSpreadFactor * ref_max, ref_kl, ref_max);
+  EXPECT_LE(kl, kSpreadFactor * ref_kl) << "owner " << owner;
+  EXPECT_LE(worst, kSpreadFactor * ref_max) << "owner " << owner;
+}
 
 bool Finite(std::span<const float> row, std::size_t width) {
   return row.size() == width && std::ranges::all_of(row, [](float v) { return std::isfinite(v); });
@@ -508,7 +600,13 @@ TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedE
   const std::uint32_t slots = profile().slots;
   std::uint64_t spill_bytes = 0;
   for (std::uint32_t owner = 0; owner < slots; ++owner) {
-    EXPECT_EQ(out.generated[owner].tokens, life->solo[owner].tokens) << "owner " << owner;
+    const auto spread =
+        std::ranges::find(kJoinedSpreads, std::string_view(profile().name), &JoinedSpread::profile);
+    if (spread != kJoinedSpreads.end()) {
+      ExpectJoinedWithinReferenceSpread(out.generated[owner], life->solo[owner], owner, *spread);
+    } else {
+      EXPECT_EQ(out.generated[owner].tokens, life->solo[owner].tokens) << "owner " << owner;
+    }
     ASSERT_EQ(out.generated[owner].tokens.size(), 4U);
     ASSERT_EQ(out.generated[owner].logits.size(), 4U);
     ASSERT_EQ(out.generated[owner].steps, 3U);

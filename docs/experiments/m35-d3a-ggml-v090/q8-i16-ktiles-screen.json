@@ -1,0 +1,990 @@
+{
+  "format": "llmp-d3a-i16-ktiles-screen/1",
+  "status": "REJECTED: frozen two-R1 guards FAIL; no adoption, expansion, model run or production change",
+  "candidate": {
+    "status": "LOCAL SCRATCH implementation only; unbuilt/unexecuted; root review pending",
+    "run_authorized": false,
+    "baseline_sha256": "b150a59357f2243aa376c4389c561a512128f977389449b8f9cfdd49cc868f63",
+    "files": {
+      "i16_mma_single.cu": "919d49d5f57dcde6b8357fee3a1ab19acd4ce84a869417f5d549a6c4ea4c485d",
+      "i16_mma_single.h": "fb89cf9bfccfaab8e4720c0ab16193ab2ae67ad07796e26a3ba222f1149c5fe0",
+      "kernel.diff": "296bb9e11a97dccf62c3cb323d83aa694462b59a844fc401e814a47e1381fc51"
+    },
+    "scope": [
+      "Single branch only",
+      "Single grid outputs instead of ceil(outputs/8)",
+      "Prepare, false body, host API and checks unchanged"
+    ],
+    "proof_contract": "Reuse all existing636 full cross-MMA bit, fallback, PDL, guard and numeric controls without threshold changes."
+  },
+  "prereg": {
+    "format": "llmp-i16-mma-micro-prereg/1",
+    "source_sha256": "1ec14eaafef93dadd65e098f27db5e4e109b56b8e7b46eceec41ef4129e31f7c",
+    "protocol_sha256": "60a3a8b7651547d5b15336d1eaae0efe0fdfe7c676f298fed253213e6d06df7b",
+    "ELF_sha256": "1e944f013069ef89e6898a5e9cae76c20a038b9f3ae6f57e5c198f140d78c076",
+    "MMA_object_sha256": "315c5956586939c7fbdd09b5a001926f819d057be06eb1e8afa8838018c07558",
+    "production_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "arms": [
+      "canonical_DP4A",
+      "tiled32K_single"
+    ],
+    "shapes_K_N_rows_weight": [
+      [
+        4096,
+        2816,
+        1,
+        0
+      ],
+      [
+        2816,
+        262144,
+        1,
+        0
+      ]
+    ],
+    "iterations": 64,
+    "warmups": 2,
+    "batches": 7,
+    "order": [
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ]
+    ],
+    "criterion": "BOTH primaryDot R1medians time_regression<=2% vsbaseline31f3; secondaryseparate; failureSTOP nofullscreen/model/extension; successrequiresrootreview",
+    "expected_counts": {
+      "timing": 56,
+      "median": 8,
+      "correctness": 4,
+      "post_timing_guards": 4,
+      "numerical_control": 8
+    },
+    "production_inputs": {
+      "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+      "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+      "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o": "315c5956586939c7fbdd09b5a001926f819d057be06eb1e8afa8838018c07558"
+    },
+    "prior_MMA_control_object_sha256": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+    "run_authorized": true,
+    "candidate_source_sha256": "919d49d5f57dcde6b8357fee3a1ab19acd4ce84a869417f5d549a6c4ea4c485d",
+    "status": "Frozen two-R1 screen draft only; root performance authorization pending",
+    "prior656": "Microhost and protocol byte-identical to656; only candidate identity and scratch paths changed.",
+    "descriptive_amendment": {
+      "prior_frozen_draft_sha256": "a779ec1aeb0eeaed118486edbcc5d3e56a99c42c1df1f4f4c8fae9619cc8c880",
+      "change": "Prospective arm description cooperative4lane_MMA_arithmetic_Single -> tiled32K_single; source919d49d5; no CUDA/host/protocol bytes, setup or criterion changes."
+    }
+  },
+  "performance": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; OPERATOR_ONLY",
+    "counts": {
+      "fixture": 2,
+      "numeric_sample": 256,
+      "numerical_control": 8,
+      "correctness": 4,
+      "timing": 56,
+      "post_timing_guards": 4,
+      "median": 8
+    },
+    "result": {
+      "rc": 0,
+      "seconds": 12.975132744992152,
+      "ELF_sha256": "1e944f013069ef89e6898a5e9cae76c20a038b9f3ae6f57e5c198f140d78c076",
+      "log_sha256": "010eb8ef4fd15a1a4bb46c723b1f97b4bace53db12deec31e153334168f267c8",
+      "prereg_sha256": "b4cf2bdf026f86a10c66ee41aaff3c27b9fb72323508b84718e3a3d8ccc472e3",
+      "production_inputs_unchanged": true
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              52.6885018,
+              57.7864982
+            ],
+            "ranges_us": [
+              [
+                50.3880009,
+                55.4630011
+              ],
+              [
+                55.5065013,
+                61.3114983
+              ]
+            ],
+            "gain_percent": -9.6757285286863,
+            "time_regression_percent": 9.6757285286863
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3233.43396,
+              3561.00655
+            ],
+            "ranges_us": [
+              [
+                3211.6425,
+                3269.732
+              ],
+              [
+                3548.85006,
+                3590.2946
+              ]
+            ],
+            "gain_percent": -10.130795743853692,
+            "time_regression_percent": 10.130795743853692
+          }
+        ],
+        "worst_time_regression_percent": 10.130795743853692,
+        "both_R1_guard_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              51.0265008,
+              57.6405004
+            ],
+            "ranges_us": [
+              [
+                50.7145002,
+                52.2954985
+              ],
+              [
+                56.1324991,
+                61.5620017
+              ]
+            ],
+            "gain_percent": -12.961891362928801,
+            "time_regression_percent": 12.961891362928801
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3239.67409,
+              3577.04949
+            ],
+            "ranges_us": [
+              [
+                3211.03811,
+                3249.70651
+              ],
+              [
+                3537.17494,
+                3591.30454
+              ]
+            ],
+            "gain_percent": -10.413868513545443,
+            "time_regression_percent": 10.413868513545443
+          }
+        ],
+        "worst_time_regression_percent": 12.961891362928801,
+        "both_R1_guard_pass": false
+      }
+    },
+    "max_error_fraction": 0.008858315638266246,
+    "decision": "R1_SCREEN_FAIL_STOP_NO_EXTENSION_FULL_OR_MODEL"
+  },
+  "jobs": {
+    "660": "mechanical missing unchanged i16_mma.h comparator header; candidate compiled, proof compile failed; retained failure",
+    "661": "unchanged comparator header restored; build PASS",
+    "662": "static/PDL PASS",
+    "663": "sanitizer-entry build PASS",
+    "664": "unchanged636 full proof PASS; exact log48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+    "665": "memcheck zero errors",
+    "666": "racecheck zero errors/hazards/warnings",
+    "667": "synccheck zero errors",
+    "668": "byte-identical656 microhost build PASS",
+    "669": "fixed56-sample two-R1 screen complete, FAIL"
+  },
+  "static": {
+    "Single_instruction_count": 392,
+    "registers": 35,
+    "stack_bytes": 0,
+    "local_bytes": 0,
+    "shared_bytes": 1036,
+    "wait_count": 1,
+    "signal_count": 1,
+    "calls": 0,
+    "payload": "All payload after wait and before signal; actual LDS.128 epilogue checked by clean memcheck",
+    "Prepare_and_false": "normalized instructions and resources exactly unchanged"
+  },
+  "root_independent_review": {
+    "status": "COMPLETE",
+    "timings": 56,
+    "medians": 8,
+    "batches": 7,
+    "order": "AB/BA verified",
+    "FP64_samples": 256,
+    "all_correctness_replay_guards": true,
+    "rotating_bytes_exceed_L2": true,
+    "raw_sha256": "010eb8ef4fd15a1a4bb46c723b1f97b4bace53db12deec31e153334168f267c8",
+    "primary_body_head_time_regression_percent": [
+      9.675728529,
+      10.130795744
+    ],
+    "secondary_body_head_time_regression_percent": [
+      12.961891363,
+      10.413868514
+    ]
+  },
+  "receipts": {
+    "build-result-failed660.json": {
+      "sha256": "4e06efddb29d58c8ec0e87600631631d21084325d9ab1f37cc514cb1e99ed680",
+      "actual": {
+        "commands": [
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+            "-forward-unknown-to-host-compiler",
+            "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+            "-D_GLIBCXX_ASSERTIONS",
+            "-I/home/pmeenan/src/llmp-wt/d3a/src",
+            "-isystem",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+            "--target-directory",
+            "sbsa-linux",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-std=c++23",
+            "--generate-code=arch=compute_121a,code=[sm_121a]",
+            "-Xcompiler=-fno-exceptions",
+            "-Werror=all-warnings",
+            "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+            "-x",
+            "cu",
+            "-c",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o",
+            "-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles"
+          ],
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+            "-forward-unknown-to-host-compiler",
+            "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+            "-D_GLIBCXX_ASSERTIONS",
+            "-I/home/pmeenan/src/llmp-wt/d3a/src",
+            "-isystem",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+            "--target-directory",
+            "sbsa-linux",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-std=c++23",
+            "--generate-code=arch=compute_121a,code=[sm_121a]",
+            "-Xcompiler=-fno-exceptions",
+            "-Werror=all-warnings",
+            "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+            "-x",
+            "cu",
+            "-c",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu.o",
+            "-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles"
+          ]
+        ],
+        "sources": {
+          "i16_mma_single.cu": "919d49d5f57dcde6b8357fee3a1ab19acd4ce84a869417f5d549a6c4ea4c485d",
+          "i16_mma_single.h": "fb89cf9bfccfaab8e4720c0ab16193ab2ae67ad07796e26a3ba222f1149c5fe0",
+          "proof.cu": "232ec640236c317505abc4f4233ae34b37f2e4b8f08802c15e3100afe346f16b",
+          "kernel.diff": "296bb9e11a97dccf62c3cb323d83aa694462b59a844fc401e814a47e1381fc51",
+          "CONTRACT.md": "570f1cf73b16df68c038c8ca587ca68e1cc759c6b9dd82ed7b2a8ebdea3183b9"
+        },
+        "inputs": {
+          "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+          "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752"
+        },
+        "outputs": {
+          "i16_mma_single.cu.o": "ce2bd7cf8b2fa32992e3616698c348f65356efbc4321d854c3a5d96e59d92bb9"
+        },
+        "rc": 1,
+        "error": "CalledProcessError(1, ['/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc', '-forward-unknown-to-host-compiler', '-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++', '-D_GLIBCXX_ASSERTIONS', '-I/home/pmeenan/src/llmp-wt/d3a/src', '-isystem', '/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include', '-isystem', '/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src', '--target-directory', 'sbsa-linux', '-O2', '-g', '-DNDEBUG', '-std=c++23', '--generate-code=arch=compute_121a,code=[sm_121a]', '-Xcompiler=-fno-exceptions', '-Werror=all-warnings', '-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror', '-x', 'cu', '-c', '/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu', '-o', '/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu.o', '-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles'])",
+        "seconds": 1.5085213109850883
+      }
+    },
+    "build-result.json": {
+      "sha256": "98dd95410a0db5c8aa3e431b2181ee3a6cda134523ff224936d7c625d9c9a469",
+      "actual": {
+        "commands": [
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+            "-forward-unknown-to-host-compiler",
+            "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+            "-D_GLIBCXX_ASSERTIONS",
+            "-I/home/pmeenan/src/llmp-wt/d3a/src",
+            "-isystem",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+            "--target-directory",
+            "sbsa-linux",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-std=c++23",
+            "--generate-code=arch=compute_121a,code=[sm_121a]",
+            "-Xcompiler=-fno-exceptions",
+            "-Werror=all-warnings",
+            "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+            "-x",
+            "cu",
+            "-c",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o",
+            "-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles"
+          ],
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+            "-forward-unknown-to-host-compiler",
+            "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+            "-D_GLIBCXX_ASSERTIONS",
+            "-I/home/pmeenan/src/llmp-wt/d3a/src",
+            "-isystem",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+            "--target-directory",
+            "sbsa-linux",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-std=c++23",
+            "--generate-code=arch=compute_121a,code=[sm_121a]",
+            "-Xcompiler=-fno-exceptions",
+            "-Werror=all-warnings",
+            "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+            "-x",
+            "cu",
+            "-c",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu.o",
+            "-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles"
+          ],
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+            "--target=aarch64-linux-gnu",
+            "-march=armv8-a",
+            "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-fuse-ld=bfd",
+            "-static-libstdc++",
+            "-static-libgcc",
+            "-Xlinker",
+            "--enable-new-dtags",
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            "$ORIGIN/../cublas",
+            "-Xlinker",
+            "-rpath-link",
+            "-Xlinker",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof.cu.o",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/proof",
+            "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs",
+            "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o",
+            "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublas.so",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a",
+            "-lm",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs/libcuda.so",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a",
+            "-lcudadevrt",
+            "-lcudart_static",
+            "-lrt",
+            "-lpthread",
+            "-ldl"
+          ]
+        ],
+        "sources": {
+          "i16_mma_single.cu": "919d49d5f57dcde6b8357fee3a1ab19acd4ce84a869417f5d549a6c4ea4c485d",
+          "i16_mma_single.h": "fb89cf9bfccfaab8e4720c0ab16193ab2ae67ad07796e26a3ba222f1149c5fe0",
+          "proof.cu": "232ec640236c317505abc4f4233ae34b37f2e4b8f08802c15e3100afe346f16b",
+          "kernel.diff": "296bb9e11a97dccf62c3cb323d83aa694462b59a844fc401e814a47e1381fc51",
+          "CONTRACT.md": "570f1cf73b16df68c038c8ca587ca68e1cc759c6b9dd82ed7b2a8ebdea3183b9",
+          "i16_mma.h": "21ce6b3bba23a7ef8e890d172766c2f10d85fe1baf4ca807441c4f8be3d5d24c"
+        },
+        "inputs": {
+          "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+          "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+        },
+        "outputs": {
+          "i16_mma_single.cu.o": "315c5956586939c7fbdd09b5a001926f819d057be06eb1e8afa8838018c07558",
+          "proof.cu.o": "fc101f3b9d055f9107ad1762e954524078b78e7b47f3640c1cf1392149eb9a68",
+          "proof": "d10d78fb9233a969a9de228e72d43080c16db27c3734910c6ccd87454af5404e"
+        },
+        "ldd": "\tlinux-vdso.so.1 (0x0000fc885126a000)\n\tlibcublas.so.13 => /usr/local/cuda/targets/sbsa-linux/lib/libcublas.so.13 (0x0000fc884c8b0000)\n\tlibcublasLt.so.13 => /usr/local/cuda/targets/sbsa-linux/lib/libcublasLt.so.13 (0x0000fc8821bb0000)\n\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000fc8821b00000)\n\tlibcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000fc881be70000)\n\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000fc881bcb0000)\n\tlibrt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000fc881bc80000)\n\tlibpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000fc881bc50000)\n\tlibdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000fc881bc20000)\n\tlibgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000fc881bbe0000)\n\t/lib/ld-linux-aarch64.so.1 (0x0000fc8851220000)\n",
+        "rc": 0,
+        "seconds": 4.206886229920201
+      }
+    },
+    "sanitizer-build-result.json": {
+      "sha256": "34ae7d23249443969811b7072ce3b488be7a9141f656ba003c79e69d2ebae2f4",
+      "actual": {
+        "commands": [
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/bin/nvcc",
+            "-forward-unknown-to-host-compiler",
+            "-ccbin=/home/pmeenan/src/llmp-wt/d3a/build/spark-native/toolchain/cuda-host-clang++",
+            "-D_GLIBCXX_ASSERTIONS",
+            "-I/home/pmeenan/src/llmp-wt/d3a/src",
+            "-isystem",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+            "--target-directory",
+            "sbsa-linux",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-std=c++23",
+            "--generate-code=arch=compute_121a,code=[sm_121a]",
+            "-Xcompiler=-fno-exceptions",
+            "-Werror=all-warnings",
+            "-Xcompiler=-Wall,-Wextra,-Wpedantic,-Wno-gnu-line-marker,-Wno-overlength-strings,-Wshadow,-Wconversion,-Wsign-conversion,-Wnon-virtual-dtor,-Wimplicit-fallthrough,-Werror",
+            "-x",
+            "cu",
+            "-c",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer-entry.cu",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer-entry.cu.o",
+            "-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles"
+          ],
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+            "--target=aarch64-linux-gnu",
+            "-march=armv8-a",
+            "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-fuse-ld=bfd",
+            "-static-libstdc++",
+            "-static-libgcc",
+            "-Xlinker",
+            "--enable-new-dtags",
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            "$ORIGIN/../cublas",
+            "-Xlinker",
+            "-rpath-link",
+            "-Xlinker",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer-entry.cu.o",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer",
+            "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs",
+            "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o",
+            "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublas.so",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a",
+            "-lm",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs/libcuda.so",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a",
+            "-lcudadevrt",
+            "-lcudart_static",
+            "-lrt",
+            "-lpthread",
+            "-ldl"
+          ]
+        ],
+        "sources": {
+          "i16_mma_single.cu": "919d49d5f57dcde6b8357fee3a1ab19acd4ce84a869417f5d549a6c4ea4c485d",
+          "i16_mma_single.h": "fb89cf9bfccfaab8e4720c0ab16193ab2ae67ad07796e26a3ba222f1149c5fe0",
+          "proof.cu": "232ec640236c317505abc4f4233ae34b37f2e4b8f08802c15e3100afe346f16b",
+          "kernel.diff": "296bb9e11a97dccf62c3cb323d83aa694462b59a844fc401e814a47e1381fc51",
+          "CONTRACT.md": "570f1cf73b16df68c038c8ca587ca68e1cc759c6b9dd82ed7b2a8ebdea3183b9",
+          "i16_mma.h": "21ce6b3bba23a7ef8e890d172766c2f10d85fe1baf4ca807441c4f8be3d5d24c",
+          "sanitizer-entry.cu": "635dd98ea775131ad6677efb865f945741c63c7e642a1f6d966cc6d535a01b78"
+        },
+        "inputs": {
+          "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+          "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+          "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o": "315c5956586939c7fbdd09b5a001926f819d057be06eb1e8afa8838018c07558",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+        },
+        "outputs": {
+          "i16_mma_single.cu.o": "315c5956586939c7fbdd09b5a001926f819d057be06eb1e8afa8838018c07558",
+          "sanitizer-entry.cu.o": "7d2697698ef851e2ed5f245b4b75c01fa275a8cfe0ab0ac3d335617a1d4eb3c3",
+          "sanitizer": "75f19b466bf1b37374bff23bc9082fafbcf44080c6b81d98ee8d85f7813f85d9"
+        },
+        "ldd": "\tlinux-vdso.so.1 (0x0000ee5d441fc000)\n\tlibcublas.so.13 => /usr/local/cuda/targets/sbsa-linux/lib/libcublas.so.13 (0x0000ee5d3f830000)\n\tlibcublasLt.so.13 => /usr/local/cuda/targets/sbsa-linux/lib/libcublasLt.so.13 (0x0000ee5d14b30000)\n\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ee5d14a80000)\n\tlibcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000ee5d0edf0000)\n\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ee5d0ec30000)\n\tlibrt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000ee5d0ec00000)\n\tlibpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000ee5d0ebd0000)\n\tlibdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000ee5d0eba0000)\n\tlibgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000ee5d0eb60000)\n\t/lib/ld-linux-aarch64.so.1 (0x0000ee5d441c0000)\n",
+        "rc": 0,
+        "seconds": 2.773601408000104
+      }
+    },
+    "proof-result.json": {
+      "sha256": "96d8c9e565067205ea9ffbd27ed031ab0479ffb5cb28ac2b7e6e3de57141fc91",
+      "actual": {
+        "rc": 0,
+        "seconds": 18.1009304439649,
+        "ELF_sha256": "d10d78fb9233a969a9de228e72d43080c16db27c3734910c6ccd87454af5404e",
+        "log_sha256": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+        "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+      }
+    },
+    "memcheck-result.json": {
+      "sha256": "9fd1dede5ab85f5829c4c78930c2975217fd9c12cf3d8db5e2969ce11ce964e3",
+      "actual": {
+        "rc": 0,
+        "seconds": 0.9530659690499306,
+        "command": [
+          "/usr/local/cuda/bin/compute-sanitizer",
+          "--tool",
+          "memcheck",
+          "--target-processes",
+          "all",
+          "--error-exitcode",
+          "1",
+          "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer"
+        ],
+        "ELF_sha256": "75f19b466bf1b37374bff23bc9082fafbcf44080c6b81d98ee8d85f7813f85d9",
+        "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+        "error_summary_zero": true,
+        "race_summary_zero": false,
+        "instrumentation_warnings": [],
+        "production_inputs_unchanged": true
+      }
+    },
+    "racecheck-result.json": {
+      "sha256": "634f7d042bc63429aae88173fb3e1d708cad248076bbf83b82aad9bd55a848a0",
+      "actual": {
+        "rc": 0,
+        "seconds": 19.198655013926327,
+        "command": [
+          "/usr/local/cuda/bin/compute-sanitizer",
+          "--tool",
+          "racecheck",
+          "--target-processes",
+          "all",
+          "--error-exitcode",
+          "1",
+          "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer"
+        ],
+        "ELF_sha256": "75f19b466bf1b37374bff23bc9082fafbcf44080c6b81d98ee8d85f7813f85d9",
+        "log_sha256": "58c376eb017fe636ae8bf81bc1bd1d704bb861bceabcd195f6c2bfee2e9a7a7a",
+        "error_summary_zero": false,
+        "race_summary_zero": true,
+        "instrumentation_warnings": [],
+        "production_inputs_unchanged": true
+      }
+    },
+    "synccheck-result.json": {
+      "sha256": "5cfc9530137ed1ad2a785e4a55575274a8ef955d6d9062a0fb79e810af278605",
+      "actual": {
+        "rc": 0,
+        "seconds": 0.8492475799284875,
+        "command": [
+          "/usr/local/cuda/bin/compute-sanitizer",
+          "--tool",
+          "synccheck",
+          "--target-processes",
+          "all",
+          "--error-exitcode",
+          "1",
+          "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/sanitizer"
+        ],
+        "ELF_sha256": "75f19b466bf1b37374bff23bc9082fafbcf44080c6b81d98ee8d85f7813f85d9",
+        "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+        "error_summary_zero": true,
+        "race_summary_zero": false,
+        "instrumentation_warnings": [],
+        "production_inputs_unchanged": true
+      }
+    },
+    "micro-build-result.json": {
+      "sha256": "939d9b1cee84d4d914924a069c48aae39aa07786fac75ac571c5f234f8781346",
+      "actual": {
+        "commands": [
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+            "--target=aarch64-linux-gnu",
+            "-DGGML_LLMP",
+            "-DGGML_LLMP_MMQ_IQ1_S",
+            "-DGGML_LLMP_MMQ_IQ2_S",
+            "-DGGML_LLMP_MMQ_IQ2_XS",
+            "-DGGML_LLMP_MMQ_IQ2_XXS",
+            "-DGGML_LLMP_MMQ_IQ3_S",
+            "-DGGML_LLMP_MMQ_IQ3_XXS",
+            "-DGGML_LLMP_MMQ_IQ4_NL",
+            "-DGGML_LLMP_MMQ_IQ4_XS",
+            "-DGGML_LLMP_MMQ_MXFP4",
+            "-DGGML_LLMP_MMQ_NVFP4",
+            "-DGGML_LLMP_MMQ_Q2_0",
+            "-DGGML_LLMP_MMQ_Q2_K",
+            "-DGGML_LLMP_MMQ_Q3_K",
+            "-DGGML_LLMP_MMQ_Q4_0",
+            "-DGGML_LLMP_MMQ_Q4_1",
+            "-DGGML_LLMP_MMQ_Q4_K",
+            "-DGGML_LLMP_MMQ_Q5_0",
+            "-DGGML_LLMP_MMQ_Q5_1",
+            "-DGGML_LLMP_MMQ_Q5_K",
+            "-DGGML_LLMP_MMQ_Q6_K",
+            "-DGGML_LLMP_MMQ_Q8_0",
+            "-DGGML_SCHED_MAX_COPIES=4",
+            "-DLLMP_DS4_RAW_Q2_ONLY=1",
+            "-D_GLIBCXX_ASSERTIONS",
+            "-D_GNU_SOURCE",
+            "-D_XOPEN_SOURCE=600",
+            "-I/home/pmeenan/src/llmp-wt/d3a/src",
+            "-isystem",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/include",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ggml-6841aebb5a0e95bd/llmp/../ggml/src/ggml-cuda",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ds4-d33071284c915484/llmp/..",
+            "-isystem",
+            "/home/pmeenan/src/llmp-wt/d3a/build/sources/ds4-d33071284c915484/llmp/../cuda/attention",
+            "-march=armv8-a",
+            "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-std=c++23",
+            "-fno-exceptions",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Wshadow",
+            "-Wconversion",
+            "-Wsign-conversion",
+            "-Wnon-virtual-dtor",
+            "-Wold-style-cast",
+            "-Wimplicit-fallthrough",
+            "-Werror",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/micro.cc.o",
+            "-c",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/micro.cc",
+            "-I/home/pmeenan/scratch/m35-d3a/i16-single-ktiles"
+          ],
+          [
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/bin/clang++",
+            "--target=aarch64-linux-gnu",
+            "-march=armv8-a",
+            "--gcc-install-dir=/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/gcc/aarch64-linux-gnu/lib/gcc/aarch64-linux-gnu/16",
+            "-O2",
+            "-g",
+            "-DNDEBUG",
+            "-fuse-ld=bfd",
+            "-static-libstdc++",
+            "-static-libgcc",
+            "-Xlinker",
+            "--enable-new-dtags",
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            "$ORIGIN/../cublas",
+            "-Xlinker",
+            "-rpath-link",
+            "-Xlinker",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/micro.cc.o",
+            "-o",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/micro",
+            "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs",
+            "-L/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib",
+            "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublas.so",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a",
+            "-lm",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a",
+            "/home/pmeenan/.local/share/llmp/sdk/aarch64-8486b6bf58a61039/cuda/targets/sbsa-linux/lib/stubs/libcuda.so",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a",
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a",
+            "-lcudadevrt",
+            "-lcudart_static",
+            "-lrt",
+            "-lpthread",
+            "-ldl"
+          ]
+        ],
+        "inputs": {
+          "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+          "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+          "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+          "/home/pmeenan/scratch/m35-d3a/i16-single-ktiles/i16_mma_single.cu.o": "315c5956586939c7fbdd09b5a001926f819d057be06eb1e8afa8838018c07558"
+        },
+        "source_sha256": "1ec14eaafef93dadd65e098f27db5e4e109b56b8e7b46eceec41ef4129e31f7c",
+        "protocol_sha256": "60a3a8b7651547d5b15336d1eaae0efe0fdfe7c676f298fed253213e6d06df7b",
+        "rc": 0,
+        "seconds": 1.0911674690432847,
+        "ELF_sha256": "1e944f013069ef89e6898a5e9cae76c20a038b9f3ae6f57e5c198f140d78c076",
+        "object_sha256": "f8e3213d3ad959aeb04aea101f43df2d3e67031957177de893983cf47daec396"
+      }
+    },
+    "micro-result.json": {
+      "sha256": "575b18c3fdc2b2e287c53ed447ddd66d8897f59b271bd7495cc9064f0a02df10",
+      "actual": {
+        "rc": 0,
+        "seconds": 12.975132744992152,
+        "ELF_sha256": "1e944f013069ef89e6898a5e9cae76c20a038b9f3ae6f57e5c198f140d78c076",
+        "log_sha256": "010eb8ef4fd15a1a4bb46c723b1f97b4bace53db12deec31e153334168f267c8",
+        "prereg_sha256": "b4cf2bdf026f86a10c66ee41aaff3c27b9fb72323508b84718e3a3d8ccc472e3",
+        "production_inputs_unchanged": true
+      }
+    }
+  },
+  "raw_location": "spark:~/scratch/m35-d3a/i16-single-ktiles; local /tmp/llmp-d3a-fa/i16-single-ktiles-review",
+  "limitations": [
+    "Operator-only two R1 cases; no full-six expansion or whole-model observation",
+    "Preregistered2% criterion unchanged; arm description amendment only; prior frozen draft retained",
+    "No adoption or source integration"
+  ]
+}

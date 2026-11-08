@@ -1,0 +1,359 @@
+{
+  "status": "PASS: Gemma26 canonical and joined quality under ordinary production admission. Formal speed and other family gates remain separate.",
+  "jobs": {
+    "host_link": 576,
+    "quality": 577,
+    "analysis": [
+      578,
+      580
+    ]
+  },
+  "runtime_sha256": "734979e285c3d55d6d3a3ff26badcd5934da13a87329581aca64f55869907435",
+  "source_manifest_sha256": "dc1aff617de2bfe66396843e03434577f4c9b9b0ff54bd87c71dae1788690ca7",
+  "environment": "All LLMP_DIAGNOSTIC_* and recording unset; automatic production startup; no diagnostic budget cap or candidate numerical grants.",
+  "evidence_sha256": "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5",
+  "results": {
+    "canonical": {
+      "result": {
+        "rc": 0,
+        "seconds": 49.694058418273926,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/i16-final-model/canonical/components_gemma4_models_gpu_test-diagnostic",
+          "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel"
+        ],
+        "environment": {
+          "LLMP_TEST_DATA": "/home/pmeenan/src/llmp-wt/d3a/tests/unit/data",
+          "LLMP_TEST_SCRATCH": "/home/pmeenan/scratch/m35-d3a/i16-final-model/canonical/scratch",
+          "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-final-model/canonical/lib/llmp"
+        },
+        "ELF_sha256": "c8c7b900510d2ed6ab2009727dd2ff559c70d778252039329eb2b6ef1c1d183f",
+        "log_sha256": "7daeed9279f2a7e4e632842de3cbddf3edfd106602d2dedb264e5111dbf27f92",
+        "recording_unset": true,
+        "reference_inputs_unchanged": true,
+        "speed_authorized": false
+      },
+      "completed_invocations": 2,
+      "retained_complete_plans": 2,
+      "nondebug_log_sha256": "2be627387696a8f039965f59411fe22351ec1d27cd9477236275cf0ab1857b3e",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 1533332568,
+        "shared_activation_bytes": 33554432,
+        "shared_scratch_bytes": 10485760,
+        "largest_active_footprint_bytes": 17047748608,
+        "host_input_bytes": 38797312,
+        "plan_floor_bytes": 8382457,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 123970134016,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 398458880,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "quality": {
+        "prompt": {
+          "top": 1852,
+          "max_logprob_error": 1.0974,
+          "max_bound": 9.0057,
+          "mean_logprob_error": 0.16296,
+          "mean_bound": 1.84223
+        },
+        "decode": {
+          "top": 236772,
+          "max_logprob_error": 1.5429,
+          "max_bound": 10.1278,
+          "mean_logprob_error": 0.27702,
+          "mean_bound": 1.20887
+        }
+      }
+    },
+    "short": {
+      "result": {
+        "test": "short",
+        "rc": 0,
+        "seconds": 53.36935472488403,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/i16-final-model/joined/gemma4_serving_gpu_test-diagnostic",
+          "--gtest_filter=ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing/Gemma26"
+        ],
+        "ELF_sha256": "f7b352dcffdfbc99332d96ee6a10c1a572943640033a1df08f31698bb398e04c",
+        "collector_sha256": "41532010857c51ae28a3ea8f745d5e8445312ca54958e9f267811e123010a98b",
+        "debug_cap_bytes": 67108864,
+        "retained_capped_debug_bytes": 67108844,
+        "discarded_debug_bytes": 248066276,
+        "discarded_debug_records": 817122,
+        "all_non_debug_lines_retained": true,
+        "all_completed_plan_records_retained": true,
+        "completed_plan_records": 240,
+        "retained_plan_record_counts": {
+          "installed_plan": 26,
+          "plan": 26,
+          "physical_plan": 26,
+          "completed_plan": 240
+        },
+        "references_unchanged": true,
+        "log_sha256": "f670942ac5baf1feffaca4b2d0c3fe0b13970dbbb62d626c6ff62ff64f575c41",
+        "recording_unset": true
+      },
+      "completed_invocations": 240,
+      "retained_complete_plans": 25,
+      "nondebug_log_sha256": "392927af59935c7a2f3e4a49a07e2af2bf3394ee4be43216f049f1884bc1d8f5",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 2717329807,
+        "shared_activation_bytes": 1088421888,
+        "shared_scratch_bytes": 142606336,
+        "largest_active_footprint_bytes": 17047748608,
+        "host_input_bytes": 48234496,
+        "plan_floor_bytes": 9688033,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 123407851520,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 2348810240,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "paired_rule": "S(joined)-S(solo) <= original reference envelope + 2 bootstrap standard deviations; original 10000 resamples and fixed seed. Printed v1 absolute bounds are informational.",
+      "paired_checks_passed": 10,
+      "exact": {
+        "positions": 40,
+        "unjoined": 0,
+        "unrepeated": 0,
+        "content_dependent": 0,
+        "worst_content_difference": 0
+      },
+      "statistics": [
+        {
+          "group": "alone",
+          "rows": 80,
+          "mean_abs_nll": 0.697224,
+          "p99_abs_nll": 3.36237,
+          "mean_top16": 2.09676,
+          "p99_top16": 7.41698,
+          "hard_differences": 15
+        },
+        {
+          "group": "beside one peer",
+          "rows": 80,
+          "mean_abs_nll": 0.64432,
+          "p99_abs_nll": 2.97406,
+          "mean_top16": 2.09743,
+          "p99_top16": 6.63288,
+          "hard_differences": 12
+        },
+        {
+          "group": "beside three peers",
+          "rows": 80,
+          "mean_abs_nll": 0.542034,
+          "p99_abs_nll": 2.48514,
+          "mean_top16": 2.00263,
+          "p99_top16": 7.03409,
+          "hard_differences": 9
+        }
+      ]
+    },
+    "long": {
+      "result": {
+        "test": "long",
+        "rc": 0,
+        "seconds": 118.80096125602722,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/i16-final-model/joined/gemma4_serving_gpu_test-diagnostic",
+          "--gtest_filter=ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing/Gemma26"
+        ],
+        "ELF_sha256": "f7b352dcffdfbc99332d96ee6a10c1a572943640033a1df08f31698bb398e04c",
+        "collector_sha256": "41532010857c51ae28a3ea8f745d5e8445312ca54958e9f267811e123010a98b",
+        "debug_cap_bytes": 67108864,
+        "retained_capped_debug_bytes": 67108862,
+        "discarded_debug_bytes": 256605892,
+        "discarded_debug_records": 839509,
+        "all_non_debug_lines_retained": true,
+        "all_completed_plan_records_retained": true,
+        "completed_plan_records": 270,
+        "retained_plan_record_counts": {
+          "installed_plan": 26,
+          "plan": 26,
+          "physical_plan": 26,
+          "completed_plan": 270
+        },
+        "references_unchanged": true,
+        "log_sha256": "9563ac0feb0a2616a31c49fc52cc6164963d366c708a961a8c114c02871f342c",
+        "recording_unset": true
+      },
+      "completed_invocations": 270,
+      "retained_complete_plans": 25,
+      "nondebug_log_sha256": "0d5e8aecb0ae5e021aad02022322bc0ed0f6d96d016bc822dcb301e5e1f103af",
+      "allocation_guard": {
+        "format": "llmp-wave-startup-guard-v1",
+        "fixed_catalog_bytes": 2717329807,
+        "shared_activation_bytes": 1088421888,
+        "shared_scratch_bytes": 142606336,
+        "largest_active_footprint_bytes": 17047748608,
+        "host_input_bytes": 48234496,
+        "plan_floor_bytes": 9688033,
+        "uncounted_margin_bytes": 6442450944,
+        "available_after_fixed_bytes": 123375329280,
+        "available_known": true,
+        "guard_passed": true,
+        "registered_state_virtual_extent_bytes": 2348810240,
+        "request_memory_bytes": 268435456,
+        "native_token_history_bytes": 0
+      },
+      "paired_rule": "S(joined)-S(solo) <= original reference envelope + 2 bootstrap standard deviations; original 10000 resamples and fixed seed. Printed v1 absolute bounds are informational.",
+      "paired_checks_passed": 10,
+      "exact": {
+        "positions": 40,
+        "unjoined": 0,
+        "unrepeated": 0,
+        "content_dependent": 0,
+        "worst_content_difference": 0
+      },
+      "statistics": [
+        {
+          "group": "alone",
+          "rows": 80,
+          "mean_abs_nll": 0.781976,
+          "p99_abs_nll": 4.85524,
+          "mean_top16": 2.12476,
+          "p99_top16": 10.0398,
+          "hard_differences": 8
+        },
+        {
+          "group": "beside one peer",
+          "rows": 80,
+          "mean_abs_nll": 0.726525,
+          "p99_abs_nll": 3.79048,
+          "mean_top16": 2.16622,
+          "p99_top16": 8.8221,
+          "hard_differences": 14
+        },
+        {
+          "group": "beside three peers",
+          "rows": 80,
+          "mean_abs_nll": 0.855239,
+          "p99_abs_nll": 4.12086,
+          "mean_top16": 2.21514,
+          "p99_top16": 10.8368,
+          "hard_differences": 10
+        }
+      ]
+    }
+  },
+  "root_review": {
+    "actual_logs": "Canonical complete nondebug log, all twenty joined paired results, exact-wave and allocation-guard records inspected. Successful tests include their teardown/lifetime assertions; no unprinted allocation counters are invented.",
+    "plan_proof": [
+      {
+        "raw_sha256": "dc00865247c323d6f9e220361de5891de202f4980944fc01e508d06e13afeda8",
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1,
+          "stage": 0,
+          "phase": 0,
+          "rows": 2,
+          "segments": 1,
+          "host_bytes": 8366577
+        },
+        "patterns": {
+          "block32_i16_product": 204,
+          "shared_i16_inputs": 59
+        },
+        "recipient_rows": {
+          "2": 345,
+          "1": 2
+        },
+        "all_recipients_qualified": true,
+        "head_component_role": [
+          92,
+          0
+        ],
+        "physical_descriptors": 3525,
+        "completed_invocations": 1
+      },
+      {
+        "raw_sha256": "e2a7ac670a64bb377bef012edbbf228972b0e846a0d90c3945aa313fda34022c",
+        "installed": {
+          "kind": "installed_plan",
+          "id": 4,
+          "stage": 0,
+          "phase": 0,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7859889
+        },
+        "patterns": {
+          "block32_i16_product": 146,
+          "shared_i16_inputs": 30
+        },
+        "recipient_rows": {
+          "1": 231
+        },
+        "all_recipients_qualified": true,
+        "head_component_role": [
+          92,
+          0
+        ],
+        "physical_descriptors": 3496,
+        "completed_invocations": 1
+      },
+      {
+        "raw_sha256": "96594295c09cd8c0809812f670e9e75ce5ad93a58f40a6ae9168ef148582c4c4",
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1,
+          "stage": 0,
+          "phase": 0,
+          "rows": 3,
+          "segments": 1,
+          "host_bytes": 8366577
+        },
+        "patterns": {
+          "block32_i16_product": 204,
+          "shared_i16_inputs": 59
+        },
+        "recipient_rows": {
+          "3": 345,
+          "1": 2
+        },
+        "all_recipients_qualified": true,
+        "head_component_role": [
+          92,
+          0
+        ],
+        "physical_descriptors": 3525,
+        "completed_invocations": 2
+      },
+      {
+        "raw_sha256": "b1ffbafe33959a769c0a73ba397ebc299dc3d0670b6044132a706c53e56e3118",
+        "installed": {
+          "kind": "installed_plan",
+          "id": 1,
+          "stage": 0,
+          "phase": 0,
+          "rows": 96,
+          "segments": 1,
+          "host_bytes": 7175665
+        },
+        "patterns": {
+          "block32_i16_product": 2
+        },
+        "recipient_rows": {
+          "1": 2
+        },
+        "all_recipients_qualified": true,
+        "head_component_role": [
+          92,
+          0
+        ],
+        "physical_descriptors": 3466,
+        "completed_invocations": 2
+      }
+    ],
+    "limits": [
+      "Every canonical I16 recipient was reviewed against evidence, source/semantic and observed component/role/stage metadata, with actual completion.",
+      "Joined short first plan is rows3; joined long first plan is rows96 but its two I16 products each consume only one row. Larger unqualified shapes retain fallback.",
+      "Debug output beyond64MiB is discarded; all ordinary output and completion markers retained. No claim to full plans outside retained complete inventory."
+    ]
+  }
+}

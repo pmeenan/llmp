@@ -35,14 +35,14 @@
   }
  ],
  "command": "tools/reference/batch_sensitivity_golden.sh pack OUT (after: tokenize OUT; run OUT gemma3|gemma26|gemma31 window|full); then tools/reference/batch_sensitivity_golden.sh pack-rowcount OUT GOLDEN (after: rowcount OUT gemma3|gemma26|gemma31; GOLDEN from: pack OUT)",
- "date": "2026-11-05T08:34:41Z",
+ "date": "2026-11-07T19:40:45Z",
  "format": "llmp-golden-provenance/1",
  "generator": "tools/reference/batch_sensitivity_golden.py",
- "host": "spark-56f5",
- "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261107-v090@sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566",
  "inputs": {
   "dumper": {
-   "sha256": "397d7239b0b1c451e7fd37052e17a5ae492c751a92b997f33ac66e5000841768",
+   "sha256": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
    "source": "tools/reference/batch_sensitivity.cc"
   },
   "ids": {
@@ -61,13 +61,13 @@
  },
  "outputs": {
   "batch_sensitivity.json": {
-   "bytes": 20881,
-   "sha256": "4680c4f37c53bd6512998e0c452a361d5fcdcd7ab091c2396a50ea5fa1a52087"
+   "bytes": 20818,
+   "sha256": "7ef349e79efac38e32db6ea274fe6c98c065f24ecb9aea4be5897a5d9a3b661a"
   },
   "row_count.json": {
-   "bytes": 3054,
-   "sha256": "6dde5c2c777b84caa7f771e8934845e4ee6d7e6a07096490da6194eadbf7c4fe"
+   "bytes": 3057,
+   "sha256": "5bda9cafd26fd064882faf6484d039ac337f100aee3e16157d6b83ef42a8fb8a"
   }
  },
- "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+ "source_pin": "llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110)"
 }

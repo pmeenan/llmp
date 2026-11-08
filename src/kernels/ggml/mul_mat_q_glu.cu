@@ -24,6 +24,7 @@ namespace llmp::kernels::ggml {
 namespace {
 
 constexpr bool kFallback = false;
+constexpr ggml_prec kPrec = GGML_PREC_Q8;  // the pair quantizes its activations to Q8_1
 
 // The launch the pair's gate product takes: for IQ2_XXS (the community
 // GGUF's gate/up experts) patch 0005's occupancy-two J64 product, for
@@ -32,10 +33,12 @@ template <ggml_type kType>
 constexpr int kJOf = kType == GGML_TYPE_IQ2_XXS ? 64 : 128;
 template <ggml_type kType>
 constexpr int kOccupancyOf =
-    kType == GGML_TYPE_IQ2_XXS ? 2 : ggml_cuda_mmq_get_occupancy(kType, kJOf<kType>, kFallback);
+    kType == GGML_TYPE_IQ2_XXS ? 2
+                               : ggml_cuda_mmq_get_occupancy(kType, kJOf<kType>, kFallback, kPrec);
 
 template <ggml_type kType, bool kQ8, int kJ = kJOf<kType>>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback), kOccupancyOf<kType>) __global__
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
+                  kOccupancyOf<kType>) __global__
     void Iq2PairGluUpKernel(const char* __restrict__ x, const int* __restrict__ y,
                             const int32_t* __restrict__ ids_dst,
                             const int32_t* __restrict__ expert_bounds, float* __restrict__ dst,
@@ -46,12 +49,13 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback), kOccupancyOf
                             void* __restrict__ q8, const int q8_ncols) {
 #if defined(TURING_MMA_AVAILABLE)
   constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-  constexpr int nwarps = ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback) / warp_size;
+  constexpr int nwarps = ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec) / warp_size;
   constexpr int qk = ggml_cuda_type_traits<kType>::qk;
-  constexpr int I = ggml_cuda_mmq_get_I(kType, kJ, kFallback);
+  constexpr int I = ggml_cuda_mmq_get_I(kType, kJ, kFallback, kPrec);
   constexpr ggml_cuda_mmq_load_tiles_t load_tiles =
-      ggml_cuda_mmq_get_load_tiles<kType, kJ, kFallback>();
-  constexpr ggml_cuda_mmq_vec_dot_t vec_dot = ggml_cuda_mmq_get_vec_dot<kType, kJ, kFallback>();
+      ggml_cuda_mmq_get_load_tiles<kType, kJ, kFallback, kPrec, false>();
+  constexpr ggml_cuda_mmq_vec_dot_t vec_dot =
+      ggml_cuda_mmq_get_vec_dot<kType, kJ, kFallback, kPrec>();
 
   extern __shared__ int ids_dst_shared[];
 #pragma unroll
@@ -97,17 +101,17 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback), kOccupancyOf
   dst += offset_dst;
   gate += offset_dst;
 
-  // mul_mat_q_process_tile<kType, kJ, false, false>, kb0 0..blocks_per_ne00.
+  // mul_mat_q_process_tile<kType, kJ, false, false, GGML_PREC_Q8, false>, kb0 0..blocks_per_ne00.
   int* tile_y = ids_dst_shared + kJ;
   int* tile_x = tile_y + GGML_PAD(kJ * MMQ_TILE_Y_K, nwarps * warp_size);
   constexpr int ne_block = QK8_1_MMQ;
-  constexpr int ITER_K = ggml_cuda_mmq_get_K_vram(kType, kJ, kFallback);
+  constexpr int ITER_K = ggml_cuda_mmq_get_K_vram(kType, kJ, kFallback, kPrec);
   constexpr int blocks_per_iter = ITER_K / qk;
   float sum[kJ * I / (nwarps * warp_size)] = {0.0f};
   constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
   const int kb0_stop = static_cast<int>(blocks_per_ne00.z);
   for (int kb0 = 0; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-    load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+    load_tiles(x, nullptr, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
     {
       const int* by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -135,7 +139,7 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback), kOccupancyOf
   // ggml_cuda_mmq_write_back_mma's layout, storing the activation: to the
   // destination, or (kQ8) to shared memory, column-major, for quantization.
   using tile_C = ggml_cuda_mma::tile<16, 8, int>;
-  constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(kType, kJ, kFallback);
+  constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(kType, kJ, kFallback, kPrec);
   constexpr int ntx = rows_per_warp / tile_C::I;
   constexpr int ld = I + 4;  // the staged column stride, float4-aligned
   float* stage = reinterpret_cast<float*>(tile_y);
@@ -190,11 +194,6 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback), kOccupancyOf
       for (int offset = 64 / 8; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
       }
-      float s = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-      for (int offset = 16 / 8; offset > 0; offset >>= 1) {
-        s += __shfl_xor_sync(0xFFFFFFFF, s, offset, WARP_SIZE);
-      }
       const float d_inv = 127.0f / amax;
       char4 q;
       q.x = roundf(xi.x * d_inv);
@@ -202,6 +201,14 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback), kOccupancyOf
       q.z = roundf(xi.z * d_inv);
       q.w = roundf(xi.w * d_inv);
       const float d = 1.0f / d_inv;
+      // The correction sum from the quantized values, d * sum(q), as
+      // upstream's quantizer builds it since llama.cpp v0.9.0 (8fc037672).
+      int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+      for (int offset = 16 / 8; offset > 0; offset >>= 1) {
+        sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+      }
+      const float s = d * float(sum_q);
       if (active) {
         const int feature = (it * I) + i;
         const int k_block = feature / QK8_1_MMQ;
@@ -237,10 +244,9 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   // IQ2 gate/up experts over a prefill chunk of
   // kDsv4StagePairMinRows to kDsv4StageMaxRows tokens.
   if (cc != GGML_CUDA_CC_DGX_SPARK || args.type_x != kType || args.ncols_x < 256 ||
-      args.ncols_x % 256 != 0 ||
-      args.nrows_x <= 0 || args.nrows_x % 128 != 0 || args.ncols_max < kDsv4StagePairMinRows ||
-      args.ncols_max > kDsv4StageMaxRows || args.ncols_dst <= 0 ||
-      args.ncols_dst % args.ncols_max != 0 ||
+      args.ncols_x % 256 != 0 || args.nrows_x <= 0 || args.nrows_x % 128 != 0 ||
+      args.ncols_max < kDsv4StagePairMinRows || args.ncols_max > kDsv4StageMaxRows ||
+      args.ncols_dst <= 0 || args.ncols_dst % args.ncols_max != 0 ||
       (args.ncols_dst / args.ncols_max) > args.nchannels_x || args.ncols_y != args.ncols_dst ||
       args.nrows_dst != args.nrows_x || args.nchannels_x < 64 || args.nchannels_x > 256 ||
       args.nchannels_y != args.nchannels_x || args.nsamples_x != 1 || args.nsamples_y != 1 ||
@@ -249,7 +255,7 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
     return cudaErrorInvalidValue;
   }
   const int warp_size = ggml_cuda_info().devices[device].warp_size;
-  const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(kType, kJ, kFallback, cc);
+  const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(kType, kJ, kFallback, cc, kPrec);
   const int nwarps = config.nthreads / warp_size;
   const size_t nbytes_shared = mmq_get_nbytes_shared(config, cc);
   const dim3 block_dims(static_cast<unsigned>(warp_size), static_cast<unsigned>(nwarps), 1);

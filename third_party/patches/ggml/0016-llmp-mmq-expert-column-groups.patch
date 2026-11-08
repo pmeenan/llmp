@@ -1,6 +1,6 @@
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -1563,9 +1563,9 @@
+@@ -1614,9 +1614,9 @@
  // 1,024-4,096. Every swept product past 2,048 rows had a sweep of 0.7 L2 or
  // more, so the 50% threshold is bounded by the data from above only. Other
  // weight types, FP4 activations and other devices were not measured.
@@ -13,7 +13,7 @@
  static constexpr int64_t mmq_llmp_sweep_l2_percent = 50;
  static constexpr int mmq_llmp_group_sm_divisor = 3;
  
-@@ -1592,6 +1592,28 @@
+@@ -1643,6 +1643,28 @@
      return group < ncols ? group : ncols;
  }
  
@@ -42,7 +42,7 @@
  // Bytes per 128 values of the launch's src1 copy: block_q8_1_mmq (128 values
  // in 144 bytes), or block_fp4_mmq (256 values in 144 bytes) where Blackwell's
  // native FP4 path quantizes the activations to FP4 (mul_mat_q's ne_block).
-@@ -1703,8 +1725,10 @@
+@@ -1761,8 +1783,10 @@
      const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
  
  #if defined(GGML_LLMP)
@@ -53,5 +53,5 @@
 +        mmq_llmp_column_group(id, ntx*ntzw, config.J, args.ncols_x,
 +            mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
  #endif // defined(GGML_LLMP)
-     mul_mat_q<type, J, fallback, prec_src1><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-         (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, args.y_scale,
+     mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,

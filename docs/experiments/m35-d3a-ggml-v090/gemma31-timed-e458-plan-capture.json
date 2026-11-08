@@ -1,0 +1,243 @@
+{
+  "format": "llmp-gemma31-timed-capture-audit/1",
+  "status": "Timed e458 capture and raw audit passed; no final-source transfer qualification",
+  "related_speed_report": "gemma31-final-production-speed.json",
+  "jobs": {
+    "capture": {
+      "host": "spark-b",
+      "ticket": 356,
+      "name": "d3a-gemma31-e458-full-plan-capture",
+      "class": "gpu exclusive functional",
+      "supervisor_timeout_s": 1800,
+      "child_timeout_s": 600,
+      "returncode": 0,
+      "seconds": 206.86262478400022
+    },
+    "audit": {
+      "host": "spark-b",
+      "ticket": 357,
+      "name": "d3a-gemma31-e458-full-plan-audit",
+      "class": "shared",
+      "timeout_s": 600,
+      "returncode": 0
+    }
+  },
+  "frozen_identity": {
+    "runtime_sha256": "e45892f6ff7aafa105435819cc168249ce875c49732754d309d2225d9c75407f",
+    "source_manifest_sha256": "e9ade89247b96cc78642c9732a59b295bd3b5ed68d9d4ca755741f50854362f3",
+    "config_sha256": "176d0d23fd54f8a35df68f8dab98aacb413fa5d3d4b1786298cb75cbf3d0ecdc",
+    "config": "Explicit original355 --config-template; target-only Gemma31 artifact090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943, context8192/chunk256/slots4,128tokens,26000promptchars",
+    "runtime_env": {},
+    "admission": "Ordinary paid startup and policy; no diagnostic/candidate/record/allow-lossy overrides",
+    "pinned_pre_post_unchanged": true,
+    "pinned_closure": "Runtime, individual owned cuBLAS libraries, config, wrapper+adjacentJSON, collector, harness, corpus and IDs; full pre-post hashes retained externally"
+  },
+  "capture_contract": {
+    "workload": "ONE unchanged full C1+C4 harness run; no invented per-plan cell or invocation association",
+    "full_raw_authority": "Every installed occurrence retained by unique ordinal+SHA hardlink before convenience projection deduplication; summary binds raw_path/raw_sha256/ordinal/bytes. Source/alias/root/activation/identity fields remain in full raw.",
+    "projections": "Convenience only; projection equality cannot prove physical/source/alias equivalence",
+    "collector_sha256": "0c3ec540c68441888fa5c6d70257eceb6d013d193698c25a17efee378d976ffc",
+    "wrapper_sha256": "4d9f15eb3400835272554628696cac38758fbd3b17c661db828d19ca7ed6732b",
+    "wrapper_config_sha256": "a7d1ee01780f6055eb958fdf89b5c960da82d0c9c5166a2f40861c1657ca4a1a",
+    "explicit_config_template_sha256": "176d0d23fd54f8a35df68f8dab98aacb413fa5d3d4b1786298cb75cbf3d0ecdc"
+  },
+  "raw_audit": {
+    "installed_plans": 142,
+    "full_raw_payload_bytes": 461391453,
+    "every_raw_sha_byte_and_record_counts_verified": true,
+    "duplicate_installed_ids": 0,
+    "record_counts": {
+      "installed_plan": 142,
+      "plan": 142,
+      "selection": 184178,
+      "pattern": 60516,
+      "activation": 168454,
+      "physical_plan": 142,
+      "launch_recipe": 179104,
+      "physical_node": 658519,
+      "physical_root": 168454,
+      "missing_numerical_qualification": 2474
+    },
+    "completed_records": 630,
+    "unmapped_completions": 0,
+    "exact_duplicate_completion_records": 0,
+    "completion_stream_sha256": "ca1341daa8e6aacf514dd38eb93c42d9be85fbf8eee4dc139be50720e9050c11",
+    "collector_errors": [],
+    "selected_or_launched_i16": 0,
+    "coverage": {
+      "phase_source": "src/execution/step_shape.h:28 enum Phase:prefill0,decode1,verify2",
+      "phase_geometries": {
+        "prefill": [
+          {
+            "rows": 1,
+            "segments": 1,
+            "installed": 1
+          },
+          {
+            "rows": 1024,
+            "segments": 4,
+            "installed": 25
+          },
+          {
+            "rows": 13,
+            "segments": 1,
+            "installed": 1
+          },
+          {
+            "rows": 166,
+            "segments": 1,
+            "installed": 1
+          },
+          {
+            "rows": 227,
+            "segments": 1,
+            "installed": 1
+          },
+          {
+            "rows": 256,
+            "segments": 1,
+            "installed": 52
+          },
+          {
+            "rows": 46,
+            "segments": 1,
+            "installed": 1
+          },
+          {
+            "rows": 482,
+            "segments": 2,
+            "installed": 1
+          },
+          {
+            "rows": 499,
+            "segments": 2,
+            "installed": 1
+          },
+          {
+            "rows": 652,
+            "segments": 3,
+            "installed": 1
+          },
+          {
+            "rows": 7,
+            "segments": 1,
+            "installed": 8
+          },
+          {
+            "rows": 718,
+            "segments": 3,
+            "installed": 1
+          },
+          {
+            "rows": 768,
+            "segments": 3,
+            "installed": 1
+          },
+          {
+            "rows": 908,
+            "segments": 4,
+            "installed": 1
+          },
+          {
+            "rows": 947,
+            "segments": 4,
+            "installed": 1
+          }
+        ],
+        "decode": [
+          {
+            "rows": 1,
+            "segments": 1,
+            "installed": 6
+          },
+          {
+            "rows": 2,
+            "segments": 2,
+            "installed": 6
+          },
+          {
+            "rows": 3,
+            "segments": 3,
+            "installed": 6
+          },
+          {
+            "rows": 4,
+            "segments": 4,
+            "installed": 9
+          }
+        ],
+        "verify": [
+          {
+            "rows": 11,
+            "segments": 4,
+            "installed": 14
+          },
+          {
+            "rows": 15,
+            "segments": 4,
+            "installed": 1
+          },
+          {
+            "rows": 4,
+            "segments": 3,
+            "installed": 1
+          },
+          {
+            "rows": 6,
+            "segments": 3,
+            "installed": 1
+          },
+          {
+            "rows": 8,
+            "segments": 1,
+            "installed": 1
+          }
+        ]
+      },
+      "head_component": 182,
+      "plans_containing_head_selections": 53,
+      "head_implementation_inventory": [
+        "ggml.mul_mat.mmq",
+        "ggml.scale",
+        "ggml.unary",
+        "llmp.argmax",
+        "llmp.mmvq.prepared",
+        "llmp.q8_1",
+        "llmp.vecq.dense"
+      ],
+      "head_scope": "Applicable full/head plans only; partial plans need not contain head. Actual raw source/operand/physical launch details retained externally. No equivalence inference from labels."
+    }
+  },
+  "paid_work": {
+    "actual_cells": [
+      "C1",
+      "C4"
+    ],
+    "all_perpass_cell_prompt_width_tokens_and_request_replySHA_usage_finish_error_equal_355": true,
+    "error": null,
+    "problems": [],
+    "completion_stream_independently_reviewed_by_root": true
+  },
+  "provenance_sha256": {
+    "result.json": "1f5e66ff378d80be84760a2eef098186f2dfae47ad587fcdebbdd3defaefb49a",
+    "collector.json": "454dc874ca649e123338c123e6092325ba1689a1bedc3cd732386df4b51d9682",
+    "pre-post-hashes.json": "066c627edf15650f0471121f0130467e825c8f8589c348928ed8e0fb3da54553",
+    "raw-audit.json": "7c7a830d32b5979971e5e002e0f86716152fae24d7f8847aa2ccd079b179c08b",
+    "capture-work-proof.json": "7d8b79b708f63ff491b7aed657485410e9faceb56a4b5b660813a27393d1656b",
+    "capture-workload.json": "8ee4039bd612d9c806c47c27d5923aafda0faba05e2113d6e8ec01751ff933fa",
+    "audit-capture.py": "cdfc17f29840ed261257090e6fd92b1f310516047153a9808860711f75b86ce8",
+    "timed-arm-commands.json": "8276fd549a953e161970b0bad202027c057b77e2fde05dd6e3a2f5c1f2948d25",
+    "run-timed-capture.py": "43adc11bd0ae09e602d9aeb04a8ff4568a2d6acea90c6e91f4a1eb01dc5c0e51"
+  },
+  "retained_external": {
+    "remote": "spark-b:~/scratch/m35-d3a/gemma31-e458-full-contract/ (collector.records/installed-*.raw, summaries, all completion/nondebug log, child argv, workload and pre-post receipts)",
+    "local_review": "/tmp/llmp-d3a-fa/gemma31-final-transfer-review/",
+    "job_logs": "spark-b:~/.local/share/llmp/jobs/d3a-gemma31-e458-full-plan-{capture,audit}/log"
+  },
+  "limitations": [
+    "This capture is functional evidence, not another timing sample.355 qualified only exactdf9e versus e458.",
+    "Final runtime includes pending boundary/editorial and potentially other root-selected changes; no final capture/source/used-kernel/host equivalence or speed-transfer decision is asserted.",
+    "ZeroI16 and zeroQ8 alone do not establish unchanged physical execution. Full raw fields remain authoritative for later root review.",
+    "No bounds, goldens, frozen records, protocol thresholds or completion status changed."
+  ]
+}

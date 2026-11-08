@@ -1,0 +1,181 @@
+{
+  "format": "llmp-d3a-gemma31-final-production-quality-v1",
+  "date": "2026-11-08",
+  "host": "spark-b",
+  "job": 353,
+  "verdict": "PASS",
+  "runtime_sha256": "e45892f6ff7aafa105435819cc168249ce875c49732754d309d2225d9c75407f",
+  "test_ELF_sha256": "ef25bbce5ac1b9b8f33e73abc2aee67bf533f31060c1b761e838e2ebc4750d79",
+  "source_manifest_sha256": "e9ade89247b96cc78642c9732a59b295bd3b5ed68d9d4ca755741f50854362f3",
+  "source_manifest_scope": "Final production runtime sources; the unrelated verify-equivalence test fixture was not yet synchronized and is separately tracked for final regression.",
+  "source_fixture_sha256": "1a9a58ecc96c66ced518931108ccfb4e7ffc96c68b08b91bc2204a54b9547bf6",
+  "reason": "The final integration changes the actual small-row Q5_K output-head launch from prepared MMVQ to VecQ. Earlier Gemma31 speed qualification does not transfer.",
+  "truth": {
+    "likelihood_rows.json": {
+      "sha256": "389cdef2429c16535776a631db36654117060ec3f36c0037ba79fa5831f97b72",
+      "provenance": {
+        "generator": "tools/reference/gemma4_likelihood_golden.sh (run, summarize)",
+        "engine": "llmp-llamacpp-reference:20261107-v090@sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566 (llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110))",
+        "geometry": "llamacpp_logits, flash attention on, n_batch 2048, n_ubatch 1..6 (logprobs in that order); float64 log-softmax",
+        "prompt": [
+          2,
+          818,
+          5279,
+          529,
+          7001,
+          563
+        ]
+      },
+      "model_provenance": {
+        "checkpoint": "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-UD-Q4_K_XL.gguf"
+      },
+      "rows_count": 5
+    },
+    "joined_short_rows.json": {
+      "sha256": "252ad5c022a6e148baf6bc73e59a1f9393884d4b1fc9629ff16a6720db000b45",
+      "provenance": {
+        "generator": "tools/reference/gemma4_joined_golden.sh (tokenize, run-short, summarize-short)",
+        "engine": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+        "geometry": "llamacpp_logits, flash attention on, n_batch 2048, n_ubatch 1, 2, 4, 16, 64, 256, 512, 1024, 2048; float64 log-softmax; truth n_ubatch 1",
+        "near_tie": 0.5,
+        "topk": 16
+      },
+      "model_provenance": {
+        "checkpoint": "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-UD-Q4_K_XL.gguf",
+        "envelope": {
+          "ub2": {
+            "rows": 80,
+            "mean_nll": 0.22842498928374608,
+            "p99_nll": 1.3239692733968447,
+            "mean_topk": 0.748829934417912,
+            "p99_topk": 3.271456682585221,
+            "hard": 2
+          },
+          "ub4": {
+            "rows": 80,
+            "mean_nll": 0.236363005291367,
+            "p99_nll": 1.3239692733968447,
+            "mean_topk": 0.7291660323213598,
+            "p99_topk": 2.6549788151554026,
+            "hard": 2
+          },
+          "ub16": {
+            "rows": 80,
+            "mean_nll": 0.4816138275065782,
+            "p99_nll": 2.225361297888931,
+            "mean_topk": 1.582829454532353,
+            "p99_topk": 6.401446678089002,
+            "hard": 6
+          },
+          "ub64": {
+            "rows": 80,
+            "mean_nll": 0.44786498324353685,
+            "p99_nll": 2.520098607551141,
+            "mean_topk": 1.5848192183914764,
+            "p99_topk": 5.7654148547552175,
+            "hard": 7
+          },
+          "ub256": {
+            "rows": 80,
+            "mean_nll": 0.4542415104884533,
+            "p99_nll": 2.520098607551141,
+            "mean_topk": 1.6029348568548305,
+            "p99_topk": 7.091291746862236,
+            "hard": 7
+          },
+          "ub512": {
+            "rows": 80,
+            "mean_nll": 0.4542415104884533,
+            "p99_nll": 2.520098607551141,
+            "mean_topk": 1.6029348568548305,
+            "p99_topk": 7.091291746862236,
+            "hard": 7
+          },
+          "ub1024": {
+            "rows": 80,
+            "mean_nll": 0.4542415104884533,
+            "p99_nll": 2.520098607551141,
+            "mean_topk": 1.6029348568548305,
+            "p99_topk": 7.091291746862236,
+            "hard": 7
+          },
+          "ub2048": {
+            "rows": 80,
+            "mean_nll": 0.4542415104884533,
+            "p99_nll": 2.520098607551141,
+            "mean_topk": 1.6029348568548305,
+            "p99_topk": 7.091291746862236,
+            "hard": 7
+          }
+        },
+        "bounds": {
+          "mean_nll": 0.4816138275065782,
+          "p99_nll": 2.520098607551141,
+          "mean_topk": 1.6029348568548305,
+          "p99_topk": 7.091291746862236,
+          "hard": 7
+        }
+      },
+      "rows_count": {
+        "A": 40,
+        "B": 40
+      }
+    }
+  },
+  "actual_results": [
+    {
+      "filter": "ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix/Gemma31",
+      "returncode": 0,
+      "seconds": 6.477670043939725,
+      "truth_unchanged": true,
+      "test_ELF_unchanged": true
+    },
+    {
+      "filter": "ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing/Gemma31",
+      "returncode": 0,
+      "seconds": 63.1236094100168,
+      "truth_unchanged": true,
+      "test_ELF_unchanged": true
+    }
+  ],
+  "owned_runtime_files": {
+    "lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+    "lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+    "src/runtime/llmp-runtime": "e45892f6ff7aafa105435819cc168249ce875c49732754d309d2225d9c75407f"
+  },
+  "environment_scrubbing": "{k:v for k,v in os.environ.items() if not k.startswith('LLMP_DIAGNOSTIC_') and k not in ('F1_RUNTIME_ENV','LLMP_TEST_V1_RECORD','LD_LIBRARY_PATH','LLMP_TEST_V1_STORE','LLMP_TEST_MODELS','LLMP_TEST_DATA','LLMP_TEST_SCRATCH')} then apply each actual CTest ENV; cwd actual CTest WORKING_DIRECTORY",
+  "joined_short": {
+    "rows_per_case": 80,
+    "mean_absolute_nll_error": [
+      0.304265,
+      0.293918,
+      0.282571
+    ],
+    "hard_mismatches": [
+      4,
+      2,
+      3
+    ],
+    "case_order": [
+      "alone",
+      "two_owners",
+      "four_owners"
+    ],
+    "criterion": "Original J2 V2 paired join-minus-alone rules, unchanged reference and bounds",
+    "passed_inequalities": 10,
+    "exact_positions": 40,
+    "unjoined": 0,
+    "unrepeated": 0,
+    "content_dependent": 0,
+    "worst_content_difference": 0
+  },
+  "log_provenance": {
+    "test-0.log": "1cb73134183d58f1adf29850761f5a4833392514af2dd579de3479ae39afc18b",
+    "test-1.log": "011e9c278ae0e19aae684cd554f0082309417b1b4e946d13f9cfa6cc9046fc1e"
+  },
+  "limitations": [
+    "These are independent llama.cpp likelihood and joined-short comparisons. The separate canonical model test in job351 uses the internal scalar reference and is not independent upstream qualification.",
+    "Both exact filters reported one passed test and no skipped or failed tests. No XML was requested; evidence is the actual stdout and supervisor result.",
+    "Final ordinary matched performance and remaining family controls are separate gates."
+  ]
+}

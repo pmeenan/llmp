@@ -16,6 +16,7 @@
 #   gemma3_mtmd_golden.sh variance OUT REF NAME...  every run against run REF:
 #                                              OUT/variance/llamacpp.json
 #
+# LLMP_LL_REFERENCE=v0.9.0 selects D3a's pinned image and authenticated headers.
 # Copy OUT/golden/* into docs/experiments/m35-i3-embedding-injection/golden/
 # and OUT/variance/llamacpp.json into its variance/.
 set -euo pipefail
@@ -34,12 +35,40 @@ source_sha=6b58785f0a82898f4c3442417ff962e2d4b231b1bee5d033902ad90b27901e14
 source_tar="$HOME/.cache/llmp/downloads/$source_sha/llama.cpp-$ll_commit.tar.gz"
 scratch="$HOME/.local/share/llmp/llama-reference-v060"
 sdk="$HOME/.local/share/llmp/sdk/aarch64-c09daba6ac31edee"
+case "${LLMP_LL_REFERENCE:-v0.6.0}" in
+  v0.6.0) ;;
+  v0.9.0)
+    ll_id="sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566"
+    ll_image="llmp-llamacpp-reference:20261107-v090@$ll_id"
+    ll_commit=cd959bae99ff4bed22bef2604f45241c09bbb8c8
+    ll_pin="llama.cpp v0.9.0 $ll_commit (b12110)"
+    source_sha=fbe74146a3cdc00f706773eb233bc4aedb7d8c3c7e2122440e492a99c1ec5a76
+    source_tar="$HOME/.cache/llmp/downloads/$source_sha/llama.cpp-$ll_commit.tar.gz"
+    scratch="$out/reference"
+    ;;
+  *) echo "unknown LLMP_LL_REFERENCE $LLMP_LL_REFERENCE" >&2; exit 2 ;;
+esac
 near_tie=0.05
 
 case "$mode" in
   compile)
     mkdir -p "$out/bin" "$out/headers"
     echo "$source_sha  $source_tar" | sha256sum -c -
+    if [[ "${LLMP_LL_REFERENCE:-v0.6.0}" == v0.9.0 ]]; then
+      mkdir -p "$scratch/headers" "$scratch/image-closure1"
+      tar -xzf "$source_tar" -C "$scratch/headers" --strip-components=1 \
+        "llama.cpp-$ll_commit/include" "llama.cpp-$ll_commit/ggml/include"
+      actual="$(sudo -n docker image inspect --format '{{.Id}}' "$ll_id")"
+      [[ "$actual" == "$ll_id" ]]
+      container="$(sudo -n docker create "$ll_id" /bin/true)"
+      trap 'sudo -n docker rm "$container" >/dev/null' EXIT
+      sudo -n docker cp "$container:/app/." "$scratch/image-closure1/"
+      sudo -n docker rm "$container" >/dev/null
+      trap - EXIT
+      # v0.9.0 ships its shared libraries directly under /app.
+      mkdir -p "$scratch/image-closure1/lib"
+      cp -P "$scratch/image-closure1/"*.so* "$scratch/image-closure1/lib/"
+    fi
     tar -xzf "$source_tar" -C "$out/headers" --strip-components=3 \
       "llama.cpp-$ll_commit/tools/mtmd/mtmd.h" "llama.cpp-$ll_commit/tools/mtmd/mtmd-helper.h"
     "$sdk/bin/clang++" --target=aarch64-linux-gnu -march=armv8-a \

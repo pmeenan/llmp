@@ -28,6 +28,17 @@ struct Draws {
   std::uint64_t bytes = 0;
   void Add(std::uint64_t n) { bytes = ((bytes + 255) / 256) * 256 + n; }
 };
+// The D2R product's tail guard: the widest MMQ tile of at most 128 columns
+// with a configuration for this weight type, as mmq.cuh's
+// ggml_cuda_mmq_get_J_max (removed upstream after llama.cpp v0.6.0) chose it.
+int TailGuardColumns(ggml_type type, bool fallback, int cc) {
+  for (int j = 128; j > 0; j -= 8) {
+    if (ggml_cuda_mmq_get_config(type, j, fallback, cc, GGML_PREC_Q8).type != GGML_TYPE_COUNT) {
+      return j;
+    }
+  }
+  return 0;
+}
 }  // namespace
 
 std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContext& launch,
@@ -44,7 +55,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContex
     return Rejected(
         "D2R requires bounded raw Q2_K expert slots, contiguous output and supported MMA");
   }
-  const auto j = ggml_cuda_mmq_get_J_max(w->type, w->ne[1] % 128 != 0, cc, 128);
+  const auto j = TailGuardColumns(w->type, w->ne[1] % 128 != 0, cc);
   const auto padded = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
   Draws draws;
   draws.Add(static_cast<std::uint64_t>(rows) * sizeof(std::int32_t));
@@ -74,8 +85,8 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
     const auto tokens = x->ne[2];
     const auto rows = used * tokens;
     const auto padded = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
-    const auto j = ggml_cuda_mmq_get_J_max(w->type, w->ne[1] % 128 != 0,
-                                           ggml_cuda_info().devices[c.device].cc, 128);
+    const auto j =
+        TailGuardColumns(w->type, w->ne[1] % 128 != 0, ggml_cuda_info().devices[c.device].cc);
     const auto stream = c.stream();
     ggml_cuda_pool_alloc<std::int32_t> src(c.pool(), static_cast<std::size_t>(rows));
     ggml_cuda_pool_alloc<std::int32_t> dst(c.pool(), static_cast<std::size_t>(rows + j));

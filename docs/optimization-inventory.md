@@ -23,6 +23,21 @@ controls qualify this integration; prior model quality and speed measurements
 retain their historical pins. Recheck each affected model against the new
 reference before admitting its current recipe.
 
+The [D3a GGML v0.9.0 integration](experiments/m35-d3a-ggml-v090/README.md)
+adds compile-time nullable-KV-row specialization, recovering 16–20% in the
+selected dense attention kernels while retaining every correctness barrier.
+Qualified shared-I16 Q8 products cover explicit rows 1–15, share activation
+preparation and reuse it across paired outputs without expanding stored
+weights. GLU fusion yields only when both primitive products have real I16
+qualification. Generic history-copy drafting keeps the common continuation
+of all same-length longest matches, avoiding ambiguous proposals while
+retaining target verification. The final [Gemma26 nine-block gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
+and [Gemma31 seven-block gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
+pass their original matched bounds with the recorded runtime/transfer scope;
+selected-kernel gains alone do not establish model parity. Rejected schedules
+and limits remain linked in the experiment record. Required local qualification
+is complete; manual upstream submission remains a separate follow-up.
+
 The [2026-10-01 implementation snapshot](experiments/optimization-inventory/README.md)
 adds the independent native request slots, positive private BF16 head-sharing
 factor, rejected shared-worklist/exact16 controls and cross-family boundaries

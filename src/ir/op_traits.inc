@@ -528,3 +528,16 @@ LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFix
 // layer is two nodes concatenated on axis 0.
 LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kFixed, kWhole, true,
            DecomposeLstm, kDecomposition, 0, -1, -1)
+
+// Explicit block32 I16 activation representation. Prepare stores one 72-byte,
+// 8-aligned record per block: float d, uint32 zero padding, int32 hi[8], lo[8].
+// d == -1 means raw-F32 fallback; d == +0 and zero codes means a zero block.
+// Otherwise d=maxabs/32512 and reconstruction is d*(256*hi+lo), signed bytes.
+// Payload shape [72*(K/32), rows], U8 dense, never a generic U8 quantization.
+LLMP_FUSED(kPrepareI16, "prepare_i16", 0, 1, 1, InferPrepareI16, ValidateNone, kFixed, kWhole,
+           false, NoDecomposition, kNone, 0, -1, -1)
+// (Q8_0 weight, raw F32 input, prepared payload). Raw input remains a read
+// dependency for fallback. ProductParams must seal block32_i16_f32 arithmetic.
+LLMP_FUSED(kPreparedI16Product, "prepared_i16_product", sizeof(ProductParams), 3, 3,
+           InferPreparedI16Product, ValidateNone, kFixed, kWhole, false, NoDecomposition, kNone,
+           0, -1, -1)

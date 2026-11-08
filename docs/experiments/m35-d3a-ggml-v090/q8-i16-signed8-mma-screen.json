@@ -1,0 +1,773 @@
+{
+  "format": "llmp-i16-signed8-mma-scratch-screen/1",
+  "status": "REJECTED_BY_FROZEN_SIX_CASE_REGRESSION_GUARD; NO_ADOPTION",
+  "numerical_contract": "Same explicit I16 preparation, NEW MMA32 integer-block/F32 floating reduction; no priorDot equality/quality transfer",
+  "source_manifest": {
+    "production_source_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "files": {
+      "proof.cu": "979861c0bbe7c7a3fd40c321109c707d342eed68ad97d10531fbe53624f3474c",
+      "kernel.diff": "1ade13e13dfc48eaefaaa9bb92030db1c433ba18b7c14f87ff6972c439165e5b",
+      "CONTRACT.md": "5fb04de7c361228e319384717c353e2ad14d4eb74436705e55f974d9a7e333c4",
+      "i16_mma.cu": "cf89c8680ccb620aa8878b4b1c922f90ab7cba63c257ce4cd3be0c22296dd548",
+      "i16_mma.h": "21ce6b3bba23a7ef8e890d172766c2f10d85fe1baf4ca807441c4f8be3d5d24c",
+      "proof.diff": "6541a37841d99ba5dd08569830ce9666534760552cf1a265526c4de344499a98",
+      "sanitizer-entry.cu": "b2c920cbc54d12624ca0099741aeb2e2ee69ab0af7680e513f06a51e3e4d50d1"
+    }
+  },
+  "micro_host_manifest": {
+    "micro.cc": "fdb0a636bb974b5836c3ff6edfe3e9d1b7784310b0a27356f1a4a9b5b5aa5676",
+    "MICRO-PROTOCOL.md": "97f72b87ab744923f56d0410288d743409a6cb3aa3ac3e4f9a18c392afaa3e90",
+    "micro-normalized.diff": "9545a19d7045d29f18311f22a34b708b5c2b29fa04929e117b0cbcea007aec63"
+  },
+  "jobs": {
+    "622": "CUDA+proofbuildPASS",
+    "623": "staticPASS",
+    "624": "STOPPED positivefixture required nonzero sourcewords; modularXzero legitimate",
+    "625": "proof-only rebuild for approved A5/5Acontrol+stdoutunbufferedPASS",
+    "626": "fullproofPASS",
+    "627": "sanitizerentrybuildPASS",
+    "628": "memcheckPASS",
+    "629": "racecheckPASS",
+    "630": "synccheckPASS",
+    "631": "hostcompileFAIL double-to-bool warning beforeELF/GPU",
+    "632": "host-onlyrebuild approvedbound>0.0 predicatePASS",
+    "633": "microallfunctionalPASS,frozenperformanceFAIL"
+  },
+  "static": {
+    "Prepare_exact": {
+      "mma": {
+        "Prepare": {
+          "instructions": true,
+          "resources": true
+        }
+      }
+    },
+    "DotMma_resources": "REG:56 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+    "DotMma_instruction_count": 392,
+    "DotMma_indices": {
+      "ACQBULK": [
+        45
+      ],
+      "PREEXIT": [
+        310
+      ],
+      "LDG": [
+        107,
+        121,
+        122,
+        124,
+        125,
+        133,
+        136,
+        137,
+        138,
+        139,
+        140,
+        141,
+        142,
+        145,
+        147,
+        150,
+        174,
+        180,
+        187,
+        188,
+        225,
+        229,
+        259,
+        263,
+        293,
+        297
+      ],
+      "STG": [
+        367,
+        369,
+        370,
+        378
+      ],
+      "LDL": [],
+      "STL": [],
+      "BAR": [
+        323
+      ],
+      "CALL": []
+    },
+    "MMA_instructions": [
+      "IMMA.16832.S8.S8 R12, R16.ROW, R12.COL, RZ",
+      "IMMA.16832.S8.S8 R16, R16.ROW, R38.COL, RZ"
+    ],
+    "pdl_audit": {
+      "mma": 0
+    }
+  },
+  "proof": {
+    "counts": {
+      "I16_numerics": 65264,
+      "prior_numeric_comparison": 696,
+      "canonical_preparation_equality": 696,
+      "MMA_row_invariance": 696,
+      "positive_early_read": 2560,
+      "bit_equality": 2560,
+      "edge_control": 24,
+      "MMA_basis": 32
+    },
+    "max_prior_absolute_output_difference": 0.01171875,
+    "max_absolute_FP64_error": 0.70703125,
+    "max_error_over_quant_plus_round_bound": 0.8472395262985701,
+    "basis_rows_phases": [
+      [
+        1,
+        0
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        3
+      ],
+      [
+        3,
+        0
+      ],
+      [
+        3,
+        1
+      ],
+      [
+        3,
+        2
+      ],
+      [
+        3,
+        3
+      ],
+      [
+        8,
+        0
+      ],
+      [
+        8,
+        1
+      ],
+      [
+        8,
+        2
+      ],
+      [
+        8,
+        3
+      ],
+      [
+        16,
+        0
+      ],
+      [
+        16,
+        1
+      ],
+      [
+        16,
+        2
+      ],
+      [
+        16,
+        3
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        3
+      ],
+      [
+        3,
+        0
+      ],
+      [
+        3,
+        1
+      ],
+      [
+        3,
+        2
+      ],
+      [
+        3,
+        3
+      ],
+      [
+        8,
+        0
+      ],
+      [
+        8,
+        1
+      ],
+      [
+        8,
+        2
+      ],
+      [
+        8,
+        3
+      ],
+      [
+        16,
+        0
+      ],
+      [
+        16,
+        1
+      ],
+      [
+        16,
+        2
+      ],
+      [
+        16,
+        3
+      ]
+    ],
+    "proof_result": {
+      "rc": 0,
+      "seconds": 17.832362271030433,
+      "ELF_sha256": "7664371046bc99bb260fe5d03048606d9976d16e2870f0b77d69d398a9ab3fbf",
+      "log_sha256": "153d3950ebaa52dd4fb34cca9c2ed3c2460e01fb338644ffd1c6fa95a14acc5c",
+      "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+    },
+    "limits": "NEW arithmetic; no model qualification or speed claim;624 fixture failure retained"
+  },
+  "sanitizers": {
+    "memcheck": {
+      "rc": 0,
+      "seconds": 0.8980520700570196,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma/sanitizer"
+      ],
+      "ELF_sha256": "8c198b719377058659ef7e8a83fb55fbc9475f2ccc20ab17f9d50f5c5e553cd8",
+      "log_sha256": "35cd25ec44ccfddbb99d93a309050740d59390ed8dc98f50932144ae0311976a",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "racecheck": {
+      "rc": 0,
+      "seconds": 10.565750150941312,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "racecheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma/sanitizer"
+      ],
+      "ELF_sha256": "8c198b719377058659ef7e8a83fb55fbc9475f2ccc20ab17f9d50f5c5e553cd8",
+      "log_sha256": "6db11493cf25dff67682393472ec8650b502c904c6de08fc50f7d697bfae489f",
+      "error_summary_zero": false,
+      "race_summary_zero": true,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "synccheck": {
+      "rc": 0,
+      "seconds": 0.7361521580023691,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "synccheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma/sanitizer"
+      ],
+      "ELF_sha256": "8c198b719377058659ef7e8a83fb55fbc9475f2ccc20ab17f9d50f5c5e553cd8",
+      "log_sha256": "35cd25ec44ccfddbb99d93a309050740d59390ed8dc98f50932144ae0311976a",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    }
+  },
+  "micro_prereg": {
+    "format": "llmp-i16-mma-micro-prereg/1",
+    "source_sha256": "fdb0a636bb974b5836c3ff6edfe3e9d1b7784310b0a27356f1a4a9b5b5aa5676",
+    "protocol_sha256": "97f72b87ab744923f56d0410288d743409a6cb3aa3ac3e4f9a18c392afaa3e90",
+    "ELF_sha256": "5e9023d45d97da259d0e1159853383a8e41889b029f7a7e245c8c9d5911f1de7",
+    "MMA_object_sha256": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+    "production_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "arms": [
+      "canonical_DP4A",
+      "new_signed8_MMA"
+    ],
+    "shapes_K_N_rows_weight": [
+      [
+        2112,
+        2816,
+        8,
+        30
+      ],
+      [
+        4096,
+        2816,
+        8,
+        25
+      ],
+      [
+        8192,
+        2816,
+        8,
+        5
+      ],
+      [
+        2816,
+        262144,
+        8,
+        1
+      ],
+      [
+        4096,
+        2816,
+        1,
+        0
+      ],
+      [
+        2816,
+        262144,
+        1,
+        0
+      ]
+    ],
+    "iterations": 64,
+    "warmups": 2,
+    "batches": 7,
+    "order": [
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ]
+    ],
+    "criterion": "primary Dot-only weightedR8median timegain>=10%, noindividual medianregression>2% acrossALL6shapes; secondaryseparate; noextension/model/adoption",
+    "expected_counts": {
+      "timing": 168,
+      "median": 24,
+      "correctness": 12,
+      "post_timing_guards": 12,
+      "numerical_control": 24
+    },
+    "production_inputs": {
+      "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+    }
+  },
+  "performance": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; NEW_ARITHMETIC_NOT_MODEL_QUALIFIED",
+    "result": {
+      "rc": 0,
+      "seconds": 29.729043688974343,
+      "ELF_sha256": "5e9023d45d97da259d0e1159853383a8e41889b029f7a7e245c8c9d5911f1de7",
+      "log_sha256": "5d770be9e8a4ee1326d9255659de7b54a898092f35f026a18048ceec52a86f50",
+      "prereg_sha256": "d90120c382fdee8512953b8cf0359c1fbe2026f1c85f7b0efe3a6c231177adbb",
+      "production_inputs_unchanged": true
+    },
+    "counts": {
+      "fixture": 6,
+      "numeric_sample": 4352,
+      "numerical_control": 24,
+      "correctness": 12,
+      "timing": 168,
+      "post_timing_guards": 12,
+      "median": 24
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 2112,
+            "n": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              57.8684993,
+              17.1479993
+            ],
+            "ranges_us": [
+              [
+                57.8170009,
+                63.8279989
+              ],
+              [
+                17.0130003,
+                22.2759992
+              ]
+            ],
+            "gain_percent": 70.36729912227048,
+            "time_regression_percent": -70.36729912227048
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              84.4890028,
+              57.9049997
+            ],
+            "ranges_us": [
+              [
+                84.3724981,
+                90.4809982
+              ],
+              [
+                57.7340014,
+                58.0849983
+              ]
+            ],
+            "gain_percent": 31.464453619992305,
+            "time_regression_percent": -31.464453619992305
+          },
+          {
+            "k": 8192,
+            "n": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              149.666503,
+              116.563499
+            ],
+            "ranges_us": [
+              [
+                149.021998,
+                162.340507
+              ],
+              [
+                115.378,
+                129.731506
+              ]
+            ],
+            "gain_percent": 22.11784423131742,
+            "time_regression_percent": -22.11784423131742
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5412.22239,
+              3653.80859
+            ],
+            "ranges_us": [
+              [
+                5367.40589,
+                5443.39895
+              ],
+              [
+                3617.61904,
+                3675.29607
+              ]
+            ],
+            "gain_percent": 32.48968119360668,
+            "time_regression_percent": -32.48968119360668
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              52.7515002,
+              58.3159998
+            ],
+            "ranges_us": [
+              [
+                51.763501,
+                57.5615019
+              ],
+              [
+                56.9289997,
+                63.0950034
+              ]
+            ],
+            "gain_percent": -10.548514409832844,
+            "time_regression_percent": 10.548514409832844
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              3195.51611,
+              3543.55311
+            ],
+            "ranges_us": [
+              [
+                3194.36312,
+                3213.86909
+              ],
+              [
+                3531.64744,
+                3557.53207
+              ]
+            ],
+            "gain_percent": -10.891417474343434,
+            "time_regression_percent": 10.891417474343434
+          }
+        ],
+        "weighted_R8_sum_us": [
+          10008.834954,
+          6198.6910565
+        ],
+        "weighted_R8_gain_percent": 38.067806243295955,
+        "worst_six_case_time_regression_percent": 10.891417474343434,
+        "frozen_criterion_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 2112,
+            "n": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              58.5615002,
+              25.9464998
+            ],
+            "ranges_us": [
+              [
+                58.5504994,
+                67.1150014
+              ],
+              [
+                25.8374996,
+                26.1045005
+              ]
+            ],
+            "gain_percent": 55.69358757650132,
+            "time_regression_percent": -55.69358757650132
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              85.9550014,
+              78.0495033
+            ],
+            "ranges_us": [
+              [
+                85.8459994,
+                93.4920013
+              ],
+              [
+                73.0599985,
+                84.3470022
+              ]
+            ],
+            "gain_percent": 9.197252017030388,
+            "time_regression_percent": -9.197252017030388
+          },
+          {
+            "k": 8192,
+            "n": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              156.259507,
+              141.000494
+            ],
+            "ranges_us": [
+              [
+                150.992006,
+                163.685501
+              ],
+              [
+                134.450004,
+                147.539496
+              ]
+            ],
+            "gain_percent": 9.765174159931277,
+            "time_regression_percent": -9.765174159931277
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5448.49539,
+              3655.02644
+            ],
+            "ranges_us": [
+              [
+                5402.73285,
+                5458.70113
+              ],
+              [
+                3618.958,
+                3674.33453
+              ]
+            ],
+            "gain_percent": 32.916774662077856,
+            "time_regression_percent": -32.916774662077856
+          },
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              52.3544997,
+              60.9339997
+            ],
+            "ranges_us": [
+              [
+                52.29,
+                52.4505004
+              ],
+              [
+                60.787499,
+                61.0870011
+              ]
+            ],
+            "gain_percent": -16.38732114557864,
+            "time_regression_percent": 16.38732114557864
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              3200.09494,
+              3536.78656
+            ],
+            "ranges_us": [
+              [
+                3195.83654,
+                3204.62108
+              ],
+              [
+                3531.07142,
+                3540.91358
+              ]
+            ],
+            "gain_percent": -10.521300971151803,
+            "time_regression_percent": 10.521300971151803
+          }
+        ],
+        "weighted_R8_sum_us": [
+          10135.512966,
+          7089.6614865
+        ],
+        "weighted_R8_gain_percent": 30.051280973320594,
+        "worst_six_case_time_regression_percent": 16.38732114557864,
+        "frozen_criterion_pass": false
+      }
+    },
+    "numerical_samples": 4352,
+    "max_error_fraction": 0.01456194822357969,
+    "decision": "SCREEN_FAIL_STOP_NO_EXTENSION_OR_MODEL"
+  },
+  "raw_record_hashes": {
+    "proof.log": "153d3950ebaa52dd4fb34cca9c2ed3c2460e01fb338644ffd1c6fa95a14acc5c",
+    "mma-sass.txt": "c66d461888cc028fc0c184144f6b0fdc8f6f3e7e06093e43b01cd56bac08feb8",
+    "memcheck.log": "35cd25ec44ccfddbb99d93a309050740d59390ed8dc98f50932144ae0311976a",
+    "racecheck.log": "6db11493cf25dff67682393472ec8650b502c904c6de08fc50f7d697bfae489f",
+    "synccheck.log": "35cd25ec44ccfddbb99d93a309050740d59390ed8dc98f50932144ae0311976a",
+    "micro.log": "5d770be9e8a4ee1326d9255659de7b54a898092f35f026a18048ceec52a86f50"
+  },
+  "limits": [
+    "Scratch only; no production/admission/model/golden/bounds change",
+    "Frozen primaryR8>=10%gain AND noindividual>2%regression across6cases fails on bothR1controls",
+    "No followup dispatch or new variants authorized",
+    "No measured occupancy/dynamicspilltraffic claim"
+  ],
+  "root_review": {
+    "source_report_sha256": "0dabb3bba813d91296c053b190f2a08799d038e01ffabc61dd3044a06078c8c2",
+    "raw_samples": "Retained outside Git; this report keeps medians, ranges and raw-log identity.",
+    "verification": "Root independently reviewed CUDA/proof/static machine instructions and actual sanitizer logs, then recomputed all 24 medians and both weighted results from all 168 raw timing records. All 4352 numerical samples satisfy the unchanged bound.",
+    "decision": "Reject this candidate because both single-row controls exceed the unchanged 2% regression guard; no model qualification or production adoption."
+  }
+}

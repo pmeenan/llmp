@@ -510,9 +510,10 @@ std::expected<std::span<const float>, std::string> Llm::LogitsRow(
 
 // ------------------------------------------------------------- decoding
 
-// A drafterless model's proposals: the tokens that followed the latest earlier
-// occurrence of the unit's last (up to eight, at least four) tokens, taken from
-// the engine's history through the anchor, so generated tokens are matched too.
+// A drafterless model proposes the common continuation prefix across all earlier
+// matches of its longest matching suffix (up to eight, at least four tokens).
+// The latest match supplies tokens; disagreement truncates or refuses the draft.
+// History includes generated tokens through the anchor.
 std::vector<std::int32_t> Llm::HistoryProposals(std::span<const std::int32_t> history,
                                                 std::uint32_t want) const {
   std::vector<std::int32_t> tokens;

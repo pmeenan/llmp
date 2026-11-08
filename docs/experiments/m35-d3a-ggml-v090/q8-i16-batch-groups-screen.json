@@ -1,0 +1,774 @@
+{
+  "schema": "llmp-d3a-i16-batch-groups-screen/1",
+  "written_utc": "2026-11-08T10:51:57.063535+00:00",
+  "status": "NOT ADOPTED; micro aborted initialization control, already failed individual-regression guard; no weighted four-shape verdict or head sample",
+  "scope": "Scratch-only group4/group2 scheduling versus immutable production I16; production source/archives unchanged; no model trial",
+  "jobs": {
+    "610": {
+      "name": "scratch CUDA/proof build",
+      "status": "PASS",
+      "raw_joblog_sha256": "82c77cb2a281cdde1af0128f0b3c73d43e32f70e117e6c0386d39002ed222337",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/610.log"
+    },
+    "611": {
+      "name": "SASS/resource/equality/PDL audit",
+      "status": "PASS",
+      "raw_joblog_sha256": "26a5fa9f6da4524a58ef2b92685409bfc91fa809faf212f87242be03f715c776",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/611.log"
+    },
+    "612": {
+      "name": "full numerical/PDL proof",
+      "status": "PASS",
+      "raw_joblog_sha256": "81e4fdc8fdd48c7f16e3fc444e9fade877dd949f17b519c932b02edb941105f3",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/612.log"
+    },
+    "613": {
+      "name": "micro host compile",
+      "status": "FAIL warning-as-error; no ELF/samples",
+      "raw_joblog_sha256": "91c0db29f0daad2947ba4408088b7ee1bd800fd73de9e45ba5ee9cdb7e515ff1",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/613.log"
+    },
+    "614": {
+      "name": "mechanical host repair compile",
+      "status": "PASS",
+      "raw_joblog_sha256": "1a95a550d815e19552535d0a2268b6fe1f4f0aaeac75db3c87ecba90730fc210",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/614.log"
+    },
+    "615": {
+      "name": "fixed micro screen",
+      "status": "ABORTED; partial individual regression FAIL; weighted incomplete",
+      "raw_joblog_sha256": "3ea407566260e0d76b7cbb0dd064bc6e8c2c750eea70919d1ef05b45d432a89d",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/615.log"
+    },
+    "616": {
+      "name": "initialization functional diagnostic",
+      "status": "PASS; corruption reproduced",
+      "raw_joblog_sha256": "54d35c538db1a7a3c2de71e4b230ad551a1f889de8c031a22514127d27932097",
+      "raw_joblog_local": "/tmp/d3a-i16-batch-groups-review/joblogs/616.log"
+    }
+  },
+  "frozen_protocol": {
+    "arms": {
+      "0": "canonical production",
+      "1": "group4",
+      "2": "group2"
+    },
+    "rows": 8,
+    "shapes_k_n_weightcount": [
+      [
+        2112,
+        2816,
+        30
+      ],
+      [
+        4096,
+        2816,
+        25
+      ],
+      [
+        8192,
+        2816,
+        5
+      ],
+      [
+        2816,
+        262144,
+        1
+      ]
+    ],
+    "graph_iterations": 64,
+    "warm_graphs_per_arm": 2,
+    "batches": 7,
+    "order": [
+      [
+        0,
+        1,
+        2
+      ],
+      [
+        2,
+        1,
+        0
+      ],
+      [
+        1,
+        2,
+        0
+      ],
+      [
+        0,
+        2,
+        1
+      ],
+      [
+        2,
+        0,
+        1
+      ],
+      [
+        1,
+        0,
+        2
+      ],
+      [
+        0,
+        1,
+        2
+      ]
+    ],
+    "primary": "Dot-only shares canonical completed immutable preparation",
+    "secondary": "Prepare+Dot each graph iteration, explicitly reported separately",
+    "criterion": "primary weighted median time reduction>=10%, no individual median time regression>2%; negative stops; no auto model/adoption"
+  },
+  "static": {
+    "normalized_unchanged": {
+      "batch2": {
+        "Prepare": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot1": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot2": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot4": {
+          "instructions": true,
+          "resources": true
+        }
+      },
+      "batch4": {
+        "Prepare": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot1": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot2": {
+          "instructions": true,
+          "resources": true
+        },
+        "Dot4": {
+          "instructions": true,
+          "resources": true
+        }
+      }
+    },
+    "pdl_audit_rc": {
+      "batch2": 0,
+      "batch4": 0
+    },
+    "grouped": {
+      "batch2": {
+        "function": "GroupedDot2",
+        "resources": "REG:47 STACK:0 SHARED:1792 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instructions": 320,
+        "wait_indices": [
+          51
+        ],
+        "trigger_indices": [
+          228
+        ],
+        "global_load_indices": [
+          76,
+          78,
+          80,
+          81,
+          101,
+          111,
+          112,
+          113,
+          114,
+          115,
+          116,
+          117,
+          118,
+          145,
+          146,
+          163,
+          168,
+          169,
+          185,
+          186,
+          187,
+          188,
+          189,
+          190,
+          191,
+          192
+        ],
+        "store_indices": [
+          275,
+          305
+        ],
+        "barrier_indices": [
+          237
+        ],
+        "calls": [],
+        "local_loads": [],
+        "local_stores": []
+      },
+      "batch4": {
+        "function": "GroupedDot4",
+        "resources": "REG:56 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "instructions": 520,
+        "wait_indices": [
+          52
+        ],
+        "trigger_indices": [
+          357
+        ],
+        "global_load_indices": [
+          81,
+          83,
+          85,
+          86,
+          106,
+          116,
+          117,
+          118,
+          119,
+          120,
+          121,
+          122,
+          123,
+          150,
+          151,
+          168,
+          173,
+          174,
+          190,
+          191,
+          192,
+          193,
+          194,
+          195,
+          196,
+          197,
+          230,
+          235,
+          236,
+          252,
+          253,
+          254,
+          255,
+          256,
+          257,
+          258,
+          259,
+          292,
+          297,
+          298,
+          314,
+          315,
+          316,
+          317,
+          318,
+          319,
+          320,
+          321
+        ],
+        "store_indices": [
+          414,
+          445,
+          476,
+          506
+        ],
+        "barrier_indices": [
+          372
+        ],
+        "calls": [],
+        "local_loads": [],
+        "local_stores": []
+      }
+    }
+  },
+  "proof": {
+    "sections": {
+      "arm=4 split=0": {
+        "I16_numerics": 30728,
+        "prior_i16_equality": 332,
+        "positive_early_read": 1280,
+        "bit_equality": 1280,
+        "edge_control": 12
+      },
+      "arm=4 split=1": {
+        "I16_numerics": 30728,
+        "prior_i16_equality": 332,
+        "positive_early_read": 1280,
+        "bit_equality": 1280,
+        "edge_control": 12
+      },
+      "arm=2 split=0": {
+        "I16_numerics": 30728,
+        "prior_i16_equality": 332,
+        "positive_early_read": 1280,
+        "bit_equality": 1280,
+        "edge_control": 12
+      },
+      "arm=2 split=1": {
+        "I16_numerics": 30728,
+        "prior_i16_equality": 332,
+        "positive_early_read": 1280,
+        "bit_equality": 1280,
+        "edge_control": 12
+      }
+    },
+    "allpositiveold_words_equal_tested_words": true,
+    "allbitreplays3guards": true,
+    "log_sha256": "6e5ee729a913d330098072968652a8ecb48555a496ec3dc9a194b5dd780072e9",
+    "result": {
+      "rc": 0,
+      "seconds": 34.475141964969225,
+      "ELF_sha256": "5c45e4cba37c4a182b60b3c834b6a8ffacc3870a98cf602722c4ec0c09c5936a",
+      "log_sha256": "6e5ee729a913d330098072968652a8ecb48555a496ec3dc9a194b5dd780072e9",
+      "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+    }
+  },
+  "micro_partial": {
+    "job": 615,
+    "status": "ABORTED control failure; no weighted four-shape verdict/headsample; completedindividualK4096regressionalreadyviolates2%screen",
+    "result": {
+      "rc": 1,
+      "seconds": 1.3057937970152125,
+      "ELF_sha256": "b94071b6b0231d31f5039741b938066bb5c6392029b08856e970fa2366be0b86",
+      "log_sha256": "d5d494563fa6422a3455a543f2fd4c3d262530bf4409759c6f1c578ff9a94465",
+      "prereg_sha256": "7ceb49c8ac97aa49fa9dda2c68604ab525c45c74c464ffc46016dbdc0c7f23d4",
+      "production_inputs_unchanged": true
+    },
+    "failure": "normal fixture fallback/padding at K8192 beforethirdshapeprint/timing",
+    "completed_medians": [
+      {
+        "k": 2112,
+        "n": 2816,
+        "combined": 0,
+        "medians_us": {
+          "0": 58.278501,
+          "1": 53.4819998,
+          "2": 58.0499992
+        },
+        "group4_time_ratio": 0.9176969016413102,
+        "group2_time_ratio": 0.9960791407452296,
+        "group4_time_regression_percent": -8.230309835868976,
+        "group2_time_regression_percent": -0.392085925477037
+      },
+      {
+        "k": 2112,
+        "n": 2816,
+        "combined": 1,
+        "medians_us": {
+          "0": 59.1885,
+          "1": 56.7280017,
+          "2": 59.014
+        },
+        "group4_time_ratio": 0.9584294533566488,
+        "group2_time_ratio": 0.9970517921555708,
+        "group4_time_regression_percent": -4.157054664335124,
+        "group2_time_regression_percent": -0.29482078444291737
+      },
+      {
+        "k": 4096,
+        "n": 2816,
+        "combined": 0,
+        "medians_us": {
+          "0": 82.5755,
+          "1": 93.8114971,
+          "2": 101.919003
+        },
+        "group4_time_ratio": 1.1360693801430206,
+        "group2_time_ratio": 1.2342523266586336,
+        "group4_time_regression_percent": 13.606938014302061,
+        "group2_time_regression_percent": 23.425232665863362
+      },
+      {
+        "k": 4096,
+        "n": 2816,
+        "combined": 1,
+        "medians_us": {
+          "0": 84.2109993,
+          "1": 95.0575024,
+          "2": 102.078497
+        },
+        "group4_time_ratio": 1.12880150087472,
+        "group2_time_ratio": 1.2121753434649005,
+        "group4_time_regression_percent": 12.880150087472009,
+        "group2_time_regression_percent": 21.21753434649005
+      }
+    ],
+    "record_counts": {
+      "fixture": 2,
+      "correctness": 4,
+      "timing": 83,
+      "post_timing_guards": 4,
+      "median": 12
+    },
+    "malformed_lines": [
+      {
+        "line": 86,
+        "text": "{\"kind\":\"timing\",\"k\":4096,\"n\":2816,\"combined\":1,\"batch\":1micro FAILED: normal fixture fallback/padding"
+      }
+    ],
+    "raw_log_sha256": "d5d494563fa6422a3455a543f2fd4c3d262530bf4409759c6f1c578ff9a94465",
+    "note": "stderr interleaved bufferedstdout corrupts one partialtimingJSONline; raw preserved, no invented/repairedsample",
+    "no_retry": true,
+    "production_unchanged": true
+  },
+  "initialization": {
+    "receipt": {
+      "rc": 0,
+      "seconds": 2.409221068955958,
+      "ELF_sha256": "17f99cd90561db31ff6479ecfc178e123fd6046edaf80cde234323a7eb009b22",
+      "log_sha256": "2b2eaea52686696ebbb71fb763cc36cee9a1bfe8d92a2e3a573a90c3d21e2c83",
+      "no_timing": true,
+      "production_inputs_unchanged": true
+    },
+    "comparisons": [
+      {
+        "kind": "initialization_comparison",
+        "k": 2112,
+        "n": 2816,
+        "repeat": 0,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 105,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 2112,
+        "n": 2816,
+        "repeat": 1,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 105,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 2112,
+        "n": 2816,
+        "repeat": 2,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 105,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 4096,
+        "n": 2816,
+        "repeat": 0,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 205,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 4096,
+        "n": 2816,
+        "repeat": 1,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 205,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 4096,
+        "n": 2816,
+        "repeat": 2,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 205,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 8192,
+        "n": 2816,
+        "repeat": 0,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 401,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 8192,
+        "n": 2816,
+        "repeat": 1,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 401,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 8192,
+        "n": 2816,
+        "repeat": 2,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 401,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 2816,
+        "n": 262144,
+        "repeat": 0,
+        "bad_blocks": 704,
+        "a5_bytes_in_body": 50688,
+        "full_bytes_equal": false
+      },
+      {
+        "kind": "first_bad_block",
+        "k": 2816,
+        "repeat": 0,
+        "index": 0,
+        "row": 0,
+        "d_bits": 2779096485,
+        "padding": 2779096485,
+        "control_d_bits": 950671898,
+        "control_padding": 0,
+        "actual_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "control_hex": "1a1aaa3800000000b62bd01bf0e9d8fe27943d31d9e8125442091dfee8387f4fd1c5331ff708c4e98ed0fb77c181a21333c048dc8379fe8fc1feba4a36ec005bac5f917957f3910d"
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 2816,
+        "n": 262144,
+        "repeat": 1,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 141,
+        "full_bytes_equal": true
+      },
+      {
+        "kind": "initialization_comparison",
+        "k": 2816,
+        "n": 262144,
+        "repeat": 2,
+        "bad_blocks": 0,
+        "a5_bytes_in_body": 141,
+        "full_bytes_equal": true
+      }
+    ],
+    "diagnosis": "Scratch Alloc cudaMemset(default stream) was not ordered before RunPrepare(nonblocking stream). Functional-only original-vs-explicit-default-sync comparison reproduced A5 overwrite at head firsttrial. Does not identify a production defect. Lasting proof uses completed setup/same-stream fills and remains unaffected.",
+    "official_source": {
+      "title": "CUDA Runtime API: API Synchronization behavior, Memset",
+      "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/api-sync-behavior.html",
+      "checked": "2026-11-08",
+      "paraphrase": "Device cudaMemset can return before completion; synchronous-form operations issue through the default stream. Explicit ordering is required before independent-stream consumers."
+    },
+    "future_scratch_correction": "cudaStreamSynchronize(nullptr) after final Alloc before initial RunPrepare; synchronized normalfixture also requires finite d. No micro timing retry authorized."
+  },
+  "provenance": {
+    "source_files": {
+      "batch2.cu": {
+        "sha256": "246458723cb3ae632f23ec301a404bddba5ebd1855d9c7a6416569f19d2878e9",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/batch2.cu"
+      },
+      "batch4.cu": {
+        "sha256": "ceace02f4acdef4009ddd24229e2b8d9c855f8f806811aaea0f5d267a9a95b32",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/batch4.cu"
+      },
+      "batch_groups.h": {
+        "sha256": "1f3cc00fa37f36e90101894d229e9ab0723614cd0b1dc60a5d80f8b4a7a73629",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/batch_groups.h"
+      },
+      "proof.cu": {
+        "sha256": "99a127215d8bc95046c60c7402f865eb55cb134b306b2def49d5bdc3d4af68e4",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/proof.cu"
+      },
+      "source-manifest.json": {
+        "sha256": "75efb69f8b3ea7a1a1f23213ef0a8ad5355976e1fb7d4a3c2e62fc091b7c26d4",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/source-manifest.json"
+      },
+      "micro.cc": {
+        "sha256": "2bf954cfb9dc3811d6223339af1c871440ea42d83d4b128e08ba034cb64ebc87",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/micro.cc"
+      },
+      "micro-failed613.cc": {
+        "sha256": "d6032d604243bb5425353b2810607476aeaf7349d3befff2035a565ecb460c48",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/micro-failed613.cc"
+      },
+      "MICRO-PROTOCOL.md": {
+        "sha256": "3cf8b1947006a034eca489725b52daaea8f0a3ea9a7b3ad59921c12dcd77dc76",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/MICRO-PROTOCOL.md"
+      },
+      "init-diagnostic.cc": {
+        "sha256": "22f9f90ed53d3f9ae0b4ba06f083aadef6066cc87f89c574d24e5334041a94a0",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/init-diagnostic.cc"
+      },
+      "build.py": {
+        "sha256": "52f2ffccc70be53f2eba0c962ec4540df84667bc4d7da6835e20f9e3cf1f4572",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/build.py"
+      },
+      "build-micro.py": {
+        "sha256": "bf9b43ba2cc69185ab4b2338436b5d1b2eb9a014cb81b6a42018e84645b48d7c",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/build-micro.py"
+      },
+      "run-micro.py": {
+        "sha256": "32082e078143efc244acef6abdd3c9fa6949f197bde3403fc83b8207ae19de21",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/run-micro.py"
+      },
+      "static.py": {
+        "sha256": "786ea6fd12459f0a804a1be7d7390ce3b72afd5bbb841eeeefca4fed5157784e",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/static.py"
+      },
+      "build-init.py": {
+        "sha256": "1d9cb51583173cd83e97ddab51209107698c9d803dd8198c9b94f03864713526",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/build-init.py"
+      },
+      "run-init.py": {
+        "sha256": "9856f004addcfa5f53cedf0fed77bf52b4c54c04dad3563cd6d252950da672d5",
+        "path": "/tmp/llmp-d3a-fa/i16-batch-groups-review/run-init.py"
+      }
+    },
+    "linked_inputs": {
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80"
+    },
+    "CUDA_outputs": {
+      "batch2.cu.o": "3699d209bcb3eb68cc9a817e192faaf7b7bc14c7e2e9ab4d345bccb94c9fda0b",
+      "batch4.cu.o": "ba96bcdc187f27465e98024c741936eb7b5a778d2b54e2ba41f737d51734ff2b",
+      "proof.cu.o": "865bf2bb279be436a286999e8e687ff25a6a4560473299bf93454eb6e386a3a9",
+      "proof": "5c45e4cba37c4a182b60b3c834b6a8ffacc3870a98cf602722c4ec0c09c5936a"
+    },
+    "micro_ELF": "b94071b6b0231d31f5039741b938066bb5c6392029b08856e970fa2366be0b86",
+    "micro_host_object": "14cbf83121503407eab6e8b276a6728049b248c667c5afa8ee66405d2f33cd04",
+    "init_ELF": "17f99cd90561db31ff6479ecfc178e123fd6046edaf80cde234323a7eb009b22",
+    "receipts_and_raw": {
+      "init-result.json": {
+        "sha256": "453a2ac40395c828fa6ff7000df294fc32c26e9317e3bd8fd0f5f6e71a341e1a",
+        "bytes": 274,
+        "path": "/tmp/d3a-i16-batch-groups-review/init-result.json"
+      },
+      "init-diagnostic.log": {
+        "sha256": "2b2eaea52686696ebbb71fb763cc36cee9a1bfe8d92a2e3a573a90c3d21e2c83",
+        "bytes": 2079,
+        "path": "/tmp/d3a-i16-batch-groups-review/init-diagnostic.log"
+      },
+      "init-build-result.json": {
+        "sha256": "5c0bbbd0a75cb3bb6c494286decb1aa1423037c0520b22212d1f9a9276a1ff53",
+        "bytes": 11930,
+        "path": "/tmp/d3a-i16-batch-groups-review/init-build-result.json"
+      },
+      "micro-partial-summary.json": {
+        "sha256": "ad9b29c6357be09bf3e1fa2a2560e5a9362c705fb770d73c00ee14f4b6d8e6df",
+        "bytes": 2276,
+        "path": "/tmp/d3a-i16-batch-groups-review/micro-partial-summary.json"
+      },
+      "micro.log": {
+        "sha256": "d5d494563fa6422a3455a543f2fd4c3d262530bf4409759c6f1c578ff9a94465",
+        "bytes": 10134,
+        "path": "/tmp/d3a-i16-batch-groups-review/micro.log"
+      },
+      "micro-result.json": {
+        "sha256": "067e8e58218fd805791442e7feb7caf9b8032b4fce7963496ca11c13e4b654bf",
+        "bytes": 341,
+        "path": "/tmp/d3a-i16-batch-groups-review/micro-result.json"
+      },
+      "micro-build-result.json": {
+        "sha256": "0333bcac103e9ad66870659f5bc15a0f137c52c3620c0bc3a4a243083ba30dd7",
+        "bytes": 11886,
+        "path": "/tmp/d3a-i16-batch-groups-review/micro-build-result.json"
+      },
+      "proof-counts.json": {
+        "sha256": "5e799232a798dd64aa260af828ab04cc39584d614807e972f8b08c43b2280d5c",
+        "bytes": 1236,
+        "path": "/tmp/d3a-i16-batch-groups-review/proof-counts.json"
+      },
+      "proof-edges.txt": {
+        "sha256": "fb0ffc88cc0defe98cb6a9d35fe3f5258bf8ea8d2d5299fa0c029790e60f62a8",
+        "bytes": 7534,
+        "path": "/tmp/d3a-i16-batch-groups-review/proof-edges.txt"
+      },
+      "proof-summary.json": {
+        "sha256": "18b288c7d371fe1ca782953fa756ec90eb3b08e49f06dbbace43cd4cbf014e57",
+        "bytes": 1399,
+        "path": "/tmp/d3a-i16-batch-groups-review/proof-summary.json"
+      },
+      "proof.log": {
+        "sha256": "6e5ee729a913d330098072968652a8ecb48555a496ec3dc9a194b5dd780072e9",
+        "bytes": 25163510,
+        "path": "/tmp/d3a-i16-batch-groups-review/proof.log"
+      },
+      "proof-result.json": {
+        "sha256": "bdb7b9c361d0f3e1e6efce5f9d718893c1ebc902d482661fd6c1a9a27452a4e1",
+        "bytes": 301,
+        "path": "/tmp/d3a-i16-batch-groups-review/proof-result.json"
+      },
+      "grouped-functions.json": {
+        "sha256": "b759b7677024dc194a040c245053ea054152f60fb8daa9f821acdc2a9e1f52ef",
+        "bytes": 30082,
+        "path": "/tmp/d3a-i16-batch-groups-review/grouped-functions.json"
+      },
+      "static-result.json": {
+        "sha256": "40f15d208f50999f10affbecee5337f19335c10c8ca607968488dc2cb9935f5b",
+        "bytes": 476570,
+        "path": "/tmp/d3a-i16-batch-groups-review/static-result.json"
+      },
+      "production-resources.txt": {
+        "sha256": "817798573a74d373bfd8a05991dd80f97aebe18632956e1fea358a788cb3b81b",
+        "bytes": 1332,
+        "path": "/tmp/d3a-i16-batch-groups-review/production-resources.txt"
+      },
+      "build-result.json": {
+        "sha256": "0a4bd3ffde70a3175a9f017e8042d8c61a09df0a3c5c0c74417c1f74cc6beb19",
+        "bytes": 14566,
+        "path": "/tmp/d3a-i16-batch-groups-review/build-result.json"
+      },
+      "batch4-resources.txt": {
+        "sha256": "6786f1a902ee7d75888c7199e9094ce2483a37d6e0a213f11bd02f0dd96595d6",
+        "bytes": 1549,
+        "path": "/tmp/d3a-i16-batch-groups-review/batch4-resources.txt"
+      },
+      "batch4-pdl-audit.txt": {
+        "sha256": "8ea556aded2ef688e8a8af668c8b47451e2aa369024733c5ed902f5577821496",
+        "bytes": 132,
+        "path": "/tmp/d3a-i16-batch-groups-review/batch4-pdl-audit.txt"
+      },
+      "batch2-resources.txt": {
+        "sha256": "9494853238c82775beec6ccf1c038964e58ddda011996823587f77f7a62f23f3",
+        "bytes": 1549,
+        "path": "/tmp/d3a-i16-batch-groups-review/batch2-resources.txt"
+      },
+      "batch2-pdl-audit.txt": {
+        "sha256": "8ea556aded2ef688e8a8af668c8b47451e2aa369024733c5ed902f5577821496",
+        "bytes": 132,
+        "path": "/tmp/d3a-i16-batch-groups-review/batch2-pdl-audit.txt"
+      }
+    }
+  },
+  "review_corrections": [
+    "Root retracted proposed shared-Y WAW defect: successor cudaGridDependencySynchronize waits predecessor completion, while Signal only enables launch. Distinct64outputs draft was never compiled/run; original shared-output protocol retained.",
+    "613 warning-only host compile failure repaired with size_t indices and explicit printf casts; workload/kernel unchanged.",
+    "615 stderr interleaved buffered stdout into one partial timing JSON line; raw retained, no sample fabricated/repaired.",
+    "616 is one fixed functional diagnostic (3original+3synchronized per shape); no further repetition or new performance sample."
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "date": "2026-11-07",
+  "purpose": "Recover v0.9.0 flash-attention combine synchronization cost without reintroducing races",
+  "baseline_tree": "444554daff48be74",
+  "candidate_patch_sha256": "7bd427652f90762346c33c80041919d222b91d02d1fb6f8237019aab386a15fc",
+  "candidate_tree_sha256": "d96e5e038200e060bbe866d1f42c30035d1543cce472c04f97a9b69491afb8f0",
+  "host": "spark-b",
+  "screen": {
+    "blocks": 2,
+    "order": "ABBA",
+    "shapes": [
+      {
+        "dimension": 512,
+        "heads": 16,
+        "rows": 33,
+        "segments": 1
+      },
+      {
+        "dimension": 512,
+        "heads": 16,
+        "rows": 1025,
+        "segments": 1
+      },
+      {
+        "dimension": 256,
+        "heads": 16,
+        "rows": 33,
+        "segments": 1
+      }
+    ],
+    "report": "median and range of graph selected kernel timing; resources and exact runtime hashes",
+    "meaningful_win": "at least 2% lower median D512 graph timing; no observed regression above 1% on D256"
+  },
+  "correctness": [
+    "Existing FP64 bound 5e-4 NMSE, unchanged",
+    "D256/D512 np1 and np>1, ragged/sparse/fixup, repeated tile reuse and output guards",
+    "D512 F16-query copy with rounded inputs in independent FP64 reference",
+    "PDL slow produced Q/K with active early-reader positive control",
+    "compute-sanitizer racecheck and synccheck must complete successfully, no race or barrier errors"
+  ],
+  "adoption": {
+    "model": "Gemma31",
+    "configs": [
+      "C1",
+      "C4"
+    ],
+    "comparators": [
+      "old main d3a-base",
+      "unchanged v090 fixed baseline"
+    ],
+    "protocol": "existing tools/speed_gate.py recipe; screen then full gate if needed",
+    "limits": "recover prefill loss; <=1% decode and wall regression; existing quality failures separately resolved before update lands"
+  }
+}

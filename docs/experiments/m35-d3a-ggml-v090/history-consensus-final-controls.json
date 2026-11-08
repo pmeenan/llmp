@@ -1,0 +1,139 @@
+{
+  "status": "PASS all three existing history-row model controls after test-only repeated-context repair",
+  "original_failure": {
+    "job": 791,
+    "case": "gemma26",
+    "assertions": "drafted > 0 and accepted > 0 both zero, rows kept and tokens only; other two cases passed",
+    "log_sha256": "98c169184c2af2b0a24607aabdf611181c9e3730508d66607c929670b0a955a3",
+    "retained": true
+  },
+  "diagnosis": {
+    "status": "Diagnostic mechanism isolated; original791 nonzero-draft/accept failure retained",
+    "capture": {
+      "test_rc": 1,
+      "seconds": 13.090968457981944,
+      "ELF_sha256": "12f13e2cccf32fce2f546fceae00019b2d44859ca9c76a0d86072242f4b571d1",
+      "capture_records": 1,
+      "generated_tokens": 48,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/history-rows-gemma26-diagnostic/capture",
+        "--gtest_filter=Published/HistoryRowsGemmaGpu.AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma26"
+      ],
+      "log_sha256": "3edd3fb70f099767b42aef9469236715d16c41c332aaa011fb7eb6e741d1756e",
+      "original_assertions_preserved": true,
+      "canonical_source_untouched": true,
+      "interpretation": "diagnostic capture only; original failure not reclassified"
+    },
+    "initial_prompt": {
+      "tokens": 350,
+      "longest_ngram": 8,
+      "matches": 1,
+      "old_consensus_proposals_equal": true,
+      "count": 7
+    },
+    "actual_generated_replay": {
+      "generated_tokens": 48,
+      "history_prefixes_including_initial_and_final": 49,
+      "classifications": {
+        "unchanged": 1,
+        "no_historical_match": 48
+      },
+      "all_old_consensus_proposals_identical": true,
+      "conflicting_continuation_rejections": 0,
+      "first_generated_token_matches_repeated_passage_continuation": false,
+      "drafted": 0,
+      "accepted": 0
+    },
+    "interpretation": "The target immediately leaves the repeated passage. Every post-anchor prefix has no qualifying historical ngram under either matcher; the new consensus rejection is not exercised on this trajectory. This does not establish old-runtime model output or qualify a fixture repair.",
+    "provenance": {
+      "capture.diff": "e166372eb26a0eacefdfef4f14cbb79b4b92c46e36bcdc9a95996cff4f6bbae9",
+      "history_rows_capture.cc": "c649936f6cc02080b0ef771df85ae13cf6f62b2896538e51e33d1f10737d8848",
+      "build-result.json": "f2120e8862bd88e9356c9f8ba58a0ed7b6cae7b99e1b09e5a0a8b3f8d0830778",
+      "capture-result.json": "8b1f3f939a03219a7cf0691c2eaa3d9ae6fc5731d60c0facca0f918cc31dcf9d",
+      "replay.py": "e547f58e5200fb66aca0df5d270d75773bb777788d6ca94e6cd9ce4e72d172ec",
+      "replay-result.json": "060a1da52694b1367c05a4cd6deda4f234245876383d87d08f414874cd238cc7"
+    },
+    "source_changes": "None: test-only scratch logging TU; canonical/warm test source unchanged.",
+    "loader_history": "793 failedbeforeinference due relocatedELF systemcuBLAS130101;794 uses exactfinalowned130800libraries, no arithmetic/fixture changes."
+  },
+  "repair": {
+    "patch_sha256": "f73327b4af6a4773ba2246a6a4f61045d22d050df29380a8397862e403931484",
+    "source_before_sha256": "e5c652db775056797f4e1b972ba94fcea4e2dd3d2ab9267bcc0e1432f4e8f819",
+    "source_after_sha256": "7717776f55b43c7cf2cf1505f74f4159398ba6707e027dda23807bd84d4606e8",
+    "change": "Uniform Greedy fixture: three complete copies of the same 200-token passage, then its first 150, totaling 750 tokens",
+    "unchanged": "48/64 generation lengths, peer content, seeds, context 4096 and all nonzero/full-bit/content-independence/reproducibility assertions; no production/reference/golden/bounds changes"
+  },
+  "build": {
+    "rc": 0,
+    "seconds": 20.33819004497491,
+    "command": [
+      "/home/pmeenan/.local/bin/mise",
+      "run",
+      "build",
+      "--",
+      "spark-native",
+      "--locked",
+      "--target",
+      "history_rows_gemma_gpu_test"
+    ],
+    "source_pins": {
+      "before": "e5c652db775056797f4e1b972ba94fcea4e2dd3d2ab9267bcc0e1432f4e8f819",
+      "after": "7717776f55b43c7cf2cf1505f74f4159398ba6707e027dda23807bd84d4606e8",
+      "patch": "f73327b4af6a4773ba2246a6a4f61045d22d050df29380a8397862e403931484"
+    },
+    "ELF_sha256": "4bc161bf1a782598320b1b654a863e0bc51bfcf4f9555a0166a0106316abbae4",
+    "runtime_sha256": "0221643d802e558521791a9ed66a2fd8dffdadbb4b2aa333050466aee71dc138"
+  },
+  "actual_results": [
+    {
+      "job": 796,
+      "rc": 0,
+      "test_count": 1,
+      "failures": 0,
+      "skipped": 0,
+      "seconds": 10.898043546942063,
+      "properties": {
+        "AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma26": {
+          "drafted_rows": 24,
+          "accepted_rows": 24,
+          "drafted_tokens": 24,
+          "accepted_tokens": 24
+        }
+      },
+      "log_external": "/tmp/llmp-d3a-fa/history-rows-fixture-repair/results-gemma26/00.log",
+      "log_sha256": "dd67bab4d209d1443b81af765cb9bc1abcb44bd358c005eb9202e4f99790a675",
+      "XML_sha256": "455c0ad7bce9cd8d6aa80daa9a603e09a46166b1044daeec2c838454f9105873"
+    },
+    {
+      "job": 797,
+      "rc": 0,
+      "test_count": 2,
+      "failures": 0,
+      "skipped": 0,
+      "seconds": 32.579815421951935,
+      "properties": {
+        "AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma3": {
+          "drafted_rows": 41,
+          "accepted_rows": 41,
+          "drafted_tokens": 41,
+          "accepted_tokens": 41
+        },
+        "AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma31": {
+          "drafted_rows": 27,
+          "accepted_rows": 21,
+          "drafted_tokens": 27,
+          "accepted_tokens": 21
+        }
+      },
+      "log_external": "/tmp/llmp-d3a-fa/history-rows-fixture-repair/results-other/00.log",
+      "log_sha256": "319302190b65446f9e1d8754a71705bc801aeb254bc172f87e3d0a511c30d722",
+      "XML_sha256": "69ec3efbe5b89c9cbbbe3a3e0ac02ed70a8b9a52401fc3ef94fa27b0a7ee8f06"
+    }
+  ],
+  "limits": [
+    "Old and consensus matchers agree at all 49 prefixes of the actual failed trajectory; no consensus conflict rejection occurred.",
+    "This repairs the stimulus without weakening assertions, not model performance or numerical authority.",
+    "Original 791/794 model assertion failures and 793 pre-inference cuBLAS loader failure remain retained externally.",
+    "Raw token capture and replay arrays remain external."
+  ]
+}

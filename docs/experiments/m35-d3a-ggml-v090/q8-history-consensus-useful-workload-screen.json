@@ -1,0 +1,548 @@
+{
+  "status": "NEW bounded useful-history workload comparison, NOT formal speed gate or historical1.46/1.76 replay",
+  "job": 365,
+  "job_name": "d3a-useful-history-screen",
+  "host": "spark-b",
+  "order": "Gemma26 default/consensus/default, thenGemma31 default/consensus/default;6stepsrc0",
+  "identity": {
+    "runtime_default_sha256": "272e0896564f4e5bee3d3c44986e96250d5dbd7d3e72581699ffbd798261a89c",
+    "runtime_consensus_sha256": "4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88",
+    "consensus_source_manifest_sha256": "3ed530a03ed2f88a9e8951611ed157833076f9e4626171e8af789a328afe3028",
+    "source_pins": {
+      "run.py": "9bcfcf06e6bbed796b14db44d20d4a58cd96bcff88c5037445378042e129f871",
+      "corpus.json": "4ae5c218c1babc71b02443961f5dcecceee743b92582f4fb33f1f4ea6860e3e8"
+    },
+    "transfer_receipt_sha256": "a0588fb7048bb2780bd6a1fe165c76c1c963dd91d92fea0076fa3c2a43406a18",
+    "prereg_sha256": "e05f4ea1ed5f26db738a34703f314cabce08f288347a6aad45c4526d8bde293c"
+  },
+  "workload": {
+    "route": "chatgreedystreamed,no-tools",
+    "context": 4096,
+    "prefill_chunk": 2048,
+    "slots": 4,
+    "max_tokens": 128,
+    "widths": [
+      1,
+      2,
+      4
+    ],
+    "subset": 8,
+    "repeats": 1,
+    "warmup": "Originalrun.py24tokensperwidthuntimed",
+    "history": "Ordinary default history_rows = 7 in both arms; no assistant or override; actual settings and counters confirmed.",
+    "subset_ids": [
+      "diff-00-1",
+      "edit-00-0",
+      "explain-00-3",
+      "port-00-2",
+      "quote-01-0",
+      "review-01-2",
+      "tests-01-1",
+      "diff-06-0"
+    ]
+  },
+  "runtime_env": {},
+  "artifacts": [
+    "a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1",
+    "090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943"
+  ],
+  "comparisons": [
+    {
+      "model": "gemma26",
+      "summary": {
+        "model": "gemma26",
+        "bookend_comparison": {
+          "1": {
+            "bookend_aggregate_tps": [
+              71.59445433730151,
+              71.31582630406885
+            ],
+            "consensus_aggregate_tps": 71.72438118078338,
+            "time_change_percent": -0.375761313186318
+          },
+          "2": {
+            "bookend_aggregate_tps": [
+              110.36509796660673,
+              110.20693054448044
+            ],
+            "consensus_aggregate_tps": 110.4015824690971,
+            "time_change_percent": -0.1047312186865268
+          },
+          "4": {
+            "bookend_aggregate_tps": [
+              144.38522744724327,
+              143.40758401645272
+            ],
+            "consensus_aggregate_tps": 144.32287891680602,
+            "time_change_percent": -0.29664993842091203
+          }
+        },
+        "scope": "NEW useful-history workload control, NOT historical replay/formalgate",
+        "all3history7": true
+      },
+      "reply_comparisons": [
+        {
+          "width": 1,
+          "bookend_same_text": 8,
+          "consensus_matches_before": 5,
+          "consensus_matches_after": 5,
+          "completion_tokens_by_arm": [
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ]
+          ]
+        },
+        {
+          "width": 2,
+          "bookend_same_text": 6,
+          "consensus_matches_before": 5,
+          "consensus_matches_after": 6,
+          "completion_tokens_by_arm": [
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ]
+          ]
+        },
+        {
+          "width": 4,
+          "bookend_same_text": 8,
+          "consensus_matches_before": 6,
+          "consensus_matches_after": 6,
+          "completion_tokens_by_arm": [
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              101,
+              128,
+              128,
+              128
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "model": "gemma31",
+      "summary": {
+        "model": "gemma31",
+        "bookend_comparison": {
+          "1": {
+            "bookend_aggregate_tps": [
+              20.773945378100105,
+              20.700484423281573
+            ],
+            "consensus_aggregate_tps": 20.768774293987086,
+            "time_change_percent": -0.1522692247008961
+          },
+          "2": {
+            "bookend_aggregate_tps": [
+              34.49320741269126,
+              34.520945386741474
+            ],
+            "consensus_aggregate_tps": 34.4320990025999,
+            "time_change_percent": 0.21773817194989942
+          },
+          "4": {
+            "bookend_aggregate_tps": [
+              52.20891355483737,
+              53.84139947991235
+            ],
+            "consensus_aggregate_tps": 52.30223600142767,
+            "time_change_percent": 1.3581745846655613
+          }
+        },
+        "scope": "NEW useful-history workload control, NOT historical replay/formalgate",
+        "all3history7": true
+      },
+      "reply_comparisons": [
+        {
+          "width": 1,
+          "bookend_same_text": 8,
+          "consensus_matches_before": 7,
+          "consensus_matches_after": 7,
+          "completion_tokens_by_arm": [
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              99,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ]
+          ]
+        },
+        {
+          "width": 2,
+          "bookend_same_text": 8,
+          "consensus_matches_before": 7,
+          "consensus_matches_after": 7,
+          "completion_tokens_by_arm": [
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ]
+          ]
+        },
+        {
+          "width": 4,
+          "bookend_same_text": 8,
+          "consensus_matches_before": 7,
+          "consensus_matches_after": 7,
+          "completion_tokens_by_arm": [
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ],
+            [
+              128,
+              128,
+              128,
+              128,
+              110,
+              128,
+              128,
+              128
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "step": 0,
+      "model": "gemma26",
+      "arm": "default",
+      "actual_history_rows": 7,
+      "requests_valid": true,
+      "allposthashesvalid": true,
+      "aggregate_decode_tps": {
+        "1": 71.59445433730151,
+        "2": 110.36509796660673,
+        "4": 144.38522744724327
+      },
+      "observed_work": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 424,
+        "drafted": 1400,
+        "accepted": 803,
+        "discarded": 0,
+        "greedy_tokens": 1932,
+        "joined_waves": 516,
+        "joined_units": 1317
+      },
+      "runner_refused": 0,
+      "coverage_violations": 0,
+      "bench_sha256": "73bd956ce91d958cd500224d3504232ac84d3fcb6dabc3099461d57cfd1473d4",
+      "runtime_log_sha256": "1cb3bd3266b2a60b34123f00a850dbbe5357378808561a49b8981695a238ad76"
+    },
+    {
+      "step": 1,
+      "model": "gemma26",
+      "arm": "consensus",
+      "actual_history_rows": 7,
+      "requests_valid": true,
+      "allposthashesvalid": true,
+      "aggregate_decode_tps": {
+        "1": 71.72438118078338,
+        "2": 110.4015824690971,
+        "4": 144.32287891680602
+      },
+      "observed_work": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 403,
+        "drafted": 1207,
+        "accepted": 797,
+        "discarded": 0,
+        "greedy_tokens": 1959,
+        "joined_waves": 518,
+        "joined_units": 1322
+      },
+      "runner_refused": 0,
+      "coverage_violations": 0,
+      "bench_sha256": "64fd4812ef90838de4a68691a665f7bce34aa65ba69a391516a6bbba37e7cd68",
+      "runtime_log_sha256": "0d75ac11df4d1e5bafa0e0a0f9baad23f911acc2bfb253577b077fba25655530"
+    },
+    {
+      "step": 2,
+      "model": "gemma26",
+      "arm": "default",
+      "actual_history_rows": 7,
+      "requests_valid": true,
+      "allposthashesvalid": true,
+      "aggregate_decode_tps": {
+        "1": 71.31582630406885,
+        "2": 110.20693054448044,
+        "4": 143.40758401645272
+      },
+      "observed_work": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 426,
+        "drafted": 1404,
+        "accepted": 803,
+        "discarded": 0,
+        "greedy_tokens": 1930,
+        "joined_waves": 516,
+        "joined_units": 1317
+      },
+      "runner_refused": 0,
+      "coverage_violations": 0,
+      "bench_sha256": "997f563129fcef0d13d500471cc4da73e9abdeb2080bfc02aa3a7c620dacf99e",
+      "runtime_log_sha256": "2d759f559e4140465093d9c76c275f313bc2bab5fccbd29bd98a55395ac96242"
+    },
+    {
+      "step": 3,
+      "model": "gemma31",
+      "arm": "default",
+      "actual_history_rows": 7,
+      "requests_valid": true,
+      "allposthashesvalid": true,
+      "aggregate_decode_tps": {
+        "1": 20.773945378100105,
+        "2": 34.49320741269126,
+        "4": 52.20891355483737
+      },
+      "observed_work": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 481,
+        "drafted": 1675,
+        "accepted": 1014,
+        "discarded": 0,
+        "greedy_tokens": 1691,
+        "joined_waves": 462,
+        "joined_units": 1190
+      },
+      "runner_refused": 0,
+      "coverage_violations": 0,
+      "bench_sha256": "ddff1c138f2a6eb753a1c522bdce0f3ecf39853b328c7b585b026f1eb01136d6",
+      "runtime_log_sha256": "36e617f3fba62fa7a47dde10980eb56e0b3e26a3293206da47fff1db0ef70eb1"
+    },
+    {
+      "step": 4,
+      "model": "gemma31",
+      "arm": "consensus",
+      "actual_history_rows": 7,
+      "requests_valid": true,
+      "allposthashesvalid": true,
+      "aggregate_decode_tps": {
+        "1": 20.768774293987086,
+        "2": 34.4320990025999,
+        "4": 52.30223600142767
+      },
+      "observed_work": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 473,
+        "drafted": 1460,
+        "accepted": 998,
+        "discarded": 0,
+        "greedy_tokens": 1704,
+        "joined_waves": 466,
+        "joined_units": 1206
+      },
+      "runner_refused": 0,
+      "coverage_violations": 0,
+      "bench_sha256": "2a0c2bebc01def6bd36f181b0d6d4821bb3056a0203819ff6b2dd6e727bc8a6c",
+      "runtime_log_sha256": "9b030091dce35ef64c4c67ce007a77a4d14d899560a1c68e2aa23684f671f504"
+    },
+    {
+      "step": 5,
+      "model": "gemma31",
+      "arm": "default",
+      "actual_history_rows": 7,
+      "requests_valid": true,
+      "allposthashesvalid": true,
+      "aggregate_decode_tps": {
+        "1": 20.700484423281573,
+        "2": 34.520945386741474,
+        "4": 53.84139947991235
+      },
+      "observed_work": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 481,
+        "drafted": 1675,
+        "accepted": 1014,
+        "discarded": 0,
+        "greedy_tokens": 1691,
+        "joined_waves": 462,
+        "joined_units": 1190
+      },
+      "runner_refused": 0,
+      "coverage_violations": 0,
+      "bench_sha256": "2dc989f8e299825027338867a3c8b39bd17ade44c7a5879d0591552ddc698298",
+      "runtime_log_sha256": "4a4ebaf99683945bbcc0a2e58f33121ada8d22e53078aba53aa06473bfc31f15"
+    }
+  ],
+  "metric": "Perwidth aggregateTPS=width*mean perrequest decodeTPS; percenttime=100*((1/consensusTPS)/mean(1/defaultbeforeTPS,1/defaultafterTPS)-1). One treatment observation/bookends; no confidence qualification.",
+  "automatic_launch_condition": {
+    "rule": "Allusefulhistorywidthpoints<=1% andvalidcompletions",
+    "met": false,
+    "failed_point": "Gemma31C4+1.3581745846655613%",
+    "bookend_C4_TPS": [
+      52.20891355483737,
+      53.84139947991235
+    ],
+    "consensus_C4_TPS": 52.30223600142767,
+    "root_decision": "Automatic launch condition remains failed, with no useful-control PASS or retest. Gemma31 C4 +1.358% point is within the observed approximately3.13% default-bookend TPS spread; root separately authorized a fresh strict formal gate without waiving its original1% bound."
+  },
+  "limitations": [
+    "Retains documented8promptS3gcorpus subset/currentharnessprefill2048/context4096; unavailableoldjoboptionsnotreconstructed; no exacthistoricalspeedupreproduction/transfer.",
+    "Actual ordinary history_rows = 7 inbotharms, substantialacceptance remains; no model-specific disable.",
+    "Somegeneratedtexts differ; G31C1 oneprompt110\u219299tokens, so no identical-work or independentquality claim. Naturalstops permittedandallrequestsreal/valid.",
+    "G26defaultbookends themselves differ2of8 C2texts, composition/workcountvariability retained.",
+    "No independentreference proof, productionadoption, formalPASS or thresholdchange follows."
+  ],
+  "external_raw": "Spark-b ~/scratch/m35-d3a/s3g-consensus-screen/runs/; local /tmp/llmp-d3a-fa/s3g-consensus-screen-review/actual/; fulltexts/logs/arrays outside repo",
+  "receipts": {
+    "gemma26-summary.json": "9384453e3c2102acd4123f9395cab6c33f738cdcab217e1db31f0f5ebdbfd56b",
+    "gemma31-summary.json": "4bd4a6dd2e145b2d31740ff8c667ce87794d6042d566c16bf3eaeb5b20e4c18a",
+    "validity-and-replies.json": "7fee5e54b89d38f58585e21272bb48ae93fc7e463ed38856824ba5028f0e07b4",
+    "job365.log": "0ba6bd9ae62403947547c637bcbcabada5188ab603c1f7edcd4916996174d97e",
+    "run-step.py": "0dd0297fc0d91ecb59be2b5bd3e14e686454bc32ad79f954fd59274f07b02df1"
+  }
+}

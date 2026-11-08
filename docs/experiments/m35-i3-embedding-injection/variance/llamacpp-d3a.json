@@ -1,0 +1,103 @@
+{
+ "format": "llmp-i3-reference-variance/1",
+ "near_tie": 0.05,
+ "pairs": {
+  "off16_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.49409302897062446,
+    "mean": 0.047732348550591365,
+    "p99": 0.3156606194201572
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 3,
+   "near_ties": 1,
+   "rows": 55,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.0560142191953474,
+    "mean": 0.2530628878974064,
+    "p99": 0.6962585246550042
+   }
+  },
+  "off512_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.6007639534829465,
+    "mean": 0.05450129793836483,
+    "p99": 0.49409302897062446
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 2,
+   "near_ties": 0,
+   "rows": 55,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.3784510262368528,
+    "mean": 0.24975396124764243,
+    "p99": 0.8119248421439131
+   }
+  },
+  "off7_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.5240081149743858,
+    "mean": 0.06090372172761036,
+    "p99": 0.49409302897062446
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 3,
+   "near_ties": 0,
+   "rows": 55,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.502714836882113,
+    "mean": 0.2620981114821759,
+    "p99": 0.6512199033434101
+   }
+  },
+  "on16_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.5732757252684806,
+    "mean": 0.03837887452568354,
+    "p99": 0.4175697312823239
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 2,
+   "near_ties": 1,
+   "rows": 55,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.5071574849120353,
+    "mean": 0.2256472655547115,
+    "p99": 0.7146810344567776
+   }
+  },
+  "on512b_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p99": 0.0
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 0,
+   "near_ties": 0,
+   "rows": 55,
+   "topk_max_abs_logprob_diff": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p99": 0.0
+   }
+  },
+  "on7_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.509364665452523,
+    "mean": 0.04282881347397856,
+    "p99": 0.34353847791144076
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 1,
+   "near_ties": 0,
+   "rows": 55,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.5287681230941246,
+    "mean": 0.25721369394690813,
+    "p99": 1.3359128980774564
+   }
+  }
+ },
+ "reference": "on512"
+}

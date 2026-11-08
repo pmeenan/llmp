@@ -1,0 +1,112 @@
+{
+  "scope": "One primed ABBA Gemma26 C1 cost screen of the scratch global F32-vector plus global fusion-disable candidate; not production adoption or formal migration gate.",
+  "decision": "Reject this global candidate for adoption: decode time +9.8725%, wall time +5.0088%. A narrower Q8-only / ordinary-GLU-preserved candidate passed both quality probes; its cost screen is running and has no result here.",
+  "comparison": {
+    "old": "Fresh authenticated normal runtime with selected attention candidate",
+    "new": "Global F32-vector selection plus global fusion disables, same attention candidate",
+    "runtime_sha256": {
+      "old": "5f4f4d885ff995e58f97f30d7a30348a32cc53e0eacbe5058aaa8aca5775e95a",
+      "new": "2841cc2355bacd4c9b4769bf9bc0790866a5ffc6083fcb6ca18c2b1beda26eae"
+    },
+    "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+    "attention_wrapper_sha256": "5dc1aa4752f864e0396d7b7bc4c01070870f3d55031761ac9cd411366485b9ad",
+    "runtime_archive_replacements": {
+      "A-normal-attention": {
+        "src/kernels/ggml/libllmp_ggml_kernels.a": {
+          "path": "/home/pmeenan/scratch/m35-d3a/attention-quality/candidate-ggml-kernels.a",
+          "sha256": "5dc1aa4752f864e0396d7b7bc4c01070870f3d55031761ac9cd411366485b9ad"
+        }
+      },
+      "B-f32-attention": {
+        "src/engine/libllmp_engine_core.a": {
+          "path": "/home/pmeenan/scratch/m35-d3a/f32-vector/libllmp_engine_core.a",
+          "sha256": "9df217e188d667a58bf4360f3e60c24b8fd17b7e32b2e9fe3d9bedbfd82a12f3"
+        },
+        "src/kernels/ggml/libllmp_ggml_kernels.a": {
+          "path": "/home/pmeenan/scratch/m35-d3a/attention-quality/candidate-ggml-kernels.a",
+          "sha256": "5dc1aa4752f864e0396d7b7bc4c01070870f3d55031761ac9cd411366485b9ad"
+        },
+        "src/execution/libllmp_execution.a": {
+          "path": "/home/pmeenan/scratch/m35-d3a/f32-vector/libllmp_execution.a",
+          "sha256": "3187279c18ee7ce4c25ee8c1773934885ddd1f90b5e625b825e473619f388e73"
+        }
+      }
+    }
+  },
+  "source_identities": {
+    "src/execution/registry.cc": {
+      "original_sha256": "56197e012199a36ebfa067f043538b27e9598867c4b9ddd19aa0f65e72b06d96",
+      "diagnostic_sha256": "6033b67814d7dbb1fe506e78d59aa9c7a74fb7141c59995cd2def307ce56c1f0"
+    },
+    "src/engine/component_source.cc": {
+      "original_sha256": "b665e510c4fb4aeec752bcd6e98d952fde1544f3d3387ee793d8a0ecd9fe3f1a",
+      "diagnostic_sha256": "f6277a5d691ab1fe440b5b9bf66669329f326648c79713f7f107938d3b9a5480"
+    },
+    "tests/unit/components_gemma4_models_gpu_test.cc": {
+      "original_sha256": "3ebac6ef110e8bc6a6117028c6c9b12b0c903c50ac88dfa98c622d3a676391e2",
+      "diagnostic_sha256": "9d7b536f85dd9d6456698e7fb38c7f29e081154fe7d59fe9c28a4bf636cb7edf"
+    },
+    "tests/unit/verify_equivalence_gpu_test.cc": {
+      "original_sha256": "c1bb9416c9fca9a8b09d90d40afbe756db2d9c2b25f2337ee529d09ff2994a8f",
+      "diagnostic_sha256": "3b8b39d337b8ee701bfd488cc775c3c7430a2ae849d0ff6ec8b74abbf9da4f35"
+    }
+  },
+  "source_evidence_sha256": {
+    "runtime-arms-provenance.json": "633a3ed7a8ea4c882284902e090b6fa6d9ad6f6ebde9cf0d68c5ca09f83df20f",
+    "runtime-main-auth.json": "a54e4ab679800ab2e3cb93319a13e16f3b220e97ff546704e4118bac25caad9d",
+    "cost-plan-proof.json": "6747b96f56c7da45c5f28d652fc4b2f3e2ec1db2b0ecda77014829e698764732",
+    "plan-proof.json": "e56a84c4ae362524b0a10ca4e0adf767ddd57d9696c7fb785cc267d5bd65a67e",
+    "filter-only-plan-summary.json": "5f05bb582b47e1e4ed09a2e6e865a45687242086a7ec206e269b5294e112daaf"
+  },
+  "protocol": {
+    "created_utc": "2026-11-08T03:07:04.240486+00:00",
+    "cells": [
+      1
+    ],
+    "blocks": 1,
+    "order": "ABBA",
+    "prime_excluded": true,
+    "passes_per_record": 3,
+    "records_per_arm": 2,
+    "tool_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "steps_sha256": "bca6c1207eab4caf00292be9ca1483676798b8aab6e95e1694df1de067f1771e",
+    "preregistration_sha256": "22f7829a20db2e8bcfb4490845666aaacdb0d48f1df720a21f8c6225dc2d50dd"
+  },
+  "paired_means": {
+    "old": {
+      "C1.prefill_s": 2.3227137500070967,
+      "C1.decode_tok_s": 51.36961363851439,
+      "C1.wall_tok_s": 26.68316767678223,
+      "peak_gib": 39.103580474853516
+    },
+    "new": {
+      "C1.prefill_s": 2.3181407499941997,
+      "C1.decode_tok_s": 46.75384077312506,
+      "C1.wall_tok_s": 25.410416270115697,
+      "peak_gib": 38.950448989868164
+    }
+  },
+  "slowdown_percent": {
+    "C1.prefill_s": -0.19688177300723453,
+    "C1.decode_tok_s": 9.872499861107784,
+    "C1.wall_tok_s": 5.008778262965222
+  },
+  "decode_rate_change_percent": -8.985414797686243,
+  "peak_gib_difference": -0.15313148498535156,
+  "workload_problems": [],
+  "verdict_exit": 2,
+  "formal_verdict": "INCOMPLETE: one block is below the registered minimum; no finite confidence interval is inferred.",
+  "limitations": [
+    "One C1 ABBA block is a bounded cost screen, not the registered full matched migration gate or a C4/other-model result.",
+    "The candidate includes global fusion disables as well as F32 vector selection; this result does not isolate the cost of the F32 kernel alone.",
+    "Existing Gemma26 and E4B k8 quality probes passed for this scratch global candidate; production integration still fails those baseline gates.",
+    "Gemma31 Q4_K/Q5_K/Q6_K products have no corresponding existing F32 vector decoder, so a fallback run does not qualify the F32 alternative.",
+    "The narrower Q8 / ordinary-GLU-preserved candidate passed both quality probes, but its cost screen has no result yet; no production selection or task completion follows."
+  ],
+  "raw_evidence": {
+    "summary": "spark:~/scratch/m35-d3a/f32-vector/gemma26-cost-screen/summary.json",
+    "preregistration": "spark:~/scratch/m35-d3a/f32-vector/gemma26-cost-screen/prereg-screen.json",
+    "samples_and_work": "spark:~/scratch/m35-d3a/f32-vector/gemma26-cost-screen/{runs,primes,work}",
+    "source_and_link": "spark:~/scratch/m35-d3a/f32-vector/{sources.json,runtime-arms-provenance.json}"
+  }
+}

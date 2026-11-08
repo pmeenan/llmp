@@ -1,0 +1,71 @@
+{
+ "format": "llmp-row-count/1",
+ "models": {
+  "llama1b-q8": {
+   "checkpoint": "bartowski/Llama-3.2-1B-Instruct-GGUF@067b946cf014b7c697f3654f621d577a3e3afd1c",
+   "file": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+   "positions": [
+    {
+     "at": 40,
+     "max_abs": 0,
+     "kl": 0,
+     "bit_identical": true
+    },
+    {
+     "at": 600,
+     "max_abs": 0.19669866561889648,
+     "kl": 0.00042297016514340627,
+     "bit_identical": false
+    },
+    {
+     "at": 1020,
+     "max_abs": 0.18433070182800293,
+     "kl": 0.0002541966824847153,
+     "bit_identical": false
+    },
+    {
+     "at": 1028,
+     "max_abs": 0.17939162254333496,
+     "kl": 0.00028704628822345503,
+     "bit_identical": false
+    },
+    {
+     "at": 1274,
+     "max_abs": 0.2548861503601074,
+     "kl": 0.0005569554231526695,
+     "bit_identical": false
+    },
+    {
+     "at": 1286,
+     "max_abs": 0.1913142204284668,
+     "kl": 0.001668588196202552,
+     "bit_identical": false
+    },
+    {
+     "at": 2044,
+     "max_abs": 0.21268081665039062,
+     "kl": 0.0005526830255824552,
+     "bit_identical": false
+    }
+   ]
+  }
+ },
+ "probes": [
+  2,
+  4
+ ],
+ "settings": {
+  "chunk": 128,
+  "flash_attn": "on",
+  "n_ctx": 4096,
+  "swa_full": false
+ },
+ "provenance": {
+  "protocol": "../prereg-d3a-dense-q8.json",
+  "job": "spark:d3a-dense-q8-reference",
+  "source_pin": "llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110)",
+  "image": "sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566",
+  "checkpoint_sha256": "432f310a77f4650a88d0fd59ecdd7cebed8d684bafea53cbff0473542964f0c3",
+  "command": "LLMP_LL_REFERENCE=v0.9.0 tools/reference/batch_sensitivity_golden.sh tokenize-model OUT llama1b-q8; rowcount OUT llama1b-q8"
+ }
+}

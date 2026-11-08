@@ -1245,6 +1245,95 @@ void SplitGatedResidualModulateRewrite(RewriteContext& c, const Match& m, std::s
   c.Set(last.out[0], c.builder().View(outs[1], range.format.shape, range.nb, range.view_offset));
 }
 
+// An ordinary dense product only. Numerical authority is checked by the
+// common matcher boundary; diagnostic candidate policy remains unqualified.
+std::optional<Match> I16ProductMatch(const MatchContext& c, NodeId anchor) {
+  const auto& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || c.taken(anchor) || !DefaultProduct(p)) return std::nullopt;
+  const auto& w = c.tensor(p.src[0]);
+  const auto& x = c.tensor(p.src[1]);
+  const auto& y = c.tensor(p.out[0]);
+  if (w.format.encoding != format::Encoding::kQ8_0 ||
+      w.format.layout != format::Layout::kGgmlBlocks ||
+      x.format.encoding != format::Encoding::kF32 || y.format.encoding != format::Encoding::kF32 ||
+      x.ne(1) == 0 || x.ne(1) > 16 || w.ne(0) == 0 || w.ne(0) % 32 || w.ne(2) != 1 ||
+      w.ne(3) != 1 || x.ne(2) != 1 || x.ne(3) != 1)
+    return std::nullopt;
+  auto params = p.Params<ir::ProductParams>();
+  params.arithmetic = ir::ProductArithmetic::kBlock32I16F32;
+  const std::array<const ir::TensorDesc*, 2> src{&w, &x};
+  const std::array<const ir::TensorDesc*, 1> out{&y};
+  if (!HasCandidateNoAllocation(c, p.key, src, out, std::as_bytes(std::span(&params, 1))))
+    return std::nullopt;
+  Match match;
+  match.nodes.push_back(anchor);
+  return match;
+}
+void I16ProductRewrite(RewriteContext& c, const Match& m, std::size_t) {
+  const auto& p = c.original().node(m.nodes.front());
+  ContextOf(c, p);
+  auto params = p.Params<ir::ProductParams>();
+  params.arithmetic = ir::ProductArithmetic::kBlock32I16F32;
+  const std::array src{c.Map(p.src[0]), c.Map(p.src[1])};
+  const std::array out{c.original().tensor(p.out[0])};
+  c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
+}
+
+// Share only already explicit, individually authorized I16 products. Every
+// product remains at its original node/context; no weight readiness is moved.
+std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
+  const auto& first = c.node(anchor);
+  if (first.key != Prim(Op::kMatMul) || c.taken(anchor) ||
+      first.Params<ir::ProductParams>().arithmetic != ir::ProductArithmetic::kBlock32I16F32)
+    return std::nullopt;
+  const auto x = first.src[1];
+  const auto& xd = c.tensor(x);
+  if (xd.ne(0) == 0 || xd.ne(0) % 32 || xd.ne(1) == 0 || xd.ne(1) > 16 || xd.ne(2) != 1 ||
+      xd.ne(3) != 1)
+    return std::nullopt;
+  ir::TensorDesc payload;
+  payload.format = ir::Dense(format::Encoding::kU8,
+                             ir::ShapeOf({(xd.ne(0) / 32) * ir::kI16PreparedBlockBytes, xd.ne(1)}));
+  payload.nb = ir::NaturalStrides(payload.format);
+  const std::array<const ir::TensorDesc*, 1> xs{&xd}, po{&payload};
+  if (!HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPrepareI16), xs, po)) return std::nullopt;
+  Match match;
+  for (const auto reader : c.readers(x)) {
+    const auto& product = c.node(reader);
+    if (reader < anchor || c.taken(reader) || product.key != Prim(Op::kMatMul) ||
+        product.src[1] != x ||
+        product.Params<ir::ProductParams>().arithmetic != ir::ProductArithmetic::kBlock32I16F32 ||
+        std::ranges::contains(match.nodes, reader))
+      continue;
+    bool unwritten = true;
+    for (std::uint32_t i = anchor.v + 1; i < reader.v; ++i)
+      ir::ForEachWrite(c.graph(), c.node(NodeId{i}),
+                       [&](TensorId root) { unwritten = unwritten && root != c.graph().root(x); });
+    if (!unwritten) continue;
+    const std::array<const ir::TensorDesc*, 3> src{&c.tensor(product.src[0]), &xd, &payload};
+    const std::array<const ir::TensorDesc*, 1> out{&c.tensor(product.out[0])};
+    if (HasCandidateNoAllocation(c, ir::Fused(FusedKind::kPreparedI16Product), src, out,
+                                 product.params))
+      match.nodes.push_back(reader);
+  }
+  if (match.nodes.size() < 2 || match.nodes.front() != anchor) return std::nullopt;
+  match.sources.push_back(x);
+  match.numerical_sites = match.nodes;  // authenticate every original component/weight role
+  return match;
+}
+void SharedI16Rewrite(RewriteContext& c, const Match& m, std::size_t index) {
+  const auto& product = c.original().node(m.nodes.at(index));
+  ContextOf(c, product);
+  if (index == 0) {
+    c.local().assign(1, TensorId{});
+    const std::array source{c.Map(m.sources.front())};
+    c.local()[0] = c.builder().Fused(FusedKind::kPrepareI16, source)[0];
+  }
+  const std::array source{c.Map(product.src[0]), c.Map(product.src[1]), c.local()[0]};
+  c.Set(product.out[0],
+        c.builder().FusedBytes(FusedKind::kPreparedI16Product, source, product.params, {})[0]);
+}
+
 // bf16_branch (round 1): the product of a BF16 weight whose result only a
 // split gated residual reads, as its branch, records it in BF16 from a BF16
 // input (rounding there: a policy enables it, the image's).
@@ -1485,6 +1574,15 @@ std::optional<Match> ProductGluMatch(const MatchContext& c, NodeId anchor, bool 
   if (!fused) return std::nullopt;
   Match m = std::move(*fused);
   if (!Implemented(c, ir::Fused(FusedKind::kMatMulGlu), m.sources, g.outputs(), m.params)) {
+    return std::nullopt;
+  }
+  // Keep individually admitted products available to the later I16 rewrite.
+  // Candidate policy alone is not numerical authority, and disabling that
+  // rewrite must leave this otherwise implemented fusion available.
+  if (!Disabled(c.view().policy(), "block32_i16_product") && I16ProductMatch(c, gate) &&
+      I16ProductMatch(c, up) &&
+      c.view().Qualification(NumericalChange::kBlock32I16ProductInput, c.graph(), gn) &&
+      c.view().Qualification(NumericalChange::kBlock32I16ProductInput, c.graph(), un)) {
     return std::nullopt;
   }
   return m;
@@ -2570,6 +2668,22 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &SplitGatedResidualModulateRewrite,
             .round = 1},
+    Pattern{.name = "shared_i16_inputs",
+            .result = ir::Fused(FusedKind::kPreparedI16Product),
+            .anchors = kProductAnchors,
+            .match = &SharedI16Match,
+            .own_checks = true,
+            .rewrite = &SharedI16Rewrite,
+            .numerical_change = NumericalChange::kBlock32I16ProductInput,
+            .round = 2},
+    Pattern{.name = "block32_i16_product",
+            .result = ir::Primitive(Op::kMatMul),
+            .anchors = kProductAnchors,
+            .match = &I16ProductMatch,
+            .own_checks = true,
+            .rewrite = &I16ProductRewrite,
+            .numerical_change = NumericalChange::kBlock32I16ProductInput,
+            .round = 1},
     Pattern{.name = "bf16_branch",
             .version = 2,
             .result = ir::Primitive(Op::kMatMul),
@@ -2661,6 +2775,7 @@ constexpr std::array kPatterns = {
             .match = &FloatMulMatAddMatch,
             .rewrite = &Fused<FusedKind::kMatMulAdd>},
     Pattern{.name = "mul_mat_glu",
+            .version = 2,
             .result = ir::Fused(FusedKind::kMatMulGlu),
             .anchors = kProductAnchors,
             .match = &MulMatGluMatch,
@@ -3076,64 +3191,9 @@ std::expected<Rewritten, ir::VerifyError> ApplyRound(
                    .missing_numerical = std::move(missing_numerical)};
 }
 
-// ApplyRound until no rewrite fails: each failed match is dropped and the
-// round applied again without it (finitely often: each retry excludes
-// another of the round's matches). An error no match made is returned.
-std::expected<Rewritten, ir::VerifyError> ApplyRoundDropping(
-    const ir::Graph& graph, const SelectionView& view, const StepShape* shape,
-    const StateSpans& state_spans, std::uint8_t round, std::span<const NodeId> preserve,
-    std::span<const Pattern> table) {
-  std::vector<Excluded> excluded;
-  std::vector<DroppedRewrite> dropped;
-  for (;;) {
-    std::optional<Excluded> failed;
-    auto r = ApplyRound(graph, view, shape, state_spans, round, preserve, table, excluded, failed);
-    if (r) {
-      r->dropped = std::move(dropped);
-      return r;
-    }
-    if (!failed || std::ranges::contains(excluded, *failed)) return r;
-    excluded.push_back(*failed);
-    dropped.push_back({.pattern = failed->pattern->name,
-                       .anchor = failed->anchor,
-                       .detail = std::move(r.error().detail)});
-  }
-}
-
-}  // namespace
-
-std::expected<Rewritten, ir::VerifyError> ApplyPatterns(const ir::Graph& graph,
-                                                        const SelectionView& view,
-                                                        const StepShape* shape,
-                                                        StateSpans state_spans,
-                                                        std::span<const NodeId> preserve) {
-  return ApplyPatternTable(kPatterns, graph, view, shape, state_spans, preserve);
-}
-
-std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
-    std::span<const Pattern> table, const ir::Graph& graph, const SelectionView& view,
-    const StepShape* shape, StateSpans state_spans, std::span<const NodeId> preserve) {
-  auto first = ApplyRoundDropping(graph, view, shape, state_spans, 0, preserve, table);
-  if (!first) {
-    return first;
-  }
-  const bool later = std::ranges::any_of(table, [&](const Pattern& p) {
-    return p.kind == PatternKind::kRewrite && p.round == 1 && !Disabled(view.policy(), p.name);
-  });
-  if (!later) {
-    return first;
-  }
-  SelectionView next_view = view;
-  next_view.Forward(graph, first->graph, first->tensors);
-  std::vector<NodeId> next_preserve;
-  for (std::uint32_t i = 0; i < first->from.size(); ++i) {
-    if (std::ranges::contains(preserve, first->from[i])) next_preserve.push_back(NodeId{i});
-  }
-  auto second =
-      ApplyRoundDropping(first->graph, next_view, shape, state_spans, 1, next_preserve, table);
-  if (!second) {
-    return second;
-  }
+Rewritten ComposeRewritten(Rewritten earlier, Rewritten later) {
+  auto* first = &earlier;
+  auto* second = &later;
   const std::size_t first_node_count = first->graph.nodes().size();
   // The maps composed: the primitive graph's tensors and nodes through
   // round 0's graph into round 1's; round 0's nodes it made, as round 1
@@ -3196,6 +3256,69 @@ std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
     out.applied.push_back(std::move(a));
   }
   return out;
+}
+
+// ApplyRound until no rewrite fails: each failed match is dropped and the
+// round applied again without it (finitely often: each retry excludes
+// another of the round's matches). An error no match made is returned.
+std::expected<Rewritten, ir::VerifyError> ApplyRoundDropping(
+    const ir::Graph& graph, const SelectionView& view, const StepShape* shape,
+    const StateSpans& state_spans, std::uint8_t round, std::span<const NodeId> preserve,
+    std::span<const Pattern> table) {
+  std::vector<Excluded> excluded;
+  std::vector<DroppedRewrite> dropped;
+  for (;;) {
+    std::optional<Excluded> failed;
+    auto r = ApplyRound(graph, view, shape, state_spans, round, preserve, table, excluded, failed);
+    if (r) {
+      r->dropped = std::move(dropped);
+      return r;
+    }
+    if (!failed || std::ranges::contains(excluded, *failed)) return r;
+    excluded.push_back(*failed);
+    dropped.push_back({.pattern = failed->pattern->name,
+                       .anchor = failed->anchor,
+                       .detail = std::move(r.error().detail)});
+  }
+}
+
+}  // namespace
+
+std::expected<Rewritten, ir::VerifyError> ApplyPatterns(const ir::Graph& graph,
+                                                        const SelectionView& view,
+                                                        const StepShape* shape,
+                                                        StateSpans state_spans,
+                                                        std::span<const NodeId> preserve) {
+  return ApplyPatternTable(kPatterns, graph, view, shape, state_spans, preserve);
+}
+
+std::expected<Rewritten, ir::VerifyError> ApplyPatternTable(
+    std::span<const Pattern> table, const ir::Graph& graph, const SelectionView& view,
+    const StepShape* shape, StateSpans state_spans, std::span<const NodeId> preserve) {
+  auto current = ApplyRoundDropping(graph, view, shape, state_spans, 0, preserve, table);
+  if (!current) return current;
+  // Round2 consumes explicit arithmetic sealed and qualified by round1.
+  for (std::uint8_t round = 1; round <= 2; ++round) {
+    if (std::ranges::none_of(table, [&](const Pattern& p) {
+          return p.kind == PatternKind::kRewrite && p.round == round &&
+                 !Disabled(view.policy(), p.name);
+        }))
+      continue;
+    SelectionView next_view = view;
+    next_view.Forward(graph, current->graph, current->tensors);
+    std::vector<NodeId> next_preserve;
+    for (std::uint32_t i = 0; i < current->from.size(); ++i)
+      if (std::ranges::contains(preserve, current->from[i])) next_preserve.push_back(NodeId{i});
+    auto next = ApplyRoundDropping(current->graph, next_view, shape, state_spans, round,
+                                   next_preserve, table);
+    if (!next) return next;
+    // Avoid changing the old graph/seals/provenance for a no-match final pass.
+    if (round == 2 && next->applied.empty() && next->missing_numerical.empty() &&
+        next->dropped.empty())
+      continue;
+    current = ComposeRewritten(std::move(*current), std::move(*next));
+  }
+  return current;
 }
 
 }  // namespace llmp::planner

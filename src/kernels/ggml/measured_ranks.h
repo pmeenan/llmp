@@ -124,6 +124,10 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
 inline void AddMmvqRows(std::vector<execution::DeviceMeasuredRank>& out, format::Encoding encoding,
                         std::uint64_t rows_min, std::uint64_t rows_max) {
   for (const std::string_view name : {"ggml.mul_mat.mmvq", "llmp.mmvq.prepared"}) {
+    // Retire only the dense F32-input Q8_0 rank: v0.9.0 activation
+    // requantization fails existing quality gates. Already-prepared Q8_1
+    // products keep their measured rank; no new timing is inferred here.
+    if (encoding == format::Encoding::kQ8_0 && name == "ggml.mul_mat.mmvq") continue;
     out.push_back({.device_class = "sm_121",
                    .device_model = "NVIDIA GB10",
                    .arch = 121,

@@ -1,0 +1,143 @@
+{
+  "status": "PASS both original independent llama.cpp short/depth comparisons; broader D3a final qualification remains open",
+  "executed_runtime": {
+    "path": "/home/pmeenan/scratch/m35-d3a/s3g-consensus-screen/consensus/src/runtime/llmp-runtime",
+    "sha256": "4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88",
+    "source_manifest_sha256": "3ed530a03ed2f88a9e8951611ed157833076f9e4626171e8af789a328afe3028",
+    "owned_libraries": {
+      "libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+      "libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+    },
+    "note": "Use alreadycopiedtimed4adclosure; finalSpark022source differs onlyrootreviewedcomment, no build/stageweights required. ActualELFidentity remains4ad, not022."
+  },
+  "artifact": "9bdf990c405a8b7bbef3fe2074320265a269665161efabdaf90f37cfda8a40e6",
+  "source_checkpoint": "ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf",
+  "geometry": {
+    "context": 10240,
+    "prefill_chunk": 512,
+    "slots": 1,
+    "top_k": 20
+  },
+  "phases": {
+    "short": {
+      "pass": true,
+      "bounds": {
+        "expected_targets": 1023,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 0,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.05
+      },
+      "bounds_sha256": "6d8b4182a856fae742adfa9355da6b37060a24951799c51b16fa183656abfbc3",
+      "candidate_sha256": "e46bd1653b4d1c4f86b053aff97341eda2ce548d54c8a3a70150db378209746b",
+      "candidate_engine_pin": "llmp-runtime 4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88",
+      "prompts_sha256": "6c6df85f22ae284f67d12589dfe6302b455336b683171a49ead78cea325eb4f0",
+      "reference_sha256": "30529956a43332618aac9debb61baf216218930b1f967449a8f7beabe0914805",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "llamacpp_logits.cc": "5248431ecf607d7d9cfa4a6e51c962dc3e8df696e3d78b98011c52619e0651d8",
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 1023,
+        "candidate": {
+          "nll": 1.9322920391699057,
+          "ppl": 6.905319379577194
+        },
+        "reference": {
+          "nll": 1.9347194030594337,
+          "ppl": 6.922101462355566
+        },
+        "ppl_delta_pct": -0.24244202240659707,
+        "mean_abs_nll_diff": 0.0311556448395809,
+        "max_abs_nll_diff": 0.4189520549369199,
+        "top1_agreement": 0.9882697947214076,
+        "greedy_mismatches": 12,
+        "near_tie_mismatches": 12,
+        "hard_mismatches": 0,
+        "topk_overlap": 0.9754643206256182
+      },
+      "comparison_receipt_sha256": "167e3d0882dc9a03f94e9fc3e4bff8cb67111331db81500c74a580c87ae7664b"
+    },
+    "depth": {
+      "pass": true,
+      "bounds": {
+        "expected_targets": 9215,
+        "near_tie": 0.5,
+        "max_hard_mismatches": 3,
+        "max_abs_ppl_delta_pct": 2.0,
+        "max_mean_abs_nll_diff": 0.052
+      },
+      "bounds_sha256": "12a58a600296af2542a62155915479966600e77093031f08e0ed1b6b6b34f251",
+      "candidate_sha256": "4fd21b8554df296bebcaa8e0b394ee1c6702375c0340e79afff79f9e99869ed1",
+      "candidate_engine_pin": "llmp-runtime 4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88",
+      "prompts_sha256": "e1fe8803736bba68a278c8dd24d50860ccc07454204000b2e6ebd0eda393d2eb",
+      "reference_sha256": "0a377a05bf9e6f87eb301504d8b29e8d914a22bbee411fbf7bc936292b702341",
+      "reference_engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+      "reference_image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+      "driver_sha256": {
+        "llamacpp_logits.cc": "5248431ecf607d7d9cfa4a6e51c962dc3e8df696e3d78b98011c52619e0651d8",
+        "logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443"
+      },
+      "result": {
+        "targets": 9215,
+        "candidate": {
+          "nll": 2.1628210532134924,
+          "ppl": 8.695633935624391
+        },
+        "reference": {
+          "nll": 2.1640949202533064,
+          "ppl": 8.706718075446576
+        },
+        "ppl_delta_pct": -0.12730560156118953,
+        "mean_abs_nll_diff": 0.03744227856869105,
+        "max_abs_nll_diff": 3.021820157669403,
+        "top1_agreement": 0.979381443298969,
+        "greedy_mismatches": 190,
+        "near_tie_mismatches": 189,
+        "hard_mismatches": 1,
+        "topk_overlap": 0.9704015192620385
+      },
+      "comparison_receipt_sha256": "1f93c9ae7aca2113e429f99308ce76f4e30dc05d3a3f5d67821fe686eb4ede96"
+    }
+  },
+  "guard_only_transfer": {
+    "target_runtime_sha256": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+    "target_not_executed": true,
+    "status": "Root accepted new Q8 paired-product guard is unreachable on this artifact",
+    "artifact_resources": 851,
+    "encoding_counts": {
+      "q4_k": 193,
+      "q8_0": 288,
+      "f32": 353,
+      "q6_k": 17
+    },
+    "all64paired_gate_up_encodings": {
+      "q4_k/q4_k": 64
+    },
+    "paired_q8_count": 0,
+    "spec_sha256": "d4c9ee62d1030ffc423499da1481fffb549572a2cc1cb7f450267c893caa2a4a",
+    "index_sha256": "7d32b415fa1d896d1958b5149ef3b5314bdc550055be87545ec55176ce6b032c",
+    "impact_receipt_sha256": "7f3e7635fb178c1a45c0ac97d754a3e047c2907dd6d53284b8c6eebabc3aa536",
+    "reason": "All 64 dense FFN gate/up pairs are Q4_K/Q4_K. New guard requires BOTH Q8_0 eligible and individually qualified; existing Q8 weights in other roles cannot satisfy that paired condition."
+  },
+  "provenance": {
+    "authorized_recipe_sha256": "c5e230a9b79dedf5af20728500b948c0d326c43cc403fe02a35f3f98cfcad2dc",
+    "runner_sha256": "c1c0ac494eb20b1e73e523f20a9ffcfff57184c1d8a88071937a6873f634ff39",
+    "result_receipt_sha256": "7ba533a1db49e4a80bfb29053e62ea8fab37ca5a69d7d44ed1a23c36ef12772a",
+    "local_source_bounds_pins": {
+      "docs/experiments/m35-qwen38-27b/qgate.sh": "2a79257c06220bd168ba26b76e718c33b8ce040daf4ce1d52babd5bd8606dd3e",
+      "docs/experiments/m35-qwen38-27b/native.py": "ca23260d69cc2a0b00ff2e2c572d300890391e357c64f868077f499f58ab394c",
+      "docs/experiments/m35-qwen38-27b/bounds-short.json": "6d8b4182a856fae742adfa9355da6b37060a24951799c51b16fa183656abfbc3",
+      "docs/experiments/m35-qwen38-27b/bounds-depth-v2.json": "12a58a600296af2542a62155915479966600e77093031f08e0ed1b6b6b34f251",
+      "tools/reference/logits.py": "9ca62033c4a7feb7b698ed844dc306c3df4bf90a0cb0d3e0640ba92869ca7443",
+      "tools/speed_gate.py": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8"
+    }
+  },
+  "limits": [
+    "Only actual `4ad43…` runtime executed; no `7c98…` execution or all-family qualification claim.",
+    "Original independent reference files, inputs and bounds reused without recording/regeneration.",
+    "Raw JSONL, states and log bodies remain external."
+  ]
+}

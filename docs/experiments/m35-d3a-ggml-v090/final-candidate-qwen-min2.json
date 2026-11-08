@@ -1,0 +1,357 @@
+{
+  "job": "d3a-qwen-final-min2",
+  "ticket": 317,
+  "sample_supervisor_rc": 0,
+  "verdict_command_rc": 2,
+  "raw_verdict": {
+    "qwen38-gguf": {
+      "verdict": "INCOMPLETE",
+      "metrics": {
+        "C1.decode_tok_s": {
+          "blocks": 2,
+          "mean": -0.02218548693525408,
+          "sd": 0.009005470492896411,
+          "half_width": 0.08090963849246045,
+          "upper": 0.058724151557206374,
+          "lower": -0.10309512542771454,
+          "verdict": "INCOMPLETE",
+          "old_mean": 33.39851933718272,
+          "new_mean": 34.148744733512366,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.prefill_s": {
+          "blocks": 2,
+          "mean": 0.0063149284266684706,
+          "sd": 0.007452823494231077,
+          "half_width": 0.06695988345550717,
+          "upper": 0.07327481188217565,
+          "lower": -0.0606449550288387,
+          "verdict": "INCOMPLETE",
+          "old_mean": 6.376228750013979,
+          "new_mean": 6.416713499987964,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C1.wall_tok_s": {
+          "blocks": 2,
+          "mean": -0.0042839543231762145,
+          "sd": 0.007957409282795988,
+          "half_width": 0.07149333384806841,
+          "upper": 0.0672093795248922,
+          "lower": -0.07577728817124463,
+          "verdict": "INCOMPLETE",
+          "old_mean": 12.57275097267963,
+          "new_mean": 12.626966467351929,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C2.decode_tok_s": {
+          "blocks": 2,
+          "mean": -0.022360421077123993,
+          "sd": 0.006103844981127102,
+          "half_width": 0.054839987674888686,
+          "upper": 0.03247956659776469,
+          "lower": -0.07720040875201267,
+          "verdict": "INCOMPLETE",
+          "old_mean": 51.74457391464895,
+          "new_mean": 52.91408059935725,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C2.prefill_s": {
+          "blocks": 2,
+          "mean": -0.00863030305029759,
+          "sd": 0.005113642258386286,
+          "half_width": 0.04594351253853613,
+          "upper": 0.03731320948823854,
+          "lower": -0.05457381558883372,
+          "verdict": "INCOMPLETE",
+          "old_mean": 12.298162329767365,
+          "new_mean": 12.192542109813076,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C2.wall_tok_s": {
+          "blocks": 2,
+          "mean": -0.010833534777270813,
+          "sd": 0.0036325042863005474,
+          "half_width": 0.032636230262341616,
+          "upper": 0.021802695485070803,
+          "lower": -0.04346976503961243,
+          "verdict": "INCOMPLETE",
+          "old_mean": 14.897527118856111,
+          "new_mean": 15.059862538550911,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.decode_tok_s": {
+          "blocks": 2,
+          "mean": 0.030116804271104317,
+          "sd": 0.010759604534088855,
+          "half_width": 0.09666965361350849,
+          "upper": 0.1267864578846128,
+          "lower": -0.06655284934240417,
+          "verdict": "INCOMPLETE",
+          "old_mean": 75.69902881304262,
+          "new_mean": 73.45433133093832,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.prefill_s": {
+          "blocks": 2,
+          "mean": 0.0017530983291639325,
+          "sd": 0.0010875332546221598,
+          "half_width": 0.009770941179521564,
+          "upper": 0.011524039508685496,
+          "lower": -0.008017842850357632,
+          "verdict": "INCOMPLETE",
+          "old_mean": 23.530462041235296,
+          "new_mean": 23.57178871621727,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "C4.wall_tok_s": {
+          "blocks": 2,
+          "mean": 0.007848149524425047,
+          "sd": 0.00300953866817956,
+          "half_width": 0.027039196437716875,
+          "upper": 0.03488734596214192,
+          "lower": -0.019191046913291827,
+          "verdict": "INCOMPLETE",
+          "old_mean": 16.93049151127363,
+          "new_mean": 16.79821384688078,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "slowdown"
+        },
+        "peak_gib": {
+          "blocks": 2,
+          "mean": 0.027606964111328125,
+          "sd": 0.024923960335402295,
+          "half_width": 0.22392929077148435,
+          "upper": 0.2515362548828125,
+          "lower": -0.19632232666015623,
+          "verdict": "INFORMATIONAL",
+          "old_mean": 113.82723331451416,
+          "new_mean": 113.85484027862549,
+          "runs": {
+            "old": 4,
+            "new": 4
+          },
+          "unit": "GiB"
+        }
+      },
+      "invalid": [],
+      "ignored_blocks": [],
+      "runtimes": {
+        "old": [
+          "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+        ],
+        "new": [
+          "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c"
+        ]
+      },
+      "diagnostics": {
+        "old": [
+          "{}"
+        ],
+        "new": [
+          "{}"
+        ]
+      },
+      "problems": [],
+      "errors": []
+    }
+  },
+  "median_metrics": {
+    "C1.decode_tok_s": {
+      "old": 33.42553494655276,
+      "new": 34.38032010020513,
+      "median_inverse_time_slowdown_pct": -2.777127004255775
+    },
+    "C1.prefill_s": {
+      "old": 6.376759500009939,
+      "new": 6.382364000019152,
+      "median_inverse_time_slowdown_pct": 0.08788946814135556
+    },
+    "C1.wall_tok_s": {
+      "old": 12.565851770250642,
+      "new": 12.704734744359492,
+      "median_inverse_time_slowdown_pct": -1.0931591796555118
+    },
+    "C2.decode_tok_s": {
+      "old": 51.672491373883446,
+      "new": 52.899316223374676,
+      "median_inverse_time_slowdown_pct": -2.319169579264113
+    },
+    "C2.prefill_s": {
+      "old": 12.292655659490265,
+      "new": 12.173919500026386,
+      "median_inverse_time_slowdown_pct": -0.9659113762957361
+    },
+    "C2.wall_tok_s": {
+      "old": 14.891569421502084,
+      "new": 15.094736088147137,
+      "median_inverse_time_slowdown_pct": -1.3459438141789404
+    },
+    "C4.decode_tok_s": {
+      "old": 75.67566371835505,
+      "new": 73.776295869475,
+      "median_inverse_time_slowdown_pct": 2.5744960850845766
+    },
+    "C4.prefill_s": {
+      "old": 23.507789891504217,
+      "new": 23.516020158480387,
+      "median_inverse_time_slowdown_pct": 0.035010807116098164
+    },
+    "C4.wall_tok_s": {
+      "old": 16.92954661896999,
+      "new": 16.84960736302427,
+      "median_inverse_time_slowdown_pct": 0.4744280043055715
+    },
+    "peak_gib": {
+      "old": 113.82710266113281,
+      "new": 113.84669876098633,
+      "median_inverse_time_slowdown_pct": null
+    }
+  },
+  "paired_inverse_time_slowdown_pct": {
+    "C1.decode_tok_s": -2.1941198904597434,
+    "C1.prefill_s": 0.6334909624988091,
+    "C1.wall_tok_s": -0.4274791280210375,
+    "C2.decode_tok_s": -2.2112279817282765,
+    "C2.prefill_s": -0.8593168888069868,
+    "C2.wall_tok_s": -1.0775063380510252,
+    "C4.decode_tok_s": 3.0574902473903225,
+    "C4.prefill_s": 0.17546359044153798,
+    "C4.wall_tok_s": 0.7879026973994212
+  },
+  "sample_errors": 0,
+  "sample_problems": 0,
+  "sample_config_sha256": [
+    "a3067de98d6051642f4d816e97326df7b0f9e58152137ac9a22c3262bd5f942e"
+  ],
+  "prereg_sha256": "a0dc00e7f041c93beb2cf354773d025912c9544d3b5a950470d3f2d036623f06",
+  "raw_root": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/qwen38-gguf-integration-final",
+  "stopping": "Exactly2blocks; no extension",
+  "provenance": {
+    "format": "llmp-d3a-qwen38-gguf-final-speed-prereg/1",
+    "recorded_utc": "2026-11-08T06:29:04.563168+00:00",
+    "arms": {
+      "old": {
+        "runtime": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/old/src/runtime/llmp-runtime",
+        "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+        "files": [
+          {
+            "relative": "src/runtime/llmp-runtime",
+            "sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+            "bytes": 454669000
+          },
+          {
+            "relative": "lib/llmp/libcublas.so.13",
+            "sha256": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+            "bytes": 71959256
+          },
+          {
+            "relative": "lib/llmp/libcublasLt.so.13",
+            "sha256": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+            "bytes": 648206104
+          }
+        ],
+        "ldd": "\tlinux-vdso.so.1 (0x0000f67942937000)\n\tlibcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000f679328d0000)\n\tlibcublas.so.13 => /home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/old/src/runtime/../../lib/llmp/libcublas.so.13 (0x0000f6792e400000)\n\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000f6792e350000)\n\tlibcublasLt.so.13 => /home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/old/src/runtime/../../lib/llmp/libcublasLt.so.13 (0x0000f67901000000)\n\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000f67900e40000)\n\t/lib/ld-linux-aarch64.so.1 (0x0000f679428f0000)\n\tlibdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000f6792e320000)\n\tlibrt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000f6792e2f0000)\n\tlibpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000f6792e2c0000)\n\tlibgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000f6792e280000)\n"
+      },
+      "new": {
+        "runtime": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/new/src/runtime/llmp-runtime",
+        "runtime_sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+        "files": [
+          {
+            "relative": "src/runtime/llmp-runtime",
+            "sha256": "ca09cec7c18abaa4ceb7bfc399129ee07090181c21fcd5cb2b6428aaf3621b0c",
+            "bytes": 502203560
+          },
+          {
+            "relative": "lib/llmp/libcublas.so.13",
+            "sha256": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+            "bytes": 71959256
+          },
+          {
+            "relative": "lib/llmp/libcublasLt.so.13",
+            "sha256": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30",
+            "bytes": 648206104
+          }
+        ],
+        "ldd": "\tlinux-vdso.so.1 (0x0000ec95ca99c000)\n\tlibcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000ec95b8160000)\n\tlibcublas.so.13 => /home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/new/src/runtime/../../lib/llmp/libcublas.so.13 (0x0000ec95b3c00000)\n\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ec95b80b0000)\n\tlibcublasLt.so.13 => /home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots/new/src/runtime/../../lib/llmp/libcublasLt.so.13 (0x0000ec9586800000)\n\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ec95b3a40000)\n\t/lib/ld-linux-aarch64.so.1 (0x0000ec95ca960000)\n\tlibdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000ec95867d0000)\n\tlibrt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000ec95867a0000)\n\tlibpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000ec9586770000)\n\tlibgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000ec9586730000)\n"
+      }
+    },
+    "runtime_closure_source": "/home/pmeenan/.local/share/llmp/m35-d3a/speed/gptoss-integration-final/snapshots",
+    "source_lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+    "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "v1_map_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+    "historical_family_spec": {
+      "name": "qwen38-gguf",
+      "kind": "llm",
+      "model": "qwen3.8-gguf",
+      "store": "artifacts",
+      "models_toml": "[models.\"qwen3.8-gguf\"]\nartifact = \"b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8\"\ncontext = 33792\nprefill_chunk = 4096\nmax_slots = 4\ntokenizer = \"{share}/models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/tokenizer.json\"\nchat_template = \"{share}/models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/chat_template.jinja\"\n",
+      "prompt_chars": 30000,
+      "max_tokens": 128,
+      "cells": [
+        1,
+        2,
+        4
+      ],
+      "repeats": 1,
+      "min_blocks": 3,
+      "max_blocks": 6,
+      "score_chars": 4000,
+      "template_prefix_tokens": 0,
+      "sample_seed": null
+    },
+    "historical_config_sha256": "a3067de98d6051642f4d816e97326df7b0f9e58152137ac9a22c3262bd5f942e",
+    "inputs_sha256": {
+      "/home/pmeenan/.local/share/llmp/artifacts/b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/manifest.json": "61827c2fdd87aabd0ee6371054358b6f90433d9452ceef1910edcbe130268be1",
+      "/home/pmeenan/.local/share/llmp/artifacts/b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/index.json": "40803567725558418f1993e1c50948870d92ea7022fea40151846334fbd03d70",
+      "/home/pmeenan/.local/share/llmp/artifacts/b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/spec.json": "74116647d445819311c58dc16336099c95d675d827a5cd4125cfd88fadbd47cb",
+      "/home/pmeenan/.local/share/llmp/models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+      "/home/pmeenan/.local/share/llmp/models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/chat_template.jinja": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+      "/home/pmeenan/.local/share/llmp/m36-baselines/inputs/corpus-1facc957.md": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb"
+    },
+    "steps_sha256": "cd977e584785ae46f10fe35aa02521439cb42b6664dc65ba6564c0f3fe6666d2",
+    "supervision": {
+      "mode": "exclusive",
+      "timeout_s": 1800,
+      "step_timeout_s": 300
+    },
+    "expected_duration_s": 1165.327481933753,
+    "protocol": "Unchanged D3a two-block confirmation: one excluded prime+8ABBA samples; exact Qwen family defaults C1/C2/C4 ctx33792 chunk4096 slots4,30kchars128tokens, repeats1. No source/quality/frozen changes, no automatic full extension.",
+    "timing_host_rule": "No reads,copies,hashes,builds or source mutations after admission; installed wait only",
+    "host": "spark-b"
+  }
+}

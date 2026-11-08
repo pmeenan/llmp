@@ -1,0 +1,37 @@
+{
+ "format": "llmp-i3-injection-bounds/d3a-1",
+ "written": "D3a v0.9.0 reference; mechanically derived under prereg-d3a-mtmd.json",
+ "rows": "the 51 golden positions after the image (262..312: every scored row whose context holds the image); the 4 text rows before it are not compared (no injected row reaches them)",
+ "near_tie": 0.05,
+ "metrics": "per row: |native target log-probability - the reference's| (nll); the largest |log-probability difference| over the reference's top 32 (topk); a greedy mismatch is a near tie when each side's log-probability of the other's argmax is within near_tie of its own top 1 (the native argmax in the reference's top 32), else hard",
+ "solo": {
+  "reference": "the golden: native solo prompts in one chunk, two chunks split at the image's end, and two chunks split at the image's start (the image the second chunk's first rows, at past 5)",
+  "mean_abs_nll_diff": 0.12180744345522072,
+  "p99_abs_nll_diff": 0.9881860579412489,
+  "mean_topk_diff": 0.5241962229643518,
+  "p99_topk_diff": 2.671825796154913,
+  "max_hard_mismatches": 6,
+  "why": "each bound = exactly 2 times the worst statistic across all six reference pairs"
+ },
+ "batched": {
+  "reference": "native solo (the one-chunk prompt) for the image prompt joined with a token prompt; the token prompt against its own solo run",
+  "mean_abs_nll_diff": 0.12180744345522072,
+  "p99_abs_nll_diff": 0.9881860579412489,
+  "mean_topk_diff": 0.5241962229643518,
+  "p99_topk_diff": 2.671825796154913,
+  "max_hard_mismatches": 6,
+  "why": "each bound = exactly 2 times the worst statistic across all six reference pairs"
+ },
+ "controls": {
+  "no_injection_must_exceed": "the solo mean_abs_nll_diff bound",
+  "causal_image_must_exceed_mean_abs_nll_diff": 0.12180744345522072,
+  "causal_image_why": "unchanged I3-v2 rule: must exceed the solo mean bound"
+ },
+ "provenance": {
+  "reference": "llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8",
+  "variance_sha256": "6f14ab2e378481531af8c081ddfff58483ed30c8084821f72f9a8e3378dee067",
+  "prereg_sha256": "58e71eb85a16b55ecf8c4308a0077e289e9cd62ab10ad57979900c677bd81845",
+  "formula": "each bound = exactly 2 times the worst statistic across all six reference pairs",
+  "generator": "tools/reference/gemma3_mtmd_golden.py bounds"
+ }
+}

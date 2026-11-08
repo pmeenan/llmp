@@ -1,0 +1,719 @@
+{
+  "status": "UNQUALIFIED diagnostic; no production grant or speed claim",
+  "source_manifest_sha256": "54423960305eb741d5b47c771b25caee9829d8c6a0552ab9a713712811799491",
+  "oracle": {
+    "job": 325,
+    "source_commit": "8019dc563b1ecbae6b161a70c3a1359f1b206c1e",
+    "image": "sha256:6dd025913fdf0ac258850ac1405dde3edbdb64c7c6d60533ee63e16448f66607",
+    "same_GGUF_shards_verified": true,
+    "arms": [
+      "fused",
+      "unfused"
+    ],
+    "full_logit_rows_per_arm": 192,
+    "NLL_rows_per_arm": 3557
+  },
+  "native_client": {
+    "source_sha256": "817ca5cce46131ab86c1be8e0c2f47dc692d692d37e5b414362272eae22968e0",
+    "ELF_sha256": "352a4a60670619079ad60e4a2709c6d1fc9731a79083848c0eda4c2f6721df97",
+    "context": 8192,
+    "prefill_chunk": 512,
+    "slots": 1,
+    "kv": "F16",
+    "teacher": "unfused oracle generated.tokens",
+    "observations_paid_bytes": 16777216,
+    "node_cap_bytes": 119185342464,
+    "startup": "auto",
+    "record": "unset",
+    "policy": "max_decode_rows 16\ncandidate_numerics block32_i16_product_input\nenable owner_row_invariant\n",
+    "closure": "explicit owned pinned cuBLAS LD_LIBRARY_PATH; exact libraries verified"
+  },
+  "control": {
+    "job": 330,
+    "compare": {
+      "prompts": [
+        {
+          "name": "capital",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.408555030822754,
+            "rms": 0.4678179624448499
+          },
+          "vs_fused": {
+            "max_abs": 26.474237203598022,
+            "rms": 1.9856592516554195
+          },
+          "fused_vs_unfused": {
+            "max_abs": 26.50024390220642,
+            "rms": 1.95874825723659
+          },
+          "argmax_equal": 31,
+          "top5_sets_equal_vs_unfused": 17,
+          "top5_sets_equal_fused_vs_unfused": 1
+        },
+        {
+          "name": "haiku",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 6.3502357006073,
+            "rms": 0.36390408148662523
+          },
+          "vs_fused": {
+            "max_abs": 28.224239110946655,
+            "rms": 1.4414456682327585
+          },
+          "fused_vs_unfused": {
+            "max_abs": 28.387115240097046,
+            "rms": 1.4167157896778662
+          },
+          "argmax_equal": 31,
+          "top5_sets_equal_vs_unfused": 18,
+          "top5_sets_equal_fused_vs_unfused": 9
+        },
+        {
+          "name": "sky",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 3.2943421602249146,
+            "rms": 0.270872796633293
+          },
+          "vs_fused": {
+            "max_abs": 22.505457878112793,
+            "rms": 0.6117773315489976
+          },
+          "fused_vs_unfused": {
+            "max_abs": 22.511399269104004,
+            "rms": 0.5997721360053203
+          },
+          "argmax_equal": 31,
+          "top5_sets_equal_vs_unfused": 20,
+          "top5_sets_equal_fused_vs_unfused": 21
+        },
+        {
+          "name": "fibonacci",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 3.194387376308441,
+            "rms": 0.21620302131065594
+          },
+          "vs_fused": {
+            "max_abs": 2.839151382446289,
+            "rms": 0.22594366382742456
+          },
+          "fused_vs_unfused": {
+            "max_abs": 1.7129640579223633,
+            "rms": 0.14392130095773822
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 20,
+          "top5_sets_equal_fused_vs_unfused": 23
+        },
+        {
+          "name": "primes",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.175442695617676,
+            "rms": 0.29902742954332784
+          },
+          "vs_fused": {
+            "max_abs": 26.22457456588745,
+            "rms": 0.999841026026347
+          },
+          "fused_vs_unfused": {
+            "max_abs": 26.3044855594635,
+            "rms": 0.9630495218623237
+          },
+          "argmax_equal": 31,
+          "top5_sets_equal_vs_unfused": 23,
+          "top5_sets_equal_fused_vs_unfused": 19
+        },
+        {
+          "name": "french",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 3.2766184210777283,
+            "rms": 0.2408985198057769
+          },
+          "vs_fused": {
+            "max_abs": 3.7088417410850525,
+            "rms": 0.2454367236378109
+          },
+          "fused_vs_unfused": {
+            "max_abs": 2.93466854095459,
+            "rms": 0.21155498056427444
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 23,
+          "top5_sets_equal_fused_vs_unfused": 26
+        }
+      ],
+      "exceptions": [
+        {
+          "prompt": "capital",
+          "step": 5,
+          "oracle": 579,
+          "llmp": 25,
+          "oracle_margin": 0.5235652923583984,
+          "max_abs_diff": 4.157834053039551,
+          "near_tie": true
+        },
+        {
+          "prompt": "haiku",
+          "step": 18,
+          "oracle": 440,
+          "llmp": 4087,
+          "oracle_margin": 0.1955089569091797,
+          "max_abs_diff": 1.1871862411499023,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 26,
+          "oracle": 28320,
+          "llmp": 13262,
+          "oracle_margin": 0.010545730590820312,
+          "max_abs_diff": 1.189521312713623,
+          "near_tie": true
+        },
+        {
+          "prompt": "primes",
+          "step": 22,
+          "oracle": 1103,
+          "llmp": 4087,
+          "oracle_margin": 0.2589397430419922,
+          "max_abs_diff": 1.4761834144592285,
+          "near_tie": true
+        }
+      ],
+      "ok": true,
+      "argmax": {
+        "steps": 192,
+        "equal": 188
+      },
+      "ppl_unfused": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.70923,
+        "ppl": 15.0177,
+        "seconds": 7.13689
+      },
+      "ppl_fused": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.70815,
+        "ppl": 15.0015,
+        "seconds": 6.85184
+      },
+      "ppl_llmp": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.7070036242179834,
+        "ppl": 14.984309558795308
+      },
+      "ppl_relative_to_unfused": -0.00222340579480821,
+      "ppl_nll_max_abs_diff": 2.054589627002681,
+      "ppl_nll_mean_abs_diff": 0.1368554058694021
+    }
+  },
+  "candidate": {
+    "job": 333,
+    "compare": {
+      "prompts": [
+        {
+          "name": "capital",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.82961368560791,
+            "rms": 0.41139800818271816
+          },
+          "vs_fused": {
+            "max_abs": 25.740974187850952,
+            "rms": 1.9628662340329515
+          },
+          "fused_vs_unfused": {
+            "max_abs": 26.50024390220642,
+            "rms": 1.95874825723659
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 16,
+          "top5_sets_equal_fused_vs_unfused": 1
+        },
+        {
+          "name": "haiku",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 6.29862117767334,
+            "rms": 0.36965920635529104
+          },
+          "vs_fused": {
+            "max_abs": 28.289844274520874,
+            "rms": 1.4192376303854493
+          },
+          "fused_vs_unfused": {
+            "max_abs": 28.387115240097046,
+            "rms": 1.4167157896778662
+          },
+          "argmax_equal": 30,
+          "top5_sets_equal_vs_unfused": 22,
+          "top5_sets_equal_fused_vs_unfused": 9
+        },
+        {
+          "name": "sky",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 3.146790027618408,
+            "rms": 0.2860356909687829
+          },
+          "vs_fused": {
+            "max_abs": 22.502103805541992,
+            "rms": 0.6112785347639508
+          },
+          "fused_vs_unfused": {
+            "max_abs": 22.511399269104004,
+            "rms": 0.5997721360053203
+          },
+          "argmax_equal": 28,
+          "top5_sets_equal_vs_unfused": 18,
+          "top5_sets_equal_fused_vs_unfused": 21
+        },
+        {
+          "name": "fibonacci",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 1.8234421610832214,
+            "rms": 0.18299763305481836
+          },
+          "vs_fused": {
+            "max_abs": 2.2561283111572266,
+            "rms": 0.19478846896355828
+          },
+          "fused_vs_unfused": {
+            "max_abs": 1.7129640579223633,
+            "rms": 0.14392130095773822
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 20,
+          "top5_sets_equal_fused_vs_unfused": 23
+        },
+        {
+          "name": "primes",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 2.6464720964431763,
+            "rms": 0.2125471685206334
+          },
+          "vs_fused": {
+            "max_abs": 26.253241539001465,
+            "rms": 0.9763179255124667
+          },
+          "fused_vs_unfused": {
+            "max_abs": 26.3044855594635,
+            "rms": 0.9630495218623237
+          },
+          "argmax_equal": 31,
+          "top5_sets_equal_vs_unfused": 24,
+          "top5_sets_equal_fused_vs_unfused": 19
+        },
+        {
+          "name": "french",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.507861971855164,
+            "rms": 0.23073742477402903
+          },
+          "vs_fused": {
+            "max_abs": 4.649249315261841,
+            "rms": 0.26474817791052335
+          },
+          "fused_vs_unfused": {
+            "max_abs": 2.93466854095459,
+            "rms": 0.21155498056427444
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 26,
+          "top5_sets_equal_fused_vs_unfused": 26
+        }
+      ],
+      "exceptions": [
+        {
+          "prompt": "haiku",
+          "step": 16,
+          "oracle": 14235,
+          "llmp": 8722,
+          "oracle_margin": 0.041782379150390625,
+          "max_abs_diff": 1.62171071767807,
+          "near_tie": true
+        },
+        {
+          "prompt": "haiku",
+          "step": 18,
+          "oracle": 440,
+          "llmp": 4087,
+          "oracle_margin": 0.1955089569091797,
+          "max_abs_diff": 1.3448236584663391,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 26,
+          "oracle": 28320,
+          "llmp": 13262,
+          "oracle_margin": 0.010545730590820312,
+          "max_abs_diff": 1.3069343566894531,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 27,
+          "oracle": 4145,
+          "llmp": 61446,
+          "oracle_margin": 0.059780120849609375,
+          "max_abs_diff": 0.8471277952194214,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 29,
+          "oracle": 16018,
+          "llmp": 198,
+          "oracle_margin": 0.31633758544921875,
+          "max_abs_diff": 1.0940752029418945,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 30,
+          "oracle": 6088,
+          "llmp": 1910,
+          "oracle_margin": 0.12306404113769531,
+          "max_abs_diff": 0.9229979515075684,
+          "near_tie": true
+        },
+        {
+          "prompt": "primes",
+          "step": 22,
+          "oracle": 1103,
+          "llmp": 4087,
+          "oracle_margin": 0.2589397430419922,
+          "max_abs_diff": 0.9056817293167114,
+          "near_tie": true
+        }
+      ],
+      "ok": true,
+      "argmax": {
+        "steps": 192,
+        "equal": 185
+      },
+      "ppl_unfused": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.70923,
+        "ppl": 15.0177,
+        "seconds": 7.13689
+      },
+      "ppl_fused": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.70815,
+        "ppl": 15.0015,
+        "seconds": 6.85184
+      },
+      "ppl_llmp": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.7070036242179834,
+        "ppl": 14.984309558795308
+      },
+      "ppl_relative_to_unfused": -0.00222340579480821,
+      "ppl_nll_max_abs_diff": 2.054589627002681,
+      "ppl_nll_mean_abs_diff": 0.1368554058694021
+    },
+    "result": {
+      "arms": [
+        {
+          "arm": "i16",
+          "native_returncode": 0,
+          "seconds": 30.277130365371704,
+          "comparison_returncode": 0
+        }
+      ],
+      "references_unchanged": true,
+      "closure_unchanged": true,
+      "qualification": "diagnostic ONLY, no grants/adoption"
+    },
+    "installed_plan_count": 6,
+    "row1_I16_products": 246,
+    "row1_roles": {
+      "hc.mix.down": 97,
+      "hc.mix.up": 97,
+      "ffn.moe.down": 48,
+      "attention.gdn.qkv": 1,
+      "attention.gdn.gate": 1,
+      "residual.ple.key": 1,
+      "residual.ple.value": 1
+    },
+    "guard_passed": true,
+    "retained_host_bytes": 1034045494,
+    "dynamic_budget_bytes": 120075319338,
+    "selected_budget_bytes": 119185342464,
+    "retired": true,
+    "reserve_failures": 0,
+    "ordinary_attempts": 0
+  },
+  "coverage": "The192 teacher-forced full rows directly exercise row1 I16. Chunk512 likelihood output is byte-equal control and is not proof of small-row I16 likelihood coverage. Separate row4 check pending. Existing comparator and bounds unchanged.",
+  "operational_history": "330 control passed; I16 refused before inference on noncanonical policy text. Only ordering repaired331, closure verified332, I16-only333 passed. Successful control/oracle not rerun.",
+  "root_review": "Read actual source, canonical diff, pinned closure, unchanged full comparator output, startup/retirement excerpts; independently parsed full row1 plan (246I16).",
+  "chunk4_independent_quality": {
+    "job": 337,
+    "context": 8192,
+    "chunk": 4,
+    "slots": 1,
+    "source_sha256": "aba4d59af7fa8b32a7a3d403a1f100f3e425001f13772a5ef822937cf8c7bd0f",
+    "ELF_sha256": "4a9a27eb8a35e5940a5c029a241a1aa02f876188cd00fb9c5660996df9f32d8a",
+    "production_inputs_unchanged": true,
+    "record_mode": "UNSET",
+    "result": {
+      "arms": [
+        {
+          "arm": "i16",
+          "native_returncode": 0,
+          "seconds": 199.0353078842163,
+          "comparison_returncode": 0
+        }
+      ],
+      "references_unchanged": true,
+      "closure_unchanged": true,
+      "qualification": "diagnostic ONLY, no grants/adoption"
+    },
+    "compare": {
+      "prompts": [
+        {
+          "name": "capital",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.026290774345398,
+            "rms": 0.4450027358966616
+          },
+          "vs_fused": {
+            "max_abs": 25.977115392684937,
+            "rms": 1.9750862187063378
+          },
+          "fused_vs_unfused": {
+            "max_abs": 26.50024390220642,
+            "rms": 1.95874825723659
+          },
+          "argmax_equal": 30,
+          "top5_sets_equal_vs_unfused": 16,
+          "top5_sets_equal_fused_vs_unfused": 1
+        },
+        {
+          "name": "haiku",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 2.705545485019684,
+            "rms": 0.2792213667434473
+          },
+          "vs_fused": {
+            "max_abs": 28.21828055381775,
+            "rms": 1.4227583974505758
+          },
+          "fused_vs_unfused": {
+            "max_abs": 28.387115240097046,
+            "rms": 1.4167157896778662
+          },
+          "argmax_equal": 31,
+          "top5_sets_equal_vs_unfused": 19,
+          "top5_sets_equal_fused_vs_unfused": 9
+        },
+        {
+          "name": "sky",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 3.931902766227722,
+            "rms": 0.2859798983732066
+          },
+          "vs_fused": {
+            "max_abs": 22.39360523223877,
+            "rms": 0.6202801384176826
+          },
+          "fused_vs_unfused": {
+            "max_abs": 22.511399269104004,
+            "rms": 0.5997721360053203
+          },
+          "argmax_equal": 29,
+          "top5_sets_equal_vs_unfused": 20,
+          "top5_sets_equal_fused_vs_unfused": 21
+        },
+        {
+          "name": "fibonacci",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 2.4809011220932007,
+            "rms": 0.19621285796998506
+          },
+          "vs_fused": {
+            "max_abs": 2.383529305458069,
+            "rms": 0.198395356168183
+          },
+          "fused_vs_unfused": {
+            "max_abs": 1.7129640579223633,
+            "rms": 0.14392130095773822
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 21,
+          "top5_sets_equal_fused_vs_unfused": 23
+        },
+        {
+          "name": "primes",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.507744073867798,
+            "rms": 0.24550870398516103
+          },
+          "vs_fused": {
+            "max_abs": 26.15105438232422,
+            "rms": 0.9883354644853708
+          },
+          "fused_vs_unfused": {
+            "max_abs": 26.3044855594635,
+            "rms": 0.9630495218623237
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 23,
+          "top5_sets_equal_fused_vs_unfused": 19
+        },
+        {
+          "name": "french",
+          "steps": 32,
+          "vs_unfused": {
+            "max_abs": 4.3133745193481445,
+            "rms": 0.261431582773561
+          },
+          "vs_fused": {
+            "max_abs": 4.69781756401062,
+            "rms": 0.26386796102179094
+          },
+          "fused_vs_unfused": {
+            "max_abs": 2.93466854095459,
+            "rms": 0.21155498056427444
+          },
+          "argmax_equal": 32,
+          "top5_sets_equal_vs_unfused": 19,
+          "top5_sets_equal_fused_vs_unfused": 26
+        }
+      ],
+      "exceptions": [
+        {
+          "prompt": "capital",
+          "step": 5,
+          "oracle": 579,
+          "llmp": 25,
+          "oracle_margin": 0.5235652923583984,
+          "max_abs_diff": 2.918797016143799,
+          "near_tie": true
+        },
+        {
+          "prompt": "capital",
+          "step": 28,
+          "oracle": 198,
+          "llmp": 28320,
+          "oracle_margin": 0.6443748474121094,
+          "max_abs_diff": 2.5253376960754395,
+          "near_tie": true
+        },
+        {
+          "prompt": "haiku",
+          "step": 18,
+          "oracle": 440,
+          "llmp": 4087,
+          "oracle_margin": 0.1955089569091797,
+          "max_abs_diff": 1.276902437210083,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 27,
+          "oracle": 4145,
+          "llmp": 61446,
+          "oracle_margin": 0.059780120849609375,
+          "max_abs_diff": 1.1175756454467773,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 29,
+          "oracle": 16018,
+          "llmp": 198,
+          "oracle_margin": 0.31633758544921875,
+          "max_abs_diff": 1.7022833824157715,
+          "near_tie": true
+        },
+        {
+          "prompt": "sky",
+          "step": 30,
+          "oracle": 6088,
+          "llmp": 1910,
+          "oracle_margin": 0.12306404113769531,
+          "max_abs_diff": 0.849129855632782,
+          "near_tie": true
+        }
+      ],
+      "ok": true,
+      "argmax": {
+        "steps": 192,
+        "equal": 186
+      },
+      "ppl_unfused": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.70923,
+        "ppl": 15.0177,
+        "seconds": 7.13689
+      },
+      "ppl_fused": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.70815,
+        "ppl": 15.0015,
+        "seconds": 6.85184
+      },
+      "ppl_llmp": {
+        "tokens": 3558,
+        "scored": 3557,
+        "mean_nll": 2.697331997844165,
+        "ppl": 14.84008548020336
+      },
+      "ppl_relative_to_unfused": -0.011827012112150308,
+      "ppl_nll_max_abs_diff": 2.9700212070825174,
+      "ppl_nll_mean_abs_diff": 0.17885038130337563
+    },
+    "actual_plan_proof": {
+      "row4": {
+        "sequence": 285,
+        "I16_products": 248,
+        "effective_rows": {
+          "4": 248
+        }
+      },
+      "row2": {
+        "sequence": 1174,
+        "I16_products": 248,
+        "effective_rows": {
+          "2": 248
+        }
+      },
+      "row3": {
+        "installed_id": 222,
+        "completed_sequence": 109,
+        "I16_products": 248,
+        "effective_rows": {
+          "3": 246,
+          "1": 2
+        }
+      },
+      "additional_roles_vs_decode333": "ffn.moe gate/up at component20, layers[2][4], stored blk.2.ffn_{gate,up}_shexp.weight Q8_0 K2560 N640; HC counts unchanged",
+      "review": "Root read unchanged comparator result and frozen closure receipt, independently joined representative row4/2/3 selection IR to physical W/X/Y, and read actual source-spec role bindings. Completed row3 record authenticates installed id222. No claim that the full multi-GB plan log was inspected."
+    },
+    "reference_protocol": "Same b11254 source-GGUF oracle reproduced325, unchanged comparator and2% PPL bound; same192 teacher-forced full logits and3557 scored targets."
+  }
+}

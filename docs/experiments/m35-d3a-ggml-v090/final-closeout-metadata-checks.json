@@ -1,0 +1,36 @@
+{
+  "status": "PASS full REUSE, scoped changed-file headers, full boundaries and scoped diff check on final main",
+  "scope": "Metadata only under hostlock shared timeout600; no build, test or model reruns.",
+  "scoped_result": {
+    "baseline": "preexisting-header-baseline.json",
+    "full_header_status": "FAIL36knownpreexistingproblems; no globalPASSclaim",
+    "scoped_headers": {
+      "checked": 266,
+      "problems": [],
+      "pass": true,
+      "changed_paths": 384,
+      "paired_dependencies": 38,
+      "reuse_report_sha256": "213af72c51699a1214d58ea958d81c64b2f3b690de07affb7f6628922c16113e",
+      "seconds": 1.7751241649966687
+    },
+    "full_boundaries": {
+      "pass": true,
+      "seconds": 5.071434897952713
+    },
+    "scoped_diff_check": {
+      "pass": true,
+      "excluded": "third_party/patches/ggml/*.patch (literal unified-diff context spaces)"
+    }
+  },
+  "baseline_full_header": "36 known pre-existing failures; affected files and checker identical to e8fd. No global full-header PASS claim.",
+  "receipts": {
+    "scoped-result.json": "357422591f92d8d4fb4e23599f639127ac547b397e076c446af48b566345eee5",
+    "scoped-files.json": "4bf452c7f4b7231943cb039d462c19de5360f7f8af7bde40fedacda911a22ec9",
+    "preexisting-header-baseline.json": "a8e7156aa5041a9c66ea34b8160c6783292b0f308bfb50c7e0c2f4335e3b4012",
+    "reuse-full-report.json": "213af72c51699a1214d58ea958d81c64b2f3b690de07affb7f6628922c16113e",
+    "check.log": "9a63fd0e79da2b4a0bac42a3818aaf4d8b96863dcb043e19e79d96e95a82e851",
+    "diff-check.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "raw_external": "/tmp/llmp-d3a-fa/final-closeout-metadata/final-main",
+  "postcheck_edit": "Only this aggregate metadata report was updated after the checks; license sidecar unchanged."
+}

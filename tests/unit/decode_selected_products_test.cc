@@ -22,6 +22,7 @@
 #include "kernels/decode/operand.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
+#include "kernels/decode/selected_i16.h"
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
 #include "kernels/decode/selected_source.h"
@@ -284,7 +285,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
     if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
   }
   ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 7 - no_mma);
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 - no_mma);
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
@@ -1012,4 +1013,128 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsMismatchedRowRanges) {
   EXPECT_FALSE(call.has_value());
 }
 
+TEST(DecodeSelectedProducts, I16ExplicitArithmeticPaysTwoLaunchesAndBindsCheckedWorkspace) {
+  const auto source = de::ProductsSelectedSource().value();
+  const auto implementations = source->Implementations();
+  const auto at = std::ranges::find(implementations, "llmp.decode.vector_i16.q8_0.ggml_blocks",
+                                    &ex::Implementation::name);
+  ASSERT_NE(at, implementations.end());
+  llmp::providers::fake::FakeDeviceExecution execution;
+  const auto stream = execution.CreateStream();
+  ASSERT_TRUE(stream);
+  auto launch = source->Launch(0, execution, *stream, {});
+  ASSERT_TRUE(launch) << launch.error().detail;
+  for (const auto rows : {1U, 2U, 8U, 16U, 17U}) {
+    auto arena = kg::TensorArena::Create(12).value();
+    const fmt::TensorFormat f{.encoding = fmt::Encoding::kQ8_0,
+                              .layout = fmt::Layout::kGgmlBlocks,
+                              .shape = ir::ShapeOf({160, 11})};
+    std::array inputs{RawWeight(arena.context(), f, 0x100000),
+                      Activation(arena.context(), ir::ShapeOf({160, rows}), fmt::Encoding::kF32,
+                                 GGML_TYPE_F32, 0x200000)};
+    std::array outputs{Activation(arena.context(), ir::ShapeOf({11, rows}), fmt::Encoding::kF32,
+                                  GGML_TYPE_F32, 0x300000)};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    EXPECT_FALSE(source->Lower(*at, node, inputs, outputs));
+    node.SetParams(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kBf16F32});
+    EXPECT_FALSE(source->Lower(*at, node, inputs, outputs));
+    node.SetParams(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kBlock32I16F32});
+    auto call = source->Lower(*at, node, inputs, outputs);
+    if (rows > 16) {
+      EXPECT_FALSE(call);
+      continue;
+    }
+    ASSERT_TRUE(call) << call.error().detail;
+    const auto bytes = 72ULL * 5 * rows;
+    EXPECT_EQ((*call)->scratch_bytes(), bytes);
+    EXPECT_EQ((*call)->launches(), 2U);
+    EXPECT_TRUE((*call)->capturable(**launch));
+    for (const kg::SelectedWorkspace bad : {kg::SelectedWorkspace{},
+                                            {.base = 0x400000, .bytes = bytes - 1},
+                                            {.base = 0x400001, .bytes = bytes},
+                                            {.base = 0x400004, .bytes = bytes},
+                                            {.base = 0x100000, .bytes = bytes},
+                                            {.base = 0x200000, .bytes = bytes},
+                                            {.base = 0x300000, .bytes = bytes},
+                                            {.base = UINT64_MAX - 7, .bytes = bytes}})
+      EXPECT_FALSE((*call)->Bind(*at, **launch, bad));
+    auto bound = (*call)->Bind(*at, **launch, {.base = 0x400000, .bytes = bytes});
+    ASSERT_TRUE(bound) << bound.error().detail;
+    EXPECT_FALSE((*bound)->Run({.handle = reinterpret_cast<void*>(0x1234)}));
+    // Changing descriptor geometry after binding cannot enqueue a stale graph.
+    kg::TensorOf(inputs[1].tensor)->nb[1] += 16;
+    EXPECT_FALSE((*bound)->Run((*launch)->stream()));
+  }
+  const auto fence = execution.Record(*stream);
+  ASSERT_TRUE(fence);
+  execution.Drain();
+  ASSERT_TRUE(execution.Query(*fence));
+  EXPECT_TRUE(execution.Release(*fence));
+  EXPECT_TRUE(execution.DestroyStream(*stream));
+}
+TEST(DecodeSelectedProducts, ExplicitI16PreparedActivationBindsCurrentPaidStorage) {
+  const auto prep_source = de::I16PrepareSelectedSource().value();
+  const auto dot_source = de::ProductsSelectedSource().value();
+  for (const bool prepare : {true, false}) {
+    const auto source = prepare ? prep_source : dot_source;
+    const auto implementations = source->Implementations();
+    const auto name = prepare ? "llmp.decode.prepare_i16.q8_0.ggml_blocks"
+                              : "llmp.decode.prepared_i16_product.q8_0.ggml_blocks";
+    const auto at = std::ranges::find(implementations, name, &ex::Implementation::name);
+    ASSERT_NE(at, implementations.end());
+    llmp::providers::fake::FakeDeviceExecution execution;
+    const auto stream = execution.CreateStream().value();
+    auto launch = source->Launch(0, execution, stream, {});
+    ASSERT_TRUE(launch) << launch.error().detail;
+    auto arena = kg::TensorArena::Create(12).value();
+    auto x = Activation(arena.context(), ir::ShapeOf({160, 2}), fmt::Encoding::kF32, GGML_TYPE_F32,
+                        0x200000);
+    auto p = Activation(arena.context(), ir::ShapeOf({360, 2}), fmt::Encoding::kU8, GGML_TYPE_I8,
+                        0x400000);
+    const auto w = RawWeight(arena.context(),
+                             {.encoding = fmt::Encoding::kQ8_0,
+                              .layout = fmt::Layout::kGgmlBlocks,
+                              .shape = ir::ShapeOf({160, 11})},
+                             0x100000);
+    auto y = Activation(arena.context(), ir::ShapeOf({11, 2}), fmt::Encoding::kF32, GGML_TYPE_F32,
+                        0x300000);
+    std::vector<kg::SelectedOperand> inputs = prepare ? std::vector{x} : std::vector{w, x, p};
+    std::array outputs{prepare ? p : y};
+    ir::Node node;
+    node.key = ir::Fused(prepare ? ir::FusedKind::kPrepareI16 : ir::FusedKind::kPreparedI16Product);
+    node.nsrc = prepare ? 1 : 3;
+    node.nout = 1;
+    if (!prepare)
+      node.SetParams(ir::ProductParams{.arithmetic = ir::ProductArithmetic::kBlock32I16F32});
+    auto call = source->Lower(*at, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    EXPECT_EQ((*call)->scratch_bytes(), 0U);
+    EXPECT_EQ((*call)->launches(), 1U);
+    auto bound = (*call)->Bind(*at, **launch, {});
+    ASSERT_TRUE(bound) << bound.error().detail;
+    // Every external call receives the executor's shared pool capacity, even
+    // when this operation consumes none of it. This address is never accessed.
+    const auto shared_pool = (*call)->Bind(*at, **launch, {.base = 0x900000, .bytes = 4096});
+    ASSERT_TRUE(shared_pool) << shared_pool.error().detail;
+    EXPECT_FALSE((*bound)->Run({.handle = reinterpret_cast<void*>(0x1234)}));
+    for (const auto address : {0x400001ULL, 0x400004ULL, 0x200000ULL, 0x100000ULL}) {
+      if (prepare && address == 0x100000ULL) continue;  // W is not a prepare dependency.
+      kg::TensorArena::Bind(kg::TensorOf(p.tensor), address);
+      EXPECT_FALSE((*call)->Bind(*at, **launch, {}));
+      EXPECT_FALSE((*bound)->Run((*launch)->stream()));
+    }
+    kg::TensorArena::Bind(kg::TensorOf(p.tensor), 0x400000);
+    kg::TensorOf(p.tensor)->nb[1] += 8;
+    EXPECT_FALSE((*bound)->Run((*launch)->stream()));
+    EXPECT_FALSE((*call)->Bind(*at, **launch, {}));
+    const auto fence = execution.Record(stream).value();
+    execution.Drain();
+    EXPECT_TRUE(execution.Query(fence));
+    EXPECT_TRUE(execution.Release(fence));
+    EXPECT_TRUE(execution.DestroyStream(stream));
+  }
+}
 }  // namespace

@@ -1,0 +1,75 @@
+{
+ "format": "llmp-d3a-integration-checks/1",
+ "date": "2026-11-07",
+ "source": {
+  "base_commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+  "working_tree": "m35/d3a-integration (uncommitted)",
+  "source_lock_sha256": "954cbd9e68720ad4685e9b952f004c026e925b260c86f722b1428759cf58d313",
+  "ggml_prepared_tree_sha256": "6841aebb5a0e95bd48d5e4489b1c6af60d95812382f5fe8ed24c2d97449d348c",
+  "ggml_module_digest": "3db5096c02c4ca8494caa82d96ef0c1c34e7dc94fef115e2550853d2971b17bc",
+  "spark_runtime_sha256": "8d5168913ed5d279c18ab4b2a69230ae3bb5042705c3b74500c923aad8feb909"
+ },
+ "spark_b": {
+  "log_root": "~/.local/share/llmp/jobs/NAME/log",
+  "build": {
+   "job": "d3a-integration-build1",
+   "exit": 0
+  },
+  "focused": {
+   "job": "d3a-integration-shared1",
+   "passed": 5,
+   "selected": 5
+  },
+  "shared": {
+   "job": "d3a-integration-shared1",
+   "selected": 4679,
+   "initial_passed": 4677,
+   "initial_failed": 1,
+   "disabled": 1,
+   "elapsed_s": 726.1,
+   "failure": "PlanRecordTest.TheWriterProducesTheSample synthetic event still had v0.6.0 norm metadata; updated to the existing v0.9.0 sample. Actual GPU sample gate passed.",
+   "disabled_test": "MediaOpsGpuTest.DISABLED_TimingConv1dDirectAgainstDecomposition (preexisting)",
+   "narrow_rerun_job": "d3a-integration-planrecord",
+   "narrow_rerun_passed": 3,
+   "aggregate_executed_passes": 4678,
+   "full_suite_repeated": false
+  },
+  "qhead": {
+   "job": "d3a-integration-qhead-review2",
+   "passed": 2,
+   "selected": 2,
+   "elapsed_s": 3.74
+  },
+  "pdl": {
+   "job": "d3a-integration-pdl2",
+   "exit": 0,
+   "accesses_before_wait": 0,
+   "triggers_without_wait_warnings": 27,
+   "functions_without_pdl_not_judged": 6285
+  },
+  "dependency_only_failures": [
+   "d3a-integration-qhead-review",
+   "d3a-integration-pdl"
+  ]
+ },
+ "workstation": {
+  "lock": "hostlock shared",
+  "build_success_log": "/tmp/llmp-d3a-native-build2.log",
+  "initial_compile_failure": "Three runtime-int vector sizes in dynamic-SM test required explicit size_t casts. No geometry or numerical-bound change.",
+  "gpu_log": "/tmp/llmp-d3a-native-gpu.log",
+  "gpu_full_selected": 246,
+  "gpu_initial_passed": 220,
+  "gpu_initial_failed": 1,
+  "gpu_explicit_architecture_skips": 25,
+  "gpu_failure": "New refusal fixture omitted the vector contract F32 precision; setting it made all six initial-validity/refusal/restoration paths pass.",
+  "gpu_narrow_rerun_log": "/tmp/llmp-d3a-native-kv-refusal.log",
+  "gpu_narrow_passed": 1,
+  "gpu_aggregate_executed_passes": 221,
+  "post_format_reviewfixes_log": "/tmp/llmp-d3a-native-reviewfixes.log",
+  "post_format_reviewfixes_passed": 2,
+  "skips_read": true,
+  "current_qwen38_artifact": "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9",
+  "artifact_manifest_files_sha256_verified": 25
+ },
+ "limitations": "This snapshot contains no adopted numerical diagnostic change. Final affected-model batches, frozen updates and final performance claims remain pending a production decision."
+}

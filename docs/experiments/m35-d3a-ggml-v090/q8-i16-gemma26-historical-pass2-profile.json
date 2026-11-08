@@ -1,0 +1,118 @@
+{
+  "status": "Historical606 pass2 extraction772; not current runtime timing transfer",
+  "job": 772,
+  "profile_job": 606,
+  "affine_fit_job": 609,
+  "scope": "C1 measuredpass2/prompt10 only, historical olddf9e/new00d; NOT current272e/770",
+  "arms": {
+    "old": {
+      "runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+      "reply_sha256": "6337ec87e96ae287e8cea6dafa7839d0f3ccb72b33b28e11b907986b8d72d9e8",
+      "extraction_receipt_sha256": "ded5589866517d445c5db7ab5ebc8f67b720af900eb5564f3ff97163804ee02e",
+      "clock": {
+        "max_residual_ns": 8536,
+        "precision_ns": 100000
+      },
+      "all127": {
+        "count": 136740,
+        "sum_ns": 3079137173,
+        "union_ns": 2483614805,
+        "overlap_ns": 595522368,
+        "idle_ns": 115036725,
+        "span_ns": 2598651530
+      },
+      "template_buckets": {
+        "1": {
+          "count": 116,
+          "duration_ms": 370.281568,
+          "head_grid_counts": {
+            "[262144, 1, 1]": 116
+          }
+        },
+        "8": {
+          "count": 1236,
+          "duration_ms": 82.64130999999999,
+          "head_grid_counts": {
+            "[131072, 1, 1]": 6
+          }
+        }
+      },
+      "wide_summary": {
+        "reply_sha256": "6337ec87e96ae287e8cea6dafa7839d0f3ccb72b33b28e11b907986b8d72d9e8",
+        "over30_count": 6,
+        "over30_sum_ms": 256.53522399999997,
+        "wide_dot_calls": 1236,
+        "wide_dot_sum_ms": 82.64130999999999,
+        "wide_head_calls": 6,
+        "wide_head_sum_ms": 21.679968,
+        "limits": "Wide template bucket only, duration includes PDLwait and differentwork counts; no per-kernel causality claim."
+      }
+    },
+    "new": {
+      "runtime_sha256": "00d7403a44069d797587cbb93b94e8493b2153409991d19207f80d6f43f180fa",
+      "reply_sha256": "9b25903b05f45612f0a980e47a51ee0364c011131fb5f60df3460f7cb7792371",
+      "extraction_receipt_sha256": "902d7a21c921fe5131be54ddb56013bf21c4c988f1a2d946484da8d2cbb76ade",
+      "clock": {
+        "max_residual_ns": 9120,
+        "precision_ns": 100000
+      },
+      "all127": {
+        "count": 139183,
+        "sum_ns": 3130534010,
+        "union_ns": 2608399866,
+        "overlap_ns": 522134144,
+        "idle_ns": 124676751,
+        "span_ns": 2733076617
+      },
+      "template_buckets": {
+        "1": {
+          "count": 16928,
+          "duration_ms": 1180.7970760000003,
+          "head_grid_counts": {
+            "[262144, 1, 1]": 116
+          }
+        },
+        "8": {
+          "count": 1648,
+          "duration_ms": 171.99539199999995,
+          "head_grid_counts": {
+            "[262144, 1, 1]": 8
+          }
+        }
+      },
+      "wide_summary": {
+        "reply_sha256": "9b25903b05f45612f0a980e47a51ee0364c011131fb5f60df3460f7cb7792371",
+        "over30_count": 8,
+        "over30_sum_ms": 399.844163,
+        "wide_dot_calls": 1648,
+        "wide_dot_sum_ms": 171.99539199999995,
+        "wide_head_calls": 8,
+        "wide_head_sum_ms": 44.765184,
+        "limits": "Wide template bucket only, duration includes PDLwait and differentwork counts; no per-kernel causality claim."
+      }
+    }
+  },
+  "observed_wide_head_bursts": {
+    "old": 6,
+    "new": 8,
+    "head_target_steps_from116_narrow_plus_wide": {
+      "old": 122,
+      "new": 124
+    }
+  },
+  "limitations": [
+    "Cols8 is actual kernel template bucket, NOT proof of literal inputrows8; no kernel argument capture.",
+    "Old/new replies and generated/speculative work differ. Durations include PDLwait and extra work; no isolated per-kernel causality or current model transfer.",
+    "All127 interval aggregation and affinefit provenance retained externally; no raw arrays embedded."
+  ],
+  "raw_local": "/tmp/d3a-pairloop-profile-review/; /tmp/d3a-i16-rows1-15-profile-review/",
+  "source_receipts": {
+    "historical-pass2-compact.json": "a971047a809dff226394b0b04a6076801e545a6ec31c5233dcc4b3f0f12f788b",
+    "historical-pass2-summary.json": "c3c74a6282b178b9ae1d64c2f4722bfd2a008390785f2bcc6c49b306f15ea539",
+    "extract-historical-pass2.py": "3484f1ede5258be1fff59cf16820cd4c3d24830e8a850bd7cc0fbb4085112df8"
+  },
+  "authority": {
+    "timing_transfer": false,
+    "adoption": false
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "schema": "llmp-d3a-boundary-contract-checks/1",
+  "status": "Reviewed and verified; no model quality or performance qualification implied",
+  "patch_sha256": "7fc00ae1165d36ae5010f958b91f4733e0458cdaea3f8e6105e3871daa5d259e",
+  "files_sha256": {
+    "src/ir/infer.cc": "8b35bbb4cb1dc5ca0100f9abca10e544314578278959d4732dce39a223078938",
+    "tests/unit/ir_test.cc": "ea4bb9342a00a2f3040f3ee3560369f7b6e6bc6847dd21002a4dca6a2c7032d5",
+    "tools/llmp_boundaries.py": "3281508a39429d2da2db55c416cd46605845f032e0726b0fceb5171127938efb",
+    "tools/tests/test_boundaries.py": "32b8abbc3378ce63ba2367c603427dc4b78cba4bc0f20124555de68985eb7ba2"
+  },
+  "reviewed_contracts": {
+    "prepared_I16_weight_layout": "Encoding remains Q8_0; FloatSrc calls Readable/format::Validate, rejecting malformed Dense Q8. IsSinglePartBlockOrDense rejects split layouts and preserves the valid single-part block domain. Dense and split negative controls accompany the existing positive opaque-payload control.",
+    "provenance_literal": "Only src/runtime/numerical_evidence.cc direct .report member initializer literals under docs/experiments/ with .json or .md suffix may contain vendor words. Real code token and normalized relative segments required; implementation fields, other files/paths, traversal, expressions, raw-string text and code identifiers remain checked.",
+    "algorithm_constant": "32512 is allowed only in src/kernels/decode/i16_products.cu as the signed16 two-plane clamp 127*256 bounding exact DP4A integer sums; no global numeric exemption.",
+    "CUDA": "No CUDA source, arithmetic, layout, scheduling, or evidence report path/digest changed."
+  },
+  "checks": {
+    "boundary_tool_tests": {
+      "passed": 23,
+      "seconds": 5.411,
+      "command": [
+        "hostlock",
+        "shared",
+        "--label",
+        "llmp: boundary contract tooling tests",
+        "--",
+        "timeout",
+        "600",
+        "~/.local/bin/mise",
+        "exec",
+        "--",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tools/tests",
+        "-p",
+        "test_boundaries.py",
+        "-v"
+      ],
+      "log_sha256": "2cff45917aa9a0dd527c1bbcf00b8b7cb2ae79d8942c2681c93c23bf40c8aa67",
+      "includes": "Full source-tree portability check plus report-path and file-constant positive/refusal controls"
+    },
+    "native_IR_build": {
+      "command": [
+        "/home/pmeenan/.local/bin/mise",
+        "run",
+        "build",
+        "--",
+        "native",
+        "--target",
+        "ir_test"
+      ],
+      "rc": 0,
+      "seconds": 26.038025156012736,
+      "log_sha256": "d877538f023b194997dec2d551258aaf254ccc614f26676bada0e6a5c793c61e"
+    },
+    "native_IR_suite": {
+      "passed": 64,
+      "seconds": 0.06404724402818829,
+      "command": [
+        "/home/pmeenan/src/llmp-wt/d3a-integration/build/native/tests/unit/ir_test"
+      ],
+      "log_sha256": "f43cf71d66548a6fbfddb5eb7bde088284ca5fecc31c9410d33c14d5671ad601",
+      "ELF_sha256": "c3f5996eb80fc8b1df0573a71fd01c295287ecc01d4e51b672617e271899a4b4"
+    },
+    "format": "Pinned clang-format dry-run passed for both changed C++ files; no source mutation during checks."
+  },
+  "license_metadata_limits": {
+    "REUSE": "Full pinned REUSE lint passed after root added the missing historical Ornith preregistration sidecar.",
+    "global_header_check": "FAIL: 36 findings across 22 distinct historical paths; not a blanket header pass.",
+    "baseline": "Every failing path and tools/llmp_headers.py is SHA-identical to clean main e8fd638979c1de59aa6a893f796686705d945ed5.",
+    "distinct_paths": 22,
+    "scope_check": "Prior exact D3a changed-file header check passed: 205 content files, 277 changed paths plus 35 required unchanged owner/sidecar dependencies. This is scoped evidence, not a global exemption."
+  },
+  "provenance": {
+    "actual_logs": "/tmp/llmp-d3a-fa/boundary-contract-fix/",
+    "baseline_header_audit": "/tmp/llmp-d3a-fa/final-metadata-checks/preexisting-header-baseline.json",
+    "source_unchanged_during_native_checks": true,
+    "CUDA_sha256_unchanged": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "evidence_reports_sha256": {
+      "q8-i16-quality-evidence.json": "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5",
+      "q8-i16-additional-rows-quality-evidence.json": "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f",
+      "q8-i16-additional-rows9-15-quality-evidence.json": "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33"
+    },
+    "main_and_Sparks": "No writes or execution from this check slice."
+  }
+}

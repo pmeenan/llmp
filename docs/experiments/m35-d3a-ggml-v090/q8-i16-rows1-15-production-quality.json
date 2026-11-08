@@ -1,0 +1,629 @@
+{
+  "format": "llmp-d3a-i16-final-row-admission-quality-v1",
+  "date": "2026-11-08",
+  "host": "spark",
+  "job": 603,
+  "runtime_sha256": "00d7403a44069d797587cbb93b94e8493b2153409991d19207f80d6f43f180fa",
+  "purpose": "Validate production numerical admission for exact I16 product rows 1 through 15. This is functional evidence, not timing.",
+  "verdict": "PASS",
+  "ordinary_admission": true,
+  "diagnostic_candidate_overrides": false,
+  "memory_cap_override": false,
+  "debug_plan_logging": true,
+  "collector_sha256": "745ecfa135f391c1fb71b0df9c061fdadfa66581d99012cafc30d22b6d40e3de",
+  "launcher_sha256": "4a2437bd33b11f7d091022c4c1fa22751bb7118105daaa4a26b2ed0797d0ed1d",
+  "freeze_sha256": "3ec8b3a8faa9992c2f5a80c30c91d5c116444767714a679eddc5932780a2bd6a",
+  "models": {
+    "canonical": {
+      "rc": 0,
+      "seconds": 52.247164726257324,
+      "actual_argv": [
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/canonical/components_gemma4_models_gpu_test-diagnostic",
+        "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel"
+      ],
+      "collector_command": [
+        "/usr/bin/python3",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/collector-corrected.py",
+        "--argv-json",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/canonical/collector-argv.json",
+        "--log",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/canonical/nondebug.log",
+        "--stats",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/canonical/collector.json",
+        "--head-component",
+        "92"
+      ],
+      "collector_sha256": "745ecfa135f391c1fb71b0df9c061fdadfa66581d99012cafc30d22b6d40e3de",
+      "ELF_sha256": "6966926fd077caef54f5c4b29e42d2b74ca92793492c219534e132cced96937e",
+      "libraries": {
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/canonical/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/canonical/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+      },
+      "valid_structural_proof": true,
+      "references_unchanged": true,
+      "all_diagnostic_vars_unset": true,
+      "recording_unset": true,
+      "installed_plans": 2,
+      "completed_records": 2,
+      "errors": [],
+      "reference_hashes": {
+        "tests/unit/components_gemma4_models_gpu_test.cc": "28586f172adcf92e42993e2b35579842d8daa27d8ce1ed8012d11df10976bacf",
+        "tests/unit/data/v1_frozen/v1-ids.json": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+        "docs/experiments/m35-d3a-ggml-v090/golden/gemma26_components.safetensors": "effcf7d82eb41184061a9a0e044489a2cb4eca8bd6d12fa99fc39575ae5d8318",
+        "docs/experiments/m35-d3a-ggml-v090/golden/provenance.json": "ef40f98276acdc6121621740db3642b45691388edaea653f18c8c180cda56c27",
+        "tools/reference/images/images.json": "a3689c6030ee3037ab2c8f55a03a22bd2d66872b37dffc3efa3d17bff14b570c",
+        "src/spec/mappings/gemma4.cc": "c00e4725eef3d3e05b78dee49ceb334afcecc85a19ac37c0f9a49470e6e4fe08"
+      },
+      "log_sha256": "3e312be1762f48304da40ffa416797ee816dcf5ec1817045712e5451f6f6ab7b"
+    },
+    "joined": {
+      "rc": 0,
+      "seconds": 57.19717884063721,
+      "actual_argv": [
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/joined/gemma4_serving_gpu_test-diagnostic",
+        "--gtest_filter=ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing/Gemma26"
+      ],
+      "collector_command": [
+        "/usr/bin/python3",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/collector-corrected.py",
+        "--argv-json",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/joined/collector-argv.json",
+        "--log",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/joined/nondebug.log",
+        "--stats",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/joined/collector.json",
+        "--head-component",
+        "92"
+      ],
+      "collector_sha256": "745ecfa135f391c1fb71b0df9c061fdadfa66581d99012cafc30d22b6d40e3de",
+      "ELF_sha256": "69926ac0e07e88f92c9d567f2f3f13513480d1e28f003526921a4a999abbfef5",
+      "libraries": {
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/joined/lib/llmp/libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+        "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-model/joined/lib/llmp/libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+      },
+      "valid_structural_proof": true,
+      "references_unchanged": true,
+      "all_diagnostic_vars_unset": true,
+      "recording_unset": true,
+      "installed_plans": 120,
+      "completed_records": 240,
+      "errors": [],
+      "reference_hashes": {
+        "tools/reference/gemma4_joined_golden.sh": "05ffee5c7feafe8705a27fff6ec80cc4fa3439f1ba6c3f81055e0f9a8e284e88",
+        "tools/reference/gemma4_joined_golden.py": "1c8dac4df6a60d0a3a62f0e624d755e4f106c105bdd704398fce63abd4f01a3b",
+        "docs/experiments/m35-j2-gemma4-joined/prereg-j2.json": "c1aff62ce729bbbe54c051329fcc6cc7ba0a3c4b3b3c36dd03d1676d1e7b0b71",
+        "docs/experiments/m35-j2-gemma4-joined/prereg-j2-v2.json": "b30522b3d2e57fa1edb07f1b2ff1e77586ab8cf1a9e92b8c2644871f3a2edabb",
+        "docs/experiments/m35-j2-gemma4-joined/prereg-j2-short.json": "48883f7e107ed1036d1584715abac1f56c35fab4bf97b6ca5181341012dcf474",
+        "tests/unit/data/v1_frozen/v1-ids.json": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+        "tests/unit/data/gemma4/joined_rows.json": "0c2d80af7b3aafa9c4a110432a8d3d0d89626b520e93ab9e78672bed22ed3f06",
+        "tests/unit/data/gemma4/joined_short_rows.json": "252ad5c022a6e148baf6bc73e59a1f9393884d4b1fc9629ff16a6720db000b45",
+        "tests/unit/gemma4_serving_gpu_test.cc": "1a9a58ecc96c66ced518931108ccfb4e7ffc96c68b08b91bc2204a54b9547bf6",
+        "tests/unit/plain_token_serving_checks.h": "44864608dda5f1d668d230f1c2356edebe2c50d5e5cb67011e4f9169136039ab"
+      },
+      "log_sha256": "6b98b713fe304d45bf177ec257f07f2d0a23757bd5da8877ed75c369c472cff8"
+    }
+  },
+  "quality": {
+    "canonical": {
+      "prompt": {
+        "top": 1852,
+        "max_logprob_error": 1.0974,
+        "max_bound": 9.0057,
+        "mean_logprob_error": 0.16296,
+        "mean_bound": 1.84223
+      },
+      "decode": {
+        "top": 236772,
+        "max_logprob_error": 1.5429,
+        "max_bound": 10.1278,
+        "mean_logprob_error": 0.27702,
+        "mean_bound": 1.20887
+      }
+    },
+    "joined_short": {
+      "criterion": "Unchanged J2 V2 paired join-minus-alone bounds, 10000 bootstrap resamples, seed 20261106; printed V1 absolute bounds are historical and not this gate.",
+      "passed_inequalities": 10,
+      "reference_sha256": "252ad5c022a6e148baf6bc73e59a1f9393884d4b1fc9629ff16a6720db000b45",
+      "rows_per_case": 80,
+      "mean_absolute_nll_error": {
+        "alone": 0.748764,
+        "two_owners": 0.689809,
+        "four_owners": 0.541183
+      },
+      "hard_mismatches": {
+        "alone": 16,
+        "two_owners": 12,
+        "four_owners": 9
+      },
+      "exact_positions": 40,
+      "unjoined": 0,
+      "unrepeated": 0,
+      "content_dependent": 0,
+      "worst_content_difference": 0
+    }
+  },
+  "retained_plans": [
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/canonical-rows1.raw",
+      "sha256": "0459c816fcdb28b4ae413707269d3f66eb46b8ac5e5a20f44def40dfd9abbb2f",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 4,
+        "stage": 0,
+        "phase": 0,
+        "rows": 1,
+        "segments": 1,
+        "host_bytes": 7859889
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 30,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 85,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 231,
+      "rows": {
+        "1": 231
+      },
+      "evidence": {
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 231
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/canonical-rows2.raw",
+      "sha256": "2f3646dda4c1123215eb07c5de68d2c517730db34a63d19edac2e9e05d700dc2",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 1,
+        "stage": 0,
+        "phase": 0,
+        "rows": 2,
+        "segments": 1,
+        "host_bytes": 8366577
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "2": 345,
+        "1": 2
+      },
+      "evidence": {
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 347
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows10.raw",
+      "sha256": "d28c62a5a5f0aa90cfb10fdb5a5019aa97acdcc8c2915f46c7e5db74c4efdd82",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 21,
+        "stage": 0,
+        "phase": 0,
+        "rows": 10,
+        "segments": 2,
+        "host_bytes": 8692033
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 60,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 145,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 351,
+      "rows": {
+        "10": 345,
+        "2": 6
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 6
+      },
+      "head": [
+        [
+          92,
+          0,
+          2,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows11.raw",
+      "sha256": "0d307d7aae9d8bce8e4b56675e403aa6abe0d6afb67a5b189c448adf264016b8",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 61,
+        "stage": 0,
+        "phase": 0,
+        "rows": 11,
+        "segments": 1,
+        "host_bytes": 8366577
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "11": 345,
+        "1": 2
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 2
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows12.raw",
+      "sha256": "b16f9d4f7acc04f774b561f33210a1c0bcfc3c0a0771d37b28acb3e9403afba6",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 13,
+        "stage": 0,
+        "phase": 0,
+        "rows": 12,
+        "segments": 4,
+        "host_bytes": 9308001
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 60,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 145,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 351,
+      "rows": {
+        "12": 345,
+        "4": 6
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 6
+      },
+      "head": [
+        [
+          92,
+          0,
+          4,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows13.raw",
+      "sha256": "6491366d2f8a443502ac248ae58e9d437d92ce4da4eabfb0e6e0080db0f28a4a",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 76,
+        "stage": 0,
+        "phase": 0,
+        "rows": 13,
+        "segments": 1,
+        "host_bytes": 8366577
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "13": 345,
+        "1": 2
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 2
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows14.raw",
+      "sha256": "89960905d965fd4c64472af30e82177ea0e6cd8ad7ba0f79b0aa3e23701a2b08",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 36,
+        "stage": 0,
+        "phase": 0,
+        "rows": 14,
+        "segments": 2,
+        "host_bytes": 8692033
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 60,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 145,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 351,
+      "rows": {
+        "14": 345,
+        "2": 6
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 6
+      },
+      "head": [
+        [
+          92,
+          0,
+          2,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows15.raw",
+      "sha256": "25d2da418267618e71c6341b230f523603aaef4c79e07b607771e8b294e7f178",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 91,
+        "stage": 0,
+        "phase": 0,
+        "rows": 15,
+        "segments": 1,
+        "host_bytes": 8366577
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "15": 345,
+        "1": 2
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 2
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows3.raw",
+      "sha256": "e516887902f570ad25f7129d10eee67e821059ea5d9002c89767986baf5064f8",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 1,
+        "stage": 0,
+        "phase": 0,
+        "rows": 3,
+        "segments": 1,
+        "host_bytes": 8366577
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "3": 345,
+        "1": 2
+      },
+      "evidence": {
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 347
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows5.raw",
+      "sha256": "05af4519fdf93dbdad6acfa74ef74c7af049f6be91a0cda09c802a77daf1cf87",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 16,
+        "stage": 0,
+        "phase": 0,
+        "rows": 5,
+        "segments": 1,
+        "host_bytes": 8366113
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "5": 345,
+        "1": 2
+      },
+      "evidence": {
+        "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 2
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows6.raw",
+      "sha256": "ed6e11e8cdfaaa88d4163c9fad8e4dc3ec98ea67ad7bc48654d95f168c8cfb0e",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 6,
+        "stage": 0,
+        "phase": 0,
+        "rows": 6,
+        "segments": 2,
+        "host_bytes": 8691569
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 60,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 145,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 351,
+      "rows": {
+        "6": 345,
+        "2": 6
+      },
+      "evidence": {
+        "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 6
+      },
+      "head": [
+        [
+          92,
+          0,
+          2,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows7.raw",
+      "sha256": "3f8acb22d5dccfee3e2234f6a83e435e812ababb09fb50c0afa5dd06c5340302",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 31,
+        "stage": 0,
+        "phase": 0,
+        "rows": 7,
+        "segments": 1,
+        "host_bytes": 8366113
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "7": 345,
+        "1": 2
+      },
+      "evidence": {
+        "7ece95e84c6a70b5ea801a3d4204b88c48a5474433d221053223cc904b2fa32f": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 2
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    },
+    {
+      "file": "/tmp/d3a-i16-rows1-15-model/review/joined-rows9.raw",
+      "sha256": "4fbfe6162e05ac5628cc0f1c8099d291dcedf5dcfafdb323281aa4705dae78f7",
+      "installed": {
+        "kind": "installed_plan",
+        "id": 46,
+        "stage": 0,
+        "phase": 0,
+        "rows": 9,
+        "segments": 1,
+        "host_bytes": 8366577
+      },
+      "i16_implementations": {
+        "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+        "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+        "llmp.decode.vector_i16.q8_0.ggml_blocks": 61
+      },
+      "recipient_count": 347,
+      "rows": {
+        "9": 345,
+        "1": 2
+      },
+      "evidence": {
+        "9ce856f8e3dc837ae67e37a8ab82eb87176e5aea1f0497793fa1d3fc3672ab33": 345,
+        "6d9ff3ef29641b07330c970c6a7ec432150a7696fe45ed885734b814a9552be5": 2
+      },
+      "head": [
+        [
+          92,
+          0,
+          1,
+          92,
+          0
+        ]
+      ],
+      "unqualified": 0
+    }
+  ],
+  "review": {
+    "independently_checked": "Raw body hashes; full selection, launch and physical descriptor counts; unique IDs; completed markers; actual input volume divided by weight K; bound component and weight role, source identity and semantic; exact-row evidence digest.",
+    "all_i16_recipients_qualified": true,
+    "limits": "This records direct model evidence for observed recipients. Joined body products use rows 5 through 15; the output head still uses actual rows 1, 2 or 4. It does not claim direct model-level head evidence at every admitted row. The separate immutable numerical evidence reports explain row-invariance transfer. Long joined controls and ordinary unlogged performance are separate checks."
+  }
+}

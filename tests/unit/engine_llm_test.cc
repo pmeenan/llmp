@@ -2678,13 +2678,12 @@ TEST_F(EngineLlmTest, DrafterlessHistoryCopyProposesFromGeneratedTokens) {
   EXPECT_GT(llm_->counts().accepted, 0U);
 }
 
-// A prompt whose cycle runs one phase off the head's: the first proposals
-// copy it and the target contradicts them, so rejection and rollback run in
-// drafterless mode, and the output is still the plain chain.
+// After the fake's first anchor (10), the suffix 7,8,9,10 has one earlier
+// match, followed by 1,6,5 instead of the head's next token (11). No longer
+// match exists, so consensus still proposes and rejection/rollback must run.
 TEST_F(EngineLlmTest, DrafterlessHistoryCopyRejectionRollsBackToThePlainChain) {
   StartHistoryOnly();
-  std::vector<std::int32_t> prompt;
-  for (std::int32_t q = 0; q < 12; ++q) prompt.push_back(10 + (q + 1) % 4);
+  const std::vector<std::int32_t> prompt{7, 8, 9, 10, 1, 6, 5, 4, 0, 7, 8, 9};
   Open({&BranchAt(0)});
   std::vector<float> head;
   std::uint32_t reused = 0;

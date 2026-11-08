@@ -19,6 +19,11 @@
 #                                                this release's default),
 #                                                OUT/runs/NAME.GEOMETRY.json
 #   batch_sensitivity_golden.sh pack OUT         the golden from every run: OUT/golden/
+#   batch_sensitivity_golden.sh tokenize-model OUT NAME
+#                                                the passage's first 2,048 IDs by NAME's own
+#                                                GGUF tokenizer (a model outside Gemma's
+#                                                vocabulary: llama1b): OUT/ids-NAME.i32, which
+#                                                rowcount then reads for NAME
 #   batch_sensitivity_golden.sh rowcount OUT NAME
 #                                                the first two rows of a 2-row and a 4-row
 #                                                probe at the test's probe positions, over
@@ -38,6 +43,12 @@
 #                                                rewrites its provenance: OUT/golden/
 #
 # Copy OUT/golden/* into docs/experiments/m35-vq-verify-equivalence/golden/.
+#
+# LLMP_LL_REFERENCE picks the llama.cpp release image: v0.6.0 (the default,
+# the image the committed golden was first recorded with) or v0.9.0 (the
+# release GGML is pinned to since D3a, whose MMQ/MMVQ build the Q8_1 sums
+# from the quantized values as llmpalooza's kernels do;
+# docs/experiments/m35-d3a-ggml-v090/prereg-d3a-regate.json).
 set -euo pipefail
 umask 077
 mode="${1:?mode}" out="$(realpath -m "${2:?OUT}")"
@@ -45,9 +56,16 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 inputs="$repo/docs/experiments/m35-vq-verify-equivalence/inputs"
 archive=/mnt/llm/checkpoints/hf
-ll_image="llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
-ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
-ll_pin="llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+case "${LLMP_LL_REFERENCE:-v0.6.0}" in
+  v0.6.0) image="llmp-llamacpp-reference:20261103"
+          ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
+          ll_pin="llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)" ;;
+  v0.9.0) image="llmp-llamacpp-reference:20261107-v090"
+          ll_id="sha256:8472ec766c5a2460aa40b0227cdbd635c283a623b82c6c3c95a031cacad19566"
+          ll_pin="llama.cpp v0.9.0 cd959bae99ff4bed22bef2604f45241c09bbb8c8 (b12110)" ;;
+  *) echo "unknown LLMP_LL_REFERENCE ${LLMP_LL_REFERENCE}" >&2; exit 2 ;;
+esac
+ll_image="$image@$ll_id"
 rows=2048 ubatch=4 near_tie=0.5
 regions=(--region below_window:0:1024 --region across_window_and_ring:1024:2048)
 # The invariant test's probes for a 1,024-token window and its 1,280-cell ring:
@@ -60,6 +78,8 @@ checkpoint() {
     gemma26) echo "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841 gemma-4-26B-A4B-it-UD-Q4_K_M.gguf" ;;
     gemma31) echo "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec gemma-4-31B-it-UD-Q4_K_XL.gguf" ;;
     e4b) echo "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3 gemma-4-E4B-it-Q8_0.gguf" ;;
+    llama1b) echo "bartowski/Llama-3.2-1B-Instruct-GGUF@067b946cf014b7c697f3654f621d577a3e3afd1c Llama-3.2-1B-Instruct-Q4_K_M.gguf" ;;
+    llama1b-q8) echo "bartowski/Llama-3.2-1B-Instruct-GGUF@067b946cf014b7c697f3654f621d577a3e3afd1c Llama-3.2-1B-Instruct-Q8_0.gguf" ;;
     *) echo "unknown model $1" >&2; exit 2 ;;
   esac
 }
@@ -86,6 +106,13 @@ case "$mode" in
     read -r rev file <<<"$(checkpoint gemma3)"
     reference "$rev" "$out" tokenize --model "/model/$file" --text /inputs/passage.txt \
       --count "$rows" --out /out/ids.i32
+    ;;
+  tokenize-model)
+    name="${3:?NAME}"
+    mkdir -p "$out"
+    read -r rev file <<<"$(checkpoint "$name")"
+    reference "$rev" "$out" tokenize --model "/model/$file" --text /inputs/passage.txt \
+      --count "$rows" --out "/out/ids-$name.i32"
     ;;
   run)
     name="${3:?NAME}" geometry="${4:?GEOMETRY}"
@@ -140,8 +167,10 @@ case "$mode" in
     name="${3:?NAME}"
     read -r rev file <<<"$(checkpoint "$name")"
     mkdir -p "$out/runs"
-    cp "$out/ids.i32" "$out/runs/ids.i32"
-    reference "$rev" "$out/runs" rowcount --model "/model/$file" --ids /out/ids.i32 \
+    ids=ids.i32
+    [[ -f "$out/ids-$name.i32" ]] && ids="ids-$name.i32"
+    cp "$out/$ids" "$out/runs/$ids"
+    reference "$rev" "$out/runs" rowcount --model "/model/$file" --ids "/out/$ids" \
       --at "$probes" --swa-full 0 > "$out/runs/$name.rowcount.json"
     cat "$out/runs/$name.rowcount.json"
     ;;

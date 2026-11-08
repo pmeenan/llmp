@@ -1430,6 +1430,11 @@ std::expected<void, KernelFailure> CheckHcPost(const ggml_tensor* node) {
 
 static std::expected<void, KernelFailure> CheckFlashAttnMmaGroup(const ggml_tensor* node,
                                                                  bool group2) {
+  // Native plans fund contiguous KV storage; indexed KV needs its own contract.
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by native flash attention");
+  }
+
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node) ||
       !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2]) ||
       !Bound(node->src[3])) {
@@ -1586,6 +1591,11 @@ std::expected<void, KernelFailure> CheckDsv4HcaTokentile(const ggml_tensor* node
 }
 
 std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* node) {
+  // Native plans fund contiguous KV storage; indexed KV needs its own contract.
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by native flash attention");
+  }
+
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node) ||
       !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2])) {
     return Rejected("not a bound flash_attn_ext node");
@@ -1666,6 +1676,11 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* no
 }
 
 std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node) {
+  // Native plans fund contiguous KV storage; indexed KV needs its own contract.
+  if (node != nullptr && node->src[5] != nullptr) {
+    return Rejected("indexed KV rows are unsupported by native flash attention");
+  }
+
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node) ||
       !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2]) ||
       !Bound(node->src[3])) {

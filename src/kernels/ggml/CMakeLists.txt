@@ -225,7 +225,7 @@ if(LLMP_CUDA)
                    fusion.h ggml_support.cu ggml_support.h plan_step.h implementations.cc legacy_row_geometry.h
                    implementations.h llmp_fused.cu llmp_moe.cu llmp_ops.cc llmp_ops.cu
                    llmp_ops.h rounded_index_score.h launch.cu launch.h scratch_stack.h
-                   mmvq_rows.cu module_digest.cmake moe_cutlass.cu moe_cutlass.h moe_layout.h
+                   mmvq_rows.cu module_digest.cmake rms_norm_order.cuh moe_cutlass.cu moe_cutlass.h moe_layout.h
                    mxfp8_cutlass.cu mxfp8_cutlass.h mxfp8_quant.cuh
                    conv2d_tiled.h conv2d_tiled.cc conv2d_tiled.cu mul_mat_cublas_internal.h
                    attention_f32.h attention_f32.cc attention_f32.cu

@@ -1,0 +1,341 @@
+{
+  "schema": "llmp-d3a-scratch-diagnostic/1",
+  "status": "SCRATCH ONLY; proof and micro complete; no model run or adoption; further variants stopped pending authenticated old-v060 comparison",
+  "scope": "Aligned32bit Q8 payload reads in PDL vector only; exact original F32 activation arithmetic and original lane/FMA/reduction schedule; narrow selector not rebuilt/changed",
+  "identity": {
+    "kernel_source_sha256": "3d179e2f71ee6876626878a445a148921dc0a563c37380c6a5072e6e69b3289d",
+    "diff_sha256": "ad74e86e236693a6da3a6448dcdeaf7e8f44d56fd4aa0db78ee0b3769b538a75",
+    "object_sha256": "8cd7c427bb91d33d8cc573f27b4dca63960750e8b04e1c8fa9c781a44b46b7a7",
+    "original_decoder_archive_sha256": "4b3b2687950bf7d290286a710afb95e7e3c35d577fb6e7b56892e0eba95f7570",
+    "copied_decoder_archive_sha256": "22087496e6f7923d8005e514b47a68d5cc947d69c29c168a0b3161a9355396a7",
+    "unchanged_archive_members": 11,
+    "source_archive_original_unchanged": true,
+    "alias_source": {
+      "original_source_sha256": "5ba0c8a52e6eb2ad958208f15d97f660769c96ab2d350b8015139b874f2b48a2",
+      "alias_source_sha256": "90b97cc6ea4f68351ba42e2916dcbc28284d81a2b0443086b18484bfc4a00fe7",
+      "change": "ONLY exported Q8_0Kernels renamed to Q8_0OriginalPdlKernels; reverse replacement reproduces original bytes",
+      "reverse_exact": true
+    },
+    "control_ELFs": {
+      "original_pdl_alias.cu.o": "18982292abc4e4b226f3c0856e7d6387b988982e90ac862e73e8d469c1dfa402",
+      "q8_pdl_proof": "0f07958e135ffeaee1896ac92e5d0936e9905280b71f0f45322a3bd673f385c2",
+      "decode_gpu_test": "ab74da50662e2144019e5cb1b500cd597f5b5e2196462b2be19dfb55c0b237ea"
+    },
+    "exactbyte_micro_ELFs": {
+      "exact_bytes.cu.o": "5e66b5b806981a31fbd52d25d8d05ef77a6fb356ea82006d23720eebc501ea21",
+      "decode_templates-micro.cc.o": "17e2654bfa136f34e7cdbf88f7cbc3b064cf2925d2096c16af87705f0003e5e5",
+      "exact_bytes": "60dc69419db293a66c83284bfadce2d40e3c7e39b0c3e17ab00e6f86932fb62e",
+      "micro": "2d55ddabaa6b6854c2e5de7adfa7d590cc2e0cb116f1b56505b7df66ac1bb470"
+    }
+  },
+  "checks": {
+    "delayed_X_W_positive_controls": 120,
+    "positive_direct_graph_cases": [
+      60,
+      60
+    ],
+    "bit_equality_cases": 120,
+    "replays": 360,
+    "focused_tests_passed": 5,
+    "focused_Q8_error_fraction_of_unchanged_bound": 0.0341343594,
+    "exact_byte_geometry_cases": 10,
+    "scales": [
+      "+1",
+      "-1",
+      "+subnormal",
+      "+max",
+      "+0",
+      "-0",
+      "-subnormal",
+      "-max"
+    ],
+    "memcheck_errors": 0,
+    "SASS_early_accesses": 0,
+    "SASS_trigger_without_wait": 0,
+    "ordinary_no_PDL_functions_not_judged": 49,
+    "registers_Cols1_2_4_8_16": [
+      40,
+      48,
+      54,
+      64,
+      64
+    ],
+    "Cols16_stack_bytes": 8,
+    "alias_full_SASS_instruction_sequences_equal_original": true
+  },
+  "micro": {
+    "protocol": {
+      "status": "preregistered scratch diagnostic; no production adoption",
+      "geometry": {
+        "encoding": "Q8_0",
+        "k": 2816,
+        "n": 4096,
+        "rows": [
+          1,
+          2,
+          8,
+          16
+        ]
+      },
+      "arms": [
+        "normal production measured-rank planner including activation quantization",
+        "accepted original PDL F32 vector extra TU exported symbol alias only",
+        "packed-load PDL F32 vector"
+      ],
+      "schedule": "one ELF; 7 alternating ABC/CBA batches; each arm graph64launches; two graph warmups per arm; CUDA events on one stream",
+      "weights": "4 independent copies, rotating launchmod4; assert total extent>L2; CPU GGML quantizer seed20261108",
+      "inputs": "F32 seed20261109",
+      "checks": "all outputs finite; full original/packed bit equality; FP64 6samples per rows; prior focused guards/tails and delayed X/W direct+graph positive controls; exact-byte standalone plus compute-sanitizer memcheck; SASS no value loads before wait",
+      "gate": "no model runs without root review of micro benefit; report every sample and median/range, resources; no threshold invented from observed results"
+    },
+    "summary": [
+      {
+        "rows": 1,
+        "arms": [
+          {
+            "name": "normal",
+            "median_us": 51.5514985,
+            "min_us": 51.4734983,
+            "max_us": 56.8455011,
+            "raw_us": [
+              51.5345,
+              51.4734983,
+              52.7204983,
+              51.4889993,
+              51.5514985,
+              52.4525009,
+              56.8455011
+            ]
+          },
+          {
+            "name": "original_pdl",
+            "median_us": 56.9749996,
+            "min_us": 56.8514988,
+            "max_us": 61.4800006,
+            "raw_us": [
+              56.8620004,
+              57.0579991,
+              61.4800006,
+              56.9010004,
+              56.8514988,
+              56.9749996,
+              58.8020012
+            ]
+          },
+          {
+            "name": "packed_pdl",
+            "median_us": 54.5874983,
+            "min_us": 54.2485006,
+            "max_us": 57.4209988,
+            "raw_us": [
+              54.4890016,
+              54.3944985,
+              57.4209988,
+              55.918999,
+              54.2485006,
+              54.5874983,
+              57.1695007
+            ]
+          }
+        ],
+        "packed_vs_original_percent": -4.19043671217506,
+        "packed_vs_normal_percent": 5.889256158092082
+      },
+      {
+        "rows": 2,
+        "arms": [
+          {
+            "name": "normal",
+            "median_us": 53.7814982,
+            "min_us": 52.739501,
+            "max_us": 57.1079999,
+            "raw_us": [
+              52.8065003,
+              52.7889989,
+              53.7814982,
+              52.739501,
+              54.118,
+              54.0185012,
+              57.1079999
+            ]
+          },
+          {
+            "name": "original_pdl",
+            "median_us": 58.7860011,
+            "min_us": 58.2760014,
+            "max_us": 63.3464977,
+            "raw_us": [
+              58.6864986,
+              58.7860011,
+              63.3464977,
+              58.7869994,
+              58.6539991,
+              58.2760014,
+              61.9415008
+            ]
+          },
+          {
+            "name": "packed_pdl",
+            "median_us": 56.7840002,
+            "min_us": 56.5490015,
+            "max_us": 60.3340007,
+            "raw_us": [
+              56.6295013,
+              56.8680018,
+              60.3340007,
+              56.6879995,
+              56.5490015,
+              56.7840002,
+              57.511501
+            ]
+          }
+        ],
+        "packed_vs_original_percent": -3.405574222669827,
+        "packed_vs_normal_percent": 5.582778651562359
+      },
+      {
+        "rows": 8,
+        "arms": [
+          {
+            "name": "normal",
+            "median_us": 56.9824986,
+            "min_us": 56.7785017,
+            "max_us": 63.2689968,
+            "raw_us": [
+              56.9824986,
+              56.7785017,
+              56.8060018,
+              63.2689968,
+              61.2910017,
+              56.8175018,
+              63.109003
+            ]
+          },
+          {
+            "name": "original_pdl",
+            "median_us": 114.349,
+            "min_us": 114.154004,
+            "max_us": 117.408499,
+            "raw_us": [
+              114.410996,
+              114.154004,
+              114.349,
+              114.196002,
+              114.784501,
+              114.178501,
+              117.408499
+            ]
+          },
+          {
+            "name": "packed_pdl",
+            "median_us": 110.884003,
+            "min_us": 110.799499,
+            "max_us": 114.653997,
+            "raw_us": [
+              110.948503,
+              110.799499,
+              110.884003,
+              110.880502,
+              114.114501,
+              114.653997,
+              110.851496
+            ]
+          }
+        ],
+        "packed_vs_original_percent": -3.0301944048483076,
+        "packed_vs_normal_percent": 94.59308686755273
+      },
+      {
+        "rows": 16,
+        "arms": [
+          {
+            "name": "normal",
+            "median_us": 71.7940032,
+            "min_us": 71.6615021,
+            "max_us": 74.8390034,
+            "raw_us": [
+              74.8390034,
+              71.7689991,
+              71.8960017,
+              71.7940032,
+              71.6615021,
+              71.6945007,
+              71.886003
+            ]
+          },
+          {
+            "name": "original_pdl",
+            "median_us": 221.862003,
+            "min_us": 218.243495,
+            "max_us": 224.546999,
+            "raw_us": [
+              221.862003,
+              218.254,
+              224.509001,
+              218.243495,
+              224.546999,
+              222.921506,
+              218.456507
+            ]
+          },
+          {
+            "name": "packed_pdl",
+            "median_us": 217.161,
+            "min_us": 214.0425,
+            "max_us": 227.521494,
+            "raw_us": [
+              217.100501,
+              227.521494,
+              217.979506,
+              217.161,
+              222.060993,
+              215.951994,
+              214.0425
+            ]
+          }
+        ],
+        "packed_vs_original_percent": -2.11888603565884,
+        "packed_vs_normal_percent": 202.47790946417092
+      }
+    ],
+    "raw_samples": 84,
+    "all_output_finite": true,
+    "original_packed_output_bit_equality": "Required by reviewed harness; process completed rc0",
+    "FP64_samples": 24,
+    "expanded_weights": false,
+    "weight_copies": 4,
+    "rotating_bytes": 49020928,
+    "actual_L2_bytes": 25165824,
+    "limitation": "Operator informational comparison against normal v0.9 planner. Does not establish model speed, final maintenance versus v0.6, or adoption."
+  },
+  "jobs": {
+    "initial_compile_unused_member": 441,
+    "initial_controls_prerequisite_failed": 442,
+    "initial_static_prerequisite_failed": 443,
+    "corrected_archive_alias_controls_build": 444,
+    "static_alias_proof": 445,
+    "micro_exactbyte_build": 446,
+    "proof_focused_exactbyte_memcheck": 447,
+    "three_arm_micro": 448
+  },
+  "initial_failure_note": "441 failed before object on unused helper kId warning promoted to error; unused kId/Mma removed without arithmetic change.442/443 did not execute checks because prerequisite missing.",
+  "raw_root": "spark:/home/pmeenan/scratch/m35-d3a/q8-pdl-wide",
+  "provenance_sha256": {
+    "archive-build-receipt.json": "d8690ea7ab6cb9d0947c954e3d5006c22fb18d4f7f3f6e49f56cacb8a230e59f",
+    "controls-build-receipt.json": "f0e58a36aa238a15aa63ac42dd106bc378fcda2812749f7eed50b4e82afbdb6c",
+    "extras-build-receipt.json": "7896a86158b789d8644817d21922358a9b8c27cdaa57827e3d44dec94ef1b59c",
+    "static-proof-receipt.json": "053fb9c9bc31e80e9254518d794a34a5ea9254d9f1270a6e6dfc4e3d0a0bcb8c",
+    "alias-proof-receipt.json": "e1f351a54ac2b496a4f63de049f18d5c25486d6fbe84836c81274cd461e55304",
+    "controls-result.json": "1b6fffbccdd92f947e8a52c100f5987a1bc9e6bf3cd1941afaba6652ff2763c2",
+    "all-checks-result.json": "6340c4dc9dae0bc19649e180b290ee47a819e51a3250154e291f245a23ed8d9b",
+    "proof.log": "aa9b2aac2e0739d5e610eae28ea93eef4eb1ff1126abdd67e75ba64c9b2837a8",
+    "focused.log": "dcc8258af0226c2c1044e1a69ca413f48cb7848b9ad56f78408dfb3f045a2ab3",
+    "exact-bytes.log": "fa69d5be9c867738bd3247ceed549f0de6644544ae8dcb3f103b295c7da38c04",
+    "exact-bytes-memcheck.log": "e88f7f1692aba6a26de545873ed1e4504703044862135f7dee68e79d47de3083",
+    "pdl-audit.txt": "67776053cd4b0c8eb25a849c44bb8a356041cf42f23f2150d4d798f0382baa14",
+    "resources.txt": "d25704fd8501505cc37c652a53ab275098075c25de9cf92b2841c00924fe38dc",
+    "micro.log": "9eadffef6fa7a4ef4030242f144dea48d79c2096ad0741be4f771586f6d1981e",
+    "micro-summary.json": "a127d6b313811c4a3159c05fac876bef2145c4706753a69e73b4d60d4d8bed67",
+    "micro-run-receipt.json": "5b27d8c352a06a5b3ca06267f7e2e080ec7c69ddf1561e820a70f78abda8294c"
+  }
+}

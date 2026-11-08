@@ -28,6 +28,23 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-070: GGML's MMVQ one-column schedule depends on VDR, so a GGML refresh can break incidental row equality  (2026-11-07, status: worked-around, slice D3a)
+
+- **Where:** GB10 (`sm_121`), GGML v0.9.0 `mmvq.cu`. 2744e48d1 raised
+  `VDR_Q6_K_Q8_1_MMVQ` (and Q2_K, Q3_K) from 1 to 2; `should_halve_iters`
+  counts K-loop trips in units of `vdr * warp_size / qi`, so for a Q6_K
+  product of K 2,560 the one-column launch went from four warps to eight
+  while two to four columns stay at four. Rows of a one-column and a
+  multi-column product of the same weights then add in different orders.
+- **Cost:** Qwen3.8 GGUF accept tests that required layer 0's state from a
+  three-row verify to equal three decode steps bit for bit failed with no
+  kernel diff of ours. In the same refresh Llama 3.2 1B Q4_K_M's joined
+  decode stopped equalling its solo run (not traced to a kernel), and the
+  Qwen3.8 quant-head fixture moved for another reason (8fc037672's Q8_1 sums).
+- **Rule:** only `llmp.mmvq.rows` (D-092) is row-invariant by design; never
+  assert equality across column counts of upstream MMVQ. Gate such paths on
+  quality (rule 11), as D3a did.
+
 ## RE-069: GGML's vector flash attention read its queries before their producer finished, under PDL  (2026-11-07, status: worked-around, slice X3)
 Environment: `spark`, GB10 (sm_121a), the pinned GGML (v0.6.0 with patches 0001-0016) built by
 the SDK's NVCC 13.4, programmatic dependent launch (PDL) on, as GGML builds it. GGML's kernels
@@ -415,6 +432,16 @@ Appended patch 0007 guards those existing final divisions without sanitizing
 nonfinite numerators or altering positive-denominator arithmetic. The original
 failed receipt remains evidence; the corrected optimized path needs a fresh
 actual run. See the [upstream handoff](upstream/ggml.md#empty-cuda-softmax-rows-re-055).
+
+**D3a continuation (2026-11-07).** The experimental F16-query MMA copy had
+not mirrored patch 0007's direct writeback guard. Existing empty sparse rows
+with sinks kept a positive denominator; stream-K fixups could mask the omission
+with their own final guard. A no-sinks, all-masked D512 control with 72 output
+tiles over 48 blocks exposed it: F32 queries returned all 2,129,920 zeros,
+F16 queries only 786,432. The local copy now uses the same positive-denominator
+conditional, and both return all zeros. The test scales tile count above the
+device's SM count to exercise inline normalization on other GPUs too.
+[Before/after receipt](experiments/m35-d3a-ggml-v090/attention-noindex-q16-guard.json).
 
 ## RE-054: NAS SMB file locks do not reliably exclude a second archive host  (2026-10-10, status: worked-around)
 

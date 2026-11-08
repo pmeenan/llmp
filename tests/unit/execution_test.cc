@@ -325,6 +325,22 @@ std::vector<std::string> Names(const Registry& registry, const std::vector<std::
   return names;
 }
 
+TEST(CapabilityTest, PreparedI16RequiresTheExactArithmeticCallback) {
+  const auto key = ir::Fused(ir::FusedKind::kPreparedI16Product);
+  auto missing = Capable("fake.i16.missing", {.op = key});
+  auto wrong = Capable("fake.i16.wrong", {.op = key});
+  wrong.capability->product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBf16F32; };
+  auto right = Capable("fake.i16.right", {.op = key});
+  right.capability->product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBlock32I16F32; };
+  const auto registry = Registry::Create({missing, wrong, right}).value();
+  const ir::ProductParams params{.arithmetic = ir::ProductArithmetic::kBlock32I16F32};
+  const ex::CapabilityQuery query{.op = key, .params = std::as_bytes(std::span(&params, 1))};
+  EXPECT_EQ(Names(registry, ex::Candidates(registry, query)),
+            std::vector<std::string>{"fake.i16.right"});
+}
+
 TEST(CapabilityTest, AStateSpanRequirementIsExplicitInSelectionAndIdentity) {
   const auto key = ir::Fused(ir::FusedKind::kStateBankAttention);
   auto implementation = Capable("fake.bank", {.op = key});

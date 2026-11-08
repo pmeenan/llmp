@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "date": "2026-11-07",
+  "parent_protocol_sha256": "55f80a517f32b9008d47c8d4b06edcf9b5d117273ac56cc693ad8ad2cdcb5580",
+  "clarification": "Candidate must lower both C1 and C4 prefill versus fixed v090 baseline. Report residual versus old main. Use speed_gate confidence and CONTINUE rules; do not describe penalty as eliminated while residual remains measurably positive. Passing the >=2% kernel screen alone does not establish model prefill recovery.",
+  "library_control": "All arms use identical LD_LIBRARY_PATH to pinned build/spark-native/lib/llmp and cublas, with resolved dependencies hashed. Saved executables have only vendor/platform dynamic dependencies, and GGML/native kernel code is static."
+}

@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "date": "2026-11-07",
+  "supersedes": "v1 optimization scope only; original comparison/quality/protocol addendum remain",
+  "patch_sha256": "b2279adb64ec970a6a856a32f5cc118bbde4105017d6f101e43788d687615062",
+  "tree_sha256": "915ef544102996472455fb0d05d760c93b9067cd089f545cf92209b1e1f62988",
+  "change": "Readout stays inside np-warp producer groups; named CTA barrier ID1+group, count np*32, for groups1..15; np1 syncwarp. Final full block barrier ID0 protects aliased storage. Other platforms retain original mapping/barriers.",
+  "active_screen_geometry": {
+    "D512_rows33_and1025": {
+      "ncols1": 8,
+      "ncols2": 8,
+      "ncols": 64,
+      "nwarps": 8,
+      "cols_per_warp": 16,
+      "np": 2,
+      "combine_iterations": 2
+    }
+  },
+  "checks_before_measurement": [
+    "Same expanded FP64/guards/repeated ragged/sparse/fixup and Q16 cases",
+    "Same PDL slow Q/K and active positive control",
+    "racecheck0hazards and synccheck0errors positive completion",
+    "Source and SASS audit for named barrier ID collisions in complete FA call closure"
+  ],
+  "measurements": "Same2block ABBA shapes, median+range/resources; same model C1/C4 plans and addendum criteria. No v2 timing before correctness checks pass."
+}

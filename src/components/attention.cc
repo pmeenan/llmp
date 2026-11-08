@@ -1709,6 +1709,7 @@ const ComponentDef& AttentionDense() {
                                                      std::string_view{"output"}};
   static constexpr std::array kStatelessNumerical{
       NumericalCondition{.parameter = "stateless", .flag = true}};
+  static constexpr std::array<std::string_view, 4> kI16ProductRoles{"q", "k", "v", "output"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -1731,6 +1732,11 @@ const ComponentDef& AttentionDense() {
                     .anchors = numerics::kAttentionAnchors,
                     .encodings = numerics::kFloatEncodings,
                     .when = kStatelessNumerical},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "attention.dense",
@@ -1761,6 +1767,7 @@ const ComponentDef& AttentionBorrowed() {
   static constexpr std::array kNumericalProductRoles{std::string_view{"q"}, std::string_view{"k"},
                                                      std::string_view{"v"},
                                                      std::string_view{"output"}};
+  static constexpr std::array<std::string_view, 4> kI16ProductRoles{"q", "k", "v", "output"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -1772,6 +1779,11 @@ const ComponentDef& AttentionBorrowed() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
                     .encodings = numerics::kPreparedWeightEncodings},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "attention.borrowed",

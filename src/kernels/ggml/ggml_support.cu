@@ -144,7 +144,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
   }
 }
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int, int) {
+std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(
+    ggml_backend_cuda_context&, int, int) {
   llmp::base::Fatal("a GGML launcher asked for a pool the launch context did not lend");
 }
 

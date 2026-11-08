@@ -1,0 +1,301 @@
+{
+  "format": "llmp-q8-i16-dp4a8-screen/1",
+  "status": "REJECTED_FIXED_R1_GUARDS; NO_EXTENSION_FULL_OR_MODEL",
+  "source_sha256": "5eb6b1b99bb4bea294a065937f71b162257eb3773901066adcff43ae3384f022",
+  "baseline": {
+    "source_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "633_comparator_object_sha256": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3"
+  },
+  "jobs": {
+    "708": "buildPASS",
+    "709": "staticPASS",
+    "710": "full633comparatorproofPASS",
+    "711": "sanitizerentrybuildPASS",
+    "712": "memcheckPASS0errors",
+    "713": "racecheckPASS0hazards/errors/warnings",
+    "714": "synccheckPASS0errors",
+    "715": "microhostbuildPASS",
+    "716": "allfunctionalPASS/fixedtwoR1performanceFAIL"
+  },
+  "static": {
+    "object_sha256": "b99c07e56ec465044376dcb0aea17cd72565ba5369e2afd50ffdeefc0868dc83",
+    "Prepare_and_Full_exact642": true,
+    "Single": {
+      "registers": 30,
+      "instructions": 192,
+      "shared": 1072,
+      "stack": 0,
+      "local": 0,
+      "calls": 0,
+      "wait": 28,
+      "payload_LDG_minmax": [
+        67,
+        109
+      ],
+      "signal": 130,
+      "barrier": 140,
+      "integer_DP4A_count": 2,
+      "width8_SHFL": [
+        83,
+        85,
+        87
+      ]
+    },
+    "PDL_audit_rc": 0
+  },
+  "proof": {
+    "rc": 0,
+    "seconds": 18.05238659796305,
+    "ELF_sha256": "54f2b34a3475646087d6e71a2915c471401364195d438f327c789cb41d325e14",
+    "log_sha256": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+    "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp",
+    "counts": {
+      "FP64_records": 65264,
+      "prior633_full_bits": 6744,
+      "row_invariance": 696,
+      "canonical_preparation": 696,
+      "positive_early_read": 2560,
+      "dependency_cases": 2560,
+      "replays_per_case": 3,
+      "edges": 24,
+      "basis": 32
+    }
+  },
+  "sanitizers": {
+    "memcheck": {
+      "rc": 0,
+      "seconds": 0.9406566770048812,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-single-dp4a8/sanitizer"
+      ],
+      "ELF_sha256": "f65601e01890ad7244d3264bba915d8146c8a84e4c72f4f1621b7cae30ccc86a",
+      "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "racecheck": {
+      "rc": 0,
+      "seconds": 19.441599584999494,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "racecheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-single-dp4a8/sanitizer"
+      ],
+      "ELF_sha256": "f65601e01890ad7244d3264bba915d8146c8a84e4c72f4f1621b7cae30ccc86a",
+      "log_sha256": "58c376eb017fe636ae8bf81bc1bd1d704bb861bceabcd195f6c2bfee2e9a7a7a",
+      "error_summary_zero": false,
+      "race_summary_zero": true,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    },
+    "synccheck": {
+      "rc": 0,
+      "seconds": 0.7948151789605618,
+      "command": [
+        "/usr/local/cuda/bin/compute-sanitizer",
+        "--tool",
+        "synccheck",
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+        "/home/pmeenan/scratch/m35-d3a/i16-mma-single-dp4a8/sanitizer"
+      ],
+      "ELF_sha256": "f65601e01890ad7244d3264bba915d8146c8a84e4c72f4f1621b7cae30ccc86a",
+      "log_sha256": "caf3cb30df885f96534bb44f08efa61405cf2f9fbf6eb046dcdbdca95896e357",
+      "error_summary_zero": true,
+      "race_summary_zero": false,
+      "instrumentation_warnings": [],
+      "production_inputs_unchanged": true
+    }
+  },
+  "screen": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; OPERATOR_ONLY",
+    "counts": {
+      "fixture": 2,
+      "numeric_sample": 256,
+      "numerical_control": 8,
+      "correctness": 4,
+      "timing": 56,
+      "post_timing_guards": 4,
+      "median": 8
+    },
+    "result": {
+      "rc": 0,
+      "seconds": 12.762850548955612,
+      "ELF_sha256": "dc144b086731d553351fdde559103f885adf2abd6f04d20811849f58886066b1",
+      "log_sha256": "ffda8d727b104f400184c9a9f171636486d63677a3e704bb4be8fd949162b4d4",
+      "prereg_sha256": "a1f970d5abe1803f0baff3020a51e2a679a2a9b7990e88a980eb9447464f21a0",
+      "production_inputs_unchanged": true
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              50.0189997,
+              56.6379987
+            ],
+            "ranges_us": [
+              [
+                49.8740003,
+                55.9665002
+              ],
+              [
+                56.2639982,
+                62.2325018
+              ]
+            ],
+            "gain_percent": -13.232969550968443,
+            "time_regression_percent": 13.232969550968443
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3229.25949,
+              3439.75496
+            ],
+            "ranges_us": [
+              [
+                3209.28955,
+                3246.94061
+              ],
+              [
+                3417.92488,
+                3450.80495
+              ]
+            ],
+            "gain_percent": -6.518382020764779,
+            "time_regression_percent": 6.518382020764779
+          }
+        ],
+        "worst_time_regression_percent": 13.232969550968443,
+        "both_R1_guard_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              50.3400005,
+              57.0919998
+            ],
+            "ranges_us": [
+              [
+                50.2255,
+                53.3140004
+              ],
+              [
+                56.8940006,
+                63.603498
+              ]
+            ],
+            "gain_percent": -13.41279148378236,
+            "time_regression_percent": 13.41279148378236
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3227.01597,
+              3431.18596
+            ],
+            "ranges_us": [
+              [
+                3208.32396,
+                3246.65499
+              ],
+              [
+                3423.002,
+                3452.10242
+              ]
+            ],
+            "gain_percent": -6.32689741538528,
+            "time_regression_percent": 6.32689741538528
+          }
+        ],
+        "worst_time_regression_percent": 13.41279148378236,
+        "both_R1_guard_pass": false
+      }
+    },
+    "max_error_fraction": 0.008858315638266246,
+    "decision": "R1_SCREEN_FAIL_STOP_NO_EXTENSION_FULL_OR_MODEL"
+  },
+  "protocol": {
+    "host": "spark NVIDIA GB10",
+    "actual_L2_bytes": 25165824,
+    "fixtures": [
+      {
+        "kind": "fixture",
+        "k": 4096,
+        "n": 2816,
+        "rows": 1,
+        "weight_count": 0,
+        "copies": 4,
+        "rotating_bytes": 49020928,
+        "l2_bytes": 25165824,
+        "weights_seed": 20261108,
+        "x_seed": 20261109
+      },
+      {
+        "kind": "fixture",
+        "k": 2816,
+        "n": 262144,
+        "rows": 1,
+        "weight_count": 0,
+        "copies": 4,
+        "rotating_bytes": 3137339392,
+        "l2_bytes": 25165824,
+        "weights_seed": 20261108,
+        "x_seed": 20261109
+      }
+    ],
+    "batches": 7,
+    "order": "alternatingAB/BA",
+    "launches_per_graph": 64,
+    "warmups_per_arm": 2,
+    "primary": "Dotonly sharedcompletedcanonicalprepared",
+    "secondary": "paidPrepare+Dot eachiteration reportedseparately",
+    "criterion": "BOTHprimarymedianregressions<=2%, failureSTOP",
+    "prospective_full6": "onlyrootreview; unchanged>=10%weightedR8/allcases<=2%; notbuilt/run"
+  },
+  "provenance": {
+    "reviewed_prereg_sha256": "671e80041f21670c0d49d7865d7f3b48f678334143db4fe53a99bdbd3727270d",
+    "authorized_prereg_sha256": "a1f970d5abe1803f0baff3020a51e2a679a2a9b7990e88a980eb9447464f21a0",
+    "host_source_sha256": "1ec14eaafef93dadd65e098f27db5e4e109b56b8e7b46eceec41ef4129e31f7c",
+    "protocol_sha256": "56a1d6adff9796f5358c979e8d06b8fc233cc12b06defc87c4910902b1af8333",
+    "build_receipt_sha256": "941a001b849d5d1ded55ea27d25aebe87cab0b4adcceb5298490733eea13d945",
+    "static_receipt_sha256": "a7aeaea154662b8de9bdc8b67933797e40e39c479a33c2f71025461bfa7b0659",
+    "raw_log_sha256": "ffda8d727b104f400184c9a9f171636486d63677a3e704bb4be8fd949162b4d4"
+  },
+  "limits": [
+    "New633full32floatingreduction; exactcomparison to633 is notproductioneightvaluequalitytransfer.",
+    "Scratchonly; frozenR1FAIL nofullsix/model/adoption.",
+    "No singularperformancecause inferredfromresourcecounts.",
+    "Rawrecords remainexternal local i16-mma-single-dp4a8-review and spark ~/scratch/m35-d3a/i16-mma-single-dp4a8."
+  ],
+  "root_review": "Independently verified716 all56raw/order/8medians/256FP64 andguards; primary+13.23296955/+6.51838202%,secondary+13.41279148/+6.32689742%; frozenboth2%guardsFAIL."
+}

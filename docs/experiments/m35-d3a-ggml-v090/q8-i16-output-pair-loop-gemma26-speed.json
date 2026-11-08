@@ -1,0 +1,312 @@
+{
+  "status": "INCOMPLETE oneABBA ordinary-production diagnostic; no pass/qualification/adoption",
+  "job": 770,
+  "job_name": "d3a-pair-loop-gemma26-speed",
+  "snapshot_job": 769,
+  "order": "One excluded OLD prime then OLD NEW NEW OLD;5stepsrc0,4valid measured samples,no exclusions",
+  "candidate": "Original-arithmetic DP4A output-pair loop scheduling; existing numerical grants retained",
+  "identity": {
+    "old_runtime_sha256": "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae",
+    "new_runtime_sha256": "272e0896564f4e5bee3d3c44986e96250d5dbd7d3e72581699ffbd798261a89c",
+    "source_manifest_sha256": "7cf35d0ef0d1512a19940940ad840458d89690fd408923821ce7a8b59716a8f2",
+    "source_review": {
+      "runtime_sha256": "272e0896564f4e5bee3d3c44986e96250d5dbd7d3e72581699ffbd798261a89c",
+      "source_manifest_sha256": "7cf35d0ef0d1512a19940940ad840458d89690fd408923821ce7a8b59716a8f2",
+      "runtime_path": "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/runtime/llmp-runtime",
+      "object_sha256": "2bc06337af2ff3850de6385b2d6f231823a1c2813fb9dd3d34e76e30a028cdf6",
+      "build_receipt_sha256": "2e4246593d732cfcf19f26101e775c24f28d23698b0d6dbe65d14b0b37b421e6",
+      "static_receipt_sha256": "1020a2879f8bb0ae17c7bc5af9fa907e531fb3c50817303af7879f6d2bf3029c",
+      "compiled_source_manifest_sha256": "7cf35d0ef0d1512a19940940ad840458d89690fd408923821ce7a8b59716a8f2",
+      "diagnostic_authorization_sha256": "4d088500144fac453d87a1ad94dacca6789f0bef69406cd3ad61c90f845d0b57",
+      "limitation": "766 full6FAIL retained; explicit root diagnostic-only authority despite failure; no adoption"
+    },
+    "snapshot_receipt_sha256": "88d3e20bd0536b75f8138d00afd128b85d5c45134a57e9be421419fa9c0d5002",
+    "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+    "ids_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+    "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+    "config_sha256": "8d5025cfadac1ef34c5a85c1ca5fa6ef5506cdac769d9c668a3b8762dac38f6f",
+    "prereg_sha256": "687d6418220cad7aa8e2204e332cb864110546a697eab628ee303edaca91b830"
+  },
+  "protocol": {
+    "family_spec": {
+      "name": "gemma26",
+      "kind": "llm",
+      "model": "gemma26",
+      "store": "artifacts",
+      "models_toml": "[models.gemma26]\nartifact = \"a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1\"\ncontext = 8192\nprefill_chunk = 1024\nmax_slots = 4\n",
+      "prompt_chars": 26000,
+      "max_tokens": 128,
+      "cells": [
+        1,
+        4
+      ],
+      "repeats": 2,
+      "min_blocks": 9,
+      "max_blocks": 12,
+      "score_chars": 4000,
+      "template_prefix_tokens": 1,
+      "sample_seed": null
+    },
+    "runtime_env": {},
+    "budget": "Ordinary automatic startup/admission; no diagnostic/policy/cap/debug/record overrides",
+    "formal_min_blocks": 9,
+    "formal_max_blocks": 12,
+    "extension": "None; stop after one block",
+    "operator_limitation": {
+      "job": 766,
+      "outcome": "FULL6 FAIL retained without reclassification",
+      "failed_case": "R1 K4096 primary regression+3.518% exceeds unchanged2% guard",
+      "weighted_R8_gain_percent_root_reported": 26.522,
+      "authority": "Root explicitly authorizes one diagnostic end-to-end block despite failed operator guard; R1 dispatch returns original9b2 RunPrepared and no arithmetic change. This does not turn failed screen into PASS or qualify production."
+    }
+  },
+  "metrics": {
+    "C1.decode_tok_s": {
+      "old_mean": 50.11873808558839,
+      "new_mean": 48.79990983867078,
+      "log_mean": 0.026666486560361927,
+      "time_change_percent": 2.7025218925148975,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C1.prefill_s": {
+      "old_mean": 2.10842025000602,
+      "new_mean": 2.1031007500132546,
+      "log_mean": -0.0025261670648754103,
+      "time_change_percent": -0.25229789899572364,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C1.wall_tok_s": {
+      "old_mean": 27.555097674343784,
+      "new_mean": 27.193311366064094,
+      "log_mean": 0.013216514631036584,
+      "time_change_percent": 1.3304238803780954,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C4.decode_tok_s": {
+      "old_mean": 76.14479849094886,
+      "new_mean": 75.44570385995117,
+      "log_mean": 0.009223527547555123,
+      "time_change_percent": 0.9266195359452389,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C4.prefill_s": {
+      "old_mean": 7.302573019464035,
+      "new_mean": 7.292272091523046,
+      "log_mean": -0.0014115846482918393,
+      "time_change_percent": -0.14105888312972992,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "C4.wall_tok_s": {
+      "old_mean": 36.043917946645024,
+      "new_mean": 36.00986633596002,
+      "log_mean": 0.0009451720977333663,
+      "time_change_percent": 0.09456189136420878,
+      "peak_delta_GiB": null,
+      "verdict": "INCOMPLETE"
+    },
+    "peak_gib": {
+      "old_mean": 40.18021583557129,
+      "new_mean": 40.43837356567383,
+      "log_mean": null,
+      "time_change_percent": null,
+      "peak_delta_GiB": 0.25815773010253906,
+      "verdict": "INFORMATIONAL"
+    }
+  },
+  "metric_definition": "Exact frozen d673 verdict calculation from full per-pass observations; log_mean is natural-log time ratio, percent=100*expm1(log_mean), positive means slower; throughput converted to time. Peak is absoluteGiB. No CI/pass from one block.",
+  "validity": {
+    "all_five_posthashes_valid": true,
+    "all_configs_env_runtime_valid": true,
+    "all_request_projections_equal_prior": {
+      "756": {
+        "0": true,
+        "1": true,
+        "2": true,
+        "3": true
+      },
+      "604": {
+        "0": true,
+        "1": true,
+        "2": true,
+        "3": true
+      }
+    },
+    "request_comparison": "All60 measured-run request projections (15per sample, including warmup), reply SHA/usage/chunks/finish/error/promptindex equal corresponding756 and604 arms/positions.",
+    "counter_comparison": "All44 generation/prefill countervalues (11fields x4 samples) equal corresponding756 and604; these are observed counters, not inferred arithmetic equivalence.",
+    "counter_fields": [
+      "speculative_units",
+      "drafted",
+      "accepted",
+      "greedy_tokens",
+      "joined_units",
+      "discarded",
+      "prefill_steps",
+      "prefill_chunks",
+      "prefill_rows",
+      "joined_prefill_steps",
+      "joined_prefill_rows"
+    ],
+    "arm_generation": {
+      "old": {
+        "speculative_units": 162,
+        "drafted": 350,
+        "accepted": 41,
+        "greedy_tokens": 1717,
+        "joined_units": 1483,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      },
+      "new": {
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "discarded": 0,
+        "prefill_steps": 56,
+        "prefill_chunks": 124,
+        "prefill_rows": 102433,
+        "joined_prefill_steps": 26,
+        "joined_prefill_rows": 81568
+      }
+    },
+    "no_new_reply_difference": "Old/new differences already present in604/756: measuredpass1 C4request2/prompt8 and measuredpass2 C1request0/prompt10. No new pair_loop reply difference observed."
+  },
+  "C1_prompt_interval_split": {
+    "index_convention": "Endpoint is zero-based destination index i of chunk_times: interval_ms=1000*(chunk_times[i]-chunk_times[i-1]); add1 for human token ordinal. Given606 endpoints correspond prompt5. >30ms is descriptive threshold reused604, not evidence of cause.",
+    "actual770_summary": [
+      {
+        "job": "770",
+        "prompt": 5,
+        "arm": "old",
+        "samples": 2,
+        "request_decode_span_ms": 2598.3085,
+        "median_ms": 19.01799999999976,
+        "over30_count": 8,
+        "over30_sum_ms": 319.2480000000004,
+        "over30_excess_ms": 79.24800000000042,
+        "steady_le30_sum_ms": 2279.0604999999996,
+        "steady_le30_mean_ms": 19.15176890756302,
+        "fixed8_sum_ms": 319.2480000000004,
+        "other119_mean_ms": 19.15176890756302
+      },
+      {
+        "job": "770",
+        "prompt": 5,
+        "arm": "new",
+        "samples": 2,
+        "request_decode_span_ms": 2618.3624999999997,
+        "median_ms": 18.986500000000017,
+        "over30_count": 8,
+        "over30_sum_ms": 348.92050000000086,
+        "over30_excess_ms": 108.92050000000086,
+        "steady_le30_sum_ms": 2269.441999999999,
+        "steady_le30_mean_ms": 19.07094117647058,
+        "fixed8_sum_ms": 348.92050000000086,
+        "other119_mean_ms": 19.07094117647058
+      },
+      {
+        "job": "770",
+        "prompt": 10,
+        "arm": "old",
+        "samples": 2,
+        "request_decode_span_ms": 2472.782,
+        "median_ms": 19.028499999999894,
+        "over30_count": 6,
+        "over30_sum_ms": 250.7674999999996,
+        "over30_excess_ms": 70.7674999999996,
+        "steady_le30_sum_ms": 2222.0145000000007,
+        "steady_le30_mean_ms": 18.36375619834711
+      },
+      {
+        "job": "770",
+        "prompt": 10,
+        "arm": "new",
+        "samples": 2,
+        "request_decode_span_ms": 2586.818,
+        "median_ms": 19.041500000000156,
+        "over30_count": 8,
+        "over30_sum_ms": 358.0485,
+        "over30_excess_ms": 118.04849999999999,
+        "steady_le30_sum_ms": 2228.7695000000003,
+        "steady_le30_mean_ms": 18.729155462184877
+      }
+    ],
+    "prompt5_fixed606_zero_based_destination_indices": [
+      38,
+      39,
+      40,
+      44,
+      83,
+      91,
+      97,
+      106
+    ],
+    "prompt5_old_new_span_difference_ms": 20.054,
+    "prompt5_fixed8_old_new_sum_difference_ms": 29.6725,
+    "prompt5_other119_old_new_mean_difference_ms": -0.08082773109244,
+    "prompt10_old_new_span_difference_ms": 114.036,
+    "prompt10_old_long_interval_indices": [
+      34,
+      51,
+      53,
+      68,
+      77,
+      89
+    ],
+    "prompt10_new_long_interval_indices": [
+      36,
+      56,
+      57,
+      72,
+      74,
+      77,
+      83,
+      95
+    ],
+    "prompt10_long_sum_difference_ms": 107.281,
+    "prompt10_other_sum_difference_ms": 6.755,
+    "same_arm_NEW770_span_change_ms": {
+      "versus756": {
+        "prompt5": -25.0745,
+        "prompt10": 2.126
+      },
+      "versus604": {
+        "prompt5": -34.461,
+        "prompt10": -14.921
+      }
+    },
+    "limitations": [
+      "Six longOLD/eight longNEW are descriptive >30ms chunk intervals, NOT asserted verification counts; actual profiling would be needed to classify them.",
+      "Prompt10 OLD/NEW reply differs, and aggregate speculative/drafted/accepted/greedy/joined work differs, so observed old/new timing split is not a same-work causal comparison.",
+      "Given606 fixed8 endpoint set applies only prompt5; no fixed endpoint attribution invented for prompt10.",
+      "Observed interval differences do not isolate kernel, planning, scheduling or verification cost."
+    ]
+  },
+  "scope_limits": {
+    "standalone_proof_run": false,
+    "standalone_sanitizer_run": false,
+    "independent_model_quality_transfer": false,
+    "formal_speed_pass": false,
+    "production_adoption": false,
+    "additional_profile_or_model_run": false
+  },
+  "receipts": {
+    "result-strict.json": "1c00ecb4a049007fcb3e1b0a27f2be44b33d7f9ca45ab4026fe30470c9abdb4c",
+    "verdict-raw.json": "e19fc8a32eb7d3f612e581acf57520b6e1449a6e0ab5e818b6e05cf372298474",
+    "job770.log": "0e2b753f7bd772ba5bc77220855e1055d0ebc5906ea06527e60c478c9aacb484",
+    "c1-per-pass-intervals.json": "192e82f90a0e6908825ae6546187340f6c9abfafba40ae990b11bf0fbfd5c31c",
+    "summarize.py": "3ad8d15399a2a8809fc7c520603fcbf4bd865c98fe49fa11cd8a04406c42c734",
+    "intervals.py": "b5ac33aad8998b6a06d1f77e795f05d8905165f822987a7624a1363175638cbd"
+  },
+  "raw_external": "Local /tmp/llmp-d3a-fa/i16-pair-loop-gemma26-speed/actual/gemma26/{runs,primes,work}; Spark ~/scratch/m35-d3a/i16-pair-loop-gemma26-speed; raw timing arrays/logs retained externally."
+}

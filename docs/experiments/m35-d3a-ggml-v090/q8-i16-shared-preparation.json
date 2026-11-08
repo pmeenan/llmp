@@ -1,0 +1,536 @@
+{
+  "status": "UNQUALIFIED candidate; canonical Gemma26 quality passes, one-block speed INCOMPLETE; shared preparation did not reduce remaining measured decode gap",
+  "base_source_manifest_sha256": "54423960305eb741d5b47c771b25caee9829d8c6a0552ab9a713712811799491",
+  "shared_source_manifest_sha256": "da033b0a418f16418295e35f58bcdb92d140d7a4d04d26ca873a2ce358c03177",
+  "patch_sha256": "6a4835695a7db1baef6fc68ec7b9c184283b9af3bc2c18273f8f71b5c5ce2e8f",
+  "runtime_before_tied_leaf": {
+    "src/runtime/llmp-runtime": "118a6eca8a1be8eed521a39c1dc71d3def8de45e4855a25a1319e14137616f3d"
+  },
+  "design": "Round2 shares explicit paid 72-byte-per-block U8 preparation among at least two individually sealed and qualified I16 products reading the exact unchanged tensor. Each product retains raw-X fallback input, original position/component/role and independent authority. Zero private scratch, one launch per new op; no persistent cache. Single-reader original two-launch path remains.",
+  "review_fixes": [
+    "Dynamic arity validation for valid opaque fused ops with no reference implementation",
+    "Common registry arithmetic seal and plan-report arithmetic fields include prepared products",
+    "Per-role/source/semantic proofs compose through round0 normalization, round1 seals, round2 sharing; guard output survives",
+    "Intervening writes prevent reuse; selected current bindings, pitches, alignment and aliases checked before launch",
+    "Separate finite and nonfinite fallback rows prevent an all-NaN comparison from masking errors"
+  ],
+  "checks": {
+    "539": {
+      "source_manifest_sha256": "78452f304babd640a9380054a44ae8704eadbca5ef12ea3ba2e78fefa3ca9617",
+      "source_unchanged": true,
+      "results": {
+        "ir_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/ir_test"
+          ],
+          "rc": 0,
+          "seconds": 0.06477946194354445,
+          "ELF_sha256": "74b3ee0bc579b1fa5e706da617f1aa0bdaa5f7f9cce097ccd5367c878eb7cf79",
+          "log_sha256": "df44397195a74558aabca0561fbb36f5e8c89c7388b3eee5b9b91ae3f02b52c8",
+          "summary_lines": [
+            "[  PASSED  ] 64 tests."
+          ]
+        },
+        "execution_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/execution_test"
+          ],
+          "rc": 0,
+          "seconds": 0.0035975450882688165,
+          "ELF_sha256": "dfde73519cd784ecd437a623160644ce2c6575cd119705315cead1773892be9f",
+          "log_sha256": "23ea202886368b02ca14a4c7bc66d956b3e5e9bd3281ab5ce5b07989e60eeb71",
+          "summary_lines": [
+            "[  PASSED  ] 28 tests."
+          ]
+        },
+        "planner_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/planner_test"
+          ],
+          "rc": 0,
+          "seconds": 0.21498845797032118,
+          "ELF_sha256": "fd72331ac5febad3a6f4c56fef13b7127c543880d505344f313499ebb2015477",
+          "log_sha256": "1025f0db6f5bb422594c500e469391093faa6c5e24b88a2eb8ef29f19b842dfd",
+          "summary_lines": [
+            "[  PASSED  ] 130 tests."
+          ]
+        },
+        "component_admission_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/component_admission_test"
+          ],
+          "rc": 0,
+          "seconds": 0.365302398102358,
+          "ELF_sha256": "c30d326fdff1fd9a8f956ad6a7a5f4cec73598d1efeaba7d45825a60595c577f",
+          "log_sha256": "482d9d43b3052d66451393c57cc878a2a2a8fe502df9f76978990827c0ab09f5",
+          "summary_lines": [
+            "[  PASSED  ] 97 tests."
+          ]
+        },
+        "decode_selected_products_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_selected_products_test"
+          ],
+          "rc": 1,
+          "seconds": 0.2664709680248052,
+          "ELF_sha256": "d68e242433f04a74d7aff973aa8224ffaf229886d3b22bbf353f8cd76bc1a98d",
+          "log_sha256": "fd48482ea0276e4d10ee3351f922cbfc60329cc9c452d1b4e1de583a72b445c1",
+          "summary_lines": [
+            "[  FAILED  ] DecodeSelectedProducts.ExplicitI16PreparedActivationBindsCurrentPaidStorage (1 ms)",
+            "[  PASSED  ] 18 tests.",
+            "[  FAILED  ] 1 test, listed below:",
+            "[  FAILED  ] DecodeSelectedProducts.ExplicitI16PreparedActivationBindsCurrentPaidStorage"
+          ]
+        }
+      },
+      "models": "not authorized/not run"
+    },
+    "540": {
+      "source_manifest_sha256": "78452f304babd640a9380054a44ae8704eadbca5ef12ea3ba2e78fefa3ca9617",
+      "source_unchanged": true,
+      "results": {
+        "decode_selected_rows_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_selected_rows_test",
+            "--gtest_filter=DecodeSelectedRows.*"
+          ],
+          "rc": 0,
+          "seconds": 0.11702037102077156,
+          "ELF_sha256": "b1b3652e4cdeb9ce33058e53d5996b8fc87c8ed1bf782f54cc61d345c655d322",
+          "log_sha256": "ac2eb4883370ce9ddc750ef5270c5ad6ce7831fb8b9a1f08ef98304bd1653448",
+          "summary_lines": [
+            "[  PASSED  ] 22 tests."
+          ]
+        },
+        "decode_gpu_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_gpu_test"
+          ],
+          "rc": 0,
+          "seconds": 7.032105878926814,
+          "ELF_sha256": "7cf2a232a1f9cabf00e3681b4d1cb3b978a5206342b3b39bbe3d5f2f283f34b1",
+          "log_sha256": "16f85d71dc1c015cabf9547ccf2fead14dd9b4eafdec01640550049af4a26036",
+          "summary_lines": [
+            "[  PASSED  ] 30 tests."
+          ]
+        }
+      },
+      "models": "not authorized/not run"
+    },
+    "542": {
+      "source_manifest_sha256": "da033b0a418f16418295e35f58bcdb92d140d7a4d04d26ca873a2ce358c03177",
+      "source_unchanged": true,
+      "results": {
+        "decode_selected_products_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_selected_products_test",
+            "--gtest_filter=DecodeSelectedProducts.ExplicitI16PreparedActivationBindsCurrentPaidStorage"
+          ],
+          "rc": 0,
+          "seconds": 0.21491417498327792,
+          "ELF_sha256": "8e39070ba2b5d78a6da71fafa5df0fe0361f5a248ae8ad3efc4a810c0a9b11da",
+          "log_sha256": "5958e54e5fbddaa8b0a869f226386f554c127df0eb57808a9d9dc70c4db85552",
+          "summary_lines": [
+            "[  PASSED  ] 1 test."
+          ]
+        },
+        "decode_selected_rows_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_selected_rows_test",
+            "--gtest_filter=DecodeSelectedRows.SharedI16RealRegistryPreservesEveryProductsQualification"
+          ],
+          "rc": 0,
+          "seconds": 0.06563118705525994,
+          "ELF_sha256": "06cf10604696a52a5bdde7ca37fa2d48a8c1884da0991754987d92e3d945d1b5",
+          "log_sha256": "c6049e13a469b3bd8cc3572582e4b7ecce3315a3bae01a7fc193f2a6969ba145",
+          "summary_lines": [
+            "[  PASSED  ] 1 test."
+          ]
+        },
+        "decode_gpu_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_gpu_test",
+            "--gtest_filter=DecodeGpuTest.I16SeparatePreparationRetainsRawFallbackBlocks"
+          ],
+          "rc": 0,
+          "seconds": 0.46886625594925135,
+          "ELF_sha256": "72c2a83af2fc218c98db7ca896b19b6a0e30d5126a09a8e2f37792ce5162103c",
+          "log_sha256": "0048232a7a70628f847b048da0098635c06898e644af10314254fd1e8302ee92",
+          "summary_lines": [
+            "[  PASSED  ] 1 test."
+          ]
+        }
+      },
+      "models": "not authorized/not run"
+    }
+  },
+  "unique_checks_covered": 390,
+  "GPU_equivalence": {
+    "accepted_object_sha256": "ee24d21a199f3fb551e05f0398925894080b10f8f8ce8fdececb04c5ee48eb10",
+    "integrated_object_sha256": "3cf8d60146132e774db986ad087406f0272e858cf2dc3b558250c9f629d46015",
+    "six_normalized_instruction_bodies_equal": {
+      "dot_cols16": true,
+      "dot_cols8": true,
+      "dot_cols4": true,
+      "dot_cols2": true,
+      "dot_cols1": true,
+      "prepare": true
+    },
+    "counts": {
+      "dot_cols16": 1568,
+      "dot_cols8": 816,
+      "dot_cols4": 440,
+      "dot_cols2": 264,
+      "dot_cols1": 168,
+      "prepare": 344
+    },
+    "integrated_source_sha256": "2df5ae886fdf15e3ad88bee2679be7ccc11d045211ebde6d915e08a403b840d4",
+    "object_unchanged": true,
+    "resources": {
+      "dot_cols16": "REG:63 STACK:0 SHARED:7168 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+      "dot_cols8": "REG:48 STACK:0 SHARED:4096 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+      "dot_cols4": "REG:47 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+      "dot_cols2": "REG:39 STACK:0 SHARED:1792 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+      "dot_cols1": "REG:36 STACK:0 SHARED:1408 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+      "prepare": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0"
+    },
+    "six_resources_equal": {
+      "dot_cols16": true,
+      "dot_cols8": true,
+      "dot_cols4": true,
+      "dot_cols2": true,
+      "dot_cols1": true,
+      "prepare": true
+    },
+    "audit_rc": 0
+  },
+  "raw_log_limit": "539 products and540 rows/GPU per-target logs were overwritten by542 narrow runs. Machine-generated original result receipts retain exact command, return code, ELF/log hashes and counts; original supervisor summaries remain. Root reviewed scripts, retained receipts, four complete539 logs and three final542 logs. No claim that overwritten full logs were inspected.",
+  "tied_leaf_followup": {
+    "change": "Separate semantic WeightRef leaves for tied weights; reuse requires identical resolved reference, complete parts and TensorFormat. Physical artifact resources and addresses remain shared.",
+    "patch_sha256": "6cca17b882dcee6d6940410304dd965c6957223f8a1e161937e23517166861d4",
+    "source_manifest_sha256": "3848bd8215645dfeac698b00b04a59021538707475fa82bd11e06ff553281156",
+    "build543": {
+      "command": [
+        "/home/pmeenan/.local/bin/mise",
+        "run",
+        "build",
+        "--",
+        "spark-native",
+        "--target",
+        "llmp-runtime",
+        "components_test",
+        "component_bindings_test",
+        "components_qwen38_test",
+        "components_qwen2_test"
+      ],
+      "source_manifest_sha256": "3848bd8215645dfeac698b00b04a59021538707475fa82bd11e06ff553281156",
+      "started_utc": "2026-11-08T07:37:57.142286+00:00",
+      "models": "not authorized/not run",
+      "rc": 0,
+      "seconds": 38.75285003799945,
+      "source_unchanged": true,
+      "ELFs": {
+        "src/runtime/llmp-runtime": "58aeb95c7bfaa178a12ee6265a08b42faaf88f94a4a63711ec94ff793cf759be",
+        "tests/unit/components_test": "8339072e7a0ed5c4bbf377fed6f73cae6984783983e1b3cd0c47d7db5d177e89",
+        "tests/unit/component_bindings_test": "05549f3ae5ea4571a33a4ce6812b469ad99899f2656fa94122b2f3b937d99506",
+        "tests/unit/components_qwen38_test": "cd43982f881d6ce68467c35a09c9cad851ee948c35283ec469c1bc1640b7f967",
+        "tests/unit/components_qwen2_test": "dcce310d071c19888fe31b4ed780b4e116d824e9e0d404842a6e2754f1619842"
+      }
+    },
+    "checks544": {
+      "source_manifest_sha256": "3848bd8215645dfeac698b00b04a59021538707475fa82bd11e06ff553281156",
+      "source_unchanged": true,
+      "results": {
+        "components_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/components_test",
+            "--gtest_filter=ComponentsTest.BuildStepMakesTheGemmaStepsFromTheirSpecs:ComponentsTest.AttentionStateOnlyStepsWriteTheSameState:ComponentsTest.BorrowedAttentionReadsItsTargetsCacheFrozen:ComponentsTest.StoresIntoBorrowedOrForeignStateAreRefused:ComponentsTest.KvSharedLayersReadTheirOwnersCachePerSegmentInOneStep"
+          ],
+          "rc": 0,
+          "seconds": 0.06452995201107115,
+          "ELF_sha256": "8339072e7a0ed5c4bbf377fed6f73cae6984783983e1b3cd0c47d7db5d177e89",
+          "log_sha256": "359ad84cac4d39785ba8bd29e4b87cdff0e98e6044df5277428599e1c7e3a917",
+          "summary_lines": [
+            "[  PASSED  ] 5 tests."
+          ]
+        },
+        "component_bindings_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/component_bindings_test"
+          ],
+          "rc": 0,
+          "seconds": 0.11448839399963617,
+          "ELF_sha256": "05549f3ae5ea4571a33a4ce6812b469ad99899f2656fa94122b2f3b937d99506",
+          "log_sha256": "41ee278486f2df3f2ff69f266a90286a015ccad7502cce4c459e1519392e218b",
+          "summary_lines": [
+            "[  PASSED  ] 8 tests."
+          ]
+        },
+        "components_qwen38_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/components_qwen38_test",
+            "--gtest_filter=ComponentsQwen38Test.DrafterBorrowsCompleteMultipartTargetTablesAndHeads:ComponentsQwen38Test.TargetWeightAliasesMustResolveToOneCompleteRole:ComponentsQwen38Test.BorrowedTargetRolesPreserveTheirExternalHolderStage:ComponentsQwen38Test.VerifySavesAreTheRealContractsWritesByteForByte:ComponentsQwen38Test.TheStageLayoutsHoldTodaysQwenState:ComponentsQwen38Test.TheTargetWritesItsDraftersStreamsEveryRow:ComponentsQwen38Test.TheTargetWritesItsMtpDraftersFinalNormEveryRow:ComponentsQwen38Test.ReadsReachAnyEarlierStageAndAreRefusedOtherwise"
+          ],
+          "rc": 0,
+          "seconds": 0.16654172295238823,
+          "ELF_sha256": "cd43982f881d6ce68467c35a09c9cad851ee948c35283ec469c1bc1640b7f967",
+          "log_sha256": "b22ceb27ec47961e01a3cdd09c8c7ace9205ff635821fc6a63b4b81f2ae34c75",
+          "summary_lines": [
+            "[  PASSED  ] 8 tests."
+          ]
+        },
+        "components_qwen2_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/components_qwen2_test"
+          ],
+          "rc": 0,
+          "seconds": 0.1162156380014494,
+          "ELF_sha256": "dcce310d071c19888fe31b4ed780b4e116d824e9e0d404842a6e2754f1619842",
+          "log_sha256": "1451c789b71747334dc3ad6913498acaa8f682dcb5424c0b560764580e976d44",
+          "summary_lines": [
+            "[  PASSED  ] 5 tests."
+          ]
+        }
+      },
+      "models": "not authorized/not run"
+    },
+    "unique_checks": 26,
+    "scope": "Logical graph identity only; foreign-stage ownership is preserved. Gemma26 job550 confirms own head WeightRef and unchanged largest active physical footprint."
+  },
+  "shared_scratch_bind_fix": {
+    "fix_sha256": "58bfefc09f2c2679cb7a0de6623aeb4622076abba495211d31cd44f9040c9103",
+    "source_manifest_sha256": "26ae652a5532d022f1a2b01b5a09fb4a37690bdc85ff65695395ad98189791cf",
+    "build547": {
+      "command": [
+        "/home/pmeenan/.local/bin/mise",
+        "run",
+        "build",
+        "--",
+        "spark-native",
+        "--target",
+        "llmp-runtime",
+        "decode_selected_products_test"
+      ],
+      "source_manifest_sha256": "26ae652a5532d022f1a2b01b5a09fb4a37690bdc85ff65695395ad98189791cf",
+      "started_utc": "2026-11-08T07:42:54.913429+00:00",
+      "models": "not authorized/not run",
+      "rc": 0,
+      "seconds": 17.21025925897993,
+      "source_unchanged": true,
+      "ELFs": {
+        "src/runtime/llmp-runtime": "e3b3214a02698fe5c55a834cda938e99109cc9748d2c948a829a8b146d3c9871",
+        "tests/unit/decode_selected_products_test": "8000e166eb1d366bc87d7a81314c1b2d0451a82a8f2f3d0961ad209bf3d643e6"
+      }
+    },
+    "check548": {
+      "source_manifest_sha256": "26ae652a5532d022f1a2b01b5a09fb4a37690bdc85ff65695395ad98189791cf",
+      "source_unchanged": true,
+      "results": {
+        "decode_selected_products_test": {
+          "command": [
+            "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/tests/unit/decode_selected_products_test",
+            "--gtest_filter=DecodeSelectedProducts.ExplicitI16PreparedActivationBindsCurrentPaidStorage"
+          ],
+          "rc": 0,
+          "seconds": 0.2675489529501647,
+          "ELF_sha256": "8000e166eb1d366bc87d7a81314c1b2d0451a82a8f2f3d0961ad209bf3d643e6",
+          "log_sha256": "68f788b0f78978b96b2d0ea3badad4ce256219fd82f9eb0ddaab8a10f0d8ae24",
+          "summary_lines": [
+            "[  PASSED  ] 1 test."
+          ]
+        }
+      },
+      "models": "not authorized/not run"
+    },
+    "change": "Ignore unused common shared scratch capacity for zero-scratch prepare call; owner/implementation/current-geometry and zero-persistent requirements unchanged. Test passes nonempty unrelated shared pool to both prepare and prepared-product Bind.",
+    "CUDA": "unchanged;538 exact-body/resources and prior focused controls remain valid",
+    "history": "546 failed before inference at incorrect zero-scratch Bind refusal; retained by executor. No numerical change or model rerun in this task."
+  },
+  "current_source_manifest_sha256": "26ae652a5532d022f1a2b01b5a09fb4a37690bdc85ff65695395ad98189791cf",
+  "current_runtime_sha256": "e3b3214a02698fe5c55a834cda938e99109cc9748d2c948a829a8b146d3c9871",
+  "gemma26_quality550": {
+    "result": {
+      "rc": 0,
+      "seconds": 50.313960790634155,
+      "command": [
+        "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/components_gemma4_models_gpu_test-diagnostic",
+        "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel"
+      ],
+      "environment": {
+        "LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES": "auto",
+        "LLMP_DIAGNOSTIC_NODE_CAP_BYTES": "120259084288",
+        "LLMP_DIAGNOSTIC_TARGET_POLICY": "max_decode_rows 16\ncompact_expert_min_rows 1024\ncandidate_numerics block32_i16_product_input\nenable owner_solo_prompts\ndisable owner_padded_reads\n",
+        "LLMP_TEST_DATA": "/home/pmeenan/src/llmp-wt/d3a/tests/unit/data",
+        "LLMP_TEST_SCRATCH": "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/scratch",
+        "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-shared-scratch-model/lib/llmp"
+      },
+      "ELF_sha256": "b6ae44f539cc68e1da88de35813f83b0e970bd54a9e776914424a1412004f8af",
+      "log_sha256": "e97564d44fd685a5de1421044dc9062a179f46760ac8609e11b8bc7dcdfde640",
+      "recording_unset": true,
+      "reference_inputs_unchanged": true,
+      "speed_authorized": false
+    },
+    "plans": [
+      {
+        "header": {
+          "kind": "installed_plan",
+          "id": 1,
+          "stage": 0,
+          "phase": 0,
+          "rows": 2,
+          "segments": 1,
+          "host_bytes": 8367553
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 1,
+          "ggml.scale": 33,
+          "ggml.rms_norm_mul.fused": 121,
+          "llmp.decode.prepare_i16.q8_0.ggml_blocks": 59,
+          "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 143,
+          "ggml.rms_norm_mul_rope.fused": 60,
+          "ggml.rms_norm": 60,
+          "llmp.set_rows.grouped": 30,
+          "ggml.flash_attn_ext.vec_d256": 25,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 61,
+          "ggml.rms_norm_mul_add.fused": 90,
+          "ggml.mul": 60,
+          "ggml.mul_mat.mmvf": 30,
+          "ggml.topk_moe.route.fused": 30,
+          "ggml.mul_mat_id.mmvq": 59,
+          "ggml.geglu": 59,
+          "ggml.repeat": 30,
+          "ggml.get_rows": 32,
+          "ggml.topk_moe.scaled_reduce.fused": 30,
+          "ggml.flash_attn_ext.mma": 5,
+          "llmp.q8_1": 1,
+          "llmp.vecq.experts": 1,
+          "ggml.mul_mat_geglu.mmvq_fused": 1,
+          "ggml.unary": 1
+        },
+        "patterns": {
+          "rms_norm_mul": 121,
+          "interleaved_norm_rope": 60,
+          "rms_norm_mul_add": 90,
+          "mul_mat_glu": 1,
+          "block32_i16_product": 204,
+          "vecq_inputs": 1,
+          "shared_i16_inputs": 59
+        },
+        "head_observed_owner": 92,
+        "head_recipient": 92,
+        "head_observed_role": 0,
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 3525,
+          "graph_steps": 1024,
+          "routed_groups": 0,
+          "physical_roots": 1029,
+          "logical_activation_bytes": 2097152,
+          "physical_activation_bytes": 2097152,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 266240,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 2288,
+          "routed_pinned_bytes": 0
+        }
+      },
+      {
+        "header": {
+          "kind": "installed_plan",
+          "id": 4,
+          "stage": 0,
+          "phase": 0,
+          "rows": 1,
+          "segments": 1,
+          "host_bytes": 7860865
+        },
+        "implementations": {
+          "llmp.causal.mask": 2,
+          "ggml.get_rows.ext": 1,
+          "ggml.scale": 33,
+          "ggml.rms_norm_mul.fused": 121,
+          "llmp.decode.prepare_i16.q8_0.ggml_blocks": 30,
+          "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 85,
+          "ggml.rms_norm_mul_rope.fused": 60,
+          "ggml.rms_norm": 60,
+          "llmp.set_rows.grouped": 30,
+          "ggml.flash_attn_ext.vec_d256": 25,
+          "llmp.decode.vector_i16.q8_0.ggml_blocks": 61,
+          "ggml.rms_norm_mul_add.fused": 90,
+          "ggml.mul": 60,
+          "ggml.mul_mat.mmvf": 30,
+          "ggml.topk_moe.route.fused": 30,
+          "ggml.mul_mat_id.mmvq": 59,
+          "ggml.geglu": 30,
+          "ggml.repeat": 30,
+          "ggml.get_rows": 32,
+          "ggml.topk_moe.scaled_reduce.fused": 30,
+          "ggml.mul_mat_geglu.mmvq_fused": 30,
+          "ggml.flash_attn_ext.mma": 5,
+          "llmp.q8_1": 1,
+          "llmp.vecq.experts": 1,
+          "ggml.unary": 1
+        },
+        "patterns": {
+          "rms_norm_mul": 121,
+          "interleaved_norm_rope": 60,
+          "rms_norm_mul_add": 90,
+          "mul_mat_glu": 30,
+          "block32_i16_product": 146,
+          "vecq_inputs": 1,
+          "shared_i16_inputs": 30
+        },
+        "head_observed_owner": 92,
+        "head_recipient": 92,
+        "head_observed_role": 0,
+        "physical": {
+          "kind": "physical_plan",
+          "operand_schema": 1,
+          "descriptor_count": 3496,
+          "graph_steps": 937,
+          "routed_groups": 0,
+          "physical_roots": 942,
+          "logical_activation_bytes": 2097152,
+          "physical_activation_bytes": 2097152,
+          "omitted_logical_bytes": 0,
+          "omitted_roots": 0,
+          "pool_bytes": 132096,
+          "lanes": 0,
+          "lane_scratch_bytes": 0,
+          "launches": 2259,
+          "routed_pinned_bytes": 0
+        }
+      }
+    ],
+    "metrics": [
+      "gemma26 prompt: llama.cpp geometry 0 against the reference: max |logprob difference| 3.9887, mean 0.61992",
+      "gemma26 prompt: served against llama.cpp geometry 0: max |logprob difference| 4.0461, mean 0.66089",
+      "gemma26 prompt: llama.cpp geometry 1 against the reference: max |logprob difference| 4.5028, mean 0.92111",
+      "gemma26 prompt: served against llama.cpp geometry 1: max |logprob difference| 4.3498, mean 0.85733",
+      "gemma26 prompt: top 1852 (production 1852, margins 0.0000 and 0.0000), served max |logprob difference| 1.0974 (bound 9.0057), mean 0.16296 (bound 1.84223)",
+      "gemma26 decode: llama.cpp geometry 0 against the reference: max |logprob difference| 2.1573, mean 0.30031",
+      "gemma26 decode: served against llama.cpp geometry 0: max |logprob difference| 3.0545, mean 0.30598",
+      "gemma26 decode: llama.cpp geometry 1 against the reference: max |logprob difference| 5.0639, mean 0.60443",
+      "gemma26 decode: served against llama.cpp geometry 1: max |logprob difference| 5.0465, mean 0.56100",
+      "gemma26 decode: top 236772 (production 236772, margins 0.0000 and 0.0000), served max |logprob difference| 1.5429 (bound 10.1278), mean 0.27702 (bound 1.20887)"
+    ],
+    "payments": [
+      "llmp-runtime: model gemma: plans {\"measured_shapes\":6,\"max_primitive_fallbacks\":0,\"max_available_fast_fallbacks\":0,\"max_decode_expansion_rules\":0,\"max_missing_numerical_qualifications\":151,\"max_unqualified_numerical_candidates\":266,\"max_logical_activation_bytes\":25963264,\"max_physical_activation_bytes\":25963264,\"max_omitted_logical_bytes\":0,\"max_omitted_roots\":0,\"warning\":\"UNQUALIFIED CANDIDATE arithmetic is active; results are diagnostic only\"}",
+      "llmp-runtime: automatic startup: parser loan retired; 1083243899 retained host bytes",
+      "llmp-runtime: allocation guard: {\"format\":\"llmp-wave-startup-guard-v1\",\"fixed_catalog_bytes\":1533177853,\"shared_activation_bytes\":33554432,\"shared_scratch_bytes\":10485760,\"largest_active_footprint_bytes\":17047748608,\"host_input_bytes\":38797312,\"plan_floor_bytes\":8383433,\"uncounted_margin_bytes\":6442450944,\"available_after_fixed_bytes\":124617568256,\"available_known\":true,\"guard_passed\":true,\"registered_state_virtual_extent_bytes\":398458880,\"request_memory_bytes\":268435456,\"native_token_history_bytes\":0}",
+      "llmp-runtime: diagnostic budget cap: dynamic=119391023101 selected=119390863360 bytes; requested=120259084288 bytes",
+      "llmp-runtime: diagnostic final backing creates: {\"retired\":true,\"reserve_attempts\":8189,\"reserve_failures\":0,\"ordinary_attempts\":0,\"ordinary_failures\":0,\"last_failure_monotonic_ns\":0,\"harvest\":{\"indices\":51418,\"pop_locks\":50697}}"
+    ],
+    "review": "Root read actual quality and terminal lines and independently parsed both complete installed plans. Tied head has its own semantic owner92/role0. Largest active footprint matches original523; registered resource ownership remains physical, while separate graph leaves add metadata. Printed errors match523, not a claim of bitwise full-logit identity."
+  },
+  "cost552": {
+    "report": "q8-i16-shared-cost.json",
+    "paired_decode_slowdown_pct": 1.2486,
+    "formal_verdict": "INCOMPLETE",
+    "interpretation": "One bounded block does not show improvement over original I16 diagnostic525; it is not a formal failure/pass or causal comparison between those candidates. Broader qualification held pending structural investigation."
+  }
+}

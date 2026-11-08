@@ -1,0 +1,730 @@
+{
+  "format": "llmp-d3a-i16-output-loop-screen/1",
+  "status": "Formal full-six FAIL_STOP; no rerun or adoption; separate root-authorized model diagnostic",
+  "jobs": {
+    "761": "candidate objects build",
+    "762": "static",
+    "763": "two host builds",
+    "764": "pair_loop and quad_loop two-R8 screens",
+    "765": "selected pair_loop full-six host build",
+    "766": "pair_loop full-six FAIL_STOP"
+  },
+  "source": {
+    "pair": {
+      "CU_sha256": "978c079b5c7dbd39fd086376304a6f50b4d75bfbc8940b08f27851823be084ab",
+      "header_sha256": "3f355feaeaaae54f3236c32634ec56f058f37e5c72e22d055126249c4dc86014",
+      "build_receipt_sha256": "42795cd3264506cbdabf046c81c5926888a919a64f368cdf545257e6dc138802",
+      "build_outputs": {
+        "object": "faeea8441acd5c05321c18641c446a381f21ea987c6535c3b10ffec4b3547692"
+      },
+      "static_receipt_sha256": "d2a80828c003d7d73980c94d6926c2f8019eea70d687da4ce014d0b9efa3df4b",
+      "resources": {
+        "production": {
+          "Dot1": {
+            "name": "_ZN4llmp7kernels6decode3i1648_GLOBAL__N__3528d6f4_15_i16_products_cu_f26ee61e3DotILi1EEEvNS3_7DotArgsE",
+            "instruction_count": 168,
+            "resources": "REG:36 STACK:0 SHARED:1408 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "Prepare": {
+            "name": "_ZN4llmp7kernels6decode3i1648_GLOBAL__N__3528d6f4_15_i16_products_cu_f26ee61e7PrepareEPKfmjjPNS2_8I16BlockE",
+            "instruction_count": 344,
+            "resources": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          }
+        },
+        "partial8": {
+          "PairDot16": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_pair_loop61_GLOBAL__N__971de63c_28_i16_dp4a_output_pair_loop_cu_89085d0e7PairDotILi16EEEvNS3_7DotArgsE",
+            "instruction_count": 2240,
+            "resources": "REG:70 STACK:0 SHARED:13312 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "PairDot8": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_pair_loop61_GLOBAL__N__971de63c_28_i16_dp4a_output_pair_loop_cu_89085d0e7PairDotILi8EEEvNS3_7DotArgsE",
+            "instruction_count": 1128,
+            "resources": "REG:48 STACK:0 SHARED:7168 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "PairDot4": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_pair_loop61_GLOBAL__N__971de63c_28_i16_dp4a_output_pair_loop_cu_89085d0e7PairDotILi4EEEvNS3_7DotArgsE",
+            "instruction_count": 624,
+            "resources": "REG:40 STACK:0 SHARED:4096 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "PairDot2": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_pair_loop61_GLOBAL__N__971de63c_28_i16_dp4a_output_pair_loop_cu_89085d0e7PairDotILi2EEEvNS3_7DotArgsE",
+            "instruction_count": 376,
+            "resources": "REG:36 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "Prepare": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_pair_loop61_GLOBAL__N__971de63c_28_i16_dp4a_output_pair_loop_cu_89085d0e7PrepareEPKfmjjPNS1_3i168I16BlockE",
+            "instruction_count": 344,
+            "resources": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          }
+        }
+      },
+      "audits": {
+        "partial8": 0
+      },
+      "unchanged": {
+        "Prepare": {
+          "resources": true
+        }
+      }
+    },
+    "quad": {
+      "CU_sha256": "a3b55a0878905a7a9d0396bc4d2f2ab1e26ff3bc3d56622950588c6bf62a8a5d",
+      "header_sha256": "5f81e137a9f7514f803980d49e7a8a229af4c081b31eab3d4a95b919f8e34490",
+      "build_receipt_sha256": "3fde17355d154750a203b68171498a87a9c9cabf446c114c091d9ddf04573513",
+      "build_outputs": {
+        "object": "77226078560fed3191b39f452c5838249e09f0f7d6b919175d161a8c61f3ff26"
+      },
+      "static_receipt_sha256": "8fe99b6fc5ad15dcfd73fae7548c65f5cc989ed6cad447e4b12e001542fa2f99",
+      "resources": {
+        "production": {
+          "Dot1": {
+            "name": "_ZN4llmp7kernels6decode3i1648_GLOBAL__N__3528d6f4_15_i16_products_cu_f26ee61e3DotILi1EEEvNS3_7DotArgsE",
+            "instruction_count": 168,
+            "resources": "REG:36 STACK:0 SHARED:1408 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "Prepare": {
+            "name": "_ZN4llmp7kernels6decode3i1648_GLOBAL__N__3528d6f4_15_i16_products_cu_f26ee61e7PrepareEPKfmjjPNS2_8I16BlockE",
+            "instruction_count": 344,
+            "resources": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          }
+        },
+        "partial8": {
+          "QuadDot16": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_quad_loop61_GLOBAL__N__0a2ab29f_28_i16_dp4a_output_quad_loop_cu_e5fdbd6c7QuadDotILi16EEEvNS3_7DotArgsE",
+            "instruction_count": 3768,
+            "resources": "REG:114 STACK:0 SHARED:25600 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "QuadDot8": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_quad_loop61_GLOBAL__N__0a2ab29f_28_i16_dp4a_output_quad_loop_cu_e5fdbd6c7QuadDotILi8EEEvNS3_7DotArgsE",
+            "instruction_count": 1976,
+            "resources": "REG:80 STACK:0 SHARED:13312 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "QuadDot4": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_quad_loop61_GLOBAL__N__0a2ab29f_28_i16_dp4a_output_quad_loop_cu_e5fdbd6c7QuadDotILi4EEEvNS3_7DotArgsE",
+            "instruction_count": 1072,
+            "resources": "REG:64 STACK:0 SHARED:7168 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "QuadDot2": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_quad_loop61_GLOBAL__N__0a2ab29f_28_i16_dp4a_output_quad_loop_cu_e5fdbd6c7QuadDotILi2EEEvNS3_7DotArgsE",
+            "instruction_count": 640,
+            "resources": "REG:54 STACK:0 SHARED:4096 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          },
+          "Prepare": {
+            "name": "_ZN4llmp7kernels6decode25i16_dp4a_output_quad_loop61_GLOBAL__N__0a2ab29f_28_i16_dp4a_output_quad_loop_cu_e5fdbd6c7PrepareEPKfmjjPNS1_3i168I16BlockE",
+            "instruction_count": 344,
+            "resources": "REG:24 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:928 TEXTURE:0 SURFACE:0 SAMPLER:0"
+          }
+        }
+      },
+      "audits": {
+        "partial8": 0
+      },
+      "unchanged": {
+        "Prepare": {
+          "resources": true
+        }
+      }
+    }
+  },
+  "screens": {
+    "pair_twoR8": {
+      "summary": {
+        "counts": {
+          "fixture": 2,
+          "numeric_sample": 2048,
+          "numerical_control": 8,
+          "correctness": 4,
+          "timing": 56,
+          "post_timing_guards": 4,
+          "median": 8
+        },
+        "result": {
+          "rc": 0,
+          "seconds": 18.086171002010815,
+          "ELF_sha256": "62bbbd0adcf0c9ea8787675f56727999b6db64efa6447a75742416c7e749fa73",
+          "log_sha256": "21a2ef62fa838e8b8fd26637c02cba8543f8964e4dfb914b69ec94ef6dd4a3cb",
+          "prereg_sha256": "43e294dc5d0954b61b5ff980044a9ca723add050cc37bfe3ddf66973c70da20f",
+          "production_inputs_unchanged": true,
+          "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+          "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only",
+          "owned_LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-w8-production-diagnostic/pre-overlay-20261108T133513Z/runtime/lib/llmp"
+        },
+        "modes": {
+          "primary": {
+            "cases": [
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 8,
+                "weight": 1,
+                "medians_us": [
+                  5408.33187,
+                  4042.57584
+                ],
+                "regression_percent": -25.252814783350196
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 8,
+                "weight": 25,
+                "medians_us": [
+                  82.8059986,
+                  69.4335029
+                ],
+                "regression_percent": -16.149187167703573
+              }
+            ],
+            "weighted_gain_percent": 22.73280138949485,
+            "worst_regression_percent": -16.149187167703573,
+            "pass": true
+          },
+          "secondary": {
+            "cases": [
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 8,
+                "weight": 1,
+                "medians_us": [
+                  5443.91918,
+                  3943.67695
+                ],
+                "regression_percent": -27.558128260089266
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 8,
+                "weight": 25,
+                "medians_us": [
+                  84.1825008,
+                  69.3340003
+                ],
+                "regression_percent": -17.638464477643556
+              }
+            ],
+            "weighted_gain_percent": 24.7924657815624,
+            "worst_regression_percent": -17.638464477643556,
+            "pass": true
+          }
+        },
+        "decision": "PASS"
+      },
+      "means_us": [
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            5513.476917142857,
+            4081.6036971428575
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            84.90921451428572,
+            72.39757265714286
+          ]
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            5527.964047142857,
+            3935.7911828571428
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            87.23521552857143,
+            69.38350092857142
+          ]
+        }
+      ],
+      "raw_log_sha256": "21a2ef62fa838e8b8fd26637c02cba8543f8964e4dfb914b69ec94ef6dd4a3cb",
+      "host_sha256": "bb2c6cb4d5a04689f0207e22a4a581be5a674a7575c4b031b689b96f3cf512b4",
+      "prereg_sha256": "43e294dc5d0954b61b5ff980044a9ca723add050cc37bfe3ddf66973c70da20f",
+      "build_receipt_sha256": "f574606be48cc7c041f88b723e845a4d77f2c828f86957d4a715003c3c200b37",
+      "full_raw_location": "/tmp/llmp-d3a-fa/i16-dp4a-output-loop-controls-review/pair",
+      "all_FP64_bounds": true,
+      "fullproductionbits": true
+    },
+    "quad_twoR8": {
+      "summary": {
+        "counts": {
+          "fixture": 2,
+          "numeric_sample": 2048,
+          "numerical_control": 8,
+          "correctness": 4,
+          "timing": 56,
+          "post_timing_guards": 4,
+          "median": 8
+        },
+        "result": {
+          "rc": 0,
+          "seconds": 18.90068257402163,
+          "ELF_sha256": "ab4d0910c297cd256592c6cfb11a4ec23a71803e4383500a1f25094f9cf76dc1",
+          "log_sha256": "67ea46004f6cf7da7e07b7b879976d237ae9128fa1402e9bb734e257e2f6b825",
+          "prereg_sha256": "b033a3b4c2e79946181540eaf792cc1739121919e023fd388eaf0f784787b6c0",
+          "production_inputs_unchanged": true,
+          "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+          "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only",
+          "owned_LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-w8-production-diagnostic/pre-overlay-20261108T133513Z/runtime/lib/llmp"
+        },
+        "modes": {
+          "primary": {
+            "cases": [
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 8,
+                "weight": 1,
+                "medians_us": [
+                  5456.8224,
+                  4646.37709
+                ],
+                "regression_percent": -14.85196421272571
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 8,
+                "weight": 25,
+                "medians_us": [
+                  83.0409974,
+                  75.6080002
+                ],
+                "regression_percent": -8.95099701680605
+              }
+            ],
+            "weighted_gain_percent": 13.225679423649172,
+            "worst_regression_percent": -8.95099701680605,
+            "pass": true
+          },
+          "secondary": {
+            "cases": [
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 8,
+                "weight": 1,
+                "medians_us": [
+                  5477.35167,
+                  4636.87849
+                ],
+                "regression_percent": -15.344517398861846
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 8,
+                "weight": 25,
+                "medians_us": [
+                  84.3240023,
+                  77.893503
+                ],
+                "regression_percent": -7.625941753953025
+              }
+            ],
+            "weighted_gain_percent": 13.199420396680662,
+            "worst_regression_percent": -7.625941753953025,
+            "pass": true
+          }
+        },
+        "decision": "PASS"
+      },
+      "means_us": [
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            5455.700398571428,
+            4643.315178571428
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            84.1396419142857,
+            77.93885681428571
+          ]
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            5473.522662857143,
+            4636.856011428571
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            85.1125004,
+            80.12085728571428
+          ]
+        }
+      ],
+      "raw_log_sha256": "67ea46004f6cf7da7e07b7b879976d237ae9128fa1402e9bb734e257e2f6b825",
+      "host_sha256": "3327a3ade03e7fea7ffa34f0f85eb492dcc96d028650e124998325111ea5c5ac",
+      "prereg_sha256": "b033a3b4c2e79946181540eaf792cc1739121919e023fd388eaf0f784787b6c0",
+      "build_receipt_sha256": "6f1857da0442581ebc0752ad519c097a3579c9c90b3c309b0f8679ac5842865b",
+      "full_raw_location": "/tmp/llmp-d3a-fa/i16-dp4a-output-loop-controls-review/quad",
+      "all_FP64_bounds": true,
+      "fullproductionbits": true
+    },
+    "pair_full6": {
+      "summary": {
+        "counts": {
+          "fixture": 6,
+          "numeric_sample": 4352,
+          "numerical_control": 24,
+          "correctness": 12,
+          "timing": 168,
+          "post_timing_guards": 12,
+          "median": 24
+        },
+        "result": {
+          "rc": 0,
+          "seconds": 30.250456522917375,
+          "ELF_sha256": "701f50d3afbf61a437a2091c8b29bf4818d7fcb95759e76705bf1a00d8080f7e",
+          "log_sha256": "e5cc4c6b1b552b7cf7a20bfd6e5111319ef7e1e7362a7cebd0883e586ee0a97e",
+          "prereg_sha256": "b803b1c4660976d842f7c63a0afce0b4e95efd79705184de88dcdd1a6139b3cd",
+          "production_inputs_unchanged": true,
+          "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+          "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only",
+          "owned_LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-w8-production-diagnostic/pre-overlay-20261108T133513Z/runtime/lib/llmp"
+        },
+        "modes": {
+          "primary": {
+            "cases": [
+              {
+                "K": 2112,
+                "N": 2816,
+                "rows": 8,
+                "weight": 30,
+                "medians_us": [
+                  58.0695011,
+                  35.7825011
+                ],
+                "regression_percent": -38.37987166726321
+              },
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 1,
+                "weight": 0,
+                "medians_us": [
+                  3158.09011,
+                  3157.99594
+                ],
+                "regression_percent": -0.002981865517459603
+              },
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 8,
+                "weight": 1,
+                "medians_us": [
+                  5414.16073,
+                  3915.34352
+                ],
+                "regression_percent": -27.683278808015732
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 1,
+                "weight": 0,
+                "medians_us": [
+                  49.4560003,
+                  51.1960015
+                ],
+                "regression_percent": 3.518281279208102
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 8,
+                "weight": 25,
+                "medians_us": [
+                  84.6764967,
+                  72.0369965
+                ],
+                "regression_percent": -14.926810499471221
+              },
+              {
+                "K": 8192,
+                "N": 2816,
+                "rows": 8,
+                "weight": 5,
+                "medians_us": [
+                  149.194494,
+                  114.414997
+                ],
+                "regression_percent": -23.31151510189109
+              }
+            ],
+            "weighted_gain_percent": 26.522382956123923,
+            "worst_regression_percent": 3.518281279208102,
+            "pass": false
+          },
+          "secondary": {
+            "cases": [
+              {
+                "K": 2112,
+                "N": 2816,
+                "rows": 8,
+                "weight": 30,
+                "medians_us": [
+                  59.2049994,
+                  37.1860005
+                ],
+                "regression_percent": -37.19111413418915
+              },
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 1,
+                "weight": 0,
+                "medians_us": [
+                  3157.87053,
+                  3158.46109
+                ],
+                "regression_percent": 0.018701210020788395
+              },
+              {
+                "K": 2816,
+                "N": 262144,
+                "rows": 8,
+                "weight": 1,
+                "medians_us": [
+                  5439.00633,
+                  3944.96846
+                ],
+                "regression_percent": -27.468948910011658
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 1,
+                "weight": 0,
+                "medians_us": [
+                  49.5430008,
+                  50.1454994
+                ],
+                "regression_percent": 1.2161124483198282
+              },
+              {
+                "K": 4096,
+                "N": 2816,
+                "rows": 8,
+                "weight": 25,
+                "medians_us": [
+                  86.1414969,
+                  71.5245008
+                ],
+                "regression_percent": -16.96858845739423
+              },
+              {
+                "K": 8192,
+                "N": 2816,
+                "rows": 8,
+                "weight": 5,
+                "medians_us": [
+                  151.093006,
+                  117.158003
+                ],
+                "regression_percent": -22.459678246126103
+              }
+            ],
+            "weighted_gain_percent": 26.56722219658748,
+            "worst_regression_percent": 1.2161124483198282,
+            "pass": true
+          }
+        },
+        "decision": "FAIL_STOP"
+      },
+      "means_us": [
+        {
+          "K": 2112,
+          "N": 2816,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            58.9003579,
+            36.75921472857143
+          ]
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 1,
+          "combined": 0,
+          "arm_means_us": [
+            3163.250377142857,
+            3160.9834257142857
+          ]
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            5417.702947142857,
+            3922.551358571429
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 1,
+          "combined": 0,
+          "arm_means_us": [
+            50.50200064285714,
+            50.94935745714286
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            89.23992834285716,
+            72.05699915714285
+          ]
+        },
+        {
+          "K": 8192,
+          "N": 2816,
+          "rows": 8,
+          "combined": 0,
+          "arm_means_us": [
+            152.67356828571428,
+            116.36421299999999
+          ]
+        },
+        {
+          "K": 2112,
+          "N": 2816,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            60.485785571428565,
+            37.20185692857143
+          ]
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 1,
+          "combined": 1,
+          "arm_means_us": [
+            3160.565717142857,
+            3161.2953457142858
+          ]
+        },
+        {
+          "K": 2816,
+          "N": 262144,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            5435.968942857143,
+            3940.23844
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 1,
+          "combined": 1,
+          "arm_means_us": [
+            50.26685765714286,
+            50.797714157142856
+          ]
+        },
+        {
+          "K": 4096,
+          "N": 2816,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            88.07471501428572,
+            71.52685735714286
+          ]
+        },
+        {
+          "K": 8192,
+          "N": 2816,
+          "rows": 8,
+          "combined": 1,
+          "arm_means_us": [
+            152.43778485714284,
+            120.282499
+          ]
+        }
+      ],
+      "raw_log_sha256": "e5cc4c6b1b552b7cf7a20bfd6e5111319ef7e1e7362a7cebd0883e586ee0a97e",
+      "host_sha256": "de6e12f4d11231375af25ee984da6bc916fcec9204fa53beffde904a813b63fd",
+      "prereg_sha256": "b803b1c4660976d842f7c63a0afce0b4e95efd79705184de88dcdd1a6139b3cd",
+      "build_receipt_sha256": "b6888a4c2687743ac35a84e5a83e9a3a1381100615ae1a735e392609bf53424c",
+      "full_raw_location": "/tmp/llmp-d3a-fa/i16-dp4a-output-loop-controls-review/pair/full6",
+      "all_FP64_bounds": true,
+      "fullproductionbits": true
+    }
+  },
+  "baseline": "immutable731 archived production31f3/9b2, not the current pair runtime",
+  "next_diagnostic_decision": {
+    "separate_from_screen": "Root explicitly authorizes pair-only production diagnostic and one ABBA despite guard failure; no bounds or results altered, no operator PASS or adoption claim",
+    "rationale": "All four R8 cases faster and weighted gain of 26.522382956%; candidate R1 forwards same original i16::RunPrepared9b2 as the baseline, observed fixed graph arms varied 49\u201354 us; this motivates actual model diagnosis, does not excuse or erase fixed guard FAIL",
+    "scope": "No micro rerun or extra samples; no standalone proof or sanitizers from this record; actual model gates still owed"
+  },
+  "limits": [
+    "All host micro changes only namespace or header or preauthorized six-shape table",
+    "Primary original full-six>=10%weighted R8 AND every case<=2%regression unchanged",
+    "Secondary reported separately, cannot override primary FAIL"
+  ],
+  "root_independent_review": {
+    "both_764_screens": "Independently verified actual timings, order and controls.",
+    "full6_766": {
+      "timings": 168,
+      "medians": 24,
+      "FP64_samples": 4352,
+      "correctness_records": 12,
+      "guard_records": 12,
+      "weighted_primary_us": [
+        10019.1306505,
+        7361.8184505
+      ],
+      "weighted_primary_gain_percent": 26.522382956,
+      "worst_R1_regression_percent": 3.518281279,
+      "verdict": "FAIL_STOP; no bounds or result changes"
+    }
+  }
+}

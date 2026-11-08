@@ -1,0 +1,377 @@
+{
+  "format": "llmp-i16-mma-single-lookahead32-scratch-screen/1",
+  "status": "REJECTED_BY_FROZEN_TWO_R1_GUARDS; STOP_NO_FULL_SCREEN_OR_MODEL",
+  "source_manifest": {
+    "prior_source_sha256": "03374eabeb8aaec449a6d4f43263e370707f82fe9afd7a68194f0204aa706e51",
+    "prior_object_sha256": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+    "source_sha256": "23dede20895e844f479efb648ef5c87cc6bdc5e6bfa91e73b664852898f47d43",
+    "diff_sha256": "a6e8e07859d13e1c727f240deb6b9d34e426f86b096a4fd4e23d360fcf468e9f",
+    "literal_substitutions": 3,
+    "full_branch_source_identical": true,
+    "files": {
+      "lookahead.diff": "a6e8e07859d13e1c727f240deb6b9d34e426f86b096a4fd4e23d360fcf468e9f",
+      "i16_mma_single.h": "fb89cf9bfccfaab8e4720c0ab16193ab2ae67ad07796e26a3ba222f1149c5fe0",
+      "i16_mma_single.cu": "23dede20895e844f479efb648ef5c87cc6bdc5e6bfa91e73b664852898f47d43",
+      "proof.cu": "232ec640236c317505abc4f4233ae34b37f2e4b8f08802c15e3100afe346f16b",
+      "i16_mma.h": "21ce6b3bba23a7ef8e890d172766c2f10d85fe1baf4ca807441c4f8be3d5d24c"
+    },
+    "production_source_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0"
+  },
+  "host_manifest": {
+    "micro.cc": "1ec14eaafef93dadd65e098f27db5e4e109b56b8e7b46eceec41ef4129e31f7c",
+    "micro.diff": "8cf4e596d92e48f09ce21d30830a36075862b711683766a6a13963f2240f21c8",
+    "MICRO-PROTOCOL.md": "d3dc2c31717ce7862664b95e34303ed6aa8775f6bec80dc2f14587bf3d8b5b4c"
+  },
+  "jobs": {
+    "643": "scratchbuildPASS",
+    "644": "staticPASS,exactoneIADD8to32change",
+    "645": "fullproofPASS",
+    "646": "R1hostcompilePASS",
+    "647": "allfunctionalPASS,frozenR1performanceFAIL"
+  },
+  "static": {
+    "unchanged": {
+      "Prepare": {
+        "instructions": true,
+        "resources": true
+      },
+      "Full": {
+        "instructions": true,
+        "resources": true
+      }
+    },
+    "audits": {
+      "single": 0
+    },
+    "single": {
+      "name": "_ZN4llmp7kernels6decode14i16_mma_single50_GLOBAL__N__d5fb4f77_17_i16_mma_single_cu_85042c766DotMmaILb1EEEvNS3_7DotArgsE",
+      "instruction_count": 240,
+      "resources": "REG:40 STACK:0 SHARED:1792 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0",
+      "indices": {
+        "ACQBULK": [
+          43
+        ],
+        "PREEXIT": [
+          194
+        ],
+        "LDG": [
+          94,
+          96,
+          99,
+          100,
+          101,
+          102,
+          103,
+          104,
+          106,
+          107,
+          109,
+          110,
+          111,
+          112,
+          130,
+          138,
+          140,
+          147,
+          148,
+          178,
+          181
+        ],
+        "STG": [
+          221,
+          229
+        ],
+        "LDL": [],
+        "STL": [],
+        "BAR": [
+          204
+        ],
+        "CALL": [],
+        "IMMA": [
+          122,
+          124
+        ]
+      }
+    },
+    "actual_SASS_diff": "--- 642Single\n+++ Lookahead32Single\n@@ -57,7 +57,7 @@\n IMAD.WIDE.U32 R20, R9, UR10, RZ\n IMAD R21, R9, UR11, R21\n IADD.64 R22, R18, UR4\n-IADD R9, R29, 0x8\n+IADD R9, R29, 0x20\n BSSY.RECONVERGENT B0, 0x4c0\n ISETP.GE.U32.AND P0, PT, R9, UR6, PT\n @P0 BRA 0x4a0\n"
+  },
+  "proof": {
+    "counts": {
+      "I16_numerics": 65264,
+      "prior_numeric_comparison": 696,
+      "canonical_preparation_equality": 696,
+      "prior_MMA_full_bits": 6744,
+      "MMA_row_invariance": 696,
+      "positive_early_read": 2560,
+      "bit_equality": 2560,
+      "edge_control": 24,
+      "MMA_basis": 32
+    },
+    "max_error_over_quant_plus_round": 0.8472395262985701,
+    "result": {
+      "rc": 0,
+      "seconds": 18.033431619987823,
+      "ELF_sha256": "ab9d8dcb2e9eaefeb7a0268d8e2c7e2a817ae5a57d1522d3b663cc895ad9a1fa",
+      "log_sha256": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+      "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-rows1-15-speed/new/lib/llmp"
+    }
+  },
+  "prereg": {
+    "format": "llmp-i16-mma-micro-prereg/1",
+    "source_sha256": "1ec14eaafef93dadd65e098f27db5e4e109b56b8e7b46eceec41ef4129e31f7c",
+    "protocol_sha256": "d3dc2c31717ce7862664b95e34303ed6aa8775f6bec80dc2f14587bf3d8b5b4c",
+    "ELF_sha256": "27cdafbdedd07475358c19d1f409d2f998847df1bb0e3983d915219fe209519f",
+    "MMA_object_sha256": "81024776548013ddf98a323cc0cf8ebeb119016fd2e07d699eb1ab446b7af2cc",
+    "production_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+    "arms": [
+      "canonical_DP4A",
+      "single_MMA_lookahead32"
+    ],
+    "shapes_K_N_rows_weight": [
+      [
+        4096,
+        2816,
+        1,
+        0
+      ],
+      [
+        2816,
+        262144,
+        1,
+        0
+      ]
+    ],
+    "iterations": 64,
+    "warmups": 2,
+    "batches": 7,
+    "order": [
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        0
+      ],
+      [
+        0,
+        1
+      ]
+    ],
+    "criterion": "BOTH primaryDot R1medians time_regression<=2% vsbaseline31f3; secondaryseparate; failureSTOP nofullscreen/model/extension; successrequiresrootreview",
+    "expected_counts": {
+      "timing": 56,
+      "median": 8,
+      "correctness": 4,
+      "post_timing_guards": 4,
+      "numerical_control": 8
+    },
+    "production_inputs": {
+      "/home/pmeenan/scratch/m35-d3a/i16-mma/i16_mma.cu.o": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3",
+      "/home/pmeenan/scratch/m35-d3a/i16-mma-single/i16_mma_single.cu.o": "eee949cd66c211931960d07fc4533427272a88108b825313e400786a5ab24fbb",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/CMakeFiles/llmp_decode_kernels.dir/i16_products.cu.o": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_kernels.a": "e1d757a661e5443b30d8ee2416c63dce5532b186c7c11e8dce10632d03d7a260",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/decode/libllmp_decode_kernels.a": "a6a794315d7acd82b93345e3dddaf01177a602f037f88d12bd4357382ea6ccd4",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/planner/libllmp_planner.a": "58561243101fdabe7ff144c17ed9bf6d1a9abc3b851cfe8d32b3d90121a9b918",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_tensors.a": "301d08738e66baf6697656ffe4c0c739564bc5e70543155b67aec22989293924",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_support.a": "318ffe90be48ea40031e8a61e30e595d58b6739cc9f2543153ac7363bfdeaeb2",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_d2r.a": "b59790da9d2cf65f698c91286704929635d54f26f75f0e23e19996790b81dfe3",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_cuda.a": "d8d89b259114b9551735251bdf2378389da5fed6964dd647faa582320eb44908",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ggml-6841aebb5a0e95bd/lib/libllmp_ggml_base.a": "e1cba245ff72ffcf0a52bef02cc029ec608838b457f4b7fdfaaa6631ff5a682e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/third_party/ds4-d33071284c915484/lib/libllmp_ds4_hca.a": "777dcf73315f55aad9bcc0ecac937dd3305f8ce26078d001d433b089628ad97d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_runtime.a": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/cuda/libllmp_cuda_device_memory.a": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/ggml/libllmp_ggml_cutlass.a": "a776ba018ae689731128dc21f073361d3c59f22281df30e5e76bfae040f6f990",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/kernels/common/libllmp_step_common.a": "f8632e53dc0588589c474e93c100c91fb161366b746df82034a93a6ce3f3c619",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_execution.a": "2ba226a97b29f157212a895f1b0fee90c2c4b411711b7076f3f221ac4e124637",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/memory/libllmp_memory.a": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/execution/libllmp_sampling.a": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/components/libllmp_components.a": "8d4df9b5d59b9eefe25e1240858e8e61c3eb4bf5a3f79f8db4528bc16bc1844e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/spec/libllmp_spec.a": "8482f4041cd48143e76512e97e09fb5cd12ea0951979a3b94f53d43642d75161",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/model/libllmp_model.a": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/ir/libllmp_ir.a": "3c2912b211b42b5cf8c36b9018087ebdba7615528d8d8be804b8b46ca7706362",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/catalog/libllmp_catalog.a": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/artifact/libllmp_artifact.a": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/format/libllmp_format.a": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_gguf.a": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/platform/libllmp_platform.a": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_report.a": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/providers/libllmp_device_memory.a": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_base.a": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/base/libllmp_json.a": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+      "/home/pmeenan/scratch/m35-d3a/i16-mma-single-lookahead/i16_mma_single.cu.o": "81024776548013ddf98a323cc0cf8ebeb119016fd2e07d699eb1ab446b7af2cc"
+    },
+    "prior_MMA_control_object_sha256": "c04d48e4aca9cba45aeb4a4c9aae87e66780a41bad9f52a40e3f5b6eabd23db3"
+  },
+  "performance": {
+    "status": "ALL_FUNCTIONAL_CHECKS_PASS; OPERATOR_ONLY",
+    "counts": {
+      "fixture": 2,
+      "numeric_sample": 256,
+      "numerical_control": 8,
+      "correctness": 4,
+      "timing": 56,
+      "post_timing_guards": 4,
+      "median": 8
+    },
+    "result": {
+      "rc": 0,
+      "seconds": 14.298209364991635,
+      "ELF_sha256": "27cdafbdedd07475358c19d1f409d2f998847df1bb0e3983d915219fe209519f",
+      "log_sha256": "27d6020d1eb8aec6e1bbbad31f7eaebf8df440e37ec2c33701e295e1cb1d209c",
+      "prereg_sha256": "d76f750e2f751f91a6bf15d1cbdd9ff858a5dc3eabdbf781b0ec0c8a70f700b9",
+      "production_inputs_unchanged": true
+    },
+    "modes": {
+      "Dot_only": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              51.5295006,
+              65.4940009
+            ],
+            "ranges_us": [
+              [
+                51.2350015,
+                56.4120002
+              ],
+              [
+                65.2865022,
+                70.51
+              ]
+            ],
+            "gain_percent": -27.10001094014096,
+            "time_regression_percent": 27.10001094014096
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3210.50096,
+              4427.9294
+            ],
+            "ranges_us": [
+              [
+                3203.21345,
+                3225.59547
+              ],
+              [
+                4419.06977,
+                4438.82895
+              ]
+            ],
+            "gain_percent": -37.92020171207176,
+            "time_regression_percent": 37.92020171207176
+          }
+        ],
+        "worst_time_regression_percent": 37.92020171207176,
+        "both_R1_guard_pass": false
+      },
+      "Prepare_plus_Dot": {
+        "cases": [
+          {
+            "k": 4096,
+            "n": 2816,
+            "rows": 1,
+            "medians_us": [
+              51.6400002,
+              73.2529983
+            ],
+            "ranges_us": [
+              [
+                51.5834987,
+                57.1805015
+              ],
+              [
+                72.5840032,
+                76.2714967
+              ]
+            ],
+            "gain_percent": -41.853210720940304,
+            "time_regression_percent": 41.853210720940304
+          },
+          {
+            "k": 2816,
+            "n": 262144,
+            "rows": 1,
+            "medians_us": [
+              3212.14056,
+              4427.34051
+            ],
+            "ranges_us": [
+              [
+                3200.71507,
+                3216.62045
+              ],
+              [
+                4420.63951,
+                4449.56493
+              ]
+            ],
+            "gain_percent": -37.83146868267808,
+            "time_regression_percent": 37.83146868267808
+          }
+        ],
+        "worst_time_regression_percent": 41.853210720940304,
+        "both_R1_guard_pass": false
+      }
+    },
+    "max_error_fraction": 0.008858315638266246,
+    "decision": "R1_SCREEN_FAIL_STOP_NO_EXTENSION_FULL_OR_MODEL"
+  },
+  "raw_hashes": {
+    "single-sass.txt": "af07c9627dd01b1eef33c08cef7eb54fac38689f0c8448c2a4849b508dca1c98",
+    "proof.log": "48796fb88d680ffe6d0675a64449fa227485a99ba621889d8f0e82a6a4717700",
+    "micro.log": "27d6020d1eb8aec6e1bbbad31f7eaebf8df440e37ec2c33701e295e1cb1d209c"
+  },
+  "limits": [
+    "Scratch only, no production/admission/golden/bounds/model change",
+    "Prior633 and642 failures remain rejected, not reclassified",
+    "No current sanitizer rerun: root waived for static-confirmed single address-constant delta; prior639-641 reports retained separately",
+    "No R8screen/model/extension authorized afterR1failure",
+    "No dynamic memory traffic/occupancy attribution inferred"
+  ],
+  "root_independent_review": {
+    "source": "Root independent actual647log/static/proof review,2026-11-08",
+    "raw_timing_sample_count": 56,
+    "recomputed_median_count": 8,
+    "independent_numeric_sample_count": 256,
+    "all_medians_orders_numeric_bounds_recomputed": true,
+    "primary_R1_time_regression_percent": {
+      "K4096_N2816": 27.1,
+      "K2816_N262144_head": 37.92
+    },
+    "frozen_max_individual_regression_percent": 2,
+    "verdict": "FAIL; no adoption, expandedR8test/modelrun or extension",
+    "proof_log_verification": "645 fullproof log exactly replays prior636 proof log; fixedcontrols unchanged",
+    "static_verification": "Exactlyone Single IADD addresslookahead immediate changes8\u219232; Prepare and full false-specialization normalizedinstructions/resources unchanged; no arithmetic change.",
+    "original_full_source_report_sha256": "1199e42c07de31b8c1598549d777346a4544e80d090a757176eda2ee3b1ffaa1",
+    "raw_sample_arrays_removed": [
+      "$.performance.modes.Dot_only.cases[0].samples_us",
+      "$.performance.modes.Dot_only.cases[1].samples_us",
+      "$.performance.modes.Prepare_plus_Dot.cases[0].samples_us",
+      "$.performance.modes.Prepare_plus_Dot.cases[1].samples_us"
+    ],
+    "retained": "medians/ranges/counts/provenance/rawhashes; rawtimings/logs/SASS remain outsideGit"
+  }
+}

@@ -182,7 +182,8 @@ transcription route, D2 ExLlamaV3 v1.6.6 with 32/48/64-row tiles, and the
 Spark `.env` sync rule. Parked work:
 
 - **D3a** (ggml v0.9.0, non-MMQ patches): worktree `/home/pmeenan/src/llmp-wt/d3a`
-  (branch `m35/d3a`), uncommitted; its record section is the other agent's.
+  (branch `m35/d3a`), uncommitted. Reviewed source is integrated over current
+  main in `llmp-wt/d3a-integration`; final quality and speed gates remain open.
 - **G6c** (MMQ loop pipeline, patch 0018 v6, never built or timed): worktree
   `/home/pmeenan/src/llmp-wt/g6c` (branch `m35/g6c`) with `HANDBACK.md`; it is
   re-derived in D3b, not landed before.
@@ -202,15 +203,34 @@ mark hand-ons that are not M3.5 work.
 *Dependency refresh* (D-121: dependencies track latest and gate on quality;
 D1, D2 and T9 landed; details in the audit above):
 
-- [ ] **D3a** ggml v0.9.0, non-MMQ patches regenerated, correctness fixes
-      taken with the release, MMQ ported as-is, combine-loop race ported to
-      `fattn_mma_q16.cuh`. In flight in `llmp-wt/d3a`; done when every GGUF
-      family passes its quality gate and Gemma decode speed holds.
-- [ ] **D3a-fa** (owner, 2026-11-07): claw back Gemma31's ~0.9% prefill
-      loss from v0.9.0's `flash_attn_ext_f16<512>` (+16%, most likely the
-      barrier upstream added with its race fix; D3a's HANDBACK.md). Find
-      whether a narrower synchronization keeps the race fixed at less cost,
-      prove it with the PDL/race tests, and send it upstream if it holds.
+- [x] **D3a** ggml v0.9.0: original-arithmetic shared I16 Q8 products,
+      qualified-product GLU preference and history consensus pass their current
+      targeted controls. The final [Gemma26 nine-block gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
+      passes on `7c98…` versus v0.6.0: C1/C4 decode −1.660%/−0.294%, all six
+      upper bounds below 1%. The [Gemma31 seven-block gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
+      passes on `4ad43…`, with reviewed guard-only transfer to `7c98…` (not timed).
+      [Native checks](experiments/m35-d3a-ggml-v090/final-main-native-checks.json)
+      pass 581 controls with 27 explicit architecture skips; six guard planner
+      controls pass on native and Spark. [Final truth/state](experiments/m35-d3a-ggml-v090/final-truth-state-controls.json)
+      has all 123 unique controls passing: initial 64, original 57 and additional
+      E4B 2. The 15 Gemma26 guard checks repeat earlier controls. Normal frozen 10
+      and the repaired shared checkpoint (4708 PASS, one explicit disabled) pass;
+      [GLM quality](experiments/m35-d3a-ggml-v090/glm-qualified-glu-final-quality.json)
+      passes both native phases and ten original independent comparisons.
+      [Qwen27 short/depth](experiments/m35-d3a-ggml-v090/qwen27-history-consensus-final-quality.json)
+      and added E4B k4/k8 independent gates pass. The earlier operator 766 FAIL
+      and useful-history C4 +1.358% inconclusive result remain historical.
+      Local integration and required qualification are complete.
+- [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
+      removes nullable-KV-row compiler stack cost while retaining synchronization.
+      Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus
+      speed gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
+      passes seven blocks on `4ad43…` versus v0.6.0 (C1/C4 decode −0.610%/−1.508%,
+      all six upper bounds below 1%). Actual zero-Q8 artifact and Q4/Q5 paired
+      products support the reviewed guard-only transfer to `7c98…`; that ELF
+      was not timed. [Earlier gates](experiments/m35-d3a-ggml-v090/gemma31-final-production-speed.json)
+      remain historical evidence. Gemma26's final gate also passes. Local implementation and validation are complete;
+      manual upstream submission remains open (upstream policy requires human-authored PR text).
 - [ ] **D3b** GGML MMQ re-derivation onto the first release containing
       69ee2ecc0 (likely v0.10.0): patches 0004, 0005, 0014, 0015, 0016 and the
       parked G6c 0018 (`llmp-wt/g6c`, `HANDBACK.md`), compared with upstream's

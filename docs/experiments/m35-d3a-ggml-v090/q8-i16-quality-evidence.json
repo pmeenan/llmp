@@ -1,0 +1,478 @@
+{
+  "format": "llmp-component-numerical-quality-evidence-v1",
+  "semantic": "product.block32_i16",
+  "change": "block32_i16_product_input",
+  "scope": "Independent numerical-quality evidence for the explicit block32 signed16 activation product. Performance, production admission, joined-request and final family controls are separate gates; this report does not declare D3a complete.",
+  "device": {
+    "device_class": "sm_121",
+    "device_model": "NVIDIA GB10",
+    "arch": 121,
+    "multiprocessors": 48
+  },
+  "encoding": "q8_0",
+  "anchor": "matmul",
+  "rows": [
+    1,
+    2,
+    3,
+    4,
+    8
+  ],
+  "roles": {
+    "attention.dense": [
+      "q",
+      "k",
+      "v",
+      "output"
+    ],
+    "attention.borrowed": [
+      "q",
+      "k",
+      "v",
+      "output"
+    ],
+    "ffn.glu": [
+      "gate",
+      "up",
+      "down"
+    ],
+    "ffn.moe": [
+      "gate",
+      "up",
+      "down"
+    ],
+    "head.linear": [
+      "weight"
+    ],
+    "attention.gdn": [
+      "qkv",
+      "gate"
+    ],
+    "hc.mix": [
+      "down",
+      "up"
+    ],
+    "residual.ple": [
+      "key",
+      "value"
+    ]
+  },
+  "conditions": {
+    "attention.gdn": {
+      "output_gate": "sigmoid"
+    },
+    "hc.mix": {
+      "mix": "sigmoid"
+    }
+  },
+  "recipe": {
+    "source_manifest_original": "54423960305eb741d5b47c771b25caee9829d8c6a0552ab9a713712811799491",
+    "source_manifest_early_signal": "d5e60a469d295ed02301660671109bd6251481328759096896c8dcb8499dca7a",
+    "early_signal_cuda_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "runtime_gemma": "5691b2078a71befe3386a8212938f4cb56363ba2f7fce768f7879f063db567fa",
+    "runtime_gptoss_qwen": "5541594c579fbb8afdd5433425551753b42b1395c68420e3fea20beb39dc5c9f",
+    "arithmetic": "Block32: d=RN(amax/32512), q=clamp(RNE(x/d),+-32512), signed high/low byte planes; fixed four-warp DP4A/F32 accumulation. Nonfinite or nonzero amax outside inclusive 2^-96..2^96 uses the raw F32 block path. 72-byte aligned prepared blocks.",
+    "sharing": "One preparation per identical unwritten input may serve individually authenticated products. Weight reads, product context and each consumer numerical authority remain independent.",
+    "transfer": "All five Dot complete GPU bodies/resources match the original reviewed packed recipe. Shared Prepare matched originally; early-signal Prepare only changes launch scheduling and has no payload load before its dependency wait. Direct/captured delayed-producer tests compare full prepared/output bytes against serialized reference, including NaN output poison.",
+    "row_transfer": "Model coverage is distributed across the listed rows and roles; it is not a claim that every role was independently tested at every row. Common fixed per-row arithmetic and operator row-invariance checks support transfer within the listed exact row set. K/N bind to the actual stored role through existing admission, not benchmark dimensions."
+  },
+  "independent_quality": {
+    "gemma26": {
+      "job": 563,
+      "report": "q8-i16-early-signal.json",
+      "result": {
+        "rc": 0,
+        "seconds": 48.77698373794556,
+        "command": [
+          "/home/pmeenan/scratch/m35-d3a/i16-early-signal-model/components_gemma4_models_gpu_test-diagnostic",
+          "--gtest_filter=ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel"
+        ],
+        "environment": {
+          "LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES": "auto",
+          "LLMP_DIAGNOSTIC_NODE_CAP_BYTES": "120259084288",
+          "LLMP_DIAGNOSTIC_TARGET_POLICY": "max_decode_rows 16\ncompact_expert_min_rows 1024\ncandidate_numerics block32_i16_product_input\nenable owner_solo_prompts\ndisable owner_padded_reads\n",
+          "LLMP_TEST_DATA": "/home/pmeenan/src/llmp-wt/d3a/tests/unit/data",
+          "LLMP_TEST_SCRATCH": "/home/pmeenan/scratch/m35-d3a/i16-early-signal-model/scratch",
+          "LD_LIBRARY_PATH": "/home/pmeenan/scratch/m35-d3a/i16-early-signal-model/lib/llmp"
+        },
+        "ELF_sha256": "d5d79995befdc07f8962225188420cdb8b0f496be70aed05d121f49b6f6355da",
+        "log_sha256": "ff99c2d18790d36d47597a574caf7a812d3b79707bbf142c9b469f59a9621508",
+        "recording_unset": true,
+        "reference_inputs_unchanged": true,
+        "speed_authorized": false
+      },
+      "metrics": [
+        "gemma26 prompt: llama.cpp geometry 0 against the reference: max |logprob difference| 3.9887, mean 0.61992",
+        "gemma26 prompt: served against llama.cpp geometry 0: max |logprob difference| 4.0461, mean 0.66089",
+        "gemma26 prompt: llama.cpp geometry 1 against the reference: max |logprob difference| 4.5028, mean 0.92111",
+        "gemma26 prompt: served against llama.cpp geometry 1: max |logprob difference| 4.3498, mean 0.85733",
+        "gemma26 prompt: top 1852 (production 1852, margins 0.0000 and 0.0000), served max |logprob difference| 1.0974 (bound 9.0057), mean 0.16296 (bound 1.84223)",
+        "gemma26 decode: llama.cpp geometry 0 against the reference: max |logprob difference| 2.1573, mean 0.30031",
+        "gemma26 decode: served against llama.cpp geometry 0: max |logprob difference| 3.0545, mean 0.30598",
+        "gemma26 decode: llama.cpp geometry 1 against the reference: max |logprob difference| 5.0639, mean 0.60443",
+        "gemma26 decode: served against llama.cpp geometry 1: max |logprob difference| 5.0465, mean 0.56100",
+        "gemma26 decode: top 236772 (production 236772, margins 0.0000 and 0.0000), served max |logprob difference| 1.5429 (bound 10.1278), mean 0.27702 (bound 1.20887)"
+      ],
+      "observed_rows": [
+        1,
+        2
+      ],
+      "products": {
+        "prompt": 204,
+        "decode": 146
+      },
+      "head_owner": {
+        "component": 92,
+        "role": 0
+      },
+      "reference_hashes": {
+        "golden": "effcf7d82eb41184061a9a0e044489a2cb4eca8bd6d12fa99fc39575ae5d8318",
+        "provenance": "ef40f98276acdc6121621740db3642b45691388edaea653f18c8c180cda56c27",
+        "preregistration": "0286747d3785cfdc97e6f412fdbe55c64bff8f9ce7524e6cc11cfab6a76b8356"
+      }
+    },
+    "e4b": {
+      "k4": {
+        "report": "q8-i16-e4b-diagnostic.json",
+        "jobs": {
+          "build": 530,
+          "model": 532
+        },
+        "actual": {
+          "job": 532,
+          "started_utc": "2026-11-08T07:13:16.143174+00:00",
+          "rc": 0,
+          "seconds": 89.027503490448,
+          "command": [
+            "/home/pmeenan/scratch/m35-d3a/i16-e4b/verify_equivalence_gpu_test-diagnostic",
+            "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk4"
+          ],
+          "ELF_sha256": "9704638117cd981c163d35e809f2fc998a99532c795b6ddd65ad90d6fd2f09a4",
+          "checkpoint_path": "/home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf",
+          "checkpoint_sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+          "input_sha256": {
+            "tests/unit/verify_equivalence_gpu_test.cc": "c1bb9416c9fca9a8b09d90d40afbe756db2d9c2b25f2337ee529d09ff2994a8f",
+            "docs/experiments/m35-x3-pdl-verify/bounds.json": "052d643999e6d522b4f34b84a31b485717b97ac0a59d735fae48be64e6abbe0f",
+            "docs/experiments/m35-x3-pdl-verify/golden/batch_sensitivity.json": "d9e1b8b6b60c5d98944735edcc96a79882535f692c3d110c717c7c94b75ffb5e",
+            "docs/experiments/m35-x3-pdl-verify/golden/provenance.json": "168f0392298b1e0a3f3241438d3a3dfc4a9ad7845b553e7c1ad1de941c1daed8",
+            "tools/reference/batch_sensitivity_golden.py": "553f3ff75eaf464f556a787938d13abcb338db0fd70f7414add0548d935427f9",
+            "tools/reference/batch_sensitivity.cc": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+            "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt": "2b27a6412d1dcca2ca8242f893d8f118e507357ed036d87fc68cd0fbba487ec3"
+          },
+          "link_inputs": "Frozen531 standalone ELF; no archives rehashed while builder owns tree",
+          "checkpoint_stat": {
+            "size": 8192953472,
+            "mtime_ns": 1794026924916715705
+          },
+          "log_sha256": "1c6ec5589b288821fefcca89e9fc0370a353cba9725a6c0ad3ecae0832d665f7",
+          "recording_unset": true,
+          "diagnostic_service_environment_absent": true
+        },
+        "metrics": [
+          "e4b-k4 across_window_and_ring: 1024 rows; mean KL 2.5668e-04 (reference 1.3542e-03), max KL 1.8631e-02 (reference 3.0530e-02), argmax differs 8 (reference 18), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 1.1162e-04 / 3 / 0",
+          "e4b-k4 below_window: 1024 rows; mean KL 2.9705e-04 (reference 2.1132e-03), max KL 2.1109e-02 (reference 4.2405e-01), argmax differs 7 (reference 22), hard 0 (reference 1), largest margin 0.000 (reference 0.713); reference spread 5.9143e-05 / 0 / 0"
+        ],
+        "products": {
+          "verify": 259,
+          "decode": 175
+        },
+        "observed_rows": [
+          1,
+          4
+        ]
+      },
+      "k8": {
+        "report": "q8-i16-e4b-diagnostic.json",
+        "jobs": {
+          "build": 530,
+          "model": 531
+        },
+        "actual": {
+          "job": 531,
+          "started_utc": "2026-11-08T07:09:03.942308+00:00",
+          "rc": 0,
+          "seconds": 86.40235710144043,
+          "command": [
+            "/home/pmeenan/scratch/m35-d3a/i16-e4b/verify_equivalence_gpu_test-diagnostic",
+            "--gtest_filter=Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk8"
+          ],
+          "ELF_sha256": "9704638117cd981c163d35e809f2fc998a99532c795b6ddd65ad90d6fd2f09a4",
+          "checkpoint_path": "/home/pmeenan/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38/gemma-4-E4B-it-Q8_0.gguf",
+          "checkpoint_sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+          "input_sha256": {
+            "tests/unit/verify_equivalence_gpu_test.cc": "c1bb9416c9fca9a8b09d90d40afbe756db2d9c2b25f2337ee529d09ff2994a8f",
+            "docs/experiments/m35-x3-pdl-verify/bounds.json": "052d643999e6d522b4f34b84a31b485717b97ac0a59d735fae48be64e6abbe0f",
+            "docs/experiments/m35-x3-pdl-verify/golden/batch_sensitivity.json": "d9e1b8b6b60c5d98944735edcc96a79882535f692c3d110c717c7c94b75ffb5e",
+            "docs/experiments/m35-x3-pdl-verify/golden/provenance.json": "168f0392298b1e0a3f3241438d3a3dfc4a9ad7845b553e7c1ad1de941c1daed8",
+            "tools/reference/batch_sensitivity_golden.py": "553f3ff75eaf464f556a787938d13abcb338db0fd70f7414add0548d935427f9",
+            "tools/reference/batch_sensitivity.cc": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+            "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt": "2b27a6412d1dcca2ca8242f893d8f118e507357ed036d87fc68cd0fbba487ec3"
+          },
+          "link_inputs_unchanged": true,
+          "log_sha256": "1dc9303cecd873c0a22fc0ee9d942ec4a49ba8b9b83944a4a89947e9be458622",
+          "recording_unset": true,
+          "diagnostic_service_environment_absent": true
+        },
+        "metrics": [
+          "e4b-k8 across_window_and_ring: 1024 rows; mean KL 2.5668e-04 (reference 1.2759e-03), max KL 1.8631e-02 (reference 4.2557e-02), argmax differs 8 (reference 16), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 4.7735e-05 / 1 / 0",
+          "e4b-k8 below_window: 1024 rows; mean KL 2.9705e-04 (reference 1.4791e-03), max KL 2.1109e-02 (reference 3.8104e-02), argmax differs 7 (reference 17), hard 0 (reference 0), largest margin 0.000 (reference 0.000); reference spread 6.1416e-05 / 3 / 0"
+        ],
+        "products": {
+          "verify": 259,
+          "decode": 175
+        },
+        "observed_rows": [
+          1,
+          8
+        ]
+      }
+    },
+    "gptoss": {
+      "row1_depth": {
+        "job": 328,
+        "runtime_sha256": "5541594c579fbb8afdd5433425551753b42b1395c68420e3fea20beb39dc5c9f",
+        "context": 10240,
+        "chunk": 1,
+        "slots": 1,
+        "reference_sha256": "7f2595abdb7055ac26f00f059cb0983b50567e524610e0722c199f9b209c689b",
+        "candidate_sha256": "adab86cd2c0b1dbf89adf6edac0e3d2484427b8ae96a90b5c607ddac906c3a83",
+        "bounds_sha256": "e4ff683bcc7ef7706b636b6e3c82b5300112de6c2da3064b4f2c65be47f2f784",
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 9215,
+            "limit": 9215,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 199,
+            "limit": 1068,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 2.24399071633552,
+            "limit": 14.0841,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.137285444620227,
+            "limit": 0.25,
+            "pass": true
+          }
+        ],
+        "pass": true,
+        "result": {
+          "targets": 9215,
+          "candidate": {
+            "nll": 4.372081576342499,
+            "ppl": 79.20833841866812
+          },
+          "reference": {
+            "nll": 4.349889739635119,
+            "ppl": 77.46992059261729
+          },
+          "ppl_delta_pct": 2.24399071633552,
+          "mean_abs_nll_diff": 0.137285444620227,
+          "max_abs_nll_diff": 5.041743552884789,
+          "max_abs_nll_diff_at": [
+            0,
+            9040
+          ],
+          "top1_agreement": 0.9194791101465003,
+          "greedy_mismatches": 742,
+          "near_tie_mismatches": 543,
+          "hard_mismatches": 199,
+          "topk_overlap": 0.9295496473141087
+        }
+      },
+      "row4_depth": {
+        "job": 334,
+        "runtime_sha256": "5541594c579fbb8afdd5433425551753b42b1395c68420e3fea20beb39dc5c9f",
+        "context": 10240,
+        "chunk": 4,
+        "slots": 1,
+        "reference_sha256": "7f2595abdb7055ac26f00f059cb0983b50567e524610e0722c199f9b209c689b",
+        "candidate_sha256": "3945ee8bd30c17e807ad9b1b77754af674e691d2c57b37de8ae83e2bc101c10d",
+        "bounds_sha256": "e4ff683bcc7ef7706b636b6e3c82b5300112de6c2da3064b4f2c65be47f2f784",
+        "checks": [
+          {
+            "bound": "expected_targets",
+            "value": 9215,
+            "limit": 9215,
+            "pass": true
+          },
+          {
+            "bound": "max_hard_mismatches",
+            "value": 236,
+            "limit": 1068,
+            "pass": true
+          },
+          {
+            "bound": "max_abs_ppl_delta_pct",
+            "value": 2.830081414960084,
+            "limit": 14.0841,
+            "pass": true
+          },
+          {
+            "bound": "max_mean_abs_nll_diff",
+            "value": 0.14297451840501366,
+            "limit": 0.25,
+            "pass": true
+          }
+        ],
+        "pass": true,
+        "result": {
+          "targets": 9215,
+          "candidate": {
+            "nll": 4.377797484631079,
+            "ppl": 79.66238241749328
+          },
+          "reference": {
+            "nll": 4.349889739635119,
+            "ppl": 77.46992059261729
+          },
+          "ppl_delta_pct": 2.830081414960084,
+          "mean_abs_nll_diff": 0.14297451840501366,
+          "max_abs_nll_diff": 5.088217373545575,
+          "max_abs_nll_diff_at": [
+            0,
+            6530
+          ],
+          "top1_agreement": 0.9145957677699403,
+          "greedy_mismatches": 787,
+          "near_tie_mismatches": 551,
+          "hard_mismatches": 236,
+          "topk_overlap": 0.9282094411285426
+        }
+      }
+    },
+    "qwen": {
+      "candidate": {
+        "job": 333,
+        "report": "q8-i16-qwen-diagnostic.json",
+        "result": {
+          "arms": [
+            {
+              "arm": "i16",
+              "native_returncode": 0,
+              "seconds": 30.277130365371704,
+              "comparison_returncode": 0
+            }
+          ],
+          "references_unchanged": true,
+          "closure_unchanged": true,
+          "qualification": "diagnostic ONLY, no grants/adoption"
+        },
+        "ok": true,
+        "argmax": {
+          "steps": 192,
+          "equal": 185
+        },
+        "allowed_near_ties": 7,
+        "ppl_unfused": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.70923,
+          "ppl": 15.0177,
+          "seconds": 7.13689
+        },
+        "ppl_llmp": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.7070036242179834,
+          "ppl": 14.984309558795308
+        },
+        "ppl_relative_to_unfused": -0.00222340579480821,
+        "observed_rows": [
+          1
+        ],
+        "rule": "192 full-logit teacher rows: exact argmax or unchanged oracle near-tie rule. 3557 scored targets: PPL within2% of same-weight independent unfused oracle."
+      },
+      "chunk4_independent_quality": {
+        "job": 337,
+        "report": "q8-i16-qwen-diagnostic.json",
+        "result": {
+          "arms": [
+            {
+              "arm": "i16",
+              "native_returncode": 0,
+              "seconds": 199.0353078842163,
+              "comparison_returncode": 0
+            }
+          ],
+          "references_unchanged": true,
+          "closure_unchanged": true,
+          "qualification": "diagnostic ONLY, no grants/adoption"
+        },
+        "ok": true,
+        "argmax": {
+          "steps": 192,
+          "equal": 186
+        },
+        "allowed_near_ties": 6,
+        "ppl_unfused": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.70923,
+          "ppl": 15.0177,
+          "seconds": 7.13689
+        },
+        "ppl_llmp": {
+          "tokens": 3558,
+          "scored": 3557,
+          "mean_nll": 2.697331997844165,
+          "ppl": 14.84008548020336
+        },
+        "ppl_relative_to_unfused": -0.011827012112150308,
+        "observed_rows": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "rule": "192 full-logit teacher rows: exact argmax or unchanged oracle near-tie rule. 3557 scored targets: PPL within2% of same-weight independent unfused oracle.",
+        "source_sha256": "aba4d59af7fa8b32a7a3d403a1f100f3e425001f13772a5ef822937cf8c7bd0f",
+        "ELF_sha256": "4a9a27eb8a35e5940a5c029a241a1aa02f876188cd00fb9c5660996df9f32d8a",
+        "reference_protocol": "Same b11254 source-GGUF oracle reproduced325, unchanged comparator and2% PPL bound; same192 teacher-forced full logits and3557 scored targets."
+      },
+      "oracle": {
+        "job": 325,
+        "source_commit": "8019dc563b1ecbae6b161a70c3a1359f1b206c1e",
+        "image": "sha256:6dd025913fdf0ac258850ac1405dde3edbdb64c7c6d60533ee63e16448f66607",
+        "same_GGUF_shards_verified": true,
+        "arms": [
+          "fused",
+          "unfused"
+        ],
+        "full_logit_rows_per_arm": 192,
+        "NLL_rows_per_arm": 3557
+      },
+      "native_client": {
+        "source_sha256": "817ca5cce46131ab86c1be8e0c2f47dc692d692d37e5b414362272eae22968e0",
+        "ELF_sha256": "352a4a60670619079ad60e4a2709c6d1fc9731a79083848c0eda4c2f6721df97",
+        "context": 8192,
+        "prefill_chunk": 512,
+        "slots": 1,
+        "kv": "F16",
+        "teacher": "unfused oracle generated.tokens",
+        "observations_paid_bytes": 16777216,
+        "node_cap_bytes": 119185342464,
+        "startup": "auto",
+        "record": "unset",
+        "policy": "max_decode_rows 16\ncandidate_numerics block32_i16_product_input\nenable owner_row_invariant\n",
+        "closure": "explicit owned pinned cuBLAS LD_LIBRARY_PATH; exact libraries verified"
+      }
+    }
+  },
+  "exclusions": [
+    "No rows5,6,7,9..16 or unbounded row interval",
+    "No MatMulId, routed experts, fused GLU, non-Q8_0 weights or arbitrary viewed/grouped weight transfer",
+    "No dense qkv, GDN beta/alpha/output, HC Sinkhorn/combine, head projection/markov or MoE router/shared_gate grant",
+    "No source-approval, shape-only, model-name or allow-lossy authority; all source/semantic/stage/component/role/device bindings remain required",
+    "Identical printed aggregate errors do not establish bitwise identity of all model outputs"
+  ],
+  "reference_policy": "All listed independent references and their existing bounds remain unchanged; record mode was unset. Failed earlier candidates and incomplete speed screens remain in companion reports."
+}

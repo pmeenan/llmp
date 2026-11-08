@@ -23,12 +23,15 @@ using Stream = void*;  // a cudaStream_t
 
 // The product templates (templates.cuh).
 enum class Template : std::uint8_t {
-  kVector,     // decode-shaped: rows <= 16, each weight read once
-  kVectorGlu,  // the same over a gate and an up weight, then a GLU
-  kMatrix,     // tiles decoded to shared memory, mma.sync
-  kMatrixFma,  // the same tiles, F32 FMA
-  kGrouped,    // expert tiles; MMA when supported, otherwise F32 FMA
-  kRows,       // rows gathered by index, decoded to F32
+  kVector,              // decode-shaped: rows <= 16, each weight read once
+  kVectorGlu,           // the same over a gate and an up weight, then a GLU
+  kMatrix,              // tiles decoded to shared memory, mma.sync
+  kMatrixFma,           // the same tiles, F32 FMA
+  kGrouped,             // expert tiles; MMA when supported, otherwise F32 FMA
+  kRows,                // rows gathered by index, decoded to F32
+  kVectorI16,           // explicit block32 signed16 activation recipe, caller-owned scratch
+  kPrepareI16,          // explicit graph activation, one launch
+  kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
   kCount
 };
 

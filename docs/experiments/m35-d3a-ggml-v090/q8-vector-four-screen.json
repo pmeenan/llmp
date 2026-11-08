@@ -1,0 +1,384 @@
+{
+  "scope": "Scratch-only root-designed four-values-per-lane Q8_0 F32 vector experiment. No production adoption, new decoder, matrix change, or model runs.",
+  "jobs": {
+    "build": "spark:d3a-q8-four-build2 shared timeout600 rc0",
+    "proof": "spark:d3a-q8-four-proof2 exclusive timeout600 rc0",
+    "screen": "spark:d3a-q8-four-screen2 exclusive timeout600 rc0"
+  },
+  "protocol": {
+    "purpose": "Root-designed scratch Q8_0-only F32 vector four-values/lane schedule experiment; no production adoption.",
+    "kernel": "Eightwarps/block, oneoutput/warp, Cols1/2/4/8/16, laneK=k0+4lane and k0+=128, scale+twoalignedushortcodes, float4F32inputs, fourFMAs, fullwarp reduction, originalRowScale. Only Q8_0 kVector pointer override; otherdecoder/template launchers untouched.",
+    "correctness_before_timing": "Existing direct DecodeGpuTest VectorAndMatrixProductsOfEveryDecoder, ProductsAreRowInvariant, MatricesOfOneWeightAndGroupedEdges, EveryTemplateCapturesAsOneKernel, plus scratchQ8VectorFourTailsPitchesGuardsAndRowInvariance. AddedK32/96/128/160/2816 \u00d7rows1/2/3/8/16,first3 outputs11, xstrideK+4, ystride16, prefix/suffix16floats and ypadding sentinel0xa5; three repeatedruns and single/multirowbitagreement. Existing F32 FP64 bound UNCHANGED: (K+4)*2^-24*sumAbs(w*x)+2^-24*sumAbs(w), basedoncurrent Tolerance(id,false,K)/Bound. Alloutputsfinite. No bound chosen from observed errors.",
+    "timing": "Only after direct correctness pass and root source review: identical priorQ8K2816N4096 normalplanner comparator+productionmeasuredranks/devicefacts, exacttwo-passactivationextent,4copies>actualL2,seededdata.64launchgraphs,7alternatingbatches,two warmups. Reportnormal/candidate andpriorF32vector/FP64sampleerrors separately. No modelruns.",
+    "build": "Compile ONE scratch decode_q8_0.cu using original compilecommand, replace corresponding object ONLY in COPY of original decodearchive. Link scratchtest+priorQ8benchmark hostobject with existingclosure except copieddecodearchive. Preserve alloriginals and archive/object hashes. Sharedtimeout600; boundedGPUcorrectness600 then microbench600. Stop/report realfailure; no othervariants."
+  },
+  "protocol_sha256": "528a577be03c648a6f5d40e757687a81999e69abf911feab54207d43f0757baa",
+  "kernel_diff_sha256": "f568790637a5d85d305e9892c0d5fa1df231090a5ac41b2332e06ed93285982e",
+  "test_diff_sha256": "a99ae9371f3843acc47669a7cef5fcc96a29019f12d2c1646e01e0fa7e1e9278",
+  "correctness": {
+    "focused_tests_passed": 5,
+    "new_cases": 25,
+    "K": [
+      32,
+      96,
+      128,
+      160,
+      2816
+    ],
+    "rows": [
+      1,
+      2,
+      3,
+      8,
+      16
+    ],
+    "first": 3,
+    "outputs": 11,
+    "x_stride": "K+4",
+    "y_stride": 16,
+    "prefix_suffix_guard_floats": 16,
+    "guard_and_output_padding_byte": 165,
+    "repeats": 3,
+    "single_multirow_bitwise_equal": true,
+    "fp64_bound": "Unchanged current F32 test bound: ((K+4)*2^-24)*sumAbs(w*x) + 2^-24*sumAbs(w).",
+    "worst_fraction_of_bound": 0.0272520433
+  },
+  "provenance": {
+    "kind": "provenance",
+    "device": "NVIDIA GB10",
+    "arch": 121,
+    "sms": 48,
+    "driver": 13000,
+    "runtime": 13040,
+    "reps": 64,
+    "batches": 7,
+    "case": "dense_quantized",
+    "rows_filter": 0
+  },
+  "weights": {
+    "kind": "dense_quantized_weights",
+    "encoding": "q8_0",
+    "k": 2816,
+    "n": 4096,
+    "copies": 4,
+    "weight_bytes": 12255232,
+    "rotating_bytes": 49020928,
+    "l2_bytes": 25165824,
+    "seed": 20261108
+  },
+  "rows": {
+    "1": {
+      "normal_implementations": [
+        "llmp.q8_1",
+        "llmp.mmvq.prepared"
+      ],
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 1,
+        "all_finite": true,
+        "relative_rms": 0.00529850428,
+        "max_abs": 0.99042511
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 48.7735011,
+          "min_us": 48.6310013,
+          "max_us": 52.6795015
+        },
+        "four_value_f32_vector": {
+          "samples": 7,
+          "median_us": 62.8099963,
+          "min_us": 60.5299994,
+          "max_us": 67.3390031
+        }
+      },
+      "slowdown_percent": 28.77893709377366,
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.22392948,
+        "four_value_vector_max_abs_error": 1.40476952e-05,
+        "previous_generic_vector_max_abs_error": 8.25203639e-06
+      },
+      "prior_generic_vector_median_us": 54.8529997
+    },
+    "2": {
+      "normal_implementations": [
+        "llmp.q8_1",
+        "llmp.mmvq.prepared"
+      ],
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 2,
+        "all_finite": true,
+        "relative_rms": 0.0052503782,
+        "max_abs": 1.28039551
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 50.4144989,
+          "min_us": 50.3035001,
+          "max_us": 51.7159998
+        },
+        "four_value_f32_vector": {
+          "samples": 7,
+          "median_us": 65.2669966,
+          "min_us": 64.607501,
+          "max_us": 69.5535019
+        }
+      },
+      "slowdown_percent": 29.46076629554677,
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.444634001,
+        "four_value_vector_max_abs_error": 1.40476952e-05,
+        "previous_generic_vector_max_abs_error": 1.33939029e-05
+      },
+      "prior_generic_vector_median_us": 57.9565018
+    },
+    "8": {
+      "normal_implementations": [
+        "llmp.q8_1",
+        "llmp.mmvq.prepared"
+      ],
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 8,
+        "all_finite": true,
+        "relative_rms": 0.00536457285,
+        "max_abs": 1.28039169
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 53.8010001,
+          "min_us": 53.6824986,
+          "max_us": 60.4499988
+        },
+        "four_value_f32_vector": {
+          "samples": 7,
+          "median_us": 83.1850022,
+          "min_us": 82.434997,
+          "max_us": 94.4290012
+        }
+      },
+      "slowdown_percent": 54.61608900463544,
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.223933295,
+        "four_value_vector_max_abs_error": 1.45104633e-05,
+        "previous_generic_vector_max_abs_error": 9.52949793e-06
+      },
+      "prior_generic_vector_median_us": 114.881501
+    },
+    "16": {
+      "normal_implementations": [
+        "ggml.mul_mat.mmq"
+      ],
+      "numerical_pair": {
+        "kind": "numerical_pair",
+        "encoding": "q8_0",
+        "rows": 16,
+        "all_finite": true,
+        "relative_rms": 0.00532675978,
+        "max_abs": 1.2817421
+      },
+      "timing": {
+        "normal_planner": {
+          "samples": 7,
+          "median_us": 69.7730035,
+          "min_us": 69.6624964,
+          "max_us": 76.1775002
+        },
+        "four_value_f32_vector": {
+          "samples": 7,
+          "median_us": 128.479004,
+          "min_us": 127.171993,
+          "max_us": 139.918998
+        }
+      },
+      "slowdown_percent": 84.13856012375905,
+      "sampled_fp64": {
+        "count": 6,
+        "planner_max_abs_error": 0.231366232,
+        "four_value_vector_max_abs_error": 1.94396344e-05,
+        "previous_generic_vector_max_abs_error": 1.31491523e-05
+      },
+      "prior_generic_vector_median_us": 236.625493
+    }
+  },
+  "source_receipt": {
+    "decode_q8_0.cu": {
+      "original": "/home/pmeenan/src/llmp-wt/d3a/src/kernels/decode/decode_q8_0.cu",
+      "original_sha256": "9a14bc4ef4c72b7018c17bb7d1fb083a8951ab0976f6613618435b802dd80dcd",
+      "scratch_sha256": "2c79695f3c9d62daa30acd566b41f605a7399bfe233ac49ce2ed61338f8ee8c8"
+    },
+    "decode_gpu_test.cc": {
+      "original": "/home/pmeenan/src/llmp-wt/d3a/tests/unit/decode_gpu_test.cc",
+      "original_sha256": "f62ff2d9b04d37d7772d7699b90c7bb9f3f60e39a502d9c8438158fbf97b48b6",
+      "scratch_sha256": "097cc9182f5e26c3f68231ec0126a6e5e040f950103edf02de0da11ff5960e09"
+    }
+  },
+  "original_decode_archive_sha256": "4b3b2687950bf7d290286a710afb95e7e3c35d577fb6e7b56892e0eba95f7570",
+  "copied_decode_archive_sha256": "61d5e800be6b6e06f5bb9bdf7ed87630f9ff4baa098edae77ff60901df9decdf",
+  "unchanged_other_archive_members": 11,
+  "only_replaced_member": "decode_q8_0.cu.o",
+  "binaries_and_objects": {
+    "decode_q8_0.cu.o": "e2640a3e44d2d75d5aff54e567cc6c35b50f139975fccbfe21df018939e2770b",
+    "decode_gpu_test.cc.o": "726bda62eae4c81c1bcdf1a4db2509a05e29bde91365be326ba414fb4c33af1a",
+    "decode_gpu_test": "b01557d978813ca810ebfae08934b539cc37a038f59e62de5301c206489a073a",
+    "decode_templates": "ddd2c7a6983bf1eacd936e1bb8a46422f45a37cc7d3eaff62c8e714aeda0c299"
+  },
+  "other_input_archives": {
+    "src/kernels/decode/libllmp_decode_selected.a": {
+      "sha256": "0ad536f147d2d6c4df40e1840aad9128488b8ffadeb85d73159ae0d433ffe6af",
+      "bytes": 3592778
+    },
+    "src/kernels/reference/libllmp_reference_kernels.a": {
+      "sha256": "d99ad879c5121e645c7af247960e066523660726c4da188777e470f2baf32b36",
+      "bytes": 3495336
+    },
+    "src/kernels/ggml/libllmp_ggml_kernels.a": {
+      "sha256": "15faf3f877059c26c9e89305aa511ddaba5028346b2b17cf4339d26bdebecbfa",
+      "bytes": 83053008
+    },
+    "libllmp_test_main.a": {
+      "sha256": "17b4403697e1b4a9136b27bd9db68ce546e2cb766937aa747f1aab7ad9376d27",
+      "bytes": 109350
+    },
+    "src/kernels/decode/libllmp_decode_kernels.a": {
+      "sha256": "4b3b2687950bf7d290286a710afb95e7e3c35d577fb6e7b56892e0eba95f7570",
+      "bytes": 18429612
+    },
+    "src/providers/cuda/libllmp_cuda_device_runtime.a": {
+      "sha256": "f682e1fdb692ead924e532a2c9dadcc5c71ecab76f0f53bacfeb15e39ec52d61",
+      "bytes": 912766
+    },
+    "src/kernels/ggml/libllmp_ggml_tensors.a": {
+      "sha256": "f10b60694d18873e13b538689eda3caee3db0ef73e7c5b8a59e789577661e673",
+      "bytes": 21652240
+    },
+    "src/kernels/common/libllmp_step_common.a": {
+      "sha256": "4edacd2348eb41967fb23a7b7f506af1ccacf27a1d1afd450c6a0f09fc2763f3",
+      "bytes": 3139342
+    },
+    "src/planner/libllmp_planner.a": {
+      "sha256": "d7825533394a6c7ef461acf248d2f47537898be96e1ce1f909619f9d4612f29a",
+      "bytes": 25782722
+    },
+    "src/execution/libllmp_execution.a": {
+      "sha256": "fdaac94b37c522d3333581de1fe5fb619bc09397e8b1b7749db84eebe7d3ed93",
+      "bytes": 6383854
+    },
+    "src/execution/libllmp_sampling.a": {
+      "sha256": "8428eb82f9430e4835612c4396b91fb3083be3de3b22700eba0f2dd12d37b558",
+      "bytes": 649634
+    },
+    "src/memory/libllmp_memory.a": {
+      "sha256": "4e04e608c22c91c92cca544c4bec9b61e4620f1f8ec2d9148395f6ae528fed46",
+      "bytes": 3153802
+    },
+    "src/components/libllmp_components.a": {
+      "sha256": "a2802eeb8bef127ac0bfc121815885c6f9ab2ebe26ae6856891855cd58d870da",
+      "bytes": 43371270
+    },
+    "src/spec/libllmp_spec.a": {
+      "sha256": "0c32f61ea7390091fc23625b24372b67c8b9dee56195953701d74ff70155b712",
+      "bytes": 30830132
+    },
+    "src/model/libllmp_model.a": {
+      "sha256": "02088f0954b2f32905d94300a17e2040a67bedd59f30c01abbaaba8ae17db0ee",
+      "bytes": 4773982
+    },
+    "src/ir/libllmp_ir.a": {
+      "sha256": "6d17f8ed5e4d03fa226cf789ba20a974975a7b5ab38d45147e12e2d5f160eeaa",
+      "bytes": 11083676
+    },
+    "src/catalog/libllmp_catalog.a": {
+      "sha256": "5c8a2ed196f57c5db66a25f4975ee41f3f1c9e72e6bef656644b92a814bfaa6e",
+      "bytes": 2015620
+    },
+    "src/artifact/libllmp_artifact.a": {
+      "sha256": "7ef5f44be9c260862199eacac84b1c47da5769634a7837bff68ff746494e0330",
+      "bytes": 6892136
+    },
+    "src/format/libllmp_format.a": {
+      "sha256": "5ce83f0cfd73860ad6bafdabd9dad0127d3e32b2ab639cec420b7300babef085",
+      "bytes": 593664
+    },
+    "src/base/libllmp_gguf.a": {
+      "sha256": "0e163a7991d3053bb4d5c08631f0a549d3feeb45bbadcd7dda69a5ddd739b83d",
+      "bytes": 969706
+    },
+    "src/kernels/ggml/libllmp_ggml_support.a": {
+      "sha256": "32c184464d24e139381d03f0097f4481b91768ecdfd59fbed44c4079795a440f",
+      "bytes": 549226
+    },
+    "src/providers/cuda/libllmp_cuda_device_memory.a": {
+      "sha256": "0ec3ec5b6cdf342dcf7d5e32c9c11ac9186bbb42dd6c100b6ebdeb6827fb103e",
+      "bytes": 1733682
+    },
+    "src/providers/libllmp_device_memory.a": {
+      "sha256": "c0e58f1493267c329770f768b73574713b24bccd0258a6db9d6a69886bab18fe",
+      "bytes": 1208992
+    },
+    "src/base/libllmp_base.a": {
+      "sha256": "bfa756ef629e1bf4115d69d956c388f3ed3a4e2d6046c4a41e8f9114cf9c7187",
+      "bytes": 2755780
+    },
+    "src/base/libllmp_json.a": {
+      "sha256": "7cdc40b8922298b11d46526696fbfe0333941ee00eb729b1a7489acf6d4a9e80",
+      "bytes": 1117116
+    },
+    "third_party/ds4-4802db0e251a3e2f/lib/libllmp_ds4_d2r.a": {
+      "sha256": "6bcabc8e61cbbd4a503334d20bd2d7ea5210033e1f4fa9b260927851b3e8d844",
+      "bytes": 255526
+    },
+    "third_party/ggml-444554daff48be74/lib/libllmp_ggml_cuda.a": {
+      "sha256": "24bf71aef1cb76cca3c6bf0979e2030f87a5ce0612fda3ff35629b460352bcce",
+      "bytes": 94742266
+    },
+    "third_party/ggml-444554daff48be74/lib/libllmp_ggml_base.a": {
+      "sha256": "8f55d06afc2297dcde7643420075ccd0bff51efd4311b80bad949e666c23caf0",
+      "bytes": 4080264
+    },
+    "third_party/ds4-4802db0e251a3e2f/lib/libllmp_ds4_hca.a": {
+      "sha256": "f18d8587cf3754a5816b1ec71b4499bebc922fd1b39c262e4581b879f2f04598",
+      "bytes": 281742
+    },
+    "src/kernels/ggml/libllmp_ggml_cutlass.a": {
+      "sha256": "5f9714d57f38fe4bcfa2203d6da9c8255ea689aa42bc08e8de8d33b1ec12cba2",
+      "bytes": 3592004
+    },
+    "third_party/googletest-5f495c6c7b90afbc/lib/libgmock.a": {
+      "sha256": "64be6935e0b4f77b5402667b819fc098c53a136cd9c11a834757f37a6f785b81",
+      "bytes": 1233656
+    },
+    "third_party/googletest-5f495c6c7b90afbc/lib/libgtest.a": {
+      "sha256": "d9250c124292915b64ca31dcdcc925760318011d3ccb4d100ce2a818e68bba32",
+      "bytes": 4762602
+    },
+    "src/platform/libllmp_platform.a": {
+      "sha256": "b0cd485609e617828ac73fb0144d0c498837c55ecbb3e6be15e18b4c8026355d",
+      "bytes": 9756288
+    },
+    "src/base/libllmp_report.a": {
+      "sha256": "cffd2bc9c3a9830384c04e58fe1b1457e3d5d9326859694b7077d47e0fba8f45",
+      "bytes": 758562
+    }
+  },
+  "normal_planner_fp64_samples_match_prior_generic_screen": true,
+  "normal_sample_digest": "3a83df188e3f78b9868150661b0a0432d8197be6033f222a64c0b5e0b1754348",
+  "raw_receipts": {
+    "build": "spark:~/scratch/m35-d3a/q8-vector-four/build-receipt.json",
+    "proof_log": "spark:~/.local/share/llmp/jobs/d3a-q8-four-proof2/log",
+    "screen_log": "spark:~/.local/share/llmp/jobs/d3a-q8-four-screen2/log",
+    "local": "/tmp/llmp-d3a-fa/q8-vector-four"
+  },
+  "prior_vector_receipt": "q8-f32-vector-screen.json",
+  "interpretation": "Current normal planner is faster at all tested rowcounts. Four-value mapping improves the earlier generic vector multirow samples but worsens rows1/2; cross-run prior vector values are context, not matched candidate-vs-candidate timing. Sampled error remains within unchanged direct correctness bounds. No model-level performance/quality qualification or adoption."
+}

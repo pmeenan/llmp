@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <limits>
@@ -387,6 +388,8 @@ constexpr MutationExempt kMutationExempt[] = {
      "a batch: it joins independent stores and elides nothing; its order and distinct-cache "
      "checks are pattern.cc's batch hazard checks (PlannerBatchTest.ConsecutiveStoresRunAsOne)"},
     {"bf16_branch", kElidesNothing},
+    {"block32_i16_product", kElidesNothing},
+    {"shared_i16_inputs", kElidesNothing},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
     {"hc_fold_inputs", kElidesNothing},
@@ -4214,6 +4217,102 @@ TEST(PlannerPatternTest, GateAndUpProductsJoinTheirGlu) {
       Patterns(isolated(GluGraph(1, false, false, true), Disabling({"prepared_inputs"}))).empty());
 }
 
+TEST(PlannerPatternTest, QualifiedI16ProductsTakePrecedenceOverGluFusion) {
+  auto ordinary = Any(ir::Primitive(Op::kMatMul));
+  auto sealed = ordinary;
+  sealed.shape = {.max_rows = 16, .k_multiple = 32};
+  sealed.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBlock32I16F32; };
+  sealed.accepts = +[](const ex::CapabilityQuery& q) {
+    ir::ProductParams p{};
+    if (q.params.size() < sizeof(p)) return false;
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return p.arithmetic == ir::ProductArithmetic::kBlock32I16F32;
+  };
+  auto prepared = sealed;
+  prepared.op = ir::Fused(FusedKind::kPreparedI16Product);
+  const auto registry =
+      Registry({Fake("t.product", ordinary), Fake("t.i16", sealed),
+                Fake("t.prepare", Any(ir::Fused(FusedKind::kPrepareI16))),
+                Fake("t.prepared", prepared), Fake("t.glu", Any(ir::Primitive(Op::kGlu))),
+                Fake("t.fused", Any(ir::Fused(FusedKind::kMatMulGlu)))});
+  const auto graph = [](Encoding encoding = Encoding::kQ8_0, std::uint64_t rows = 1) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(F32({64, rows}));
+    const auto wg = b.Weight(
+        {.encoding = encoding, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({64, 32})},
+        W(0));
+    const auto wu = b.Weight(
+        {.encoding = encoding, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({64, 32})},
+        {.component = 2, .role = 1});
+    b.SetComponent(1);
+    const auto gate = b.MatMul(wg, x);
+    b.SetComponent(2);
+    const auto up = b.MatMul(wu, x);
+    b.SetComponent(3);
+    b.Output(b.Glu(gate, up, {.kind = ir::GluKind::kGeGluTanh}));
+    return Finish(b);
+  };
+  const auto qualified = [&](const ir::Graph& g, unsigned products) {
+    constexpr std::array changes{NumericalChange::kBlock32I16ProductInput};
+    auto policy = FixtureNumericalPolicy(g, {}, changes);
+    std::vector<NumericalQualification> entries;
+    for (const auto& entry : policy.numerical->entries()) {
+      if ((entry.component == 1 && (products & 1)) || (entry.component == 2 && (products & 2)))
+        entries.push_back(entry);
+    }
+    if (entries.empty()) {
+      policy.numerical.reset();
+    } else {
+      auto bound =
+          NumericalQualifications::Bind(entries, entries.front().source, entries.front().semantic);
+      EXPECT_TRUE(bound) << (bound ? "" : bound.error());
+      if (bound) policy.numerical = std::move(*bound);
+    }
+    return policy;
+  };
+  const auto g = graph();
+  const auto both = qualified(g, 3);
+  const SelectionView view(registry, kDevice, both, false, false);
+  const MatchContext context(g, view);
+  const auto glu = FindPattern("mul_mat_glu");
+  ASSERT_NE(glu, nullptr);
+  const auto gate = std::ranges::find_if(g.nodes(), [](const auto& n) {
+    return n.key == ir::Primitive(Op::kMatMul) && n.component == 1;
+  });
+  ASSERT_NE(gate, g.nodes().end());
+  const auto anchor = g.producer(gate->out[0]);
+  EXPECT_FALSE(glu->match(context, anchor));
+  const auto plan = PlanOf(g.Clone(), registry, both);
+  EXPECT_EQ(std::ranges::count(Patterns(plan), "block32_i16_product"), 2);
+  EXPECT_EQ(std::ranges::count(Patterns(plan), "shared_i16_inputs"), 1);
+  EXPECT_EQ(std::ranges::count(Names(plan, registry), "t.prepared"), 2);
+  EXPECT_EQ(std::ranges::count(Names(plan, registry), "t.glu"), 1);
+  EXPECT_EQ(std::ranges::count(Names(plan, registry), "t.fused"), 0);
+  for (const unsigned products : {0U, 1U, 2U}) {
+    const auto policy = qualified(g, products);
+    const SelectionView partial_view(registry, kDevice, policy, false, false);
+    const MatchContext partial(g, partial_view);
+    EXPECT_TRUE(glu->match(partial, anchor));
+  }
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kBlock32I16ProductInput};
+  EXPECT_EQ(Names(PlanOf(g.Clone(), registry, candidate), registry),
+            (std::vector<std::string>{"t.fused"}));
+  auto disabled = both;
+  disabled.disabled = {"block32_i16_product"};
+  EXPECT_EQ(Names(PlanOf(g.Clone(), registry, disabled), registry),
+            (std::vector<std::string>{"t.fused"}));
+  const auto no_i16 = Registry(
+      {Fake("t.product", ordinary), Fake("t.fused", Any(ir::Fused(FusedKind::kMatMulGlu)))});
+  EXPECT_EQ(Names(PlanOf(g.Clone(), no_i16, both), no_i16), (std::vector<std::string>{"t.fused"}));
+  for (const auto& unsupported : {graph(Encoding::kQ4_0), graph(Encoding::kQ8_0, 17)}) {
+    EXPECT_EQ(Names(PlanOf(unsupported.Clone(), registry, qualified(unsupported, 3)), registry),
+              (std::vector<std::string>{"t.fused"}));
+  }
+}
+
 // x [8, 2, rows] rotated, its rows stored at idx; `owners` stores of
 // row slices.
 ir::Graph RopeStoreGraph(int owners, int links = 1) {
@@ -4960,7 +5059,7 @@ TEST(PlannerPlacementTest, APreparedInputKeepsItsSourceLive) {
   const TensorId x = b.Input(F32({64, 2}));
   TensorId sum{};
   for (std::uint16_t i = 0; i < 3; ++i) {
-    const TensorId p = b.MatMul(b.Weight(Q8(64, 32), W(i)), x);
+    const TensorId p = b.MatMul(b.Weight(Q8(64, 32), W(static_cast<std::uint16_t>(i))), x);
     sum = sum.valid() ? b.Add(sum, p) : p;
   }
   b.Output(sum);
@@ -5944,6 +6043,162 @@ TEST(PlannerPatternCoverageTest, InverseGroupedProductCannotEraseObservableRotat
 // and composites have no matcher and are tested by the policy/selection suites.
 // Test names are checked against GTest registration even under a filtered run;
 // the normal planner_test run executes every listed control.
+TEST(PlannerPatternCoverageTest, I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority) {
+  std::vector implementations{Fake("t.product", Any(ir::Primitive(Op::kMatMul)))};
+  ex::Capability i16{.op = ir::Primitive(Op::kMatMul),
+                     .operands = kProductRules,
+                     .shape = {.max_rows = 16, .k_multiple = 32}};
+  i16.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBlock32I16F32; };
+  i16.accepts = +[](const ex::CapabilityQuery& q) {
+    ir::ProductParams params{};
+    if (q.params.size() < sizeof(params)) return false;
+    std::memcpy(&params, q.params.data(), sizeof(params));
+    return params.arithmetic == ir::ProductArithmetic::kBlock32I16F32;
+  };
+  implementations.push_back(Fake("t.i16", i16));
+  const auto registry = Registry(std::move(implementations));
+  const auto graph = [](Encoding encoding, std::uint64_t rows, std::uint64_t batches,
+                        bool explicit_arithmetic = false) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w =
+        b.Weight({.encoding = encoding,
+                  .layout = encoding == Encoding::kQ8_0 ? Layout::kGgmlBlocks : Layout::kDense,
+                  .shape = ir::ShapeOf({64, 32})},
+                 W(0));
+    const auto x = b.Input(F32({64, rows, batches}));
+    b.Output(
+        b.MatMul(w, x,
+                 {.arithmetic = explicit_arithmetic ? ir::ProductArithmetic::kBf16F32
+                                                    : ir::ProductArithmetic::kImplementation}));
+    return Finish(b);
+  };
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kBlock32I16ProductInput};
+  const auto positive = graph(Encoding::kQ8_0, 2, 1);
+  ASSERT_NO_FATAL_FAILURE(
+      CheckMatcherRewrites("block32_i16_product", positive, registry, &candidate));
+  const auto pattern = FindPattern("block32_i16_product");
+  ASSERT_NE(pattern, nullptr);
+  const auto planned = PlanOf(positive.Clone(), registry, candidate);
+  ASSERT_EQ(planned.applied.size(), 1U);
+  EXPECT_EQ(planned.applied[0].pattern, "block32_i16_product");
+  EXPECT_TRUE(planned.applied[0].numerical_candidate);
+  EXPECT_EQ(Names(planned, registry), (std::vector<std::string>{"t.i16"}));
+  const auto defaults = PlanOf(positive.Clone(), registry);
+  EXPECT_TRUE(defaults.applied.empty());
+  EXPECT_NE(Names(defaults, registry), (std::vector<std::string>{"t.i16"}));
+  const SelectionView view(registry, kDevice, candidate, false, false);
+  for (const auto& bad :
+       std::array{graph(Encoding::kF16, 2, 1), graph(Encoding::kQ8_0, 17, 1),
+                  graph(Encoding::kQ8_0, 2, 2), graph(Encoding::kQ8_0, 2, 1, true)}) {
+    const MatchContext context(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+  }
+  // A sealed arithmetic request also needs a concrete implementation.
+  const auto ordinary = Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul)))});
+  const SelectionView no_recipe(ordinary, kDevice, candidate, false, false);
+  const MatchContext context(positive, no_recipe);
+  for (std::uint32_t i = 0; i < positive.nodes().size(); ++i)
+    if (positive.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+      EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+}
+
+TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts) {
+  auto ordinary = Any(ir::Primitive(Op::kMatMul));
+  auto sealed = ordinary;
+  sealed.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kBlock32I16F32; };
+  sealed.accepts = +[](const ex::CapabilityQuery& q) {
+    ir::ProductParams p{};
+    if (q.params.size() < sizeof(p)) return false;
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    return p.arithmetic == ir::ProductArithmetic::kBlock32I16F32;
+  };
+  auto prepared = sealed;
+  prepared.op = ir::Fused(ir::FusedKind::kPreparedI16Product);
+  const auto registry = Registry({Fake("t.product", ordinary), Fake("t.i16", sealed),
+                                  Fake("t.prepare", Any(ir::Fused(ir::FusedKind::kPrepareI16))),
+                                  Fake("t.prepared", prepared)});
+  const auto graph = [](unsigned readers, bool same_x, bool sealed_input,
+                        bool write_between = false) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = write_between ? b.State(F32({64, 2}), ir::StateRef{}) : b.Input(F32({64, 2}));
+    for (unsigned i = 0; i < readers; ++i) {
+      if (write_between && i == 1)
+        b.CacheStore(x, b.Input(F32({64, 1})),
+                     b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1}))));
+      const auto w = b.Weight({.encoding = Encoding::kQ8_0,
+                               .layout = Layout::kGgmlBlocks,
+                               .shape = ir::ShapeOf({64, 32})},
+                              W(static_cast<std::uint16_t>(i)));
+      const auto input = same_x ? x : b.Input(F32({64, 2}));
+      b.Output(b.MatMul(w, input,
+                        {.arithmetic = sealed_input ? ir::ProductArithmetic::kBlock32I16F32
+                                                    : ir::ProductArithmetic::kImplementation}));
+    }
+    return Finish(b);
+  };
+  Policy policy;
+  policy.numerical_candidates = {NumericalChange::kBlock32I16ProductInput};
+  const auto pattern = FindPattern("shared_i16_inputs");
+  ASSERT_NE(pattern, nullptr);
+  for (const unsigned readers : {2U, 3U}) {
+    const auto positive = graph(readers, true, true);
+    ASSERT_NO_FATAL_FAILURE(CheckMatcherRewrites("shared_i16_inputs", positive, registry, &policy));
+    const auto planned = PlanOf(graph(readers, true, false), registry, policy);
+    EXPECT_EQ(std::ranges::count(Names(planned, registry), "t.prepare"), 1);
+    EXPECT_EQ(std::ranges::count(Names(planned, registry), "t.prepared"), readers);
+    std::string streamed;
+    StreamPlanReport(planned, registry, [&](std::string_view part) { streamed.append(part); });
+    const auto bytes = PlanReportInventory::StorageBytes(planned, registry);
+    ASSERT_TRUE(bytes);
+    const auto snapshot = PlanReportInventory::Capture(planned, registry, *bytes);
+    ASSERT_TRUE(snapshot);
+    std::string saved;
+    snapshot->Stream([&](std::string_view part) { saved.append(part); });
+    EXPECT_EQ(saved, streamed);
+    EXPECT_NE(streamed.find("\"product_arithmetic\":\"block32_i16_f32\""), std::string::npos);
+    EXPECT_TRUE(std::ranges::all_of(planned.applied, [](const auto& a) {
+      return a.pattern != "shared_i16_inputs" || a.numerical_candidate;
+    }));
+  }
+  const SelectionView view(registry, kDevice, policy, false, false);
+  for (const auto& negative : {graph(1, true, true), graph(2, false, true), graph(2, true, false),
+                               graph(2, true, true, true)}) {
+    const MatchContext context(negative, view);
+    for (std::uint32_t i = 0; i < negative.nodes().size(); ++i)
+      if (negative.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+  }
+  // The extra pass must be a byte-for-byte semantic/provenance no-op when
+  // there is no shared preparation, including existing round1 seals.
+  std::vector<Pattern> two_rounds;
+  for (const auto& p : llmp::planner::Patterns())
+    if (p.round < 2) two_rounds.push_back(p);
+  for (const auto& unchanged : {graph(1, true, false), graph(2, false, false)}) {
+    const auto before = ApplyPatternTable(two_rounds, unchanged, view);
+    const auto after = ApplyPatterns(unchanged, view);
+    ASSERT_TRUE(before) << before.error().detail;
+    ASSERT_TRUE(after) << after.error().detail;
+    EXPECT_EQ(before->graph.Digest(), after->graph.Digest());
+    EXPECT_EQ(before->from, after->from);
+    EXPECT_EQ(before->tensors, after->tensors);
+    ASSERT_EQ(before->applied.size(), after->applied.size());
+    for (std::size_t i = 0; i < before->applied.size(); ++i) {
+      EXPECT_EQ(before->applied[i].pattern, after->applied[i].pattern);
+      EXPECT_EQ(before->applied[i].made, after->applied[i].made);
+      EXPECT_EQ(before->applied[i].replaced, after->applied[i].replaced);
+    }
+  }
+  const auto defaults = PlanOf(graph(2, true, false), registry);
+  EXPECT_EQ(std::ranges::count(Names(defaults, registry), "t.prepare"), 0);
+}
+
 TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalControls) {
   struct Coverage {
     std::string_view pattern;
@@ -5951,6 +6206,12 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
     std::string_view refusal;
   };
   constexpr Coverage coverage[] = {
+      {"shared_i16_inputs",
+       "PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts",
+       "PlannerPatternCoverageTest.SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts"},
+      {"block32_i16_product",
+       "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority",
+       "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority"},
       {"rounded_index_mask",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain"},

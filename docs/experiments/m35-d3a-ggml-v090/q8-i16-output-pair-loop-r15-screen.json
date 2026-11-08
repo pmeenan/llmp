@@ -1,0 +1,75 @@
+{
+  "status": "PASS bounded twoR15 operator screen only; no model qualification/adoption",
+  "job": 773,
+  "cases": [
+    {
+      "K": 4096,
+      "N": 2816,
+      "rows": 15,
+      "mode": "Dot-only",
+      "baseline_us": 171.793506,
+      "candidate_us": 126.436502,
+      "time_change_percent": -26.402048049476335
+    },
+    {
+      "K": 4096,
+      "N": 2816,
+      "rows": 15,
+      "mode": "Prepare+Dot",
+      "baseline_us": 172.454998,
+      "candidate_us": 128.709495,
+      "time_change_percent": -25.366329481503335
+    },
+    {
+      "K": 2816,
+      "N": 262144,
+      "rows": 15,
+      "mode": "Dot-only",
+      "baseline_us": 11689.3234,
+      "candidate_us": 7700.85573,
+      "time_change_percent": -34.12060333620336
+    },
+    {
+      "K": 2816,
+      "N": 262144,
+      "rows": 15,
+      "mode": "Prepare+Dot",
+      "baseline_us": 11767.2815,
+      "candidate_us": 7751.68037,
+      "time_change_percent": -34.125138673703006
+    }
+  ],
+  "counts": {
+    "fixture": 2,
+    "numeric_sample": 3840,
+    "numerical_control": 8,
+    "correctness": 4,
+    "timing": 56,
+    "post_timing_guards": 4,
+    "median": 8
+  },
+  "protocol": "7 alternating AB/BA batches,64 graph launches,2warmups; unchangedseeds/fourcopies>L2/faee vsarchived7319b2",
+  "criterion": "Both primary Dot-only medians <=2% regression; secondary separate",
+  "original_bounds_bits_guards_pass": true,
+  "max_error_fraction": 0.009433497447149617,
+  "inputs_unchanged": true,
+  "candidate_object_sha256": "faeea8441acd5c05321c18641c446a381f21ea987c6535c3b10ffec4b3547692",
+  "baseline_object_sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752",
+  "host_sha256": "7705bdd4e95aa1d01cd896aea9f238450690ffd94f7a890ef12d26b73b84391a",
+  "execution": {
+    "rc": 0,
+    "seconds": 33.58025985292625,
+    "ELF_sha256": "40bc0ad3af57d905a13e79c7c4af369a613b3c3d976418329bf75ee676f4398c",
+    "log_sha256": "e0fe35de396e2e50023b2498147ac322da841074955a887b29193f96cecb51f4",
+    "prereg_sha256": "2641a006ed1d5b06b0c32186d9ba0bffc8e9c0aa4f16dfea3df3bce03deac4aa",
+    "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+    "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only"
+  },
+  "limits": "Two actualR15 shapes only. This is not a model result, full quality transfer or waiver of766 R1 guard failure. No full standalone proof/sanitizers inferred.",
+  "raw_external": "/home/pmeenan/scratch/m35-d3a/i16-pair-loop-r15-screen; local same-named review dir",
+  "receipts": {
+    "micro-summary.json": "c5be7112d776957f39e1f4ab6cd33a2caea04a6d10426f9f768143425b46d39d",
+    "micro-result.json": "f27412cfb7ecf247703db01442e5d2b908201075169b949490ddb3e0dc9ecdaf",
+    "micro-prereg.json": "2641a006ed1d5b06b0c32186d9ba0bffc8e9c0aa4f16dfea3df3bce03deac4aa"
+  }
+}

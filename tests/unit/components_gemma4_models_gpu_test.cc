@@ -62,6 +62,7 @@
 #include "runtime/serving.h"
 #include "spec/mapping.h"
 #include "spec/stored.h"
+#include "support/golden.h"
 #include "v1_frozen.h"
 
 namespace {
@@ -90,9 +91,17 @@ namespace pl = llmp::planner;
 // quantized GLU; spark, 2026-10-10) the same prompts give the dense 31B 3.48 and 0.40 and the
 // routed 26B-A4B 5.14 and 1.45 (prompt), 2.45 and 0.55 (decode). The figures above were taken
 // against the retired M3 runner at its default, unfused options (31B 2.11 and 0.29; 26B 6.20 and
-// 1.91, 2.97 and 0.73), so the dense bound is raised with the same ~30% headroom.
+// 1.91, 2.97 and 0.73), so the dense bound is raised with the same ~30% headroom. The routed
+// 26B-A4B's bound has been the reference's spread since D3a (below).
 constexpr double kDenseTolerance = 4.5;
-constexpr double kRoutedTolerance = 8.0;
+// D3a (GGML v0.9.0, docs/experiments/m35-d3a-ggml-v090/prereg-d3a-regate.json
+// components_gemma26) replaced the routed 26B-A4B's fixed 8.0, which came from
+// llmpalooza's own differences rather than a reference, with the reference's
+// spread: llama.cpp v0.9.0's own distance from this reference executor
+// (golden gemma26_components.safetensors, n_ubatch 1 and 4), in log-
+// probabilities, of which the served row may be kSpreadFactor times.
+constexpr double kSpreadFactor = 2.0;
+constexpr std::string_view kD3aExperiment = "m35-d3a-ggml-v090";
 // Two tokens whose logits are this close on both sides are a tie the two
 // arithmetics may break differently.
 constexpr double kTieMargin = 0.25;
@@ -344,6 +353,72 @@ void ExpectClose(std::string_view what, std::span<const float> reference,
   EXPECT_LE(worst, tolerance) << what;
 }
 
+// A row's log-softmax in double.
+std::vector<double> LogSoftmax(std::span<const float> row) {
+  const double top = *std::ranges::max_element(row);
+  double total = 0.0;
+  for (const float x : row) total += std::exp(static_cast<double>(x) - top);
+  const double shift = top + std::log(total);
+  std::vector<double> out(row.size());
+  for (std::size_t j = 0; j < row.size(); ++j) out[j] = static_cast<double>(row[j]) - shift;
+  return out;
+}
+
+// The largest and the mean |difference| of two log-probability rows.
+std::pair<double, double> Distance(std::span<const double> a, std::span<const double> b) {
+  double worst = 0.0;
+  double sum = 0.0;
+  for (std::size_t j = 0; j < a.size(); ++j) {
+    const double d = std::fabs(a[j] - b[j]);
+    worst = std::max(worst, d);
+    sum += d;
+  }
+  return {worst, a.empty() ? 0.0 : sum / static_cast<double>(a.size())};
+}
+
+// The served row against the reference executor's within kSpreadFactor of
+// llama.cpp's own distance from it (`llama`: llama.cpp's log-probability rows
+// at each geometry), with ExpectClose's top-token rule.
+void ExpectWithinReferenceSpread(std::string_view what, std::span<const float> reference,
+                                 std::span<const float> production,
+                                 const std::vector<std::span<const float>>& llama) {
+  ASSERT_EQ(reference.size(), production.size()) << what;
+  const auto exact = LogSoftmax(reference);
+  const auto served = Distance(LogSoftmax(production), exact);
+  double spread_max = 0.0;
+  double spread_mean = 0.0;
+  for (std::size_t g = 0; g < llama.size(); ++g) {
+    ASSERT_EQ(llama[g].size(), reference.size()) << what;
+    std::vector<double> lp(llama[g].begin(), llama[g].end());
+    const auto d = Distance(lp, exact);
+    std::printf(
+        "%.*s: llama.cpp geometry %zu against the reference: max |logprob difference| "
+        "%.4f, mean %.5f\n",
+        static_cast<int>(what.size()), what.data(), g, d.first, d.second);
+    spread_max = std::max(spread_max, d.first);
+    spread_mean = std::max(spread_mean, d.second);
+    // Informational: how far the served row is from llama.cpp's own.
+    const auto from_llama = Distance(LogSoftmax(production), lp);
+    std::printf(
+        "%.*s: served against llama.cpp geometry %zu: max |logprob difference| %.4f, "
+        "mean %.5f\n",
+        static_cast<int>(what.size()), what.data(), g, from_llama.first, from_llama.second);
+  }
+  const auto top = static_cast<std::size_t>(Top(reference));
+  const auto chosen = static_cast<std::size_t>(Top(production));
+  const double reference_margin = static_cast<double>(reference[top] - reference[chosen]);
+  const double production_margin = static_cast<double>(production[chosen] - production[top]);
+  std::printf(
+      "%.*s: top %zu (production %zu, margins %.4f and %.4f), served max |logprob difference| "
+      "%.4f (bound %.4f), mean %.5f (bound %.5f)\n",
+      static_cast<int>(what.size()), what.data(), top, chosen, reference_margin, production_margin,
+      served.first, kSpreadFactor * spread_max, served.second, kSpreadFactor * spread_mean);
+  EXPECT_TRUE(top == chosen || (reference_margin <= kTieMargin && production_margin <= kTieMargin))
+      << what;
+  EXPECT_LE(served.first, kSpreadFactor * spread_max) << what;
+  EXPECT_LE(served.second, kSpreadFactor * spread_mean) << what;
+}
+
 // The published v1 artifact the store's v1-ids.json names `name`.
 std::optional<fs::path> Installed(std::string_view name) {
   const auto id = llmp::test_support::V1IdNamed(name);
@@ -365,6 +440,27 @@ TEST(ComponentsGemma4ModelsGpu, Gemma26MatchesTheServedModel) {
   ASSERT_TRUE(ts.has_value()) << ts.error();
   const auto valid = co::ValidateSpec(*spec, ts->tensors);
   ASSERT_TRUE(valid.has_value()) << valid.error();
+  // llama.cpp v0.9.0's rows: [geometry][frontier, decode][vocab].
+  const auto golden =
+      llmp::test_support::golden::LoadSafetensors(kD3aExperiment, "gemma26_components.safetensors");
+  ASSERT_TRUE(golden.has_value()) << golden.error();
+  const auto logprobs = golden->find("logprobs");
+  ASSERT_TRUE(logprobs.has_value()) << logprobs.error();
+  const auto values = (*logprobs)->AsFloats();
+  ASSERT_TRUE(values.has_value()) << values.error();
+  ASSERT_EQ((*logprobs)->shape, (std::vector<std::uint64_t>{2, 2, production.prompt.size()}));
+  std::int32_t golden_pick = -1;
+  for (const auto& [key, value] : golden->metadata()) {
+    if (key == "decode_token") golden_pick = std::stoi(value);
+  }
+  const std::size_t vocab = production.prompt.size();
+  const auto llama_rows = [&](std::size_t row) {
+    std::vector<std::span<const float>> rows;
+    for (std::size_t g = 0; g < 2; ++g) {
+      rows.emplace_back(std::span<const float>(*values).subspan((g * 2 + row) * vocab, vocab));
+    }
+    return rows;
+  };
   Reference reference(*spec, {{*target, &*ta}}, {*ts});
   const auto past = static_cast<std::uint32_t>(kPrompt.size());
   const auto prompt = reference.Run(
@@ -372,15 +468,17 @@ TEST(ComponentsGemma4ModelsGpu, Gemma26MatchesTheServedModel) {
        .phase = pl::Phase::kPrefill,
        .segments = {{.slot = 0, .rows = past, .past = 0, .read_cells = 256, .outputs = 1}}},
       kPrompt);
-  ExpectClose("gemma26 prompt", prompt, production.prompt, kRoutedTolerance);
-  // The decode of the served model's pick.
+  ExpectWithinReferenceSpread("gemma26 prompt", prompt, production.prompt, llama_rows(0));
+  // The decode of the served model's pick, which llama.cpp's decode row
+  // followed too (otherwise its spread does not apply).
   const std::array<std::int32_t, 1> next{Top(production.prompt)};
+  ASSERT_EQ(next[0], golden_pick) << "the served pick is not llama.cpp's";
   const auto decode = reference.Run(
       {.stage = 0,
        .phase = pl::Phase::kDecode,
        .segments = {{.slot = 0, .rows = 1, .past = past, .read_cells = 256, .outputs = 1}}},
       next);
-  ExpectClose("gemma26 decode", decode, production.decode, kRoutedTolerance);
+  ExpectWithinReferenceSpread("gemma26 decode", decode, production.decode, llama_rows(1));
 }
 
 TEST(ComponentsGemma4ModelsGpu, Gemma31MatchesTheServedModel) {

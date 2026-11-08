@@ -1,0 +1,184 @@
+{
+  "status": "Intentional configuration/work cost diagnostic; NOT formal speed gate/PASS/default-disable/adoption",
+  "job": 774,
+  "order": [
+    "default-before",
+    "history_rows0",
+    "default-after"
+  ],
+  "runtime_sha256": "272e0896564f4e5bee3d3c44986e96250d5dbd7d3e72581699ffbd798261a89c",
+  "source_manifest_sha256": "7cf35d0ef0d1512a19940940ad840458d89690fd408923821ce7a8b59716a8f2",
+  "prereg_sha256": "e99a006bf227e494f8af3214179283eb05bd7e0142a049259a0a20f85832b306",
+  "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+  "ids_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "family_spec": {
+    "name": "gemma26",
+    "kind": "llm",
+    "model": "gemma26",
+    "store": "artifacts",
+    "models_toml": "[models.gemma26]\nartifact = \"a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1\"\ncontext = 8192\nprefill_chunk = 1024\nmax_slots = 4\n",
+    "prompt_chars": 26000,
+    "max_tokens": 128,
+    "cells": [
+      1,
+      4
+    ],
+    "repeats": 2,
+    "min_blocks": 9,
+    "max_blocks": 12,
+    "score_chars": 4000,
+    "template_prefix_tokens": 1,
+    "sample_seed": null
+  },
+  "sole_change": "Literal history_rows=0 appended to byte-identical defaultmodel config; ordinary automaticbudget/env{} retained",
+  "all3_posthashes_valid": true,
+  "metrics": {
+    "C1.decode_tok_s": {
+      "default_bookend_arithmetic_mean_time": 0.020417662740652803,
+      "history0_time": 0.018961045301383945,
+      "time_change_percent": -7.134104710078515
+    },
+    "C1.prefill_s": {
+      "default_bookend_arithmetic_mean_time": 2.0970610000076704,
+      "history0_time": 2.1402750000124797,
+      "time_change_percent": 2.060693513667533
+    },
+    "C1.wall_tok_s": {
+      "default_bookend_arithmetic_mean_time": 0.03665185772391019,
+      "history0_time": 0.03553926948117472,
+      "time_change_percent": -3.035557572869385
+    },
+    "C4.decode_tok_s": {
+      "default_bookend_arithmetic_mean_time": 0.013237548870527022,
+      "history0_time": 0.013051657776646523,
+      "time_change_percent": -1.404271256700551
+    },
+    "C4.prefill_s": {
+      "default_bookend_arithmetic_mean_time": 7.268164947250625,
+      "history0_time": 7.248076809453778,
+      "time_change_percent": -0.27638527665013735
+    },
+    "C4.wall_tok_s": {
+      "default_bookend_arithmetic_mean_time": 0.02771307941308951,
+      "history0_time": 0.027115527555732426,
+      "time_change_percent": -2.1562088010863456
+    }
+  },
+  "reply_comparisons": {
+    "bookends": {
+      "requests": 15,
+      "reply_matches": 15,
+      "different_reply_locations": [],
+      "usage_finish_chunk_error_equal": true
+    },
+    "before_vs_history0": {
+      "requests": 15,
+      "reply_matches": 15,
+      "different_reply_locations": [],
+      "usage_finish_chunk_error_equal": true
+    },
+    "after_vs_history0": {
+      "requests": 15,
+      "reply_matches": 15,
+      "different_reply_locations": [],
+      "usage_finish_chunk_error_equal": true
+    }
+  },
+  "observations": [
+    {
+      "position": 0,
+      "metrics": {
+        "C1.prefill_s": 2.0827559999888763,
+        "C1.decode_tok_s": 49.034558051624884,
+        "C1.wall_tok_s": 27.38283501973691,
+        "C4.prefill_s": 7.248561336018611,
+        "C4.decode_tok_s": 75.89923686027515,
+        "C4.wall_tok_s": 36.2124995722258,
+        "peak_gib": 40.08970642089844
+      },
+      "settings": "llmp-runtime: model gemma26: settings context=8192 (override) speculation=false (derived) kv_cache_encoding=\"f16\" (derived) fp4_activation_encoding=\"mxfp8\" (derived) prefill_chunk=1024 (override) max_slots=4 (override) prefill_floor_tok_s=100 (fallback) decode_floor_tok_s=5 (fallback) recompute_ms_per_token=1.4 (fallback) temperature=1 (derived) top_p=0.949999988079071 (derived) top_k=64 (derived) min_p=0 (fallback) reasoning_start=\"\" (fallback) reasoning_end=\"\" (fallback) history_rows=7 (fallback) wave_lanes=false (fallback) image_reduced_decode=false (fallback) wave_read_align=256 (fallback) wave_read_buckets=0 (fallback)",
+      "counts": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "discarded": 0,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "joined_waves": 376,
+        "prefill_steps": 56,
+        "prefill_rows": 102433
+      },
+      "all15_real128_completion_records": true
+    },
+    {
+      "position": 1,
+      "metrics": {
+        "C1.prefill_s": 2.1402750000124797,
+        "C1.decode_tok_s": 52.739708391868625,
+        "C1.wall_tok_s": 28.137888442802783,
+        "C4.prefill_s": 7.248076809453778,
+        "C4.decode_tok_s": 76.61861942084562,
+        "C4.wall_tok_s": 36.879238213036075,
+        "peak_gib": 39.72096633911133
+      },
+      "settings": "llmp-runtime: model gemma26: settings context=8192 (override) speculation=false (derived) kv_cache_encoding=\"f16\" (derived) fp4_activation_encoding=\"mxfp8\" (derived) prefill_chunk=1024 (override) max_slots=4 (override) prefill_floor_tok_s=100 (fallback) decode_floor_tok_s=5 (fallback) recompute_ms_per_token=1.4 (fallback) temperature=1 (derived) top_p=0.949999988079071 (derived) top_k=64 (derived) min_p=0 (fallback) reasoning_start=\"\" (fallback) reasoning_end=\"\" (fallback) history_rows=0 (override) wave_lanes=false (fallback) image_reduced_decode=false (fallback) wave_read_align=256 (fallback) wave_read_buckets=0 (fallback)",
+      "counts": {
+        "speculative": false,
+        "verify_rows": 1,
+        "speculative_units": 0,
+        "drafted": 0,
+        "accepted": 0,
+        "discarded": 0,
+        "greedy_tokens": 1920,
+        "joined_units": 1524,
+        "joined_waves": 381,
+        "prefill_steps": 56,
+        "prefill_rows": 102433
+      },
+      "all15_real128_completion_records": true
+    },
+    {
+      "position": 2,
+      "metrics": {
+        "C1.prefill_s": 2.1113660000264645,
+        "C1.decode_tok_s": 48.91998071219544,
+        "C1.wall_tok_s": 27.18537280186365,
+        "C4.prefill_s": 7.2877685584826395,
+        "C4.decode_tok_s": 75.18946974397485,
+        "C4.wall_tok_s": 35.9564981941366,
+        "peak_gib": 40.11349868774414
+      },
+      "settings": "llmp-runtime: model gemma26: settings context=8192 (override) speculation=false (derived) kv_cache_encoding=\"f16\" (derived) fp4_activation_encoding=\"mxfp8\" (derived) prefill_chunk=1024 (override) max_slots=4 (override) prefill_floor_tok_s=100 (fallback) decode_floor_tok_s=5 (fallback) recompute_ms_per_token=1.4 (fallback) temperature=1 (derived) top_p=0.949999988079071 (derived) top_k=64 (derived) min_p=0 (fallback) reasoning_start=\"\" (fallback) reasoning_end=\"\" (fallback) history_rows=7 (fallback) wave_lanes=false (fallback) image_reduced_decode=false (fallback) wave_read_align=256 (fallback) wave_read_buckets=0 (fallback)",
+      "counts": {
+        "speculative": true,
+        "verify_rows": 8,
+        "speculative_units": 157,
+        "drafted": 355,
+        "accepted": 36,
+        "discarded": 0,
+        "greedy_tokens": 1727,
+        "joined_units": 1486,
+        "joined_waves": 376,
+        "prefill_steps": 56,
+        "prefill_rows": 102433
+      },
+      "all15_real128_completion_records": true
+    }
+  ],
+  "limits": [
+    "All15 requests eachrun finish128 real tokens; all15 replyhashes/usage/finish/chunks agree across all3runs.",
+    "Actual settings history_rows0/speculativefalse/verifyrows1 and zero speculativeunits/drafted/accepted/discarded confirmed; ordinary controls have157/355/36/0.",
+    "This deliberately changes speculation/work, so the contrast does not isolate a kernel or qualify sameconfig old/new speed.",
+    "No default disable, productionadoption, independent model/reference proof, formalgate or extension follows."
+  ],
+  "raw_local": "/tmp/llmp-d3a-fa/i16-history-copy-cost-review/actual/; raw arrays/logs external",
+  "receipts": {
+    "result-strict.json": "b16a30b471fd287376d4127e8acb3435e4c26c159906eaaf9a9f8c4dbb0dd124",
+    "quick-result.json": "315d00c3d5f8b51ac69f239f3c492286eade88507584e699372458538ed1493a",
+    "job774.log": "6b11896449c0f10989f5f2fb3b232d3f4370c603076ce34dc12cdee839eea4c6",
+    "prereg-authorized.json": "e99a006bf227e494f8af3214179283eb05bd7e0142a049259a0a20f85832b306"
+  }
+}

@@ -29,6 +29,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +46,8 @@
 
 #include "base/bytes.h"
 #include "ggml.h"
+#include "kernels/decode/i16_products.h"
+#include "kernels/decode/products.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops.h"
@@ -142,6 +145,7 @@ class GgmlPdlOrderTest : public ::testing::Test {
     std::int64_t d = 256, rows = 4, heads = 4, kv_heads = 2, cells = 256;
     ggml_type kv = GGML_TYPE_F16;  // K's and V's encoding
     Produced produced = Produced::kQueries;
+    bool q16 = false;
   };
 
   // One case: every cell visible, the queries (or the keys) written by a
@@ -168,17 +172,23 @@ class GgmlPdlOrderTest : public ::testing::Test {
     } else {
       ggml_quantize_chunk(s.kv, kv_values.data(), kv.data(), 0, s.cells * s.kv_heads, s.d, nullptr);
     }
-    std::vector<ggml_fp16_t> mask(static_cast<std::size_t>(s.cells * 32), ggml_fp32_to_fp16(0.0f));
+    std::vector<ggml_fp16_t> mask(static_cast<std::size_t>(s.cells * ((s.rows + 31) / 32 * 32)),
+                                  ggml_fp32_to_fp16(0.0f));
     const bool keys = s.produced == Produced::kKeys;
-    auto* q = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, s.d, s.rows, s.heads),
-                    keys ? q_values : std::vector<float>{});  // zero until produced
+    std::vector<ggml_fp16_t> q_halves(q_values.size());
+    std::transform(q_values.begin(), q_values.end(), q_halves.begin(), ggml_fp32_to_fp16);
+    auto* q = s.q16 ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, s.d, s.rows, s.heads),
+                            keys ? q_halves : std::vector<ggml_fp16_t>{})
+                    : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, s.d, s.rows, s.heads),
+                            keys ? q_values : std::vector<float>{});  // zero until produced
     auto* k = Place(ggml_new_tensor_3d(c(), s.kv, s.d, s.cells, s.kv_heads),
                     keys ? std::vector<std::uint8_t>{} : kv);
     auto* v = Place(ggml_new_tensor_3d(c(), s.kv, s.d, s.cells, s.kv_heads), kv);
-    auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, s.cells, 32), mask);
+    auto* m = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, s.cells, (s.rows + 31) / 32 * 32), mask);
     ggml_tensor* source =
-        keys ? Place(ggml_new_tensor_3d(c(), s.kv, s.d, s.cells, s.kv_heads), kv)
-             : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, s.d, s.rows, s.heads), q_values);
+        keys    ? Place(ggml_new_tensor_3d(c(), s.kv, s.d, s.cells, s.kv_heads), kv)
+        : s.q16 ? Place(ggml_new_tensor_3d(c(), GGML_TYPE_F16, s.d, s.rows, s.heads), q_halves)
+                : Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, s.d, s.rows, s.heads), q_values);
     auto* node = ggml_flash_attn_ext(c(), q, k, v, m, 0.125f, 0.0f, 0.0f);
     ggml_prec_set_acc(node, GGML_PREC_F32);
     Place<float>(node);
@@ -291,6 +301,380 @@ TEST_F(GgmlPdlOrderTest, AttentionReadsItsKeysOnlyAfterTheirProducerFinishes) {
         std::format("D256 group-8 tensor-core attention, {} rows, keys produced", rows));
   }
   std::printf("attention, keys produced: %d query rows read early\n", differing);
+}
+
+TEST_F(GgmlPdlOrderTest, D512TensorCoreAttentionWaitsForQueriesAndKeys) {
+  for (const bool q16 : {false, true}) {
+    for (const Produced produced : {Produced::kQueries, Produced::kKeys}) {
+      for (const std::int64_t rows : {1, 9, 33}) {
+        EXPECT_EQ(Case(
+                      {.d = 512,
+                       .rows = rows,
+                       .heads = 16,
+                       .kv_heads = 2,
+                       .cells = 768,
+                       .produced = produced,
+                       .q16 = q16},
+                      [](LaunchContext& l, ggml_tensor* n) { return kg::FlashAttnMma(l, n); },
+                      [](const ggml_tensor* n) { return kg::CheckFlashAttnMma(n).has_value(); },
+                      std::format("D512 {} query rows{}, {} produced", q16 ? "F16" : "F32", rows,
+                                  produced == Produced::kQueries ? "queries" : "keys")),
+                  0);
+      }
+    }
+  }
+}
+
+// Exercise the public decode module, rather than a copied CUDA implementation.
+// Older-architecture ordinary-launch coverage belongs to decode_gpu_test.
+TEST_F(GgmlPdlOrderTest, Q8VectorWaitsForProducedInputsAndWeightsInGraphsAndStreams) {
+  namespace de = llmp::kernels::decode;
+  namespace fm = llmp::format;
+  cudaDeviceProp properties{};
+  ASSERT_EQ(cudaGetDeviceProperties(&properties, 0), cudaSuccess);
+  if (properties.major < 9)
+    GTEST_SKIP() << "PDL stress requires sm90+; ordinary decoder tests cover fallback";
+  const auto native = execution_->Submission(stream_);
+  ASSERT_TRUE(native.has_value());
+  auto stream = static_cast<cudaStream_t>(native->handle);
+
+  // An even N makes packed Q8 bytes a whole number of four-byte words,
+  // including K=32, as required by SlowPdlCopy.
+  constexpr std::uint64_t n = 20, first = 3, outputs = 11, guard = 16, y_stride = 16;
+  for (const std::uint64_t k : {32U, 160U, 2816U}) {
+    for (const std::uint64_t rows : {1U, 2U, 3U, 4U, 8U, 16U}) {
+      SCOPED_TRACE(std::format("K={} rows={}", k, rows));
+      const auto x_stride = k + 4;
+      std::vector<float> values(static_cast<std::size_t>(k * n));
+      for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<float>(static_cast<int>(i % 37) - 18) / 32.0f;
+      std::vector<std::uint8_t> weights(
+          static_cast<std::size_t>(ggml_row_size(GGML_TYPE_Q8_0, static_cast<std::int64_t>(k))) *
+          n);
+      ggml_quantize_chunk(GGML_TYPE_Q8_0, values.data(), weights.data(), 0,
+                          static_cast<std::int64_t>(n), static_cast<std::int64_t>(k), nullptr);
+      std::vector<float> inputs(static_cast<std::size_t>(rows * x_stride));
+      for (std::size_t i = 0; i < inputs.size(); ++i)
+        inputs[i] = static_cast<float>(static_cast<int>(i % 29) - 14) / 16.0f;
+      auto* source_w =
+          Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(weights.size())),
+                weights);
+      auto* target_w =
+          Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(weights.size())),
+                weights);
+      auto* source_x = Place(
+          ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(inputs.size())), inputs);
+      auto* target_x = Place(
+          ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(inputs.size())), inputs);
+      auto* out = Place<float>(ggml_new_tensor_1d(
+          c(), GGML_TYPE_F32, static_cast<std::int64_t>(2 * guard + rows * y_stride)));
+      const auto format = fm::TensorFormat{.encoding = fm::Encoding::kQ8_0,
+                                           .layout = fm::Layout::kGgmlBlocks,
+                                           .shape = fm::ShapeOf(std::array{k, n}).value()};
+      const std::array parts{de::DevicePart{fm::PartRole::kData, target_w->data, weights.size()}};
+      const de::Product product{.weight = {.format = format, .parts = parts},
+                                .first = first,
+                                .outputs = outputs,
+                                .x = static_cast<float*>(target_x->data),
+                                .rows = rows,
+                                .x_stride = x_stride,
+                                .y = static_cast<float*>(out->data) + guard,
+                                .y_stride = y_stride};
+      // Explicit setup completion before the nonblocking stream's reference.
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(out->data, 0xa5, ggml_nbytes(out), stream), cudaSuccess);
+      ASSERT_TRUE(de::RunVector(product, stream).has_value());
+      const auto expected = Download(out);
+      bool nonzero = false;
+      for (std::size_t i = 0; i < expected.size(); ++i) {
+        const bool active =
+            i >= guard && i < guard + rows * y_stride && (i - guard) % y_stride < outputs;
+        if (active) {
+          ASSERT_TRUE(std::isfinite(expected[i]));
+          nonzero |= expected[i] != 0.0f;
+        } else {
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(expected[i]), 0xa5a5a5a5U);
+        }
+      }
+      ASSERT_TRUE(nonzero);
+      // Warm the helper kernels before checking early execution.
+      ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source_x, target_x, 0).has_value());
+      ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, source_x, target_x).has_value());
+      Finish();
+      for (const bool graph : {false, true}) {
+        for (const bool produce_weights : {false, true}) {
+          auto* source = produce_weights ? source_w : source_x;
+          auto* target = produce_weights ? target_w : target_x;
+          auto* early = Place<float>(ggml_new_tensor_1d(
+              c(), GGML_TYPE_F32, static_cast<std::int64_t>(ggml_nbytes(target) / 4)));
+          std::vector<std::uint32_t> produced_words(ggml_nbytes(source) / 4);
+          ASSERT_EQ(cudaMemcpy(produced_words.data(), source->data, ggml_nbytes(source),
+                               cudaMemcpyDeviceToHost),
+                    cudaSuccess);
+          // Capture only the launch sequence; reset and completion stay outside.
+          auto submit = [&](bool positive) {
+            cudaGraph_t captured = nullptr;
+            cudaGraphExec_t executable = nullptr;
+            if (graph)
+              ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                        cudaSuccess);
+            ASSERT_TRUE(
+                llmp::test_support::SlowPdlCopy(*launch_, source, target, kSpinCycles).has_value());
+            if (positive) {
+              ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, target, early).has_value());
+            } else {
+              ASSERT_TRUE(de::RunVector(product, stream).has_value());
+            }
+            if (graph) {
+              ASSERT_EQ(cudaStreamEndCapture(stream, &captured), cudaSuccess);
+              ASSERT_EQ(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0),
+                        cudaSuccess);
+              ASSERT_EQ(cudaGraphLaunch(executable, stream), cudaSuccess);
+              Finish();
+              ASSERT_EQ(cudaGraphExecDestroy(executable), cudaSuccess);
+              ASSERT_EQ(cudaGraphDestroy(captured), cudaSuccess);
+            }
+          };
+          ASSERT_EQ(cudaMemsetAsync(target->data, 0, ggml_nbytes(target), stream), cudaSuccess);
+          Finish();
+          ASSERT_NO_FATAL_FAILURE(submit(true));
+          const auto observed = Download(early);
+          std::size_t old_words = 0;
+          for (std::size_t i = 0; i < observed.size(); ++i)
+            old_words += produced_words[i] != 0 && std::bit_cast<std::uint32_t>(observed[i]) == 0;
+          ASSERT_GT(old_words, 0U)
+              << "positive control must read old bytes that the producer changes";
+          for (int repeat = 0; repeat < 3; ++repeat) {
+            ASSERT_EQ(cudaMemsetAsync(target->data, 0, ggml_nbytes(target), stream), cudaSuccess);
+            ASSERT_EQ(cudaMemsetAsync(out->data, 0xa5, ggml_nbytes(out), stream), cudaSuccess);
+            Finish();
+            ASSERT_NO_FATAL_FAILURE(submit(false));
+            const auto actual = Download(out);
+            ASSERT_EQ(actual.size(), expected.size());
+            for (std::size_t i = 0; i < actual.size(); ++i)
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(actual[i]),
+                        std::bit_cast<std::uint32_t>(expected[i]))
+                  << "word=" << i << " graph=" << graph << " W=" << produce_weights;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GgmlPdlOrderTest, I16EarlyPrepareWaitsForProducedInputsAndWeights) {
+  namespace de = llmp::kernels::decode;
+  namespace fm = llmp::format;
+  cudaDeviceProp properties{};
+  ASSERT_EQ(cudaGetDeviceProperties(&properties, 0), cudaSuccess);
+  if (properties.major < 9)
+    GTEST_SKIP() << "PDL stress requires sm90+; ordinary decoder tests cover fallback";
+  const auto native = execution_->Submission(stream_);
+  ASSERT_TRUE(native.has_value());
+  auto stream = static_cast<cudaStream_t>(native->handle);
+
+  // An even N makes packed Q8 bytes a whole number of four-byte words,
+  // including K=32, as required by SlowPdlCopy.
+  constexpr std::uint64_t n = 20, first = 3, outputs = 11, guard = 16, y_stride = 16;
+  for (const std::uint64_t k : {32U, 160U}) {
+    for (const std::uint64_t rows : {1U, 2U, 8U, 16U}) {
+      SCOPED_TRACE(std::format("K={} rows={}", k, rows));
+      const auto x_stride = k + 4;
+      std::vector<float> values(static_cast<std::size_t>(k * n));
+      for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<float>(static_cast<int>(i % 37) - 18) / 32.0f;
+      std::vector<std::uint8_t> weights(
+          static_cast<std::size_t>(ggml_row_size(GGML_TYPE_Q8_0, static_cast<std::int64_t>(k))) *
+          n);
+      ggml_quantize_chunk(GGML_TYPE_Q8_0, values.data(), weights.data(), 0,
+                          static_cast<std::int64_t>(n), static_cast<std::int64_t>(k), nullptr);
+      std::vector<float> inputs(static_cast<std::size_t>(rows * x_stride));
+      for (std::size_t i = 0; i < inputs.size(); ++i)
+        inputs[i] = static_cast<float>(static_cast<int>(i % 29) - 14) / 16.0f;
+      auto* source_w =
+          Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(weights.size())),
+                weights);
+      auto* target_w =
+          Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(weights.size())),
+                weights);
+      auto* source_x = Place(
+          ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(inputs.size())), inputs);
+      auto* target_x = Place(
+          ggml_new_tensor_1d(c(), GGML_TYPE_F32, static_cast<std::int64_t>(inputs.size())), inputs);
+      auto* out = Place<float>(ggml_new_tensor_1d(
+          c(), GGML_TYPE_F32, static_cast<std::int64_t>(2 * guard + rows * y_stride)));
+      const auto format = fm::TensorFormat{.encoding = fm::Encoding::kQ8_0,
+                                           .layout = fm::Layout::kGgmlBlocks,
+                                           .shape = fm::ShapeOf(std::array{k, n}).value()};
+      const std::array parts{de::DevicePart{fm::PartRole::kData, target_w->data, weights.size()}};
+      const de::Product product{.weight = {.format = format, .parts = parts},
+                                .first = first,
+                                .outputs = outputs,
+                                .x = static_cast<float*>(target_x->data),
+                                .rows = rows,
+                                .x_stride = x_stride,
+                                .y = static_cast<float*>(out->data) + guard,
+                                .y_stride = y_stride};
+      const auto payload_bytes = de::i16::WorkspaceBytes(product).value();
+      auto* payload = Place<std::uint8_t>(ggml_new_tensor_1d(
+          c(), GGML_TYPE_I8, static_cast<std::int64_t>(payload_bytes + 2 * guard)));
+      auto* out2 = Place<float>(ggml_new_tensor_1d(
+          c(), GGML_TYPE_F32, static_cast<std::int64_t>(2 * guard + rows * y_stride)));
+      auto second = product;
+      second.first = first + 1;
+      second.y = static_cast<float*>(out2->data) + guard;
+      auto* prepared = static_cast<std::byte*>(payload->data) + guard;
+      const de::i16::Input input{.x = product.x, .k = k, .rows = rows, .stride = x_stride};
+      auto run = [&](bool shared) {
+        if (shared) {
+          ASSERT_TRUE(de::i16::RunPrepare(input, prepared, payload_bytes, stream));
+          ASSERT_TRUE(de::i16::RunPrepared(product, prepared, payload_bytes, stream));
+          ASSERT_TRUE(de::i16::RunPrepared(second, prepared, payload_bytes, stream));
+        } else {
+          ASSERT_TRUE(de::i16::Run(product, prepared, payload_bytes, stream));
+          ASSERT_TRUE(de::i16::Run(second, prepared, payload_bytes, stream));
+        }
+      };
+      // Explicit setup completion before the nonblocking stream's reference.
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(out->data, 0xa5, ggml_nbytes(out), stream), cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(out2->data, 0xa5, ggml_nbytes(out2), stream), cudaSuccess);
+      ASSERT_EQ(cudaMemset2DAsync(product.y, y_stride * sizeof(float), 0xff,
+                                  outputs * sizeof(float), rows, stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemset2DAsync(second.y, y_stride * sizeof(float), 0xff, outputs * sizeof(float),
+                                  rows, stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(payload->data, 0xa5, ggml_nbytes(payload), stream), cudaSuccess);
+      ASSERT_TRUE(de::i16::RunPrepare(input, prepared, payload_bytes, stream));
+      Finish();
+      ASSERT_TRUE(de::i16::RunPrepared(product, prepared, payload_bytes, stream));
+      Finish();
+      ASSERT_TRUE(de::i16::RunPrepared(second, prepared, payload_bytes, stream));
+      Finish();
+      const auto expected = Download(out);
+      const auto expected2 = Download(out2);
+      const auto expected_payload = Download(payload);  // raw words, not floating arithmetic
+      for (std::size_t i = 0; i < guard / 4; ++i) {
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(expected_payload[i]), 0xa5a5a5a5U);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(expected_payload[expected_payload.size() - 1 - i]),
+                  0xa5a5a5a5U);
+      }
+      for (const auto* reference : {&expected, &expected2}) {
+        const auto& result = *reference;
+        bool nonzero = false;
+        for (std::size_t i = 0; i < result.size(); ++i) {
+          const bool active =
+              i >= guard && i < guard + rows * y_stride && (i - guard) % y_stride < outputs;
+          if (active) {
+            ASSERT_TRUE(std::isfinite(result[i]));
+            nonzero |= result[i] != 0.0f;
+          } else {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(result[i]), 0xa5a5a5a5U);
+          }
+        }
+        ASSERT_TRUE(nonzero);
+      }
+      // Warm the helper kernels before checking early execution.
+      ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source_x, target_x, 0).has_value());
+      ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, source_x, target_x).has_value());
+      Finish();
+      for (const bool shared : {false, true}) {
+        for (const bool graph : {false, true}) {
+          for (const bool produce_weights : {false, true}) {
+            SCOPED_TRACE(std::format("shared={} graph={} W={}", shared, graph, produce_weights));
+            auto* source = produce_weights ? source_w : source_x;
+            auto* target = produce_weights ? target_w : target_x;
+            auto* early = Place<float>(ggml_new_tensor_1d(
+                c(), GGML_TYPE_F32, static_cast<std::int64_t>(ggml_nbytes(target) / 4)));
+            std::vector<std::uint32_t> produced_words(ggml_nbytes(source) / 4);
+            ASSERT_EQ(cudaMemcpy(produced_words.data(), source->data, ggml_nbytes(source),
+                                 cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            // Capture only the launch sequence; reset and completion stay outside.
+            std::array<cudaGraph_t, 2> captures{};
+            std::array<cudaGraphExec_t, 2> executables{};
+            auto submit = [&](bool positive) {
+              const auto index = static_cast<std::size_t>(positive);
+              auto& captured = captures[index];
+              auto& executable = executables[index];
+              if (graph && executable) {
+                ASSERT_EQ(cudaGraphLaunch(executable, stream), cudaSuccess);
+                Finish();
+                return;
+              }
+              if (graph)
+                ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                          cudaSuccess);
+              ASSERT_TRUE(llmp::test_support::SlowPdlCopy(*launch_, source, target, kSpinCycles)
+                              .has_value());
+              if (positive) {
+                // This intentionally bad reader starts through Prepare's early
+                // signal, while Prepare itself is blocked on the slow producer.
+                ASSERT_TRUE(de::i16::RunPrepare(input, prepared, payload_bytes, stream));
+                ASSERT_TRUE(llmp::test_support::EarlyPdlCopy(*launch_, target, early).has_value());
+              } else {
+                ASSERT_NO_FATAL_FAILURE(run(shared));
+              }
+              if (graph) {
+                ASSERT_EQ(cudaStreamEndCapture(stream, &captured), cudaSuccess);
+                std::size_t node_count = 0;
+                ASSERT_EQ(cudaGraphGetNodes(captured, nullptr, &node_count), cudaSuccess);
+                EXPECT_EQ(node_count, positive ? 3U : shared ? 4U : 5U);
+                ASSERT_EQ(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0),
+                          cudaSuccess);
+                ASSERT_EQ(cudaGraphLaunch(executable, stream), cudaSuccess);
+                Finish();
+              }
+            };
+            ASSERT_EQ(cudaMemsetAsync(target->data, 0, ggml_nbytes(target), stream), cudaSuccess);
+            Finish();
+            ASSERT_NO_FATAL_FAILURE(submit(true));
+            const auto observed = Download(early);
+            std::size_t old_words = 0;
+            for (std::size_t i = 0; i < observed.size(); ++i)
+              old_words += produced_words[i] != 0 && std::bit_cast<std::uint32_t>(observed[i]) == 0;
+            ASSERT_GT(old_words, 0U)
+                << "positive control must read old bytes that the producer changes";
+            for (int repeat = 0; repeat < 3; ++repeat) {
+              ASSERT_EQ(cudaMemsetAsync(target->data, 0, ggml_nbytes(target), stream), cudaSuccess);
+              ASSERT_EQ(cudaMemsetAsync(out->data, 0xa5, ggml_nbytes(out), stream), cudaSuccess);
+              ASSERT_EQ(cudaMemsetAsync(out2->data, 0xa5, ggml_nbytes(out2), stream), cudaSuccess);
+              ASSERT_EQ(cudaMemset2DAsync(product.y, y_stride * sizeof(float), 0xff,
+                                          outputs * sizeof(float), rows, stream),
+                        cudaSuccess);
+              ASSERT_EQ(cudaMemset2DAsync(second.y, y_stride * sizeof(float), 0xff,
+                                          outputs * sizeof(float), rows, stream),
+                        cudaSuccess);
+              ASSERT_EQ(cudaMemsetAsync(payload->data, 0xa5, ggml_nbytes(payload), stream),
+                        cudaSuccess);
+              Finish();
+              ASSERT_NO_FATAL_FAILURE(submit(false));
+              const auto actual = Download(out);
+              const auto actual2 = Download(out2);
+              const auto actual_payload = Download(payload);
+              ASSERT_EQ(
+                  std::memcmp(actual2.data(), expected2.data(), actual2.size() * sizeof(float)), 0);
+              ASSERT_EQ(std::memcmp(actual_payload.data(), expected_payload.data(),
+                                    actual_payload.size() * sizeof(float)),
+                        0);
+              ASSERT_EQ(actual.size(), expected.size());
+              for (std::size_t i = 0; i < actual.size(); ++i)
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(actual[i]),
+                          std::bit_cast<std::uint32_t>(expected[i]))
+                    << "word=" << i << " graph=" << graph << " W=" << produce_weights;
+            }
+            if (graph) {
+              for (std::size_t i = 0; i < captures.size(); ++i) {
+                ASSERT_EQ(cudaGraphExecDestroy(executables[i]), cudaSuccess);
+                ASSERT_EQ(cudaGraphDestroy(captures[i]), cudaSuccess);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

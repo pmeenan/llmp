@@ -184,12 +184,15 @@ TEST_F(ComponentBindingsTest, NativeFormatsAliasesAndHeadRowsAdmitWithoutAnImpor
   EXPECT_TRUE(rt::CheckComponentArtifactAdmission(*artifact));  // the stored spec is executable
   ASSERT_EQ(bound->places.size(), 3U);  // two role references share one physical resource
   std::size_t table_roles = 0;
+  std::optional<std::uint32_t> table_resource;
   for (const auto& [key, place] : bound->places) {
     EXPECT_EQ(place.artifact, 0U);
     EXPECT_FALSE(place.array);
     const auto& resource = artifact->resources()[place.index];
     if (resource.name == "table") {
       ++table_roles;
+      if (table_resource) EXPECT_EQ(place.index, *table_resource);
+      table_resource = place.index;
       EXPECT_EQ(resource.format->encoding, fm::Encoding::kBF16);
     }
     EXPECT_EQ(key.second, fm::PartRole::kData);

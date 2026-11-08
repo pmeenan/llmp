@@ -1,0 +1,332 @@
+{
+  "status": "PASS: fresh seven-block Gemma31 consensus speed gate; broader D3a qualification remains open",
+  "timed_runtimes": {
+    "old": [
+      "df9e6628058999aa1ccb3fa3ba2ffac15e1ed266374695bd4fe742504bfa19ae"
+    ],
+    "new": [
+      "4ad43bd94f080c8094156a7f0242e2f3b0ab239c9bd8a7da817b1e89aeb64b88"
+    ]
+  },
+  "source_manifest_sha256": "3ed530a03ed2f88a9e8951611ed157833076f9e4626171e8af789a328afe3028",
+  "geometry": {
+    "context": 8192,
+    "chunk": 256,
+    "max_slots": 4,
+    "cells": [
+      1,
+      4
+    ],
+    "tokens": 128,
+    "prompt_chars": 26000
+  },
+  "artifact": "090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943",
+  "configuration_sha256": "176d0d23fd54f8a35df68f8dab98aacb413fa5d3d4b1786298cb75cbf3d0ecdc",
+  "harness_sha256": "d6739dcabb907e096fa1229608c228add0aee4e78e3a9ddc007f32817b6650d8",
+  "ids_sha256": "755b9a6dedd117b37848aca9e79f9d839dadb97772ae15ccd4bdec976a253fe4",
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "runtime_env": {},
+  "protocol": {
+    "min_blocks": 7,
+    "max_blocks": 12,
+    "actual_blocks": 7,
+    "runs_per_arm": 14,
+    "excluded_old_primes": 2,
+    "sessions": "Block1 retained unchanged after checker-only repair; blocks2\u20137 use a new session with its own excluded old prime.",
+    "bound": "Original matched1% confidence gate unchanged",
+    "stop": "Stopped at7; no blocks8\u201312 or selective exclusions",
+    "work": "All28measured+2prime records clean,10 requests each,128 actual completion tokens/request; actual reply/work differences retained in raw records."
+  },
+  "metrics": {
+    "C1.decode_tok_s": {
+      "blocks": 7,
+      "mean": -0.006118247015614024,
+      "sd": 0.001627174129982246,
+      "half_width": 0.0015049392886682202,
+      "upper": -0.004613307726945804,
+      "lower": -0.007623186304282244,
+      "verdict": "PASS",
+      "old_mean": 10.24914228736517,
+      "new_mean": 10.312039340306319,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.6099568654697877,
+      "upper_time_change_percent": -0.4602682767868693,
+      "lower_time_change_percent": -0.7594203513400503
+    },
+    "C1.prefill_s": {
+      "blocks": 7,
+      "mean": -0.0024889916729195225,
+      "sd": 0.005743390812948838,
+      "half_width": 0.005311941927614792,
+      "upper": 0.0028229502546952695,
+      "lower": -0.0078009336005343145,
+      "verdict": "PASS",
+      "old_mean": 9.352289214272917,
+      "new_mean": 9.32912092857961,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.24858967014641628,
+      "upper_time_change_percent": 0.28269385307841577,
+      "lower_time_change_percent": -0.7770585284355045
+    },
+    "C1.wall_tok_s": {
+      "blocks": 7,
+      "mean": -0.0045451628351802975,
+      "sd": 0.0026905377280912663,
+      "half_width": 0.0024884220195246463,
+      "upper": -0.002056740815655651,
+      "lower": -0.007033584854704944,
+      "verdict": "PASS",
+      "old_mean": 5.886362379623805,
+      "new_mean": 5.9131854538129405,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.45348492141933977,
+      "upper_time_change_percent": -0.2054627173583895,
+      "lower_time_change_percent": -0.7008907088368316
+    },
+    "C4.decode_tok_s": {
+      "blocks": 7,
+      "mean": -0.01519588407983949,
+      "sd": 0.005511604039912679,
+      "half_width": 0.005097567193584609,
+      "upper": -0.010098316886254882,
+      "lower": -0.0202934512734241,
+      "verdict": "PASS",
+      "old_mean": 22.020218920462376,
+      "new_mean": 22.35705419668047,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "slowdown",
+      "time_change_percent": -1.50810092443447,
+      "upper_time_change_percent": -1.0047500082865277,
+      "lower_time_change_percent": -2.0088925042020493
+    },
+    "C4.prefill_s": {
+      "blocks": 7,
+      "mean": -0.0025402583572998044,
+      "sd": 0.004521072195525704,
+      "half_width": 0.004181445027045974,
+      "upper": 0.0016411866697461693,
+      "lower": -0.006721703384345778,
+      "verdict": "PASS",
+      "old_mean": 34.79286475186901,
+      "new_mean": 34.70437787922232,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.25370346313155934,
+      "upper_time_change_percent": 0.16425341536453544,
+      "lower_time_change_percent": -0.6699163267089007
+    },
+    "C4.wall_tok_s": {
+      "blocks": 7,
+      "mean": -0.008291904457229878,
+      "sd": 0.0039738358703063715,
+      "half_width": 0.0036753176059948667,
+      "upper": -0.004616586851235012,
+      "lower": -0.011967222063224744,
+      "verdict": "PASS",
+      "old_mean": 8.815744603809753,
+      "new_mean": 8.889092805326815,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "slowdown",
+      "time_change_percent": -0.8257621440073781,
+      "upper_time_change_percent": -0.4605946794037465,
+      "lower_time_change_percent": -1.189589965514132
+    },
+    "peak_gib": {
+      "blocks": 7,
+      "mean": 0.012617111206054688,
+      "sd": 0.02202238313236686,
+      "half_width": 0.020368041130524123,
+      "upper": 0.03298515233657881,
+      "lower": -0.007750929924469435,
+      "verdict": "INFORMATIONAL",
+      "old_mean": 51.28151157924107,
+      "new_mean": 51.294128690447124,
+      "runs": {
+        "old": 14,
+        "new": 14
+      },
+      "unit": "GiB"
+    }
+  },
+  "validity": {
+    "invalid": [],
+    "ignored_blocks": [],
+    "problems": [],
+    "errors": []
+  },
+  "setup_history": [
+    {
+      "job": 367,
+      "status": "Before runtime launch; zero measured samples",
+      "cause": "Missing new_source_manifest_sha256 runner alias; exact existing source manifest unchanged.",
+      "log_sha256": "58a67a95ab3f66918aaff258e6fb8322679b1e960b7b667d89cb381a605081e6"
+    },
+    {
+      "job": 368,
+      "status": "Valid original block1 retained; checker wrapper failed afterward",
+      "cause": "Checker assumed wrong output subdirectory and15 requests instead of original10. Corrected without model rerun/exclusion.",
+      "log_sha256": "ae78f15b44b2d19d96898378b5036faa0979282b2ab804e2158e2e8d5c240485"
+    },
+    {
+      "job": 369,
+      "status": "Before runtime launch; zero measured samples",
+      "cause": "Continuation runner incorrectly rebased frozen harness path; corrected wrapper path only.",
+      "log_sha256": "9b713c74cdb4b218093ee940fb00b7292f55c286f1d990bb996309456cc19b7c"
+    },
+    {
+      "job": 370,
+      "status": "All25 steps rc0, new excluded prime plus24 measured block2\u20137 runs"
+    }
+  ],
+  "guard_only_transfer": {
+    "status": "Root accepted guard-only no-impact transfer to7c98;7c98 was NOT timed here.",
+    "target_runtime_sha256": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+    "changed_source": "src/planner/pattern.cc qualified-I16 preference only",
+    "artifact_q8_count": 0,
+    "actual_row1_GLU_pairs": {
+      "q4_k/q4_k": 54,
+      "q5_k/q5_k": 5
+    },
+    "both_weight_shape": [
+      5376,
+      21504,
+      1,
+      1
+    ],
+    "shared_input_shape": [
+      5376,
+      1,
+      1,
+      1
+    ],
+    "reason": "Every paired gate/up is non-Q8; I16ProductMatch and Q8-only Qualification cannot satisfy the new guard. This does not reuse the superseded old8d head-dispatch transfer.",
+    "evidence_sha256": "f118d19c4fe8b0fddf22e8846e887b22ebc9b3e0af890d0d43e4c10ede5433d5",
+    "evidence": {
+      "artifact": "090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943",
+      "artifact_inventory": "/tmp/llmp-d3a-gemma31-target-inventory.json",
+      "manifest_sha256": "b29cf16db21ff94b72340d77347c531c1b7a4e5a26a3e4938aebf7439fc96cdd",
+      "index_sha256": "87e7f05fcdd842877e243781dad9aee98709ebfcfc3b1ce3c7224a697cc7852b",
+      "encodings": {
+        "q4_k": 304,
+        "q5_k": 37,
+        "q6_k": 70,
+        "f32": 422
+      },
+      "q8_count": 0,
+      "actual_plan": "/tmp/d3a-i16-final-structural-stream/new-records/dd52365b674deaa628b0eee8227fe584c752527c19b92acfd385943d2518e620.raw",
+      "actual_plan_qualifier": "Retained734979 actualrow1 servingplan, not freshconsensus capture. Artifact encoding inventory independently covers allweights.",
+      "paired_geometry": [
+        {
+          "count": 54,
+          "weights": [
+            "q4_k",
+            "q4_k"
+          ],
+          "both_weight_shapes": [
+            5376,
+            21504,
+            1,
+            1
+          ],
+          "shared_input_shape": [
+            5376,
+            1,
+            1,
+            1
+          ]
+        },
+        {
+          "count": 5,
+          "weights": [
+            "q5_k",
+            "q5_k"
+          ],
+          "both_weight_shapes": [
+            5376,
+            21504,
+            1,
+            1
+          ],
+          "shared_input_shape": [
+            5376,
+            1,
+            1,
+            1
+          ]
+        }
+      ],
+      "guard_result": "Cannot satisfy I16ProductMatch Q8_0 requirement; Q8-only qualification cannot project to these weights. New guard has no reachable suppression.",
+      "inventory_receipt_sha256": "53cdb75828135b7aaf680635f1e1e8dd60fbea4f64553851a42af72e4f992dc6",
+      "actual_raw_sha256": "8acc7b7361c73ff4f18ca2c7c2c964b0b69099baec96b078a7a6ffd21ee84272",
+      "current_prereg_sha256": "9ced20c92a96b499c32b2d58e91a908b09d67f45576a9b7f5efa4a4498333c0e"
+    }
+  },
+  "receipts": {
+    "/tmp/llmp-d3a-fa/gemma31-consensus-speed-review/prereg-authorized.json": "9ced20c92a96b499c32b2d58e91a908b09d67f45576a9b7f5efa4a4498333c0e",
+    "/tmp/llmp-d3a-fa/gemma31-consensus-continuation-review/prereg-authorized.json": "b9e8a8cedd3d2f7decf6d73a6ac5438f603e9834c46288c2089f1feaf8835cf0",
+    "/tmp/llmp-d3a-fa/gemma31-consensus-continuation-review/snapshot-receipt.json": "63bc26e2dfe4e7579278243f08b03deed8389902c906ae50cb98c1287ac90a71",
+    "/tmp/llmp-d3a-fa/gemma31-consensus-continuation-review/source-review.json": "9ebc764d85f03c1c38a57f516024d7a0d9e7ba4e357b0dfd29c228235c8ce62a",
+    "/tmp/llmp-d3a-fa/gemma31-consensus-continuation-review/verdict-seven.json": "fc3c4f5b908f16218016dd7084f45ebd3b279018a2404cbd4ff95536eb804a17",
+    "/tmp/llmp-d3a-fa/gemma31-consensus-continuation-review/continuation-decision.json": "17a6262b8f9d41453be03bf83913517357e74564be0d0db0f148697c69e63358"
+  },
+  "raw_record_sha256": {
+    "gemma31-b01-p0-old.json": "4c434eab5af9592c46e02a8f90d44702875ac1223ccbb8a065a4f4e8ef2b6ab4",
+    "gemma31-b01-p1-new.json": "1851933bc9936fcb73fb09a47ae710d22f9235c8e07cd91b4fc8205a6b803501",
+    "gemma31-b01-p2-new.json": "bfd5981654ddbf157b06f7415f53b21af9d5d158a1ef3930b5f039bb2aa6f84f",
+    "gemma31-b01-p3-old.json": "e5db6823a528ce5e499551180da56e39e65cd7bf40ddebe7b006b60c45f91b30",
+    "gemma31-b02-p0-old.json": "1f3994a77165330170213f7d08cdff877990e819136c713868c054f9749bb954",
+    "gemma31-b02-p1-new.json": "1a3989d7626b14ee6baeb922ee155f9998a32f957c6cfc79da106629d3502c01",
+    "gemma31-b02-p2-new.json": "fb9c3cce507b06c863316f98230cddf306baa07ad583ce5c68aa79299ae0c24d",
+    "gemma31-b02-p3-old.json": "115d36fb950a594bfd47fb6efd3d6c81c4d5e24c5a9116473ff79e74bc3487aa",
+    "gemma31-b03-p0-old.json": "d2dca771788ac46cef8500ee077638dc9990bdfeff7001046919793e59014a67",
+    "gemma31-b03-p1-new.json": "eab2962ccecb3507f92f579b41986dbb27bd24590a523f5d848258c022bb5cae",
+    "gemma31-b03-p2-new.json": "b85ebe83ba95354f44a57977c71e4cd74628da47c23dc2cb5a7371e15bc82399",
+    "gemma31-b03-p3-old.json": "ddefdcdf1a349dd284560b17abf5974c61d8e9928760238ef7f69ef084421816",
+    "gemma31-b04-p0-old.json": "431e6352a262192d1aa9e08c184975d141346dc0b9d00edfa2c525b26c4a6a5e",
+    "gemma31-b04-p1-new.json": "442a09ce2cc9d96655bb4b6b4f996a40e9a0dcf8e06e84c119725de89dc8cb17",
+    "gemma31-b04-p2-new.json": "54dedc1415ef022c5dd078aeb0804722f31c81dcd9ecd0dee463c485a37333c3",
+    "gemma31-b04-p3-old.json": "e2a7c6294a59339637ea46f207af3cac76b2aae8f4c37dddf2e7cee971752de4",
+    "gemma31-b05-p0-old.json": "20b675490f5766af92403d551aba92cd984b9e418f1d07bc9ae4a7cf34d92cfe",
+    "gemma31-b05-p1-new.json": "5219d2af6ba8fc888eb012666a3115ddade0005595b965c22413e906c224f5ab",
+    "gemma31-b05-p2-new.json": "9058ecfbeccfd6e04d83d5564d442c76fa69816542cbfc8d9195cf459252cdf3",
+    "gemma31-b05-p3-old.json": "1675b906695956ff885f90c7649b344793f482c8c4d969927db3afc88ce04313",
+    "gemma31-b06-p0-old.json": "447e928e06a9365bc1659d20782e7a81491c39f89f02172f71d726f833f0709c",
+    "gemma31-b06-p1-new.json": "7340088b2bfce805b9f52501976d58ee36b48484ed82db3ad1d9c25e06cde570",
+    "gemma31-b06-p2-new.json": "294fde853380251066daced5eded38287ae0f71defe6af3e9524d32fb2ad58f1",
+    "gemma31-b06-p3-old.json": "e845f712e1af5a779d5921ef47002dfde19d22b5b70382a3f2a0a6c51ba73e8f",
+    "gemma31-b07-p0-old.json": "8dc59cc1a1bddc46e8919cbf8722e074388661e3aceba714589638611b6a3ffb",
+    "gemma31-b07-p1-new.json": "8b884f42059cc3eba940d1287863f590b35a97e21c1887a995ab0e865ff6309b",
+    "gemma31-b07-p2-new.json": "5b9b50028a8057ff1c6fd7ddf4dcf161e5a2266ee4e6c47e85ee8a77a51f2a55",
+    "gemma31-b07-p3-old.json": "571e4526246365560a437ac17701bcb3415d42f0f95d46c2d7bd04465234ddc0",
+    "gemma31-consensus-b02-b07.json": "a2cee80f7fae56ea87dd75b8f49880d7e9d2df5885a42f411584e0c716b9de7a",
+    "gemma31-consensus-final-seven.json": "309578fbb6140b5c8fa488598b4bbff3935ebe6114894f87d38d387690fb574c"
+  },
+  "root_review": "Root independently reviewed final actual seven-block verdict and all-six PASS; prior historical gates remain separate evidence.",
+  "limits": [
+    "No claim that target7c98 was timed.",
+    "No global D3a completion/adoption: Gemma26 changed-runtime formal gate and final affected quality/state/frozen/shared checks remain open.",
+    "Historical useful-history C4+1.358% remains inconclusive, not reclassified by this formal gate.",
+    "No raw sample arrays, logs or instruction lists embedded."
+  ]
+}

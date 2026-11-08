@@ -1,0 +1,364 @@
+{
+  "status": "Operator screens PASS; ordinary Gemma26 one-block screen INCOMPLETE, standalone proof/sanitizers NOT YET RUN; no adoption",
+  "candidate": "Original-arithmetic DP4A output-pair scheduling",
+  "source": {
+    "CU_sha256": "b61463d3a472ad386479e6422bef9de70c7cebda0a1a9d92848c4552be98f84a",
+    "header_sha256": "ed5455b21b26d74f655f6ff40d91edea5c6e1b3d84cd98e39a7e34571650fa72",
+    "patch_sha256": "36bf4e596cfcacb4f49e8a8c7f7a75f2b6321bd64fd135c0cdedad0e352c90ad",
+    "object_sha256": "9554fd08c877440fc4bc070e0ee01eb6239c15b81219bf1090fab224ea3959df",
+    "namespace": "llmp::kernels::decode::i16_dp4a_output_pair",
+    "contract": "Original128-lane eight-value FP32 partial order; two-output tile shares X input planes. Rows1 path retains original arithmetic. No new32-stream arithmetic or numerical grant change."
+  },
+  "baseline": {
+    "CU_sha256": "31f3aaf9e7e9d07acae8361fdeba47d43656862219ddc9cc2b39d48640d744d0",
+    "object": {
+      "path": "/home/pmeenan/scratch/m35-d3a/i16-w8-production-diagnostic/pre-overlay-20261108T133513Z/objects/i16_products.cu.o",
+      "sha256": "9b2e949a7bf1dcb705e5e6418fd494fc2d0327cce14e58a79961c9b3cd1c3752"
+    },
+    "identity": "Archived original production31f3/9b2; not rejected new-arithmetic W8 or633."
+  },
+  "build_history": {
+    "746": {
+      "rc": 1,
+      "cause": "ADL ambiguity in scratch forwarding wrappers",
+      "correction": "Explicit namespace qualification only; no arithmetic change",
+      "fix_diff_sha256": "62c5f70a7033482ea24cbc17af1e7abbf88b043c6a8b3c3d8dc94f305df46e9c",
+      "failed_receipt_sha256": "ac4d634a1882676b3c7e4247cc00b0fb28c762cec990f608fe9b4139ff2fe201"
+    },
+    "747": {
+      "rc": 0,
+      "seconds": 1.6425079500768334,
+      "receipt_sha256": "fa9314a1c7148eb60fc505eca46cbb23b32db45cff73c1ca524575c95c75cdbc"
+    },
+    "748": {
+      "status": "Static/PDL inspection PASS",
+      "Prepare_instructions_resources_equal": {
+        "instructions": true,
+        "resources": true
+      },
+      "PDL_audit_rc": 0,
+      "pair_resources": {
+        "PairDot16": {
+          "instruction_count": 2544,
+          "resources": "REG:85 STACK:0 SHARED:13312 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+        },
+        "PairDot8": {
+          "instruction_count": 1320,
+          "resources": "REG:71 STACK:0 SHARED:7168 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+        },
+        "PairDot4": {
+          "instruction_count": 728,
+          "resources": "REG:60 STACK:0 SHARED:4096 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+        },
+        "PairDot2": {
+          "instruction_count": 432,
+          "resources": "REG:48 STACK:0 SHARED:2560 LOCAL:0 CONSTANT[0]:1016 TEXTURE:0 SURFACE:0 SAMPLER:0"
+        }
+      },
+      "receipt_sha256": "36f6930c2f29e860f4daac0f2de575d4c0dbac8664c7b7d94b71e687820c21ea"
+    }
+  },
+  "protocol": {
+    "primary": "Dot only on shared immutable completed prepared input",
+    "secondary": "Prepare plus Dot, both inside every timed iteration",
+    "launches_per_batch": 64,
+    "warmups": 2,
+    "alternating_AB_BA_batches": 7,
+    "input_seed": 20261109,
+    "Q8_weight_seed": 20261108,
+    "working_set": "Rotating weight copies exceed actual L2; default-stream initialization completed before nonblocking preparation",
+    "guards": "Complete actual-shape output-bit checks before timing, post-timing workspace/output guards, unchanged independent FP64 checks",
+    "two_R8_stop": "Both primary median regressions<=2%; root review required before full-six",
+    "full_six_stop": "Weighted R8 gain>=10% AND every primary case regression<=2%; no threshold changes",
+    "full_six_harness_source_sha256": "4ab9629d05cc806732dd22e9996b7bb7f10109598b838e7ab26213385dab2ca8",
+    "two_R8_harness_source_sha256": "1650a37d7e3aacc0fe823a158916e2f7552e51910539b17c6968d858ed91d5ad"
+  },
+  "two_R8": {
+    "job": 750,
+    "execution_rc": 0,
+    "seconds": 18.388414137996733,
+    "ELF_sha256": "1fa4651220951b30cc04e26fb136cb1796101be794ed7c38210d9e726a4cb2e8",
+    "prereg_sha256": "73193378286b2ed293985e90633aa52545530cd00e73faabe7b74cc6b39443f5",
+    "raw_log_sha256": "89768bb2a37d5875bc74703fbf56302e62f19177cd1ad251901bfdbf1241ed4a",
+    "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+    "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only",
+    "production_inputs_unchanged": true,
+    "counts": {
+      "fixture": 2,
+      "numeric_sample": 2048,
+      "numerical_control": 8,
+      "correctness": 4,
+      "timing": 56,
+      "post_timing_guards": 4,
+      "median": 8
+    },
+    "modes": {
+      "primary": {
+        "both_pass": true,
+        "cases": [
+          {
+            "K": 4096,
+            "N": 2816,
+            "rows": 8,
+            "medians_us": [
+              83.9565024,
+              80.6434974
+            ],
+            "regression_percent": -3.946096973186919
+          },
+          {
+            "K": 2816,
+            "N": 262144,
+            "rows": 8,
+            "medians_us": [
+              5405.77555,
+              4346.48037
+            ],
+            "regression_percent": -19.595618985697616
+          }
+        ]
+      },
+      "secondary": {
+        "both_pass": true,
+        "cases": [
+          {
+            "K": 4096,
+            "N": 2816,
+            "rows": 8,
+            "medians_us": [
+              85.3795037,
+              79.0465027
+            ],
+            "regression_percent": -7.417472256869062
+          },
+          {
+            "K": 2816,
+            "N": 262144,
+            "rows": 8,
+            "medians_us": [
+              5414.04486,
+              4342.7825
+            ],
+            "regression_percent": -19.78672854956728
+          }
+        ]
+      }
+    },
+    "decision": "PASS_FULL6_AUTHORIZED"
+  },
+  "full_six": {
+    "job": 752,
+    "execution_rc": 0,
+    "seconds": 30.45441651600413,
+    "ELF_sha256": "22f4f28af2b44f9d3d6b12cf84d84ea0e0a3646233dc6f90423f6ef884fee7c4",
+    "prereg_sha256": "a88d8ee3329ff30b41ee6ecbc69537b8eac9cb3cb91609f23c6a7bb9a438018f",
+    "raw_log_sha256": "20e80d4d98de49e9ce37e861cd2882e2d71340d80354d51ed5c64ca840f77d59",
+    "device": "NVIDIA GB10, GPU-6384bad1-3fd5-9c6b-b1c6-1047c098c559, 580.178.04, [N/A]\n",
+    "environment": "inherited LLMP_*,F1_RUNTIME_ENV,LD_LIBRARY_PATH scrubbed; explicitownedLD only",
+    "production_inputs_unchanged": true,
+    "counts": {
+      "fixture": 6,
+      "numeric_sample": 4352,
+      "numerical_control": 24,
+      "correctness": 12,
+      "timing": 168,
+      "post_timing_guards": 12,
+      "median": 24
+    },
+    "modes": {
+      "primary": {
+        "weighted_sums_us": [
+          10006.137123,
+          8532.123912
+        ],
+        "weighted_R8_gain_percent": 14.731091457979828,
+        "worst_regression_percent": 0.725824425982502,
+        "pass": true,
+        "cases": [
+          {
+            "K": 2112,
+            "N": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              58.9625016,
+              49.9164984
+            ],
+            "regression_percent": -15.341959643042014
+          },
+          {
+            "K": 4096,
+            "N": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              84.1619968,
+              80.5950016
+            ],
+            "regression_percent": -4.2382492521850335
+          },
+          {
+            "K": 8192,
+            "N": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              149.308503,
+              132.345006
+            ],
+            "regression_percent": -11.361373705555133
+          },
+          {
+            "K": 2816,
+            "N": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5386.66964,
+              4358.02889
+            ],
+            "regression_percent": -19.096042986590145
+          },
+          {
+            "K": 4096,
+            "N": 2816,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              51.1140004,
+              51.4849983
+            ],
+            "regression_percent": 0.725824425982502
+          },
+          {
+            "K": 2816,
+            "N": 262144,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              3010.39052,
+              3018.31841
+            ],
+            "regression_percent": 0.2633508824629205
+          }
+        ]
+      },
+      "secondary": {
+        "weighted_sums_us": [
+          10226.7002335,
+          8504.837291
+        ],
+        "weighted_R8_gain_percent": 16.836935699548782,
+        "worst_regression_percent": 0.16017310868128298,
+        "pass": true,
+        "cases": [
+          {
+            "K": 2112,
+            "N": 2816,
+            "rows": 8,
+            "weight": 30,
+            "medians_us": [
+              58.7885007,
+              50.4024997
+            ],
+            "regression_percent": -14.264696156811496
+          },
+          {
+            "K": 4096,
+            "N": 2816,
+            "rows": 8,
+            "weight": 25,
+            "medians_us": [
+              90.9330025,
+              78.4239992
+            ],
+            "regression_percent": -13.756285348655462
+          },
+          {
+            "K": 8192,
+            "N": 2816,
+            "rows": 8,
+            "weight": 5,
+            "medians_us": [
+              151.896,
+              131.038502
+            ],
+            "regression_percent": -13.731433349133615
+          },
+          {
+            "K": 2816,
+            "N": 262144,
+            "rows": 8,
+            "weight": 1,
+            "medians_us": [
+              5430.24015,
+              4376.96981
+            ],
+            "regression_percent": -19.396385995930586
+          },
+          {
+            "K": 4096,
+            "N": 2816,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              50.2579994,
+              50.3384992
+            ],
+            "regression_percent": 0.16017310868128298
+          },
+          {
+            "K": 2816,
+            "N": 262144,
+            "rows": 1,
+            "weight": 0,
+            "medians_us": [
+              3019.23156,
+              3014.04595
+            ],
+            "regression_percent": -0.17175264291421355
+          }
+        ]
+      }
+    },
+    "decision": "FULL6_PASS_ROOT_REVIEW"
+  },
+  "coverage_limits": {
+    "full_six_actual_numeric_FP64_checks": 4352,
+    "full_six_full_output_bit_checks": 12,
+    "full_six_post_timing_guards": 12,
+    "standalone_proof_run": false,
+    "standalone_sanitizer_runs": false,
+    "note": "Microbench correctness is limited to actual timed shapes; no complete standalone proof/sanitizer or model quality evidence inferred."
+  },
+  "model_speed": {
+    "report": "q8-i16-output-pair-gemma26-speed.json",
+    "job": 756,
+    "status": "INCOMPLETE one ABBA",
+    "C1_decode_time_change_percent": 2.8908726858940526,
+    "C4_decode_time_change_percent": 1.2984793381482174,
+    "scope": "Same observed replies and generation counters as original604 I16; no full quality transfer, standalone proof/sanitizers or adoption."
+  },
+  "authority": {
+    "model_speed_status": "INCOMPLETE one-block job756; see linked report",
+    "model_quality_transfer": false,
+    "production_adoption": false,
+    "new_numerical_grants": false,
+    "performance_first": "Performance screened before standalone proof/sanitizers, following the owner request to reverse their order."
+  },
+  "raw_external": {
+    "source_static": "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair",
+    "two_R8": "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair-controls",
+    "full_six": "/home/pmeenan/scratch/m35-d3a/i16-dp4a-output-pair-controls/full6",
+    "note": "Raw timing samples, logs and full closures remain external; compact medians/provenance only here."
+  },
+  "receipt_hashes": {
+    "i16-dp4a-output-pair-controls-review/micro-result.json": "5ea9370e0ee6e25183e0324862e871acb0a8cc04e98b95f1a974a4e6559b90c4",
+    "i16-dp4a-output-pair-controls-review/micro-summary.json": "40c8d85929ab46b7079d860dfe5b12f8e8db184c1431ff14506712230c063f8e",
+    "i16-dp4a-output-pair-controls-review/micro-prereg.json": "73193378286b2ed293985e90633aa52545530cd00e73faabe7b74cc6b39443f5",
+    "i16-dp4a-output-pair-controls-review/full6/micro-result.json": "a88e3c3fb19785be576a78dbec6514ee38b3ae30b2d2b473fddaa06df9a4614e",
+    "i16-dp4a-output-pair-controls-review/full6/micro-summary.json": "4ee7aaa538179cb872509ea52edf25faade1869165350044a683adabccc35d17",
+    "i16-dp4a-output-pair-controls-review/full6/micro-prereg.json": "a88d8ee3329ff30b41ee6ecbc69537b8eac9cb3cb91609f23c6a7bb9a438018f",
+    "i16-dp4a-output-pair-review/manifest.json": "bfe1f4b5678d71c6bce158fda727da2a975382662741ea3c4f2a7f84ae978859"
+  }
+}

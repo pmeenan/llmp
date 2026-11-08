@@ -303,10 +303,23 @@ constexpr __host__ __device__ int RowsWarps(ggml_type type, RowsTable table, boo
   return 1;
 }
 
-// calc_rows_per_block for one column.
-constexpr __host__ __device__ int RowsPerBlock(RowsTable table, bool small_k, int nwarps) {
+// calc_rows_per_block for one column (llama.cpp v0.9.0): a second row per
+// block for the low-bit types on the generic table (mmvq_two_rows_ncols1)
+// and for IQ2_S and IQ3_S on the GB10's. A row's arithmetic does not
+// depend on how many rows its block holds.
+constexpr __host__ __device__ int RowsPerBlock(ggml_type type, RowsTable table, bool small_k,
+                                               int nwarps) {
   if (table == kRowsGeneric || table == kRowsGcn || table == kRowsTuring || table == kRowsGb10) {
-    return small_k ? nwarps : 1;
+    if (small_k) {
+      return nwarps;
+    }
+    if (table == kRowsGb10) {
+      return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
+    }
+    const bool two_rows = type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_K ||
+                          type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ1_S ||
+                          type == GGML_TYPE_IQ1_M;
+    return table == kRowsGeneric && two_rows ? 2 : 1;
   }
   return 1;
 }
@@ -339,7 +352,7 @@ __launch_bounds__(RowsWarps(type, RowsDeviceTable(), small_k, halve_iters) *
   constexpr int vdr = RowsVdr(type);
   constexpr RowsTable table_id = RowsDeviceTable();
   constexpr int nwarps = RowsWarps(type, table_id, small_k, halve_iters);
-  constexpr int rows_per_cuda_block = RowsPerBlock(table_id, small_k, nwarps);
+  constexpr int rows_per_cuda_block = RowsPerBlock(type, table_id, small_k, nwarps);
   constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
   constexpr VecDot vec_dot_q_cuda = RowsVecDot(type);
@@ -391,7 +404,9 @@ __launch_bounds__(RowsWarps(type, RowsDeviceTable(), small_k, halve_iters) *
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
     // start the next iterations' weight loads early
     if constexpr (RowsShouldPrefetch(type)) {
-      constexpr int pf_dist = 2;  // loop iterations, not blocks
+      // loop iterations, not blocks; Q3_K and Q6_K keep the distance in
+      // blocks they had with vdr 1 (llama.cpp v0.9.0)
+      constexpr int pf_dist = type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K ? 1 : 2;
       const int kbx_pf = kbx + pf_dist * blocks_per_iter;
       if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
@@ -496,7 +511,7 @@ struct RowsArgs {
 template <ggml_type type, int ncols, bool small_k, bool halve_iters, bool per_token>
 void LaunchRows(const RowsArgs& a, RowsTable table, int warp_size, cudaStream_t stream) {
   const int nwarps = RowsWarps(type, table, small_k, halve_iters);
-  const int rpb = RowsPerBlock(table, small_k, nwarps);
+  const int rpb = RowsPerBlock(type, table, small_k, nwarps);
   const int64_t nblocks = (a.nrows_x + rpb - 1) / rpb;
   const dim3 block_nums(static_cast<unsigned>(nblocks), static_cast<unsigned>(a.nchannels_dst),
                         static_cast<unsigned>(per_token ? a.columns : a.nsamples_dst));
@@ -696,8 +711,8 @@ int OriginalRowBlock(int k, int cc, int warp_size) {
   const int per_warp = RowsVdr(type) * warp_size / ggml_cuda_type_traits<type>::qi;
   const bool small = SmallK(type, table, cc, blocks, per_warp);
   // A halved-iteration GB10 launch is considered only when !small_k,
-  // whose row block is one regardless of the promoted warp count.
-  return RowsPerBlock(table, small, RowsWarps(type, table, small, false));
+  // whose row block does not depend on the promoted warp count.
+  return RowsPerBlock(type, table, small, RowsWarps(type, table, small, false));
 }
 
 }  // namespace

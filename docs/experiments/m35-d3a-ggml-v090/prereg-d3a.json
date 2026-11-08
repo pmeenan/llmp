@@ -1,0 +1,25 @@
+{
+ "slice": "D3a (M3.5), 2026-11-07: the GGML pin moves from llama.cpp v0.6.0 (d8123504) to v0.9.0 (cd959bae), every patch regenerated. Upstream's Q8_1 correction sum (8fc037672), the stream-K grid cap (4c1004c49), the low-bit MMVQ rewrite (2744e48d1: VDR 2 for Q2_K, Q3_K and Q6_K) and the rms_norm float4 variants (623c16393) move output bits of GGUF families. Written before any native run it governs; it adds no new bound.",
+ "truth": "The pinned llama.cpp v0.6.0 reference images and their recorded dumps and goldens stay the truth (tools/reference/images; the families' committed bounds files). The reference does not move with the product pin.",
+ "quality_gates": {
+  "rule": "Each family's existing quality gate, with its committed bounds and rule unchanged, run on the D3a binary. A family passes when its gate passes as its own report defines it. No bound is loosened, refit or re-derived.",
+  "families": {
+   "gpt-oss-120b MXFP4 (MXFP8 activations, the default)": "docs/experiments/m35-gpt-oss-120b: the native short and depth dumps compared against the llama.cpp v0.6.0 reference geometries with bounds-short.json / bounds-depth.json, and the own-weights truth gate (bounds-forward-ggufw-depth.json)",
+   "GLM-4.7-Flash Q8_0": "docs/experiments/m35-glm-4-7-flash gate.sh final (bounds-short.json, bounds-depth.json, all five reference geometries)",
+   "Qwen3.8-27B GGUF Q4_K_M": "docs/experiments/m35-qwen38-27b with bounds-short.json and bounds-depth-v2.json",
+   "Muse Glimmer 30B Q4_K_M": "docs/experiments/m35-muse-glimmer-30b gate.sh (bounds-short.json, bounds-depth.json)",
+   "Gemma 4 E4B GGUFs": "docs/experiments/m35-f16-gemma4-e4b gate.sh (bounds-short.json, bounds-depth.json, the Q4_K_M quality bounds)",
+   "Gemma 4 26B-A4B and 31B": "the ctest gates against llama.cpp: Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing and JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing (prereg-j2-v2.json, prereg-j2-short.json)",
+   "DeepSeek V4 Flash GGUF": "Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences (llama.cpp v0.6.0 teacher-forced rows)",
+   "Llama 3.2 1B, Qwen2.5 0.5B, Gemma 2/3, Qwen3.8 Flash Next GGUF": "their models-labelled ctest gates against llama.cpp where they exist; families with bounded controls only (Gemma 2, Gemma 3) are reported as such, not claimed qualified"
+  }
+ },
+ "frozen_digests": "A family's tests/unit/data/v1_frozen digests are re-recorded only after that family's quality gate passes on the same binary, with provenance naming the upstream commits that moved the bits, the gate and its job (the 16663580 / e20f7968 precedent). A family whose gate fails keeps its digests and is reported as a failure.",
+ "speed": {
+  "protocol": "tools/speed_gate.py, unchanged (the matched 1% non-inferiority rule), old = main 0bcb0c7a built in ~/src/llmp-wt/d3a-base, new = the D3a tree, both spark-native on the same Spark under spark-job --gpu.",
+  "families": ["gemma31 (Gemma decode: MMVQ/PDL, patch 0009)", "qwen38-gguf", "gptoss (prefill: MMQ, patches 0004/0014/0015/0016)"],
+  "tiering": "As the tiered final gates: a 2-block confirmation per family; the family's full gate (its min to max blocks) only when a 2-block result is within 1% of the line or worse. A FAIL or NOT PASSED is reported with its numbers; nothing is re-run to get a different answer."
+ },
+ "functional": "GgmlExtOpsTest, GgmlMmqColumnGroup*, GgmlMmqDiagnostic (FP64 references) and GgmlPdlOrderTest on a GB10; tools/pdl_audit.py over the MMVQ and vector-attention SASS; ggml_ext_ops_test on the workstation's RTX 3080 Ti (sm_86, gpu-discrete).",
+ "bounds_frozen": "This file is not edited after the first job it governs starts."
+}

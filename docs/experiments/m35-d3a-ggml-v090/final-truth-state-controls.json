@@ -1,0 +1,707 @@
+{
+  "status": "PASS: 123 unique truth/state checks, ten normal frozen checks and repaired shared checkpoint",
+  "scope": "Final 123 unique truth/state controls (initial64 + original57 + additional E4B2), ten separate normal frozen checks, and shared checkpoint with targeted repairs. Fifteen additional Gemma26 guard attempts repeat initial controls.",
+  "completed_groups": [
+    {
+      "group": "results-group-00",
+      "target": "sampling_test",
+      "actual_count": 7,
+      "failures": 0,
+      "skips": 0,
+      "rc": 0,
+      "seconds": 0.0021750670857727528,
+      "receipt_sha256": "90406c5228590608bf1148c516a0efe9bffb62f5cbe65a4e1e24930292614eb6",
+      "xml_sha256": "895ee62b280e2895d8b311d9fe9b92ee670bec19686fe01108c3ce458d03a262",
+      "log_sha256": "af3952b53eeaaa586b5db30861297bfe8e7961a9b6bdc5eb1efd429bc4cb6a5c"
+    },
+    {
+      "group": "results-group-01",
+      "target": "history_rows_gemma_gpu_test",
+      "actual_count": 3,
+      "failures": 1,
+      "skips": 0,
+      "rc": 1,
+      "seconds": 44.0758227299666,
+      "receipt_sha256": "9173df751e71e0bc77fbda56e97e69fa4c2bc5a345f334a0f7e7c78275f5e353",
+      "xml_sha256": "d53d580882e2c0e08021c7d6e0c58a281ed47336bddc17a14917a5f194c3cab5",
+      "log_sha256": "98c169184c2af2b0a24607aabdf611181c9e3730508d66607c929670b0a955a3"
+    },
+    {
+      "group": "results-group-02",
+      "target": "decode_gpu_test",
+      "actual_count": 1,
+      "failures": 0,
+      "skips": 0,
+      "rc": 0,
+      "seconds": 0.5176957959774882,
+      "receipt_sha256": "3c5d318081f7aecf5a4f197abfb5b0d04e4f7c644b4dc9d096af3a76a51b02dd",
+      "xml_sha256": "a2e7d413af0ca1452d8497fddd974c0c47abc23c19a0ee6a9219fdc0d04e47e8",
+      "log_sha256": "c26597081293a5a864c2c3dbef1477c223fdaf8629ac37c89cda93e3be5c8b1f"
+    },
+    {
+      "group": "results-group-03",
+      "target": "ggml_pdl_order_gpu_test",
+      "actual_count": 1,
+      "failures": 0,
+      "skips": 0,
+      "rc": 0,
+      "seconds": 0.9725975029869005,
+      "receipt_sha256": "0a08c2308118bb5f91bcab59e689eeac274b79d938efa7c492d327c383dbed08",
+      "xml_sha256": "959f9aae08487c7d8e6a3e81b3576c8193eea9025ca5e0e1695d587ac298c18b",
+      "log_sha256": "01f9a8ad99f882471a86a1fd7c606f60ca92bf7da3b395806253fe045e9f28cc"
+    },
+    {
+      "group": "results-group-04",
+      "target": "gemma_engine_serving_gpu_test",
+      "actual_count": 19,
+      "failures": 1,
+      "skips": 0,
+      "rc": 1,
+      "seconds": 99.60244929394685,
+      "receipt_sha256": "bbb14675b0f918849c7d47872efc40ca541b2c7ea173554a39c226e7071f6169",
+      "xml_sha256": "7c1163d50f6c970518aa5f6e61423bd8c17f8ad38438af1053d2447312b32cb7",
+      "log_sha256": "942b7edaa1ec8911d4d5446b26923549d80f14596dc243f94154997c0d1b2b89"
+    },
+    {
+      "group": "results-group-05",
+      "target": "gemma4_serving_gpu_test",
+      "actual_count": 33,
+      "failures": 1,
+      "skips": 0,
+      "rc": 1,
+      "seconds": 793.8490559268976,
+      "receipt_sha256": "078b3c0da7bf44fd5acc814cc3b88271a20b657a3fbc30a4ccf7b3983e930f55",
+      "xml_sha256": "16be0683ac8d6f00c0a9042adbe7e1d4b99f29321c7fceb762f1b09cf3e0ab49",
+      "log_sha256": "d2add5e547e9195a41302ceddb603fd92f11d01dd824776850157035d6d5eefe"
+    },
+    {
+      "group": "results-owner-isolated",
+      "target": "gemma_engine_serving_gpu_test",
+      "actual_count": 1,
+      "failures": 0,
+      "skips": 0,
+      "rc": 0,
+      "seconds": 1.6739242170006037,
+      "receipt_sha256": "a1772031aaf6e9e15dcc213a3e9900c3e7b47c68cfd08626299549d9267185ef",
+      "xml_sha256": "9c7c4923ede15f059a429070282666e9df98cfd34611df6aa9d38b67b9707146",
+      "log_sha256": "fda76ad7ca31041291c171221a027370aa256dc15e4ef04c6e3f1f01bfa9d97e"
+    }
+  ],
+  "history_fixture": {
+    "report": "history-consensus-final-controls.json",
+    "report_sha256": "622ddb6652733f0dece292e3201254eb368256897f57c1f680774ac52b72490d",
+    "repaired_source_sha256": "7717776f55b43c7cf2cf1505f74f4159398ba6707e027dda23807bd84d4606e8",
+    "passed_unique": 3,
+    "Gemma26_drafted_accepted": [
+      24,
+      24
+    ],
+    "Gemma3_drafted_accepted": [
+      41,
+      41
+    ],
+    "Gemma31_drafted_accepted": [
+      27,
+      21
+    ],
+    "original_failure_preserved": true
+  },
+  "owner_death_test": {
+    "name": "Gemma3/GemmaEngineGemma3Gpu.UnprovenPreparationStopsServerBeforeOwnerDestruction/gemma3",
+    "grouped_failure": "Started after CUDA initialization in a grouped process; fork/owner setup failure retained.",
+    "isolated_original_test": "PASS1 with unchanged source/assertions; original CTest isolation restored.",
+    "receipt_sha256": "a1772031aaf6e9e15dcc213a3e9900c3e7b47c68cfd08626299549d9267185ef"
+  },
+  "independent_reference_checks": {
+    "status": "Existing independent llama.cpp comparisons passed; not the failing tail assertion.",
+    "passed_test_names": [
+      "ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing/Gemma26",
+      "ApprovedProfiles/Gemma4EnvelopeServingGpu.JoinedPromptsScoreWithinLlamaCppAndLeakNothing/Gemma31"
+    ],
+    "failing_test_independent_subchecks": "The original llama.cpp likelihood comparisons in CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix passed; its native-to-native tail comparison failed later."
+  },
+  "preserved_failures": [
+    {
+      "name": "Published/HistoryRowsGemmaGpu.AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible/gemma26",
+      "xml": "/tmp/llmp-d3a-fa/final-truth-state-run/results-group-01/00.xml",
+      "xml_sha256": "d53d580882e2c0e08021c7d6e0c58a281ed47336bddc17a14917a5f194c3cab5",
+      "failure": "Original Gemma26 fixture produced zero drafted and accepted tokens; nonzero assertions failed.",
+      "source": "tests/unit/history_rows_gemma_gpu_test.cc:230"
+    },
+    {
+      "name": "Gemma3/GemmaEngineGemma3Gpu.UnprovenPreparationStopsServerBeforeOwnerDestruction/gemma3",
+      "xml": "/tmp/llmp-d3a-fa/final-truth-state-run/results-group-04/00.xml",
+      "xml_sha256": "7c1163d50f6c970518aa5f6e61423bd8c17f8ad38438af1053d2447312b32cb7",
+      "failure": "Actual exit62 during grouped owner setup versus expected guard death; unchanged isolated test subsequently passed.",
+      "source": "tests/unit/gemma_engine_serving_gpu_test.cc:2220",
+      "actual_exit": 62
+    },
+    {
+      "name": "ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix/Gemma26",
+      "xml": "/tmp/llmp-d3a-fa/final-truth-state-run/results-group-05/00.xml",
+      "xml_sha256": "16be0683ac8d6f00c0a9042adbe7e1d4b99f29321c7fceb762f1b09cf3e0ab49",
+      "failure": "Native resumed-score/full-prefill self-consistency delta exceeds unchanged bound; structured numeric fields retained above.",
+      "source": "tests/unit/gemma4_serving_gpu_test.cc:1466"
+    }
+  ],
+  "queue_receipts": {
+    "initial-failed-queue-result.json": "d4ae231a30e493348999e85facdedb4d130d3e6a539032beb35cef1bfede0d48",
+    "failed-group800-queue-result.json": "01cf8356c23722a12f8e9767ab8331c3b21e0ff8164b83606510863f82a62c3f",
+    "queue-result.json": "3760bd9c3b2654ada1fae0ecacfcaf84d922e3ab5503aa5ceb0fbe6fcc857f61"
+  },
+  "limits": [
+    "Raw logs, plans and record outputs remain outside the repository; compact aggregates and provenance are retained here.",
+    "The 15 additional Gemma26 guard checks are duplicate attempts, not extra unique coverage.",
+    "Gemma2 coverage is bounded by its executed controls; assistant frozen self-consistency is not an independent model-quality oracle.",
+    "Manual upstream submission remains a separate open follow-up; required local D3a qualification is complete."
+  ],
+  "qualified_glu_followup": {
+    "report": "q8-i16-qualified-glu-preference.json",
+    "status": "Reviewed narrow guard, six native and six Spark planner checks, original production scoring test815 all pass. Original failed attempt retained."
+  },
+  "remaining_qualification": "None for D3a local integration; manual upstream submission remains a separate follow-up.",
+  "final_B_progress": {
+    "completed": 57,
+    "registered_total": 57,
+    "remaining": 0,
+    "B_owned": 43,
+    "B_completed": 43,
+    "B_failures": 0,
+    "B_skips": 0,
+    "remaining_owner": "none; Spark completed the 14 DSV4 checks",
+    "groups": [
+      {
+        "group": "06",
+        "target": "gemma_native_v1_serving_gpu_test",
+        "count": 3,
+        "seconds": 13.979254328995012,
+        "receipt_sha256": "2635ea9f59f50d15c40323ed34f1755d5240fe90120f60a7c43f584428af50ad",
+        "XML_sha256": "99d690d3e854ababca6429811094296ff643c0697698abb022c859d77ca9cc84",
+        "log_sha256": "c6c93e33872a2da788332843297c5846d5967d53f70698f7f08d26bb4d688842"
+      },
+      {
+        "group": "07",
+        "target": "component_runner_gemma4_gpu_test",
+        "count": 8,
+        "seconds": 90.09153110301122,
+        "receipt_sha256": "6d495f7dde2b4c55e2acd0bef7673aa5e3f33fa45bfaaab5001738e7d08f076b",
+        "XML_sha256": "95045ac3f215ba4202ddfe18143e5d47e6ed42a895f345d44c0c5aae86297ed2",
+        "log_sha256": "04c2b0fbbfb7348a9c69d88cde96d414e1f69cd158c68d9a547404380c0777c3"
+      },
+      {
+        "group": "08",
+        "target": "verify_equivalence_gpu_test",
+        "count": 6,
+        "seconds": 421.2584389450494,
+        "receipt_sha256": "45f35a509383a598871e089dd67f1f604b650e5a04046654cbd24fefc8fa8a2c",
+        "XML_sha256": "baa3a9b75ca3cea821649cc037fb7bf47270dd99ff84a89ebaf4477254d2c247",
+        "log_sha256": "87ddde4e60d77fb77d9a6a5c815e60aefe366dfacdcedb3b3126c07f8474201f"
+      },
+      {
+        "group": "09",
+        "target": "component_runner_qwen38_gpu_test",
+        "count": 6,
+        "seconds": 126.1621617320925,
+        "receipt_sha256": "4d347d258c5b0af467504ee0920030f94749a415b09ba686e8af000039dc7126",
+        "XML_sha256": "1c0b91aa3c6805b85a021361d8be6fc50b5a764d6bf5d046bdd9223c06c1ad9a",
+        "log_sha256": "5f5acd61320b5ab02da9923c30753b70ce46cbf157faa3e9f5df4e5bfae32d69"
+      },
+      {
+        "group": "10",
+        "target": "dense_decoder_serving_gpu_test",
+        "count": 2,
+        "seconds": 3.3403096430702135,
+        "receipt_sha256": "c417501426dbbd6e85382d0dbb6d08b71d12dfc896566198312086e6cac801b4",
+        "XML_sha256": "984751c90f97e6d8cc9e7edaf6a86fd5f998fc943d421ad2a426630b133d622c",
+        "log_sha256": "4315cc07173802cb33cad0fb364406daf29d9353e58cad7b63de2025c95f4ca0"
+      },
+      {
+        "group": "11",
+        "target": "qwen38_engine_serving_gpu_test",
+        "count": 5,
+        "seconds": 21.28896482102573,
+        "receipt_sha256": "13210919b521d3c8df1be3fe7699dc31337a6df3f0cb5643b849de7376b94c5d",
+        "XML_sha256": "4d33a64c97f4a941cd806b69b0f0152ff13d791d7efe1419cb2e71e7daf50080",
+        "log_sha256": "5f55947f31ac3159ff6ae45761d36d4f21253d94d714e9558d76f38ca35af04c"
+      },
+      {
+        "group": "12",
+        "target": "qwen38_engine_serving_gpu_test",
+        "count": 2,
+        "seconds": 40.88979048701003,
+        "receipt_sha256": "1b3f8047ca86d4de7642ec3e1df77920fe39f9a51539b7f1bd78788139dafd05",
+        "XML_sha256": "5d64f17876f55f1a115291c63961b70ba33be7ee76a13fe1b85a94443911005c",
+        "log_sha256": "edaf79ddbc07e9ca1b6d0f76a50d435a02441cc9668a48e3e9813cfb75e60770"
+      },
+      {
+        "group": "13",
+        "target": "qwen38_quant_head_test",
+        "count": 2,
+        "seconds": 0.821770756971091,
+        "receipt_sha256": "fe1fbfc00c283a4681134c49add065951f57e2330b677358580e0a10d5f63a46",
+        "XML_sha256": "3fd12c8054410c0a706bed54b5609fc5fb0607210efb26ce9c511a037d41845e",
+        "log_sha256": "c84f4163922d3acbe35ccedae8e3c8ce933987d9aeaef22b6756c14ec9922596"
+      },
+      {
+        "group": "15",
+        "target": "component_runner_qwen2_gpu_test",
+        "count": 2,
+        "seconds": 3.4314163000090048,
+        "receipt_sha256": "884b571713ce12f51028c7881e15b8d0d119df04d22f98c2ed6e60140c99b38e",
+        "XML_sha256": "651b34a35d6574d8fcdeea465ac4dfa45b1ddb76d86220887e513cf862e8551c",
+        "log_sha256": "607d82680776be0710c69a08bf36a5d4ab12bcc9b25abe892bc9461b403e9049"
+      },
+      {
+        "group": "16",
+        "target": "gpt_oss_gpu_test",
+        "count": 6,
+        "seconds": 22.038226752076298,
+        "receipt_sha256": "24ccdadb5f4e6d290363fe1996e7dc410b80cdb69f38eacd3ca8bb1e0d3a0347",
+        "XML_sha256": "5ad08b181d47af0a1af60940ad0ac457ba408138bb7c54d94676270d27e9d2a3",
+        "log_sha256": "f6e97c6685afdbcfce68e4cd247194114570fa6f5949c2670acf9053e563a173"
+      },
+      {
+        "group": "17",
+        "target": "injected_rows_gpu_test",
+        "count": 1,
+        "seconds": 4.648567178985104,
+        "receipt_sha256": "b99939f4da34764dfe5253603301956fd46c226268b3cc76b4262a38273ec59b",
+        "XML_sha256": "2800dad2273106447dc9a191bcd57b6304d3274261e83e9c85cc06b02a83bee4",
+        "log_sha256": "3bc1abea7365afa48459e0eb9f57eb2e2a288170caf97884d1fec708fd4dc50a"
+      }
+    ],
+    "unique_test_names": [
+      "Approved/GemmaNativeV1ServingGpu.PromptDeviceTokenPreservesStateAndContinuation/Gemma3",
+      "Approved/GemmaNativeV1ServingGpu.PromptDeviceTokenPreservesStateAndContinuation/Gemma26",
+      "Approved/GemmaNativeV1ServingGpu.PromptDeviceTokenPreservesStateAndContinuation/Gemma31",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma26_bounded",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma31_bounded",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma31_bounded_256",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma26_verify",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma31_verify",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma26_envelope",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma31_outside",
+      "Gemma4/ComponentRunnerGemma4Gpu.ServingRecipeStepsAreFiniteAndRepeatBitForBit/gemma26_outside",
+      "Gemma/VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma3",
+      "Gemma/VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma26",
+      "Gemma/VerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/gemma31",
+      "Gemma/VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma3",
+      "Gemma/VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma26",
+      "Gemma/VerifyEquivalenceGpu.MultiRowStepsAreInvariantBitForBit/gemma31",
+      "Qwen38/ComponentRunnerQwen38Gpu.FastFormStepsAreFiniteAndRepeatBitForBit/gguf",
+      "Qwen38/ComponentRunnerQwen38Gpu.VerifiedPrefixesMatchTheSavedRecurrence/gguf",
+      "Qwen38/ComponentRunnerQwen38Gpu.AcceptZeroRestoresSnapshotAndTouchesNoDeviceMemory/gguf",
+      "Qwen38/ComponentRunnerQwen38Gpu.AcceptOneMatchesVerifyRowOne/gguf",
+      "Qwen38/ComponentRunnerQwen38Gpu.AcceptTwoMatchesTwoSingleRowSteps/gguf",
+      "Qwen38/ComponentRunnerQwen38Gpu.RejectsInvalidArguments/gguf",
+      "Formats/DensePromptPublicationGpu.PromptDeviceTokenPreservesStateAndContinuation/Llama32_1B_Q8_0",
+      "Canaries/DenseDecoderServingGpu.ServesPromptsScoringWavesSpillAndRestoreOnSharedEngine/Llama32_1B_Q8_0",
+      "Qwen38EngineServingGpu.StartupPaymentPrecedesFailedSetupAndStaysOwned",
+      "Qwen38EngineServingGpu.BadPaymentAndSlotCountRefuseBeforeModelEffects",
+      "Qwen38EngineServingGpu.ServingGeometryRequiresAnAuthenticatedSource",
+      "Qwen38EngineServingGpu.GgufPlain",
+      "Qwen38EngineServingGpu.DerivedServerStartupExtentPaysCompleteConstruction",
+      "Qwen38GgufKeptGpu.ConversationKeptAcrossARestartContinuesExactly",
+      "Qwen38GgufKeptGpu.PromptDeviceTokenPreservesStateAndContinuation",
+      "Qwen38QuantHeadTest.ActualSelectedHeadsKeepEveryScalarColumnAndRefreshChangedReplay",
+      "Qwen38QuantHeadTest.ActualSelectedPrefixesKeepEveryScalarRowTailAndRefreshChangedReplay",
+      "ComponentRunnerQwen2Q8StateGpu.SamePlanCheckpointSpillAndEviction",
+      "ComponentRunnerQwen2Q8CorpusGpu.FixedTeacherCorpusScoresEveryTarget",
+      "GptOssRopeGpuTest.YarnMatchesTransformersRoundedAndUnroundedOnTheDevice",
+      "GptOssAttentionGpuTest.SinksMatchTheReferenceOnTheDeviceAndDecomposed",
+      "GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation",
+      "GptOssRouterGpuTest.WideF32ProductRunsInF32",
+      "GptOssSwiGluOaiGpuTest.OneGluNodeMatchesTheReferenceOnTheDevice",
+      "GptOssAddIdGpuTest.ExpertBiasRowsMatchTheReferenceOnTheDevice",
+      "InjectedRowsGpu.Gemma3ImageMatchesLlamaCppMtmd"
+    ],
+    "aggregate_receipt_sha256": "1264927dedcfea5b9a84c875a4391c6035d8a67ac13f14f3ec1a1dffcceef2ca",
+    "exact57_inventory_sha256": "6ff1f14acdfb82525531da217b827ffbd08a1c48c66ba60334b0e375b7bdd9bc",
+    "status": "Whole B cohort 43/43 PASS; original global 43/57, remaining 14 Spark"
+  },
+  "additional_E4B_guard378": {
+    "status": "PASS2/2 independent original k4/k8 reference controls; separate from original57",
+    "job": 378,
+    "count": 2,
+    "failures": 0,
+    "skips": 0,
+    "seconds": 291.1361968270503,
+    "tests": [
+      "Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk4",
+      "Gemma4E4b/KvSharedVerifyEquivalenceGpu.VerifyRowsMatchDecodesAsTheReferenceBatchesMatch/e4bk8"
+    ],
+    "bounds_sha256": "052d643999e6d522b4f34b84a31b485717b97ac0a59d735fae48be64e6abbe0f",
+    "bounds_unchanged": true,
+    "receipt_sha256": "57107b30f5d49f8cb66cb080a3395d31b16a67cc2848cdb1cd46d1481a1336f9",
+    "XML_sha256": "a056c81e163e086c92735cfb94c2d1fdd2ea1e31a8e9edfe000f14bfa74f3daf",
+    "log_sha256": "b60fa651e5b96892cd2887ac385667659d08292b75f920dbee62b09286e904e2",
+    "printed_numerical_summary": {
+      "both_k4_k8": {
+        "across_window_and_ring": {
+          "rows": 1024,
+          "mean_KL": 3.3369e-07,
+          "max_KL": 3.9616e-05,
+          "argmax_differences": 1,
+          "hard_mismatches": 0
+        },
+        "below_window": {
+          "rows": 1024,
+          "mean_KL": 4.1665e-07,
+          "max_KL": 5.7756e-05,
+          "argmax_differences": 0,
+          "hard_mismatches": 0
+        }
+      }
+    },
+    "root_review": "Actual receipts/log independently reviewed and accepted; no broader completion claim."
+  },
+  "additional_guard_retests": {
+    "status": "PASS 17/17, zero failures/skips; separate added affected retests, not counted in original 57",
+    "cohorts": [
+      {
+        "cohort": "results-e4b-guard",
+        "count": 2,
+        "seconds": 291.1361968270503,
+        "receipt_sha256": "57107b30f5d49f8cb66cb080a3395d31b16a67cc2848cdb1cd46d1481a1336f9",
+        "XML_sha256": "a056c81e163e086c92735cfb94c2d1fdd2ea1e31a8e9edfe000f14bfa74f3daf",
+        "log_sha256": "b60fa651e5b96892cd2887ac385667659d08292b75f920dbee62b09286e904e2"
+      },
+      {
+        "cohort": "results-g26-joined",
+        "count": 1,
+        "seconds": 95.44477749697398,
+        "receipt_sha256": "7bbce31020d29da1d3df9776b9d01fb31873552e3fb27fbe27b1f502c9b1682a",
+        "XML_sha256": "381ffc2f52b37507bda9a1674c636bf7f72c36001b38d2b7424fc121ed7a1334",
+        "log_sha256": "747b449b9aecb85e5268f278017bba311a1a9556665c8d271ce6f4c4c4c6f3bc"
+      },
+      {
+        "cohort": "results-g26-history",
+        "count": 1,
+        "seconds": 10.825453127035871,
+        "receipt_sha256": "92ec38510ca7e3d634d3cf9fc122834ca0865d09cf1a4e9bd10b39d6ce6a0321",
+        "XML_sha256": "55a080a1b3cde5dcb5320444d454a2d0c4e4164d2fe464bd0fd26aeda9fbe87e",
+        "log_sha256": "797b84b452484c7846cf22eecbee1df4e7bddff2450921b2cb595ab4c54fe0f1"
+      },
+      {
+        "cohort": "results-g26-state13",
+        "count": 13,
+        "seconds": 98.78285915404558,
+        "receipt_sha256": "617352d576dc07be821e18c8ba69494b6e3713bab723cf853acb048b0229dbe7",
+        "XML_sha256": "77a94b1ad58c00f3cb3d569271fbe874b4b97f8300abe5eab8d928331a224a0d",
+        "log_sha256": "9da8f02474cdcea9e906a727226219d461dcc9286b63951ea99a6549fd97eeba"
+      }
+    ],
+    "joined_governing_rule": "GEMMA4_JOINED_V2 actual 10 governing comparisons all PASS; printed V1 diagnostics are NOT the gate.",
+    "joined_V2_comparisons": [
+      {
+        "case": "beside one peer",
+        "metric": "mean_nll",
+        "native": 0.726525,
+        "reference": 0.783818,
+        "delta": -0.0572932,
+        "base_bound": 0.833552,
+        "sigma": 0.105985,
+        "limit": 1.04552,
+        "pass": true
+      },
+      {
+        "case": "beside one peer",
+        "metric": "p99_nll",
+        "native": 3.79048,
+        "reference": 4.82371,
+        "delta": -1.03323,
+        "base_bound": 4.82921,
+        "sigma": 0.533652,
+        "limit": 5.89652,
+        "pass": true
+      },
+      {
+        "case": "beside one peer",
+        "metric": "mean_topk",
+        "native": 2.16622,
+        "reference": 2.10455,
+        "delta": 0.0616693,
+        "base_bound": 2.08817,
+        "sigma": 0.173977,
+        "limit": 2.43612,
+        "pass": true
+      },
+      {
+        "case": "beside one peer",
+        "metric": "p99_topk",
+        "native": 8.8221,
+        "reference": 9.88669,
+        "delta": -1.06459,
+        "base_bound": 8.85803,
+        "sigma": 1.02373,
+        "limit": 10.9055,
+        "pass": true
+      },
+      {
+        "case": "beside one peer",
+        "metric": "hard",
+        "native": 14.0,
+        "reference": 7.0,
+        "delta": 7.0,
+        "base_bound": 15.0,
+        "sigma": 3.23463,
+        "limit": 21.4693,
+        "pass": true
+      },
+      {
+        "case": "beside three peers",
+        "metric": "mean_nll",
+        "native": 0.855239,
+        "reference": 0.783818,
+        "delta": 0.0714206,
+        "base_bound": 0.833552,
+        "sigma": 0.125675,
+        "limit": 1.0849,
+        "pass": true
+      },
+      {
+        "case": "beside three peers",
+        "metric": "p99_nll",
+        "native": 4.12086,
+        "reference": 4.82371,
+        "delta": -0.702857,
+        "base_bound": 4.82921,
+        "sigma": 2.03666,
+        "limit": 8.90254,
+        "pass": true
+      },
+      {
+        "case": "beside three peers",
+        "metric": "mean_topk",
+        "native": 2.21514,
+        "reference": 2.10455,
+        "delta": 0.110592,
+        "base_bound": 2.08817,
+        "sigma": 0.163835,
+        "limit": 2.41584,
+        "pass": true
+      },
+      {
+        "case": "beside three peers",
+        "metric": "p99_topk",
+        "native": 10.8368,
+        "reference": 9.88669,
+        "delta": 0.950114,
+        "base_bound": 8.85803,
+        "sigma": 2.89062,
+        "limit": 14.6393,
+        "pass": true
+      },
+      {
+        "case": "beside three peers",
+        "metric": "hard",
+        "native": 10.0,
+        "reference": 7.0,
+        "delta": 3.0,
+        "base_bound": 15.0,
+        "sigma": 2.19473,
+        "limit": 19.3895,
+        "pass": true
+      }
+    ]
+  },
+  "additional_GLM818": {
+    "report": "glm-qualified-glu-final-quality.json",
+    "status": "PASS2 native phases+10 original independent reference comparisons, originalbounds unchanged, actual7c98runtime",
+    "summary_sha256": "ce87f8fbd3e85e0f9b6be3aeeceb73ef0aaf486216b4634d80df7d96c5d762e6"
+  },
+  "deduplicated_final_truth_state": {
+    "unique_passes": 123,
+    "initial": 64,
+    "original_followup": 57,
+    "additional_independent_E4B": 2,
+    "additional_Gemma26_guard_retests": 15,
+    "guard_retests_are_duplicates": true,
+    "frozen_digests_separate": true
+  },
+  "DSV4_final": {
+    "unique_truth_passes": 14,
+    "test_names": [
+      "Dsv4EngineDspark.FourSlotSpeculativeWavesFitTheStartupAllowance",
+      "Dsv4EngineDspark.JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens",
+      "Dsv4EngineDspark.JoinedTokenWavesInjectTheFeaturesRowWavesDo",
+      "Dsv4EngineDspark.KeptConversationRestartContinuesExactlyPlainWaves",
+      "Dsv4EngineDspark.KeptConversationRestartContinuesExactlyPlainWavesDeviceTokens",
+      "Dsv4EngineDspark.KeptConversationRestartContinuesExactlySpeculativeWaves",
+      "Dsv4EngineDspark.PlainTokensAndRowsAgreeWithDspark",
+      "Dsv4EngineDspark.TheConfidenceHeadScoresEachDraftRowOnTheDevice",
+      "Dsv4EngineTarget.ASmallPrefillChunkServesItsFirstChunk",
+      "Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences",
+      "Dsv4EngineTarget.KeptConversationRestartContinuesExactly",
+      "Dsv4EngineTarget.LogitRowsAreTheModelsWidthAndContinuationRowsComplete",
+      "Dsv4EngineTarget.PlainTokensAndRowsAgreeOnTheEngine",
+      "Dsv4EngineTarget.PrefillLookaheadOnAndOffGiveTheSameHeadsAndState"
+    ],
+    "original_failures_preserved": [
+      820,
+      825
+    ],
+    "repair_tests": [
+      825,
+      827,
+      832
+    ],
+    "final_confidence_source": "befe8ff574f9fea57a6785929adf6922b2af5ae1b8efbaf5adaa44aae2fa01c4",
+    "helper_source": "a39fab754942d2932244f3d601497a890b147864c3bc971144b144df11dd2b55",
+    "runtime_unchanged": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+    "independent_FixedPrompt_reference": {
+      "job": 820,
+      "worst_watched_abs_delta": 1.499,
+      "original_bound": 2,
+      "pass": true
+    },
+    "receipt_sha256": "98519de637c83ddc1f2167c536b63e54a2c1f0a45243eba071734c07c835d821"
+  },
+  "shared_checkpoint": {
+    "selected": 4709,
+    "initial_passes": 4706,
+    "initial_fixture_failures": 2,
+    "explicit_disabled": 1,
+    "native_targeted_repairs": {
+      "engine_history_passes": 6,
+      "components_passes": 1,
+      "receipt_sha256": "dc33d728f8709f1e962e953e24b426231371e44ca4ba0afe7db5b8b59ae66ea4"
+    },
+    "Spark_B_targeted_repairs": {
+      "job": 403,
+      "tests": 2,
+      "failures": 0,
+      "skipped": 0,
+      "seconds": 3.1369692519074306,
+      "receipt_sha256": "699dda35b3e4b0cae4faf714a344595ce1e628f021ea2e1bd65dc7e670e721ca",
+      "ELFs": {
+        "engine_llm_test": "9355c961e66d02f3b15d0754a5f5adecbe27e2a7f2090eaa404e198d104e4712",
+        "components_test": "293f071b37764f7f00f0b803ef3c3332377ff6b05433eeee03557707cfd97f22"
+      }
+    },
+    "full_shared_rerun": false,
+    "final_unique_passes": 4708,
+    "disabled_test": "unit.MediaOpsGpuTest.TimingConv1dDirectAgainstDecomposition"
+  },
+  "frozen_closure": {
+    "status": "All ten normal frozen checks PASS; exact refreshed fixture bytes root-reviewed and integrated",
+    "independent_quality_and_speed_precede_refresh": true,
+    "original_normal_failures_preserved": [
+      830,
+      833,
+      834
+    ],
+    "stale_build_data_explanation": false,
+    "DSV4": {
+      "record_job": 835,
+      "normal_job": 836,
+      "tests": 3,
+      "failures": 0,
+      "skipped": 0,
+      "normal_recording_unset": true,
+      "ELF_sha256": "c2779bb851ea93325a27901cc020446bc8f5f9c16b2cdb6239853b11cbae1896",
+      "normal_log_sha256": "dd1d58c215ba8fe43243a5bd0edfd2f3bb30abd4a044573d533f7209b6a42e9f",
+      "normal_seconds": 67.81437770999037,
+      "loaded_fixture_sha256": {
+        "/home/pmeenan/scratch/m35-d3a/dsv4-frozen-refresh/refreshed/dsv4_target.json": "ee14a19b4b57410aeb3ff0ae786fc13469acf397db1b9967015673a36b088d30",
+        "/home/pmeenan/scratch/m35-d3a/dsv4-frozen-refresh/refreshed/dsv4_iq2xxs.json": "191fb38af57b43f0f142655bdee029788435d044a7452c587d3bf2ccdc476d3d",
+        "/home/pmeenan/scratch/m35-d3a/dsv4-frozen-refresh/refreshed/dsv4_dspark.json": "06204b611eacc5b4eb355aa233587212d3e035db815e960b058a7323bf150316"
+      },
+      "handoff_sha256": "137aa72d58cd033e9b0b469f4f4d212479233ce5c4dab5aebc9b54b724bc7ccf"
+    },
+    "remaining": 0,
+    "Gemma31": {
+      "job": 395,
+      "tests": 2,
+      "pass": true,
+      "fixtures_unchanged": true
+    },
+    "Gemma_refresh": {
+      "tests": 4,
+      "record_and_normal": true,
+      "normal_recording_unset": true,
+      "ELFs": {
+        "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma_engine_serving_gpu_test": "572be3152379d1e06470a5305eba8bf4163c015994e6a0142ac7e8e4be2cc48a",
+        "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma_native_v1_serving_gpu_test": "bc589fb5a45cff6b8a385e7f700cc4b9ad4c33b36d55f07f6a8984020fbc34ec",
+        "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/gemma_assistant_v1_gpu_test": "c5a85441ee2e1fdafb67f423b1cad99e8eb758e9b58d8e8896d4248861321138"
+      },
+      "result_sha256": "94cdce9ef7c10bb3e41d19dae75e8a89fa376c6c5f00a446462d1ac3c4e0ec87",
+      "staged_fixture_sha256": {
+        "gemma_Gemma2": "35d38b45404b14de61f91d19a7a9d62de67b455033c107bf9603fb09be9456bd",
+        "gemma_Gemma3": "5d1abc4119502b968767c7046e3e9aec8dd32a52a662634f34e5a3ad36d22682",
+        "gemma_Gemma26": "10eb702cdc3a65138f63a222e6826e598c995e14560f863e84da7b3abc3c8969",
+        "gemma_assistant_Gemma26": "33daf7f0aae988219bdb8d7498fe07dba7cfdee37143170b8299108931c59dcb"
+      },
+      "integration_sha256": "d649f2babddb1e311e532a8f2726b2cda681f2f457fd14b7de09629282219c7c",
+      "original_failures_preserved": [
+        392,
+        395,
+        396
+      ],
+      "original_expected_fixtures_match_canonical": true,
+      "stale_build_data_claim": false
+    },
+    "Qwen38_refresh": {
+      "tests": 1,
+      "record_and_normal": true,
+      "normal_recording_unset": true,
+      "ELFs": {
+        "/home/pmeenan/src/llmp-wt/d3a-integration/build/spark-native/tests/unit/qwen38_engine_serving_gpu_test": "250685194e35e1e61744376876ebd6811d00d3cea3c35821c068d0a4920c2fa9"
+      },
+      "result_sha256": "1f515bf1b63af6a833b4581749383b67a0fc06717e8465e94d6a84048c3a9dca",
+      "fixture_sha256": {
+        "qwen38_gguf": "308ddac968b5f9ff616815eaebae550c5f677f68d5229f64793e62dee8e364d2"
+      },
+      "original_normal_failure_preserved": 395,
+      "integration_sha256": "49a60681f5bb77925ab52f95c46006c29173e3e853fc3332d52bea1f7bc23534"
+    }
+  },
+  "Qwen38_final": {
+    "status": "PASS both chunks",
+    "report": "qwen38-qualified-glu-final-quality.json"
+  },
+  "initial_cohort_counts": {
+    "seen": 64,
+    "passed": 64,
+    "current_failures": 0,
+    "skipped": 0,
+    "initial_group_test_attempts": 64,
+    "repair_or_isolated_attempts": 4,
+    "total_test_attempts": 69,
+    "pass_attempts": 66,
+    "unique_passes_without_duplicate_history_or_scoring_attempts": 64
+  },
+  "resolved_scoring_failure": {
+    "test": "ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix/Gemma26",
+    "assertion_source": "tests/unit/gemma4_serving_gpu_test.cc:1466",
+    "kind": "Native resumed-score versus native full-prefill self-consistency; not an independent llama.cpp bound",
+    "score_logprob": -15.236199413270498,
+    "full_prefill_logprob": -15.34227032388313,
+    "absolute_difference": 0.10607091061263141,
+    "unchanged_bound": 0.05,
+    "status": "Original failed attempt retained; RESOLVED by815 original unmodified production test PASS with unchanged references/0.05 bound and no diagnostic override.",
+    "diagnostic_plan_summary_sha256": "b52cb75d03c4e2cff0df22ad8b5cf6424e7b14202eb7f70dfdf5f4409e357e5a",
+    "diagnostic_capture_sha256": "10f7102da8f5c422cf92a81b3173cc427871baa4f0cc1ad0be5f108fa44d7fee",
+    "head": {
+      "implementation": "llmp.decode.vector_i16.q8_0.ggml_blocks",
+      "identity": "847958e3b5e6017f4942266725212a7c2b9e06f0b38935fc384e8a9009c5799e",
+      "component": 92,
+      "weight_K_N": [
+        2816,
+        262144
+      ],
+      "same_selected_I16_implementation_all_three_phases": true
+    },
+    "body_difference": "First observed body difference begins at the row-gather boundary in component88, followed by final FFN component89; score steps996:1022 versus full-prefill996:1020.",
+    "interpretation": "Isolated diagnostic809 disabling only GLU fusion removes the tail discrepancy; reviewed guard preserves both genuinely qualified I16 products, and original production test815 passes unchanged. Supported diagnosis is round0 GLU fusion overriding admitted I16 product selection; see q8-i16-qualified-glu-preference.json. Historical failed attempt retained.",
+    "raw_external": "/tmp/llmp-d3a-fa/gemma26-scoring-tail-diagnostic",
+    "resolved_by": {
+      "job": 815,
+      "runtime_sha256": "7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33",
+      "ELF_sha256": "afbb16f5eefe43a43a8eb495b0c625cdb27542fa96551f8ad43a27ccb6c0381a",
+      "seconds": 4.743953172001056,
+      "receipt_sha256": "1e8c8f55f12784c1a06358944795a27e2347886efdaf41eb57fefe3e74f3d70e",
+      "log_sha256": "e67b2c696886cf5c283a07ab31e505ec86bba399891ce523be43a454df6250e3"
+    }
+  }
+}

@@ -1,0 +1,108 @@
+{
+  "status": "PASS: test-only count repairs validated; all 14 unique DSV4 truth checks and three normal frozen checks pass",
+  "original_failure820": {
+    "test": "Dsv4EngineDspark.PlainTokensAndRowsAgreeWithDspark",
+    "failure": "Actual device-token selection count differed from fixed expectation",
+    "passed_before_stop": 9,
+    "failed_completed": 1,
+    "interrupted": 1,
+    "XML_available": false,
+    "cohort_incomplete": true,
+    "frozen3_not_run": true,
+    "receipt_sha256": "bf3ad5ce7b3f68a203173a9d12630d74b1fc7668a7416923db1f7b14ceb51634",
+    "log_sha256": "4ab5fd726f272f4c3d114f3afc14f9d852603f8dea1edcc29cac5727d4943e2b"
+  },
+  "diagnostic823": {
+    "test_rc": 1,
+    "source_sha256": "c228a9f2ba1c37287b14aa08d2f87f9b1b79957708216f040364724e5e66be98",
+    "ELF_sha256": "ffc560d9e5509891d4da4333bfd06393ca8095ee39f0d70b70ecae5ebadb193a",
+    "receipt_sha256": "4a126916093e947d85488cab067c6a6fbba2006fa95ad196719615d796aa2155",
+    "log_sha256": "089bf8c2f99319a6154175bb67932de1877c59c57b655ae208666cad1577de00",
+    "solo_device_mode_observation": {
+      "prompt_device_tokens": 1,
+      "remaining_before_scalar_steps": [
+        3,
+        2
+      ],
+      "device_tokens_from_scalar_steps": [
+        0,
+        0
+      ],
+      "actual_final_count": 1,
+      "old_expected_count": 2
+    },
+    "explanation": "No final one-token-remaining plain step occurred. Scalar speculative steps selected no device greedy token; one device choice was prompt-only. The fixed expectation assumed a particular draft-acceptance trajectory.",
+    "tokens_state_history": "Existing equality assertions remained satisfied before the counter assertion; no numerical bound changed.",
+    "source_changes_for_diagnostic": false
+  },
+  "reviewed_test_repair": {
+    "source_hashes": [
+      {
+        "path": "tests/unit/plain_token_serving_checks.h",
+        "before": "44864608dda5f1d668d230f1c2356edebe2c50d5e5cb67011e4f9169136039ab",
+        "after": "a39fab754942d2932244f3d601497a890b147864c3bc971144b144df11dd2b55"
+      },
+      {
+        "path": "tests/unit/dsv4_engine_serving_gpu_test.cc",
+        "before": "c228a9f2ba1c37287b14aa08d2f87f9b1b79957708216f040364724e5e66be98",
+        "after": "d7ed323957ff3f93c3e031fd163948b3fed5456384573bc959cda9553b281f5a"
+      }
+    ],
+    "patch_sha256": "698ab647dca64b43feabd8dcea0c46b2398d5d0c476a471bab70800d9d93e954",
+    "mode": "AllPlain default; DSpark fixture explicitly ScalarSpeculative",
+    "exact_count_rule": "Device mode counts prompt selections; all-plain or joined active owners count per step; scalar speculative counts only when exactly one token remains. Rows mode counts zero.",
+    "independence": "Expected count derives declared serving mode and remaining work, not observed counter or accepted-draft count. All token/head/state/history/peer assertions preserved.",
+    "production_change": false
+  },
+  "native_build": {
+    "rc": 0,
+    "targets": [
+      "dsv4_engine_serving_gpu_test",
+      "gemma_engine_serving_gpu_test"
+    ],
+    "hostlock": "shared",
+    "timeout_seconds": 1800,
+    "log_sha256": "e732150d2ba28c16d53c168df31b38da0d43328f4f88ea87eca11470b3ba8b08",
+    "ELFs": {
+      "dsv4_engine_serving_gpu_test": "2590a91da96b1136d2dff1345eaf92362e53838b76216efdee23446e94d4b18d",
+      "gemma_engine_serving_gpu_test": "f88fb5febd7d472b991de46d2f6d7e9d4482fe255de3a6f1ffda5c95c549958e"
+    },
+    "source_hashes": {
+      "tests/unit/plain_token_serving_checks.h": "a39fab754942d2932244f3d601497a890b147864c3bc971144b144df11dd2b55",
+      "tests/unit/dsv4_engine_serving_gpu_test.cc": "d7ed323957ff3f93c3e031fd163948b3fed5456384573bc959cda9553b281f5a"
+    },
+    "model_tests_run": 0,
+    "production_rebuild": false,
+    "receipt_sha256": "492ed13c90eddfefae4e2b0780ee02194455267ea192537c866b3013dcc62ea5"
+  },
+  "raw_external": [
+    "/tmp/llmp-d3a-fa/final-dsv4-controls",
+    "/tmp/llmp-d3a-fa/dsv4-device-count-diagnostic/actual",
+    "/tmp/llmp-d3a-fa/dsv4-device-count-repair"
+  ],
+  "limits": [
+    "Initial820 failure and823 trace failure retained, not reclassified as cohort success.",
+    "Runtime/CUDA7c98 production unchanged; no performance/shared rerun required by this test-only repair.",
+    "Complete targeted pass receipts will be appended only when available."
+  ],
+  "final_validation": {
+    "aggregate": "final-truth-state-controls.json",
+    "default_Gemma_job394": {
+      "passes": 2
+    },
+    "DS_helper_job825": {
+      "passes": 4,
+      "later_confidence_failure_retained": true
+    },
+    "confidence_job832": {
+      "passes": 1,
+      "source_sha256": "befe8ff574f9fea57a6785929adf6922b2af5ae1b8efbaf5adaa44aae2fa01c4"
+    },
+    "native_confidence_target_build": {
+      "status": "PASS",
+      "receipt_sha256": "9f089656d2dc31833e83c0410ee8ffae4de04748ac80e57a9192e4f4b6ee5a7b",
+      "models_executed": false
+    },
+    "historical_repair_source_d7ed_preserved": true
+  }
+}

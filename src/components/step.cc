@@ -122,7 +122,7 @@ void MarkAccess(StepGraph& step) {
 // ------------------------------------------------------------ the builder
 
 // Joins a stage's fragments into one graph: the shared step context, the
-// weight leaves (once per bound tensor) and the state leaves.
+// weight leaves (once per semantic binding and format) and the state leaves.
 class StepBuilder {
  public:
   StepBuilder(std::uint16_t stage, const planner::StepShape& shape)
@@ -160,10 +160,9 @@ class StepBuilder {
     ctx_.SetComponent(in.index);
   }
 
-  // A weight leaf of `format` for (instance, role), shared by every role
-  // bound to the same tensor of the same stage's artifact (`key`: its
-  // first part's name; empty: never shared). `owner`, for a tensor of
-  // another stage's artifact, is that stage's WeightRef of it.
+  // Semantic aliases of one physical tensor retain their own WeightRef. Reuse
+  // a leaf only for the same resolved owner, complete parts and format; foreign
+  // stage bindings still carry that stage's resolved owner reference.
   ir::TensorId Weight(const Instance& in, std::uint16_t role, const format::TensorFormat& format,
                       std::vector<std::pair<std::string, format::PartRole>> parts,
                       std::optional<ir::WeightRef> owner = std::nullopt, bool experts = false) {
@@ -172,16 +171,16 @@ class StepBuilder {
                                                            .role = role,
                                                            .layer = in.layer,
                                                            .expert_array = experts});
-    const std::string name =
-        parts.empty() ? std::string{} : std::format("{}/{}", ref.stage, parts.front().first);
-    if (!name.empty()) {
-      if (const auto at = by_name_.find(name); at != by_name_.end()) return at->second;
+    const auto [first, last] = by_ref_.equal_range(ref);
+    for (auto at = first; at != last; ++at) {
+      const auto& weight = weights_[at->second];
+      if (weight.parts == parts && b_.tensor(weight.tensor).format == format) return weight.tensor;
     }
     const std::string label = parts.empty()
                                   ? std::format("{}.{}", in.def->kind, in.def->roles[role].name)
                                   : parts.front().first;
     const ir::TensorId id = b_.Weight(format, ref, label);
-    if (!name.empty()) by_name_.emplace(name, id);
+    by_ref_.emplace(ref, weights_.size());
     weights_.push_back({.tensor = id, .ref = ref, .parts = std::move(parts)});
     return id;
   }
@@ -279,7 +278,7 @@ class StepBuilder {
   std::uint16_t stage_;
   ir::Builder b_;
   StepContext ctx_;
-  std::map<std::string, ir::TensorId> by_name_;
+  std::multimap<ir::WeightRef, std::size_t> by_ref_;
   std::vector<StepWeight> weights_;
   std::vector<StepState> state_;
 };

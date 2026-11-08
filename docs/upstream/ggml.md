@@ -6,16 +6,31 @@
 - **Repository:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp).
   GGML is developed there and synced with
   [ggml-org/ggml](https://github.com/ggml-org/ggml). MIT.
-- **Llmpalooza's pin:** release `v0.6.0` (build `11429`), commit
-  `d81235049384534c167caea52b85a694f6103d14` (2026-10-05)
+- **Llmpalooza's pin:** release `v0.9.0`, commit
+  `cd959bae99ff4bed22bef2604f45241c09bbb8c8` (2026-11-04; annotated tag
+  `c4261a74`), since slice D3a (2026-11-07; before it `v0.6.0`,
+  `d81235049384534c167caea52b85a694f6103d14`)
   ([sources.lock.json](../../third_party/sources.lock.json)). Llmpalooza compiles
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
-  [third_party/patches/ggml/](../../third_party/patches/ggml/).
-- **Last upstream check:** 2026-10-06, official release `v0.6.0` at the
-  exact peeled tag commit above. GGML is `0.26.0`; the release includes Clef
-  text/vision and `/v1/systemone`. Upstream capability and reported speedups
-  do not establish native model support or local performance parity.
+  [third_party/patches/ggml/](../../third_party/patches/ggml/): the first 17
+  regenerated on v0.9.0, plus patch 0018's dense KV-row specialization. The llama.cpp reference images the quality gates
+  use as truth retain their registered pins: most use `v0.6.0`; the D3a
+  Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
+  re-gates use their separately registered `v0.9.0` references
+  (tools/reference/images and the D3a report).
+- **Last upstream check:** 2026-11-07, official release `v0.9.0` at the
+  exact peeled tag commit above (GGML `0.29.0`); master is 80 commits
+  further. Fixed upstream since v0.6.0, among the entries below: the MMA
+  flash attention's combine race (1bb2b9fcb, v0.7.0; also ported to
+  llmpalooza's `fattn_mma_q16.cuh` copy), MMQ's src1 and output-ID tail
+  reads (fc9ce6b9d, v0.7.0; "Routed MMQ dummy-column scratch padding"),
+  the Q8_1 correction sum now built from the quantized values (8fc037672,
+  v0.9.0; mirrored in `mul_mat_q_glu.cu`'s quantizing write-back), the
+  vector attention's KQ WAR hazard (99db719bd, v0.8.0), and the radix
+  top-k on CUDA without CUB (71ad0590f, v0.7.0: patch 0001 no longer
+  carries a top-k part). Upstream capability and reported speedups do not
+  establish native model support or local performance parity.
 - **Before sending anything, read the contribution rules** in
   [README.md](README.md#contributing-to-llamacpp). In short: the owner
   writes issue and PR text himself (no AI-written descriptions), AI-written
@@ -241,6 +256,21 @@ positive-denominator expression and nonfinite numerator unchanged, so the
 separate out-of-range F16 operand control is not hidden. No additional kernel,
 launch, scratch, mask-scan rule or precision conversion is introduced. Actual
 qualification of this second correction remains part of the attention screen.
+
+**D3a copy regression (2026-11-07).** The local F16-query copy,
+`src/kernels/ggml/fattn_mma_q16.cuh`, had not mirrored patch 0007's direct
+writeback guard. Sparse empty rows with sinks did not expose it: the sink
+keeps the denominator positive, while a stream-K fixup can apply the shared
+final guard instead. A bounded no-sinks control uses D512, 65 query rows,
+64 heads, 256 zero K/V rows, and an all-`-inf` mask: 72 output tiles across
+48 blocks include complete tiles that normalize inline. Before the correction,
+only 786,432 of 2,129,920 F16-query outputs were zero; F32-query outputs were
+all zero. Mirroring the exact positive-denominator conditional makes every
+output zero in both arms and retains the positive-value expressions. This is
+our copy's omission, not a new upstream defect. The test scales its output
+tiles with the device's SM count, and the expanded sparse, ragged and PDL
+controls pass too. See the
+[before/after receipt](../experiments/m35-d3a-ggml-v090/attention-noindex-q16-guard.json).
 
 ## Shared spatial build subset
 
@@ -952,27 +982,17 @@ and current upstream master has not been checked.
 
 ## Routed MMQ dummy-column scratch padding
 
-- **Status:** correction carried in patch 0004 and mirrored in llmpalooza's
-  scratch planner and paired preparation; target controls pass.
-- **Finding:** the routed host path asks `get_J_max` about the activation
-  slot axis, commonly 1 or 6. That rounds to zero, while the selected
-  token tile can have 128 columns. The full Q8/FP4 tile load and the
-  output-ID shared load include dummy columns after the final sorted
-  assignment. An allocator's overprovisioning or a later stream-K fixup
-  allocation can hide the read; llmpalooza's workspace has a declared bound.
-- **Correction:** size routed Q8/FP4 and output-ID tails for the maximum
-  supported `J <= 128`. NVFP4 scale storage also needs dummy columns
-  when stream-K stages a full tile into its fixup buffer. Dense NVFP4
-  scale storage receives matching padding. No kernel arithmetic or
-  primitive dispatch identity changes; compact eligibility stays non-FP4.
-- **Control:** ordinary and compact products, single and paired where
-  supported, with a partial final expert tile and no ordinary fixup
-  allocation, at both exact VMM boundaries. Raw MXFP4/NVFP4 ordinary
-  launches are included. All pass on Spark, and the ordinary model's
-  saved full-logit capture remains bit identical. The original read was
-  identified statically; no deliberate faulting old-binary run is claimed.
-- **Proposed action:** upstream the bounded-allocation correction
-  independently of compact scheduling.
+- **Status:** fixed upstream in `v0.7.0` (fc9ce6b9d):
+  `ggml_cuda_mul_mat_q` pads src1 for the tile it chooses (`J_best`,
+  rounded to its threads' load chunk) and the output IDs by `J_best - 1`.
+  Since D3a patch 0004 keeps only the NVFP4 scale padding (`+ J_best`),
+  which upstream still lacks, and llmpalooza's scratch planner mirrors
+  upstream's arithmetic (`src/kernels/ggml/mul_mat_q.cu`, `Src1Padding`).
+- **Finding (v0.6.0):** the routed host path asked `get_J_max` about the
+  activation slot axis, commonly 1 or 6. That rounds to zero, while the
+  selected token tile can have 128 columns; the tile's Q8/FP4 and
+  output-ID loads read dummy columns past the last sorted assignment.
+- **Proposed action:** send the NVFP4 scale padding alone.
 
 ## Selected expert IDs are unique within a routed token
 
@@ -1361,3 +1381,118 @@ integrated shared/model gates remain pending.
 - **Llmpalooza's handling:** transformers is the truth; mtmd is printed
   beside the gates and does not gate.
 
+
+## `rms_norm`'s float4 rows (no upstream defect)
+
+- **Where:** `ggml/src/ggml-cuda/norm.cu` `rms_norm_f32_dispatch`, since
+  623c16393 (v0.8.0): a row whose length is a multiple of 4, with 16-byte
+  aligned operands, takes a float4 variant (a block of 32 to 1,024 threads
+  sized to the row, one to four float4s a thread) whose reduction order
+  differs from the scalar rows. On sm_121a the variant with one float4 a
+  thread compiles `tmp / ncols + eps` to a multiply then an add, the scalar
+  and four-float4 variants to one multiply-add.
+- **Llmpalooza's handling:** the fused kernels that reproduce `rms_norm`
+  bit for bit (DeepSeek V4's HC norm and post-norm, Q head; Qwen3.8's HC
+  norm and mix, GDN convolution norm and gated norm) take GGML's order from
+  `src/kernels/ggml/rms_norm_order.cuh` (slice D3a). A first D3a tree kept
+  the scalar rows with a patch (0018) instead; that left Gemma's GGML norms
+  on another order than llama.cpp v0.9.0's, and the 31B's verify parity
+  0.0962 against the reference's 0.0400 (job `d3a-regate1`). Without it the
+  parity passes (job `d3a-y-gemma`). Nothing to send upstream.
+
+## MMVQ's one-column Q6_K schedule moved with VDR 2 (no upstream defect)
+
+- **Where:** 2744e48d1 (v0.9.0) gives Q2_K, Q3_K and Q6_K two ints a thread
+  (`VDR_*_Q8_1_MMVQ` 2). On the GB10 `should_halve_iters` then picks the
+  eight-warp one-column launch for a Q6_K product of K 2,560 (ten blocks,
+  eight a four-warp pass, no idle tail), where the two-to-four-column
+  launches keep four warps.
+- **Effect here:** a one-column and a multi-column product of the same rows
+  now add their sums in different orders. Llmpalooza's row-invariant
+  products (`llmp.mmvq.rows`, D-092) are unaffected (they keep the
+  one-column schedule for every column). The Qwen3.8 accept tests had relied
+  on upstream's three-column MMVQ happening to equal its one-column launch for
+  `blk.0.attn_qkv` (Q6_K, K 2,560) and were re-gated on quality (D3a,
+  `ComponentRunnerQwen38Gpu.Accept*`). The Llama 3.2 1B Q4_K_M joined decode
+  wave, also re-gated, was not traced to a kernel.
+- **Proposed action:** none; upstream's MMVQ makes no row-invariance claim.
+
+## Optional KV-row gathering increases dense tensor-core attention stack use
+
+- **Where:** v0.9.0 `ggml/src/ggml-cuda/fattn-mma-f16.cuh` passes the nullable
+  `KV_rows_ptr` through dense tile loading. A null pointer at runtime still
+  leaves the indexed-load branch in the compiled kernel.
+- **Measured on GB10:** the D512, query-tile 8, head-group 8 kernel has
+  `ncols=64`, eight warps and `np=2`. In the pinned build, compiling away the
+  optional row map reduces its static stack from 264 to 40 bytes; the indexed
+  specialization retains 264 bytes. A driver query confirms local bytes
+  264→40; static SASS counts fall from 271→10 `LDL` and 343→26 `STL`
+  instructions. These counts do not measure dynamic spill traffic. Both use
+  255 registers per thread,
+  83,584 dynamic shared bytes, and one resident block per SM. In two ABBA
+  blocks on `spark-b` (four samples per arm, 128 launches per graph sample),
+  the dense D512 33-row median falls from 92.186 to 77.200 microseconds
+  (-16.26%), and the 1,025-row median from 1,194.4145 to 960.4355 microseconds
+  (-19.59%). These are kernel-graph results, separate from whole-model
+  outcomes.
+- **Whole-model screen:** two matched Gemma31 ABBA blocks against fixed
+  v0.9.0 have lower C1/C4 prefill means by 0.23%/0.95%, with decode slowdown
+  means 0.28%/0.53% and wall slowdown means +0.06%/-0.37%. The registered
+  seven-block minimum makes the verdict INCOMPLETE; confidence bounds are
+  still wide. Against the previous pin, the two-block C1/C4 prefill
+  residual means are +0.62%/-0.20%, with confidence intervals
+  [-3.00%, +4.36%]/[-0.55%, +0.14%]. Neither a passed full gate nor
+  elimination of the prior penalty is claimed from those two-block screens.
+  The later seven-clean-block comparison passes for timed `8d516891…`
+  against v0.6.0 `df9e6628…`: C1/C4 prefill means −0.587%/−0.145%, upper
+  bounds +0.043%/+0.212%; decode and wall also pass. Clean blocks are
+  1/2/3/5/6/7/8. Block 4 was excluded whole by the preregistered objective
+  I/O rule; the original flagged aggregate is retained. The later Q8
+  runtimes `5822e4cf…` and `ca09cec7…` were not timed. Transfer to the latter
+  is supported by completed source/actual-plan/GPU-body equivalence: 953
+  production files match, the admitted Gemma31 plan uses zero Q8 F32
+  vectors, and all 9,202 common GPU functions (424 attention) are identical.
+  No identical-ELF, full-task completion or upstream submission claim follows.
+- **Cause correction:** the initial suspicion was 1bb2b9fcb's combine-race
+  barrier. This D512 geometry has `np=2`, whose end-of-combine block barrier
+  was already present before that fix. An initial `np=1` ownership experiment
+  did not change this path and is not adopted. All upstream correctness
+  barriers remain verbatim in the selected change.
+- **Llmpalooza's handling:**
+  [patch 0018](../../third_party/patches/ggml/0018-llmp-fattn-dense-kv-rows.patch)
+  adds a trailing `use_kv_rows` kernel template parameter. The original case
+  entry point selects the present/absent specialization from `dst->src[5]`;
+  dense and sparse calls with no row map compile it away, while indexed calls
+  retain gathering. Shape queries default to the absent-map specialization,
+  matching native dispatch. No arithmetic, barriers, mask rules or precision
+  conversions change.
+- **Checks:** the indexed specialization executed in an Nsight trace at D256
+  and D512, one and nine query rows, softcap zero and four; it matches an
+  explicitly gathered cache. FP64 bounds, guards, repeated ragged/sparse/fixup
+  cases, the F16-query copy, and the PDL producer controls pass. The active
+  PDL control reads 4,096 old words before its producer writes them. Racecheck
+  reports zero hazards, errors and warnings; synccheck reports zero errors.
+  Full no-index runtime SASS inspection finds zero accesses before a PDL
+  wait, with the same 27 existing trigger-without-wait warnings. The separate
+  two-line F16-query empty-row correction above followed that SASS audit.
+  Integration attention controls and the runtime PDL audit now pass
+  (`d3a-integration-shared1`, `d3a-integration-pdl2`). The earlier Gemma26
+  diagnostic (+4.20% decode / +2.16% wall) and two-block screens are historical.
+  The [final Gemma26 gate](../experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
+  passes nine blocks on actually timed `7c98…` versus v0.6.0; the
+  [Gemma31 consensus gate](../experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
+  passes seven on `4ad43…`, with a reviewed guard-only no-impact transfer to
+  `7c98…` (not timed). All six original bounds pass in each gate. Required affected-family, shared
+  and frozen checks pass. Local implementation and validation are complete;
+  manual upstream submission remains open.
+- **Applicability:** the standalone patch passes `git apply --check` on clean
+  v0.9.0 commit `cd959bae99ff4bed22bef2604f45241c09bbb8c8`; it does not
+  require llmpalooza's preceding 17 patches. The full strict replay also
+  records the resulting prepared-tree hash in the evidence. This is a
+  prepared handoff; nothing has been submitted upstream.
+- **Upstream handoff:** preserve indexed-row support, but specialize on row-map
+  presence at dispatch so ordinary dense callers do not pay for its dynamic
+  branch. Exact samples, binary hashes, patch/tree identities and job names
+  are in the [evidence](../experiments/m35-d3a-ggml-v090/attention-noindex-results.json);
+  the [protocol](../experiments/m35-d3a-ggml-v090/prereg-attention-noindex.json)
+  was recorded before its measurements.

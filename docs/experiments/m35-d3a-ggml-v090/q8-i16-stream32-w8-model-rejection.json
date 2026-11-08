@@ -1,0 +1,127 @@
+{
+  "status": "REJECTED_AFTER_DIAGNOSTIC_MODEL_FAILURE; no production adoption",
+  "candidate": "stream32_w8, new32-stream/full32 integer-dot arithmetic; Full8 warps x4kg",
+  "operator_report_unchanged": {
+    "path": "docs/experiments/m35-d3a-ggml-v090/q8-i16-stream32-w8-screen.json",
+    "note": "Full-six operator results remain valid historical operator evidence; no numbers changed; do not infer model quality."
+  },
+  "jobs": {
+    "738": {
+      "name": "d3a-w8-gemma26-diagnostic",
+      "model_rc": 0,
+      "runner_rc": 1,
+      "coverage": "NONE: original collector0c3e scrubbed explicit diagnostic variables after runner set them; ordinary fallback ran. Audit stopped on no actual I16 proof. Not candidate quality evidence.",
+      "selected_I16_products": 0,
+      "joinedshort_executed": false
+    },
+    "740": {
+      "name": "d3a-w8-gemma26-envfixed",
+      "runner_rc": 1,
+      "model_rc": 1,
+      "model_seconds": 45.267,
+      "collector_seconds": 47.99623020295985,
+      "test": "ComponentsGemma4ModelsGpu.Gemma26MatchesTheServedModel",
+      "truth_class": "Full real-weight scalar/FP64 component reference control; not external independent llama.cpp gate",
+      "failure": {
+        "metric": "decode mean absolute logprob difference versus full-weight reference",
+        "actual": 1.477367972769798,
+        "unchanged_bound": 1.208869348725375
+      },
+      "other_observed_metrics": {
+        "prompt_max_abs_logprob_difference": 1.1241,
+        "prompt_max_bound": 9.0057,
+        "prompt_mean_abs_logprob_difference": 0.15928,
+        "prompt_mean_bound": 1.84223,
+        "decode_max_abs_logprob_difference": 8.0593,
+        "decode_max_bound": 10.1278
+      },
+      "joinedshort_executed": false,
+      "remote_root": "/home/pmeenan/scratch/m35-d3a/stream32-w8-gemma26-diagnostic-envfixed/canonical",
+      "job_log": "/home/pmeenan/.local/share/llmp/jobs/d3a-w8-gemma26-envfixed/log"
+    }
+  },
+  "environment_fix": {
+    "collector_original_sha256": "0c3ec540c68441888fa5c6d70257eceb6d013d193698c25a17efee378d976ffc",
+    "collector_derivative_sha256": "d68ec502017e903693178730a5cda981e2d791227e690d3966f949dafbc47319",
+    "behavior": "Scrub inherited diagnostics, then apply explicit exact3-key nonempty-string child-env JSON; original collector preserved.",
+    "child_env_sha256": "5f11760beb8141ce4aff69473213bab54dc00375ad07d9b3221af331bf0fc360",
+    "child_env": {
+      "LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES": "auto",
+      "LLMP_DIAGNOSTIC_NODE_CAP_BYTES": "120259084288",
+      "LLMP_DIAGNOSTIC_TARGET_POLICY": "max_decode_rows 16\ncompact_expert_min_rows 1024\ncandidate_numerics block32_i16_product_input\nenable owner_solo_prompts\ndisable owner_padded_reads\n"
+    },
+    "local_harmless_probe": "Six cases passed; forwarding only, no structural/model qualification."
+  },
+  "freeze": {
+    "sha256": "05888aae207b7baa665d159a7c948ac98e5c10e91700eff77639457d0343a6ed",
+    "recipe_sha256": "f8bb130850c3213c195b11e02d4ff567f7b5c6e25a6d1a5bfb0293b40547e7fa",
+    "runner_sha256": "c0ca76afa01c71cb4c31aed82e99404a56eab99ee89c8406496c88f10c5765a0",
+    "audit_sha256": "6acf2adde2cb3588ddb75543769c3f8489af8c32b92b443a9d8687a93acc8300",
+    "runtime": "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/runtime/llmp-runtime",
+    "runtime_sha256": "6aaf81dfc0eb2af416e37e5cffc1784a2227ef1ba775cab36083474a128a8032",
+    "source_manifest_sha256": "64a4bfc8b6a945f201ef81ef922b2d6d757d2ccc100870313325c8f91ea4acf1",
+    "hosts": {
+      "canonical": {
+        "ELF_sha256": "3d1040e2d8460fdd1bad1ddcf1aaa53f63463a4c0f49a138253356eff4053d1c",
+        "source_sha256": "b423253935409d684a0a24bfa5255a2add7dd6491adfd54c56a5a2f3a0e15bfd",
+        "owned_libraries": {
+          "libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+          "libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+        }
+      },
+      "joinedshort": {
+        "ELF_sha256": "031884a76289a538369a4efb87b75d343d15ade7d99ed3c7f63945d8d646e73c",
+        "source_sha256": "07e531ec5ce1309faae93a3d0542ddf748e5aba0995f7554c6c37f4f0bcc74be",
+        "owned_libraries": {
+          "libcublas.so.13": "ee7c1657a03695c0de790aa79e34cef9c9649756b1846b11dd44caca20ba656b",
+          "libcublasLt.so.13": "ba3b942f4ea43433b65e8c492a7b73de887534dc20146506ddaa4a78c79c5d30"
+        }
+      }
+    },
+    "references_and_closure_unchanged": true
+  },
+  "actual_plan_inventory": {
+    "installed_fullraw": 2,
+    "fullraw_bytes": 5661347,
+    "completed_records": 2,
+    "raw_sha_verified": true,
+    "i16_pattern_status": {
+      "UNQUALIFIED_CANDIDATE": 439
+    },
+    "i16_recipient_status": {
+      "UNQUALIFIED_CANDIDATE": 578
+    },
+    "selected_i16": {
+      "llmp.decode.prepared_i16_product.q8_0.ggml_blocks": 228,
+      "llmp.decode.vector_i16.q8_0.ggml_blocks": 122
+    },
+    "note": "Actual selected product names and UNQUALIFIED records establish candidate execution. Collector valid_structural_proof=false because child failed; no successful audit or qualification claimed. Full selected-to-physical success audit was not run after stop."
+  },
+  "lifetime_observation": {
+    "diagnostic_final_backing_creates": {
+      "retired": true,
+      "reserve_attempts": 8189,
+      "reserve_failures": 0,
+      "ordinary_attempts": 0,
+      "ordinary_failures": 0
+    },
+    "source": "Exact retained nondebug terminal line; no counters inferred."
+  },
+  "receipt_hashes": {
+    "result.json": "d9570521d2a96ac248bcdcbb9d101bbb57a7aee3e1f02f09e7c9d264a9358024",
+    "collector.json": "c92fd780e7e3dc0c96556e2d907d4efbd16ef6bc051a938c1c8199e5cf3aff84",
+    "nondebug.log": "e88914235add4a2f0b93177e9e14593a641371a24b8bd84c8ea8bbc511607767",
+    "execution-freeze.json": "db75cdebb102e79e04ca03e9b55bad487499a64d9c23b73ba823604749120cb2",
+    "child-env.json": "5f11760beb8141ce4aff69473213bab54dc00375ad07d9b3221af331bf0fc360",
+    "failure-plan-inventory.json": "4fb7787691e4fcd8ef84892dbec5e12a8915b6528c49467a106827d60cd1dba0"
+  },
+  "scope": {
+    "no_JoinedShort": true,
+    "no_new_family_execution": true,
+    "no_model_timing": true,
+    "no_bounds_or_references_changed": true,
+    "no_production_adoption": true,
+    "prospective_family_drafts": "Historical unused; no W8 continuation authorized",
+    "next_candidate": "Original-arithmetic B-masked MMA root-designed, not this new32-stream reduction; no transferred model authority"
+  }
+}

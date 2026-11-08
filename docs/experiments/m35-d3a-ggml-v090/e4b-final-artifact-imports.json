@@ -1,0 +1,163 @@
+{
+  "started_utc": "2026-11-08T03:45:59.552345+00:00",
+  "binary": "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/cli/llmp",
+  "binary_sha256": "07075eb579857d22c9b637b32c7a05ca80bbb4a2bf4b7541ed18e75dd56ef35f",
+  "store": "/home/pmeenan/.local/share/llmp/m35-f16/store",
+  "inputs": [
+    {
+      "source": "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-BF16.gguf",
+      "archive_manifest_sha256": "6bc9e1c1e58442867abdfb54a64422a5930d5189cd043da967682cf44527dc1b",
+      "file": {
+        "fetched": {
+          "host": "linux",
+          "time": "2026-10-10T17:44:38Z",
+          "tool": "archive-model/1",
+          "via": "hub"
+        },
+        "git_oid": "5e35525a19a063c1419d4c57ac9fdb9691cd8c06",
+        "lfs": true,
+        "path": "gemma-4-E4B-it-BF16.gguf",
+        "present": true,
+        "sha256": "38e0dba6818d18e2b41062c7b3b9083dcfddc44767078c415ff7e13661911ba5",
+        "size": 15053097856
+      }
+    },
+    {
+      "source": "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf",
+      "archive_manifest_sha256": "6bc9e1c1e58442867abdfb54a64422a5930d5189cd043da967682cf44527dc1b",
+      "file": {
+        "fetched": {
+          "host": "linux",
+          "time": "2026-10-10T17:44:38Z",
+          "tool": "archive-model/1",
+          "via": "hub"
+        },
+        "git_oid": "14883a6b60cbc0037228a9769ce57d59ae892fa9",
+        "lfs": true,
+        "path": "gemma-4-E4B-it-Q4_K_M.gguf",
+        "present": true,
+        "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+        "size": 4977171584
+      }
+    },
+    {
+      "source": "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+      "archive_manifest_sha256": "b9c43feefc040666ac301ed7bbf4a28e6813b0b4b8bff80ccb19f1d808d5bc3e",
+      "file": {
+        "fetched": {
+          "host": "linux",
+          "time": "2026-10-10T18:10:23Z",
+          "tool": "archive-model/1",
+          "via": "hub"
+        },
+        "git_oid": "91bc17545a01017a2593bbcba93fcc9885522ad5",
+        "lfs": true,
+        "path": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        "present": true,
+        "sha256": "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3",
+        "size": 4215695776
+      }
+    },
+    {
+      "source": "/mnt/llm/checkpoints/hf/google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d584be7264f87aac328a1bc739ce81b6c/gemma-4-E4B_q4_0-it.gguf",
+      "archive_manifest_sha256": "fff6f93bc33e0da6fae8b9f722e33e62103ceb6b7a90ab82123e8ab3d75c370e",
+      "file": {
+        "fetched": {
+          "host": "linux",
+          "time": "2026-10-10T17:57:22Z",
+          "tool": "archive-model/1",
+          "via": "hub"
+        },
+        "git_oid": "f739fb42e113642738b1ec2c372dc712b3be3532",
+        "lfs": true,
+        "path": "gemma-4-E4B_q4_0-it.gguf",
+        "present": true,
+        "sha256": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
+        "size": 5154941280
+      }
+    }
+  ],
+  "runs": [
+    {
+      "command": [
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/cli/llmp",
+        "import",
+        "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-BF16.gguf",
+        "--store",
+        "/home/pmeenan/.local/share/llmp/m35-f16/store"
+      ],
+      "returncode": 0,
+      "elapsed_s": 135.66365317301825,
+      "log": "/home/pmeenan/scratch/m35-d3a/final-e4b-import/import-0.log",
+      "output": "published f55c162d2d7b8743dfe0635664b84dd37e61aec2a572eb2c34737e5be5333efe\n"
+    },
+    {
+      "command": [
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/cli/llmp",
+        "import",
+        "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf",
+        "--store",
+        "/home/pmeenan/.local/share/llmp/m35-f16/store"
+      ],
+      "returncode": 0,
+      "elapsed_s": 48.22613572701812,
+      "log": "/home/pmeenan/scratch/m35-d3a/final-e4b-import/import-1.log",
+      "output": "published 9ec0a562dfd470c007974cf158b3ac5251707439fe2926b6eccacb931f1fa166\n"
+    },
+    {
+      "command": [
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/cli/llmp",
+        "import",
+        "/mnt/llm/checkpoints/hf/unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        "--store",
+        "/home/pmeenan/.local/share/llmp/m35-f16/store"
+      ],
+      "returncode": 0,
+      "elapsed_s": 41.675640195957385,
+      "log": "/home/pmeenan/scratch/m35-d3a/final-e4b-import/import-2.log",
+      "output": "published 248bf443e169a4742ca6bc5f9be6fd5c9a1a2941db3e23b8e818f760ff86f5e5\n"
+    },
+    {
+      "command": [
+        "/home/pmeenan/src/llmp-wt/d3a/build/spark-native/src/cli/llmp",
+        "import",
+        "/mnt/llm/checkpoints/hf/google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d584be7264f87aac328a1bc739ce81b6c/gemma-4-E4B_q4_0-it.gguf",
+        "--store",
+        "/home/pmeenan/.local/share/llmp/m35-f16/store"
+      ],
+      "returncode": 0,
+      "elapsed_s": 49.73408531607129,
+      "log": "/home/pmeenan/scratch/m35-d3a/final-e4b-import/import-3.log",
+      "output": "published 683d6200dd83b2e4d1c35f5e74d3791d235c027ac72a4ed6a6abaac83e785201\n"
+    }
+  ],
+  "finished_utc": "2026-11-08T03:50:35.008395+00:00",
+  "job": {
+    "host": "spark",
+    "name": "d3a-final-e4b-import",
+    "ticket": 437,
+    "mode": "shared",
+    "timeout_s": 3600,
+    "returncode": 0
+  },
+  "qualification": "Artifact preparation only; native importer authenticated archived sources and verified published artifacts. No model quality gate run by this job.",
+  "semantic_contract": {
+    "importer_is_current_integration": false,
+    "importer_provenance": "Retained D3a CLI, exact binary SHA recorded above; predates main P4b serialized media_token default. Final gates will execute current integration runtime, not this importer.",
+    "stored_spec_sha256": "ee7cb9d7a1430720dbcd6b59a677b41a81ef05f836cbce2cd5e2c4ff378e63e7",
+    "approval_spec_sha256_with_explicit_media_token_zero": "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
+    "equivalence_proof": "For actual BF16/Q4_K_M and existing Q8 specs, adding only side[0].source.params.media_token=0 in memory reproduces current approval spec digest exactly. No artifact files were mutated. side.per_layer ParamSpec is optional with fallback 0; SideRowsOf returns the actual token directly for text and uses media_token only for injected media history keys below -1. Stored spec parsing preserves absent parameters; component validation supplies the optional default. Standalone ReadComponentAdmission validates source/component contracts, not historical Approval.spec equality. Root independently reviewed these branches.",
+    "source_checks": "Exact original checkpoint names/sizes/SHA256 are authenticated by native importer against archived manifests; empty transformations; actual BF16/Q4_K_M/Q8 inventories each contain 666 resources.",
+    "historical_identity_cause": "Unresolved: historical BF16 f8ea4fc9... and Q4_K_M 36c97e34... artifact directories/metadata were not retained on either Spark. Current IDs are not attributed to GGML. Retained README records old IDs but is insufficient to reconstruct every former manifest/index byte.",
+    "retention": "Keep all five approved E4B GGUF prepared artifacts in m35-f16/store for future checks after slice cleanup; do not delete as slice scratch."
+  },
+  "native_inventory_verification": {
+    "method": "Light metadata-only replay of runtime internal::CheckInventory field serialization from actual index resources; every params object empty/default, no experts; all five computed digests exactly match current runtime/approvals.cc. No payload rehash repeated.",
+    "BF16": "6cee29d8e4c751584244598ecfe99509006da0ad34ddbc166dc0c79fa703a35d",
+    "Q4_K_M": "1d971cc86253e16f6eb1fe6a70c087a0e818508e6d47dc3305d5fe67ae48f6e9",
+    "QAT_Q4_K_XL": "dd589c105cbb7cb5f6459209b8829d0a8421cc75e6bedff1cfee67f05b479ae4",
+    "GOOGLE_Q4_0": "682fcb2c77d22d940ea9fa0df4bb220d924107d2ab3b2a9923e09a48c5dd31c5",
+    "Q8_0": "20e6fa4ddf0c34b4487dc66746f93d437102b39f0877835dc7bd2278dcfe709c",
+    "resource_count_each": 666
+  }
+}
