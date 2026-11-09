@@ -62,6 +62,9 @@ TEST(CorpusScore, BoundRefusesInvalidCorpusAndOversizedOutputs) {
   std::array<std::int32_t, 32> wide{};
   const std::array large{ts::CorpusDocument{.slot = 0, .tokens = wide}};
   EXPECT_FALSE(ts::CorpusScore::Bound(large, {1048576, 32}));
+  EXPECT_TRUE(ts::CorpusScore::Bound(large, {1048576, 32, 128 * 1024 * 1024}));
+  EXPECT_FALSE(ts::CorpusScore::Bound(large, {1048576, 32, 0}));
+  EXPECT_FALSE(ts::CorpusScore::Bound(large, {1048576, 32, 128 * 1024 * 1024 + 1}));
 }
 
 // No execution: exercise the mandatory component lowering boundary itself.

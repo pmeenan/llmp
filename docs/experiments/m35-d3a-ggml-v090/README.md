@@ -15,6 +15,12 @@ not the current candidate's authority.
 
 ## Current status
 
+The 2026-11-09 OS-update checks exposed seven model tests missed by the
+original qualification. The [image](image-requalification-20261109.md) and
+[EXL3](exl3-requalification-20261109.md) requalification reports record their
+independent-reference checks and frozen-fixture repairs; see also
+[the follow-up below](#missed-image-and-exl3-qualification-2026-11-09).
+
 | Item | Current evidence | Status |
 | --- | --- | --- |
 | Gemma26 final speed | [Nine-block gate](gemma26-qualified-glu-final-speed.json) | PASS on actually timed `7c98…` versus v0.6.0: C1/C4 decode −1.660%/−0.294%; all six upper bounds below 1% |
@@ -671,3 +677,29 @@ remain. The nullable `KV_rows` branch is a separate hypothesis under test;
 the approved no-index specialization recovered 16–20% in the kernel screen with correctness and sanitizer checks passing. Whole-model recovery remains to be measured. Llmpalooza's MMQ
 host changes (`J_best`, column-first grid and stream-K cap) showed no cost
 in this trace: MMQ kernels were within ±0.13 ms.
+
+
+## Missed image and EXL3 qualification (2026-11-09)
+
+The OS-update requalification exposed seven model tests omitted from the
+final v0.9.0 checks: the Qwen-Image pixel pin, two EXL3 comparisons against
+sealed v0.6.0 arithmetic, and four EXL3 checkpoint/spill pins. All seven
+passed on the update's parent on the same host/kernel/driver; the failures
+therefore belong to the GGML update, rather than the OS update.
+
+The [image requalification](image-requalification-20261109.md) uses the
+unchanged retained diffusers oracle and 32 dB / 0.98 floors. Both ordinary
+Server exports produce identical `80774112…` RGBA8 pixels, scoring
+39.4648 dB PSNR / 0.994081 luma SSIM, compared with the historical pin's
+37.12 dB / 0.98872. Refreshing that qualified pin makes both the original
+frozen-generation test and the ordinary Server quality test pass (2/2,
+recording unset). Production code and thresholds are unchanged.
+
+The [EXL3 requalification](exl3-requalification-20261109.md) replaces the two
+obsolete sealed-legacy comparisons with independent reference scoring over
+802 target rows per EXL3 rate. Its bounds are absolute mean NLL gap ≤ 0.01,
+mean paired absolute NLL difference ≤ 0.0056, and maximum paired absolute
+NLL difference ≤ 0.5 nats; 0.0056 is stricter than the original per-rate D2
+bounds. The four state pins are refreshed only after independent quality qualification, while
+same-binary checkpoint/spill continuation comparisons remain exact. See
+that report for the executed check outcomes and limits.

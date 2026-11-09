@@ -101,6 +101,7 @@ struct CorpusDocument {
 struct CorpusScoreLimits {
   std::uint32_t vocabulary = 0;
   std::uint32_t chunk_rows = 0;
+  std::uint64_t output_bytes = 64 * 1024 * 1024;
 };
 struct CorpusTargetScore {
   std::uint32_t document = 0, slot = 0, position = 0;

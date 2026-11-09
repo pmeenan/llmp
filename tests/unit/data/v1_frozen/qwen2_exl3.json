@@ -1,18 +1,18 @@
 {
  "digests": {
-  "40g.checkpoint_state": "fd1c41a2cdbf8c59ef50e99351b0ab67f121116f4a044cbe246da2c0546356c9:6291456:3",
-  "40g.final_state": "383de9ce6fc0c70b1d3f9c04b6f4840ae9d1ce3e7e171e43786ef08d611107da:6291456:3",
-  "40g.rows": "dc888fe3a1e8aaae8593ab51ec7aa21bbcc593010d2f52462399927f221d6502",
-  "40o.checkpoint_state": "fd1c41a2cdbf8c59ef50e99351b0ab67f121116f4a044cbe246da2c0546356c9:6291456:3",
-  "40o.final_state": "424e33e54716cf8df311b5eeb67b94a5b019a38f45c32e03cbbf59bd37c2833a:6291456:3",
-  "40o.rows": "089f1ae071571017b4fd6d08e5a8473d93b26fae9187675498d591f067a4f417",
-  "45g.checkpoint_state": "d1f848f55085d13efa0951357a3cde92fc17756df24f3f87cbd78d443fae4c9b:6291456:3",
-  "45g.final_state": "de7b573de60f6af37a2aa2297464fa0c61f0316f73e268c45458f6d04aaf7735:6291456:3",
-  "45g.rows": "88a646e0c7540dbc8db61c01755c3755d8946ce0ef0154dd9d681b0ba499ff7b",
-  "45o.checkpoint_state": "d1f848f55085d13efa0951357a3cde92fc17756df24f3f87cbd78d443fae4c9b:6291456:3",
-  "45o.final_state": "a7a5fa726e00bb9bff2f913c860b514d8302da2510d83b2db47def2a23919b94:6291456:3",
-  "45o.rows": "75b113557b82e0786d572c2b06308fe7201e753ae6ba1838e858161c6184d043"
+  "40g.checkpoint_state": "52ea5e354d8744c8ed0cfe5daf5d483d9c511f701919405f07548e4b897a51fd:6291456:3",
+  "40g.final_state": "15c7577cba0cd43fe6a517fbef9a5b8474efc4e075c1ed53fe0ff92cf6814d62:6291456:3",
+  "40g.rows": "502792bd7349b810915f7f1064c2196d877d5c79f14b16519bc971e2fce126e7",
+  "40o.checkpoint_state": "52ea5e354d8744c8ed0cfe5daf5d483d9c511f701919405f07548e4b897a51fd:6291456:3",
+  "40o.final_state": "ba41865cd1022d2cb6dee38efe54037e7e4fd4cf1da106c868fd60f8318c0233:6291456:3",
+  "40o.rows": "5b4d5d66976d6a615f035565a0e570fb41bb2301b609d071d8603073d2e48cf6",
+  "45g.checkpoint_state": "a40f66c23272acdb673e4293fd8abee0d6d170381928456be04fe627ce158f15:6291456:3",
+  "45g.final_state": "137336f6839a275120cb42a8faa484769d66030873223ae0b5f692d8196efd7a:6291456:3",
+  "45g.rows": "ea4a00d30d86bc572363999c116e419593ce4912b6831f2813902ec0d5bc1bf5",
+  "45o.checkpoint_state": "a40f66c23272acdb673e4293fd8abee0d6d170381928456be04fe627ce158f15:6291456:3",
+  "45o.final_state": "3a758c5af90b0908a5017d5229ef792da16b78596bfb3724bcc452f76ad6ccba:6291456:3",
+  "45o.rows": "040adeedc87c67629b426b292dfa97effb1885db3cdb6f796b796d0ff9cdd8e8"
  },
  "family": "qwen2_exl3",
- "provenance": "Recorded 2026-10-30 on spark-b (GB10, driver580.178.04, SDK aarch64-8486b6bf58a61039), U7e on53cdafb3: current shared dense batching policy. Each40G/40O/45G/45O lifecycle control repeated twice with identical digests, uninterrupted/checkpoint/spill state and logits equality. Source-matched baseline/current held-out802-target likelihood pair passes declared bounds for both EXL3 rates; historical sealed-legacy diagnostics retain their explicit original recipe. See docs/experiments/m35-u7e-qwen2/README.md."
+ "provenance": "Recorded 2026-11-09 on spark-b (GB10, driver 580.178.04, kernel 7.0.0-1025-nvidia, SDK aarch64-8486b6bf58a61039), GGML v0.9.0 on 3b58f28c. All four 40G/40O/45G/45O controls retain byte-exact uninterrupted/checkpoint/spill full-head and complete-state equality. Re-pinned after the original D2 independent ExLlamaV3 v1.6.6 recipe passed both same-format rates on the same 802 targets with a conservative gate (paired mean bound 0.0056 nats). Historical scalar-norm legacy oracles remain unchanged; retired cross-release bit checks are replaced by independently sealed reference-quality controls. See docs/experiments/m35-d3a-ggml-v090/exl3-requalification-20261109.md."
 }

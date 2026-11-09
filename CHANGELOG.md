@@ -11,6 +11,8 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- **Fixed:** Requalify the Qwen-Image pixels and Qwen2 EXL3 numerical/state checks omitted by the GGML v0.9.0 update against independent references; preserve image-quality bounds and exact same-binary checkpoint/spill continuation checks (`docs/experiments/m35-d3a-ggml-v090/`).
+
 - **Changed:** ExLlamaV3 moves to its v1.6.6 release (`bd1f5191`) from `6b84a21` (v1.5.1 plus one), the same revision as the EXL3 reference image, which is now also the EXL3 engine's D-085 speed comparator (slice D2) (`third_party/{sources.lock.json,patches/exllamav3/}`, `src/kernels/exl3/{validate.h,packed_tuning.*,selected_source.cc}`, `benchmarks/exl3_tile_screen.cc`, `docs/experiments/m35-d2-exllamav3/`). Every patch is regenerated; 0001 also strips the Torch include v1.6.6 added to `util.cuh`. The multi-GEMM no longer reads its input table for idle slots (upstream fix).
   - The GEMM's 32-, 48- and 64-row tiles (upstream's new shapes 5 to 7) serve EXL3 products of 17 to 144 rows through new `.row_tiles` declarations of the packed GEMM and multi-GEMM: every row of a tile shares each decoded weight fragment. On the GB10 they take 0.46× (GEMM) and 0.47× (multi-GEMM) the 16-row passes' time (geometric means over all 27 compiled rates, F16 and F32 output, 17 to 144 rows; worst case 0.68×). They are not row-invariant, so D-092's exact verify keeps the plain declarations, whose plan stays the same at every row count.
   - Planning EXL3 plans no longer slows with the shape table: each declaration's co-resident counts enter its identity as one digest instead of 756 numbers.

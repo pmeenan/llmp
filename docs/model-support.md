@@ -1195,12 +1195,16 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   0.996, pixels `3b7770ca…`) also its pixels, repeatable run to run
   ([speed](experiments/qwen-image-native/README.md#speed)). On the
   shared engine (M3.6) the pixel pin was `93356574…` (41.26 dB PSNR, SSIM
-  0.99419). Since G1 computes F32 products in F32 instead of TF32 it is
-  `a050b87a…`, re-qualified at 37.12 dB PSNR, SSIM 0.98872 against
-  diffusers (floors 32 dB / 0.98; diffusers' own BF16 run is 38.77 dB,
-  0.99222 from its FP32-DiT control), the same from the v1 composition
-  and its stored family (frozen in `tests/unit/data/v1_frozen/qwen_image.json`;
+  0.99419). G1's F32 products instead of TF32 moved it to `a050b87a…`
+  (37.12 dB PSNR, SSIM 0.98872;
   [G1](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
+  With GGML v0.9.0 the current pin is `80774112…`, re-qualified at
+  39.46 dB PSNR, SSIM 0.99408 against the same retained diffusers reference
+  under unchanged floors 32 dB / 0.98 (diffusers' own BF16 run is 38.77 dB,
+  0.99222 from its FP32-DiT control). Two separate ordinary-server exports
+  are byte-identical; the original v1 composition frozen test also passes
+  (frozen in `tests/unit/data/v1_frozen/qwen_image.json`;
+  [requalification](experiments/m35-d3a-ggml-v090/image-requalification-20261109.md)).
   Speed headline: full generation 0.64× diffusers' time, weights
   resident. Other sizes, step counts, prompts and seeds: not verified; the
   products' pinned algorithms are the GB10's at this prompt's shapes.

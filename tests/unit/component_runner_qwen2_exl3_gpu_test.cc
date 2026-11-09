@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Actual approved EXL3 artifact, one sealed held-out 145-row reconstruction
-// prefill, with a separate control for its 16 decode suffix steps. The oracle is produced
-// by the legacy native implementation and sealed before this candidate runs.
+// Actual approved EXL3 artifacts: independent ExLlamaV3 target-likelihood
+// controls and full-head 145-row reconstruction plus 16 decode suffix steps.
 // Separate same-implementation controls create their own uninterrupted reference
 // and exercise checkpoint/spill continuation for the approved G/O fixtures.
 // Kept controls retire one native owner, then adopt its authenticated v2 files
@@ -434,7 +433,7 @@ struct Lifetime {
   std::array<ts::CorpusPlanRecord, 2> corpus_plans{};
   std::optional<en::WaveComposer> corpus_composer;
   std::unique_ptr<ts::CorpusScore> corpus_scorer;
-  std::array<ts::CorpusTargetScore, 256> corpus_scores{};
+  std::array<ts::CorpusTargetScore, 803> corpus_scores{};
   std::size_t corpus_score_count = 0;
   void* saved_state = nullptr;
   void* state_readback = nullptr;
@@ -922,12 +921,16 @@ std::string CheckpointDigest(const Lifetime& life) {
          std::to_string(life.saved_pages.size());
 }
 // Every output row is requested so narrowing
-// cannot change the legacy chunk's matrix shapes.
+// cannot change the declared chunks' matrix shapes.
 void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool lifecycle = false,
                 bool optimized = false, std::shared_ptr<KeptRestart> kept_restart = {},
                 bool kept_resume = false, bool reload_weights = false,
                 std::uint32_t corpus_chunk_rows = 7) {
-  ASSERT_TRUE(corpus_chunk_rows == 7 || (corpus && corpus_chunk_rows == 8));
+  const bool reference_quality = corpus && corpus_chunk_rows == 128;
+  ASSERT_TRUE(corpus_chunk_rows == 7 || (corpus && corpus_chunk_rows == 8) || reference_quality);
+  const ts::CorpusScoreLimits score_limits{
+      kVocab, corpus_chunk_rows, reference_quality ? 128 * 1024 * 1024U : 64 * 1024 * 1024U};
+  std::vector<double> reference_nll;
   ASSERT_FALSE(reload_weights && !kept_restart);
   ASSERT_FALSE(optimized && !corpus && !lifecycle);
   ASSERT_FALSE(kept_restart && !lifecycle);
@@ -936,7 +939,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   ASSERT_FALSE(mixed_rate && !corpus && !lifecycle);
   ASSERT_FALSE(lifecycle && (!full || corpus));
   std::uint32_t token_rows = full ? 161 : 145;
-  const auto oracle_bytes = full ? kFullOracleBytes : kOracleBytes;
+  ASSERT_TRUE(corpus || lifecycle);
   const auto runtime_plans = (full || corpus) ? kFullRuntimePlans : kRuntimePlans;
   auto ids_path =
       Env(corpus ? (corpus_chunk_rows == 8 ? "LLMP_EXL3_CORPUS256_IDS" : "LLMP_QWEN2_CORPUS_IDS")
@@ -946,24 +949,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         corpus ? (corpus_chunk_rows == 8 ? "corpus256.i32le" : "natural-43.i32le")
                : "exl3-screen-ids.i64le");
   }
-  auto oracle_path = Env(full ? "LLMP_EXL3_TRAJECTORY_ORACLE" : "LLMP_EXL3_SCREEN_ORACLE");
-  if (oracle_path.empty() && !corpus && !lifecycle) {
-    oracle_path =
-        ts::Qwen2OraclePath(full ? "exl3-trajectory-oracle.f32le" : "exl3-screen-oracle.f32le");
-  }
-  auto oracle_hash =
-      Env(full ? "LLMP_EXL3_TRAJECTORY_ORACLE_SHA256" : "LLMP_EXL3_SCREEN_ORACLE_SHA256");
-  if (oracle_hash.empty() && !corpus && !lifecycle) {
-    oracle_hash = full ? "17f007a66fa3dd5e09afc7b1b1b51b2c441feba67b80f8876f96e1fcfdd4186e"
-                       : "ea491bc54c1259dc935cd6131fc3684033b0974490048b6a214dd35b5da1710d";
-  }
-  if (ids_path.empty() || (!corpus && !lifecycle && (oracle_path.empty() || oracle_hash.empty())))
-    GTEST_FAIL() << "sealed legacy EXL3 IDs and oracle required";
-  if (!corpus && !lifecycle) {
-    ASSERT_EQ(oracle_hash.size(), 64U);
-    ASSERT_TRUE(std::ranges::all_of(
-        oracle_hash, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }));
-  }
+  ASSERT_FALSE(ids_path.empty());
   const auto available = llmp::platform::AvailableMemoryBytes();
   ASSERT_TRUE(available.has_value()) << "unknown physical availability";
   ASSERT_TRUE(FitsDomain(*available)) << "the complete domain and driver margin do not fit";
@@ -987,7 +973,37 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                                true);
   ASSERT_TRUE(payment.has_value());
   ASSERT_EQ(node.catalog().OccupancyOf(node.domain()).Total().value(), occupied + kHostAllowance);
-  auto ids_read = Read(ids_path, corpus ? 1024 : kTokenLimit, !corpus);
+  std::expected<std::string, std::string> ids_read;
+  if (reference_quality) {
+    const auto fixture =
+        fs::path(Env("LLMP_TEST_DATA")) / "exl3_reference" / (mixed_rate ? "45.json" : "40.json");
+    auto text = Read(fixture.string(), 65536, false);
+    ASSERT_TRUE(text.has_value()) << text.error();
+    ASSERT_EQ(Hash(*text),
+              mixed_rate ? "898e12c236193f895ab623408aca44e41d4046b7e4bc2cf4d964091376110f78"
+                         : "b752dfd7c4b0a0ad1b89031bde6c90751b52670eac84dae7ace60bb45b485c05");
+    auto parsed = llmp::base::json::Parse(*text);
+    ASSERT_TRUE(parsed.has_value());
+    const auto ids = parsed->root().find("token_ids");
+    const auto nll = parsed->root().find("target_nll");
+    ASSERT_TRUE(ids && ids->is_array() && ids->size() == 803);
+    ASSERT_TRUE(nll && nll->is_array() && nll->size() == 802);
+    std::string bytes;
+    for (std::size_t i = 0; i < ids->size(); ++i) {
+      const auto id = ids->at(i).int64();
+      ASSERT_TRUE(id && *id >= 0 && *id < kVocab);
+      for (int byte = 0; byte < 4; ++byte)
+        bytes.push_back(static_cast<char>((static_cast<std::uint64_t>(*id) >> (byte * 8)) & 255));
+    }
+    for (std::size_t i = 0; i < nll->size(); ++i) {
+      const auto value = nll->at(i).float64();
+      ASSERT_TRUE(value && std::isfinite(*value) && *value >= 0);
+      reference_nll.push_back(*value);
+    }
+    ids_read = std::move(bytes);
+  } else {
+    ids_read = Read(ids_path, corpus ? 1024 : kTokenLimit, !corpus);
+  }
   ASSERT_TRUE(ids_read.has_value()) << ids_read.error();
   life->tokens_bytes = std::move(*ids_read);
   if (corpus) {
@@ -999,11 +1015,11 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                  : "1b1c01818993d60cad3b4046c2ba22c24d81af32434fc65977a3faf12a4a9e40";
     }
     ASSERT_EQ(seal.size(), 64U);
-    ASSERT_EQ(Hash(life->tokens_bytes), seal);
+    if (!reference_quality) ASSERT_EQ(Hash(life->tokens_bytes), seal);
     ASSERT_EQ(life->tokens_bytes.size() % 4, 0U);
     token_rows = static_cast<std::uint32_t>(life->tokens_bytes.size() / 4);
     ASSERT_GE(token_rows, 2U);
-    ASSERT_LE(token_rows, 256U);
+    ASSERT_LE(token_rows, reference_quality ? 803U : 256U);
     if (corpus_chunk_rows == 8) ASSERT_EQ(token_rows, 256U);
     for (std::size_t i = 0; i < token_rows; ++i) {
       std::uint32_t id = 0;
@@ -1014,23 +1030,16 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       life->tokens.push_back(static_cast<std::int32_t>(id));
     }
   } else {
-    // Preserve full-file authority and the historical quantized legacy control.
+    // Preserve full-file authority for the same-implementation trajectory IDs.
     auto prefix = HeldOutPrefix(life->tokens_bytes, token_rows);
     ASSERT_TRUE(prefix.has_value()) << prefix.error();
     life->tokens = std::move(*prefix);
-    if (lifecycle) {
-      // The same allocation holds the uninterrupted candidate reference.
-      if (life->kept_resume) {
-        ASSERT_EQ(life->kept->oracle.size(), kFullOracleBytes);
-        life->oracle = std::move(life->kept->oracle);
-      } else {
-        life->oracle.resize(kFullOracleBytes);
-      }
+    // The same allocation holds the uninterrupted candidate reference.
+    if (life->kept_resume) {
+      ASSERT_EQ(life->kept->oracle.size(), kFullOracleBytes);
+      life->oracle = std::move(life->kept->oracle);
     } else {
-      auto oracle_read = Read(oracle_path, oracle_bytes, true);
-      ASSERT_TRUE(oracle_read.has_value()) << oracle_read.error();
-      life->oracle = std::move(*oracle_read);
-      ASSERT_EQ(Hash(life->oracle), oracle_hash);
+      life->oracle.resize(kFullOracleBytes);
     }
   }
   auto& tokens = life->tokens;
@@ -1039,10 +1048,10 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   std::uint64_t corpus_charge = 0;
   if (corpus) {
     const std::array documents{ts::CorpusDocument{.slot = 0, .tokens = tokens}};
-    auto bound = ts::CorpusScore::Bound(documents, {kVocab, corpus_chunk_rows});
+    auto bound = ts::CorpusScore::Bound(documents, score_limits);
     ASSERT_TRUE(bound.has_value()) << bound.error();
     corpus_charge = *bound;
-    ASSERT_LE(corpus_charge, 21108224U);
+    ASSERT_LE(corpus_charge, reference_quality ? 314572800U : 21108224U);
   }
   if (!corpus) ASSERT_EQ(oracle.size(), token_rows * row_bytes);
   // The published v1 import of the checkpoint (LLMP_TEST_V1_STORE and its
@@ -1146,7 +1155,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   ASSERT_EQ(components, 51U);
   ASSERT_LE(parameters, 2048U);
   ASSERT_LE(weights_bound, 1024U);
-  auto derived = co::StageLayout(*spec, 0, 512, 145);
+  auto derived = co::StageLayout(*spec, 0, reference_quality ? 1024 : 512, 145);
   ASSERT_TRUE(derived.has_value()) << derived.error();
   life->layout.emplace(std::move(*derived));
   auto& layout = life->layout;
@@ -1166,6 +1175,10 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
     for (std::uint32_t past = 0; past < token_rows; past += corpus_chunk_rows) {
       auto shape = Shape(past, std::min(corpus_chunk_rows, token_rows - past));
       shape.phase = pl::Phase::kScore;
+      if (reference_quality) {
+        shape.read_align = 1024;
+        shape.segments.front().read_cells = 1024;
+      }
       life->corpus_plans[shape.rows() == corpus_chunk_rows ? 0U : 1U].rows = shape.rows();
       shapes.push_back(std::move(shape));
     }
@@ -1187,11 +1200,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       ASSERT_TRUE(resource.emplace(std::pair{weight.ref, role}, *found).second);
     }
   }
-  // These two sealed-legacy diagnostics reproduce their historical recipe.
-  // Current-policy numerics belong to the corpus/lifecycle controls below and
-  // concurrent serving belongs to DenseDecoderServingGpu, never this oracle.
-  const auto parsed_policy = pl::ParsePolicy(!corpus && !lifecycle ? "max_decode_rows 1\n"
-                                                                   : mapping.policies.front().text);
+  const auto parsed_policy = pl::ParsePolicy(mapping.policies.front().text);
   ASSERT_TRUE(parsed_policy.has_value()) << parsed_policy.error();
   const pl::Policy policy = *parsed_policy;
   std::string scratch = Env("LLMP_TEST_SCRATCH");
@@ -1242,7 +1251,8 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                        : mixed_rate ? llmp::kernels::exl3::FrozenCache::k45G
                                     : llmp::kernels::exl3::FrozenCache::k40G;
     life->selected_profile = cache;
-    auto selected = llmp::kernels::exl3::SelectedSource(cache, gemv);
+    auto selected = reference_quality ? llmp::kernels::exl3::DeviceSelectedSource(0)
+                                      : llmp::kernels::exl3::SelectedSource(cache, gemv);
     if (!selected) return std::unexpected(selected.error());
     if (auto x = kernel->kernels.Create(
             {.lower = {.index_scratch_limit = 32 * kMiB}, .selected = std::move(*selected)});
@@ -1388,7 +1398,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                     .slots = 1,
                     .stages = {{.name = "target", .layout = *layout}},
                     .spec = bound_identity,
-                    .read_align = 256,
+                    .read_align = reference_quality ? 1024U : 256U,
                     .spill_place = {},
                     .spill_directory = spill,
                     .invalidate = {},
@@ -1465,7 +1475,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       life->corpus_composer.emplace(std::move(*composer));
       const std::array documents{ts::CorpusDocument{.slot = 0, .tokens = tokens}};
       auto scorer = ts::CorpusScore::Make(
-          node, *runner, *life->corpus_composer, documents, {kVocab, corpus_chunk_rows},
+          node, *runner, *life->corpus_composer, documents, score_limits,
           [held = life.get()](const ts::CorpusTargetScore& score) -> en::Status {
             if (held->corpus_score_count == held->corpus_scores.size())
               return std::unexpected("corpus NLL report exceeds prepaid rows");
@@ -1500,6 +1510,28 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         report << score.document << ',' << score.slot << ',' << score.position << ','
                << score.target << ',' << score.nll << '\n';
       }
+      if (reference_quality) {
+        if (life->corpus_score_count != reference_nll.size())
+          return std::unexpected("independent reference target coverage differs");
+        double truth_sum = 0, absolute_sum = 0, maximum = 0;
+        for (std::size_t i = 0; i < reference_nll.size(); ++i) {
+          const auto actual = life->corpus_scores[i].nll;
+          const auto delta = std::abs(actual - reference_nll[i]);
+          truth_sum += reference_nll[i];
+          absolute_sum += delta;
+          maximum = std::max(maximum, delta);
+        }
+        const auto targets = static_cast<double>(reference_nll.size());
+        EXPECT_LE(std::abs(result.total_nll - truth_sum) / targets, 0.01);
+        // Conservative floor of D2's predeclared per-rate bounds (0.00563/0.00561),
+        // fixed before reading this candidate's scores; never derived from them.
+        EXPECT_LE(absolute_sum / targets, 0.0056);
+        EXPECT_LE(maximum, 0.5);
+        testing::Test::RecordProperty("reference_mean_nll", std::to_string(truth_sum / targets));
+        testing::Test::RecordProperty("reference_paired_mean_absolute_nll",
+                                      std::to_string(absolute_sum / targets));
+        testing::Test::RecordProperty("reference_maximum_absolute_nll", std::to_string(maximum));
+      }
       testing::Test::RecordProperty("corpus_nll_rows", report.str());
       testing::Test::RecordProperty("corpus_ids_sha256", Hash(life->tokens_bytes));
       testing::Test::RecordProperty("corpus_targets", std::to_string(result.targets));
@@ -1510,7 +1542,8 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       report << std::setprecision(17) << result.total_nll;
       testing::Test::RecordProperty("corpus_total_nll", report.str());
       testing::Test::RecordProperty(
-          "corpus_policy", optimized    ? (mixed_rate ? "existing-exl3-45o" : "existing-exl3-40o")
+          "corpus_policy", reference_quality ? "production-device-selected-exl3"
+                           : optimized  ? (mixed_rate ? "existing-exl3-45o" : "existing-exl3-40o")
                            : mixed_rate ? "existing-exl3-45g"
                                         : "existing-exl3-40g");
       report.str("");
@@ -1520,7 +1553,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
         if (!plan.runs || plan.implementations.empty())
           return std::unexpected("corpus selected program never entered execution");
         const std::string optimized_prefix = mixed_rate ? "exl3.pinned.45o." : "exl3.pinned.40o.";
-        if (optimized &&
+        if (optimized && !reference_quality &&
             (std::ranges::count(plan.implementations, optimized_prefix + "linear.gemv") !=
                  (mixed_rate ? 14 : 120) ||
              std::ranges::count(plan.implementations, optimized_prefix + "linear.gemm") !=
@@ -1532,6 +1565,22 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
                return name.starts_with("exl3.");
              }) != 217))
           return std::unexpected("optimized corpus selected GEMV inventory differs");
+        if (reference_quality) {
+          std::size_t products = 0, biases = 0;
+          for (const auto& name : plan.implementations) {
+            if (!name.starts_with("exl3.")) continue;
+            if (name.find(".multi_linear.") != std::string::npos)
+              products += 2;
+            else if (name.find(".linear.") != std::string::npos)
+              ++products;
+            else if (name.ends_with(".bias_add"))
+              ++biases;
+            else
+              return std::unexpected("reference quality selected an unknown EXL3 operation");
+          }
+          if (products != 169 || biases != 72)
+            return std::unexpected("reference quality logical EXL3 product/bias coverage differs");
+        }
         if (mixed_rate && !optimized &&
             (std::ranges::count(plan.implementations, "exl3.pinned.45g.linear.gemm") != 121 ||
              std::ranges::count(plan.implementations, "exl3.pinned.45g.multi_linear.mgemm") != 24 ||
@@ -1923,42 +1972,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
             return {};
           });
     }
-    std::uint32_t completed_steps = 0;
-    std::uint32_t compared_rows = 0;
-    return node.WithRequest(
-        0, runner->slots().execution(), "EXL3 reconstruction comparison", [&]() -> en::Status {
-          for (const auto& shape : shapes) {
-            const auto& segment = shape.segments.front();
-            const std::vector<en::SegmentWork> work{
-                {.tokens = std::span(tokens).subspan(segment.past, segment.rows), .bytes = {}}};
-            const auto result = runner->RunStep(
-                {.shape = shape, .work = work, .step_bytes = {}, .advance = true, .ahead = {}});
-            if (!result) return std::unexpected(result.error().what);
-            if (result->outputs.size() != 1 ||
-                result->outputs.front().size() != segment.rows * row_bytes)
-              return std::unexpected("wrong output count or bytes");
-            const auto& got = result->outputs.front();
-            const char* expected = oracle.data() + segment.past * row_bytes;
-            std::size_t different = 0;
-            for (std::size_t i = 0; i < got.size(); i += sizeof(float))
-              different += std::memcmp(got.data() + i, expected + i, sizeof(float)) != 0;
-            EXPECT_EQ(different, 0U) << "past=" << segment.past << " rows=" << segment.rows;
-            if (different != 0)
-              return std::unexpected("EXL3 shared logits differ from sealed legacy");
-            if (runner->slots().positions(0) != segment.past + segment.rows)
-              return std::unexpected("EXL3 completed positions differ from the trajectory");
-            ++completed_steps;
-            compared_rows += segment.rows;
-          }
-          if (completed_steps != (full ? 17U : 1U) || compared_rows != token_rows ||
-              runner->slots().positions(0) != token_rows)
-            return std::unexpected("EXL3 complete trajectory witnesses differ");
-          ::testing::Test::RecordProperty("completed_steps", std::to_string(completed_steps));
-          ::testing::Test::RecordProperty("compared_rows", std::to_string(compared_rows));
-          ::testing::Test::RecordProperty("completed_positions",
-                                          std::to_string(runner->slots().positions(0)));
-          return {};
-        });
+    return std::unexpected("unsupported EXL3 control mode");
   }();
   if (!ran && life->kept) {
     life->kept->prepared = false;
@@ -1970,8 +1984,12 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
   // whole Lifetime, not only the runner and its kernel resources.
   life.reset();
 }
-TEST(ComponentRunnerExl3Gpu, Reconstruction145MatchesSealedLegacy) { RunControl(false); }
-TEST(ComponentRunnerExl3Gpu, Full161TrajectoryMatchesSealedLegacy) { RunControl(true); }
+TEST(ComponentRunnerExl3Gpu, SameFormat40IndependentReferenceQuality) {
+  RunControl(false, true, false, false, true, {}, false, false, 128);
+}
+TEST(ComponentRunnerExl3Gpu, SameFormat45IndependentReferenceQuality) {
+  RunControl(false, true, true, false, true, {}, false, false, 128);
+}
 TEST(ComponentRunnerExl3Gpu, FixedTeacherCorpusScoresEveryTarget) { RunControl(false, true); }
 TEST(ComponentRunnerExl3Gpu, MixedRate45GFixedTeacherCorpusScoresEveryTarget) {
   RunControl(false, true, true);

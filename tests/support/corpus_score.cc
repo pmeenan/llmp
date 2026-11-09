@@ -27,7 +27,8 @@ double CorpusScoreResult::perplexity() const { return std::exp(mean_nll()); }
 std::expected<std::uint64_t, std::string> CorpusScore::Bound(
     std::span<const CorpusDocument> documents, CorpusScoreLimits limits) {
   if (documents.empty() || documents.size() > kMaxDocuments || !limits.vocabulary ||
-      limits.vocabulary > 1048576 || !limits.chunk_rows || limits.chunk_rows > 1024)
+      limits.vocabulary > 1048576 || !limits.chunk_rows || limits.chunk_rows > 1024 ||
+      !limits.output_bytes || limits.output_bytes > 128 * kMiB)
     return Error("corpus dimensions exceed the finite scorer domain");
   std::uint64_t tokens = 0, rows = 0;
   for (std::size_t i = 0; i < documents.size(); ++i) {
@@ -43,7 +44,8 @@ std::expected<std::uint64_t, std::string> CorpusScore::Bound(
     rows += std::min<std::uint64_t>(d.tokens.size(), limits.chunk_rows);
   }
   const std::uint64_t outputs = 4 * limits.vocabulary * rows;
-  if (outputs > 64 * kMiB) return Error("corpus wave exceeds 64 MiB of full head outputs");
+  if (outputs > limits.output_bytes)
+    return Error("corpus wave exceeds its full head output budget");
   // Finite dimensions above make every product/sum safe. Owned IDs plus the
   // scored orchestrator's old/new full-history reallocation peak: 16*T.
   // Four output planes cover simultaneous completed reports/vector growth;
