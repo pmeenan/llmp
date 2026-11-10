@@ -81,9 +81,18 @@ coverage a resume needs; entries record enough to check it.
   position the first resumed query attends to. Deserializing and trimming a
   snapshot does not establish that (RE-007); use an earlier valid checkpoint
   or recompute.
-- **Recurrent or compressed state:** resume only at recorded snapshot
-  positions, with no truncation. The adapter bounds how many snapshots a
-  branch keeps.
+- **Recurrent, compressed or hybrid state**
+  ([Foundry Local](foundry-local-assessment.md#1-hybrid-prefix-checkpoints-with-a-separate-physical-history),
+  [FlashStates](flashstates-assessment.md#1-arbitrary-state-checkpointing-asc-over-state-contracts)):
+  resume only at recorded snapshot endpoints paired with the exact physical
+  block chain that produced them (never mixing blocks from two histories, and
+  with no truncation of recurrent or window state). Snapshot endpoints are
+  not restricted to whole state-block boundaries: whole blocks strictly below
+  the contract's mutable cut (`CheckpointWrites`) are shared immutable
+  blocks, while any partial tail block spanning the cut (committed cells
+  through the endpoint kept, later cells zeroed) is copied before appending,
+  alongside a private copy of the fixed/ring/per-row/scratch snapshot at that
+  endpoint. The adapter bounds how many snapshots a branch keeps.
 - **Unvalidated representations:** no reuse. An adapter earns reuse with
   evidence that restored state continues exactly as resident state does under
   the same plan; byte-identical round trips are not that evidence (RE-007,
@@ -98,14 +107,19 @@ Lookup, protection and promotion happen in one catalog transaction (D-048's
 single writer). The lookup takes the longest valid match across both classes
 within identity and scope. The reuse length is the largest valid boundary at
 or below the common prefix. Before reuse, the adapter's coverage check passes
-at that boundary, every block the reuse needs has a valid resident or spilled
-copy of the recorded generation, and the request's admission covers its full
-state, reused blocks included (D-050). A merely queued request pins nothing;
-it repeats the lookup when admitted, and an entry lost meanwhile is a miss.
+at that boundary, every block (and any paired mutable snapshot) the reuse
+needs has a valid resident or spilled copy of the recorded generation, and the
+request's admission covers its full state, reused blocks included (D-050). A
+merely queued request pins nothing; it repeats the lookup when admitted, and
+an entry lost meanwhile is a miss.
 
 Retained blocks are immutable. An admitted request appends into private
 blocks, so two branches from one entry never see each other's suffix
-(D-031). Entries hold **retention claims** on the blocks they cover, and
+(D-031); any number of concurrent requests (such as parallel subagents
+inheriting a parent's turn-end context) may fork from one retained entry at
+once, sharing its whole blocks by lease and copying only any partial tail
+block and mutable snapshot into each request's private admitted state.
+Entries hold **retention claims** on the blocks they cover, and
 admitted requests hold leases. Physical blocks are charged once and freed
 only when no claim, lease or outstanding consumer remains (pager invariants
 2 and 5). The bytes that dropping or demoting an entry frees are its blocks
@@ -139,10 +153,20 @@ where its request's input ended.
 - If a later request's reuse reaches that point, it continues that branch.
   The hit refreshes the entry, unless the request is final, no-retain or
   auxiliary, and the new request's continuation entry supersedes it at a
-  successful retirement if the entry's generation is unchanged since the lookup.
-  Otherwise, as with a retry or fork racing another successor, the later
-  request's entry starts a new branch in the same lineage. Only the
-  generated tail, which a template may rewrite, can need recomputation.
+  successful retirement if the entry is still an active tip and its generation
+  is unchanged since the lookup. Otherwise, as when forking from an
+  already-superseded ancestor or racing another successor, the later request's
+  entry starts a new branch in the same lineage. Superseding a continuation
+  entry does not release it immediately: it stays retained as a forkable
+  ancestor checkpoint in that lineage for two subsequent continuation turns
+  along the superseding branch (still subject to capacity reclaim,
+  entry/snapshot caps, explicit close, compaction and idle expiry) before
+  becoming eligible for preferential demotion ahead of active branch tips
+  ([FlashStates](flashstates-assessment.md#3-two-turn-supersession-grace-window-across-forks-and-context-edits)),
+  preserving exact hybrid snapshots across unmarked subagent forks, parent
+  resumption and recent context edits while costing only any unshared partial
+  tail block and mutable snapshot. Only the generated tail, which a template
+  may rewrite, can need recomputation.
 - If reuse stops earlier, because of an edited message or a new conversation
   sharing the same system prompt, the request starts a different branch. It
   may reuse the matching blocks but neither refreshes nor supersedes that
@@ -196,7 +220,8 @@ other's.
   protocol's normal schedule: at admission for SSE, before publication is
   known (D-045), but only once the outcome is known for non-streaming
   requests (D-047). Assigning a handle does not send headers early. A lineage
-  is a branch plus any branches its racing successors start.
+  is a branch plus any branches forked from its entries (racing successors and
+  forks from retained ancestors).
 - Closing a handle releases every continuation entry published by requests
   that received it. The close record also covers every request admitted or
   queued at close time that received the handle or whose input reaches a
@@ -210,8 +235,9 @@ other's.
   a new branch.
 - Close is idempotent. An unknown, expired, released or foreign handle gets
   the same success result, which reveals nothing about other scopes.
-- A final request publishes no continuation entry and, if it continues a
-  branch, releases that branch's current entry at retirement. A
+- A final request publishes no continuation entry and, if it continues an
+  active branch tip, releases that tip at retirement (never an
+  already-superseded fork ancestor or its superseding tip). A
   request-scoped no-retain hint withholds only the request's own entry and
   names no older continuation.
 - `x-claude-code-context-compacted` releases every continuation entry
@@ -256,11 +282,19 @@ capacity (D-050) or a cap is exceeded, the initial rule is:
 4. When spill space or the write budget runs out, drop the least recently
    refreshed spilled entry, or drop instead of spilling.
 
-Candidates are ordered by their own refresh times, so the class-specific
-refresh rules carry through, and each is credited only with the bytes it
-actually frees. This is a baseline to measure in M6, not a tuned policy;
-cost-aware alternatives are compared on recorded traces before replacing it
-(features.md).
+Candidates are ordered by their own refresh times (with superseded
+continuation entries past their two-turn grace window demoted ahead of active
+branch tips within the continuation class), so the class-specific refresh
+rules carry through, and each is credited only with the bytes it actually
+frees. For hybrid and recurrent contracts, an entry's mutable snapshot and
+its uniquely claimed blocks form one atomic recovery unit: dropping or
+invalidating an entry releases both together so no unresumable blocks remain
+past the deepest surviving resident or valid-spilled snapshot in a lineage
+([FlashStates](flashstates-assessment.md#4-atomic-hybrid-state-dependency-and-ancestor-aware-marginal-gds-cost-density)).
+This is a baseline to measure in M6, not a tuned policy; cost-aware
+alternatives — including ancestor-aware marginal GDS over calibrated
+recompute work per uniquely freed byte when spill is full or disabled — are
+compared on recorded traces in M9 before replacing it (features.md).
 
 **As built in M3 (D-055 as amended 2026-10-02).** The runtime replaced the
 baseline with the owner's cost-aware order before M6, for what M3 holds:
@@ -334,18 +368,19 @@ mid-write, and D-054's install checks leave the spill budget free.
 Spill writes and restore reads use the storage service's bounded queues and
 D-034 direct I/O. Spill is block-granular: a block shared by several entries
 is written and charged to `S_spill` once, and an entry is restorable only
-while every block it needs has a valid resident or spilled copy. Demotion
-writes every block the entry needs that has no spilled copy, shared blocks
-included, before dropping its resident claims. Spilled
+while every block (and any paired mutable snapshot) it needs has a valid
+resident or spilled copy. Demotion writes any paired mutable snapshot and
+every block the entry needs that has no spilled copy, shared blocks included,
+before dropping its resident claims. Spilled
 blocks hold only positions below the entry's length, with the rest zeroed.
 Source blocks stay charged until the write retires, and a failed, cancelled
 or uncertain write never publishes a spilled copy (D-048); an uncertain
 write's range stays charged until restart. A spill range is reused only
 after every I/O touching it retires. Spill promises no crash durability, so
-it needs no flush. The catalog holds each spilled block's content identity,
-generation, length and content digest; restore verifies the data against
-that record, not against a header in the file, before the state reaches a
-request. A mismatch, short
+it needs no flush. The catalog holds each spilled block's or snapshot's
+content identity, generation, length and content digest; restore verifies the
+data against that record, not against a header in the file, before the state
+reaches a request. A mismatch, short
 read or I/O error invalidates the entry and falls back to recomputation,
 with the reason reported. Because spill is deleted at startup and never read
 by another process or version, its encoding is an internal implementation
@@ -644,6 +679,7 @@ without a vendor SDK, as M2's did.
 | Restart with spill present; a planted link or wrong owner in the spill directory | Startup deletes spill and refuses an unsafe directory; no entry survives (M3's runtime keeps a conversation only through a record it validates whole, D-105: a link, a wrong owner or mode, another build or a digest that differs is refused and removed) |
 | Entry chosen for a queued request is evicted before admission | Lookup repeats at admission; a miss recomputes; nothing was pinned while queued |
 | Fake backend: sliding-window coverage (RE-007's rollback), recurrent snapshot positions, unvalidated adapter | Resume only at valid boundaries, otherwise an earlier checkpoint or recomputation |
+| Fake backend: unaligned hybrid continuation forked by concurrent and sequential subagents (marked `auxiliary` and unmarked), followed by parent resumption, a 1-turn context edit and a hybrid-entry drop | Parallel subagents share whole blocks once and copy only the partial tail block and mutable snapshot; the two-turn grace window keeps the parent's exact hybrid snapshot across an unmarked subagent retirement and a 1-turn edit; dropping a hybrid entry leaves no orphaned blocks past the deepest surviving snapshot |
 | Concurrent A and B requests at `B_all` | Admitted as one cohort; both progress; outputs match serial controls |
 | A request for B arrives while A is still generating, at a budget where they cannot run as a cohort; repeated under each D-069 policy with B interactive and A background, and with both interactive | Queue delay, paging/switch time and first-token compute are reported separately, with pause counts and reloaded bytes; a paused A keeps its admitted state and resumes correctly; outputs match serial controls. These results decide D-069's default |
 | An unmodified named client builds a conversation on A, switches to B and resumes A, returning its own generated replies | Completes without session extensions; diagnostics show continuation reuse including the returned tail, less any template rewrite |

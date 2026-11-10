@@ -4007,13 +4007,27 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       only the tail block; and a prefill chunk may end at a shared prefix's
       end. Continuations keep their exact-position checkpoints
       ([assessment](deepinfer-assessment.md#7-shared-prefix-cache-generic-over-state-contracts)).
-      *Foundry Local, 2026-11-05:* for hybrid state contracts a shared block
-      is adoptable only with an immutable checkpoint of every fixed-state
-      tensor at the same block-aligned, committed boundary. Keep logical
-      identity (tokens) separate from physical ancestry (the KV chain),
-      never mix histories, and prefer reclaiming intermediate checkpoints
-      over separate deep endpoints
-      ([assessment](foundry-local-assessment.md#1-hybrid-prefix-checkpoints-with-a-separate-physical-history)).
+      *Foundry Local, 2026-11-05 (amended for FlashStates, 2026-11-10):* for
+      hybrid state contracts an entry is adoptable only with its exact
+      physical KV block chain and an immutable checkpoint of every
+      fixed/mutable-state tensor (`CheckpointWrites`) at the same committed
+      token endpoint — keeping logical identity (tokens) separate from
+      physical ancestry (never mixing histories), without restricting hybrid
+      checkpoints to whole KV-block boundaries: whole blocks below the
+      mutable cut stay shared and reference-counted while any partial tail
+      block (committed cells through the endpoint kept, later cells zeroed)
+      copies on write
+      ([Foundry Local](foundry-local-assessment.md#1-hybrid-prefix-checkpoints-with-a-separate-physical-history),
+      [FlashStates](flashstates-assessment.md#1-arbitrary-state-checkpointing-asc-over-state-contracts)).
+      Retained continuation entries support concurrent cross-branch CoW forks
+      so spawned subagents inherit a parent's turn-end context without
+      stealing the branch or duplicating whole KV blocks; superseded
+      continuation entries stay retained for a two-turn grace window across
+      forks and context edits (subject to capacity reclaim, entry/snapshot
+      caps, close, compaction and expiry); and hybrid entries release their
+      mutable snapshot and uniquely claimed blocks atomically so no dead KV
+      remains past the deepest surviving snapshot
+      ([FlashStates](flashstates-assessment.md)).
 - [ ] **Partial eviction** of a quiescent model, reloading only missing
       dependencies (D-008).
 - [ ] **Swap pipelining and load order** (owner, 2026-10-02): explore
@@ -4472,7 +4486,15 @@ partial-retention benefit workload are pinned before acceptance runs
       preparation), enabled per row band by measured gain with scratch
       disjoint by lifetime; T79's fused shared expert lost 0.09% in the
       model, so measure. A bounded C1/C4 decode screen is eligible before
-      M9.
+      M9. *FlashStates, 2026-11-10 (measure first):* measure prefill
+      throughput and lost joined-wave batching from splitting chunks at
+      interior checkpoint boundaries (`prefix_boundary_`,
+      `stable_boundary_`) on Qwen3.8 (GDN), GLM-5.3 (KDA) and Nemotron-H
+      (Mamba-2); if material, add optional interior-offset recurrent state
+      export (`PrefillExport`) to the shared linear-attention/SSM operator
+      contract so boundary snapshots export mid-chunk without splitting
+      waves
+      ([assessment](flashstates-assessment.md#5-in-chunk-recurrent-state-export-prefillexport)).
 - [ ] **Evaluate lossless weight compression with fused on-chip decode**
       (owner, 2026-10-17): M9 candidate, with a bounded experiment eligible
       earlier after M3.6 if measured weight-bandwidth pressure justifies it.
@@ -4533,6 +4555,15 @@ partial-retention benefit workload are pinned before acceptance runs
       per-model statistics so no model monopolizes reclaimable bytes. A
       candidate replaces the baseline, and the cost-aware heuristic becomes
       the default, only if replay shows fewer miss bytes and reloads.
+      *FlashStates, 2026-11-10:* when spill capacity or the write budget is
+      exhausted (or disabled), evaluate ancestor-aware marginal GDS cost
+      density $C(f(u), p(u)) / |F(u)|$ — calibrated depth-aware prefill
+      saved from nearest surviving ancestor $f(u)$ per uniquely freed byte,
+      updating surviving descendants' $f$ and $|F|$ on drop without
+      refreshing their watermark stamps, plus value-aware full-cache
+      admission — with `semianalysisai/cc-traces-weka-062126` (subagent
+      trees and context compaction) as a candidate external replay trace
+      ([assessment](flashstates-assessment.md#4-atomic-hybrid-state-dependency-and-ancestor-aware-marginal-gds-cost-density)).
 - [ ] Deferred optimizations whose triggers have fired (prefetch, residency
       warm-start and the others in features.md), each against its
       demand-only control.
