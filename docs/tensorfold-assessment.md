@@ -64,8 +64,9 @@ surveyed [at the end](#upstream-to-0362-2026-09-28).
   z-lab's DFlash (MIT, vendored unmodified). PyTorch (BSD-3-Clause) and
   Triton (MIT) come from NVIDIA's container, not bundled.
 - **Model weights.** It ships none. The Qwen3.8-27B DFlash2 drafter is
-  Apache-2.0 per its model card. GLM-5.3-Flash's optional drafter is
-  CC BY-NC-ND 4.0 (non-commercial, no derivatives), so it must not enter
+  Apache-2.0 per its model card. GLM-5.3-Flash's optional drafter was
+  CC BY-NC-ND 4.0 (non-commercial, no derivatives) until it was relicensed
+  Apache-2.0 on 2026-11-10 (`incoai/GLM-5.3-Flash-DFlash2@6cc6c481`), so it must not enter
   any llmpalooza artifact or default. As a benchmark-only component it needs
   the owner's decision. *Owner, 2026-09-28 (D-087): allowed. Llmpalooza never
   distributes weights, so a model's weight license gates nothing; M4's GLM

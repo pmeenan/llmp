@@ -3665,7 +3665,8 @@ The owner added three decisions on 2026-09-28:
   weight license does not block import, execution, baselines or support in
   llmpalooza; it is recorded for information only, and the support matrix may
   note it for users. This makes D-002's 2026-09-20 scope note an explicit
-  rule. GLM-5.3's DFlash2 drafter (CC BY-NC-ND 4.0) is allowed: M4's
+  rule. GLM-5.3's DFlash2 drafter (CC BY-NC-ND 4.0; Apache-2.0 since
+  2026-11-10, `incoai/GLM-5.3-Flash-DFlash2@6cc6c481`) is allowed: M4's
   speculation may use DFlash2 or MTP, whichever is faster and correct, as
   with Mia. Code licenses are unchanged (D-002, D-017, D-080): kernels,
   runtimes, and scripts or recipes we incorporate or run, such as MiaAI's

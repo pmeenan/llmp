@@ -3694,8 +3694,8 @@ requantization from optimizations at unchanged quality.
 
 - [ ] **Provenance and licenses:** re-audit the GLM recipe if its baseline
       moves past the pin (HEAD is 65 commits ahead); record the GLM
-      checkpoint mirror's license and the DFlash2 drafter's (CC BY-NC-ND
-      4.0) for information (D-087); Mia's E3 and cooperative MoE kernels
+      checkpoint mirror's license and the DFlash2 drafter's (Apache-2.0 since
+      `6cc6c481`, 2026-11-10; was CC BY-NC-ND 4.0) for information (D-087); Mia's E3 and cooperative MoE kernels
       (AGPL or mixed, D-080); and whether Mia's ExLlamaV3 revisions'
       formats match our `6b84a21`.
 - [ ] **Baselines:** Mia's two-Spark configurations and TensorFold, run by
