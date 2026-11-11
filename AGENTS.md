@@ -24,9 +24,10 @@ human.
 read everything up front.** This file is long-term project memory and the
 rulebook for agents.
 
-**Environment update (2026-10-28):** the workstation now runs Ubuntu 26.04.1,
-glibc 2.43 and NVIDIA 595.99.02. Both updated Sparks still report Ubuntu
-24.04.5 / NVIDIA 580.178.04. See [environment.md](docs/environment.md#os-update-2026-10-28)
+**Environment update (2026-10-28; kernels 2026-11-09):** the workstation now
+runs Ubuntu 26.04.1, glibc 2.43, kernel 7.0.0-43 and NVIDIA 595.99.02. Both
+updated Sparks still report Ubuntu 24.04.5 / NVIDIA 580.178.04, now on kernel
+7.0.0-1025-nvidia. See [environment.md](docs/environment.md#os-update-2026-10-28)
 for the verified inventory and harness checks. Historical performance numbers
 retain their original environment; repeat matched comparisons on the current
 stack before attributing a change in numbers to code.

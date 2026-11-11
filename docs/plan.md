@@ -243,6 +243,20 @@ D1, D2 and T9 landed; details in the audit above):
       `GGML_OP` renumbering and re-frozen records.
 - [ ] **D4** toml++ head after the 2026-11-07 perf overhaul settles; config and
       packaging tests only.
+- [ ] **D5** (owner, 2026-11-09) CUDA 13.5: NVIDIA's apt repository carries
+      13.5 (`cuda-toolkit-config-common` 13.5.37, seen on the Sparks
+      2026-11-09); the SDK pins Toolkit 13.4.2 (NVCC 13.4.92) and cuBLAS
+      13.8.0.4 (`toolchains/manifest.toml`, D-032, D-060, D-076). Evaluate
+      in M3.5 or right after it, under D-121: confirm the 580 driver floor
+      (`tools/llmp_package.py` `CUDA_DRIVER_FLOOR`; the Sparks run
+      580.178.04, the workstation 595.99.02) still holds, then advance the
+      toolkit, CCCL and the newest cuBLAS for 13.5 with provenance and a new
+      SDK identity. Done when `doctor --deep`, the toolchain contracts and the
+      `spark-native` shared and `-L 'models|timing'` sets pass on a Spark,
+      `native --gpu` passes on the workstation, the matched 1% speed protocol
+      shows no regression on the Gemma rows, and any changed frozen digests
+      are re-recorded only after their gates pass; otherwise record why the
+      pin stays.
 - [ ] **D2 follow-up** native EXL3 runs at 0.18-0.39x of ExLlamaV3 v1.6.6
       against D-085's 0.90x ([report](experiments/m35-d2-exllamav3/README.md#against-the-reference-d-085)):
       find the gap (the reference reconstructs into cuBLAS at large rows) and

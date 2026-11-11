@@ -109,6 +109,42 @@ cache. Checks use `hostlock shared` on the workstation and the installed
 | Source lock, REUSE and embedded headers | Passed; all 2,690 files have license/copyright information, zero header problems |
 | Direct links | Both 9,000-byte-MTU paths pass full-size, nonfragmenting packet checks in both directions; bandwidth was not retimed |
 
+### Kernel update (2026-11-09)
+
+The owner updated all three hosts again. Only kernels changed; drivers,
+glibc, host compilers/binutils and Docker did not, and both SDK identities
+(`x86_64-8486b6bf58a61039`, `aarch64-8486b6bf58a61039`) still hold, with
+no reprovisioning. No project pin names an OS, kernel or driver version
+(prerequisites are floors; driver strings in tests are fixtures), so
+nothing was re-pinned.
+
+| Item | Workstation | `spark` and `spark-b` |
+| --- | --- | --- |
+| Running kernel | 7.0.0-43-generic | 7.0.0-1025-nvidia |
+| Driver | 595.99.02 (unchanged) | 580.178.04 (unchanged) |
+| New packages | `linux-modules-nvidia-595-open-generic-hwe-26.04` | `linux-modules-nvidia-fs-7.0.0-1025-nvidia` (module not loaded), `nvidia-spark-initcall-bl` |
+
+The workstation's update installed the new kernel without its NVIDIA
+module: only the per-kernel `linux-modules-nvidia-595-open-7.0.0-42-generic`
+was installed, not a meta package, so the 595 driver had no module on
+7.0.0-43 and `nvidia-smi` failed. Installing the HWE meta package above
+pulls each new kernel's module from now on.
+
+Checks on `3b58f28c`, all passing unless noted: workstation `doctor` and
+`doctor --deep`, `native --gpu` (224 passed, 25 GB10-only skips), the 23
+toolchain contracts, the confined-job proof, the pinned container's GPU
+query and the `qemu-aarch64` handler (`F` flag); on both Sparks `setup`
+(cache reused), `doctor` (no warnings) and the shared `-LE 'models|timing'`
+suite (4,708 of 4,708 each, one disabled timing test), and the direct
+links' full-size nonfragmenting checks in both directions. The 394
+`models|timing` tests (284 on `spark`, the rest on `spark-b`) had 7
+failures caused by `3b58f28c`, not the kernel: the Qwen-Image frozen
+pixels and six Qwen2 EXL3 component-runner tests (sealed-legacy logits and
+the 40g/45g/40o/45o frozen digests) all pass on `3b58f28c^` on the same
+updated host. Seven `DecisionServingGpu` tests failed on `spark-b` only
+because its artifact store lacks the decision compositions; they pass on
+`spark`. Throughput was not retimed.
+
 ## Development host baseline
 
 Captured 2026-09-20 on the reference workstation, read-only. The brief asked
