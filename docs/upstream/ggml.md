@@ -1395,7 +1395,8 @@ integrated shared/model gates remain pending.
   bit for bit (DeepSeek V4's HC norm and post-norm, Q head; Qwen3.8's HC
   norm and mix, GDN convolution norm and gated norm) take GGML's order from
   `src/kernels/ggml/rms_norm_order.cuh` (slice D3a). A first D3a tree kept
-  the scalar rows with a patch (0018) instead; that left Gemma's GGML norms
+  the scalar rows with a since-dropped norm-order patch, then numbered 0018
+  (not today's `0018-llmp-fattn-dense-kv-rows.patch`), instead; that left Gemma's GGML norms
   on another order than llama.cpp v0.9.0's, and the 31B's verify parity
   0.0962 against the reference's 0.0400 (job `d3a-regate1`). Without it the
   parity passes (job `d3a-y-gemma`). Nothing to send upstream.

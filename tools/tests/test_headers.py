@@ -122,6 +122,12 @@ class Check(unittest.TestCase):
         self.assertEqual(self.check({"in.png": binary}), ["in.png: cannot hold a comment, so it needs a "
                                                           "in.png.license sidecar"])
 
+    def test_audio_inputs_take_a_sidecar_and_module_scripts_a_header(self):
+        self.assertEqual(self.check({"in.wav": "RIFF\x00\x01WAVE", "in.wav.license": f"{COPYRIGHT}\n{LICENSE}\n",
+                                     "run.mjs": SLASH_HEADER + "import x from 'y';\n"}), [])
+        self.assertEqual(self.check({"b.wav": "RIFF"}), ["b.wav: cannot hold a comment, so it needs a "
+                                                         "b.wav.license sidecar"])
+
     def test_unknown_types_fail_closed(self):
         problems = self.check({"logo.gif": "x", "tools/helper": "echo hi\n"})
         self.assertEqual(len(problems), 2)
@@ -207,6 +213,17 @@ class ReuseReport(unittest.TestCase):
                 (self.root / "d.json").write_text(f"{LICENSE_TAG}: {content}\n")
                 problems = self.problems(entry("a.py"), entry("d.json", "d.json.license", recorded))
                 self.assertEqual(problems != [], content != recorded)
+
+    def test_json_is_read_with_its_escapes_decoded(self):
+        # A quoted source file: its escaped line end ends the tag's line, so its own
+        # header agrees with the sidecar; an escape cannot hide another license.
+        quoted = f'{{"x": "// {COPYRIGHT}\\n// {LICENSE}\\nint a;\\n"}}'
+        (self.root / "d.json").write_text(quoted)
+        self.assertEqual(self.problems(entry("a.py"), entry("d.json", "d.json.license")), [])
+        (self.root / "d.json").write_text('{"x": "\\u0053PDX-' + 'License-Identifier: GPL-3.0-only\\n"}')
+        problems = self.problems(entry("a.py"), entry("d.json", "d.json.license"))
+        self.assertEqual(problems, ["d.json: a License-Identifier tag REUSE does not read for its file: "
+                                    "'GPL-3.0-only'"])
 
     def test_a_sidecars_own_text_is_scanned_too(self):
         for text in (f"{COPYRIGHT}\n{LICENSE}\n{IGNORE_START}\n{LICENSE_TAG}: GPL-3.0-only\n{IGNORE_END}\n",

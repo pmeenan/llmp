@@ -156,8 +156,10 @@ into a quantizing store) and `kv_quant_store.cu` (set-rows.cu's
 `k_set_rows_quant` index decomposition), `mul_mat_q.cu`, `ops_ext.cu`; the ds4 stage mechanisms' F16-Q copy of the
 MMA flash attention and `launch_fattn`, `fattn_mma_q16.cuh` with
 `fattn_mma_d512_q16.cu`, their copy of the compact MMQ kernel,
-`mul_mat_q_glu.cu`, and the HC post and RMS arithmetic in
-`hc_norm.cu`), and the ports of llama.cpp's DeepSeek V4
+`mul_mat_q_glu.cu`, the HC post and RMS arithmetic in
+`hc_norm.cu`, and `llmp_fused.cu`, whose `GdnColumnsKernel` is written from
+llama.cpp v0.9.0's `gated_delta_net_cuda` (its lane segmentation and
+per-column order, slice D3a; tagged in D3a-f)), and the ports of llama.cpp's DeepSeek V4
 graph and compressor plan (`src/kernels/ggml/dsv4_graph.cc`, deleted in
 M3.6 slice G4d with the legacy runner, and `src/model/dsv4.cc`, deleted in
 slice 4b; llama.cpp is MIT like GGML, under the same copyright) and of its

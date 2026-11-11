@@ -1,7 +1,5 @@
-<!--
-SPDX-FileCopyrightText: 2026 llmpalooza contributors
-SPDX-License-Identifier: Apache-2.0
--->
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # G7: the node pool's refill gap and its adoption rule (pre-registered 2026-11-06)
 

@@ -1,0 +1,17 @@
+{
+  "slice": "D3a-f (M3.5), 2026-11-11: review finding B1 (and S3) on the landed GGML v0.9.0 update. Written before any timing run it governs.",
+  "arms": {
+    "old": "3b58f28c^ = e8fd6389 (GGML v0.6.0, the immediate parent of the D3a commit), spark-native llmp-runtime built in ~/src/llmp-wt/d3af-old on the timing Spark",
+    "new": "main ca75dfa3 (D3a 3b58f28c + 5b7d012c; no src change after 3b58f28c), spark-native llmp-runtime built in ~/src/llmp-wt/d3af on the timing Spark",
+    "s3-control": "main ca75dfa3 with src/execution/history_drafts.cc alone restored to e8fd6389's (history consensus removed), built in spark-b:~/src/llmp-wt/d3af-nocons"
+  },
+  "protocol": "tools/speed_gate.py unchanged at ca75dfa3: ABBA blocks, the matched 1% non-inferiority rule (one-sided 97.5% upper bound at most ln(1.01)), each family's own min_blocks/max_blocks and default configuration, one priming run per session, spark-job --gpu, no other host work during timing, no diagnostic switches. Both arms use the same published v1 artifacts (gpt-oss: the F4 store via LLMP_TEST_V1_STORE).",
+  "runs": {
+    "gptoss": "old vs new on spark: the family's full gate (blocks 3-6), C1/C4 prefill_s, decode_tok_s, wall_tok_s. The review's two-block result (C1 decode +2.54%) already put it at the line, so the D3a tiering rule requires the full gate.",
+    "qwen38-gguf": "old vs new on spark-b: the full gate (blocks 3-6), C1/C2/C4. Its two-block result was noise around the line (C4 decode +3.0%), so the tiering rule requires the full gate.",
+    "deepseek": "old vs new: a two-block screen (C1/C2/C4). A metric whose two-block mean slowdown exceeds +1.0% is either extended to the family's full gate (blocks 3-6) or traced to a cause; otherwise the screen is reported as a screen, not a PASS.",
+    "s3": "s3-control (old) vs new on spark-b for the drafterless families whose default enables history copies beyond Gemma: llama32 (Llama 3.2 1B Q8_0) and qwen25 (Qwen2.5 0.5B FP16), each its full gate (blocks 3-6). gpt-oss and the Qwen3.8 GGUF have no default history rows (only the dense head-64, Gemma 3 and Gemma 4 mappings set default_history_rows), so consensus cannot change their speed; their old-vs-new gate includes it anyway."
+  },
+  "verdicts": "speed_gate.py verdict as defined: PASS, FAIL or NOT PASSED at max_blocks. A FAIL or NOT PASSED is reported with its numbers; nothing is re-run to get a different answer. A block whose runs are INVALID is rerun (the tool's own rule). Any metric with a mean slowdown above 1% gets a stated cause (suspects: upstream 2744e48d1 MMVQ low-bit VDR rewrite, the I16 paired products, history consensus) or is handed to the owner with its size.",
+  "cause_tracing": "Diagnostics after the gates are labelled as diagnostics and do not change a gate's verdict."
+}

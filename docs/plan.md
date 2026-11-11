@@ -181,10 +181,11 @@ FixedPrompt golden, P4b pre-registrations (p4b, p4b2, p4b3), T9 libjpeg-turbo
 transcription route, D2 ExLlamaV3 v1.6.6 with 32/48/64-row tiles, and the
 Spark `.env` sync rule. Parked work:
 
-- **D3a** (ggml v0.9.0, non-MMQ patches): worktree `/home/pmeenan/src/llmp-wt/d3a`
-  (branch `m35/d3a`), uncommitted. Reviewed source is integrated over current
-  main in `llmp-wt/d3a-integration`; final quality and speed gates remain open.
-- **G6c** (MMQ loop pipeline, patch 0018 v6, never built or timed): worktree
+- **D3a** (ggml v0.9.0, non-MMQ patches) has since landed as 3b58f28c with
+  the repair 5b7d012c (2026-11-09); its entry below is the status.
+- **G6c** (MMQ loop pipeline; the parked worktree's own patch numbered 0018 v6,
+  which must take a new number because D3a's
+  `0018-llmp-fattn-dense-kv-rows.patch` now holds 0018; never built or timed): worktree
   `/home/pmeenan/src/llmp-wt/g6c` (branch `m35/g6c`) with `HANDBACK.md`; it is
   re-derived in D3b, not landed before.
 - The old U7 worktrees (`/home/pmeenan/src/llmp-m35-u7*`, `llmp-u7a-*`,
@@ -221,6 +222,22 @@ D1, D2 and T9 landed; details in the audit above):
       and added E4B k4/k8 independent gates pass. The earlier operator 766 FAIL
       and useful-history C4 +1.358% inconclusive result remain historical.
       Local integration and required qualification are complete.
+- [ ] **D3a-f** (review follow-up of 3b58f28c/5b7d012c, 2026-11-11): docs, header
+      check, `llmp_fused.cu`'s MIT tag, `tools/source_manifest.py` and cleanup done; E4B
+      Q8_0 passes outside the I16 grant on sm_86 and at 512-row GB10 chunks. The speed
+      gates on main against v0.6.0 do not all pass ([record](experiments/m35-d3a-ggml-v090/README.md#d3a-f-review-follow-up-2026-11-11)):
+      gpt-oss FAILs at C4 decode (+3.95%; I16 `PairDot<4>` on the Q8_0 output
+      projection costs about 1.1 ms a step against v0.6.0's `VecQKernel`), DeepSeek V4
+      FAILs all nine metrics (+1.6–3.9%: Q8_0 verify-row products outside the I16
+      grant on slower fallbacks, and the D512 sparse-KV flash attention +22% a prefill
+      chunk), the Qwen3.8 GGUF is NOT PASSED at C4 decode (+0.72%). History consensus
+      is a gain (Llama 3.2 1B C1 decode −2.08%). The gaps are fixed, not accepted:
+      **D3a-g** below.
+- [ ] **D3a-g** (2026-11-11): recover the D3a-f gaps against v0.6.0 by the matched
+      1% gate: the Q8_0 output projection's multi-row I16 dot on gpt-oss (K 4096,
+      N 2880), DeepSeek V4's Q8_0 verify-row products that fall outside the I16 grant,
+      the sparse D512 flash-attention path's KV-row specialization, and the Qwen3.8
+      GGUF C4 decode. Any new I16 grant carries its own quality evidence.
 - [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
       removes nullable-KV-row compiler stack cost while retaining synchronization.
       Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus
@@ -233,7 +250,8 @@ D1, D2 and T9 landed; details in the audit above):
       manual upstream submission remains open (upstream policy requires human-authored PR text).
 - [ ] **D3b** GGML MMQ re-derivation onto the first release containing
       69ee2ecc0 (likely v0.10.0): patches 0004, 0005, 0014, 0015, 0016 and the
-      parked G6c 0018 (`llmp-wt/g6c`, `HANDBACK.md`), compared with upstream's
+      parked G6c MMQ loop-pipeline patch (`llmp-wt/g6c`, `HANDBACK.md`; renumbered
+      past D3a's 0018 when it lands), compared with upstream's
       tile layout and fused gate/up. Done when DeepSeek V4 Flash 2K/8K prefill,
       Qwen3.8, gpt-oss MXFP4 and the dense/Gemma26 rows pass quality and the 10%
       speed check, and G6 is re-measured on it.

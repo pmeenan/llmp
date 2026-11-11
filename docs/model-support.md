@@ -174,6 +174,10 @@ All six original bounds pass in both gates. Current independent GLM/Qwen27
 and E4B k4/k8 quality checks pass unchanged references and bounds; completed
 truth/state cohorts and Gemma26's original production scoring check pass.
 All 123 unique truth/state checks pass; all ten normal frozen checks and the repaired shared checkpoint pass. D3a local integration is complete.
+D3a-f's matched gates on main against v0.6.0 (2026-11-11) do not all pass:
+gpt-oss C4 decode +3.95% (FAIL), DeepSeek V4 +1.6–3.9% on all nine metrics
+(FAIL), Qwen3.8 GGUF C4 decode +0.72% (NOT PASSED); causes and the owner's
+pending decision are in the [record](experiments/m35-d3a-ggml-v090/README.md#d3a-f-review-follow-up-2026-11-11).
 Earlier screens, reference re-anchoring and rejected variants remain in the
 linked experiment record. Model-quality and performance results below keep
 their historical source/image identities and do not automatically qualify a
@@ -1560,6 +1564,15 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   UD-Q4_K_XL and google qat q4_0 GGUFs, envelope C4 at 8K (`runtime/approvals.cc`; inventories
   and spec pinned by `Gemma4SmallModelsTest`). Not E2B. The policy for
   per-layer-input targets takes 512-row prompt chunks.
+- **Q8_0 outside the GB10 I16 grant (D3a-f, 2026-11-11):** the prepared-I16
+  Q8 products are granted only on the GB10 (sm_121) at 1–15 rows; elsewhere
+  Q8_0 runs GGML v0.9.0's own Q8_1 arithmetic. On the RTX 3080 Ti (sm_86),
+  main's runtime passes E4B Q8_0's X3 verify gate (k4 and k8, unchanged bounds;
+  k8 across-window mean KL 1.398e-3 against its 1.404e-3 bound) and its
+  whole-model short/depth gate against all five llama.cpp geometries (10 of
+  10). On the GB10, the whole-model gate, whose 512-row prefill chunks take
+  the non-I16 path, passes 10 of 10 on main. No grant extension was needed
+  ([record](experiments/m35-d3a-ggml-v090/README.md#d3a-f-review-follow-up-2026-11-11)).
 - **Decoding:** greedy and seeded sampling. History-copy speculation is off by
   default for any target with per-layer inputs or KV-shared layers (E2B and
   E4B): their multi-row verify is not qualified. E4B's history-copy verify

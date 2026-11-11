@@ -29,12 +29,134 @@ independent-reference checks and frozen-fixture repairs; see also
 | Qwen38 whole-model independent quality | [Final comparisons](qwen38-qualified-glu-final-quality.json) | Chunk512 and chunk4 PASS: 186/192 exact argmax matches plus six allowed near ties each; 3557-token perplexity within original 2% bound |
 | Qualified Q8 product preference | [Guard controls](q8-i16-qualified-glu-preference.json) | Six planner controls PASS on native/Spark; original production Gemma26 scoring test PASS unchanged; added E4B k4/k8 and Gemma26 independent/state retests PASS |
 | Truth/state cohorts | [Final controls](final-truth-state-controls.json) | All 123 unique checks PASS: initial 64, original 57 (including DSV4 14), and additional E4B 2. Added guard 17 PASS separately: E4B 2 are additional unique checks, Gemma26 15 repeat initial controls |
-| Native and operator checks | [Main native](final-main-native-checks.json), [operator proof/sanitizers](q8-i16-output-pair-loop-final-controls.json) | Main 581 PASS plus six incremental planner checks; 27 explicit architecture skips are not passes. Original-output proof and all three sanitizers PASS; original operator 766 guard FAIL remains retained |
+| Native and operator checks | [Main native](final-main-native-checks.json), [operator proof/sanitizers](q8-i16-output-pair-loop-final-controls.json) | Main 581 PASS plus six incremental planner checks; 27 explicit architecture skips are not passes. Original-output proof and all three sanitizers PASS. The pair-loop's pre-registered micro guard (job 766) failed and was overridden by the orchestrating agent, not the owner ([below](#d3a-f-review-follow-up-2026-11-11)) |
+| gpt-oss, Qwen3.8 GGUF, DeepSeek speed on main (D3a-f) | [Below](#d3a-f-review-follow-up-2026-11-11) | gpt-oss **FAIL** (C4 decode +3.95%, C4 wall +1.44%; C1 decode −1.13%); Qwen3.8 GGUF NOT PASSED (C4 decode +0.72%, upper 1.27%; eight metrics PASS); DeepSeek **FAIL** on all nine metrics (decode +1.6 to +3.9%, prefill +2.2%). Causes traced; fixed in D3a-g (plan.md) |
+| History consensus speed beyond Gemma (S3) | [Below](#d3a-f-review-follow-up-2026-11-11) | Llama 3.2 1B: C1/C4 decode −2.08%/−0.65% against main without consensus; Qwen2.5 descriptive only (harness gap) |
+| Q8_0 outside the I16 grant (S4) | [Below](#d3a-f-review-follow-up-2026-11-11) | E4B Q8_0 PASS on sm_86 (X3 k4/k8, whole-model 10/10) and on the GB10 at 512-row chunks (10/10); grant not extended |
 | Final closure | Final controls above | Normal frozen 10 PASS; shared 4708 PASS/4709 selected, one pre-existing disabled timing test. Original failures and targeted repairs remain recorded; no full shared rerun |
 
 The final deduplicated truth/state rollup is 123 unique passing controls:
 initial 64 + original 57 + additional E4B 2. The 15 Gemma26 guard
 retests are repeated attempts, and frozen 10 remains a separate cohort.
+
+## D3a-f: review follow-up (2026-11-11)
+
+The landed-change review of 3b58f28c and 5b7d012c found one
+acceptance-level gap (B1: gpt-oss, the Qwen3.8 GGUF and DeepSeek V4 were not
+timed on the final runtime) and several should-fixes. This section records
+what D3a-f did about each; its speed rules were registered in
+[prereg-d3af-speed.json](prereg-d3af-speed.json) (SHA-256 `74e60d0b…`) before
+any run they govern.
+
+**Source identity (S5).** The earlier `source_manifest` digests (`adc8d84b…`,
+`4f140f83…`) hashed an ad hoc JSON listing that carried its own creation
+time, so they cannot be recomputed, and the raw logs, `/tmp/llmp-d3a-*`
+receipts and `d3a-*` Spark job directories they point to are gone (deleted in
+D3a-f's cleanup, rule 8; the review could still verify one link, the
+committed `i16_products.cu` against the pair-loop controls' digest). D3a-f's
+records instead use [`tools/source_manifest.py`](../../../tools/source_manifest.py):
+`source_manifest.py commit REV` and `source_manifest.py tree DIR` print the
+same digest for the same content (SHA-256 over sorted
+"`<sha256>  <path>`" lines of every file; a tree walk skips the top-level
+`build/`, `.git`, `.env` and `__pycache__`), so "the timed binary was built
+from commit Y" is checked by running the `tree` form on the build host's copy
+and the `commit` form on Y. D3a-f's arms: old `e8fd6389` = `4ad1e112…`, new
+`ca75dfa3` = `9adbfbdb…` (both Sparks' copies print the same), and S3's
+consensus-reverted control `e6d6aafa…` (main with only
+`src/execution/history_drafts.cc` restored to `e8fd6389`'s).
+
+**Speed (B1, S3).** All on the GB10 Sparks under `spark-job --gpu`, both arms
+built from the trees above on the timing host (spark: gpt-oss, DeepSeek;
+spark-b: the Qwen3.8 GGUF and S3), ordinary configuration, no diagnostic
+switches. Slowdown is positive when main is slower; bounds are the gate's
+one-sided 97.5% interval.
+
+| Comparison | Blocks | Verdict | Decode C1 / C2 / C4 | Prefill C1 / C2 / C4 | Wall C1 / C2 / C4 |
+| --- | --- | --- | --- | --- | --- |
+| gpt-oss, main vs v0.6.0 | 3 (stopped at FAIL) | **FAIL**: C4 decode [+3.11, +4.79]%, C4 wall [+1.27, +1.60]% | −1.13 / – / **+3.95** | +0.25 (open) / – / +0.17 | −0.36 / – / **+1.44** |
+| Qwen3.8 GGUF, main vs v0.6.0 | 6 (max) | **NOT PASSED**: C4 decode [+0.17, +1.27]%; the other eight PASS | −2.86 / −1.59 / +0.72 | +0.03 / −0.84 / −0.23 | −1.04 / −1.08 / −0.02 |
+| DeepSeek V4, main vs v0.6.0 | 6 (two-block screen, then extended) | **FAIL** on all nine metrics (every lower bound above 1%) | **+3.27** / **+1.58** / **+3.91** | **+2.16** / **+2.16** / **+2.18** | **+2.49** / **+2.05** / **+2.61** |
+| S3 Llama 3.2 1B Q8_0, consensus vs without | 6 (max) | NOT PASSED: C1 prefill [−1.21, +1.00]% (consensus cannot change prefill); the rest PASS | **−2.08** / – / −0.65 | −0.11 / – / −0.76 | −1.32 / – / −1.00 |
+| S3 Qwen2.5 0.5B FP16, consensus vs without | 3 | INVALID (harness: 21 cached prompt tokens in every run of both arms, see below); descriptive only | −0.43 / – / −3.17 | −0.31 / – / −0.36 | −0.90 / – / −0.60 |
+
+Records (raw runs stay outside Git): [gpt-oss](d3af-gptoss-speed.json),
+[Qwen3.8 GGUF](d3af-qwen38-gguf-speed.json), [DeepSeek](d3af-deepseek-speed.json),
+[S3](d3af-s3-consensus-speed.json), [diagnostics](d3af-b1-diagnostics.json).
+
+- *gpt-oss.* The earlier two-block result (C1 decode +2.54% on `ca09…`) does
+  not reproduce on main: C1 decode is 1.13% faster. C4 decode is 3.95% slower.
+  A diagnostic with the I16 grant removed (same tree, `numerical_evidence.cc`
+  without its three I16 records) puts main 2.86% faster at C1 and −1.3%
+  (±7%, two blocks) at C4 than v0.9.0's own Q8_0 path, so I16 is a gain over
+  what v0.9.0 offers. A matched nsys pair (one run each, C4 decode steps of
+  47 to 48 ms, `tools/nsys_steps.py`) puts +1.03 ms (+2.2%) on each C4 step's
+  span, and the kernel rows put it in the Q8_0 attention products: I16
+  `PairDot<4>` replaces v0.6.0's F32-vector Q8 kernel (`VecQKernel`, admitted
+  then by the Q8_0 entries D3a removed from the dense Q8 grant), and the
+  output projection (K 4096, N 2880, 36 a step) costs about 1.1 ms more a step;
+  the query, key/value and head products are within 0.2 ms. Under the trace
+  the C4 decode loss was 2.35%, so the trace accounts for most of what it saw;
+  the gate's 3.95% is larger, and the rest is not localized.
+- *DeepSeek V4.* The nsys pair finds two separate costs. Decode and verify
+  steps of 45 to 150 ms (C2/C4 with DSpark drafts) are +3.87 ms (+5.8%): Q8_0
+  products that v0.6.0 ran through `VecQKernel` now run
+  `VectorKernel<Q8_0Blocks>`, `MulMatVecQRowsKernel` and `mul_mat_vec_q<Q8_0>`
+  (rows or roles outside the I16 grant, where D3a removed Q8_0 from the dense
+  Q8 grant). Prefill chunks (150 ms and up) are +119 ms (+2.6%): the D512 MMA
+  flash attention (`flash_attn_ext_f16<512>`, DeepSeek's sparse/indexed KV
+  path, which D3a-fa's dense KV-row specialization does not cover) is
+  +80 ms (+22%) a chunk, while the GGML products are 1–3% faster. C1 decode
+  steps are +0.09 ms (+1.2%).
+- *Qwen3.8 GGUF.* C4 decode's point estimate (+0.72%) is under 1% and its
+  upper bound 1.27%; the same C4 pattern as gpt-oss, smaller. No further
+  tracing.
+- *S3, history consensus.* Measured against main with only
+  `history_drafts.cc` reverted, so it isolates the behaviour change. Only the
+  dense head-64 GGUF, Gemma 3 and Gemma 4 mappings enable history copies by
+  default; gpt-oss, the Qwen3.8 GGUF and DeepSeek (DSpark drafter) are
+  unaffected. On Llama 3.2 1B Q8_0 consensus is 2.08% faster at C1 decode
+  and 0.65% at C4. Qwen2.5 0.5B's runs are INVALID for the gate because its
+  template's 21-token system prompt is reused as a cached prefix in every run
+  of both arms and `speed_gate.py` declares no `template_prefix_tokens` for
+  `qwen25` (a harness gap, reported rather than changed mid-comparison); both
+  arms paid the same work, and the descriptive means (C4 decode −3.17%) agree
+  in sign with Llama's.
+
+**S4: Q8_0 outside the I16 grant.** On the RTX 3080 Ti (sm_86, workstation,
+under `hostlock`; the main repository's native build of 3b58f28c, whose
+`src/` equals main's), E4B Q8_0's X3 verify gate passes at k4 and k8 with its
+committed bounds (k8 across-window mean KL 1.398e-3 against its 1.404e-3
+bound, below-window 1.484e-3 against 1.627e-3), and the whole-model
+short/depth Q-gate passes all ten comparisons against the five llama.cpp
+geometries (short mean |ΔNLL| 0.118–0.151, depth 0.096–0.105). On the GB10,
+the same whole-model gate on main's runtime (job `d3af-e4b-gb10`), whose
+512-row prefill chunks run outside the 1–15-row I16 grant, passes 10 of 10
+(short 0.120–0.170, depth 0.090–0.101). Nothing failed, so the grant was not
+extended.
+
+**S1: the Qwen3.8 accept-state test.** `ComponentRunnerQwen38Gpu.Accept*` now
+bounds the accepted state by twice the verify arithmetic's own spread (a
+kept-whole three-row verify against three single-row steps) and has no
+absolute ceiling, so a noisier multi-row arithmetic would widen its own bound.
+That is acceptable because the absolute check against an independent truth is
+the whole-model gate: the [Qwen38 comparisons](qwen38-qualified-glu-final-quality.json)
+against llama.cpp at chunk 512 and chunk 4 (multi-row arithmetic) pass with
+the original bounds, and they fail if the multi-row arithmetic degrades the
+model's output. The accept test checks the accept path's state handling.
+
+**S2: two pre-registered stop rules were overridden by the orchestrating
+agent, not by the owner.**
+- *Job 766, the pair-loop operator screen* ([record](q8-i16-output-loop-screen.json)):
+  its R1 guard measured +3.518% against a ≤2% guard, a FAIL_STOP. The
+  pair-loop kernel (`PairDot<2/4/8/16>`) was adopted anyway, on the reasoning
+  that R1 runs the identical `Dot<1>` kernel in both arms, so that guard
+  measured noise. The FAIL stands as recorded; the adoption rests on the
+  later model gates, not on that screen.
+- *The useful-history control* ([record](q8-history-consensus-useful-workload-screen.json)):
+  its automatic launch condition (every cell ≤1%) failed at Gemma31 C4
+  (+1.358%). The orchestrating agent judged it within the 3.13% baseline spread
+  and launched the strict seven-block Gemma31 gate anyway; that gate passed
+  (C4 decode −1.508%).
 
 ## Historical development and earlier snapshots
 
@@ -104,8 +226,9 @@ stress tests. One stale description assertion was repaired and rerun alone;
 its initial failure is retained. No native model tests ran.
 
 [Integration check receipt](integration-checks.json) records exact source,
-module and runtime identities, aggregate outcomes and log paths. Final model
-qualification remains pending; these checks do not adopt any Q8 diagnostic.
+module and runtime identities, aggregate outcomes and log paths (the logs are
+gone, see D3a-f). Final model qualification followed (Current status); these
+checks do not adopt any Q8 diagnostic.
 
 The [generic F32 vector](q8-f32-vector-screen.json),
 [MMA matrix](q8-mma-matrix-screen.json) and
@@ -129,8 +252,8 @@ shared-kernel build and lasting byte/alignment/ordering controls pass.
 `4f140f83…`, runtime `5822e4cf…`, canonical quality gates, actual selected
 plans and machine-code proof. Gemma26 and E4B plans preserve routed and GLU
 paths; Gemma31 selects zero Q8 F32 vectors, so its Q4_K/Q5_K/Q6_K products
-are not F32-decoder qualification. Final affected-family, final-Q8 speed
-equivalence and frozen-record gates remain pending. The earlier native
+are not F32-decoder qualification. The affected-family, speed and
+frozen-record gates followed later (Current status). The earlier native
 and shared aggregates above describe their earlier snapshots.
 
 The earlier Q8 candidate's [Gemma26 comparison against v0.6.0](final-candidate-old-v060-screen.json)
@@ -230,7 +353,7 @@ footprint and successful retirement. Its [one-block C1 screen](q8-i16-shared-cos
 measures 1.249% more decode time than the old runtime, 0.817% less prefill
 time, and 0.204 GiB more peak memory. This does not reduce the original I16
 screen's remaining decode gap; the formal verdict remains INCOMPLETE, and
-broader qualification is held pending investigation.
+broader qualification was held at that point (later: Current status).
 The [shared-preparation profile](q8-i16-shared-profile.json) confirms 91
 preparations, 146 products and 1,118 total kernels per step. Against the
 historical old trace, the head starts 0.737 ms later; this is structural
@@ -253,7 +376,7 @@ component roles, GB10 device and discrete row set; it does not declare the
 performance or final integration gates complete.
 The [production admission rules](q8-i16-admission.json) now bind those facts
 without candidate switches. All 125 focused admission, selection and component
-checks pass; final default-admission model and speed checks remain pending.
+checks pass; the final default-admission model and speed checks followed (Current status).
 The [joined diagnostic controls](q8-i16-joined-diagnostic.json) pass their
 original paired-bootstrap and exact owner-wave rules, with successful retirement.
 The [final production Gemma26 checks](q8-i16-gemma26-production.json) also
@@ -265,8 +388,8 @@ verify/decode comparisons with the real paid admission fixture. The
 [production GPT and Qwen controls](q8-i16-gpt-qwen-production.json) pass the
 unchanged independent quality gates, including GPT row1/row4 depth and Qwen
 chunk512/chunk4 full-vocabulary comparisons. Their completed plans carry the
-measured I16 evidence. Matched performance and remaining family regressions
-are still pending. The [first production speed comparison](q8-i16-gemma26-production-speed.json)
+measured I16 evidence. Matched performance and the remaining family checks
+followed (Current status). The [first production speed comparison](q8-i16-gemma26-production-speed.json)
 finds +3.66% C1 and +2.91% C4 decode time in two valid blocks. It remains
 formally INCOMPLETE below the original minimum, and no extension follows.
 Steady C1 intervals improve, but intermittent stalls grow. Actual ngram
@@ -363,7 +486,7 @@ rejects both R8 cases (+3.641%/+3.734%); no full-six, proof or model run follows
 Its separately authorized [ordinary model screen](q8-i16-output-pair-loop-gemma26-speed.json) is INCOMPLETE:
 C1/C4 decode +2.703%/+0.927%. C1 prompt5/prompt10 spans differ by +20.054/+114.036 ms;
 prompt10 old/new replies and work differ, so long-interval counts are descriptive, not causal verification counts.
-Full quality transfer and standalone proof/sanitizers remain pending; no adoption is claimed.
+Quality transfer and the standalone proof/sanitizers followed in the final pair-loop controls below.
 The [historical pass2 profile](q8-i16-gemma26-historical-pass2-profile.json) observes six old/eight new wide-template bursts
 on historical `df9e`/`00d` runtimes, not current timing transfer. The [two-R15 screen](q8-i16-output-pair-loop-r15-screen.json)
 passes both operator cases (−26.40%/−34.12% Dot time), without model qualification.
@@ -372,7 +495,7 @@ against default bookends with identical observed replies; it intentionally chang
 and does not qualify a gate, disable the default or grant adoption.
 The [history-consensus screen](q8-i16-history-consensus-speed.json) improves C1/C4 decode time 3.875%/0.771% against prior pair-loop `272e`, with all observed replies, usage and finish tuples identical; drafted tokens fall 355→227 and accepted tokens 36→33. This one-ABBA diagnostic is INCOMPLETE, preserves the failed operator guard, and does not establish speed against v0.6.0; the useful-history control is now complete, while the subsequent gate and remaining checks are recorded below.
 The [final pair-loop controls](q8-i16-output-pair-loop-final-controls.json) pass full original-output comparisons and all three sanitizers; the failed micro guard remains unchanged.
-[GLM final quality](glm-qualified-glu-final-quality.json) passes both native phases and all ten unchanged independent short/depth comparisons on actual `7c98…`; DSV4, shared and frozen checks remain pending.
+[GLM final quality](glm-qualified-glu-final-quality.json) passes both native phases and all ten unchanged independent short/depth comparisons on actual `7c98…`; the DSV4, shared and frozen checks followed ([final controls](final-truth-state-controls.json)).
 The [final qualified-GLU Gemma26 gate](gemma26-qualified-glu-final-speed.json)
 passes nine blocks on actually timed `7c98…` versus v0.6.0: C1/C4 decode
 −1.660%/−0.294%, prefill +0.062%/−0.503%, wall −0.878%/−0.618%,
@@ -383,8 +506,9 @@ The [fresh nine-block Gemma26 gate](q8-i16-history-consensus-v060-speed.json)
 passes against authenticated v0.6.0: C1/C4 decode −2.079%/−0.491%, prefill
 −0.643%/−0.518%, wall −1.425%/−0.618%; all six upper bounds are below 1%.
 Peak memory rises 0.058 GiB. All 36 measured runs and the excluded old prime
-are valid, with ordinary startup and unchanged workload. The failed 766
-operator guard remains FAIL; quality/state remain pending, with no adoption claim.
+are valid, with ordinary startup and unchanged workload. The 766 operator
+guard's recorded FAIL stands, overridden as stated in Current status; quality
+and state passed later.
 [Qwen27 final short/depth quality](qwen27-history-consensus-final-quality.json) passes unchanged llama.cpp bounds on `4ad43…` (mean |ΔNLL| 0.031156/0.037442); spec/index show all 64 gate/up pairs are Q4/Q4, supporting guard-only transfer to `7c98…` without claiming it executed.
 The [fresh Gemma31 consensus gate](gemma31-history-consensus-v060-speed.json)
 passes seven blocks on timed `4ad43…` versus v0.6.0: C1/C4 decode

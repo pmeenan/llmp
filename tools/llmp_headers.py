@@ -16,8 +16,9 @@ or would add, against the report of `reuse lint --json` for the same tree:
   a tool rewrites) has a sidecar, and REUSE reads it from that sidecar alone;
 - any license or copyright tag anywhere in a file or its sidecar, as a
   reader would see it (after Unicode normalization, without invisible
-  characters, in any case, and in Markdown and HTML also without escapes,
-  character references, comments, tags or emphasis), repeats a license
+  characters, in any case, in Markdown and HTML also without escapes,
+  character references, comments, tags or emphasis, and in JSON with its
+  string escapes decoded, so a `\\n` escape ends a line), repeats a license
   expression and a holder REUSE reads for that file. So no tag REUSE skips
   (after line 10, in a sidecar's file, past REUSE's read window) can show a
   reader another license, and no file uses REUSE's ignore markers;
@@ -59,20 +60,20 @@ STYLE_BY_NAME = {
 }
 STYLE_BY_SUFFIX = {
     **dict.fromkeys((".py", ".sh", ".cmake", ".toml", ".yml", ".yaml", ".service", ".sysusers", ".tmpfiles"), HASH),
-    **dict.fromkeys((".cc", ".cpp", ".cxx", ".c", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc", ".cu", ".cuh"),
-                    SLASH),
+    **dict.fromkeys((".cc", ".cpp", ".cxx", ".c", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc", ".cu", ".cuh",
+                     ".mjs"), SLASH),
     **dict.fromkeys((".md", ".html", ".xml", ".svg"), HTML),
 }
 # Files that take a sidecar: formats without comments, and files whose exact
 # bytes a tool writes (mise rewrites mise.lock) or a test hashes (third-party
 # chat templates, .jinja), and binary images and tensors (committed inputs
-# and goldens). Checked after the styles above, so CMakeLists.txt
+# and goldens, audio inputs). Checked after the styles above, so CMakeLists.txt
 # is still commentable.
 SIDECAR_NAMES = ("NOTICE", "mise.lock")
-SIDECAR_SUFFIXES = (".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt")
+SIDECAR_SUFFIXES = (".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt", ".wav")
 # Of those, binary formats: never read as text (their sidecar alone carries the
 # header; REUSE reads only the sidecar for them).
-BINARY_SUFFIXES = (".jpg", ".png", ".safetensors")
+BINARY_SUFFIXES = (".jpg", ".png", ".safetensors", ".wav")
 # Names REUSE skips as license texts (reuse 6.2.0, covered_files.py). Such a
 # file escapes lint, so only these suffixes may carry the name.
 LICENSE_TEXT_NAMES = re.compile(r"^(LICEN[CS]E([-.].*)?|COPYING([-.].*)?)$")
@@ -102,6 +103,14 @@ _DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe
 _MARKDOWN_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _MARKUP = re.compile(r"<!--.*?-->|<[^<>]*>|[*_`~]", re.DOTALL)
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_JSON_ESCAPE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_JSON_CHARS = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def json_text(text: str) -> str:
+    """JSON as a reader of its strings sees it: every escape decoded, so an escaped line end
+    ends the line a tag is read on, and an escaped character cannot hide a tag."""
+    return _JSON_ESCAPE.sub(lambda m: _JSON_CHARS.get(m.group(1)) or chr(int(m.group(1)[1:], 16)), text)
 
 
 @functools.cache
@@ -266,6 +275,8 @@ def check(root: pathlib.Path, names: list[str], report: dict) -> tuple[int, list
                             "check can be trusted to read it as a reader sees it")
             continue
         entry = covered.get(name)
+        if pathlib.PurePosixPath(base).suffix == ".json":
+            text = json_text(text)
         for rendering in renderings(text, style):
             problems += body_problems(name, rendering, entry)
         has_sidecar = name + SIDECAR in present

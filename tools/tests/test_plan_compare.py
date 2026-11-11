@@ -348,9 +348,15 @@ class RecordingsConvert(unittest.TestCase):
 
     def historical_sample(self):
         # The writer's sample follows the current GGML pin; P0 stays frozen.
-        # Restore only RMSNorm's old signature for the historical fragment tests.
-        current = "_Z12rms_norm_f32ILi256ELb1ELb0ELb0EEvPKfPfilllfS1_lll5uint3S3_S3_S3_S1_lllS3_S3_S3_S3_f"
-        historical = "_Z12rms_norm_f32ILi256ELb1ELb0EEvPKfPfilllfS1_lll5uint3S3_S3_S3_S1_lllS3_S3_S3_S3_"
+        # Restore only RMSNorm's old launch (its signature, and the register
+        # count GGML v0.9.0's float4 variants changed) for the historical
+        # fragment tests.
+        current = ('"name":"_Z12rms_norm_f32ILi256ELi1ELb1ELb1ELb0ELb0EEvPKfPfiiilllfS1_lll5uint3S3_S3_S3_S1_'
+                   'lllS3_S3_S3_S3_f","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
+                   '"shared":128,"registers":33,')
+        historical = ('"name":"_Z12rms_norm_f32ILi256ELb1ELb0EEvPKfPfilllfS1_lll5uint3S3_S3_S3_S1_'
+                      'lllS3_S3_S3_S3_","api":"cudaLaunchKernelExC","grid":[1,1,1],"block":[256,1,1],'
+                      '"shared":128,"registers":40,')
         sample = SAMPLE.read_text()
         self.assertEqual(sample.count(current), 1)
         return sample.replace(current, historical).splitlines()

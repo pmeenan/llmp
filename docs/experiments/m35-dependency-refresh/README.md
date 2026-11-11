@@ -37,7 +37,8 @@ c49edf096, f5222f25c, 5ce06fc71: keep the faster), `fattn_mma_q16.cuh`
 both trees), `fattn*.cu` launch records (`launch_fattn` KV_rows, 1b6935b22).
 
 D3b (MMQ, on the first release containing 69ee2ecc0 and 5ce06fc71, likely
-v0.10.0): 0004, 0005, 0014, 0015, 0016 and the parked G6c 0018 (worktree
+v0.10.0): 0004, 0005, 0014, 0015, 0016 and the parked G6c MMQ loop-pipeline patch (numbered 0018 in its worktree;
+it takes a new number, since D3a's dense KV-row patch is now 0018; worktree
 `/home/pmeenan/src/llmp-wt/g6c`, `HANDBACK.md`; write it after the rebase, it
 lands in the same `mmq.cuh` region). Gates: DeepSeek V4 Flash prefill 2K/8K
 (IQ2/Q2_K) quality and speed, Qwen3.8 GGUF mix and NVFP4/MXFP8 (D-130), gpt-oss

@@ -1,0 +1,211 @@
+{
+ "slice": "D3a-f (M3.5), 2026-11-11",
+ "prereg": "prereg-d3af-speed.json",
+ "prereg_sha256": "74e60d0b19f964b5ca96b8c0040008a7ac8ce5805d0492e102f6b0f811628941",
+ "protocol": "tools/speed_gate.py at ca75dfa3, unchanged; source manifests by tools/source_manifest.py",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "qwen38-gguf",
+ "host": "spark-b",
+ "jobs": [
+  "d3af-qwengguf-b1-3",
+  "d3af-qwengguf-b4-6"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "runtime_sha256": "5ba37b10f0ce8f7c0e06bfbb6dd7dd683ed6bf4ea2b9052ec28ea6f4f309a90e"
+  },
+  "new": {
+   "commit": "ca75dfa3",
+   "source_manifest": "9adbfbdb3e6cdea30780dc4fb093c69bf34d06f86c3561191b1e4dd711623406",
+   "runtime_sha256": "240ba8cd332734af0b05b32fa3b10b0c7f32a304f1e1ef1a9b50c48cab27659b"
+  }
+ },
+ "verdict": {
+  "verdict": "NOT PASSED",
+  "metrics": {
+   "C1.decode_tok_s": {
+    "blocks": 6,
+    "mean": -0.028572,
+    "sd": 0.000746,
+    "half_width": 0.000783,
+    "upper": -0.027789,
+    "lower": -0.029356,
+    "verdict": "PASS",
+    "old_mean": 33.526893661221806,
+    "new_mean": 34.49865204501603,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C1.prefill_s": {
+    "blocks": 6,
+    "mean": 0.000291,
+    "sd": 0.001454,
+    "half_width": 0.001526,
+    "upper": 0.001817,
+    "lower": -0.001236,
+    "verdict": "PASS",
+    "old_mean": 6.355741750002683,
+    "new_mean": 6.357589583334629,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C1.wall_tok_s": {
+    "blocks": 6,
+    "mean": -0.010378,
+    "sd": 0.000963,
+    "half_width": 0.001011,
+    "upper": -0.009367,
+    "lower": -0.011388,
+    "verdict": "PASS",
+    "old_mean": 12.616174985309756,
+    "new_mean": 12.74778336451289,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C2.decode_tok_s": {
+    "blocks": 6,
+    "mean": -0.015873,
+    "sd": 0.005278,
+    "half_width": 0.00554,
+    "upper": -0.010334,
+    "lower": -0.021413,
+    "verdict": "PASS",
+    "old_mean": 52.10835907769533,
+    "new_mean": 52.94175691733033,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C2.prefill_s": {
+    "blocks": 6,
+    "mean": -0.008378,
+    "sd": 0.001691,
+    "half_width": 0.001775,
+    "upper": -0.006604,
+    "lower": -0.010153,
+    "verdict": "PASS",
+    "old_mean": 12.24714079508461,
+    "new_mean": 12.144971784000518,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C2.wall_tok_s": {
+    "blocks": 6,
+    "mean": -0.010826,
+    "sd": 0.001997,
+    "half_width": 0.002096,
+    "upper": -0.008729,
+    "lower": -0.012922,
+    "verdict": "PASS",
+    "old_mean": 14.954527167377224,
+    "new_mean": 15.117308755921593,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C4.decode_tok_s": {
+    "blocks": 6,
+    "mean": 0.007228,
+    "sd": 0.005236,
+    "half_width": 0.005495,
+    "upper": 0.012724,
+    "lower": 0.001733,
+    "verdict": "NOT PASSED",
+    "old_mean": 75.90623517919362,
+    "new_mean": 75.35960109275203,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C4.prefill_s": {
+    "blocks": 6,
+    "mean": -0.002338,
+    "sd": 0.000782,
+    "half_width": 0.00082,
+    "upper": -0.001518,
+    "lower": -0.003158,
+    "verdict": "PASS",
+    "old_mean": 23.463599315742613,
+    "new_mean": 23.408805651924922,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C4.wall_tok_s": {
+    "blocks": 6,
+    "mean": -0.000223,
+    "sd": 0.001451,
+    "half_width": 0.001523,
+    "upper": 0.0013,
+    "lower": -0.001746,
+    "verdict": "PASS",
+    "old_mean": 16.978633268080472,
+    "new_mean": 16.982422096609685,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "peak_gib": {
+    "blocks": 6,
+    "mean": 0.023759,
+    "sd": 0.020483,
+    "half_width": 0.021499,
+    "upper": 0.045258,
+    "lower": 0.00226,
+    "verdict": "INFORMATIONAL",
+    "old_mean": 114.27070649464925,
+    "new_mean": 114.29446538289388,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "GiB"
+   }
+  },
+  "invalid": [],
+  "ignored_blocks": [],
+  "runtimes": {
+   "old": [
+    "5ba37b10f0ce8f7c0e06bfbb6dd7dd683ed6bf4ea2b9052ec28ea6f4f309a90e"
+   ],
+   "new": [
+    "240ba8cd332734af0b05b32fa3b10b0c7f32a304f1e1ef1a9b50c48cab27659b"
+   ]
+  },
+  "diagnostics": {
+   "old": [
+    "{}"
+   ],
+   "new": [
+    "{}"
+   ]
+  },
+  "problems": [],
+  "errors": []
+ }
+}

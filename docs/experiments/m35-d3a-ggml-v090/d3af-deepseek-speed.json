@@ -1,0 +1,212 @@
+{
+ "slice": "D3a-f (M3.5), 2026-11-11",
+ "prereg": "prereg-d3af-speed.json",
+ "prereg_sha256": "74e60d0b19f964b5ca96b8c0040008a7ac8ce5805d0492e102f6b0f811628941",
+ "protocol": "tools/speed_gate.py at ca75dfa3, unchanged; source manifests by tools/source_manifest.py",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "deepseek",
+ "host": "spark",
+ "jobs": [
+  "d3af-dsv4-b1-2",
+  "d3af-dsv4-b3-6"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "runtime_sha256": "851b2098e48ec131543f35f0c546ca3d5eed0bfa0df249cd7132340446a9b2b7"
+  },
+  "new": {
+   "commit": "ca75dfa3",
+   "source_manifest": "9adbfbdb3e6cdea30780dc4fb093c69bf34d06f86c3561191b1e4dd711623406",
+   "runtime_sha256": "e8079445879486ab61a142e98b17ab9f644f3fe4c3460cdb6379fe72b794a443"
+  }
+ },
+ "stopping": "two-block screen means above +1% -> extended to blocks 3-6 per the prereg",
+ "verdict": {
+  "verdict": "FAIL",
+  "metrics": {
+   "C1.decode_tok_s": {
+    "blocks": 6,
+    "mean": 0.032663,
+    "sd": 0.006187,
+    "half_width": 0.006494,
+    "upper": 0.039157,
+    "lower": 0.026168,
+    "verdict": "FAIL",
+    "old_mean": 34.86797661526267,
+    "new_mean": 33.747545957731056,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C1.prefill_s": {
+    "blocks": 6,
+    "mean": 0.02157,
+    "sd": 0.00417,
+    "half_width": 0.004377,
+    "upper": 0.025947,
+    "lower": 0.017194,
+    "verdict": "FAIL",
+    "old_mean": 8.667417999999694,
+    "new_mean": 8.85639141666858,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C1.wall_tok_s": {
+    "blocks": 6,
+    "mean": 0.024867,
+    "sd": 0.00467,
+    "half_width": 0.004902,
+    "upper": 0.029769,
+    "lower": 0.019964,
+    "verdict": "FAIL",
+    "old_mean": 10.396302007007547,
+    "new_mean": 10.140955635617132,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C2.decode_tok_s": {
+    "blocks": 6,
+    "mean": 0.015801,
+    "sd": 0.004545,
+    "half_width": 0.004771,
+    "upper": 0.020571,
+    "lower": 0.01103,
+    "verdict": "FAIL",
+    "old_mean": 35.069605133723094,
+    "new_mean": 34.519739264990655,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C2.prefill_s": {
+    "blocks": 6,
+    "mean": 0.021592,
+    "sd": 0.004849,
+    "half_width": 0.005089,
+    "upper": 0.026681,
+    "lower": 0.016503,
+    "verdict": "FAIL",
+    "old_mean": 18.309951809247043,
+    "new_mean": 18.70950773941877,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C2.wall_tok_s": {
+    "blocks": 6,
+    "mean": 0.020478,
+    "sd": 0.004085,
+    "half_width": 0.004288,
+    "upper": 0.024766,
+    "lower": 0.016191,
+    "verdict": "FAIL",
+    "old_mean": 10.017553147998543,
+    "new_mean": 9.81445485592848,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C4.decode_tok_s": {
+    "blocks": 6,
+    "mean": 0.039116,
+    "sd": 0.00281,
+    "half_width": 0.002949,
+    "upper": 0.042065,
+    "lower": 0.036167,
+    "verdict": "FAIL",
+    "old_mean": 53.33122961629428,
+    "new_mean": 51.28532997986252,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C4.prefill_s": {
+    "blocks": 6,
+    "mean": 0.021802,
+    "sd": 0.001962,
+    "half_width": 0.002059,
+    "upper": 0.023861,
+    "lower": 0.019742,
+    "verdict": "FAIL",
+    "old_mean": 36.26860763149307,
+    "new_mean": 37.068054285669255,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "C4.wall_tok_s": {
+    "blocks": 6,
+    "mean": 0.026063,
+    "sd": 0.002047,
+    "half_width": 0.002148,
+    "upper": 0.028211,
+    "lower": 0.023914,
+    "verdict": "FAIL",
+    "old_mean": 11.184445285354137,
+    "new_mean": 10.896728515247132,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "slowdown"
+   },
+   "peak_gib": {
+    "blocks": 6,
+    "mean": -0.017507,
+    "sd": 0.044048,
+    "half_width": 0.046233,
+    "upper": 0.028726,
+    "lower": -0.06374,
+    "verdict": "INFORMATIONAL",
+    "old_mean": 114.9810078938802,
+    "new_mean": 114.9635009765625,
+    "runs": {
+     "old": 12,
+     "new": 12
+    },
+    "unit": "GiB"
+   }
+  },
+  "invalid": [],
+  "ignored_blocks": [],
+  "runtimes": {
+   "old": [
+    "851b2098e48ec131543f35f0c546ca3d5eed0bfa0df249cd7132340446a9b2b7"
+   ],
+   "new": [
+    "e8079445879486ab61a142e98b17ab9f644f3fe4c3460cdb6379fe72b794a443"
+   ]
+  },
+  "diagnostics": {
+   "old": [
+    "{}"
+   ],
+   "new": [
+    "{}"
+   ]
+  },
+  "problems": [],
+  "errors": []
+ }
+}

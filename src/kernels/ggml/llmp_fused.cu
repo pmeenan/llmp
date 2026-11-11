@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT AND Apache-2.0
 
 // Llmpalooza's fusions of Qwen3.8's hyper-connection and MoE-output elementwise
 // work, the BF16 conversion and the BF16 product (llmp_ops.h). Each

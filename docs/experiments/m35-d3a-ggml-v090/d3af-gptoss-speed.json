@@ -1,0 +1,164 @@
+{
+ "slice": "D3a-f (M3.5), 2026-11-11",
+ "prereg": "prereg-d3af-speed.json",
+ "prereg_sha256": "74e60d0b19f964b5ca96b8c0040008a7ac8ce5805d0492e102f6b0f811628941",
+ "protocol": "tools/speed_gate.py at ca75dfa3, unchanged; source manifests by tools/source_manifest.py",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "gptoss",
+ "host": "spark",
+ "jobs": [
+  "d3af-gptoss-b1-3"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "runtime_sha256": "851b2098e48ec131543f35f0c546ca3d5eed0bfa0df249cd7132340446a9b2b7"
+  },
+  "new": {
+   "commit": "ca75dfa3",
+   "source_manifest": "9adbfbdb3e6cdea30780dc4fb093c69bf34d06f86c3561191b1e4dd711623406",
+   "runtime_sha256": "e8079445879486ab61a142e98b17ab9f644f3fe4c3460cdb6379fe72b794a443"
+  }
+ },
+ "env": "LLMP_TEST_V1_STORE=~/.local/share/llmp/m35-f4/store (both arms)",
+ "stopping": "family FAIL after 3 blocks (C4 decode and C4 wall lower bounds above 1%); not extended",
+ "verdict": {
+  "verdict": "FAIL",
+  "metrics": {
+   "C1.decode_tok_s": {
+    "blocks": 3,
+    "mean": -0.011319,
+    "sd": 0.000671,
+    "half_width": 0.001666,
+    "upper": -0.009653,
+    "lower": -0.012985,
+    "verdict": "PASS",
+    "old_mean": 53.92844486239062,
+    "new_mean": 54.5423047294303,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "slowdown"
+   },
+   "C1.prefill_s": {
+    "blocks": 3,
+    "mean": 0.002532,
+    "sd": 0.004737,
+    "half_width": 0.011769,
+    "upper": 0.014301,
+    "lower": -0.009237,
+    "verdict": "CONTINUE",
+    "old_mean": 2.906294833330321,
+    "new_mean": 2.9136775000054818,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "slowdown"
+   },
+   "C1.wall_tok_s": {
+    "blocks": 3,
+    "mean": -0.003593,
+    "sd": 0.002478,
+    "half_width": 0.006156,
+    "upper": 0.002563,
+    "lower": -0.009748,
+    "verdict": "PASS",
+    "old_mean": 24.329885379055373,
+    "new_mean": 24.417493790786555,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "slowdown"
+   },
+   "C4.decode_tok_s": {
+    "blocks": 3,
+    "mean": 0.039488,
+    "sd": 0.003382,
+    "half_width": 0.008402,
+    "upper": 0.04789,
+    "lower": 0.031087,
+    "verdict": "FAIL",
+    "old_mean": 88.88192342061446,
+    "new_mean": 85.4403481730066,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "slowdown"
+   },
+   "C4.prefill_s": {
+    "blocks": 3,
+    "mean": 0.001649,
+    "sd": 0.001539,
+    "half_width": 0.003824,
+    "upper": 0.005472,
+    "lower": -0.002175,
+    "verdict": "PASS",
+    "old_mean": 10.982532488664825,
+    "new_mean": 11.000668632914312,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "slowdown"
+   },
+   "C4.wall_tok_s": {
+    "blocks": 3,
+    "mean": 0.014346,
+    "sd": 0.000684,
+    "half_width": 0.001699,
+    "upper": 0.016045,
+    "lower": 0.012646,
+    "verdict": "FAIL",
+    "old_mean": 30.674223609719018,
+    "new_mean": 30.23734188756039,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "slowdown"
+   },
+   "peak_gib": {
+    "blocks": 3,
+    "mean": 0.00701,
+    "sd": 0.017642,
+    "half_width": 0.04383,
+    "upper": 0.05084,
+    "lower": -0.03682,
+    "verdict": "INFORMATIONAL",
+    "old_mean": 114.30493672688802,
+    "new_mean": 114.31194686889648,
+    "runs": {
+     "old": 6,
+     "new": 6
+    },
+    "unit": "GiB"
+   }
+  },
+  "invalid": [],
+  "ignored_blocks": [],
+  "runtimes": {
+   "old": [
+    "851b2098e48ec131543f35f0c546ca3d5eed0bfa0df249cd7132340446a9b2b7"
+   ],
+   "new": [
+    "e8079445879486ab61a142e98b17ab9f644f3fe4c3460cdb6379fe72b794a443"
+   ]
+  },
+  "diagnostics": {
+   "old": [
+    "{}"
+   ],
+   "new": [
+    "{}"
+   ]
+  },
+  "problems": [],
+  "errors": []
+ }
+}

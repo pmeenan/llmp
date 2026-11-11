@@ -1,0 +1,241 @@
+{
+ "slice": "D3a-f (M3.5), 2026-11-11",
+ "status": "DIAGNOSTICS: localize B1 slowdowns; no gate verdicts",
+ "prereg_sha256": "74e60d0b19f964b5ca96b8c0040008a7ac8ce5805d0492e102f6b0f811628941",
+ "noi16_vs_main_gptoss": {
+  "job": "d3af-diag-gptoss-noi16",
+  "host": "spark",
+  "old": "main ca75dfa3 with src/runtime/numerical_evidence.cc lacking its three I16 evidence records (Q8_0 then takes GGML v0.9.0 paths); source manifest 350f0e2b59cd0545bc8c8d31472cadc996b26b4c0c688fb2c519f3bbf9516a38",
+  "new": "main ca75dfa3",
+  "metrics": {
+   "C1.decode_tok_s": {
+    "mean_pct": -2.856,
+    "lower_pct": -3.702,
+    "upper_pct": -2.009,
+    "old_noi16": 52.9357,
+    "new_main": 54.4691,
+    "blocks": 2
+   },
+   "C1.prefill_s": {
+    "mean_pct": 0.022,
+    "lower_pct": -2.919,
+    "upper_pct": 2.963,
+    "old_noi16": 2.9192,
+    "new_main": 2.9198,
+    "blocks": 2
+   },
+   "C1.wall_tok_s": {
+    "mean_pct": -1.281,
+    "lower_pct": -3.163,
+    "upper_pct": 0.602,
+    "old_noi16": 24.0676,
+    "new_main": 24.3779,
+    "blocks": 2
+   },
+   "C4.decode_tok_s": {
+    "mean_pct": -1.312,
+    "lower_pct": -8.446,
+    "upper_pct": 5.822,
+    "old_noi16": 84.3222,
+    "new_main": 85.4372,
+    "blocks": 2
+   },
+   "C4.prefill_s": {
+    "mean_pct": 0.036,
+    "lower_pct": -2.093,
+    "upper_pct": 2.166,
+    "old_noi16": 11.0032,
+    "new_main": 11.0072,
+    "blocks": 2
+   },
+   "C4.wall_tok_s": {
+    "mean_pct": -0.528,
+    "lower_pct": -4.346,
+    "upper_pct": 3.29,
+    "old_noi16": 30.066,
+    "new_main": 30.2253,
+    "blocks": 2
+   },
+   "peak_gib": {
+    "mean_pct": -1.957,
+    "lower_pct": -22.593,
+    "upper_pct": 18.679,
+    "old_noi16": 114.3732,
+    "new_main": 114.3536,
+    "blocks": 2
+   }
+  }
+ },
+ "nsys_gptoss": {
+  "job": "d3af-nsys-gptoss",
+  "host": "spark-b",
+  "tool": "tools/nsys_steps.py old.sqlite new.sqlite",
+  "capture": "nsys profile --trace=cuda --cuda-graph-trace=node, one speed_gate run each, v0.6.0 base vs main",
+  "traced_run_metrics": {
+   "old": {
+    "C1.decode_tok_s": 50.684,
+    "C4.decode_tok_s": 85.104
+   },
+   "new": {
+    "C1.decode_tok_s": 51.29,
+    "C4.decode_tok_s": 83.108
+   }
+  },
+  "c4_decode_steps": {
+   "span": "25-90 ms",
+   "steps": [
+    405,
+    405
+   ],
+   "span_ms": [
+    47.183,
+    48.214
+   ],
+   "idle_gap_ms": [
+    2.136,
+    1.808
+   ],
+   "kernel_rows_ms": {
+    "Q8_0 output projection g1440 (VecQKernel old, PairDot<4> new; VecQKernel g1440 also carries other products)": "old 27.654 total VecQ g1440 vs new 26.562 VecQ + 2.216 PairDot = +1.124",
+    "query g2048": "2.164 -> 2.266",
+    "key/value g256": "0.892 -> 1.051",
+    "head g100544": "2.504 -> 2.534",
+    "activation preparation": "quantize_q8_1 0.391 -> 0.123, I16 Prepare +0.234",
+    "kernel total (overlap counts twice)": "49.482 -> 50.699"
+   }
+  },
+  "c1_decode_steps": {
+   "span": "10-25 ms",
+   "steps": [
+    385,
+    386
+   ],
+   "span_ms": [
+    18.838,
+    18.614
+   ]
+  }
+ },
+ "nsys_deepseek": {
+  "job": "d3af-nsys-dsv4",
+  "host": "spark-b",
+  "capture": "as gpt-oss",
+  "traced_run_metrics": {
+   "old": {
+    "C1.decode_tok_s": 33.974,
+    "C4.decode_tok_s": 50.94,
+    "C4.prefill_s": 36.11
+   },
+   "new": {
+    "C1.decode_tok_s": 32.838,
+    "C4.decode_tok_s": 48.76,
+    "C4.prefill_s": 36.954
+   }
+  },
+  "decode_steps_5_45ms": {
+   "steps": [
+    52,
+    56
+   ],
+   "span_ms": [
+    7.394,
+    7.482
+   ]
+  },
+  "decode_verify_steps_45_150ms": {
+   "steps": [
+    642,
+    641
+   ],
+   "span_ms": [
+    67.046,
+    70.914
+   ],
+   "note": "Q8_0 products move from VecQKernel (old) to VectorKernel<Q8_0Blocks>, MulMatVecQRowsKernel and mul_mat_vec_q<Q8_0> (new): VectorKernel g512 +8.273, g4096 +7.497, MulMatVecQRows g1024 +6.328, VectorKernel g64 +1.703, mmvq<Q8_0> g512 +1.339, g128 +1.249, g1024 +1.015 against VecQKernel g1024 -7.448, g32768 -5.897, g4096 -5.814, g512 -2.664, g2048 -1.344, g16384 -1.303, g8192 -0.746 ms per step; kernel total 74.904 -> 77.030"
+  },
+  "prefill_chunks_150ms_up": {
+   "steps": [
+    29,
+    30
+   ],
+   "span_ms": [
+    4525.148,
+    4643.978
+   ],
+   "note": "flash_attn_ext_f16<512> g48 361.178 -> 441.010 ms per chunk (+22%); IQ2 GLU, MMQ, HC norm and other products 1-3% faster"
+  }
+ },
+ "s4_e4b": {
+  "sm86": {
+   "host": "workstation RTX 3080 Ti (sm_86), NVIDIA 595.99.02, under hostlock",
+   "binary": "main repository build/native at 3b58f28c (src identical to main)",
+   "x3_verify": {
+    "test": "Gemma4E4b/KvSharedVerifyEquivalenceGpu.* (bounds docs/experiments/m35-x3-pdl-verify/bounds.json 052d643999e6\u2026)",
+    "result": "2 of 2 PASS",
+    "e4b-k4": {
+     "across_window_and_ring": {
+      "mean_kl": 0.0013252,
+      "ref": 0.0013542
+     },
+     "below_window": {
+      "mean_kl": 0.0014843,
+      "ref": 0.0021132
+     }
+    },
+    "e4b-k8": {
+     "across_window_and_ring": {
+      "mean_kl": 0.0013983,
+      "ref": 0.0012759,
+      "bound": 0.0014035
+     },
+     "below_window": {
+      "mean_kl": 0.0014835,
+      "ref": 0.0014791,
+      "bound": 0.001627
+     }
+    }
+   },
+   "whole_model": {
+    "artifact": "f273449c7b029fc19f32e19cf17ceb335437f175c43d5faed98c87896cfa0aed (imported by the test from the archived Q8_0 GGUF)",
+    "bounds": "docs/experiments/m35-f16-gemma4-e4b/bounds-{short,depth}.json",
+    "result": "10 of 10 PASS",
+    "short": {
+     "vs-512": 0.12814,
+     "vs-b8": 0.13519,
+     "vs-b64": 0.15059,
+     "vs-b2048": 0.11796,
+     "vs-faoff": 0.13584
+    },
+    "depth": {
+     "vs-512": 0.10539,
+     "vs-b8": 0.10026,
+     "vs-b64": 0.09559,
+     "vs-b2048": 0.09673,
+     "vs-faoff": 0.09617
+    },
+    "metric": "mean |dNLL|"
+   }
+  },
+  "gb10": {
+   "job": "d3af-e4b-gb10",
+   "host": "spark",
+   "runtime": "main ca75dfa3 spark-native e8079445\u2026",
+   "artifact": "b1d9b2305b8e3d44a761b06de0e252ffaeea5bfeec7e4f0a7cbe12f323222209",
+   "result": "10 of 10 PASS (512-row prefill chunks: outside the 1-15-row I16 grant)",
+   "short": {
+    "vs-512": 0.12575,
+    "vs-b8": 0.12291,
+    "vs-b64": 0.17027,
+    "vs-b2048": 0.13068,
+    "vs-faoff": 0.12005
+   },
+   "depth": {
+    "vs-512": 0.1014,
+    "vs-b8": 0.09208,
+    "vs-b64": 0.09906,
+    "vs-b2048": 0.09061,
+    "vs-faoff": 0.09007
+   }
+  }
+ }
+}

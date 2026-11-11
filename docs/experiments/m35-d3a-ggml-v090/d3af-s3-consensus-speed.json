@@ -1,0 +1,338 @@
+{
+ "slice": "D3a-f (M3.5), 2026-11-11",
+ "prereg": "prereg-d3af-speed.json",
+ "prereg_sha256": "74e60d0b19f964b5ca96b8c0040008a7ac8ce5805d0492e102f6b0f811628941",
+ "protocol": "tools/speed_gate.py at ca75dfa3, unchanged; source manifests by tools/source_manifest.py",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "question": "S3: the speed effect of history consensus alone on the drafterless families beyond Gemma whose default enables history copies",
+ "host": "spark-b",
+ "arms": {
+  "old": {
+   "tree": "ca75dfa3 with src/execution/history_drafts.cc from e8fd6389",
+   "source_manifest": "e6d6aafade60c494bd2662d4ad06bd1274f6ce54dd6dd111138bfb3ea4e7790b",
+   "runtime_sha256": "922e33758e913e3d239674e8e55a96b9a3dfc431ea9872e6f27f90591702baaa"
+  },
+  "new": {
+   "commit": "ca75dfa3",
+   "source_manifest": "9adbfbdb3e6cdea30780dc4fb093c69bf34d06f86c3561191b1e4dd711623406",
+   "runtime_sha256": "240ba8cd332734af0b05b32fa3b10b0c7f32a304f1e1ef1a9b50c48cab27659b"
+  }
+ },
+ "llama32": {
+  "jobs": [
+   "d3af-s3-llama32-b1-3",
+   "d3af-s3-llama32-b4-6"
+  ],
+  "verdict": {
+   "verdict": "NOT PASSED",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.020761,
+     "sd": 0.00622,
+     "half_width": 0.006528,
+     "upper": -0.014233,
+     "lower": -0.02729,
+     "verdict": "PASS",
+     "old_mean": 140.3378080151109,
+     "new_mean": 143.28214209109154,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 6,
+     "mean": -0.001047,
+     "sd": 0.010484,
+     "half_width": 0.011004,
+     "upper": 0.009957,
+     "lower": -0.012051,
+     "verdict": "NOT PASSED",
+     "old_mean": 0.5499622916674222,
+     "new_mean": 0.5493852500003413,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.013186,
+     "sd": 0.006912,
+     "half_width": 0.007255,
+     "upper": -0.005932,
+     "lower": -0.020441,
+     "verdict": "PASS",
+     "old_mean": 87.92155404399006,
+     "new_mean": 89.08896417965052,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.006532,
+     "sd": 0.010644,
+     "half_width": 0.011172,
+     "upper": 0.004639,
+     "lower": -0.017704,
+     "verdict": "PASS",
+     "old_mean": 333.94142384764234,
+     "new_mean": 336.146796764212,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 6,
+     "mean": -0.007633,
+     "sd": 0.012685,
+     "half_width": 0.013314,
+     "upper": 0.005682,
+     "lower": -0.020947,
+     "verdict": "PASS",
+     "old_mean": 2.0925689813302597,
+     "new_mean": 2.0767139407483532,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.010015,
+     "sd": 0.009116,
+     "half_width": 0.009568,
+     "upper": -0.000446,
+     "lower": -0.019583,
+     "verdict": "PASS",
+     "old_mean": 138.87491436449866,
+     "new_mean": 140.27547610505235,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 6,
+     "mean": -0.033002,
+     "sd": 0.023388,
+     "half_width": 0.024549,
+     "upper": -0.008453,
+     "lower": -0.05755,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 6.334444046020508,
+     "new_mean": 6.301442464192708,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "922e33758e913e3d239674e8e55a96b9a3dfc431ea9872e6f27f90591702baaa"
+    ],
+    "new": [
+     "240ba8cd332734af0b05b32fa3b10b0c7f32a304f1e1ef1a9b50c48cab27659b"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "qwen25": {
+  "jobs": [
+   "d3af-s3-qwen25-b1-3"
+  ],
+  "note": "INVALID for the gate: every run of both arms (and the prime) reports 21 cached prompt tokens, the Qwen2.5 template system prompt reused as a prefix; speed_gate.py declares no template_prefix_tokens for qwen25. Both arms paid the same work; numbers are descriptive.",
+  "verdict": {
+   "verdict": "INVALID",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 3,
+     "mean": -0.004282,
+     "sd": 0.011125,
+     "half_width": 0.027638,
+     "upper": 0.023355,
+     "lower": -0.03192,
+     "verdict": "CONTINUE",
+     "old_mean": 368.995112708885,
+     "new_mean": 370.5824296668489,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 3,
+     "mean": -0.003071,
+     "sd": 0.0096,
+     "half_width": 0.023849,
+     "upper": 0.020779,
+     "lower": -0.02692,
+     "verdict": "CONTINUE",
+     "old_mean": 0.4292965000010251,
+     "new_mean": 0.4279860833339626,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 3,
+     "mean": -0.008949,
+     "sd": 0.013434,
+     "half_width": 0.033374,
+     "upper": 0.024426,
+     "lower": -0.042323,
+     "verdict": "CONTINUE",
+     "old_mean": 156.67772363354962,
+     "new_mean": 158.08002459128815,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 3,
+     "mean": -0.031705,
+     "sd": 0.014381,
+     "half_width": 0.035728,
+     "upper": 0.004023,
+     "lower": -0.067433,
+     "verdict": "PASS",
+     "old_mean": 517.2900604103419,
+     "new_mean": 533.9456473390749,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 3,
+     "mean": -0.003607,
+     "sd": 0.006683,
+     "half_width": 0.016602,
+     "upper": 0.012996,
+     "lower": -0.020209,
+     "verdict": "CONTINUE",
+     "old_mean": 1.6398643506715114,
+     "new_mean": 1.633918300254057,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 3,
+     "mean": -0.006041,
+     "sd": 0.003043,
+     "half_width": 0.00756,
+     "upper": 0.001518,
+     "lower": -0.013601,
+     "verdict": "PASS",
+     "old_mean": 180.71994492080907,
+     "new_mean": 181.81272755145582,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 3,
+     "mean": -0.021065,
+     "sd": 0.047415,
+     "half_width": 0.117796,
+     "upper": 0.096731,
+     "lower": -0.138861,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 5.14936637878418,
+     "new_mean": 5.128301620483398,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [
+    "block 1 position 0: C1: 21 cached prompt tokens",
+    "block 1 position 0: C4: 21 cached prompt tokens",
+    "block 1 position 1: C1: 21 cached prompt tokens",
+    "block 1 position 1: C4: 21 cached prompt tokens",
+    "block 1 position 2: C1: 21 cached prompt tokens",
+    "block 1 position 2: C4: 21 cached prompt tokens",
+    "block 1 position 3: C1: 21 cached prompt tokens",
+    "block 1 position 3: C4: 21 cached prompt tokens",
+    "block 2 position 0: C1: 21 cached prompt tokens",
+    "block 2 position 0: C4: 21 cached prompt tokens",
+    "block 2 position 1: C1: 21 cached prompt tokens",
+    "block 2 position 1: C4: 21 cached prompt tokens",
+    "block 2 position 2: C1: 21 cached prompt tokens",
+    "block 2 position 2: C4: 21 cached prompt tokens",
+    "block 2 position 3: C1: 21 cached prompt tokens",
+    "block 2 position 3: C4: 21 cached prompt tokens",
+    "block 3 position 0: C1: 21 cached prompt tokens",
+    "block 3 position 0: C4: 21 cached prompt tokens",
+    "block 3 position 1: C1: 21 cached prompt tokens",
+    "block 3 position 1: C4: 21 cached prompt tokens",
+    "block 3 position 2: C1: 21 cached prompt tokens",
+    "block 3 position 2: C4: 21 cached prompt tokens",
+    "block 3 position 3: C1: 21 cached prompt tokens",
+    "block 3 position 3: C4: 21 cached prompt tokens",
+    "session qwen25-b01p0-2a8cc84a: priming run: C1: 21 cached prompt tokens",
+    "session qwen25-b01p0-2a8cc84a: priming run: C4: 21 cached prompt tokens"
+   ],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "922e33758e913e3d239674e8e55a96b9a3dfc431ea9872e6f27f90591702baaa"
+    ],
+    "new": [
+     "240ba8cd332734af0b05b32fa3b10b0c7f32a304f1e1ef1a9b50c48cab27659b"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [
+    "C1: 21 cached prompt tokens",
+    "C4: 21 cached prompt tokens"
+   ],
+   "errors": []
+  }
+ }
+}
