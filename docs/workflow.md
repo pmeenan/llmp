@@ -161,7 +161,12 @@ downgrade a heavy-path change to the light loop on their own.
   `hostlock` is installed: `hostlock shared --label "llmp: <what>" --
   <command>`. A command that waits for a measurement is expected; never run
   it without the hold to avoid the wait, and say in the note that it ran
-  there.
+  there. *Owner, 2026-11-12:* when both Sparks are busy with timing work, a
+  builder may also run compile-only checks (configure and build the touched
+  targets, header and format tiers) on the workstation under the same hold
+  rather than wait for a Spark slot; tests, gates and anything that must
+  run on a GB10 still go to a Spark, and the slice's landing check still
+  builds natively on a Spark.
 - **Judgment calls are the agent's.** Thresholds, bounds, calibrations and
   comparison criteria are derived from measured baselines and fixed in the
   docs before the run they govern, never adjusted after a failure (D-079,

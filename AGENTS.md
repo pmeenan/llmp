@@ -329,7 +329,8 @@ the commit gate.
    for builds and functional tests; never a build beside timing work), or, if
    it needs the workstation, under `hostlock shared --label "llmp: <what>" --
    <cmd>` (the owner's lock tool, where installed), waiting for its turn
-   rather than working around it. No `nohup`,
+   rather than working around it; when both Sparks are timing-bound,
+   compile-only checks may run there too (owner, 2026-11-12). No `nohup`,
    no log-marker or `pgrep` polling loops, an explicit timeout on every
    job (600 s by default; longer whenever splitting would repeat work
    such as a model load or a long prefill, or the work is indivisible:
