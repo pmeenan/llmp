@@ -41,7 +41,9 @@ def config(args, out: pathlib.Path, slots: int, context: int, chunk: int) -> pat
             f'data_dir = "{out / "data"}"\ninstalled = "{args.store}"\n'
             f'[client]\nbind = ["loopback"]\nport = {PORT}\n'
             f'[models.ornith]\nartifact = "{args.artifact}"\ncontext = {context}\n'
-            f'prefill_chunk = {chunk}\nmax_slots = {slots}\nkv_cache_encoding = "f16"\n'
+            # chunk 0: the model's own policy chunk, not a setting
+            + (f"prefill_chunk = {chunk}\n" if chunk else "")
+            + f'max_slots = {slots}\nkv_cache_encoding = "f16"\n'
             # Extra tables (a diagnostic run's `[memory] mode`), recorded in launch.json.
             + os.environ.get("F2_EXTRA_TOML", "").replace("\\n", "\n"))
     path = out / "llmp.toml"
@@ -132,7 +134,7 @@ def main() -> int:
         else:
             p.add_argument("--slots", type=int, default=1)
             p.add_argument("--context", type=int, default=40960)
-            p.add_argument("--chunk", type=int, default=4096)
+            p.add_argument("--chunk", type=int, default=0, help="prefill rows per chunk; 0 = the model's own policy chunk")
             p.add_argument("command", nargs="+")
     args = parser.parse_args()
     args.runtime = args.runtime.resolve()

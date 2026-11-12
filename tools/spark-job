@@ -21,6 +21,19 @@ seconds), `spark-job kill`, or an error of its own. A supervisor that dies
 without writing one (SIGKILL, a reboot) leaves the job `lost`, which `status`
 and `wait` detect from its pid. `wait` never looks for a marker in the log.
 
+Docker containers a job starts are outside its process group, so the
+supervisor labels and retires them (T7). It exports LLMP_JOB_NAME and
+LLMP_JOB_LABEL (`llmp.spark-job=NAME`, for an explicit `docker run --label
+"$LLMP_JOB_LABEL"`) and puts a shim directory first on the job's PATH whose
+`docker` and `sudo` add that label to every `docker run` / `docker create`
+(`sudo -n docker run ...` included, so existing scripts need no change; a
+script that calls /usr/bin/docker by path must pass the label itself).
+When the job ends by timeout, step timeout, `kill` or a supervisor error, the
+supervisor force-removes every container carrying its label (`docker rm -f`,
+through `sudo -n docker`, or $LLMP_JOB_DOCKER, a command line, when set;
+nothing happens where docker is not installed). A job that ends by itself,
+done or failed, is left alone.
+
 With --steps, FILE holds one shell command per line (blank lines and `#`
 comments skipped), run in order by bash; each step's status is recorded and
 a failed step does not stop the rest unless --stop-on-fail. Job state lives
@@ -465,6 +478,85 @@ def stop_group(proc: subprocess.Popen | None, pgid: int, grace: float) -> None:
         proc.wait()
 
 
+# ---------------------------------------------------------------- docker containers (T7)
+
+LABEL_KEY = "llmp.spark-job"
+DOCKER_TIMEOUT = 60  # one docker call while retiring a job's containers, seconds
+
+# The shim behind `docker` and `sudo` on a job's PATH: it adds the job's label to
+# `docker run` and `docker create`, then runs the real program (the shim directory
+# dropped from PATH, since sudo and docker are found there again).
+SHIM = r'''#!/usr/bin/env python3
+import os, sys
+me = os.path.basename(sys.argv[0])
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                                      if d and os.path.abspath(d) != here)
+argv = sys.argv[1:]
+label = os.environ.get("LLMP_JOB_LABEL")
+at = 0
+if me == "sudo":  # `sudo -n docker ...`: options, then the program
+    while at < len(argv) and argv[at].startswith("-"):
+        at += 1
+    if at >= len(argv) or os.path.basename(argv[at]) != "docker":
+        label = None
+    at += 1
+if label:
+    while at < len(argv) and argv[at].startswith("-"):  # docker's global options
+        at += 2 if argv[at] in ("-H", "--host", "-c", "--context", "-l", "--log-level", "--config") else 1
+    if at < len(argv) and argv[at] in ("run", "create"):
+        argv[at + 1:at + 1] = ["--label", label]
+os.execvp(me, [me] + argv)
+'''
+
+
+def job_label(name: str) -> str:
+    return f"{LABEL_KEY}={name}"
+
+
+def docker_command() -> list[str] | None:
+    """The command that reaches docker (shell-split $LLMP_JOB_DOCKER, else sudo -n docker), or None."""
+    override = os.environ.get("LLMP_JOB_DOCKER")
+    if override:
+        return shlex.split(override)
+    if shutil.which("docker") is None:
+        return None
+    return ["sudo", "-n", "docker"]
+
+
+def retire_containers(name: str, note=None) -> list[str]:
+    """Force-removes the containers labelled for job `name`; the ids it removed."""
+    docker = docker_command()
+    if not docker:
+        return []
+    try:
+        listed = subprocess.run(docker + ["ps", "-aq", "--filter", f"label={job_label(name)}"],
+                                capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+        ids = listed.stdout.split() if listed.returncode == 0 else []
+        if ids:
+            subprocess.run(docker + ["rm", "-f", *ids], capture_output=True, text=True,
+                           timeout=DOCKER_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as e:
+        if note:
+            note(f"could not retire the job's docker containers: {e}")
+        return []
+    if ids and note:
+        note(f"removed docker container(s) labelled {job_label(name)}: {' '.join(ids)}")
+    return ids
+
+
+def install_shim(job_dir: pathlib.Path) -> pathlib.Path:
+    shim = job_dir / "shim"
+    shim.mkdir(exist_ok=True)
+    body = shim / "docker"
+    body.write_text(SHIM)
+    body.chmod(0o755)
+    link = shim / "sudo"
+    if not link.exists():
+        link.symlink_to("docker")
+    return shim
+
+
 # ---------------------------------------------------------------- job state
 
 def job_state(job_dir: pathlib.Path) -> dict:
@@ -735,10 +827,16 @@ class Supervisor:
     def run_one(self, argv: list[str], step_timeout: float | None) -> dict:
         """Runs argv in a new process group; returns its outcome as state, rc, signal and reason."""
         started = time.monotonic()
+        name = self.job["name"]
+        env = dict(os.environ, LLMP_JOB_NAME=name, LLMP_JOB_LABEL=job_label(name))
+        try:
+            env["PATH"] = f"{install_shim(self.dir)}{os.pathsep}{env.get('PATH', '')}"
+        except OSError as e:  # no shim: containers stay unlabelled, the rest of the job runs
+            self.note(f"cannot install the docker shim: {e}")
         try:
             proc = subprocess.Popen(argv, cwd=self.job["cwd"], stdin=subprocess.DEVNULL, stdout=self.log,
                                     stderr=self.log, start_new_session=True, pass_fds=self.lock_fds,
-                                    umask=self.job.get("umask", 0o022))
+                                    umask=self.job.get("umask", 0o022), env=env)
         except OSError as e:
             self.note(f"cannot start {shlex.join(argv)}: {e}")
             return {"state": "failed", "rc": 127, "reason": f"cannot start: {e}"}
@@ -751,6 +849,7 @@ class Supervisor:
             if outcome:
                 self.note(f"stopping process group {proc.pid}: {outcome['reason']}")
                 stop_group(proc, proc.pid, self.job["grace"])
+                retire_containers(name, self.note)
                 break
             time.sleep(POLL)
         if group_alive(proc.pid):  # the leader exited but left processes behind in its group
@@ -810,6 +909,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         child = read_json(job_dir / "child.json") or {}
         if group_alive(child.get("pgid")):
             stop_group(None, child["pgid"], 10)
+        retire_containers(job_dir.name)
         final = {"state": "failed", "rc": None, "reason": f"supervisor error: {e!r}"}
     final.update(end=now(), supervisor_pid=os.getpid())
     write_json(job_dir / "final.json", final)
@@ -942,6 +1042,8 @@ def cmd_kill(args: argparse.Namespace) -> int:
         pgid = (read_json(job_dir / "child.json") or {})["pgid"]
         stop_group(None, pgid, info.get("grace", 10))
         info = job_state(job_dir)
+    if info["state"] == "lost":  # a supervisor that died cannot retire its job's containers
+        retire_containers(args.name)
     print(f"{args.name}: {describe(info)}")
     return 0 if info["state"] in FINAL_STATES + ("lost",) and not info.get("orphans") else 1
 

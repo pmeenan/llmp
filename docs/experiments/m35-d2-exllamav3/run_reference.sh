@@ -14,7 +14,7 @@ for R in 4.0bpw@7009334dc77ad71f6a98d942d6df3ec64017f565 4.5bpw@030d3a4173c5a3e2
   M=/mnt/llm/checkpoints/hf/blockblockblock/Qwen2.5-0.5B-Instruct-exl3-$R
   T=${R%%@*}
   RUN=(sudo -n docker run --rm --read-only --tmpfs /tmp:rw,exec,size=8g --network none --gpus all
-       --shm-size 4g -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp -v "$W":/w:ro -v "$OUT":/out
+       --user "$(id -u):$(id -g)" --shm-size 4g -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp -v "$W":/w:ro -v "$OUT":/out
        -v "$M":/ckpt:ro -v "$CORPUS":/corpus.md:ro)
   if [ "$MODE" = screen ]; then
     rm -rf "$OUT/$T"

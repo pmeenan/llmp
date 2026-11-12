@@ -176,6 +176,9 @@ HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
     89,  # CUDA compute capability 8.9 (Ada), upstream fattn.cu's vector-decode guard
     0x5410, 0x7632, 0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
 })
+# CUDA compute capabilities times ten (sm_70 ... sm_121): the one family of
+# values a `case` label above 512 may carry (capabilities.cc switches on them).
+COMPUTE_CAPABILITIES = frozenset({700, 750, 800, 860, 870, 890, 900, 1000, 1030, 1200, 1210})
 # Compiled kernel shapes above 512 that a capability or launcher may compare
 # with == or !=: GGML's absorbed-MLA head of 576 (the 512-wide latent and the
 # 64-wide rotary part; DeepSeek-V2/V3 and GLM share it), nothing else.
@@ -185,6 +188,51 @@ COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # here is allowed in that file only, and an entry the file no longer needs is
 # itself a problem (check()), so the table stays exact.
 FILE_CONSTANTS: dict[str, dict[int, str]] = {
+    # Bit patterns: IEEE-754 / bfloat16 / FP8 / E8M0 masks, signs, NaNs and
+    # infinities, the order-preserving sign flip, and codebook constants that
+    # a format or an upstream decoder defines. They are not dimensions; the
+    # suffix (U, u, ULL) no longer hides them from the check.
+    "src/kernels/decode/decode_iq1.cu": {
+        0x00f0: "IQ1 scale nibble mask (bits 4-7 of the gathered scale word)",
+        0x0f00: "IQ1 scale nibble mask (bits 8-11 of the gathered scale word)",
+        0xf000: "IQ1 scale nibble mask (bits 12-15 of the gathered scale word)",
+    },
+    "src/kernels/decode/decoders.cuh": {0xFFFF0000: "bfloat16 pair: the high half's bits are an F32 already"},
+    "src/kernels/device/float_formats.cuh": {
+        0x7FC00000: "F32 quiet NaN bit pattern",
+        0xC8643210: "E2M1 magnitudes times two (0 1 2 3 4 6 8 12), one nibble each",
+        120: "F32 exponent bias 127 less the E4M3 bias 7",
+        0x00400000: "F32 bit pattern of 2^-127 (the E8M0 code 0)",
+    },
+    "src/kernels/ggml/attention_f32.cu": {
+        0x8000: "F16 negative-zero pattern, the mask row's skip marker",
+        0x100000000: "fake device address for a plan-only descriptor (never dereferenced)",
+        0x200000000: "fake device address for a plan-only descriptor (never dereferenced)",
+        0x1000000000: "fake device address for a plan-only workspace (never dereferenced)",
+    },
+    "src/kernels/ggml/llmp_fused.cu": {
+        0x7fc00000: "F32 quiet NaN bit pattern",
+        0xffff0000: "bfloat16 pair: the high half's bits are an F32 already",
+    },
+    "src/kernels/ggml/llmp_moe.cu": {0x7fc00000: "F32 quiet NaN bit pattern"},
+    "src/kernels/ggml/mxfp8_quant.cuh": {
+        0x7fffff: "F32 mantissa mask",
+        253: "largest E8M0 scale code the quantizer emits (keeps the inverse scale finite)",
+        254: "E8M0 code 254, so 254 - e is the inverse scale's biased exponent",
+    },
+    "src/kernels/ggml/qsa_sparse.cu": {0x80000000: "F32 sign bit, for the order-preserving key flip"},
+    "src/kernels/reference/decode_exl3.cc": {
+        0x8FFF8FFF: "EXL3 decode_3inst<0..2> lop3 mask (upstream codebook definition)",
+        0x3B603B60: "EXL3 decode_3inst<0..2> lop3 xor constant (upstream codebook definition)",
+        89226354: "EXL3 decode_3inst<0> LCG multiplier (upstream codebook definition)",
+        64248484: "EXL3 decode_3inst<0> LCG increment (upstream codebook definition)",
+        0xCBAC1FED: "EXL3 decode_3inst<1> (mcg) multiplier (upstream codebook definition)",
+        0x83DCD12D: "EXL3 decode_3inst<2> (mul1) multiplier (upstream codebook definition)",
+        0x6400: "__dp4a addend whose low 16 bits are an F16 in [1024, 2047] (upstream mul1)",
+        0x1EEE: "F16 multiplier of the mul1 __hfma, 1774 * 2^-18 (upstream definition)",
+        0xC931: "F16 addend of the mul1 __hfma, -10.3828125 (upstream definition)",
+        0x7E00: "F16 quiet NaN, for a codebook that does not exist",
+    },
     "src/kernels/decode/i16_products.cu": {
         32512: "signed16 two-plane quantizer clamp 127 * 256 bounds exact DP4A integer sums",
     },
@@ -196,6 +244,12 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         1048560: "65535 grid blocks times 16 columns per block",
     },
     "src/kernels/ggml/conv2d_tiled.cu": {
+        0x7f800000: "F32 infinity bit pattern: the bound of the NaN test on the magnitude bits",
+        0x7fff: "round-to-nearest-even bias for F32 to bfloat16",
+        0x100000000: "fake device address for a plan-only descriptor (never dereferenced)",
+        0x200000000: "fake device address for a plan-only descriptor (never dereferenced)",
+        0x300000000: "fake device address for a plan-only descriptor (never dereferenced)",
+        0x400000000: "fake device address for a plan-only workspace (never dereferenced)",
         6912: "patch tile shared bytes (216 pixels x 16 channels x 2)",
         1296: "tile output columns times 9 taps",
         41472: "weight tile shared bytes",
@@ -208,13 +262,25 @@ FILE_CONSTANTS: dict[str, dict[int, str]] = {
         1048560: "65535 grid blocks times 16 columns per block",
         4194240: "65535 grid blocks times 64 rows per tile",
     },
-    "src/kernels/ggml/llmp_ops.cu": {640: "32 lanes times the wide lane stride"},
-    "src/kernels/ggml/mqa_sparse.cu": {8704: "key tile times its padded stride"},
+    "src/kernels/ggml/llmp_ops.cu": {
+        640: "32 lanes times the wide lane stride",
+        0x7fc00000: "F32 quiet NaN bit pattern",
+        0xFF800000: "F32 negative-infinity bit pattern",
+        0xffff0000: "bfloat16 pair: the high half's bits are an F32 already",
+    },
+    "src/kernels/ggml/mqa_sparse.cu": {
+        8704: "key tile times its padded stride",
+        0x80000000: "F32 sign bit, for the order-preserving key flip",
+        0xff800000: "F32 negative-infinity bit pattern",
+    },
     "src/kernels/ggml/outa.cu": {40960: "output-A shared-memory staging bytes"},
     "src/kernels/ggml/topk_moe.h": {16776960: "65535 grid blocks times a width tile of 256"},
     "src/kernels/ggml/validate.cc": {1048545: "65535 grid blocks times 16, less 15 (batch grid limit)"},
 }
-NUMBER_LITERAL_PATTERN = re.compile(r"\b(?<![.\w])(0[xX][0-9a-fA-F']+|0[bB][01']+|\d[\d'.eEpP+-]*)\b")
+# The integer suffixes (u, l, ul, ull, z, uz) belong to the token: a suffixed
+# literal such as 16384u must not slip past the check.
+NUMBER_LITERAL_PATTERN = re.compile(
+    r"\b(?<![.\w])(0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d'.eEpP+-]*[uUlLzZ]*)\b")
 CONSTEXPR_INT_DEF_PATTERN = re.compile(
     r"\bconstexpr\s+(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|"
     r"unsigned(?:\s+int|\s+long(?:\s+long)?)?|int|long(?:\s+long)?)\s+"
@@ -500,12 +566,17 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     continue
                 if not allowed_value(val):
                     add(DIMENSION, m.start(1), f"uses integer literal {tok}, which is not an allowed constant")
-                if val > 512 and val not in COMPILED_HEADS_ABOVE_512:
+                if val > 512 and val not in COMPILED_HEADS_ABOVE_512 and val in FILE_CONSTANTS.get(name, {}):
+                    found.append((USED_CONSTANT, str(val)))  # a named bit pattern, compared by design
+                elif val > 512 and val not in COMPILED_HEADS_ABOVE_512:
                     before = code[:m.start(1)].rstrip()
                     after = code[m.end(1):].lstrip()
                     if before.endswith("==") or before.endswith("!="):
                         op = before[-2:]
                         add(DIMENSION, m.start(1), f"compares {op} against integer literal {tok} > 512")
+                    elif re.search(r"\bcase$", before) and after.startswith(":"):
+                        if val not in COMPUTE_CAPABILITIES:
+                            add(DIMENSION, m.start(1), f"selects on `case {tok}:`, an integer literal > 512")
                     elif after.startswith("==") or after.startswith("!="):
                         op = after[:2]
                         add(DIMENSION, m.start(1), f"compares {op} against integer literal {tok} > 512")

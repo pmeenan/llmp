@@ -144,7 +144,7 @@ def main() -> int:
         else:
             p.add_argument("--slots", type=int, default=1)
             p.add_argument("--context", type=int, default=40960)
-            p.add_argument("--chunk", type=int, default=4096)
+            p.add_argument("--chunk", type=int, default=0, help="prefill rows per chunk; 0 = the model's own policy chunk")
             p.add_argument("command", nargs="+")
     args = parser.parse_args()
     args.runtime = args.runtime.resolve()

@@ -460,31 +460,42 @@ D1, D2 and T9 landed; details in the audit above):
 
 *Tooling and tests (T-series):*
 
-- [ ] **Lint** (`tools/llmp_boundaries.py`): suffixed literals (`16384u`) bypass
-      `NUMBER_LITERAL_PATTERN` (closing it flags 51 bit-pattern literals needing
-      per-file entries); also `case 4096:`, `x>=N && x<=N`, `(x^N)==0`, constexpr
-      width functions, `std::array` sizes. The DSv4 `hc_norm`/`ops_ext` bodies
+- [x] **Lint** (`tools/llmp_boundaries.py`): suffixed literals (`16384u`) no
+      longer bypass `NUMBER_LITERAL_PATTERN`; the 51 bit-pattern findings have
+      per-file `FILE_CONSTANTS` entries with reasons (tools1), which also
+      allow comparing a named bit pattern, and `case N:` above 512 is a
+      finding (compute capabilities excepted). Still open: `x>=N && x<=N`,
+      `(x^N)==0`, constexpr width functions, `std::array` sizes. The DSv4 `hc_norm`/`ops_ext` bodies
       still hard-code 16384/4096 `[M9]` (capability generalization). Consider
       requiring `golden.h` for `tests/unit/data/*golden*`.
 - [ ] **`mise run check` tiers**: format, headers, cross (workstation qemu lacks
       `/lib/ld-linux-aarch64.so.1`) and tidy (~11.4K hits) failed on main at
       P2a; re-verify and fix before closeout.
-- [ ] **T7** `tools/spark-job`: a job's timeout does not stop docker containers
+- [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers
       it started (an orphan from `j2fix-golden-short`); label containers with the
-      job name and kill them on timeout or kill.
-- [ ] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0
+      job name and kill them on timeout or kill. Done (tools1): a PATH shim
+      labels `docker run/create` (also via `sudo -n`) with
+      `llmp.spark-job=NAME`; timeout, step timeout, kill and supervisor error
+      remove them (workflow.md). Deploy by the install step.
+- [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0
       (the model's policy chunk) for every family; check each recipe relying on
-      4096.
+      4096. Done (tools1): F1 and Ornith `job.sh`/`native.py` default to 0
+      (`prefill_chunk` omitted). Recipes that pass `--chunk` explicitly are
+      unchanged; gpt-oss and GLM `gate.sh` runs (no `F1_CHUNK`) now get the
+      policy chunk, so earlier 4096 numbers need `F1_CHUNK=4096` to repeat.
 - [ ] **T10** discrete-GPU coverage: label GGML op tests
       (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`;
       `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact
       is missing on the workstation.
-- [ ] **Reference containers write root-owned outputs**: cleanup needs sudo.
+- [x] **Reference containers write root-owned outputs**: cleanup needs sudo.
       `tools/reference/*.sh` pass `--user`, but
       `docs/experiments/m35-d2-exllamav3/run_reference.sh`,
       `docs/experiments/m35-u3-quality/reference.py`, the vLLM and other
       reference runs do not; make every reference container write as the
-      invoking user (and `chown` what an old run left).
+      invoking user (and `chown` what an old run left). Done (tools1): a
+      grep of every `docker run` in `tools/` and `docs/experiments/` found
+      only those two without `--user`; both now pass it (u3 also `HOME=/tmp`).
+      Already-root-owned leftovers still need a one-off `sudo chown`.
 
 *Queue (the old blueprint's slices, tracked by the plan items named):* LLM
 families F6 Kimi-Linear, F7 Llama 4 Scout (+NVFP4), F8 Mistral Small 4, F9/F9b

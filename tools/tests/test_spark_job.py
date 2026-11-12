@@ -128,6 +128,78 @@ class SparkJobTest(unittest.TestCase):
         time.sleep(0.5)  # init reaps the killed orphans
         self.assertFalse([p for p in children if pid_alive(p)])
 
+    def fake_docker(self):
+        """A `docker` on PATH (and as $LLMP_JOB_DOCKER) that logs its calls and lists labelled containers."""
+        calls = self.tmp / "docker-calls"
+        containers = self.tmp / "containers"  # "label id" lines
+        script = self.tmp / "bin" / "docker"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> {calls}\n"
+            'if [ "$1" = ps ]; then\n'
+            f"  while read -r l id; do [ \"label=$l\" = \"$4\" ] && echo $id; done < {containers} 2>/dev/null\n"
+            "fi\nexit 0\n")
+        script.chmod(0o755)
+        containers.write_text("")
+        self.env["LLMP_JOB_DOCKER"] = str(script)
+        return calls, containers
+
+    def test_a_timeout_removes_the_jobs_labelled_containers(self):
+        calls, containers = self.fake_docker()
+        containers.write_text("llmp.spark-job=dk c1\nllmp.spark-job=dk c2\nllmp.spark-job=other c3\n")
+        self.start("dk", "--timeout", "1", "--grace", "1", "--", "sleep", "60")
+        self.assertEqual(self.wait("dk")[0].returncode, 1)
+        self.assertEqual(self.state("dk")["state"], "timed-out")
+        self.assertIn("ps -aq --filter label=llmp.spark-job=dk", calls.read_text())
+        self.assertIn("rm -f c1 c2\n", calls.read_text())
+        self.assertNotIn("c3", calls.read_text())
+        self.assertIn("removed docker container(s)", pathlib.Path(self.state("dk")["log"]).read_text())
+
+    def test_kill_removes_the_jobs_labelled_containers(self):
+        calls, containers = self.fake_docker()
+        containers.write_text("llmp.spark-job=kd c9\n")
+        self.start("kd", "--", "sleep", "60")
+        self.run_tool("kill", "kd")
+        self.assertEqual(self.state("kd")["state"], "killed")
+        self.assertIn("rm -f c9\n", calls.read_text())
+
+    def test_a_step_timeout_removes_containers_and_a_normal_end_leaves_them(self):
+        calls, containers = self.fake_docker()
+        containers.write_text("llmp.spark-job=st c5\n")
+        steps = self.tmp / "steps"
+        steps.write_text("sleep 60\n")
+        self.start("st", "--steps", str(steps), "--step-timeout", "1", "--grace", "1")
+        self.wait("st")
+        self.assertIn("rm -f c5\n", calls.read_text())
+        calls.write_text("")
+        containers.write_text("llmp.spark-job=ok2 c6\n")
+        self.start("ok2", "--", "true")
+        self.assertEqual(self.wait("ok2")[0].returncode, 0)
+        self.assertEqual(calls.read_text(), "")  # a job that ends by itself is left alone
+
+    def test_the_path_shim_labels_docker_run_and_create_even_through_sudo(self):
+        calls, _ = self.fake_docker()
+        sudo = self.tmp / "bin" / "sudo"  # runs what follows its options, as the real one would
+        sudo.write_text('#!/bin/sh\nwhile case "$1" in -*) true;; *) false;; esac; do shift; done\nexec "$@"\n')
+        sudo.chmod(0o755)
+        script = ('docker run --rm img; sudo -n docker run -d --name x img; docker create img; '
+                  'docker ps; docker -H h run img; echo "$LLMP_JOB_NAME $LLMP_JOB_LABEL"')
+        self.start("lb", "--", "bash", "-c", script)
+        self.assertEqual(self.wait("lb")[0].returncode, 0)
+        label = "--label llmp.spark-job=lb"
+        self.assertEqual(calls.read_text().splitlines(), [
+            f"run {label} --rm img", f"run {label} -d --name x img", f"create {label} img",
+            "ps", f"-H h run {label} img"])
+        self.assertIn("lb llmp.spark-job=lb", pathlib.Path(self.state("lb")["log"]).read_text())
+
+    def test_sudo_for_other_programs_is_untouched(self):
+        fake = self.tmp / "bin" / "sudo"
+        fake.write_text(f"#!/bin/sh\necho \"sudo $*\" >> {self.tmp / 'sudo-calls'}\n")
+        fake.chmod(0o755)
+        self.start("sd", "--", "bash", "-c", "sudo -n ls /root")
+        self.assertEqual(self.wait("sd")[0].returncode, 0)
+        self.assertEqual((self.tmp / "sudo-calls").read_text(), "sudo -n ls /root\n")
+
     def test_supervisor_killed_is_lost(self):
         self.start("orphan", "--", "sleep", "60")
         info = self.state("orphan")

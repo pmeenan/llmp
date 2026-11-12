@@ -26,7 +26,7 @@ if [[ "$engine" == native ]]; then
   mkdir -p "$(dirname "$out")"
   python3 "$here/native.py" serve --runtime "$repo/build/spark-native/src/runtime/llmp-runtime" \
     --store "$data/store" --artifact "$artifact" --out "$out" --slots "$slots" \
-    --context "$context" --chunk "${F2_CHUNK:-4096}" -- \
+    --context "$context" --chunk "${F2_CHUNK:-0}" -- \
     bash -c 'exec python3 "$0" "$@" --api llmp --base "$LLMP_BASE"' "$here/bench.py" "$@" \
     --out "$out/bench.json"
   exit

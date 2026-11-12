@@ -171,6 +171,7 @@ def main():
     command = DOCKER + [
         "run", "--detach", "--name", name, "--device", "nvidia.com/gpu=all",
         "--network", "host", "--ipc", "host", "--entrypoint", "python3",
+        "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
         "-v", f"{args.checkpoint.resolve()}:/model:ro",
         "-v", f"{pylib}:/opt/instanttensor:ro", "-v", f"{cache}:/triton",
         "-e", "PYTHONPATH=/opt/instanttensor", "-e", "TRITON_CACHE_DIR=/triton",

@@ -316,6 +316,38 @@ class Check(unittest.TestCase):
             "src/kernels/ggml/a.cc": 'const char* s = "ggml.hc_comb";\n',
         }), [])
 
+    def test_suffixed_integer_literals_are_checked_like_plain_ones(self):
+        for tok in ("7918u", "7918U", "7918ul", "7918ULL", "0x1ECEu", "0x1ECEULL", "7'918u"):
+            with self.subTest(tok=tok):
+                self.assertEqual(self.check({"src/kernels/ggml/custom.cc": f"auto a = {tok};\n"}), [
+                    f"src/kernels/ggml/custom.cc:1: uses integer literal {tok}, which is not an allowed constant"])
+        # 16384 is a hardware/algorithm constant, so its suffixed spelling passes like the plain one.
+        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "auto a = 16384u;\n"}), [])
+        # A comparison against a suffixed value above 512 is a finding, as the plain one is.
+        self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "bool f(int k) { return k == 1152u; }\n"}), [
+            "src/kernels/ggml/capabilities.cc:1: uses integer literal 1152u, which is not an allowed constant",
+            "src/kernels/ggml/capabilities.cc:1: compares == against integer literal 1152u > 512"])
+        # Floating-point suffixes and identifiers ending in u are not integer literals.
+        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "float a = 7918.0f; int menu = 3; auto b = x7918u;\n"}), [])
+
+    def test_a_bit_pattern_is_allowed_by_file_with_a_reason_and_may_be_compared(self):
+        name = "src/kernels/ggml/custom.cc"
+        table = {name: {0x80000000: "F32 sign bit"}}
+        with mock.patch.dict(boundaries.FILE_CONSTANTS, table):
+            self.assertEqual(self.check({name: "bool f(unsigned b) { return (b & 0x80000000U) != 0 && b == 0x80000000U; }\n"}), [])
+            # The same pattern in any other file is a finding: the entry is per file.
+            self.assertEqual(self.check({"src/kernels/ggml/other.cc": "bool f(unsigned b) { return b == 0x80000000U; }\n"}), [
+                "src/kernels/ggml/other.cc:1: uses integer literal 0x80000000U, which is not an allowed constant",
+                "src/kernels/ggml/other.cc:1: compares == against integer literal 0x80000000U > 512"])
+            # An entry the file no longer needs is itself a problem.
+            self.assertEqual(self.check({name: "int a = 0;\n"}), [
+                f"{name}: allowed the constant 2147483648 it no longer needs"])
+
+    def test_case_labels_above_512_are_findings(self):
+        self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "int f(int k) { switch (k) { case 4096: return 1; } return 0; }\n"}), [
+            "src/kernels/ggml/capabilities.cc:1: selects on `case 4096:`, an integer literal > 512"])
+        self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "int f(int k) { switch (k) { case 64: return 1; } return 0; }\n"}), [])
+
     def test_dimension_literals_and_comparison_rules(self):
         # Non-allowlist dimension integer literal in generic kernel file
         for dim in (448, 577, 1152, 3072, 3840, 7918, 25600, 51505, 130800, 4202760):

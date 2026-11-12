@@ -526,6 +526,14 @@ not a second time from the internet.
   `tools/spark-job` may be older and ignore the queue (the exclusive job at
   the head still holds the gate against such a copy's shared jobs, but its
   jobs can overtake one another).
+- **Docker containers a job starts are labelled and retired (T7).** The
+  supervisor puts a `docker`/`sudo` shim first on the job's PATH, so every
+  `docker run`/`create` (including `sudo -n docker run`) carries
+  `--label llmp.spark-job=NAME`, and exports `LLMP_JOB_NAME` and
+  `LLMP_JOB_LABEL` for scripts that call docker by path. A timeout, step
+  timeout, `kill` or supervisor error force-removes the job's labelled
+  containers; a job that ends by itself is left alone. Deploy by the
+  install step above; jobs already running keep the old behaviour.
 - **Wait** with `~/.local/bin/spark-job wait NAME` run as a background task;
   it exits 0 only for success and prints the failed steps and the log's
   tail otherwise. `status`, `tail` and `kill` cover the rest.
