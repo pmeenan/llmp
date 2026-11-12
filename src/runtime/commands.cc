@@ -79,10 +79,20 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
     auto parsed = planner::ParsePolicy(*target);
     if (!parsed) return Error(std::format("diagnostic target policy: {}", parsed.error()));
   }
+  // The drafter stage's policy, as the target's above (a drafter's numerics
+  // are measured apart from its target's, D-126).
+  const auto drafter = value("LLMP_DIAGNOSTIC_DRAFTER_POLICY");
+  if (drafter) {
+    if (!startup || !cap)
+      return Error("a diagnostic drafter policy needs the complete paid startup tuple");
+    auto parsed = planner::ParsePolicy(*drafter);
+    if (!parsed) return Error(std::format("diagnostic drafter policy: {}", parsed.error()));
+  }
   auto applied =
       ApplyServiceDiagnostics(options, startup, cap, value("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY"));
   if (!applied) return applied;
   if (target) options.diagnostic_target_policy = std::string(*target);
+  if (drafter) options.diagnostic_drafter_policy = std::string(*drafter);
   if (const auto alone = value("LLMP_DIAGNOSTIC_PROMPTS_ALONE")) {
     if (*alone != "0" && *alone != "1") return Error("LLMP_DIAGNOSTIC_PROMPTS_ALONE is 0 or 1");
     options.diagnostic_prompts_alone = *alone == "1";

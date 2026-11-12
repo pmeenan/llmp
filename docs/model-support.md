@@ -186,6 +186,9 @@ PASSED) ([round 2](experiments/m35-d3a-ggml-v090/README.md#d3a-g-round-2-a-faste
 DeepSeek V4 on the landed tree, without the withdrawn I16 attention sites, FAILs decode
 at C1/C2/C4 (+3.13/+1.68/+4.05%; C4 prefill passes)
 ([landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
+With D3a-h's scoped I16 attention grant it is −0.29/+1.30/+1.24% (C2 FAIL, C4 NOT
+PASSED at six blocks; every prefill and wall cell passes)
+([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)).
 Earlier screens, reference re-anchoring and rejected variants remain in the
 linked experiment record. Model-quality and performance results below keep
 their historical source/image identities and do not automatically qualify a
@@ -769,13 +772,22 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
     an accepted re-registration). The scored passage improves (2.7937 →
     2.7894 nats). Prefill is 2.0–2.5% slower than with TF32 (follow-up G5)
     ([G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
-  - D3a-g's I16 extension to its Q8_0 attention products was withdrawn before
-    landing (evidence not role-scoped; FixedPrompt moved from 1.499 to 1.9947
-    of 2.0); they still run the exact-F32 vector kernel, its pins are main's
-    and FixedPrompt is 1.499. Against v0.6.0 C4 prefill passes (the D512
-    fix; C1/C2 prefill +0.2%, open at the gate's stop) but decode is
-    1.7–3.1% slower at C1/C2 and 4.1% at C4; re-proposing I16 here is D3a-h
-    ([D3a-g landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
+  - Its Q8_0 attention products (`attention.mqa`, target and DSpark; not the
+    compressor's `comp_kv`/`comp_gate`, which failed DSpark's widened acceptance
+    re-gate and stay exact) run the block32 signed-16 (I16) products under their
+    own scoped evidence (D3a-h):
+    teacher-forced decode-row NLL against llama.cpp v0.6.0 over 4,096 targets
+    at chunks 1 and 4 stays within llama.cpp's own spread (PPL 25.257 against
+    the exact path's 25.262 and llama.cpp's 25.319), and DSpark's acceptance
+    is 0.6550 against 0.6536 (0.6184 against main's 0.6173 at the landed defaults,
+    48 turns). FixedPrompt passes its unchanged bound at 1.4030
+    of 2.0 (1.4990 on the exact path); the three DeepSeek pins were re-recorded
+    after those checks. DSpark's `fc` failed its measure and keeps the exact-F32
+    product. Against v0.6.0 decode is −0.29/+1.30/+1.24% at C1/C2/C4 (C2 FAIL,
+    C4 NOT PASSED at six blocks, timed with the compressor roles also on I16);
+    prefill and wall pass
+    ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12);
+    D3a-g's withdrawn first attempt: [landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
   - Paged, swapped and restored, bit-identical to the unswapped run, with
     decode graphs replayed across swaps
     ([swap](experiments/fast-swap/swap.md), [graphs](experiments/fast-swap/graphs.md)).
@@ -845,7 +857,11 @@ one frozen-digest smoke test
 plain greedy on a 2,560-token prompt; heads, tokens, logit rows and state
 after each turn and after a spill and restore). It was not compared with the
 v0 artifact, ds4 or a speed gate, and no drafter approval names it (DSpark
-pairs only with the UD-Q2_K_XL target in v1).
+pairs only with the UD-Q2_K_XL target in v1). Since D3a-h its Q8_0 attention
+products (`attn_q_a`, `q_b`, `kv`, `output_a/b`) run the scoped I16 grant; their
+decode-row NLL against llama.cpp v0.6.0 on this GGUF (4,096 targets, chunks 1
+and 4) passes the pre-registered bounds, and its frozen pin was re-recorded
+([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)).
 
 In M3, its IQ2_XXS gate/up, Q2_K down and F16 compressor APE tables retain
 their original bytes and precision. Plain greedy runs
@@ -1082,7 +1098,13 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   refuses one this build's products do not take. Matrix products cover
   Q8_0, Q4_0, Q2_0, the K-quants Q2_K–Q6_K, IQ1_S, IQ2_XXS/XS/S,
   IQ3_XXS/S, IQ4_NL/XS, MXFP4 and NVFP4 (MMVQ and MMQ); the n-gram table
-  Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 or IQ4_NL. Only UD-IQ3_XXS has been run.
+  Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 or IQ4_NL. Only UD-IQ3_XXS is served.
+  UD-Q3_K_XL (archived for D3a-h; Q8_0 `attn_q/k/v/output` from this variant
+  up) imports (slice store `8454818f…`, not published) and scores 4,096
+  teacher-forced targets within 0.3% of llama.cpp v0.6.0's perplexity on the
+  same GGUF; it was run only as D3a-h's `attention.qsa` I16 quality measure
+  ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)),
+  not approved or speed-checked.
   IQ1_M (in unsloth's UD-IQ1 builds) has no MMQ tile kernel upstream.
   The U7d packed-decoder spike adds a native F32 operator path; its
   [passing operator checks](experiments/m35-u7d-onebit/README.md) do not

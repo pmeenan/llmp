@@ -439,7 +439,8 @@ def cmd_llamacpp(args: argparse.Namespace) -> int:
         rows_path = pathlib.Path(scratch) / "rows.jsonl"
         command = [args.binary, "--model", args.model, "--top-k", str(args.top_k),
                    "--out", str(rows_path), *args.dumper_args, "--", *files]
-        run = subprocess.run(command, capture_output=True, text=True)
+        # llama.cpp's log can hold bytes of vocabulary pieces that are not UTF-8.
+        run = subprocess.run(command, capture_output=True, text=True, errors="replace")
         sys.stderr.write(run.stderr[-20000:])
         if run.returncode:
             print(f"llamacpp_logits failed with {run.returncode}", file=sys.stderr)

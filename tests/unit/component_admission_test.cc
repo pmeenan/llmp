@@ -14,6 +14,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,6 +28,8 @@
 #include "artifact_writer.h"
 #include "base/bytes.h"
 #include "base/sha256.h"
+#include "components/component.h"
+#include "components/numerics.h"
 #include "components/state_encoding.h"
 #include "components/step.h"
 #include "dsv4_gguf_normalization_fixture.h"
@@ -399,6 +402,15 @@ TEST(NumericalEvidenceTableTest, RecordsOverlapOnlyAtTheKnownBlockProductRows) {
           x.device_class != y.device_class || x.device_model != y.device_model ||
           x.arch != y.arch || x.multiprocessors != y.multiprocessors)
         continue;
+      // Records grant only within their scopes (D3a-h): disjoint scopes
+      // cannot both qualify one site.
+      const bool shared_scope = std::ranges::any_of(x.scope, [&](const auto& entry) {
+        return entry.roles.empty() ? rt::EvidenceScopeCovers(y, entry.component, {})
+                                   : std::ranges::any_of(entry.roles, [&](std::string_view role) {
+                                       return rt::EvidenceScopeCovers(y, entry.component, role);
+                                     });
+      });
+      if (!shared_scope) continue;
       for (const auto encoding : x.encodings) {
         if (!std::ranges::contains(y.encodings, encoding)) continue;
         // A record without listed rows covers every row of its owner bound.
@@ -425,6 +437,124 @@ TEST(NumericalEvidenceTableTest, RecordsOverlapOnlyAtTheKnownBlockProductRows) {
     EXPECT_GE(overlap.row, 1U);
     EXPECT_LE(overlap.row, 4U);
   }
+}
+
+// D3a-h: a record joins a declared site only where its scope names the
+// site's component kind and role; an empty scope grants nothing.
+TEST(NumericalEvidenceScopeTest, AJoinNeedsTheComponentAndRoleInTheRecordsScope) {
+  namespace co = llmp::components;
+  static constexpr std::array kEncodings{fm::Encoding::kQ8_0};
+  static constexpr std::string_view kDigest =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  static constexpr std::array<std::string_view, 2> kRoles{"q", "k"};
+  static constexpr std::array kAnchors{llmp::ir::Primitive(llmp::ir::Op::kMatMul)};
+  static constexpr std::array<std::string_view, 3> kSiteRoles{"q", "k", "v"};
+  const co::NumericalSite site{.semantic = "product.block32_i16",
+                               .change = pl::NumericalChange::kBlock32I16ProductInput,
+                               .anchors = kAnchors,
+                               .roles = kSiteRoles,
+                               .encodings = kEncodings};
+  const std::array scope{rt::NumericalEvidenceScope{"attention.dense", kRoles},
+                         rt::NumericalEvidenceScope{"norm.adaptive"}};
+  rt::ComponentNumericalEvidence record{.change = site.change,
+                                        .semantic = site.semantic,
+                                        .report = "synthetic",
+                                        .digest = kDigest,
+                                        .device_class = "sm_121",
+                                        .device_model = "NVIDIA GB10",
+                                        .arch = 121,
+                                        .multiprocessors = 48,
+                                        .encodings = kEncodings,
+                                        .scope = scope};
+  const auto device = NumericalDevice();
+  const auto joins = [&](std::string_view component, std::string_view role) {
+    return rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kLlm, site, component, role,
+                                 fm::Encoding::kQ8_0, device);
+  };
+  EXPECT_TRUE(joins("attention.dense", "q"));
+  EXPECT_TRUE(joins("attention.dense", "k"));
+  // The site declares v, the record does not name it.
+  EXPECT_FALSE(joins("attention.dense", "v"));
+  // The same semantic on another component does not borrow the record.
+  EXPECT_FALSE(joins("attention.mqa", "q"));
+  EXPECT_FALSE(joins("attention.qsa", "q"));
+  // An activation-only entry covers that component's role-less sites only.
+  EXPECT_TRUE(rt::EvidenceScopeCovers(record, "norm.adaptive", {}));
+  EXPECT_FALSE(rt::EvidenceScopeCovers(record, "norm.adaptive", "q"));
+  EXPECT_FALSE(rt::EvidenceScopeCovers(record, "attention.dense", {}));
+  // Every other join condition still holds alongside the scope.
+  EXPECT_FALSE(rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kImage, site, "attention.dense",
+                                     "q", fm::Encoding::kQ8_0, device));
+  EXPECT_FALSE(rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kLlm, site, "attention.dense",
+                                     "q", fm::Encoding::kQ4_0, device));
+  auto other = device;
+  other.arch = 86;
+  EXPECT_FALSE(rt::EvidenceJoinsSite(record, rt::NumericalPipeline::kLlm, site, "attention.dense",
+                                     "q", fm::Encoding::kQ8_0, other));
+  // No scope, no grant.
+  record.scope = {};
+  EXPECT_FALSE(joins("attention.dense", "q"));
+}
+
+// Every record has a scope, and each scope entry names a catalogued component
+// that declares a site of the record's semantic and change with exactly those
+// roles available: no dangling entry and no role the component does not declare.
+TEST(NumericalEvidenceScopeTest, EveryScopeNamesDeclaredSitesOfItsSemantic) {
+  namespace co = llmp::components;
+  for (const auto& record : rt::ComponentNumericalEvidenceTable()) {
+    SCOPED_TRACE(std::string(record.report) + " " + std::string(record.semantic));
+    EXPECT_FALSE(record.scope.empty());
+    for (const auto& entry : record.scope) {
+      SCOPED_TRACE(std::string(entry.component));
+      std::vector<const co::NumericalSite*> sites;
+      for (const co::ComponentDef* def : co::Catalog())
+        if (def->kind == entry.component)
+          for (const auto& site : def->numerical)
+            if (site.semantic == record.semantic && site.change == record.change)
+              sites.push_back(&site);
+      ASSERT_FALSE(sites.empty());
+      if (entry.roles.empty()) {
+        EXPECT_TRUE(
+            std::ranges::any_of(sites, [](const auto* site) { return site->roles.empty(); }));
+        continue;
+      }
+      for (const auto role : entry.roles)
+        EXPECT_TRUE(std::ranges::any_of(sites, [&](const auto* site) {
+          return std::ranges::contains(site->roles, role);
+        })) << role;
+    }
+  }
+}
+
+// The three accepted I16 reports are scoped to exactly the roles their
+// `roles` objects name (no attention.mqa, attention.qsa or embedding.inject).
+TEST(NumericalEvidenceScopeTest, AcceptedI16ReportsKeepTheirNamedRoles) {
+  using Named = std::vector<std::pair<std::string, std::vector<std::string>>>;
+  const Named expected{{"attention.dense", {"q", "k", "v", "output"}},
+                       {"attention.borrowed", {"q", "k", "v", "output"}},
+                       {"ffn.glu", {"gate", "up", "down"}},
+                       {"ffn.moe", {"gate", "up", "down"}},
+                       {"head.linear", {"weight"}},
+                       {"attention.gdn", {"qkv", "gate"}},
+                       {"hc.mix", {"down", "up"}},
+                       {"residual.ple", {"key", "value"}}};
+  unsigned accepted = 0;
+  for (const auto& record : rt::ComponentNumericalEvidenceTable()) {
+    if (!record.report.starts_with("docs/experiments/m35-d3a-ggml-v090/q8-i16-") ||
+        record.report.contains("mqa-qsa"))
+      continue;
+    ++accepted;
+    Named actual;
+    for (const auto& entry : record.scope)
+      actual.emplace_back(std::string(entry.component),
+                          std::vector<std::string>(entry.roles.begin(), entry.roles.end()));
+    EXPECT_EQ(actual, expected) << record.report;
+    for (const auto component : {"attention.mqa", "attention.qsa", "embedding.inject"})
+      EXPECT_FALSE(std::ranges::any_of(record.scope, [&](const auto& entry) {
+        return entry.component == component;
+      })) << record.report;
+  }
+  EXPECT_EQ(accepted, 3U);
 }
 
 TEST_F(ComponentAdmissionTest, MissingDeviceOrEncodingEvidenceKeepsExactPathWithoutPayment) {
@@ -2190,6 +2320,100 @@ TEST_F(ComponentAdmissionTest, I16ProjectionUsesIndependentEvidenceAndSeparateRo
     if (wrong == 3) device.multiprocessors = 47;
     EXPECT_FALSE(rt::EvidenceDeviceMatches(*record, device));
   }
+}
+
+// D3a-h: DeepSeek V4's Q8_0 attention.mqa products take the block32 signed-16
+// grant from their own scoped record only; the three earlier I16 reports, whose
+// scopes exclude attention.mqa, attribute none of them.
+TEST(ComponentAdmissionDsv4Test, MqaI16GrantsComeFromTheirOwnScopedRecord) {
+  namespace co = llmp::components;
+  auto checkpoint = llmp::test_support::Dsv4GgufCheckpoint();
+  const auto bound = llmp::import::NormalizationBound(checkpoint).value();
+  auto normalized =
+      llmp::import::Normalize(std::move(checkpoint), {bound.metadata_bytes, bound.work_units});
+  ASSERT_TRUE(normalized) << normalized.error().ToString();
+  const auto& model = normalized->spec();
+  const auto& source = normalized->canonical();
+  const auto table = rt::ComponentNumericalEvidenceTable();
+  const auto own = std::ranges::find(
+      table, "docs/experiments/m35-d3a-ggml-v090/d3ah-i16-attention-quality-evidence.json",
+      &rt::ComponentNumericalEvidence::report);
+  ASSERT_NE(own, table.end());
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts =
+      rt::AdmittedNumerics(model, source, Origins(), model.Digest(), {.context = 8192, .slots = 4},
+                           0, NumericalDevice(), NumericalFunder(owner));
+  ASSERT_TRUE(facts && *facts) << (facts ? "" : facts.error());
+  const auto instances = co::InstancesOf(model, 0).value();
+  std::vector<const co::Instance*> by_index;
+  const auto keep = [&](const co::Instance& instance) {
+    if (by_index.size() <= instance.index) by_index.resize(instance.index + 1);
+    by_index[instance.index] = &instance;
+  };
+  for (const auto& layer : instances.layers)
+    for (const auto& instance : layer) keep(instance);
+  std::set<std::string> roles;
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.change != pl::NumericalChange::kBlock32I16ProductInput) continue;
+    if (grant.component >= by_index.size() || by_index[grant.component] == nullptr) continue;
+    const auto& instance = *by_index[grant.component];
+    if (instance.def->kind != "attention.mqa") continue;
+    const auto role = std::string(instance.def->roles[grant.weight_role].name);
+    EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest) << role;
+    EXPECT_EQ(grant.min_rows, grant.max_rows);
+    EXPECT_LE(grant.max_rows, 15U);
+    roles.insert(role);
+  }
+  // The checkpoint's Q8_0 attention roles (attn_q_a is Q5_K/Q6_K here,
+  // indexer.proj F32) but the compressor's, which keep the exact product.
+  EXPECT_EQ(roles,
+            (std::set<std::string>{"q_b", "kv", "out_a", "out_b", "idx_q", "idx_kv", "idx_gate"}));
+}
+
+// D3a-h: attention.qsa's Q8_0 q/k/v/output (UD-Q3_K_XL's encodings) take the
+// grant from the scoped attention record, and nothing else of the component
+// does (its indexer projections stay BF16, outside the site and the scope).
+TEST(ComponentAdmissionGgufTest, QsaI16GrantsFollowTheScopedSiteRoles) {
+  namespace co = llmp::components;
+  auto checkpoint = llmp::test_support::Qwen38GgufCheckpoint();
+  const auto bound = llmp::import::NormalizationBound(checkpoint).value();
+  auto normalized =
+      llmp::import::Normalize(std::move(checkpoint), {bound.metadata_bytes, bound.work_units});
+  ASSERT_TRUE(normalized) << normalized.error().ToString();
+  auto source = normalized->canonical();
+  const auto& model = normalized->spec();
+  const auto table = rt::ComponentNumericalEvidenceTable();
+  const auto own = std::ranges::find(
+      table, "docs/experiments/m35-d3a-ggml-v090/d3ah-i16-attention-quality-evidence.json",
+      &rt::ComponentNumericalEvidence::report);
+  ASSERT_NE(own, table.end());
+  const auto instances = co::InstancesOf(model, 0).value();
+  const co::Instance* qsa = nullptr;
+  for (const auto& layer : instances.layers)
+    for (const auto& instance : layer)
+      if (instance.ref->kind == "attention.qsa" && qsa == nullptr) qsa = &instance;
+  ASSERT_NE(qsa, nullptr);
+  for (const auto role : {"q", "k", "v", "output"}) {
+    const auto binding = std::ranges::find(qsa->ref->weights, role, &sp::WeightBinding::role);
+    ASSERT_NE(binding, qsa->ref->weights.end()) << role;
+    const auto tensor = std::ranges::find(source.tensors, binding->tensor, &sp::SourceTensor::name);
+    ASSERT_NE(tensor, source.tensors.end());
+    tensor->format.encoding = fm::Encoding::kQ8_0;
+  }
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts =
+      rt::AdmittedNumerics(model, source, Origins(), model.Digest(), {.context = 8192, .slots = 4},
+                           0, NumericalDevice(), NumericalFunder(owner));
+  ASSERT_TRUE(facts && *facts) << (facts ? "" : facts.error());
+  std::set<std::string> roles;
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.change != pl::NumericalChange::kBlock32I16ProductInput ||
+        grant.component != qsa->index)
+      continue;
+    EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest);
+    roles.insert(std::string(qsa->def->roles[grant.weight_role].name));
+  }
+  EXPECT_EQ(roles, (std::set<std::string>{"q", "k", "v", "output"}));
 }
 
 TEST(ComponentAdmissionGgufTest, RoutedQ8StillProjectsItsQualifiedRows) {

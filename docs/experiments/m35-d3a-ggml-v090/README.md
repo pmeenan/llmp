@@ -34,6 +34,7 @@ independent-reference checks and frozen-fixture repairs; see also
 | D3a-g recovery, round 1 | [Below](#d3a-g-recovering-the-d3a-f-gaps-2026-11-11) | DeepSeek prefill and wall PASS (D512 spills fixed); DeepSeek C4 decode **FAIL** +1.92%, C2 NOT PASSED; gpt-oss C4 decode **FAIL** +4.42%; Qwen3.8 GGUF C4 decode NOT PASSED +1.42%. I16 on DeepSeek/Qwen3.8 attention was tried here and **withdrawn** ([landed scope](#d3a-g-landed-scope-2026-11-11)); remaining gap is the I16 recipe at 2–5 rows |
 | D3a-g round 2 (faster I16 dot, same bits) | [Below](#d3a-g-round-2-a-faster-bit-identical-i16-dot-2026-11-11) | Gemma26 (9 blocks) and Gemma31 (7) full gates **PASS**; gpt-oss C4 decode **FAIL** +3.02% (traced to the identical-code MoE expert kernel; workload-dependent: a copy workload is 1.0% faster); DeepSeek C2 decode **FAIL** +1.44%, C4 NOT PASSED +0.91% (about 1 ms of products a two-row step); Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%, upper 1.08%). Pins, shared set, touched model tests and PDL audit pass. Timed with the withdrawn I16 attention sites; DeepSeek's row is superseded by the landed-scope gate |
 | D3a-g landed scope (I16 attention withdrawn) | [Below](#d3a-g-landed-scope-2026-11-11) | DeepSeek V4 **FAIL** at three blocks: decode C1/C2/C4 +3.13/+1.68/+4.05%; C4 prefill PASS; other prefill and wall cells open at the stop. FixedPrompt back to main's 1.499; main's DeepSeek pins pass unchanged. gpt-oss, Qwen3.8 GGUF and Gemma keep their round-2 verdicts (their plans have no mqa/qsa Q8_0) |
+| D3a-h: role-scoped evidence, I16 attention | [Below](#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12) | Evidence records scoped to components/roles; no captured plan changed (11 families). `attention.mqa`/`attention.qsa` I16 from their own record: decode-path NLL against llama.cpp PASS (DeepSeek V4 UD-Q2_K_XL and IQ2_XXS, Qwen3.8 UD-Q3_K_XL; chunks 1 and 4), DSpark drafter acceptance PASS; DSpark `fc` **FAIL**, excluded; the landed configuration's widened acceptance re-gate FAILed with the compressor roles (−1.27 pp, bound 1.0) and PASSes without them (+0.11 pp), so `comp_kv`/`comp_gate` stay exact. FixedPrompt 1.4030 of 2.0 with the landed scope (1.9947 with the ten-role scope; main 1.4990); DeepSeek pins re-recorded. DeepSeek V4 **FAIL** at six blocks: decode C1/C2/C4 −0.29/+1.30/+1.24% (C2 FAIL, C4 NOT PASSED), prefill and wall all PASS |
 | History consensus speed beyond Gemma (S3) | [Below](#d3a-f-review-follow-up-2026-11-11) | Llama 3.2 1B: C1/C4 decode −2.08%/−0.65% against main without consensus; Qwen2.5 descriptive only (harness gap) |
 | Q8_0 outside the I16 grant (S4) | [Below](#d3a-f-review-follow-up-2026-11-11) | E4B Q8_0 PASS on sm_86 (X3 k4/k8, whole-model 10/10) and on the GB10 at 512-row chunks (10/10); grant not extended |
 | Final closure | Final controls above | Normal frozen 10 PASS; shared 4708 PASS/4709 selected, one pre-existing disabled timing test. Original failures and targeted repairs remain recorded; no full shared rerun |
@@ -401,6 +402,211 @@ the Qwen3.8 GGUF's qsa tensors are Q6_K (`attn_q/k/v/output`) and BF16
 (indexer), its two Q8_0 `attn_qkv`/`attn_gate` tensors belonging to
 `attention.gdn`, which keeps its grant (GGUF header read on the archive copy).
 Their round-2 verdicts stand.
+
+## D3a-h: role-scoped evidence and I16 attention (2026-11-12)
+
+**Role-scoped evidence.** Every record in `runtime/numerical_evidence.cc` now
+carries a scope: the component kinds and exact weight roles it covers (an entry
+without roles covers that component's activation-only sites). Admission joins a
+declared site to a record only when change, semantic, scope (the site's
+component and role), device and stored encoding all match
+(`EvidenceJoinsSite`, both the LLM and the image path), so a semantic's evidence
+no longer transfers to a component or role its record does not list (D-126 as
+amended). The three accepted I16 reports are scoped to exactly their `roles`
+objects (none names `attention.mqa`, `attention.qsa` or `embedding.inject`).
+The older native, Qwen GGUF, final M3.6 and image reports predate role naming;
+U4 accepted their transfer to every component declaring the semantic
+([component numerics](../m35-component-numerics/README.md#contracts-and-existing-evidence)),
+so their scopes freeze that set as it stood at main `61eb6874`, role by role.
+Unit tests: `NumericalEvidenceScopeTest` (the join needs the component and role;
+every scope entry names a catalogued component declaring that semantic with
+those roles; the three I16 reports keep their named roles), the overlap test
+now counts only records whose scopes intersect.
+
+*Actual plans before and after* (spark, `d3ah-plans-before` on main's runtime,
+`d3ah-plans-after` on the scoped schema without the new record; one short greedy
+chat turn per family under `--debug-plans`): DeepSeek V4 + DSpark, Qwen3.8 +
+MTP, the Qwen3.8 GGUF, Gemma 2, Gemma 3, Gemma26, Gemma31, Llama 3.2, Qwen2.5,
+gpt-oss and Qwen-Image: 292,109 plan records, every one identical, policy,
+graph and registry digests included. No record was over-granting a captured
+plan; the I16 extension D3a-g withdrew was the only borrower, and it never
+landed. The compare output is [d3ah-plan-capture.json](d3ah-plan-capture.json)
+(per family: plan and record counts, records identical, policy digests and
+whether every plan's digests are equal), made by
+[d3ah_plancap.py](d3ah_plancap.py). The raw `--debug-plans` logs were deleted at
+cleanup before the review, so the claim cannot be re-derived from them; only
+that saved compare output remains (re-running the tool on the two runtimes
+would re-check it).
+
+**Decode-path quality** (pre-registered in
+[prereg-d3ah-quality.json](prereg-d3ah-quality.json): formulas before any run,
+each family's numbers from its own baselines before its governed runs;
+tools: [d3ah-qgate.sh](d3ah-qgate.sh), [d3ah_quality.py](d3ah_quality.py),
+[d3ah_dspark.py](d3ah_dspark.py); record:
+[d3ah-i16-attention-quality-evidence.json](d3ah-i16-attention-quality-evidence.json)).
+The truth is llama.cpp v0.6.0 on the same GGUF, teacher-forced over 4,096
+targets (four corpus passages) with one-row batches (R1); its 512-row batches
+(R512) give the truth's own spread on this axis. llmp-runtime scores the same
+IDs with one- or four-row prefill chunks, so every scored row runs the decode-row
+products; the exact arm is the serving policy, the candidate the same plus
+`candidate_numerics block32_i16_product_input` (the same kernels a grant
+selects). Bounds: the candidate no farther from R1 than the exact arm by more
+than a quarter of the spread; mean |candidate − exact| at most the spread;
+|PPL delta| within the exact arm's plus R512's; hard greedy mismatches within
+the exact arm's plus R512's.
+
+| Family (host) | Chunk | PPL R1 / R512 / exact / I16 | mean \|Δ\| to R1: exact → I16 (excess, 95% CI) | mean \|I16 − exact\| (bound = spread) | Hard mismatches exact / I16 (bound) | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| DeepSeek V4 target (spark-b) | 1 | 25.3186 / 25.2500 / 25.2622 / 25.2571 | 0.0954 → 0.0938 (−0.0016 [−0.0051, +0.0017]; bound 0.0276) | 0.0895 (0.1102) | 69 / 77 (183) | **PASS** |
+| DeepSeek V4 target (spark-b) | 4 | 25.3186 / 25.2500 / 25.2680 / 25.2521 | 0.0942 → 0.0969 (+0.0027 [−0.0009, +0.0064]; bound 0.0276) | 0.0957 (0.1102) | 59 / 74 (173) | **PASS** |
+| DeepSeek V4 IQ2_XXS target (spark-b) | 1 | 25.3504 / 25.2328 / 25.2619 / 25.3101 | 0.0821 → 0.0836 (+0.0015 [−0.0017, +0.0045]; bound 0.0229) | 0.0795 (0.0917) | 43 / 56 (114) | **PASS** |
+| DeepSeek V4 IQ2_XXS target (spark-b) | 4 | 25.3504 / 25.2328 / 25.2398 / 25.2813 | 0.0834 → 0.0848 (+0.0014 [−0.0018, +0.0046]; bound 0.0229) | 0.0793 (0.0917) | 56 / 46 (127) | **PASS** |
+| Qwen3.8 UD-Q3_K_XL qsa (spark) | 1 | 20.2848 / 20.2010 / 20.2261 / 20.2694 | 0.2693 → 0.2719 (+0.0026 [−0.0063, +0.0116]; bound 0.0559) | 0.1909 (0.2237) | 437 / 423 (801) | **PASS** |
+| Qwen3.8 UD-Q3_K_XL qsa (spark) | 4 | 20.2848 / 20.2010 / 20.2627 / 20.1893 | 0.2782 → 0.2694 (−0.0087 [−0.0168, −0.0004]; bound 0.0559) | 0.1800 (0.2237) | 447 / 436 (811) | **PASS** (\|PPL Δ\| 0.471% of 0.521%) |
+
+- *DeepSeek V4* (served `01a5e5ba…`, target alone; jobs `d3ah-ds-base`,
+  `d3ah-ds-ref`, `d3ah-ds-cand`): the candidate's plans put every Q8_0
+  `attention.mqa` product on the I16 kernels and leave no exact-F32 vector
+  product (`d3ah-plans-dscand`).
+- *DeepSeek V4 IQ2_XXS* (review follow-up B1; served `a4fb10cc…`,
+  antirez's AProjQ8 GGUF; jobs `d3ah-iq2-base`, `d3ah-iq2-cand`; bounds in
+  prereg entries `dsv4iq2-*`, written from its own baselines before the
+  governed run): its `attn_q_a` is Q8_0 in all 43 layers, which the UD-Q2_K_XL
+  target (Q5_K/Q6_K `q_a`) does not exercise, so this run is `q_a`'s
+  target-side evidence. Same 4,096 IDs; main `61eb6874` rebuilt for both arms;
+  its candidate's only ungranted Q8_0 products are `q_a`, `q_b`, `kv`, `out_a`
+  and `out_b` (the shared experts and output are already granted).
+- *Qwen3.8 `attention.qsa`*: no archived Qwen3.8 GGUF held Q8_0 qsa tensors
+  (UD-IQ3_XXS: Q6_K); header reads of the published variants found Q8_0
+  `attn_q/k/v/output` from UD-Q3_K_XL up (UD-Q2_K_XL: Q5_K/Q6_K; the indexer is
+  BF16 in all), so UD-Q3_K_XL (90 GB, revision `38bb39ee`) was archived per
+  rule 14, staged on spark and imported into a slice store (`8454818f…`, not
+  published or served). Its candidate also moved `attention.gdn`'s Q8_0
+  `ssm_out` (outside gdn's I16 roles), so the measure is a superset of the qsa
+  grant and grants gdn's output nothing. Inventory (`d3ah-qw-plans`, review
+  `d3ah-qw-plans2`): the exact arm's decode plan had 84 exact-F32 vector
+  products, all I16 in the candidate; with the grant landed, the only
+  ungranted I16 sites left are on the 36 `attention.gdn` components (one
+  missing-qualification record each in the decode plan, two in the one-row
+  prefill plan), and `ssm_out` is the only Q8_0 gdn tensor outside gdn's I16
+  roles, so the extra candidate products are gdn's `output` and nothing else.
+  The candidate's lower count of I16-implemented product nodes (574 against
+  645 in the one-row prefill plan, 290 against 326 in decode) was not traced to
+  node level; the role inventory rests on the missing-qualification records
+  and the checkpoint's tensor list, not on those node counts.
+- *DSpark* (drafter; jobs `d3ah-dspark-base`, `d3ah-dspark-cand`): eight fresh
+  greedy 256-token turns, target unchanged, only the drafter's policy differing
+  (the new `LLMP_DIAGNOSTIC_DRAFTER_POLICY`). The exact drafter's acceptance is
+  0.65360 in three runs on both Sparks, turn for turn identical; the I16
+  drafter's is 0.65504 (bound: no more than 1.0 pp lower), with the same
+  tokens in all eight turns: **PASS**.
+- *DSpark's `fc` failed and keeps the exact-F32 product.* Its product runs in
+  the target's step program (the target writes the drafter's injected rows),
+  so it follows the target's policy and the drafter arm never exercised it. A
+  pre-registered full arm (the candidate line in both policies: target and
+  DSpark `attention.mqa` and `fc` on I16; `d3ah-dspark-full`) measured 0.62441,
+  2.92 pp below the exact arm (bound 1.0): **FAIL**. The target's I16 attention
+  changes its greedy replies in all eight turns, so this mixes a content
+  change with `fc`'s arithmetic and cannot attribute the drop; it was not
+  re-run. `embedding.inject` declares no site and the record does not name it;
+  qualifying `fc` needs a measure with the target's tokens held fixed.
+- *The landed configuration, first 8-turn run (superseded below)* (review follow-up S1, `d3ah-dspark-landed`, spark,
+  runtime `f83f9daa…`, no switch: target and DSpark `attention.mqa` on I16,
+  `fc` exact) accepts 0.62307 of 2,133 drafts: 3.05 pp below the exact arm
+  (exact-a, same host), so it **FAILs** the pre-registered 1.0 pp bound. All
+  eight replies differ from the exact target's and equal the full arm's turn
+  for turn, so the drop goes with the target's changed replies; with those
+  replies fixed, `fc` on I16 (the full arm) against `fc` exact (landed) is
+  +0.13 pp. That comparison was not pre-registered, so it is reported as an
+  observation, not as `fc`'s qualification. Draft acceptance on changed replies
+  measures the content as much as the drafter; the target's own quality
+  evidence is the NLL measure above, and the speed effect is in the gate below.
+- *The landed configuration, widened re-gate (governs).* The 1.0 pp bound
+  was set for a drafter-only change on fixed replies; a target-side change
+  moves every reply, so per rule 11 the measure's own spread under
+  quality-neutral reply changes was measured first, on 48 turns and one host
+  (spark-b; prereg entry `dspark-wide`, bound written before the governed run).
+  v0.6.0 against main `61eb6874`, both all-exact: 0.61308 and 0.61727 (0.42 pp;
+  all 48 replies differ; per-turn SD 6.6 pp, so the aggregate's own noise is
+  about 1 pp). A main arm with prefill chunk 2048 changed no bits (every prompt
+  is shorter than either chunk), so it gave no second pair. Bound: max(1.0,
+  2 × 0.42) = 1.0 pp. Governed (`d3ah-wide-gov`): main 0.61727 (reproduced),
+  landed with all ten `attention.mqa` roles 0.60460, −1.27 pp: **FAIL**. Role
+  search (prereg `dspark-wide-roles`, written before its runs; scope variants
+  only, applied to target and drafter alike, `d3ah-wide-roles`): without the
+  compressor's `comp_kv`/`comp_gate` 0.61838 (+0.11 pp) **PASS**; without the
+  indexer roles 0.60460 (identical to landed) **FAIL**; neither 0.61838
+  (identical to the first) **PASS**. The compressor roles alone carry the
+  change; per the registered rule the largest passing set lands: `comp_kv` and
+  `comp_gate` leave the scope and the site and keep the exact-F32 product.
+  47 of 48 replies still differ from main's, so this pass sits within the
+  measure's own noise, as the prereg recorded before the runs.
+
+**Grants.** The new record `d3ah-i16-attention-quality-evidence.json`
+(SHA-256 `8447b6e7…`; the gate timed `89d0a2a0…`, which also granted the
+compressor roles, before the IQ2_XXS run and the acceptance re-gate) covers
+`attention.mqa` (`q_a`, `q_b`, `kv`, `out_a`, `out_b`, `idx_q`, `idx_kv`,
+`idx_gate`; `idx_proj` is F32 in the measured checkpoints; `comp_kv`/`comp_gate`
+failed the acceptance re-gate; `q_a` is Q8_0 in the IQ2_XXS target and in
+DSpark, which measured it, and Q5_K/Q6_K in UD-Q2_K_XL) and `attention.qsa` (`q`, `k`, `v`, `output`), Q8_0,
+GB10, rows 1–15 (every schedule's row is `Dot<1>`'s bits). DeepSeek's final
+plans with the earlier ten-role scope (`d3ah-plans-final`) attributed 560 I16
+patterns to it and kept the shared experts' six on the original report; the Qwen3.8 GGUF's plans are unchanged
+(no Q8_0 qsa tensor). Unit tests: `ComponentAdmissionDsv4Test.MqaI16GrantsComeFromTheirOwnScopedRecord`,
+`ComponentAdmissionGgufTest.QsaI16GrantsFollowTheScopedSiteRoles`.
+
+**FixedPrompt and pins.** `Dsv4EngineTarget.FixedPrompt…` passes against
+llama.cpp with its unchanged bounds: worst watched |d| **1.9947** (row 1, token
+62684; bound 2.0), against main's **1.4990**: 0.005 from the bound, the same
+value D3a-g's withdrawn sites gave (the same arithmetic). It watches 16 logits
+of one engine's Q8_1-activation rows, so it is an agreement check; the NLL
+measure above is the quality evidence. The three DeepSeek frozen pins
+(`dsv4_target`, `dsv4_dspark`, `dsv4_iq2xxs`) failed as expected on the new
+bits and were re-recorded after the NLL, acceptance and FixedPrompt checks
+passed (spark-b, `d3ah-pins2`, which then passes them in compare mode). The
+IQ2_XXS target's own NLL measure (below) ran after that re-record, at review
+(B1): its pin's bits are the same grant's, and its provenance now says so.
+With the landed eight-role scope (the compressor exact, review round 3)
+FixedPrompt's worst watched |d| is **1.4030** (row 4, token 529), below main's
+1.4990 (`d3ah-r3-checks`, spark-b); the 1.9947 above was the ten-role scope's.
+`dsv4_target` and `dsv4_dspark` changed bits again and were re-recorded after
+those checks (`d3ah-pins3`); `dsv4_iq2xxs` passed unchanged (its GGUF has no
+Q8_0 compressor).
+
+**DeepSeek V4 re-gate** ([record](d3ah-deepseek-speed.json); rules
+pre-registered in [prereg-d3ah-speed.json](prereg-d3ah-speed.json), SHA-256
+`2b805da1…`, printed first in each job with both arms' manifests and runtime
+digests; spark, `spark-job --gpu`, a 300 s idle step before each block; old arm
+v0.6.0 `e8fd6389`, `4ad1e112…`, rebuilt in `~/src/llmp-wt/d3ah-old`; new arm
+manifest `e61ffa41…`, runtime `f83f9daa…`).
+
+| Comparison | Blocks | Verdict | Decode C1 / C2 / C4 | Prefill C1 / C2 / C4 | Wall C1 / C2 / C4 |
+| --- | --- | --- | --- | --- | --- |
+| [DeepSeek V4](d3ah-deepseek-speed.json) (spark) | 6 (max) | **FAIL**: C2 decode +1.30% (upper 1.58%); C4 decode NOT PASSED +1.24% (upper 1.58%); the other seven PASS | −0.29 / **+1.30** / +1.24 | +0.13 / −0.17 / −0.12 | +0.01 / +0.31 / +0.12 |
+
+This gate timed the ten-role scope (with the compressor roles); the landed
+eight-role scope was not re-gated. Against main's landed-scope gate (+3.13/+1.68/+4.05% decode), C1 decode and
+every prefill and wall cell now pass; C2/C4 decode keep about 1.3%. The gap
+was not traced in this slice, and nothing here attributes it to any one
+product (DSpark's `fc` on its exact-F32 kernel, the I16 preparations a step and
+the routed-expert kernel's content dependence are all candidates from D3a-g
+round 2's traces, none measured here).
+
+**Checks.** spark-b: targeted admission/scope/diagnostics/numerics/catalog/
+I16/decode/PDL-order/flash-attention tests 177 run, 175 pass on the first run
+(`d3ah-targeted2b`): the qsa admission test's first form changed the BF16
+indexer tensors' encoding, which the inventory refuses (narrowed to q/k/v/output;
+42/42 admission tests then pass, `d3ah-i16rep`), and
+`DecodeGpuTest.I16SchedulesReturnDotOneBits` raced (RE-064; fixed, 100/100,
+`d3ah-i16rep2`). Shared `-LE 'models|timing'`: 4715 of 4715 run pass, the
+pre-existing disabled timing test not run (`d3ah-shared`, which also built
+every target). Model tests `-L models -R 'Dsv4|Qwen38'`: 59 of 62 before the
+pins were re-recorded (the three pins), FixedPrompt as above (`d3ah-models1`);
+the three pins pass after it (`d3ah-pins2`); no test skipped. Runtime-wide
+`tools/pdl_audit.py`: 0 accesses before a PDL wait, the same 27
+trigger-without-wait warnings. Header check (workstation, under hostlock):
+3749 files, 0 problems. spark: the earlier targeted set 118/118
+(`d3ah-targeted1`).
 
 ## Historical development and earlier snapshots
 

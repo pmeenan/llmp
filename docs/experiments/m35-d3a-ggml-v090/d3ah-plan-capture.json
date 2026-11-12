@@ -1,0 +1,217 @@
+{
+ "format": "llmp-d3ah-plan-capture/1",
+ "what": "d3ah_plancap.py compare output of d3ah-plans-before (main 61eb6874's runtime) against d3ah-plans-after (the scoped-evidence schema, I16 sites declared on mqa/qsa without a record), spark, 2026-11-12, one short greedy chat turn per family",
+ "jobs": {
+  "before": "d3ah-plans-before2 (spark)",
+  "after": "d3ah-plans-after (spark)"
+ },
+ "runtimes_sha256": {
+  "before": "0bd7ad52a4637bc13fd09fccdb94adf028e9ac080d9a3109f3e980e3d88ad8f0",
+  "after": "46e6dcb452ada5022326641cd6454cd9de6420954f87cca8d518fed92ce87092"
+ },
+ "source_manifests": {
+  "before": "cd4fd461dde42ffeffd7247b942c39693d93cfebb03f57abb28c728facd925cc",
+  "after": "74ad10020d5978b39bc8720360950d8087969cccb324d67ffc140628bebd207a"
+ },
+ "raw": "the --debug-plans logs were deleted at slice cleanup before this record was written; this compare output, saved at the time, is what remains, so the claim cannot be re-derived from raw data",
+ "records_identical_total": 292109,
+ "families": {
+  "deepseek": {
+   "plans_before": 4,
+   "plans_after": 4,
+   "records_before": 52082,
+   "records_after": 52082,
+   "records_identical": 52082,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "2fa7de54b8d77829",
+    "6c682f8f303479e2",
+    "dced358abf99a96d"
+   ],
+   "policies_after": [
+    "2fa7de54b8d77829",
+    "6c682f8f303479e2",
+    "dced358abf99a96d"
+   ],
+   "plan_digests_equal": true
+  },
+  "gemma2": {
+   "plans_before": 3,
+   "plans_after": 3,
+   "records_before": 10540,
+   "records_after": 10540,
+   "records_identical": 10540,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "4057228d08b091a0"
+   ],
+   "policies_after": [
+    "4057228d08b091a0"
+   ],
+   "plan_digests_equal": true
+  },
+  "gemma26": {
+   "plans_before": 4,
+   "plans_after": 4,
+   "records_before": 32068,
+   "records_after": 32068,
+   "records_identical": 32068,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "249f3a1e83369f80"
+   ],
+   "policies_after": [
+    "249f3a1e83369f80"
+   ],
+   "plan_digests_equal": true
+  },
+  "gemma3": {
+   "plans_before": 3,
+   "plans_after": 3,
+   "records_before": 14204,
+   "records_after": 14204,
+   "records_identical": 14204,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "6b41dcf6602f577d"
+   ],
+   "policies_after": [
+    "6b41dcf6602f577d"
+   ],
+   "plan_digests_equal": true
+  },
+  "gemma31": {
+   "plans_before": 4,
+   "plans_after": 4,
+   "records_before": 35603,
+   "records_after": 35603,
+   "records_identical": 35603,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "fe1c3b8f3b4362f2"
+   ],
+   "policies_after": [
+    "fe1c3b8f3b4362f2"
+   ],
+   "plan_digests_equal": true
+  },
+  "gptoss": {
+   "plans_before": 3,
+   "plans_after": 3,
+   "records_before": 22034,
+   "records_after": 22034,
+   "records_identical": 22034,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "df8a04564d086298"
+   ],
+   "policies_after": [
+    "df8a04564d086298"
+   ],
+   "plan_digests_equal": true
+  },
+  "image": {
+   "plans_before": 3,
+   "plans_after": 3,
+   "records_before": 9915,
+   "records_after": 9915,
+   "records_identical": 9915,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "30c52950c7cf679b",
+    "b5769272a0bd6d65",
+    "e580df2604190a26"
+   ],
+   "policies_after": [
+    "30c52950c7cf679b",
+    "b5769272a0bd6d65",
+    "e580df2604190a26"
+   ],
+   "plan_digests_equal": true
+  },
+  "llama32": {
+   "plans_before": 4,
+   "plans_after": 4,
+   "records_before": 8058,
+   "records_after": 8058,
+   "records_identical": 8058,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "161d179d5b838103"
+   ],
+   "policies_after": [
+    "161d179d5b838103"
+   ],
+   "plan_digests_equal": true
+  },
+  "qwen25": {
+   "plans_before": 4,
+   "plans_after": 4,
+   "records_before": 11594,
+   "records_after": 11594,
+   "records_identical": 11594,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "ca500bb062aef000"
+   ],
+   "policies_after": [
+    "ca500bb062aef000"
+   ],
+   "plan_digests_equal": true
+  },
+  "qwen38-gguf": {
+   "plans_before": 3,
+   "plans_after": 3,
+   "records_before": 39679,
+   "records_after": 39679,
+   "records_identical": 39679,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "bca5ecf49a9b9cdb"
+   ],
+   "policies_after": [
+    "bca5ecf49a9b9cdb"
+   ],
+   "plan_digests_equal": true
+  },
+  "qwen38": {
+   "plans_before": 13,
+   "plans_after": 13,
+   "records_before": 56332,
+   "records_after": 56332,
+   "records_identical": 56332,
+   "only_before": 0,
+   "only_after": 0,
+   "differing_kinds": {},
+   "policies_before": [
+    "22bf5f88ecd06e6a",
+    "c51461eb2e2628a2"
+   ],
+   "policies_after": [
+    "22bf5f88ecd06e6a",
+    "c51461eb2e2628a2"
+   ],
+   "plan_digests_equal": true
+  }
+ }
+}

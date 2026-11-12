@@ -1285,6 +1285,12 @@ const ComponentDef& AttentionMqa() {
       std::string_view{"out_a"},     std::string_view{"out_b"},   std::string_view{"comp_kv"},
       std::string_view{"comp_gate"}, std::string_view{"idx_q"},   std::string_view{"idx_proj"},
       std::string_view{"idx_kv"},    std::string_view{"idx_gate"}};
+  // The block32 signed-16 products' roles: the Q8_0 projections of DeepSeek
+  // V4 and DSpark that D3a-h's evidence measured (idx_proj is F32 there),
+  // without the compressor's comp_kv/comp_gate, which failed DSpark's
+  // acceptance re-gate and keep the exact-F32 product.
+  static constexpr std::array<std::string_view, 8> kI16ProductRoles{
+      "q_a", "q_b", "kv", "out_a", "out_b", "idx_q", "idx_kv", "idx_gate"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -1296,6 +1302,11 @@ const ComponentDef& AttentionMqa() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
                     .encodings = numerics::kPreparedWeightEncodings},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "attention.mqa",

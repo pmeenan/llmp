@@ -752,6 +752,9 @@ TEST_F(DecodeGpuTest, I16SchedulesReturnDotOneBits) {
                                     .y_stride = outputs};
       const auto bytes = decode::i16::WorkspaceBytes(product).value();
       const Buffer payload(static_cast<std::size_t>(bytes));
+      // A cudaMemcpy from pageable memory may return before its DMA lands, and
+      // the non-blocking stream below does not wait for the legacy stream.
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       cudaStream_t stream = nullptr;
       ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
       ASSERT_TRUE(decode::i16::RunPrepare({.x = product.x, .k = k, .rows = rows, .stride = k},
@@ -778,6 +781,7 @@ TEST_F(DecodeGpuTest, I16SchedulesReturnDotOneBits) {
         SCOPED_TRACE(std::format("p{} o{} packed {}", schedule.rows_per_pass,
                                  schedule.outputs_per_block, schedule.packed));
         const Buffer out(poison);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // the poison has landed (above)
         auto run = product;
         run.y = out.as<float>();
         ASSERT_TRUE(

@@ -726,6 +726,10 @@ const ComponentDef& AttentionQsa() {
       std::string_view{"q"},        std::string_view{"k"},          std::string_view{"v"},
       std::string_view{"output"},   std::string_view{"indexer_qk"}, std::string_view{"indexer_q"},
       std::string_view{"indexer_k"}};
+  // The block32 signed-16 products' roles: the Q8_0 projections D3a-h's
+  // evidence measured (UD-Q3_K_XL's q/k/v/output); the indexer stays BF16 in
+  // every published GGUF and has no I16 evidence.
+  static constexpr std::array<std::string_view, 4> kI16ProductRoles{"q", "k", "v", "output"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
                     .change = ir::NumericalChange::kQ8VectorReduction,
@@ -737,6 +741,11 @@ const ComponentDef& AttentionQsa() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
                     .encodings = numerics::kPreparedWeightEncodings},
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
   };
   static const ComponentDef def{
       .kind = "attention.qsa",

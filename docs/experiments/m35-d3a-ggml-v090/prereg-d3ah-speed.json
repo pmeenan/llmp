@@ -1,0 +1,14 @@
+{
+  "slice": "D3a-h (M3.5), 2026-11-12: re-gate DeepSeek V4 after the scoped block32 signed-16 grant on attention.mqa (target and DSpark) lands (DSpark's embedding.inject fc failed its quality measure and keeps the exact-F32 product). Written before any timing run it governs; reuses prereg-d3ag-landed-speed.json's rules.",
+  "arms": {
+    "old": "e8fd6389 (GGML v0.6.0, D3a-f's old arm), rebuilt as spark-native llmp-runtime in ~/src/llmp-wt/d3ah-old on spark from `git archive e8fd6389` (no Git metadata; tools/source_manifest.py tree digest 4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc)",
+    "new": "main 61eb6874 plus the D3a-h working tree as it lands: role-scoped numerical evidence, the I16 sites on attention.mqa and attention.qsa with their own registered record (d3ah-i16-attention-quality-evidence.json, SHA-256 89d0a2a0...). spark-native llmp-runtime in ~/src/llmp-wt/d3ah on spark; its tools/source_manifest.py tree digest is printed in each job log (this file is kept outside that tree on spark)"
+  },
+  "protocol": "tools/speed_gate.py unchanged from main 61eb6874: ABBA blocks from `speed_gate.py plan --job-runs 4` (one primed block a job), the matched 1% non-inferiority rule (one-sided 97.5% upper bound at most ln(1.01)), the deepseek family's min_blocks 3 / max_blocks 6 and default configuration (C1/C2/C4, DSpark speculation), spark-job --gpu, no other host work during timing, no diagnostic switches or runtime environment. Both arms use the same published v1 artifacts (the default store). Every job's first step prints this file's SHA-256 and both trees' manifests; its second is a 300 s idle step.",
+  "runs": {
+    "deepseek": "old vs new on spark: blocks 1-3, then block by block to max 6 while the verdict is NOT PASSED; a FAIL stops the gate."
+  },
+  "not_regated": "Only the dsv4 mapping's served artifacts change plans: the Qwen3.8 UD-IQ3_XXS GGUF's attention.qsa tensors hold no Q8_0 (Q6_K q/k/v/output, BF16 indexer), so the new qsa site grants it nothing, and the schema change alone changes no plan of any served family (d3ah-plans-before/after, eleven families). gpt-oss, the Qwen3.8 GGUF and Gemma26/31 keep their D3a-g round-2 verdicts.",
+  "verdicts": "speed_gate.py verdict as defined: PASS, FAIL or NOT PASSED at max_blocks. A FAIL or NOT PASSED is reported with its numbers, never re-run to get a different answer. A block whose runs are INVALID is rerun (the tool's own rule). D3a-h's plan item asks for this re-measurement, not a PASS.",
+  "expectation": "Recorded before the runs, not a bound: the latest main figures (D3a-g landed) were decode +3.13/+1.68/+4.05% at C1/C2/C4, with the Q8_0 attention products on the exact-F32 vector kernel; D3a-g's withdrawn round 2, with I16 on these roles, measured decode -0.13/+1.44/+0.91% (spark-b)."
+}

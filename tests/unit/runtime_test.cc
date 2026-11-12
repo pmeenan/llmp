@@ -1602,6 +1602,43 @@ TEST(ServiceDiagnostics, TargetNumericalCandidatePolicyNeedsPaymentAndCanonicalT
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+// D3a-h: the drafter stage's diagnostic policy, as the target's: it needs the
+// paid startup tuple and canonical text, and sets only the drafter's policy.
+TEST(ServiceDiagnostics, DrafterNumericalCandidatePolicyNeedsPaymentAndCanonicalText) {
+  const int status = CrashChild([] {
+    // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads
+    constexpr const char* policy =
+        "max_decode_rows 16\nproduct vector_floats\ncandidate_numerics "
+        "block32_i16_product_input\n";
+    if (::setenv("LLMP_DIAGNOSTIC_DRAFTER_POLICY", policy, 1) != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_TARGET_POLICY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY") != 0)
+      std::_Exit(2);
+    llmp::runtime::ServingOptions options;
+    if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+        options.diagnostic_drafter_policy)
+      std::_Exit(3);
+    if (::setenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES", "auto", 1) != 0 ||
+        ::setenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES", "8388608", 1) != 0)
+      std::_Exit(4);
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+        options.diagnostic_drafter_policy != policy || options.diagnostic_target_policy)
+      std::_Exit(5);
+    if (::setenv("LLMP_DIAGNOSTIC_DRAFTER_POLICY", "candidate_numerics all\n", 1) != 0)
+      std::_Exit(6);
+    llmp::runtime::ServingOptions refused;
+    if (llmp::runtime::ApplyServiceDiagnosticEnvironment(refused) ||
+        refused.diagnostic_drafter_policy || refused.diagnostic_auto_startup)
+      std::_Exit(7);
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::_Exit(0);
+  });
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 TEST(ServiceDiagnostics, TheRetiredComponentSelectorIsIgnored) {
   const int status = CrashChild([] {
     // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads

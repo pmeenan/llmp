@@ -874,6 +874,10 @@ plans without a declared execution domain. The internal
 pair is an override for matched controls only: explicit startup bytes
 select a fixed prepayment, and the cap lowers the ceiling (an automatic
 start holds a cap past the ordinary budget to it); serving never needs it.
+With that pair, `LLMP_DIAGNOSTIC_TARGET_POLICY` replaces the target stage's
+planning policy and `LLMP_DIAGNOSTIC_DRAFTER_POLICY` (D3a-h) the drafter
+stage's, each as canonical policy text (`planner/policy.h`), for matched
+diagnostic arms such as an unqualified `candidate_numerics` proposal.
 
 **The reclaim order** (`Server::Reclaim`, `memory/reclaim.h`; D-055 as
 amended 2026-10-02). Whatever can give memory back goes through one

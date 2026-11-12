@@ -33,6 +33,12 @@ An approval receipt, container name or component kind does not supply permission
 For example, sigmoid per-stream HC normalization and Sinkhorn normalization do
 not share a numerical site simply because both use `hc.mix`.
 
+Since D3a-h (2026-11-12) each record also names its scope, the component kinds
+and roles it covers, and a site joins only a record that lists its component
+and role (D-126 as amended). The four reports below predate role naming: their
+scopes freeze the transfer this section accepted, every component that declared
+the record's semantic at main `61eb6874`, role by role.
+
 The existing reports are provenance for GB10 evidence. None supplies sm86
 qualification. These records do not claim a newly measured checkpoint result.
 

@@ -246,14 +246,17 @@ D1, D2 and T9 landed; details in the audit above):
       ([landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
       Open: DeepSeek V4 FAIL on the landed tree at three blocks, decode C1/C2/C4
       +3.13/+1.68/+4.05% (its Q8_0 attention products on the exact-F32 vector kernel;
-      C4 prefill PASS, C1/C2 prefill and all wall cells open at the stop) — D3a-h;
+      C4 prefill PASS, C1/C2 prefill and all wall cells open at the stop) — D3a-h
+      re-measured it with the scoped I16 attention grant (below);
       gpt-oss C4 decode FAIL (+3.02% [+2.49, +3.54], round 2): the new products are
       0.3 ms a C4 step faster than v0.6.0's, the loss is +1.17 ms in the identical-code
       MoE expert kernel, which depends on content (the arms' greedy replies, so their
       experts, differ; a copy-instruction workload makes the new arm 1.0% faster at C4;
       no forced-token timing) is an **accepted exception (owner, 2026-11-12)** on that
       evidence; Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%, upper 1.08%, block SD
-      1.25%, round 2). Next: D3a-h for DeepSeek.
+      1.25%, round 2). Next: DeepSeek's remaining gap after D3a-h (below).
+      D3a-h also fixed a race in this item's `DecodeGpuTest.I16SchedulesReturnDotOneBits`
+      (RE-064: 2 of 50 repetitions failed before, 100 of 100 pass after).
 - [ ] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the
       attention roles D3a-g withdrew. First a schema change: evidence records gain a
       component/role scope (`src/runtime/numerical_evidence.cc` and admission in
@@ -267,6 +270,30 @@ D1, D2 and T9 landed; details in the audit above):
       the prefill-scored passage. Done when those grants are attributed to their own
       registered evidence and pass, and DeepSeek's C2/C4 decode gap against v0.6.0 is
       re-measured by the matched gate.
+      Partly landed; open because DeepSeek's C2/C4 decode gate fails and `fc` is unqualified
+      (2026-11-12, [record](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)):
+      every evidence record carries a component/role scope (`EvidenceJoinsSite`;
+      D-126 amended); the schema alone changes no captured plan of eleven served
+      families (292,109 records identical). `attention.mqa` (target and DSpark) and
+      `attention.qsa` (q/k/v/output) take I16 from their own record, which passed
+      pre-registered decode-path measures against llama.cpp v0.6.0 (teacher-forced
+      NLL, 4,096 targets, chunks 1 and 4: DeepSeek V4 UD-Q2_K_XL and the IQ2_XXS target, whose
+      Q8_0 `q_a` the former lacks; Qwen3.8 UD-Q3_K_XL archived for it) and DSpark's
+      drafter acceptance (0.6550 against 0.6536). At the landed defaults the target's
+      replies change; on a widened 48-turn re-gate whose bound came from the measure's
+      own spread, all ten mqa roles fail (−1.27 pp, bound 1.0) and the set without the
+      compressor's `comp_kv`/`comp_gate` passes (+0.11 pp), so those two stay exact. FixedPrompt passes
+      with its unchanged bound at 1.4030 of 2.0 (main 1.4990; 1.9947 with the ten-role
+      scope); the DeepSeek
+      pins were re-recorded after those checks. Open: DSpark's `fc` failed its
+      measure (the full arm's acceptance −2.92 pp with every reply changed, not
+      attributable) and keeps the exact-F32 product; qualifying it needs a measure
+      with the target's tokens fixed. DeepSeek V4 against v0.6.0 at six blocks
+      ([gate](experiments/m35-d3a-ggml-v090/d3ah-deepseek-speed.json)): **FAIL**, decode
+      C1/C2/C4 −0.29/+1.30/+1.24% (C2 FAIL, upper 1.58%; C4 NOT PASSED; main was
+      +3.13/+1.68/+4.05%), every prefill and wall cell PASS; that gate timed the ten-role
+      scope, and the landed eight-role scope is not re-gated. The remaining C2/C4 gap is
+      not traced (no cause is attributed to `fc`); it and `fc`'s qualification stay open.
 - [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
       removes nullable-KV-row compiler stack cost while retaining synchronization.
       Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus

@@ -17,12 +17,23 @@ namespace llmp::runtime {
 // These are bounds on optimization evidence, never request admission limits.
 enum class NumericalPipeline : std::uint8_t { kLlm, kImage };
 
+// One component kind and the exact weight roles a record's evidence covers on
+// it (D3a-h). Empty roles: that component's activation-only sites. A
+// component's declared site joins a record only when the record's scope lists
+// the site's component and role; a record with no scope grants nothing, so a
+// semantic's evidence never transfers to a component or role it does not list.
+struct NumericalEvidenceScope {
+  std::string_view component;
+  std::span<const std::string_view> roles{};
+};
+
 struct ComponentNumericalEvidence {
   ir::NumericalChange change;
   std::string_view semantic, report, digest;
   std::string_view device_class, device_model;
   std::uint32_t arch, multiprocessors;
   std::span<const format::Encoding> encodings;
+  std::span<const NumericalEvidenceScope> scope;
   std::span<const std::uint64_t> rows{};
   std::uint64_t rows_per_owner = 0;
   std::uint32_t owners = 0;
@@ -43,6 +54,18 @@ std::span<const ComponentNumericalEvidence> ComponentNumericalEvidenceTable();
 bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t head_dim);
 bool EvidenceDeviceMatches(const ComponentNumericalEvidence& evidence,
                            const planner::DeviceFacts& device);
+// Whether the record's scope lists this component kind and weight role (an
+// empty role: an activation-only site of that component).
+bool EvidenceScopeCovers(const ComponentNumericalEvidence& evidence, std::string_view component,
+                         std::string_view role);
+// The join admission makes between one declared site, at one component kind,
+// role and stored encoding, and one record: the same pipeline, change and
+// semantic, a scope naming that component and role, the device and the
+// encoding. Row/owner domains and dimensions are admission's.
+bool EvidenceJoinsSite(const ComponentNumericalEvidence& evidence, NumericalPipeline pipeline,
+                       const components::NumericalSite& site, std::string_view component,
+                       std::string_view role, format::Encoding encoding,
+                       const planner::DeviceFacts& device);
 
 }  // namespace llmp::runtime
 

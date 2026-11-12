@@ -1,17 +1,17 @@
 {
  "digests": {
   "heads.0": "c6bab2d1719a1c33adc0b5e1a36900e56a8415830d9495871eee65f524d02904",
-  "heads.1": "7ffa61e52da30a984158d49fe1bd264cf70dd5cbbc4ccdaab4a32b49c221aedc",
+  "heads.1": "ed6c8ed35208a4103e5119572cf3ff7bd82f2f19b2cf8c7a0ecec67dec06e4a6",
   "history.0": "28e299c73b382738c810c5eb1d256e2bf4f65f9c96195a548177b6305bf1f13e",
   "history.1": "22050d3b45304e7af0872de20a630bcfb5e50650be32b938fa5f9ff2e65dbbac",
-  "logits.0": "893e200effbcfb61f2244d68d97b64f4e78ca87c797a8ff7cb869a614c959ed4",
-  "logits.1": "8d323c89708cbf2541b64463077ee9184bfd4325a454b47776c5b599a1ac4a93",
-  "state.0": "50133da3d12d87fb8cd2a8969324d9403f2aff81dcd28b447751d6a3005d7e2d:2567:35",
-  "state.1": "50133da3d12d87fb8cd2a8969324d9403f2aff81dcd28b447751d6a3005d7e2d:2567:35",
-  "state.2": "8a2d403bcd531e48cdad48d865638605b973fac52e62696c4379f6251b76bfa5:2575:35",
+  "logits.0": "aab3255c889d4c9584a805a4b28b5b91e9d0bcdb1c0240fda6e6347b6465bfe3",
+  "logits.1": "6cb78b3228bd29819e7b4f17217ba96871ee4a31e99c54ae8df8abdafc0304dc",
+  "state.0": "5d11fe8eb8cb9d508830509e3eddadc3ece90f73c1f569508020027233b2c80b:2567:35",
+  "state.1": "5d11fe8eb8cb9d508830509e3eddadc3ece90f73c1f569508020027233b2c80b:2567:35",
+  "state.2": "f94419738ec847dae851811ce55debce22af0470aaab7d1c25f372e9e76a3a25:2575:35",
   "tokens.0": "223,22,16,23,201,223,128822,201",
   "tokens.1": "3648,303,531,6617,18780,6561,320,4482"
  },
  "family": "dsv4_iq2xxs",
- "provenance": "Spark 2026-11-08, final D3a qualified original-order block32 I16/PairDot plus consensus and qualified GLU preference; runtime7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33, target test ELFc2779bb851ea93325a27901cc020446bc8f5f9c16b2cdb6239853b11cbae1896. Replaces prior GGML v0.9.0 2026-11-07 frozen observations only; final independent FixedPrompt original bound2 passed worst1.499, all14 DSV4 truth/lifecycle controls passed; no independent reference or bound changes."
+ "provenance": "spark-b 2026-11-12, D3a-h final tree (main 61eb6874 plus the scoped attention.mqa/attention.qsa block32 I16 grant, d3ah-i16-attention-quality-evidence.json); re-recorded only after independent checks passed: teacher-forced decode-row NLL against llama.cpp v0.6.0 over 4,096 targets at chunks 1 and 4 on the UD-Q2_K_XL target (prereg-d3ah-quality.json dsv4-c1/c4 PASS) and on the IQ2_XXS AProjQ8 target, whose Q8_0 attn_q_a the UD-Q2_K_XL run does not exercise (dsv4iq2-c1/c4 PASS, run after the pins were recorded; the recorded bits are the same grant's), DSpark's drafter acceptance against its target (PASS), and Dsv4EngineTarget.FixedPrompt against llama.cpp with unchanged bounds (worst watched |d| 1.9947 of 2.0; main 1.4990). The record's digest changed after recording (review B1 added the IQ2_XXS results); the arithmetic and these digests did not."
 }

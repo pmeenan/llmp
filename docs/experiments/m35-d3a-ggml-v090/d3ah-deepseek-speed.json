@@ -1,0 +1,220 @@
+{
+ "slice": "D3a-h (M3.5), 2026-11-12: DeepSeek V4 re-gated with the scoped block32 I16 grant on attention.mqa (target and DSpark); DSpark's embedding.inject fc keeps the exact-F32 product",
+ "prereg": "prereg-d3ah-speed.json",
+ "prereg_sha256": "2b805da1059d7c0a7381d78bf249cbba963454c178e259e8f290eb94d1ef0188",
+ "protocol": "tools/speed_gate.py at main 61eb6874, unchanged; ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job, a 300 s idle step before each; blocks 1-3, then 4-6 while CONTINUE (NOT PASSED), as the pre-registration says",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git (spark ~/d3ah/gate-ds); deleted at slice cleanup",
+ "family": "deepseek",
+ "host": "spark",
+ "jobs": [
+  "d3ah-ds-01",
+  "d3ah-ds-02",
+  "d3ah-ds-03",
+  "d3ah-ds-04",
+  "d3ah-ds-05",
+  "d3ah-ds-06"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "runtime_sha256": "1c21c2a03970ade1c0febc7a5691b4665fc05bb0565674a46c15f9469321ede8",
+   "build": "~/src/llmp-wt/d3ah-old on spark, rebuilt from git archive e8fd6389 (job d3ah-oldbuild)"
+  },
+  "new": {
+   "base": "61eb6874",
+   "source_manifest": "e61ffa417624b0332551b8c7be2fa2d5fe33ce57dd421bb02f667772f561f732",
+   "runtime_sha256": "f83f9daa1737713518a5284640c46b46606de6e3df4975adc31abff726ce1bd6",
+   "build": "~/src/llmp-wt/d3ah on spark (job d3ah-build2); after timing only comments in src/runtime/numerical_evidence.cc, a test's synchronization (decode_gpu_test.cc), the three re-recorded DeepSeek pins and docs changed"
+  }
+ },
+ "verdict": {
+  "deepseek": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.002891495157106467,
+     "sd": 0.004801012837656928,
+     "half_width": 0.005039173583797516,
+     "upper": 0.0021476784266910485,
+     "lower": -0.007930668740903982,
+     "verdict": "PASS",
+     "old_mean": 34.84997455608999,
+     "new_mean": 34.950634470643884,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 6,
+     "mean": 0.0013053936282668007,
+     "sd": 0.006837593934740097,
+     "half_width": 0.007176782045326114,
+     "upper": 0.008482175673592916,
+     "lower": -0.005871388417059313,
+     "verdict": "PASS",
+     "old_mean": 8.671987333330131,
+     "new_mean": 8.68338724999679,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 6,
+     "mean": 6.328867745169951e-05,
+     "sd": 0.005686442743044924,
+     "half_width": 0.005968526439207306,
+     "upper": 0.006031815116659006,
+     "lower": -0.005905237761755606,
+     "verdict": "PASS",
+     "old_mean": 10.390773035070415,
+     "new_mean": 10.390145652004593,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.01292514424009848,
+     "sd": 0.002611305779895978,
+     "half_width": 0.002740843140859331,
+     "upper": 0.015665987380957813,
+     "lower": 0.01018430109923915,
+     "verdict": "FAIL",
+     "old_mean": 34.986788646029424,
+     "new_mean": 34.5374824958751,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.prefill_s": {
+     "blocks": 6,
+     "mean": -0.0016799906181707177,
+     "sd": 0.007378815051976262,
+     "half_width": 0.007744851169319727,
+     "upper": 0.006064860551149009,
+     "lower": -0.009424841787490444,
+     "verdict": "PASS",
+     "old_mean": 18.36188680666722,
+     "new_mean": 18.33116597658712,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.wall_tok_s": {
+     "blocks": 6,
+     "mean": 0.0030859156186142417,
+     "sd": 0.006105096629074831,
+     "half_width": 0.006407948218438724,
+     "upper": 0.009493863837052965,
+     "lower": -0.003322032599824482,
+     "verdict": "PASS",
+     "old_mean": 9.992803280914796,
+     "new_mean": 9.962054718951824,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.012293939361768293,
+     "sd": 0.0032230178183156534,
+     "half_width": 0.0033828999836816353,
+     "upper": 0.015676839345449927,
+     "lower": 0.008911039378086658,
+     "verdict": "NOT PASSED",
+     "old_mean": 53.27572350905974,
+     "new_mean": 52.624837429539205,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 6,
+     "mean": -0.001153354879495738,
+     "sd": 0.004530695769091956,
+     "half_width": 0.00475544707082552,
+     "upper": 0.003602092191329782,
+     "lower": -0.005908801950321258,
+     "verdict": "PASS",
+     "old_mean": 36.34244784166125,
+     "new_mean": 36.300466560336645,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 6,
+     "mean": 0.0012167881671439143,
+     "sd": 0.003792723861087007,
+     "half_width": 0.003980867066532491,
+     "upper": 0.005197655233676405,
+     "lower": -0.002764078899388577,
+     "verdict": "PASS",
+     "old_mean": 11.164651870989063,
+     "new_mean": 11.151067535379036,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 6,
+     "mean": -0.0020319620768229165,
+     "sd": 0.07224661044584287,
+     "half_width": 0.07583050143545907,
+     "upper": 0.07379853935863614,
+     "lower": -0.07786246351228199,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.8805004755656,
+     "new_mean": 114.87846851348877,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "1c21c2a03970ade1c0febc7a5691b4665fc05bb0565674a46c15f9469321ede8"
+    ],
+    "new": [
+     "f83f9daa1737713518a5284640c46b46606de6e3df4975adc31abff726ce1bd6"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "FAIL at the maximum six blocks: C2 decode +1.30% (upper +1.58%); C4 decode NOT PASSED +1.24% (upper +1.58%); the other seven metrics PASS, C1 decode -0.29%. Against main's landed-scope gate (Q8_0 attention on the exact-F32 vector kernel; d3ag-landed-deepseek-speed.json) decode moves from +3.13/+1.68/+4.05% to -0.29/+1.30/+1.24% at C1/C2/C4 and every prefill and wall cell now passes. Not traced in this slice and not attributed to any one product; D3a-g round 2's diagnostics list candidates (DSpark's fc on its exact-F32 kernel, the I16 preparations a step, the routed-expert kernel's content dependence), none measured here."
+}

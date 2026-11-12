@@ -188,6 +188,15 @@ bounds and upstream kernel bodies. Apply the same completion before timing;
 finding, not evidence of an upstream arithmetic bug. Commands, initial failures
 and corrected checks: [3inst report](experiments/m35-exl3-3inst/README.md).
 
+It bit again in `DecodeGpuTest.I16SchedulesReturnDotOneBits` (D3a-g's test,
+found in D3a-h on spark-b): each schedule's NaN-poisoned output buffer was
+uploaded with pageable `cudaMemcpy` and written on a nonblocking stream, so
+2 of 50 repetitions failed on random schedules and shapes (the late poison
+landing over the products). A `cudaDeviceSynchronize()` after the uploads, as
+the file's other I16 tests already had, passed 100 of 100 (jobs `d3ah-i16rep`,
+`d3ah-i16rep2`). Device tests that upload with pageable copies and then use a
+nonblocking stream need that completion.
+
 ## RE-063: Prompt scores depend on the scoring geometry, by up to 13% PPL  (2026-10-29, status: wontfix)
 
 `spark` (GB10, driver 580.178.04), `c36589b2`'s runtime and the gate

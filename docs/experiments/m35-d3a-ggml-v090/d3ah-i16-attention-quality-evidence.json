@@ -1,0 +1,543 @@
+{
+ "format": "llmp-component-numerical-quality-evidence-v1",
+ "semantic": "product.block32_i16",
+ "change": "block32_i16_product_input",
+ "device": {
+  "device_class": "sm_121",
+  "device_model": "NVIDIA GB10",
+  "arch": 121,
+  "multiprocessors": 48
+ },
+ "encoding": "q8_0",
+ "anchor": "matmul",
+ "roles": {
+  "attention.mqa": [
+   "q_a",
+   "q_b",
+   "kv",
+   "out_a",
+   "out_b",
+   "idx_q",
+   "idx_kv",
+   "idx_gate"
+  ],
+  "attention.qsa": [
+   "q",
+   "k",
+   "v",
+   "output"
+  ]
+ },
+ "rows": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15
+ ],
+ "scope": "D3a-h: the unchanged per-row block32 signed-16 product (D3a-g round 2's bit-identical schedules) on the Q8_0 product roles above, registered as its own record scoped to exactly these components and roles (runtime/numerical_evidence.cc; the three earlier I16 reports keep their own scopes, which name none of them). Rows 1-15: every schedule's row equals Dot<1>'s bits (DecodeGpuTest.I16SchedulesReturnDotOneBits, d3ag-i16-operator-sweep.json), so the per-row arithmetic measured at one and four rows (and DSpark's draft rows) is each listed row's. No new device or encoding; no speed claim. Review round 3 (2026-11-12) removed attention.mqa comp_kv and comp_gate: with them the landed configuration's DSpark acceptance failed its widened, pre-registered re-gate (dspark_wide below); without them it passed.",
+ "prereg": {
+  "file": "prereg-d3ah-quality.json",
+  "note": "Formulas fixed before any measurement; each family's numeric bounds written from its own baseline runs before its governed runs. The file grew family by family; earlier families' entries never changed. Governed jobs printed the file's SHA-256 as it was when they started (d3ah-ds-cand fac9633d..., d3ah-dspark-cand 2afad85c..., d3ah-dspark-full 0f679a26..., d3ah-qw-cand 7f7dcda9...); each gate report records the SHA-256 of the version it read (DeepSeek's two read 2afad85c..., whose dsv4 entries equal fac9633d...'s). Review follow-up B1 added the dsv4iq2-* entries (8355c1d9...) before d3ah-iq2-cand; no earlier entry changed."
+ },
+ "truth": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103, b11429) on the same GGUF through tools/reference/logits.py: R1 one-row batches (the truth), R512 512-row batches (its own arithmetic spread); 4,096 teacher-forced targets (four corpus passages, the GGUF's own tokenizer).",
+ "independent_quality": {
+  "dsv4_target": {
+   "checkpoint": "unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93 UD-Q2_K_XL; served v1 artifact 01a5e5ba...",
+   "host": "spark-b",
+   "jobs": "d3ah-ds-base, d3ah-ds-ref (baselines), d3ah-ds-cand (governed)",
+   "arms": "llmp-runtime main 61eb6874 (e347850f...), prefill chunk 1 and 4 (each scored row on the decode-row products), target alone (no drafter), exact = the serving policy, candidate = the same plus candidate_numerics block32_i16_product_input; the candidate's plans (d3ah-plans-dscand) put every Q8_0 attention.mqa product on llmp.decode.vector_i16/prepared_i16_product and leave no exact-F32 vector product",
+   "chunk1": {
+    "prereg_sha256": "2afad85ccd6421b8fb7b22f7399bf320094e2c50e2f3e6afd417725ce2c130de",
+    "targets": 4096,
+    "ppl": {
+     "truth": 25.318615,
+     "batched": 25.249997,
+     "exact": 25.262205,
+     "candidate": 25.257096
+    },
+    "ppl_delta_pct": {
+     "batched": -0.271,
+     "exact": -0.2228,
+     "candidate": -0.243
+    },
+    "spread": 0.1102,
+    "exact_dist": 0.09542,
+    "cand_dist": 0.09384,
+    "cand_exact": 0.08948,
+    "excess": -0.00158,
+    "excess_ci95": [
+     -0.00507,
+     0.00174
+    ],
+    "hard": {
+     "batched": 114,
+     "exact": 69,
+     "candidate": 77
+    },
+    "checks": [
+     {
+      "bound": "max_cand_dist_excess",
+      "value": -0.001579,
+      "limit": 0.02755,
+      "pass": true
+     },
+     {
+      "bound": "max_cand_exact",
+      "value": 0.089483,
+      "limit": 0.110201,
+      "pass": true
+     },
+     {
+      "bound": "max_abs_ppl_delta_pct",
+      "value": 0.242978,
+      "limit": 0.49382,
+      "pass": true
+     },
+     {
+      "bound": "max_hard",
+      "value": 77,
+      "limit": 183,
+      "pass": true
+     }
+    ],
+    "dumps_sha256": {
+     "truth": "9f412a6a7c2a02a834d237f49abd6bee08a8e4aaa41ef3bc9f9ad255c13ea349",
+     "batched": "d298ab2005b905d37b7e4174320edfc2054704adb682d39be672c7467b32cccf",
+     "exact": "969974e7ac2d69ae2259bf24be1735aea0732e90589feea550b6e801b1a42639",
+     "candidate": "310e30d98a5157446775146d3bd8e74d9cc8064cc8bb6f166779b572a3ac8ad4"
+    },
+    "pass": true
+   },
+   "chunk4": {
+    "prereg_sha256": "2afad85ccd6421b8fb7b22f7399bf320094e2c50e2f3e6afd417725ce2c130de",
+    "targets": 4096,
+    "ppl": {
+     "truth": 25.318615,
+     "batched": 25.249997,
+     "exact": 25.267951,
+     "candidate": 25.252125
+    },
+    "ppl_delta_pct": {
+     "batched": -0.271,
+     "exact": -0.2001,
+     "candidate": -0.2626
+    },
+    "spread": 0.1102,
+    "exact_dist": 0.0942,
+    "cand_dist": 0.09689,
+    "cand_exact": 0.09574,
+    "excess": 0.00269,
+    "excess_ci95": [
+     -0.00086,
+     0.00637
+    ],
+    "hard": {
+     "batched": 114,
+     "exact": 59,
+     "candidate": 74
+    },
+    "checks": [
+     {
+      "bound": "max_cand_dist_excess",
+      "value": 0.002695,
+      "limit": 0.02755,
+      "pass": true
+     },
+     {
+      "bound": "max_cand_exact",
+      "value": 0.095739,
+      "limit": 0.110201,
+      "pass": true
+     },
+     {
+      "bound": "max_abs_ppl_delta_pct",
+      "value": 0.262615,
+      "limit": 0.471126,
+      "pass": true
+     },
+     {
+      "bound": "max_hard",
+      "value": 74,
+      "limit": 173,
+      "pass": true
+     }
+    ],
+    "dumps_sha256": {
+     "truth": "9f412a6a7c2a02a834d237f49abd6bee08a8e4aaa41ef3bc9f9ad255c13ea349",
+     "batched": "d298ab2005b905d37b7e4174320edfc2054704adb682d39be672c7467b32cccf",
+     "exact": "72fcef3ddc8ebcf2af9688f1481b596a55ed18390d4781426ecbdbe54f1785d1",
+     "candidate": "8e7b669371d6584589c76956ebc5aa23a903607f1bcf482dc94fc87c702e82de"
+    },
+    "pass": true
+   }
+  },
+  "dsv4_iq2xxs_target": {
+   "added": "Review follow-up B1 (2026-11-12): the served community IQ2_XXS target stores attn_q_a (attention.mqa q_a) as Q8_0 in all 43 layers; the UD-Q2_K_XL target's q_a is Q5_K/Q6_K, so q_a's target-side evidence is this run (DSpark's q_a, Q8_0, is covered by the drafter's acceptance).",
+   "checkpoint": "antirez/deepseek-v4-gguf@f71f23d5 DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf; served v1 artifact a4fb10cc...; its Q8_0 tensors: attn_q_a, attn_q_b, attn_kv, attn_output_a/b (43 layers each; the candidate's only ungranted Q8_0 products), shared experts and output (already granted)",
+   "host": "spark-b",
+   "jobs": "d3ah-iq2-base (baselines and bounds, prereg entries dsv4iq2-*), d3ah-iq2-cand (governed)",
+   "arms": "as dsv4_target: main 61eb6874 rebuilt (57b60328...), the same 4,096 IDs, chunks 1 and 4, exact = serving policy, candidate = plus candidate_numerics; llama.cpp v0.6.0 loads the GGUF",
+   "chunk1": {
+    "prereg_sha256": "8355c1d901d9427c663be32c2644634256de17f51dbae75c43ef945d7c4e4b1b",
+    "targets": 4096,
+    "ppl": {
+     "truth": 25.350421,
+     "batched": 25.232775,
+     "exact": 25.261853,
+     "candidate": 25.310137
+    },
+    "ppl_delta_pct": {
+     "batched": -0.4641,
+     "exact": -0.3494,
+     "candidate": -0.1589
+    },
+    "spread": 0.09174,
+    "exact_dist": 0.08209,
+    "cand_dist": 0.08356,
+    "cand_exact": 0.07951,
+    "excess": 0.00148,
+    "excess_ci95": [
+     -0.00169,
+     0.0045
+    ],
+    "hard": {
+     "batched": 71,
+     "exact": 43,
+     "candidate": 56
+    },
+    "checks": [
+     {
+      "bound": "max_cand_dist_excess",
+      "value": 0.001477,
+      "limit": 0.022934,
+      "pass": true
+     },
+     {
+      "bound": "max_cand_exact",
+      "value": 0.079507,
+      "limit": 0.091737,
+      "pass": true
+     },
+     {
+      "bound": "max_abs_ppl_delta_pct",
+      "value": 0.158906,
+      "limit": 0.81345,
+      "pass": true
+     },
+     {
+      "bound": "max_hard",
+      "value": 56,
+      "limit": 114,
+      "pass": true
+     }
+    ],
+    "dumps_sha256": {
+     "truth": "5ad341e7c4200440f5ae04bc565fa67aab2aee9c61f3222d0b5533a51f493eb5",
+     "batched": "90bd71718890001bcaab6cf4879faaf601f564f25247d4b1f05459b5095a8d5e",
+     "exact": "16c1401bc36c16665b2139531692cad99dc87eaf36bac03ef271297c574efab4",
+     "candidate": "a9d99019004c6d10129151e0d99d9e7d81bfcbd3c4aa18d412ffe06dea1702d0"
+    },
+    "pass": true
+   },
+   "chunk4": {
+    "prereg_sha256": "8355c1d901d9427c663be32c2644634256de17f51dbae75c43ef945d7c4e4b1b",
+    "targets": 4096,
+    "ppl": {
+     "truth": 25.350421,
+     "batched": 25.232775,
+     "exact": 25.23982,
+     "candidate": 25.281303
+    },
+    "ppl_delta_pct": {
+     "batched": -0.4641,
+     "exact": -0.4363,
+     "candidate": -0.2726
+    },
+    "spread": 0.09174,
+    "exact_dist": 0.08343,
+    "cand_dist": 0.08483,
+    "cand_exact": 0.07934,
+    "excess": 0.0014,
+    "excess_ci95": [
+     -0.00181,
+     0.00461
+    ],
+    "hard": {
+     "batched": 71,
+     "exact": 56,
+     "candidate": 46
+    },
+    "checks": [
+     {
+      "bound": "max_cand_dist_excess",
+      "value": 0.001403,
+      "limit": 0.022934,
+      "pass": true
+     },
+     {
+      "bound": "max_cand_exact",
+      "value": 0.079338,
+      "limit": 0.091737,
+      "pass": true
+     },
+     {
+      "bound": "max_abs_ppl_delta_pct",
+      "value": 0.272647,
+      "limit": 0.900363,
+      "pass": true
+     },
+     {
+      "bound": "max_hard",
+      "value": 46,
+      "limit": 127,
+      "pass": true
+     }
+    ],
+    "dumps_sha256": {
+     "truth": "5ad341e7c4200440f5ae04bc565fa67aab2aee9c61f3222d0b5533a51f493eb5",
+     "batched": "90bd71718890001bcaab6cf4879faaf601f564f25247d4b1f05459b5095a8d5e",
+     "exact": "8910f60d30bec7250bb31fbce15b1c34a76146d58037d38ff1c8ac2ac5d5edf3",
+     "candidate": "231ec7123bd653b77beae44b6a8719777ffc5be6c16e88207b04e6601c8bbceb"
+    },
+    "pass": true
+   }
+  },
+  "dspark": {
+   "measure": "d3ah_dspark.py: DeepSeek V4 + DSpark, eight fresh greedy 256-token turns through llmp-runtime chat; acceptance = accepted / drafted, the drafts checked against the target's greedy tokens; only LLMP_DIAGNOSTIC_DRAFTER_POLICY differs (d3ah build 46e6dcb4.../spark-b build)",
+   "baselines": {
+    "exact-a (spark)": 0.6536042573778423,
+    "exact-b (spark)": 0.6536042573778423,
+    "exact-c (spark-b)": 0.6536042573778423,
+    "note": "identical turn by turn (drafted, accepted, token digests) on both hosts"
+   },
+   "candidate": {
+    "acceptance": 0.6550387596899225,
+    "drafted": 2064,
+    "accepted": 1352,
+    "turns_with_equal_tokens": 8
+   },
+   "checks": [
+    {
+     "bound": "max_acceptance_drop_pp",
+     "value": -0.14345023120801992,
+     "limit": 1.0,
+     "pass": true
+    }
+   ],
+   "prereg_sha256": "2afad85ccd6421b8fb7b22f7399bf320094e2c50e2f3e6afd417725ce2c130de",
+   "job": "d3ah-dspark-cand (spark-b)",
+   "pass": true,
+   "plans": "d3ah-plans-dspcand: DSpark's draft plan (stage 1, three rows) runs its Q8_0 attention.mqa products on I16",
+   "landed_configuration": "SUPERSEDED by dspark_wide: the 8-turn landed run (d3ah-dspark-landed, acceptance 0.62307, -3.05 pp against exact-a) applied a bound set for a drafter-only change on fixed replies to a target-side change that moved every reply; its spread on that axis was unmeasured and 8 turns let a few replies move it by more than 1 pp. Kept as history."
+  },
+  "dspark_fc_withdrawn": {
+   "why": "DSpark's embedding.inject fc runs in the target's step program (the target writes the drafter's injected rows), so it follows the target's policy: the dspark arm did not exercise it. A pre-registered full arm (dspark-full: the candidate line in both policies, so target mqa, DSpark mqa and fc on I16) FAILED its bound.",
+   "candidate": {
+    "acceptance": 0.6244131455399061,
+    "drafted": 2130,
+    "accepted": 1330,
+    "turns_with_equal_tokens": 0
+   },
+   "checks": [
+    {
+     "bound": "max_acceptance_drop_pp",
+     "value": 2.9191111837936212,
+     "limit": 1.0,
+     "pass": false
+    }
+   ],
+   "prereg_sha256": "0f679a2699602815cb7133d020595c2700bd212f3580776dc30bdb5ee12786a2",
+   "job": "d3ah-dspark-full (spark-b)",
+   "pass": false,
+   "reading": "The target's I16 attention changes its greedy replies in all eight turns, so this acceptance mixes a content change with fc's arithmetic and cannot attribute the drop; not re-run. fc keeps the exact-F32 vector product and gets no site or scope; qualifying it needs a pre-registered measure with the target's tokens held fixed."
+  },
+  "qwen38_qsa": {
+   "checkpoint": "unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee UD-Q3_K_XL (archived for D3a-h, staged on spark; its attention.qsa q/k/v/output are Q8_0, the indexer BF16 as in every published GGUF); slice-store import 8454818f... (not published, not served)",
+   "host": "spark",
+   "jobs": "d3ah-qw-base (baselines), d3ah-qw-cand (governed), d3ah-qw-plans (plan capture)",
+   "arms": "llmp-runtime d3ah schema-change build (46e6dcb4..., qsa's I16 site declared without evidence, so its exact arm runs the exact-F32 vector product), chunk 1 and 4, Qwen's serving policy +/- candidate_numerics; the candidate also takes attention.gdn's Q8_0 output (ssm_out, outside gdn's I16 roles): the decode plan's 84 exact-F32 vector products (12 x 4 qsa, 36 gdn output) all become I16, so the measure is a superset of the qsa grant and grants gdn's output nothing",
+   "chunk1": {
+    "prereg_sha256": "7f7dcda9522bd8d315e55ccb7a929a14aa0a4f50bcb6b60196c7b3e0de66f992",
+    "targets": 4096,
+    "ppl": {
+     "truth": 20.284758,
+     "batched": 20.201029,
+     "exact": 20.226107,
+     "candidate": 20.269406
+    },
+    "ppl_delta_pct": {
+     "batched": -0.4128,
+     "exact": -0.2891,
+     "candidate": -0.0757
+    },
+    "spread": 0.22369,
+    "exact_dist": 0.26933,
+    "cand_dist": 0.27189,
+    "cand_exact": 0.1909,
+    "excess": 0.00255,
+    "excess_ci95": [
+     -0.00626,
+     0.01163
+    ],
+    "hard": {
+     "batched": 364,
+     "exact": 437,
+     "candidate": 423
+    },
+    "checks": [
+     {
+      "bound": "max_cand_dist_excess",
+      "value": 0.002553,
+      "limit": 0.055923,
+      "pass": true
+     },
+     {
+      "bound": "max_cand_exact",
+      "value": 0.190902,
+      "limit": 0.223693,
+      "pass": true
+     },
+     {
+      "bound": "max_abs_ppl_delta_pct",
+      "value": 0.075686,
+      "limit": 0.701909,
+      "pass": true
+     },
+     {
+      "bound": "max_hard",
+      "value": 423,
+      "limit": 801,
+      "pass": true
+     }
+    ],
+    "dumps_sha256": {
+     "truth": "4ed8a7f74a6158b128e967dc2d325a43f3404b77ce802463c7871fa740679189",
+     "batched": "eb70d9534eaf3c9ec52605fe0fa9bf8e9a57940162964a25dad3bb26c37e1542",
+     "exact": "8cdbee285a776acd31c1dbbc0260b25f7987c4143ea025f4a90f110ea68b6305",
+     "candidate": "a5f14685f34f58dc14368b06921d9f7c97e6bfb6db7bc05b32ee033e3f33d4e2"
+    },
+    "pass": true
+   },
+   "chunk4": {
+    "prereg_sha256": "7f7dcda9522bd8d315e55ccb7a929a14aa0a4f50bcb6b60196c7b3e0de66f992",
+    "targets": 4096,
+    "ppl": {
+     "truth": 20.284758,
+     "batched": 20.201029,
+     "exact": 20.262707,
+     "candidate": 20.189283
+    },
+    "ppl_delta_pct": {
+     "batched": -0.4128,
+     "exact": -0.1087,
+     "candidate": -0.4707
+    },
+    "spread": 0.22369,
+    "exact_dist": 0.27816,
+    "cand_dist": 0.26942,
+    "cand_exact": 0.17996,
+    "excess": -0.00874,
+    "excess_ci95": [
+     -0.01681,
+     -0.00038
+    ],
+    "hard": {
+     "batched": 364,
+     "exact": 447,
+     "candidate": 436
+    },
+    "checks": [
+     {
+      "bound": "max_cand_dist_excess",
+      "value": -0.008737,
+      "limit": 0.055923,
+      "pass": true
+     },
+     {
+      "bound": "max_cand_exact",
+      "value": 0.17996,
+      "limit": 0.223693,
+      "pass": true
+     },
+     {
+      "bound": "max_abs_ppl_delta_pct",
+      "value": 0.470674,
+      "limit": 0.521479,
+      "pass": true
+     },
+     {
+      "bound": "max_hard",
+      "value": 436,
+      "limit": 811,
+      "pass": true
+     }
+    ],
+    "dumps_sha256": {
+     "truth": "4ed8a7f74a6158b128e967dc2d325a43f3404b77ce802463c7871fa740679189",
+     "batched": "eb70d9534eaf3c9ec52605fe0fa9bf8e9a57940162964a25dad3bb26c37e1542",
+     "exact": "6f28ed4eb33d3ed426ffb1ff586dfc3c754da795493977f84663dd8f21203394",
+     "candidate": "1777fba8643ac0f4b97df9e146309d617a2493313ddea038a89e7e2900536383"
+    },
+    "pass": true
+   }
+  },
+  "dspark_wide": {
+   "prereg": "prereg-d3ah-quality.json entries dspark-wide (spread arms, formula, bound written before the governed run) and dspark-wide-roles (role search, written after the dspark-wide FAIL and before its runs)",
+   "host": "spark-b",
+   "measure": "48 fresh greedy 256-token turns (46 rewrite, 2 open prompts), DeepSeek V4 + DSpark at speed_gate's deepseek defaults; acceptance = accepted / drafted over all turns",
+   "spread": {
+    "job": "d3ah-wide-spread",
+    "old (v0.6.0, 2680a641...)": 0.6130828,
+    "main (61eb6874, d7cae44f...)": 0.6172724,
+    "main prefill_chunk 2048": 0.6172724,
+    "note": "old vs main: all 48 replies differ, 0.42 pp; the chunk-2048 arm changed no bits (every prompt shorter than either chunk), so it added no second reply-changing pair; per-turn difference SD 6.6 pp, so the 48-turn aggregate's own noise is about 1 pp"
+   },
+   "bound": "max(1.0, 2 * 0.42) = 1.0 pp below main",
+   "governed": {
+    "job": "d3ah-wide-gov",
+    "main-gov": 0.6172724,
+    "landed (all ten roles, f83f9daa-equivalent build 404b119b record)": 0.6045977,
+    "drop_pp": 1.2675,
+    "verdict": "FAIL"
+   },
+   "roles_search": {
+    "job": "d3ah-wide-roles (variants differ only in the scope's attention.mqa roles)",
+    "nocomp (no comp_kv/comp_gate)": {
+     "acceptance": 0.6183812,
+     "drop_pp": -0.1109,
+     "verdict": "PASS"
+    },
+    "noidx (no idx_*)": {
+     "acceptance": 0.6045977,
+     "drop_pp": 1.2675,
+     "verdict": "FAIL (identical to landed)"
+    },
+    "core (no comp_*, no idx_*)": {
+     "acceptance": 0.6183812,
+     "drop_pp": -0.1109,
+     "verdict": "PASS (identical to nocomp)"
+    },
+    "reading": "the compressor roles alone carry the change (the indexer roles' I16 leaves acceptance bit-identical either way); landed per the registered rule: the passing variant with the most roles, nocomp. 47 of 48 replies still differ from main's, so this pass is within the measure's own noise of about 1 pp, as the prereg's caveat recorded."
+   }
+  }
+ },
+ "actual_plans": "Schema change alone: d3ah-plans-before (main 61eb6874) and d3ah-plans-after (the scoped schema, no new record), spark, eleven served families (deepseek+DSpark, qwen38+MTP, qwen38-gguf, gemma2, gemma3, gemma26, gemma31, llama32, qwen25, gptoss, image), one short greedy chat turn each under --debug-plans: 292,109 plan records, every one identical (policy, graph and registry digests included). With this record the DeepSeek and DSpark Q8_0 attention.mqa products take I16; no other served family holds a Q8_0 attention.mqa/attention.qsa tensor. The compare output is d3ah-plan-capture.json (tool d3ah_plancap.py); the raw --debug-plans logs were deleted at cleanup.",
+ "exclusions": [
+  "No device other than the GB10",
+  "No MatMulId, routed experts, fused GLU or non-Q8_0 weights",
+  "No roles outside the lists above: attention.mqa idx_proj (F32 in the measured checkpoints), attention.qsa's indexer roles (BF16 in every published GGUF), DSpark's embedding.inject fc (failed, above)",
+  "attention.mqa comp_kv and comp_gate (the compressor): failed DSpark's widened acceptance re-gate; they keep the exact-F32 product"
+ ],
+ "reference_policy": "All references and bounds as pre-registered; no bound changed after a run; the failed fc arm is reported, not re-run."
+}

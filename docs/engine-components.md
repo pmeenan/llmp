@@ -436,7 +436,14 @@ primitive ids). It is deterministic. The steps:
   `NumericalQualification` facts, attached once during admission. Components
   declare semantic sites, anchors, roles, stored encodings and parameter
   conditions; admission joins these to explicit measured device evidence
-  (`components/numerics.h`, `runtime/numerical_evidence.cc`, D-126). Pinned
+  (`components/numerics.h`, `runtime/numerical_evidence.cc`, D-126). Each
+  evidence record also carries a scope (D3a-h): the component kinds and exact
+  weight roles its report names (an entry without roles covers that
+  component's activation-only sites). A site joins a record only when the
+  change, semantic, scope (its component and role), device and stored
+  encoding all match (`EvidenceJoinsSite`), so a semantic's evidence never
+  transfers to a component or role it does not list; declaring an existing
+  semantic on another component grants nothing until a record names it. Pinned
   approval rows, container names and component-kind proxies supply no grant.
   Effective device facts include an owned backend; absent device evidence
   preserves exact arithmetic and reports the missing requirement. These bind

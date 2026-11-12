@@ -1,17 +1,17 @@
 {
  "digests": {
   "heads.0": "e65387b177bf2b8109eeddfca66fc8f96fb9496219b4659389d8cc7328041e69",
-  "heads.1": "128f966271becb6debeca8a7610abc9043d725528101c589943f227f6bc3dd3b",
-  "history.0": "20bf492401552f2c270d8c72db6bce432508f9ee5be4afd8d908ae43bcbbbb3f",
-  "history.1": "d3da9c380a09e28c0990a5134834ebe1e68f05fce55373846edf134b9b5dd1bd",
-  "logits.0": "ac48cc3fd552e7c8d3b20e7e25d5c194cb6aff6dfeaf9749fa877ebdaeb889f2",
-  "logits.1": "3ce345067d3b1cfab21fb88cbb437a78546a03b5e3622b560885d5f40b61c47e",
-  "state.0": "6e3b3907d598cdea7b43a2a8ea9d24be4f3891f6346c55545ed630468e696c00:2567:35",
-  "state.1": "6e3b3907d598cdea7b43a2a8ea9d24be4f3891f6346c55545ed630468e696c00:2567:35",
-  "state.2": "534d32396a94f0694479fb5b71cf8d5f66b4bf259643858a0c9ade4036e3f4ad:2575:35",
-  "tokens.0": "223,22,16,23,16,20,16,20",
+  "heads.1": "34f2325a377d705ab5882ac4734c12af4a8eaeea3235b547025a212afd20d2ab",
+  "history.0": "150e2732948e66b09cc1a20163bea7e8a7b86a145f564b2b7d28f81ee0660451",
+  "history.1": "22d0207b70d27b7a530c3b928ca58824b613d270b15f91404cc9b98477b66b60",
+  "logits.0": "9f8db153c28f8d09472d55d9995bd7778119617471fab05dd11e5f726459a058",
+  "logits.1": "ab07ae7d9c0c98f4ea4db31d48715ccc3f9139b4005e9d57bb45c8da618f815a",
+  "state.0": "c269c63269b4e60a7bf570a27ef6ffa3e264df33058b2fbd4157f41b2d1a3b17:2567:35",
+  "state.1": "c269c63269b4e60a7bf570a27ef6ffa3e264df33058b2fbd4157f41b2d1a3b17:2567:35",
+  "state.2": "3398762ba41b519feea90222511a98c5ba956b8d806cf89fa4678b1da08ff319:2575:35",
+  "tokens.0": "223,22,16,20,16,20,16,20",
   "tokens.1": "16,20,16,20,16,20,16,20"
  },
  "family": "dsv4_target",
- "provenance": "Spark 2026-11-08, final D3a qualified original-order block32 I16/PairDot plus consensus and qualified GLU preference; runtime7c9855de2f3134adf9bf45f5cb5e10584461e18fe3983890260857358238fd33, target test ELFc2779bb851ea93325a27901cc020446bc8f5f9c16b2cdb6239853b11cbae1896. Replaces prior GGML v0.9.0 2026-11-07 frozen observations only; final independent FixedPrompt original bound2 passed worst1.499, all14 DSV4 truth/lifecycle controls passed; no independent reference or bound changes."
+ "provenance": "spark-b 2026-11-12, D3a-h final tree (main 61eb6874 plus the scoped block32 I16 grant on attention.mqa q_a/q_b/kv/out_a/out_b/idx_q/idx_kv/idx_gate and attention.qsa q/k/v/output; the compressor comp_kv/comp_gate stay exact; d3ah-i16-attention-quality-evidence.json 8447b6e7...); re-recorded only after independent checks passed: teacher-forced decode-row NLL against llama.cpp v0.6.0 over 4,096 targets at chunks 1 and 4 on the UD-Q2_K_XL and IQ2_XXS targets (prereg-d3ah-quality.json dsv4-*, dsv4iq2-* PASS, measured with the compressor roles also on I16, a superset), DSpark acceptance at the landed defaults on 48 turns within the bound set from its own spread (dspark-wide-roles nocomp PASS), and Dsv4EngineTarget.FixedPrompt against llama.cpp with unchanged bounds (worst watched |d| 1.4030 of 2.0; main 1.4990)."
 }

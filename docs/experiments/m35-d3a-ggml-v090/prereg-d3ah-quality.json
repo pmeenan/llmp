@@ -1,0 +1,319 @@
+{
+  "slice": "D3a-h (M3.5), 2026-11-12: decode-path quality of the block32 signed-16 (I16) products on the Q8_0 product roles of attention.mqa (DeepSeek V4 Flash 0731 UD-Q2_K_XL and its DSpark drafter, including DSpark's embedding.inject fc) and attention.qsa (Qwen3.8 Flash Next UD-Q3_K_XL q/k/v/output). The formulas below were fixed before any measurement; each family's numeric bounds were computed from that family's baseline runs and written here before any candidate run they govern. Every governed job prints this file's SHA-256 first.",
+  "truth": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103, tools/reference/images/images.json) on the same GGUF, teacher-forced through tools/reference/logits.py's llamacpp driver: R1 with one-row batches (--n-batch 1 --n-ubatch 1, flash attention on) is the truth; R512 (512-row batches) is the same engine's batched arithmetic, whose distance from R1 is the truth's own variance on this axis (product and activation arithmetic of the same weights).",
+  "ids": "d3ah-qgate.sh ids: four 8,000-character passages of m3-reference-corpus.txt at speed_gate.passage's offsets 100003/200003/300007/400009, tokenized by the reference image's llama-tokenize (the GGUF's own tokenizer, its default BOS), the first 1,025 IDs each: 4,096 scored targets.",
+  "arms": {
+    "exact": "llmp-runtime, the exact-F32 vector products the Q8_0 roles run without an I16 grant (main 61eb6874's runtime for DeepSeek), prefill chunk c (1 or 4), one slot, F16 K/V, with the target's serving policy given as LLMP_DIAGNOSTIC_TARGET_POLICY and the paid startup tuple (STARTUP_HOST_BYTES auto, NODE_CAP_BYTES 120259084288)",
+    "candidate": "the same binary, configuration and switches, with `candidate_numerics block32_i16_product_input` added to that policy text: the Q8_0 products without a grant run the I16 recipe as an UNQUALIFIED_CANDIDATE (the same kernels and preparation a registered grant selects). In DeepSeek the only Q8_0 products without a grant are attention.mqa's (its Q8_0 shared-expert products already hold the ffn.moe grant); in Qwen3.8 UD-Q3_K_XL attention.qsa's q/k/v/output and also attention.gdn's Q8_0 `output` (ssm_out, outside gdn's I16 roles), so the Qwen candidate is a superset of the qsa grant: a pass is conservative for qsa, and grants nothing to gdn's output (each run's candidate products are read from a --debug-plans capture)."
+  },
+  "quantities": "d3ah_quality.py: spread = mean |NLL_R512 - NLL_R1|; exact_dist = mean |NLL_exact - NLL_R1|; cand_dist = mean |NLL_cand - NLL_R1|; cand_exact = mean |NLL_cand - NLL_exact|; ppl_delta_pct(x) = 100 (PPL_x / PPL_R1 - 1); hard(x) = greedy mismatches against R1 that are not near ties (each side's log-probability of the other's argmax within 0.25 nats of its own top 1).",
+  "formulas": {
+    "max_cand_dist_excess": "0.25 * spread: the candidate may sit no farther from the truth than the exact path does, by more than a quarter of the truth's own spread",
+    "max_cand_exact": "spread: the candidate moves the per-target NLL less, on average, than llama.cpp's own batched arithmetic moves it",
+    "max_abs_ppl_delta_pct": "|ppl_delta_pct(exact)| + |ppl_delta_pct(R512)|: the candidate's perplexity is within the exact path's distance from the truth plus the truth's own spread",
+    "max_hard": "hard(exact) + max(2, hard(R512))"
+  },
+  "dspark": {
+    "measure": "d3ah_dspark.py: DeepSeek V4 with DSpark (speed_gate's deepseek configuration), eight fresh greedy 256-token turns through `llmp-runtime chat`; the target identical in both arms (its serving policy, no switch), only LLMP_DIAGNOSTIC_DRAFTER_POLICY differing (DSpark's serving policy, with the candidate line in the candidate arm). Acceptance = accepted / drafted over all turns: drafts checked against the same target's greedy tokens, the drafter's independent truth.",
+    "formula": "max_acceptance_drop_pp = max(1.0, 2 * 100 * |acceptance(exact-a) - acceptance(exact-b)|), from two exact-drafter baseline runs"
+  },
+  "verdict": "A family passes when every bound holds at chunk 1 and at chunk 4 (DeepSeek, Qwen) or the acceptance bound holds (DSpark). A failing family's roles get no grant and no site; a failure is reported with its numbers and never re-run for a different answer. Dsv4EngineTarget.FixedPrompt must also pass with its unchanged bounds after the grant lands; its value is reported against main's 1.4990.",
+  "families": {
+    "dsv4-baseline": {
+      "host": "spark-b",
+      "jobs": "d3ah-ds-base (IDs, exact arms), d3ah-ds-ref (R1, R512; rerun after logits.py's stderr decoding fix lost the first attempt's dumps)",
+      "prompts_sha256": "231a148ffbebb9598063fc59d6f270b93e01587dc672baa7cac5bf8c328fd922",
+      "runtime_sha256": "e347850fcbd354e9b4edd949d78d715b38cbd987ca44f877c6e81c9cb7453039 (main 61eb6874, spark-b)",
+      "dumps_sha256": {
+        "R1": "9f412a6a7c2a02a834d237f49abd6bee08a8e4aaa41ef3bc9f9ad255c13ea349",
+        "R512": "d298ab2005b905d37b7e4174320edfc2054704adb682d39be672c7467b32cccf",
+        "exact1": "969974e7ac2d69ae2259bf24be1735aea0732e90589feea550b6e801b1a42639",
+        "exact4": "72fcef3ddc8ebcf2af9688f1481b596a55ed18390d4781426ecbdbe54f1785d1"
+      },
+      "measured": {
+        "targets": 4096,
+        "ppl": {
+          "R1": 25.31861517011241,
+          "R512": 25.24999703828881,
+          "exact1": 25.262204888514717,
+          "exact4": 25.26795076666749
+        },
+        "ppl_delta_pct": {
+          "R512": -0.2710185030364465,
+          "exact1": -0.2228016075076722,
+          "exact4": -0.20010732460883363
+        },
+        "spread": 0.1102005863060566,
+        "exact_dist": {
+          "exact1": 0.09541783550111592,
+          "exact4": 0.09420001774636835
+        },
+        "hard": {
+          "R512": 114,
+          "exact1": 69,
+          "exact4": 59
+        }
+      }
+    },
+    "dsv4-c1": {
+      "chunk": 1,
+      "exact": "native-exact1",
+      "bounds": {
+        "max_cand_dist_excess": 0.02755015,
+        "max_cand_exact": 0.11020059,
+        "max_abs_ppl_delta_pct": 0.49382,
+        "max_hard": 183
+      }
+    },
+    "dsv4-c4": {
+      "chunk": 4,
+      "exact": "native-exact4",
+      "bounds": {
+        "max_cand_dist_excess": 0.02755015,
+        "max_cand_exact": 0.11020059,
+        "max_abs_ppl_delta_pct": 0.471126,
+        "max_hard": 173
+      }
+    },
+    "dspark-baseline": {
+      "host": "spark",
+      "job": "d3ah-dspark-base",
+      "runtime_sha256": "46e6dcb452ada5022326641cd6454cd9de6420954f87cca8d518fed92ce87092 (the d3ah schema-change build, spark)",
+      "measured": {
+        "exact-a": {
+          "drafted": 2067,
+          "accepted": 1351,
+          "acceptance": 0.6536042573778423
+        },
+        "exact-b": {
+          "drafted": 2067,
+          "accepted": 1351,
+          "acceptance": 0.6536042573778423
+        },
+        "note": "both runs identical turn by turn (drafted, accepted and generated-token digests), so the repeat spread is 0"
+      }
+    },
+    "dspark": {
+      "bounds": {
+        "max_acceptance_drop_pp": 1.0
+      },
+      "note": "max(1.0, 2 * 100 * 0): the floor applies. The governed job reruns the exact drafter on its own host first (exact-c) and compares the candidate with it."
+    },
+    "dspark-full": {
+      "bounds": {
+        "max_acceptance_drop_pp": 1.0
+      },
+      "note": "Added before its run, after the dspark run (which passed) showed that DSpark's embedding.inject fc product executes in the target's step program (the target writes the drafter's injected rows), so it follows the target's policy, not the drafter's: the dspark arm did not exercise fc. This arm sets the candidate line in both the target and the drafter policy (the configuration the grant produces: target attention.mqa, DSpark attention.mqa and fc on I16) and compares its acceptance with the same host's exact-c run under the same bound. The target's tokens may differ between the arms here; acceptance is still each arm's drafts checked against its own target's greedy tokens."
+    },
+    "qwen38q3-baseline": {
+      "host": "spark",
+      "job": "d3ah-qw-base",
+      "artifact": "8454818f505b70df04373d3d9fd2d7020486a858bf045f5bb26b44606bf115c4 (llmp import of the staged unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee UD-Q3_K_XL, slice store ~/.local/share/llmp/d3ah-store, job d3ah-import-q3kxl3)",
+      "prompts_sha256": "aec1e015ff34b28b2fbc925300d96cdc86e0fe533f9e2f24f9140827fba63b41",
+      "runtime_sha256": "46e6dcb452ada5022326641cd6454cd9de6420954f87cca8d518fed92ce87092 (the d3ah schema-change build on spark; qsa's I16 site has no evidence there, so its Q8_0 products run the exact path)",
+      "dumps_sha256": {
+        "R1": "4ed8a7f74a6158b128e967dc2d325a43f3404b77ce802463c7871fa740679189",
+        "R512": "eb70d9534eaf3c9ec52605fe0fa9bf8e9a57940162964a25dad3bb26c37e1542",
+        "exact1": "8cdbee285a776acd31c1dbbc0260b25f7987c4143ea025f4a90f110ea68b6305",
+        "exact4": "6f28ed4eb33d3ed426ffb1ff586dfc3c754da795493977f84663dd8f21203394"
+      },
+      "measured": {
+        "targets": 4096,
+        "ppl": {
+          "R1": 20.28475848308396,
+          "R512": 20.20102924223587,
+          "exact1": 20.22610712338007,
+          "exact4": 20.262706930852517
+        },
+        "ppl_delta_pct": {
+          "R512": -0.4127692272891226,
+          "exact1": -0.2891400444959613,
+          "exact4": -0.10870995703414765
+        },
+        "spread": 0.22369328990266796,
+        "exact_dist": {
+          "exact1": 0.26933263541398106,
+          "exact4": 0.27816037930375037
+        },
+        "hard": {
+          "R512": 364,
+          "exact1": 437,
+          "exact4": 447
+        }
+      }
+    },
+    "qwen38q3-c1": {
+      "chunk": 1,
+      "exact": "native-exact1",
+      "bounds": {
+        "max_cand_dist_excess": 0.05592332,
+        "max_cand_exact": 0.22369329,
+        "max_abs_ppl_delta_pct": 0.701909,
+        "max_hard": 801
+      }
+    },
+    "qwen38q3-c4": {
+      "chunk": 4,
+      "exact": "native-exact4",
+      "bounds": {
+        "max_cand_dist_excess": 0.05592332,
+        "max_cand_exact": 0.22369329,
+        "max_abs_ppl_delta_pct": 0.521479,
+        "max_hard": 811
+      }
+    },
+    "dsv4iq2-baseline": {
+      "added": "2026-11-12, review follow-up B1: the served community IQ2_XXS target (antirez/deepseek-v4-gguf@f71f23d5 IQ2XXS-w2Q2K-AProjQ8, v1 a4fb10cc...) stores attn_q_a as Q8_0 in all 43 layers, which the UD-Q2_K_XL measure did not exercise. Same formulas; bounds from its own baselines below, written before its governed run.",
+      "host": "spark-b",
+      "job": "d3ah-iq2-base",
+      "prompts_sha256": "231a148ffbebb9598063fc59d6f270b93e01587dc672baa7cac5bf8c328fd922 (the same IDs as dsv4: the two GGUFs share the tokenizer)",
+      "runtime_sha256": "57b60328a96fcd84012b0b9752f4f34ce9837dc12d4fafcf064a59e9e4ece4dc (main 61eb6874 rebuilt from git archive on spark-b, manifest cd4fd461dde42ffeffd7247b942c39693d93cfebb03f57abb28c728facd925cc)",
+      "dumps_sha256": {
+        "R1": "5ad341e7c4200440f5ae04bc565fa67aab2aee9c61f3222d0b5533a51f493eb5",
+        "R512": "90bd71718890001bcaab6cf4879faaf601f564f25247d4b1f05459b5095a8d5e",
+        "exact1": "16c1401bc36c16665b2139531692cad99dc87eaf36bac03ef271297c574efab4",
+        "exact4": "8910f60d30bec7250bb31fbce15b1c34a76146d58037d38ff1c8ac2ac5d5edf3"
+      },
+      "measured": {
+        "targets": 4096,
+        "ppl": {
+          "R1": 25.350420505781187,
+          "R512": 25.232775318506143,
+          "exact1": 25.261852585958895,
+          "exact4": 25.239819917292973
+        },
+        "ppl_delta_pct": {
+          "R512": -0.4640758809038914,
+          "exact1": -0.3493745589036479,
+          "exact4": -0.4362869975391259
+        },
+        "spread": 0.09173670311666261,
+        "exact_dist": {
+          "exact1": 0.08208506706198611,
+          "exact4": 0.0834271433575082
+        },
+        "hard": {
+          "R512": 71,
+          "exact1": 43,
+          "exact4": 56
+        }
+      }
+    },
+    "dsv4iq2-c1": {
+      "chunk": 1,
+      "exact": "native-exact1",
+      "bounds": {
+        "max_cand_dist_excess": 0.02293418,
+        "max_cand_exact": 0.0917367,
+        "max_abs_ppl_delta_pct": 0.81345,
+        "max_hard": 114
+      }
+    },
+    "dsv4iq2-c4": {
+      "chunk": 4,
+      "exact": "native-exact4",
+      "bounds": {
+        "max_cand_dist_excess": 0.02293418,
+        "max_cand_exact": 0.0917367,
+        "max_abs_ppl_delta_pct": 0.900363,
+        "max_hard": 127
+      }
+    },
+    "dspark-wide": {
+      "added": "2026-11-12, review follow-up to S1, written before any of its runs. The 1.0 pp dspark bound was set for a drafter-only change on fixed target replies; a target-side change moves every reply, so acceptance then also measures different text, and that spread was never measured. Rule 11: gate on quality within the measure's own variance on this axis.",
+      "measure": "d3ah_dspark.py run --turns 48 (46 rewrite prompts at speed_gate.prompt indices 1-46, 3,000 characters each, plus speed_gate's two open quality prompts), DeepSeek V4 + DSpark at speed_gate's deepseek defaults, greedy, 256 tokens a turn, every arm on spark-b (moved from spark, busy with another slice, before any run); acceptance = accepted / drafted over all 48 turns.",
+      "spread_arms": {
+        "old": "v0.6.0 e8fd6389 runtime, all exact (the gate's old arm; main was accepted quality-equivalent to it by D3a's gates)",
+        "main": "main 61eb6874 runtime, all exact (no I16 attention)",
+        "main-c2048": "main 61eb6874 runtime with prefill_chunk 2048 instead of 4096: different prompt-state bits, a throughput knob with no quality claim"
+      },
+      "spread": "the largest |acceptance difference| among the pairs (old, main) and (main, main-c2048), in percentage points",
+      "formula": "max_acceptance_drop_pp = max(1.0, 2 * spread): the landed configuration's acceptance may be lower than main's by at most twice the measure's own spread under quality-neutral reply changes, and never less than the original 1.0 pp",
+      "governed": "the d3ah landed runtime at defaults (target and DSpark attention.mqa on I16, fc exact) against main (exact), both re-run in the governed job on the same host; main's governed run must reproduce its spread-job acceptance (a determinism check, reported).",
+      "verdict": "PASS when the landed drop is within the bound. On FAIL: find the target role responsible from the passing NLL results plus targeted arms, and land only the subset that passes. The superseded 8-turn landed result (-3.05 pp) stays recorded with the reason.",
+      "bounds": {
+        "max_acceptance_drop_pp": 1.0
+      },
+      "baseline": {
+        "job": "d3ah-wide-spread (spark-b)",
+        "runtimes_sha256": {
+          "old": "2680a641fd0eaa6fd46f497acd5b15466b6103c48b9ec6cb0a6607a2f555f3f7 (v0.6.0)",
+          "main": "d7cae44f1483b20544578cb2ecb7df68365a67207370011fcf9d95ed1757a2f3 (61eb6874)"
+        },
+        "acceptance": {
+          "old": {
+            "drafted": 12933,
+            "accepted": 7929,
+            "acceptance": 0.6130828114126653
+          },
+          "main": {
+            "drafted": 12876,
+            "accepted": 7948,
+            "acceptance": 0.6172724448586517
+          },
+          "main-c2048": {
+            "drafted": 12876,
+            "accepted": 7948,
+            "acceptance": 0.6172724448586517
+          }
+        },
+        "replies": "old against main: all 48 replies differ (per-turn acceptance difference mean -0.44 pp, SD 6.6 pp); main-c2048 against main: all 48 identical (every prompt is shorter than either chunk, so this pair changed no bits and contributes 0, not a second reply-changing pair)",
+        "spread_pp": 0.4189633446
+      },
+      "bounds_note": "max(1.0, 2 * 0.419) = 1.0: the floor applies. Written from d3ah-wide-spread before d3ah-wide-gov.",
+      "governed_result": {
+        "job": "d3ah-wide-gov (spark-b)",
+        "main-gov": {
+          "drafted": 12876,
+          "accepted": 7948,
+          "acceptance": 0.6172724448586517,
+          "note": "identical to the spread job's main run"
+        },
+        "landed": {
+          "drafted": 13050,
+          "accepted": 7890,
+          "acceptance": 0.6045977011494252
+        },
+        "drop_pp": 1.2675,
+        "verdict": "FAIL (bound 1.0)"
+      }
+    },
+    "dspark-wide-roles": {
+      "added": "2026-11-12, after the dspark-wide FAIL and before any of its runs: the role search the follow-up asks for. Scopes are per component and role, not per stage, so a role excluded here is excluded on the target and on DSpark alike (no per-stage or per-model special case).",
+      "variants": {
+        "noidx": [
+          "q_a",
+          "q_b",
+          "kv",
+          "out_a",
+          "out_b",
+          "comp_kv",
+          "comp_gate"
+        ],
+        "nocomp": [
+          "q_a",
+          "q_b",
+          "kv",
+          "out_a",
+          "out_b",
+          "idx_q",
+          "idx_kv",
+          "idx_gate"
+        ],
+        "core": [
+          "q_a",
+          "q_b",
+          "kv",
+          "out_a",
+          "out_b"
+        ]
+      },
+      "measure": "each variant's attention.mqa scope (numerical_evidence.cc kMqaI16, nothing else changed) built from the d3ah tree in ~/src/llmp-wt/d3ah-var on spark-b, run as dspark-wide's landed arm (48 turns, defaults) and compared with dspark-wide's main-gov run",
+      "bounds": {
+        "max_acceptance_drop_pp": 1.0
+      },
+      "rule": "land the passing variant with the most roles (sizes 8, 7, 5: no tie); if none passes, attention.mqa gets no target-side grant. Every variant is a subset of roles whose NLL measures passed, so no new quality claim is needed beyond this acceptance check.",
+      "caveat": "Recorded before the runs: in dspark-wide's spread pair the per-turn acceptance difference had SD 6.6 pp over 48 changed replies, so the 48-turn aggregate's own noise is about 1 pp (6.6/sqrt(48)); with three variants tried, one may pass by chance. The bound is applied as registered."
+    }
+  }
+}

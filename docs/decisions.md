@@ -274,6 +274,17 @@ No new target-quality exception is established by this change.
 **Reopen if.** A site's semantics or a device's arithmetic differ enough that
 the current component/evidence join cannot express the necessary distinction.
 
+**Amended (D3a-h, 2026-11-12).** Each evidence record also names its scope:
+the component kinds and exact weight roles its report covers (an entry
+without roles covers that component's activation-only sites). The join
+requires the site's component and role in the record's scope, so declaring
+an existing semantic on another component grants nothing until a record
+names it (D3a-g's `attention.mqa`/`attention.qsa` extension had silently
+borrowed the three I16 reports, whose named roles exclude them). Reports
+written before role naming are scoped to the components that declared their
+semantics at main `61eb6874`, which kept every captured plan identical
+([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)).
+
 ## D-125: Architecture-owned normalization and stored execution semantics (2026-10-21, status: accepted at the owner's direction; amends D-109, D-113 and D-120)
 
 **Decision.** An architecture mapping owns its source dialects as well as its

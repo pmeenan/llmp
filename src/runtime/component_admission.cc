@@ -915,10 +915,11 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                                                       tensor->format.encoding))
                   continue;
                 for (const auto& evidence : ComponentNumericalEvidenceTable()) {
-                  if (evidence.pipeline != NumericalPipeline::kLlm ||
-                      evidence.change != site.change || evidence.semantic != site.semantic ||
-                      !EvidenceDeviceMatches(evidence, device) ||
-                      !std::ranges::contains(evidence.encodings, tensor->format.encoding))
+                  // The record must name this component and role (its scope):
+                  // a semantic's evidence never transfers to an unlisted one.
+                  if (!EvidenceJoinsSite(evidence, NumericalPipeline::kLlm, site,
+                                         instance.def->kind, binding.role, tensor->format.encoding,
+                                         device))
                     continue;
                   if (evidence.rows.empty() &&
                       (envelope.slots == 0 || envelope.slots > evidence.owners))
@@ -1066,10 +1067,8 @@ AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition
               if (!components::NumericalSiteApplies(site, instance, anchor, role, encoding))
                 continue;
               for (const auto& evidence : ComponentNumericalEvidenceTable()) {
-                if (evidence.pipeline != NumericalPipeline::kImage ||
-                    evidence.change != site.change || evidence.semantic != site.semantic ||
-                    !EvidenceDeviceMatches(evidence, device) ||
-                    !std::ranges::contains(evidence.encodings, encoding))
+                if (!EvidenceJoinsSite(evidence, NumericalPipeline::kImage, site,
+                                       instance.def->kind, role, encoding, device))
                   continue;
                 auto digest = NumericalDigest(evidence.digest);
                 if (!digest) return std::unexpected(digest.error());

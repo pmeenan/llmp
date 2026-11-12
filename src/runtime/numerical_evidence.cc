@@ -65,6 +65,104 @@ constexpr std::string_view kNativeReport =
 constexpr std::string_view kVectorReport = "docs/experiments/qwen38-gguf/README.md";
 constexpr std::string_view kVectorDigest =
     "8b9e1298f0e1759cfae0c3f1c792fe79052a1af02c9b9d4e93e9aca137512041";
+// Each record's component/role scope (D3a-h). A declared site joins a record
+// only where the record lists its component kind and role, so a semantic's
+// evidence never transfers to a component or role the record does not name.
+using Roles = std::span<const std::string_view>;
+using Scope = NumericalEvidenceScope;
+// The three I16 reports' `roles` objects, verbatim (their GDN and HC.mix
+// conditions stay in the components' site declarations): no attention.mqa,
+// attention.qsa or embedding.inject role.
+constexpr std::array<std::string_view, 4> kQkvo{"q", "k", "v", "output"};
+constexpr std::array<std::string_view, 3> kGlu{"gate", "up", "down"};
+constexpr std::array<std::string_view, 1> kHeadWeight{"weight"};
+constexpr std::array<std::string_view, 2> kGdnI16{"qkv", "gate"};
+constexpr std::array<std::string_view, 2> kHcSigmoid{"down", "up"};
+constexpr std::array<std::string_view, 2> kPle{"key", "value"};
+constexpr std::array kI16Scope{Scope{"attention.dense", Roles(kQkvo)},
+                               Scope{"attention.borrowed", Roles(kQkvo)},
+                               Scope{"ffn.glu", Roles(kGlu)},
+                               Scope{"ffn.moe", Roles(kGlu)},
+                               Scope{"head.linear", Roles(kHeadWeight)},
+                               Scope{"attention.gdn", Roles(kGdnI16)},
+                               Scope{"hc.mix", Roles(kHcSigmoid)},
+                               Scope{"residual.ple", Roles(kPle)}};
+// D3a-h's own report: the Q8_0 attention roles of DeepSeek V4 and DSpark
+// (attention.mqa) and Qwen3.8 UD-Q3_K_XL (attention.qsa q/k/v/output),
+// measured on the decode path against llama.cpp and, for the drafter, by its
+// acceptance against the target's greedy tokens. DSpark's embedding.inject fc
+// failed its measure and is not listed.
+// Not the compressor's comp_kv/comp_gate: with them, DeepSeek + DSpark's draft
+// acceptance fell outside its bound (dspark-wide); without them it passed.
+constexpr std::array<std::string_view, 8> kMqaI16{"q_a",   "q_b",   "kv",     "out_a",
+                                                  "out_b", "idx_q", "idx_kv", "idx_gate"};
+constexpr std::array kAttentionI16Scope{Scope{"attention.mqa", Roles(kMqaI16)},
+                                        Scope{"attention.qsa", Roles(kQkvo)}};
+// Every schedule's row is Dot<1>'s bits (D3a-g round 2), so the per-row
+// arithmetic measured at one and four rows (and DSpark's draft/verify rows)
+// is the arithmetic of each listed row.
+constexpr std::array kAllI16Rows{
+    std::uint64_t{1},  std::uint64_t{2},  std::uint64_t{3},  std::uint64_t{4},  std::uint64_t{5},
+    std::uint64_t{6},  std::uint64_t{7},  std::uint64_t{8},  std::uint64_t{9},  std::uint64_t{10},
+    std::uint64_t{11}, std::uint64_t{12}, std::uint64_t{13}, std::uint64_t{14}, std::uint64_t{15}};
+// The pre-D3a-h reports (the native audit, the Qwen GGUF vector record, the
+// final M3.6 record, the image record) predate component roles: each states an
+// encoding/semantic domain, and U4 (D-126,
+// docs/experiments/m35-component-numerics/README.md, "Contracts and existing
+// evidence") accepted its transfer to every component declaring that semantic.
+// These lists freeze that accepted set as it stood at main 61eb6874, role by
+// role, so a site declared later needs its own scoped record.
+constexpr std::array<std::string_view, 5> kDenseProducts{"q", "k", "v", "qkv", "output"};
+constexpr std::array<std::string_view, 5> kGdnProducts{"qkv", "gate", "beta", "alpha", "output"};
+constexpr std::array<std::string_view, 7> kQsaProducts{
+    "q", "k", "v", "output", "indexer_qk", "indexer_q", "indexer_k"};
+constexpr std::array<std::string_view, 11> kMqaProducts{"q_a",      "q_b",     "kv",        "out_a",
+                                                        "out_b",    "comp_kv", "comp_gate", "idx_q",
+                                                        "idx_proj", "idx_kv",  "idx_gate"};
+constexpr std::array<std::string_view, 5> kMoeProducts{"gate", "up", "down", "router",
+                                                       "shared_gate"};
+constexpr std::array<std::string_view, 4> kHeadProducts{"weight", "projection", "markov_w1",
+                                                        "markov_w2"};
+constexpr std::array<std::string_view, 3> kHcProducts{"down", "up", "fn"};
+constexpr std::array<std::string_view, 1> kHcInject{"inject"};
+constexpr std::array<std::string_view, 4> kExperts{"gate_up_experts", "gate_experts", "up_experts",
+                                                   "down_experts"};
+constexpr std::array<std::string_view, 1> kDownExperts{"down_experts"};
+constexpr std::array<std::string_view, 1> kHcNorm{"norm"};
+// product.mxfp8_input: every component's product site.
+constexpr std::array kProductScope{Scope{"attention.dense", Roles(kDenseProducts)},
+                                   Scope{"attention.borrowed", Roles(kQkvo)},
+                                   Scope{"attention.gdn", Roles(kGdnProducts)},
+                                   Scope{"attention.qsa", Roles(kQsaProducts)},
+                                   Scope{"attention.mqa", Roles(kMqaProducts)},
+                                   Scope{"ffn.glu", Roles(kGlu)},
+                                   Scope{"ffn.moe", Roles(kMoeProducts)},
+                                   Scope{"head.linear", Roles(kHeadProducts)},
+                                   Scope{"hc.mix", Roles(kHcProducts)},
+                                   Scope{"hc.combine", Roles(kHcInject)}};
+// product.block32_q8: the same and residual.ple (which has no MXFP8 site).
+constexpr std::array kQ8ProductScope{Scope{"attention.dense", Roles(kDenseProducts)},
+                                     Scope{"attention.borrowed", Roles(kQkvo)},
+                                     Scope{"attention.gdn", Roles(kGdnProducts)},
+                                     Scope{"attention.qsa", Roles(kQsaProducts)},
+                                     Scope{"attention.mqa", Roles(kMqaProducts)},
+                                     Scope{"ffn.glu", Roles(kGlu)},
+                                     Scope{"ffn.moe", Roles(kMoeProducts)},
+                                     Scope{"head.linear", Roles(kHeadProducts)},
+                                     Scope{"hc.mix", Roles(kHcProducts)},
+                                     Scope{"hc.combine", Roles(kHcInject)},
+                                     Scope{"residual.ple", Roles(kPle)}};
+constexpr std::array kSelectedScope{Scope{"ffn.moe", Roles(kExperts)}};
+constexpr std::array kNvfp4ExpertScope{Scope{"ffn.moe", Roles(kDownExperts)}};
+constexpr std::array kHcNormScope{Scope{"hc.mix", Roles(kHcNorm)}};
+constexpr std::array kGdnBf16Scope{Scope{"attention.gdn", Roles(kGdnI16)}};
+constexpr std::array<std::string_view, 1> kProjection{"weight"};
+constexpr std::array kImageProductScope{Scope{"attention.dense", Roles(kDenseProducts)},
+                                        Scope{"ffn.glu", Roles(kGlu)},
+                                        Scope{"projection.spatial", Roles(kProjection)}};
+constexpr std::array kImageGluScope{Scope{"ffn.glu"}};
+constexpr std::array kImageAttentionScope{Scope{"attention.dense"}};
+constexpr std::array kImageCarryScope{Scope{"norm.adaptive"}};
 // Device facts are explicit in every record. Nothing derives evidence from
 // an architecture number or treats a missing device as the historical Spark.
 constexpr std::array kEvidence{
@@ -80,6 +178,7 @@ constexpr std::array kEvidence{
         .arch = 121,
         .multiprocessors = 48,
         .encodings = kI16Weights,
+        .scope = kI16Scope,
         .rows = kI16Rows},
     // Separate independent joined-quality evidence for exact rows 5, 6, and 7.
     ComponentNumericalEvidence{
@@ -92,6 +191,7 @@ constexpr std::array kEvidence{
         .arch = 121,
         .multiprocessors = 48,
         .encodings = kI16Weights,
+        .scope = kI16Scope,
         .rows = kAdditionalI16Rows},
     // Separate joined-quality body-row observations and explicit per-row role transfer.
     ComponentNumericalEvidence{
@@ -105,7 +205,21 @@ constexpr std::array kEvidence{
         .arch = 121,
         .multiprocessors = 48,
         .encodings = kI16Weights,
+        .scope = kI16Scope,
         .rows = kFurtherI16Rows},
+    // D3a-h: its own scoped record (the earlier I16 reports name none of these roles).
+    ComponentNumericalEvidence{
+        .change = NumericalChange::kBlock32I16ProductInput,
+        .semantic = "product.block32_i16",
+        .report = "docs/experiments/m35-d3a-ggml-v090/d3ah-i16-attention-quality-evidence.json",
+        .digest = "8447b6e726b747a89b66e3b0ee45859f0685b851af9300cb4099bada8dd3fcda",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kI16Weights,
+        .scope = kAttentionI16Scope,
+        .rows = kAllI16Rows},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16HyperConnectionIntermediates,
                                .semantic = "hc.sigmoid_per_stream_norm",
                                .report = kNativeReport,
@@ -115,6 +229,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kF32,
+                               .scope = kHcNormScope,
                                .rows_per_owner = 4096,
                                .owners = 4,
                                .stream_rows = true},
@@ -127,6 +242,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kMxfp8,
+                               .scope = kGdnBf16Scope,
                                .rows_per_owner = 4096,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kMxfp8ProductInput,
@@ -138,6 +254,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kPrepared,
+                               .scope = kProductScope,
                                .rows_per_owner = 4096,
                                .owners = 4},
     ComponentNumericalEvidence{.change = NumericalChange::kNvfp4ExpertIntermediates,
@@ -149,6 +266,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kNvfp4,
+                               .scope = kNvfp4ExpertScope,
                                .rows_per_owner = 4096,
                                .owners = 4,
                                .row_parameter = "used"},
@@ -161,6 +279,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kQwenBlock,
+                               .scope = kQ8ProductScope,
                                .rows = kVectorRows},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.selected_block32_q8",
@@ -171,6 +290,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kQwenExpert,
+                               .scope = kSelectedScope,
                                .rows = kVectorRows},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
                                .semantic = "product.block32_q8",
@@ -181,6 +301,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kFinalProduct,
+                               .scope = kQ8ProductScope,
                                .rows = kFinalRows,
                                .incumbent_recipe = true},
     ComponentNumericalEvidence{.change = NumericalChange::kQ8VectorReduction,
@@ -192,6 +313,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kFinalExpert,
+                               .scope = kSelectedScope,
                                .rows = kFinalRows,
                                .incumbent_recipe = true},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ProductInputAndResult,
@@ -203,6 +325,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kBf16,
+                               .scope = kImageProductScope,
                                .pipeline = NumericalPipeline::kImage},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16SwiGluIntermediates,
                                .semantic = "glu.silu_bf16_intermediates",
@@ -213,6 +336,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kF32,
+                               .scope = kImageGluScope,
                                .pipeline = NumericalPipeline::kImage},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16AttentionIntermediates,
                                .semantic = "attention.stateless_bf16_intermediates",
@@ -223,6 +347,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kF32,
+                               .scope = kImageAttentionScope,
                                .pipeline = NumericalPipeline::kImage,
                                .attention_head_dim = 128},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16ResidualCarry,
@@ -234,6 +359,7 @@ constexpr std::array kEvidence{
                                .arch = 121,
                                .multiprocessors = 48,
                                .encodings = kF32,
+                               .scope = kImageCarryScope,
                                .pipeline = NumericalPipeline::kImage},
 };
 }  // namespace
@@ -245,6 +371,22 @@ bool HasImageAttentionEvidence(const planner::DeviceFacts& device, std::uint64_t
            evidence.change == NumericalChange::kBf16AttentionIntermediates &&
            EvidenceDeviceMatches(evidence, device) && evidence.attention_head_dim == head_dim;
   });
+}
+bool EvidenceScopeCovers(const ComponentNumericalEvidence& evidence, std::string_view component,
+                         std::string_view role) {
+  return std::ranges::any_of(evidence.scope, [&](const NumericalEvidenceScope& scope) {
+    return !scope.component.empty() && scope.component == component &&
+           (role.empty() ? scope.roles.empty() : std::ranges::contains(scope.roles, role));
+  });
+}
+bool EvidenceJoinsSite(const ComponentNumericalEvidence& evidence, NumericalPipeline pipeline,
+                       const components::NumericalSite& site, std::string_view component,
+                       std::string_view role, format::Encoding encoding,
+                       const planner::DeviceFacts& device) {
+  return evidence.pipeline == pipeline && evidence.change == site.change &&
+         evidence.semantic == site.semantic && EvidenceScopeCovers(evidence, component, role) &&
+         EvidenceDeviceMatches(evidence, device) &&
+         std::ranges::contains(evidence.encodings, encoding);
 }
 bool EvidenceDeviceMatches(const ComponentNumericalEvidence& evidence,
                            const planner::DeviceFacts& device) {
