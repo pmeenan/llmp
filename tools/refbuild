@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Persistent reference builds of a commit, one per host, for speed and quality gates.
+
+    tools/refbuild export REV [--host HOST] [--repo DIR]
+    tools/refbuild build REF [--preset PRESET] [--target TARGET...] [--unlocked] [--no-gc]
+    tools/refbuild path REF [--preset PRESET]
+    tools/refbuild list
+    tools/refbuild gc [--keep N] [--max-age-days D] [--max-total-gb G] [--sdks] [--dry-run]
+
+A reference build is a commit's exported sources and their build, kept in
+the host's store, by default ~/.cache/llmp/refbuilds (LLMP_CACHE_HOME, else
+$XDG_CACHE_HOME/llmp, else ~/.cache/llmp, then refbuilds/), named by the
+first 16 hex digits of the sources' digest (tools/source_manifest.py):
+
+    <store>/<id>/src/                 the commit's files, as `git archive` gives them
+    <store>/<id>/src/build/<preset>/  its build, by its own tools/build
+    <store>/<id>/refbuild.json        digest, commit, and each preset's build
+
+`export` writes a commit's sources into the store, here or, with --host, on
+that host over SSH (a Spark's copies have no Git), and checks their digest
+against the commit's. `build` builds a stored commit with that commit's own
+tools/setup and tools/build (--locked unless --unlocked), once: a later
+`build` or `path` of the same commit and preset returns the same directory at
+once, and `--target` adds targets to it. A gate's old arm needs only
+`--target llmp-runtime` (and the benchmarks it runs); a whole preset takes
+about 55 GB. A build runs where the store is: on a Spark inside a
+`spark-job --shared` job, elsewhere under `hostlock shared` when the host
+has it (the build wraps itself). REF is a commit (its
+full or abbreviated ID, resolved in the store, or with Git where there is a
+checkout) or a digest prefix. The last line `build` and `path` print is the
+build directory, so a gate recipe can name its old arm by commit:
+
+    tools/refbuild export e8fd6389 --host spark-b
+    ssh spark-b '~/.local/bin/spark-job start --shared --name refbuild-e8fd6389 --timeout 1800 -- \\
+        ~/.local/bin/mise exec -- python3 ~/src/llmp-wt/X/tools/refbuild build e8fd6389 --target llmp-runtime'
+    old=$(ssh spark-b '... tools/refbuild path e8fd6389')/src/runtime/llmp-runtime
+
+Retention is bounded: `gc` deletes every entry that is neither among the
+--keep (3) most recently used nor used within --max-age-days (14), then the
+least recently used until the store holds at most --max-total-gb (150), and
+every `build` runs it afterwards unless --no-gc. An entry a build holds,
+and the one just built, are never deleted. An old commit's tools/setup may
+provision its own SDK under ~/.local/share/llmp/sdk/; the entry records it,
+and `gc --sdks` also deletes an SDK a deleted entry's build created when no
+remaining entry uses it (a worktree of that old commit would provision it
+again).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import pathlib
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+TOOLS = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+import source_manifest  # noqa: E402
+
+ID_LENGTH = 16
+METADATA = "refbuild.json"
+LAST_USED = "last-used"
+DEFAULT_PRESET = {"x86_64": "native", "aarch64": "spark-native"}
+DEFAULT_KEEP = 3
+DEFAULT_MAX_AGE_DAYS = 14.0
+DEFAULT_MAX_TOTAL_GB = 150.0
+SCHEMA = 1
+
+
+class RefbuildError(Exception):
+    """A problem the user must fix; the message says how."""
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def store_root(environ=os.environ) -> pathlib.Path:
+    """The store: refbuilds/ under the SDK's cache root (toolchains/manifest.toml's [sdk] cache)."""
+    if environ.get("LLMP_CACHE_HOME"):
+        base = pathlib.Path(environ["LLMP_CACHE_HOME"]).expanduser()
+    else:
+        base = pathlib.Path(environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "llmp"
+    if not base.is_absolute():
+        raise RefbuildError(f"the cache root must be an absolute path, got {base}")
+    return base / "refbuilds"
+
+
+# Remote shells get the same rule, in POSIX sh.
+REMOTE_STORE = ('if [ -n "$LLMP_CACHE_HOME" ]; then b="$LLMP_CACHE_HOME"; '
+                'else b="${XDG_CACHE_HOME:-$HOME/.cache}/llmp"; fi; printf "%s\\n" "$b/refbuilds"')
+
+
+def now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_hex(text: str) -> bool:
+    return bool(text) and all(c in "0123456789abcdef" for c in text)
+
+
+# The store ----------------------------------------------------------------------------
+
+
+class Entry:
+    def __init__(self, root: pathlib.Path, ident: str):
+        self.root = root
+        self.id = ident
+        self.dir = root / ident
+        self.src = self.dir / "src"
+        self.metadata_path = self.dir / METADATA
+        self.lock_path = root / f"{ident}.lock"
+
+    def metadata(self) -> dict:
+        try:
+            data = json.loads(self.metadata_path.read_text())
+        except (OSError, ValueError) as e:
+            raise RefbuildError(f"{self.metadata_path} is unreadable ({e}); remove {self.dir} and export again")
+        if data.get("schema") != SCHEMA or data.get("id") != self.id:
+            raise RefbuildError(f"{self.metadata_path} is not this tool's record; remove {self.dir} and export again")
+        return data
+
+    def write_metadata(self, data: dict) -> None:
+        temporary = self.metadata_path.with_name(f".{METADATA}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+        os.replace(temporary, self.metadata_path)
+
+    def touch(self) -> None:
+        (self.dir / LAST_USED).touch()
+
+    def last_used(self) -> float:
+        for path in (self.dir / LAST_USED, self.metadata_path, self.dir):
+            with contextlib.suppress(OSError):
+                return path.stat().st_mtime
+        return 0.0
+
+    def build_dir(self, preset: str) -> pathlib.Path:
+        return self.src / "build" / preset
+
+    @contextlib.contextmanager
+    def lock(self, blocking: bool = True):
+        """Held while the entry is built or deleted; another holder waits (or, non-blocking, is refused)."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                raise RefbuildError(f"{self.dir} is in use") from None
+            yield
+
+
+def entries(root: pathlib.Path) -> list[Entry]:
+    if not root.is_dir():
+        return []
+    return [Entry(root, p.name) for p in sorted(root.iterdir())
+            if not p.is_symlink() and p.is_dir() and len(p.name) == ID_LENGTH and is_hex(p.name) and (p / METADATA).is_file()]
+
+
+def find(root: pathlib.Path, ref: str) -> Entry | None:
+    """The stored entry whose commit or digest starts with ref, if exactly one does."""
+    ref = ref.lower()
+    if not is_hex(ref) or len(ref) < 7:
+        return None
+    matches = []
+    for entry in entries(root):
+        with contextlib.suppress(RefbuildError):
+            data = entry.metadata()
+            commits = [data.get("commit") or "", *data.get("aliases", [])]
+            if any(c.startswith(ref) for c in commits) or data["digest"].startswith(ref):
+                matches.append(entry)
+    if len(matches) > 1:
+        raise RefbuildError(f"{ref} names {len(matches)} stored builds ({', '.join(e.id for e in matches)}); "
+                            "give more digits")
+    return matches[0] if matches else None
+
+
+# Export -------------------------------------------------------------------------------
+
+
+def git(repo: pathlib.Path, *args: str) -> str:
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if result.returncode:
+        raise RefbuildError(f"git {' '.join(args)} failed in {repo}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def resolve_commit(repo: pathlib.Path, rev: str) -> str:
+    return git(repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}")
+
+
+def export_tree(repo: pathlib.Path, commit: str, dest: pathlib.Path) -> str:
+    """Writes the commit's files to dest (which must not exist) and returns their digest, checked."""
+    want = source_manifest.digest(source_manifest.commit_entries(repo, commit))
+    dest.mkdir(parents=True)
+    archive = subprocess.Popen(["git", "-C", str(repo), "archive", "--format=tar", commit], stdout=subprocess.PIPE)
+    untar = subprocess.run(["tar", "-x", "-C", str(dest), "--no-same-owner"], stdin=archive.stdout)
+    assert archive.stdout is not None
+    archive.stdout.close()
+    if archive.wait() or untar.returncode:
+        raise RefbuildError(f"exporting {commit} failed")
+    have = source_manifest.digest(source_manifest.tree_entries(dest))
+    if have != want:
+        raise RefbuildError(f"the export of {commit} has digest {have}, not the commit's {want} "
+                            "(a .gitattributes export rule?)")
+    return want
+
+
+def new_metadata(digest: str, commit: str, verified: bool) -> dict:
+    return {"schema": SCHEMA, "id": digest[:ID_LENGTH], "digest": digest, "commit": commit,
+            "exported_at": now(), "verified": verified, "builds": {}}
+
+
+@contextlib.contextmanager
+def store_lock(root: pathlib.Path):
+    """Serializes exports into one store, so two cannot store the same commit twice."""
+    root.mkdir(parents=True, exist_ok=True)
+    with open(root / ".export.lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def export_local(root: pathlib.Path, repo: pathlib.Path, commit: str) -> Entry:
+    with store_lock(root):
+        return _export_local(root, repo, commit)
+
+
+def _export_local(root: pathlib.Path, repo: pathlib.Path, commit: str) -> Entry:
+    for entry in entries(root):
+        with contextlib.suppress(RefbuildError):
+            data = entry.metadata()
+            if commit == data.get("commit") or commit in data.get("aliases", []):
+                log(f"{commit} is stored at {entry.dir}")
+                entry.touch()
+                return entry
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=".incoming-", dir=root))
+    try:
+        digest = export_tree(repo, commit, staging / "src")
+        entry = Entry(root, digest[:ID_LENGTH])
+        if entry.dir.exists():  # the same sources under another commit
+            data = entry.metadata()
+            if data["digest"] != digest:
+                raise RefbuildError(f"{entry.dir} holds digest {data['digest']}, which shares its prefix with {digest}")
+            if commit != data.get("commit") and commit not in data.setdefault("aliases", []):
+                with entry.lock():
+                    data = entry.metadata()
+                    data.setdefault("aliases", []).append(commit)
+                    entry.write_metadata(data)
+            log(f"{commit} has the same sources as stored {data.get('commit')}: {entry.dir}")
+            entry.touch()
+            return entry
+        Entry(staging.parent, staging.name).write_metadata(new_metadata(digest, commit, True))
+        os.rename(staging, entry.dir)
+        staging = None
+        entry.touch()
+        log(f"exported {commit} to {entry.dir}")
+        return entry
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def ssh(host: str, script: str, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "--", host, script], text=True, **kwargs)
+
+
+def export_remote(host: str, repo: pathlib.Path, commit: str) -> str:
+    """Exports here to a temporary directory, copies the sources to host's store, and records them unverified."""
+    if host.startswith("-"):
+        raise RefbuildError(f"{host!r} is not a host name")
+    result = ssh(host, REMOTE_STORE, capture_output=True)
+    lines = result.stdout.strip().splitlines()
+    if result.returncode or not lines or not lines[-1].startswith("/"):
+        raise RefbuildError(f"cannot find the store on {host}: {(result.stderr or result.stdout).strip()}")
+    remote_root = lines[-1]
+    with tempfile.TemporaryDirectory(prefix="llmp-refbuild-") as tmp:
+        digest = export_tree(repo, commit, pathlib.Path(tmp) / "src")
+        ident = digest[:ID_LENGTH]
+        remote = f"{remote_root}/{ident}"
+        probe = ssh(host, f"cat {shlex.quote(remote + '/' + METADATA)} 2>/dev/null", capture_output=True)
+        if probe.returncode == 0:
+            with contextlib.suppress(ValueError):
+                if json.loads(probe.stdout).get("digest") == digest:
+                    ssh(host, f"touch {shlex.quote(remote + '/' + LAST_USED)}")
+                    log(f"{commit} is stored on {host} at {remote}")
+                    return f"{host}:{remote}"
+        if ssh(host, f"mkdir -p {shlex.quote(remote)}").returncode:
+            raise RefbuildError(f"cannot create {host}:{remote}")
+        # Checksums, not times, decide what changed (docs/workflow.md); a partial
+        # earlier copy is completed. `build` checks the digest before it builds.
+        sync = subprocess.run(["rsync", "-rlpc", "--delete", "--exclude=/build", f"{tmp}/src/",
+                               f"{host}:{remote}/src/"])
+        if sync.returncode:
+            raise RefbuildError(f"copying the sources to {host}:{remote} failed")
+        record = json.dumps(new_metadata(digest, commit, False), indent=2, sort_keys=True) + "\n"
+        target = shlex.quote(f"{remote}/{METADATA}")
+        if ssh(host, f"cat > {target}.tmp && mv {target}.tmp {target} && touch {shlex.quote(remote + '/' + LAST_USED)}",
+               input=record).returncode:
+            raise RefbuildError(f"cannot record {host}:{remote}/{METADATA}")
+    log(f"exported {commit} to {host}:{remote}")
+    return f"{host}:{remote}"
+
+
+# Build --------------------------------------------------------------------------------
+
+
+def resolve(root: pathlib.Path, ref: str, repo: pathlib.Path | None, export: bool) -> Entry:
+    entry = find(root, ref)
+    if entry:
+        return entry
+    if repo is not None and (repo / ".git").exists():
+        try:
+            commit = resolve_commit(repo, ref)
+        except RefbuildError:
+            commit = None
+        if commit:
+            entry = find(root, commit)
+            if entry:
+                return entry
+            if export:
+                return export_local(root, repo, commit)
+            raise RefbuildError(f"{commit} is not stored here; `tools/refbuild build {ref}` exports and builds it")
+    raise RefbuildError(f"{ref} is not stored in {root}; from a checkout, run `tools/refbuild export {ref} --host HOST`")
+
+
+def verify(entry: Entry, data: dict) -> dict:
+    """Checks copied sources against their recorded digest once, before their first build."""
+    if data.get("verified"):
+        return data
+    have = source_manifest.digest(source_manifest.tree_entries(entry.src))
+    if have != data["digest"]:
+        raise RefbuildError(f"{entry.src} has digest {have}, not the recorded {data['digest']}: "
+                            "the copy is incomplete or changed; export it again")
+    data["verified"] = True
+    entry.write_metadata(data)
+    return data
+
+
+def hold_prefix(label: str, which=shutil.which, arch=None) -> list[str]:
+    """The workstation's shared hold (hostlock) around a build; a Spark's builds run under spark-job instead."""
+    if (arch or host_arch()) != "aarch64" and which("hostlock"):
+        return ["hostlock", "shared", "--label", label, "--"]
+    return []
+
+
+def sdk_home(environ=os.environ) -> pathlib.Path:
+    """The SDK home (toolchains/manifest.toml's [sdk] home)."""
+    if environ.get("LLMP_SDK_HOME"):
+        return pathlib.Path(environ["LLMP_SDK_HOME"]).expanduser()
+    return pathlib.Path(environ.get("XDG_DATA_HOME") or "~/.local/share").expanduser() / "llmp" / "sdk"
+
+
+def sdk_dirs(home: pathlib.Path) -> set[str]:
+    return {p.name for p in home.iterdir() if p.is_dir() and not p.name.startswith(".")} if home.is_dir() else set()
+
+
+def build(entry: Entry, preset: str, targets: list[str], locked: bool, python: str) -> pathlib.Path:
+    with entry.lock():
+        data = verify(entry, entry.metadata())
+        record = data["builds"].get(preset)
+        built = set(record["targets"]) if record and record.get("locked") == locked else set()
+        want = set(targets) if targets else {"all"}
+        out = entry.build_dir(preset)
+        if record and record.get("locked") != locked:
+            raise RefbuildError(f"{out} was built {'--locked' if record.get('locked') else 'unlocked'}; "
+                                "gc this entry to build it the other way")
+        if record and ("all" in built or want <= built) and out.is_dir():
+            log(f"{data.get('commit') or data['digest']} {preset} is built: {out}")
+            entry.touch()
+            return out
+        env = dict(os.environ)
+        for name in ("LLMP_SDK", "LLMP_TARGET_HOST", "LLMP_TARGET_DIR"):
+            env.pop(name, None)
+        started = time.monotonic()
+        home = sdk_home(env)
+        before = sdk_dirs(home)
+        hold = hold_prefix(f"llmp: refbuild {(data.get('commit') or data['digest'])[:12]}")
+        # The commit's own tools: its SDK, its sources and its build rules.
+        steps = [[*hold, python, "tools/setup"],
+                 [*hold, python, "tools/build", "build", preset, *(["--locked"] if locked else []),
+                  *(["--target", *targets] if targets else [])]]
+        for step in steps:
+            log("$ " + shlex.join(step) + f"   (in {entry.src})")
+            if subprocess.run(step, cwd=entry.src, env=env, stdout=2).returncode:  # stdout keeps only the path
+                raise RefbuildError(f"`{shlex.join(step[len(hold) + 1:])}` failed in {entry.src}")
+        seconds = round(time.monotonic() - started, 1)
+        data = entry.metadata()
+        data["builds"][preset] = {"locked": locked, "targets": sorted(built | want), "built_at": now(),
+                                  "seconds": seconds}
+        sdk = configured_sdk(out)
+        if sdk:
+            data.setdefault("sdks", {})[pathlib.Path(sdk).name] = (
+                data.get("sdks", {}).get(pathlib.Path(sdk).name, False) or pathlib.Path(sdk).name not in before)
+        entry.write_metadata(data)
+        entry.touch()
+        log(f"built {data.get('commit') or data['digest']} {preset} in {seconds} s: {out}")
+        return out
+
+
+def configured_sdk(build_dir: pathlib.Path) -> str | None:
+    with contextlib.suppress(OSError):
+        for line in (build_dir / "CMakeCache.txt").read_text().splitlines():
+            if line.startswith("LLMP_SDK:PATH="):
+                return line.split("=", 1)[1]
+    return None
+
+
+def built_path(entry: Entry, preset: str) -> pathlib.Path:
+    data = entry.metadata()
+    out = entry.build_dir(preset)
+    if preset not in data["builds"] or not out.is_dir():
+        raise RefbuildError(f"{data.get('commit') or data['digest']} has no {preset} build in {entry.dir}; "
+                            "run `tools/refbuild build` first")
+    entry.touch()
+    return out
+
+
+# Retention ----------------------------------------------------------------------------
+
+
+def tree_bytes(path: pathlib.Path) -> int:
+    """Disk use under path, links not followed."""
+    total = 0
+    for top, dirs, files in os.walk(path):
+        for name in files + dirs:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(top, name)).st_blocks * 512
+    return total
+
+
+def gc(root: pathlib.Path, keep: int, max_age_days: float, dry_run: bool, spare: str | None = None,
+       clock=time.time, max_total_gb: float = DEFAULT_MAX_TOTAL_GB, sdks: bool = False,
+       home: pathlib.Path | None = None) -> list[pathlib.Path]:
+    """Deletes entries outside the `keep` most recently used that are also older than max_age_days,
+    then the least recently used until the store holds at most max_total_gb, and staging directories
+    left by an interrupted export. With sdks, also the SDKs a deleted entry's build created that no
+    remaining entry uses. Returns what it deleted (or would)."""
+    removed = []
+    horizon = clock() - max_age_days * 86400
+    ranked = sorted(entries(root), key=lambda e: e.last_used(), reverse=True)
+    kept, created = [], set()
+
+    def delete(entry: Entry) -> bool:
+        try:
+            with entry.lock(blocking=False):
+                with contextlib.suppress(RefbuildError):
+                    created.update(name for name, made in entry.metadata().get("sdks", {}).items() if made)
+                if not dry_run:
+                    shutil.rmtree(entry.dir)
+        except RefbuildError:
+            log(f"kept {entry.dir}: in use")
+            return False
+        removed.append(entry.dir)
+        return True
+
+    for rank, entry in enumerate(ranked):
+        if entry.id == spare or rank < keep or entry.last_used() >= horizon or not delete(entry):
+            kept.append(entry)
+    sizes = {entry.id: tree_bytes(entry.dir) for entry in kept}
+    total = sum(sizes.values())
+    for entry in reversed(kept[:]):  # least recently used first
+        if total <= max_total_gb * 1e9:
+            break
+        if entry.id != spare and delete(entry):
+            total -= sizes[entry.id]
+            kept.remove(entry)
+    if sdks and created:
+        in_use = set()
+        for entry in kept:
+            with contextlib.suppress(RefbuildError):
+                in_use.update(entry.metadata().get("sdks", {}))
+        home = home or sdk_home()
+        for name in sorted(created - in_use):
+            path = home / name
+            if path.is_dir() and not path.is_symlink():
+                if not dry_run:
+                    shutil.rmtree(path)
+                removed.append(path)
+    if root.is_dir():
+        for staging in root.glob(".incoming-*"):
+            with contextlib.suppress(OSError):
+                if staging.stat().st_mtime < clock() - 86400:
+                    if not dry_run:
+                        shutil.rmtree(staging, ignore_errors=True)
+                    removed.append(staging)
+    for path in removed:
+        log(f"{'would delete' if dry_run else 'deleted'} {path}")
+    return removed
+
+
+# Command line -------------------------------------------------------------------------
+
+
+def host_arch() -> str:
+    machine = os.uname().machine
+    return {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine, machine)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--store", type=pathlib.Path, help=argparse.SUPPRESS)  # tests
+    commands = parser.add_subparsers(dest="command", required=True)
+    sub = commands.add_parser("export", help="write a commit's sources into this host's store, or HOST's")
+    sub.add_argument("rev")
+    sub.add_argument("--host", help="the SSH host whose store receives them")
+    sub.add_argument("--repo", type=pathlib.Path, default=TOOLS.parent, help="the Git checkout (default: this one)")
+    sub = commands.add_parser("build", help="build a stored commit once; print its build directory")
+    sub.add_argument("ref")
+    sub.add_argument("--preset", help="the configure preset (default: this host's native one)")
+    sub.add_argument("--target", nargs="+", action="extend", default=[], metavar="TARGET",
+                     help="build only these targets (default: the whole preset)")
+    sub.add_argument("--unlocked", action="store_true", help="build without --locked")
+    sub.add_argument("--no-gc", action="store_true", help="skip the retention pass afterwards")
+    sub.add_argument("--repo", type=pathlib.Path, default=TOOLS.parent, help="the Git checkout (default: this one)")
+    sub = commands.add_parser("path", help="print a stored commit's build directory")
+    sub.add_argument("ref")
+    sub.add_argument("--preset")
+    sub.add_argument("--repo", type=pathlib.Path, default=TOOLS.parent)
+    commands.add_parser("list", help="the stored commits, most recently used first")
+    sub = commands.add_parser("gc", help="delete entries past the retention bound")
+    sub.add_argument("--keep", type=int, default=DEFAULT_KEEP)
+    sub.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS)
+    sub.add_argument("--max-total-gb", type=float, default=DEFAULT_MAX_TOTAL_GB)
+    sub.add_argument("--sdks", action="store_true", help="also delete SDKs only deleted entries' builds created")
+    sub.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    root = args.store or store_root()
+    if args.command == "export":
+        commit = resolve_commit(args.repo, args.rev)
+        if args.host:
+            print(export_remote(args.host, args.repo, commit))
+        else:
+            print(export_local(root, args.repo, commit).dir)
+    elif args.command == "build":
+        preset = args.preset or DEFAULT_PRESET.get(host_arch(), "native")
+        entry = resolve(root, args.ref, args.repo, export=True)
+        out = build(entry, preset, args.target, not args.unlocked, sys.executable)
+        if not args.no_gc:
+            gc(root, DEFAULT_KEEP, DEFAULT_MAX_AGE_DAYS, False, spare=entry.id)
+        print(out)
+    elif args.command == "path":
+        preset = args.preset or DEFAULT_PRESET.get(host_arch(), "native")
+        print(built_path(resolve(root, args.ref, args.repo, export=False), preset))
+    elif args.command == "list":
+        for entry in sorted(entries(root), key=lambda e: e.last_used(), reverse=True):
+            with contextlib.suppress(RefbuildError):
+                data = entry.metadata()
+                used = datetime.datetime.fromtimestamp(entry.last_used()).strftime("%Y-%m-%d %H:%M")
+                builds = ", ".join(f"{p} ({' '.join(b['targets'])})" for p, b in sorted(data["builds"].items()))
+                print(f"{entry.id}  {(data.get('commit') or '-')[:12]}  used {used}  {builds or 'not built'}")
+    elif args.command == "gc":
+        if args.keep < 0 or args.max_age_days < 0 or args.max_total_gb < 0:
+            parser.error("--keep, --max-age-days and --max-total-gb take non-negative values")
+        gc(root, args.keep, args.max_age_days, args.dry_run, max_total_gb=args.max_total_gb, sdks=args.sdks)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except RefbuildError as e:
+        print(f"refbuild: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

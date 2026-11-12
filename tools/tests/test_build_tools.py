@@ -253,6 +253,48 @@ class ConfigureArgs(unittest.TestCase):
                                 "--fresh"])
 
 
+class HostCompilerChange(unittest.TestCase):
+    SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"))
+
+    def configure(self, marker_after_first: bool, fresh: bool = False):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "build" / "native"
+
+            def run(cmd, env=None):
+                calls.append([str(c) for c in cmd])
+                if len(calls) == 1 and cmd[1] != "--build" and marker_after_first:
+                    (out / "toolchain").mkdir(parents=True, exist_ok=True)
+                    (out / "toolchain" / "needs-fresh").write_text("/new\n")
+                    raise SystemExit(1)
+
+            with mock.patch.object(build, "build_dir", return_value=out), \
+                    mock.patch.object(build, "configured_sdk", return_value=None), \
+                    mock.patch.object(build, "sdk_env", return_value={}), \
+                    mock.patch.object(build, "run", side_effect=run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build.build(self.SDK, "native", fresh)
+        return calls
+
+    def test_a_changed_cuda_host_compiler_configures_afresh_once(self):
+        calls = self.configure(marker_after_first=True)
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("--fresh", calls[0])
+        self.assertIn("--fresh", calls[1])
+        self.assertEqual(calls[2][1], "--build")
+
+    def test_any_other_configure_failure_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp)
+            with mock.patch.object(build, "build_dir", return_value=out), \
+                    mock.patch.object(build, "configured_sdk", return_value=None), \
+                    mock.patch.object(build, "sdk_env", return_value={}), \
+                    mock.patch.object(build, "run", side_effect=SystemExit(1)) as run, \
+                    self.assertRaises(SystemExit):
+                build.build(self.SDK, "native", False)
+            self.assertEqual(run.call_count, 1)
+
+
 class TestDriverEnvironment(unittest.TestCase):
     def run_driver(self, *args, preset="cross"):
         sdk = types.SimpleNamespace(root=pathlib.Path("/sdk"), arch="x86_64")

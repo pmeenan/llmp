@@ -20,7 +20,9 @@
 # SDK root, as a cache entry or environment variable (`mise run build` passes
 # it), and the SDK's receipt must match this checkout's toolchain inputs. LLMP_CUDA
 # (default ON) selects CUDA; with it OFF, nothing here refers to the SDK's
-# CUDA components (the CPU-only profile, D-026).
+# CUDA components (the CPU-only profile, D-026). LLMP_COMPILER_CACHE (default
+# ON) runs every compile through the SDK's ccache (below; docs/workflow.md,
+# "Compiler cache").
 
 cmake_path(GET CMAKE_CURRENT_LIST_DIR PARENT_PATH _llmp_cmake_dir)
 cmake_path(GET _llmp_cmake_dir PARENT_PATH LLMP_SOURCE_ROOT)
@@ -28,7 +30,8 @@ cmake_path(GET _llmp_cmake_dir PARENT_PATH LLMP_SOURCE_ROOT)
 # CMake re-reads the toolchain file in every try_compile project; these carry
 # the settings there.
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES LLMP_SDK LLMP_CUDA LLMP_TOOLCHAIN_DIR
-     LLMP_CUDA_DISCRETE_ARCHITECTURES)
+     LLMP_CUDA_DISCRETE_ARCHITECTURES LLMP_HOST_TOOLCHAIN_DIR LLMP_COMPILER_CACHE LLMP_COMPILER_CACHE_DIR
+     LLMP_COMPILER_CACHE_SIZE)
 
 # The SDK -----------------------------------------------------------------------
 
@@ -133,13 +136,140 @@ set(CMAKE_CXX_FLAGS_INIT "${_llmp_target_flags}")
 list(APPEND LLMP_LINK_FLAGS -static-libstdc++ -static-libgcc)
 list(JOIN LLMP_LINK_FLAGS " " CMAKE_EXE_LINKER_FLAGS_INIT)
 
+# The compiler cache ----------------------------------------------------------------
+#
+# Every C, C++ and CUDA compile runs through the SDK's ccache, so a fresh
+# worktree, a reference build of an old commit (tools/refbuild) or a second
+# build of the same sources reuses the objects any tree on this host already
+# compiled. One cache per host, outside every tree: LLMP_COMPILER_CACHE_DIR,
+# by default ccache/ under the SDK's cache root (LLMP_CACHE_HOME, else
+# $XDG_CACHE_HOME/llmp, else ~/.cache/llmp), bounded by
+# LLMP_COMPILER_CACHE_SIZE. A hit equals a cold compile in this tree (for
+# CUDA, but for NVCC's internal-name uniquifier, a hash of the absolute
+# source path; docs/experiments/tools3a-build-cache):
+#   - the key covers the compiler's bytes (compiler_check=content) and the SDK
+#     identity (namespace), and of the environment only what ccache itself
+#     hashes (the include-path variables, the locale). So the launcher drops
+#     every inherited CCACHE_* setting but the disable, recache and logging
+#     switches, reads no configuration file, and compiles uncached whenever
+#     NVCC_PREPEND_FLAGS, NVCC_APPEND_FLAGS or CCC_OVERRIDE_OPTIONS is set:
+#     they change what NVCC or Clang compiles, and ccache's key omits them;
+#   - base_dir is this tree's root, so ccache gives the compiler paths inside
+#     the tree relative to the build directory, and the project adds
+#     -fdebug-compilation-dir=. (CMakeLists.txt), so an object holds no path of
+#     the tree it was compiled in and trees of the same sources share entries;
+#   - NVCC's host compiler (below) is a content-addressed path outside the
+#     tree, which ccache hashes by name and content.
+# OFF, or an SDK or cache directory it cannot use, builds without it.
+if(NOT LLMP_TOOLCHAIN_DIR)
+  set(LLMP_TOOLCHAIN_DIR "${CMAKE_BINARY_DIR}/toolchain")
+endif()
+if(NOT DEFINED LLMP_COMPILER_CACHE)
+  set(LLMP_COMPILER_CACHE ON CACHE BOOL "Compile through the SDK's ccache, shared by every tree on this host (docs/workflow.md)")
+endif()
+if(DEFINED ENV{LLMP_CACHE_HOME} AND NOT "$ENV{LLMP_CACHE_HOME}" STREQUAL "")
+  set(_llmp_cache_home "$ENV{LLMP_CACHE_HOME}")
+elseif(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
+  set(_llmp_cache_home "$ENV{XDG_CACHE_HOME}/llmp")
+elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+  set(_llmp_cache_home "$ENV{HOME}/.cache/llmp")
+else()
+  set(_llmp_cache_home "")
+endif()
+if(_llmp_cache_home AND NOT LLMP_COMPILER_CACHE_DIR)
+  set(LLMP_COMPILER_CACHE_DIR "${_llmp_cache_home}/ccache" CACHE PATH "The host's compiler cache (ccache's cache_dir)")
+endif()
+set(LLMP_COMPILER_CACHE_SIZE "20G" CACHE STRING "The compiler cache's bound (ccache's max_size); ccache evicts least recently used entries past it")
+# Host-wide generated tools, content-addressed so every tree with the same
+# bytes names the same path (try_compile projects get the main project's).
+if(NOT DEFINED LLMP_HOST_TOOLCHAIN_DIR)
+  set(LLMP_HOST_TOOLCHAIN_DIR "")
+  if(_llmp_cache_home)
+    file(MAKE_DIRECTORY "${_llmp_cache_home}/toolchain" RESULT _llmp_result)
+    if(_llmp_result STREQUAL "0")
+      set(LLMP_HOST_TOOLCHAIN_DIR "${_llmp_cache_home}/toolchain")
+    endif()
+  endif()
+endif()
+
+# Writes content to path unless the file already holds it, as an executable
+# script. A host-wide path may be written by several configures at once, so
+# the bytes go to a temporary file first and are renamed into place.
+function(_llmp_write_script path content)
+  if(EXISTS "${path}")
+    file(READ "${path}" _llmp_existing)
+    if(_llmp_existing STREQUAL content AND IS_EXECUTABLE "${path}")
+      return()
+    endif()
+  endif()
+  string(RANDOM LENGTH 12 _llmp_suffix)
+  set(_llmp_temporary "${path}.${_llmp_suffix}.tmp")
+  file(WRITE "${_llmp_temporary}" "${content}")
+  file(CHMOD "${_llmp_temporary}" FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+       GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+  file(RENAME "${_llmp_temporary}" "${path}")
+endfunction()
+
+set(LLMP_COMPILER_LAUNCHER "")
+if(LLMP_COMPILER_CACHE)
+  set(_llmp_ccache "${LLMP_SDK}/bin/ccache")
+  set(_llmp_cache_problem "")
+  if(NOT EXISTS "${_llmp_ccache}")
+    set(_llmp_cache_problem "the SDK has no bin/ccache")
+  elseif(NOT LLMP_COMPILER_CACHE_DIR OR NOT LLMP_HOST_TOOLCHAIN_DIR)
+    set(_llmp_cache_problem "no writable cache root (LLMP_CACHE_HOME, XDG_CACHE_HOME or HOME)")
+  else()
+    file(MAKE_DIRECTORY "${LLMP_COMPILER_CACHE_DIR}" RESULT _llmp_result)
+    if(NOT _llmp_result STREQUAL "0")
+      set(_llmp_cache_problem "cannot create ${LLMP_COMPILER_CACHE_DIR}: ${_llmp_result}")
+    endif()
+  endif()
+  if(_llmp_cache_problem)
+    message(STATUS "Compiler cache: off (${_llmp_cache_problem})")
+  else()
+    set(_llmp_cache_settings "")
+    foreach(_llmp_setting IN ITEMS
+        "CCACHE_CONFIGPATH=/dev/null" "CCACHE_DIR=${LLMP_COMPILER_CACHE_DIR}"
+        "CCACHE_MAXSIZE=${LLMP_COMPILER_CACHE_SIZE}" "CCACHE_BASEDIR=${LLMP_SOURCE_ROOT}"
+        "CCACHE_COMPILERCHECK=content" "CCACHE_NAMESPACE=llmp-${LLMP_SDK_IDENTITY}"
+        "CCACHE_SLOPPINESS=" "CCACHE_REMOTE_STORAGE=")
+      _llmp_sh_quote(_llmp_quoted "${_llmp_setting}")
+      string(APPEND _llmp_cache_settings " ${_llmp_quoted}")
+    endforeach()
+    _llmp_sh_quote(_llmp_ccache_quoted "${_llmp_ccache}")
+    _llmp_sh_quote(_llmp_cache_dir_quoted "${LLMP_COMPILER_CACHE_DIR}")
+    set(LLMP_COMPILER_LAUNCHER "${LLMP_TOOLCHAIN_DIR}/compiler-launcher")
+    file(MAKE_DIRECTORY "${LLMP_TOOLCHAIN_DIR}")
+    string(CONFIGURE [=[
+#!/bin/sh
+# Generated by cmake/toolchains/sdk.cmake for the @LLMP_PROFILE@ profile:
+# runs a compile through the SDK's ccache with this tree's settings, or the
+# compile alone if ccache or its cache directory is unusable.
+ccache=@_llmp_ccache_quoted@
+if [ ! -x "$ccache" ] || ! mkdir -p @_llmp_cache_dir_quoted@ 2>/dev/null; then
+  exec "$@"
+fi
+# ccache's key leaves these out, yet they change what NVCC or Clang compiles.
+if [ -n "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}${CCC_OVERRIDE_OPTIONS-}" ]; then
+  exec "$@"
+fi
+for name in $(env | sed -n 's/=.*//p'); do
+  case "$name" in
+    CCACHE_DISABLE|CCACHE_RECACHE|CCACHE_LOGFILE|CCACHE_DEBUG|CCACHE_DEBUGDIR|CCACHE_STATSLOG) ;;
+    CCACHE_*) unset "$name" ;;
+  esac
+done
+exec env@_llmp_cache_settings@ "$ccache" "$@"
+]=] _llmp_launcher @ONLY)
+    _llmp_write_script("${LLMP_COMPILER_LAUNCHER}" "${_llmp_launcher}")
+    message(STATUS "Compiler cache: ${LLMP_COMPILER_CACHE_DIR} (at most ${LLMP_COMPILER_CACHE_SIZE})")
+  endif()
+endif()
+
 # CUDA ----------------------------------------------------------------------------
 
 if(NOT DEFINED LLMP_CUDA)
   set(LLMP_CUDA ON CACHE BOOL "Build CUDA code for sm_121 (and the profile's discrete GPUs, D-082). OFF is the CPU-only profile, which uses no CUDA SDK (D-026).")
-endif()
-if(NOT LLMP_TOOLCHAIN_DIR)
-  set(LLMP_TOOLCHAIN_DIR "${CMAKE_BINARY_DIR}/toolchain")
 endif()
 
 if(LLMP_CUDA)
@@ -201,12 +331,7 @@ if(LLMP_CUDA)
     _llmp_sh_quote(_llmp_quoted "${_llmp_arg}")
     string(APPEND _llmp_link " ${_llmp_quoted}")
   endforeach()
-  set(CMAKE_CUDA_HOST_COMPILER "${LLMP_TOOLCHAIN_DIR}/cuda-host-clang++")
-  set(_llmp_previous_wrapper_hash "")
-  if(EXISTS "${CMAKE_CUDA_HOST_COMPILER}")
-    file(SHA256 "${CMAKE_CUDA_HOST_COMPILER}" _llmp_previous_wrapper_hash)
-  endif()
-  file(CONFIGURE OUTPUT "${CMAKE_CUDA_HOST_COMPILER}" @ONLY CONTENT [=[
+  string(CONFIGURE [=[
 #!/bin/sh
 # Generated by cmake/toolchains/sdk.cmake for the @LLMP_PROFILE@ profile:
 # NVCC's host compiler, the SDK's Clang with the target flags.
@@ -218,13 +343,23 @@ if [ -n "$link" ]; then
   set --@_llmp_link@ "$@"
 fi
 exec@_llmp_compile@ "$@"
-]=])
-  # CONFIGURE preserves unchanged bytes/mtime; CHMOD only when they changed,
-  # so a reconfigure leaves the wrapper's ctime alone too.
-  file(SHA256 "${CMAKE_CUDA_HOST_COMPILER}" _llmp_wrapper_hash)
-  if(NOT _llmp_wrapper_hash STREQUAL _llmp_previous_wrapper_hash
-     OR NOT IS_EXECUTABLE "${CMAKE_CUDA_HOST_COMPILER}")
-    file(CHMOD "${CMAKE_CUDA_HOST_COMPILER}" FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
-         GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+]=] _llmp_wrapper @ONLY)
+  # NVCC names its host compiler by path, which ccache hashes as written. A
+  # host-wide path named by the script's digest is the same in every tree
+  # whose script is the same, and differs whenever the script does. Without
+  # a writable cache root, the script stays in the build directory.
+  if(LLMP_HOST_TOOLCHAIN_DIR)
+    string(SHA256 _llmp_wrapper_hash "${_llmp_wrapper}")
+    string(SUBSTRING "${_llmp_wrapper_hash}" 0 16 _llmp_wrapper_hash)
+    set(_llmp_wrapper_dir "${LLMP_HOST_TOOLCHAIN_DIR}/${_llmp_wrapper_hash}")
+  else()
+    set(_llmp_wrapper_dir "${LLMP_TOOLCHAIN_DIR}")
   endif()
+  file(MAKE_DIRECTORY "${_llmp_wrapper_dir}")
+  set(CMAKE_CUDA_HOST_COMPILER "${_llmp_wrapper_dir}/cuda-host-clang++")
+  # A configured build directory keeps the host compiler of its first
+  # configure (CMakeCUDACompiler.cmake); CMakeLists.txt compares it with this.
+  set(LLMP_CUDA_HOST_COMPILER "${CMAKE_CUDA_HOST_COMPILER}")
+  # Unchanged bytes keep their mtime and ctime, so a reconfigure rebuilds nothing.
+  _llmp_write_script("${CMAKE_CUDA_HOST_COMPILER}" "${_llmp_wrapper}")
 endif()

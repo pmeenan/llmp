@@ -25,6 +25,19 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LLMP_SDK_INPUT_
 message(STATUS "llmpalooza profile ${LLMP_PROFILE}, SDK ${LLMP_SDK_IDENTITY}, CUDA ${LLMP_CUDA}")
 include(cmake/LlmpVersion.cmake)
 
+# The compiler cache (cmake/toolchains/sdk.cmake; docs/workflow.md, "Compiler
+# cache"): every C, C++ and CUDA compile goes through its launcher. Debug
+# information names the compile's directory "." (ccache already passes paths
+# inside the tree relative to it), so an object holds no path of the tree it
+# was compiled in, and trees of the same sources share entries.
+# NVCC forwards the flag to its host compiler, where ccache also reads it.
+if(LLMP_COMPILER_LAUNCHER)
+  foreach(_llmp_lang IN ITEMS C CXX CUDA)
+    set(CMAKE_${_llmp_lang}_COMPILER_LAUNCHER "${LLMP_COMPILER_LAUNCHER}")
+  endforeach()
+  add_compile_options(-fdebug-compilation-dir=.)
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -62,6 +75,18 @@ if(LLMP_CUDA)
   set(CMAKE_CUDA_EXTENSIONS OFF)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-exceptions>")
+  # The host compiler script's path names its content (sdk.cmake), but CMake
+  # keeps the one it identified first: a changed script, or a removed
+  # ~/.cache/llmp/toolchain, needs a fresh configure. tools/build reads the
+  # marker and configures afresh by itself.
+  if(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL LLMP_CUDA_HOST_COMPILER
+     OR NOT EXISTS "${CMAKE_CUDA_HOST_COMPILER}")
+    file(WRITE "${CMAKE_BINARY_DIR}/toolchain/needs-fresh" "${LLMP_CUDA_HOST_COMPILER}\n")
+    message(FATAL_ERROR "This build directory's CUDA host compiler is ${CMAKE_CUDA_HOST_COMPILER}, but the "
+                        "toolchain now gives ${LLMP_CUDA_HOST_COMPILER}: configure afresh "
+                        "(`mise run build -- --fresh <preset>`).")
+  endif()
+  file(REMOVE "${CMAKE_BINARY_DIR}/toolchain/needs-fresh")
 endif()
 
 # Sanitizer builds for D-061's check tiers (the `*-asan` and `*-tsan`

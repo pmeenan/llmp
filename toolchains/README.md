@@ -7,7 +7,7 @@ Llmpalooza builds with a pinned, project-provisioned SDK (D-012, D-049, D-070):
 Clang/LLD and the LLVM developer tools 22.1.8, CUDA 13.5.37 (Toolkit 13.5.0,
 CCCL 3.5.0; D-131) with cuBLAS 13.10.0.20's headers and shared libraries
 (D-076), CMake 4.4.3,
-Ninja 1.13.2, the source-built GCC 16.2 C++ runtime that executables link
+Ninja 1.13.2, ccache 4.14.3 (the compiler cache, docs/workflow.md), the source-built GCC 16.2 C++ runtime that executables link
 statically (D-060) and, on x86-64 hosts, the Spark target sysroot and the
 REUSE lint tool 6.2.0 that the check gate runs (D-071). System
 packages supply only the declared host prerequisites; setup never installs
@@ -50,10 +50,10 @@ the root for the current checkout.
 
 | Path | Contents |
 | --- | --- |
-| `bin/` | `clang`, `clang++`, `ld.lld`, `clang-format`, `clang-tidy`, `clangd`, `clang-scan-deps`, `llvm-symbolizer` and other LLVM binary tools, `cmake`, `ctest`, `cpack`, `ninja` |
+| `bin/` | `clang`, `clang++`, `ld.lld`, `clang-format`, `clang-tidy`, `clangd`, `clang-scan-deps`, `llvm-symbolizer` and other LLVM binary tools, `cmake`, `ctest`, `cpack`, `ninja`, `ccache` |
 | `llvm/` | LLVM 22.1.8. The resource directory holds the host's compiler-rt and, on x86-64 hosts, the AArch64 archives for cross sanitizer builds |
 | `cuda/` | NVCC, CRT, libNVVM, libnvptxcompiler, cudart (including `libcudart_static.a`), CCCL and the driver's link stub (`targets/*/lib/stubs/libcuda.so`); x86-64 hosts also get `targets/sbsa-linux` for cross builds. Run NVCC as `cuda/bin/nvcc`: it finds its configuration beside the path it is invoked by, so a symlink elsewhere breaks it |
-| `cmake/`, `ninja/` | CMake and Ninja release binaries |
+| `cmake/`, `ninja/`, `ccache/` | CMake, Ninja and ccache release binaries (ccache's static musl build) |
 | `gcc/<triple>/` | The host's GCC 16.2 runtime: `include/c++/16`, `lib64/{libstdc++,libsupc++,libatomic}.a` and `lib/gcc/<triple>/16/{crt*.o,libgcc.a,libgcc_eh.a}`. Select it with `--gcc-install-dir=<root>/gcc/<triple>/lib/gcc/<triple>/16` |
 | `sysroot/aarch64-linux-gnu/` | x86-64 hosts only: the Spark sysroot (glibc 2.39 and kernel headers from pinned Ubuntu arm64 packages) with the cross-built GCC runtime at `opt/gcc`, in the same layout, plus the separately pinned Ubuntu `libgcc_s.so.1` needed by cuBLAS under qemu-user |
 | `pkgs/` | The unpacked package trees behind `llvm/` and `cuda/`, including their copyright files |

@@ -52,6 +52,14 @@ ships = false
 enters = "Nothing."
 notices = []
 
+[units.ccache]
+artifacts = ["archive/ccache"]
+category = "tool"
+license = "GPL-3.0-or-later AND MIT AND (CC0-1.0 OR Apache-2.0) AND CC0-1.0 AND BSD-3-Clause AND BSD-2-Clause AND GPL-3.0-or-later WITH GCC-exception-3.1"
+ships = false
+enters = "Nothing. The compiler launcher: on a hit it returns the object file the same compiler produced for the same inputs. ccache is GPL-3.0-or-later; the expression adds what its release's LICENSE.html lists (BLAKE3 CC0-1.0 or Apache-2.0, fmt, cpp-httplib and cxxurl MIT, tl-expected CC0-1.0) and the headline terms of the libraries its static musl build links (musl MIT, zstd and hiredis BSD-3-Clause, xxHash BSD-2-Clause, and GCC's libstdc++ and libgcc under the GCC Runtime Library Exception), not audited file by file."
+notices = []
+
 [units.llvm-tools]
 artifacts = ["deb/clang-22", "deb/clang-format-22", "deb/clang-tidy-22", "deb/clang-tools-22", "deb/clangd-22",
              "deb/libclang-cpp22", "deb/libclang1-22", "deb/libllvm22", "deb/lld-22", "deb/llvm-22",

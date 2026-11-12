@@ -140,7 +140,18 @@ def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
         # A build directory keeps its first compilers; another SDK needs a new cache.
         log(f"build/{preset} was configured with {previous}; configuring it afresh")
         fresh = True
-    run([cmake, *configure_args(sdk, preset, fresh, locked)], sdk_env(sdk))
+    marker = build_dir(preset) / "toolchain" / "needs-fresh"
+    marker.unlink(missing_ok=True)
+    try:
+        run([cmake, *configure_args(sdk, preset, fresh, locked)], sdk_env(sdk))
+    except SystemExit:
+        # CMake keeps a build directory's first CUDA host compiler; when the
+        # toolchain's content-addressed one differs, CMakeLists.txt leaves
+        # this marker and stops (D-132).
+        if fresh or not marker.exists():
+            raise
+        log(f"build/{preset}'s CUDA host compiler changed; configuring it afresh")
+        run([cmake, *configure_args(sdk, preset, True, locked)], sdk_env(sdk))
     build_cmd = [cmake, "--build", "--preset", preset]
     if targets:
         build_cmd += ["--target", *targets]

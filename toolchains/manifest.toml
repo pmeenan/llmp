@@ -28,6 +28,7 @@ gcc_runtime = "16.2.0"   # D-060, source-built and linked statically
 glibc = "2.39"           # target floor: sysroot and host libc6-dev (D-070)
 mise = "2026.9.12"       # D-070; mise.toml's min_version
 reuse = "6.2.0"          # D-071, the check gate's REUSE lint
+ccache = "4.14.3"        # the compiler cache (docs/workflow.md, "Compiler cache")
 
 # Build hosts. A component listed for a host is installed into that host's SDK.
 # x86_64: the workstation and the reference container (native and cross),
@@ -37,13 +38,13 @@ reuse = "6.2.0"          # D-071, the check gate's REUSE lint
 triple = "x86_64-linux-gnu"
 deb_arch = "amd64"
 components = ["llvm", "llvm-aarch64-runtimes", "cuda", "cuda-sbsa-target", "cublas", "cublas-sbsa-target",
-              "cmake", "ninja", "gcc-runtime", "sysroot-aarch64", "gcc-runtime-aarch64", "sysroot-aarch64-runtime", "reuse"]
+              "cmake", "ninja", "ccache", "gcc-runtime", "sysroot-aarch64", "gcc-runtime-aarch64", "sysroot-aarch64-runtime", "reuse"]
 prerequisites = "prerequisites/ubuntu-24.04-x86_64.txt"
 
 [hosts.aarch64]
 triple = "aarch64-linux-gnu"
 deb_arch = "arm64"
-components = ["llvm", "cuda", "cublas", "cmake", "ninja", "gcc-runtime"]
+components = ["llvm", "cuda", "cublas", "cmake", "ninja", "ccache", "gcc-runtime"]
 prerequisites = "prerequisites/ubuntu-24.04-aarch64.txt"
 
 # Components. `kind` selects the recipe in tools/setup-toolchain. Paths are
@@ -121,6 +122,15 @@ strip = 1
 kind = "archive"
 artifact = "archive/ninja"
 dest = "ninja"
+
+[components.ccache]
+# ccache's static (musl) release build: the compiler launcher every preset
+# uses by default (cmake/toolchains/sdk.cmake, LLMP_COMPILER_CACHE). Nothing
+# of it enters a binary; a cache hit returns the object a miss compiled.
+kind = "archive"
+artifact = "archive/ccache"
+dest = "ccache"
+strip = 1
 
 [components.sysroot-aarch64]
 # Spark target sysroot from pinned Ubuntu 24.04 arm64 packages (D-070):
@@ -223,3 +233,4 @@ cmake = "cmake/bin/cmake"
 ctest = "cmake/bin/ctest"
 cpack = "cmake/bin/cpack"
 ninja = "ninja/ninja"
+ccache = "ccache/ccache"

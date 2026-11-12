@@ -84,9 +84,32 @@
         "main/binary-arm64/Packages.xz": "4a1901e6124fb0a111f5dffc8f5c14474f449e2ecfa71f2eaf0b29917edb53f9"
       },
       "verified": "gpgv good signature on noble InRelease dated 2024-04-25, fetched 2026-10-04; Packages.xz SHA-256 from signed InRelease; both package SHA-256 and sizes from authenticated index, recomputed from downloads. libgcc-s1 requires gcc-14-base at the same version and libc6 >= 2.35 (existing sysroot 2.39)."
+    },
+    "github:ccache/ccache": {
+      "signing_key": "RWQX7yXbBedVfI4PNx6FLdFXu9GHUFsr28s4BVGxm4BeybtnX3P06saF",
+      "key_url": "https://ccache.dev/download.html",
+      "verified": "minisign signatures (.minisig beside each asset, prehashed Ed25519) checked against ccache's release key published at key_url, 2026-11-12; GitHub release asset digests recomputed"
     }
   },
   "artifacts": {
+    "archive/ccache/aarch64": {
+      "version": "4.14.3",
+      "urls": [
+        "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-aarch64-musl-static.tar.xz"
+      ],
+      "sha256": "f13e56bdb02f62b6f08f54ac527a0a7674dff22ea607167f33621fe2f2ded37b",
+      "size": 1435280,
+      "source": "github:ccache/ccache"
+    },
+    "archive/ccache/x86_64": {
+      "version": "4.14.3",
+      "urls": [
+        "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-x86_64-musl-static.tar.xz"
+      ],
+      "sha256": "d553fac006ed93a37342cee9228cf4e13dd66690fa1a8075c54c7bace9b72ae6",
+      "size": 1597944,
+      "source": "github:ccache/ccache"
+    },
     "archive/cmake/aarch64": {
       "version": "4.4.3",
       "urls": [

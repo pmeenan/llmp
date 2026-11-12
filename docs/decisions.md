@@ -39,6 +39,44 @@ one Spark and on two.
 
 ---
 
+## D-132: Builds compile through a pinned, host-wide, path-independent compiler cache (2026-11-12, status: proposed, slice tools3a; owner request 2026-11-12 to cut build cycle time)
+
+**Decision.** The SDK carries ccache (4.14.3, the static musl release,
+minisign-verified; `toolchains/`), and every preset's C, C++ and CUDA
+compiles run through it by default (`LLMP_COMPILER_CACHE`, `OFF` or
+`CCACHE_DISABLE=1` to skip). One cache per host outside every tree
+(`<cache root>/ccache`, 20 GB, LRU). A hit must equal a cold compile of
+the same sources in that tree, except for NVCC's path-derived internal-name
+uniquifier: the key covers the
+compilers' bytes and the SDK identity; inherited `CCACHE_*` settings and
+configuration files are ignored, and a compile runs uncached while
+`NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` or `CCC_OVERRIDE_OPTIONS` is set
+(ccache does not hash them; of the environment it hashes only the
+include-path variables and the locale); ccache's base_dir is the tree's root and
+debug information names the build directory `.`
+(`-fdebug-compilation-dir=.`), so objects carry no tree path and trees of
+the same sources share entries; NVCC's host-compiler script lives at a
+content-addressed host path. Gates' old arms are reference builds kept
+once per host by commit (`tools/refbuild`). Its retention keeps the three
+most recently used entries and anything used within 14 days, then caps the
+store at 150 GB, least recently used first (accepted by the orchestrator,
+2026-11-12).
+
+**Context.** Fresh builds took 6–10 minutes on a Spark and ran many times
+per slice (new worktrees, old arms, quality bases). Measured on `spark-b`:
+[tools3a-build-cache](experiments/tools3a-build-cache/README.md).
+
+**Consequences.** Debug information is relative to `build/<preset>`
+(debuggers resolve sources from there). A CUDA object from another tree's
+compile keeps that tree's `_INTERNAL_<path hash>` symbol names (in cubins,
+registration strings and symbol tables); its code is identical and its
+names stay consistent and unique per file. NVCC's temporary file names in
+host debug strings differ between any two compiles anyway. A build's receipt, version derivation and `--locked` checks
+are unchanged.
+
+**Reopen if** a hit is ever found to differ from a cold compile beyond
+those names, or ccache cannot follow a toolchain change.
+
 ## D-131: CUDA Toolkit 13.5.0 and cuBLAS 13.10.0.20; the R580 driver floor holds  (2026-11-12, status: accepted under D-121 for plan item D5; amends D-032's and D-076's version pins)
 
 **Decision.** The SDK pins CUDA Toolkit 13.5.0: NVCC, CRT, libNVVM,

@@ -72,6 +72,15 @@ A run records the GPU compute processes present before it starts; any
 makes it a problem. Old and new binaries read the same installed artifacts
 and inputs unless an arm is given its own configuration (below).
 
+**An old arm named by commit** (since tools3a, 2026-11-12) is that
+commit's reference build on the host that times it: `tools/refbuild`
+exports the commit, checks its source digest, builds it once with the
+commit's own `tools/setup` and `tools/build --locked`, and keeps it for
+later gates ([workflow.md](../../workflow.md#compiler-cache-and-reference-builds)).
+Pass `plan --old "$(tools/refbuild path REV)/src/runtime/llmp-runtime"`
+and record the commit and its digest with the comparison. The frozen
+installs above predate it and stay as they are.
+
 **A run** is one fresh `llmp-runtime` process with a fresh data
 directory (no calibration record, no kept conversation, no spill: the
 state, spill and checkpoint roles all resolve inside it), bound to

@@ -469,6 +469,83 @@ downgrade a heavy-path change to the light loop on their own.
   external PR's diff but never check it out, build or test it on the
   workstation or the Sparks; its checks wait for hosted CI.
 
+## Compiler cache and reference builds
+
+Every preset compiles through the SDK's ccache (4.14.3, a pinned tool in
+[toolchains/](../toolchains/README.md); D-132). One cache serves every tree
+on a host: `~/.cache/llmp/ccache` (under `LLMP_CACHE_HOME` if set), bounded
+at 20 GB (`-DLLMP_COMPILER_CACHE_SIZE=`), least recently used entries
+evicted past it. A fresh worktree, a second worktree of the same commit or
+a commit with a small change compiles only what no tree on the host has
+compiled before: on `spark-b` a fresh worktree's full spark-native build
+took 52 s warm against 431 s cold
+([numbers](experiments/tools3a-build-cache/README.md)).
+
+What makes a hit safe and path-independent is in
+[sdk.cmake](../cmake/toolchains/sdk.cmake). The key covers the compilers'
+bytes and the SDK identity. Inherited `CCACHE_*` settings are dropped, and
+the compile runs uncached while `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS`
+or `CCC_OVERRIDE_OPTIONS` is set, because ccache does not hash them. Paths
+inside the tree reach the compiler relative to the build directory, and
+debug information names that directory `.`. A C++ hit is therefore the
+object a cold compile in this tree gives. A CUDA hit differs only in
+NVCC's internal-linkage name uniquifier, which NVCC derives from the
+absolute source path; executable code is the same. A source that compiles
+in its own tree's path (`tests/support/golden.cc`) misses, as it should.
+Debuggers resolve sources from `build/<preset>` (gdb: run it there, or
+`directory build/<preset>`).
+
+`-DLLMP_COMPILER_CACHE=OFF` or `CCACHE_DISABLE=1` builds without the cache;
+`CCACHE_RECACHE=1` recompiles and replaces entries. Statistics:
+`$(tools/setup-toolchain --print-root)/bin/ccache -d ~/.cache/llmp/ccache -s`.
+NVCC's host-compiler script lives at a content-addressed path under
+`~/.cache/llmp/toolchain/`, and CMake keeps the path a build directory
+first configured with. When the script changes, configure stops and
+`mise run build` configures afresh by itself. Deleting
+`~/.cache/llmp/toolchain` breaks configured build directories until their
+next configure (`mise run build` does one; plain `ninja` does not). A build
+directory configured before the cache existed reconfigures by itself,
+because its SDK changed. Receipts, versions and `--locked` checks are
+unchanged.
+
+**A gate's old arm is a reference build** ([tools/refbuild](../tools/refbuild)).
+The tool exports a commit once per host into
+`~/.cache/llmp/refbuilds/<digest>/`, named by the first 16 hex digits of
+its [source digest](../tools/source_manifest.py) and checked against the
+commit. It builds it there with the commit's own `tools/setup` and
+`tools/build --locked`, and every later gate on that host reuses it. Name
+the old arm by commit and build only what the gate runs
+(`--target llmp-runtime`, plus any benchmark executable it needs). Never
+copy a build directory, and don't rebuild an old arm in a slice's
+worktree:
+
+    tools/refbuild export e8fd6389 --host spark-b      # on the workstation: Spark copies have no Git
+    ssh spark-b 'cd ~/src/llmp-wt/X && ~/.local/bin/spark-job start --shared --name refbuild-e8fd6389 \
+        --timeout 1800 -- ~/.local/bin/mise exec -- python3 tools/refbuild build e8fd6389 --target llmp-runtime'
+    old=$(ssh spark-b 'cd ~/src/llmp-wt/X && ~/.local/bin/mise exec -- python3 tools/refbuild path e8fd6389')
+    # speed_gate.py plan ... --old "$old/src/runtime/llmp-runtime" ...
+
+On the workstation, `mise run refbuild -- build REV --target llmp-runtime`
+exports and builds in one step. The build steps take
+`hostlock shared --label "llmp: refbuild <rev>"` by themselves when
+`hostlock` is installed; on a Spark the `spark-job` above is the lock.
+`build` prints the build directory as its last line and returns at once
+when that directory exists; `--target` adds targets to it.
+
+Retention is bounded. `gc` runs after every `build`. It deletes each entry
+that is neither among the three most recently used nor used in the last 14
+days, then the least recently used until the store holds at most 150 GB.
+It never deletes an entry a build holds. A whole spark-native preset takes
+about 55 GB; `--target llmp-runtime` takes about 3 GB. Run `refbuild gc`
+with `--keep N`, `--max-age-days D` or `--max-total-gb G` to tighten it.
+
+An old commit's `tools/setup` may provision its own SDK under
+`~/.local/share/llmp/sdk/`. The entry records whether its build created
+one, and `refbuild gc --sdks` also deletes the SDKs created by deleted
+entries' builds that no remaining entry uses. Commits from before tools3a
+build without the compiler cache, so their first reference build is a full
+one; later ones hit the cache.
+
 ## Long runs on the Sparks
 
 Every Spark build, test, lint or measurement job runs through the installed

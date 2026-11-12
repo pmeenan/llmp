@@ -53,6 +53,10 @@ run = "python3 tools/build deploy"
 description = "Build the cross preset from locked sources and its arm64 Debian package (build/cross/package/)"
 run = "python3 tools/build package"
 
+[tasks.refbuild]
+description = "Persistent reference builds of a commit for speed and quality gates (export REV [--host HOST], build REF, path REF, list, gc)"
+run = "python3 tools/refbuild"
+
 [tasks.check]
 description = "The workstation check tier, at milestone gates and for host-needing changes (D-084): formatting, clang-tidy, tooling tests, native, CPU-only and cross builds and tests"
 run = "python3 tools/check"

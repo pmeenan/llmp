@@ -198,6 +198,7 @@ VERSION_PATTERNS = {
     "cuda/bin/nvcc": (r"V(\d+\.\d+\.\d+)", "cuda"),
     "bin/cmake": (r"cmake version (\S+)", "cmake"),
     "bin/ninja": (r"^(\S+)$", "ninja"),
+    "bin/ccache": (r"ccache version (\S+)", "ccache"),
 }
 
 
