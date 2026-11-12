@@ -3398,3 +3398,12 @@ before theirs.
   HANDBACK.md in the worktree has the detail.
 - **Not D3a.** `DecisionServingGpu.*` (spark-b's store has no Clef
   composition) and `GlmChat` (the GLM GGUF is not staged on spark-b).
+- **Accepted exception (owner, 2026-11-12).** gpt-oss C4 decode +3.02%
+  [+2.49, +3.54] against v0.6.0 after D3a-g (round 2,
+  `d3ag2-gptoss-speed.json`). The new Q8_0 products are about 0.3 ms a C4
+  step faster than v0.6.0's; the loss is +1.17 ms in the MoE expert kernel,
+  whose code is identical in both arms and whose cost follows the generated
+  content (the arms' greedy replies, so their experts, differ; a
+  copy-instruction workload puts the new arm 1.0% faster at C4 and C1;
+  `d3ag2-gptoss-diagnostics.json`). Accepted on that evidence without a
+  forced-token gate.

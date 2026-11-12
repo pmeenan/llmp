@@ -251,10 +251,9 @@ D1, D2 and T9 landed; details in the audit above):
       0.3 ms a C4 step faster than v0.6.0's, the loss is +1.17 ms in the identical-code
       MoE expert kernel, which depends on content (the arms' greedy replies, so their
       experts, differ; a copy-instruction workload makes the new arm 1.0% faster at C4;
-      no forced-token timing yet); Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%,
-      upper 1.08%, block SD 1.25%, round 2). Next: the owner's call on gpt-oss's
-      content-dependent C4 loss (or a forced-token gate, which needs a teacher-forcing
-      request field in both arms), and D3a-h for DeepSeek.
+      no forced-token timing) is an **accepted exception (owner, 2026-11-12)** on that
+      evidence; Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%, upper 1.08%, block SD
+      1.25%, round 2). Next: D3a-h for DeepSeek.
 - [ ] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the
       attention roles D3a-g withdrew. First a schema change: evidence records gain a
       component/role scope (`src/runtime/numerical_evidence.cc` and admission in
