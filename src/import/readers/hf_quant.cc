@@ -901,7 +901,8 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
   };
   if (scheme == QuantScheme::kFp8Tensor) {
     if (w.dims.size() != 2 || w.dtype != "F8_E4M3" || s.dtype != "F32" || Elements(s) != 1 ||
-        s.dims.size() > 2 || p.tensor_scale || w.dims[0] > std::numeric_limits<std::uint32_t>::max() ||
+        s.dims.size() > 2 || p.tensor_scale ||
+        w.dims[0] > std::numeric_limits<std::uint32_t>::max() ||
         w.dims[1] > std::numeric_limits<std::uint32_t>::max()) {
       return refuse("a ModelOpt FP8 weight that is not E4M3 codes [N, K] with one F32 scale");
     }

@@ -5,12 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <fstream>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
-
-#include <fstream>
-#include <span>
 
 #include "base/sha256.h"
 #include "components/spatial.h"

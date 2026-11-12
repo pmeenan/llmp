@@ -620,8 +620,8 @@ class DecisionServingGpu : public ::testing::Test {
       for (std::size_t i = 0; i < batch.size(); ++i) {
         const double d = Worst((*again)[i], first[i]);
         std::printf("composition %s case %zu: rerun head geometry %s, |p - first| %.6g\n",
-                    testing::PrintToString(batch).c_str(), batch[i],
-                    same_head ? "same" : "other", d);
+                    testing::PrintToString(batch).c_str(), batch[i], same_head ? "same" : "other",
+                    d);
         if (same_head)
           EXPECT_TRUE(BitEqual((*again)[i], first[i]))
               << "case " << batch[i] << " not reproducible in its composition";
@@ -685,7 +685,8 @@ class DecisionServingGpu : public ::testing::Test {
       ASSERT_FALSE(cases_[0].truth.empty());
       const double qa = WorstOf((*a)[0], cases_[0].truth), qb = WorstOf((*b)[0], cases_[0].truth);
       const auto exception = accepted.find(0);
-      const double bound0 = exception != accepted.end() ? exception->second : bounds->ProbabilityOf(0);
+      const double bound0 =
+          exception != accepted.end() ? exception->second : bounds->ProbabilityOf(0);
       EXPECT_LE(qa, bound0) << "case 0 beside case 4 against the reference";
       EXPECT_LE(qb, bound0) << "case 0 beside case 5 against the reference";
       std::printf(

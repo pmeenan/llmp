@@ -1564,9 +1564,9 @@ TEST(ImportQuantizationTest, PairsModelOptFp8WithOneScalarScale) {
 
   // Top-level quant_algo FP8: every module with a scalar scale is one block.
   const std::string root = R"({"quant_method":"modelopt","quant_algo":"FP8"})";
-  const auto top = ParseSafetensors(
-      Shard({E("m.weight", "F8_E4M3", {8, 32}), E("m.weight_scale", "F32", {})}),
-      std::format(R"({{"model_type":"t","quantization_config":{}}})", root), root);
+  const auto top =
+      ParseSafetensors(Shard({E("m.weight", "F8_E4M3", {8, 32}), E("m.weight_scale", "F32", {})}),
+                       std::format(R"({{"model_type":"t","quantization_config":{}}})", root), root);
   ASSERT_TRUE(top.has_value()) << top.error().ToString();
   EXPECT_EQ(Named(*top, "m.weight").format.encoding, Encoding::kFp8Scaled);
   EXPECT_EQ(Named(*top, "m.weight").format.params.block_rows, 8U);

@@ -368,11 +368,13 @@ TEST(MediaIntakeTest, AnImagesFitKeyIsItsConversationThroughTheReplyThatFollowed
   ASSERT_TRUE(doc.has_value());
   Message openai{.role = Role::kAssistant, .content = Content(std::nullopt)};
   openai.tool_calls.push_back({.name = "look", .arguments = doc->root(), .id = "call_1"});
-  EXPECT_EQ(turn2(std::move(openai)).context, FitMemoKey(first.context, delivered, 0, first.digest));
+  EXPECT_EQ(turn2(std::move(openai)).context,
+            FitMemoKey(first.context, delivered, 0, first.digest));
   std::vector<MessagePart> use;
   use.push_back(
       ToolUsePart{.id = "toolu_9", .name = "look", .input_json = R"({ "x":1, "y":"z" })"});
-  EXPECT_EQ(turn2(said(Content(std::move(use)))).context, FitMemoKey(first.context, delivered, 0, first.digest));
+  EXPECT_EQ(turn2(said(Content(std::move(use)))).context,
+            FitMemoKey(first.context, delivered, 0, first.digest));
   EXPECT_NE(ReplyDigest{}.ToolCall("look", R"({"x": 2})").Finish(), delivered);
 
   // Two images in one message with different details: each has its own

@@ -164,7 +164,8 @@ TEST(GlmChat, ThinkingSplitsIntoReasoningAndAnswerAsTheTemplateOpensIt) {
     };
     ASSERT_TRUE(parser.Push(generated, sink));
     ASSERT_TRUE(parser.Finish(chat::ToolFinish::kStop, sink));
-    EXPECT_EQ(reasoning, thinking ? "Let me work it out." : "") << Get(cases.at(i), "name").string();
+    EXPECT_EQ(reasoning, thinking ? "Let me work it out." : "")
+        << Get(cases.at(i), "name").string();
     EXPECT_EQ(content, "The answer is 391.") << Get(cases.at(i), "name").string();
     (thinking ? on : off) += 1;
   }

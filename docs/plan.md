@@ -515,6 +515,9 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **`mise run check` tiers**: format, headers, cross (workstation qemu lacks
       `/lib/ld-linux-aarch64.so.1`) and tidy (~11.4K hits) failed on main at
       P2a; re-verify and fix before closeout.
+      Status (CT-1, 2026-11-12): format and headers pass (24 files
+      reformatted with the SDK's clang-format; no header problems). Cross and
+      tidy remain.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers
       it started (an orphan from `j2fix-golden-short`); label containers with the
       job name and kill them on timeout or kill. Done (tools1): a PATH shim

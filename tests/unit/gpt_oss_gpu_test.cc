@@ -644,11 +644,10 @@ TEST(GptOssRouterGpuTest, WideF32ProductRunsInF32) {
     const float alpha = 1.0F;
     const float beta = 0.0F;
     ASSERT_EQ(cublasSetMathMode(native, CUBLAS_TF32_TENSOR_OP_MATH), CUBLAS_STATUS_SUCCESS);
-    const cublasStatus_t control =
-        cublasSgemm(native, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(kExperts),
-                    static_cast<int>(rows), static_cast<int>(kWidth), &alpha, dw,
-                    static_cast<int>(kWidth), dx, static_cast<int>(kWidth), &beta, dy,
-                    static_cast<int>(kExperts));
+    const cublasStatus_t control = cublasSgemm(
+        native, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(kExperts), static_cast<int>(rows),
+        static_cast<int>(kWidth), &alpha, dw, static_cast<int>(kWidth), dx,
+        static_cast<int>(kWidth), &beta, dy, static_cast<int>(kExperts));
     ASSERT_EQ(cublasSetMathMode(native, CUBLAS_DEFAULT_MATH), CUBLAS_STATUS_SUCCESS);
     ASSERT_EQ(control, CUBLAS_STATUS_SUCCESS);
     const auto stream = static_cast<cudaStream_t>(gpu.cublas().native_stream().handle);

@@ -20,8 +20,8 @@
 
 #include "execution/acceptance_profile.h"
 #include "execution/history_drafts.h"
-#include "tripwire_metrics.h"
 #include "expected_error.h"
+#include "tripwire_metrics.h"
 
 namespace {
 

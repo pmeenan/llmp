@@ -150,8 +150,9 @@ TEST_F(GoldenTest, AcceptsAllowlistedImage) {
 }
 
 TEST_F(GoldenTest, RefusesUnregisteredImage) {
-  WriteGolden("values.json", "{}",
-              "example/other@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+  WriteGolden(
+      "values.json", "{}",
+      "example/other@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
   auto golden = LoadJson(paths_, "exp", "values.json");
   ASSERT_FALSE(golden.has_value());
   EXPECT_NE(Err(golden).find("not registered"), std::string::npos);

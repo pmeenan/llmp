@@ -179,13 +179,15 @@ TEST(ImportRouteTest, SingleBlockFp8PermutesCodesAndCopiesTheScale) {
       const auto head = row / 6;
       for (std::size_t r = 0; r < 3; ++r)
         for (std::size_t h = 0; h < source_heads.size(); ++h)
-          std::copy_n(source.begin() + static_cast<std::ptrdiff_t>(r * row + source_heads[h] * head),
-                      head, expected.begin() + static_cast<std::ptrdiff_t>(r * row + h * head));
+          std::copy_n(
+              source.begin() + static_cast<std::ptrdiff_t>(r * row + source_heads[h] * head), head,
+              expected.begin() + static_cast<std::ptrdiff_t>(r * row + h * head));
     }
     auto code_plan = PartRoutePlan::Permute(*permutation, PartRole::kCodes);
     ASSERT_TRUE(code_plan);
     for (const std::size_t chunk : {1U, 3U, 37U, 4096U}) Check(*code_plan, source, expected, chunk);
-    const std::array<std::byte, 4> one_scale{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    const std::array<std::byte, 4> one_scale{std::byte{1}, std::byte{2}, std::byte{3},
+                                             std::byte{4}};
     auto scale_plan = PartRoutePlan::Permute(*permutation, PartRole::kBlockScales);
     ASSERT_TRUE(scale_plan);
     for (const std::size_t chunk : {1U, 3U}) Check(*scale_plan, one_scale, one_scale, chunk);

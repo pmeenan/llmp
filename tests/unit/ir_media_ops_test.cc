@@ -60,8 +60,8 @@ double Gap(std::span<const float> got, std::span<const double> want) {
   return worst;
 }
 
-std::vector<float> RunReference(const Graph& graph, const mc::Bindings& bind, std::span<const TensorId> map,
-                       TensorId out) {
+std::vector<float> RunReference(const Graph& graph, const mc::Bindings& bind,
+                                std::span<const TensorId> map, TensorId out) {
   const auto at = [&](TensorId id) { return map.empty() ? id : map[id.v]; };
   auto exec = ref::Executor::Create(graph);
   EXPECT_TRUE(exec) << exec.error().detail;

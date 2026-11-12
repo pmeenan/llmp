@@ -23,9 +23,8 @@ constexpr bool IsCompiledWarpCount(std::int64_t warps) { return warps == 9 || wa
 // (powers of two up to 16 warps * 32 lanes = 512, plus the counts above).
 constexpr bool CompiledTopkMoeExperts(std::int64_t experts) {
   constexpr std::int64_t kWarpLanes = 32;
-  return experts > 0 &&
-         (((experts & (experts - 1)) == 0 && experts <= 16 * kWarpLanes) ||
-          (experts % kWarpLanes == 0 && IsCompiledWarpCount(experts / kWarpLanes)));
+  return experts > 0 && (((experts & (experts - 1)) == 0 && experts <= 16 * kWarpLanes) ||
+                         (experts % kWarpLanes == 0 && IsCompiledWarpCount(experts / kWarpLanes)));
 }
 constexpr bool GemmaRoutingShapeFits(std::int64_t experts, std::int64_t used, std::int64_t rows) {
   return CompiledTopkMoeExperts(experts) && used > 0 && used <= experts && rows > 0 &&

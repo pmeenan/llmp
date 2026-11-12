@@ -2809,8 +2809,7 @@ TEST(ComponentsTest, Gemma4SpecsValidateAndLayTheGemma4State) {
           EXPECT_EQ(node.batch, ir::Batch::kJoined);
           const auto& output = g.tensor(node.out[0]);
           EXPECT_EQ(output.segment, ir::kJoinedSegment);
-          EXPECT_EQ(output.format.shape.ne[2],
-                    two.segments[0].rows + two.segments[1].rows);
+          EXPECT_EQ(output.format.shape.ne[2], two.segments[0].rows + two.segments[1].rows);
         }
         EXPECT_EQ(rotations, 2U);
       }

@@ -894,11 +894,10 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   const std::uint64_t reuses_before = vision_->shared_prefix_reuses();
   const std::size_t checkpoints = vision_->shared_prefix_checkpoints();
   const auto restored = cohort();
-  std::printf(
-      "cohort with %zu shared-prefix checkpoint(s), %llu reuse(s): image: %s\ntext: %s\n",
-      checkpoints,
-      static_cast<unsigned long long>(vision_->shared_prefix_reuses() - reuses_before),
-      restored.first.c_str(), restored.second.c_str());
+  std::printf("cohort with %zu shared-prefix checkpoint(s), %llu reuse(s): image: %s\ntext: %s\n",
+              checkpoints,
+              static_cast<unsigned long long>(vision_->shared_prefix_reuses() - reuses_before),
+              restored.first.c_str(), restored.second.c_str());
   // The repeat check at one fixed composition.
   drop_checkpoints();
   const auto first = cohort();
@@ -938,8 +937,7 @@ TEST_F(VisionServingGpu, AJoinedImagePromptScoresWithinTheBounds) {
   const auto num = [&](std::string_view key) { return *lb.find(key)->float64(); };
   auto golden = LoadLogits();
   ASSERT_TRUE(golden.has_value()) << golden.error();
-  auto parsed =
-      rt::api::ParseChatRequest(OpenAiBody("shapes.png", "photo.jpg"), memory_.get());
+  auto parsed = rt::api::ParseChatRequest(OpenAiBody("shapes.png", "photo.jpg"), memory_.get());
   ASSERT_TRUE(parsed) << parsed.error().message;
   auto prompt = Prepare(*parsed);
   ASSERT_TRUE(prompt) << prompt.error();
@@ -979,18 +977,16 @@ TEST_F(VisionServingGpu, AJoinedImagePromptScoresWithinTheBounds) {
 
   // One arm: the image prompt's rows after its images, teacher-forced
   // through decode steps, beside the decoding peer when `joined`.
-  const auto arm = [&](bool joined, std::uint32_t prefix_boundary =
-                                         0) -> std::vector<std::vector<float>> {
+  const auto arm = [&](bool joined,
+                       std::uint32_t prefix_boundary = 0) -> std::vector<std::vector<float>> {
     std::vector<std::vector<float>> scored(golden->rows.size());
     EXPECT_TRUE(server_->SelectRequestBranches(*vision_, branches));
     EXPECT_TRUE((*b0)->Clear());
     EXPECT_TRUE((*b1)->Clear());
     const auto prefill = [&](rt::Llm::Branch& branch, std::span<const std::int32_t> prefix,
-                             std::span<const rt::Llm::PromptMedia> spans,
-                             std::uint32_t boundary) {
-      auto begun = spans.empty()
-                       ? branch.BeginPrompt(prefix)
-                       : branch.BeginMediaPrompt(prefix, spans, 0, false, boundary);
+                             std::span<const rt::Llm::PromptMedia> spans, std::uint32_t boundary) {
+      auto begun = spans.empty() ? branch.BeginPrompt(prefix)
+                                 : branch.BeginMediaPrompt(prefix, spans, 0, false, boundary);
       EXPECT_TRUE(begun) << (begun ? "" : begun.error());
       if (!begun) return std::vector<float>{};
       auto& session = **begun;
@@ -1250,7 +1246,8 @@ TEST_F(VisionServingGpu, AnImageJoinsACohortWhosePeerIsDecoding) {
     joined_image[run] = exchanges[1].content;
   }
   std::printf("image alone: %s\nimage joined: %s\n", image_alone.c_str(), joined_image[0].c_str());
-  EXPECT_EQ(joined_image[0], joined_image[1]) << "the joined cohort is not exact at its composition";
+  EXPECT_EQ(joined_image[0], joined_image[1])
+      << "the joined cohort is not exact at its composition";
   const auto extra = vision_->extra();
   std::printf("vision: %s\n", extra.c_str());
   EXPECT_NE(extra.find("\"under_cohort_lease\":6"), std::string::npos)

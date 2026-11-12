@@ -253,10 +253,9 @@ class EnginePipelineTest : public LlmFixture {
       if (!video && !*token) return std::unexpected("the token stage was taken");
       rt::EnginePipelineParts parts{.stages = stages, .token = std::move(*token)};
       parts.hidden = std::move(hidden);
-      parts.typed =
-          [this, tap, video,
-           width](const rt::ModelSettings&,
-                  rt::Llm*) -> std::expected<rt::EnginePipelineTyped, std::string> {
+      parts.typed = [this, tap, video, width](
+                        const rt::ModelSettings&,
+                        rt::Llm*) -> std::expected<rt::EnginePipelineTyped, std::string> {
         auto admitted = en::ExecutionMetadataAllowance::Admit(node_->catalog(), node_->domain(),
                                                               8ULL << 20, 1ULL << 30, 1ULL << 20);
         if (!admitted) return std::unexpected(admitted.error());

@@ -1248,9 +1248,9 @@ std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
         // lexical rows) is lent.
         const auto& head = model.stages[*out.stages.token].heads.output;
         const bool lent = head && std::ranges::any_of(head->weights, [&](const auto& h) {
-          return h.role == "weight" && h.stage.empty() && h.tensor == w.tensor &&
-                 h.part == w.part;
-        });
+                            return h.role == "weight" && h.stage.empty() && h.tensor == w.tensor &&
+                                   h.part == w.part;
+                          });
         if (!lent)
           refused = std::format("{} binds {} of the token stage, which is not its output head",
                                 path, w.tensor);

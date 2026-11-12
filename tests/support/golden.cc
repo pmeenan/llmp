@@ -199,8 +199,8 @@ std::expected<void, std::string> CheckRegistered(const Provenance& p, const fs::
       if (id && *id == digest) return {};
     }
   }
-  return Fail(std::format("{}: image {} is not registered in {}", where, p.image,
-                          registry_path.string()));
+  return Fail(
+      std::format("{}: image {} is not registered in {}", where, p.image, registry_path.string()));
 }
 
 std::expected<Provenance, std::string> ParseProvenance(const json::Value& root,
@@ -344,7 +344,8 @@ float HalfToFloat(std::uint16_t h) {
 
 Paths DefaultPaths() {
   Paths paths{.source_root = LLMP_GOLDEN_SOURCE_ROOT,
-              .experiments = LLMP_GOLDEN_SOURCE_EXPERIMENTS, .archive = "/mnt/llm/checkpoints"};
+              .experiments = LLMP_GOLDEN_SOURCE_EXPERIMENTS,
+              .archive = "/mnt/llm/checkpoints"};
   // NOLINTBEGIN(concurrency-mt-unsafe): read once, before any test thread.
   if (const char* src = std::getenv("LLMP_GOLDEN_SOURCE_ROOT"); src != nullptr && *src != '\0') {
     paths.source_root = src;

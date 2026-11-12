@@ -716,10 +716,9 @@ TEST(ImportExpertRelayoutTest, PrestackedCopyExpertTablesRelayOutToScaleAtoms) {
     const TensorAssembly original{
         .name = "blk.0.ffn_down_exps.weight",
         .format = f,
-        .parts = {{.part = PartRole::kCodes, .kind = PartAssemblyKind::kCopy, .sources = {0}},
-                  {.part = PartRole::kBlockScales,
-                   .kind = PartAssemblyKind::kCopy,
-                   .sources = {1}}}};
+        .parts = {
+            {.part = PartRole::kCodes, .kind = PartAssemblyKind::kCopy, .sources = {0}},
+            {.part = PartRole::kBlockScales, .kind = PartAssemblyKind::kCopy, .sources = {1}}}};
     std::vector<TensorAssembly> outputs{original};
     auto summary = RelayoutExpertTables(outputs, kMoe);
     ASSERT_TRUE(summary) << summary.error().reason;
