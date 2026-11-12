@@ -16,8 +16,8 @@
 // a system cuBLAS found first on the library path would run other kernels,
 // and unless none of cuBLAS's own numerics switches (NVIDIA_TF32_OVERRIDE
 // and the CUBLAS* variables other than logging and NVTX) is set. The
-// libraries report their version only to the patch level (13.8.0), not the
-// build (.4). Create reads the environment, which no other thread may
+// libraries report their version only to the patch level (13.10.0), not the
+// build (.20). Create reads the environment, which no other thread may
 // change meanwhile (llmpalooza never changes it). The workspace size
 // is the caller's: cuBLAS chooses algorithms by it, so the FP16 gate's
 // recorded plan fixes it at UpstreamWorkspace's.

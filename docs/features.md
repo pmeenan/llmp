@@ -475,7 +475,7 @@ public API scope) ride along as M0 tasks or later-milestone questions.
 6. **Exact toolchain pins validated as one unit.** Resolved 2026-09-21
    by D-032 and the [toolchain smoke](experiments/toolchain-smoke/README.md):
    LLVM 22.1.8, pinned libstdc++/glibc and Spark sysroot, NVCC 13.4.92
-   (Toolkit 13.4.2) with Clang host compiler, `sm_121`, C++23 throughout.
+   (Toolkit 13.4.2; now 13.5.37, D-131) with Clang host compiler, `sm_121`, C++23 throughout.
    Native workstation, cross-to-Spark, and native Spark fallback passed;
    declarative provisioning and clean-container verification remain M1.
 7. **C++ source-dependency mechanism.** Resolved 2026-09-23 by D-057:

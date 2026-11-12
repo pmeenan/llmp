@@ -24,10 +24,10 @@
       "key_url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/3bf863cc.pub",
       "signing_key_fingerprint": "EB693B3035CD5710E231E123A4B469963BF863CC",
       "inrelease_sha256": {
-        "amd64": "0730323f3d321289d92004a8d2513a5cac6998e1e83c1de6974bf40605e6c127",
-        "arm64": "49de31378856ab45dddb1b32340e8e0f46e52200da2bc18c1e19fc56b43c5fae"
+        "amd64": "ca249c74a27042b9322f8cbebf4eda0ace6543a9a75880a1dc72bf12d9a237cb",
+        "arm64": "3c04c89ce6f2d17e3e0cc212caabfa6c05cc44200f8da89f29920aa0dfa8d6e0"
       },
-      "verified": "gpgv InRelease (dated 2026-09-22); Packages.gz and package SHA-256 from it"
+      "verified": "gpgv InRelease (dated 2026-11-11, fetched 2026-11-12 for D5's CUDA 13.5 pins); Packages.gz and package SHA-256 from it"
     },
     "ubuntu": {
       "kind": "apt",
@@ -123,27 +123,27 @@
       "size": 134040,
       "source": "github:ninja-build/ninja"
     },
-    "deb/cccl-13-4/amd64": {
-      "package": "cccl-13-4",
-      "version": "13.3.4.3.1-1",
+    "deb/cccl-13-5/amd64": {
+      "package": "cccl-13-5",
+      "version": "13.3.5.0.6-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cccl-13-4_13.3.4.3.1-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cccl-13-5_13.3.5.0.6-1_amd64.deb"
       ],
-      "sha256": "caaaa7bb716d0ea9e7251a3f0e1f5d41c0a0d33057772aa2b5a94be9a77c1716",
-      "size": 1465550
+      "sha256": "eaa59a85294f21b2b1a896bdb58739e162f6f591a20042bcfa107342946c7867",
+      "size": 1549658
     },
-    "deb/cccl-13-4/arm64": {
-      "package": "cccl-13-4",
-      "version": "13.3.4.3.1-1",
+    "deb/cccl-13-5/arm64": {
+      "package": "cccl-13-5",
+      "version": "13.3.5.0.6-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cccl-13-4_13.3.4.3.1-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cccl-13-5_13.3.5.0.6-1_arm64.deb"
       ],
-      "sha256": "571cd8518b11b873f2fde6670d29586b876e276d17e648c266586eb969bd1f0d",
-      "size": 1464114
+      "sha256": "1e893c0c62d4bf8a08b91bc0681a58659df2b1807ccaa04026d90d0664ae7d29",
+      "size": 1548150
     },
     "deb/clang-22/amd64": {
       "package": "clang-22",
@@ -255,115 +255,115 @@
       "sha256": "2c4339e9b20d3372f4d823fb2640f6a74ff3697dd54c1774fd8ca57bc830cbe9",
       "size": 3855620
     },
-    "deb/cuda-crt-13-4/amd64": {
-      "package": "cuda-crt-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-crt-13-5/amd64": {
+      "package": "cuda-crt-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-crt-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-crt-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "ec05400c48dafc7d2186f34c3b000596513895aa8d3c2d84446385c6d51f6d49",
-      "size": 104908
+      "sha256": "a335445e2c9a89f4ec3a3a4bbcc3ae59448b5e2491b99855cd2d93d18fd30154",
+      "size": 112348
     },
-    "deb/cuda-crt-13-4/arm64": {
-      "package": "cuda-crt-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-crt-13-5/arm64": {
+      "package": "cuda-crt-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-crt-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-crt-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "6dcb0ccbf64e4c4c7ff0a0b4f3a7ecce23c5932758e5cb197294b90fd5aafb55",
-      "size": 104900
+      "sha256": "344e4cfd761d66fecc3d5610cd242239d1addfda9975065530e24cce9bcabc47",
+      "size": 112276
     },
-    "deb/cuda-cudart-13-4/amd64": {
-      "package": "cuda-cudart-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-cudart-13-5/amd64": {
+      "package": "cuda-cudart-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-cudart-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-cudart-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "47eea997932b76cb3c070ec5e1a87b221423e911795f0b53ce7530f89b3617f2",
-      "size": 185562
+      "sha256": "5deb10f70b7b56e125cd2da32c486deaf6e2acc39b94deffb15e8b39779f0711",
+      "size": 192210
     },
-    "deb/cuda-cudart-13-4/arm64": {
-      "package": "cuda-cudart-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-cudart-13-5/arm64": {
+      "package": "cuda-cudart-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cudart-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cudart-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "98401b30176fdb83399b1e2937fd54ab67ceb41fc4f1d839262d1f687801f1bc",
-      "size": 185758
+      "sha256": "1327025987116841627af9cea6d8cc8311b51482f440a64a8174b7c96d3643fd",
+      "size": 192546
     },
-    "deb/cuda-cudart-dev-13-4/amd64": {
-      "package": "cuda-cudart-dev-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-cudart-dev-13-5/amd64": {
+      "package": "cuda-cudart-dev-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-cudart-dev-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-cudart-dev-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "71bf3d001f2560a4710bdaba9297fcd3f775a50e3b320ec1c5fcc880d458b0df",
-      "size": 1591468
+      "sha256": "e079c64a1ab86d69a43a7dd8029ddcacb7de8c1953a4c095e485429bd90e8636",
+      "size": 1580852
     },
-    "deb/cuda-cudart-dev-13-4/arm64": {
-      "package": "cuda-cudart-dev-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-cudart-dev-13-5/arm64": {
+      "package": "cuda-cudart-dev-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cudart-dev-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-cudart-dev-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "3c24b4d5a00b17d42bc1a18dbb28e93927db6c8b3299f68f90d378b69dcfcf1e",
-      "size": 1573268
+      "sha256": "05dfcdccda0b6304a399f8d336b08ccc26256c23f07ef544aca967a71dbefba0",
+      "size": 1577072
     },
-    "deb/cuda-driver-dev-13-4/amd64": {
-      "package": "cuda-driver-dev-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-driver-dev-13-5/amd64": {
+      "package": "cuda-driver-dev-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-driver-dev-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-driver-dev-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "60a8dec9b540e5b9567cf6c0bb93ab056376fc3ea761b76c1ae7c4a37cfcbe1c",
-      "size": 31290
+      "sha256": "94c71415520d3fcac137815772d1bb90e0690b930f8cf881a942d22d21bfe558",
+      "size": 35102
     },
-    "deb/cuda-driver-dev-13-4/arm64": {
-      "package": "cuda-driver-dev-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-driver-dev-13-5/arm64": {
+      "package": "cuda-driver-dev-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-driver-dev-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-driver-dev-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "7d3c15357704d685d0549fa31096f8e7137861f13e134deebf7e3bc6495ce5ee",
-      "size": 32826
+      "sha256": "9fe74d33e1575dce8a8e812b599ede552aa713ac284d9b58704113ee354f0917",
+      "size": 36650
     },
-    "deb/cuda-nvcc-13-4/amd64": {
-      "package": "cuda-nvcc-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-nvcc-13-5/amd64": {
+      "package": "cuda-nvcc-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-nvcc-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-nvcc-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "9790031bdc0a2262a0d9bfae841574e51e4392c1e947319928e031fb354bb432",
-      "size": 33243404
+      "sha256": "07913d30fecb60cbdb0ea89dbda56e3640a5843c7824c7511e3afd22cf3584b3",
+      "size": 32864468
     },
-    "deb/cuda-nvcc-13-4/arm64": {
-      "package": "cuda-nvcc-13-4",
-      "version": "13.4.92-1",
+    "deb/cuda-nvcc-13-5/arm64": {
+      "package": "cuda-nvcc-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-nvcc-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-nvcc-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "be349094a0e56ff8a8f4f0c45db87c372b4de1e68a1b898f0f329497802ee85b",
-      "size": 28536884
+      "sha256": "648357ca544a389aedb80405381d97305f4ae9839052e986f12f19187b30a368",
+      "size": 27971012
     },
     "deb/gcc-14-base/arm64": {
       "package": "gcc-14-base",
@@ -488,49 +488,49 @@
       "sha256": "4d86da9f20b56406b7d54f8791e0d43bc71381cd55acc6af1b627fc39a6064da",
       "size": 8354836
     },
-    "deb/libcublas-13-4/amd64": {
-      "package": "libcublas-13-4",
-      "version": "13.8.0.4-1",
+    "deb/libcublas-13-5/amd64": {
+      "package": "libcublas-13-5",
+      "version": "13.10.0.20-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcublas-13-4_13.8.0.4-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcublas-13-5_13.10.0.20-1_amd64.deb"
       ],
-      "sha256": "57a23e176a8c23e22a2331c0167b2aeaa9c16739aa95c4ac347bad49d9e30f79",
-      "size": 407957770
+      "sha256": "d8ba435e54db218de87f18a7e63f3956104b1f38677ec0e352b2c13991ac5686",
+      "size": 412238554
     },
-    "deb/libcublas-13-4/arm64": {
-      "package": "libcublas-13-4",
-      "version": "13.8.0.4-1",
+    "deb/libcublas-13-5/arm64": {
+      "package": "libcublas-13-5",
+      "version": "13.10.0.20-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libcublas-13-4_13.8.0.4-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libcublas-13-5_13.10.0.20-1_arm64.deb"
       ],
-      "sha256": "2b34839f177e66be1298783f55455680383ce08cc73d547b7b08ee9d36c8e525",
-      "size": 521927862
+      "sha256": "af658f7b12cf7917fd119106c7db4308e34403faabd13edc66d90aee0857fa67",
+      "size": 528950246
     },
-    "deb/libcublas-dev-13-4/amd64": {
-      "package": "libcublas-dev-13-4",
-      "version": "13.8.0.4-1",
+    "deb/libcublas-dev-13-5/amd64": {
+      "package": "libcublas-dev-13-5",
+      "version": "13.10.0.20-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcublas-dev-13-4_13.8.0.4-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcublas-dev-13-5_13.10.0.20-1_amd64.deb"
       ],
-      "sha256": "10a45099d90410e7ab1a899535be9a1b54f9f4e48bad20c7cce93a2250a4fda3",
-      "size": 469506902
+      "sha256": "61b821c6cd1b84a7ba3bbd7f94183771ff52a1f001509e18cb77222724fe9f0b",
+      "size": 476216082
     },
-    "deb/libcublas-dev-13-4/arm64": {
-      "package": "libcublas-dev-13-4",
-      "version": "13.8.0.4-1",
+    "deb/libcublas-dev-13-5/arm64": {
+      "package": "libcublas-dev-13-5",
+      "version": "13.10.0.20-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libcublas-dev-13-4_13.8.0.4-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libcublas-dev-13-5_13.10.0.20-1_arm64.deb"
       ],
-      "sha256": "8ca101e1058d1c2e022d88376a8c8712655b4c4ec08c6723484a07d961a63591",
-      "size": 579480470
+      "sha256": "e2abf0c98b7283598265f69c86345c8f7074b124a98283c8b1198ca57ecdf029",
+      "size": 586480430
     },
     "deb/libgcc-s1/arm64": {
       "package": "libgcc-s1",
@@ -565,49 +565,49 @@
       "sha256": "73dd23fb06588c63b3e6ddb9f35c464e874e0967a88b706c97eb64ddb8580970",
       "size": 30997114
     },
-    "deb/libnvptxcompiler-13-4/amd64": {
-      "package": "libnvptxcompiler-13-4",
-      "version": "13.4.92-1",
+    "deb/libnvptxcompiler-13-5/amd64": {
+      "package": "libnvptxcompiler-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnvptxcompiler-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnvptxcompiler-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "23236f0787ac87e18074027e90288a2355ed26499ccf60ff1c9d6ea9741cc949",
-      "size": 10769080
+      "sha256": "8fcd03b9d981b84e46b00be024afbcd08c2dc66ba3d47c1b80c2cad0c9a6cd76",
+      "size": 21566
     },
-    "deb/libnvptxcompiler-13-4/arm64": {
-      "package": "libnvptxcompiler-13-4",
-      "version": "13.4.92-1",
+    "deb/libnvptxcompiler-13-5/arm64": {
+      "package": "libnvptxcompiler-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libnvptxcompiler-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libnvptxcompiler-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "c300120e7c776ce16ba3975b222c30934809004af22f4bff4028482d2a6f00d5",
-      "size": 10255712
+      "sha256": "6b502460c992bbf6a98d06b3de869f771ac31d38bc6b272773d3ff545791c6ab",
+      "size": 21542
     },
-    "deb/libnvvm-13-4/amd64": {
-      "package": "libnvvm-13-4",
-      "version": "13.4.92-1",
+    "deb/libnvvm-13-5/amd64": {
+      "package": "libnvvm-13-5",
+      "version": "13.5.37-1",
       "arch": "amd64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnvvm-13-4_13.4.92-1_amd64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnvvm-13-5_13.5.37-1_amd64.deb"
       ],
-      "sha256": "4fd508a5e08cbfc2b2db713bb45e206a4e2fd0d1d93b82ad815963775d7c92c8",
-      "size": 51326088
+      "sha256": "b7e32f38ef7459794adee04bc37e50291d6099df7963d2dd12cc5bdd25a96f4c",
+      "size": 52787552
     },
-    "deb/libnvvm-13-4/arm64": {
-      "package": "libnvvm-13-4",
-      "version": "13.4.92-1",
+    "deb/libnvvm-13-5/arm64": {
+      "package": "libnvvm-13-5",
+      "version": "13.5.37-1",
       "arch": "arm64",
       "source": "nvidia",
       "urls": [
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libnvvm-13-4_13.4.92-1_arm64.deb"
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/libnvvm-13-5_13.5.37-1_arm64.deb"
       ],
-      "sha256": "415457d538bf0952e33d418223248dd210f052657059f4c006e470e27c0b6348",
-      "size": 44884876
+      "sha256": "0d9ebf3aee616b63a08e109b04b530aa307fad2ec3a32c2077cc7d598bdca577",
+      "size": 46535636
     },
     "deb/libz3-4/amd64": {
       "package": "libz3-4",

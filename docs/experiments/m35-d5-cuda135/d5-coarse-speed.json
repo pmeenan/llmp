@@ -1,0 +1,545 @@
+{
+ "slice": "D5 (M3.5), 2026-11-12: D-085 coarse speed check of the CUDA 13.5.0 / cuBLAS 13.10.0.20 SDK against the 13.4.2 / 13.8.0.4 SDK",
+ "prereg": "prereg-d5-speed.json",
+ "prereg_sha256": "f6b652fe3c0192de7fbb00f4e07420869743f3715dc8796ef297131cc23cc61c",
+ "host": "spark",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "job": "d5-requal-coarse (spark-job --gpu, 300 s idle step first)",
+ "protocol": "tools/speed_gate.py unchanged from main 31f11a14; per family one primed ABBA block from `speed_gate.py plan --blocks 1` (two runs per arm); ratio = mean(new)/mean(old) for times, mean(old)/mean(new) for rates, so above 1 is slower; pass when no ratio exceeds 1.10. peak_gib is informational.",
+ "arms": {
+  "old": {
+   "commit": "31f11a14",
+   "sdk": "aarch64-8486b6bf58a61039 (CUDA 13.4.92, cuBLAS 13.8.0.4)",
+   "source_manifest": "b349aa11e2cfe690784d00cdf789501d318571f3f4d6445de7fa3cec5ea63c1f",
+   "runtime_sha256": "2826db26dc0e393bfd0e5ebfe1bf5a7059ca8932184d8ded3dcd56057a802b94"
+  },
+  "new": {
+   "base": "31f11a14 plus the D5 tree",
+   "sdk": "aarch64-983f7660271c56fd (CUDA 13.5.37, cuBLAS 13.10.0.20)",
+   "source_manifest": "05ff3011cd03f6c7a48431e23902d85be6d874e03d061a43184199684c0e6532",
+   "runtime_sha256": "f239104c8113e51523cec53d4420063d1d537eecc70c13c7ee3d60abcd858332"
+  }
+ },
+ "raw": "outside Git (~/.local/share/llmp/m35-d5/coarse on spark); deleted at slice cleanup",
+ "note": "No run failed. Every gemma2 run (both arms and the prime) records '1 cached prompt tokens' at C1 and C2, the same in both arms, so the arms paid equal work; the matched gate would call such runs INVALID, the coarse check does not. The rows above were timed before the review fix: that new arm's cuBLASLt version check still required 13.8 (130800), so pinned BF16 products fell back to cublasGemmEx. Whether any Gemma, DeepSeek or Qwen3.8 product matches a GB10 pin shape was not checked; Qwen3.8 is re-timed on the fixed arm below.",
+ "rows": {
+  "gemma2": {
+   "C1.prefill_s": {
+    "old": 1.4161,
+    "new": 1.4074,
+    "ratio": 0.9939
+   },
+   "C1.decode_tok_s": {
+    "old": 68.0504,
+    "new": 67.9207,
+    "ratio": 1.0019
+   },
+   "C1.wall_tok_s": {
+    "old": 39.0112,
+    "new": 39.0849,
+    "ratio": 0.9981
+   },
+   "C2.prefill_s": {
+    "old": 2.1519,
+    "new": 2.1303,
+    "ratio": 0.99
+   },
+   "C2.decode_tok_s": {
+    "old": 111.2914,
+    "new": 110.5585,
+    "ratio": 1.0066
+   },
+   "C2.wall_tok_s": {
+    "old": 57.7251,
+    "new": 57.7796,
+    "ratio": 0.9991
+   },
+   "peak_gib": {
+    "old": 9.9395,
+    "new": 9.944,
+    "ratio": 1.0005
+   }
+  },
+  "gemma3": {
+   "C1.prefill_s": {
+    "old": 0.7289,
+    "new": 0.7309,
+    "ratio": 1.0027
+   },
+   "C1.decode_tok_s": {
+    "old": 117.939,
+    "new": 117.2777,
+    "ratio": 1.0056
+   },
+   "C1.wall_tok_s": {
+    "old": 70.0769,
+    "new": 69.7673,
+    "ratio": 1.0044
+   },
+   "C2.prefill_s": {
+    "old": 1.213,
+    "new": 1.2178,
+    "ratio": 1.004
+   },
+   "C2.decode_tok_s": {
+    "old": 178.0146,
+    "new": 179.3657,
+    "ratio": 0.9925
+   },
+   "C2.wall_tok_s": {
+    "old": 95.2145,
+    "new": 95.5628,
+    "ratio": 0.9964
+   },
+   "peak_gib": {
+    "old": 8.1526,
+    "new": 8.1678,
+    "ratio": 1.0019
+   }
+  },
+  "gemma26": {
+   "C1.prefill_s": {
+    "old": 2.1429,
+    "new": 2.1226,
+    "ratio": 0.9905
+   },
+   "C1.decode_tok_s": {
+    "old": 50.3473,
+    "new": 50.2845,
+    "ratio": 1.0012
+   },
+   "C1.wall_tok_s": {
+    "old": 27.4186,
+    "new": 27.5194,
+    "ratio": 0.9963
+   },
+   "C4.prefill_s": {
+    "old": 7.3939,
+    "new": 7.4117,
+    "ratio": 1.0024
+   },
+   "C4.decode_tok_s": {
+    "old": 75.7713,
+    "new": 76.4082,
+    "ratio": 0.9917
+   },
+   "C4.wall_tok_s": {
+    "old": 35.7552,
+    "new": 35.908,
+    "ratio": 0.9957
+   },
+   "peak_gib": {
+    "old": 40.0502,
+    "new": 40.0628,
+    "ratio": 1.0003
+   }
+  },
+  "gemma31": {
+   "C1.prefill_s": {
+    "old": 9.3892,
+    "new": 9.4846,
+    "ratio": 1.0102
+   },
+   "C1.decode_tok_s": {
+    "old": 10.5541,
+    "new": 10.5448,
+    "ratio": 1.0009
+   },
+   "C1.wall_tok_s": {
+    "old": 5.9746,
+    "new": 5.9452,
+    "ratio": 1.0049
+   },
+   "C4.prefill_s": {
+    "old": 34.9245,
+    "new": 35.2642,
+    "ratio": 1.0097
+   },
+   "C4.decode_tok_s": {
+    "old": 22.6537,
+    "new": 22.8496,
+    "ratio": 0.9914
+   },
+   "C4.wall_tok_s": {
+    "old": 8.8968,
+    "new": 8.8728,
+    "ratio": 1.0027
+   },
+   "peak_gib": {
+    "old": 51.2755,
+    "new": 51.3057,
+    "ratio": 1.0006
+   }
+  },
+  "deepseek": {
+   "C1.prefill_s": {
+    "old": 8.6774,
+    "new": 8.7068,
+    "ratio": 1.0034
+   },
+   "C1.decode_tok_s": {
+    "old": 35.5255,
+    "new": 35.3516,
+    "ratio": 1.0049
+   },
+   "C1.wall_tok_s": {
+    "old": 10.4446,
+    "new": 10.4049,
+    "ratio": 1.0038
+   },
+   "C2.prefill_s": {
+    "old": 18.2664,
+    "new": 18.3973,
+    "ratio": 1.0072
+   },
+   "C2.decode_tok_s": {
+    "old": 34.7856,
+    "new": 34.4026,
+    "ratio": 1.0111
+   },
+   "C2.wall_tok_s": {
+    "old": 10.007,
+    "new": 9.9282,
+    "ratio": 1.0079
+   },
+   "C4.prefill_s": {
+    "old": 36.2742,
+    "new": 36.4427,
+    "ratio": 1.0046
+   },
+   "C4.decode_tok_s": {
+    "old": 54.896,
+    "new": 54.368,
+    "ratio": 1.0097
+   },
+   "C4.wall_tok_s": {
+    "old": 11.2502,
+    "new": 11.1864,
+    "ratio": 1.0057
+   },
+   "peak_gib": {
+    "old": 114.9524,
+    "new": 114.9445,
+    "ratio": 0.9999
+   }
+  },
+  "qwen38": {
+   "C1.prefill_s": {
+    "old": 3.2574,
+    "new": 3.3361,
+    "ratio": 1.0242
+   },
+   "C1.decode_tok_s": {
+    "old": 48.4679,
+    "new": 48.1992,
+    "ratio": 1.0056
+   },
+   "C1.wall_tok_s": {
+    "old": 21.7467,
+    "new": 21.4104,
+    "ratio": 1.0157
+   },
+   "C2.prefill_s": {
+    "old": 6.8505,
+    "new": 6.8924,
+    "ratio": 1.0061
+   },
+   "C2.decode_tok_s": {
+    "old": 69.7502,
+    "new": 69.9035,
+    "ratio": 0.9978
+   },
+   "C2.wall_tok_s": {
+    "old": 23.7081,
+    "new": 23.6016,
+    "ratio": 1.0045
+   },
+   "C4.prefill_s": {
+    "old": 14.2863,
+    "new": 14.4065,
+    "ratio": 1.0084
+   },
+   "C4.decode_tok_s": {
+    "old": 84.2587,
+    "new": 83.3035,
+    "ratio": 1.0115
+   },
+   "C4.wall_tok_s": {
+    "old": 24.4041,
+    "new": 24.1377,
+    "ratio": 1.011
+   },
+   "peak_gib": {
+    "old": 114.3484,
+    "new": 114.4226,
+    "ratio": 1.0006
+   }
+  }
+ },
+ "verdict": "PASS",
+ "worst_ratio": 1.0242,
+ "review_round": {
+  "prereg": "prereg-d5-addendum.json",
+  "prereg_sha256": "ff4f123fc6c5d7995074ed7eab711799d5c7c8b33fabf32d498a4dddcdba229e",
+  "job": "d5-review1 (spark-job --gpu on spark, 300 s idle step first); its step 5 (a tuner shape bound) failed and was rerun as d5-lt-tune; the timing steps all passed",
+  "arms": {
+   "old": {
+    "commit": "31f11a14",
+    "sdk": "aarch64-8486b6bf58a61039 (CUDA 13.4.92, cuBLAS 13.8.0.4)",
+    "source_manifest": "b349aa11e2cfe690784d00cdf789501d318571f3f4d6445de7fa3cec5ea63c1f",
+    "runtime_sha256": "2826db26dc0e393bfd0e5ebfe1bf5a7059ca8932184d8ded3dcd56057a802b94"
+   },
+   "new": {
+    "base": "31f11a14 plus the D5 tree with the cuBLASLt version fix",
+    "sdk": "aarch64-983f7660271c56fd",
+    "source_manifest": "5061b5cebc5623cae2c6def60f4ee88f4c6c1c82a76f0fab1754b541c52a2289",
+    "runtime_sha256": "ebe9e99fce18be57d3765678b3c2d52540026e01553c3f305a26cf4c165aff02"
+   }
+  },
+  "raw": "outside Git (~/.local/share/llmp/m35-d5/coarse2 on spark); deleted at slice cleanup",
+  "note": "Image runs (both arms and the prime) record pixels 80774112..., not speed_gate.py's stale default pin (plan.md's open 'Image gate pin' item); both arms produced the same pixels.",
+  "rows": {
+   "image": {
+    "generation_s": {
+     "old": 34.4616,
+     "new": 34.3978,
+     "ratio": 0.9981
+    },
+    "peak_gib": {
+     "old": 71.6207,
+     "new": 71.624,
+     "ratio": 1.0
+    }
+   },
+   "qwen38": {
+    "C1.prefill_s": {
+     "old": 3.2565,
+     "new": 3.2522,
+     "ratio": 0.9987
+    },
+    "C1.decode_tok_s": {
+     "old": 48.0273,
+     "new": 48.5356,
+     "ratio": 0.9895
+    },
+    "C1.wall_tok_s": {
+     "old": 21.6647,
+     "new": 21.7694,
+     "ratio": 0.9952
+    },
+    "C2.prefill_s": {
+     "old": 6.8957,
+     "new": 6.877,
+     "ratio": 0.9973
+    },
+    "C2.decode_tok_s": {
+     "old": 69.3286,
+     "new": 69.7916,
+     "ratio": 0.9934
+    },
+    "C2.wall_tok_s": {
+     "old": 23.5279,
+     "new": 23.6552,
+     "ratio": 0.9946
+    },
+    "C4.prefill_s": {
+     "old": 14.3117,
+     "new": 14.3619,
+     "ratio": 1.0035
+    },
+    "C4.decode_tok_s": {
+     "old": 84.2658,
+     "new": 83.3941,
+     "ratio": 1.0105
+    },
+    "C4.wall_tok_s": {
+     "old": 24.3755,
+     "new": 24.2063,
+     "ratio": 1.007
+    },
+    "peak_gib": {
+     "old": 114.4174,
+     "new": 114.4955,
+     "ratio": 1.0007
+    }
+   }
+  },
+  "worst_ratio": 1.0105,
+  "verdict": "PASS",
+  "lt_pins": {
+   "tool": "llmp_qwen38_gemm_tune --input bf16 --output bf16 --candidates 32 (cuBLASLt 131000, 32 MiB workspace), job d5-lt-tune on spark",
+   "rule": "prereg-d5-addendum.json pin_revalidation",
+   "shapes": [
+    {
+     "shape": [
+      4096,
+      4096,
+      4096
+     ],
+     "gemmex_ms": 1.5892,
+     "pin_ms": 1.4706,
+     "fastest_bit_equal_ms": 1.4683,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4096,
+      12288,
+      4096
+     ],
+     "gemmex_ms": 4.2896,
+     "pin_ms": 4.1469,
+     "fastest_bit_equal_ms": 4.1469,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4096,
+      4096,
+      12288
+     ],
+     "gemmex_ms": 4.5299,
+     "pin_ms": 4.5264,
+     "fastest_bit_equal_ms": 4.5264,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4121,
+      4096,
+      4096
+     ],
+     "gemmex_ms": 1.6553,
+     "pin_ms": 1.4954,
+     "fastest_bit_equal_ms": 1.4954,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4121,
+      12288,
+      4096
+     ],
+     "gemmex_ms": 4.3675,
+     "pin_ms": 4.2174,
+     "fastest_bit_equal_ms": 4.2174,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4121,
+      4096,
+      12288
+     ],
+     "gemmex_ms": 4.5202,
+     "pin_ms": 4.5292,
+     "fastest_bit_equal_ms": 4.5292,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4096,
+      4096,
+      64
+     ],
+     "gemmex_ms": 0.1966,
+     "pin_ms": 0.177,
+     "fastest_bit_equal_ms": 0.1759,
+     "candidates": 8,
+     "bit_equal": 8,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      4096,
+      64,
+      4096
+     ],
+     "gemmex_ms": 0.1529,
+     "pin_ms": 0.1528,
+     "fastest_bit_equal_ms": 0.1528,
+     "candidates": 8,
+     "bit_equal": 1,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      25,
+      4096,
+      4096
+     ],
+     "gemmex_ms": 0.1522,
+     "pin_ms": 0.1522,
+     "fastest_bit_equal_ms": 0.1522,
+     "candidates": 8,
+     "bit_equal": 1,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      39,
+      4096,
+      4096
+     ],
+     "gemmex_ms": 0.1583,
+     "pin_ms": 0.152,
+     "fastest_bit_equal_ms": 0.152,
+     "candidates": 8,
+     "bit_equal": 1,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      39,
+      1024,
+      4096
+     ],
+     "gemmex_ms": 0.0407,
+     "pin_ms": 0.0382,
+     "fastest_bit_equal_ms": 0.0382,
+     "candidates": 8,
+     "bit_equal": 2,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    },
+    {
+     "shape": [
+      39,
+      12288,
+      4096
+     ],
+     "gemmex_ms": 0.4672,
+     "pin_ms": 0.4665,
+     "fastest_bit_equal_ms": 0.4665,
+     "candidates": 8,
+     "bit_equal": 7,
+     "pin_bit_equal": true,
+     "verdict": "keep"
+    }
+   ],
+   "result": "all 12 pins kept: each is a heuristic candidate, writes cublasGemmEx's bits, and is within 1% of the fastest bit-equal candidate"
+  }
+ }
+}

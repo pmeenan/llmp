@@ -25,11 +25,11 @@ earlier snapshots and experiment numbers in this document remain historical.
 | Host GCC / binutils | GCC 15.2 / binutils 2.46 | GCC 13.3 / binutils 2.42 |
 | Project Python / mise | 3.14.7 / 2026.9.12 | 3.14.7 / 2026.9.12 |
 | Docker | 29.9.2 | 29.6.2 |
-| Project SDK | LLVM 22.1.8, NVCC 13.4.92, cuBLAS 13.8.0.4, GCC runtime 16.2.0, CMake 4.4.3, Ninja 1.13.2 | Same pins |
+| Project SDK | LLVM 22.1.8, NVCC 13.5.37 (Toolkit 13.5.0, D-131), cuBLAS 13.10.0.20, GCC runtime 16.2.0, CMake 4.4.3, Ninja 1.13.2 | Same pins |
 
 Both Sparks still report the original OS, kernel, driver and system CUDA
 13.0.3 versions. An update does not imply those components changed. The
-project uses its extracted CUDA 13.4.2 SDK rather than the system toolkit;
+project uses its extracted CUDA SDK (13.5.0 since D-131) rather than the system toolkit;
 the cross sysroot retains glibc 2.39 so binaries still run on the Sparks.
 The Ubuntu 24.04 reference container remains a reproducibility baseline.
 No compiler, CUDA, third-party source or reference-engine pin is advanced

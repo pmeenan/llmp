@@ -33,7 +33,7 @@ std::unexpected<KernelFailure> Rejected(std::string detail) {
 // GGML_CUDA_CC_HOPPER (common.cuh).
 constexpr int kHopper = 900;
 
-// The cuBLAS this build was compiled against: the SDK's pinned 13.8.0.4
+// The cuBLAS this build was compiled against: the SDK's pinned 13.10.0.20
 // (D-076). The loaded libraries report major.minor.patch (not the build
 // number) as major * 10000 + minor * 100 + patch.
 constexpr std::size_t kPinned = CUBLAS_VERSION;

@@ -1141,6 +1141,13 @@ if(LLMP_CUDA)
                                                  llmp_decode_selected llmp_planner
                                                  llmp_reference_kernels llmp_exl3_kernels)
   llmp_gpu_gtest(ggml_cublas_test)
+
+  # llmp.gemm.bf16_lt's GB10 pins build under the SDK's cuBLASLt (D5).
+  add_executable(ggml_pinned_lt_gpu_test ggml_pinned_lt_gpu_test.cc)
+  target_include_directories(ggml_pinned_lt_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(ggml_pinned_lt_gpu_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory)
+  llmp_gpu_gtest(ggml_pinned_lt_gpu_test)
 endif()
 
 # The artifact reader: strict JSON and hex digests, read planning on

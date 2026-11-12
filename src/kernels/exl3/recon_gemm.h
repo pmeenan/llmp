@@ -9,7 +9,7 @@
 // resolves the algorithm per shape and cuBLAS version; the approved rule
 // replaces that choice with the nine attributes recorded for each of the
 // 21 GEMMs in exl3-recon-pin.json, which a probe showed bit-identical to
-// the legacy call under the pinned cuBLAS 13.8.0.4.
+// the legacy call under cuBLAS 13.8.0.4, the pin then.
 //
 // The call is the probe's: operands in cuBLAS's column-major terms, A the
 // weights (n × k, leading dimension n), B the input (k × m, leading

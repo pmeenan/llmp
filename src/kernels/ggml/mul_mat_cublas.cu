@@ -139,6 +139,64 @@ struct LtCachedPin {
   }
 };
 
+const LtPinShape* FindPin(int m, int n, int k) {
+  for (const LtPinShape& cand : kGb10LtPins) {
+    if (cand.n_cols == m && cand.m_rows == n && cand.k == k) return &cand;
+  }
+  return nullptr;
+}
+
+// Builds `pin`'s algorithm for the shape into `entry` (valid when this
+// process's cuBLASLt is the one the build compiled against, CUBLAS_VERSION,
+// and accepts the nine pinned attributes). The pins were chosen under that
+// cuBLASLt; another may refuse or reinterpret them.
+void BuildPin(cublasLtHandle_t lt_h, const LtPinShape& pin, int m, int n, int k,
+              cudaDataType_t d_type, LtCachedPin& entry) {
+  entry.m = m;
+  entry.n = n;
+  entry.k = k;
+  entry.d_type = d_type;
+  if (cublasLtGetVersion() != CUBLAS_VERSION) return;
+  const cublasOperation_t transa = CUBLAS_OP_T;
+  cublasStatus_t s = cublasLtMatmulDescCreate(&entry.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatmulDescSetAttribute(entry.op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
+                                       sizeof(transa));
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.a, CUDA_R_16BF, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(m), k);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.b, CUDA_R_16BF, static_cast<std::uint64_t>(k),
+                                   static_cast<std::uint64_t>(n), k);
+  }
+  if (s == CUBLAS_STATUS_SUCCESS) {
+    s = cublasLtMatrixLayoutCreate(&entry.d, d_type, static_cast<std::uint64_t>(m),
+                                   static_cast<std::uint64_t>(n), m);
+  }
+  if (s != CUBLAS_STATUS_SUCCESS) return;
+  s = cublasLtMatmulAlgoInit(lt_h, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF, d_type,
+                             d_type, static_cast<int>(pin.config[0]), &entry.algo);
+  for (std::size_t i = 1; s == CUBLAS_STATUS_SUCCESS && i < kLtAttributes.size(); ++i) {
+    std::size_t sz = 0;
+    s = cublasLtMatmulAlgoConfigGetAttribute(&entry.algo, kLtAttributes[i], nullptr, 0, &sz);
+    if (s != CUBLAS_STATUS_SUCCESS || sz == 0 || sz > sizeof(std::uint64_t)) {
+      s = CUBLAS_STATUS_NOT_SUPPORTED;
+      break;
+    }
+    const std::uint64_t val = pin.config[i];
+    s = cublasLtMatmulAlgoConfigSetAttribute(&entry.algo, kLtAttributes[i], &val, sz);
+  }
+  cublasLtMatmulHeuristicResult_t checked{};
+  if (s == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulAlgoCheck(lt_h, entry.op, entry.a, entry.b, entry.d, entry.d, &entry.algo,
+                              &checked) == CUBLAS_STATUS_SUCCESS) {
+    entry.workspace = checked.workspaceSize;
+    entry.valid = true;
+  }
+}
+
 bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc, int sm_count,
                            std::uintptr_t ws_base, std::size_t ws_bytes, int m, int n, int k,
                            int lda, int ldb, int ldc, const void* a_ptr, const void* b_ptr,
@@ -149,13 +207,7 @@ bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc,
       reinterpret_cast<std::uintptr_t>(d_ptr) % 256 != 0) {
     return false;
   }
-  const LtPinShape* pin = nullptr;
-  for (const LtPinShape& cand : kGb10LtPins) {
-    if (cand.n_cols == m && cand.m_rows == n && cand.k == k) {
-      pin = &cand;
-      break;
-    }
-  }
+  const LtPinShape* pin = FindPin(m, n, k);
   if (pin == nullptr) return false;
 
   thread_local std::vector<std::unique_ptr<LtCachedPin>> cache;
@@ -168,52 +220,8 @@ bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc,
     }
   }
   if (entry == nullptr) {
-    if (cublasLtGetVersion() != 130800) return false;
     auto created = std::make_unique<LtCachedPin>();
-    created->m = m;
-    created->n = n;
-    created->k = k;
-    created->d_type = d_type;
-    const cublasOperation_t transa = CUBLAS_OP_T;
-    cublasStatus_t s = cublasLtMatmulDescCreate(&created->op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (s == CUBLAS_STATUS_SUCCESS) {
-      s = cublasLtMatmulDescSetAttribute(created->op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
-                                         sizeof(transa));
-    }
-    if (s == CUBLAS_STATUS_SUCCESS) {
-      s = cublasLtMatrixLayoutCreate(&created->a, CUDA_R_16BF, static_cast<std::uint64_t>(k),
-                                     static_cast<std::uint64_t>(m), k);
-    }
-    if (s == CUBLAS_STATUS_SUCCESS) {
-      s = cublasLtMatrixLayoutCreate(&created->b, CUDA_R_16BF, static_cast<std::uint64_t>(k),
-                                     static_cast<std::uint64_t>(n), k);
-    }
-    if (s == CUBLAS_STATUS_SUCCESS) {
-      s = cublasLtMatrixLayoutCreate(&created->d, d_type, static_cast<std::uint64_t>(m),
-                                     static_cast<std::uint64_t>(n), m);
-    }
-    if (s == CUBLAS_STATUS_SUCCESS) {
-      s = cublasLtMatmulAlgoInit(lt_h, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF,
-                                 d_type, d_type, static_cast<int>(pin->config[0]), &created->algo);
-      for (std::size_t i = 1; s == CUBLAS_STATUS_SUCCESS && i < kLtAttributes.size(); ++i) {
-        std::size_t sz = 0;
-        s = cublasLtMatmulAlgoConfigGetAttribute(&created->algo, kLtAttributes[i], nullptr, 0, &sz);
-        if (s != CUBLAS_STATUS_SUCCESS || sz == 0 || sz > sizeof(std::uint64_t)) {
-          s = CUBLAS_STATUS_NOT_SUPPORTED;
-          break;
-        }
-        const std::uint64_t val = pin->config[i];
-        s = cublasLtMatmulAlgoConfigSetAttribute(&created->algo, kLtAttributes[i], &val, sz);
-      }
-      cublasLtMatmulHeuristicResult_t checked{};
-      if (s == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatmulAlgoCheck(lt_h, created->op, created->a, created->b, created->d, created->d,
-                                  &created->algo, &checked) == CUBLAS_STATUS_SUCCESS &&
-          checked.workspaceSize <= ws_bytes) {
-        created->workspace = checked.workspaceSize;
-        created->valid = true;
-      }
-    }
+    BuildPin(lt_h, *pin, m, n, k, d_type, *created);
     cache.push_back(std::move(created));
     entry = cache.back().get();
   }
@@ -623,6 +631,31 @@ bool internal::TryPinnedBf16Gemm(ggml_backend_cuda_context& context, std::uintpt
   return TryLaunchPinnedLtGemm(context.cublas_handle(), context.stream(), device.cc, device.nsm,
                                ws_base, ws_bytes, m, n, k, k, k, m, weights, x, out,
                                bf16_out ? CUDA_R_16BF : CUDA_R_32F);
+}
+
+std::vector<internal::PinnedBf16Shape> internal::PinnedBf16GemmShapes() {
+  std::vector<PinnedBf16Shape> shapes;
+  shapes.reserve(kGb10LtPins.size());
+  for (const LtPinShape& pin : kGb10LtPins) {
+    shapes.push_back({.columns = pin.m_rows, .outputs = pin.n_cols, .inputs = pin.k});
+  }
+  return shapes;
+}
+
+bool internal::PinnedBf16GemmAccepted(int columns, int outputs, int inputs, bool bf16_out,
+                                      std::size_t ws_bytes) {
+  const LtPinShape* pin = FindPin(outputs, columns, inputs);
+  if (pin == nullptr) return false;
+  cublasLtHandle_t lt_h = nullptr;
+  if (cublasLtCreate(&lt_h) != CUBLAS_STATUS_SUCCESS) return false;
+  bool accepted = false;
+  {
+    LtCachedPin entry;
+    BuildPin(lt_h, *pin, outputs, columns, inputs, bf16_out ? CUDA_R_16BF : CUDA_R_32F, entry);
+    accepted = entry.valid && entry.workspace <= ws_bytes;
+  }
+  (void)cublasLtDestroy(lt_h);
+  return accepted;
 }
 
 std::expected<CublasMulMat, KernelFailure> PlanMulMatCublas(const LaunchContext& launch,

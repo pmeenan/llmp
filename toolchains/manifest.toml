@@ -21,7 +21,7 @@ cache = { env = "LLMP_CACHE_HOME", xdg = "XDG_CACHE_HOME", default = "~/.cache",
 # Pinned versions, for reports. The lock holds the bytes.
 [versions]
 llvm = "22.1.8"          # D-032, D-059
-cuda = "13.4.92"         # Toolkit 13.4.2, CCCL 13.3.4.3.1 (D-032, D-060)
+cuda = "13.5.37"         # Toolkit 13.5.0, CCCL 3.5.0 (package 13.3.5.0.6) (D-032, D-060)
 cmake = "4.4.3"          # D-058
 ninja = "1.13.2"         # D-059
 gcc_runtime = "16.2.0"   # D-060, source-built and linked statically
@@ -76,9 +76,9 @@ select = ["usr/lib/llvm-22/lib/clang/22/lib/linux/*-aarch64*"]
 # driver's link stub, libcuda.so (D-072).
 kind = "debs"
 dest = "pkgs/cuda"
-packages = ["cuda-nvcc-13-4", "cuda-crt-13-4", "libnvvm-13-4", "libnvptxcompiler-13-4",
-            "cuda-cudart-13-4", "cuda-cudart-dev-13-4", "cuda-driver-dev-13-4", "cccl-13-4"]
-link = { cuda = "pkgs/cuda/usr/local/cuda-13.4" }
+packages = ["cuda-nvcc-13-5", "cuda-crt-13-5", "libnvvm-13-5", "libnvptxcompiler-13-5",
+            "cuda-cudart-13-5", "cuda-cudart-dev-13-5", "cuda-driver-dev-13-5", "cccl-13-5"]
+link = { cuda = "pkgs/cuda/usr/local/cuda-13.5" }
 
 [components.cuda-sbsa-target]
 # The ARM (sbsa-linux) target headers, runtime and driver link stub for
@@ -86,30 +86,30 @@ link = { cuda = "pkgs/cuda/usr/local/cuda-13.4" }
 kind = "debs"
 arch = "arm64"
 dest = "pkgs/cuda"
-packages = ["cuda-nvcc-13-4", "cuda-crt-13-4", "libnvvm-13-4", "libnvptxcompiler-13-4",
-            "cuda-cudart-13-4", "cuda-cudart-dev-13-4", "cuda-driver-dev-13-4", "cccl-13-4"]
-select = ["usr/local/cuda-13.4/targets/sbsa-linux"]
+packages = ["cuda-nvcc-13-5", "cuda-crt-13-5", "libnvvm-13-5", "libnvptxcompiler-13-5",
+            "cuda-cudart-13-5", "cuda-cudart-dev-13-5", "cuda-driver-dev-13-5", "cccl-13-5"]
+select = ["usr/local/cuda-13.5/targets/sbsa-linux"]
 
 [components.cublas]
-# cuBLAS and cuBLASLt 13.8.0.4, the newest for CUDA 13.4 (D-076): the headers
+# cuBLAS and cuBLASLt 13.10.0.20, the newest for CUDA 13.5 (D-076): the headers
 # and the shared libraries, which llmpalooza links dynamically and the package
 # ships. The static archives are left out.
 kind = "debs"
 dest = "pkgs/cuda"
-packages = ["libcublas-13-4", "libcublas-dev-13-4"]
-select = ["usr/local/cuda-13.4/targets/*/include/cublas*.h",
-          "usr/local/cuda-13.4/targets/*/lib/libcublas.so*",
-          "usr/local/cuda-13.4/targets/*/lib/libcublasLt.so*"]
+packages = ["libcublas-13-5", "libcublas-dev-13-5"]
+select = ["usr/local/cuda-13.5/targets/*/include/cublas*.h",
+          "usr/local/cuda-13.5/targets/*/lib/libcublas.so*",
+          "usr/local/cuda-13.5/targets/*/lib/libcublasLt.so*"]
 
 [components.cublas-sbsa-target]
 # The same for the ARM (sbsa-linux) target, for cross builds.
 kind = "debs"
 arch = "arm64"
 dest = "pkgs/cuda"
-packages = ["libcublas-13-4", "libcublas-dev-13-4"]
-select = ["usr/local/cuda-13.4/targets/sbsa-linux/include/cublas*.h",
-          "usr/local/cuda-13.4/targets/sbsa-linux/lib/libcublas.so*",
-          "usr/local/cuda-13.4/targets/sbsa-linux/lib/libcublasLt.so*"]
+packages = ["libcublas-13-5", "libcublas-dev-13-5"]
+select = ["usr/local/cuda-13.5/targets/sbsa-linux/include/cublas*.h",
+          "usr/local/cuda-13.5/targets/sbsa-linux/lib/libcublas.so*",
+          "usr/local/cuda-13.5/targets/sbsa-linux/lib/libcublasLt.so*"]
 
 [components.cmake]
 kind = "archive"

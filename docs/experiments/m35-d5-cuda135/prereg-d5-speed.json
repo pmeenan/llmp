@@ -1,0 +1,11 @@
+{
+  "slice": "D5 (M3.5), 2026-11-12: CUDA Toolkit 13.5.0 (NVCC 13.5.37, CCCL 3.5.0) and cuBLAS 13.10.0.20 replace Toolkit 13.4.2 (NVCC 13.4.92, CCCL 3.4.3) and cuBLAS 13.8.0.4 in the SDK. Amended 2026-11-12 before any timing run, after the owner replaced D5's matched 1% gate with D-085's coarse check (plan.md 71aa31be); the earlier matched-gate version of this file (SHA-256 b71d8b82...) governed no run.",
+  "arms": {
+    "old": "main 31f11a14 (the 13.4 SDK), rebuilt as spark-native llmp-runtime in ~/src/llmp-wt/d5-old on spark from `git archive 31f11a14` (no Git metadata); its tools/source_manifest.py tree digest and runtime SHA-256 are printed in the job log",
+    "new": "main 31f11a14 plus the D5 working tree (13.5 SDK; source changes are comments and test data only), spark-native llmp-runtime in ~/src/llmp-wt/d5 on spark; its tree digest and runtime SHA-256 are printed in the job log"
+  },
+  "check": "D-085's coarse check: for each row, one ABBA block from `speed_gate.py plan --blocks 1` (old, new, new, old: two runs per arm, each run itself a warm-up pass plus the family's measured passes), with its own priming run of the old arm. For every cell metric the family reports (prefill_s, decode_tok_s, wall_tok_s at each concurrency) the new arm's mean of its two runs is compared with the old arm's mean; time metrics as new/old, rates as old/new.",
+  "rows": "gemma2, gemma3, gemma26, gemma31 (the Gemma rows), deepseek (DeepSeek V4 Flash with DSpark) and qwen38 (native NVFP4/MXFP8 with its drafter), each the family's default configuration and published v1 artifacts from spark's default store, unchanged speed_gate.py from main 31f11a14, spark-job --gpu with a 300 s idle step first, no diagnostic switches.",
+  "pass": "D5 passes the check when no row's metric is more than 10% slower (ratio above 1.10). A row with a failed or invalid run is rerun once as a whole; a metric above 1.10 is reported with its numbers and fails D5's check, and then the pin stays unless the cause is traced to the measurement.",
+  "expectation": "Recorded before the runs, not a bound: none. Kernel sources are unchanged; only the compiler, CCCL headers and cuBLAS change."
+}

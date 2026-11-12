@@ -39,6 +39,56 @@ one Spark and on two.
 
 ---
 
+## D-131: CUDA Toolkit 13.5.0 and cuBLAS 13.10.0.20; the R580 driver floor holds  (2026-11-12, status: accepted under D-121 for plan item D5; amends D-032's and D-076's version pins)
+
+**Decision.** The SDK pins CUDA Toolkit 13.5.0: NVCC, CRT, libNVVM,
+libnvptxcompiler, cudart and the driver link stub at `13.5.37-1`, CCCL 3.5.0
+(package `cccl-13-5` `13.3.5.0.6-1`), and cuBLAS/cuBLASLt `13.10.0.20-1`
+(`libcublas-13-5`, `libcublas-dev-13-5`), the newest 13.5 packages in
+NVIDIA's Ubuntu 24.04 repository for x86_64 and sbsa on 2026-11-12. They
+replace Toolkit 13.4.2 (NVCC 13.4.92), CCCL 3.4.3 and cuBLAS 13.8.0.4. The
+package's driver floor stays `libcuda.so.1 (>= 580)`
+(`tools/llmp_package.py` `CUDA_DRIVER_FLOOR`).
+
+**Provenance.** Both architectures' `InRelease` (dated 2026-11-11) verify
+with `gpgv` against NVIDIA's CUDA repository key
+`EB693B3035CD5710E231E123A4B469963BF863CC`; every package's SHA-256 and size
+come from the `Packages.gz` that `InRelease` signs
+(`toolchains/artifacts.lock.json` `sources.nvidia`). NVIDIA's CUDA 13.5
+release notes list the same component versions (NVCC and cudart 13.5.37,
+cuBLAS 13.10.0.20, CCCL/Thrust/CUB/libcu++ 3.5.0). The EULA in
+`cuda-cudart-dev-13-5` keeps its 2026-01-26 date but its text changes: the
+preamble says "NVIDIA CUDA toolkit", section 1.5's liability clause adds a
+"(B)", and Attachment B adds an SQLite notice for the `ctadvisor` tool (not
+in the SDK) and the LLVM Apache-2.0 text. The redistribution terms and the
+extracted notices' anchors are unaffected. The new
+`cuda-culibos-dev-13-5` dependency of `cuda-cudart-dev-13-5` holds only
+`libculibos.a`, which nothing links, so the SDK leaves it out.
+
+**Driver floor.** The release notes' minor-version compatibility table keeps
+`>= 580` for every CUDA 13.x toolkit (13.5's own branch is R620, and the
+toolkit no longer bundles a driver). On the Sparks (580.178.04, CUDA 13.0
+driver API) and the workstation (595.99.02) the 13.5 builds run their GPU
+tests under minor-version compatibility: the evidence is below. NVCC 13.5
+still targets `sm_86` and `sm_121`, and its supported host compilers include
+Clang 22 on x86_64 and arm64-sbsa.
+
+**Evidence.** [D5's report](experiments/m35-d5-cuda135/README.md):
+`doctor --deep` passes on a Spark and the workstation; the Spark's shared
+set (toolchain contracts included) and `-L 'models|timing'` set and the
+workstation's `native --gpu` pass, apart from compiler-specific records: five
+ExLlamaV3 GEMM kernels' register counts and the Qwen2.5 EXL3 lifecycle pins,
+which were re-recorded only after the independent same-format ExLlamaV3
+quality controls passed. D-085's coarse speed check against the 13.4 build
+passes on the four Gemma rows, DeepSeek V4 and Qwen3.8 NVFP4 (worst +2.4%,
+Qwen3.8 C1 prefill), and on Qwen-Image at 1,024² after the pinned cuBLASLt
+products' version check moved from cuBLAS 13.8's number to the build's
+`CUBLAS_VERSION`.
+
+**Reopen if.** A kernel needs a feature or PTX/JIT path that minor-version
+compatibility does not cover on R580, NVIDIA raises the 13.x floor, or a
+newer 13.x or cuBLAS release lands (D-121: pins track the latest release).
+
 ## D-130: FP4 weights' products take 8-bit activations by default (MXFP8 for MXFP4 weights, Q8_1 for NVFP4); FP4 activations are a per-alias opt-in (2026-11-06, status: the Q8_1 default accepted by the owner 2026-11-06; MXFP8 for MXFP4 weights accepted under the owner's G6 direction, 2026-11-06 ("Turn it on and follow up to regain speed"), slice G6a; the drafter clause accepted by the owner 2026-11-06 ("Keep drafter FP4"); slice G2; applies AGENTS.md rule 11)
 
 **Decision.** Products of FP4 weights (MXFP4 and NVFP4 in GGML block
@@ -4698,7 +4748,7 @@ to keep than vendored copies; a needed launcher depends on more of
 `ggml-cuda.cu` than a small adaptation can supply; or GGML's archive
 starts to carry code outside D-017's core allowlist in the kept paths.
 
-## D-076: Link cuBLAS dynamically and ship its pinned shared libraries  (2026-09-25, status: accepted; amends D-060's "cuBLAS linked statically subject to its license and size review")
+## D-076: Link cuBLAS dynamically and ship its pinned shared libraries  (2026-09-25, status: accepted; amends D-060's "cuBLAS linked statically subject to its license and size review"; its cuBLAS version amended by D-131)
 
 **Decision.** Llmpalooza binaries that use cuBLAS link `libcublas.so.13` and
 `libcublasLt.so.13` dynamically. The SDK pins cuBLAS 13.8.0.4 (the newest
@@ -8943,7 +8993,7 @@ Together they cut Gemma3's cold state growth over a 131K traversal from
 0.46–0.48 s to 0.29 s with exact output; swaps are unchanged
 ([report](experiments/vmm-batching/README.md#handle-reserve-and-device-zero-fill)).
 
-## D-032: Validated LLVM 22.1.8 / CUDA 13.4.2 toolchain with C++23 throughout  (2026-09-21, status: accepted; implements D-011/D-012 pins; libstdc++ development files amended by D-059, then replaced by D-060's statically linked GCC 16.2 runtime; the Spark sysroot snapshot replaced by D-070's package-built sysroot)
+## D-032: Validated LLVM 22.1.8 / CUDA 13.4.2 toolchain with C++23 throughout  (2026-09-21, status: accepted; implements D-011/D-012 pins; libstdc++ development files amended by D-059, then replaced by D-060's statically linked GCC 16.2 runtime; the Spark sysroot snapshot replaced by D-070's package-built sysroot; the CUDA pin amended by D-131)
 
 *2026-09-22 follow-up:* the [smoke manifest](experiments/toolchain-smoke/artifacts.json)
 now includes matching `libclang-rt-22-dev` packages for amd64 and arm64.

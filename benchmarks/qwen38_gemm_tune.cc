@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Bounded cuBLASLt search for Qwen3.8's small-column BF16 products.
+// Bounded cuBLASLt search for BF16 products: Qwen3.8's small-column ones
+// and, up to 8,192 columns, the image pipeline's pinned ones
+// (mul_mat_cublas.cu kGb10LtPins).
 // Operands, accumulation and output types stay explicit. Mixed BF16 weights
 // and F32 activations may have no library implementation; a refusal is a
 // measured result, never permission to round the input.
@@ -139,7 +141,7 @@ std::expected<Options, std::string> Parse(std::span<char*> args) {
         }
         begin = end + 1;
       }
-      ok = ok && begin == value.size() + 1 && dims[0] >= 1 && dims[0] <= 8 && dims[1] >= 1 &&
+      ok = ok && begin == value.size() + 1 && dims[0] >= 1 && dims[0] <= 8192 && dims[1] >= 1 &&
            dims[1] <= 262144 && dims[2] >= 1 && dims[2] <= 20480;
       if (ok) {
         options.shapes.push_back({dims[0], dims[1], dims[2]});
@@ -177,8 +179,8 @@ std::expected<Options, std::string> Parse(std::span<char*> args) {
     if (weights > (std::uint64_t{2} << 30U)) {
       return Error("a case's BF16 weights exceed the 2 GiB benchmark bound");
     }
-    if (options.ggml_reference &&
-        (options.input != CUDA_R_16BF || options.output != CUDA_R_32F || shape.columns < 2)) {
+    if (options.ggml_reference && (options.input != CUDA_R_16BF || options.output != CUDA_R_32F ||
+                                   shape.columns < 2 || shape.columns > 8)) {
       return Error("GGML MMF controls require 2–8 columns, BF16 input and F32 output");
     }
   }

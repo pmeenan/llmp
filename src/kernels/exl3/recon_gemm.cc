@@ -30,7 +30,7 @@ std::unexpected<KernelFailure> Rejected(std::string detail) {
       KernelFailure{.error = KernelError::kRejected, .detail = std::move(detail)});
 }
 
-// The cuBLASLt this build was compiled against: the SDK's pinned 13.8.0.4
+// The cuBLASLt this build was compiled against: the SDK's pinned 13.10.0.20
 // (D-076), which reports major * 10000 + minor * 100 + patch.
 constexpr std::size_t kPinned = CUBLAS_VERSION;
 

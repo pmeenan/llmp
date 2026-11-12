@@ -81,7 +81,7 @@ enters = "Sanitizer runtimes, linked only into sanitizer builds, which never shi
 notices = []
 
 [units.cuda-tools]
-artifacts = ["deb/cuda-nvcc-13-4", "deb/libnvvm-13-4", "deb/libnvptxcompiler-13-4"]
+artifacts = ["deb/cuda-nvcc-13-5", "deb/libnvvm-13-5", "deb/libnvptxcompiler-13-5"]
 category = "tool"
 license = "LicenseRef-NVIDIA-CUDA-EULA"
 ships = false
@@ -89,8 +89,8 @@ enters = "Generated code: NVCC, cudafe++, ptxas, fatbinary, libNVVM and libnvptx
 notices = []
 
 [units.cuda-runtime]
-artifacts = ["deb/cuda-crt-13-4", "deb/cuda-cudart-13-4", "deb/cuda-cudart-dev-13-4", "deb/cuda-nvcc-13-4",
-             "deb/libnvvm-13-4"]
+artifacts = ["deb/cuda-crt-13-5", "deb/cuda-cudart-13-5", "deb/cuda-cudart-dev-13-5", "deb/cuda-nvcc-13-5",
+             "deb/libnvvm-13-5"]
 category = "platform"
 license = "LicenseRef-NVIDIA-CUDA-EULA"
 ships = true
@@ -98,7 +98,7 @@ enters = "CUDA builds: libcudart_static.a (cudart_static.o, redistributable unde
 notices = ["nvidia-cuda-eula", "nvidia-header-notice", "nvidia-math-juffa", "nvidia-softfloat"]
 
 [units.cublas]
-artifacts = ["deb/libcublas-13-4", "deb/libcublas-dev-13-4"]
+artifacts = ["deb/libcublas-13-5", "deb/libcublas-dev-13-5"]
 category = "platform"
 license = "LicenseRef-NVIDIA-CUDA-EULA"
 ships = true
@@ -106,7 +106,7 @@ enters = "CUDA builds: the runtime (llmp-runtime, which serves models through th
 notices = ["nvidia-cuda-eula"]
 
 [units.cuda-driver-stub]
-artifacts = ["deb/cuda-driver-dev-13-4"]
+artifacts = ["deb/cuda-driver-dev-13-5"]
 category = "platform"
 license = "LicenseRef-NVIDIA-CUDA-EULA"
 ships = false
@@ -115,7 +115,7 @@ notices = []
 
 [units.cccl]
 # Platform, as the owner confirmed on 2026-09-24 (docs/licensing.md, decision 5).
-artifacts = ["deb/cccl-13-4"]
+artifacts = ["deb/cccl-13-5"]
 category = "platform"
 license = "Apache-2.0 WITH LLVM-exception"
 ships = true
@@ -289,9 +289,9 @@ extract = { file = "sdk:sysroot/aarch64-linux-gnu/usr/share/doc/libc6/copyright"
 
 [notices.nvidia-cuda-eula]
 text = "A statement that the NVIDIA CUDA runtime object code and NVCC-generated code in the binary are under the NVIDIA CUDA EULA, not Apache-2.0, with the EULA's text or URL"
-source = "pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-4/copyright (the EULA, last updated 2026-01-26)"
+source = "pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-5/copyright (the EULA, last updated 2026-01-26)"
 when = "CUDA builds"
-extract = { file = "sdk:pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-4/copyright" }
+extract = { file = "sdk:pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-5/copyright" }
 
 [notices.nvidia-header-notice]
 text = "The CUDA headers' Disclaimer and U.S. Government End Users Notice, which their text requires in user documentation"
@@ -301,12 +301,12 @@ extract = { file = "sdk:cuda/targets/sbsa-linux/include/cuda_runtime.h", from = 
 
 [notices.nvidia-math-juffa]
 text = "Norbert Juffa's notice for the CUDA math library routines (EULA Attachment B)"
-source = "pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-4/copyright, Attachment B"
+source = "pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-5/copyright, Attachment B"
 when = "CUDA builds whose device code calls CUDA math library routines"
-extract = { file = "sdk:pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-4/copyright", from = "Some of the Math library routines", to = "EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE." }
+extract = { file = "sdk:pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-5/copyright", from = "Some of the Math library routines", to = "EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE." }
 
 [notices.nvidia-softfloat]
 text = "The SoftFloat notice for 128-bit floating-point device math (EULA Attachment B)"
-source = "pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-4/copyright, Attachment B"
+source = "pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-5/copyright, Attachment B"
 when = "CUDA builds whose device code uses 128-bit floating-point math"
-extract = { file = "sdk:pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-4/copyright", from = "Portions of support for math operations on 128-bit", to = "SUCH DAMAGE." }
+extract = { file = "sdk:pkgs/cuda/usr/share/doc/cuda-cudart-dev-13-5/copyright", from = "Portions of support for math operations on 128-bit", to = "SUCH DAMAGE." }

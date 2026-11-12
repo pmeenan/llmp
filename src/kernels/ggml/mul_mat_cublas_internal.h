@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "kernels/ggml/validate.h"
 struct ggml_backend_cuda_context;
@@ -23,5 +24,20 @@ void LaunchPlannedMulMatCublas(ggml_backend_cuda_context& context, const CublasM
 bool TryPinnedBf16Gemm(ggml_backend_cuda_context& context, std::uintptr_t ws_base,
                        std::size_t ws_bytes, int m, int n, int k, const void* weights,
                        const void* x, void* out, bool bf16_out);
+// The GB10's pinned shapes (kGb10LtPins): `columns` activation rows,
+// `outputs` weight rows, `inputs` the shared dimension.
+struct PinnedBf16Shape {
+  int columns = 0;
+  int outputs = 0;
+  int inputs = 0;
+};
+std::vector<PinnedBf16Shape> PinnedBf16GemmShapes();
+// Whether this process's cuBLASLt builds the pinned algorithm for the shape
+// as TryPinnedBf16Gemm does (its version is the build's CUBLAS_VERSION and
+// cublasLtMatmulAlgoCheck accepts the nine attributes) with a workspace
+// within `ws_bytes`. On the current device; for tests, so a cuBLAS update
+// that refuses a pin cannot silently send the products to cublasGemmEx.
+bool PinnedBf16GemmAccepted(int columns, int outputs, int inputs, bool bf16_out,
+                            std::size_t ws_bytes);
 }  // namespace llmp::kernels::ggml::internal
 #endif  // LLMP_KERNELS_GGML_MUL_MAT_CUBLAS_INTERNAL_H_

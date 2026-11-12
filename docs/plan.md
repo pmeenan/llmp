@@ -324,7 +324,7 @@ D1, D2 and T9 landed; details in the audit above):
       past v3.4.0; upstream still commits daily, so the newest head that
       passes). It parses TOML 1.1.0 and caps nesting at 128 (D-073 amended);
       lock, licence evidence and config tests updated.
-- [ ] **D5** (owner, 2026-11-09) CUDA 13.5: NVIDIA's apt repository carries
+- [x] **D5** (owner, 2026-11-09) CUDA 13.5: NVIDIA's apt repository carries
       13.5 (`cuda-toolkit-config-common` 13.5.37, seen on the Sparks
       2026-11-09); the SDK pins Toolkit 13.4.2 (NVCC 13.4.92) and cuBLAS
       13.8.0.4 (`toolchains/manifest.toml`, D-032, D-060, D-076). Evaluate
@@ -340,10 +340,23 @@ D1, D2 and T9 landed; details in the audit above):
       families plus one DeepSeek and one Qwen3.8 row (the new cuBLAS), and any changed frozen digests
       are re-recorded only after their gates pass; otherwise record why the
       pin stays.
+      Done (D-131, [report](experiments/m35-d5-cuda135/README.md)): Toolkit
+      13.5.0 (NVCC 13.5.37, CCCL 3.5.0) and cuBLAS 13.10.0.20; the 580 floor
+      holds. Every check above passes on spark and the workstation; the coarse
+      check's worst cell is +2.4% (Qwen3.8 C1 prefill). Re-recorded after their
+      gates: five ExLlamaV3 register counts and the Qwen2.5 EXL3 lifecycle pins.
 - [ ] **D2 follow-up** native EXL3 runs at 0.18-0.39x of ExLlamaV3 v1.6.6
       against D-085's 0.90x ([report](experiments/m35-d2-exllamav3/README.md#against-the-reference-d-085)):
       find the gap (the reference reconstructs into cuBLAS at large rows) and
       close it; this is the EXL3 optimization item's open core.
+      Its 0.18-0.39x baseline was measured under CUDA 13.4 and cuBLAS 13.8.0.4,
+      the cuBLAS under which `recon_gemm`'s cuBLASLt pins were chosen;
+      re-measure it on the 13.5 build (D-131) first. Also owed (D5 review,
+      gap since D3a): the frozen 40G/45G/40O/45O profiles' pinned products have
+      no control against independent truth; the ExLlamaV3 same-format controls
+      run the device-selected products. Add a reference control that forces
+      `SelectedSource(k40G/k45G/...)` on the 803-token passage before the next
+      re-pin of `qwen2_exl3.json`.
 
 *Gemma 4 and attention:*
 

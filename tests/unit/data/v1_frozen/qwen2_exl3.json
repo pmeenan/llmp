@@ -1,18 +1,18 @@
 {
  "digests": {
-  "40g.checkpoint_state": "52ea5e354d8744c8ed0cfe5daf5d483d9c511f701919405f07548e4b897a51fd:6291456:3",
-  "40g.final_state": "15c7577cba0cd43fe6a517fbef9a5b8474efc4e075c1ed53fe0ff92cf6814d62:6291456:3",
-  "40g.rows": "502792bd7349b810915f7f1064c2196d877d5c79f14b16519bc971e2fce126e7",
-  "40o.checkpoint_state": "52ea5e354d8744c8ed0cfe5daf5d483d9c511f701919405f07548e4b897a51fd:6291456:3",
-  "40o.final_state": "ba41865cd1022d2cb6dee38efe54037e7e4fd4cf1da106c868fd60f8318c0233:6291456:3",
-  "40o.rows": "5b4d5d66976d6a615f035565a0e570fb41bb2301b609d071d8603073d2e48cf6",
-  "45g.checkpoint_state": "a40f66c23272acdb673e4293fd8abee0d6d170381928456be04fe627ce158f15:6291456:3",
-  "45g.final_state": "137336f6839a275120cb42a8faa484769d66030873223ae0b5f692d8196efd7a:6291456:3",
-  "45g.rows": "ea4a00d30d86bc572363999c116e419593ce4912b6831f2813902ec0d5bc1bf5",
-  "45o.checkpoint_state": "a40f66c23272acdb673e4293fd8abee0d6d170381928456be04fe627ce158f15:6291456:3",
-  "45o.final_state": "3a758c5af90b0908a5017d5229ef792da16b78596bfb3724bcc452f76ad6ccba:6291456:3",
-  "45o.rows": "040adeedc87c67629b426b292dfa97effb1885db3cdb6f796b796d0ff9cdd8e8"
+  "40g.checkpoint_state": "7d385f336c5a67cccf83ef4748fafb845cc4c95476e1ffd0e64e93f6ce6949eb:6291456:3",
+  "40g.final_state": "d7927983e533f298ea21b81f0a7ce5ed1e9f91d11ba06276d1f9d40250326cd2:6291456:3",
+  "40g.rows": "e32764ada1a90272e4cf7954d39755fc69c62e4da3fe2e0feedd543b0130096a",
+  "40o.checkpoint_state": "7d385f336c5a67cccf83ef4748fafb845cc4c95476e1ffd0e64e93f6ce6949eb:6291456:3",
+  "40o.final_state": "76b9a29beae36c7bfc428b56ee1844668b9ee9bf9a39477428f2e12cbd477b39:6291456:3",
+  "40o.rows": "3ce442ca12e6f0329167ca34acafa3a0706c0cc58b70e74cdfd45c767f0c25a7",
+  "45g.checkpoint_state": "6b45f9ae59806b4cc0ab70d55b1252513039e7a2a3d4d5de8c4ea7ed97b46023:6291456:3",
+  "45g.final_state": "5afb869e1aa21fb18d8221b5738b95680eb42b80c9fe04739e6d7d2a55e6bc0e:6291456:3",
+  "45g.rows": "511a474c87ddbf66d8735e4e235136ad4b8bf1c123cc047a5fac856467115bc9",
+  "45o.checkpoint_state": "6b45f9ae59806b4cc0ab70d55b1252513039e7a2a3d4d5de8c4ea7ed97b46023:6291456:3",
+  "45o.final_state": "ba811f7bb2c594b3bdd7515881b6f543c79130105a3cef46898ec395a6d8ebf0:6291456:3",
+  "45o.rows": "43b131edfb88127708bec20a3b4628dd1a37fcd2195c8e09bd4bb1601d2f0f7a"
  },
  "family": "qwen2_exl3",
- "provenance": "Recorded 2026-11-09 on spark-b (GB10, driver 580.178.04, kernel 7.0.0-1025-nvidia, SDK aarch64-8486b6bf58a61039), GGML v0.9.0 on 3b58f28c. All four 40G/40O/45G/45O controls retain byte-exact uninterrupted/checkpoint/spill full-head and complete-state equality. Re-pinned after the original D2 independent ExLlamaV3 v1.6.6 recipe passed both same-format rates on the same 802 targets with a conservative gate (paired mean bound 0.0056 nats). Historical scalar-norm legacy oracles remain unchanged; retired cross-release bit checks are replaced by independently sealed reference-quality controls. See docs/experiments/m35-d3a-ggml-v090/exl3-requalification-20261109.md."
+ "provenance": "Recorded 2026-11-12 on spark (GB10, driver 580.178.04, kernel 7.0.0-1025-nvidia, SDK aarch64-983f7660271c56fd: CUDA 13.5.37, cuBLAS 13.10.0.20; slice D5, D-131) on main 31f11a14 with the D5 SDK. NVCC 13.5 changes code generation, so the bits move; kernel sources are unchanged. All four 40G/40O/45G/45O controls retain byte-exact uninterrupted/checkpoint/spill full-head and complete-state equality. Re-pinned after both same-format independent ExLlamaV3 v1.6.6 controls (SameFormat40/45IndependentReferenceQuality, 802 targets each; bounds |mean NLL gap| <= 0.01, paired mean |d| <= 0.0056, max |d| <= 0.5 nats) passed on the 13.5 build: paired mean 0.004585/0.004477, max 0.038183/0.037848 nats (4.0/4.5). Those controls run the production device-selected EXL3 GEMM (exl3.device.linear.gemm.row_tiles) whatever their profile flag, not the frozen G or O profiles' pinned products; the profiles' fixed-teacher corpus controls (255 targets) pass on the same build (total NLL 40G 271.2267, 40O 271.1995, 45G 273.6661, 45O 273.6524). Earlier pin: 2026-11-09, SDK aarch64-8486b6bf58a61039 (CUDA 13.4.92), GGML v0.9.0 on 3b58f28c; see docs/experiments/m35-d3a-ggml-v090/exl3-requalification-20261109.md."
 }
