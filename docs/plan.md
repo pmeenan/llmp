@@ -334,8 +334,10 @@ D1, D2 and T9 landed; details in the audit above):
       toolkit, CCCL and the newest cuBLAS for 13.5 with provenance and a new
       SDK identity. Done when `doctor --deep`, the toolchain contracts and the
       `spark-native` shared and `-L 'models|timing'` sets pass on a Spark,
-      `native --gpu` passes on the workstation, the matched 1% speed protocol
-      shows no regression on the Gemma rows, and any changed frozen digests
+      `native --gpu` passes on the workstation, D-085's coarse speed check
+      (no row more than 10% slower, ordinary counters, a few repeats; owner,
+      2026-11-12, replacing the matched 1% protocol) passes on the four Gemma
+      families plus one DeepSeek and one Qwen3.8 row (the new cuBLAS), and any changed frozen digests
       are re-recorded only after their gates pass; otherwise record why the
       pin stays.
 - [ ] **D2 follow-up** native EXL3 runs at 0.18-0.39x of ExLlamaV3 v1.6.6
