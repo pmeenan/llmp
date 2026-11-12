@@ -467,12 +467,13 @@ TEST(NodeConfigTest, TheParserIsStrict) {
 }
 
 // A deep table the schema does not know is one problem, not one per level,
-// and the report is bounded.
+// and the report is bounded. (The levels stay under toml++'s own nesting
+// limit of 128, TOML_MAX_NESTED_VALUES; past it the parser refuses the file.)
 TEST(NodeConfigTest, UnknownDepthCostsOneProblem) {
   std::string deep = "schema_version = 2\n";
   for (int line = 0; line < 200; ++line) {
     deep += std::format("[b{}", line);
-    for (int level = 0; level < 1000; ++level) {
+    for (int level = 0; level < 100; ++level) {
       deep += ".a";
     }
     deep += "]\n";
@@ -481,6 +482,25 @@ TEST(NodeConfigTest, UnknownDepthCostsOneProblem) {
   ASSERT_THAT(failures, SizeIs(llmp::config::kDiagnosticLimit + 1));
   EXPECT_THAT(failures.front(), HasSubstr("a.toml:2:1: unknown table b0"));
   EXPECT_EQ(failures.back(), "and 100 more problems");
+}
+
+// A dotted key deeper than toml++'s nesting limit is one parse error, never
+// a stack overflow.
+TEST(NodeConfigTest, KeysPastTheParsersNestingLimitAreOneParseError) {
+  std::string deep = "schema_version = 2\n[b0";
+  for (int level = 0; level < 1000; ++level) {
+    deep += ".a";
+  }
+  deep += "]\n";
+  EXPECT_THAT(Failures(deep), ElementsAre(HasSubstr("nested value depth")));
+}
+
+// toml++ now parses TOML 1.1.0 (D-073 as amended): an inline table may span
+// lines and take a trailing comma.
+TEST(NodeConfigTest, TomlOnePointOneInlineTablesAreAccepted) {
+  const NodeConfig config =
+      Parsed("schema_version = 2\nstorage = {\n  spill = \"s\",\n  data_dir = \"/d\",\n}\n");
+  EXPECT_EQ(config.storage.spill, "/d/s");
 }
 
 TEST(NodeConfigTest, InlineTablesAreCheckedLikeHeaders) {

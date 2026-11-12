@@ -5228,6 +5228,15 @@ records (see D-105's amendment).
   `ReadsMoreShardsThanTheUsualSoftLimit`.
 - The known limits above about private groups no longer apply.
 
+**Amended 2026-11-12** (slice tools2, D-121's latest-dependencies rule).
+toml++ advances to master `c828e4d` (2026-11-10), 86 commits past v3.4.0.
+Its parser now implements TOML 1.1.0 and caps nesting at 128 levels, so
+the node configuration is strict TOML 1.1 (this was this decision's
+"TOML 1.1 or a toml++ release is adopted" reopen condition; the node keys,
+the schema and every existing file are unchanged, and 1.0 documents still
+parse). A key or table nested deeper than 128 levels is one parse error.
+[Lock entry](../third_party/sources.lock.json).
+
 ## D-072: `llmp doctor` is the capability probe; CUDA builds link the NVIDIA driver and require a GB10 with host-backed VMM  (2026-09-24, status: accepted; implements D-026's probed capabilities and the features.md capability probe; applies D-060's dynamic driver libraries; its GB10-only judgment amended by D-082)
 
 **Decision.** Owner's answers on 2026-09-24 settled the driver binding, what

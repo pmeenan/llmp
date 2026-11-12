@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The node's configuration (D-063, D-073): one logical document of strict
-// TOML 1.0, a main file plus the fragments in its drop-in directory, in
+// TOML 1.1, a main file plus the fragments in its drop-in directory, in
 // cluster-design.md's node-local schema version 2 extended with [storage]
 // and the models the node serves ([models.<name>], D-096).
 //

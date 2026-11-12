@@ -35,8 +35,10 @@
 // Spark's). A partial copy serves: manifest, index and meta whole, each
 // shard at full size with its header and the groups and table rows above
 // present (the rest may be holes); the test reads nothing else. Without
-// the artifact the test fails, naming the variable. (The v0 imports'
-// comparison of the GGML-layout experts with the CUTLASS layout's went
+// the artifact the test skips, naming the variable and the store it looked
+// in (a workstation without the artifact reports Skipped, which `ctest -V`
+// shows, RE-053); a present but unreadable or non-v1 artifact still fails.
+// (The v0 imports' comparison of the GGML-layout experts with the CUTLASS layout's went
 // with the v0 artifacts: no v1 import keeps GGML's layout.)
 //
 // The routed experts' per-expert tensor scales are resources of their own
@@ -66,6 +68,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -499,8 +502,10 @@ class Qwen38DecodeProofTest : public ::testing::Test {
       GTEST_SKIP() << "no CUDA device";
     }
     root_ = Root();
-    if (root_.empty()) {
-      GTEST_FAIL() << "no Qwen3.8 v1 ModelOpt import in " << llmp::test_support::V1Store()
+    std::error_code exists_error;
+    if (root_.empty() || !fs::exists(root_, exists_error)) {
+      GTEST_SKIP() << "no Qwen3.8 v1 ModelOpt import at "
+                   << (root_.empty() ? llmp::test_support::V1Store() : root_.string())
                    << ": set LLMP_QWEN38_PROOF_ARTIFACT to its root, or a partial copy of it";
     }
     auto opened = ar::Artifact::Open(root_);

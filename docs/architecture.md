@@ -1826,7 +1826,7 @@ not bandwidth, is the first transport question for M4.
 
 ## Configuration
 
-Each node reads one strict TOML 1.0 document, `/etc/llmp/llmp.toml` plus
+Each node reads one strict TOML 1.1 document, `/etc/llmp/llmp.toml` plus
 its `llmp.d/` fragments, and the shared cluster document when enrolled
 (D-063, [cluster-design.md](cluster-design.md#configuration-v2)). Unknown
 keys, duplicates, and type or range errors are fatal before any listener

@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// toml++ in its TOML 1.0.0 mode, without exceptions (D-066) or formatters;
+// toml++ in its TOML 1.1.0 mode, without exceptions (D-066) or formatters;
 // only this translation unit includes it (target compile definitions).
 #include <dirent.h>
 

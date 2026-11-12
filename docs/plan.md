@@ -288,8 +288,11 @@ D1, D2 and T9 landed; details in the audit above):
       `op_params[3]` (drop `yarn_unrounded`, re-gate gpt-oss), topk-moe NaN
       guard, lightning-indexer bank fix, view-bounds audit (bbb02c93e),
       `GGML_OP` renumbering and re-frozen records.
-- [ ] **D4** toml++ head after the 2026-11-07 perf overhaul settles; config and
-      packaging tests only.
+- [x] **D4** toml++ head after the 2026-11-07 perf overhaul settles; config and
+      packaging tests only. Done (tools2): `c828e4d` (2026-11-10, 86 commits
+      past v3.4.0; upstream still commits daily, so the newest head that
+      passes). It parses TOML 1.1.0 and caps nesting at 128 (D-073 amended);
+      lock, licence evidence and config tests updated.
 - [ ] **D5** (owner, 2026-11-09) CUDA 13.5: NVIDIA's apt repository carries
       13.5 (`cuda-toolkit-config-common` 13.5.37, seen on the Sparks
       2026-11-09); the SDK pins Toolkit 13.4.2 (NVCC 13.4.92) and cuBLAS
@@ -483,10 +486,18 @@ D1, D2 and T9 landed; details in the audit above):
       (`prefill_chunk` omitted). Recipes that pass `--chunk` explicitly are
       unchanged; gpt-oss and GLM `gate.sh` runs (no `F1_CHUNK`) now get the
       policy chunk, so earlier 4096 numbers need `F1_CHUNK=4096` to repeat.
-- [ ] **T10** discrete-GPU coverage: label GGML op tests
+- [x] **T10** discrete-GPU coverage: label GGML op tests
       (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`;
       `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact
       is missing on the workstation.
+      Done (tools2): the labels were already in place (`ggml_ext_ops_test` is
+      `DISCRETE ALL` bar five tests that assert the GB10's schedule; the
+      two `GgmlMmq*` host-rule cases ride along); the two excepted cases that
+      also check FP64 (`WideTileProducts...`, `Gemma2Softcap...`) were tried on
+      the RTX 3080 Ti and fail on their GB10 selection asserts, so they stay
+      excepted. `Qwen38DecodeProofTest` now skips with the store or variable
+      it looked for instead of failing. Workstation `native --gpu`: 250 of 250
+      pass, 25 skipped with reasons (GB10-only owner paths, MXFP8 edge).
 - [x] **Reference containers write root-owned outputs**: cleanup needs sudo.
       `tools/reference/*.sh` pass `--user`, but
       `docs/experiments/m35-d2-exllamav3/run_reference.sh`,
