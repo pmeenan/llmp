@@ -444,8 +444,8 @@ D1, D2 and T9 landed; details in the audit above):
       Q8_1, Q8_K, IQ1_S, IQ1_M, TQ1_0, NVFP4, Q2_0.
 - [ ] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
       the template interpreter (Muse's `reasoning_strength`;
-      docs/client-api-baseline.md); owner question: which Muse template is
-      canonical (checkpoint or GGUF-embedded; cases 13-14 differ).
+      docs/client-api-baseline.md); the GGUF-embedded Muse template is canonical
+      (owner, 2026-11-12; each artifact uses its own source file's template).
 - [ ] **Norm fold per role**: make `components::FoldTensors` /
       `ValidateFoldReceipts` flag-aware so Muse folds only flagged norms and
       drops the per-step `1 + w` nodes.
@@ -473,11 +473,13 @@ D1, D2 and T9 landed; details in the audit above):
       order, drafter vocab against target vocab, the `as_llama` refusal reason.
 - [ ] **Image gate pin**: `tools/speed_gate.py` `IMAGE_PIXELS_SHA256` (3b7770ca)
       no longer reproduces on main (arms give 93356574); find the commit, record
-      and update the pin (owner decision) before the image gate is cited.
+      and update the pin before the image gate is cited (owner, 2026-11-12: delegated;
+      update it once the change is explained and the image quality gate passes).
 - [ ] **R0**: reference images are not byte-reproducible (unhashed pip
       transitive deps, unpinned TTS apt packages): add a hash lock; baked driver
       copies are stale against the repo; record espeak-ng (GPL, reference-only)
-      under D-017. Bounds-before-run is convention: the orchestrator must see
+      under D-017 (owner, 2026-11-12: approved as a reference-only tool, never
+      shipped or linked). Bounds-before-run is convention: the orchestrator must see
       bounds committed before a run.
 - [ ] **Media API**: `ParseAudioSpeechRequest` base64-decodes `reference_audio`
       and charges a WAV-decode peak nothing performs (`api_media.cc`);

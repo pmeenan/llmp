@@ -285,11 +285,11 @@ Short functional (one model test or a handful of runs):
    - TensorFold re-pin only at exit (IC6)
 
    Check them at each checkpoint, and keep parked worktrees (`llmp-wt/d3b`, `llmp-wt/g6c`) untouched.
-8. **Owner items.** Ask once and continue with fillers. None of them gates a lane.
-   - R0's espeak-ng license record.
-   - CT-2, if a host package needs sudo **(inf)**.
-   - D-130's drafter clause, which the plan says awaits owner review.
-   - The plan also routes ImgPin's pin update and CTK's canonical Muse template to the owner. Rule 3 would not, so confirm or reclassify.
+8. **Owner items.** Settled 2026-11-12: R0's espeak-ng is approved as a
+   reference-only GPL tool; ImgPin's update is delegated (explained change plus a
+   passing image quality gate); CTK uses each artifact's GGUF-embedded Muse
+   template. D-130's drafter clause was already accepted (2026-11-06, "Keep
+   drafter FP4"). Still open: CT-2, if a host package needs sudo **(inf)**.
 9. **Checkpoint failure handling.** If an IC fails, bisect across the slices since the previous IC before more land. Pausing merges must not pause builders; they keep working in their worktrees.
 10. **Ten-minute rule.** Long-context gates (G4 at 262K, P2a at 230K, F14) are needed now, so they run, each with its expected time and reason in its first log line. Batch them so one model load serves several rungs.
 
