@@ -197,6 +197,10 @@ Spark `.env` sync rule. Parked work:
   is folded into the next block; the old blueprint's family and pipeline queue
   is in "Queue", at its end.
 
+**Schedule (2026-11-12).** Lanes, per-item size and resources, conflict
+groups, the filler pool and hazard rules for the remaining work:
+[m35-schedule.md](m35-schedule.md). The orchestrator updates it as slices land.
+
 **Open follow-ups (handoff, 2026-11-07).** Concise items; each names the
 files and what done means. IDs are the run's slice IDs. `[M4]` and `[M9]`
 mark hand-ons that are not M3.5 work.

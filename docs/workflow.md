@@ -85,6 +85,27 @@ handoffs. Neither path needs an orchestrator acknowledgment for an in-scope repa
 The orchestrator owns architectural decisions, independent review, integration and
 commits. Preserve host/source ownership, job locking and the required final checks.
 
+### Keeping the pipeline full (owner, 2026-11-12)
+
+Cycle time is dominated by builds, model tests and gates, so overlap them:
+
+- **Several slices at once.** Keep three or four builders active, each in its
+  own worktree, with at most one exclusive-timing slice per Spark; place
+  timing-heavy work on one Spark and builds and functional runs on the other.
+  The current M3.5 schedule (lanes, dependencies, conflict groups, fillers)
+  is [m35-schedule.md](m35-schedule.md).
+- **Small slices.** One measurable change per slice, so a builder finishes
+  within its context and a restart does not re-derive state.
+- **Review beside gates.** Start the adversarial review on the code as soon as
+  it is stable, while its speed and quality gates run, rather than after them.
+- **Mechanical runs go to cheaper executors.** Gate, harness and rerun queues
+  go to a smaller model so the builder keeps working on the next fix.
+- **Fillers, not idling.** When a slice waits on a gate, a release or the
+  owner, start a small CPU-only or short functional task from the schedule's
+  filler pool; never wait idle on a non-blocking question.
+- **Batch integration.** Land slices on their targeted checks; run the full
+  shared set at integration checkpoints every 3–5 slices (rule 10).
+
 ## Blast-radius changes get the heavy path by default
 
 Some areas are where an externally consumed runtime earns or loses trust. A

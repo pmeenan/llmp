@@ -454,7 +454,9 @@ the commit gate.
     runs, doc-only edits, rerun recipes) and the strongest for design,
     heavy-path review and challenge, and debugging. Give every builder and
     reviewer these rules and the same host limits, and keep merges and merge
-    checks with the main agent. M3.6's specifics are in
+    checks with the main agent. Keep the pipeline full: several small
+    slices at once, review beside gates, fillers while waiting
+    (docs/workflow.md, "Keeping the pipeline full"). M3.6's specifics are in
     docs/engine-components.md ("Migration and its gate").
 14. **Models are downloaded once, into the archive** (D-114). Source
     checkpoints live in the model archive on the NAS
