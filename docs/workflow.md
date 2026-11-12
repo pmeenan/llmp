@@ -103,6 +103,12 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
 - **Fillers, not idling.** When a slice waits on a gate, a release or the
   owner, start a small CPU-only or short functional task from the schedule's
   filler pool; never wait idle on a non-blocking question.
+- **One waiting exclusive ticket per builder per host.** Queue the next gate
+  block (or exclusive models job) only when the previous one starts, so
+  `--shared` builds and other builders' work interleave instead of waiting
+  hours behind a pre-queued batch (seen 2026-11-12: eight queued blocks on
+  spark held every build for 50 min). Blocks that must run back to back go in
+  one job's `--steps`.
 - **Batch integration.** Land slices on their targeted checks; run the full
   shared set at integration checkpoints every 3–5 slices (rule 10).
 
