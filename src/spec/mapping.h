@@ -494,6 +494,18 @@ struct LayerTypeCode {
   std::string_view label{};
 };
 
+// A per-layer list a source states beside its layer types (Muse Glimmer's
+// `layer_rope_theta`): entry i is 0 exactly where layer i is of type
+// `zero_type`, and every other entry equals the scalar `equals_key`. With
+// `confirms_types`, a source stating neither this list nor the mapping's
+// `layer_type_key` is refused: the mapping's repeating pattern is not assumed.
+struct LayerValueRequirement {
+  std::string_view key{};
+  char zero_type = 0;
+  std::string_view equals_key{};
+  bool confirms_types = false;
+};
+
 struct SemanticTensorRule {
   std::string_view tensor{};
   std::string_view key{};
@@ -537,6 +549,11 @@ struct ScalarRequirement {
 struct TensorPresenceRequirement {
   std::string_view flag{}, tensor{};
   bool when = false;
+  // The stated flag must equal the tensor's presence either way (a flag that
+  // says whether a weight is applied: the weight absent where it says true,
+  // or present where it says false, is refused), not only when it is `when`;
+  // `when` is then unused and must stay false.
+  bool exact = false;
 };
 struct ListRequirement {
   std::string_view key{};
@@ -606,6 +623,7 @@ struct SourceDialect {
   std::string_view layer_type_key{}, layer_type_interval_key{}, layer_flags_key{};
   char layer_flag_type = 0;
   std::span<const LayerTypeCode> layer_type_codes{};
+  std::span<const LayerValueRequirement> layer_values{};
   bool explicit_layer_rules = false;
   std::span<const SourceKey> keys{};
   // Replaces the full source parameter chain. This is separate from params,
@@ -689,6 +707,7 @@ struct Mapping {
   // Nth layer, its last letter on every Nth. Explicit layer types must agree.
   std::string_view layer_type_interval_key{};
   std::span<const LayerTypeCode> layer_type_codes{};
+  std::span<const LayerValueRequirement> layer_values{};
   std::span<const SlotRule> slots{};
   std::span<const TensorRule> tensors{};
   std::span<const ParamRule> params{};

@@ -126,6 +126,10 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
   if (matches(m.layer_type_key)) add(kIntegers | kText);
   if (matches(m.layer_type_interval_key)) add(kInteger);
   if (matches(m.layer_flags_key)) add(kIntegers);
+  for (const auto& rule : m.layer_values) {
+    if (matches(rule.key)) add(kIntegers | kReals);
+    if (matches(rule.equals_key)) add(kInteger | kReal);
+  }
   for (const auto& rule : m.params) {
     if (!key.empty() && (matches(rule.numerator_key) || matches(rule.divisor_key))) {
       add(kInteger | kReal);
@@ -343,6 +347,12 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     }
     return found ? std::expected<void, Error>{} : Invalid();
   }
+  // Trailing NextN layers are a GGUF convention (llama.cpp stores the head as
+  // `blk.<n>` after the trunk); no other container states them that way.
+  if (!table.trailing_layers_key.empty() &&
+      (container != "gguf" || table.containers.empty() ||
+       !std::ranges::all_of(table.containers, [](std::string_view c) { return c == "gguf"; })))
+    return Invalid();
   if (table.stage_recipe != nullptr) {
     if ((container != "gguf" && container != "safetensors" && container != "mlx") ||
         !std::ranges::contains(table.containers, container) || !spec::ValidateMapping(table) ||
@@ -381,7 +391,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     if (!std::ranges::contains(format::Encodings(), encoding, &format::EncodingInfo::id))
       return Invalid();
   for (const auto& rule : m.tensor_presence)
-    if (!spec::IsSourceKey(rule.flag) || !tensor(rule.tensor)) return Invalid();
+    if (!spec::IsSourceKey(rule.flag) || !tensor(rule.tensor) || (rule.exact && rule.when))
+      return Invalid();
   for (const auto& rule : m.shapes)
     if (!tensor(rule.name) || rule.shape.empty() || rule.shape.size() > format::kMaxDims ||
         std::ranges::contains(rule.shape, std::uint64_t{0}))
@@ -580,6 +591,8 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         (!m.trailing_layers_key.empty() && matches_aux(m.trailing_layers_key)) ||
         (!m.layer_flags_key.empty() && matches_aux(m.layer_flags_key)))
       return Invalid();
+    for (const auto& rule : m.layer_values)
+      if (matches_aux(rule.key) || matches_aux(rule.equals_key)) return Invalid();
     for (const auto& slot : m.slots)
       if (!slot.gate.empty() && matches_aux(slot.gate)) return Invalid();
     for (const auto& read : m.reads)

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -117,6 +118,15 @@ std::expected<void, Error> Checkpoint::Read(const Extent& extent, std::uint64_t 
                                  .file = extent.file});
   }
   return ReadExactly(f->fd.get(), extent.offset + offset, out, extent.file);
+}
+
+std::optional<std::string_view> FlattenedArrayParent(std::string_view key) {
+  const auto dot = key.rfind('.');
+  if (dot == std::string_view::npos || dot == 0 || dot + 1 >= key.size() ||
+      !std::ranges::all_of(key.substr(dot + 1), [](char c) { return c >= '0' && c <= '9'; })) {
+    return std::nullopt;
+  }
+  return key.substr(0, dot);
 }
 
 bool NoControlCharacters(std::string_view text) {

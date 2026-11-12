@@ -204,6 +204,13 @@ struct Checkpoint {
 // be, besides UTF-8.
 bool NoControlCharacters(std::string_view text);
 
+// The parent of a flattened array element: `key` for `key.0`, `key.1`, ...
+// (a reader flattens a small config array to its elements beside the whole
+// list, readers/safetensors.h FlattenMetadata), so an element is classified
+// as its parent is. None when the last dot-separated component is not all
+// decimal digits, or `key` has no non-empty parent.
+std::optional<std::string_view> FlattenedArrayParent(std::string_view key);
+
 // The checkpoint as a mapping's source: every tensor's name, format, part
 // and whether it is an expert array.
 spec::Source SourceOf(const Checkpoint& checkpoint);

@@ -519,17 +519,18 @@ No `BACKLOG` file exists in the tree (F4's and F2's reports use the word the sam
 BACKLOG are for the orchestrator to carry there.
 
 - **The MTP head** (BACKLOG). unsloth's GGUF has none (section 1); GLM-4.7's drafter belongs to
-  P2d and needs a source (a GGUF that keeps the NextN block, or the checkpoint). I tried
-  `trailing_layers_key = "nextn_predict_layers"` on `DeepSeek2Mapping` as F2 did for Qwen, with a
-  test that adds the key to the archived file, which has no NextN block (the last block standing in
-  for a head). The refusal: `Normalize` (and `NormalizationBound`) answered **"container: tensor
-  has no mapping role or declared ignorable pattern (tensor 829)"** where 829 is
-  `blk.46.attn_norm.weight`, while the three tensors before it in the same block
-  (`attn_k_b`, `attn_kv_a_mqa`, `attn_kv_a_norm`, tensors 826–828) passed; the block count was 47
-  with the key 1, so `IgnoredTensor`'s `layers <= n < layers + trailing` should have covered all
-  of `blk.46` (job `f5-tests6`). Not investigated further; the key and its test are out, so a
-  GGUF with a head is refused for its extra block's tensors, not misread. The same arithmetic works
-  for Ornith; I did not find what differs for this mapping.
+  P2d and needs a source (a GGUF that keeps the NextN block, or the checkpoint). The trunk side is
+  done (slice fill1, 2026-11-12): `DeepSeek2Mapping` carries `trailing_layers_key =
+  "nextn_predict_layers"`, and `GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk` adds the
+  key to the archived file, its last block standing in for a head and marked as one by a renamed
+  `blk.46.nextn.eh_proj.weight`: 46 layers, every `blk.46.` tensor left out; the unmarked block
+  (a trailing layer must hold a `nextn.{eh_proj,enorm,hnorm}` tensor), a count of 47 and a
+  stray `blk.47` are refused. The refusal this slice first met (`blk.46.attn_norm.weight`,
+  "tensor has no mapping role or declared ignorable pattern", job `f5-tests6`) does not
+  reproduce: the trailing-layer code F5 exercised (F2's `IgnoredTensor` branch, the `Bound`
+  count) is unchanged since F5 but for formatting (`76186b9d`), and the attempt's code and job
+  log were never committed and are gone, so its cause is not known; the likeliest is a test
+  that added the key without the bound or metadata order the importer needs.
 - **A router-id export** (BACKLOG): the expert ids a layer chose are not a step output, so the
   C12 hypothesis (section 6) cannot be shown. A debug output of the `ffn.moe` top-k ids per layer,
   or llama.cpp's eval callback on `ffn_moe_topk`, would settle it.
@@ -542,7 +543,10 @@ BACKLOG are for the orchestrator to carry there.
   step (pattern): a decomposition at node 51: convert: casts a dense tensor to a dense encoding".
   That is not B1's span wall: the step's planner refuses a `convert` node (51) that casts a dense
   tensor to a dense encoding (the quantized cache's store); not investigated, and the recipe takes
-  F16 K/V only anyway. Recorded as an honest refusal, not fixed here.
+  F16 K/V only anyway. Recorded as an honest refusal, not fixed here. Since slice fill1 the refusal
+  comes at configuration with its reason: `attention.mla` refuses `kv_encoding` q8_0 on the latent
+  cache ("quantized KV (kv_encoding q8_0) is not implemented for the latent cache; use f16"); the
+  planning refusal above is the only evidence of the mechanism.
 - **The discrete NVIDIA GPU** (`gpu-discrete`, sm_86): not run; `ChooseMlaTile` carries upstream's
   rules for it, untested here.
 - **Ratios other than 20.** The capability admits 20 query heads over one KV head only (review

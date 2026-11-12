@@ -2020,6 +2020,22 @@ TEST(ComponentsQwen38Test, ATargetsStepInjectsItsDflash2DraftersRing) {
       spec::ComposeDrafter(*target, spec::mappings::Qwen35Mapping(),
                            spec::mappings::Dflash2GgufMapping(), drafter_source, drafter_values);
   ASSERT_TRUE(spec) << spec.error();
+  // The taps join in layer order: a target-layer list out of order, or naming
+  // a layer twice, is refused rather than fed to fc's columns as stated.
+  for (const auto& layers :
+       {std::vector<std::int64_t>{1, 3, 2, 4, 5}, std::vector<std::int64_t>{1, 2, 2, 4, 5}}) {
+    auto values = drafter_values;
+    const auto at = std::ranges::find(values, std::string_view("dflash.target_layers"),
+                                      &spec::SourceValue::key);
+    ASSERT_NE(at, values.end());
+    at->value = layers;
+    auto refused =
+        spec::ComposeDrafter(*target, spec::mappings::Qwen35Mapping(),
+                             spec::mappings::Dflash2GgufMapping(), drafter_source, values);
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().find("does not name ascending distinct layers"), std::string::npos)
+        << refused.error();
+  }
   const std::array<std::span<const BoundTensor>, 2> artifacts{target_source.tensors,
                                                               drafter_source.tensors};
   const auto valid = ValidateSpec(*spec, artifacts);

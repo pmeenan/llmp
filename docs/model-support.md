@@ -1943,7 +1943,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 - **Checkpoint:** `unsloth/GLM-4.7-Flash-GGUF@0d32489e`, `GLM-4.7-Flash-Q8_0.gguf`
   (31,842,799,968 bytes, SHA-256 `8c0922b03326932a40315ce92bbee01cc836ad18664268019143c898bdd7dd0b`).
   The other 27 GGUF quantizations and `zai-org/GLM-4.7-Flash` (BF16) are **not archived and not run**.
-  The file carries no NextN (MTP) block, so GLM's drafter has no source here.
+  The file carries no NextN (MTP) block, so GLM's drafter has no source here; a GGUF that
+  keeps one would import its trunk without it (`nextn_predict_layers`, the block holding a
+  `nextn.*` tensor; slice fill1). `kv_cache_encoding = "q8_0"` is refused at configuration (no
+  quantized latent MLA cache).
 - **Artifact:** v1 `47f677bbed711a27ca1aea91f7879ee30392dfb3bdef7fbb130f93afe070f829` by
   `llmp import`, pinned in `runtime/approvals.cc` (`glm-4.7-flash-q8_0`: context 202,752, 12 slots).
 - **Chat template:** `d63ad536…`, equal to `zai-org/GLM-4.7-Flash@7dd20894`'s (no divergence);
@@ -2057,7 +2060,10 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   **prefill −76.7% and decode −20.1% at 8K (failed)**. Both import after the
   importer's all-or-none norm fold and (EXL3) the GEMV selection fix.
   The transformers dialect carries zero-centred block norms and an ordinary
-  final norm, so those norms run as `1 + w` at run time.
+  final norm, so those norms run as `1 + w` at run time. Since slice fill1 it
+  reads the config's `layer_types` as the schedule and holds `layer_rope_theta`
+  to it (the archived two state `sssg`); the two artifact IDs above predate
+  that and change on re-import (not re-imported yet).
 
 ## Frontier Architectures (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)
 

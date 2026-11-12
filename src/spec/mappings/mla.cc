@@ -357,11 +357,15 @@ constexpr std::array kDeepSeek2Params = {
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
 
+// A GGUF that keeps the checkpoint's NextN (MTP) block stores it after the
+// trunk and counts it in `block_count` (llama.cpp's `nextn_predict_layers`):
+// the stage is the layers before it (Mapping::trailing_layers_key).
 constexpr Mapping kDeepSeek2Mapping = {
     .architecture = "deepseek2",
     .version = 1,
     .pipeline = PipelineKind::kLlm,
     .layer_count_key = "block_count",
+    .trailing_layers_key = "nextn_predict_layers",
     .layer_types = "m",
     .slots = kDeepSeek2Slots,
     .tensors = kDeepSeek2Tensors,

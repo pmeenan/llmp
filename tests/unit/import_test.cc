@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -3588,6 +3589,25 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
   for (const char* kept : {"blk.0.attn_norm.weight", "blk.0.ffn_gate_inp.bias",
                            "blk.0.attn_q.weight", "token_embd.weight"})
     EXPECT_EQ(encoding(kept), Encoding::kBF16) << kept;
+}
+
+// A flattened config array's element names its parent key (the one rule
+// normalize.cc Classify and the image pipeline's component configs share).
+TEST(ImportCheckpointTest, FlattenedArrayParentNamesOnlyDecimalElements) {
+  for (const auto& [key, parent] : std::array<std::pair<std::string_view, std::string_view>, 4>{{
+           {"small_pair.0", "small_pair"},
+           {"rope_scaling.mrope_section.12", "rope_scaling.mrope_section"},
+           {"id2label.0.1", "id2label.0"},
+           {"a.007", "a"},
+       }}) {
+    const auto got = FlattenedArrayParent(key);
+    ASSERT_TRUE(got.has_value()) << key;
+    EXPECT_EQ(*got, parent) << key;
+  }
+  for (const std::string_view key :
+       {"", "small_pair", "small_pair.", "small_pair.x1", "small_pair.1x", ".0", "a.-1"}) {
+    EXPECT_FALSE(FlattenedArrayParent(key).has_value()) << key;
+  }
 }
 
 TEST(PytorchZipTest, Zip64PartialExtraFieldPickleNodeCapAndSelfBuildSafety) {

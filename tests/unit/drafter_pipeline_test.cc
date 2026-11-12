@@ -653,7 +653,16 @@ TEST(DrafterPipelineTest, ArchivedEagle3RefusesWithoutATarget) {
   // must not take the drafter's tensors for a model.
   auto as_llama =
       import::Normalize(*ckpt, {.metadata_bytes = 4ULL << 30U, .work_units = 1ULL << 48U});
-  EXPECT_FALSE(as_llama.has_value());
+  // Refused, as observed on the archived drafter, at its first config key the
+  // Llama mapping neither reads nor classifies (`draft_vocab_size`).
+  ASSERT_FALSE(as_llama.has_value());
+  EXPECT_EQ(as_llama.error().reason,
+            "a configuration key its mapping neither reads nor classifies, and not known "
+            "provenance")
+      << as_llama.error().ToString();
+  ASSERT_EQ(as_llama.error().kind, import::ItemKind::kKey);
+  ASSERT_LT(as_llama.error().item, ckpt->metadata.size());
+  EXPECT_EQ(ckpt->metadata[as_llama.error().item].key, "draft_vocab_size");
 }
 
 // LiLiCorr's math is not implemented: its checkpoint (model_type qwen3, which
@@ -773,6 +782,61 @@ TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEn
   EXPECT_NE(plan.error().ToString().find("stage eagle3 drafting protocol disagrees"),
             std::string::npos)
       << plan.error().ToString();
+
+  // norm_before_fc says whether `input_norm.weight` normalizes fc's input:
+  // the stated flag, or eagle_config's repeat, contradicting the weight's
+  // presence is refused, whichever rule would have come first.
+  for (const std::string_view key : {"norm_before_fc", "eagle_config.norm_before_fc"}) {
+    import::Checkpoint contradicted = truncated;
+    SetMetadata(contradicted, std::string(key), false);
+    auto refused = import::Normalize(contradicted, kLimits, &target, {.component = "eagle3"});
+    ASSERT_FALSE(refused.has_value()) << key;
+    EXPECT_EQ(refused.error().reason, "source flag disagrees with its tensor's presence")
+        << key << ": " << refused.error().ToString();
+    EXPECT_EQ(refused.error().kind, import::ItemKind::kNone) << key;
+    EXPECT_EQ(refused.error().item, import::kNoItem) << key;
+  }
+  {
+    import::Checkpoint unnormed = truncated;
+    std::erase_if(unnormed.tensors,
+                  [](const import::Tensor& t) { return t.name == "input_norm.weight"; });
+    auto refused = import::Normalize(unnormed, kLimits, &target, {.component = "eagle3"});
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().reason, "source flag disagrees with its tensor's presence")
+        << refused.error().ToString();
+    EXPECT_EQ(refused.error().kind, import::ItemKind::kNone);
+    EXPECT_EQ(refused.error().item, import::kNoItem);
+  }
+  // Flag false with no `input_norm.weight` agrees: presence passes and the import
+  // stops at the engine contract, as the archived form does.
+  {
+    import::Checkpoint plain = truncated;
+    std::erase_if(plain.tensors,
+                  [](const import::Tensor& t) { return t.name == "input_norm.weight"; });
+    SetMetadata(plain, "norm_before_fc", false);
+    SetMetadata(plain, "eagle_config.norm_before_fc", false);
+    auto stopped = import::Normalize(plain, kLimits, &target, {.component = "eagle3"});
+    ASSERT_FALSE(stopped.has_value());
+    EXPECT_NE(stopped.error().ToString().find("stage eagle3 drafting protocol disagrees"),
+              std::string::npos)
+        << stopped.error().ToString();
+  }
+  // A target-layer list out of order is ambiguous (references disagree): refused.
+  {
+    import::Checkpoint reordered = truncated;
+    SetMetadata(reordered, "eagle_aux_hidden_state_layer_ids",
+                std::vector<std::int64_t>{30, 24, 36});
+    SetMetadata(reordered, "eagle_config.eagle_aux_hidden_state_layer_ids",
+                std::vector<std::int64_t>{30, 24, 36});
+    auto refused = import::Normalize(reordered, kLimits, &target, {.component = "eagle3"});
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().ToString().find("does not name ascending distinct layers"),
+              std::string::npos)
+        << refused.error().ToString();
+    EXPECT_EQ(refused.error().reason, "source does not satisfy the architecture mapping");
+    EXPECT_EQ(refused.error().kind, import::ItemKind::kNone);
+    EXPECT_EQ(refused.error().item, import::kNoItem);
+  }
 
   // TensorAlias::layer_zero: the torchspec spelling of the one layer
   // (`midlayer.*`, MiniMax's export) binds layer 0 exactly as `layers.0.*`

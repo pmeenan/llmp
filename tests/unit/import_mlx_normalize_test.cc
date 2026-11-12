@@ -12,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -874,18 +875,31 @@ TEST(OrnithGgufModelsTest, TheTrunkIsTheLayersBeforeTheMtpBlock) {
     ASSERT_NE(entry, all.metadata.end());
     entry->value = count;
     auto refused = Normalize(std::move(all), limits);
-    EXPECT_FALSE(refused) << count;
+    ASSERT_FALSE(refused) << count;
+    EXPECT_NE(refused.error().reason.find("leave the stage no layer"), std::string::npos)
+        << count << ": " << refused.error().ToString();
+    EXPECT_EQ(refused.error().kind, ItemKind::kNone) << count;
   }
   // A tensor of a 42nd layer, past the declared trailing block, is no one's:
-  // refused, not left out.
+  // refused, not left out. (The trailing block's own norm moved to blk.41, so
+  // it keeps its own extent; the bound is recomputed for the changed source.)
   Checkpoint stray = original;
-  const auto donor =
+  const auto moved =
       std::ranges::find(stray.tensors, std::string("blk.40.attn_norm.weight"), &Tensor::name);
-  ASSERT_NE(donor, stray.tensors.end());
-  Tensor extra = *donor;
-  extra.name = "blk.41.attn_norm.weight";
-  stray.tensors.push_back(extra);
-  EXPECT_FALSE(Normalize(std::move(stray), limits));
+  ASSERT_NE(moved, stray.tensors.end());
+  moved->name = "blk.41.attn_norm.weight";
+  const auto stray_item = static_cast<std::uint64_t>(moved - stray.tensors.begin());
+  auto stray_bound = NormalizationBound(stray);
+  auto stray_refused =
+      stray_bound
+          ? Normalize(std::move(stray), {stray_bound->metadata_bytes, stray_bound->work_units})
+          : std::expected<NormalizedPlan, Error>(std::unexpected(stray_bound.error()));
+  ASSERT_FALSE(stray_refused);
+  EXPECT_EQ(stray_refused.error().reason,
+            "tensor has no mapping role or declared ignorable pattern")
+      << stray_refused.error().ToString();
+  EXPECT_EQ(stray_refused.error().kind, ItemKind::kTensor);
+  EXPECT_EQ(stray_refused.error().item, stray_item);
   // Without a trailing count the 41st layer is a trunk layer, which the source cannot supply.
   Checkpoint none = original;
   auto entry = std::ranges::find(none.metadata, std::string_view("qwen35moe.nextn_predict_layers"),
@@ -972,7 +986,8 @@ TEST(MuseGlimmerGgufModelsTest, TheDenseGatedNopeHybridImports) {
 // name `muse_glimmer`, queries and keys are normed without a weight and the block norms are
 // stored as w for the components' zero-centered flag (applied as 1 + w at run time), because the
 // final norm is not zero-centered and a stage's fold covers all its norm roles or none. The
-// layers hold the "sssg" schedule the mapping states (the config's per-layer lists).
+// layers hold the schedule the config's `layer_types` states (read by the dialect; the archived
+// ones are the mapping's "sssg"): another schedule is followed, an unknown label refused.
 TEST(MuseGlimmerHfModelsTest, BothCheckpointsImportWithRuntimeZeroCenteredBlockNorms) {
   const std::array<std::filesystem::path, 2> paths = {
       "/mnt/llm/checkpoints/hf/nvidia/"
@@ -986,6 +1001,125 @@ TEST(MuseGlimmerHfModelsTest, BothCheckpointsImportWithRuntimeZeroCenteredBlockN
     auto checkpoint = ReadCheckpoint(path);
     ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
     EXPECT_EQ(checkpoint->architecture, "muse_glimmer");
+    {
+      // The dialect reads the config's schedule: layer 0 stated global (with its rotary base
+      // 0) is global (no window, NoPE), not the mapping's repeated "sssg". A label no layer
+      // type has, a schedule its rotary bases contradict, and a config stating neither list
+      // are refused.
+      const auto edited = [&](std::optional<std::string> label, std::optional<double> theta,
+                              bool drop_both = false) {
+        Checkpoint changed = *checkpoint;
+        if (drop_both) {
+          std::erase_if(changed.metadata, [](const MetaEntry& e) {
+            return e.key == "text_config.layer_types" || e.key == "text_config.layer_rope_theta";
+          });
+          return changed;
+        }
+        for (auto& e : changed.metadata) {
+          if (e.key == "text_config.layer_types" && label) {
+            auto* labels = std::get_if<std::vector<std::string>>(&e.value);
+            EXPECT_NE(labels, nullptr);
+            if (labels != nullptr && !labels->empty()) labels->front() = *label;
+          }
+          if (e.key == "text_config.layer_rope_theta" && theta) {
+            auto* thetas = std::get_if<std::vector<double>>(&e.value);
+            EXPECT_NE(thetas, nullptr);
+            if (thetas != nullptr && !thetas->empty()) thetas->front() = *theta;
+          }
+        }
+        return changed;
+      };
+      const auto normalized = [&](Checkpoint source) -> std::expected<NormalizedPlan, Error> {
+        auto b = NormalizationBound(source);
+        if (!b) return std::unexpected(b.error());
+        return Normalize(std::move(source), {b->metadata_bytes, b->work_units});
+      };
+      auto global_plan = normalized(edited("full_attention", 0.0));
+      ASSERT_TRUE(global_plan) << global_plan.error().ToString();
+      const auto& first = global_plan->spec().stages.at(0).layers.at(0).components.at(0);
+      const auto* window = first.Find("window");
+      ASSERT_NE(window, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(window->value), 0);
+      const auto& second = global_plan->spec().stages.at(0).layers.at(1).components.at(0);
+      const auto* second_window = second.Find("window");
+      ASSERT_NE(second_window, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(second_window->value), 2048);
+      // One list changed alone: the other contradicts it.
+      for (const auto& [label, theta] :
+           std::array<std::pair<std::optional<std::string>, std::optional<double>>, 2>{
+               {{"full_attention", std::nullopt}, {std::nullopt, 0.0}}}) {
+        auto refused = normalized(edited(label, theta));
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error().reason, "source does not satisfy the architecture mapping")
+            << refused.error().ToString();
+        EXPECT_NE(refused.error().ToString().find("layer 0's value disagrees with its layer type"),
+                  std::string::npos)
+            << refused.error().ToString();
+        EXPECT_EQ(refused.error().kind, ItemKind::kNone);
+        EXPECT_EQ(refused.error().item, kNoItem);
+      }
+      auto neither = normalized(edited(std::nullopt, std::nullopt, true));
+      ASSERT_FALSE(neither);
+      EXPECT_NE(neither.error().ToString().find("states the layer schedule"), std::string::npos)
+          << neither.error().ToString();
+      EXPECT_EQ(neither.error().kind, ItemKind::kNone);
+      EXPECT_EQ(neither.error().item, kNoItem);
+      // `layer_types` absent: the repeated "sssg" stands only because the rotary
+      // bases confirm it (layer 3 global, layer 0 sliding).
+      {
+        Checkpoint types_absent = *checkpoint;
+        std::erase_if(types_absent.metadata,
+                      [](const MetaEntry& e) { return e.key == "text_config.layer_types"; });
+        auto confirmed = normalized(std::move(types_absent));
+        ASSERT_TRUE(confirmed) << confirmed.error().ToString();
+        const auto& layers = confirmed->spec().stages.at(0).layers;
+        ASSERT_EQ(layers.size(), 52U);
+        for (const std::size_t i : {std::size_t{0}, std::size_t{3}}) {
+          const auto* w = layers[i].components.at(0).Find("window");
+          ASSERT_NE(w, nullptr);
+          EXPECT_EQ(std::get<std::int64_t>(w->value), i == 3 ? 0 : 2048) << i;
+        }
+      }
+      // No stated rotary base: the list is held to the chain's fallback (500000).
+      {
+        Checkpoint base_absent = *checkpoint;
+        const auto before = base_absent.metadata.size();
+        std::erase_if(base_absent.metadata, [](const MetaEntry& e) {
+          return e.key == "text_config.rope_parameters.rope_theta";
+        });
+        ASSERT_EQ(base_absent.metadata.size() + 1, before);
+        auto fallback = normalized(std::move(base_absent));
+        EXPECT_TRUE(fallback) << fallback.error().ToString();
+      }
+      // A rotary-base list one short covers no schedule: refused at its key.
+      {
+        Checkpoint short_list = *checkpoint;
+        const auto at = std::ranges::find(
+            short_list.metadata, std::string_view("text_config.layer_rope_theta"), &MetaEntry::key);
+        ASSERT_NE(at, short_list.metadata.end());
+        auto* thetas = std::get_if<std::vector<double>>(&at->value);
+        ASSERT_NE(thetas, nullptr);
+        thetas->pop_back();
+        const auto theta_item = static_cast<std::uint64_t>(at - short_list.metadata.begin());
+        auto refused = normalized(std::move(short_list));
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error().reason, "selected layer list does not cover every layer")
+            << refused.error().ToString();
+        EXPECT_EQ(refused.error().kind, ItemKind::kKey);
+        EXPECT_EQ(refused.error().item, theta_item);
+      }
+      auto unknown_source = edited("chunked_attention", std::nullopt);
+      const auto label_at = std::ranges::find(
+          unknown_source.metadata, std::string_view("text_config.layer_types"), &MetaEntry::key);
+      ASSERT_NE(label_at, unknown_source.metadata.end());
+      const auto label_item =
+          static_cast<std::uint64_t>(label_at - unknown_source.metadata.begin());
+      auto unknown = normalized(std::move(unknown_source));
+      ASSERT_FALSE(unknown) << "an unknown layer type label must be refused";
+      EXPECT_EQ(unknown.error().reason, "unknown layer type label") << unknown.error().ToString();
+      EXPECT_EQ(unknown.error().kind, ItemKind::kKey);
+      EXPECT_EQ(unknown.error().item, label_item);
+    }
     auto bound = NormalizationBound(*checkpoint);
     ASSERT_TRUE(bound) << bound.error().ToString();
     auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});

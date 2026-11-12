@@ -474,11 +474,15 @@ D1, D2 and T9 landed; details in the audit above):
       dense encoding", node 51): fix or refuse clearly; `trailing_layers_key` on a
       GGUF without NextN refuses its own last block (`normalize.cc`); router-id
       export from the engine; archive a GLM-4.7-Flash K-quant and MXFP4_MOE.
+      *fill1:* trailing key on `DeepSeek2Mapping` (F5's refusal did not reproduce;
+      `GlmGgufModelsTest.TrailingNextnBlockIsLeftOutOfTheTrunk`); MLA latent q8_0 KV
+      refuses at configuration. Open: router-id export, archives, q8_0 KV itself.
 - [ ] **Ornith/F2**: NVFP4 not qualified (optional per-alias W8A8 FP8 mode);
       MTP head (blk.40) not imported (P2d); C1-C12, swap and long context unrun.
 - [ ] **Muse/F3 leftovers**: the transformers dialect cannot type a prefixed
       layer-type key (`text_config.layer_types`; `source_mapping.cc`); Muse
-      NVFP4/EXL3 C1-C12, swap, long context unrun.
+      NVFP4/EXL3 C1-C12, swap, long context unrun. *fill1:* the dialect reads
+      `layer_types`; runs open.
 - [ ] **I1 leftovers**: negative test that `CheckMulMat` refuses a
       non-4-byte-aligned output and a GPU test of MMVF into a 4-not-8-byte stride;
       GGML refuses fully decomposed iSTFT tap products (MMVF stride check on
@@ -492,6 +496,12 @@ D1, D2 and T9 landed; details in the audit above):
       (depth gate, greedy equality, C2/C4 unrun; no plain control at 230K).
 - [ ] **EAGLE-3 follow-ups**: `norm_before_fc` precedence, `target_layers` sort
       order, drafter vocab against target vocab, the `as_llama` refusal reason.
+      *fill1:* all but the vocab check. Vocab rule (owner's call, 2026-11-12;
+      for P2c): no equality; with `d2t`, offsets to absolute ids at import, every
+      id inside the target vocabulary, length `draft_vocab_size`; without it the
+      existing at-most-target prefix admission. Build it once an archived `d2t`
+      checkpoint or a pinned upstream read confirms the format; none of the four
+      archived EAGLE checkpoints holds one, and a `d2t` is refused unmapped today.
 - [ ] **Image gate pin**: `tools/speed_gate.py` `IMAGE_PIXELS_SHA256` (3b7770ca)
       no longer reproduces on main (arms give 93356574); find the commit, record
       and update the pin before the image gate is cited (owner, 2026-11-12: delegated;
@@ -514,6 +524,7 @@ D1, D2 and T9 landed; details in the audit above):
       (rule 12).
 - [ ] **Importer helper**: flattened-array parent classification is duplicated
       in `src/import/image_pipeline.cc` and `normalize.cc` `Classify`; share one.
+      *fill1:* `FlattenedArrayParent` (`import/checkpoint.h`).
 
 *Tooling and tests (T-series):*
 

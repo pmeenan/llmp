@@ -1014,11 +1014,8 @@ constexpr std::array kMuseGlimmerHfParams = {
               .optional = true},
 };
 // The text-only import's account of the other keys (the vision tower, its adapter and projector,
-// the nested text config's provenance). The per-layer lists are the schedule the mapping states
-// ("sssg": three sliding RoPE layers, one global NoPE one). The dialect does not read them
-// (a `layer_type_key` on a dialect with a key prefix fails the table check on its key alias,
-// F3 review S4); models test MuseGlimmerHfModelsTest holds both archived checkpoints'
-// `layer_types` and `layer_rope_theta` (0 on the global layers) to the schedule built.
+// the nested text config's provenance). The dialect reads `layer_types` as each layer's type
+// and holds `layer_rope_theta` to it (MuseGlimmerDialect, kMuseGlimmerHfLayerValues).
 constexpr auto kMuseGlimmerHfAuxiliary = Concat(
     kNativeAuxiliary,
     std::array{
@@ -1037,11 +1034,6 @@ constexpr auto kMuseGlimmerHfAuxiliary = Concat(
         AuxiliaryNamespace{"text_config.initializer_range", "weight initializer scale"},
         AuxiliaryNamespace{"text_config.use_cache", "transformers generation cache default"},
         AuxiliaryNamespace{"text_config.pad_token_id", "tokenizer padding token id"},
-        AuxiliaryNamespace{"text_config.layer_types",
-                           "per-layer attention types: the mapping's sliding/global schedule"},
-        AuxiliaryNamespace{
-            "text_config.layer_rope_theta",
-            "per-layer rotary base, 0 on the global NoPE layers: the mapping's schedule"},
     });
 constexpr std::array<std::string_view, 3> kMuseGlimmerHfIgnoredPrefixes{
     "model.vision_tower.", "model.vision_adapter.", "model.vision_projection."};
@@ -1066,6 +1058,15 @@ constexpr std::array kMuseGlimmerTrellisPresence{TensorPresenceRequirement{
     .flag = "text_config.tie_word_embeddings",
     .tensor = TrellisPartName(kMuseTrellisNames, kMuseTrellisMatrices.size() - 1, 0)}};
 
+// `layer_rope_theta`: 0 exactly on the global (NoPE) layers, the rotary base
+// (`rope_parameters.rope_theta`) on every other.
+constexpr std::array kMuseGlimmerHfLayerValues{
+    LayerValueRequirement{.key = "layer_rope_theta",
+                          .zero_type = 'g',
+                          .equals_key = "rope.freq_base",
+                          .confirms_types = true},
+};
+
 constexpr SourceDialect MuseGlimmerDialect(std::string_view container,
                                            std::string_view architecture = "muse-glimmer") {
   if (container == "gguf") {
@@ -1086,6 +1087,18 @@ constexpr SourceDialect MuseGlimmerDialect(std::string_view container,
       .container = container,
       .key_prefix = "text_config",
       .source_key_prefix = "text_config.",
+      // The config's own per-layer schedule (`text_config.layer_types`,
+      // "sliding_attention" / "full_attention") gives each layer's type, and
+      // `layer_rope_theta` must agree with it. With `layer_types` absent the
+      // "sssg" pattern repeats from layer 0 only when `layer_rope_theta`
+      // confirms it: vLLM's default counts the pattern back from the last
+      // layer instead, so a config stating neither is ambiguous and refused.
+      .layer_count_key = "block_count",
+      .layer_types = "sssg",
+      .layer_type_key = "layer_types",
+      .layer_type_codes = kMuseGlimmerCodes,
+      .layer_values = kMuseGlimmerHfLayerValues,
+      .explicit_layer_rules = true,
       .overrides = kMuseGlimmerHfOverrides,
       .params = kMuseGlimmerHfParams,
       .tensors = trellis ? std::span<const TensorRule>(kMuseTrellisTensors)

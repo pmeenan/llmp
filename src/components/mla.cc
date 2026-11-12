@@ -260,6 +260,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     if (!k_cells || !v_cells) {
       return std::unexpected("attention.mla: invalid KV cache geometry for latent cache");
     }
+    // A latent-cache step with Q8_0 cells fails planning (F5, GLM-4.7-Flash:
+    // the planner refuses a convert node that casts a dense tensor to a dense
+    // encoding), so it is refused here, at configuration, instead.
+    if (enc == format::Encoding::kQ8_0) {
+      return std::unexpected(
+          "attention.mla: quantized KV (kv_encoding q8_0) is not implemented for the latent "
+          "cache; use f16");
+    }
   } else {
     const auto k_head_cells = model::CellBytes(enc, d.qk_dim());
     const auto v_head_cells = model::CellBytes(enc, d.v_dim);

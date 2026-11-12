@@ -1123,6 +1123,58 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Value
   return finish(std::move(types), true);
 }
 
+// The per-layer lists of Mapping::layer_values against the layer types.
+std::expected<void, std::string> CheckLayerValues(const Mapping& m, const Values& values,
+                                                  std::string_view types, std::uint64_t layers) {
+  const auto real = [](const ParamValue* v) -> std::optional<double> {
+    if (v == nullptr) return std::nullopt;
+    if (const auto* d = std::get_if<double>(v)) return *d;
+    if (const auto* i = std::get_if<std::int64_t>(v)) return static_cast<double>(*i);
+    return std::nullopt;
+  };
+  for (const LayerValueRequirement& rule : m.layer_values) {
+    const ParamValue* found = FindValue(m, values, rule.key);
+    if (found == nullptr) {
+      if (rule.confirms_types && FindValue(m, values, m.layer_type_key) == nullptr)
+        return Refuse(rule.key,
+                      std::format("neither it nor {} states the layer schedule", m.layer_type_key));
+      continue;
+    }
+    std::vector<double> entries;
+    if (const auto* reals = std::get_if<std::vector<double>>(found)) {
+      entries = *reals;
+    } else if (const auto* ints = std::get_if<std::vector<std::int64_t>>(found)) {
+      for (const auto i : *ints) entries.push_back(static_cast<double>(i));
+    }
+    if (entries.size() != layers)
+      return Refuse(rule.key, std::format("not a value for each of {} layers", layers));
+    auto scalar = real(FindValue(m, values, rule.equals_key));
+    // Not stated: the value the parameter chain resolves it to, its literal
+    // fallback after the rule that reads the key (Muse's rotary base 500000).
+    for (std::size_t i = 0; !scalar && i < m.params.size(); ++i) {
+      const ParamRule& from = m.params[i];
+      if (from.slot.empty() || !MatchesCanonicalKey(m, from.key, rule.equals_key)) continue;
+      for (std::size_t j = i + 1; j < m.params.size(); ++j) {
+        const ParamRule& fallback = m.params[j];
+        if (fallback.slot == from.slot && fallback.param == from.param &&
+            fallback.layer_types == from.layer_types && fallback.key.empty() &&
+            fallback.numerator_key.empty() && fallback.tensor.empty() &&
+            fallback.when_key.empty() && fallback.type == ValueType::kReal) {
+          scalar = fallback.value.real;
+          break;
+        }
+      }
+    }
+    if (!scalar) return Refuse(rule.key, std::format("{} is not stated", rule.equals_key));
+    for (std::uint64_t il = 0; il < layers; ++il) {
+      const bool zero = types.at(il % types.size()) == rule.zero_type;
+      if (zero ? entries[il] != 0.0 : entries[il] != *scalar)
+        return Refuse(rule.key, std::format("layer {}'s value disagrees with its layer type", il));
+    }
+  }
+  return {};
+}
+
 // A layer-flag list (layer_flags_key): one flag a layer, set exactly at
 // the layers of layer_flag_type.
 std::expected<void, std::string> CheckLayerFlags(const Mapping& m, const Values& values,
@@ -1202,6 +1254,9 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
   auto types = LayerTypes(mapping, by_key, *layers);
   if (!types) return std::unexpected(types.error());
   if (auto ok = CheckLayerFlags(mapping, by_key, *types, *layers); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (auto ok = CheckLayerValues(mapping, by_key, *types, *layers); !ok) {
     return std::unexpected(ok.error());
   }
   std::vector<std::string> effective_folds = source.folds;
@@ -1670,6 +1725,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
     m.layer_type_key = d->layer_type_key;
     m.layer_type_interval_key = d->layer_type_interval_key;
     m.layer_type_codes = d->layer_type_codes;
+    m.layer_values = d->layer_values;
     m.layer_flags_key = d->layer_flags_key;
     m.layer_flag_type = d->layer_flag_type;
   }
@@ -2027,6 +2083,10 @@ std::vector<std::string> SourceKeys(const Mapping& m) {
   add(m.layer_type_key);
   add(m.layer_type_interval_key);
   add(m.layer_flags_key);
+  for (const LayerValueRequirement& r : m.layer_values) {
+    add(r.key);
+    add(r.equals_key);
+  }
   for (const SlotRule& s : m.slots) {
     add(s.gate);
     add(s.layers_key);
@@ -2176,6 +2236,13 @@ Status ValidateMapping(const Mapping& m) {
   if (!m.layer_flags_key.empty() &&
       (!IsText(m.layer_flags_key) || !m.layer_types.contains(m.layer_flag_type))) {
     return Refuse(where, "an invalid layer flag key, or a flag type of no layer");
+  }
+  if (m.layer_values.size() > 4 ||
+      !std::ranges::all_of(m.layer_values, [&](const LayerValueRequirement& r) {
+        return IsText(r.key) && IsText(r.equals_key) && m.layer_types.contains(r.zero_type) &&
+               (!r.confirms_types || !m.layer_type_key.empty());
+      })) {
+    return Refuse(where, "an invalid per-layer value rule");
   }
   if (m.role != StageRole::kTarget && m.role != StageRole::kDrafter) {
     return Refuse(where, "a role other than a target's or a drafter's");
@@ -2742,6 +2809,14 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         return Refuse(where,
                       std::format("read {}: {} names no layer of the target's {} ({})", r.name,
                                   r.layers_key, count, r.entering ? "entering" : "after"));
+      }
+      // A list out of order, or naming a layer twice: the references
+      // disagree on what it means (vLLM sorts and dedups the layers,
+      // model_executor/models/interfaces.py:1568; the trainers concatenate
+      // the features in list order), so it is ambiguous and refused.
+      if (r.index > 0 && (*list)[r.index - 1] >= entry) {
+        return Refuse(where, std::format("read {}: {} does not name ascending distinct layers",
+                                         r.name, r.layers_key));
       }
       const std::int64_t layer = r.entering ? entry - 1 : entry;
       tap_layer = static_cast<std::uint32_t>(layer);

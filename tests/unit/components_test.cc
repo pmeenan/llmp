@@ -4772,6 +4772,27 @@ TEST(ComponentsTest, MlaQ80InvalidGeometryRejected) {
   }
 }
 
+// The latent cache has no quantized-KV implementation (F5: its step fails
+// planning at a convert the planner refuses): a valid latent geometry with
+// kv_encoding q8_0 is refused at instance validation, the configuration-time
+// check ApplyKvCacheEncoding runs, not when a step is first planned.
+TEST(ComponentsTest, MlaLatentQ80KvIsRefusedAtConfiguration) {
+  // Q8_0-valid geometry: latent K 32 + 32 and V 32, expanded heads 64 and 32 wide.
+  const auto mla = [](bool latent) {
+    return C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)),
+                               P("q_lora_rank", I(16)), P("kv_lora_rank", I(32)),
+                               P("qk_nope_dim", I(32)), P("qk_rope_dim", I(32)), P("v_dim", I(32)),
+                               P("kv_encoding", N("q8_0")), P("split_kv_b", ParamValue(latent))});
+  };
+  auto latent = MakeInstance(mla(true), kFacts, Site::kLayer, 0, 1);
+  ASSERT_FALSE(latent.has_value());
+  EXPECT_NE(latent.error().find("not implemented for the latent cache"), std::string::npos)
+      << latent.error();
+  // The expanded cache keeps its own geometry rules (MlaQ80InvalidGeometryRejected).
+  auto expanded = MakeInstance(mla(false), kFacts, Site::kLayer, 0, 1);
+  EXPECT_TRUE(expanded.has_value()) << expanded.error();
+}
+
 TEST(ComponentsTest, MlaCacheStrategySelection) {
   // 1. "latent" with split_kv_b = true -> 1 state tensor "k"
   {

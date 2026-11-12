@@ -2337,9 +2337,23 @@ TEST(ImportNormalizeSafetensorsTest, UnclassifiedConfigKeysRefuseAndSharedProven
     EXPECT_EQ(use.classification, MetadataClass::kAuxiliary) << key;
     EXPECT_EQ(plan->auxiliary_namespaces()[use.destination].prefix, entry) << key;
   }
+  // A flattened array element is classified as its parent key is
+  // (FlattenedArrayParent): `architectures.0` lands where `architectures` does.
+  {
+    const auto& source = plan->source().metadata;
+    const auto element = std::ranges::find(source, "architectures.0", &MetaEntry::key);
+    const auto parent = std::ranges::find(source, "architectures", &MetaEntry::key);
+    ASSERT_NE(element, source.end());
+    ASSERT_NE(parent, source.end());
+    const auto element_use = plan->metadata()[static_cast<std::size_t>(element - source.begin())];
+    const auto parent_use = plan->metadata()[static_cast<std::size_t>(parent - source.begin())];
+    EXPECT_EQ(element_use.classification, MetadataClass::kAuxiliary);
+    EXPECT_EQ(element_use.destination, parent_use.destination);
+  }
   for (const std::string_view extra :
        {R"("new_training_note":{"anything":true})", R"("embedding_multiplier":12.0)",
-        R"("logits_scaling":8.0)", R"("text_config":{"residual_multiplier":0.22})"}) {
+        R"("logits_scaling":8.0)", R"("text_config":{"residual_multiplier":0.22})",
+        R"("new_training_list":[1,2])"}) {
     auto unknown = ParseSafetensors(fixtures::Shard(entries), with(extra));
     ASSERT_TRUE(unknown) << extra;
     const auto refused = NormalizationBound(*unknown);

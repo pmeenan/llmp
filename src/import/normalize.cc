@@ -16,6 +16,7 @@
 #include <set>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "base/check.h"
 #include "base/json.h"
@@ -152,14 +153,13 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   for (std::size_t i = 0; nested != key && i < t.auxiliary.size(); ++i)
     if (auxiliary_match(nested, t.auxiliary[i].prefix))
       return Key{.auxiliary = static_cast<std::uint32_t>(i)};
-  if (const auto dot = key.rfind('.'); dot != std::string_view::npos && dot + 1 < key.size()) {
-    const auto suffix = key.substr(dot + 1);
-    if (std::ranges::all_of(suffix, [](char c) { return c >= '0' && c <= '9'; })) {
-      if (const auto parent = Classify(t, container, key.substr(0, dot), false, source)) {
-        if (parent->kind == MetadataClass::kSelected)
-          return Key{.auxiliary = static_cast<std::uint32_t>(t.auxiliary.size())};
-        if (parent->kind == MetadataClass::kAuxiliary) return *parent;
-      }
+  // A flattened array element is classified by its parent key (shared with
+  // the image pipeline's component configs, FlattenedArrayParent).
+  if (const auto parent_key = FlattenedArrayParent(key)) {
+    if (const auto parent = Classify(t, container, *parent_key, false, source)) {
+      if (parent->kind == MetadataClass::kSelected)
+        return Key{.auxiliary = static_cast<std::uint32_t>(t.auxiliary.size())};
+      if (parent->kind == MetadataClass::kAuxiliary) return *parent;
     }
   }
   const auto semantic_match = [&](std::string_view candidate, std::string_view semantic) {
@@ -1232,6 +1232,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       }
     if (!value) continue;
     const auto* flag = std::get_if<bool>(value);
+    if (rule.exact) {
+      if (!flag || *flag != (tensor_for(rule.tensor) != nullptr))
+        return Bad("source flag disagrees with its tensor's presence");
+      continue;
+    }
     if (!flag || (*flag == rule.when && !tensor_for(rule.tensor)))
       return Bad("source tying flag requires an explicit output tensor");
   }
@@ -1282,10 +1287,38 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     }
   }
   if (trailing_layers != 0) {
+    if (layers > kLayerLimit || trailing_layers > kLayerLimit)
+      return Bad("source layer count or width is outside component bounds", ItemKind::kNone,
+                 kNoItem, Rule::kBounds);
     if (trailing_layers >= layers)
       return Bad("source trailing layers leave the stage no layer", ItemKind::kNone, kNoItem,
                  Rule::kBounds);
     layers -= trailing_layers;
+    // A trailing layer is left out as a NextN (MTP) block only when it is
+    // one: it holds a tensor of llama.cpp's NextN head (LLM_TENSOR_NEXTN_
+    // EH_PROJ, ENORM, HNORM). Otherwise the count would drop a trunk layer.
+    // One pass over the tensors, each name parsed once (both counts are
+    // bounded above, so the marks are too).
+    std::vector<bool> marked(static_cast<std::size_t>(trailing_layers), false);
+    for (const Tensor& tensor : s.tensors) {
+      auto name = spec::StripSourceTensorPrefix(t, tensor.name);
+      if (!name.starts_with("blk.")) continue;
+      name.remove_prefix(4);
+      const auto dot = name.find('.');
+      if (dot == std::string_view::npos || dot == 0) continue;
+      std::uint64_t n = 0;
+      const auto parsed = std::from_chars(name.data(), name.data() + dot, n);
+      if (parsed.ec != std::errc{} || parsed.ptr != name.data() + dot || n < layers ||
+          n - layers >= trailing_layers)
+        continue;
+      const auto rest = name.substr(dot + 1);
+      if (rest.starts_with("nextn.eh_proj.") || rest.starts_with("nextn.enorm.") ||
+          rest.starts_with("nextn.hnorm."))
+        marked[static_cast<std::size_t>(n - layers)] = true;
+    }
+    if (std::ranges::find(marked, false) != marked.end())
+      return Bad("a source trailing layer holds no NextN block tensor", ItemKind::kNone, kNoItem,
+                 Rule::kContainer);
   }
   if (!architecture || layers == 0 || layers > kLayerLimit || width == 0 ||
       width > components::kMaxStreamWidth)
@@ -1420,6 +1453,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         spec::MatchesCanonicalKey(m, m.layer_flags_key, key->canonical) ||
         spec::MatchesCanonicalKey(m, m.layer_type_key, key->canonical) ||
         spec::MatchesCanonicalKey(m, "moe_layer_freq", key->canonical) ||
+        std::ranges::any_of(m.layer_values,
+                            [&](const auto& rule) {
+                              return spec::MatchesCanonicalKey(m, rule.key, key->canonical);
+                            }) ||
         std::ranges::any_of(m.slots,
                             [&](const auto& slot) {
                               return !slot.count_key.empty() &&
@@ -2151,7 +2188,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         for (const auto& label : *labels) {
           const auto found =
               std::ranges::find(table.layer_type_codes, label, &spec::LayerTypeCode::label);
-          if (found == table.layer_type_codes.end()) return Bad("unknown layer type label");
+          if (found == table.layer_type_codes.end())
+            return Bad("unknown layer type label", ItemKind::kKey, i);
           codes.push_back(found->value);
         }
         value = std::move(codes);

@@ -81,14 +81,19 @@ side (llama.cpp's dumps and servers, which do not depend on this tree).
   final norm applied as stored. Verified against the checkpoints themselves:
   the GGUF's block norms equal the transformers' `1 + w` element for element
   and its `output_norm` equals the transformers' `norm.weight` (max
-  difference 0.0 in both). The dialect does not read the config's
-  `layer_types` and `layer_rope_theta` (they stay auxiliary): giving the dialect
-  a `layer_type_key` fails the source-table check on the key's alias, so the
-  schedule is the mapping's `sssg`, and `MuseGlimmerHfModelsTest` reads both
-  archived configs and asserts the built schedule against them (39 sliding, 13
-  full, 13 zero thetas, the window and rope dimensions per layer). A Muse variant
-  with another schedule would therefore import with the wrong schedule rather
-  than be refused: **not done** (review S4).
+  difference 0.0 in both). Since slice fill1 (2026-11-12, review S4 closed) the
+  dialect reads the config's `layer_types` as each layer's type (explicit layer
+  rules: `layer_type_key` `layer_types` with the GGUF's sliding/full codes) and
+  holds `layer_rope_theta` to it (0 exactly on the global NoPE layers, the
+  rotary base on the others), so a variant with another schedule imports with
+  its own; an unknown label, lists that contradict each other, or a config
+  stating neither (vLLM's default counts the pattern back from the last layer,
+  not forward from the first) are refused. `MuseGlimmerHfModelsTest` asserts
+  both archived configs' schedules (39 sliding, 13 full, 13 zero thetas, the
+  window and rope dimensions per layer) and each of those cases. Before fill1 the dialect left both lists auxiliary and built the
+  mapping's `sssg` whatever the config said. The NVFP4 and EXL3 artifact IDs
+  this report records predate fill1 and change on re-import (their metadata
+  classification changed); they were not re-imported.
   `Transform::kQuotientRoot` is refused on a keyed rule.
 - *Importer.* A stage's `norm.plus_one` fold covers all of the norm roles that
   could derive it or none (it clears every governing flag at once, and the

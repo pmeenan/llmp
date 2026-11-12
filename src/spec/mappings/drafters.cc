@@ -277,12 +277,21 @@ constexpr std::array kEagle3ExtraAuxiliary = {
     // checkpoint); the top-level ones are read.
     AuxiliaryNamespace{"eagle_config.eagle_aux_hidden_state_layer_ids",
                        "the same tap layers, repeated beside the top-level list"},
-    AuxiliaryNamespace{"eagle_config.norm_before_fc",
-                       "the same flag, repeated beside the top-level key"},
     AuxiliaryNamespace{"eagle_config.next_layer_regular",
                        "training-time layer layout of the one decoder layer; vLLM ignores it"},
     AuxiliaryNamespace{"eagle_config.parallel_draft_heads_num_layers",
                        "parallel-draft head depth; parallel_draft_step 1 is required"},
+};
+
+// `norm_before_fc` says whether fc's input is RMS-normed by
+// `eagle.input_norm.weight`; the stated flag (top-level, else eagle_config's)
+// and eagle_config's repeat must each agree with that weight's presence, so a
+// contradiction is refused rather than settled by which rule comes first.
+constexpr std::array kEagle3Presence{
+    TensorPresenceRequirement{
+        .flag = "norm_before_fc", .tensor = "eagle.input_norm.weight", .exact = true},
+    TensorPresenceRequirement{
+        .flag = "eagle_config.norm_before_fc", .tensor = "eagle.input_norm.weight", .exact = true},
 };
 
 // A null that vLLM reads as absent.
@@ -348,6 +357,7 @@ constexpr Mapping kEagle3Mapping{
     .lists = kEagle3Lists,
     .extended_components = true,
     .null_semantics = kDrafterNulls,
+    .tensor_presence = kEagle3Presence,
 };
 
 // ---------------------------------------------------------------- dflash2
