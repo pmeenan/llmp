@@ -440,8 +440,14 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **F11b** GPTQ `desc_act` and compressed-tensors `actorder=group`
       checkpoints are refused ("g_idx is not static group order",
       `import/readers/safetensors.cc`): support the act-order permutation (every
-      quant). Also unarchived tensors for EXL3 3inst and the GGML types Q5_0,
-      Q8_1, Q8_K, IQ1_S, IQ1_M, TQ1_0, NVFP4, Q2_0.
+      quant). Archived 2026-11-12 for the real-tensor checks: Q5_0
+      (`Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db`), IQ1_S/IQ1_M
+      (`bartowski/Mistral-7B-Instruct-v0.3-GGUF@61fd4167`), TQ1_0
+      (`Mungert/TriLM_1.1B_Unpacked-GGUF@c385941d`; GLM/Scout `UD-TQ1_0` files hold
+      no TQ1_0 tensors), NVFP4 (`FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF@fb9f8b9e`), and Q2_0
+      was already archived (Ternary-Bonsai-27B, 498 type-42 tensors). Still
+      unarchived: EXL3 3inst (candidate `Volko76/Qwen2.5-Coder-0.5B-Instruct-exl3@783e470d`,
+      early EXL3 0.0.1 with no `mcg`/`mul1`), Q8_1 and Q8_K (no checkpoint ships them).
 - [ ] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
       the template interpreter (Muse's `reasoning_strength`;
       docs/client-api-baseline.md); the GGUF-embedded Muse template is canonical
@@ -1472,7 +1478,8 @@ live LLM step graph) and the remaining open M3.5 items close:
       `docs/experiments/m35-c9-*`). Owed: GPTQ decode against its library (the only archived
       GPTQ checkpoint is desc_act, which the importer refuses, as it does the actorder = group
       compressed-tensors one);
-      EXL3 3inst and ggml Q2_0/Q5_0/IQ1_S/IQ1_M/NVFP4/TQ1_0 on real tensors (none archived);
+      EXL3 3inst and ggml Q2_0/Q5_0/IQ1_S/IQ1_M/NVFP4/TQ1_0 on real tensors (the ggml types
+      are archived since 2026-11-12, see F11b; 3inst is not);
       real-weight reference comparisons of the model-step tests (Phi-3.5, Command-R, Bonsai,
       Llama 4, gpt-oss, Nemotron-H, Muse Glimmer) and of Operation1-14, which belong to the
       families' Q-gate slices; an independent reference for the DSpark confidence head and its
