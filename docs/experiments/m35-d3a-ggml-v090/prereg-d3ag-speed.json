@@ -1,0 +1,15 @@
+{
+  "slice": "D3a-g (M3.5), 2026-11-11: recover D3a-f's speed gaps against v0.6.0. Written before any timing run it governs.",
+  "arms": {
+    "old": "e8fd6389 (GGML v0.6.0, D3a-f's old arm, source manifest 4ad1e112...), spark-native llmp-runtime already built in ~/src/llmp-wt/d3af-old on the timing Spark (reused, not rebuilt)",
+    "new": "main 62355238 plus the D3a-g working tree (I16 MultiDot schedules by rows, K and outputs; block32 I16 sites on attention.mqa and attention.qsa), spark-native llmp-runtime built in ~/src/llmp-wt/d3ag on the timing Spark; its tools/source_manifest.py tree digest is printed in the job log and recorded with the result"
+  },
+  "protocol": "tools/speed_gate.py unchanged from main 62355238 (D3a-f's protocol): ABBA blocks from `speed_gate.py plan`, the matched 1% non-inferiority rule (one-sided 97.5% upper bound at most ln(1.01)), each family's own min_blocks/max_blocks and default configuration, one priming run per session, spark-job --gpu, no other host work during timing, no diagnostic switches or runtime environment. Both arms use the same published v1 artifacts (gpt-oss: the F4 store via LLMP_TEST_V1_STORE). A host cools to idle GPU temperature before a gate starts.",
+  "runs": {
+    "deepseek": "old vs new on spark, the full gate: blocks 1-3 (min), then extended block by block to max 6 while the verdict is NOT PASSED; C1/C2/C4.",
+    "gptoss": "old vs new on spark after DeepSeek, the full gate: blocks 1-3, then to max 6 while NOT PASSED; C1/C4.",
+    "qwen38-gguf": "old vs new on spark-b, the full gate: blocks 1-3, then to max 6 while NOT PASSED; C1/C2/C4."
+  },
+  "verdicts": "speed_gate.py verdict as defined: PASS, FAIL or NOT PASSED at max_blocks. A FAIL stops that family's gate; a FAIL or NOT PASSED is reported with its numbers and its traced cause, never re-run to get a different answer. A block whose runs are INVALID is rerun (the tool's own rule). D3a-g's plan item is marked done only on PASS of all three families.",
+  "diagnostics": "Operator sweeps (benchmarks/vecq_bench.cc --i16), plan captures (--debug-plans) and nsys traces are labelled diagnostics and do not change a gate's verdict."
+}

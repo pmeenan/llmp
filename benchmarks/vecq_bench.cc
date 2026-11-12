@@ -25,16 +25,33 @@
 // column count: `sweepswiglu KxN cols upstream_us`, GGML's SwiGLU of two
 // F32 [N, cols] products). --shapes: the sweep's K x N shapes (default
 // 4096x4096,2560x10240); --types: only these GGML type names (default all).
+//
+//   llmp_vecq_bench --i16 1 [--launches N] [--shapes KxN,...] [--cols A-B]
+//
+// --i16: Q8_0 dense products at the given column range (default 1-16), one
+// line each: `i16 KxN cols vecq_default_us vecq_best_us vecq_best_variant
+// upstream_us i16_dot_us i16_prepare_dot_us f32_vector_us`: llmp.vecq's
+// default and fastest schedule (Q8_1 activations), GGML's MMVQ, the
+// explicit block32 signed-16 recipe (kernels/decode/i16_products.h) without
+// and with its activation preparation, and the exact F32 decode vector
+// (rows up to 16 only), then the I16 dot at each schedule; each time the median of five
+// batches (`pRoN=us`: R rows a pass, N outputs a block; `pRk=us`: the packed
+// form for K at most 1,024, R rows a pass). Weights are random, a fresh copy
+// each launch. `mismatches` counts the default and every schedule
+// whose output bytes differ from Dot<1> run one row at a time, on the normal
+// activations and again on ones with planted raw-F32 fallback blocks.
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <print>
 #include <random>
@@ -46,7 +63,10 @@
 #include <utility>
 #include <vector>
 
+#include "format/tensor_format.h"
 #include "ggml.h"
+#include "kernels/decode/i16_products.h"
+#include "kernels/decode/products.h"
 #include "kernels/ggml/vecq.h"
 #include "vecq_upstream.h"
 
@@ -271,6 +291,285 @@ bool Sweep(int launches, std::span<const std::pair<int, int>> shapes, std::strin
   return true;
 }
 
+// Q8_0 dense products: llmp.vecq, GGML's MMVQ, the I16 recipe and the exact
+// F32 vector (see the header comment's --i16).
+bool SweepI16(int launches, std::span<const std::pair<int, int>> shapes, int first_cols,
+              int last_cols, cudaStream_t stream, cudaEvent_t start, cudaEvent_t stop) {
+  namespace d = llmp::kernels::decode;
+  std::mt19937 rng(11);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::uniform_int_distribution<int> byte(0, 255);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  constexpr int kMaxCols = 16;
+  // The median of five timed batches of `launches` launches each.
+  const auto timed = [&](auto&& launch) -> double {
+    if (!launch(0) || !Ok(cudaStreamSynchronize(stream), "warm-up")) return -1.0;
+    std::array<double, 5> batches{};
+    for (double& batch : batches) {
+      if (!Ok(cudaEventRecord(start, stream), "record")) return -1.0;
+      for (int l = 0; l < launches; ++l) (void)launch(l);
+      float ms = 0;
+      if (!Ok(cudaEventRecord(stop, stream), "record") || !Ok(cudaEventSynchronize(stop), "sync") ||
+          !Ok(cudaEventElapsedTime(&ms, start, stop), "elapsed")) {
+        return -1.0;
+      }
+      batch = 1000.0 * ms / launches;
+    }
+    std::ranges::sort(batches);
+    return batches[2];
+  };
+  for (const auto [k, n] : shapes) {
+    if (k % 32 != 0) {
+      std::println(stderr, "--i16: K {} is not whole Q8_0 blocks", k);
+      return false;
+    }
+    const int k_padded = (k + 511) / 512 * 512;
+    const int y_row = k_padded / 32;
+    void* y = nullptr;
+    float* x = nullptr;
+    float* dst = nullptr;
+    void* prepared = nullptr;
+    const std::size_t y_bytes = U(y_row) * U(kQ8Block) * U(kMaxCols);
+    const std::size_t prepared_bytes = U(k / 32) * U(kMaxCols) * sizeof(d::i16::I16Block);
+    if (!Ok(cudaMalloc(&y, y_bytes), "y") ||
+        !Ok(cudaMalloc(reinterpret_cast<void**>(&x), sizeof(float) * U(k) * U(kMaxCols)), "x") ||
+        !Ok(cudaMalloc(reinterpret_cast<void**>(&dst), sizeof(float) * U(n) * U(kMaxCols)),
+            "dst") ||
+        !Ok(cudaMalloc(&prepared, prepared_bytes), "prepared")) {
+      return false;
+    }
+    {
+      std::vector<unsigned char> host(y_bytes);
+      for (std::size_t i = 0; i < host.size(); ++i) {
+        int value = byte(rng) % 16;
+        if (i % kQ8Block < 4) value = i % 2 == 0 ? 0 : 0x20;
+        host[i] = static_cast<unsigned char>(value);
+      }
+      std::vector<float> xs(U(k) * U(kMaxCols));
+      for (float& v : xs) v = normal(rng);
+      if (!Ok(cudaMemcpy(y, host.data(), host.size(), cudaMemcpyHostToDevice), "y") ||
+          !Ok(cudaMemcpy(x, xs.data(), sizeof(float) * xs.size(), cudaMemcpyHostToDevice), "x")) {
+        return false;
+      }
+    }
+    const ggml_type type = GGML_TYPE_Q8_0;
+    const std::int64_t row = RowBytes(type, k);
+    const std::int64_t matrix = row * n;
+    const std::size_t weight_bytes = U(matrix) * U(kDenseCopies);
+    void* w = nullptr;
+    if (!Ok(cudaMalloc(&w, weight_bytes), "weights")) return false;
+    {
+      // Q8_0 blocks with finite, moderate scales (the time does not depend on them).
+      std::vector<unsigned char> host(U(matrix));
+      for (std::size_t b = 0; b + 34 <= host.size(); b += 34) {
+        const std::uint16_t scale =
+            static_cast<std::uint16_t>(0x2000U + (static_cast<unsigned>(byte(rng)) % 0x0800U));
+        host[b] = static_cast<unsigned char>(scale & 255U);
+        host[b + 1] = static_cast<unsigned char>(scale >> 8U);
+        for (std::size_t j = 2; j < 34; ++j) host[b + j] = static_cast<unsigned char>(byte(rng));
+      }
+      for (std::size_t at = 0; at < weight_bytes; at += host.size()) {
+        if (!Ok(cudaMemcpy(static_cast<char*>(w) + at, host.data(), host.size(),
+                           cudaMemcpyHostToDevice),
+                "fill")) {
+          return false;
+        }
+      }
+    }
+    llmp::format::TensorFormat format{};
+    format.encoding = llmp::format::Encoding::kQ8_0;
+    format.layout = llmp::format::Layout::kGgmlBlocks;
+    format.shape = llmp::format::ShapeOf(std::array<std::uint64_t, 2>{U(k), U(n)}).value();
+    std::vector<d::DevicePart> parts(kDenseCopies);
+    for (int c = 0; c < kDenseCopies; ++c) {
+      parts[U(c)] = {.role = llmp::format::PartRole::kData,
+                     .address = static_cast<const char*>(w) + (c * matrix),
+                     .bytes = U(matrix)};
+    }
+    for (int columns = first_cols; columns <= last_cols; ++columns) {
+      const auto describe = [&](int l) {
+        kg::VecQDesc v;
+        v.w = static_cast<const char*>(w) + ((l % kDenseCopies) * matrix);
+        v.y = y;
+        v.dst = dst;
+        v.ncols_x = k;
+        v.nrows = n;
+        v.stride_row = static_cast<int>(row / static_cast<std::int64_t>(ggml_type_size(type)));
+        v.stride_expert = v.stride_row * n;
+        v.y_token = y_row;
+        v.tokens = columns;
+        v.dst_token = n;
+        return v;
+      };
+      const auto product = [&](int l) {
+        return d::Product{
+            .weight = {.format = format, .parts = std::span(parts).subspan(U(l % kDenseCopies), 1)},
+            .first = 0,
+            .outputs = U(n),
+            .x = x,
+            .rows = U(columns),
+            .x_stride = U(k),
+            .y = dst,
+            .y_stride = U(n)};
+      };
+      const double vecq_default =
+          timed([&](int l) { return kg::LaunchVecQ(type, describe(l), -1, stream); });
+      double vecq_best = -1.0;
+      int best_variant = -1;
+      for (int variant = 0; variant < 16; ++variant) {
+        const double t =
+            timed([&](int l) { return kg::LaunchVecQ(type, describe(l), variant, stream); });
+        if (t > 0 && (vecq_best < 0 || t < vecq_best)) {
+          vecq_best = t;
+          best_variant = variant;
+        }
+      }
+      const double upstream = timed([&](int l) {
+        return llmp::benchmarks::vecq::UpstreamMmvq(
+            type, static_cast<const char*>(w) + ((l % kDenseCopies) * matrix), y, dst, k, n,
+            columns, stream);
+      });
+      const auto bytes = d::i16::WorkspaceBytes(product(0));
+      if (!bytes || *bytes > prepared_bytes) {
+        std::println(stderr, "i16 workspace: {}", bytes ? "too large" : bytes.error());
+        return false;
+      }
+      if (const auto p = d::i16::RunPrepare({.x = x, .k = U(k), .rows = U(columns), .stride = U(k)},
+                                            prepared, *bytes, stream);
+          !p || !Ok(cudaStreamSynchronize(stream), "prepare")) {
+        std::println(stderr, "i16 prepare: {}", p ? "" : p.error());
+        return false;
+      }
+      const double i16_dot = timed([&](int l) {
+        const auto s = d::i16::RunPrepared(product(l), prepared, *bytes, stream);
+        if (!s) std::println(stderr, "i16 dot: {}", s.error());
+        return s.has_value();
+      });
+      const double i16_full = timed([&](int l) {
+        const auto s = d::i16::Run(product(l), prepared, *bytes, stream);
+        if (!s) std::println(stderr, "i16: {}", s.error());
+        return s.has_value();
+      });
+      const double vector =
+          timed([&](int l) { return d::RunVector(product(l), stream).has_value(); });
+      // One schedule's output bytes (cleared first, so an unwritten output never matches).
+      const auto result = [&](d::i16::Schedule schedule) {
+        std::vector<float> host(U(n) * U(columns));
+        if (!Ok(cudaMemsetAsync(dst, 0xff, sizeof(float) * host.size(), stream), "clear") ||
+            !d::i16::RunPrepared(product(0), prepared, *bytes, stream, schedule) ||
+            !Ok(cudaMemcpyAsync(host.data(), dst, sizeof(float) * host.size(),
+                                cudaMemcpyDeviceToHost, stream),
+                "result") ||
+            !Ok(cudaStreamSynchronize(stream), "result")) {
+          host.clear();
+        }
+        return host;
+      };
+      // Dot<1>, one row at a time: the arithmetic every schedule must equal bit for bit.
+      const auto dot1 = [&]() {
+        std::vector<float> host(U(n) * U(columns));
+        if (!Ok(cudaMemsetAsync(dst, 0xff, sizeof(float) * host.size(), stream), "clear")) {
+          host.clear();
+          return host;
+        }
+        for (int r = 0; r < columns; ++r) {
+          auto one = product(0);
+          one.x = x + (U(r) * U(k));
+          one.rows = 1;
+          one.y = dst + (U(r) * U(n));
+          const auto* payload =
+              static_cast<const char*>(prepared) + (U(r) * U(k / 32) * sizeof(d::i16::I16Block));
+          if (!d::i16::RunPrepared(one, payload, U(k / 32) * sizeof(d::i16::I16Block), stream,
+                                   {1, 1, false})) {
+            host.clear();
+            return host;
+          }
+        }
+        if (!Ok(cudaMemcpyAsync(host.data(), dst, sizeof(float) * host.size(),
+                                cudaMemcpyDeviceToHost, stream),
+                "dot1") ||
+            !Ok(cudaStreamSynchronize(stream), "dot1")) {
+          host.clear();
+        }
+        return host;
+      };
+      std::vector<d::i16::Schedule> schedules;
+      for (const unsigned pass : {1U, 2U, 4U, 8U, 16U}) {
+        if (pass > 1 && pass / 2 >= static_cast<unsigned>(columns)) continue;
+        for (const unsigned outs : {1U, 2U, 4U}) {
+          if (outs == 4 && pass == 16) continue;
+          schedules.push_back({pass, outs, false});
+        }
+        if (k <= 1024 && pass <= 4) schedules.push_back({pass, 0, true});
+      }
+      const auto name = [](d::i16::Schedule s) {
+        return s.packed ? std::format("p{}k", s.rows_per_pass)
+                        : std::format("p{}o{}", s.rows_per_pass, s.outputs_per_block);
+      };
+      // Bits: the default and every schedule against Dot<1>, on the normal
+      // activations and on ones with planted raw-F32 fallback blocks.
+      int mismatches = 0;
+      std::string mismatched;
+      std::vector<float> original(U(k) * U(columns));
+      if (!Ok(cudaMemcpy(original.data(), x, sizeof(float) * original.size(),
+                         cudaMemcpyDeviceToHost),
+              "x"))
+        return false;
+      for (const bool planted : {false, true}) {
+        if (planted) {
+          std::vector<float> xs = original;
+          for (int r = 0; r < columns; ++r)
+            for (int b = r % 3; b < k / 32; b += 5)
+              xs[(U(r) * U(k)) + (U(b) * 32U) + U((b + r) % 32)] = b % 2 ? 1.0e30f : 1.0e-31f;
+          for (int r = 0; r < columns; ++r)
+            for (int b = (r + 1) % 7; b < k / 32; b += 7)
+              for (int j = 0; j < 32; ++j) xs[(U(r) * U(k)) + (U(b) * 32U) + U(j)] *= 1.0e-30f;
+          if (!Ok(cudaMemcpy(x, xs.data(), sizeof(float) * xs.size(), cudaMemcpyHostToDevice),
+                  "x") ||
+              !d::i16::RunPrepare({.x = x, .k = U(k), .rows = U(columns), .stride = U(k)}, prepared,
+                                  *bytes, stream)) {
+            return false;
+          }
+        }
+        const std::vector<float> reference = dot1();
+        const auto compare = [&](d::i16::Schedule s) {
+          if (const auto r = result(s);
+              reference.empty() || r.empty() ||
+              std::memcmp(r.data(), reference.data(), sizeof(float) * r.size()) != 0) {
+            ++mismatches;
+            mismatched += std::format(" {}{}", planted ? "planted:" : "", name(s));
+          }
+        };
+        compare({});
+        for (const auto s : schedules) compare(s);
+      }
+      // Restore the normal activations and their payload for the timings.
+      if (!Ok(cudaMemcpy(x, original.data(), sizeof(float) * original.size(),
+                         cudaMemcpyHostToDevice),
+              "x") ||
+          !d::i16::RunPrepare({.x = x, .k = U(k), .rows = U(columns), .stride = U(k)}, prepared,
+                              *bytes, stream)) {
+        return false;
+      }
+      std::string per_block;
+      for (const auto s : schedules) {
+        const double t = timed([&](int l) {
+          return d::i16::RunPrepared(product(l), prepared, *bytes, stream, s).has_value();
+        });
+        per_block += std::format(" {}={:.2f}", name(s), t);
+      }
+      if (!mismatched.empty()) per_block += " mismatched:" + mismatched;
+      std::println("i16 {}x{} {} {:.2f} {:.2f} {} {:.2f} {:.2f} {:.2f} {:.2f}{} mismatches={}", k,
+                   n, columns, vecq_default, vecq_best, best_variant, upstream, i16_dot, i16_full,
+                   vector, per_block, mismatches);
+    }
+    cudaFree(w);
+    cudaFree(y);
+    cudaFree(x);
+    cudaFree(dst);
+    cudaFree(prepared);
+  }
+  return true;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -280,6 +579,9 @@ int main(int argc, char** argv) {
   std::string only;
   int spin = 0;
   bool sweep = false;
+  bool i16 = false;
+  int first_cols = 1;
+  int last_cols = 16;
   std::vector<std::pair<int, int>> shapes = {{4096, 4096}, {2560, 10240}};
   std::string types;
   const std::span args(argv, static_cast<std::size_t>(argc));
@@ -298,6 +600,17 @@ int main(int argc, char** argv) {
       std::from_chars(v.data(), v.data() + v.size(), spin);
     } else if (a == "--sweep") {
       sweep = v != "0";
+    } else if (a == "--i16") {
+      i16 = v != "0";
+    } else if (a == "--cols") {
+      const auto dash = v.find('-');
+      std::from_chars(v.data(), v.data() + v.size(), first_cols);
+      last_cols = first_cols;
+      if (dash != std::string_view::npos) {
+        std::from_chars(v.data() + dash + 1, v.data() + v.size(), last_cols);
+      }
+      first_cols = std::clamp(first_cols, 1, 16);
+      last_cols = std::clamp(last_cols, first_cols, 16);
     } else if (a == "--types") {
       types = v;
     } else if (a == "--shapes") {
@@ -419,6 +732,9 @@ int main(int argc, char** argv) {
   cudaEvent_t stop = nullptr;
   if (!Ok(cudaEventCreate(&start), "event") || !Ok(cudaEventCreate(&stop), "event")) {
     return 1;
+  }
+  if (i16) {
+    return SweepI16(launches, shapes, first_cols, last_cols, stream, start, stop) ? 0 : 1;
   }
   if (sweep) {
     return Sweep(launches, shapes, types, stream, start, stop) ? 0 : 1;

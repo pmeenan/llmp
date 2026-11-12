@@ -1,0 +1,26 @@
+{
+ "slice": "D3a-g (M3.5), round 2, 2026-11-11",
+ "label": "diagnostic, not a gate: it does not change d3ag2-deepseek-speed.json's FAIL (prereg-d3ag2-speed.json, 'diagnostics')",
+ "host": "spark (GB10), spark-job --gpu, a 300 s idle step first; old/new builds of the same trees as the gate (spark's copies, manifests 4ad1e112... and 9130f1a6...)",
+ "raw": "outside Git; deleted at slice cleanup",
+ "jobs": {"pair1 (new first)": "d3ag3-dsdiag", "pair2 (old first)": "d3ag3-dsdiag2"},
+ "method": "one whole gate run per arm under nsys (--trace=cuda --cuda-graph-trace=node); steps split at 250 us GPU idle gaps and matched by kernel count (C2 two-row decode: 3288 old / 3372 new launches; C4: 4928 / 5012); the C2/C4 cells run no drafts (one token a step in both arms)",
+ "C2_steps": {
+  "gpu_span_ms": {"pair1": {"old": 57.377, "new": 57.730, "delta_pct": 0.61}, "pair2": {"old": 57.143, "new": 57.776, "delta_pct": 1.11}},
+  "start_to_start_period_ms": {"pair1": {"old": 60.517, "new": 60.292}, "pair2": {"old": 59.930, "new": 60.670}},
+  "product_kernels_ms": {"pair1": {"old": 48.089, "new": 49.031}, "pair2": {"old": 48.117, "new": 49.110}},
+  "pair2_breakdown_ms_per_step": {
+   "routed experts VecQKernel (grids 1024x12, 2048x12; same code in both arms)": {"old": 18.478, "new": 18.735},
+   "I16 Prepare (new only)": 0.220,
+   "exact-F32 VectorKernel (one 512-output product a step and three small ones, new only)": 0.322,
+   "I16 MultiDot against the same products on VecQKernel (grids 32768, 4096, 8192 and the small ones)": "about +0.15 net",
+   "VecQKernel 1024x8 -> GGML MulMatVecQRowsKernel": {"old": 7.569, "new": 7.637},
+   "quantize_q8_1, rms_norm, k_bin_bcast, get_rows": "about -0.3"
+  }
+ },
+ "C4_steps": {
+  "gpu_span_ms": {"pair1": {"old": 77.385, "new": 75.489}, "pair2": {"old": 75.359, "new": 75.582}},
+  "start_to_start_period_ms": {"pair1": {"old": 82.191, "new": 78.645}, "pair2": {"old": 78.985, "new": 78.832}}
+ },
+ "reading": "the traced C2 cost is about +1 ms a two-row step in the products: the I16 preparations, one product still on the exact-F32 vector kernel, a small I16 MultiDot excess at two rows, and +0.26 ms in the routed-expert kernel whose code is the same (content: the arms' replies differ); about 0.3 ms comes back elsewhere. Under nsys the C4 steps show no loss in either order, so the gate's C4 +0.91% is not localized by these traces."
+}

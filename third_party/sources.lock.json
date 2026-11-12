@@ -202,9 +202,13 @@
         {
           "path": "patches/ggml/0018-llmp-fattn-dense-kv-rows.patch",
           "sha256": "013535028fbcdcf4a9e190325d6f630c17163c49b9245576bb5394a378c0ff39"
+        },
+        {
+          "path": "patches/ggml/0019-llmp-ldmatrix-x4-index.patch",
+          "sha256": "7ffb5dd19a6de58fbfb5eab50bf9ea13069915ed43d26c8b93be8bfc39808c7f"
         }
       ],
-      "tree_sha256": "6841aebb5a0e95bd48d5e4489b1c6af60d95812382f5fe8ed24c2d97449d348c",
+      "tree_sha256": "a93df0c43a84ab2c4a8b749ed4233c5e5e6e4de97531e126ef1655f0d2b521a8",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

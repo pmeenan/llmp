@@ -1,0 +1,218 @@
+{
+ "slice": "D3a-g (M3.5), round 2, 2026-11-11: the faster bit-identical I16 dot",
+ "prereg": "prereg-d3ag2-speed.json",
+ "prereg_sha256": "7e1f18a4a9054e487f2a3a7abab4679e2d0607cf9e231690084d1c9942e26655",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job, a 300 s idle step before each",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "qwen38-gguf",
+ "host": "spark-b",
+ "jobs": [
+  "d3ag2-qg-01",
+  "d3ag2-qg-02",
+  "d3ag2-qg-03",
+  "d3ag3-qg-04",
+  "d3ag3-qg-05",
+  "d3ag3-qg-06"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "~/src/llmp-wt/d3ag-old on the timing host, rebuilt from a detached worktree of e8fd6389"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "9130f1a615226884174f46c643f0958cae3193cae5e0c4f5432ab72615803399",
+   "note": "the D3a-g round-2 working tree as timed, printed by every gate job (it also held a scratch HANDBACK.md; after timing only docs, these records and that file changed, no src/, tests/, tools/ or third_party/ file)"
+  }
+ },
+ "verdict": {
+  "qwen38-gguf": {
+   "verdict": "NOT PASSED",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.033330888049664546,
+     "sd": 0.00552870229245948,
+     "half_width": 0.005802961059866555,
+     "upper": -0.02752792698979799,
+     "lower": -0.039133849109531105,
+     "verdict": "PASS",
+     "old_mean": 33.574225103428184,
+     "new_mean": 34.71255298524372,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 6,
+     "mean": 0.0012542501004902797,
+     "sd": 0.006900720891001294,
+     "half_width": 0.007243040499775948,
+     "upper": 0.008497290600266228,
+     "lower": -0.005988790399285669,
+     "verdict": "PASS",
+     "old_mean": 6.366528916667448,
+     "new_mean": 6.374615666669949,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.011506744308429727,
+     "sd": 0.006326407673969002,
+     "half_width": 0.006640237697543221,
+     "upper": -0.004866506610886506,
+     "lower": -0.01814698200597295,
+     "verdict": "PASS",
+     "old_mean": 12.60932220373068,
+     "new_mean": 12.755429509987657,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.018488026236792892,
+     "sd": 0.01122013010194754,
+     "half_width": 0.011776719856491591,
+     "upper": -0.006711306380301301,
+     "lower": -0.030264746093284483,
+     "verdict": "PASS",
+     "old_mean": 51.94427872255114,
+     "new_mean": 52.91367513091939,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.prefill_s": {
+     "blocks": 6,
+     "mean": -0.007001839429774413,
+     "sd": 0.005603517398037997,
+     "half_width": 0.005881487470115496,
+     "upper": -0.001120351959658917,
+     "lower": -0.01288332689988991,
+     "verdict": "PASS",
+     "old_mean": 12.252427361163427,
+     "new_mean": 12.167048059258377,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.010006198553071437,
+     "sd": 0.006310023846652667,
+     "half_width": 0.0066230411282763345,
+     "upper": -0.0033831574247951022,
+     "lower": -0.01662923968134777,
+     "verdict": "PASS",
+     "old_mean": 14.949796252892204,
+     "new_mean": 15.100245777002575,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.0023722239663147584,
+     "sd": 0.01253967881528347,
+     "half_width": 0.013161726571454174,
+     "upper": 0.010789502605139415,
+     "lower": -0.015533950537768933,
+     "verdict": "NOT PASSED",
+     "old_mean": 75.93437613980443,
+     "new_mean": 76.1159018214343,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 6,
+     "mean": -0.0012867460098257943,
+     "sd": 0.005137457992194729,
+     "half_width": 0.005392308556036203,
+     "upper": 0.004105562546210409,
+     "lower": -0.006679054565861998,
+     "verdict": "PASS",
+     "old_mean": 23.474448204836033,
+     "new_mean": 23.444383547165973,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.001450460223600629,
+     "sd": 0.005885542398856259,
+     "half_width": 0.006177502703181911,
+     "upper": 0.004727042479581282,
+     "lower": -0.00762796292678254,
+     "verdict": "PASS",
+     "old_mean": 16.974377023118056,
+     "new_mean": 16.999093365339785,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 6,
+     "mean": 0.022885958353678387,
+     "sd": 0.03450081501502043,
+     "half_width": 0.03621227468494411,
+     "upper": 0.059098233038622494,
+     "lower": -0.013326316331265724,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.19843928019206,
+     "new_mean": 114.22132523854573,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "7ca34d90cd5d52e7b19dafaaaec7ea2271c2cf2544c725dbaaf1b9f458c39f1e"
+    ],
+    "new": [
+     "5f2885fdbee94b925dbd210b0cbadd7747d6052710e62740018ea4bc6829eec4"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "Blocks 1-3, then block by block to max 6 while NOT PASSED (prereg); ends NOT PASSED at C4 decode only (mean -0.24%, upper 1.08%)"
+}

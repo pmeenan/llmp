@@ -178,6 +178,14 @@ D3a-f's matched gates on main against v0.6.0 (2026-11-11) do not all pass:
 gpt-oss C4 decode +3.95% (FAIL), DeepSeek V4 +1.6–3.9% on all nine metrics
 (FAIL), Qwen3.8 GGUF C4 decode +0.72% (NOT PASSED); causes and the owner's
 pending decision are in the [record](experiments/m35-d3a-ggml-v090/README.md#d3a-f-review-follow-up-2026-11-11).
+After D3a-g's second round (a faster I16 dot with the same bits, 2026-11-11), Gemma26
+and Gemma31 pass their full gates again (decode 0.9–1.9% faster than v0.6.0); gpt-oss
+C4 decode is +3.02% (FAIL; the loss is in the MoE expert kernel and depends on the
+reply content) and the Qwen3.8 GGUF C4 decode −0.24% with an upper bound of 1.08% (NOT
+PASSED) ([round 2](experiments/m35-d3a-ggml-v090/README.md#d3a-g-round-2-a-faster-bit-identical-i16-dot-2026-11-11)).
+DeepSeek V4 on the landed tree, without the withdrawn I16 attention sites, FAILs decode
+at C1/C2/C4 (+3.13/+1.68/+4.05%; C4 prefill passes)
+([landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
 Earlier screens, reference re-anchoring and rejected variants remain in the
 linked experiment record. Model-quality and performance results below keep
 their historical source/image identities and do not automatically qualify a
@@ -761,6 +769,13 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
     an accepted re-registration). The scored passage improves (2.7937 →
     2.7894 nats). Prefill is 2.0–2.5% slower than with TF32 (follow-up G5)
     ([G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
+  - D3a-g's I16 extension to its Q8_0 attention products was withdrawn before
+    landing (evidence not role-scoped; FixedPrompt moved from 1.499 to 1.9947
+    of 2.0); they still run the exact-F32 vector kernel, its pins are main's
+    and FixedPrompt is 1.499. Against v0.6.0 C4 prefill passes (the D512
+    fix; C1/C2 prefill +0.2%, open at the gate's stop) but decode is
+    1.7–3.1% slower at C1/C2 and 4.1% at C4; re-proposing I16 here is D3a-h
+    ([D3a-g landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
   - Paged, swapped and restored, bit-identical to the unswapped run, with
     decode graphs replayed across swaps
     ([swap](experiments/fast-swap/swap.md), [graphs](experiments/fast-swap/graphs.md)).

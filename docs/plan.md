@@ -231,13 +231,43 @@ D1, D2 and T9 landed; details in the audit above):
       FAILs all nine metrics (+1.6–3.9%: Q8_0 verify-row products outside the I16
       grant on slower fallbacks, and the D512 sparse-KV flash attention +22% a prefill
       chunk), the Qwen3.8 GGUF is NOT PASSED at C4 decode (+0.72%). History consensus
-      is a gain (Llama 3.2 1B C1 decode −2.08%). The gaps are fixed, not accepted:
-      **D3a-g** below.
+      is a gain (Llama 3.2 1B C1 decode −2.08%). The gaps are worked in **D3a-g**
+      below; after its second round gpt-oss and DeepSeek still FAIL and the Qwen3.8
+      GGUF is NOT PASSED, so this item stays open with D3a-g.
 - [ ] **D3a-g** (2026-11-11): recover the D3a-f gaps against v0.6.0 by the matched
-      1% gate: the Q8_0 output projection's multi-row I16 dot on gpt-oss (K 4096,
-      N 2880), DeepSeek V4's Q8_0 verify-row products that fall outside the I16 grant,
-      the sparse D512 flash-attention path's KV-row specialization, and the Qwen3.8
-      GGUF C4 decode. Any new I16 grant carries its own quality evidence.
+      1% gate ([record](experiments/m35-d3a-ggml-v090/README.md#d3a-g-recovering-the-d3a-f-gaps-2026-11-11)).
+      Lands: the D512 sparse attention spills back at v0.6.0's (safe-divisor guard,
+      GGML patch 0019); round 2's I16 dot with `Dot<1>`'s bits (loads issued before
+      products, `PackedDot` for K ≤ 1,024, a measured schedule table); the Gemma26/31
+      full gates pass, main's frozen pins pass unchanged, targeted and touched model
+      tests and the PDL audit pass. The I16 extension to `attention.mqa`/`attention.qsa`
+      was withdrawn (evidence not role-scoped, no qsa comparison, FixedPrompt 1.499 →
+      1.9947 of 2.0; moved to D3a-h)
+      ([landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
+      Open: DeepSeek V4 FAIL on the landed tree at three blocks, decode C1/C2/C4
+      +3.13/+1.68/+4.05% (its Q8_0 attention products on the exact-F32 vector kernel;
+      C4 prefill PASS, C1/C2 prefill and all wall cells open at the stop) — D3a-h;
+      gpt-oss C4 decode FAIL (+3.02% [+2.49, +3.54], round 2): the new products are
+      0.3 ms a C4 step faster than v0.6.0's, the loss is +1.17 ms in the identical-code
+      MoE expert kernel, which depends on content (the arms' greedy replies, so their
+      experts, differ; a copy-instruction workload makes the new arm 1.0% faster at C4;
+      no forced-token timing yet); Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%,
+      upper 1.08%, block SD 1.25%, round 2). Next: the owner's call on gpt-oss's
+      content-dependent C4 loss (or a forced-token gate, which needs a teacher-forcing
+      request field in both arms), and D3a-h for DeepSeek.
+- [ ] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the
+      attention roles D3a-g withdrew. First a schema change: evidence records gain a
+      component/role scope (`src/runtime/numerical_evidence.cc` and admission in
+      `src/runtime/component_admission.cc`), so a semantic's evidence cannot transfer
+      to a component or role it does not list; the existing I16 reports are scoped to
+      the roles they name. Then re-propose `product.block32_i16` for `attention.mqa`
+      (DeepSeek V4 and DSpark, including DSpark's `fc` and `attn_kv`, which still run
+      the exact-F32 vector kernel) and `attention.qsa` (Qwen3.8 Q8_0), each with a
+      decode-path quality measure against an independent truth (teacher-forced decode
+      NLL, or decode-row logits against llama.cpp or an exact FP32 forward), not only
+      the prefill-scored passage. Done when those grants are attributed to their own
+      registered evidence and pass, and DeepSeek's C2/C4 decode gap against v0.6.0 is
+      re-measured by the matched gate.
 - [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
       removes nullable-KV-row compiler stack cost while retaining synchronization.
       Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus

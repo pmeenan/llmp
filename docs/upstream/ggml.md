@@ -1497,3 +1497,38 @@ integrated shared/model gates remain pending.
   are in the [evidence](../experiments/m35-d3a-ggml-v090/attention-noindex-results.json);
   the [protocol](../experiments/m35-d3a-ggml-v090/prereg-attention-noindex.json)
   was recorded before its measurements.
+
+## The 16-row ldmatrix remainder and a guarded division spill the D512 kernels
+
+- **Where:** v0.9.0 `ggml/src/ggml-cuda/mma.cuh` `load_ldmatrix_swizzled`
+  gained 8-row tiles and, with them, a remainder on the column index
+  (`((threadIdx.x / t.I) * (t.J / 2)) % t.J`); for 16-row tiles it is a
+  no-op on a warp's lanes. Separately, llmpalooza's empty-row guard in the
+  MMA combine (patch 0007 and the F16-query copy
+  `src/kernels/ggml/fattn_mma_q16.cuh`) divides under a condition
+  (`sum > 0 ? x / sum : 0`).
+- **Measured on GB10 (ptxas, sm_121a):** the D512 eight-query, head-group-8
+  sparse kernel of the F16-query copy, which DeepSeek V4's prefill runs, spills
+  194/148 bytes (stores/loads) at v0.6.0 and 1,152/1,212 at v0.9.0; the
+  guard alone accounts for about half, the remainder for the rest, and
+  together they restore exactly v0.6.0's 96-byte stack and 194/148 bytes. In
+  D3a-f's matched traces the kernel took 8.24 ms a launch at v0.6.0 and
+  10.41 ms at v0.9.0 (+26%), with the same 255 registers, grid and shared
+  memory ([D3a-g](../experiments/m35-d3a-ggml-v090/README.md#d3a-g-recovering-the-d3a-f-gaps-2026-11-11),
+  [spill record](../experiments/m35-d3a-ggml-v090/d3ag-fa-d512-spills.json)).
+  With the fix DeepSeek V4's prefill passes the matched gate against v0.6.0 in
+  both D3a-g rounds (round 2: C1/C2/C4 prefill −0.28/−0.37/−0.32%,
+  [record](../experiments/m35-d3a-ggml-v090/d3ag2-deepseek-speed.json)); on the
+  landed tree, whose decode FAIL stopped the gate at three blocks, C4 prefill
+  passes (−0.08%) and C1/C2 prefill (+0.24/+0.23%) were still open
+  ([record](../experiments/m35-d3a-ggml-v090/d3ag-landed-deepseek-speed.json)).
+- **Llmpalooza's handling:**
+  [patch 0019](../../third_party/patches/ggml/0019-llmp-ldmatrix-x4-index.patch)
+  keeps the v0.6.0 index for 16-row tiles (8-row tiles keep upstream's
+  remainder), and the F16-query copy divides by a safe sum
+  (`sum > 0 ? sum : 1`) and then selects zero for an empty row: the same
+  quotient bits for every non-empty row. Upstream's combine barrier
+  (1bb2b9fcb) and `KV_rows` parameter stay; neither changes the spills.
+- **Upstream:** the index change is a candidate fix (no behaviour change,
+  fewer instructions for 16-row tiles); not yet submitted (upstream policy
+  needs human-authored PR text).

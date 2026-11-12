@@ -1,0 +1,22 @@
+From: llmpalooza contributors
+Subject: [PATCH] cuda: keep the x4 ldmatrix index without the x2 remainder
+
+v0.9.0 generalized load_ldmatrix_swizzled to 8-row tiles with a remainder
+on the column index. For 16-row tiles the remainder is a no-op on a warp's
+lanes, but it adds work to register-bound kernels: with it, the D512 sparse
+flash-attention kernels spill more. Keep the v0.6.0 index for 16-row tiles.
+
+--- a/ggml/src/ggml-cuda/mma.cuh
++++ b/ggml/src/ggml-cuda/mma.cuh
+@@ -952,7 +952,10 @@
+         static_assert(I == 8 || I == 16, "bad tile width");
+         static_assert(J ==  8, "bad tile height");
+         const int i = threadIdx.x % t.I;
+-        const int j = ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
++        // llmpalooza: the x4 (I == 16) load keeps v0.6.0's index (lanes 0-31
++        // give the same j). The remainder the x2 (I == 8) load needs costs the
++        // register-bound D512 MMA kernels spills (D3a-g).
++        const int j = I == 16 ? (threadIdx.x / t.I) * (t.J / 2) : ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
+         int offset_ij = offset + i * stride + j;
+         offset_ij = swizzle<stride, T>(offset_ij, i);
+         int * xi = (int *) t.x;

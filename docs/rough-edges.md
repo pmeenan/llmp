@@ -83,6 +83,14 @@ which outlasted the producer in a first version, so its two-row cases passed unp
 Look here first whenever rows of one launch disagree by parity, or results change from run to
 run with nothing else changing.
 [Upstream note](upstream/ggml.md#vector-flash-attention-loads-queries-before-its-pdl-wait).
+*It recurs in llmpalooza's own kernels (D3a-g, 2026-11-11):* the I16 `PackedDot`, straight-line
+code that reads its one weight block once, had its `__ldg` weight loads (`LDG.E.*.CONSTANT`)
+scheduled above `cudaGridDependencySynchronize()`, even with an `asm volatile` memory clobber
+and the address passed through an empty `asm`; `pdl_audit.py` listed them and
+`GgmlPdlOrderTest.I16EarlyPrepareWaitsForProducedInputsAndWeights` (weights produced by a slow
+PDL copy) read zeros. Coherent loads (no `__ldg`) after the wait fixed both. Kernels whose
+`__ldg` loads sit in a loop after the wait (`Dot<1>`, `MultiDot`) were not moved. `MultiDot` still uses `__ldg` in a loop that runs at most once for K ≤ 1,024, the case
+that broke `PackedDot`, and only `tools/pdl_audit.py` in `check:spark` guards it.
 
 ## RE-068: GGML's tensor-core flash attention accumulates P·V in F16  (2026-11-06, status: open, owner slice G4)
 Environment: `spark`, GB10, the pinned GGML's `ggml.flash_attn_ext.mma_common`

@@ -308,16 +308,21 @@ std::string TemplateText(Template t, std::string_view mma) {
              "align8; block {float d,uint32 padding0,int32 hi[8],lo[8]}, negative d raw-F32 "
              "fallback; no arithmetic authority";
     case Template::kPreparedI16Product:
-      return "I16 Dot<1> or PairDot<cols2|4|8|16> only; immutable explicit block72 payload plus live raw-X "
-             "fallback dependency; "
-             "same dual-DP4A/fixed four-warp F32 reduction as vector_i16, zero private workspace";
+      return "I16 Dot<1>, MultiDot<rows a pass 1|2|4|8|16, outputs a block 1|2|4> or, for K "
+             "<= 1024, PackedDot<rows a pass 1|2|4> only (scheduled by rows, K and outputs; every "
+             "schedule Dot<1>'s sums bit for bit); immutable explicit block72 payload plus live "
+             "raw-X fallback dependency; same dual-DP4A/fixed four-warp F32 reduction as "
+             "vector_i16, zero private workspace";
     case Template::kVectorI16:
-      return "Prepare/ Dot<1> or PairDot<cols 2|4|8|16>: block32 FP32 maxabs/32512 scale; signed16 "
-             "activation codes split into signed int8 high/low planes; nonfinite/out-of-range "
-             "blocks use original F32; Q8 weights decoded on chip, dual DP4A with fixed "
-             "four-warp shared/warp reduction and F32 accumulation; PairDot reuses activation loads across two outputs without changing arithmetic; 72 bytes/block/row "
-             "caller-owned workspace aligned 8, two PDL launches: "
-             "llmp::kernels::decode::i16::(anonymous namespace)::Prepare and Dot<1>/PairDot<Cols>";
+      return "Prepare/ Dot<1>, MultiDot<rows a pass, outputs a block> or PackedDot<rows a pass>: "
+             "block32 FP32 maxabs/32512 scale; signed16 activation codes split into signed int8 "
+             "high/low planes; nonfinite/out-of-range blocks use original F32; Q8 weights decoded "
+             "on chip, dual DP4A with fixed four-warp shared/warp reduction and F32 "
+             "accumulation; MultiDot reuses activation loads across outputs and passes over rows, "
+             "PackedDot packs short rows' outputs into one block, neither changing arithmetic; "
+             "72 bytes/block/row caller-owned workspace aligned 8, two PDL launches: "
+             "llmp::kernels::decode::i16::(anonymous namespace)::Prepare and "
+             "Dot<1>/MultiDot<P, Outs>/PackedDot<P>";
     case Template::kVectorGlu:
       return "VectorGluKernel<gate, up, cols 1|2|4|8|16>: VectorKernel's sums of the gate's and "
              "the up's rows, each times its tensor scale, then ir::GluKind's GLU in F32";

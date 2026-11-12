@@ -1,0 +1,60 @@
+{
+  "format": "llmp-component-numerical-quality-evidence-v1",
+  "status": "WITHDRAWN CANDIDATE: not registered with admission and grants nothing. The D3a-g extension of product.block32_i16 to attention.mqa and attention.qsa did not land (review, 2026-11-11); kept only as the record of what was tried.",
+  "withdrawn_because": [
+    "Evidence records are not role-scoped: admission keys only on change, semantic, device and encoding (src/runtime/component_admission.cc), so declaring the site on mqa/qsa silently borrowed the three existing I16 reports, whose named roles exclude these components; this file was never registered.",
+    "attention.qsa (Qwen3.8) had no executed comparison at all.",
+    "The only decode-path quality check, Dsv4EngineTarget.FixedPrompt against llama.cpp, moved from 1.499 on main (final-truth-state-controls.json, job 820) to 1.9947 against its 2.0 bound; this record first compared it with an older 1.946 instead, which understated the change."
+  ],
+  "follow_up": "docs/plan.md D3a-h: role-scoped numerical evidence, then a re-proposal with a decode-path quality measure against an independent truth.",
+  "semantic": "product.block32_i16",
+  "change": "block32_i16_product_input",
+  "device": {
+    "device_class": "sm_121",
+    "device_model": "NVIDIA GB10",
+    "arch": 121,
+    "multiprocessors": 48
+  },
+  "encoding": "q8_0",
+  "anchor": "matmul",
+  "roles": {
+    "attention.mqa": [
+      "q_a",
+      "q_b",
+      "kv",
+      "out_a",
+      "out_b",
+      "comp_kv",
+      "comp_gate",
+      "idx_q",
+      "idx_proj",
+      "idx_kv",
+      "idx_gate"
+    ],
+    "attention.qsa": [
+      "q",
+      "k",
+      "v",
+      "output",
+      "indexer_qk",
+      "indexer_q",
+      "indexer_k"
+    ]
+  },
+  "rows": "the existing GB10 I16 row records (1-15); D3a-g adds component roles, not rows or devices",
+  "scope": "D3a-g: the unchanged per-row block32 signed-16 product on the Q8_0 product roles of attention.mqa (DeepSeek V4 and its DSpark drafter) and attention.qsa. Before D3a-g these products ran the exact-F32 vector kernel (D3a removed Q8_0 from the dense Q8_1 grant); at v0.6.0 they ran llmp.vecq over Q8_1 activations. No new device, encoding or row record; no speed claim.",
+  "actual_plans": "A --debug-plans capture of the new runtime (job d3ag-plans-ds2, spark) shows DeepSeek's decode/verify plans (rows 1-5 and 7) taking llmp.decode.vector_i16 / prepared_i16_product for q_b (1024x32768), the indexer q_b (1024x8192) and out_b (8192x4096), with one shared preparation for the two q_b products; attn_kv/compressor 4096x512 at some rows and DSpark's fc (drafter, not attention) keep the exact-F32 vector kernel.",
+  "independent_quality": {
+    "host": "spark-b, spark-native d3ag build (tree manifest 53b87c4f...), job d3ag-dsv4-models1",
+    "Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences": "PASS against llama.cpp's Q8_1-activation reference rows with the unchanged bounds (2.0 at each watched logit; argmax changes only to the reference's runner-up within its 1.93 fused/unfused spread): worst watched |d| 1.9947 (row 1, token 62684). The test's documented worst before D3a-g was 1.946 (G6a, row 7 token 563): the margin is narrow, as the test comment warns for any reduction-order change.",
+    "Dsv4EngineDspark/Target joined and restart controls": "PASS (14 of 14 non-pin tests: rows/tokens agreement, joined draft-verify waves, kept-conversation restarts, prefill lookahead, the confidence head, startup allowance)",
+    "scored passage (speed_gate.py quality, 966 targets)": "new 2.788672 nats, main 2.788672 (identical score digest e18e28d4...: the passage is scored by prefill, which these decode-row products and the bit-preserving D512 change do not alter); v0.6.0 2.783053 (a D3a-era difference, not D3a-g's)",
+    "frozen pins": "dsv4_target, dsv4_dspark and dsv4_iq2xxs re-recorded (job d3ag-dsv4-record) after the checks above; the IQ2_XXS artifact (AProjQ8) shares the same component roles and has no independent reference of its own"
+  },
+  "exclusions": [
+    "No device other than the GB10 (sm_86 has no I16 record)",
+    "No MatMulId, routed experts, fused GLU or non-Q8_0 weights",
+    "No roles outside the two lists above (DSpark's fc, HC Sinkhorn/inject, MoE router/shared_gate, GDN beta/alpha/output stay outside the I16 grant)"
+  ],
+  "reference_policy": "All references and bounds unchanged; record mode was used only for the frozen pins, after the independent checks passed."
+}

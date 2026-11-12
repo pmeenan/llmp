@@ -723,6 +723,74 @@ TEST_F(DecodeGpuTest, I16SeparatePreparationRetainsRawFallbackBlocks) {
   ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+// Every I16 schedule (MultiDot's passes and outputs a block, PackedDot's
+// short rows) and the default return Dot<1>'s bits, one row at a time, with
+// raw-F32 fallback blocks and outputs that fill no schedule's last block.
+TEST_F(DecodeGpuTest, I16SchedulesReturnDotOneBits) {
+  constexpr std::uint64_t outputs = 37, first = 2;
+  std::normal_distribution<float> normal(0.F, 1.F);
+  for (const std::uint64_t k : {32ULL, 160ULL, 320ULL, 1024ULL, 2880ULL}) {
+    const auto w = Upload(MakeWeight(DecoderId::kQ8_0Blocks, k, first + outputs + 1, 1, rng_));
+    for (const std::uint64_t rows : {1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 7ULL, 8ULL, 9ULL, 16ULL}) {
+      SCOPED_TRACE(std::format("K{} rows{}", k, rows));
+      std::vector<float> host(static_cast<std::size_t>(rows * k));
+      for (float& v : host) v = normal(rng_);
+      for (std::uint64_t row = 0; row < rows; ++row)
+        for (std::uint64_t block = row % 3; block < k / 32; block += 4)
+          host[row * k + block * 32 + (block + row) % 32] = 0x1p100F;  // raw-F32 fallback
+      const Buffer x(host);
+      const std::vector<float> poison(static_cast<std::size_t>(rows * outputs),
+                                      std::numeric_limits<float>::quiet_NaN());
+      const Buffer y(poison);
+      const decode::Product product{.weight = w->weight(),
+                                    .first = first,
+                                    .outputs = outputs,
+                                    .x = x.as<float>(),
+                                    .rows = rows,
+                                    .x_stride = k,
+                                    .y = y.as<float>(),
+                                    .y_stride = outputs};
+      const auto bytes = decode::i16::WorkspaceBytes(product).value();
+      const Buffer payload(static_cast<std::size_t>(bytes));
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+      ASSERT_TRUE(decode::i16::RunPrepare({.x = product.x, .k = k, .rows = rows, .stride = k},
+                                          payload.as<std::byte>(), bytes, stream));
+      const std::uint64_t row_bytes = bytes / rows;
+      for (std::uint64_t row = 0; row < rows; ++row) {
+        auto one = product;
+        one.x += row * k;
+        one.rows = 1;
+        one.y += row * outputs;
+        ASSERT_TRUE(decode::i16::RunPrepared(one, payload.as<std::byte>() + row * row_bytes,
+                                             row_bytes, stream, {1, 1, false}));
+      }
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const std::vector<float> reference = y.Get<float>();
+      for (const float v : reference) ASSERT_TRUE(std::isfinite(v));
+      std::vector<decode::i16::Schedule> schedules = {{}};
+      for (const unsigned pass : {1U, 2U, 4U, 8U, 16U}) {
+        for (const unsigned outs : {1U, 2U, 4U})
+          if (outs < 4 || pass < 16) schedules.push_back({pass, outs, false});
+        if (k <= 1024 && pass <= 4) schedules.push_back({pass, 0, true});
+      }
+      for (const auto schedule : schedules) {
+        SCOPED_TRACE(std::format("p{} o{} packed {}", schedule.rows_per_pass,
+                                 schedule.outputs_per_block, schedule.packed));
+        const Buffer out(poison);
+        auto run = product;
+        run.y = out.as<float>();
+        ASSERT_TRUE(
+            decode::i16::RunPrepared(run, payload.as<std::byte>(), bytes, stream, schedule));
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const auto got = out.Get<float>();
+        EXPECT_EQ(std::memcmp(got.data(), reference.data(), got.size() * sizeof(float)), 0);
+      }
+      ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    }
+  }
+}
+
 // An input row's outputs do not depend on the other rows (D-092).
 TEST_F(DecodeGpuTest, ProductsAreRowInvariant) {
   for (const DecoderId id : kDecoders) {

@@ -183,99 +183,206 @@ __global__ __launch_bounds__(128, 1) void Dot(const DotArgs a) {
     }
   }
 }
-template <int Cols>
-__global__ __launch_bounds__(128, 1) void PairDot(const DotArgs a) {
+// The fallback-or-dual-DP4A product of one thread's eight values (Dot<1>'s).
+__device__ __forceinline__ float BlockProduct(float acc, float dw, int2 w, float d, int2 high,
+                                              int2 low, const float* x) {
+  if (d < 0.0f) {
+    // Explicit raw-F32 block fallback; this thread owns eight values.
+#pragma unroll 1
+    for (unsigned i = 0; i < 8; ++i) {
+      const unsigned packed = static_cast<unsigned>(i < 4 ? w.x : w.y);
+      const auto q = static_cast<std::int8_t>((packed >> (8U * (i & 3U))) & 255U);
+      const float decoded = dw * static_cast<float>(q);
+      acc = fmaf(decoded, x[i], acc);
+    }
+    return acc;
+  }
+  int hi_sum = __dp4a(w.x, high.x, 0);
+  hi_sum = __dp4a(w.y, high.y, hi_sum);
+  int lo_sum = __dp4a(w.x, low.x, 0);
+  lo_sum = __dp4a(w.y, low.y, lo_sum);
+  // |combined| <= 8*128*32512 = 33292288, safely inside int32.
+  const int combined = 256 * hi_sum + lo_sum;
+  const float dot = d * static_cast<float>(combined);
+  return fmaf(dw, dot, acc);
+}
+// Outs outputs a block, the rows in passes of P: each output's arithmetic
+// (thread ownership, block order, fallback and reduction) is Dot<1>'s, so
+// the outputs a block shares and the passes over its rows only change how
+// often weights and prepared activations are read, never a sum. A step
+// issues all its loads (weights, then each row's scale and both planes,
+// read even for a raw-F32 block) before any product, so they overlap.
+template <int P, int Outs>
+__global__ __launch_bounds__(128, 1) void MultiDot(const DotArgs a) {
   const unsigned tid = threadIdx.x;
   const unsigned lane = tid & 31U, warp = tid >> 5U;
-  const unsigned n = 2U * blockIdx.x;
+  const unsigned n = Outs * blockIdx.x;
   if (n >= a.outputs) return;
   const unsigned blocks = a.weight.k / 32U;
   const unsigned word = 2U * (tid & 3U);
 #pragma unroll
-  for (unsigned output = 0; output < 2; ++output)
+  for (unsigned output = 0; output < Outs; ++output)
     if (n + output < a.outputs && tid / 4U < blocks)
       PrefetchWeight(a, a.first + n + output, tid / 4U);
   Wait();
-  float acc[Cols][2] = {};
-  for (unsigned kb = tid / 4U; kb < blocks; kb += 32U) {
-    float dw[2] = {};
-    int2 weights[2] = {};
+  __shared__ float partial[3][P][Outs][32];
+  for (unsigned r0 = 0; r0 < a.rows; r0 += P) {
+    const unsigned rows = min(a.rows - r0, static_cast<unsigned>(P));
+    const bool last = r0 + P >= a.rows;
+    float acc[P][Outs] = {};
+    for (unsigned kb = tid / 4U; kb < blocks; kb += 32U) {
+      float dw[Outs] = {};
+      int2 weights[Outs] = {};
 #pragma unroll
-    for (unsigned output = 0; output < 2; ++output) {
-      if (n + output < a.outputs) {
-        if (kb + 64U < blocks) PrefetchWeight(a, a.first + n + output, kb + 64U);
-        const auto* block = a.weight.data +
-                            static_cast<std::uint64_t>(a.first + n + output) * a.weight.row_bytes +
-                            static_cast<std::uint64_t>(kb) * 34U;
-        dw[output] =
-            __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(block))));
-        weights[output] = WeightWords(block + 2U + 4U * word);
+      for (unsigned output = 0; output < Outs; ++output) {
+        if (n + output < a.outputs) {
+          if (r0 == 0 && kb + 64U < blocks) PrefetchWeight(a, a.first + n + output, kb + 64U);
+          const auto* block =
+              a.weight.data +
+              static_cast<std::uint64_t>(a.first + n + output) * a.weight.row_bytes +
+              static_cast<std::uint64_t>(kb) * 34U;
+          dw[output] =
+              __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(block))));
+          weights[output] = WeightWords(block + 2U + 4U * word);
+        }
+      }
+      float ds[P] = {};
+      int2 highs[P] = {}, lows[P] = {};
+#pragma unroll
+      for (int t = 0; t < P; ++t) {
+        if (static_cast<unsigned>(t) < rows) {
+          const auto& b = a.prepared[static_cast<std::uint64_t>(r0 + t) * blocks + kb];
+          ds[t] = __ldg(&b.d);
+          highs[t] = __ldg(reinterpret_cast<const int2*>(b.hi + word));
+          lows[t] = __ldg(reinterpret_cast<const int2*>(b.lo + word));
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < P; ++t) {
+        if (static_cast<unsigned>(t) < rows) {
+          const float* x =
+              a.x + static_cast<std::uint64_t>(r0 + t) * a.x_pitch + kb * 32U + word * 4U;
+#pragma unroll
+          for (unsigned output = 0; output < Outs; ++output)
+            if (n + output < a.outputs)
+              acc[t][output] = BlockProduct(acc[t][output], dw[output], weights[output], ds[t],
+                                            highs[t], lows[t], x);
+        }
       }
     }
+    if (last) Signal();           // Last W/prepared/raw-X read precedes this signal.
+    if (r0 > 0) __syncthreads();  // the previous pass's partials are read
+    if (warp > 0) {
 #pragma unroll
-    for (int t = 0; t < Cols; ++t) {
-      if (static_cast<unsigned>(t) < a.rows) {
-        const auto& b = a.prepared[static_cast<std::uint64_t>(t) * blocks + kb];
-        const float d = b.d;
-        if (d < 0.0f) {
-#pragma unroll 1
-          for (unsigned i = 0; i < 8; ++i) {
-            const float value =
-                a.x[static_cast<std::uint64_t>(t) * a.x_pitch + kb * 32U + word * 4U + i];
+      for (int t = 0; t < P; ++t)
 #pragma unroll
-            for (unsigned output = 0; output < 2; ++output) {
-              if (n + output < a.outputs) {
-                const unsigned packed =
-                    static_cast<unsigned>(i < 4 ? weights[output].x : weights[output].y);
-                const auto q = static_cast<std::int8_t>((packed >> (8U * (i & 3U))) & 255U);
-                const float decoded = dw[output] * static_cast<float>(q);
-                acc[t][output] = fmaf(decoded, value, acc[t][output]);
-              }
-            }
-          }
-        } else {
-          const int2 high = __ldg(reinterpret_cast<const int2*>(b.hi + word));
-          const int2 low = __ldg(reinterpret_cast<const int2*>(b.lo + word));
+        for (unsigned output = 0; output < Outs; ++output)
+          partial[warp - 1U][t][output][lane] = acc[t][output];
+    }
+    __syncthreads();
+    if (warp == 0) {
 #pragma unroll
-          for (unsigned output = 0; output < 2; ++output) {
+      for (int t = 0; t < P; ++t) {
+        if (static_cast<unsigned>(t) < rows) {
+#pragma unroll
+          for (unsigned output = 0; output < Outs; ++output) {
             if (n + output < a.outputs) {
-              int hi_sum = __dp4a(weights[output].x, high.x, 0);
-              hi_sum = __dp4a(weights[output].y, high.y, hi_sum);
-              int lo_sum = __dp4a(weights[output].x, low.x, 0);
-              lo_sum = __dp4a(weights[output].y, low.y, lo_sum);
-              const int combined = 256 * hi_sum + lo_sum;
-              const float dot = d * static_cast<float>(combined);
-              acc[t][output] = fmaf(dw[output], dot, acc[t][output]);
+#pragma unroll
+              for (int w = 0; w < 3; ++w) acc[t][output] += partial[w][t][output][lane];
+              const float sum = WarpSum(acc[t][output]);
+              if (lane == 0) a.y[static_cast<std::uint64_t>(r0 + t) * a.y_pitch + n + output] = sum;
             }
           }
         }
       }
     }
   }
-  Signal();
-  __shared__ float partial[3][Cols][2][32];
-  if (warp > 0) {
-#pragma unroll
-    for (int t = 0; t < Cols; ++t)
-#pragma unroll
-      for (unsigned output = 0; output < 2; ++output)
-        partial[warp - 1U][t][output][lane] = acc[t][output];
+}
+// Short rows (K at most 1,024: one block per Dot<1> thread, so only 4 * K / 32
+// of its 128 threads work) packed: G outputs a block of 32 * ceil(G * 4 *
+// blocks / 32) threads, thread t computing Dot<1>'s thread v = t % (4 *
+// blocks) of output t / (4 * blocks), with each pass's prepared rows staged
+// once in shared memory for all G outputs. Each output's 128 sums (zero for
+// the threads Dot<1> leaves idle) then reduce in Dot<1>'s order (lane, then
+// the other three warps' lanes in turn, then WarpSum), so the bits are Dot<1>'s.
+constexpr unsigned kPackedThreads = 256;
+constexpr unsigned kPackedOutputs = 8;
+template <int P>
+__global__ __launch_bounds__(kPackedThreads) void PackedDot(const DotArgs a, unsigned group) {
+  const unsigned blocks = a.weight.k / 32U;
+  const unsigned width = 4U * blocks;  // Dot<1>'s working threads an output
+  const unsigned local = threadIdx.x / width;
+  const unsigned v = threadIdx.x % width;
+  const unsigned n = group * blockIdx.x;
+  const bool works = local < group && n + local < a.outputs;
+  const unsigned kb = v / 4U, word = 2U * (v & 3U);
+  __shared__ float sums[kPackedOutputs][P][128];  // [output][row][Dot<1> thread]
+  __shared__ I16Block staged[P][32];              // [row][block]
+  const std::uint8_t* block =
+      works ? a.weight.data + static_cast<std::uint64_t>(a.first + n + local) * a.weight.row_bytes +
+                  static_cast<std::uint64_t>(kb) * 34U
+            : nullptr;
+  if (works) asm volatile("prefetch.global.L2 [%0];" : : "l"(block + 2U));
+  Wait();
+  // Coherent loads: NVCC schedules this straight-line kernel's invariant (.nc)
+  // weight loads above the wait (RE-069), and a kernel before may write W.
+  float dw = 0.0f;
+  int2 weights = make_int2(0, 0);
+  if (works) {
+    dw = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(block)));
+    const std::uint8_t* q = block + 2U + 4U * word;
+    const auto address = reinterpret_cast<std::uintptr_t>(q);
+    const auto* base = reinterpret_cast<const std::uint32_t*>(address & ~std::uintptr_t{3});
+    const std::uint32_t lo = base[0], hi = base[1];
+    const std::uint32_t tail = *reinterpret_cast<const unsigned short*>(q + 6);
+    const unsigned shift = static_cast<unsigned>((address & 2U) * 8U);
+    weights = make_int2(static_cast<int>(__funnelshift_r(lo, hi, shift)),
+                        static_cast<int>(__funnelshift_r(hi, tail, shift)));
   }
-  __syncthreads();
-  if (warp == 0) {
-#pragma unroll
-    for (int t = 0; t < Cols; ++t) {
-      if (static_cast<unsigned>(t) < a.rows) {
-#pragma unroll
-        for (unsigned output = 0; output < 2; ++output) {
-          if (n + output < a.outputs) {
-#pragma unroll
-            for (int w = 0; w < 3; ++w) acc[t][output] += partial[w][t][output][lane];
-            const float sum = WarpSum(acc[t][output]);
-            if (lane == 0) a.y[static_cast<std::uint64_t>(t) * a.y_pitch + n + output] = sum;
-          }
-        }
+  const unsigned lane = threadIdx.x & 31U, warp = threadIdx.x >> 5U;
+  for (unsigned r0 = 0; r0 < a.rows; r0 += P) {
+    const unsigned rows = min(a.rows - r0, static_cast<unsigned>(P));
+    const bool last = r0 + P >= a.rows;
+    if (r0 > 0) __syncthreads();  // the previous pass's staged rows and sums are read
+    {
+      // The pass's rows are contiguous: [row][block], 72 bytes a block.
+      const auto* from =
+          reinterpret_cast<const uint2*>(a.prepared + static_cast<std::uint64_t>(r0) * blocks);
+      constexpr unsigned kWords = sizeof(I16Block) / sizeof(uint2);
+      for (unsigned i = threadIdx.x; i < rows * blocks * kWords; i += blockDim.x) {
+        const unsigned row = i / (blocks * kWords), rest = i % (blocks * kWords);
+        reinterpret_cast<uint2*>(&staged[row][rest / kWords])[rest % kWords] = from[i];
       }
+    }
+    __syncthreads();
+    float acc[P] = {};
+#pragma unroll
+    for (int t = 0; t < P; ++t) {
+      if (works && static_cast<unsigned>(t) < rows) {
+        const I16Block& b = staged[t][kb];
+        const int2 high = *reinterpret_cast<const int2*>(b.hi + word);
+        const int2 low = *reinterpret_cast<const int2*>(b.lo + word);
+        acc[t] = BlockProduct(
+            0.0f, dw, weights, b.d, high, low,
+            a.x + static_cast<std::uint64_t>(r0 + t) * a.x_pitch + kb * 32U + word * 4U);
+      }
+    }
+    if (last) Signal();  // Last W/prepared/raw-X read precedes this signal.
+    if (local < group) {
+#pragma unroll
+      for (int t = 0; t < P; ++t) sums[local][t][v] = acc[t];
+    }
+    __syncthreads();
+    for (unsigned job = warp; job < group * rows; job += blockDim.x / 32U) {
+      const unsigned output = job / rows, t = job % rows;
+      if (n + output >= a.outputs) continue;
+      // Dot<1>'s idle threads hold zero sums.
+      float sum = lane < width ? sums[output][t][lane] : 0.0f;
+#pragma unroll
+      for (unsigned w = 1; w < 4; ++w)
+        sum += 32U * w + lane < width ? sums[output][t][32U * w + lane] : 0.0f;
+      sum = WarpSum(sum);
+      if (lane == 0) a.y[static_cast<std::uint64_t>(r0 + t) * a.y_pitch + n + output] = sum;
     }
   }
 }
@@ -303,6 +410,106 @@ Status Launch(Kernel kernel, dim3 grid, dim3 block, Stream stream, A... args) {
   }
   if (e != cudaSuccess) return std::unexpected(cudaGetErrorString(e));
   return {};
+}
+template <int P>
+Status LaunchPass(const DotArgs& a, unsigned outs, Stream stream) {
+  const auto grid = [&](unsigned per) { return dim3((a.outputs + per - 1U) / per); };
+  switch (outs) {
+    case 1:
+      if (P == 1 && a.rows == 1) return Launch(Dot<1>, grid(1), dim3(128), stream, a);
+      return Launch(MultiDot<P, 1>, grid(1), dim3(128), stream, a);
+    case 2:
+      return Launch(MultiDot<P, 2>, grid(2), dim3(128), stream, a);
+    case 4:
+      if constexpr (P <= 8) return Launch(MultiDot<P, 4>, grid(4), dim3(128), stream, a);
+      [[fallthrough]];
+    default:
+      return std::unexpected(
+          "I16 outputs per block must be 1, 2 or 4 (at most 2 at 16 rows a pass)");
+  }
+}
+template <int P>
+Status LaunchPacked(const DotArgs& a, Stream stream) {
+  const unsigned width = 4U * (a.weight.k / 32U);
+  const unsigned group = min(kPackedOutputs, kPackedThreads / width);
+  const unsigned threads = (group * width + 31U) / 32U * 32U;
+  return Launch(PackedDot<P>, dim3((a.outputs + group - 1U) / group), dim3(threads), stream, a,
+                group);
+}
+// The default schedule: the fastest on the GB10 sweep of the Q8_0 product
+// shapes (benchmarks/vecq_bench.cc --i16 1 --cols 1-16, medians; D3a-g in
+// docs/experiments/m35-d3a-ggml-v090, d3ag-i16-operator-sweep.json), by K
+// (<= 512, <= 1024, <= 4096, more), outputs (<= 1024, <= 4096, more) and rows
+// (1 to 8, 9 to 12, 13 to 16): for each class the schedule with the least
+// summed time relative to each shape's fastest. Classes the sweep has no shape
+// in take a neighbour's (K <= 512: its widest; K <= 1024 and few outputs: the
+// next; K > 4096 and many outputs: the next).
+constexpr Schedule kP1K{1, 0, true};
+constexpr Schedule kP1O1{1, 1, false};
+constexpr Schedule kP1O2{1, 2, false};
+constexpr Schedule kP2K{2, 0, true};
+constexpr Schedule kP2O1{2, 1, false};
+constexpr Schedule kP2O2{2, 2, false};
+constexpr Schedule kP2O4{2, 4, false};
+constexpr Schedule kP4O1{4, 1, false};
+constexpr Schedule kP4O2{4, 2, false};
+constexpr Schedule kP8O2{8, 2, false};
+constexpr Schedule kP8O4{8, 4, false};
+// clang-format off
+constexpr Schedule kSchedules[4][3][10] = {
+    {
+      {kP1O2, kP1K, kP1K, kP1K, kP2K, kP2K, kP2K, kP2K, kP2K, kP2K},
+      {kP1O2, kP1K, kP1K, kP1K, kP2K, kP2K, kP2K, kP2K, kP2K, kP2K},
+      {kP1O2, kP1K, kP1K, kP1K, kP2K, kP2K, kP2K, kP2K, kP2K, kP2K}},
+    {
+      {kP1O2, kP2O2, kP2O2, kP4O1, kP2O2, kP2O2, kP2O2, kP2O2, kP2O2, kP2O2},
+      {kP1O2, kP2O2, kP2O2, kP4O1, kP2O2, kP2O2, kP2O2, kP2O2, kP2O2, kP2O2},
+      {kP1O1, kP1O1, kP4O1, kP4O2, kP2O2, kP2O4, kP2O4, kP2O4, kP2O4, kP2O4}},
+    {
+      {kP1O1, kP2O2, kP4O1, kP4O1, kP4O2, kP4O2, kP4O2, kP4O1, kP4O2, kP4O2},
+      {kP1O1, kP2O1, kP4O1, kP4O1, kP4O1, kP4O1, kP4O1, kP4O1, kP4O2, kP4O2},
+      {kP1O1, kP2O1, kP4O1, kP2O1, kP2O1, kP2O1, kP4O1, kP4O1, kP4O2, kP4O2}},
+    {
+      {kP1O1, kP2O1, kP4O1, kP4O1, kP8O2, kP8O2, kP8O2, kP8O2, kP8O2, kP8O2},
+      {kP1O1, kP2O1, kP4O1, kP4O2, kP8O2, kP8O2, kP8O2, kP8O4, kP8O2, kP8O4},
+      {kP1O1, kP2O1, kP4O1, kP4O2, kP8O2, kP8O2, kP8O2, kP8O4, kP8O2, kP8O4}}};
+// clang-format on
+Schedule DefaultSchedule(std::uint64_t rows, std::uint64_t k, std::uint64_t outputs) {
+  const unsigned kc = k <= 512 ? 0 : k <= 1024 ? 1 : k <= 4096 ? 2 : 3;
+  const unsigned nc = outputs <= 1024 ? 0 : outputs <= 4096 ? 1 : 2;
+  const unsigned rc = rows <= 8 ? static_cast<unsigned>(rows) - 1 : rows <= 12 ? 8 : 9;
+  return kSchedules[kc][nc][rc];
+}
+Status LaunchDot(const DotArgs& a, std::uint64_t rows, Schedule schedule, Stream stream) {
+  if (schedule.rows_per_pass == 0) schedule = DefaultSchedule(rows, a.weight.k, a.outputs);
+  if (schedule.packed) {
+    if (a.weight.k > 1024) return std::unexpected("packed I16 rows need K at most 1024");
+    switch (schedule.rows_per_pass) {
+      case 1:
+        return LaunchPacked<1>(a, stream);
+      case 2:
+        return LaunchPacked<2>(a, stream);
+      case 4:
+        return LaunchPacked<4>(a, stream);
+      default:
+        return std::unexpected("packed I16 rows a pass must be 1, 2 or 4");
+    }
+  }
+  if (schedule.outputs_per_block == 0) schedule.outputs_per_block = 1;
+  switch (schedule.rows_per_pass) {
+    case 1:
+      return LaunchPass<1>(a, schedule.outputs_per_block, stream);
+    case 2:
+      return LaunchPass<2>(a, schedule.outputs_per_block, stream);
+    case 4:
+      return LaunchPass<4>(a, schedule.outputs_per_block, stream);
+    case 8:
+      return LaunchPass<8>(a, schedule.outputs_per_block, stream);
+    case 16:
+      return LaunchPass<16>(a, schedule.outputs_per_block, stream);
+    default:
+      return std::unexpected("I16 rows a pass must be 1, 2, 4, 8 or 16");
+  }
 }
 std::expected<Operand, std::string> Checked(const Product& p) {
   if (DecoderOf(p.weight.format) != DecoderId::kQ8_0Blocks)
@@ -397,7 +604,8 @@ Status RunPrepare(const Input& input, void* prepared, std::uint64_t bytes, Strea
                 input.stride, static_cast<unsigned>(input.k / 32),
                 static_cast<unsigned>(input.rows), static_cast<I16Block*>(prepared));
 }
-Status RunPrepared(const Product& p, const void* workspace, std::uint64_t bytes, Stream stream) {
+Status RunPrepared(const Product& p, const void* workspace, std::uint64_t bytes, Stream stream,
+                   Schedule schedule) {
   const auto w = CheckedPrepared(p, workspace, bytes);
   if (!w) return std::unexpected(w.error());
   const auto* prepared = static_cast<const I16Block*>(workspace);
@@ -410,19 +618,16 @@ Status RunPrepared(const Product& p, const void* workspace, std::uint64_t bytes,
                   static_cast<unsigned>(p.first),
                   static_cast<unsigned>(p.outputs),
                   static_cast<unsigned>(p.rows)};
-  if (p.rows <= 1) return Launch(Dot<1>, dim3(a.outputs), dim3(128), stream, a);
-  if (p.rows <= 2) return Launch(PairDot<2>, dim3((a.outputs + 1U) / 2U), dim3(128), stream, a);
-  if (p.rows <= 4) return Launch(PairDot<4>, dim3((a.outputs + 1U) / 2U), dim3(128), stream, a);
-  if (p.rows <= 8) return Launch(PairDot<8>, dim3((a.outputs + 1U) / 2U), dim3(128), stream, a);
-  return Launch(PairDot<16>, dim3((a.outputs + 1U) / 2U), dim3(128), stream, a);
+  return LaunchDot(a, p.rows, schedule, stream);
 }
-Status Run(const Product& p, void* workspace, std::uint64_t bytes, Stream stream) {
+Status Run(const Product& p, void* workspace, std::uint64_t bytes, Stream stream,
+           Schedule schedule) {
   // Validate every consumer binding before preparing anything: refusal queues
   // zero work, even if the shared payload's aliases or W/Y geometry are wrong.
   const auto w = CheckedPrepared(p, workspace, bytes);
   if (!w) return std::unexpected(w.error());
   const auto status = RunPrepare({p.x, w->k, p.rows, p.x_stride}, workspace, bytes, stream);
   if (!status) return status;
-  return RunPrepared(p, workspace, bytes, stream);
+  return RunPrepared(p, workspace, bytes, stream, schedule);
 }
 }  // namespace llmp::kernels::decode::i16

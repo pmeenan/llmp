@@ -1,0 +1,164 @@
+{
+ "slice": "D3a-g (M3.5), 2026-11-11",
+ "prereg": "prereg-d3ag-speed.json",
+ "prereg_sha256": "a503a5a3fd09ed8084acbe8117033724a70f3b05dd4eccc396d6054c699cefee",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan`",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "gptoss",
+ "host": "spark",
+ "jobs": [
+  "d3ag-gptoss-b1-3c"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "D3a-f's ~/src/llmp-wt/d3af-old, reused"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "53b87c4fa1337ab219b7e01e83bab898918987b8f40354c8268f25959b1751df",
+   "note": "the D3a-g working tree as timed (it also held a scratch HANDBACK.md; after timing only docs, frozen test pins and that file changed, no src/, tools/ or third_party/ file)"
+  }
+ },
+ "verdict": {
+  "gptoss": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 3,
+     "mean": -0.010462843074203138,
+     "sd": 0.0012173394223097195,
+     "half_width": 0.0030242828393418353,
+     "upper": -0.007438560234861303,
+     "lower": -0.013487125913544973,
+     "verdict": "PASS",
+     "old_mean": 53.97378622789294,
+     "new_mean": 54.541475080883025,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 3,
+     "mean": -0.0003977008596756737,
+     "sd": 0.0025130364054861496,
+     "half_width": 0.0062432323610558315,
+     "upper": 0.005845531501380158,
+     "lower": -0.006640933220731505,
+     "verdict": "PASS",
+     "old_mean": 2.907445833331925,
+     "new_mean": 2.906297749999794,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 3,
+     "mean": -0.004842583457040326,
+     "sd": 0.0014183507900365313,
+     "half_width": 0.0035236630604928106,
+     "upper": -0.0013189203965475152,
+     "lower": -0.008366246517533137,
+     "verdict": "PASS",
+     "old_mean": 24.334157694465247,
+     "new_mean": 24.452303984980137,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 3,
+     "mean": 0.04323725158970648,
+     "sd": 0.004315159250070952,
+     "half_width": 0.010720314999949515,
+     "upper": 0.053957566589655996,
+     "lower": 0.03251693658975697,
+     "verdict": "FAIL",
+     "old_mean": 89.15935187243424,
+     "new_mean": 85.38658608594436,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 3,
+     "mean": 0.0013845919410433794,
+     "sd": 0.0015012650983645393,
+     "half_width": 0.0037296502446887516,
+     "upper": 0.005114242185732131,
+     "lower": -0.0023450583036453724,
+     "verdict": "PASS",
+     "old_mean": 10.958454315414807,
+     "new_mean": 10.973639385001055,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 3,
+     "mean": 0.015753694466586993,
+     "sd": 0.002177065967093618,
+     "half_width": 0.005408568164090251,
+     "upper": 0.021162262630677244,
+     "lower": 0.010345126302496743,
+     "verdict": "FAIL",
+     "old_mean": 30.751882034145442,
+     "new_mean": 30.271263230741358,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 3,
+     "mean": 0.0178375244140625,
+     "sd": 0.016028806054131102,
+     "half_width": 0.03982097531407627,
+     "upper": 0.05765849972813877,
+     "lower": -0.021983450900013773,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.22748120625813,
+     "new_mean": 114.2453187306722,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "851b2098e48ec131543f35f0c546ca3d5eed0bfa0df249cd7132340446a9b2b7"
+    ],
+    "new": [
+     "4f24e6c0036ff5bf597d3ae4cdddc09c32554a853e427095bcf1432da6417d34"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ }
+}

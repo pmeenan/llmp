@@ -1,0 +1,167 @@
+{
+ "slice": "D3a-g (M3.5), round 2, 2026-11-11: the faster bit-identical I16 dot",
+ "prereg": "prereg-d3ag2-speed.json",
+ "prereg_sha256": "7e1f18a4a9054e487f2a3a7abab4679e2d0607cf9e231690084d1c9942e26655",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job, a 300 s idle step before each",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "gptoss",
+ "host": "spark",
+ "jobs": [
+  "d3ag2-go-01",
+  "d3ag2-go-02",
+  "d3ag2-go-03"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "~/src/llmp-wt/d3ag-old on the timing host, rebuilt from a detached worktree of e8fd6389"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "9130f1a615226884174f46c643f0958cae3193cae5e0c4f5432ab72615803399",
+   "note": "the D3a-g round-2 working tree as timed, printed by every gate job (it also held a scratch HANDBACK.md; after timing only docs, these records and that file changed, no src/, tests/, tools/ or third_party/ file)"
+  }
+ },
+ "verdict": {
+  "gptoss": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 3,
+     "mean": -0.010604298456880724,
+     "sd": 0.0010360928674310176,
+     "half_width": 0.002574005097929772,
+     "upper": -0.008030293358950953,
+     "lower": -0.013178303554810495,
+     "verdict": "PASS",
+     "old_mean": 53.9464870171032,
+     "new_mean": 54.52158765661852,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 3,
+     "mean": 0.0019454054024647478,
+     "sd": 0.0016166615906078488,
+     "half_width": 0.00401633415947525,
+     "upper": 0.005961739561939998,
+     "lower": -0.0020709287570105017,
+     "verdict": "PASS",
+     "old_mean": 2.907726000000063,
+     "new_mean": 2.913387750001372,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 3,
+     "mean": -0.003608653706515485,
+     "sd": 0.0005853408126704085,
+     "half_width": 0.0014541845458079078,
+     "upper": -0.002154469160707577,
+     "lower": -0.005062838252323393,
+     "verdict": "PASS",
+     "old_mean": 24.32725794613827,
+     "new_mean": 24.415205925409637,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 3,
+     "mean": 0.030158077456714245,
+     "sd": 0.0021029013355194294,
+     "half_width": 0.005224318136164298,
+     "upper": 0.03538239559287854,
+     "lower": 0.024933759320549947,
+     "verdict": "FAIL",
+     "old_mean": 89.06119532655329,
+     "new_mean": 86.41543238883058,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 3,
+     "mean": 0.00017194419447257972,
+     "sd": 0.0025294206664211553,
+     "half_width": 0.0062839364065118,
+     "upper": 0.00645588060098438,
+     "lower": -0.0061119922120392205,
+     "verdict": "PASS",
+     "old_mean": 10.973994552414903,
+     "new_mean": 10.975866434004274,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 3,
+     "mean": 0.01018455368315655,
+     "sd": 0.001668711131955196,
+     "half_width": 0.00414564282377015,
+     "upper": 0.014330196506926698,
+     "lower": 0.0060389108593863995,
+     "verdict": "CONTINUE",
+     "old_mean": 30.713721899366032,
+     "new_mean": 30.402493388782975,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 3,
+     "mean": -0.0052992502848307295,
+     "sd": 0.02693615412458204,
+     "half_width": 0.06691851687697525,
+     "upper": 0.06161926659214453,
+     "lower": -0.07221776716180599,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.37853495279948,
+     "new_mean": 114.37323570251465,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "7513cf52b4451f2cf9b6cb6435b07694f5b6ace4f4ff8ae0a01682ee96edb84d"
+    ],
+    "new": [
+     "62d59b201cbc8172c20adb9e0aa2e55f594467fc23e76ac486174e118ee90318"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "Stopped at FAIL after block 3 (prereg). Diagnostics in the README's round-2 section: matched nsys pairs and a copy-instruction workload."
+}

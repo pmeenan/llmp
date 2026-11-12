@@ -1,0 +1,173 @@
+{
+ "slice": "D3a-g (M3.5), round 2, 2026-11-11: the faster bit-identical I16 dot",
+ "prereg": "prereg-d3ag2-speed.json",
+ "prereg_sha256": "7e1f18a4a9054e487f2a3a7abab4679e2d0607cf9e231690084d1c9942e26655",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job, a 300 s idle step before each",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "gemma26",
+ "host": "spark-b",
+ "jobs": [
+  "d3ag2-g26-01",
+  "d3ag2-g26-02",
+  "d3ag3-g26b-03",
+  "d3ag3-g26c-04",
+  "d3ag3-g26d-05",
+  "d3ag3-g26d-06",
+  "d3ag3-g26d-07",
+  "d3ag3-g26d-08",
+  "d3ag3-g26d-09"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "~/src/llmp-wt/d3ag-old on the timing host, rebuilt from a detached worktree of e8fd6389"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "9130f1a615226884174f46c643f0958cae3193cae5e0c4f5432ab72615803399",
+   "note": "the D3a-g round-2 working tree as timed, printed by every gate job (it also held a scratch HANDBACK.md; after timing only docs, these records and that file changed, no src/, tests/, tools/ or third_party/ file)"
+  }
+ },
+ "verdict": {
+  "gemma26": {
+   "verdict": "PASS",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 9,
+     "mean": -0.018902348186109863,
+     "sd": 0.00418423016730084,
+     "half_width": 0.0032162782552652455,
+     "upper": -0.015686069930844617,
+     "lower": -0.02211862644137511,
+     "verdict": "PASS",
+     "old_mean": 49.38428294781377,
+     "new_mean": 50.326332563274576,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 9,
+     "mean": 7.138779196195604e-05,
+     "sd": 0.008985588562555855,
+     "half_width": 0.006906922408417934,
+     "upper": 0.00697831020037989,
+     "lower": -0.006835534616455978,
+     "verdict": "PASS",
+     "old_mean": 2.107574999999391,
+     "new_mean": 2.107741722221868,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 9,
+     "mean": -0.010427430832718229,
+     "sd": 0.005045795605953136,
+     "half_width": 0.0038785348891093112,
+     "upper": -0.0065488959436089175,
+     "lower": -0.01430596572182754,
+     "verdict": "PASS",
+     "old_mean": 27.336425851070082,
+     "new_mean": 27.62290111094585,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 9,
+     "mean": -0.015898018609204055,
+     "sd": 0.0035517729882891536,
+     "half_width": 0.002730129503664929,
+     "upper": -0.013167889105539126,
+     "lower": -0.018628148112868986,
+     "verdict": "PASS",
+     "old_mean": 75.04901492217226,
+     "new_mean": 76.25181491603854,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 9,
+     "mean": -0.005648499962476575,
+     "sd": 0.004825144906653366,
+     "half_width": 0.0037089280515808874,
+     "upper": -0.001939571910895688,
+     "lower": -0.009357428014057463,
+     "verdict": "PASS",
+     "old_mean": 7.353197829557757,
+     "new_mean": 7.311759847468541,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 9,
+     "mean": -0.011730581108625616,
+     "sd": 0.003347857581582154,
+     "half_width": 0.0025733865277094824,
+     "upper": -0.009157194580916133,
+     "lower": -0.014303967636335098,
+     "verdict": "PASS",
+     "old_mean": 35.70535945069204,
+     "new_mean": 36.126608989580376,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 9,
+     "mean": -0.026121139526367188,
+     "sd": 0.04612465911359329,
+     "half_width": 0.03545448797198204,
+     "upper": 0.009333348445614856,
+     "lower": -0.06157562749834923,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 40.090646743774414,
+     "new_mean": 40.06452560424805,
+     "runs": {
+      "old": 18,
+      "new": 18
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "7ca34d90cd5d52e7b19dafaaaec7ea2271c2cf2544c725dbaaf1b9f458c39f1e"
+    ],
+    "new": [
+     "5f2885fdbee94b925dbd210b0cbadd7747d6052710e62740018ea4bc6829eec4"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "Two-block screen; its bounds came within 0.5% of the margin, so the prereg's full gate (min 9 blocks) followed"
+}

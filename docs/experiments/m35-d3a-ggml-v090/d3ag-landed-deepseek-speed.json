@@ -1,0 +1,215 @@
+{
+ "slice": "D3a-g (M3.5), landed scope, 2026-11-11/12: DeepSeek V4 re-gated after the I16 extension to attention.mqa/attention.qsa was withdrawn",
+ "prereg": "prereg-d3ag-landed-speed.json",
+ "prereg_sha256": "a6d76b2f3bcaea2f5fd65bc413b8940bca88fafc0b30e235ae28c3ab28d69519",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job, a 300 s idle step before each; stopped at block 3 on FAIL as the pre-registration says",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git (spark ~/d3ag4/gate-ds); deleted at slice cleanup",
+ "family": "deepseek",
+ "host": "spark",
+ "jobs": [
+  "d3ag4-ds-01",
+  "d3ag4-ds-02",
+  "d3ag4-ds-03"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "~/src/llmp-wt/d3ag-old on spark, rebuilt from git archive e8fd6389 (job d3ag4-oldbuild)"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "a5a7c81c7e76545b3bbcd96f426ac5372ff20f3e252e5d4e9ce032bcbd83a074",
+   "note": "the D3a-g tree as it lands (attention.mqa/qsa back to main's sites, main's DeepSeek pins), built by job d3ag4-targeted; printed by every gate job. After timing only docs and these records changed"
+  }
+ },
+ "verdict": {
+  "deepseek": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 3,
+     "mean": 0.031345150204428816,
+     "sd": 0.000460979619756609,
+     "half_width": 0.0011452292826195332,
+     "upper": 0.03249037948704835,
+     "lower": 0.030199920921809283,
+     "verdict": "FAIL",
+     "old_mean": 34.86824192704706,
+     "new_mean": 33.79223991938258,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 3,
+     "mean": 0.002393692722467928,
+     "sd": 0.004918454649290468,
+     "half_width": 0.012219104811136012,
+     "upper": 0.01461279753360394,
+     "lower": -0.009825412088668084,
+     "verdict": "CONTINUE",
+     "old_mean": 8.66025850000248,
+     "new_mean": 8.681018999996013,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 3,
+     "mean": 0.011050381661430205,
+     "sd": 0.0034309374859128185,
+     "half_width": 0.008523609086620731,
+     "upper": 0.019573990748050937,
+     "lower": 0.0025267725748094744,
+     "verdict": "CONTINUE",
+     "old_mean": 10.402291651560471,
+     "new_mean": 10.28797515301279,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C2.decode_tok_s": {
+     "blocks": 3,
+     "mean": 0.01677865365676538,
+     "sd": 0.0025811282055232003,
+     "half_width": 0.0064123954215613635,
+     "upper": 0.023191049078326743,
+     "lower": 0.010366258235204016,
+     "verdict": "FAIL",
+     "old_mean": 35.03574793126129,
+     "new_mean": 34.45276069098833,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C2.prefill_s": {
+     "blocks": 3,
+     "mean": 0.0022972328686115275,
+     "sd": 0.0032133837516568646,
+     "half_width": 0.007983132032245325,
+     "upper": 0.010280364900856853,
+     "lower": -0.005685899163633797,
+     "verdict": "CONTINUE",
+     "old_mean": 18.257259007999284,
+     "new_mean": 18.2993297373323,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C2.wall_tok_s": {
+     "blocks": 3,
+     "mean": 0.007000498789630386,
+     "sd": 0.002491244101838827,
+     "half_width": 0.006189092908457412,
+     "upper": 0.013189591698087798,
+     "lower": 0.0008114058811729743,
+     "verdict": "CONTINUE",
+     "old_mean": 10.03988174088987,
+     "new_mean": 9.969867535145276,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 3,
+     "mean": 0.04046785311941472,
+     "sd": 0.0025332574756900587,
+     "half_width": 0.006293468338376584,
+     "upper": 0.0467613214577913,
+     "lower": 0.03417438478103814,
+     "verdict": "FAIL",
+     "old_mean": 53.24913421301553,
+     "new_mean": 51.13728606000826,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 3,
+     "mean": -0.0007730934879454391,
+     "sd": 0.0016891487385260941,
+     "half_width": 0.004196416750660905,
+     "upper": 0.0034233232627154655,
+     "lower": -0.004969510238606344,
+     "verdict": "PASS",
+     "old_mean": 36.26517545149545,
+     "new_mean": 36.23722168033419,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 3,
+     "mean": 0.008529238010504868,
+     "sd": 0.001917255035287891,
+     "half_width": 0.004763109939265291,
+     "upper": 0.013292347949770158,
+     "lower": 0.0037661280712395764,
+     "verdict": "CONTINUE",
+     "old_mean": 11.18179664435131,
+     "new_mean": 11.086850062501078,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 3,
+     "mean": 0.04813448588053385,
+     "sd": 0.061183967091255266,
+     "half_width": 0.15200166718158004,
+     "upper": 0.20013615306211388,
+     "lower": -0.10386718130104619,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 115.01699129740398,
+     "new_mean": 115.0651257832845,
+     "runs": {
+      "old": 6,
+      "new": 6
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "09d43f2f8108e93a7b56c418d1b08c3bf371595b285b588fa0eb75728613e8f6"
+    ],
+    "new": [
+     "ca04d4f81182131431a9b104858fc9f288f8c9fa12965025a7d4fdbf8e0f3ed0"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "FAIL at the minimum three blocks on C1, C2 and C4 decode (+3.18%, +1.69%, +4.13%); C4 prefill PASS; C1/C2 prefill and all three wall metrics were still CONTINUE when the FAIL stopped the gate. Expected direction: without the I16 attention sites DeepSeek's Q8_0 attention products (q_b, the indexer's q_b, out_b, ...) run the exact-F32 vector kernel again, as on main in D3a-f, while v0.6.0 ran them as Q8_1 products. Recovering this is D3a-h (plan.md)."
+}

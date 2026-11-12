@@ -1980,7 +1980,8 @@ TEST(DecodeSelectedRows, I16RealRegistryRequiresSealedArithmeticAndExplicitCandi
   const auto& capability = *registry.at(i16).capability;
   EXPECT_FALSE(capability.lossy);
   EXPECT_TRUE(capability.launches.empty());  // Owned selected call, not GGML auxiliaries.
-  EXPECT_NE(registry.at(i16).variant.find("Prepare and Dot<1>/PairDot<Cols>"), std::string::npos);
+  EXPECT_NE(registry.at(i16).variant.find("Prepare and Dot<1>/MultiDot<P, Outs>"),
+            std::string::npos);
   const pl::DeviceFacts device{.device_class = "sm_121",
                                .arch = 121,
                                .features = ex::kBf16Mma,

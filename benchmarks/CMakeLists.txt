@@ -267,8 +267,8 @@ if(LLMP_CUDA)
   set_target_properties(llmp_vecq_bench PROPERTIES CUDA_ARCHITECTURES "${vecq_architectures}")
   target_include_directories(llmp_vecq_bench SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(llmp_vecq_bench PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
-                                                  llmp_warnings)
+  target_link_libraries(llmp_vecq_bench PRIVATE llmp_ggml_kernels llmp_decode_kernels
+                                                  llmp_cuda_device_memory llmp_warnings)
   target_link_options(llmp_vecq_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
   # Closed C2 ordinary-MMVQ preparation factor, operator-only/default-unmodified.

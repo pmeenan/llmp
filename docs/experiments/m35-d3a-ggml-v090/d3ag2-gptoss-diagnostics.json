@@ -1,0 +1,29 @@
+{
+ "slice": "D3a-g (M3.5), round 2, 2026-11-11",
+ "label": "diagnostics, not gates: they do not change d3ag2-gptoss-speed.json's FAIL (prereg-d3ag2-speed.json, 'diagnostics')",
+ "host": "spark (GB10), spark-job --gpu, a 300 s idle step first; the same old/new builds and F4 store as the gate",
+ "raw": "outside Git; deleted at slice cleanup",
+ "nsys_pairs": {
+  "job": "d3ag3-diag",
+  "runs": "four whole gate runs under nsys (--trace=cuda --cuda-graph-trace=node) in the order new, old, old, new; 381 four-row C4 decode steps in each trace (every MoE VecQKernel launch at 16 rows)",
+  "per_step_ms": {
+   "span": {"old": 45.639, "new": 46.564, "delta": 0.925},
+   "moe_VecQKernel (gridX 1440, same code in both arms)": {"old": 26.395, "new": 27.563, "delta": 1.169},
+   "attention Q8_0 products": {"old (VecQKernel)": 7.908, "new (I16 MultiDot)": 7.619, "new I16 Prepare": 0.207},
+   "quantize_q8_1": {"old": 0.353, "new": 0.121},
+   "everything else": "within 0.1 ms each"
+  },
+  "reading": "the new arm's own products are about 0.3 ms a C4 step faster than v0.6.0's; the whole C4 loss is in the MoE expert kernel, whose code and launch shape are the same in both arms"
+ },
+ "copy_workload": {
+  "job": "d3ag3-copy",
+  "change": "the gate harness unchanged except its instruction, replaced (run-time monkeypatch, not committed) by 'Copy the following text exactly, character for character, adding nothing before or after it:'; one primed old run, then two ABBA blocks",
+  "decode_tok_s_means": {
+   "C1": {"old": 53.839, "new": 54.383, "slowdown": -0.0100},
+   "C4": {"old": 88.591, "new": 89.488, "slowdown": -0.0100}
+  },
+  "replies": "deterministic within each arm, but no reply byte-identical between arms (the arms' arithmetic differs), so this is a different-content workload, not a forced identical-token match",
+  "reading": "on this content the new arm is 1.0% faster at C4 as at C1; the gate workload's C4 loss (+3.02%) is therefore workload-dependent and not a property of the new products"
+ },
+ "not_done": "a timing with forced identical token sequences: the runtime has teacher forcing (GenerateOptions::teacher) but no request field exposes it, and both arms (one of them the frozen v0.6.0 commit) would need that addition and a rebuild"
+}

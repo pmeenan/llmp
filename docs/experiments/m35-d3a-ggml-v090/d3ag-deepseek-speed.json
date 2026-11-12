@@ -1,0 +1,213 @@
+{
+ "slice": "D3a-g (M3.5), 2026-11-11",
+ "prereg": "prereg-d3ag-speed.json",
+ "prereg_sha256": "a503a5a3fd09ed8084acbe8117033724a70f3b05dd4eccc396d6054c699cefee",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan`",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "deepseek",
+ "host": "spark",
+ "jobs": [
+  "d3ag-dsv4-b1-3",
+  "d3ag-dsv4-b4-6"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "D3a-f's ~/src/llmp-wt/d3af-old, reused"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "53b87c4fa1337ab219b7e01e83bab898918987b8f40354c8268f25959b1751df",
+   "note": "the D3a-g working tree as timed (it also held a scratch HANDBACK.md; after timing only docs, frozen test pins and that file changed, no src/, tools/ or third_party/ file)"
+  }
+ },
+ "verdict": {
+  "deepseek": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.0049475760704293945,
+     "sd": 0.003836734809209085,
+     "half_width": 0.004027061237361431,
+     "upper": 0.008974637307790825,
+     "lower": 0.0009205148330679635,
+     "verdict": "PASS",
+     "old_mean": 34.84365157019357,
+     "new_mean": 34.67143235325148,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 6,
+     "mean": -0.0023053409846402447,
+     "sd": 0.006769120109400083,
+     "half_width": 0.007104911483112961,
+     "upper": 0.004799570498472717,
+     "lower": -0.009410252467753205,
+     "verdict": "PASS",
+     "old_mean": 8.680302666667558,
+     "new_mean": 8.660250333331836,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.0001536638565030649,
+     "sd": 0.005754529970931924,
+     "half_width": 0.006039991226277032,
+     "upper": 0.005886327369773967,
+     "lower": -0.006193655082780096,
+     "verdict": "PASS",
+     "old_mean": 10.383433195566221,
+     "new_mean": 10.384950194340744,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.008665035280315632,
+     "sd": 0.0029116100370235568,
+     "half_width": 0.003056044397508703,
+     "upper": 0.011721079677824334,
+     "lower": 0.005608990882806929,
+     "verdict": "NOT PASSED",
+     "old_mean": 34.95424799824682,
+     "new_mean": 34.65258561182327,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.prefill_s": {
+     "blocks": 6,
+     "mean": -0.0020108642644433377,
+     "sd": 0.004190676250569764,
+     "half_width": 0.004398560423434509,
+     "upper": 0.0023876961589911713,
+     "lower": -0.006409424687877847,
+     "verdict": "PASS",
+     "old_mean": 18.32956066666763,
+     "new_mean": 18.29259403650455,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.wall_tok_s": {
+     "blocks": 6,
+     "mean": 0.0015306513299580694,
+     "sd": 0.003767206674635223,
+     "half_width": 0.003954084065476527,
+     "upper": 0.005484735395434597,
+     "lower": -0.0024234327355184574,
+     "verdict": "PASS",
+     "old_mean": 10.001681656595576,
+     "new_mean": 9.986323879266441,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.018997659137758034,
+     "sd": 0.0050209698757678325,
+     "half_width": 0.005270041888777878,
+     "upper": 0.02426770102653591,
+     "lower": 0.013727617248980157,
+     "verdict": "FAIL",
+     "old_mean": 53.22764093231377,
+     "new_mean": 52.226248561890536,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 6,
+     "mean": -0.0010319946539451353,
+     "sd": 0.002409807681048031,
+     "half_width": 0.0025293494558319145,
+     "upper": 0.0014973548018867792,
+     "lower": -0.0035613441097770496,
+     "verdict": "PASS",
+     "old_mean": 36.30800000225039,
+     "new_mean": 36.270605722997665,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 6,
+     "mean": 0.002721825177377648,
+     "sd": 0.002898998769248649,
+     "half_width": 0.003042807530710295,
+     "upper": 0.005764632708087943,
+     "lower": -0.00032098235333264703,
+     "verdict": "PASS",
+     "old_mean": 11.170267698896183,
+     "new_mean": 11.139933617265394,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 6,
+     "mean": -0.03265794118245443,
+     "sd": 0.047676787665279795,
+     "half_width": 0.05004185930909797,
+     "upper": 0.01738391812664354,
+     "lower": -0.0826998004915524,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.85993893941243,
+     "new_mean": 114.82728099822998,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "851b2098e48ec131543f35f0c546ca3d5eed0bfa0df249cd7132340446a9b2b7"
+    ],
+    "new": [
+     "4f24e6c0036ff5bf597d3ae4cdddc09c32554a853e427095bcf1432da6417d34"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ }
+}

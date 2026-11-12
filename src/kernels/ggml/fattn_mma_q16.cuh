@@ -2121,8 +2121,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
                         if (!needs_fixup && !is_fixup) {
                             const float KQ_rowsum_j = meta_j[1];
-                            dstk_val.x = KQ_rowsum_j > 0.0f ? dstk_val.x / KQ_rowsum_j : 0.0f;
-                            dstk_val.y = KQ_rowsum_j > 0.0f ? dstk_val.y / KQ_rowsum_j : 0.0f;
+                            // An empty row (sum 0) writes zeros. Dividing by a safe sum and
+                            // then selecting keeps the quotient's bits and, unlike a guarded
+                            // division, keeps the D512 kernels' spills at v0.6.0's (D3a-g).
+                            const float safe_rowsum_j = KQ_rowsum_j > 0.0f ? KQ_rowsum_j : 1.0f;
+                            const float quot_x = dstk_val.x / safe_rowsum_j;
+                            const float quot_y = dstk_val.y / safe_rowsum_j;
+                            dstk_val.x = KQ_rowsum_j > 0.0f ? quot_x : 0.0f;
+                            dstk_val.y = KQ_rowsum_j > 0.0f ? quot_y : 0.0f;
                         }
 
                         if (is_fixup) {

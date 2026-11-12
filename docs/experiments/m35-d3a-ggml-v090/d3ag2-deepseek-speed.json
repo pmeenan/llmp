@@ -1,0 +1,218 @@
+{
+ "slice": "D3a-g (M3.5), round 2, 2026-11-11: the faster bit-identical I16 dot",
+ "prereg": "prereg-d3ag2-speed.json",
+ "prereg_sha256": "7e1f18a4a9054e487f2a3a7abab4679e2d0607cf9e231690084d1c9942e26655",
+ "protocol": "tools/speed_gate.py at main 62355238, unchanged; ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job, a 300 s idle step before each",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git; deleted at slice cleanup",
+ "family": "deepseek",
+ "host": "spark-b",
+ "jobs": [
+  "d3ag2-ds-01",
+  "d3ag2-ds-02",
+  "d3ag2-ds-03",
+  "d3ag2-ds-04",
+  "d3ag3-ds-05",
+  "d3ag3-ds-06"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "build": "~/src/llmp-wt/d3ag-old on the timing host, rebuilt from a detached worktree of e8fd6389"
+  },
+  "new": {
+   "base": "62355238",
+   "source_manifest": "9130f1a615226884174f46c643f0958cae3193cae5e0c4f5432ab72615803399",
+   "note": "the D3a-g round-2 working tree as timed, printed by every gate job (it also held a scratch HANDBACK.md; after timing only docs, these records and that file changed, no src/, tests/, tools/ or third_party/ file)"
+  }
+ },
+ "verdict": {
+  "deepseek": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 6,
+     "mean": -0.0013168334776319675,
+     "sd": 0.0018430318710462251,
+     "half_width": 0.0019344579639169685,
+     "upper": 0.000617624486285001,
+     "lower": -0.003251291441548936,
+     "verdict": "PASS",
+     "old_mean": 34.93294573088021,
+     "new_mean": 34.97890027438646,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 6,
+     "mean": -0.002805893849231115,
+     "sd": 0.007720261080619791,
+     "half_width": 0.008103235090799254,
+     "upper": 0.005297341241568139,
+     "lower": -0.010909128940030368,
+     "verdict": "PASS",
+     "old_mean": 8.635623166667452,
+     "new_mean": 8.611277416663748,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.002370392932227779,
+     "sd": 0.005938579197494863,
+     "half_width": 0.006233170464070313,
+     "upper": 0.003862777531842534,
+     "lower": -0.008603563396298093,
+     "verdict": "PASS",
+     "old_mean": 10.429209842979363,
+     "new_mean": 10.45384077130043,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.014421369980799023,
+     "sd": 0.003648349834382264,
+     "half_width": 0.0038293311706376417,
+     "upper": 0.018250701151436666,
+     "lower": 0.010592038810161382,
+     "verdict": "FAIL",
+     "old_mean": 35.069329512005226,
+     "new_mean": 34.567218029014995,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.prefill_s": {
+     "blocks": 6,
+     "mean": -0.0037453518640363473,
+     "sd": 0.0034537272844016014,
+     "half_width": 0.003625054105393945,
+     "upper": -0.00012029775864240248,
+     "lower": -0.007370405969430292,
+     "verdict": "PASS",
+     "old_mean": 18.256317219340417,
+     "new_mean": 18.18794393999997,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C2.wall_tok_s": {
+     "blocks": 6,
+     "mean": 0.0023816430729145053,
+     "sd": 0.002927077294708757,
+     "half_width": 0.0030722789294661493,
+     "upper": 0.005453922002380655,
+     "lower": -0.0006906358565516441,
+     "verdict": "PASS",
+     "old_mean": 10.043114379431158,
+     "new_mean": 10.01917928099892,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 6,
+     "mean": 0.009123993037380524,
+     "sd": 0.00393594365064505,
+     "half_width": 0.0041311914677832386,
+     "upper": 0.013255184505163763,
+     "lower": 0.004992801569597286,
+     "verdict": "NOT PASSED",
+     "old_mean": 53.33782715005635,
+     "new_mean": 52.853558984051865,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 6,
+     "mean": -0.003248390452082271,
+     "sd": 0.0038517479628476067,
+     "half_width": 0.004042819138825751,
+     "upper": 0.00079442868674348,
+     "lower": -0.007291209590908022,
+     "verdict": "PASS",
+     "old_mean": 36.20719530716451,
+     "new_mean": 36.089586261921795,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 6,
+     "mean": -0.0010959409606196434,
+     "sd": 0.0036128188273062568,
+     "half_width": 0.0037920375998188385,
+     "upper": 0.002696096639199195,
+     "lower": -0.0048879785604384815,
+     "verdict": "PASS",
+     "old_mean": 11.200535327605314,
+     "new_mean": 11.212783314681777,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 6,
+     "mean": -0.006671587626139323,
+     "sd": 0.011334262218786435,
+     "half_width": 0.011896513651610482,
+     "upper": 0.0052249260254711586,
+     "lower": -0.018568101277749806,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.98726177215576,
+     "new_mean": 114.98059018452962,
+     "runs": {
+      "old": 12,
+      "new": 12
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "7ca34d90cd5d52e7b19dafaaaec7ea2271c2cf2544c725dbaaf1b9f458c39f1e"
+    ],
+    "new": [
+     "5f2885fdbee94b925dbd210b0cbadd7747d6052710e62740018ea4bc6829eec4"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "Blocks 1-3, then block by block to max 6 while NOT PASSED (prereg); ends FAIL (C2 decode) with C4 decode NOT PASSED"
+}

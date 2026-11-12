@@ -1,0 +1,22 @@
+{
+  "format": "llmp-d3ag-fa-spills/1",
+  "status": "DIAGNOSTIC: ptxas -v of the D512 eight-query head-group-eight MMA flash-attention kernels (sm_121a), the cause of D3a-f's +22% D512 prefill attention; no gate verdict",
+  "trace": "d3af-nsys-dsv4 (D3a-f): flash_attn_ext_f16<512> grid 48, block 32x8, 255 registers, 83,584 dynamic shared bytes in both arms; mean 8,239 us (v0.6.0) against 10,406 us (main) a launch, 1,273 launches",
+  "compiler": "the SDK's nvcc (aarch64-8486b6bf58a61039), each tree's own compile_commands.json line plus -Xptxas -v; objects discarded",
+  "kernel": "llmp_fattn_q16::flash_attn_ext_f16<512, 512, 8, 8, softcap 0, V_is_K_view 0, use_sparse 1> (src/kernels/ggml/fattn_mma_q16.cuh, DeepSeek V4's sparse prefill)",
+  "results": {
+    "v0.6.0 e8fd6389": {"stack_bytes": 96, "spill_stores": 194, "spill_loads": 148},
+    "main 62355238": {"stack_bytes": 360, "spill_stores": 1152, "spill_loads": 1212},
+    "main, combine barrier reverted": {"stack_bytes": 360, "spill_stores": 1152, "spill_loads": 1212},
+    "main, KV_rows parameter removed": {"stack_bytes": 360, "spill_stores": 1152, "spill_loads": 1212},
+    "main, empty-row guard removed": {"stack_bytes": 176, "spill_stores": 670, "spill_loads": 576},
+    "main, v0.6.0 mma.cuh": {"stack_bytes": 384, "spill_stores": 1036, "spill_loads": 1204},
+    "main, safe-divisor guard": {"stack_bytes": 176, "spill_stores": 672, "spill_loads": 580},
+    "main, __fdiv_rn guard": {"stack_bytes": 176, "spill_stores": 684, "spill_loads": 588},
+    "main, patch 0019 only": {"stack_bytes": 384, "spill_stores": 1036, "spill_loads": 1204},
+    "D3a-g: safe-divisor guard + patch 0019": {"stack_bytes": 96, "spill_stores": 194, "spill_loads": 148}
+  },
+  "dense_kernels_d3ag": "the same unit's dense D512 kernels (use_sparse 0, softcap 0/1) fall from 40 bytes stack, 32/20 spill bytes to 16 bytes stack, no spills",
+  "conclusion": "Two v0.9.0-era changes together raise the register-bound kernel's spills sixfold: the empty-row guard written as a guarded division (KQ_rowsum_j > 0 ? x / sum : 0) and mma.cuh's new remainder on the 16-row ldmatrix column index. D3a-g divides by a safe sum and then selects (the same quotient bits; zeros for an empty row) and patch 0019 keeps the 16-row index without the remainder. Upstream's combine-loop barrier (1bb2b9fcb) and KV_rows parameter are kept and are not the cause.",
+  "jobs": ["d3ag-ptxas-fa", "d3ag-ptxas-var2", "d3ag-ptxas-hdr2", "d3ag-ptxas-var3", "d3ag-ptxas-comb (spark, --shared)"]
+}

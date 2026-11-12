@@ -31,6 +31,9 @@ independent-reference checks and frozen-fixture repairs; see also
 | Truth/state cohorts | [Final controls](final-truth-state-controls.json) | All 123 unique checks PASS: initial 64, original 57 (including DSV4 14), and additional E4B 2. Added guard 17 PASS separately: E4B 2 are additional unique checks, Gemma26 15 repeat initial controls |
 | Native and operator checks | [Main native](final-main-native-checks.json), [operator proof/sanitizers](q8-i16-output-pair-loop-final-controls.json) | Main 581 PASS plus six incremental planner checks; 27 explicit architecture skips are not passes. Original-output proof and all three sanitizers PASS. The pair-loop's pre-registered micro guard (job 766) failed and was overridden by the orchestrating agent, not the owner ([below](#d3a-f-review-follow-up-2026-11-11)) |
 | gpt-oss, Qwen3.8 GGUF, DeepSeek speed on main (D3a-f) | [Below](#d3a-f-review-follow-up-2026-11-11) | gpt-oss **FAIL** (C4 decode +3.95%, C4 wall +1.44%; C1 decode −1.13%); Qwen3.8 GGUF NOT PASSED (C4 decode +0.72%, upper 1.27%; eight metrics PASS); DeepSeek **FAIL** on all nine metrics (decode +1.6 to +3.9%, prefill +2.2%). Causes traced; fixed in D3a-g (plan.md) |
+| D3a-g recovery, round 1 | [Below](#d3a-g-recovering-the-d3a-f-gaps-2026-11-11) | DeepSeek prefill and wall PASS (D512 spills fixed); DeepSeek C4 decode **FAIL** +1.92%, C2 NOT PASSED; gpt-oss C4 decode **FAIL** +4.42%; Qwen3.8 GGUF C4 decode NOT PASSED +1.42%. I16 on DeepSeek/Qwen3.8 attention was tried here and **withdrawn** ([landed scope](#d3a-g-landed-scope-2026-11-11)); remaining gap is the I16 recipe at 2–5 rows |
+| D3a-g round 2 (faster I16 dot, same bits) | [Below](#d3a-g-round-2-a-faster-bit-identical-i16-dot-2026-11-11) | Gemma26 (9 blocks) and Gemma31 (7) full gates **PASS**; gpt-oss C4 decode **FAIL** +3.02% (traced to the identical-code MoE expert kernel; workload-dependent: a copy workload is 1.0% faster); DeepSeek C2 decode **FAIL** +1.44%, C4 NOT PASSED +0.91% (about 1 ms of products a two-row step); Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%, upper 1.08%). Pins, shared set, touched model tests and PDL audit pass. Timed with the withdrawn I16 attention sites; DeepSeek's row is superseded by the landed-scope gate |
+| D3a-g landed scope (I16 attention withdrawn) | [Below](#d3a-g-landed-scope-2026-11-11) | DeepSeek V4 **FAIL** at three blocks: decode C1/C2/C4 +3.13/+1.68/+4.05%; C4 prefill PASS; other prefill and wall cells open at the stop. FixedPrompt back to main's 1.499; main's DeepSeek pins pass unchanged. gpt-oss, Qwen3.8 GGUF and Gemma keep their round-2 verdicts (their plans have no mqa/qsa Q8_0) |
 | History consensus speed beyond Gemma (S3) | [Below](#d3a-f-review-follow-up-2026-11-11) | Llama 3.2 1B: C1/C4 decode −2.08%/−0.65% against main without consensus; Qwen2.5 descriptive only (harness gap) |
 | Q8_0 outside the I16 grant (S4) | [Below](#d3a-f-review-follow-up-2026-11-11) | E4B Q8_0 PASS on sm_86 (X3 k4/k8, whole-model 10/10) and on the GB10 at 512-row chunks (10/10); grant not extended |
 | Final closure | Final controls above | Normal frozen 10 PASS; shared 4708 PASS/4709 selected, one pre-existing disabled timing test. Original failures and targeted repairs remain recorded; no full shared rerun |
@@ -157,6 +160,247 @@ agent, not by the owner.**
   (+1.358%). The orchestrating agent judged it within the 3.13% baseline spread
   and launched the strict seven-block Gemma31 gate anyway; that gate passed
   (C4 decode −1.508%).
+
+## D3a-g: recovering the D3a-f gaps (2026-11-11)
+
+D3a-g's timing rules were registered in [prereg-d3ag-speed.json](prereg-d3ag-speed.json)
+(SHA-256 `a503a5a3…`) before any run they govern; every gate job's first log
+line prints that hash and the new arm's `tools/source_manifest.py tree`
+digest. The old arm is D3a-f's v0.6.0 build (`e8fd6389`, `4ad1e112…`), reused.
+
+**What changed.**
+- *I16 product schedules.* `PairDot<rows>` (two outputs a block, every row in
+  one pass) becomes `MultiDot<P, Outs>`: rows in passes of P (1/2/4/8/16)
+  over Outs (1/2/4) outputs a block, chosen by rows, K and outputs
+  (`DefaultSchedule`). Every schedule keeps `Dot<1>`'s per-output thread
+  ownership, block order, fallback and four-warp reduction, so every sum is
+  bit for bit the same: the operator sweep compares every schedule's output
+  bytes with the default's on 104 shape/row cases (0 mismatches), and the
+  existing batched-row-equals-one-row and I16 precision tests pass. No new
+  numerical grant follows from it.
+- *I16 on `attention.mqa` and `attention.qsa` (withdrawn before landing; see
+  [landed scope](#d3a-g-landed-scope-2026-11-11)).* Their Q8_0 product roles (all
+  of them; Q8_0 only) declare the `product.block32_i16` site, so DeepSeek V4's
+  and DSpark's Q8_0 attention products (`q_b`, the indexer's `q_b`,
+  `out_b`, ...) take the I16 recipe instead of the exact-F32 vector kernel
+  they fell to when D3a removed Q8_0 from the dense Q8 grant. This is a new
+  role grant with its own evidence ([q8-i16-mqa-qsa-quality-evidence.json](q8-i16-mqa-qsa-quality-evidence.json), below),
+  which was never registered and is now marked a withdrawn candidate.
+- *D512 sparse attention.* The F16-query D512 MMA copy that DeepSeek's sparse
+  prefill runs spilled six times more at v0.9.0 (1,152/1,212 spill bytes
+  against 194/148, [record](d3ag-fa-d512-spills.json)). Two changes cause it
+  together: the empty-row guard written as a guarded division, and
+  `mma.cuh`'s new remainder on the 16-row `ldmatrix` index. The copy now
+  divides by a safe sum and then selects (the same quotient bits, zeros for
+  an empty row), and GGML patch 0019 keeps the 16-row index without the
+  remainder; ptxas then reports v0.6.0's 96-byte stack and 194/148 bytes.
+  Upstream's combine barrier and `KV_rows` parameter stay (neither changes
+  the spills); targeted flash-attention tests, the F16-query/sparse/empty-tail
+  cases and the PDL audit pass (checks below).
+
+**Operator sweep** (first round, diagnostic; its record was replaced by the second
+round's [d3ag-i16-operator-sweep.json](d3ag-i16-operator-sweep.json)). Against the fastest Q8_1 product (llmp.vecq's best schedule or
+GGML's MMVQ) on the same shapes, the I16 dot at one row is within 0–4%, at
+two to four rows 0–13% slower on the large gpt-oss/DeepSeek shapes, and
+20–120% slower on the small Qwen3.8 shapes (`hc` K 320 or N 320, `shexp`
+640): the recipe reads 72 activation bytes and runs four DP4A per 32 values
+a row, twice Q8_1's, and the multi-row products become issue-bound. The new
+schedules recover the old default's worst cases (for example K 1024 at five
+rows, −17%; four rows on 4096×2880, −5%), not that structural cost. A
+warp-owned variant with the same bits was slower everywhere and was dropped.
+
+**Speed** (GB10, `spark-job --gpu`, a 300 s idle step before each later
+gate job; slowdown positive when D3a-g is slower than v0.6.0; bounds the
+gate's one-sided 97.5% interval).
+
+| Comparison | Blocks | Verdict | Decode C1 / C2 / C4 | Prefill C1 / C2 / C4 | Wall C1 / C2 / C4 |
+| --- | --- | --- | --- | --- | --- |
+| [DeepSeek V4](d3ag-deepseek-speed.json) (spark) | 6 (max) | **FAIL**: C4 decode +1.92% [+1.38, +2.46]; C2 decode NOT PASSED +0.87% (upper 1.18%); the other seven PASS | +0.50 / +0.87 / **+1.92** | −0.23 / −0.20 / −0.10 | −0.02 / +0.15 / +0.27 |
+| [gpt-oss](d3ag-gptoss-speed.json) (spark) | 3 (stopped at FAIL) | **FAIL**: C4 decode +4.42% [+3.30, +5.54], C4 wall +1.59% [+1.04, +2.14] | −1.04 / – / **+4.42** | −0.04 / – / +0.14 | −0.48 / – / **+1.59** |
+| [Qwen3.8 GGUF](d3ag-qwen38-gguf-speed.json) (spark-b) | 6 (max) | **NOT PASSED**: C4 decode +1.42% (upper 2.28%); the other eight PASS | −3.29 / −0.89 / +1.42 | +0.05 / −1.02 / −0.26 | −1.20 / −1.00 / +0.08 |
+
+- *DeepSeek V4.* All nine metrics failed in D3a-f. Prefill and wall now pass
+  (the D512 fix), and C1 decode passes; C2/C4 decode remain. The I16 attention
+  products are 2–5% slower than v0.6.0's llmp.vecq at four and five rows on
+  `out_b` (8192×4096), and each verify step adds the I16 preparations; DSpark's
+  `fc` and part of `attn_kv` still run the exact-F32 vector kernel.
+- *gpt-oss and the Qwen3.8 GGUF.* Their Q8_0 products already took the I16
+  recipe; at four rows it is 5–13% (gpt-oss `attn_q`/`attn_output`), 50%
+  (`attn_k`/`attn_v`) and 25–70% (Qwen's `hc`) slower than the Q8_1 products
+  v0.6.0 ran, and the new schedules do not change that. Recovering C4 needs a
+  faster exact I16 dot (for example tensor-core integer sums that keep each
+  eight-value partial and the fixed reduction, so every sum stays bit for
+  bit), not a different arithmetic; [round 2](#d3a-g-round-2-a-faster-bit-identical-i16-dot-2026-11-11)
+  made the dot faster with the same bits.
+
+**Quality** ([withdrawn candidate evidence](q8-i16-mqa-qsa-quality-evidence.json); this paragraph
+understated the change, see [landed scope](#d3a-g-landed-scope-2026-11-11)). On spark-b:
+`Dsv4EngineTarget.FixedPrompt…` passes against llama.cpp with its unchanged
+bounds (worst watched |d| 1.9947 of 2.0, row 1; the documented worst before
+was 1.946, a narrow margin as the test warns); the 14 other DeepSeek/DSpark
+model controls pass; the scored passage (966 targets) is 2.788672 nats for
+both main and D3a-g (prefill-scored, identical digest; v0.6.0 2.783053, a
+D3a-era difference). The three DeepSeek frozen pins were re-recorded after
+those checks and pass (job `d3ag-dsv4-pins`).
+
+**Checks.** spark-b: targeted I16/decode/planner/admission/flash-attention/PDL
+tests 205/205 (no skips, `d3ag-targeted1`); shared `-LE 'models|timing'` 4708
+of 4709 (the pre-existing disabled timing test, `d3ag-shared1`); runtime PDL
+audit 0 accesses before a wait, the same 27 trigger-without-wait warnings;
+DeepSeek model tests as above. The schedules' bit identity is the sweep's.
+
+### D3a-g round 2: a faster bit-identical I16 dot (2026-11-11)
+
+The second round's timing rules were registered in
+[prereg-d3ag2-speed.json](prereg-d3ag2-speed.json) (SHA-256 `7e1f18a4…`)
+before any run they govern; every gate job's log prints that hash and the new
+arm's `source_manifest.py tree` digest (`9130f1a6…` on both Sparks; after
+timing only docs, these records and a scratch hand-back file changed, no
+`src/`, `tests/`, `tools/` or `third_party/` file). The old arm is v0.6.0
+(`e8fd6389`, `4ad1e112…`), rebuilt in `~/src/llmp-wt/d3ag-old` on each Spark.
+
+**What changed.** `MultiDot` issues all of a step's loads (weights, then every
+row's scale and both activation planes) before its products; `PackedDot<P>`
+(K ≤ 1,024, P 1/2/4) runs `Dot<1>`'s working threads of several outputs in
+one block with the prepared rows staged in shared memory, its weight loads
+coherent (no `__ldg`) after the PDL wait (RE-069); `DefaultSchedule` is a
+table by K, outputs and rows from the GB10 operator sweep. Every schedule's
+output bytes equal `Dot<1>`'s: 0 mismatches in 208 + 80 cases of the
+[sweep](d3ag-i16-operator-sweep.json) (normal activations and planted F32
+fallback blocks) and the new `DecodeGpuTest.I16SchedulesReturnDotOneBits`.
+So no numerical grant changes and the frozen pins hold unchanged. At two to
+four rows on the large gpt-oss/DeepSeek shapes the dot moves from 5–13%
+slower than the fastest Q8_1 product to −5% to +3%.
+
+**Speed** (GB10, `spark-job --gpu`, a 300 s idle step before each gate job;
+slowdown positive when D3a-g is slower than v0.6.0; bounds the gate's
+one-sided 97.5% interval).
+
+| Comparison | Blocks | Verdict | Decode C1 / C2 / C4 | Prefill C1 / C2 / C4 | Wall C1 / C2 / C4 |
+| --- | --- | --- | --- | --- | --- |
+| [gpt-oss](d3ag2-gptoss-speed.json) (spark) | 3 (stopped at FAIL) | **FAIL**: C4 decode +3.02% [+2.49, +3.54]; C4 wall +1.02% [+0.60, +1.43] open at the stop | −1.06 / – / **+3.02** | +0.19 / – / +0.02 | −0.36 / – / +1.02 |
+| [DeepSeek V4](d3ag2-deepseek-speed.json) (spark-b) | 6 (max) | **FAIL**: C2 decode +1.44% [+1.06, +1.83]; C4 decode NOT PASSED +0.91% [+0.50, +1.33]; the other seven PASS | −0.13 / **+1.44** / +0.91 | −0.28 / −0.37 / −0.32 | −0.24 / +0.24 / −0.11 |
+| [Qwen3.8 GGUF](d3ag2-qwen38-gguf-speed.json) (spark-b) | 6 (max) | **NOT PASSED**: C4 decode −0.24% [−1.55, +1.08] (block SD 1.25%); the other eight PASS | −3.33 / −1.85 / −0.24 | +0.13 / −0.70 / −0.13 | −1.15 / −1.00 / −0.15 |
+| [Gemma31](d3ag2-gemma31-speed.json) (spark) | 7 (full gate) | **PASS**, all six | −0.87 / – / −1.57 | −0.24 / – / −0.15 | −0.60 / – / −0.76 |
+| [Gemma26](d3ag2-gemma26-speed.json) (spark-b) | 9 (full gate) | **PASS**, all six | −1.89 / – / −1.59 | +0.01 / – / −0.56 | −1.04 / – / −1.17 |
+
+Against round 1, gpt-oss C4 decode goes from +4.42% to +3.02%, DeepSeek C4
+decode from +1.92% to +0.91% and the Qwen3.8 GGUF's C4 decode mean from
++1.42% to −0.24%; DeepSeek C2 decode does not improve (+0.87% to +1.44%).
+
+*Gemma screens.* Both two-block screens' means were faster than v0.6.0
+(Gemma31 C1/C4 decode −0.94/−1.53%, Gemma26 −1.71/−1.40%), but their upper
+bounds (Gemma31 up to +7.7%, Gemma26 up to +5.8%, two blocks) were within
+0.5% of the margin or beyond it, so the prereg's full gates followed:
+Gemma31's seven blocks pass; Gemma26's nine pass (C1/C4
+decode −1.89/−1.59%, every upper bound at most +0.70%).
+
+*gpt-oss: the C4 gap is in the routed-expert kernel and depends on the
+content* ([diagnostics](d3ag2-gptoss-diagnostics.json)). Two matched nsys
+pairs of whole gate runs on the round-2 binaries (orders new/old and old/new,
+381 four-row C4 steps a trace): the step is +0.93 ms (45.64 to 46.56 ms), the
+new arm's own Q8_0 attention products are 0.3 ms faster than v0.6.0's
+`VecQKernel` (I16 `MultiDot` 7.62 ms plus 0.21 ms preparation against
+7.91 ms, with 0.23 ms less Q8_1 quantization), and the whole loss is the MoE
+expert `VecQKernel` (+1.17 ms, 26.40 to 27.56 ms), whose code and launch
+shapes are the same in both arms. The two arms' greedy replies differ (no reply
+digest is shared between them), so the four rows of a C4 step route to
+different experts. A direct check of that: the same harness with only its
+instruction changed to a verbatim copy (job `d3ag3-copy`, one primed old run
+then two ABBA blocks; a diagnostic, not a gate) puts the new arm 1.0% *faster*
+at C4 decode (88.59 to 89.49 tok/s) as at C1 (53.84 to 54.38). Its replies
+still differ between the arms, so it is a different content, not identical
+forced tokens; a forced-token timing needs a request field for the runtime's
+teacher forcing (`GenerateOptions::teacher`, test-only today) in both arms,
+the frozen v0.6.0 one included, and was not done. The gate verdict stands: on
+the gate's workload gpt-oss C4 decode is 3.02% slower, and that loss is in
+which experts the replies select, not in the products this slice changed.
+
+*DeepSeek: about 1 ms of products a two-row step*
+([diagnostics](d3ag2-deepseek-diagnostics.json)). The C2/C4 cells run no
+drafts (one token a step in both arms). Two nsys pairs (new/old, old/new;
+about 250 matched C2 steps a trace) put the C2 steps' GPU span +0.61% and
++1.11% and their product kernels +0.94 and +0.99 ms a step. In the old-first
+pair that is the I16 preparations (+0.22 ms), one product still on the
+exact-F32 `VectorKernel` (+0.32 ms with three small ones, absent at v0.6.0),
+a small `MultiDot` excess at two rows (about +0.15 ms) and +0.26 ms in the
+routed-expert `VecQKernel` (same code; content again), less about 0.3 ms
+saved in quantization and elementwise kernels. Under nsys the C4 steps show
+no loss in either order (−2.45%, +0.30%), so the gate's C4 +0.91% is not
+localized by these traces.
+
+**Checks** (spark, on the timed tree). Shared `-LE 'models|timing'`: 4709 of
+4709 run pass; the pre-existing disabled timing test is not run
+(`d3ag3-shared`, which also built every target). Model tests
+`-L models -R 'Qwen38|Dsv4|Gemma4|Gemma26|Gemma31|GemmaAssistantV1'`: 123/123,
+including every frozen pin (the DeepSeek pins as re-recorded in round 1, since
+returned to main's, the
+Qwen3.8 GGUF, Gemma26/31 and assistant pins unchanged); `GptOss` 13/13 with and
+without the F4 store (`d3ag3-models2`); no test skipped. Runtime-wide
+`tools/pdl_audit.py` on `llmp-runtime`: 0 accesses before a PDL wait, the same
+27 trigger-without-wait warnings. A first model-test job (`d3ag3-models`) set
+`LLMP_TEST_V1_STORE` to the gpt-oss F4 store for every suite, so the other
+families' artifacts were missing; it measured nothing and was rerun.
+
+### D3a-g landed scope (2026-11-11)
+
+**The I16 extension to `attention.mqa` and `attention.qsa` was withdrawn
+before landing** (adversarial review, 2026-11-11). What lands is the D512
+safe-select fix in `fattn_mma_q16.cuh`, GGML patch 0019, round 2's
+bit-identical I16 schedules (`MultiDot`, `PackedDot`, `DefaultSchedule`), the
+operator bench and `DecodeGpuTest.I16SchedulesReturnDotOneBits`. The mqa/qsa
+sites are main's again, and so are the three DeepSeek frozen pins
+(`dsv4_target`, `dsv4_dspark`, `dsv4_iq2xxs`). Three reasons:
+
+- *The evidence was borrowed, not attributed.* Admission matches a numerical
+  site to an evidence record by change, semantic, device and encoding only
+  (`src/runtime/component_admission.cc`), so declaring
+  `product.block32_i16` on mqa/qsa silently used the three existing I16
+  reports, whose named roles exclude these components.
+  [q8-i16-mqa-qsa-quality-evidence.json](q8-i16-mqa-qsa-quality-evidence.json)
+  was never registered; it is now marked a withdrawn candidate.
+- *`attention.qsa` (Qwen3.8) had no executed comparison at all.*
+- *The decode-path quality check moved, and was compared with the wrong
+  baseline.* `Dsv4EngineTarget.FixedPrompt…` against llama.cpp went from
+  **1.499 on main** ([final controls](final-truth-state-controls.json), job
+  820) to **1.9947** with I16 attention, against a 2.0 bound. Round 1 compared
+  1.9947 with an older 1.946 (G6a's MXFP8-arm figure) and called the margin
+  unchanged in kind; against main it is a +0.50 move to within 0.005 of the
+  bound. The scored passage did not see it because it is prefill-scored.
+
+Re-proposing I16 for these roles is plan item D3a-h: role-scoped evidence
+first, then a decode-path quality measure against an independent truth.
+
+**Checks on the landed tree** (manifest `a5a7c81c…`). spark, `d3ag4-targeted`
+(`--shared`): `-LE 'models|timing' -R 'I16|GgmlPdlOrder|FlashAttn|Fattn|DecodeGpu'`
+58/58 pass, none skipped; runtime-wide `tools/pdl_audit.py` on `llmp-runtime`:
+0 accesses before a PDL wait, the same 27 trigger-without-wait warnings.
+spark-b, `d3ag4-models` (`--gpu`, default per-suite stores): `-L models -R
+'Dsv4|Qwen38'` 62/62 pass, none skipped, including main's three DeepSeek pins
+and the Qwen3.8 GGUF pin unchanged; FixedPrompt worst watched |d| **1.4990**
+(row 7 token 563; bound 2), main's value.
+
+**DeepSeek V4 re-gate** ([record](d3ag-landed-deepseek-speed.json); rules
+pre-registered in [prereg-d3ag-landed-speed.json](prereg-d3ag-landed-speed.json),
+SHA-256 `a6d76b2f…`, printed first in each job with both arms' manifests;
+spark, `spark-job --gpu`, a 300 s idle step before each block; old arm v0.6.0
+`e8fd6389`, `4ad1e112…`, rebuilt in `~/src/llmp-wt/d3ag-old`).
+
+| Comparison | Blocks | Verdict | Decode C1 / C2 / C4 | Prefill C1 / C2 / C4 | Wall C1 / C2 / C4 |
+| --- | --- | --- | --- | --- | --- |
+| [DeepSeek V4](d3ag-landed-deepseek-speed.json) (spark) | 3 (stopped at FAIL) | **FAIL**: C1 decode +3.13% [+3.02, +3.25], C2 +1.68% [+1.04, +2.32], C4 +4.05% [+3.42, +4.68]; C4 prefill PASS; the rest open at the stop | **+3.13** / **+1.68** / **+4.05** | +0.24 / +0.23 / −0.08 | +1.11 / +0.70 / +0.85 |
+
+This is the expected direction: without the I16 sites DeepSeek's Q8_0
+attention products (`q_b`, the indexer's `q_b`, `out_b`, …) run the exact-F32
+vector kernel again, as on main in D3a-f, while v0.6.0 ran them as Q8_1
+products; C1 suffers too because its DSpark verify steps run several rows. The
+prefill and wall gains of round 1 (the D512 fix) are unaffected in kind
+(C4 prefill passes). gpt-oss, the Qwen3.8 UD-IQ3_XXS GGUF and Gemma26/31 were
+not re-gated: only the `dsv4` and `qwen38` mappings instantiate mqa/qsa, and
+the Qwen3.8 GGUF's qsa tensors are Q6_K (`attn_q/k/v/output`) and BF16
+(indexer), its two Q8_0 `attn_qkv`/`attn_gate` tensors belonging to
+`attention.gdn`, which keeps its grant (GGUF header read on the archive copy).
+Their round-2 verdicts stand.
 
 ## Historical development and earlier snapshots
 

@@ -25,11 +25,22 @@ std::expected<std::uint64_t, std::string> WorkspaceBytes(const Input& input);
 // Queues exactly one launch. The explicit graph activation payload is paid,
 // immutable for each reader, and disjoint from raw X, W and Y through completion.
 Status RunPrepare(const Input& input, void* prepared, std::uint64_t bytes, Stream stream);
-Status RunPrepared(const Product& product, const void* prepared, std::uint64_t bytes,
-                   Stream stream);
+// The dot's schedule: rows a pass (1, 2, 4, 8, 16) and outputs a block (1, 2,
+// 4; 2 at most at 16 rows a pass). Zero takes the default by rows; a forced
+// one is for measurement. No schedule changes a sum.
+// packed (K at most 1,024; 1, 2 or 4 rows a pass): as many outputs a
+// block as fill Dot<1>'s working threads, outputs_per_block unused.
+struct Schedule {
+  unsigned rows_per_pass = 0;
+  unsigned outputs_per_block = 0;
+  bool packed = false;
+};
+Status RunPrepared(const Product& product, const void* prepared, std::uint64_t bytes, Stream stream,
+                   Schedule schedule = {});
 std::expected<std::uint64_t, std::string> WorkspaceBytes(const Product& product);
 // Y must be disjoint from X and every weight part. Workspace must be
 // eight-byte-aligned and disjoint from all operands through completion.
 // No allocation, no capture-time host synchronization; queues prepare then dot.
-Status Run(const Product& product, void* workspace, std::uint64_t bytes, Stream stream);
+Status Run(const Product& product, void* workspace, std::uint64_t bytes, Stream stream,
+           Schedule schedule = {});
 }  // namespace llmp::kernels::decode::i16
