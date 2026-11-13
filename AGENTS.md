@@ -467,6 +467,17 @@ the commit gate.
     slices at once, review beside gates, fillers while waiting
     (docs/workflow.md, "Keeping the pipeline full"). M3.6's specifics are in
     docs/engine-components.md ("Migration and its gate").
+    *Token economy (owner, 2026-11-13):* the strongest model is reserved
+    for heavy-path builders (kernels, lowering, graphs, paging, numerics),
+    adversarial reviews and debugging; sonnet builds ordinary slices
+    (serving, API, config, importer mappings, tools, docs, reference
+    scripts, gate runs). Set effort explicitly on every agent: low for
+    mechanical work, medium for ordinary builders, high only for design,
+    debugging and heavy-path review. Agents read logs, diffs and
+    transcripts by `tail`/`grep` or through a sonnet subagent that returns
+    only its conclusion, hand off at about 60% context with a state list,
+    decide quality questions under rule 11 instead of handing back, and
+    keep hand-backs under about 60 lines.
 14. **Models are downloaded once, into the archive** (D-114). Source
     checkpoints live in the model archive on the NAS
     (`/mnt/llm/checkpoints`); docs/model-archive.md's "Downloader
