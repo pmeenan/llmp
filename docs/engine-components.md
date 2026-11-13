@@ -1134,6 +1134,26 @@ sandwich, GELU-tanh or SiLU) and `head.linear` (the output rows, the
 product, the stage's final softcap as scale, tanh, scale, and the
 host-greedy argmax on a greedy step).
 
+**Multi-section rotation** (slice P3b-1a). `attention.dense` takes an
+optional `rope_sections` (three or four section widths in rotated pairs,
+their pairs the rotation's: GGML's IMROPE, M-RoPE; the qwen35 mapping
+reads `rope.dimension_sections`, transformers' `mrope_section`), only on a
+plain NEOX rotation of a cached attention. Such an instance reads the
+step's four-section rotary positions (`StepContext::Positions(4)`, which
+the engine writes from the slot's rotary map, engine.md "Rotary
+positions"): a step holding media rows (an injected segment) rotates by
+`RopeMode::kInterleavedMulti`; any other step's rows are text, every
+section one position, so it rotates NEOX at the first section's
+positions, the same rotation with the same kernels as before (on
+Qwen3.8-27B a short text chat's paid plans select the same kernel
+multiset before and after, `ggml.rope.neox` and `ggml.rope_set_rows.fused`
+among them; slice P3b-1a's report). Masks keep the one-section positions, the cells. QSA's fused
+prep (`llmp.qsa.prep`, both schedules) turns each pair by its IMROPE
+section's positions (`PackedSections`), so a media step that selects it
+for this rotation is exact; an exact device mask takes the four-section
+input's first section as its positions only in a step that reads block
+positions (QSA's), where the engine refuses rotary maps.
+
 The Q1 image foundation adds stateless `norm.channel`: channels occupy the
 shared stream width and each pixel is one independent row. It emits
 `L2Norm(x, eps) * sqrt(channels) * weight`, optionally followed by SiLU;

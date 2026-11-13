@@ -3950,6 +3950,60 @@ TEST(ComponentsTest, DenseAttentionNoPeAndUnweightedQkNormMatchesReference) {
   EXPECT_GE(CountIn(g->step.graph, ir::Op::kRmsNorm), 3U);
 }
 
+// The Qwen3.5 family's interleaved multi-section rotation (M-RoPE,
+// rope_sections): a text step rotates NEOX at the first of the step's four
+// sections (every section a text row's position), a step holding media rows
+// (an injected segment) by GGML's IMROPE over all four. Text steps match
+// the reference (the rotation's NEOX at the rows' positions).
+TEST(ComponentsTest, DenseAttentionMultiSectionRotation) {
+  const auto ref = [](std::vector<std::int64_t> sections, bool stateless) {
+    return C("attention.dense",
+             {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
+              P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
+              P("rotation", N("neox")), P("rope_dims", I(16)), P("rope_base", R(10000.0)),
+              P("rope_scale", R(1.0)), P("rope_sections", ParamValue(std::move(sections))),
+              P("stateless", ParamValue(stateless))});
+  };
+  auto in = MakeInstance(ref({4, 2, 2, 0}, false), kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  ASSERT_TRUE(in->def->shapes(*in).has_value());
+  std::vector<format::TensorFormat> formats(5);
+  formats[0] = Vector(kWidth);
+  formats[1] = Matrix(Encoding::kF32, kWidth, 128);
+  formats[2] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[3] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[4] = Matrix(Encoding::kF32, 128, kWidth);
+  const std::vector<std::uint64_t> cells{32, 32};
+  Compare(*in, formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance);
+  for (const bool media : {false, true}) {
+    SCOPED_TRACE(media ? "a step holding media rows" : "a text step");
+    auto shape = AttentionSteps(32)[0].shape;
+    shape.segments[1].embeds = media;
+    auto g = BuildComponent(*in, shape, formats, cells);
+    ASSERT_TRUE(g.has_value()) << g.error();
+    EXPECT_TRUE(std::ranges::any_of(g->step.inputs, [](const StepInput& i) {
+      return i.kind == InputKind::kPositions && i.sections == 4;
+    }));
+    std::size_t ropes = 0;
+    for (const ir::Node& n : g->step.graph.nodes()) {
+      if (n.key.op != ir::Op::kRope) continue;
+      ++ropes;
+      const auto p = n.Params<ir::RopeParams>();
+      EXPECT_EQ(p.mode, media ? ir::RopeMode::kInterleavedMulti : ir::RopeMode::kNeox);
+      EXPECT_EQ(p.sections, (media ? std::array<std::uint32_t, 4>{4, 2, 2, 0}
+                                   : std::array<std::uint32_t, 4>{}));
+    }
+    EXPECT_EQ(ropes, 2U);  // Q's and K's
+  }
+  // Sections whose pairs are not the rotation's, of another count, or on a
+  // stateless attention are refused.
+  for (const auto& [sections, stateless] : std::vector<std::pair<std::vector<std::int64_t>, bool>>{
+           {{4, 2, 2, 1}, false}, {{8}, false}, {{4, 2, 2, 0}, true}}) {
+    auto bad = MakeInstance(ref(sections, stateless), kFacts, Site::kLayer, 0, 1);
+    EXPECT_TRUE(!bad.has_value() || !bad->def->shapes(*bad).has_value());
+  }
+}
+
 TEST(ComponentsTest, DenseAttentionValueScaleAndOutputBiasMatchesReference) {
   const std::vector<std::uint64_t> cells{32, 32};
   auto in = MakeInstance(

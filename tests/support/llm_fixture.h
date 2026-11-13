@@ -36,6 +36,7 @@
 #include "engine/paged_node.h"
 #include "expected_error.h"
 #include "fake_step_source.h"
+#include "ir/graph.h"
 #include "kernels/common/lower.h"
 #include "kernels/common/recording_launch.h"
 #include "llm_test_access.h"
@@ -248,6 +249,26 @@ class LlmFixture : public ::testing::Test {
           return std::vector<kn::InputSlot>{{.bytes = std::uint64_t{shape.rows()} * kExtent,
                                              .segment = 0,
                                              .kind = kn::InputKind::kTokens}};
+        };
+      }
+      if (rotary_shapes_) {
+        // A four-section positions input in every program (M-RoPE's,
+        // StepContext::Positions(4)): what each run stages is seen_inputs[0].
+        // With block_positions_, QSA's block positions too (seen_inputs[1]).
+        o.extra_inputs = [block = block_positions_,
+                          context = context_rows_](const pl::StepShape& shape) {
+          std::vector<kn::InputSlot> slots{{.bytes = std::uint64_t{shape.rows()} * 16,
+                                            .segment = llmp::ir::kJoinedSegment,
+                                            .kind = kn::InputKind::kPositions,
+                                            .sections = 4}};
+          if (block)
+            slots.push_back({.bytes = 16,
+                             .segment = 0,
+                             .kind = kn::InputKind::kBlockPositions,
+                             .cells = {.capacity = context, .block = 4},
+                             .read = 1,
+                             .sections = 4});
+          return slots;
         };
       }
       o.spec = spec_;
@@ -639,6 +660,9 @@ class LlmFixture : public ::testing::Test {
   // bytes mapped as the runner's runtime memory (its base, once prepared).
   bool hidden_shapes_ = false;
   bool media_shapes_ = false;
+  // P3b-1a: every program takes four-section rotary positions.
+  bool rotary_shapes_ = false;
+  bool block_positions_ = false;  // with rotary_shapes_: QSA's block positions
   std::uint64_t hidden_port_bytes_ = 0, hidden_port_ = 0;
 };
 

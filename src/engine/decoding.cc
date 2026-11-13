@@ -415,7 +415,7 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
                        .greedy = greedy && w.greedy,
                        .row_invariant = false,
                        .alone = false});
-    segments.push_back({.tokens = tokens, .bytes = {}});
+    segments.push_back({.tokens = tokens, .bytes = {}, .rotary = w.rotary});
     of.push_back(i);
   }
   if (!scored) {
@@ -529,7 +529,8 @@ DecodeReport DecodingOrchestrator::Certain(std::span<const DecodeWork> work) {
                        .alone = false});
     segments.push_back(
         {.tokens = std::span<const std::int32_t>(histories[i]).subspan(whole ? past : 0),
-         .bytes = {}});
+         .bytes = {},
+         .rotary = unit.rotary});
     views.push_back(whole ? std::span<const std::int32_t>(histories[i])
                           : std::span<const std::int32_t>{});
     indexes.push_back(i);
@@ -933,7 +934,10 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   }
   std::vector<SegmentWork> segments;
   for (std::size_t i = 0; i < verified.size(); ++i)
-    segments.push_back({.tokens = verified[i], .bytes = {}, .history = histories[i]});
+    segments.push_back({.tokens = verified[i],
+                        .bytes = {},
+                        .history = histories[i],
+                        .rotary = work[of[i]].rotary});
   WaveReport wave = verify_runner ? verify_runner(pending, segments, Readback(pending))
                                   : RunWave(*runner_, *composer_, pending, segments,
                                             /*advance=*/false, {}, {}, {}, Readback(pending));

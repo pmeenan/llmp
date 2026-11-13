@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -278,26 +279,84 @@ TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
   const auto grid = ints(*pos.find("grid"));
   const auto merge = static_cast<std::uint32_t>(*pos.find("merge")->int64());
   const auto rows = static_cast<std::uint32_t>(ids.size());
-  std::vector<std::int32_t> mine(4 * std::size_t{rows});
-  std::uint32_t next = en::TextPositions(0, 0, first, rows, mine);
-  const en::Grid g{.t = static_cast<std::uint32_t>(grid[0]),
-                   .h = static_cast<std::uint32_t>(grid[1]) / merge,
-                   .w = static_cast<std::uint32_t>(grid[2]) / merge};
+  ASSERT_EQ(grid[0], 1);
+  const en::RotaryGrid g{.first = first,
+                         .h = static_cast<std::uint32_t>(grid[1]) / merge,
+                         .w = static_cast<std::uint32_t>(grid[2]) / merge};
   ASSERT_EQ(g.rows(), image_rows);
-  const auto after = en::GridPositions(next, g, first, rows, mine);
-  ASSERT_TRUE(after.has_value());
-  next = *after;
-  // A video's grid (t > 1) is not the image rule's: refused.
-  EXPECT_FALSE(en::GridPositions(0, {.t = 2, .h = 3, .w = 4}, 0, rows, mine).has_value());
-  next = en::TextPositions(next, first + image_rows, rows - first - image_rows, rows, mine);
+  const std::array map{g};
+  ASSERT_TRUE(en::ValidRotary(map));
+  // Every section of the whole prompt, then of each cell alone (a decode
+  // step's: the shift of the grids before it), from the same map.
+  std::vector<std::int32_t> mine(4 * std::size_t{rows});
+  std::vector<std::int32_t> alone(4 * std::size_t{rows});
+  for (std::uint32_t s = 0; s < 4; ++s) {
+    std::size_t i = 0;
+    en::RotaryPositions(map, 0, rows, s, [&](std::int32_t v) { mine[(s * rows) + i++] = v; });
+    for (std::uint32_t r = 0; r < rows; ++r)
+      en::RotaryPositions(map, r, 1, s, [&](std::int32_t v) { alone[(s * rows) + r] = v; });
+  }
+  EXPECT_EQ(alone, mine);
+  // Every section against transformers' get_rope_index, value for value.
   const auto want = pos.find("positions");
+  ASSERT_TRUE(want.has_value());
   for (std::size_t s = 0; s < 3; ++s) {
     const auto section = ints(want->at(s));
     ASSERT_EQ(section.size(), rows);
     for (std::uint32_t r = 0; r < rows; ++r)
       EXPECT_EQ(mine[(s * rows) + r], section[r]) << "section " << s << " row " << r;
   }
-  EXPECT_EQ(std::int64_t{next} - rows, *pos.find("delta")->int64());
+  // The next text row's position (the cell after the prompt): its delta.
+  std::int64_t next = 0;
+  en::RotaryPositions(map, rows, 1, 0, [&](std::int32_t v) { next = v; });
+  EXPECT_EQ(next - rows, *pos.find("delta")->int64());
+  // A grid's fourth section is 0; a text row's every section its position.
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const bool image = r >= first && r < first + image_rows;
+    EXPECT_EQ(mine[(3 * std::size_t{rows}) + r], image ? 0 : mine[r]) << "row " << r;
+  }
+  // Grids out of order, overlapping or empty are not a map.
+  EXPECT_FALSE(en::ValidRotary(std::array{g, g}));
+  EXPECT_FALSE(en::ValidRotary(std::array{en::RotaryGrid{.first = 3, .h = 0, .w = 2}}));
+  EXPECT_TRUE(en::ValidRotary(std::array{en::RotaryGrid{.first = 0, .h = 1, .w = 2},
+                                         en::RotaryGrid{.first = 2, .h = 2, .w = 1}}));
+
+  // The step's positions input, written from the map: a decode step after
+  // the image (one row at the prompt's end) takes the shifted position, a
+  // one-section input the cells whatever the map, and a joined step each
+  // segment's own map.
+  {
+    const kn::InputSlot four{
+        .segment = ir::kJoinedSegment, .kind = kn::InputKind::kPositions, .sections = 4};
+    const kn::InputSlot one{.segment = ir::kJoinedSegment, .kind = kn::InputKind::kPositions};
+    const pl::StepShape prompt{.segments = {{.slot = 0, .rows = rows, .past = 0}}};
+    const std::array<std::span<const en::RotaryGrid>, 1> maps{std::span(map)};
+    std::vector<std::int32_t> staged(4 * std::size_t{rows});
+    ASSERT_TRUE(en::step_inputs::WritePositions(four, prompt, maps,
+                                                std::as_writable_bytes(std::span(staged))));
+    EXPECT_EQ(staged, mine);
+    std::vector<std::int32_t> cells(rows);
+    ASSERT_TRUE(en::step_inputs::WritePositions(one, prompt, maps,
+                                                std::as_writable_bytes(std::span(cells))));
+    for (std::uint32_t r = 0; r < rows; ++r) EXPECT_EQ(cells[r], static_cast<std::int32_t>(r));
+    // Joined: the media prompt's next row beside a text-only slot's.
+    const pl::StepShape joined{
+        .segments = {{.slot = 0, .rows = 1, .past = rows}, {.slot = 1, .rows = 2, .past = 7}}};
+    const std::array<std::span<const en::RotaryGrid>, 2> both{std::span(map), {}};
+    std::vector<std::int32_t> step(4 * 3);
+    ASSERT_TRUE(en::step_inputs::WritePositions(four, joined, both,
+                                                std::as_writable_bytes(std::span(step))));
+    for (std::size_t s = 0; s < 4; ++s) {
+      EXPECT_EQ(step[(s * 3) + 0], next) << "section " << s;
+      EXPECT_EQ(step[(s * 3) + 1], 7) << "section " << s;
+      EXPECT_EQ(step[(s * 3) + 2], 8) << "section " << s;
+    }
+    // A map that is not sorted grids is refused.
+    const std::array bad{g, g};
+    const std::array<std::span<const en::RotaryGrid>, 1> bad_maps{std::span(bad)};
+    EXPECT_FALSE(en::step_inputs::WritePositions(four, prompt, bad_maps,
+                                                 std::as_writable_bytes(std::span(staged))));
+  }
 
   // The rotations at those positions: kMulti (Qwen2-VL) and
   // kInterleavedMulti (Qwen3-VL's text) on the reference executor.

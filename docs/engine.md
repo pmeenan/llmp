@@ -835,17 +835,36 @@ placement and every image. Only a target's prompt rows take them
   mask a host mask (`InputSlot::spans`), which `step_inputs::WriteComputed`
   stages from the segment's spans; spans over exact-rows masks (a kernel
   that makes its own causal rows) or chunked windows are refused.
-- **Rotary positions** (`SegmentWork::rope_positions`): a step whose
-  positions input has several sections (M-RoPE, `RopeMode::kMulti`,
-  `kInterleavedMulti`) takes each row's sections from its work, section-
-  major; `GridPositions` and `TextPositions` give transformers' Qwen2-VL
-  rule (an image's grid from its start, the next text at start +
-  max(h, w); a video's grid, t > 1, is refused). The helpers and the
-  rotations are checked against transformers; no model's step reads the
-  input yet. Cells and masks keep the rows' sequential positions. Only
-  prefill steps take them: a later row's rotary offset (decode after an
-  image whose rows' positions are not sequential) is not carried yet, so
-  no runtime entry passes them.
+- **Rotary positions** (`SegmentWork::rotary`, slice P3b-1a): a slot's
+  rotary map is its media grids over its cells (`engine::RotaryGrid`:
+  cells `[first, first + h·w)` hold an image's merged grid, raster order),
+  from which every step of that slot writes a multi-section positions
+  input (`step_inputs::WritePositions`): a text row at its cell plus the
+  shift of the grids before it (each `max(h, w) - h·w`) in every section,
+  a grid's row at its start (the position its first row would have had)
+  in the temporal section, `start + y` and `start + x` in height and
+  width, 0 in the fourth (transformers' `get_rope_index` image rule and
+  llama.cpp mtmd's `n_pos = max(nx, ny)`; checked against transformers'
+  golden, `injected_rows_test`). A one-section positions input (masks,
+  single-axis rotations) stays the cells. The runtime's branch holds the
+  map of its latest prompt (`Llm::Branch::rotary_`): `BeginMediaPrompt`
+  builds it from the whole prompt's media grids (`PromptMedia::grid_w`,
+  `grid_h`), so it covers any prefix the prompt reuses; every other prompt
+  clears it (its rows and any prefix it reuses are text, since media keys
+  are never tokens); the target's prompt chunks, decode, certain-row and
+  verify steps and mixed waves pass it (`DecodeWork::rotary`), so a decode
+  after an image carries its shift. Drafter steps (prompt catch-up, draft
+  passes) pass none: a media prompt runs on a target without drafters
+  (`BeginMediaPrompt` refuses one), and the qwen35-mtp mapping carries no
+  `rope_sections`; giving a drafter the target's map, as llama.cpp does, is
+  open for P3b-1b. A model whose target steps take multi-section positions
+  (`ModelRunner::rotary_sections`) refuses a media span without a grid; one
+  whose steps read block positions (QSA's block keys, Qwen3.8 Flash Next:
+  `ModelRunner::reads_block_positions`, whose kernels place blocks by cell)
+  refuses a media prompt placed by grids before any work (a step that still
+  meets a map there is refused at staging); a diagnostic snapshot of a
+  branch with a map is refused (it would restore without one). A video's
+  grid (a temporal axis) is not this rule's (slice P5).
 - **Chunks** (`PrefillOrchestrator::ChunkRows`, the runtime's
   `PromptSession::PlanRows`, used by every chunk, hint and wave choice):
   no chunk splits a bidirectional span (a chunk ends before one it would

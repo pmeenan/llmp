@@ -77,6 +77,7 @@
 #include "engine/decoding.h"
 #include "engine/execution_contract.h"
 #include "engine/host_buffer.h"
+#include "engine/injected_rows.h"
 #include "engine/live_state.h"
 #include "engine/model_runner.h"
 #include "engine/paged_node.h"
@@ -570,7 +571,11 @@ class Llm : public Served {
   // reused only over the same digest at the same positions; two encodings
   // under one digest would alias. With `bidirectional`, the rows see one
   // another (an image's: llama.cpp's non-causal image ubatch, transformers'
-  // token-type mask); no prefill chunk splits them.
+  // token-type mask); no prefill chunk splits them. `grid_w` x `grid_h`
+  // (raster, w fastest; their product `rows`) is the rows' merged grid, which
+  // a model rotating by multi-section positions (M-RoPE) places them by
+  // (engine/injected_rows.h RotaryGrid); 0 states none, which such a model
+  // refuses and every other ignores.
   struct PromptMedia {
     std::uint32_t first = 0, rows = 0;
     std::span<const float> values{};
@@ -578,6 +583,7 @@ class Llm : public Served {
     bool bidirectional = true;
     std::uint64_t device = 0, device_bytes = 0;
     int owner = 0;
+    std::uint32_t grid_w = 0, grid_h = 0;
   };
   // The history's key of media row `row` (a negative ID no token has).
   static std::int32_t MediaKey(const base::Sha256Digest& digest, std::uint32_t row);
@@ -754,6 +760,16 @@ class Llm : public Served {
     std::atomic<std::uint32_t> continuations_{0};
     bool capacity_refused_ = false;
     const PromptSession* prompt_session_ = nullptr;
+    // The rotary map of its latest prompt (a media prompt's grids, M-RoPE;
+    // engine/injected_rows.h), which its steps take (SegmentWork::rotary):
+    // every prompt sets it, from the whole prompt, so it covers whatever
+    // prefix the prompt reused. Host metadata, paid (rotary_payment_).
+    std::vector<engine::RotaryGrid> rotary_;
+    engine::HostPayment rotary_payment_{};
+    void ReleaseRotary() {
+      rotary_ = {};
+      rotary_payment_ = {};
+    }
     const GenerationSession* generation_session_ = nullptr;
     execution::AdaptiveDepth decoding_{1};
     execution::AdaptiveDepth saved_decoding_{1};

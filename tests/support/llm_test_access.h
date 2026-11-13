@@ -94,6 +94,10 @@ struct LlmDecodeObservation {
 // private production decoding policy. Native work and failures still run
 // through the runner, source and device providers.
 struct LlmTestAccess {
+  // P3b-1a's control: the branch's rotary map dropped after a media prompt
+  // opened (its rows then take their cells as positions in every section,
+  // the behaviour before rotary maps).
+  static void DropRotary(Llm::Branch& branch) { branch.ReleaseRotary(); }
   static void ObserveDepth(Llm& model, Llm::Branch& branch, std::uint32_t depth,
                            std::uint32_t kept) {
     model.BranchDecoding(branch).Observe(depth, kept);

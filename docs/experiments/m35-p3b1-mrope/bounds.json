@@ -1,0 +1,13 @@
+{
+ "format": "llmp-p3b1-bounds/1",
+ "logits": {
+  "max_hard_mismatches": 8,
+  "mean_abs_nll_diff": 0.20305727275155028,
+  "mean_topk_diff": 1.5227348688750515,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 1.9757000571554002,
+  "p99_topk_diff": 7.693037038134889,
+  "reference": "on512"
+ },
+ "rule": "Twice mtmd's worst spread over every pair of its geometries (text flash attention on/off, decodes of 512/16/7, a repeat) against the golden run (on512), from qwen_mrope_golden.sh logits-variance before the first native run (slice I3's rule). Native arms: the teacher-forced rows after the prompt's first 475 rows (the second image and 8 text rows), against the golden; the placeholder-token control must exceed the mean bound."
+}

@@ -466,9 +466,10 @@ D1, D2 and T9 landed; details in the audit above):
       `injected_`/`media_spans_` as host metadata), N7 closed (orchestrator, 2026-11-12:
       `PromptWork::last_outputs` stays as an engine capability, tested by
       `injected_rows_gpu_test`'s multi-row heads; no runtime caller is owed
-      until a feature needs a last-N-rows head), M-RoPE (no
-      runtime entry passes `SegmentWork::rope_positions`; needed at the first
-      M-RoPE family), device-port injected rows going device-to-host-to-device
+      until a feature needs a last-N-rows head), M-RoPE done (slice P3b-1a:
+      `SegmentWork::rotary`, the branch's rotary map from
+      `BeginMediaPrompt`'s grids, carried into decode; engine.md "Rotary
+      positions"), device-port injected rows going device-to-host-to-device
       (a fixed device slot; discrete GPU).
 
 *Speed and carried perf:*
@@ -3285,6 +3286,25 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video
         (2 fps frame sampling, text timestamps). Qwen-Image-2.1's edit
         mode uses the same family of tower for its reference images.
+        *Slice P3b-1a (M-RoPE, in review):* image rows placed by their
+        merged grid through the engine and the runtime (`attention.dense`
+        `rope_sections`, the qwen35 mapping's `rope.dimension_sections`;
+        `Llm::Branch::BeginMediaPrompt` takes each span's grid, the
+        branch's rotary map reaches prompt, decode, verify and mixed steps;
+        QSA's fused prep turns each pair by its section). On Qwen3.8-27B
+        Q4_K_M with llama.cpp mtmd's own encoder rows, the teacher-forced
+        rows after two images are within bounds from mtmd's own spread
+        ([report](experiments/m35-p3b1-mrope/README.md)). Still open: the
+        tower (P3b-1b: the `qwen3vl_merger` mmproj through the clip mapping,
+        `VisionLlm` passing each image's grid: `PromptMedia::grid_w`/`grid_h`
+        are the merged grid, the tower's output rows; whether Qwen3-VL's
+        image rows are causal must be checked against mtmd, since
+        `bidirectional` comes from the encoder's contract today), the MTP
+        drafter taking the target's map (the qwen35-mtp mapping has no
+        `rope_sections`; media prompts refuse drafters until then), Qwen3.8
+        Flash Next's QSA block keys under a rotary map (refused before any
+        work) and video grids (P5). The published qwen35-family artifacts
+        were re-imported with `rope_sections` (v1-ids.json, approvals).
       - **The other M3.5 encoders** as their pinned files carry them:
         - Gemma 4 26B and 31B, with images and video as frames; their
           image tokens are bidirectional on sliding layers only (images:
@@ -3308,6 +3328,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Qwen3-Omni thinker's vision and audio encoders, images, audio and
         video (2 fps, with its soundtrack when every video in the record
         has one). The talker and code2wav weights it ships are unused.
+        Its thinker rotates by M-RoPE, so its audio rows need their own
+        position rule beside the image grids (P3b-1a's `RotaryGrid` covers
+        images only; P1b).
       - **Audio:** apart from Clef-Omni's, no pinned checkpoint keeps an
         audio encoder, so Gemma 4 E4B-it joins as the audio carrier
         (owner, 2026-10-02): 16 kHz,

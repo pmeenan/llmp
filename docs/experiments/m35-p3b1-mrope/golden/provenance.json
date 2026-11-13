@@ -1,0 +1,112 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Qwen3.8-27B-Q4_K_M.gguf",
+     "sha256": "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747",
+     "size": 18973870528
+    },
+    {
+     "path": "mmproj-Qwen3.8-27B-BF16.gguf",
+     "sha256": "de2a49866988ea272c43dc2a43ee2662c25725a717ca5b9059ea420a97f53fe8",
+     "size": 931145888
+    }
+   ],
+   "repo": "ggml-org/Qwen3.8-27B-GGUF",
+   "revision": "71bc7b627595dc8a91039addd9c791ae548d6747"
+  }
+ ],
+ "command": "tools/reference/qwen_mrope_golden.sh pack OUT on512 (after: score OUT on512 ...)",
+ "date": "2026-11-13T07:52:00Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "e0583f15896ea170cc81c76d7735a1ddc23a6a1e3b987abaf00f74414faa9eef",
+   "source": "tools/reference/llamacpp_mtmd_mrope.cc"
+  },
+  "photo.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/photo.jpg",
+   "sha256": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34"
+  },
+  "prompt": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/two-images-qwen.txt",
+   "sha256": "b405879ef052e87a88442a53de8a2ae49741cdb26535d3ab6c2ff020ca1b5120"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "first_pos": 0,
+     "rows": 10,
+     "type": "text"
+    },
+    {
+     "first": 10,
+     "first_pos": 10,
+     "n_pos": 14,
+     "nx": 14,
+     "ny": 11,
+     "rows": 154,
+     "type": "image"
+    },
+    {
+     "first": 164,
+     "first_pos": 24,
+     "rows": 3,
+     "type": "text"
+    },
+    {
+     "first": 167,
+     "first_pos": 27,
+     "n_pos": 20,
+     "nx": 20,
+     "ny": 15,
+     "rows": 300,
+     "type": "image"
+    },
+    {
+     "first": 467,
+     "first_pos": 47,
+     "rows": 55,
+     "type": "text"
+    }
+   ],
+   "embd_sha256": [
+    "d3e60cbcad8dd4ffbb934cbb5e8172907b5dd833f0439cff536a1862c0713edd",
+    "d8dc2e31ded787f014cc8a9fc549cf70d769645f4f9a927fb62328edd1e09869"
+   ],
+   "encoder_flash_attn": "auto",
+   "encoder_gpu": "on",
+   "flash_attn": "on",
+   "images": 2,
+   "log_softmax": "float64",
+   "n_batch": 512,
+   "n_ctx": 768,
+   "n_embd": 5120,
+   "n_gpu_layers": -1,
+   "n_ubatch": 512,
+   "n_vocab": 248320,
+   "non_causal": false,
+   "placeholder": "<|image_pad|>",
+   "placeholder_id": 248056,
+   "scored": 65,
+   "scored_text": true,
+   "text_batch": 512
+  },
+  "shapes.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/shapes.png",
+   "sha256": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f"
+  }
+ },
+ "outputs": {
+  "qwen38_logits.safetensors": {
+   "bytes": 29616,
+   "sha256": "93fe9cf023d011efe16d8bc772aae55fee47d591f1504924c2ae179fc5017c97"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

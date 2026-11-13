@@ -329,11 +329,13 @@ struct SegmentWork {
   // and spans whose rows see one another (Segment::spans).
   std::span<const InjectedRows> injected{};
   std::span<const RowSpan> spans{};
-  // Each row's rotary positions, `sections` copies of the rows' (a
-  // multi-section rotation's: M-RoPE's temporal, height, width and extra
-  // axes), section-major; empty: every section the row's position. Only a
-  // step whose positions input has that many sections takes them.
-  std::span<const std::int32_t> rope_positions{};
+  // The slot's rotary map (engine/injected_rows.h RotaryGrid: its media
+  // grids over its cells, M-RoPE's), from which a step's multi-section
+  // positions are its rows' (each section of a text row its cell plus the
+  // shift of the grids before it; a grid's row its temporal, height and
+  // width positions). Empty: every section a row's cell. A one-section
+  // positions input (masks, single-axis rotations) is always the cells.
+  std::span<const RotaryGrid> rotary{};
 };
 
 class ModelRunner;
@@ -573,6 +575,14 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // injected row's bytes (the embedding's width × 4); 0 when none was, so
   // a prompt with injected rows would step unmeasured shapes and is refused.
   std::uint64_t embeds_row_bytes() const { return embeds_row_bytes_; }
+  // The most sections a setup-measured target step's positions input has:
+  // above 1, the target rotates by multi-section positions (M-RoPE), which
+  // a media prompt's grids (SegmentWork::rotary) must place.
+  std::uint32_t rotary_sections() const { return rotary_sections_; }
+  // Whether a setup-measured target step reads block positions (QSA's
+  // block keys, which place blocks by cell): its steps refuse a rotary
+  // map, so a media prompt placed by grids is refused before any work.
+  bool reads_block_positions() const { return reads_block_positions_; }
   bool graphs() const { return programs_.runs().graphs(); }
   void set_graphs(bool on) { programs_.runs().set_graphs(on); }
   // Its counts, as one JSON object (the runtime's report).
@@ -754,6 +764,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   bool retains_head_rows_ = false;      // Setup's: HeadRowReadback works
   std::uint64_t hidden_row_bytes_ = 0;  // Setup's: hidden_row_bytes()
   std::uint64_t embeds_row_bytes_ = 0;  // Setup's: embeds_row_bytes()
+  std::uint32_t rotary_sections_ = 0;   // Setup's: rotary_sections()
+  bool reads_block_positions_ = false;  // Setup's: reads_block_positions()
   Mapped snapshots_;                    // every slot's stages' verify snapshots
   struct CommitPlace {
     CommitBuffer buffer;

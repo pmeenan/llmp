@@ -11,6 +11,7 @@
 
 #include "components/step.h"
 #include "engine/support.h"
+#include "ir/graph.h"
 
 namespace llmp::engine::step_inputs {
 namespace kn = llmp::kernels;
@@ -96,6 +97,25 @@ std::expected<void, std::string> WriteSpanEnds(const pl::Segment& segment,
     std::memcpy(out.data() + (std::size_t{r} * sizeof(end)), &end, sizeof(end));
   }
   return {};
+}
+
+std::expected<void, std::string> WritePositions(const kn::InputSlot& in, const pl::StepShape& shape,
+                                                std::span<const std::span<const RotaryGrid>> rotary,
+                                                std::span<std::byte> out) {
+  const bool joined = in.segment == ir::kJoinedSegment;
+  if (!joined && in.segment >= shape.segments.size()) return Error("an input names no segment");
+  if (rotary.size() != shape.segments.size()) return Error("rotary maps of other segments");
+  llmp::components::InputValueSink values(out, sizeof(std::int32_t), true);
+  for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
+    for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+      if (!joined && i != in.segment) continue;
+      const pl::Segment& s = shape.segments[i];
+      const auto map = in.sections > 1 ? rotary[i] : std::span<const RotaryGrid>{};
+      if (!ValidRotary(map)) return Error("a segment's rotary map is not sorted grids");
+      RotaryPositions(map, s.past, s.rows, sec, [&](std::int32_t v) { values.push_back(v); });
+    }
+  }
+  return values.Finish();
 }
 
 std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl::StepShape& shape,

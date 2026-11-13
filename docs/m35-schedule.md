@@ -134,7 +134,7 @@ plan routes to the owner although rule 3 would not.
 | P2d | Ornith MTP head (blk.40), Muse assistant/DFlash, Gemma 4 MTP drafters | M each | F, X | SPEC | no | opus |
 | A2 | Stricter coding-agent acceptance (exact-byte edit with terminal LF, failing-tool recovery, no invalid tool calls) | M | F | tool-call interpreter | no | opus |
 | QFmt | Quantization-formats umbrella: speed parity vs same-format refs per format; closes when CP, D2f, F11, F12, F14 report by format | rollup S | C | those slices | no | orch |
-| P3b-1 | Qwen3-VL vision tower (27 layers, 2×2 merge, interleaved M-RoPE) for Qwen3.8-27B/Ornith/Bonsai/Clef; wires I3's M-RoPE input | L | F, X | MEDIA, PIPE; unlocks P1c, P7a, P5 | no | opus |
+| P3b-1 | Qwen3-VL vision tower (27 layers, 2×2 merge, interleaved M-RoPE) for Qwen3.8-27B/Ornith/Bonsai/Clef; wires I3's M-RoPE input (P3b-1a M-RoPE in review; P3b-1b the tower) | L | F, X | MEDIA, PIPE; unlocks P1c, P7a, P5 | no | opus |
 | P3b-2 | Other towers: Llama 4 tiles, Pixtral (Mistral 4), Muse images, MiMo, DSv4 Vision-Exp N-layout (CSF archived) | L (per tower M) | F | each after its family LLM | no | opus |
 | P5 | Video input (Gemma 4 frames, Qwen3-VL 2 fps, `kConv3d`) | L | F | after P3b-1 | no | opus |
 | P1b/P1c | Clef-Omni (Qwen3-Omni thinker + encoders) and Clef/Clef-Flash images; KEV | L | F, X | after P3b-1; ClefSeed | no | opus |

@@ -185,6 +185,10 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
     return Error("native prompt history exceeds the execution budget");
   }
   session->tokens_.assign(tokens.begin(), tokens.end());
+  // A prompt without media rows has no grids: none of its rows, nor any
+  // it reuses (media rows' keys are never a token's), is placed by one.
+  // BeginMediaPrompt sets its own map after this.
+  branch.ReleaseRotary();
   return session;
 }
 

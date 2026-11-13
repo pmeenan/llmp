@@ -36,11 +36,13 @@ std::size_t SectionForPair(const ir::RopeParams& p, std::uint64_t pair, double& 
   const auto& sec = p.sections;
   const std::uint64_t sect_dims = std::uint64_t{sec[0]} + sec[1] + sec[2] + sec[3];
   if (p.mode == ir::RopeMode::kInterleavedMulti && sect_dims > 0) {
-    const std::uint64_t sector = (2 * pair) % sect_dims;
-    if (sector < 4ULL * sec[1] && sector % 4 == 1) return 1;
-    if (sector < 4ULL * sec[2] && sector % 4 == 2) return 2;
-    if (sector < 4ULL * sec[3] && sector % 4 == 3) return 3;
-    return 0;
+    // GGML's IMROPE (ggml_mrope_cache_init): the pairs' sections in turn,
+    // t, h, w, each within three times its own count; past them the fourth.
+    const std::uint64_t sector = pair % sect_dims;
+    if (sector % 3 == 1 && sector < 3ULL * sec[1]) return 1;
+    if (sector % 3 == 2 && sector < 3ULL * sec[2]) return 2;
+    if (sector % 3 == 0 && sector < 3ULL * sec[0]) return 0;
+    return 3;
   }
   if (p.mode == ir::RopeMode::kMulti && sect_dims > 0) {
     const std::uint64_t sector = pair % sect_dims;

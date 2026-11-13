@@ -993,23 +993,29 @@ std::expected<void, KernelFailure> RunMoeRouter(LaunchContext& launch, ggml_tens
 // And QSA's attention inputs and output:
 //
 //   llmp.qsa.prep            a head of a token a warp: its rms_norm times
-//                              the norm weight, then the text-only
-//                              interleaved mrope (every section at the
-//                              token's position: NEOX pairs (i, i + 32) of
-//                              the first 64 dimensions, theta = pos ·
-//                              theta_scale^i, as GGML's rope_multi computes
-//                              it), packed [d, heads, t];
+//                              the norm weight, then the interleaved mrope
+//                              (NEOX pairs (i, i + 32) of the first 64
+//                              dimensions, theta = pos · theta_scale^i, pos
+//                              the token's position in pair i's IMROPE
+//                              section, as GGML's rope_multi computes it),
+//                              packed [d, heads, t];
 //   llmp.qsa.gate_quantize   the attention's output times sigmoid of its
 //                              gate (the second half of each head's query
 //                              projection), quantized to MXFP8 for the output
 //                              projection (RowsLayout).
 // `x` F32 [.., t] whose heads of d values sit `stride` values apart from
-// its row's start, `weight` F32 [d], `positions` I32 [4 · t] (the first t
-// read): F32 [d, heads, t]. d a multiple of 32, at most 512; 64 rotated
+// its row's start, `weight` F32 [d], `positions` I32 [4 · t] (section-major):
+// F32 [d, heads, t]. d a multiple of 32, at most 512; 64 rotated
 // dimensions.
+// `sections`: the rotation's IMROPE sections, a byte each (PackedSections),
+// whose pair takes its section's positions (the i-th t of the four); 0
+// rotates every pair at the first section's.
 ggml_tensor* QsaPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                      ggml_tensor* positions, std::int64_t d, std::int64_t heads,
-                     std::int64_t stride, float eps, float theta_scale);
+                     std::int64_t stride, float eps, float theta_scale, std::uint32_t sections = 0);
+// A rotation's four IMROPE sections in a byte each (section i at bits
+// 8i), or nullopt when one exceeds a byte.
+std::optional<std::uint32_t> PackedSections(const std::array<std::uint32_t, 4>& sections);
 // Streaming recipes carry every supported scalar explicitly. step is the
 // source head stride for prep and the block ratio for pool; all indices are
 // bounded I32, and byte/row offsets use 64 bits. No temporary allocation.
@@ -1021,7 +1027,10 @@ struct QsaStreamingParams {
   std::uint32_t dims = 0;
   std::uint32_t offset = 0;
   std::uint32_t step = 0;
-  std::uint32_t reserved = 0;
+  // Prep: the rotation's IMROPE sections (PackedSections), each pair at its
+  // section's positions; 0 every pair at the first's. Pool: 0 (its block
+  // rotates at the block's first cell).
+  std::uint32_t sections = 0;
 };
 QsaStreamingParams QsaStreamingParamsOf(const ggml_tensor* node);
 bool QsaStreaming(const ggml_tensor* node);

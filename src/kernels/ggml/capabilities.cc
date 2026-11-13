@@ -4466,7 +4466,7 @@ const std::array kEntries = {
           Cap(F(FusedKind::kRmsNormMulRope), kNormMulRope, &AcceptsQsaPrep, true, {}, 1),
           "; selectable for the build's SASS architectures: the interleaved multi-section "
           "rotation of 64 dimensions over heads of 64 to 512, without frequency or amplitude "
-          "scaling; lowering requires typed replicated position sections"},
+          "scaling; lowering requires the step's typed four-section positions"},
     Entry{kQsaPoolName,
           Cap(F(FusedKind::kMeanPoolNormRopeStore), kQsaPoolRules, &AcceptsQsaPool, true),
           "; selectable for the build's SASS architectures: blocks of 1 to 32 cells, with a "

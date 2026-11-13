@@ -266,6 +266,14 @@ constexpr auto kParams = WithCommon(std::array{
     OptionalInt("rope_axis0", 512),
     OptionalInt("rope_axis1", 512),
     OptionalInt("rope_axis2", 512),
+    // The interleaved multi-section rotation's sections (GGML's IMROPE,
+    // M-RoPE: Qwen3-VL's and the Qwen3.5 family's text), in rotated pairs:
+    // temporal, height, width and a fourth; absent, a one-section rotation.
+    ParamSpec{.name = "rope_sections",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 0,
+              .most = 512},
     ParamSpec{.name = "target_layer",
               .type = ParamType::kInt,
               .required = false,
@@ -358,12 +366,17 @@ struct Dims {
   std::uint64_t cells;
   DynamicConv conv;
   std::array<std::uint64_t, 3> rope_axes{};
+  std::array<std::uint32_t, 4> rope_sections{};  // all 0: one section
   std::uint32_t target_layer;
   std::uint32_t kv_layer;
   float eps, post_eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor,
       attn_factor, value_scale, attn_temp_floor_scale, attn_temp_scale;
   YarnParams yarn;
 };
+// Whether its rotation is multi-section (rope_sections given).
+bool MultiSection(const Dims& d) {
+  return std::ranges::any_of(d.rope_sections, [](std::uint32_t s) { return s != 0; });
+}
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
   const bool borrowed = in.def->kind == "attention.borrowed" ||
@@ -393,6 +406,12 @@ Dims DimsOf(const Instance& in) {
   const bool layer_norm = p.Name("norm") == "layer";
   const bool shared = !borrowed && in.def->kind == "attention.dense" && p.Given("kv_layer") &&
                       p.Int("kv_layer") >= 0;
+  std::array<std::uint32_t, 4> rope_sections{};
+  if (!borrowed && in.def->kind == "attention.dense") {
+    const auto s = p.Ints("rope_sections");
+    for (std::size_t i = 0; i < s.size() && i < rope_sections.size(); ++i)
+      rope_sections.at(i) = static_cast<std::uint32_t>(s[i]);
+  }
   return {.kv_encoding = kv_enc,
           .width = in.stage.width,
           .heads = static_cast<std::uint64_t>(p.Int("heads")),
@@ -439,6 +458,7 @@ Dims DimsOf(const Instance& in) {
           .cells = borrowed ? 0 : static_cast<std::uint64_t>(p.Int("cells")),
           .conv = borrowed ? DynamicConv{.width = in.stage.width} : DynamicConvOf(in),
           .rope_axes = rope_axes,
+          .rope_sections = rope_sections,
           .target_layer = borrowed ? static_cast<std::uint32_t>(p.Int("target_layer")) : 0U,
           .kv_layer = shared ? static_cast<std::uint32_t>(p.Int("kv_layer")) : 0U,
           .eps = F32(p.Real("eps")),
@@ -487,6 +507,17 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if ((d.rope_axes[1] != 0 || d.rope_axes[2] != 0) && (!d.stateless || d.freqs)) {
     return std::unexpected("multi-axis rope requires stateless attention without rope_freqs");
+  }
+  if (MultiSection(d)) {
+    std::uint64_t pairs = 0;
+    for (const auto s : d.rope_sections) pairs += s;
+    if (in.params.Ints("rope_sections").size() < 3 || in.params.Ints("rope_sections").size() > 4 ||
+        2 * pairs != d.rope_dims || !d.neox || d.stateless || d.freqs || d.longrope ||
+        d.yarn_enabled || d.llama3_rope || d.rope_offset != 0 || d.rotated_dims != UINT32_MAX ||
+        d.injected || d.rope_axes[1] != 0 || d.rope_axes[2] != 0)
+      return std::unexpected(
+          "rope_sections (three or four, their pairs rope_dims) need a plain NEOX rotation of a "
+          "cached attention");
   }
   if (d.stateless && d.kv_encoding == Encoding::kQ8_0) {
     return std::unexpected("stateless attention does not use quantized KV state");
@@ -914,8 +945,25 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.qkv_bias) product = b.Add(product, w(bias));
     return product;
   };
-  const ir::RopeParams rope = Rotation(f.instance, d);
-  const ir::TensorId positions = f.step.Positions();
+  ir::RopeParams rope = Rotation(f.instance, d);
+  ir::TensorId positions{};
+  if (MultiSection(d)) {
+    // A multi-section rotation (M-RoPE) reads the step's four-section
+    // rotary positions (SegmentWork::rotary). A step holding media rows
+    // (an injected segment) rotates by GGML's interleaved multi-section
+    // rule; any other step's rows are text, every section one position, so
+    // its NEOX rotation at the first section is the same rotation.
+    const ir::TensorId sectioned = f.step.Positions(4);
+    if (std::ranges::any_of(f.step.segments(), [](const SegmentRows& s) { return s.embeds; })) {
+      rope.mode = ir::RopeMode::kInterleavedMulti;
+      rope.sections = d.rope_sections;
+      positions = sectioned;
+    } else {
+      positions = b.View(sectioned, Shape({rows}), {4, 4 * rows, 4 * rows, 4 * rows}, 0);
+    }
+  } else {
+    positions = f.step.Positions();
+  }
   const auto seg_uses_long = [&](const SegmentRows& seg) {
     return std::uint64_t{seg.past} + seg.rows > d.yarn.context;
   };

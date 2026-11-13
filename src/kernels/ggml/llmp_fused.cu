@@ -31,6 +31,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "kernels/ggml/cublas.h"
+#include "kernels/ggml/imrope_section.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_cutlass.h"
@@ -950,14 +951,16 @@ __global__ void __launch_bounds__(256)
 
 // A head of a token a warp (dimension lane + 32 j in the lane's slot j): its
 // rms_norm times the weight, then the NEOX rotation of dimensions (lane,
-// lane + 32), both in the lane, by pos · theta_scale^lane (GGML's rope_multi
-// with every section at the token's position).
+// lane + 32), both in the lane, by pos · theta_scale^lane, pos the token's
+// position in the pair's IMROPE section (GGML's rope_multi; positions I32
+// [4 · rows], section-major; `sections` packed a byte each, 0 every pair
+// at the first section's).
 constexpr int kQsaSlots = 16;  // d / 32, at most
 __global__ void __launch_bounds__(256)
     QsaPrepKernel(const float* __restrict__ x, const float* __restrict__ weight,
                   const std::int32_t* __restrict__ positions, float* __restrict__ out, int d,
-                  int heads, int stride, std::int64_t row, int items, float eps,
-                  float theta_scale) {
+                  int heads, int stride, std::int64_t row, int items, float eps, float theta_scale,
+                  std::uint32_t sections) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int g = (static_cast<int>(blockIdx.x) * 8) + (static_cast<int>(threadIdx.x) / 32);
   if (g >= items) {
@@ -982,8 +985,11 @@ __global__ void __launch_bounds__(256)
       v[j] = (v[j] * s) * weight[(32 * j) + lane];
     }
   }
+  const int rows = items / heads;
   const float theta =
-      static_cast<float>(positions[t]) * powf(theta_scale, static_cast<float>(lane));
+      static_cast<float>(
+          positions[(static_cast<std::int64_t>(ImropeSection(lane, sections)) * rows) + t]) *
+      powf(theta_scale, static_cast<float>(lane));
   const float c = cosf(theta);
   const float sn = sinf(theta);
   const float x0 = v[0];
@@ -2120,7 +2126,7 @@ std::expected<void, KernelFailure> RunQsaPrep(LaunchContext& launch, ggml_tensor
         static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const std::int32_t*>(node->src[2]->data), static_cast<float*>(node->data), d,
         heads, LlmpOpInt(node, 2), static_cast<std::int64_t>(x->nb[1] / sizeof(float)), items,
-        LlmpOpFloat(node, 4), LlmpOpFloat(node, 5));
+        LlmpOpFloat(node, 4), LlmpOpFloat(node, 5), static_cast<std::uint32_t>(LlmpOpInt(node, 6)));
   });
 }
 

@@ -527,6 +527,15 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(vision_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # Multi-section rotary positions (P3b-1a): Qwen3.8-27B with mtmd's encoder
+  # rows injected at their grids, teacher-forced against mtmd.
+  add_executable(mrope_gpu_test mrope_gpu_test.cc)
+  target_include_directories(mrope_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(mrope_gpu_test PRIVATE llmp_runtime_serving llmp_json llmp_test_golden
+                                               llmp_test_v1_frozen)
+  llmp_gpu_gtest(mrope_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # D-129's vision LLM for Gemma 4 (P3a-3): 26B-A4B and 31B with their
   # gemma4v towers, images through the chat route's path against mtmd.
   add_executable(vision_serving_gemma4_gpu_test vision_serving_gemma4_gpu_test.cc)

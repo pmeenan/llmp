@@ -676,7 +676,7 @@ hashes the model files on a Spark).
 | DeepSeek V4 Flash 0731 | `e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645` | The 0731 GGUF's `tokenizer.chat_template` (Unsloth's port of DeepSeek's `encoding_dsv4.py`), kept in the artifact's GGUF metadata | `deepseek-v4-flash-0731`; `<｜end▁of▁sentence｜>` |
 | DeepSeek V4 community IQ2_XXS | `872492071c22c8d2025238120309ffbddddb666b49f4433f55c19b69bf51af27` | The community GGUF's `tokenizer.chat_template` ("chat-v2", 5,016 bytes), kept in artifact `cd39d504…`'s (v1 `a4fb10cc…`'s) GGUF metadata | `deepseek-v4-flash-chat-v2`; `<｜end▁of▁sentence｜>` |
 | Qwen3.8 Flash Next | `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041` | `chat_template.jinja` of `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (pinned in [pins.json](experiments/fast-swap/pins.json); the MLX baseline ships the same bytes) | `qwen3.8-flash-next`; `<\|im_end\|>`, `<\|endoftext\|>` |
-| Qwen3.8-27B GGUF (ggml-org) | `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`, the row above's | The GGUF's `tokenizer.chat_template` (8,952 bytes), kept in artifact `9bdf990c…`'s GGUF metadata | `qwen3.8-flash-next`; `<\|im_end\|>`, `<\|endoftext\|>` |
+| Qwen3.8-27B GGUF (ggml-org) | `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`, the row above's | The GGUF's `tokenizer.chat_template` (8,952 bytes), kept in artifact `d8810caf…`'s GGUF metadata | `qwen3.8-flash-next`; `<\|im_end\|>`, `<\|endoftext\|>` |
 | Qwen3.8 Unsloth GGUFs (Flash Next, 27B) | none pinned; `12827f24…` today | The GGUFs' `tokenizer.chat_template`, Unsloth's variant | `qwen3.8-flash-next-unsloth` by probe equivalence; `<\|im_end\|>`, `<\|endoftext\|>` |
 | Gemma 2 2B Q8_0 | `ecd6ae513fe103f0eb62e8ab5bfa8d0fe45c1074fa398b089c93a7e70c15cfd6` (no renderer) | The approved GGUF's `tokenizer.chat_template` (591 bytes), kept in the artifact ([gemma2.md](gemma2.md#serving-admission-foundation)) | the Jinja-subset interpreter; end-of-turn 107 and EOS 1 |
 | Gemma 3 4B QAT | `7de1c58e208eda46e9c7f86397df37ec49883aeece39fb961e0a6b24088dd3c4` | The approved GGUF's stored template ([HTTP controls](experiments/gemma3-execution/README.md#http-lifecycle-and-retained-conversations)); the same bytes as `unsloth/gemma-3-4b-it@bf46152c`'s ([tokenizer.md](tokenizer.md#chat-templates)) | `gemma-3`; `<end_of_turn>` |
@@ -1315,8 +1315,8 @@ checks passed, with the coverage accounting described there.
   the quantization llama.cpp pairs with a 4-bit target. Its NextN block is
   `blk.64` after the trunk's 64 layers (`Mapping::source_layers_key`); its
   copy of the target's `output_norm` is not read.
-- **Artifact:** v1 `249435ec45bb59e62d19ff2b3e282c5f0c587590ec5ae1e258f32b63f6921588`
-  (`qwen38-27b-mtp-q4_0`) by `llmp import --component mtp --target 9bdf990c…`,
+- **Artifact:** v1 `da0579beafa3b52d7d03ea744f875c4cc1c800f6ea471806ea4a3f8bbd739616`
+  (`qwen38-27b-mtp-q4_0`; first `249435ec…`, re-imported onto its re-imported target in slice P3b-1a) by `llmp import --component mtp --target d8810caf…`,
   pinned in `runtime/approvals.cc` (`mtp-qwen3.8-27b-q4_0`, target
   `qwen3.8-27b-q4_k_m`); the pair is `qwen38-27b+mtp` in `v1-ids.json`.
 - **Decoding:** greedy speculative, `draft_rows` 3 with adaptive depth (two
@@ -1850,9 +1850,18 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   layers (`lllf`, also read from the GGUF's `attention.recurrent_layers`
   and checked against `full_attention_interval`), `ffn.glu` every layer,
   untied Q6_K head. No component or kernel was written for it.
+- **Image rows (M-RoPE; slice P3b-1a, in review):** its full-attention
+  layers carry `rope_sections` [11, 11, 10, 0] from this slice's qwen35
+  mapping (the published artifact, re-imported in this slice), so injected image rows are placed by their grid and later rows by
+  the shifted positions. With llama.cpp mtmd's own encoder rows for two
+  images (the BF16 mmproj, `qwen3vl_merger`), the 47 teacher-forced rows
+  after them are within bounds from mtmd's own spread, alone and joined,
+  at default and 64-row prompt chunks
+  ([report](experiments/m35-p3b1-mrope/README.md)). No tower runs yet
+  (P3b-1b), so the chat route takes no image for it.
 - **Checkpoint:** `ggml-org/Qwen3.8-27B-GGUF@71bc7b62`, `Qwen3.8-27B-Q4_K_M.gguf`
   (18,973,870,528 bytes, SHA-256 `c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747`).
-- **Artifact:** v1 `9bdf990c405a8b7bbef3fe2074320265a269665161efabdaf90f37cfda8a40e6`
+- **Artifact:** v1 `d8810caf0a9bdb2156cae2a94b20842545c1099098b8a1e978225ea400cba29c` (first `9bdf990c…`; re-imported in slice P3b-1a, its spec gaining `rope_sections`)
   (`qwen38-27b-q4_k_m`) by `llmp import`, pinned in `runtime/approvals.cc`
   (`qwen3.8-27b-q4_k_m`: context 262,144, 12 slots).
 - **Tokenizer:** byte-level BPE from the GGUF (248,320 tokens, `qwen35`
@@ -1907,7 +1916,7 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 ## Ornith 1.5 35B-A3B
 
 - **Architecture:** `qwen35moe` (`Qwen35MoeGgufMapping`, `spec/mappings/qwen35.cc`): 30 `attention.gdn` and 10 gated `attention.dense` layers (`lllf`) over `ffn.moe` (256 experts, 8 used, gated shared expert); the GGUF's trailing MTP block is not imported.
-- **Checkpoints:** `ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612` Q4_K_M (artifact `4eb3be32b031e9f338aa94c8484ce8b0f30a7ae1216d05174699f16d804d1efb`, `approvals.cc` `ornith-1.5-35b-a3b-q4_k_m`: context 262,144, 12 slots); `ornith-ai/Ornith-1.5-35B-A3B@10fbf86f` BF16 (`8f60f8fc…`); `-NVFP4@94e431d9` ModelOpt mixed FP8/NVFP4 (`24c01b82…`). The last two are imported and gated but not approved.
+- **Checkpoints:** `ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612` Q4_K_M (artifact `e3a2c507559de5cc90e276d98b85f4a70545e6f8efe0cfcd0e61a6d0884b074e`, first `4eb3be32…`, re-imported in slice P3b-1a for `rope_sections`; `approvals.cc` `ornith-1.5-35b-a3b-q4_k_m`: context 262,144, 12 slots); `ornith-ai/Ornith-1.5-35B-A3B@10fbf86f` BF16 (`8f60f8fc…`); `-NVFP4@94e431d9` ModelOpt mixed FP8/NVFP4 (`24c01b82…`). The last two are imported and gated but not approved.
 - **Template:** the GGUF's `tokenizer.chat_template` `f55f5293…` (not the checkpoint's `182e77dd…`), rendered by the Jinja interpreter; equals transformers' on 17 fixture cases.
 - **Verified (spark, 2026-11-04, [report](experiments/m35-ornith-35b/README.md)):** Q4_K_M against llama.cpp v0.6.0: scores within bounds derived from the reference's geometry variance (10 of 10), prefill +96%/+89% and decode +6%/+8% at 8K/32K, C1-C12 aggregate +3% to +12%, swap with Gemma 3 4B 12/12 exact, 262,080-token prompt in 147.5 s with output equal to llama.cpp's, memory 1.06x in shared mode. **Greedy rule not met** at one C12 request. BF16 against transformers: short gate passes; NVFP4 against the BF16 truth (F2q, README section 10): short gate **passes** (PPL +2.78%, mean 0.311, 90 hard within 151 / 0.529 / 4.77%, bounds from vLLM NVFP4's own distance to the truth plus its self-variance); the earlier agreement gate against vLLM fails by 5-20 hard mismatches because vLLM applies the checkpoint's W8A8 FP8 activations (native W8A16). Depth set not run. Both about 36% slower than vLLM at 8K prefill (hypothesis, README section 9; owed to the CP slice).
 - **Divergences from the checkpoints (recorded, not refused):**

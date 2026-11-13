@@ -74,6 +74,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/injected_rows.h"
 #include "engine/model_runner.h"
 #include "engine/run_stats.h"
 #include "engine/wave_composer.h"
@@ -193,6 +194,8 @@ struct DecodeWork {
   // The caller bounds rows by the real scheduler/context capacity.
   std::span<const std::int32_t> certain{};
   bool certain_scores = false;  // genuine scores for every known row when requested
+  // The slot's rotary map (SegmentWork::rotary), its target steps' own.
+  std::span<const RotaryGrid> rotary{};
 };
 
 // One slot's prompt rows just committed (a prefill chunk), for its

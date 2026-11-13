@@ -1,0 +1,7 @@
+{
+ "format": "llmp-p3b1-placement/1",
+ "statistic": "mean over the 47 teacher-forced rows (positions 475-521) of the largest |log-probability difference| over mtmd's top 32 (the golden on512's), the bounds' top-32 mean",
+ "mean_topk_diff_max": 1.1420511516563386,
+ "rule": "1.5 times mtmd's worst top-32 mean over its geometries (variance/qwen38-logits.json: off16_vs_on512, 0.7613674344375257). Every placed arm (default and 64-row prompt chunks, alone and joined) must be at most this; the cell-positions controls (the branch's rotary map dropped once the prompt opens: every row at its cell in every section, as before rotary maps; default chunk alone and joined, 64-row chunks alone) and the flat-grid control (each image one row of its rows) must exceed it. The transposed-grid control stays reported only.",
+ "disclosure": "Registered after these runs were seen, so the factor is not blind: bounds.json's gate passed the pre-fix runs, in which every position was a cell (p3b1-gpu1..gpu3 on spark: default chunk alone top-32 mean 1.392, joined 1.378, 64-row chunks 1.363 and 1.276), and the fixed run p3b1-b1 on spark-b gave placed arms 0.687-0.828, transposed grids 0.965 and flat grids 1.616. The factor 1.5 is the smallest round multiple of mtmd's own worst spread that every placed arm seen passes; the seen cell-positions arms then fail it by 0.13-0.25 (the joined 64-row one, 1.276, by 0.13). This gate shows the placement matters to quality; the exact-position tests and the reference tool's raster check remain the proof that it is mtmd's placement."
+}

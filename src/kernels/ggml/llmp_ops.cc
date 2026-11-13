@@ -2754,7 +2754,7 @@ bool QsaStreaming(const ggml_tensor* node) {
 bool QsaStreamingScalars(const QsaStreamingParams& p, std::uint64_t d) {
   return d > 0 && d <= INT32_MAX && p.dims > 0 && p.dims % 2 == 0 && p.offset % 2 == 0 &&
          p.offset <= d && p.dims <= d - p.offset && p.step > 0 && p.step <= INT32_MAX &&
-         p.reserved == 0 && std::isfinite(p.eps) && p.eps >= 0.0F && std::isfinite(p.theta_scale) &&
+         std::isfinite(p.eps) && p.eps >= 0.0F && std::isfinite(p.theta_scale) &&
          p.theta_scale > 0.0F && std::isfinite(p.frequency_scale) && p.frequency_scale > 0.0F &&
          std::isfinite(p.attention) && p.attention > 0.0F;
 }
@@ -2788,14 +2788,26 @@ std::expected<void, KernelFailure> CheckQsaPoolSchedule(const ggml_tensor* node,
 
 ggml_tensor* QsaPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                      ggml_tensor* positions, std::int64_t d, std::int64_t heads,
-                     std::int64_t stride, float eps, float theta_scale) {
+                     std::int64_t stride, float eps, float theta_scale, std::uint32_t sections) {
   ggml_tensor* node = WithInts(Custom(context, GGML_TYPE_F32, {d, heads, x->ne[1], 1},
                                       {x, weight, positions}, kTagQsaPrep.data()),
                                {d, heads, stride, x->ne[1]});
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 16, &eps, sizeof(eps));
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 20, &theta_scale,
               sizeof(theta_scale));
+  static_assert(kEpsOffset + 28 <= GGML_MAX_OP_PARAMS);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 24, &sections,
+              sizeof(sections));
   return node;
+}
+
+std::optional<std::uint32_t> PackedSections(const std::array<std::uint32_t, 4>& sections) {
+  std::uint32_t packed = 0;
+  for (std::size_t i = 0; i < sections.size(); ++i) {
+    if (sections.at(i) > 255) return std::nullopt;
+    packed |= sections.at(i) << (8 * i);
+  }
+  return packed;
 }
 
 ggml_tensor* QsaGateQuantize(ggml_context* context, ggml_tensor* attn, ggml_tensor* q_full,
@@ -2931,6 +2943,8 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
   const std::int64_t t = streaming ? positions->ne[0] / 4 : LlmpOpInt(node, 2);
   const float eps = LlmpOpFloat(node, 3);
   const float theta_scale = LlmpOpFloat(node, 4);
+  // A block rotates at its first cell (text-only positions): no sections.
+  if (streaming && p.sections != 0) return Rejected("a QSA pool takes no IMROPE sections");
   if ((streaming ? !QsaStreamingScalars(p, static_cast<std::uint64_t>(d))
                  : d < 64 || d % 32 != 0 || d > 512 || ratio < 1 || ratio > 32 ||
                        !std::isfinite(eps) || eps < 0.0F || !std::isfinite(theta_scale)) ||

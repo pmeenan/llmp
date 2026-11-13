@@ -294,10 +294,41 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
         return Error("a turn boundary inside bidirectional media rows");
     }
   }
+  // A target rotating by multi-section positions (M-RoPE) places each
+  // media span by its grid: the prompt's rotary map, from its first row
+  // (so it covers whatever prefix is reused), paid as host metadata and
+  // the branch's once the session opens. Every other target ignores grids.
+  const bool multi = model_.runner_->rotary_sections() > 1;
+  std::vector<engine::RotaryGrid> rotary;
+  engine::HostPayment rotary_paid;
+  if (multi && model_.runner_->reads_block_positions())
+    return Error(
+        "media rows placed by their grids are not implemented for this model: its steps place "
+        "block keys by cell (QSA)");
+  if (multi) {
+    for (const PromptMedia& m : media) {
+      if (m.grid_w == 0 || m.grid_h == 0)
+        return Error("this model places media rows by their grid, and a media span states none");
+      if (std::uint64_t{m.grid_w} * m.grid_h != m.rows)
+        return Error(std::format("a media span's grid {} x {} is not its {} rows", m.grid_w,
+                                 m.grid_h, m.rows));
+    }
+    constexpr std::uint64_t kAllocationMetadata = 64;
+    auto paid = model_.node_ref_.PrepayHost(
+        std::uint64_t{media.size()} * sizeof(engine::RotaryGrid) + kAllocationMetadata);
+    if (!paid) return Error(std::string(kMediaMetadataRefusal));
+    rotary_paid = std::move(*paid);
+    rotary.reserve(media.size());
+    for (const PromptMedia& m : media)
+      rotary.push_back({.first = m.first, .h = m.grid_h, .w = m.grid_w});
+    if (!engine::ValidRotary(rotary)) return Error("a media prompt's grids are not a rotary map");
+  }
   auto opened = model_.BeginPrompt(*this, tokens, stable_boundary, fresh, false, false, {},
                                    prefix_boundary, caller_scope);
   if (!opened) return opened;
   auto& session = **opened;
+  rotary_ = std::move(rotary);
+  rotary_payment_ = std::move(rotary_paid);
   if (!model_.ReserveTokens(*this, session.step_tokens_, session.step_tokens_charge_,
                             tokens.size())) {
     session.Cancel();
@@ -2654,6 +2685,10 @@ std::uint64_t Llm::DropOldestSharedPrefixCheckpoint() {
 }
 
 Status Llm::SaveState(Branch& branch, void* host) {
+  // A diagnostic snapshot holds no rotary map: a conversation placed by
+  // media grids (M-RoPE) is refused rather than restored misplaced.
+  if (!branch.rotary_.empty())
+    return Error("a snapshot of a conversation with media grids is not implemented");
   auto identity = ExecutionIdentity();
   if (!identity) return Error(identity.error());
   if (*identity) return Error("this source requires an opaque snapshot capture");
@@ -2715,6 +2750,7 @@ Status Llm::RestoreState(Branch& branch, void* host) {
     return r;
   }
   branch.history_ = branch.saved_history_;
+  branch.ReleaseRotary();  // the snapshot's conversation had none
   branch.score_rows_ = branch.saved_score_rows_;
   branch.turn_checkpoints_.clear();  // a full diagnostic restore may replace the branch
   branch.history_used_ = Clock::now();
@@ -2735,6 +2771,9 @@ Status Llm::Branch::RestoreState(SnapshotStore& store, const StateSnapshot& snap
 }
 
 std::expected<StateSnapshot, std::string> Llm::CaptureState(Branch& branch, SnapshotStore& store) {
+  // As SaveState: no rotary map is captured, so none is refused silently.
+  if (!branch.rotary_.empty())
+    return std::unexpected("a snapshot of a conversation with media grids is not implemented");
   auto identity = ExecutionIdentity();
   if (!identity) return std::unexpected(identity.error());
   if (auto checked = store.CheckNode(node_); !checked) return std::unexpected(checked.error());
@@ -2808,6 +2847,7 @@ Status Llm::RestoreState(Branch& branch, SnapshotStore& store, const StateSnapsh
     return restored;
   }
   branch.history_.assign(captured->history.begin(), captured->history.end());
+  branch.ReleaseRotary();  // the snapshot's conversation had none
   branch.score_rows_ = snapshot.score_rows_;
   branch.turn_checkpoints_.clear();
   branch.history_used_ = Clock::now();

@@ -232,6 +232,11 @@ constexpr std::array kQwen35Params = {
                 "attention.head_count", kInt),
     FromKey("attention", "rope_base", "rope.freq_base", kReal),
     Real("attention", "rope_base", 10000000.0),
+    // The interleaved multi-section rotation (M-RoPE; llama.cpp's qwen35
+    // IMROPE, transformers' mrope_interleaved): a media prompt's rows are
+    // placed by their grids. A text step's rows rotate as NEOX.
+    FromKey("attention", "rope_sections", "rope.dimension_sections", kInts, Transform::kNone, {},
+            true),
     Real("attention", "rope_scale", 1.0),
     Flag("attention", "qk_norm", true),
     Flag("attention", "output_gate", true),

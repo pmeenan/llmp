@@ -32,6 +32,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/ggml/imrope_section.cuh"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 
@@ -225,9 +226,10 @@ __device__ void QsaWrite(__nv_bfloat16* out, std::int64_t i, float x) {
   out[i] = __float2bfloat16_rn(x);
 }
 
-template <class Read, class Out>
-__device__ void QsaNormalizeRotate(Read read, const float* weight, Out* out, int d,
-                                   std::int64_t pos, QsaStreamingParams p) {
+// `pos(pair)`: the position a rotated pair turns by.
+template <class Read, class Out, class Pos>
+__device__ void QsaNormalizeRotate(Read read, const float* weight, Out* out, int d, Pos pos,
+                                   QsaStreamingParams p) {
   const int lane = static_cast<int>(threadIdx.x);
   // Every F32 square is exact in F64, and even INT32_MAX maximum finite
   // F32 squares fit. At most 2^26 additions per lane give gamma < 7.5e-9;
@@ -258,22 +260,28 @@ __device__ void QsaNormalizeRotate(Read read, const float* weight, Out* out, int
     const std::int64_t pair = upper ? relative - half : relative;
     const std::int64_t mate = upper ? i - half : i + half;
     const float y = (read(mate) * norm) * weight[mate];
-    const float theta = (static_cast<float>(pos) * powf(p.theta_scale, static_cast<float>(pair))) *
-                        p.frequency_scale;
+    const float theta =
+        (static_cast<float>(pos(pair)) * powf(p.theta_scale, static_cast<float>(pair))) *
+        p.frequency_scale;
     const float c = cosf(theta) * p.attention;
     const float sn = sinf(theta) * p.attention;
     QsaWrite(out, i, upper ? y * sn + x * c : x * c - y * sn);
   }
 }
 
+// Positions I32 [4 · rows], section-major: a pair turns by its IMROPE
+// section's (p.sections; 0 every pair the first section's).
 __global__ void __launch_bounds__(32)
     QsaPrepStreamingKernel(const float* x, const float* weight, const std::int32_t* positions,
-                           float* out, int d, int heads, std::int64_t row, QsaStreamingParams p) {
+                           float* out, int d, int heads, std::int64_t row, std::int64_t rows,
+                           QsaStreamingParams p) {
   const std::int64_t g = blockIdx.x;
   const std::int64_t t = g / heads;
   const std::int64_t h = g % heads;
-  QsaNormalizeRotate(QsaHeadRead{x + t * row + h * p.step}, weight, out + g * d, d, positions[t],
-                     p);
+  const auto pos = [&](std::int64_t pair) -> std::int64_t {
+    return positions[(ImropeSection(pair, p.sections) * rows) + t];
+  };
+  QsaNormalizeRotate(QsaHeadRead{x + t * row + h * p.step}, weight, out + g * d, d, pos, p);
 }
 
 __global__ void __launch_bounds__(32)
@@ -284,8 +292,10 @@ __global__ void __launch_bounds__(32)
   if (first < 0 || last < first) return;
   const std::int64_t b = first / p.step + blockIdx.x;
   if (b >= (last + 1) / p.step || b >= n_blocks || (b + 1) * p.step > cells) return;
-  QsaNormalizeRotate(QsaMeanRead{raw + b * p.step * row, row, static_cast<int>(p.step)}, weight,
-                     blocks + b * d, d, b * p.step, p);
+  const std::int64_t at = b * p.step;
+  QsaNormalizeRotate(
+      QsaMeanRead{raw + b * p.step * row, row, static_cast<int>(p.step)}, weight, blocks + b * d, d,
+      [at](std::int64_t) { return at; }, p);
 }
 
 // ---------------------------------------------------------------- scores
@@ -1336,7 +1346,8 @@ std::expected<void, KernelFailure> RunQsaPrepStreaming(LaunchContext& launch, gg
         static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const std::int32_t*>(node->src[2]->data), static_cast<float*>(node->data),
         static_cast<int>(node->ne[0]), static_cast<int>(node->ne[1]),
-        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), QsaStreamingParamsOf(node));
+        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), static_cast<std::int64_t>(node->ne[2]),
+        QsaStreamingParamsOf(node));
   });
 }
 

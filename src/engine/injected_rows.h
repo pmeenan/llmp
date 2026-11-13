@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
 
 namespace llmp::engine {
@@ -91,46 +90,66 @@ inline InjectedRows InjectedRowsPart(const InjectedRows& s, std::uint32_t first,
           .values = s.values.subspan(std::size_t{offset} * width, std::size_t{rows} * width)};
 }
 
-// Multi-section rotary positions (M-RoPE: Qwen2-VL's and Qwen3-VL's, GGML's
-// four-section layout; SegmentWork::rope_positions): an image's merged grid
-// of t x h x w rows, raster order (t, then h, then w), starting at rotary
-// position `start`, written section-major into `out` (four sections of
-// `rows` each, from row `at`): temporal start + t, height start + h, width
-// start + w, the fourth 0. Returns the next text row's rotary position:
-// start + max(h, w), transformers' get_rope_index's image rule (5.22,
-// get_vision_position_ids with no temporal merge). A text row's sections
-// all hold its position (TextPositions). A grid of t != 1 (a video's) is
-// refused (nullopt).
-struct Grid {
-  std::uint32_t t = 1, h = 0, w = 0;
-  std::uint64_t rows() const { return std::uint64_t{t} * h * w; }
+// Multi-section rotary positions (M-RoPE: Qwen2-VL's, Qwen3-VL's and the
+// Qwen3.5 family's, GGML's four-section layout; SegmentWork::rotary). A
+// slot's rotary map is its media spans' grids, sorted and disjoint, over its
+// cells: `RotaryGrid{first, h, w}` says cells [first, first + h * w) hold an
+// image's merged grid of h x w rows in raster order (w fastest). Every other
+// cell is a text row. transformers' get_rope_index (5.22, an image's
+// get_vision_position_ids with no temporal merge) and llama.cpp mtmd
+// (an image chunk's n_pos is max(h, w)) place them so:
+//   - a text row at its cell plus the shift of the grids before it, the
+//     same position in every section;
+//   - a grid's row (y, x) at its start s (the position its first row would
+//     have had as text) in section 0 (temporal), s + y (height), s + x
+//     (width) and 0 (the fourth, unused by these models);
+//   - each grid shifts the rows after it by max(h, w) - h * w: the next
+//     text row sits at s + max(h, w).
+// A video's grid (a temporal axis) is not this rule's (slice P5).
+struct RotaryGrid {
+  std::uint32_t first = 0, h = 0, w = 0;
+  std::uint64_t rows() const { return std::uint64_t{h} * w; }
 };
-inline std::optional<std::uint32_t> GridPositions(std::uint32_t start, Grid grid, std::uint32_t at,
-                                                  std::uint32_t rows, std::span<std::int32_t> out) {
-  // An image's grid only: a video's temporal axis (its scale, and the next
-  // position past max(t, h, w)) is not this rule's; refused.
-  if (grid.t != 1) return std::nullopt;
-  std::uint32_t r = at;
-  for (std::uint32_t h = 0; h < grid.h; ++h) {
-    for (std::uint32_t w = 0; w < grid.w; ++w, ++r) {
-      out[r] = static_cast<std::int32_t>(start);
-      out[rows + r] = static_cast<std::int32_t>(start + h);
-      out[(2 * std::size_t{rows}) + r] = static_cast<std::int32_t>(start + w);
-      out[(3 * std::size_t{rows}) + r] = 0;
+
+// Whether `map` is sorted and disjoint, every grid nonempty and within
+// 32-bit cells.
+inline bool ValidRotary(std::span<const RotaryGrid> map) {
+  std::uint64_t end = 0;
+  for (const RotaryGrid& g : map) {
+    if (g.h == 0 || g.w == 0 || g.first < end || std::uint64_t{g.first} + g.rows() > UINT32_MAX)
+      return false;
+    end = std::uint64_t{g.first} + g.rows();
+  }
+  return true;
+}
+
+// Cells [past, past + rows)'s rotary positions in `section` (0 to 3) under
+// a valid `map`, each passed to `out` in order. Without a map every section
+// is the cell itself (a text-only slot).
+template <typename Out>
+void RotaryPositions(std::span<const RotaryGrid> map, std::uint32_t past, std::uint32_t rows,
+                     std::uint32_t section, Out&& out) {
+  std::int64_t shift = 0;
+  std::size_t at = 0;
+  for (std::uint64_t c = past; c < std::uint64_t{past} + rows; ++c) {
+    while (at < map.size() && c >= map[at].first + map[at].rows()) {
+      shift += static_cast<std::int64_t>(std::max(map[at].h, map[at].w)) -
+               static_cast<std::int64_t>(map[at].rows());
+      ++at;
+    }
+    if (at < map.size() && c >= map[at].first) {
+      const RotaryGrid& g = map[at];
+      const std::int64_t start = std::int64_t{g.first} + shift;
+      const std::uint64_t r = c - g.first;
+      const std::int64_t value = section == 0   ? start
+                                 : section == 1 ? start + static_cast<std::int64_t>(r / g.w)
+                                 : section == 2 ? start + static_cast<std::int64_t>(r % g.w)
+                                                : 0;
+      out(static_cast<std::int32_t>(value));
+    } else {
+      out(static_cast<std::int32_t>(static_cast<std::int64_t>(c) + shift));
     }
   }
-  return start + std::max(grid.h, grid.w);
-}
-// `count` text rows from row `at` at rotary positions start, start + 1, ...
-// in every section (the fourth 0); returns the next one's.
-inline std::uint32_t TextPositions(std::uint32_t start, std::uint32_t at, std::uint32_t count,
-                                   std::uint32_t rows, std::span<std::int32_t> out) {
-  for (std::uint32_t i = 0; i < count; ++i) {
-    for (std::size_t s = 0; s < 3; ++s)
-      out[(s * rows) + at + i] = static_cast<std::int32_t>(start + i);
-    out[(3 * std::size_t{rows}) + at + i] = 0;
-  }
-  return start + count;
 }
 
 }  // namespace llmp::engine

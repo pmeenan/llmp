@@ -3358,6 +3358,185 @@ TEST_F(MediaPromptLlmTest, AModelWithoutInjectedShapesRefusesMediaPrompts) {
   EXPECT_NE(begun.error().find("not set up for injected rows"), std::string::npos) << begun.error();
 }
 
+// P3b-1a: a model whose programs take four-section rotary positions (M-RoPE)
+// places a media prompt's rows by their grids (the branch's rotary map) in
+// its prompt chunks, the shifts accumulating over two images and a grid
+// split by a chunk boundary, and carries them into its decode steps; a
+// later prompt reusing a cached prefix that ends after the first image
+// places its new rows by that image's shift alone; a media span without a
+// grid, or of another size, is refused; a text prompt takes the cells.
+// The expected positions are written out from transformers' rule here, not
+// computed by engine::RotaryPositions.
+TEST_F(MediaPromptLlmTest, GridsPlaceMediaRowsAndShiftLaterSteps) {
+  media_shapes_ = true;
+  rotary_shapes_ = true;
+  Start(false, false);
+  ASSERT_EQ(llm_->runner().rotary_sections(), 4U);
+  ASSERT_FALSE(llm_->runner().reads_block_positions());
+  // Image A: rows [10, 34), a 6 x 4 grid (shift 6 - 24 = -18); image B:
+  // rows [60, 100), 8 x 5 (shift -32), split by the 64-row chunk boundary.
+  const auto prompt = Prompt(200, 3);
+  std::vector<float> a_values(24), b_values(40);
+  for (std::size_t r = 0; r < a_values.size(); ++r) a_values[r] = static_cast<float>(1 + r);
+  for (std::size_t r = 0; r < b_values.size(); ++r) b_values[r] = static_cast<float>(30 + r);
+  rt::Llm::PromptMedia a_media{
+      .first = 10, .rows = 24, .values = a_values, .digest = {7}, .bidirectional = false};
+  rt::Llm::PromptMedia b_media{
+      .first = 60, .rows = 40, .values = b_values, .digest = {8}, .bidirectional = false};
+  rt::Llm::Branch& a = BranchAt(0);
+  EXPECT_FALSE(a.BeginMediaPrompt(prompt, std::array{a_media, b_media})) << "spans without grids";
+  a_media.grid_w = 6;
+  a_media.grid_h = 4;
+  b_media.grid_w = 5;
+  b_media.grid_h = 5;
+  EXPECT_FALSE(a.BeginMediaPrompt(prompt, std::array{a_media, b_media})) << "a grid of other rows";
+  b_media.grid_w = 8;
+  // Cell c's four sections, by the rule: text at c plus the shifts before
+  // it; a grid's row r at (s, s + r / w, s + r % w, 0), s its first row's
+  // text position.
+  const auto want = [](std::uint32_t c) -> std::array<std::int32_t, 4> {
+    const auto i = static_cast<std::int32_t>(c);
+    if (c < 10) return {i, i, i, i};
+    if (c < 34) {
+      const std::int32_t r = i - 10;
+      return {10, 10 + (r / 6), 10 + (r % 6), 0};
+    }
+    if (c < 60) return {i - 18, i - 18, i - 18, i - 18};
+    if (c < 100) {
+      const std::int32_t r = i - 60;
+      return {42, 42 + (r / 8), 42 + (r % 8), 0};
+    }
+    return {i - 50, i - 50, i - 50, i - 50};
+  };
+  const auto staged = [&] {
+    const auto& bytes = source_->options().seen_inputs->at(0);
+    std::vector<std::int32_t> values(bytes.size() / 4);
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    return values;
+  };
+  // Each step's staged positions against the rule, for cells [past, past + rows).
+  // (The second prompt below has no image B: its cells past image A are
+  // text at c - 18.)
+  bool second = false;
+  const auto check = [&](std::uint32_t past, std::string_view what) {
+    const auto got = staged();
+    EXPECT_EQ(got.size() % 4, 0U) << what;
+    const auto rows = static_cast<std::uint32_t>(got.size() / 4);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      const auto c = past + r;
+      const auto w = second && c >= 34
+                         ? std::array<std::int32_t, 4>{static_cast<std::int32_t>(c) - 18,
+                                                       static_cast<std::int32_t>(c) - 18,
+                                                       static_cast<std::int32_t>(c) - 18,
+                                                       static_cast<std::int32_t>(c) - 18}
+                         : want(c);
+      for (std::uint32_t s = 0; s < 4; ++s)
+        EXPECT_EQ(got[(s * rows) + r], w[s]) << what << ": cell " << past + r << " section " << s;
+    }
+    return rows;
+  };
+  // Each prompt unit's chunk checked as it runs.
+  const auto run = [&](rt::Llm::PromptSession& session, std::uint32_t from, std::string_view what) {
+    std::uint32_t past = from;
+    std::uint32_t chunks = 0;
+    while (!session.done()) {
+      const std::uint64_t before = source_->options().seen_inputs->empty()
+                                       ? 0
+                                       : source_->options().seen_inputs->at(0).size();
+      const auto ran_before = session.run().chunks;
+      auto advanced = session.Advance();
+      EXPECT_TRUE(advanced) << Why(advanced);
+      if (!advanced) break;
+      if (session.run().chunks == ran_before) continue;  // a reuse or checkpoint unit
+      (void)before;
+      past += check(past, what);
+      ++chunks;
+    }
+    std::vector<float> last = session.last();
+    EXPECT_TRUE(session.Finish());
+    return std::pair{last, chunks};
+  };
+  Open({&a});
+  // Its turn boundary at row 50 keeps a checkpoint there (after image A).
+  auto begun = a.BeginMediaPrompt(prompt, std::array{a_media, b_media}, /*stable_boundary=*/50);
+  ASSERT_TRUE(begun.has_value()) << begun.error();
+  const auto [last, chunks] = run(**begun, 0, "the prompt");
+  EXPECT_GE(chunks, 4U);  // image B split by a chunk boundary
+  // Decode steps after it (the first token is the prompt head's): cells
+  // 200 and 201 at their shifted positions.
+  rt::GenerateOptions options;
+  options.max_tokens = 3;
+  options.stop = false;
+  rt::Generation out;
+  ASSERT_TRUE(a.Generate(last, options, out));
+  check(201, "the last decode step");
+  Close();
+  // The next prompt shares the first 50 rows (through image A) and then
+  // differs: the reused prefix ends after image A, before image B, and its
+  // new rows take image A's shift alone.
+  std::vector<std::int32_t> next(prompt.begin(), prompt.begin() + 50);
+  for (const std::int32_t t : Prompt(30, 11)) next.push_back(t);
+  second = true;
+  Open({&a});
+  auto again = a.BeginMediaPrompt(next, std::array{a_media});
+  ASSERT_TRUE(again.has_value()) << again.error();
+  const std::uint32_t remaining = (*again)->remaining_rows();
+  ASSERT_EQ(remaining, 30U) << "the reuse keeps the 50 shared rows (the turn checkpoint)";
+  const auto [again_last, again_chunks] = run(**again, 50, "after the reused prefix");
+  EXPECT_EQ(again_chunks, 1U);
+  EXPECT_EQ((*again)->reused(), 50U);
+  (void)again_last;
+  Close();
+  // A text prompt afterwards: its steps take the cells.
+  ASSERT_TRUE(a.Clear());
+  Open({&a});
+  auto text = a.BeginPrompt(Prompt(20, 5));
+  ASSERT_TRUE(text.has_value()) << text.error();
+  RunAlone(**text);
+  auto cells = staged();
+  ASSERT_EQ(cells.size(), 4U * 20U);
+  for (std::uint32_t s = 0; s < 4; ++s)
+    for (std::uint32_t r = 0; r < 20; ++r)
+      EXPECT_EQ(cells[(s * 20) + r], static_cast<std::int32_t>(r));
+  Close();
+}
+
+// P3b-1a (S1): a target whose steps read QSA's block positions (Qwen3.8
+// Flash Next) refuses a media prompt placed by grids before any work, and a
+// peer's text request on the same model is unaffected.
+TEST_F(MediaPromptLlmTest, BlockPositionModelsRefuseGridsUpFront) {
+  media_shapes_ = true;
+  rotary_shapes_ = true;
+  block_positions_ = true;
+  Start(false, false);
+  ASSERT_TRUE(llm_->runner().reads_block_positions());
+  rt::Llm::Branch& media_branch = BranchAt(0);
+  rt::Llm::Branch& peer = BranchAt(1);
+  Open({&media_branch, &peer});
+  auto peer_session = peer.BeginPrompt(Prompt(90, 9));
+  ASSERT_TRUE(peer_session.has_value()) << peer_session.error();
+  ASSERT_TRUE((*peer_session)->Advance());  // the peer is mid-prompt
+  const std::vector<float> values(20, 4.0F);
+  const std::array media{rt::Llm::PromptMedia{.first = 5,
+                                              .rows = 20,
+                                              .values = values,
+                                              .digest = {9},
+                                              .bidirectional = false,
+                                              .device = 0,
+                                              .device_bytes = 0,
+                                              .owner = 0,
+                                              .grid_w = 5,
+                                              .grid_h = 4}};
+  auto refused = media_branch.BeginMediaPrompt(Prompt(40, 2), media);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().find("QSA"), std::string::npos) << refused.error();
+  EXPECT_FALSE(media_branch.HasRetainedState());
+  const Ran ran = RunAlone(**peer_session);
+  EXPECT_FALSE(ran.last.empty());
+  EXPECT_EQ(peer.history().size(), 90U);
+  Close();
+}
+
 TEST_F(MediaPromptLlmTest, InjectedRowsReachTheStepAndPrefixesAreKeyedByTheMedia) {
   media_shapes_ = true;
   Start(false, false);

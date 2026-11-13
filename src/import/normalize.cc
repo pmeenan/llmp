@@ -1059,8 +1059,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     if ((def->state != nullptr) != (def->max_state_tensors != 0))
       return Bad("component state contract has no catalog bound");
     for (const auto& p : def->params) {
+      // A list parameter's default is a list: only an extended mapping funds
+      // one. An optional list with no default (absent unless a rule gives
+      // it, as attention.dense's rope_sections) costs nothing here.
       if (p.type == components::ParamType::kReals ||
-          (p.type == components::ParamType::kInts && !t.extended_components))
+          (p.type == components::ParamType::kInts && p.required && !t.extended_components))
         return Bad("component list defaults are outside normalization budget");
       if (p.name.size() > spec::kMaxText || p.choices.size() > 64)
         return Bad("component parameter names exceed normalization budget");

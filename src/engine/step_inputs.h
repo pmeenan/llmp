@@ -40,6 +40,16 @@ std::expected<void, std::string> WriteSpanEnds(const planner::Segment& segment,
                                                std::span<const RowSpan> spans,
                                                std::span<std::byte> out);
 
+// A positions input (kernels::InputKind::kPositions): its `sections` copies
+// one after another, each the rows of its segment (or, joined, of every
+// segment in order) at their rotary positions under each segment's rotary
+// map (`rotary`, SegmentWork's, in the shape's segment order; RotaryGrid),
+// a one-section input every row's cell whatever its map.
+std::expected<void, std::string> WritePositions(const kernels::InputSlot& input,
+                                                const planner::StepShape& shape,
+                                                std::span<const std::span<const RotaryGrid>> rotary,
+                                                std::span<std::byte> out);
+
 }  // namespace llmp::engine::step_inputs
 
 #endif  // LLMP_ENGINE_STEP_INPUTS_H_

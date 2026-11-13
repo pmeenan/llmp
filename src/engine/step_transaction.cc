@@ -100,7 +100,7 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
       bytes(std::as_bytes(std::span(values)));
     }
     bytes(std::as_bytes(work.spans));
-    bytes(std::as_bytes(work.rope_positions));
+    bytes(std::as_bytes(work.rotary));
   }
   return hash.Finish();
 }
@@ -956,27 +956,13 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
           for (const auto token : tokens) values.push_back(token);
         }
         return values.Finish();
-      case kn::InputKind::kPositions:
-        // In `sections` copies, one after another (a multi-section
-        // rotation's), each a segment's rotary positions where its work
-        // names them (M-RoPE's), else its positions.
-        for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
-          for (std::size_t i = 0; i < shape.segments.size(); ++i) {
-            if (!joined && i != segment) continue;
-            const auto rope = request.work[i].rope_positions;
-            const std::uint32_t rows = shape.segments[i].rows;
-            if (!rope.empty() &&
-                (in.sections <= 1 || rope.size() != std::size_t{in.sections} * rows))
-              return Error(
-                  std::format("rotary positions of {} values for a step's {} positions of {} rows",
-                              rope.size(), in.sections, rows));
-            for (std::uint32_t r = 0; r < rows; ++r) {
-              values.push_back(rope.empty() ? static_cast<std::int32_t>(shape.segments[i].past + r)
-                                            : rope[(std::size_t{sec} * rows) + r]);
-            }
-          }
-        }
-        return values.Finish();
+      case kn::InputKind::kPositions: {
+        // Each segment's rotary positions under its rotary map (M-RoPE's).
+        std::array<std::span<const RotaryGrid>, Frame::kOwners> rotary{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i) rotary[i] = request.work[i].rotary;
+        return step_inputs::WritePositions(in, shape,
+                                           std::span(rotary).first(shape.segments.size()), out);
+      }
       case kn::InputKind::kEmbeds:
         if (joined || !shape.segments[segment].embeds) return Error("injected rows of no segment");
         return step_inputs::WriteEmbeds(request.work[segment].injected,
@@ -1020,11 +1006,17 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         std::fill(out.begin() + static_cast<std::ptrdiff_t>(request.step_bytes.size()), out.end(),
                   std::byte{0});
         return {};
+      case kn::InputKind::kBlockPositions:
+        // A block's rotation is at its first cell's position (QSA's block
+        // keys), which its kernels take as the cell (text-only rotation):
+        // a slot with media grids is refused until they take rotary maps.
+        if (!joined && !request.work[segment].rotary.empty())
+          return Error("block positions under a rotary map (media rows) are not implemented");
+        [[fallthrough]];
       case kn::InputKind::kOutputRows:
       case kn::InputKind::kStoreCells:
       case kn::InputKind::kMask:
       case kn::InputKind::kMaskF32:
-      case kn::InputKind::kBlockPositions:
       case kn::InputKind::kVisibleCells:
       case kn::InputKind::kHostComputed:
       case kn::InputKind::kHadamard:

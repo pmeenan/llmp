@@ -1,0 +1,11 @@
+<|im_start|>user
+Here are two pictures.
+<__media__>
+<__media__>
+Describe each one briefly.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+The first picture shows a red circle, a blue square and a green triangle on a white background. The second picture is an abstract pattern of colored rings and stripes over a smooth gradient.<|im_end|>

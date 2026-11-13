@@ -1112,7 +1112,8 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
                     .greedy = owner_device,
                     .score = {},
                     .certain = unit.step.certain,
-                    .certain_scores = unit.step.need_logits});
+                    .certain_scores = unit.step.need_logits,
+                    .rotary = unit.branch->rotary_});
   }
   const en::DecodeReport report = plain_->Step(work);
   for (std::size_t i = 0; i < units.size(); ++i) {
@@ -1217,7 +1218,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
                     .greedy = owner_device,
-                    .score = {}});
+                    .score = {},
+                    .rotary = unit.branch->rotary_});
   }
   SyncDrafters(work);
   const bool can_readback_draft_logits =
@@ -1595,7 +1597,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                   .feature = {},
                   .history = unit.all,
                   .injected = std::span(injected).subspan(first_injected),
-                  .spans = std::span(spans).subspan(first_span)},
+                  .spans = std::span(spans).subspan(first_span),
+                  .rotary = unit.branch->rotary_},
          .next = next,
          .prompt_end = unit.session ? std::optional(unit.session->prompt_rows()) : std::nullopt,
          .remaining = unit.session ? unit.session->continuation_rows() : std::nullopt,
@@ -1936,7 +1939,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
                            .greedy = owner_device,
                            .score = {},
                            .certain = {},
-                           .certain_scores = false});
+                           .certain_scores = false,
+                           .rotary = unit.branch->rotary_});
       spec_indices.push_back(i);
     }
   }
@@ -1978,6 +1982,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
           .bytes = {},
           .feature = {},
           .history = p.all,
+          .rotary = p.branch->rotary_,
       });
       combined_histories.push_back(p.all);
     }
@@ -2006,6 +2011,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
             .bytes = {},
             .feature = {},
             .history = g.step.all,
+            .rotary = g.branch->rotary_,
         });
         combined_histories.push_back(g.step.all);
         non_spec_indices.push_back(i);

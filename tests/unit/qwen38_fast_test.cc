@@ -2432,18 +2432,48 @@ TEST_F(Qwen38FastTest, QsaPrepNormalizesAndRotates) {
   ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, d), norm_h);
   ggml_tensor* positions = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * t), pos);
   ggml_tensor* q = kg::QsaPrep(c(), x, norm, positions, d, heads, 2 * d, kEps, theta_scale);
+  // A media step's positions differ by section (M-RoPE): each pair turns by
+  // its IMROPE section's (GGML's rope_multi rule, Qwen3.8's [11, 11, 10, 0]).
+  constexpr std::array<std::uint32_t, 4> kSections{11, 11, 10, 0};
+  std::vector<std::int32_t> media_pos(pos.size());
+  for (std::int64_t r = 0; r < t; ++r)
+    for (std::int64_t s = 0; s < 4; ++s)
+      media_pos[static_cast<std::size_t>((s * t) + r)] =
+          s == 3 ? 0 : static_cast<std::int32_t>(1000 + (r * 311) + (s * 97));
+  ggml_tensor* media_positions = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * t), media_pos);
+  const auto packed = kg::PackedSections(kSections);
+  ASSERT_TRUE(packed.has_value());
+  ggml_tensor* q_media =
+      kg::QsaPrep(c(), x, norm, media_positions, d, heads, 2 * d, kEps, theta_scale, *packed);
+  // The streaming schedule's, at the same positions.
+  ggml_tensor* q_streamed = kg::QsaPrepStreaming(
+      c(), x, norm, media_positions, d, heads,
+      {.eps = kEps, .theta_scale = theta_scale, .dims = 64, .step = 2 * d, .sections = *packed});
   // The gate's product quantization, from the same rows.
   const auto attn_h = Normal(53, static_cast<std::size_t>(d * heads * t));
   ggml_tensor* attn = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, d * heads, t), attn_h);
   ggml_tensor* gated = kg::QsaGateQuantize(c(), attn, x, d);
-  Run({q, gated});
+  Run({q, gated, q_media, q_streamed});
   EXPECT_EQ(PlannedFor(q), kg::kQsaPrepName);
+  EXPECT_EQ(PlannedFor(q_media), kg::kQsaPrepName);
+  // The streaming node runs its own kernel (the plan would select the
+  // non-streaming one at this head width).
+  EXPECT_TRUE(kg::QsaStreaming(q_streamed));
   EXPECT_EQ(q->ne[2], t);
   EXPECT_EQ(backing->ne[1], physical_rows);
   EXPECT_EQ(Download(backing), q_full);
   EXPECT_EQ(PlannedFor(gated), kg::kQsaGateQuantizeName);
   std::vector<double> want(static_cast<std::size_t>(d * heads * t));
+  std::vector<double> want_media(want.size());
   std::vector<double> want_gated(want.size());
+  // GGML's IMROPE section of pair i (ggml_mrope_cache_init).
+  const auto section = [&](std::int64_t i) -> std::int64_t {
+    const std::int64_t sector = i % 32;
+    if (sector % 3 == 1 && sector < 3 * 11) return 1;
+    if (sector % 3 == 2 && sector < 3 * 10) return 2;
+    if (sector % 3 == 0 && sector < 3 * 11) return 0;
+    return 3;
+  };
   for (std::int64_t r = 0; r < t; ++r) {
     for (std::int64_t h = 0; h < heads; ++h) {
       const float* head = q_full.data() + (r * 2 * d * heads) + (h * 2 * d);
@@ -2456,17 +2486,23 @@ TEST_F(Qwen38FastTest, QsaPrepNormalizesAndRotates) {
       for (std::int64_t i = 0; i < d; ++i) {
         v[static_cast<std::size_t>(i)] = head[i] * s * norm_h[static_cast<std::size_t>(i)];
       }
+      std::vector<double> m = v;
       for (std::int64_t i = 0; i < 32; ++i) {
-        const double theta = pos[static_cast<std::size_t>(r)] *
-                             std::pow(static_cast<double>(theta_scale), static_cast<double>(i));
-        const double x0 = v[static_cast<std::size_t>(i)];
-        const double x1 = v[static_cast<std::size_t>(i + 32)];
-        v[static_cast<std::size_t>(i)] = (x0 * std::cos(theta)) - (x1 * std::sin(theta));
-        v[static_cast<std::size_t>(i + 32)] = (x0 * std::sin(theta)) + (x1 * std::cos(theta));
+        const auto rotate = [&](std::vector<double>& u, double p) {
+          const double theta =
+              p * std::pow(static_cast<double>(theta_scale), static_cast<double>(i));
+          const double x0 = u[static_cast<std::size_t>(i)];
+          const double x1 = u[static_cast<std::size_t>(i + 32)];
+          u[static_cast<std::size_t>(i)] = (x0 * std::cos(theta)) - (x1 * std::sin(theta));
+          u[static_cast<std::size_t>(i + 32)] = (x0 * std::sin(theta)) + (x1 * std::cos(theta));
+        };
+        rotate(v, pos[static_cast<std::size_t>(r)]);
+        rotate(m, media_pos[static_cast<std::size_t>((section(i) * t) + r)]);
       }
       for (std::int64_t i = 0; i < d; ++i) {
         const auto at = static_cast<std::size_t>((((r * heads) + h) * d) + i);
         want[at] = v[static_cast<std::size_t>(i)];
+        want_media[at] = m[static_cast<std::size_t>(i)];
         want_gated[at] = attn_h[at] * Sigmoid(head[d + i]);
       }
     }
@@ -2474,6 +2510,8 @@ TEST_F(Qwen38FastTest, QsaPrepNormalizesAndRotates) {
   // (Fast math's sine and cosine at positions in the thousands, as GGML's
   // rope_multi computes them.)
   ExpectNear(Download(q), want, 1e-6, "q norm and rotation");
+  ExpectNear(Download(q_media), want_media, 1e-6, "q norm and sectioned rotation");
+  ExpectNear(Download(q_streamed), want_media, 1e-5, "q norm and sectioned rotation, streamed");
   ExpectQuantized(Download<std::uint8_t>(gated), want_gated, d * heads, t,
                   "attention times its gate into MXFP8");
 }

@@ -599,6 +599,10 @@ Status ModelRunner::Setup() {
     // A step with injected rows measured at setup: one injected row's
     // bytes (embeds_row_bytes), which a media prompt's rows are checked by.
     for (const kn::InputSlot& slot : p.inputs()) {
+      if (slot.kind == kn::InputKind::kPositions && shape.stage == 0)
+        rotary_sections_ = std::max<std::uint32_t>(rotary_sections_, slot.sections);
+      if (slot.kind == kn::InputKind::kBlockPositions && shape.stage == 0)
+        reads_block_positions_ = true;
       if (slot.kind != kn::InputKind::kEmbeds || slot.segment >= shape.segments.size()) continue;
       const std::uint64_t row = slot.bytes / shape.segments[slot.segment].rows;
       if (embeds_row_bytes_ != 0 && embeds_row_bytes_ != row)

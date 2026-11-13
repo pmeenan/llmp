@@ -677,7 +677,8 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
     return c == co::CellKey{.capacity = capacity, .block = block};
   };
   // InputKind, not a tensor's name, is what ModelRunner stages using
-  // InputValues: four copies of every row's position, in section order.
+  // InputValues: every row's position in each of four sections, in section
+  // order (a row's cell in each, but under a rotary map: media grids).
   const auto positions = [&](TensorId t, std::uint8_t segment, bool whole) {
     const co::StepInput* in = input(t);
     if (in == nullptr || in->kind != co::InputKind::kPositions || in->sections != 4 ||
@@ -823,9 +824,16 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
       }
       // Keep the original root if the staging interface contains several
       // multi-section inputs, or its sole one does not prove equivalent.
-      // Unrelated declarations must never select a mask's positions.
+      // Unrelated declarations must never select a mask's positions. A
+      // multi-section input holds every row's cell in each section only
+      // where the engine refuses rotary maps (media grids, whose rows'
+      // rotary positions are not their cells): a step that reads block
+      // positions (QSA's; ModelRunner's staging). Elsewhere it may not.
       TensorId candidate{};
       std::size_t multi = 0;
+      const bool replicated = std::ranges::any_of(
+          in_.token->step.inputs,
+          [](const co::StepInput& in) { return in.kind == co::InputKind::kBlockPositions; });
       for (const co::StepInput& in : in_.token->step.inputs) {
         if (in.kind != co::InputKind::kPositions || in.sections <= 1) continue;
         ++multi;
@@ -833,7 +841,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
         if (t.valid() && positions(t, ir::kJoinedSegment, true)) candidate = t;
       }
       exact_mask_positions_[n.out[0].v] =
-          multi == 1 && candidate.valid() ? candidate : p_.root(n.src[0]);
+          replicated && multi == 1 && candidate.valid() ? candidate : p_.root(n.src[0]);
     }
     if (n.key == ir::Fused(FusedKind::kSoftmaxPoolCompress)) {
       const auto p = n.Params<ir::CompressorParams>();
@@ -852,7 +860,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
         (Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName)) {
       if (!positions(n.src[2], ir::kJoinedSegment, true) ||
           p_.tensor(n.src[0]).ne(2) != in_.token->shape.rows()) {
-        return Refused("QSA prep requires typed replicated position sections for its rows");
+        return Refused("QSA prep requires the step's typed four-section positions for its rows");
       }
     }
     if (n.key != ir::Fused(FusedKind::kMeanPoolNormRopeStore) &&
@@ -5307,6 +5315,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(root, id);
       }
       const float theta = std::pow(p.rope.base, -2.0F / static_cast<float>(p.rope.dims));
+      // Each pair turns by its IMROPE section's positions (a step's rotary
+      // positions, which media rows make differ by section).
+      const auto sections = PackedSections(p.rope.sections);
+      if (!sections) return Refused("IMROPE sections past a byte each");
       ggml_tensor* t = nullptr;
       if (Selected(id) == kQsaPrepStreamingName) {
         if (stride <= 0 || stride > INT32_MAX) return Refused("QSA head stride exceeds I32");
@@ -5317,9 +5329,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                               .attention = p.rope.attn_factor,
                               .dims = p.rope.dims,
                               .offset = p.rope.offset,
-                              .step = static_cast<std::uint32_t>(stride)});
+                              .step = static_cast<std::uint32_t>(stride),
+                              .sections = *sections});
       } else {
-        t = QsaPrep(c_, root, src(1), src(2), d, heads, stride, p.eps, theta);
+        t = QsaPrep(c_, root, src(1), src(2), d, heads, stride, p.eps, theta, *sections);
       }
       Node(t, id);
       set(0, t);
