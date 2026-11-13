@@ -384,9 +384,11 @@ D1, D2 and T9 landed; details in the audit above):
       quality against truth at 32K-262K with F16 and F32 accumulators, A/B
       speed, then make F32 the default or change the IR contract and record a
       decision.
-- [ ] **F16 N2-N4, S5**: `CheckReads` borrow of a shared target (E4B
-      assistant); `PleLandingBound` default argument and `MeasurePleRowReuse`;
-      `FromTensorAbsent`'s overload of `value.flag`. S5 is `[M4]`: constrain the
+- [ ] **F16 S5** (N2-N4 done, fill2: `CheckReads` refuses a borrow of a
+      target tensor that is `shared_in_stage`; `PleLandingBound` takes its
+      `row_bytes` with no default and `MeasurePleRowReuse` passes the table's;
+      `FromTensorAbsent` sets the new `ParamRule::tensor_absent` instead of
+      overloading `value.flag`). S5 is `[M4]`: constrain the
       partitioner so a pipeline cut never separates a KV-shared owner (E4B
       layers 22-23) from its readers (24-41).
 
@@ -537,8 +539,10 @@ D1, D2 and T9 landed; details in the audit above):
       longer bypass `NUMBER_LITERAL_PATTERN`; the 51 bit-pattern findings have
       per-file `FILE_CONSTANTS` entries with reasons (tools1), which also
       allow comparing a named bit pattern, and `case N:` above 512 is a
-      finding (compute capabilities excepted). Still open: `x>=N && x<=N`,
-      `(x^N)==0`, constexpr width functions, `std::array` sizes. The DSv4 `hc_norm`/`ops_ext` bodies
+      finding (compute capabilities excepted). `x>=N && x<=N`,
+      `(x^N)==0`, zero-argument constexpr width functions compared with
+      `==`/`!=`, and `std::array` sizes compared through `.size()` are findings
+      too (fill2; the tree has none). The DSv4 `hc_norm`/`ops_ext` bodies
       still hard-code 16384/4096 `[M9]` (capability generalization). Consider
       requiring `golden.h` for `tests/unit/data/*golden*`.
 - [ ] **`mise run check` tiers**: format, headers, cross (workstation qemu lacks

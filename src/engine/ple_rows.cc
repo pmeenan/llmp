@@ -137,8 +137,8 @@ std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
     if (chunk.empty()) {
       continue;
     }
-    const auto plan =
-        PlanPleRows(table, chunk, PleLandingBound(chunk.size()), chunk.size(), max_read);
+    const auto plan = PlanPleRows(table, chunk, PleLandingBound(chunk.size(), table.row_bytes),
+                                  chunk.size(), max_read);
     if (!plan.has_value()) {
       return std::unexpected(plan.error());
     }

@@ -299,6 +299,27 @@ QUOTIENT_COMPARISON = re.compile(
     rf"(?<![\w.]){_OPERAND}\s*(?P<op>/|>>)\s*(?P<by>{_CONST_ATOM})(?![\w.(])\s*\)*\s*(?P<cmp>==|!=)\s*\(?\s*(?P<to>{_CONST_ATOM})(?![\w.(])"
     rf"|(?<![\w.])(?P<to2>{_CONST_ATOM})\s*(?P<cmp2>==|!=)\s*\(?\s*{_OPERAND}\s*(?P<op2>/|>>)\s*(?P<by2>{_CONST_ATOM})(?![\w.(*])"
 )
+# "x >= N && x <= N" is "x == N" (either order, either bound first).
+RANGE_EQUALITY = re.compile(
+    rf"(?<![\w.])(?P<x>{_OPERAND})\s*(?:>=\s*(?P<lo>{_CONST_ATOM})(?![\w.(])\s*&&\s*(?P=x)\s*<=\s*(?P<hi>{_CONST_ATOM})"
+    rf"|<=\s*(?P<hi2>{_CONST_ATOM})(?![\w.(])\s*&&\s*(?P=x)\s*>=\s*(?P<lo2>{_CONST_ATOM}))(?![\w.(])"
+)
+# "(x ^ N) == 0" and "!(x ^ N)" are "x == N" (either order, either side of ==).
+XOR_EQUALITY = re.compile(
+    rf"(?<![\w.])(?:!\s*\(\s*(?:{_OPERAND}\s*\^\s*(?P<n1>{_CONST_ATOM})|(?P<n2>{_CONST_ATOM})\s*\^\s*{_OPERAND})\s*\)"
+    rf"|\(\s*(?:{_OPERAND}\s*\^\s*(?P<n3>{_CONST_ATOM})|(?P<n4>{_CONST_ATOM})\s*\^\s*{_OPERAND})\s*\)\s*(?:==|!=)\s*0(?![\w.])"
+    rf"|(?<![\w.])0\s*(?:==|!=)\s*\(\s*(?:{_OPERAND}\s*\^\s*(?P<n5>{_CONST_ATOM})|(?P<n6>{_CONST_ATOM})\s*\^\s*{_OPERAND})\s*\))"
+)
+# A constexpr function of no arguments that returns an integer constant (a
+# width spelled as a function), and a std::array whose size is a constant.
+CONSTEXPR_WIDTH_FN = re.compile(
+    r"\b(?:constexpr|consteval)\s+(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|"
+    r"unsigned(?:\s+int|\s+long(?:\s+long)?)?|int|long(?:\s+long)?)\s+"
+    r"([A-Za-z_]\w*)\s*\(\s*(?:void)?\s*\)\s*(?:noexcept\s*)?\{\s*return\s+([^;]+);\s*\}"
+)
+STD_ARRAY_DECL = re.compile(
+    r"\bstd::array\s*<[^;{}]*?,\s*([^,;<>{}]+?)\s*>\s*([A-Za-z_]\w*)\s*[;={(]"
+)
 _CONST_TOKEN_PATTERN = re.compile(
     r"0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*|[A-Za-z_]\w*|<<|>>|[()+*\-]"
 )
@@ -603,6 +624,57 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     add(DIMENSION, m.start(),
                         f"compares a quotient by {op} {by} {cmp} {to}, "
                         f"which is a comparison against {whole} > 512")
+
+            def compared_wide(start: int, end: int) -> str | None:
+                before = code[:start].rstrip()
+                after = code[end:].lstrip()
+                if before.endswith(("==", "!=")):
+                    return before[-2:]
+                if after.startswith(("==", "!=")):
+                    return after[:2]
+                return None
+
+            def wide(val: int) -> bool:
+                return val > 512 and val not in COMPILED_HEADS_ABOVE_512
+
+            for m in RANGE_EQUALITY.finditer(code):
+                lo_text = m.group("lo") or m.group("lo2")
+                hi_text = m.group("hi") or m.group("hi2")
+                lo = _eval_const_expr(lo_text, const_env)
+                hi = _eval_const_expr(hi_text, const_env)
+                if lo is not None and hi is not None and lo[0] == hi[0] and wide(lo[0]):
+                    add(DIMENSION, m.start(),
+                        f"bounds a value from {lo_text} to {hi_text}, which is a comparison against {lo[0]} > 512")
+            for m in XOR_EQUALITY.finditer(code):
+                n_text = next(m.group(g) for g in ("n1", "n2", "n3", "n4", "n5", "n6") if m.group(g))
+                n = _eval_const_expr(n_text, const_env)
+                if n is not None and wide(n[0]):
+                    add(DIMENSION, m.start(),
+                        f"compares through ^ {n_text}, which is a comparison against {n[0]} > 512")
+            width_fns: dict[str, int] = {}
+            for m in CONSTEXPR_WIDTH_FN.finditer(code):
+                res = _eval_const_expr(m.group(2), const_env)
+                if res is not None:
+                    width_fns[m.group(1)] = res[0]
+            for fn, val in width_fns.items():
+                if not wide(val):
+                    continue
+                for m in re.finditer(rf"(?<![\w.]){re.escape(fn)}\s*\(\s*\)", code):
+                    op = compared_wide(m.start(), m.end())
+                    if op is not None:
+                        add(DIMENSION, m.start(), f"compares {op} against {fn}(), a constexpr function returning {val} > 512")
+            arrays: dict[str, int] = {}
+            for m in STD_ARRAY_DECL.finditer(code):
+                res = _eval_const_expr(m.group(1), const_env)
+                if res is not None:
+                    arrays[m.group(2)] = res[0]
+            for arr, size in arrays.items():
+                if not wide(size):
+                    continue
+                for m in re.finditer(rf"(?<![\w.]){re.escape(arr)}\s*\.\s*size\s*\(\s*\)|std::size\s*\(\s*{re.escape(arr)}\s*\)", code):
+                    op = compared_wide(m.start(), m.end())
+                    if op is not None:
+                        add(DIMENSION, m.start(), f"compares {op} against the size of std::array {arr}, which is {size} > 512")
             for m in CONST_EXPR_PATTERN.finditer(code):
                 expr = m.group(0).strip()
                 if code[:m.start()].rstrip().endswith(("/", "%")):

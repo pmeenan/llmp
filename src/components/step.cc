@@ -685,10 +685,10 @@ std::expected<void, std::string> CheckReads(const spec::ModelSpec& spec,
                                    spec.stages[*source].name, c.name, c.target_layer));
       }
       const model::StateTensorContract& o = found->contract;
-      if (o.borrowed_from_target || o.kind != c.kind || o.encoding != c.encoding ||
-          o.cell_bytes != c.cell_bytes || o.cells != c.cells || o.window != c.window ||
-          o.block_ratio != c.block_ratio || o.fixed_cells != c.fixed_cells ||
-          o.row_carry != c.row_carry) {
+      if (o.borrowed_from_target || o.shared_in_stage || o.kind != c.kind ||
+          o.encoding != c.encoding || o.cell_bytes != c.cell_bytes || o.cells != c.cells ||
+          o.window != c.window || o.block_ratio != c.block_ratio ||
+          o.fixed_cells != c.fixed_cells || o.row_carry != c.row_carry) {
         return Refused(at + ": not the tensor of that name of the stage it reads");
       }
     }

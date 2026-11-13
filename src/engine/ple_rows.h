@@ -110,7 +110,7 @@ constexpr std::uint64_t PleRowBlocks(std::uint64_t row_bytes) {
 // The most landing bytes a chunk of `lookups` lookups of rows of
 // `row_bytes` can need: each distinct row's blocks (merged reads never need
 // more than their rows' spans).
-constexpr std::uint64_t PleLandingBound(std::uint64_t lookups, std::uint64_t row_bytes = 1) {
+constexpr std::uint64_t PleLandingBound(std::uint64_t lookups, std::uint64_t row_bytes) {
   return lookups * PleRowBlocks(row_bytes) * kPleBlock;
 }
 

@@ -5328,5 +5328,48 @@ TEST(ComponentsTest, KvSharedLayersReadTheirOwnersCachePerSegmentInOneStep) {
       2);
 }
 
+// A drafter's borrowed attention names a layer of its target; where that
+// layer reads an earlier layer's cache (shared_in_stage, E4B's assistant)
+// it holds no bytes to borrow, and ValidateSpec refuses (F16 N2).
+TEST(ComponentsTest, ADrafterCannotBorrowATargetTensorTheTargetShares) {
+  std::vector<spec::SourceTensor> tensors;
+  spec::ModelSpec model_spec = KvSharedSpec(tensors);
+  model_spec.stages[0].name = "target";
+  const auto drafter_for = [&](std::int64_t target_layer) {
+    spec::Stage drafter = model_spec.stages[0];
+    drafter.name = "assistant";
+    drafter.role = spec::StageRole::kDrafter;
+    drafter.layers.resize(1);
+    ComponentRef a = Gemma4Attention("attention.borrowed", 0, false, false);
+    for (Param& q : a.params) {
+      if (q.name == "target_layer") q.value = I(target_layer);
+    }
+    for (const char* role : {"norm", "q", "output", "post_norm", "q_norm"}) {
+      a.weights.push_back({.role = role, .tensor = std::format("blk.0.{}", role)});
+    }
+    std::ranges::sort(a.weights, {}, [](const auto& w) { return std::tie(w.role, w.part); });
+    drafter.layers[0].components = {std::move(a)};
+    drafter.reads = {{.stage = "target", .kind = spec::ReadKind::kState, .name = "k"},
+                     {.stage = "target", .kind = spec::ReadKind::kState, .name = "v"}};
+    return drafter;
+  };
+  const auto validate = [&](std::int64_t target_layer) {
+    spec::ModelSpec s = model_spec;
+    s.stages.push_back(drafter_for(target_layer));
+    spec::Canonicalize(s);
+    const std::array<std::span<const spec::SourceTensor>, 2> tables{tensors, tensors};
+    return ValidateSpec(s, tables);
+  };
+  // Layer 0 owns its cache: borrowable.
+  const auto owner = validate(0);
+  EXPECT_TRUE(owner.has_value()) << owner.error();
+  // Layer 1 reads layer 0's: refused, for what the stage it reads has.
+  const auto shared = validate(1);
+  ASSERT_FALSE(shared.has_value());
+  EXPECT_NE(shared.error().find("not the tensor of that name of the stage it reads"),
+            std::string::npos)
+      << shared.error();
+}
+
 }  // namespace
 }  // namespace llmp::components

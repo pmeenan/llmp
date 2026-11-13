@@ -430,6 +430,28 @@ class Check(unittest.TestCase):
             "src/kernels/ggml/custom.cc:1: uses constant expression 256 * 100 (== 25600), "
             "which is not an allowed constant"])
 
+    def test_range_xor_width_function_and_array_size_are_not_ways_around_the_comparison_rules(self):
+        name = "src/kernels/ggml/custom.cc"
+        for body, needle in (
+                ("x >= 1024 && x <= 1024", "bounds a value from 1024 to 1024"),
+                ("x<=1024&&x>=1024", "bounds a value from 1024 to 1024"),
+                ("(x ^ 4096) == 0", "compares through ^ 4096"),
+                ("!(x ^ 4096)", "compares through ^ 4096"),
+                ("0 == (4096 ^ x)", "compares through ^ 4096")):
+            with self.subTest(body=body):
+                found = self.check({name: f"bool f(long x) {{ return {body}; }}\n"})
+                self.assertTrue(any(needle in problem for problem in found), found)
+        # A real range, a small value or a compiled head is not a dimension gate.
+        for body in ("x >= 1024 && x <= 2048", "(x ^ 8) == 0", "x >= 576 && x <= 576"):
+            with self.subTest(body=body):
+                self.assertEqual(self.check({name: f"bool f(long x) {{ return {body}; }}\n"}), [])
+        found = self.check({name: "constexpr int Width() { return 1024; }\nbool f(long x) { return x == Width(); }\n"})
+        self.assertTrue(any("compares == against Width()" in problem for problem in found), found)
+        self.assertEqual(self.check({name: "constexpr int Width() { return 1024; }\nbool f(long x) { return x < Width(); }\n"}), [])
+        found = self.check({name: "std::array<int, 1024> t;\nbool f(long x) { return x == t.size(); }\n"})
+        self.assertTrue(any("size of std::array t" in problem for problem in found), found)
+        self.assertEqual(self.check({name: "std::array<int, 16> t;\nbool f(long x) { return x == t.size(); }\n"}), [])
+
     def test_derived_constants_are_allowed_per_file_and_kept_exact(self):
         # No tile product is allowed everywhere.
         for value in (640, 1296, 8704, 40960, 49024, 1048545, 4194240, 16776960, 67107840):

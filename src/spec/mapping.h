@@ -209,6 +209,7 @@ struct ParamRule {
   std::string_view
       tensor{};  // an optional kBool parameter set true when this source tensor is present
   std::int32_t tensor_axis = -1;
+  bool tensor_absent = false;  // with `tensor`, kBool: set true where the tensor is absent
   ValueType type = ValueType::kInt;
   Transform transform = Transform::kNone;
   Literal value{};

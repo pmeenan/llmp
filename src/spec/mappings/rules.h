@@ -470,8 +470,8 @@ constexpr ParamRule FromTensorAbsent(std::string_view slot, std::string_view par
           .param = param,
           .layer_types = layer_types,
           .tensor = tensor,
+          .tensor_absent = true,
           .type = ValueType::kBool,
-          .value = {.flag = true},
           .optional = true};
 }
 

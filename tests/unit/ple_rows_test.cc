@@ -221,7 +221,8 @@ TEST(PleRowsTest, EachLookupsSlotHoldsItsRowOnceTheReadsLand) {
       break;
     }
   }
-  const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookups.size()), lookups.size());
+  const auto plan =
+      PlanPleRows(table, lookups, PleLandingBound(lookups.size(), 90), lookups.size());
   ASSERT_TRUE(plan.has_value()) << plan.error();
   CheckReads(*plan, table, llmp::engine::kPleMaxRead);
   const std::set<std::int32_t> distinct(lookups.begin(), lookups.end());
@@ -253,7 +254,7 @@ TEST(PleRowsTest, RowsWhoseBlocksTouchShareARead) {
   // Rows 0 and 1 share the first block; a row two blocks on is read apart.
   const auto far = static_cast<std::int32_t>((3 * kPleBlock) / 90);
   const std::vector<std::int32_t> lookups = {1, 0, far, 1};
-  const auto plan = PlanPleRows(table, lookups, PleLandingBound(4), 4);
+  const auto plan = PlanPleRows(table, lookups, PleLandingBound(4, 90), 4);
   ASSERT_TRUE(plan.has_value()) << plan.error();
   ASSERT_EQ(plan->reads.size(), 2U);
   EXPECT_EQ(plan->reads[0].length, kPleBlock);
@@ -264,14 +265,14 @@ TEST(PleRowsTest, RowsWhoseBlocksTouchShareARead) {
   for (std::int32_t r = 0; r < 2000; ++r) {
     dense.push_back(r);
   }
-  const auto merged = PlanPleRows(table, dense, PleLandingBound(dense.size()), dense.size());
+  const auto merged = PlanPleRows(table, dense, PleLandingBound(dense.size(), 90), dense.size());
   ASSERT_TRUE(merged.has_value()) << merged.error();
   CheckReads(*merged, table, llmp::engine::kPleMaxRead);
   EXPECT_EQ(merged->reads.front().length, llmp::engine::kPleMaxRead);
   EXPECT_GT(merged->reads.size(), 1U);
   // A smaller limit makes more reads over the same rows.
   const auto small =
-      PlanPleRows(table, dense, PleLandingBound(dense.size()), dense.size(), 2 * kPleBlock);
+      PlanPleRows(table, dense, PleLandingBound(dense.size(), 90), dense.size(), 2 * kPleBlock);
   ASSERT_TRUE(small.has_value()) << small.error();
   CheckReads(*small, table, 2 * kPleBlock);
   EXPECT_GT(small->reads.size(), merged->reads.size());
@@ -300,7 +301,7 @@ TEST(PleRowsTest, OnlyATableLargerThanItsLandingAndSlotsIsPagedByRows) {
   constexpr std::uint64_t kLookups = 4096;
   EXPECT_TRUE(RowPagingPays(std::uint64_t{320001536} * 90, kLookups * 64, 90));
   EXPECT_FALSE(RowPagingPays(std::uint64_t{129280} * 24, kLookups, 24));
-  const std::uint64_t cost = PleLandingBound(kLookups) + (kLookups * 24);
+  const std::uint64_t cost = PleLandingBound(kLookups, 90) + (kLookups * 24);
   EXPECT_FALSE(RowPagingPays(cost, kLookups, 24));
   EXPECT_TRUE(RowPagingPays(cost + 1, kLookups, 24));
   // A cost past 64 bits is more than any table holds.
@@ -322,7 +323,8 @@ TEST(PleRowsTest, UnknownSubmissionsAreWaitedForAndShortOrFailedReadsRefuseAfter
   for (std::int32_t r = 0; r < 6; ++r) {
     lookups.push_back(r * 1000);
   }
-  const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookups.size()), lookups.size());
+  const auto plan =
+      PlanPleRows(table, lookups, PleLandingBound(lookups.size(), 90), lookups.size());
   ASSERT_TRUE(plan.has_value()) << plan.error();
   ASSERT_EQ(plan->reads.size(), lookups.size());
   const auto run = [&](const std::vector<FakeStorage::Script>& scripts, bool& drained) {
@@ -435,7 +437,8 @@ TEST(PleRowsTest, AsyncReadAheadMatchesSyncAndPreservesDrainInvariants) {
   for (std::int32_t r = 0; r < 8; ++r) {
     lookups.push_back(r * 1000);
   }
-  const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookups.size()), lookups.size());
+  const auto plan =
+      PlanPleRows(table, lookups, PleLandingBound(lookups.size(), 90), lookups.size());
   ASSERT_TRUE(plan.has_value()) << plan.error();
 
   // Part 1: Verify PleRowReadAhead matches ReadPleRows bit-for-bit
@@ -533,7 +536,7 @@ TEST(PleRowsTest, DeviceRowMailboxPublishesPollsAndLoadsRows) {
       .max_rows = kMaxRows,
   };
 
-  const std::uint64_t capacity = PleLandingBound(kMaxRows);
+  const std::uint64_t capacity = PleLandingBound(kMaxRows, 90);
   std::vector<std::byte> landing(capacity + kPleBlock);
   const auto at = reinterpret_cast<std::uintptr_t>(landing.data());
   std::byte* aligned = landing.data() + ((kPleBlock - (at % kPleBlock)) % kPleBlock);
@@ -633,7 +636,7 @@ TEST(PleRowsTest, SeparatePrefetchLandingPreservesActiveStepLanding) {
 
   const std::vector<std::int32_t> step0_rows{0, 1, 2, 3};
   const std::vector<std::int32_t> step1_rows{64, 65, 66, 67};
-  const std::uint64_t capacity = PleLandingBound(4);
+  const std::uint64_t capacity = PleLandingBound(4, 90);
   const auto plan0 = PlanPleRows(table, step0_rows, capacity, 4);
   const auto plan1 = PlanPleRows(table, step1_rows, capacity, 4);
   ASSERT_TRUE(plan0.has_value());
@@ -695,7 +698,7 @@ TEST(CudaPleRowsTest, ReadsLandAndTheGatherPutsEveryRowInItsSlot) {
   for (std::int32_t& l : lookups) {
     l = row(rng);
   }
-  const std::uint64_t capacity = PleLandingBound(lookups.size());
+  const std::uint64_t capacity = PleLandingBound(lookups.size(), 90);
   const auto plan = PlanPleRows(table, lookups, capacity, lookups.size());
   ASSERT_TRUE(plan.has_value()) << plan.error();
   auto ring = llmp::providers::UringStorage::Create(8);
@@ -830,7 +833,7 @@ TEST(CudaPleRowsTest, DeviceKeyedMailboxAndReadAheadOnGpu) {
       .max_rows = kMaxRows,
   };
 
-  const std::uint64_t landing_capacity = PleLandingBound(kMaxRows);
+  const std::uint64_t landing_capacity = PleLandingBound(kMaxRows, 90);
   void* landing = nullptr;
   ASSERT_EQ(cudaMallocHost(&landing, landing_capacity), cudaSuccess);
 
@@ -885,7 +888,7 @@ TEST(CudaPleRowsTest, DeviceKeyedMailboxAndReadAheadOnGpu) {
   for (const auto& [lookup_count, label] : sizes) {
     std::vector<std::int32_t> lookups(lookup_count);
     for (auto& l : lookups) l = row_dist(rng);
-    const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookup_count), lookup_count);
+    const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookup_count, 90), lookup_count);
     ASSERT_TRUE(plan.has_value()) << plan.error();
 
     // Warmup 3 iterations
@@ -938,10 +941,10 @@ TEST(PleRowsTest, WideRowsFitTheirRowBlocksBound) {
         PlanPleRows(table, lookups, PleLandingBound(lookups.size(), row), lookups.size());
     ASSERT_TRUE(plan.has_value()) << plan.error();
     EXPECT_LE(plan->landing_bytes, PleLandingBound(lookups.size(), row));
-    EXPECT_GT(plan->landing_bytes, PleLandingBound(lookups.size()));
-    EXPECT_FALSE(PlanPleRows(table, lookups, PleLandingBound(lookups.size()), lookups.size()));
+    EXPECT_GT(plan->landing_bytes, PleLandingBound(lookups.size(), 1));
+    EXPECT_FALSE(PlanPleRows(table, lookups, PleLandingBound(lookups.size(), 1), lookups.size()));
     EXPECT_EQ(plan->useful_bytes, lookups.size() * row);
   }
   EXPECT_EQ(llmp::engine::PleRowBlocks(90), 2U);
-  EXPECT_EQ(PleLandingBound(7), PleLandingBound(7, 90));
+  EXPECT_EQ(PleLandingBound(7, 1), PleLandingBound(7, 90));
 }

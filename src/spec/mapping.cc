@@ -334,7 +334,7 @@ class LoweredRule {
       value_ =
           r.type == ValueType::kInt
               ? Add({.kind = ExprKind::kTensorDim, .name = r.tensor, .fixed_index = r.tensor_axis})
-          : r.value.flag
+          : r.tensor_absent
               // Set true where the tensor is absent (FromTensorAbsent).
               ? Add({.kind = ExprKind::kSelect,
                      .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
