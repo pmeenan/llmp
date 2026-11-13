@@ -307,6 +307,18 @@ std::vector<FormatCoverageRow> FormatCoverage(const Registry& registry, std::uin
     }
   }
 
+  // 7b. Act-order affine (kPermutedSplit, D-133): GPTQ's 4-bit, group 128, F16 scales, zero points
+  {
+    FormatCoverageRow row;
+    TensorFormat fmt{
+        .encoding = Encoding::kAffine,
+        .params = {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true},
+        .layout = Layout::kPermutedSplit,
+        .shape = shape2d};
+    QueryWeightRow(registry, arch, features, fmt, row);
+    rows.push_back(std::move(row));
+  }
+
   // 8. 24 EXL3 trellis variations
   for (const auto cb :
        {format::Codebook::k3Inst, format::Codebook::kMcg, format::Codebook::kMul1}) {

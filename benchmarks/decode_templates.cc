@@ -50,6 +50,7 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <print>
 #include <random>
 #include <span>
@@ -1031,11 +1032,245 @@ void Fp8Scaled(Bench& b) {
 
 }  // namespace
 
+// Act-order affine (D-133): affine.permuted_split, which reads x through the input order in the
+// kernel, against affine.split on the same codes, scales and zero points read with x gathered
+// by the order on the host (so both compute the same sums in the same order); GPTQ's 4-bit,
+// group 128, F16 scales and zero points, Llama 3.3 70B's shapes, 4 rotating copies, each copy
+// (and each GLU weight) its own order. The GLU arms are timed only: split reads one x for
+// both weights, so their outputs differ (DecodeGpuTest checks the mixed-order GLU).
+// docs/experiments/m35-f11b2-permuted-products/bounds.json registers the bound.
+void ActOrder(Bench& b, bool probe) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+    bool glu;
+  };
+  constexpr std::array<Shape, 4> kShapes = {{{"q_proj", 8192, 8192, false},
+                                             {"v_proj", 8192, 1024, false},
+                                             {"down_proj", 28672, 8192, false},
+                                             {"gate_up", 8192, 28672, true}}};
+  constexpr std::size_t kCopies = 4;
+  std::mt19937 rng(11);
+  for (const Shape& s : kShapes) {
+    if (probe && s.name != "down_proj") continue;  // g2's worst cell (512 rows) first
+    const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+    format::TensorFormat split = Format(Encoding::kAffine, Layout::kSplit, s.k, s.n);
+    split.params = {
+        .bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true};
+    format::TensorFormat permuted = split;
+    permuted.layout = Layout::kPermutedSplit;
+    // Copy c of gate (and of up for the GLU): its split parts, and the same with its order.
+    std::vector<std::array<decode::DevicePart, 3>> split_parts;
+    std::vector<std::array<decode::DevicePart, 4>> permuted_parts;
+    std::vector<std::vector<std::uint32_t>> orders;
+    for (std::size_t c = 0; c < kCopies * (s.glu ? 2 : 1); ++c) {
+      std::vector<std::uint32_t>& order = orders.emplace_back(k);
+      std::iota(order.begin(), order.end(), 0U);
+      std::ranges::shuffle(order, rng);
+      const auto* order_d = b.Upload(order);
+      const auto extents = format::PartsOf(split).value();
+      std::array<decode::DevicePart, 3> sp{};
+      for (std::size_t i = 0; i < 3; ++i) {
+        const auto& e = extents[i];
+        std::vector<std::uint8_t> bytes(e.bytes);
+        if (e.role == PartRole::kBlockScales) {
+          for (std::size_t j = 0; j + 1 < bytes.size(); j += 2) {
+            const auto h = static_cast<std::uint16_t>(0x2000U + (rng() % 0x0400U));
+            std::memcpy(bytes.data() + j, &h, 2);
+          }
+        } else {
+          for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+        }
+        sp[i] = {.role = e.role, .address = b.Upload(bytes), .bytes = e.bytes};
+      }
+      split_parts.push_back(sp);
+      permuted_parts.push_back(
+          {sp[0], sp[1], sp[2],
+           decode::DevicePart{.role = PartRole::kInputOrder, .address = order_d, .bytes = k * 4}});
+    }
+    for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{4}, std::int64_t{512}}) {
+      if (!b.RowsEnabled(rows) || (probe && rows != 512)) continue;
+      if (s.glu && rows > 16) continue;  // the GLU template is decode-shaped
+      const auto r64 = static_cast<std::uint64_t>(rows);
+      const std::vector<float> xs = Normal(k * r64, 5);
+      float* x = b.Upload(xs);
+      // x gathered by each copy's order (the GLU's by its gate's): the split arm's input.
+      std::vector<const float*> xg;
+      for (std::size_t c = 0; c < kCopies; ++c) {
+        const auto& order = orders[s.glu ? 2 * c : c];
+        std::vector<float> gathered(xs.size());
+        for (std::uint64_t t = 0; t < r64; ++t)
+          for (std::uint64_t i = 0; i < k; ++i) gathered[t * k + i] = xs[t * k + order[i]];
+        xg.push_back(b.Upload(gathered));
+      }
+      const std::uint64_t out = n;
+      auto* y0 = Pointer<float>(b.Allocate(out * r64 * 4));
+      auto* y1 = Pointer<float>(b.Allocate(out * r64 * 4));
+      const auto weight = [&](bool perm, std::size_t c) {
+        return decode::Weight{.format = perm ? permuted : split,
+                              .parts = perm ? std::span<const decode::DevicePart>(permuted_parts[c])
+                                            : std::span<const decode::DevicePart>(split_parts[c])};
+      };
+      // The permuted arm's gathered input (each GLU weight its own): timed with
+      // the product, as one call's launches.
+      void* scratch = Pointer<void>(b.Allocate(decode::PermutedGluScratch(k, r64)));
+      const std::uint64_t scratch_bytes = decode::PermutedGluScratch(k, r64);
+      const auto arm = [&](bool perm) {
+        float* y = perm ? y1 : y0;
+        return b.Ours([&, perm, y](void* stream, std::size_t r) -> Status {
+          const std::size_t c = r % kCopies;
+          const float* in = perm ? x : xg[c];
+          if (s.glu) {
+            return decode::RunVectorGlu({.gate = weight(perm, 2 * c),
+                                         .up = weight(perm, (2 * c) + 1),
+                                         .outputs = n,
+                                         .glu = {.kind = ir::GluKind::kSwiGlu},
+                                         .x = in,
+                                         .rows = r64,
+                                         .x_stride = k,
+                                         .y = y,
+                                         .y_stride = n,
+                                         .scratch = scratch,
+                                         .scratch_bytes = scratch_bytes},
+                                        stream);
+          }
+          const decode::Product p{.weight = weight(perm, c),
+                                  .outputs = n,
+                                  .x = in,
+                                  .rows = r64,
+                                  .x_stride = k,
+                                  .y = y,
+                                  .y_stride = n,
+                                  .scratch = scratch,
+                                  .scratch_bytes = scratch_bytes};
+          return rows <= 16 ? decode::RunVector(p, stream)
+                            : decode::RunMatrix(p, decode::MatrixPath::kMma, stream);
+        });
+      };
+      const std::string tmpl = s.glu ? "vector_glu" : (rows <= 16 ? "vector" : "matrix");
+      b.Report(std::format("actorder.{}", tmpl), std::format("{} K{} N{}", s.name, s.k, s.n), rows,
+               {std::format("llmp.decode.{}.affine.split", tmpl),
+                std::format("llmp.decode.{}.affine.permuted_split", tmpl)},
+               {arm(false), arm(true)}, s.glu ? nullptr : y0, s.glu ? nullptr : y1,
+               static_cast<std::size_t>(out * r64), 1e-6);
+    }
+  }
+  if (probe) return;
+  // A routed expert product: 64 act-order experts (each its own order) of K 2048 x N 768,
+  // 8 a token, against the split product over the same bytes reading each pair's input
+  // gathered on the host by its expert's order.
+  constexpr std::uint64_t kE = 64, kU = 8, kK = 2048, kN2 = 768;
+  format::TensorFormat split3 = Format(Encoding::kAffine, Layout::kSplit, kK, kN2);
+  split3.params = {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true};
+  split3.shape = format::ShapeOf(std::array{kK, kN2, kE}).value();
+  format::TensorFormat perm3 = split3;
+  perm3.layout = Layout::kPermutedSplit;
+  const auto extents = format::PartsOf(perm3).value();
+  std::array<decode::DevicePart, 4> parts3{};
+  std::vector<std::uint32_t> orders(kE * kK);
+  for (std::uint64_t e = 0; e < kE; ++e) {
+    const auto first = orders.begin() + static_cast<std::ptrdiff_t>(e * kK);
+    std::iota(first, first + static_cast<std::ptrdiff_t>(kK), 0U);
+    std::shuffle(first, first + static_cast<std::ptrdiff_t>(kK), rng);
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    const auto& e = extents[i];
+    if (e.role == PartRole::kInputOrder) {
+      parts3[i] = {.role = e.role, .address = b.Upload(orders), .bytes = e.bytes};
+      continue;
+    }
+    std::vector<std::uint8_t> bytes(e.bytes);
+    if (e.role == PartRole::kBlockScales) {
+      for (std::size_t j = 0; j + 1 < bytes.size(); j += 2) {
+        const auto h = static_cast<std::uint16_t>(0x2000U + (rng() % 0x0400U));
+        std::memcpy(bytes.data() + j, &h, 2);
+      }
+    } else {
+      for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+    }
+    parts3[i] = {.role = e.role, .address = b.Upload(bytes), .bytes = e.bytes};
+  }
+  std::vector<decode::Operand> split_ops, perm_ops;
+  for (std::uint64_t e = 0; e < kE; ++e) {
+    perm_ops.push_back(decode::OperandOf({.format = perm3, .parts = parts3, .matrix = e}).value());
+    split_ops.push_back(
+        decode::OperandOf({.format = split3, .parts = std::span(parts3).first(3), .matrix = e})
+            .value());
+  }
+  const auto* d_split_ops = b.Upload(split_ops);
+  const auto* d_perm_ops = b.Upload(perm_ops);
+  format::TensorFormat one_split = split3, one_perm = perm3;
+  one_split.shape = one_perm.shape = format::ShapeOf(std::array{kK, kN2}).value();
+  for (const std::uint64_t tokens : {std::uint64_t{1}, std::uint64_t{4}, std::uint64_t{512}}) {
+    if (!b.RowsEnabled(static_cast<std::int64_t>(tokens))) continue;
+    const std::uint64_t pairs = tokens * kU;
+    // Token t's slot u routes to expert (7 t + 3 u) mod 64; pairs sorted by expert.
+    std::vector<std::vector<std::int32_t>> by_expert(kE), out_of(kE);
+    for (std::uint64_t t = 0; t < tokens; ++t)
+      for (std::uint64_t u = 0; u < kU; ++u) {
+        const auto e = ((7 * t) + (3 * u)) % kE;
+        by_expert[e].push_back(static_cast<std::int32_t>(t));
+        out_of[e].push_back(static_cast<std::int32_t>((t * kU) + u));
+      }
+    std::vector<std::int32_t> offsets{0}, rows_of, outs, identity(pairs);
+    for (std::uint64_t e = 0; e < kE; ++e) {
+      rows_of.insert(rows_of.end(), by_expert[e].begin(), by_expert[e].end());
+      outs.insert(outs.end(), out_of[e].begin(), out_of[e].end());
+      offsets.push_back(static_cast<std::int32_t>(rows_of.size()));
+    }
+    std::iota(identity.begin(), identity.end(), 0);
+    const std::vector<float> xs = Normal(kK * tokens, 9);
+    std::vector<float> gathered(pairs * kK);
+    for (std::uint64_t e = 0, p = 0; e < kE; ++e)
+      for (std::size_t j = 0; j < by_expert[e].size(); ++j, ++p)
+        for (std::uint64_t i = 0; i < kK; ++i)
+          gathered[p * kK + i] =
+              xs[(static_cast<std::uint64_t>(by_expert[e][j]) * kK) + orders[e * kK + i]];
+    const float* x = b.Upload(xs);
+    const float* xg = b.Upload(gathered);
+    const auto* d_offsets = b.Upload(offsets);
+    const auto* d_rows = b.Upload(rows_of);
+    const auto* d_outs = b.Upload(outs);
+    const auto* d_identity = b.Upload(identity);
+    auto* y0 = Pointer<float>(b.Allocate(pairs * kN2 * 4));
+    auto* y1 = Pointer<float>(b.Allocate(pairs * kN2 * 4));
+    void* scratch = Pointer<void>(b.Allocate(decode::PermutedGroupedScratch(kK, pairs)));
+    const auto grouped = [&](bool perm) {
+      float* y = perm ? y1 : y0;
+      return b.Ours([&, perm, y](void* stream, std::size_t) -> Status {
+        return decode::RunGrouped({.format = perm ? one_perm : one_split,
+                                   .experts = perm ? d_perm_ops : d_split_ops,
+                                   .experts_count = kE,
+                                   .outputs = kN2,
+                                   .offsets = d_offsets,
+                                   .pair_rows = perm ? d_rows : d_identity,
+                                   .pair_out = d_outs,
+                                   .pairs = pairs,
+                                   .x = perm ? x : xg,
+                                   .x_rows = perm ? tokens : pairs,
+                                   .x_stride = kK,
+                                   .y = y,
+                                   .y_rows = pairs,
+                                   .y_stride = kN2,
+                                   .rows_hint = pairs / kE,
+                                   .scratch = scratch,
+                                   .scratch_bytes = decode::PermutedGroupedScratch(kK, pairs)},
+                                  stream);
+      });
+    };
+    b.Report("actorder.grouped", "64 experts K2048 N768, 8 a token",
+             static_cast<std::int64_t>(tokens),
+             {"llmp.decode.grouped.affine.split", "llmp.decode.grouped.affine.permuted_split"},
+             {grouped(false), grouped(true)}, y0, y1, static_cast<std::size_t>(pairs * kN2), 1e-6);
+  }
+}
+
 int main(int argc, char** argv) {
   const auto selected = Case(argc, argv);
   if (selected != "all" && selected != "mxfp8" && selected != "glu" && selected != "grouped" &&
       selected != "rows" && selected != "dense" && selected != "onebit" &&
-      selected != "onebit_rect" && selected != "fp8_scaled")
+      selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
+      selected != "actorder_probe")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -1056,5 +1291,7 @@ int main(int argc, char** argv) {
   if (selected == "all" || selected == "dense") Dense(b);
   if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
   if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
+  if (selected == "actorder" || selected == "actorder_probe")
+    ActOrder(b, selected == "actorder_probe");
   std::_Exit(0);  // the process ends; its GPU resources go with it
 }

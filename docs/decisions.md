@@ -71,12 +71,36 @@ refuses `desc_act` checkpoints instead).
 **Consequences.** An additive layout and part in experimental artifact v1;
 existing formats and identities are unchanged, older readers refuse the
 unknown layout. The CPU reference decodes it (each stored value placed at its
-source column; an order that is not a permutation is refused). No device
-decoder takes it yet: products refuse it at operand binding and planning
-rather than read the codes unpermuted, so serving these checkpoints needs the
-device products' input-order loads first. Import and CPU decoding are checked
-bit-equal against GPTQModel on both archived act-order checkpoints
+source column; an order that is not a permutation is refused). Import and
+CPU decoding are checked bit-equal against GPTQModel on both archived
+act-order checkpoints
 ([evidence](experiments/m35-f11b-actorder-decode/README.md)).
+
+*Amended 2026-11-12/13 (slice F11b-2): products gather the input once per
+call.* An act-order product gathers its input by the weight's input order
+into the call's scratch (once per call; a GLU's gate and up each by their
+own order; an expert product each routed pair by its expert's order), an
+entry past K reading 0, then runs `affine.split`'s unchanged kernel over the
+same stored bytes. The row gather writes stored value i at column
+`input_order[i]` itself. There is no IR gather: a part of a weight is no IR
+tensor, a view cannot re-type a parted weight as `split`, and the planner
+cannot see order bytes, so an IR gather would need a weight-reference part
+selector, a mandatory planner pass and an import-recorded order digest.
+Reading the order inside the product kernels was measured first and
+rejected: every block re-gathered the input, 1.4x to 14.6x `affine.split`'s
+time ([timing](experiments/m35-f11b2-permuted-products/README.md)). Fusion
+needs no order rule (each weight gathers by its own order). On the GB10 the
+gather plus split product is within 10% of `affine.split` in 10 of 14
+measured cells, and on the RTX 3080 Ti in 12 of 14. The misses are accepted
+as a measured exception (orchestrator, 2026-11-12). On the GB10: v_proj at
+512 rows 1.32x, a synthetic 64-expert shape 1.20x and 1.11x, the gate/up GLU
+at 4 rows 1.10x. On the RTX 3080 Ti: v_proj at 512 rows 1.11x, the 64-expert
+shape at 512 1.14x. They arise because
+the gather is an extra rows x K pass, which matters only where the input
+outweighs the weights. The deciding gate is F11's end-to-end serving
+comparison against vLLM. Removing the pass is F11b-3: fold `down_proj`'s
+order into gate/up's output rows at import, and share one gather per order
+per step.
 
 **Reopen if.** An act-order checkpoint's groups are not whole groups of the
 group size, or a fused (stacked) weight's matrices need different orders.

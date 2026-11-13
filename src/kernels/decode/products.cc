@@ -76,6 +76,8 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
      "f32", 4},
     {DecoderId::kPq2_0Blocks, Encoding::kPq2_0, Layout::kGgmlBlocks, "pq2_0.ggml_blocks",
      kPq2_0Block, "f16", 2},
+    {DecoderId::kAffinePermuted, Encoding::kAffine, Layout::kPermutedSplit, "affine.permuted_split",
+     kSegment, "bf16", 8},
 }};
 
 constexpr bool InIdOrder() {
@@ -238,6 +240,9 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
       case PartRole::kZeros:
         op.biases = base;
         break;
+      case PartRole::kInputOrder:  // K U32 a matrix (kPermutedSplit)
+        op.input_order = reinterpret_cast<const std::uint32_t*>(base);
+        break;
       default:
         return Refused(
             std::format("{}: unexpected part {}", d.name, format::PartRoleName(extent.role)));
@@ -275,12 +280,60 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
   if (!Aligned(op.data, code_align) || op.row_bytes % code_align != 0 ||
       (op.scales != nullptr && !Aligned(op.scales, scale_align)) ||
       (op.biases != nullptr && !Aligned(op.biases, bias_align)) ||
-      (op.tensor_scale != nullptr && !Aligned(op.tensor_scale, 4))) {
+      (op.tensor_scale != nullptr && !Aligned(op.tensor_scale, 4)) ||
+      (f.layout == Layout::kPermutedSplit &&
+       (op.input_order == nullptr || !Aligned(op.input_order, 16)))) {
     return Refused(
-        std::format("{}: codes must be {}-byte aligned, scales {}, biases {} (tensor scales 4)",
+        std::format("{}: codes must be {}-byte aligned, scales {}, biases {} (tensor scales 4, "
+                    "input orders 16)",
                     d.name, code_align, scale_align, bias_align));
   }
   return op;
+}
+
+namespace {
+
+// An act-order (kPermutedSplit) product's input (D-133): x gathered by the
+// weight's input order into the caller's scratch, which the product then
+// reads with AffineSplit (the same stored bytes). Refused, with nothing
+// queued, without enough 16-byte-aligned scratch apart from x and y.
+bool Apart(const void* a, std::uint64_t a_bytes, const void* b, std::uint64_t b_bytes) {
+  const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
+  return x + a_bytes <= y || y + b_bytes <= x;
+}
+std::expected<void, std::string> CheckScratch(const void* scratch, std::uint64_t have,
+                                              std::uint64_t need, const float* x,
+                                              std::uint64_t x_bytes, const float* y,
+                                              std::uint64_t y_bytes) {
+  if (scratch == nullptr || have < need || !Aligned(scratch, 16) ||
+      !Apart(scratch, need, x, x_bytes) || !Apart(scratch, need, y, y_bytes))
+    return Refused(
+        std::format("permuted product: {} bytes of 16-byte-aligned scratch apart from "
+                    "its input and output needed, {} given",
+                    need, have));
+  return {};
+}
+Status GatherInput(const Operand& op, const float* x, std::uint64_t rows, std::uint64_t x_stride,
+                   float* out, Stream stream) {
+  return LaunchGatherColumns({.order = op.input_order,
+                              .k = op.k,
+                              .x = x,
+                              .rows = static_cast<std::uint32_t>(rows),
+                              .x_stride = x_stride,
+                              .out = out},
+                             stream);
+}
+
+}  // namespace
+
+std::uint64_t PermutedProductScratch(std::uint64_t k, std::uint64_t rows) {
+  return rows * k * sizeof(float);
+}
+std::uint64_t PermutedGluScratch(std::uint64_t k, std::uint64_t rows) {
+  return 2 * PermutedProductScratch(k, rows);
+}
+std::uint64_t PermutedGroupedScratch(std::uint64_t k, std::uint64_t pairs) {
+  return (pairs * k * sizeof(float)) + (((pairs * sizeof(std::int32_t)) + 15) / 16 * 16);
 }
 
 Status RunVector(const Product& p, Stream stream) {
@@ -296,16 +349,30 @@ Status RunVector(const Product& p, Stream stream) {
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
+  DecoderId id = *DecoderOf(p.weight.format);
+  const float* x = p.x;
+  std::uint64_t x_stride = p.x_stride;
+  if (id == DecoderId::kAffinePermuted) {
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedProductScratch(op->k, p.rows),
+                               p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
+        !ok)
+      return ok;
+    auto* g = static_cast<float*>(p.scratch);
+    if (auto ok = GatherInput(*op, p.x, p.rows, p.x_stride, g, stream); !ok) return ok;
+    id = DecoderId::kAffineSplit;
+    x = g;
+    x_stride = op->k;
+  }
   Args a;
   a.w = *op;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
-  a.x = p.x;
-  a.x_stride = p.x_stride;
+  a.x = x;
+  a.x_stride = x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
-  return LauncherFor(*DecoderOf(p.weight.format), Template::kVector)(a, stream);
+  return LauncherFor(id, Template::kVector)(a, stream);
 }
 
 Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
@@ -322,19 +389,34 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
+  DecoderId id = *DecoderOf(p.weight.format);
+  const float* x = p.x;
+  std::uint64_t x_stride = p.x_stride;
+  const Template t = path == MatrixPath::kMma ? Template::kMatrix : Template::kMatrixFma;
+  const bool permuted = id == DecoderId::kAffinePermuted;
+  if (permuted) id = DecoderId::kAffineSplit;
+  const auto launch = LauncherFor(id, t);
+  if (launch == nullptr) return Refused("matrix: decoder does not support this arithmetic");
+  if (permuted) {
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedProductScratch(op->k, p.rows),
+                               p.x, p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
+        !ok)
+      return ok;
+    auto* g = static_cast<float*>(p.scratch);
+    if (auto ok = GatherInput(*op, p.x, p.rows, p.x_stride, g, stream); !ok) return ok;
+    x = g;
+    x_stride = op->k;
+  }
   Args a;
   a.w = *op;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
-  a.x = p.x;
-  a.x_stride = p.x_stride;
+  a.x = x;
+  a.x_stride = x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.tile_rows = static_cast<std::uint32_t>(tile);
-  const Template t = path == MatrixPath::kMma ? Template::kMatrix : Template::kMatrixFma;
-  const auto launch = LauncherFor(*DecoderOf(p.weight.format), t);
-  if (launch == nullptr) return Refused("matrix: decoder does not support this arithmetic");
   return launch(a, stream);
 }
 
@@ -368,12 +450,36 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   if (auto ok = CheckRows(p.x, p.rows, p.x_stride, gate->k, p.y, p.y_stride, p.outputs); !ok) {
     return ok;
   }
-  const DecoderId g = *DecoderOf(p.gate.format);
-  const DecoderId u = *DecoderOf(p.up.format);
+  DecoderId g = *DecoderOf(p.gate.format);
+  DecoderId u = *DecoderOf(p.up.format);
+  // Act-order weights read their own gathered input (each its own order):
+  // the gate's in the scratch's first half, the up's in its second.
+  const bool gate_permuted = g == DecoderId::kAffinePermuted;
+  const bool up_permuted = u == DecoderId::kAffinePermuted;
+  if (gate_permuted) g = DecoderId::kAffineSplit;
+  if (up_permuted) u = DecoderId::kAffineSplit;
   const Launcher launch = g == u ? LauncherFor(g, Template::kVectorGlu) : MixedGluLauncher(g, u);
   if (launch == nullptr) {
     return Refused(std::format("vector_glu: no instantiation for gate {} with up {}",
                                DecoderName(g), DecoderName(u)));
+  }
+  const float* gx = p.x;
+  const float* ux = p.x;
+  std::uint64_t x_stride = p.x_stride;
+  if (gate_permuted || up_permuted) {
+    if (!(gate_permuted && up_permuted))
+      return Refused("vector_glu: an act-order weight pairs with another act-order weight");
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, PermutedGluScratch(gate->k, p.rows), p.x,
+                               p.rows * p.x_stride * 4, p.y, p.rows * p.y_stride * 4);
+        !ok)
+      return ok;
+    auto* half = static_cast<float*>(p.scratch);
+    if (auto ok = GatherInput(*gate, p.x, p.rows, p.x_stride, half, stream); !ok) return ok;
+    auto* second = half + (p.rows * gate->k);
+    if (auto ok = GatherInput(*up, p.x, p.rows, p.x_stride, second, stream); !ok) return ok;
+    gx = half;
+    ux = second;
+    x_stride = gate->k;
   }
   Args a;
   a.w = *gate;
@@ -382,8 +488,9 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   a.first2 = static_cast<std::uint32_t>(p.up_first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
-  a.x = p.x;
-  a.x_stride = p.x_stride;
+  a.x = gx;
+  a.x2 = ux;
+  a.x_stride = x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.glu = static_cast<std::uint8_t>(p.glu.kind);
@@ -435,7 +542,46 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   a.x_rows = static_cast<std::uint32_t>(p.x_rows);
   a.y_rows = static_cast<std::uint32_t>(p.y_rows);
   a.tile_rows = p.rows_hint > 16 ? 64 : 16;
-  return LauncherFor(*id, Template::kGrouped)(a, stream);
+  DecoderId use = *id;
+  if (use == DecoderId::kAffinePermuted) {
+    // Each routed pair's input row gathered by its expert's order, then the
+    // split product over those rows (pair p reads gathered row p).
+    const std::uint64_t rows_bytes = p.pairs * k * sizeof(float);
+    const std::uint64_t need = PermutedGroupedScratch(k, p.pairs);
+    if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.x_rows * p.x_stride * 4,
+                               p.y, p.y_rows * p.y_stride * 4);
+        !ok)
+      return ok;
+    // Nor over the worklist and the expert table the gather and product read.
+    if (!Apart(p.scratch, need, p.experts, p.experts_count * sizeof(Operand)) ||
+        !Apart(p.scratch, need, p.offsets, (p.experts_count + 1) * sizeof(std::int32_t)) ||
+        !Apart(p.scratch, need, p.pair_rows, p.pairs * sizeof(std::int32_t)) ||
+        (p.pair_out != nullptr &&
+         !Apart(p.scratch, need, p.pair_out, p.pairs * sizeof(std::int32_t))))
+      return Refused("permuted grouped product: scratch overlaps its experts or worklist");
+    auto* rows = static_cast<float*>(p.scratch);
+    auto* ids = reinterpret_cast<std::int32_t*>(static_cast<std::byte*>(p.scratch) + rows_bytes);
+    if (auto ok = LaunchGatherPairs({.experts = p.experts,
+                                     .experts_count = static_cast<std::uint32_t>(p.experts_count),
+                                     .offsets = p.offsets,
+                                     .pair_rows = p.pair_rows,
+                                     .pairs = static_cast<std::uint32_t>(p.pairs),
+                                     .x_rows = static_cast<std::uint32_t>(p.x_rows),
+                                     .k = static_cast<std::uint32_t>(k),
+                                     .x = p.x,
+                                     .x_stride = p.x_stride,
+                                     .out = rows,
+                                     .out_rows = ids},
+                                    stream);
+        !ok)
+      return ok;
+    a.x = rows;
+    a.x_stride = k;
+    a.pair_rows = ids;
+    a.x_rows = static_cast<std::uint32_t>(p.pairs);
+    use = DecoderId::kAffineSplit;
+  }
+  return LauncherFor(use, Template::kGrouped)(a, stream);
 }
 
 Status RunRows(const RowsGather& g, Stream stream) {

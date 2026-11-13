@@ -3664,6 +3664,143 @@ TEST(M35GpuTest, BonsaiPq2GpuKernelsMatchCpuDecodeOnRealWeights) {
   cudaFree(d_x);
   cudaFree(d_w);
 }
+
+// Real act-order modules (format::Layout::kPermutedSplit, D-133) on the device: the import's
+// routes give the four parts, the permuted decoder's row gather (RunRows, which writes each
+// stored value at its source column) is bit-equal to GPTQModel's dequantization (the F11b
+// goldens), and its vector and matrix products (the input gathered by the order, then
+// affine.split) over those rows agree with F64 sums of the golden-equal CPU rows (an internal
+// check: same-author arithmetic,
+// F32 accumulation; bound max |diff| <= 1e-4 of the outputs' RMS, written before the first run).
+// Label `models` (reads the archive).
+TEST(M35GpuTest, ActOrderDeviceDecodeMatchesGptqModelOnRealWeights) {
+  int device_count = 0;
+  ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+  ASSERT_GT(device_count, 0);
+  auto gold = golden::LoadJson("m35-f11b-actorder-decode", "actorder_decode.json");
+  ASSERT_TRUE(gold.has_value()) << gold.error();
+  const auto cases = gold->root().find("cases").value();
+  ASSERT_EQ(cases.size(), 6U);
+  const std::filesystem::path hf = golden::DefaultPaths().archive / "hf";
+  std::map<std::string, import::Checkpoint> opened;
+  const auto device = [](std::span<const std::byte> host) {
+    void* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, std::max<std::size_t>(host.size(), 16)), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(p, host.data(), host.size(), cudaMemcpyHostToDevice), cudaSuccess);
+    return std::unique_ptr<void, void (*)(void*)>(p, [](void* q) { (void)cudaFree(q); });
+  };
+  for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto item = cases.at(ci);
+    const std::string name(item.find("name").value().string());
+    SCOPED_TRACE(name);
+    const std::string repo(item.find("repo").value().string());
+    const std::string module(item.find("module").value().string());
+    const auto first = static_cast<std::uint64_t>(item.find("first_row").value().int64().value());
+    const auto rows = static_cast<std::uint64_t>(item.find("rows").value().int64().value());
+    if (!opened.contains(repo)) {
+      auto cp = import::ReadCheckpoint(hf / repo);
+      ASSERT_TRUE(cp.has_value()) << repo << ": " << cp.error().ToString();
+      opened.emplace(repo, std::move(*cp));
+    }
+    const import::Checkpoint& cp = opened.at(repo);
+    std::vector<std::vector<std::byte>> storage;
+    std::vector<ref::PartView> views;
+    std::optional<TensorFormat> fmt;
+    for (const import::Tensor& t : cp.tensors) {
+      if (!t.name.starts_with(module + ".") ||
+          t.name.find('.', module.size() + 1) != std::string::npos ||
+          t.format.encoding != Encoding::kAffine)
+        continue;
+      fmt = t.format;
+      std::vector<std::byte> source(t.extent.bytes);
+      ASSERT_TRUE(cp.Read(t.extent, 0, source).has_value()) << t.name;
+      if (t.affine_pack.has_value()) {  // stored as read otherwise (row-packed scales)
+        auto plan = import::PartRoutePlan::AffineUnpack(*t.affine_pack);
+        ASSERT_TRUE(plan.has_value()) << t.name << ": " << plan.error().ToString();
+        storage.push_back(RunAffineRoute(*plan, source));
+      } else {
+        storage.push_back(std::move(source));
+      }
+      views.push_back({.role = t.part, .bytes = storage.back()});
+    }
+    ASSERT_TRUE(fmt.has_value());
+    ASSERT_EQ(fmt->layout, Layout::kPermutedSplit);
+    ASSERT_EQ(kernels::decode::DecoderOf(*fmt), kernels::decode::DecoderId::kAffinePermuted);
+    const std::uint64_t k = fmt->shape.ne[0];
+    std::vector<std::unique_ptr<void, void (*)(void*)>> held;
+    std::vector<kernels::decode::DevicePart> parts;
+    for (const auto& v : views) {
+      held.push_back(device(v.bytes));
+      parts.push_back({.role = v.role, .address = held.back().get(), .bytes = v.bytes.size()});
+    }
+    const kernels::decode::Weight w{.format = *fmt, .parts = parts};
+    // 1. The row gather, bit-equal to GPTQModel.
+    std::vector<std::int32_t> ids(rows);
+    for (std::uint64_t r = 0; r < rows; ++r) ids[r] = static_cast<std::int32_t>(first + r);
+    const auto d_ids = device(std::as_bytes(std::span(ids)));
+    std::vector<float> gathered(rows * k);
+    const auto d_rows = device(std::as_bytes(std::span(gathered)));
+    ASSERT_TRUE(kernels::decode::RunRows({.weight = w,
+                                          .ids = static_cast<const std::int32_t*>(d_ids.get()),
+                                          .count = rows,
+                                          .out = static_cast<float*>(d_rows.get()),
+                                          .out_stride = k},
+                                         kernels::decode::Stream{})
+                    .has_value());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(gathered.data(), d_rows.get(), gathered.size() * 4, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ExpectEqualsHashedGolden(gathered, item, name);
+    // 2. Vector (4 rows) and matrix (64 rows) products of the window's outputs.
+    for (const std::uint64_t tokens : {std::uint64_t{4}, std::uint64_t{64}}) {
+      std::mt19937 rng(static_cast<std::uint32_t>(ci * 7 + tokens));
+      std::normal_distribution<float> dist(0.0f, 1.0f);
+      std::vector<float> x(tokens * k);
+      for (float& v : x) v = dist(rng);
+      const auto d_x = device(std::as_bytes(std::span(x)));
+      std::vector<float> y(tokens * rows);
+      const auto d_y = device(std::as_bytes(std::span(y)));
+      // The product gathers its input by the order into this scratch first (D-133).
+      std::vector<float> gather(kernels::decode::PermutedProductScratch(k, tokens) / 4);
+      const auto d_gather = device(std::as_bytes(std::span(gather)));
+      const kernels::decode::Product p{.weight = w,
+                                       .first = first,
+                                       .outputs = rows,
+                                       .x = static_cast<const float*>(d_x.get()),
+                                       .rows = tokens,
+                                       .x_stride = k,
+                                       .y = static_cast<float*>(d_y.get()),
+                                       .y_stride = rows,
+                                       .scratch = d_gather.get(),
+                                       .scratch_bytes = gather.size() * 4};
+      const auto ran = tokens <= 16
+                           ? kernels::decode::RunVector(p, kernels::decode::Stream{})
+                           : kernels::decode::RunMatrix(p, kernels::decode::MatrixPath::kFma,
+                                                        kernels::decode::Stream{});
+      ASSERT_TRUE(ran.has_value()) << ran.error();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(y.data(), d_y.get(), y.size() * 4, cudaMemcpyDeviceToHost), cudaSuccess);
+      double ss = 0.0, worst = 0.0;
+      std::vector<double> want(y.size());
+      for (std::uint64_t t = 0; t < tokens; ++t)
+        for (std::uint64_t j = 0; j < rows; ++j) {
+          double sum = 0.0;
+          for (std::uint64_t i = 0; i < k; ++i)
+            sum += static_cast<double>(gathered[j * k + i]) * x[t * k + i];
+          want[t * rows + j] = sum;
+          ss += sum * sum;
+        }
+      const double rms = std::sqrt(ss / static_cast<double>(want.size()));
+      for (std::size_t i = 0; i < y.size(); ++i)
+        worst = std::max(worst, std::fabs(static_cast<double>(y[i]) - want[i]));
+      std::printf("[compare] %-16s %s rows %2zu max/rms %.3e (bound 1e-4)\n", name.c_str(),
+                  tokens <= 16 ? "vector" : "matrix", static_cast<std::size_t>(tokens),
+                  worst / rms);
+      EXPECT_LE(worst / rms, 1e-4) << name << " tokens " << tokens;
+    }
+  }
+}
 #endif
 
 }  // namespace

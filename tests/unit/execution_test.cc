@@ -893,7 +893,7 @@ TEST(CapabilityTest, TuningCodebookIdentityRejectsMalformedMetadata) {
 TEST(FormatCoverageTest, EnumeratesAllAcceptedFormatsAndGeneratesMarkdownTable) {
   const auto empty_reg = Registry::Create({}).value();
   const auto rows = llmp::execution::FormatCoverage(empty_reg, 121, 0);
-  EXPECT_EQ(rows.size(), 104U);
+  EXPECT_EQ(rows.size(), 105U);
 
   std::size_t weight_count = 0;
   std::size_t state_count = 0;
@@ -904,7 +904,7 @@ TEST(FormatCoverageTest, EnumeratesAllAcceptedFormatsAndGeneratesMarkdownTable) 
       ++state_count;
     }
   }
-  EXPECT_EQ(weight_count, 98U);
+  EXPECT_EQ(weight_count, 99U);
   EXPECT_EQ(state_count, 6U);
 
   const std::string text = llmp::execution::FormatCoverageText(empty_reg, 121, 0);

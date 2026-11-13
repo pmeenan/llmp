@@ -90,16 +90,26 @@ __device__ __forceinline__ float Glu(std::uint8_t kind, float g, float u, float 
   }
 }
 
+// Whether a decoder's stored column i holds input order[i] (its operand's
+// input_order), rather than input i: AffinePermuted's. Only the row gather
+// reads it (to place each value at its column); permuted products gather
+// their input by the order first (products.cc) and run AffineSplit.
+template <class D, class = void>
+struct PermutedInput : std::false_type {};
+template <class D>
+struct PermutedInput<D, std::void_t<decltype(D::kPermutedInput)>>
+    : std::bool_constant<D::kPermutedInput> {};
+
 // x[t, 16 seg .. 16 seg + 16) times the decoded segment, into each row's
-// sum, for the rows the product has.
+// sum, for the rows the product has (x: a.x, or a GLU's up input a.x2).
 template <int Cols>
 __device__ __forceinline__ void Accumulate(const Args& a, std::uint32_t seg, const Values& w,
-                                           float (&acc)[Cols]) {
+                                           float (&acc)[Cols], const float* x) {
 #pragma unroll
   for (int t = 0; t < Cols; ++t) {
     if (static_cast<std::uint32_t>(t) < a.rows) {
       const auto* xp = reinterpret_cast<const float4*>(
-          a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
+          x + (static_cast<std::uint64_t>(t) * a.x_stride) + (seg * kSegment));
       float s = acc[t];
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
@@ -197,7 +207,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
     {
       D::Load(a.w, row, seg, w);
     }
-    Accumulate<Cols>(a, seg, w, acc);
+    Accumulate<Cols>(a, seg, w, acc, a.x);
   }
   Schedule::After();
   const float scale = RowScale(a.w, row);
@@ -232,9 +242,9 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorGluKernel(const Args 
   for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
     Values w;
     DG::Load(a.w, gate_row, seg, w);
-    Accumulate<Cols>(a, seg, w, g);
+    Accumulate<Cols>(a, seg, w, g, a.x);
     DU::Load(a.w2, up_row, seg, w);
-    Accumulate<Cols>(a, seg, w, u);
+    Accumulate<Cols>(a, seg, w, u, a.x2 != nullptr ? a.x2 : a.x);
   }
   const float gate_scale = RowScale(a.w, gate_row);
   const float up_scale = RowScale(a.w2, up_row);
@@ -377,8 +387,8 @@ __global__ void __launch_bounds__(kTileThreads) TileKernel(const Args a) {
             xr = static_cast<std::uint32_t>(pr);
           }
           if (ok) {
-            v = __ldg(reinterpret_cast<const float4*>(
-                a.x + (static_cast<std::uint64_t>(xr) * a.x_stride) + k0 + col));
+            const float* xp = a.x + (static_cast<std::uint64_t>(xr) * a.x_stride);
+            v = __ldg(reinterpret_cast<const float4*>(xp + k0 + col));
           }
         }
         T* dst = as + (r * kStride) + col;
@@ -528,7 +538,12 @@ __global__ void __launch_bounds__(128) RowsKernel(const Args a) {
     D::Load(a.w, row, seg, v);
 #pragma unroll
     for (int j = 0; j < static_cast<int>(kSegment); ++j) {
-      out[(seg * kSegment) + j] = v[j] * scale;
+      // A permuted row's stored value j is its column order[j] (an entry
+      // past K is dropped: never a write outside the row).
+      const std::uint32_t at = PermutedInput<D>::value
+                                   ? __ldg(a.w.input_order + (seg * kSegment) + j)
+                                   : (seg * kSegment) + j;
+      if (!PermutedInput<D>::value || at < a.w.k) out[at] = v[j] * scale;
     }
   }
 }

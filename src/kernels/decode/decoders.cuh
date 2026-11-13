@@ -434,6 +434,15 @@ struct AffineSplit {
   }
 };
 
+// AffineSplit's values over format::Layout::kPermutedSplit (act-order GPTQ and
+// compressed-tensors, D-133): the stored codes are AffineSplit's, column i
+// multiplying input input_order[i], which the templates read through
+// PermutedInput (templates.cuh).
+struct AffinePermuted : AffineSplit {
+  static constexpr DecoderId kId = DecoderId::kAffinePermuted;
+  static constexpr bool kPermutedInput = true;
+};
+
 }  // namespace llmp::kernels::decode
 
 #endif  // LLMP_KERNELS_DECODE_DECODERS_CUH_

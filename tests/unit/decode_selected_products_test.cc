@@ -298,7 +298,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
 
   auto affine_source = de::ProductsSelectedSource(fmt::Encoding::kAffine);
   ASSERT_TRUE(affine_source);
-  EXPECT_EQ((*affine_source)->Implementations().size(), 5U);
+  // affine.split's four templates and its mixed GLU, and affine.permuted_split's four (D-133).
+  EXPECT_EQ((*affine_source)->Implementations().size(), 9U);
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.matrix_fma.affine.permuted_split"));
 
   auto nvfp4_source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(nvfp4_source);
@@ -494,8 +499,10 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
       ASSERT_NE(at, implementations.end());
       auto call = (*source)->Lower(*at, node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
-      EXPECT_EQ((*call)->launches(), 8U);
-      EXPECT_EQ((*call)->scratch_bytes(), 0U);
+      // An act-order weight gathers its 3 input rows first, each batch (D-133).
+      const bool permuted = decoder == de::DecoderId::kAffinePermuted;
+      EXPECT_EQ((*call)->launches(), permuted ? 16U : 8U);
+      EXPECT_EQ((*call)->scratch_bytes(), permuted ? de::PermutedProductScratch(256, 3) : 0U);
       // A different matrix count cannot be hidden by equal total elements.
       auto wrong = outputs;
       wrong[0].desc.format.shape = ir::ShapeOf({130, 6, 2, 2});
@@ -551,7 +558,8 @@ TEST(DecodeSelectedProducts, EverySameAndMixedGluPairLowersInBothOperandOrders) 
       node.SetParams(params);
       auto call = (*source)->Lower(impl, node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
-      EXPECT_EQ((*call)->launches(), 2U);
+      // An act-order gate and up gather each by its own order first (D-133).
+      EXPECT_EQ((*call)->launches(), bound->gate == de::DecoderId::kAffinePermuted ? 6U : 2U);
     }
   }
 }

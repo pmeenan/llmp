@@ -46,6 +46,7 @@
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <random>
 #include <span>
 #include <string>
@@ -64,6 +65,7 @@
 #include "kernels/decode/i16_products.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
+#include "kernels/decode/selected_grouped.h"
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
 #include "kernels/decode/selected_source.h"
@@ -102,7 +104,7 @@ constexpr std::uint64_t kFirst = 4;
 constexpr std::uint64_t kOutputs = kN - 9;
 
 std::uint64_t KFor(DecoderId id) {
-  if (id == DecoderId::kAffineSplit) return 256 + 32;
+  if (id == DecoderId::kAffineSplit || id == DecoderId::kAffinePermuted) return 256 + 32;
   return 256 + decode::DecoderKMultiple(id);
 }
 
@@ -280,6 +282,15 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
           std::memcpy(bytes.data() + i, &b, 2);
         }
         break;
+      case PartRole::kInputOrder: {  // a random permutation of 0..K-1 each matrix
+        std::vector<std::uint32_t> order(k);
+        for (std::uint64_t m = 0; m < matrices; ++m) {
+          std::iota(order.begin(), order.end(), 0U);
+          std::ranges::shuffle(order, rng);
+          std::memcpy(bytes.data() + (m * k * 4), order.data(), k * 4);
+        }
+        break;
+      }
       case PartRole::kTensorScale: {
         std::uniform_real_distribution<float> dist(0.5f, 2.0f);
         for (std::size_t i = 0; i < bytes.size(); i += 4) {
@@ -302,6 +313,10 @@ struct DeviceWeight {
   std::vector<std::unique_ptr<Buffer>> buffers;
   std::vector<decode::DevicePart> parts;
   std::vector<float> values;
+  // An act-order weight's products gather their input here (D-133).
+  std::unique_ptr<Buffer> scratch;
+  std::uint64_t scratch_bytes = 0;
+  void* scratch_ptr() const { return scratch ? scratch->as<void>() : nullptr; }
   decode::Weight weight(std::uint64_t matrix = 0) const {
     return {.format = format, .parts = parts, .matrix = matrix};
   }
@@ -313,6 +328,10 @@ struct DeviceWeight {
 std::unique_ptr<DeviceWeight> Upload(const HostWeight& host) {
   auto d = std::make_unique<DeviceWeight>();
   d->format = host.format;
+  if (host.format.layout == Layout::kPermutedSplit) {
+    d->scratch_bytes = std::uint64_t{64} << 20U;
+    d->scratch = std::make_unique<Buffer>(d->scratch_bytes);
+  }
   std::vector<ref::PartView> views;
   for (std::size_t i = 0; i < host.roles.size(); ++i) {
     d->buffers.push_back(std::make_unique<Buffer>(host.bytes[i]));
@@ -412,7 +431,9 @@ decode::Status RunProduct(decode::Template t, const DeviceWeight& w, const Input
                           .rows = x.rows,
                           .x_stride = x.stride,
                           .y = y.as<float>(),
-                          .y_stride = y_stride};
+                          .y_stride = y_stride,
+                          .scratch = w.scratch_ptr(),
+                          .scratch_bytes = w.scratch_bytes};
   switch (t) {
     case decode::Template::kVector:
       return decode::RunVector(p, nullptr);
@@ -876,28 +897,34 @@ TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
   struct Case {
     DecoderId gate;
     DecoderId up;
+    bool two_weights = false;  // the same decoder over two weights
   };
   std::vector<Case> cases;
   for (const DecoderId id : kDecoders) {
     cases.push_back({id, id});
   }
+  // Act-order gate and up weights with different input orders: each reads x
+  // through its own order (D-133).
+  cases.push_back({DecoderId::kAffinePermuted, DecoderId::kAffinePermuted, true});
   cases.push_back({DecoderId::kMxfp8Split, DecoderId::kBf16Dense});
   cases.push_back({DecoderId::kMxfp8Atoms, DecoderId::kBf16Dense});
   cases.push_back({DecoderId::kNvfp4Split, DecoderId::kQ8_0Blocks});
   for (const Case& c : cases) {
     std::uint64_t k =
         256 + std::max(decode::DecoderKMultiple(c.gate), decode::DecoderKMultiple(c.up));
-    if (c.gate == DecoderId::kAffineSplit || c.up == DecoderId::kAffineSplit) {
+    if (c.gate == DecoderId::kAffineSplit || c.up == DecoderId::kAffineSplit ||
+        c.gate == DecoderId::kAffinePermuted || c.up == DecoderId::kAffinePermuted) {
       k = 256 + 32;
     }
     // One weight is both (gate rows [0, 68), up rows [68, 136), as a
     // stacked gate and up); two weights for a mixed pair.
+    const bool one = c.gate == c.up && !c.two_weights;
     const auto gate = Upload(MakeWeight(c.gate, k, kN, 1, rng_));
-    const auto up_own = c.gate == c.up ? nullptr : Upload(MakeWeight(c.up, k, kN, 1, rng_));
+    const auto up_own = one ? nullptr : Upload(MakeWeight(c.up, k, kN, 1, rng_));
     const DeviceWeight& up = up_own ? *up_own : *gate;
-    const std::uint64_t gate_first = c.gate == c.up ? 0 : 4;
-    const std::uint64_t up_first = c.gate == c.up ? kN / 2 : 10;
-    const std::uint64_t outputs = c.gate == c.up ? kN / 2 : 100;
+    const std::uint64_t gate_first = one ? 0 : 4;
+    const std::uint64_t up_first = one ? kN / 2 : 10;
+    const std::uint64_t outputs = one ? kN / 2 : 100;
     std::vector<ir::GluParams> glus = {{.kind = ir::GluKind::kSwiGlu}};
     if (c.gate == DecoderId::kNvfp4Atoms) {
       glus.push_back({.kind = ir::GluKind::kGeGluErf});
@@ -923,7 +950,9 @@ TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
                                    .rows = rows,
                                    .x_stride = x.stride,
                                    .y = y.as<float>(),
-                                   .y_stride = y_stride};
+                                   .y_stride = y_stride,
+                                   .scratch = gate->scratch_ptr(),
+                                   .scratch_bytes = gate->scratch_bytes};
         const auto ran = decode::RunVectorGlu(p, nullptr);
         ASSERT_TRUE(ran.has_value()) << ran.error();
         ExpectGlu(y.Get<float>(), y_stride, x, *gate, gate_first, c.gate, up, up_first, c.up,
@@ -994,7 +1023,9 @@ TEST_F(DecodeGpuTest, GroupedProductsOfEveryDecoder) {
                                      .y = y.as<float>(),
                                      .y_rows = y_rows,
                                      .y_stride = y_stride,
-                                     .rows_hint = pair_rows.size() / kExperts};
+                                     .rows_hint = pair_rows.size() / kExperts,
+                                     .scratch = experts[0]->scratch_ptr(),
+                                     .scratch_bytes = experts[0]->scratch_bytes};
       const auto ran = decode::RunGrouped(p, nullptr);
       ASSERT_TRUE(ran.has_value()) << ran.error();
       const std::vector<float> got = y.Get<float>();
@@ -1036,9 +1067,11 @@ TEST_F(DecodeGpuTest, ResidentRoutesCompactManyExpertsInOrder) {
     const Buffer out_rows(pairs * sizeof(std::int32_t));
     decode::Operand first{};
     first.data = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{1} << 20U);
+    first.input_order = reinterpret_cast<const std::uint32_t*>(std::uintptr_t{1} << 30U);
     first.k = 64;
     const decode::ResidentRoute route{.first = first,
                                       .data_pitch = 256,
+                                      .input_order_pitch = 64 * 4,  // each expert its own order
                                       .experts = experts,
                                       .ids = d_ids.as<std::int32_t>(),
                                       .ids_stride = kUsed,
@@ -1065,6 +1098,9 @@ TEST_F(DecodeGpuTest, ResidentRoutesCompactManyExpertsInOrder) {
       ASSERT_EQ(reinterpret_cast<std::uintptr_t>(got_table[c].data),
                 (std::uintptr_t{1} << 20U) + (std::uintptr_t{e} * 256))
           << e;
+      ASSERT_EQ(reinterpret_cast<std::uintptr_t>(got_table[c].input_order),
+                (std::uintptr_t{1} << 30U) + (std::uintptr_t{e} * 64 * 4))
+          << e;
       for (std::uint32_t i = 0; i < count[e]; ++i)
         ASSERT_EQ(ids[static_cast<std::size_t>(got_out[static_cast<std::size_t>(at) + i])],
                   static_cast<std::int32_t>(e));
@@ -1081,9 +1117,10 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
   // The scale-atom tables are the importer's relaid-out experts.
   for (const DecoderId id :
        {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms, DecoderId::kAffineSplit,
-        DecoderId::kBf16Dense, DecoderId::kMxfp8Split, DecoderId::kQ1_0Blocks,
-        DecoderId::kIq1MBlocks, DecoderId::kFp8ScaledSplit, DecoderId::kTq1_0Blocks,
-        DecoderId::kTq2_0Blocks, DecoderId::kQ8_1Blocks, DecoderId::kQ8_KBlocks}) {
+        DecoderId::kAffinePermuted, DecoderId::kBf16Dense, DecoderId::kMxfp8Split,
+        DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks, DecoderId::kFp8ScaledSplit,
+        DecoderId::kTq1_0Blocks, DecoderId::kTq2_0Blocks, DecoderId::kQ8_1Blocks,
+        DecoderId::kQ8_KBlocks}) {
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, kExperts, rng_));
     std::vector<decode::Operand> operands;
@@ -1128,6 +1165,7 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
             .scales_pitch = pitch(&decode::Operand::scales),
             .tensor_scale_pitch = pitch(&decode::Operand::tensor_scale),
             .biases_pitch = pitch(&decode::Operand::biases),
+            .input_order_pitch = pitch(&decode::Operand::input_order),
             .experts = kExperts,
             .ids = d_ids.as<std::int32_t>(),
             .ids_stride = kUsed,
@@ -1158,7 +1196,9 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
                                              .y = y.as<float>(),
                                              .y_rows = pairs,
                                              .y_stride = y_stride,
-                                             .rows_hint = tokens},
+                                             .rows_hint = tokens,
+                                             .scratch = w->scratch_ptr(),
+                                             .scratch_bytes = w->scratch_bytes},
                                             nullptr);
         ASSERT_TRUE(ran.has_value()) << ran.error();
         const std::vector<float> got = y.Get<float>();
@@ -1242,6 +1282,67 @@ TEST_F(DecodeGpuTest, RowsGatherExactly) {
   EXPECT_EQ(bad.Get<std::int32_t>()[0], 1);
 }
 
+// A corrupt act-order input order (entries past K, which the importer never writes) gives
+// wrong values, never an access outside the input row or the gathered row: a product's input
+// gather reads 0 for an out-of-range entry and the row gather drops it (D-133).
+TEST_F(DecodeGpuTest, PermutedOrdersPastKStayInsideTheirRows) {
+  constexpr std::uint64_t k = 256 + 32;
+  HostWeight host = MakeWeight(DecoderId::kAffinePermuted, k, kN, 1, rng_);
+  const auto at = static_cast<std::size_t>(std::ranges::find(host.roles, PartRole::kInputOrder) -
+                                           host.roles.begin());
+  ASSERT_LT(at, host.roles.size());
+  // Every entry past K, the largest first.
+  for (std::uint64_t i = 0; i < k; ++i) {
+    const std::uint32_t bad = i == 0 ? 0xFFFFFFFFU : static_cast<std::uint32_t>(k + i);
+    std::memcpy(host.bytes[at].data() + (4 * i), &bad, 4);
+  }
+  std::vector<decode::DevicePart> parts;
+  std::vector<std::unique_ptr<Buffer>> held;
+  for (std::size_t i = 0; i < host.roles.size(); ++i) {
+    held.push_back(std::make_unique<Buffer>(host.bytes[i]));
+    parts.push_back(
+        {.role = host.roles[i], .address = held.back()->as<void>(), .bytes = host.bytes[i].size()});
+  }
+  const decode::Weight w{.format = host.format, .parts = parts};
+  for (const std::uint64_t rows : {std::uint64_t{1}, std::uint64_t{64}}) {
+    const Inputs x = MakeInputs(rows, k, rng_);
+    const Buffer y(rows * kN * sizeof(float));
+    const Buffer scratch(decode::PermutedProductScratch(k, rows));
+    const decode::Product p{.weight = w,
+                            .outputs = kN,
+                            .x = x.device->as<float>(),
+                            .rows = rows,
+                            .x_stride = x.stride,
+                            .y = y.as<float>(),
+                            .y_stride = kN,
+                            .scratch = scratch.as<void>(),
+                            .scratch_bytes = decode::PermutedProductScratch(k, rows)};
+    // Without its scratch the product is refused, with nothing queued.
+    decode::Product bare = p;
+    bare.scratch = nullptr;
+    EXPECT_TRUE(Failed(decode::RunVector(bare, nullptr)).has_value());
+    const auto ran = rows <= 16 ? decode::RunVector(p, nullptr)
+                                : decode::RunMatrix(p, decode::MatrixPath::kMma, nullptr);
+    ASSERT_TRUE(ran.has_value()) << ran.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (const float v : y.Get<float>()) EXPECT_EQ(v, 0.0f);  // every input read as 0
+  }
+  // The row gather writes nothing: the guard bytes past each row stay.
+  const std::vector<std::int32_t> ids = {0, 7};
+  const Buffer d_ids(ids);
+  const Buffer out(2 * (k + 16) * sizeof(float));
+  out.Fill(0x7F);
+  ASSERT_TRUE(decode::RunRows({.weight = w,
+                               .ids = d_ids.as<std::int32_t>(),
+                               .count = 2,
+                               .out = out.as<float>(),
+                               .out_stride = k + 16},
+                              nullptr)
+                  .has_value());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (const float v : out.Get<float>()) EXPECT_EQ(std::bit_cast<std::uint32_t>(v), 0x7F7F7F7FU);
+}
+
 TEST_F(DecodeGpuTest, RefusesWhatTheDecodersCannotRead) {
   const auto w = Upload(MakeWeight(DecoderId::kMxfp8Split, 288, kN, 1, rng_));
   const Inputs x = MakeInputs(1, 288, rng_);
@@ -1262,14 +1363,14 @@ TEST_F(DecodeGpuTest, RefusesWhatTheDecodersCannotRead) {
   unsupported.layout = Layout::kGgmlBlocks;
   EXPECT_FALSE(decode::DecoderOf(unsupported).has_value());
   EXPECT_TRUE(Failed(decode::OperandOf({.format = unsupported, .parts = w->parts})).has_value());
-  // Act-order affine weights (kPermutedSplit) have no device decoder yet:
-  // every product refuses them rather than read their codes unpermuted.
+  // Act-order affine weights (kPermutedSplit) take their own decoder, which
+  // needs the input order part (here missing: w's parts are kSplit's).
   TensorFormat permuted{
       .encoding = Encoding::kAffine,
       .params = {.bits = 4, .group = 32, .scale = format::AffineScale::kF16, .zero_point = true},
       .layout = Layout::kPermutedSplit,
       .shape = {.ne = {256, 64, 1, 1}, .rank = 2}};
-  EXPECT_FALSE(decode::DecoderOf(permuted).has_value());
+  EXPECT_EQ(decode::DecoderOf(permuted), DecoderId::kAffinePermuted);
   EXPECT_TRUE(Failed(decode::OperandOf({.format = permuted, .parts = w->parts})).has_value());
   // A part missing, short, or given twice; a matrix past the format's.
   std::vector<decode::DevicePart> parts = w->parts;
@@ -1398,7 +1499,9 @@ decode::Product ProductOf(const DeviceWeight& w, std::uint64_t matrix, const Inp
           .rows = x.rows,
           .x_stride = x.stride,
           .y = y.as<float>(),
-          .y_stride = y_stride};
+          .y_stride = y_stride,
+          .scratch = w.scratch_ptr(),
+          .scratch_bytes = w.scratch_bytes};
 }
 
 // A worklist sorted by expert: experts[e] lists expert e's input rows,
@@ -1514,7 +1617,9 @@ TEST_F(DecodeGpuTest, MatricesOfOneWeightAndGroupedEdges) {
                              .y = y.as<float>(),
                              .y_rows = y_rows,
                              .y_stride = kOutputs,
-                             .rows_hint = kTokens};
+                             .rows_hint = kTokens,
+                             .scratch = w->scratch_ptr(),
+                             .scratch_bytes = w->scratch_bytes};
     p.format.shape = format::ShapeOf(std::array{k, kN}).value();
     ASSERT_TRUE(decode::RunGrouped(p, nullptr).has_value());
     const std::vector<float> got = y.Get<float>();
@@ -1889,7 +1994,7 @@ struct Captured {
 // kernel node (no allocation or copy), replayed: the same outputs, bit for
 // bit.
 template <typename Run>
-void ExpectCaptured(const Run& run, std::size_t floats) {
+void ExpectCaptured(const Run& run, std::size_t floats, std::size_t kernels = 1) {
   const Buffer eager(floats * sizeof(float));
   const Buffer replayed(floats * sizeof(float));
   eager.Fill(0);
@@ -1905,12 +2010,14 @@ void ExpectCaptured(const Run& run, std::size_t floats) {
   ASSERT_EQ(ended, cudaSuccess) << cudaGetErrorString(ended);
   std::size_t count = 0;
   ASSERT_EQ(cudaGraphGetNodes(c.graph, nullptr, &count), cudaSuccess);
-  ASSERT_EQ(count, 1U);
-  cudaGraphNode_t node = nullptr;
-  ASSERT_EQ(cudaGraphGetNodes(c.graph, &node, &count), cudaSuccess);
-  cudaGraphNodeType type{};
-  ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
-  EXPECT_EQ(type, cudaGraphNodeTypeKernel);
+  ASSERT_EQ(count, kernels);
+  std::vector<cudaGraphNode_t> nodes(count);
+  ASSERT_EQ(cudaGraphGetNodes(c.graph, nodes.data(), &count), cudaSuccess);
+  for (const cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type{};
+    ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+    EXPECT_EQ(type, cudaGraphNodeTypeKernel);
+  }
   ASSERT_EQ(cudaGraphInstantiate(&c.exec, c.graph, 0), cudaSuccess);
   ASSERT_EQ(cudaGraphLaunch(c.exec, c.stream), cudaSuccess);
   ASSERT_EQ(cudaStreamSynchronize(c.stream), cudaSuccess);
@@ -1935,11 +2042,17 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
                              .rows = in.rows,
                              .x_stride = in.stride,
                              .y = y,
-                             .y_stride = kOutputs};
+                             .y_stride = kOutputs,
+                             .scratch = w->scratch_ptr(),
+                             .scratch_bytes = w->scratch_bytes};
     };
-    const auto check = [&](std::string_view what, const auto& run, std::size_t floats) {
+    // An act-order weight's product is its input gather and the split kernel
+    // (a GLU's two gathers and the kernel), every one a kernel node.
+    const bool permuted = id == DecoderId::kAffinePermuted;
+    const auto check = [&](std::string_view what, const auto& run, std::size_t floats,
+                           std::size_t permuted_kernels = 2) {
       SCOPED_TRACE(std::format("{}.{}", what, decode::DecoderName(id)));
-      ExpectCaptured(run, floats);
+      ExpectCaptured(run, floats, permuted ? permuted_kernels : 1);
     };
     check(
         "vector", [&](decode::Stream s, float* y) { return decode::RunVector(product(x2, y), s); },
@@ -1969,10 +2082,12 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
                                        .rows = 2,
                                        .x_stride = x2.stride,
                                        .y = y,
-                                       .y_stride = kN / 2},
+                                       .y_stride = kN / 2,
+                                       .scratch = w->scratch_ptr(),
+                                       .scratch_bytes = w->scratch_bytes},
                                       s);
         },
-        2 * (kN / 2));
+        2 * (kN / 2), 3);
     const decode::Operand op = decode::OperandOf(w->weight()).value();
     const Buffer table(std::vector<decode::Operand>{op, op});
     const Worklist work = WorklistOf({Iota(37), {0, 1, 2}}, {0, 37});
@@ -1994,7 +2109,9 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
                                      .y = y,
                                      .y_rows = 40,
                                      .y_stride = kOutputs,
-                                     .rows_hint = 20},
+                                     .rows_hint = 20,
+                                     .scratch = w->scratch_ptr(),
+                                     .scratch_bytes = w->scratch_bytes},
                                     s);
         },
         40 * kOutputs);
@@ -2009,7 +2126,7 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
                                   .out_stride = k},
                                  s);
         },
-        7 * k);
+        7 * k, 1);  // the row gather writes each value at its column itself
   }
 }
 
@@ -2043,6 +2160,142 @@ llmp::kernels::ggml::SelectedOperand SelectedActivation(llmp::kernels::ggml::Ten
   llmp::kernels::ggml::TensorArena::Bind(llmp::kernels::ggml::TensorOf(operand.tensor),
                                          reinterpret_cast<std::uintptr_t>(address));
   return operand;
+}
+
+// The grouped selected adapters over act-order experts (D-133), each expert its own order:
+// the routed adapter (worklist placed by its route buffers) and the resident one (worklist
+// built on the device, the gather area appended to its pool scratch) bind and run against the
+// CPU reference; an invalid pair is dropped (its output row reads as zeros, over a filled
+// buffer); a missing or undersized workspace is refused at Bind.
+TEST_F(DecodeGpuTest, SelectedGroupedAdaptersRunActOrderExperts) {
+  namespace kg = llmp::kernels::ggml;
+  constexpr std::uint64_t k = 256 + 32, kE = 5, kUsedSlots = 2, kTokens = 6;
+  const auto w = Upload(MakeWeight(DecoderId::kAffinePermuted, k, kN, kE, rng_));
+  const Inputs x = MakeInputs(kTokens, k, rng_);
+  // Contiguous token rows (the adapters read x at its natural strides).
+  std::vector<float> xs(kTokens * k);
+  for (std::uint64_t t = 0; t < kTokens; ++t)
+    std::copy_n(x.row(t), k, xs.begin() + static_cast<std::ptrdiff_t>(t * k));
+  const Buffer d_x(xs);
+  // Token t's slots route to experts; token 4's second slot is invalid (no expert kE).
+  std::vector<std::int32_t> ids(kTokens * kUsedSlots);
+  for (std::uint64_t t = 0; t < kTokens; ++t)
+    for (std::uint64_t s = 0; s < kUsedSlots; ++s)
+      ids[t * kUsedSlots + s] = static_cast<std::int32_t>((t + 2 * s) % kE);
+  ids[4 * kUsedSlots + 1] = static_cast<std::int32_t>(kE);
+  const Buffer d_ids(ids);
+  const std::uint64_t outputs = kTokens * kUsedSlots * kN;
+  constexpr float kFill = -77.0f;
+  const ir::WeightRef ref{.stage = 0, .component = 2, .role = 8, .expert_array = true};
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  const auto check = [&](const Buffer& y, std::string_view what) {
+    SCOPED_TRACE(what);
+    const auto got = y.Get<float>();
+    for (std::uint64_t t = 0; t < kTokens; ++t)
+      for (std::uint64_t s = 0; s < kUsedSlots; ++s) {
+        const auto e = static_cast<std::uint64_t>(ids[t * kUsedSlots + s]);
+        for (std::uint64_t j = 0; j < kN; ++j) {
+          const float v = got[((t * kUsedSlots) + s) * kN + j];
+          if (e >= kE) {
+            // The invalid pair is dropped: its row reads as zeros (grouped_route.cu).
+            EXPECT_EQ(v, 0.0f) << t << " " << s << " " << j;
+            continue;
+          }
+          const auto dot = DotOf(w->row(e, j), x.row(t), k);
+          EXPECT_LE(std::abs(v - dot.sum),
+                    Bound(dot, Tolerance(DecoderId::kAffinePermuted, true, k)))
+              << t << " " << s << " " << j;
+        }
+      }
+  };
+  for (const bool resident : {false, true}) {
+    SCOPED_TRACE(resident ? "resident" : "routed");
+    auto source = resident ? decode::DecodeResidentSelectedSource().value()
+                           : decode::GroupedSelectedSource().value();
+    const auto impls = source->Implementations();
+    const auto at = std::ranges::find(impls, "llmp.decode.grouped.affine.permuted_split",
+                                      &execution::Implementation::name);
+    ASSERT_NE(at, impls.end());
+    auto launch = source->Launch(0, *execution, stream, {}).value();
+    auto arena = kg::TensorArena::Create(16).value();
+    std::array<kg::SelectedOperand, 3> inputs{};
+    auto& weight = inputs[0];
+    weight.desc.format = w->format;
+    weight.desc.nb = ir::NaturalStrides(w->format);
+    weight.expert_weight = ref;
+    for (const auto& part : w->parts) {
+      const auto pitch = static_cast<std::int64_t>(part.bytes / kE);
+      auto* t = ggml_new_tensor_2d(arena.context(), GGML_TYPE_I8, pitch, kE);
+      kg::TensorArena::Bind(t, reinterpret_cast<std::uintptr_t>(part.address));
+      weight.parts.push_back({part.role, kg::Ref(t)});
+    }
+    weight.tensor = weight.parts.front().tensor;
+    inputs[1] = SelectedActivation(arena, ir::ShapeOf({k, 1, kTokens}), Encoding::kF32,
+                                   GGML_TYPE_F32, d_x.as<void>());
+    inputs[2] = SelectedActivation(arena, ir::ShapeOf({kUsedSlots, kTokens}), Encoding::kI32,
+                                   GGML_TYPE_I32, d_ids.as<void>());
+    Buffer y(outputs * sizeof(float));
+    std::vector<float> fill(outputs, kFill);
+    ASSERT_EQ(cudaMemcpy(y.as<void>(), fill.data(), outputs * 4, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    const std::array out{SelectedActivation(arena, ir::ShapeOf({kN, kUsedSlots, kTokens}),
+                                            Encoding::kF32, GGML_TYPE_F32, y.as<void>())};
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMulId);
+    node.nsrc = 3;
+    node.nout = 1;
+    auto call = source->Lower(*at, node, inputs, out);
+    ASSERT_TRUE(call) << Failed(call)->detail;
+    const std::uint64_t scratch = (*call)->scratch_bytes();
+    ASSERT_GE(scratch, decode::PermutedGroupedScratch(k, kTokens * kUsedSlots));
+    EXPECT_EQ((*call)->launches(), 3U);
+    Buffer workspace(scratch + 256);
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(workspace.as<void>());
+    std::vector<std::unique_ptr<Buffer>> route;
+    if (!resident) {
+      // The routed adapter's worklist, placed as the step program places it: pairs
+      // sorted by expert, token rows and output slots, and the staged expert operands.
+      std::vector<std::int32_t> offsets{0}, rows, slots;
+      for (std::uint64_t e = 0; e < kE; ++e) {
+        for (std::uint64_t t = 0; t < kTokens; ++t)
+          for (std::uint64_t s = 0; s < kUsedSlots; ++s)
+            if (static_cast<std::uint64_t>(ids[t * kUsedSlots + s]) == e) {
+              rows.push_back(static_cast<std::int32_t>(t));
+              slots.push_back(static_cast<std::int32_t>((t * kUsedSlots) + s));
+            }
+        offsets.push_back(static_cast<std::int32_t>(rows.size()));
+      }
+      rows.resize(kTokens * kUsedSlots, 0);
+      slots.resize(kTokens * kUsedSlots, 0);
+      // The invalid slot's pair: past the input rows, so the gather and product skip it.
+      rows.back() = static_cast<std::int32_t>(kTokens + 3);
+      slots.back() = static_cast<std::int32_t>(4 * kUsedSlots + 1);
+      offsets.back() = static_cast<std::int32_t>(kTokens * kUsedSlots);
+      route.push_back(std::make_unique<Buffer>(std::vector<std::int32_t>(offsets)));
+      route.push_back(std::make_unique<Buffer>(rows));
+      route.push_back(std::make_unique<Buffer>(slots));
+      route.push_back(std::make_unique<Buffer>((*call)->route_descriptor_bytes()));
+      ASSERT_TRUE((*call)->RouteBuffers(
+          {.offsets = reinterpret_cast<std::uintptr_t>(route[0]->as<void>()),
+           .tokens = reinterpret_cast<std::uintptr_t>(route[1]->as<void>()),
+           .slots = reinterpret_cast<std::uintptr_t>(route[2]->as<void>()),
+           .descriptors = reinterpret_cast<std::uintptr_t>(route[3]->as<void>())}));
+      std::vector<decode::Operand> staged(kE);
+      ASSERT_TRUE((*call)->StageDescriptors(std::as_writable_bytes(std::span(staged))));
+      ASSERT_EQ(cudaMemcpy(route[3]->as<void>(), staged.data(), staged.size() * sizeof(staged[0]),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+    EXPECT_FALSE((*call)->Bind(*at, *launch, {}));                                     // missing
+    EXPECT_FALSE((*call)->Bind(*at, *launch, {.base = base, .bytes = scratch - 16}));  // short
+    auto bound = (*call)->Bind(*at, *launch, {.base = base, .bytes = scratch});
+    ASSERT_TRUE(bound) << Failed(bound)->detail;
+    ASSERT_TRUE((*bound)->Run(native));
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+    check(y, resident ? "resident" : "routed");
+  }
 }
 
 TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryDecoder) {
@@ -2084,7 +2337,13 @@ TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryD
       kg::TensorOf(outputs[0].tensor)->nb[1] += 4;
       EXPECT_FALSE((*call)->Bind(*at, *launch, {}));
       kg::TensorOf(outputs[0].tensor)->nb[1] -= 4;
-      auto bound = (*call)->Bind(*at, *launch, {});
+      // An act-order weight's call gathers its input into the call's scratch.
+      const llmp::kernels::SelectedWorkspace scratch{
+          .base = reinterpret_cast<std::uintptr_t>(weight->scratch_ptr()),
+          .bytes = weight->scratch_bytes};
+      ASSERT_LE((*call)->scratch_bytes(), scratch.bytes);
+      if ((*call)->scratch_bytes() != 0) EXPECT_FALSE((*call)->Bind(*at, *launch, {}));
+      auto bound = (*call)->Bind(*at, *launch, scratch);
       ASSERT_TRUE(bound) << Failed(bound)->detail;
       ASSERT_TRUE((*bound)->Run(native));
       const auto got = y.Get<float>();
@@ -2405,7 +2664,11 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
       node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu, .swapped = swapped});
       auto call = source->Lower(impl, node, inputs, outputs);
       ASSERT_TRUE(call) << Failed(call)->detail;
-      auto bound = (*call)->Bind(impl, *launch, {});
+      // Act-order gate and up (two weights, two orders) gather into the scratch.
+      ASSERT_LE((*call)->scratch_bytes(), gate->scratch_bytes);
+      auto bound = (*call)->Bind(impl, *launch,
+                                 {.base = reinterpret_cast<std::uintptr_t>(gate->scratch_ptr()),
+                                  .bytes = gate->scratch_bytes});
       ASSERT_TRUE(bound) << Failed(bound)->detail;
       ASSERT_TRUE((*bound)->Run(native));  // load modules outside capture
       ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
@@ -2936,6 +3199,7 @@ TEST_F(DecodeGpuTest, Fp8ScaledMixedGroupedRouting) {
                                       .scales_pitch = pitch(&decode::Operand::scales),
                                       .tensor_scale_pitch = pitch(&decode::Operand::tensor_scale),
                                       .biases_pitch = pitch(&decode::Operand::biases),
+                                      .input_order_pitch = pitch(&decode::Operand::input_order),
                                       .experts = kExperts,
                                       .ids = d_ids.as<std::int32_t>(),
                                       .ids_stride = kUsed,

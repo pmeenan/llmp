@@ -55,10 +55,12 @@ std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& a
       const bool split =
           array.format &&
           (array.format->layout == format::Layout::kSplit ||
-           array.format->layout == format::Layout::kScaleAtoms) &&
+           array.format->layout == format::Layout::kScaleAtoms ||
+           array.format->layout == format::Layout::kPermutedSplit) &&
           (array.part == format::PartRole::kCodes || array.part == format::PartRole::kBlockScales ||
            array.part == format::PartRole::kTensorScale ||
-           array.part == format::PartRole::kBiases || array.part == format::PartRole::kZeros);
+           array.part == format::PartRole::kBiases || array.part == format::PartRole::kZeros ||
+           array.part == format::PartRole::kInputOrder);
       if (!array.format || !format::Validate(*array.format) || array.format->shape.rank != 2 ||
           (!split && (array.part != format::PartRole::kData ||
                       !format::IsSinglePartBlockOrDense(array.format->layout))))

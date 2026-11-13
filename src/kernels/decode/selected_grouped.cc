@@ -224,8 +224,9 @@ class Runtime final : public SelectedLaunch {
 };
 class BoundCall final : public BoundSelectedCall {
  public:
-  BoundCall(Runtime& r, Geometry g, std::shared_ptr<const RoutePlace> place)
-      : runtime_(r), geometry_(std::move(g)), place_(std::move(place)) {}
+  BoundCall(Runtime& r, Geometry g, std::shared_ptr<const RoutePlace> place,
+            SelectedWorkspace workspace)
+      : runtime_(r), geometry_(std::move(g)), place_(std::move(place)), workspace_(workspace) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_;
     if (runtime_.failed || stream.handle != runtime_.stream().handle || !place_->assigned)
@@ -251,7 +252,9 @@ class BoundCall final : public BoundSelectedCall {
          .y = static_cast<float*>(DataOf(g.y)),
          .y_rows = g.tokens * g.used,
          .y_stride = g.format.shape.ne[1],
-         .rows_hint = g.tokens},
+         .rows_hint = g.tokens,
+         .scratch = reinterpret_cast<void*>(workspace_.base),
+         .scratch_bytes = workspace_.bytes},
         stream.handle);
     if (!result) {
       runtime_.failed = true;
@@ -264,6 +267,7 @@ class BoundCall final : public BoundSelectedCall {
   Runtime& runtime_;
   Geometry geometry_;
   std::shared_ptr<const RoutePlace> place_;
+  SelectedWorkspace workspace_;
 };
 class Call final : public SelectedCall {
  public:
@@ -272,11 +276,17 @@ class Call final : public SelectedCall {
         geometry_(std::move(geometry)),
         identity_(identity),
         place_(std::make_shared<RoutePlace>()) {}
-  std::uint64_t scratch_bytes() const override { return 0; }
+  // An act-order weight's gathered pair rows (D-133); nothing otherwise.
+  std::uint64_t scratch_bytes() const override {
+    return DecoderOf(geometry_.format) == DecoderId::kAffinePermuted
+               ? PermutedGroupedScratch(geometry_.format.shape.ne[0],
+                                        geometry_.tokens * geometry_.used)
+               : 0;
+  }
   std::uint64_t host_bytes() const override { return 4096; }
   std::uint64_t launches() const override {
-    return 2;
-  }  // product plus shared route preparation bound
+    return scratch_bytes() != 0 ? 3 : 2;
+  }  // product (after an act-order gather) plus shared route preparation bound
   std::optional<SelectedRoute> route() const override {
     return SelectedRoute{geometry_.ids, geometry_.weight, geometry_.format};
   }
@@ -306,14 +316,17 @@ class Call final : public SelectedCall {
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
-      SelectedWorkspace) const override {
+      SelectedWorkspace workspace) const override {
     const auto native = decode::Bind(implementation);
     if (launch.owner() != owner() || execution::IdentityOf(implementation) != identity_ ||
         !native || native->tmpl != Template::kGrouped ||
         DecoderOf(geometry_.format) != native->gate || !place_->assigned)
       return Reject("grouped selection lacks its exact routed native declaration");
+    if (scratch_bytes() != 0 &&
+        (workspace.base == 0 || workspace.base % 16 || workspace.bytes < scratch_bytes()))
+      return Reject("act-order grouped product scratch is absent, misaligned or short");
     if (auto parts = Parts(geometry_); !parts) return std::unexpected(parts.error());
-    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, place_);
+    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, place_, workspace);
   }
 
  private:
@@ -383,6 +396,7 @@ std::uint64_t Align256(std::uint64_t n) { return (n + 255) / 256 * 256; }
 // the two pair arrays, each 256-byte aligned.
 struct ResidentScratch {
   std::uint64_t groups = 0, descriptors = 0, offsets = 0, rows = 0, out = 0, bytes = 0;
+  std::uint64_t gather = 0, gather_bytes = 0;  // an act-order weight's gathered rows (D-133)
 };
 ResidentScratch ScratchOf(const Geometry& g) {
   ResidentScratch s;
@@ -393,6 +407,11 @@ ResidentScratch ScratchOf(const Geometry& g) {
   s.rows = s.offsets + Align256((s.groups + 1) * sizeof(std::int32_t));
   s.out = s.rows + Align256(pairs * sizeof(std::int32_t));
   s.bytes = s.out + Align256(pairs * sizeof(std::int32_t));
+  if (DecoderOf(g.format) == DecoderId::kAffinePermuted) {
+    s.gather = s.bytes;
+    s.gather_bytes = PermutedGroupedScratch(g.format.shape.ne[0], pairs);
+    s.bytes = s.gather + Align256(s.gather_bytes);
+  }
   return s;
 }
 class ResidentRuntime final : public SelectedLaunch {
@@ -405,8 +424,13 @@ class ResidentRuntime final : public SelectedLaunch {
 };
 class ResidentBoundCall final : public BoundSelectedCall {
  public:
-  ResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route)
-      : runtime_(r), geometry_(std::move(g)), route_(route) {}
+  ResidentBoundCall(ResidentRuntime& r, Geometry g, ResidentRoute route, void* gather,
+                    std::uint64_t gather_bytes)
+      : runtime_(r),
+        geometry_(std::move(g)),
+        route_(route),
+        gather_(gather),
+        gather_bytes_(gather_bytes) {}
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     const auto& g = geometry_;
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -436,7 +460,9 @@ class ResidentBoundCall final : public BoundSelectedCall {
                                     .y = static_cast<float*>(DataOf(g.y)),
                                     .y_rows = g.tokens * g.used,
                                     .y_stride = g.format.shape.ne[1],
-                                    .rows_hint = g.tokens},
+                                    .rows_hint = g.tokens,
+                                    .scratch = gather_,
+                                    .scratch_bytes = gather_bytes_},
                                    stream.handle);
     if (!result) return fail(result.error());
     return {};
@@ -446,6 +472,8 @@ class ResidentBoundCall final : public BoundSelectedCall {
   ResidentRuntime& runtime_;
   Geometry geometry_;
   ResidentRoute route_;
+  void* gather_ = nullptr;
+  std::uint64_t gather_bytes_ = 0;
 };
 class ResidentCall final : public SelectedCall {
  public:
@@ -456,7 +484,7 @@ class ResidentCall final : public SelectedCall {
   std::uint64_t host_bytes() const override {
     return 8192 + (geometry_.format.shape.ne[2] * sizeof(Operand));
   }
-  std::uint64_t launches() const override { return 2; }
+  std::uint64_t launches() const override { return ScratchOf(geometry_).gather_bytes ? 3 : 2; }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
       SelectedWorkspace workspace) const override {
@@ -492,7 +520,8 @@ class ResidentCall final : public SelectedCall {
     const auto scales = pitch(&Operand::scales);
     const auto tensor_scale = pitch(&Operand::tensor_scale);
     const auto biases = pitch(&Operand::biases);
-    if (!data || !scales || !tensor_scale || !biases)
+    const auto input_order = pitch(&Operand::input_order);  // kAffinePermuted's, else null
+    if (!data || !scales || !tensor_scale || !biases || !input_order)
       return Reject("resident grouped experts are not at one pitch a part");
     // Every expert's geometry the first's (its pointers checked above).
     const auto same = [](const Operand& a, const Operand& b) {
@@ -508,6 +537,7 @@ class ResidentCall final : public SelectedCall {
         .scales_pitch = *scales,
         .tensor_scale_pitch = *tensor_scale,
         .biases_pitch = *biases,
+        .input_order_pitch = *input_order,
         .experts = static_cast<std::uint32_t>(experts),
         .ids = static_cast<const std::int32_t*>(DataOf(g.ids)),
         .ids_stride = g.ids_nb[1] / sizeof(std::int32_t),
@@ -524,7 +554,10 @@ class ResidentCall final : public SelectedCall {
         .y_outputs = static_cast<std::uint32_t>(g.format.shape.ne[1])};
     if (g.lanes != 1 && g.lanes != g.used)
       return Reject("resident grouped input is neither a row a token nor a row a slot");
-    return std::make_unique<ResidentBoundCall>(static_cast<ResidentRuntime&>(launch), g, route);
+    return std::make_unique<ResidentBoundCall>(
+        static_cast<ResidentRuntime&>(launch), g, route,
+        scratch.gather_bytes ? reinterpret_cast<void*>(workspace.base + scratch.gather) : nullptr,
+        scratch.gather_bytes);
   }
 
  private:

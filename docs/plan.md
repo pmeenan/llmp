@@ -459,9 +459,16 @@ D1, D2 and T9 landed; details in the audit above):
       `import/readers/safetensors.cc`): support the act-order permutation (every
       quant). *Status 2026-11-12:* Partly landed: import and CPU decode of act-order
       GPTQ/compressed-tensors (`permuted_split`, D-133); device products owed (F11b-2).
-      F11b-2 must also make QKV and GLU fusion of permuted weights require equal input
-      orders (the fusion matcher, `planner/fusions.cc` near line 1865, compares encoding
-      and layout only).
+      F11b-2 (in review): act-order products gather their input by the weight's order
+      into the call's scratch, then run `affine.split`'s kernel (vector, GLU, matrix,
+      expert); the row gather places values itself. Each weight uses its own order, so
+      fusion needs no order rule; sharing a gather across equal orders is a recorded
+      optimization. Reading the order in the kernels was measured and rejected. On the
+      GB10, 10 of 14 cells are within 10% of `affine.split`; the four misses (v_proj 512
+      rows 1.32x, a 64-expert shape 1.20x/1.11x, the GLU at 4 rows 1.10x) are an accepted
+      exception (orchestrator, 2026-11-12), as are the RTX 3080 Ti's two (v_proj 512 rows
+      1.11x, the 64-expert shape at 512 1.14x); F11's end-to-end comparison against vLLM
+      decides (`docs/experiments/m35-f11b2-permuted-products/`).
       Archived 2026-11-12 for the real-tensor checks: Q5_0
       (`Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db`), IQ1_S/IQ1_M
       (`bartowski/Mistral-7B-Instruct-v0.3-GGUF@61fd4167`), TQ1_0
@@ -470,6 +477,14 @@ D1, D2 and T9 landed; details in the audit above):
       was already archived (Ternary-Bonsai-27B, 498 type-42 tensors). Still
       unarchived: EXL3 3inst (candidate `Volko76/Qwen2.5-Coder-0.5B-Instruct-exl3@783e470d`,
       early EXL3 0.0.1 with no `mcg`/`mul1`), Q8_1 and Q8_K (no checkpoint ships them).
+- [ ] **F11b-3** Remove most of the act-order input gather (D-133), measured end to end
+      on the Llama 3.3 70B GPTQ checkpoint against vLLM as part of F11:
+      (a) at import, fold `down_proj`'s input order into gate/up's output rows (their
+      codes, scales, zero points and any bias, a lossless row permutation chosen by
+      role), so `down_proj` runs as plain `split`; (b) one gather shared per order per
+      step across q/k/v and gate/up (option B: a planner key on the input tensor plus an
+      order identity recorded at import); (c) tune the gather kernel only if the
+      end-to-end comparison still shows a gap.
 - [ ] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
       the template interpreter (Muse's `reasoning_strength`;
       docs/client-api-baseline.md); the GGUF-embedded Muse template is canonical

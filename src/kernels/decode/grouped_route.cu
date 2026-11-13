@@ -70,6 +70,8 @@ __global__ void __launch_bounds__(kThreads) RouteKernel(const ResidentRoute r) {
     d.tensor_scale = reinterpret_cast<const float*>(
         Moved(reinterpret_cast<const std::uint8_t*>(d.tensor_scale), r.tensor_scale_pitch, e));
     d.biases = Moved(d.biases, r.biases_pitch, e);
+    d.input_order = reinterpret_cast<const std::uint32_t*>(
+        Moved(reinterpret_cast<const std::uint8_t*>(d.input_order), r.input_order_pitch, e));
     r.descriptors[c] = d;
     at += count[e];
     ++c;

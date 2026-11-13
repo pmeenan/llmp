@@ -62,9 +62,10 @@ shared CPU and GPU set of the touched targets passed beside it
 
 ## Not covered
 
-- Device products: no device decoder takes `permuted_split` yet, so products
+- Device products (F11b-2, the device decoder `affine.permuted_split`) are covered in
+  [m35-f11b2-permuted-products](../m35-f11b2-permuted-products/README.md); at F11b-1 no device decoder took `permuted_split`, so products
   refuse such weights at operand binding and planning
-  (`DecodeGpuTest`, `GgmlCublasTest.PermutedAffineWeightsHaveNoDeviceProductYet`).
+  (`DecodeGpuTest`, `GgmlCublasTest.PermutedAffineWeightsHaveNoDeviceProductYet` at the time).
   Serving these checkpoints (F11) needs the products' input-order loads first.
 - 8-bit act-order and act-order with asymmetric compressed-tensors zero points:
   the same routes and decode, covered by synthetic tests only (no archived

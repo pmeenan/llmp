@@ -72,7 +72,41 @@ struct Args {
   // kVectorGlu: ir::GluKind's value and kSwiGluClamp's limit.
   std::uint8_t glu = 0;
   float limit = 0.0f;
+  // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.
+  const float* x2 = nullptr;
 };
+
+// An act-order product's input (D-133): out[t, i] = x[t, order[i]] for i < k,
+// t < rows (0 where order[i] >= k), row t of out at out + t * k.
+struct GatherColumnsArgs {
+  const std::uint32_t* order = nullptr;
+  std::uint32_t k = 0;
+  const float* x = nullptr;
+  std::uint32_t rows = 0;
+  std::uint64_t x_stride = 0;
+  float* out = nullptr;
+};
+Status LaunchGatherColumns(const GatherColumnsArgs& args, Stream stream);
+
+// The same over an expert worklist: for each expert e (a block row each) and
+// pair p in [offsets[e], offsets[e + 1]), out row p = x row pair_rows[p]
+// gathered by experts[e].input_order, and out_rows[p] = p; a pair past
+// `pairs`, a row past x_rows or an expert whose operand's K is not k gets
+// out_rows[p] = -1 (the product skips it).
+struct GatherPairsArgs {
+  const Operand* experts = nullptr;
+  std::uint32_t experts_count = 0;
+  const std::int32_t* offsets = nullptr;
+  const std::int32_t* pair_rows = nullptr;
+  std::uint32_t pairs = 0;
+  std::uint32_t x_rows = 0;
+  std::uint32_t k = 0;
+  const float* x = nullptr;
+  std::uint64_t x_stride = 0;
+  float* out = nullptr;
+  std::int32_t* out_rows = nullptr;
+};
+Status LaunchGatherPairs(const GatherPairsArgs& args, Stream stream);
 
 using Launcher = Status (*)(const Args& args, Stream stream);
 

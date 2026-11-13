@@ -35,9 +35,10 @@ struct ResidentRoute {
   std::uint64_t scales_pitch = 0;
   std::uint64_t tensor_scale_pitch = 0;
   std::uint64_t biases_pitch = 0;
-  std::uint32_t experts = 0;          // at most kMaxResidentExperts
-  const std::int32_t* ids = nullptr;  // [used, tokens] I32
-  std::uint64_t ids_stride = 0;       // elements between tokens' IDs
+  std::uint64_t input_order_pitch = 0;  // kAffinePermuted's input order (D-133)
+  std::uint32_t experts = 0;            // at most kMaxResidentExperts
+  const std::int32_t* ids = nullptr;    // [used, tokens] I32
+  std::uint64_t ids_stride = 0;         // elements between tokens' IDs
   std::uint32_t used = 0;
   std::uint32_t tokens = 0;
   bool per_slot_input = false;        // input rows are slots, not tokens

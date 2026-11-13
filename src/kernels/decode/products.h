@@ -49,8 +49,13 @@
 // caller's. Device data a product reads (a worklist, ids, the grouped
 // product's operands' K and N) is checked on the device: out-of-range
 // entries are skipped or reported, never read past. No Run allocates
-// device memory or takes a workspace, and each queues one kernel, so it
-// can be captured into a graph.
+// device memory, and each queues one kernel, so it can be captured into a
+// graph; except that an act-order weight (format::Layout::kPermutedSplit,
+// D-133) takes the caller's scratch: its product first gathers the input by
+// the weight's input order into it (an entry past K reads 0), then runs the
+// affine.split decoder over the same stored bytes (two launches; a GLU's
+// gate and up gather each by its own order, three). Permuted*Scratch give
+// the bytes, 16-byte aligned and apart from the input and output.
 
 #ifndef LLMP_KERNELS_DECODE_PRODUCTS_H_
 #define LLMP_KERNELS_DECODE_PRODUCTS_H_
@@ -114,7 +119,16 @@ struct Product {
   std::uint64_t x_stride = 0;
   float* y = nullptr;
   std::uint64_t y_stride = 0;
+  // An act-order weight's gathered input (PermutedProductScratch bytes).
+  void* scratch = nullptr;
+  std::uint64_t scratch_bytes = 0;
 };
+
+// The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
+// grouped product's pairs · K F32 and pairs I32 row indices, padded to 16).
+std::uint64_t PermutedProductScratch(std::uint64_t k, std::uint64_t rows);
+std::uint64_t PermutedGluScratch(std::uint64_t k, std::uint64_t rows);
+std::uint64_t PermutedGroupedScratch(std::uint64_t k, std::uint64_t pairs);
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
 Status RunVector(const Product& product, Stream stream);
@@ -138,6 +152,8 @@ struct GluProduct {
   std::uint64_t x_stride = 0;
   float* y = nullptr;
   std::uint64_t y_stride = 0;
+  void* scratch = nullptr;  // act-order gate and up: PermutedGluScratch bytes
+  std::uint64_t scratch_bytes = 0;
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
 
@@ -168,6 +184,8 @@ struct GroupedProduct {
   std::uint64_t y_rows = 0;
   std::uint64_t y_stride = 0;
   std::uint64_t rows_hint = 0;
+  void* scratch = nullptr;  // act-order experts: PermutedGroupedScratch bytes
+  std::uint64_t scratch_bytes = 0;
 };
 Status RunGrouped(const GroupedProduct& product, Stream stream);
 

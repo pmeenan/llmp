@@ -1470,13 +1470,20 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
   } else if (options_.selected_source != nullptr &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
               (d.format.encoding == Encoding::kFp8Scaled && d.format.params.block_rows == 1)) &&
-             d.format.layout == format::Layout::kSplit && matrices == 1 && !w.ref.expert_array &&
-             d.format.stacked == 1) {
+             (d.format.layout == format::Layout::kSplit ||
+              (d.format.layout == format::Layout::kPermutedSplit &&
+               d.format.encoding == Encoding::kAffine && slots == 0)) &&
+             matrices == 1 && !w.ref.expert_array && d.format.stacked == 1) {
     const auto extents = format::PartsOf(d.format);
     if (!extents) return Refused("invalid split weight format");
     for (const auto& extent : extents->parts()) {
       if (extent.role == format::PartRole::kTensorScale) {
         part(extent.role, ggml_new_tensor_1d(c_, GGML_TYPE_F32, 1));
+      } else if (extent.role == format::PartRole::kInputOrder) {
+        // The act-order input order: K U32, one vector for the matrix (D-133).
+        if (extent.bytes > static_cast<std::uint64_t>(INT64_MAX))
+          return Refused("invalid input order bytes");
+        part(extent.role, bytes(static_cast<std::int64_t>(extent.bytes), 1, 1));
       } else {
         const auto rb = format::RowBytes(d.format, extent.role);
         if (!rb) return Refused("invalid split weight part row bytes");
@@ -2814,6 +2821,8 @@ std::expected<void, KernelFailure> Lowering::Bind() {
                           binding->format.encoding == Encoding::kAffine ||
                           binding->format.encoding == Encoding::kFp8Scaled) &&
                          binding->format.layout == format::Layout::kSplit) ||
+                        (binding->format.encoding == Encoding::kAffine &&
+                         binding->format.layout == format::Layout::kPermutedSplit) ||
                         (binding->format.encoding == Encoding::kExl3Trellis &&
                          binding->format.layout == format::Layout::kExl3Tiles))) {
           if (address != 0 && address != binding->address)

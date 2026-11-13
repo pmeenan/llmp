@@ -44,6 +44,7 @@ enum class DecoderId : std::uint8_t {
   kQ8_1Blocks,        // GGML: F16 delta and sum, 32 I8 quants (36 bytes)
   kQ8_KBlocks,        // GGML: F32 delta, 256 I8 quants, 16 bsums (292 bytes); F32 arithmetic
   kPq2_0Blocks,       // PrismML: F16 scale, 128 2-bit values in 34 bytes
+  kAffinePermuted,    // affine split with its K axis permuted: input order[i] at stored column i
   kCount
 };
 
@@ -115,8 +116,12 @@ struct Operand {
   std::uint16_t group = 0;            // values a group (affine: 32, 64, 128)
   std::uint8_t bits = 0;              // 4 or 8 bits a code (affine)
   std::uint8_t scale_type = 0;        // 1: F16, 2: BF16, 3: F32 (affine); | 0x80 if zero_point
+  // kAffinePermuted: the matrix's input order (K U32, format::Layout::kPermutedSplit's
+  // kInputOrder): stored column i multiplies input order[i]. Null for every other decoder.
+  const std::uint32_t* input_order = nullptr;
 };
-static_assert(sizeof(Operand) == 64, "Operand descriptor must be 64 bytes");
+// Descriptor tables (the grouped product's per-expert operands) size by sizeof(Operand).
+static_assert(sizeof(Operand) == 72, "Operand descriptor must be 72 bytes");
 
 }  // namespace llmp::kernels::decode
 

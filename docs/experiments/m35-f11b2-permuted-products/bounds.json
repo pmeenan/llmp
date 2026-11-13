@@ -1,0 +1,26 @@
+{
+ "format": "llmp-speed-bounds/1",
+ "registered": "2026-11-12 (F11b-2), before the first timing run",
+ "question": "Do act-order affine products (affine.permuted_split) run within D-085's coarse 10% of affine.split on the same weight bytes? Option A (the order read in the kernel) was counted in f11b2-g2 and failed; this bound now governs option A' (the input gathered by the order into the call's scratch, then affine.split's kernel), timed as one product: from the start of the gather to the end of the product",
+ "harness": "benchmarks/decode_templates.cc --case actorder (llmp_decode_templates): CUDA graphs of --reps launches, ABBA-alternated replays, median per launch; 4 rotating weight copies so launches do not find their weights in L2",
+ "weights": "affine 4-bit, group 128, F16 scales, zero points (GPTQ's), the same codes/scales/zeros bytes for both arms; the permuted arm adds a random permutation of K per rotating copy and per GLU weight",
+ "shapes": {
+  "q_proj": "K 8192 x N 8192",
+  "v_proj": "K 8192 x N 1024",
+  "down_proj": "K 28672 x N 8192",
+  "glu": "gate and up K 8192 x N 28672 each (vector_glu)",
+  "grouped": "64 act-order experts (each its own order) K 2048 x N 768, 8 a token, rows (tokens) 1, 4 and 512 (grouped template)"
+ },
+ "rows": {
+  "decode C1": 1,
+  "decode C4": 4,
+  "prefill chunk": 512
+ },
+ "arms": "baseline: llmp.decode.{vector,vector_glu,matrix,grouped}.affine.split on x gathered by the order on the host; candidate: llmp.decode.{...}.affine.permuted_split on x (its gather launch(es) and the split kernel in one captured graph)",
+ "correctness": "the two arms' outputs must agree for q_proj, v_proj, down_proj and the grouped shape (relative RMS <= 1e-6; the same products in the same order, so expected bit-equal); a mismatch stops the run. The GLU arms are timed only (split reads one x for both weights); DecodeGpuTest checks the mixed-order GLU against the CPU reference",
+ "pass": "for every shape and row count, candidate median <= 1.10 x baseline median",
+ "fail_fast": "probe step first: down_proj 512 rows, option A's worst cell in f11b2-g2; then the real-weight device test; then the whole sweep; --stop-on-fail; a failed bound is reported, not re-run with a different bound",
+ "host": "a GB10 Spark under an exclusive spark-job (--gpu), idle otherwise",
+ "amended": "2026-11-12, before the counted run: per-copy and per-GLU-weight orders (review nit), and the order bounds checks (review S1) added to the kernels; the first sweep (f11b2-g1) was stopped for them and is not counted. The pass bound is unchanged",
+ "amended_2": "2026-11-13, before the first A' run: the bound (permuted <= 1.10 x split on every shape and row count) is unchanged; the candidate is A', timed gather plus product; the probe is down_proj 512; the grouped shape is added"
+}

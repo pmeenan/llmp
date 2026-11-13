@@ -352,6 +352,8 @@ class BoundCall final : public BoundSelectedCall {
               .y = static_cast<float*>(y_data) + offset * g.outputs,
               .y_stride = g.outputs,
           };
+          p.scratch = reinterpret_cast<void*>(workspace_.base);  // act-order gathers (D-133)
+          p.scratch_bytes = workspace_.bytes;
           Status status;
           if (g.tmpl == Template::kVectorI16) {
             status = i16::Run(p, reinterpret_cast<void*>(workspace_.base), workspace_.bytes,
@@ -397,6 +399,8 @@ class BoundCall final : public BoundSelectedCall {
               .x_stride = g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
               .y = static_cast<float*>(y_data) + offset * g.outputs,
               .y_stride = g.outputs,
+              .scratch = reinterpret_cast<void*>(workspace_.base),
+              .scratch_bytes = workspace_.bytes,
           };
           auto status = RunVectorGlu(p, stream.handle);
           if (!status) {
@@ -424,14 +428,31 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return (g->k / 32) * g->rows * sizeof(i16::I16Block);
+    // Act-order weights (D-133): the input gathered by the order, reused by
+    // every batch in turn on the call's stream.
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && DecoderOf(g->weight.format) == DecoderId::kAffinePermuted)
+      return PermutedProductScratch(g->k, g->rows);
+    if (const auto* g = std::get_if<GluGeometry>(&geometry_);
+        g && DecoderOf(g->gate.format) == DecoderId::kAffinePermuted)
+      return PermutedGluScratch(g->k, g->rows);
     return 0;
+  }
+  bool permuted() const {
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
+      return DecoderOf(g->weight.format) == DecoderId::kAffinePermuted;
+    const auto& g = std::get<GluGeometry>(geometry_);
+    return DecoderOf(g.gate.format) == DecoderId::kAffinePermuted;
   }
   std::uint64_t host_bytes() const override { return sizeof(Call) + sizeof(BoundCall) + 128; }
   std::uint64_t launches() const override {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return 2;
-    return std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
+    // An act-order product gathers first (a GLU's gate and up each).
+    const std::uint64_t each =
+        !permuted() ? 1 : (std::holds_alternative<GluGeometry>(geometry_) ? 3 : 2);
+    return each * std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
       const execution::Implementation& implementation, SelectedLaunch& launch,
@@ -459,15 +480,19 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
-      if (g.tmpl == Template::kVectorI16) {
+      if (g.tmpl == Template::kVectorI16 || permuted()) {
         const auto bytes = scratch_bytes();
-        if (workspace.base == 0 || workspace.base % alignof(i16::I16Block) ||
+        if (workspace.base == 0 ||
+            workspace.base % std::max<std::uint64_t>(alignof(i16::I16Block), 16) ||
             workspace.bytes < bytes || bytes > UINT64_MAX - workspace.base)
-          return Reject("I16 product workspace is absent, misaligned, short or overflows");
+          return Reject(
+              permuted() ? "act-order product workspace is absent, misaligned, short or overflows"
+                         : "I16 product workspace is absent, misaligned, short or overflows");
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject("I16 product workspace overlaps operands");
+            return Reject(permuted() ? "act-order product workspace overlaps operands"
+                                     : "I16 product workspace overlaps operands");
         }
       }
     } else {
@@ -489,6 +514,17 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
+      if (permuted()) {
+        const auto bytes = scratch_bytes();
+        if (workspace.base == 0 || workspace.base % 16 || workspace.bytes < bytes ||
+            bytes > UINT64_MAX - workspace.base)
+          return Reject("act-order GLU workspace is absent, misaligned, short or overflows");
+        for (const auto tensor : std::span(all).first(all_count)) {
+          const auto f = tensor.facts();
+          if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
+            return Reject("act-order GLU workspace overlaps operands");
+        }
+      }
     }
     return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, workspace);
   }

@@ -1310,7 +1310,7 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
   ASSERT_TRUE(reg.has_value()) << reg.error().detail;
 
   const auto rows = llmp::execution::FormatCoverage(*reg, 121, llmp::execution::kBf16Mma);
-  EXPECT_EQ(rows.size(), 104U);
+  EXPECT_EQ(rows.size(), 105U);
 
   for (const auto& r : rows) {
     if (r.role == llmp::execution::CoverageRole::kWeight) {
@@ -1341,21 +1341,23 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
   std::cout << "\n" << text << "\n";
 }
 
-// Act-order affine weights (format::Layout::kPermutedSplit, D-133) have no device
-// product yet: no implementation of the full registry (products, expert products, the GLU
-// fusion, row gathers) takes one, so planning refuses them rather than read their codes
-// unpermuted; the same weight in kSplit has one.
-TEST_F(GgmlCublasTest, PermutedAffineWeightsHaveNoDeviceProductYet) {
+// Act-order affine weights (format::Layout::kPermutedSplit, D-133) are taken only by their
+// own decoder (affine.permuted_split, whose products gather the input by the order, then run
+// affine.split's kernel): no other
+// implementation of the full registry (products, expert products, the GLU fusions, row
+// gathers) admits one, so none reads its codes unpermuted; planning selects it for products.
+TEST_F(GgmlCublasTest, PermutedAffineWeightsSelectOnlyTheirOwnDecoder) {
   std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
   for (const auto& impl : llmp::kernels::decode::Implementations()) impls.push_back(impl);
   for (const auto& impl : llmp::kernels::exl3::Implementations()) impls.push_back(impl);
-  // No declared product, expert product, GLU fusion or row gather takes the
-  // layout as its weight. A weight rule names the formats an operand takes (an
-  // empty list takes any); where it is empty, the implementation's predicate
-  // decides (the mixed-format GLUs, kernels/decode/implementations.cc
-  // Declare and AcceptsMixed, which take exactly their two decoders' encoding
-  // and layout), so the predicate is asked with a permuted weight beside each
-  // format a GLU partner can have.
+  // No implementation of any operation, for any operand, names the layout
+  // except affine.permuted_split's. An operand rule names the formats it
+  // takes (an empty list takes any); an operand of a weight-reading
+  // operation whose rule takes any format must be decided by a predicate:
+  // only the decode module's mixed-format GLUs have such operands
+  // (kernels/decode/implementations.cc Declare and AcceptsMixed, which take
+  // exactly their two decoders' encoding and layout), so each is asked with a
+  // permuted weight beside each format a GLU partner can have.
   using llmp::format::Layout;
   using llmp::format::TensorFormat;
   const llmp::format::EncodingParams affine_params{
@@ -1378,32 +1380,51 @@ TEST_F(GgmlCublasTest, PermutedAffineWeightsHaveNoDeviceProductYet) {
                                           .params = f.params,
                                           .ne = {256, 256, 1, 1}};
   };
-  const std::array weight_ops = {llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-                                 llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
-                                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
-                                 llmp::ir::Primitive(llmp::ir::Op::kGetRows)};
+  using llmp::ir::FusedKind;
+  using llmp::ir::Op;
+  // The operations that read a weight: products, expert products, their
+  // fusions and prepared forms, and row gathers.
+  const std::array weight_ops = {llmp::ir::Primitive(Op::kMatMul),
+                                 llmp::ir::Primitive(Op::kMatMulId),
+                                 llmp::ir::Primitive(Op::kGetRows),
+                                 llmp::ir::Fused(FusedKind::kMatMulGlu),
+                                 llmp::ir::Fused(FusedKind::kMatMulAdd),
+                                 llmp::ir::Fused(FusedKind::kMatMulIdGlu),
+                                 llmp::ir::Fused(FusedKind::kMoeGlu),
+                                 llmp::ir::Fused(FusedKind::kMoeExperts),
+                                 llmp::ir::Fused(FusedKind::kMoeCombine),
+                                 llmp::ir::Fused(FusedKind::kMoeRouter),
+                                 llmp::ir::Fused(FusedKind::kGroupedMatMul),
+                                 llmp::ir::Fused(FusedKind::kInverseRopeGroupedMatMul),
+                                 llmp::ir::Fused(FusedKind::kGroupedStores),
+                                 llmp::ir::Fused(FusedKind::kPreparedProducts),
+                                 llmp::ir::Fused(FusedKind::kPreparedI16Product)};
   std::size_t scanned = 0, predicated = 0;
+  std::vector<std::string> open_elsewhere;  // open weight-op operands outside the mixed GLUs
   for (const auto& impl : impls) {
-    if (!impl.capability || !std::ranges::contains(weight_ops, impl.capability->op)) continue;
+    if (!impl.capability) continue;
     ++scanned;
-    const bool glu = impl.capability->op == llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
-    bool open = false;  // a weight rule that takes any format
+    const bool reads_weight = std::ranges::contains(weight_ops, impl.capability->op);
+    const bool glu = impl.capability->op == llmp::ir::Fused(FusedKind::kMatMulGlu);
+    bool open = false;  // a weight-op operand rule that takes any format
     for (const auto& rule : impl.capability->operands) {
-      if (rule.operand >= (glu ? 2 : 1)) continue;  // the weights: gate and up for the GLU
       const bool affine =
           rule.encodings.empty() || std::ranges::contains(rule.encodings, Encoding::kAffine);
       const bool permuted =
           rule.layouts.empty() || std::ranges::contains(rule.layouts, Layout::kPermutedSplit);
       if (rule.encodings.empty() && rule.layouts.empty()) {
-        open = true;
+        if (reads_weight && rule.operand < llmp::execution::kOutputOperand) open = true;
         continue;
       }
-      EXPECT_FALSE(affine && permuted) << impl.name;
+      EXPECT_TRUE(!(affine && permuted) || impl.name.contains("affine.permuted_split"))
+          << impl.name << " operand " << static_cast<int>(rule.operand);
     }
     if (!open) continue;
+    if (!glu || impl.capability->accepts == nullptr) {
+      open_elsewhere.push_back(impl.name);
+      continue;
+    }
     ++predicated;
-    ASSERT_NE(impl.capability->accepts, nullptr) << impl.name << " takes any weight format";
-    ASSERT_TRUE(glu) << impl.name;
     const auto query = [&](const TensorFormat& gate, const TensorFormat& up) {
       llmp::execution::CapabilityQuery q;
       q.op = impl.capability->op;
@@ -1446,6 +1467,7 @@ TEST_F(GgmlCublasTest, PermutedAffineWeightsHaveNoDeviceProductYet) {
   }
   EXPECT_GT(scanned, 0U);
   EXPECT_GT(predicated, 0U);  // the mixed-format GLUs
+  for (const auto& name : open_elsewhere) ADD_FAILURE() << name << " takes any format";
   auto reg = llmp::execution::Registry::Create(std::move(impls));
   ASSERT_TRUE(reg.has_value()) << reg.error().detail;
   for (const auto layout : {llmp::format::Layout::kSplit, llmp::format::Layout::kPermutedSplit}) {
@@ -1478,9 +1500,11 @@ TEST_F(GgmlCublasTest, PermutedAffineWeightsHaveNoDeviceProductYet) {
                                          .ne = {256, rows, 1, 1}},
       };
       q.operands = operands;
-      EXPECT_EQ(llmp::execution::BestCandidate(*reg, q).has_value(),
-                layout == llmp::format::Layout::kSplit)
-          << llmp::format::Info(layout).name << " rows " << rows;
+      const auto best = llmp::execution::BestCandidate(*reg, q);
+      ASSERT_TRUE(best.has_value()) << llmp::format::Info(layout).name << " rows " << rows;
+      EXPECT_EQ(reg->at(*best).name.contains("affine.permuted_split"),
+                layout == llmp::format::Layout::kPermutedSplit)
+          << reg->at(*best).name << " rows " << rows;
     }
   }
 }

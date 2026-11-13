@@ -63,13 +63,15 @@ constexpr std::array<Encoding, kDecoderCount> kEncodings = {
     Encoding::kBF16,  Encoding::kF16,    Encoding::kQ8_0,  Encoding::kNvfp4, Encoding::kNvfp4,
     Encoding::kNvfp4, Encoding::kNvfp4,  Encoding::kMxfp8, Encoding::kMxfp8, Encoding::kMxfp4,
     Encoding::kMxfp4, Encoding::kAffine, Encoding::kQ1_0,  Encoding::kIQ1_M, Encoding::kFp8Scaled,
-    Encoding::kTQ1_0, Encoding::kTQ2_0,  Encoding::kQ8_1,  Encoding::kQ8_K,  Encoding::kPq2_0};
+    Encoding::kTQ1_0, Encoding::kTQ2_0,  Encoding::kQ8_1,  Encoding::kQ8_K,  Encoding::kPq2_0,
+    Encoding::kAffine};
 constexpr std::array<Layout, kDecoderCount> kLayouts = {
-    Layout::kDense,      Layout::kDense,          Layout::kGgmlBlocks,      Layout::kSplit,
-    Layout::kScaleAtoms, Layout::kRowInterleaved, Layout::kGgmlNvfp4Blocks, Layout::kSplit,
-    Layout::kScaleAtoms, Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit,
-    Layout::kGgmlBlocks, Layout::kGgmlBlocks,     Layout::kSplit,           Layout::kGgmlBlocks,
-    Layout::kGgmlBlocks, Layout::kGgmlBlocks,     Layout::kGgmlBlocks,      Layout::kGgmlBlocks};
+    Layout::kDense,        Layout::kDense,          Layout::kGgmlBlocks,      Layout::kSplit,
+    Layout::kScaleAtoms,   Layout::kRowInterleaved, Layout::kGgmlNvfp4Blocks, Layout::kSplit,
+    Layout::kScaleAtoms,   Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit,
+    Layout::kGgmlBlocks,   Layout::kGgmlBlocks,     Layout::kSplit,           Layout::kGgmlBlocks,
+    Layout::kGgmlBlocks,   Layout::kGgmlBlocks,     Layout::kGgmlBlocks,      Layout::kGgmlBlocks,
+    Layout::kPermutedSplit};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
 constexpr std::array<Encoding, 1> kU8 = {Encoding::kU8};
 constexpr std::array<Encoding, 1> kI32 = {Encoding::kI32};
@@ -376,6 +378,11 @@ Declared Declare(const Bound& b) {
       "; segments of {} values, K a multiple of {}; accepts the build's SASS architectures, K "
       "below 2^30, N below 2^31",
       kSegment, k_multiple);
+  if (b.gate == DecoderId::kAffinePermuted && b.tmpl != Template::kRows) {
+    d.variant +=
+        "; act-order (D-133): the input gathered by each weight's input order into the call's "
+        "scratch (an entry past K reads 0), then affine.split's kernel over the same bytes";
+  }
   if (b.tmpl == Template::kVector && b.gate == DecoderId::kQ8_0Blocks) {
     d.variant +=
         "; priority 16 for sm_121 true 2D weight/input, otherwise 3; F32 activation "
