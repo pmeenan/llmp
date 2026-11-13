@@ -20,6 +20,7 @@ report, never between the runs of one comparison.
                           [--config-template TEMPLATE] [--runtime-env NAME=VALUE ...]
     speed_gate.py verdict DIR [--family F] [--json]
     speed_gate.py spread DIR [--family F] [--json]
+    speed_gate.py early-stop --prereg FILE --results DIR [--family F]
     speed_gate.py operating
 
 A *run* is one fresh runtime process with a fresh data directory. For an
@@ -73,6 +74,21 @@ width and per-request prompt_tokens equal in every run (a tokenizer difference
 between the arms' artifacts); otherwise its verdict is INVALID (rerun the block: its
 records are replaced). `verdict` exits 0 only when every family judged
 passes, 2 while one needs more blocks, 1 otherwise.
+
+*Early stop* (opt-in, fail only). A pre-registration file (JSON) that declares
+`"early_stop": "fail_only"` (and names its `"family"`) lets a job step run
+`early-stop --prereg FILE --results DIR` after each block: exit 3 when a FAIL is
+already certain, so the step chain stops; 0 otherwise (also when early stop is not
+declared); 1 on an unreadable input. It never stops on a pass. The tool's own
+statistics cannot bound what unseen blocks will measure, so it is conservative:
+a metric is a certain fail when, for every k up to the blocks still planned
+(max_blocks minus those run), judging the observed blocks plus k more blocks all
+at the best (least slow) value observed so far still does not PASS. That
+assumes no remaining block beats the best seen; a family with such a block
+could in principle still pass, which the rule accepts only when even that
+optimistic repeat fails. Any one speed metric certain to fail fails the family.
+A family whose runs are INVALID is never stopped. The verdict rules above,
+and the files `plan`/`run` write, are unchanged.
 
 A *session* is one supervised job's steps (one `plan` output, or with
 `--job-runs` one of its step files). It starts with a priming run of the
@@ -1460,6 +1476,79 @@ def verdicts(out: pathlib.Path, family_name: str | None) -> dict:
     return report
 
 
+EARLY_STOP_FAIL = 3  # `early-stop`: a FAIL is certain, stop the job's steps
+
+
+def certain_fail(values: list[float], margin: float, min_blocks: int,
+                 max_blocks: int) -> bool:
+    """True when no continuation of these block slowdowns reaches PASS, taking every remaining
+    block (up to max_blocks) at the best value observed so far. The conservative direction:
+    only an optimistic continuation that still fails counts."""
+    n = len(values)
+    if n < 2:
+        return False
+    best = min(values)
+    for extra in range(max(0, max_blocks - n) + 1):
+        if judge(values + [best] * extra, margin, min_blocks, max_blocks)["verdict"] == "PASS":
+            return False
+    return True
+
+
+def early_stop(out: pathlib.Path, family_name: str) -> dict:
+    """Per speed metric: whether its FAIL is certain. {"stop": bool, "metrics": {...}}."""
+    family = FAMILIES[family_name]
+    blocks = load_runs(out, family_name)
+    numbers = sorted(k[1] for k in blocks if k[0] == family_name)
+    mine = [blocks[(family_name, n)] for n in numbers[:family.max_blocks]]
+    metrics = sorted({m for b in mine for r in b.values() for m in (r.get("metrics") or {})})
+    margin = math.log1p(GATE)
+    result = {}
+    for metric in metrics:
+        if metric == "peak_gib":
+            continue
+        values = [v for v in (block_slowdowns(b, metric) for b in mine) if v is not None]
+        result[metric] = {"blocks": len(values),
+                          "certain_fail": certain_fail(values, margin, family.min_blocks,
+                                                       family.max_blocks)}
+    invalid = verdicts(out, family_name).get(family_name, {}).get("invalid") or []
+    stop = not invalid and any(m["certain_fail"] for m in result.values())
+    return {"stop": stop, "invalid": invalid, "metrics": result}
+
+
+def cmd_early_stop(args: argparse.Namespace) -> int:
+    try:
+        prereg = json.loads(pathlib.Path(args.prereg).read_text())
+    except (OSError, ValueError) as e:
+        print(f"early-stop: cannot read {args.prereg}: {e}", file=sys.stderr)
+        return 1
+    if not isinstance(prereg, dict):
+        print("early-stop: the pre-registration is not a JSON object", file=sys.stderr)
+        return 1
+    mode = prereg.get("early_stop")
+    if mode is None:
+        print("early-stop: not declared in the pre-registration; continue")
+        return 0
+    if mode != "fail_only":
+        print(f"early-stop: unknown mode {mode!r} (only \"fail_only\")", file=sys.stderr)
+        return 1
+    name = args.family or prereg.get("family")
+    if name not in FAMILIES:
+        print(f"early-stop: family {name!r} unknown; name it in the pre-registration or "
+              "with --family", file=sys.stderr)
+        return 1
+    report = early_stop(pathlib.Path(args.results), name)
+    for metric, row in report["metrics"].items():
+        print(f"  {metric:18} blocks {row['blocks']}: "
+              f"{'certain fail' if row['certain_fail'] else 'open'}")
+    for reason in report["invalid"]:
+        print(f"  invalid (no early stop): {reason}")
+    if report["stop"]:
+        print(f"{name}: FAIL is certain; stop")
+        return EARLY_STOP_FAIL
+    print(f"{name}: continue")
+    return 0
+
+
 def blocks_needed(sd: float, cap: int = 12) -> int | None:
     """The fewest blocks (at least 3) whose one-sided 95% bound half-width is expected within
     RESOLUTION: the basis of min_blocks (the look bound, at 97.5%, is wider)."""
@@ -1712,6 +1801,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--family", choices=sorted(FAMILIES))
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_verdict)
+    p = sub.add_parser("early-stop", help="exit 3 when a FAIL is already certain (opt-in)")
+    p.add_argument("--prereg", required=True, help="the pre-registration (JSON)")
+    p.add_argument("--results", required=True, help="the gate's --out directory")
+    p.add_argument("--family", choices=sorted(FAMILIES))
+    p.set_defaults(func=cmd_early_stop)
     p = sub.add_parser("spread", help="same-binary spread and the blocks it needs")
     p.add_argument("out")
     p.add_argument("--family", choices=sorted(FAMILIES))

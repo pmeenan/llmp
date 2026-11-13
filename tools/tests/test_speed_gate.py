@@ -1266,5 +1266,60 @@ class Service(unittest.TestCase):
             self.assertIn("ConnectionRefusedError", results[1]["error"])
 
 
+class EarlyStop(unittest.TestCase):
+    M = math.log1p(gate.GATE)
+    SAME = {"C1.prefill_s": 2.0, "C1.decode_tok_s": 40.0, "peak_gib": 30.0}
+
+    def run_stop(self, blocks, prereg, family="qwen38-gguf"):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp)
+            write_blocks(out, family, blocks)
+            path = out / "prereg.json"
+            path.write_text(json.dumps(prereg))
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                return gate.main(["early-stop", "--prereg", str(path), "--results", str(out)])
+
+    def slow(self, factor, n):
+        return [(self.SAME, dict(self.SAME, **{"C1.prefill_s": 2.0 * factor}))] * n
+
+    def test_a_clear_slowdown_is_a_certain_fail(self):
+        self.assertTrue(gate.certain_fail([0.10, 0.11, 0.10], self.M, 3, 6))
+        self.assertEqual(self.run_stop(self.slow(1.10, 3),
+                                       {"early_stop": "fail_only", "family": "qwen38-gguf"}),
+                         gate.EARLY_STOP_FAIL)
+
+    def test_never_stops_on_a_pass_or_while_a_pass_is_possible(self):
+        self.assertFalse(gate.certain_fail([0.0, 0.001, -0.001], self.M, 3, 6))
+        # mean near the margin with one fast block: a low enough remainder could still pass
+        self.assertFalse(gate.certain_fail([-0.05, 0.004, 0.003], self.M, 3, 6))
+        self.assertEqual(self.run_stop(self.slow(1.0, 3),
+                                       {"early_stop": "fail_only", "family": "qwen38-gguf"}), 0)
+
+    def test_too_few_blocks_never_stop(self):
+        self.assertFalse(gate.certain_fail([0.5], self.M, 3, 6))
+
+    def test_last_block_not_passing_is_certain(self):
+        self.assertTrue(gate.certain_fail([0.02, 0.0, 0.03, 0.01, 0.02, 0.02], self.M, 3, 6))
+
+    def test_opt_in_only(self):
+        self.assertEqual(self.run_stop(self.slow(1.10, 3), {"family": "qwen38-gguf"}), 0)
+
+    def test_bad_inputs_are_errors_not_stops(self):
+        self.assertEqual(self.run_stop(self.slow(1.10, 3), {"early_stop": "always",
+                                                            "family": "qwen38-gguf"}), 1)
+        self.assertEqual(self.run_stop(self.slow(1.10, 3), {"early_stop": "fail_only"}), 1)
+
+    def test_invalid_runs_do_not_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp)
+            write_blocks(out, "qwen38-gguf", self.slow(1.10, 3))
+            f = out / "runs" / "qwen38-gguf-b01-p1-new.json"
+            r = json.loads(f.read_text())
+            r["problems"] = ["capacity admission failed"]
+            f.write_text(json.dumps(r))
+            self.assertFalse(gate.early_stop(out, "qwen38-gguf")["stop"])
+
+
 if __name__ == "__main__":
     unittest.main()

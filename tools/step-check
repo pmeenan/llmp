@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Checks one measurement step's output; exits non-zero on a problem (docs/workflow.md).
+
+    step-check jsonl FILE [--min-lines N] [--finite FIELD ...] [--no-key error] [--no-problems]
+    step-check log FILE [--fail-pattern REGEX ...] [--no-default-patterns]
+    step-check last-failed OUT_DIR --record CASE ...
+    step-check last-failed OUT_DIR --order CASE ...
+
+`jsonl`: FILE (JSON Lines, or one pretty-printed object) exists and is non-empty, every line is a JSON object, there are at least
+N lines (default 1), each --finite FIELD is a finite number in every record (a dotted
+name reaches into nested objects: `metrics.decode_tok_s`; `metrics.*` checks every
+numeric value of `metrics`; a field a record lacks is a problem), --no-key KEY refuses a
+record whose KEY is present and not null (`--no-key error`), --no-problems one with a non-empty `problems` list.
+
+`log`: refuses a log in which any pattern matches a line. The defaults are FAILED,
+non-finite, Traceback and invalid_model_logits.
+
+`last-failed`: `--record` replaces OUT_DIR/last-failed with the cases (one per line;
+none empties it). `--order` prints the cases (one per line) with the recorded failures
+first and the rest in the given order; no case is dropped or repeated.
+
+Exit codes: 0 ok, 1 a problem was found, 2 a usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import re
+import sys
+
+DEFAULT_PATTERNS = ("FAILED", "non-finite", "Traceback", "invalid_model_logits")
+LAST_FAILED = "last-failed"
+
+
+def finite_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def lookup(record, dotted: str):
+    """(found, values): the value(s) a dotted field names; `*` takes every value of a dict."""
+    current = [record]
+    for part in dotted.split("."):
+        nxt = []
+        for item in current:
+            if not isinstance(item, dict):
+                return False, []
+            if part == "*":
+                nxt.extend(item.values())
+            elif part in item:
+                nxt.append(item[part])
+            else:
+                return False, []
+        current = nxt
+    return True, current
+
+
+def check_jsonl(path: pathlib.Path, min_lines: int, finite: list[str], no_keys: list[str],
+                no_problems: bool) -> list[str]:
+    try:
+        text = path.read_text()
+    except OSError as e:
+        return [f"{path}: {e.strerror or e}"]
+    problems = []
+    count = 0
+    lines = list(enumerate(text.splitlines(), start=1))
+    try:  # one pretty-printed JSON object (the gate's run records) counts as one record
+        whole = json.loads(text)
+        if isinstance(whole, dict) and len(lines) > 1:
+            lines = [(1, json.dumps(whole))]
+    except ValueError:
+        pass
+    for number, line in lines:
+        if not line.strip():
+            continue
+        count += 1
+        where = f"{path}:{number}"
+        try:
+            record = json.loads(line, parse_constant=lambda c: float(c))
+        except ValueError as e:
+            problems.append(f"{where}: not JSON ({e})")
+            continue
+        if not isinstance(record, dict):
+            problems.append(f"{where}: not a JSON object")
+            continue
+        for field in finite:
+            found, values = lookup(record, field)
+            if not found or (field.endswith("*") and not values):
+                problems.append(f"{where}: {field} is missing")
+            problems += [f"{where}: {field} is {v!r}, not a finite number"
+                         for v in values if not finite_number(v)]
+        for key in no_keys:
+            if record.get(key) is not None:
+                problems.append(f"{where}: {key}: {record[key]}")
+        if no_problems and record.get("problems"):
+            problems.append(f"{where}: problems: {record['problems']}")
+    if count < max(min_lines, 1):
+        problems.append(f"{path}: {count} record(s), need at least {max(min_lines, 1)}")
+    return problems
+
+
+def check_log(path: pathlib.Path, patterns: list[str]) -> list[str]:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError as e:
+        return [f"{path}: {e.strerror or e}"]
+    try:
+        compiled = [re.compile(p) for p in patterns]
+    except re.error as e:
+        raise SystemExit(f"step-check: bad pattern: {e}") from None
+    problems = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        for rx in compiled:
+            if rx.search(line):
+                problems.append(f"{path}:{number}: matches /{rx.pattern}/: {line.strip()[:160]}")
+                break
+    return problems
+
+
+def read_failed(out: pathlib.Path) -> list[str]:
+    try:
+        lines = (out / LAST_FAILED).read_text().splitlines()
+    except OSError:
+        return []
+    return [line for line in lines if line]
+
+
+def order_cases(cases: list[str], failed: list[str]) -> list[str]:
+    """The recorded failures first (in their recorded order), then the rest as given.
+    A case appears once per time it was given; none is dropped."""
+    remaining = list(cases)
+    first = []
+    for case in failed:
+        if case in remaining:
+            remaining.remove(case)
+            first.append(case)
+    return first + remaining
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("jsonl")
+    p.add_argument("file")
+    p.add_argument("--min-lines", type=int, default=1)
+    p.add_argument("--finite", action="append", default=[], metavar="FIELD")
+    p.add_argument("--no-key", action="append", default=[], metavar="KEY",
+                   help="refuse a record whose KEY is present and not null (e.g. error)")
+    p.add_argument("--no-problems", action="store_true",
+                   help="refuse a record with a non-empty `problems` list")
+    p = sub.add_parser("log")
+    p.add_argument("file")
+    p.add_argument("--fail-pattern", action="append", default=[], metavar="REGEX")
+    p.add_argument("--no-default-patterns", action="store_true")
+    p = sub.add_parser("last-failed")
+    p.add_argument("out_dir")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--record", nargs="*", metavar="CASE")
+    mode.add_argument("--order", nargs="*", metavar="CASE")
+    args = parser.parse_args(argv)
+
+    if args.command == "last-failed":
+        out = pathlib.Path(args.out_dir)
+        if args.record is not None:
+            out.mkdir(parents=True, exist_ok=True)
+            (out / LAST_FAILED).write_text("".join(f"{c}\n" for c in args.record))
+            return 0
+        for case in order_cases(args.order, read_failed(out)):
+            print(case)
+        return 0
+    if args.command == "jsonl":
+        problems = check_jsonl(pathlib.Path(args.file), args.min_lines, args.finite,
+                               args.no_key, args.no_problems)
+    else:
+        patterns = ([] if args.no_default_patterns else list(DEFAULT_PATTERNS))
+        problems = check_log(pathlib.Path(args.file), patterns + args.fail_pattern)
+    for problem in problems:
+        print(f"step-check: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

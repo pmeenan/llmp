@@ -649,6 +649,57 @@ not a second time from the internet.
 - **Harnesses that loop over cases** (context rungs, prompts, model pairs)
   catch each case's error, record it with the case, and continue, so one
   bad case (an HTTP 400, an out-of-memory) costs one row, not the run.
+  That is per case; a broken arm still stops the job (next bullet).
+- **Measurement jobs fail fast and order cases to fail early (owner,
+  2026-11-12).** A long measurement that is going to fail should say so in
+  minutes, and only a run that is going well should reach the full suite.
+  - *Fail loudly.* A step that errors, writes no data, or produces
+    non-finite or empty results exits non-zero, checked by
+    `tools/step-check` where the step does not check itself, and the job runs
+    with `--stop-on-fail`. `step-check jsonl FILE [--min-lines N] [--finite
+    FIELD ...] [--no-key error] [--no-problems]` (a dotted field reaches into
+    nested objects; `metrics.*` is every value of `metrics`) and `step-check
+    log FILE [--fail-pattern REGEX ...]` (defaults: `FAILED`, `non-finite`,
+    `Traceback`, `invalid_model_logits`) exit 1 on a problem. Never `|| echo FAILED` or `|| true` in a
+    measurement loop: G4's first job ran 50 minutes on an arm whose first
+    run returned non-finite logits.
+  - *Cheapest discriminating case first.* Step 1 is a probe that would
+    expose a broken arm: a smoke shape, one short-context run per arm, or
+    one gate block. Long sweeps run only after it passes. When every case of
+    an arm fails the same way, stop the arm.
+  - *Last failure first.* A measurement records the cases that failed in
+    `<out>/last-failed`; the next run of it puts those cases first, so a fix
+    is checked in minutes. Reordering never drops a case: a verdict still
+    needs every planned case. `step-check last-failed OUT --record CASE...`
+    writes the file (replacing it; no cases empties it) and `step-check
+    last-failed OUT --order CASE...` prints the cases, failures first, the
+    rest as given.
+  - *Stop early only on a failure.* A gate may stop once its pre-registered
+    rule has clearly failed (the remaining runs cannot bring it back under
+    the bound; `speed_gate.py` checks this after every block). It never
+    stops early on a pass. The early-stop condition is part of the
+    pre-registration (D-079, D-085): the pre-registration JSON declares
+    `"early_stop": "fail_only"` and its `"family"`, and
+    `speed_gate.py early-stop --prereg FILE --results DIR` exits 3 when a FAIL
+    is certain (0 otherwise, 1 on bad input). Certain is conservative: even
+    with every remaining block at the best value seen so far, no look up to
+    `max_blocks` reaches PASS; the gate's statistics cannot bound unseen
+    blocks, so this is not a proof (speed_gate.py's docstring). Invalid runs
+    never stop it.
+
+    A job's steps file, with the probe first, each check a step, and
+    `spark-job start ... --steps FILE --stop-on-fail`:
+
+    ```text
+    python3 -B tools/speed_gate.py run --family qwen38 ... --block 1 --position 0
+    tools/step-check jsonl out/runs/qwen38-b01-p0-old.json --finite metrics.* --no-key error --no-problems
+    tools/step-check log out/logs/b01-p0.log
+    python3 -B tools/speed_gate.py run --family qwen38 ... --block 1 --position 1
+    python3 -B tools/speed_gate.py early-stop --prereg out/prereg.json --results out
+    ```
+
+    `jsonl` takes JSON Lines or one pretty-printed object, as the gate's run
+    records are.
 - **Hand a Spark over by checking `~/.local/bin/spark-job busy`**, not by
   messages alone. It lists both classes' running, orphaned and waiting
   jobs and exits 1 while an exclusive job runs, waits or survives its
