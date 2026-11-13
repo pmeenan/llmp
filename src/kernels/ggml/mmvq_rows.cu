@@ -860,10 +860,9 @@ std::expected<void, KernelFailure> MulMatVecQRows(LaunchContext& launch, ggml_te
     ggml_cuda_pool_alloc<char> src1_q8_1(
         context.pool(),
         static_cast<std::size_t>(ne13 * ne12 * ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1);
-    quantize_row_q8_1_cuda(static_cast<const float*>(src1->data), nullptr, src1_q8_1.get(),
-                           src0->type, ne10, elements(src1->nb[1], src1),
-                           elements(src1->nb[2], src1), elements(src1->nb[3], src1), ne10_padded,
-                           ne11, ne12, ne13, stream);
+    quantize_row_q8_1_cuda(static_cast<const float*>(src1->data), src1_q8_1.get(), ne10,
+                           elements(src1->nb[1], src1), elements(src1->nb[2], src1),
+                           elements(src1->nb[3], src1), ne10_padded, ne11, ne12, ne13, stream);
     const std::int64_t s01 = elements(src0->nb[1], src0);
     const std::int64_t s11 = ne10_padded / QK8_1;
     const std::int64_t s1 = elements(dst->nb[1], dst);

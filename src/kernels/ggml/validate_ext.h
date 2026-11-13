@@ -107,8 +107,8 @@ std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
 inline constexpr std::int64_t kDsv4StageMinRows = 64;
 inline constexpr std::int64_t kDsv4StageMaxRows = 4096;
 
-// The compact expert products' floor (GGML mmq.cuh
-// mmq_compact_expert_capacity: 256 tokens), which the IQ2 pair needs.
+// The IQ2 pair's floor (256 tokens), the former compact expert products'
+// (GGML patch 0004 before upstream's tile list, 69ee2ecc0).
 inline constexpr std::int64_t kDsv4StagePairMinRows = 256;
 
 // The measured IQ2 compact-pair geometry (DeepSeek V4's IQ2_XXS gate and up

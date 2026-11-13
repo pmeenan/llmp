@@ -9,7 +9,8 @@
 // scratch plans are recorded copies of the host arithmetic by which
 // ggml_cuda_mul_mat_vec_q and ggml_cuda_mul_mat_q (mmq.cu: ggml_cuda_mmq_get_J_best
 // and the src1 padding from its tile), mul_mat_q_switch_J and launch_mul_mat_q
-// (mmq.cuh) size what they draw from the pool, at llama.cpp v0.9.0.
+// (mmq.cuh) size what they draw from the pool, at llama.cpp b12318
+// (7021f7e09; upstream's expert tile list, 69ee2ecc0).
 
 #include <algorithm>
 #include <array>
@@ -149,6 +150,20 @@ bool GluPair(const LaunchContext& launch, const ggml_tensor* first, const ggml_t
          IsMulMatIdQPairGluPair(first, second);
 }
 
+// The tile width a pair's tile list is built for and its products launch
+// at, with or without the activation write-back (one plan serves both): a
+// write-back pair's (mul_mat_q_glu.cu: IQ2_XXS 64, IQ2_XS 128), the
+// occupancy-two IQ2_XXS product's 64, else upstream's choice (0).
+int PairListJ(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second) {
+  if (second == nullptr) {
+    return 0;
+  }
+  if (GluPair(launch, first, second, true)) {
+    return first->src[0]->type == GGML_TYPE_IQ2_XXS ? 64 : 128;
+  }
+  return Iq2Occ2Pair(launch, first, second, true) ? 64 : 0;
+}
+
 constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)
 
 // The pool's high-water mark for draws in this order, none freed between.
@@ -230,42 +245,49 @@ std::uint64_t Src1Padding(const ggml_cuda_mmq_config& config) {
 }
 
 // mmq.cu's ncols_opt for an expert product, the columns its tile width is
-// chosen for: the tokens, or on RDNA3 and RDNA4 one expert's average share.
-std::int64_t ExpertColumnsOpt(int cc, std::int64_t tokens, std::int64_t rows,
-                              std::int64_t experts) {
-  return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc)
-             ? (rows + experts - 1) / experts
-             : tokens;
+// chosen for: one expert's average share of the routed rows (69ee2ecc0
+// applies this on every device).
+std::int64_t ExpertColumnsOpt(std::int64_t rows, std::int64_t experts) {
+  return (rows + experts - 1) / experts;
 }
-// What launch_mul_mat_q draws for the tile size mul_mat_q_switch_J picks,
-// and the grid limits of its non-stream-k launch.
-std::expected<std::uint64_t, KernelFailure> TileFixup(
-    const LaunchContext& launch, ggml_type type, ggml_prec precision, std::int64_t rows,
-    std::int64_t k, std::int64_t columns, std::int64_t planes, std::int64_t assignments = 0,
-    bool compact_experts = false, std::int64_t columns_opt = -1) {
+
+// The entries of upstream's expert tile list for `rows` routed rows in tiles
+// of `j` columns (mmq.cu: one per tile-width seam, plus one per expert).
+std::int64_t ExpertTileEntries(std::int64_t rows, std::int64_t experts, int j) {
+  return ((rows + j - 1) / j) + experts;
+}
+
+// The tile configuration of an explicit tile width (a pair's list width).
+std::expected<ggml_cuda_mmq_config, KernelFailure> FixedTile(const LaunchContext& launch,
+                                                             ggml_type type, ggml_prec precision,
+                                                             std::int64_t rows, int j) {
+  const auto& device = Device(launch);
+  const ggml_cuda_mmq_config config =
+      ggml_cuda_mmq_get_config(type, j, rows % 128 != 0, device.cc, precision);
+  if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, device.cc) > device.smpbo) {
+    return Rejected("the pair's MMQ tile does not fit the device's shared memory");
+  }
+  return config;
+}
+// What launch_mul_mat_q draws for the tile `config` over `ntj` column tiles
+// (dense: the columns' tiles; experts: upstream's tile list), and the grid
+// limits of its non-stream-k launch.
+std::expected<std::uint64_t, KernelFailure> TileFixup(const LaunchContext& launch,
+                                                      const ggml_cuda_mmq_config& config,
+                                                      ggml_type type, std::int64_t rows,
+                                                      std::int64_t k, std::int64_t ntj,
+                                                      std::int64_t planes) {
   const auto& device = Device(launch);
   const int cc = device.cc;
-  const auto chosen =
-      ChosenTile(launch, type, precision, rows, columns_opt >= 0 ? columns_opt : columns);
-  if (!chosen) return std::unexpected(chosen.error());
-  const auto& config = *chosen;
   const std::int64_t nty = (rows + config.I - 1) / config.I;
-  const std::int64_t ntx = (columns + config.J - 1) / config.J;
-  const std::int64_t ntiles = ntx * nty * planes;
+  const std::int64_t ntiles = ntj * nty * planes;
   const std::int64_t blocks_per_row = k / ggml_blck_size(type);
   if (config.nthreads % device.warp_size != 0 || ntiles * blocks_per_row >= (1LL << 30)) {
     return Rejected("an MMQ launch beyond its tile counters");
   }
-  const auto capacity =
-      compact_experts && GGML_CUDA_CC_IS_NVIDIA(cc)
-          ? mmq_compact_expert_capacity(type, rows, columns, assignments, planes, config.J)
-          : 0;
-  if (capacity != 0) {
-    return static_cast<std::uint64_t>(capacity) * sizeof(int2);
-  }
   if (!config.stream_k) {
     // The tiling grid: column tiles, then row tiles, then planes.
-    if (ntx > INT_MAX || nty > 65535 || planes > 65535) {
+    if (ntj > INT_MAX || nty > 65535 || planes > 65535) {
       return Rejected("an MMQ launch beyond its grid");
     }
     return 0;
@@ -358,9 +380,11 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatVecQ(const LaunchContext& 
 
 namespace {
 
-std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchContext& launch,
-                                                                const ggml_tensor* node,
-                                                                bool compact_experts) {
+// `list_j`, when not 0, is the tile width an expert product is launched at
+// (a pair's list width), in place of the width upstream would choose.
+std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(
+    const LaunchContext& launch, const ggml_tensor* node, int list_j = 0,
+    std::uint64_t* fixup_bytes = nullptr) {
   auto path = SelectMulMatQ(launch, node);
   if (!path) {
     return std::unexpected(path.error());
@@ -384,9 +408,12 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
   // for experts against the tokens (ncols_opt), not the slot axis.
   const std::int64_t columns_opt =
       node->op == GGML_OP_MUL_MAT_ID
-          ? ExpertColumnsOpt(cc, input->ne[2], input->ne[2] * node->src[2]->ne[0], weights->ne[2])
+          ? ExpertColumnsOpt(input->ne[2] * node->src[2]->ne[0], weights->ne[2])
           : node->ne[1];
-  const auto chosen = ChosenTile(launch, weights->type, precision, weights->ne[1], columns_opt);
+  const auto chosen =
+      list_j != 0 && node->op == GGML_OP_MUL_MAT_ID
+          ? FixedTile(launch, weights->type, precision, weights->ne[1], list_j)
+          : ChosenTile(launch, weights->type, precision, weights->ne[1], columns_opt);
   if (!chosen) return std::unexpected(chosen.error());
   const auto j_best = static_cast<std::uint64_t>(chosen->J);
   const std::uint64_t src1_padding = Src1Padding(*chosen);
@@ -400,14 +427,15 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
     }
     draws.Add((columns * padded * y_block / y_values) + src1_padding);
     if (row_scales) {
-      draws.Add((columns + j_best) * sizeof(float));  // patch 0004's J guard
+      draws.Add((columns + j_best) * sizeof(float));  // patch 0020's J guard
     }
-    auto fixup = TileFixup(launch, weights->type, precision, weights->ne[1], weights->ne[0],
-                           node->ne[1], input->ne[2] * input->ne[3]);
+    auto fixup = TileFixup(launch, *chosen, weights->type, weights->ne[1], weights->ne[0],
+                           (node->ne[1] + chosen->J - 1) / chosen->J, input->ne[2] * input->ne[3]);
     if (!fixup) {
       return std::unexpected(fixup.error());
     }
     draws.Add(*fixup);
+    if (fixup_bytes != nullptr) *fixup_bytes = *fixup;
     return draws.total();
   }
   // mul_mat_id: the expert maps, then the activations quantized per
@@ -422,19 +450,20 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
   const auto rows = static_cast<std::uint64_t>(input->ne[2] * ids->ne[0]);
   draws.Add(rows * sizeof(std::int32_t));
   draws.Add((rows + j_best - 1) * sizeof(std::int32_t));
-  draws.Add(static_cast<std::uint64_t>(weights->ne[2] + 1) * sizeof(std::int32_t));
+  const std::int64_t ntj =
+      ExpertTileEntries(static_cast<std::int64_t>(rows), weights->ne[2], chosen->J);
+  draws.Add(static_cast<std::uint64_t>(ntj) * sizeof(ggml_cuda_mm_id_tile_spec));
   draws.Add((rows * padded * y_block / y_values) + src1_padding);
   if (row_scales) {
-    draws.Add((rows + j_best) * sizeof(float));  // patch 0004's J guard
+    draws.Add((rows + j_best) * sizeof(float));  // patch 0020's J guard
   }
-  // The tile grid spans every token for each expert (ncols_max: tokens).
-  auto fixup =
-      TileFixup(launch, weights->type, precision, weights->ne[1], weights->ne[0], input->ne[2],
-                weights->ne[2], input->ne[2] * ids->ne[0], compact_experts, columns_opt);
+  // The tile grid spans upstream's tile list, one plane.
+  auto fixup = TileFixup(launch, *chosen, weights->type, weights->ne[1], weights->ne[0], ntj, 1);
   if (!fixup) {
     return std::unexpected(fixup.error());
   }
   draws.Add(*fixup);
+  if (fixup_bytes != nullptr) *fixup_bytes = *fixup;
   return draws.total();
 }
 
@@ -442,7 +471,16 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatQPrepared(const LaunchCont
 
 std::expected<std::uint64_t, KernelFailure> PlanMulMatQ(const LaunchContext& launch,
                                                         const ggml_tensor* node) {
-  return PlanMulMatQPrepared(launch, node, false);
+  return PlanMulMatQPrepared(launch, node);
+}
+
+std::expected<std::uint64_t, KernelFailure> MulMatQStreamKFixupBytes(const LaunchContext& launch,
+                                                                     const ggml_tensor* node) {
+  std::uint64_t fixup = 0;
+  if (auto plan = PlanMulMatQPrepared(launch, node, 0, &fixup); !plan) {
+    return std::unexpected(plan.error());
+  }
+  return fixup;
 }
 
 std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQCompact(const LaunchContext& launch,
@@ -450,7 +488,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQCompact(const LaunchCon
   if (auto checked = CheckMulMatIdQCompact(node); !checked) {
     return std::unexpected(checked.error());
   }
-  return PlanMulMatQPrepared(launch, node, true);
+  return PlanMulMatQPrepared(launch, node);
 }
 
 std::expected<void, KernelFailure> MulMatVecQ(LaunchContext& launch, ggml_tensor* node) {
@@ -529,6 +567,10 @@ int MmqColumnGroupRule(std::int64_t l2_bytes, int multiprocessors, int column_ti
 
 int MmqExpertColumnGroupRule(int expert_tiles, int column_tiles, int override_group) {
   return mmq_llmp_expert_column_group_rule(expert_tiles, column_tiles, override_group);
+}
+
+int MmqExpertTiles(std::int64_t ntj, std::int64_t experts) {
+  return mmq_llmp_expert_tiles(ntj, experts);
 }
 
 void ConfigureMmqDevice(int device) {
@@ -633,32 +675,19 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQPair(const LaunchContex
   if (auto checked = CheckMulMatIdQPair(first, second); !checked) {
     return std::unexpected(checked.error());
   }
-  auto a = PlanMulMatQPrepared(launch, first, compact_experts);
+  // Both products share the maps, the tile list and the quantized
+  // activations; each returns its fixup before the next draws it. Their
+  // high-water marks do not add.
+  const int list_j = compact_experts ? PairListJ(launch, first, second) : 0;
+  auto a = PlanMulMatQPrepared(launch, first, list_j);
   if (!a) {
     return std::unexpected(a.error());
   }
-  auto b = PlanMulMatQPrepared(launch, second, compact_experts);
+  auto b = PlanMulMatQPrepared(launch, second, list_j);
   if (!b) {
     return std::unexpected(b.error());
   }
-  // Maps and quantization match; each product returns its fixup or compact
-  // tile list before the next draws it. Their high-water marks do not add.
-  const std::uint64_t ordinary = std::max(*a, *b);
-  if (!Iq2Occ2Pair(launch, first, second, compact_experts)) {
-    return ordinary;
-  }
-  // The producer's original J128 Q8/ID guards stay intact. Only the
-  // sequential compact worklist grows (at 4,096 tokens from 448 to 640 int2
-  // entries), by what J64 tiles add over J128 for this chunk's tokens.
-  const auto tokens = first->src[1]->ne[2];
-  const auto rows = tokens * first->src[2]->ne[0];
-  const ggml_type type = first->src[0]->type;
-  const auto before = mmq_compact_expert_capacity(type, first->src[0]->ne[1], tokens, rows,
-                                                  first->src[0]->ne[2], 128);
-  const auto after = mmq_compact_expert_capacity(type, first->src[0]->ne[1], tokens, rows,
-                                                 first->src[0]->ne[2], 64);
-  return ordinary +
-         (static_cast<std::uint64_t>(std::max<std::int64_t>(after - before, 0)) * sizeof(int2));
+  return std::max(*a, *b);
 }
 
 namespace {
@@ -676,17 +705,20 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
   if (glu != nullptr && !GluPair(launch, first, second, compact_experts)) {
     return Rejected("the pair activation write-back takes the GB10 IQ2_XXS and IQ2_XS pairs only");
   }
-  // ggml_cuda_mul_mat_q's tile width for these products (J_best) and the
-  // padding it sizes; the activations are Q8_1.
-  const auto chosen = ChosenTile(
-      launch, first->src[0]->type, GGML_PREC_Q8, first->src[0]->ne[1],
-      ExpertColumnsOpt(Device(launch).cc, first->src[1]->ne[2],
-                       first->src[1]->ne[2] * first->src[2]->ne[0], first->src[0]->ne[2]));
+  // ggml_cuda_mul_mat_q's tile width for these products (J_best), or the
+  // pair's list width, and the padding it sizes; the activations are Q8_1.
+  const int list_j = compact_experts ? PairListJ(launch, first, second) : 0;
+  const auto chosen =
+      list_j != 0
+          ? FixedTile(launch, first->src[0]->type, GGML_PREC_Q8, first->src[0]->ne[1], list_j)
+          : ChosenTile(launch, first->src[0]->type, GGML_PREC_Q8, first->src[0]->ne[1],
+                       ExpertColumnsOpt(first->src[1]->ne[2] * first->src[2]->ne[0],
+                                        first->src[0]->ne[2]));
   if (!chosen) return std::unexpected(chosen.error());
   const int j_best = chosen->J;
   const auto src1_padding = static_cast<std::size_t>(Src1Padding(*chosen));
-  return launch.Run(base::Bytes(*scratch), [first, second, compact_experts, iq2_occ2, glu, glu_q8,
-                                            prequantized, j_best,
+  return launch.Run(base::Bytes(*scratch), [first, second, iq2_occ2, glu, glu_q8, prequantized,
+                                            j_best,
                                             src1_padding](ggml_backend_cuda_context& context) {
     // Host preparation from GGML mmq.cu: the same inverse broadcast map
     // and scatter quantization feed two ordinary MMQ launches. This is
@@ -704,13 +736,14 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
     ggml_cuda_pool_alloc<std::int32_t> ids_src(context.pool(), static_cast<std::size_t>(rows));
     ggml_cuda_pool_alloc<std::int32_t> ids_dst(context.pool(),
                                                static_cast<std::size_t>(rows + j_best - 1));
-    ggml_cuda_pool_alloc<std::int32_t> bounds(context.pool(),
-                                              static_cast<std::size_t>(weights->ne[2] + 1));
+    const std::int64_t ntj = ExpertTileEntries(rows, weights->ne[2], j_best);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(context.pool(),
+                                                              static_cast<std::size_t>(ntj));
     const bool broadcast = input->ne[1] == 1 && used > 1;
     ggml_cuda_launch_mm_ids_helper(
-        static_cast<const std::int32_t*>(ids->data), ids_src.get(), ids_dst.get(), bounds.get(),
+        static_cast<const std::int32_t*>(ids->data), ids_src.get(), ids_dst.get(), tile_spec.get(),
         static_cast<int>(weights->ne[2]), static_cast<int>(tokens), static_cast<int>(used),
-        static_cast<int>(input->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+        static_cast<int>(input->ne[1]), j_best, static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
         static_cast<int>(input->nb[2] / input->nb[1]), broadcast, stream);
     CUDA_CHECK(cudaGetLastError());
     const auto bytes =
@@ -753,7 +786,7 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              reinterpret_cast<const int*>(
                                  prequantized != nullptr ? prequantized->data : quantized.get()),
                              ids_dst.get(),
-                             bounds.get(),
+                             tile_spec.get(),
                              destination,
                              nullptr,
                              w->ne[0],
@@ -763,7 +796,7 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              rows,
                              static_cast<std::int64_t>(output->nb[1] / sizeof(float)),
                              w->ne[2],
-                             w->ne[2],
+                             1,
                              static_cast<std::int64_t>(w->nb[2]) / ts,
                              sy2,
                              static_cast<std::int64_t>(output->nb[2] / sizeof(float)),
@@ -772,10 +805,9 @@ std::expected<void, KernelFailure> RunExpertProducts(LaunchContext& launch, ggml
                              static_cast<std::int64_t>(w->nb[3]) / ts,
                              sy3,
                              static_cast<std::int64_t>(output->nb[3] / sizeof(float)),
-                             tokens,
+                             ntj,
                              j_best,
-                             {},
-                             compact_experts};
+                             {}};
       switch (type) {
         case GGML_TYPE_Q8_0:
           mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(context, args, stream);
@@ -960,7 +992,7 @@ std::expected<void, KernelFailure> MulMatQPairDense(LaunchContext& launch, ggml_
                              static_cast<std::int64_t>(src0->nb[3]) / ts0,
                              y12,
                              static_cast<std::int64_t>(node->nb[3] / sizeof(float)),
-                             node->ne[1],
+                             (node->ne[1] + j_best - 1) / j_best,
                              j_best};
       MmqCase(type, context, args, stream);
     }

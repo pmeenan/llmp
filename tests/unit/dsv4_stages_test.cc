@@ -49,6 +49,7 @@
 #include "base/bytes.h"
 #include "execution/registry.h"
 #include "families/dsv4.h"
+#include "ggml-impl.h"  // ggml_rope_yarn_corr_dims
 #include "ggml.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
@@ -816,7 +817,8 @@ TEST_F(Dsv4StagesTest, OutAGenericShapesAndEncodingsMatchOracle) {
         std::array<float, 2> corr{};
         if (params.extension != 0.0f) {
           ggml_rope_yarn_corr_dims(static_cast<int>(params.dims), params.original_context,
-                                   params.base, params.beta_fast, params.beta_slow, corr.data());
+                                   params.base, params.beta_fast, params.beta_slow,
+                                   /*truncate=*/true, corr.data());
         }
         const double corr0 = corr[0];
         const double corr1 = corr[1];

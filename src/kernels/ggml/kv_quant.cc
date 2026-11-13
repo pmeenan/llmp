@@ -15,6 +15,7 @@
 #include <string_view>
 #include <utility>
 
+#include "ggml-impl.h"  // ggml_rope_yarn_corr_dims
 #include "ggml.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_util.h"
@@ -385,7 +386,7 @@ std::expected<RopeQuantStoreLaunchRecipe, KernelFailure> DescribeRopeSetRowsQuan
   std::memcpy(&beta_slow, rope->op_params + 10, sizeof(float));
   if (recipe.ext_factor > 0.0F) {
     ggml_rope_yarn_corr_dims(recipe.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow,
-                             recipe.correction_dims);
+                             /*truncate=*/true, recipe.correction_dims);
   }
   recipe.theta_scale = std::pow(freq_base, -2.0F / static_cast<float>(recipe.n_dims));
   recipe.type = set_rows->type;

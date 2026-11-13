@@ -1291,7 +1291,7 @@ std::expected<void, KernelFailure> CheckLightningIndexer(const ggml_tensor* node
     return Rejected("lightning_indexer on an empty or unmeasurable tensor");
   }
   // ggml_lightning_indexer's shapes (ggml.c:6428-6460) and the kernels the
-  // launcher has (lightning-indexer.cu:447-540).
+  // launcher has (lightning-indexer.cu:504-666 at llama.cpp b12318).
   if (q->ne[0] != 128 || (q->ne[1] != 64 && q->ne[1] != 32) || k->ne[0] != 128 || k->ne[1] != 1 ||
       w->ne[0] != q->ne[1] || w->ne[1] != q->ne[2] || w->ne[2] != 1 || mask->ne[0] != k->ne[2] ||
       mask->ne[1] != q->ne[2] || mask->ne[2] != 1 || q->ne[3] != k->ne[3] || k->ne[3] != w->ne[3] ||
@@ -1301,7 +1301,7 @@ std::expected<void, KernelFailure> CheckLightningIndexer(const ggml_tensor* node
   }
   // Contiguous rows; the output neither transposed nor permuted; every
   // non-first stride of the queries and keys a multiple of 16 bytes
-  // (lightning-indexer.cu:422-432, 549-560).
+  // (lightning-indexer.cu:527-536, 696-705 at llama.cpp b12318).
   if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) || w->nb[0] != sizeof(float) ||
       mask->nb[0] != sizeof(ggml_fp16_t) || node->nb[0] != sizeof(float) ||
       node->nb[0] > node->nb[1] || node->nb[1] > node->nb[2] || node->nb[2] > node->nb[3] ||

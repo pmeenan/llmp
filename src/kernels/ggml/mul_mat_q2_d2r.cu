@@ -39,6 +39,21 @@ int TailGuardColumns(ggml_type type, bool fallback, int cc) {
   }
   return 0;
 }
+// The expert bounds the ds4 launcher takes (bounds[e]..bounds[e + 1], the
+// expert's sorted columns), read from upstream's expert tile list
+// (mmid.cu mm_ids_helper, llama.cpp 69ee2ecc0): its last `experts` entries
+// are each expert's tile between seams, whose col_high is the end of that
+// expert's columns (col_low == col_high == the start for an unused expert).
+__global__ void BoundsFromTileList(const ggml_cuda_mm_id_tile_spec* __restrict__ spec,
+                                   const int seams, const int experts,
+                                   std::int32_t* __restrict__ bounds) {
+  for (int e = static_cast<int>(threadIdx.x); e < experts; e += static_cast<int>(blockDim.x)) {
+    bounds[e + 1] = spec[seams + e].col_high;
+  }
+  if (threadIdx.x == 0) {
+    bounds[0] = 0;
+  }
+}
 }  // namespace
 
 std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContext& launch,
@@ -60,6 +75,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContex
   Draws draws;
   draws.Add(static_cast<std::uint64_t>(rows) * sizeof(std::int32_t));
   draws.Add(static_cast<std::uint64_t>(rows + j) * sizeof(std::int32_t));
+  draws.Add(static_cast<std::uint64_t>((rows + j - 1) / j + w->ne[2]) *
+            sizeof(ggml_cuda_mm_id_tile_spec));
   draws.Add(static_cast<std::uint64_t>(w->ne[2] + 1) * sizeof(std::int32_t));
   draws.Add(static_cast<std::uint64_t>(rows * padded) * sizeof(block_q8_1_mmq) / QK8_1_MMQ +
             static_cast<std::uint64_t>(j) * sizeof(block_q8_1_mmq));
@@ -90,12 +107,18 @@ std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_ten
     const auto stream = c.stream();
     ggml_cuda_pool_alloc<std::int32_t> src(c.pool(), static_cast<std::size_t>(rows));
     ggml_cuda_pool_alloc<std::int32_t> dst(c.pool(), static_cast<std::size_t>(rows + j));
+    const auto seams = static_cast<int>((rows + j - 1) / j);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> spec(
+        c.pool(), static_cast<std::size_t>(seams + w->ne[2]));
     ggml_cuda_pool_alloc<std::int32_t> bounds(c.pool(), static_cast<std::size_t>(w->ne[2] + 1));
     ggml_cuda_launch_mm_ids_helper(
-        static_cast<const std::int32_t*>(ids->data), src.get(), dst.get(), bounds.get(),
+        static_cast<const std::int32_t*>(ids->data), src.get(), dst.get(), spec.get(),
         static_cast<int>(w->ne[2]), static_cast<int>(tokens), static_cast<int>(used),
-        static_cast<int>(x->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+        static_cast<int>(x->ne[1]), j, static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
         static_cast<int>(x->nb[2] / x->nb[1]), false, stream);
+    CUDA_CHECK(cudaGetLastError());
+    BoundsFromTileList<<<1, 256, 0, stream>>>(spec.get(), seams, static_cast<int>(w->ne[2]),
+                                              bounds.get());
     CUDA_CHECK(cudaGetLastError());
     if (internal::CudaErrorPending()) return;
     const auto quant_bytes =

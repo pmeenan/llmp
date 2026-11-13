@@ -1104,9 +1104,9 @@ std::expected<void, KernelFailure> RunQuantizeQ8(LaunchContext& launch, ggml_ten
     const auto f = [](std::size_t bytes) {
       return static_cast<std::int64_t>(bytes / sizeof(float));
     };
-    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), nullptr, node->data, GGML_TYPE_Q8_0,
-                           k, f(x->nb[1]), f(x->nb[2]), f(x->nb[2]) * x->ne[2], padded, x->ne[1],
-                           x->ne[2], 1, context.stream());
+    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), node->data, k, f(x->nb[1]),
+                           f(x->nb[2]), f(x->nb[2]) * x->ne[2], padded, x->ne[1], x->ne[2], 1,
+                           context.stream());
   });
 }
 

@@ -308,14 +308,31 @@ D1, D2 and T9 landed; details in the audit above):
       was not timed. [Earlier gates](experiments/m35-d3a-ggml-v090/gemma31-final-production-speed.json)
       remain historical evidence. Gemma26's final gate also passes. Local implementation and validation are complete;
       manual upstream submission remains open (upstream policy requires human-authored PR text).
-- [ ] **D3b** GGML MMQ re-derivation onto the first release containing
-      69ee2ecc0 (likely v0.10.0): patches 0004, 0005, 0014, 0015, 0016 and the
-      parked G6c MMQ loop-pipeline patch (`llmp-wt/g6c`, `HANDBACK.md`; renumbered
-      past D3a's 0018 when it lands), compared with upstream's
-      tile layout and fused gate/up. Done when DeepSeek V4 Flash 2K/8K prefill,
-      Qwen3.8, gpt-oss MXFP4 and the dense/Gemma26 rows pass quality and the 10%
-      speed check, and G6 is re-measured on it.
-- [ ] **D3c** the master-only items with that release: YaRN `truncate` moved to
+- [x] **D3b** GGML MMQ re-derivation onto a base holding 69ee2ecc0 (upstream's
+      expert tile list): patches 0004, 0005, 0014, 0015, 0016 and the parked G6c
+      loop-pipeline patch, compared with upstream's tile layout (the fused gate/up
+      comparison moved to D3c).
+      Done when DeepSeek V4 Flash 2K/8K prefill, Qwen3.8, gpt-oss MXFP4 and the
+      dense/Gemma26 rows pass quality and the 10% speed check, and G6 is
+      re-measured on it. *Status (2026-11-12):* pinned at build **b12318**
+      (`7021f7e09`; a build tag GitHub marks prerelease, owner-approved since no
+      v0.x release holds 69ee2ecc0; a later v0.x release is an ordinary refresh)
+      ([report](experiments/m35-d3b-ggml-mmq/README.md)): 0004 dropped (upstream's
+      tile list), 0005 → 0021, 0016 re-derived on the list (gpt-oss prefill 26%,
+      DeepSeek 9% faster than upstream's order), 0020 the NVFP4 scale tail, G6c not
+      carried (does not apply; a rewrite). Quality passes against independent
+      truths at 2K/8K with 2,048- and 4,096-row chunks (DeepSeek and the Qwen3.8 GGUF
+      against llama.cpp, gpt-oss against the FP32 forward, dense Muse against
+      llama.cpp). The coarse speed check against main passes
+      (largest cost: Gemma26 C1 prefill +3.7%; DeepSeek prefill +1.4-1.8%, recorded,
+      not localized; gpt-oss prefill −6%). G6 re-measured: gpt-oss prefill with
+      FP4 activations is 8.8% faster than the Q8_1 default.
+- [ ] **D3c** the master-only items with that release (b12318, D3b's pin, already
+      contains 1fa7f1c48, 10d4846a5, 5d7d4aec1 and 5ce06fc71; bbb02c93e was in
+      v0.9.0; D3b only passes `truncate = true` to the moved helper), plus upstream's
+      fused NVFP4 gate/up and GLU in MMQ (5ce06fc71, in the D3b pin but not used by
+      llmpalooza's lowering) measured against separate products for Qwen3.8 NVFP4
+      (moved here from D3b, 2026-11-12): YaRN `truncate` moved to
       `op_params[3]` (drop `yarn_unrounded`, re-gate gpt-oss), topk-moe NaN
       guard, lightning-indexer bank fix, view-bounds audit (bbb02c93e),
       `GGML_OP` renumbering and re-frozen records.
@@ -434,7 +451,14 @@ D1, D2 and T9 landed; details in the audit above):
       profile the PREC_F32 roles, test each (except routers and gates) under
       TF32 against truth on DSv4 and Qwen3.8, and where neutral add a declared
       TF32-allowed precision kind. Never a silent downgrade.
-- [ ] **G6** (above) stays open for the Q8_1-activation gap, re-measured on D3b.
+- [ ] **G6** (above) stays open for the Q8_1-activation gap, re-measured on D3b. On b12318, gpt-oss
+      prefill with FP4 activations is 8.8% faster than the Q8_1 default.
+- [ ] **G6c** (reopened by D3b, 2026-11-12): the MMQ loop pipeline (parked
+      `llmp-wt/g6c`, its 0018 v6, never built or timed) is not carried by D3b. It
+      does not apply to the b12318 series (v0.6.0's `process_tile`, 0004's compact
+      launch, the old shared-memory callers), so it needs a rewrite onto upstream's
+      current process-tile loop and tile list, then G6c's own product A/B, model
+      runs and identity dumps, with a new patch number past 0021.
 - [ ] **G7/G8** G7 landed (refill slack); the remaining decode cost of per-step
       pool churn is unproven. G8: about 24,000 once-per-run pool regrowth
       creates after a load (1.6-1.8 s of lane time; 95 s unexplained on the
@@ -4700,6 +4724,10 @@ partial-retention benefit workload are pinned before acceptance runs
       contract so boundary snapshots export mid-chunk without splitting
       waves
       ([assessment](flashstates-assessment.md#5-in-chunk-recurrent-state-export-prefillexport)).
+      *D3b, 2026-11-12:* two unexplained prefill costs of GGML b12318 against
+      v0.9.0, inside the coarse bound and not localized: DeepSeek V4 Flash
+      +1.4-1.8% (C1/C2/C4) and Gemma 4 26B-A4B C1 +3.7%
+      ([D3b report](experiments/m35-d3b-ggml-mmq/README.md), "Final gates").
 - [ ] **Evaluate lossless weight compression with fused on-chip decode**
       (owner, 2026-10-17): M9 candidate, with a bounded experiment eligible
       earlier after M3.6 if measured weight-bandwidth pressure justifies it.

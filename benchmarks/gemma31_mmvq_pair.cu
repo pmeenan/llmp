@@ -89,8 +89,8 @@ std::expected<void, kg::KernelFailure> OrdinaryC2Pair(kg::LaunchContext& launch,
     const auto* x = gate->src[1];
     ggml_cuda_pool_alloc<char> q8(context.pool(), kScratch);
     const auto stream = context.stream();
-    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), nullptr, q8.get(), GGML_TYPE_Q4_K,
-                           kWidth, static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
+    quantize_row_q8_1_cuda(static_cast<const float*>(x->data), q8.get(), kWidth,
+                           static_cast<std::int64_t>(x->nb[1] / sizeof(float)),
                            static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
                            static_cast<std::int64_t>(x->nb[3] / sizeof(float)), kPadded, kColumns,
                            1, 1, stream);

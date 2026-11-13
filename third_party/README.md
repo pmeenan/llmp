@@ -45,8 +45,9 @@ defaults to FP4 on Blackwell. Llmpalooza's lowering makes that request only
 where D-130 says: the per-alias `fp4_activation_encoding = "fp4"`, and
 drafter stages while the alias leaves it unset
 (docs/experiments/m35-g2-activation-precision/).
-Patch 0005 adds an IQ2 compact-pair kernel specialization for the measured
-GB10 shape; ordinary MMQ configurations remain unchanged.
+Patch 0021 (formerly 0005) adds an IQ2 expert-pair kernel specialization for
+the measured GB10 shape over upstream's expert tile list; ordinary MMQ
+configurations remain unchanged.
 Patch 0009 extends the prepared ordinary MMVQ entry point with explicit
 immutable-weight metadata: PDL-capable kernels may prefetch only those weights
 before waiting, then signal after the unchanged dot loop. Other callers and

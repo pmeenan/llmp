@@ -1,6 +1,8 @@
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index f6026b1..d263dd5 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -129,6 +129,14 @@
+@@ -128,6 +128,14 @@
  #    define GGML_CUDA_USE_PDL
  #endif  // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUDART_VERSION >= 12030 || (!(defined(_MSC_VER) && !defined(__clang__)) && CUDART_VERSION >= 11080))
  
@@ -15,7 +17,7 @@
  static __device__ __forceinline__ void ggml_cuda_syncwarp() {
  #ifndef GGML_USE_HIP
      __syncwarp();
-@@ -843,6 +851,44 @@
+@@ -846,6 +854,44 @@
      }
  }
  
@@ -60,7 +62,7 @@
  static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
  #if CUDART_VERSION >= 12080
      const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);
-@@ -1713,12 +1759,6 @@
+@@ -1526,12 +1572,6 @@
  
  #endif //defined(GGML_CUDA_USE_PDL)
  
@@ -73,9 +75,11 @@
  
  template<typename Kernel, typename... Args>
  static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 3b0f46f..aedaa5e 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -215,8 +215,8 @@
+@@ -236,8 +236,8 @@
  
                  __align__(16) float2 tmp[cpy_ne] = {{0.0f, 0.0f}};
                  if (ncols == 1 || ic0 + j < int(ne01.z)) {
@@ -86,7 +90,7 @@
                  }
  #pragma unroll
                  for (int i1 = 0; i1 < cpy_ne; ++i1) {
-@@ -236,8 +236,8 @@
+@@ -257,8 +257,8 @@
              for (int i0 = 0; i0 < D/2; i0 += nthreads_KQ*cpy_ne) {
                  const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ)*cpy_ne;
                  if (ncols == 1 || ic0 + j < int(ne01.z)) {

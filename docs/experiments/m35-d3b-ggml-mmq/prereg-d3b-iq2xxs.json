@@ -1,0 +1,7 @@
+{
+ "slice": "D3b review S1: the DeepSeek V4 community IQ2_XXS artifact (v1 a4fb10cc...), the one served artifact on patch 0021's occupancy-two IQ2_XXS pair and the J = 64 GLU write-back, now launched over upstream's tile list",
+ "written": "2026-11-12, before any run it governs",
+ "host": "spark-b, spark-job --gpu; old arm = main f2ed4263 (tools/refbuild 205a9253bae16f88, llmp-runtime), new arm = the D3b tree rebased onto f2ed4263; both on SDK deb566c1b3e8c436",
+ "speed": {"tool": "tools/speed_gate.py, deepseek family's prompts and protocol constants, both arms with one node configuration template naming artifact a4fb10cc (no drafter, prefill_chunk 4096, max_slots 4, context 32768)", "cells": "C1, C2, C4 as the family defines", "blocks": 2, "probe": "block 1 runs first; the job stops on a failed run (--stop-on-fail)", "rule": "D-085 coarse check: FAIL if any cell's two-block mean slowdown exceeds 10%; no early stop on a pass"},
+ "quality": "its models tests: Dsv4EngineTargetGpu.PublishedIq2xxsMatchesFrozenHeadsStateAndSpill (frozen heads qualified earlier against the references) and the Dsv4 stage tests of the IQ2 pair (TheIq2PairWritesItsActivationAndTheDownProductsInputExactly), in the models job on spark"
+}

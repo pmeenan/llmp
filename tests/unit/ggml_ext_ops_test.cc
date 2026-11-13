@@ -56,6 +56,7 @@
 #include "components/graph_io.h"
 #include "execution/registry.h"
 #include "expected_error.h"
+#include "ggml-impl.h"  // ggml_rope_yarn_corr_dims
 #include "ggml.h"
 #include "ir/builder.h"
 #include "kernels/ggml/executor.h"
@@ -1875,13 +1876,13 @@ TEST_F(GgmlExtOpsTest, ExpertProductsCoverSkewedRoutingAndEmptyExperts) {
   }
 }
 
-// Expert (ids) tile products take their tiles one expert per column group
-// (third_party/patches/ggml/0016): the launcher's choice is the group of
-// that expert's column tiles, every output tile is still written once (the
-// output starts as NaN) and each tile's arithmetic is unchanged, so with
-// whole-tile launches (no stream-k split: 5 x 2 x 64 = 640 tiles, 95% of 14
-// 48-SM waves) the bits are upstream's order's. One expert holds 600
-// tokens (five column tiles, the last partial), the others about 19 each.
+// Expert (ids) tile products take upstream's expert tile list in column
+// groups of about one expert's entries (third_party/patches/ggml/0016): every
+// output tile is still written once (the output starts as NaN) and each
+// tile's arithmetic is unchanged, so with whole-tile launches (asserted: no
+// stream-k fixup on this device) the bits are upstream's order's. One expert
+// holds 600 of the 1,200 routed rows, the others about 19 each; an expert's
+// mean share (19 columns) picks J = 24.
 // Against the FP64 product of GGML's own dequantized weights, for Q4_K, Q8_0
 // and MXFP4 under each activation packing it takes.
 TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
@@ -1891,9 +1892,9 @@ TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
   constexpr std::int64_t kOut = 256;
   constexpr std::int64_t kInner = 512;
   constexpr std::int64_t kTokens = 600;
-  // The launch's ntx at J = 128: ceil(600 / 128), its per-expert column
-  // tiles padded to every token (ncols_max).
-  constexpr int kExpertTiles = 5;
+  // The launcher's group: tiles of J = 24 (an expert's mean share, 19
+  // columns), so 50 seam entries of upstream's list over 64 experts give 1.
+  constexpr int kExpertTiles = 1;
   struct Restore {
     ~Restore() { kg::SetMmqColumnGroupOverride(0); }
   } restore;
@@ -1933,6 +1934,8 @@ TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
         EXPECT_TRUE(ggml_prec_set_src(product, precision, 1)) << what;
         auto path = kg::SelectMulMatQ(launch(), product);
         EXPECT_TRUE(path.has_value() && *path == QuantMulMatPath::kTile) << what << " " << arm;
+        const auto fixup = kg::MulMatQStreamKFixupBytes(launch(), product);
+        EXPECT_TRUE(fixup.has_value() && *fixup == 0) << what << " " << arm << ": a split launch";
         Launched(kg::MulMatQ(launch(), product), what + " " + arm);
         std::vector<float> got = Download(product);
         ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, precision),
@@ -1956,29 +1959,29 @@ TEST_F(GgmlExtOpsTest, ExpertTileProductsInOneExpertGroupsKeepUpstreamsBits) {
   EXPECT_FALSE(launch().faulted());
 }
 
-// The same order on a split launch: 8 experts, N 512, 200 tokens with expert
-// 0 on every token, so nty = 4 and ntx = 2 (the tile width J is 104-128 in
-// every arm, ceil(200 / J) = 2) give 4 x 2 x 8 = 64 tiles, 67% of two 48-SM
-// waves, and stream-k splits tiles across blocks and runs the fixup. K is
-// 2,048 so that every packing has four or more K iterations per tile:
-// stream-k splits only between iterations (FP4 activations take 512 values
-// an iteration), and a tile of two iterations sums to the same bits whole
-// or split. Split
-// points move with the order, so each order is checked only against the
-// FP64 product (NaN-initialized output: every tile written). The
-// launcher's choice must equal the forced group of ntx = 2 bit for bit
-// (the same group gives the same blocks, splits and fixup), and, under the
-// Q8_1 and MXFP8 packings, differ from upstream's order and from groups of
-// one, which split other tiles in this shape (host simulation of the
-// stream-k partition): that pins the launcher's argument to ntx.
+// The same order on a split launch over upstream's tile list: 8 experts,
+// N 640, 1,024 tokens with expert 0 on every token (2,048 routed rows, an
+// expert's mean share 256, so J = 128): 16 seam entries plus 8, and five row
+// tiles give 5 x 24 = 120 tiles, 83% of three 48-SM waves on a GB10 and 75%
+// of two 80-SM waves on an RTX 3080 Ti, so stream-k splits tiles across
+// blocks and runs the fixup on both (asserted for every arm). Split points
+// move with the order, so each order is checked against the FP64 product
+// (NaN-initialized output: every tile written). The launcher's choice must
+// equal the forced group of MmqExpertTiles(24, 8) = 2 bit for bit (the same
+// group gives the same blocks, splits and fixup) and, under the Q8_1 and
+// MXFP8 packings, differ from upstream's order and from groups of one, which
+// split other tiles: that pins the launcher's argument. (The FP4-activation
+// packing's K iterations are 512 values, two a tile here, and its split
+// sums were measured equal in every order, so it does not discriminate.)
 TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference) {
   const int cc = ComputeCapability();
   constexpr std::int64_t kExperts = 8;
   constexpr std::int64_t kUsed = 2;
-  constexpr std::int64_t kOut = 512;
-  constexpr std::int64_t kInner = 2048;
-  constexpr std::int64_t kTokens = 200;
-  constexpr int kExpertTiles = 2;  // the launch's ntx
+  constexpr std::int64_t kOut = 640;
+  constexpr std::int64_t kInner = 1024;
+  constexpr std::int64_t kTokens = 1024;
+  constexpr int kExpertTiles = 2;  // MmqExpertTiles(24, 8)
+  ASSERT_EQ(kg::MmqExpertTiles(24, kExperts), kExpertTiles);
   struct Restore {
     ~Restore() { kg::SetMmqColumnGroupOverride(0); }
   } restore;
@@ -2018,6 +2021,8 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
         EXPECT_TRUE(ggml_prec_set_src(product, precision, 1)) << what;
         auto path = kg::SelectMulMatQ(launch(), product);
         EXPECT_TRUE(path.has_value() && *path == QuantMulMatPath::kTile) << what << " " << arm;
+        const auto fixup = kg::MulMatQStreamKFixupBytes(launch(), product);
+        EXPECT_TRUE(fixup.has_value() && *fixup > 0) << what << " " << arm << ": no stream-k split";
         Launched(kg::MulMatQ(launch(), product), what + " " + arm);
         std::vector<float> got = Download(product);
         ExpectNmse(got, want, QuantizedBound(type, QuantMulMatPath::kTile, cc, precision),
@@ -2033,10 +2038,7 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
       const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
       };
-      EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take ntx";
-      // The FP4-activation packing gives the same bits in every order here
-      // (measured on a GB10, jobs g6b2-gpu1 to gpu3 at K 512 to 2,048), so
-      // only the Q8_1 and MXFP8 packings discriminate the launcher's group.
+      EXPECT_TRUE(same(chosen, forced)) << what << ": the launcher did not take its expert group";
       if (precision != GGML_PREC_Q4) {
         EXPECT_FALSE(same(chosen, upstream)) << what << ": the launch did not split differently";
         EXPECT_FALSE(same(chosen, one)) << what << ": the launch did not split differently";
@@ -2046,9 +2048,15 @@ TEST_F(GgmlExtOpsTest, SplitExpertTileProductsInOneExpertGroupsMatchTheReference
   EXPECT_FALSE(launch().faulted());
 }
 
-// Patch 0016's expert rule: one expert's column tiles per group, upstream's
-// order when that is every tile or unknown, and the override replaces it.
+// Patch 0016's expert rule: about one expert's list entries per group,
+// upstream's order when that is every tile or unknown, and the override
+// replaces it. The group is the seam entries' mean per expert, rounded up.
 TEST(GgmlMmqColumnGroup, TheExpertRuleTakesOneExpertsTilesPerGroup) {
+  EXPECT_EQ(kg::MmqExpertTiles(24, 8), 2);     // 16 seams over 8 experts
+  EXPECT_EQ(kg::MmqExpertTiles(25, 8), 3);     // 17 seams: rounded up
+  EXPECT_EQ(kg::MmqExpertTiles(114, 64), 1);   // fewer seams than experts
+  EXPECT_EQ(kg::MmqExpertTiles(8, 8), 1);      // no seams
+  EXPECT_EQ(kg::MmqExpertTiles(256, 128), 1);  // gpt-oss-120b at 4,096 tokens, J 128
   EXPECT_EQ(kg::MmqExpertColumnGroupRule(32, 32 * 128, 0), 32);
   EXPECT_EQ(kg::MmqExpertColumnGroupRule(1, 128, 0), 1);
   EXPECT_EQ(kg::MmqExpertColumnGroupRule(4, 4, 0), 4);    // one expert: upstream's order
@@ -3097,7 +3105,7 @@ TEST_F(GgmlExtOpsTest, RopeWithOffsetsYarnAndSectionsMatchesTheReference) {
 
     std::array<float, 2> corr{};
     ggml_rope_yarn_corr_dims(test.n_dims, kContext, test.freq_base, kBetaFast, kBetaSlow,
-                             corr.data());
+                             /*truncate=*/true, corr.data());
     const double theta_scale = std::pow(static_cast<double>(test.freq_base), -2.0 / test.n_dims);
     std::vector<double> want(x.begin(), x.end());
     const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];

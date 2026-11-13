@@ -1,6 +1,8 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 81f6971..9da0978 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-@@ -582,9 +582,37 @@
+@@ -615,9 +615,37 @@
      }
  }
  
@@ -39,7 +41,7 @@
  static __device__ __forceinline__ void flash_attn_ext_f16_iter(
          const float2 * const __restrict__ Q_f2,
          const half2  * const __restrict__ K_h2,
-@@ -736,7 +764,11 @@
+@@ -772,7 +800,11 @@
          for (int i = 0; i < nbatch_fa/stride; ++i) {
  #pragma unroll
              for (int l = 0; l < T_C_KQ::ne; ++l) {
@@ -52,7 +54,7 @@
              }
          }
      }
-@@ -1197,7 +1229,7 @@
+@@ -1265,7 +1297,7 @@
  };
  #endif // defined(TURING_MMA_AVAILABLE)
  
@@ -61,7 +63,7 @@
  static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
          const float2 * const __restrict__ Q_f2,
          const half2  * const __restrict__ K_h2,
-@@ -1286,7 +1318,7 @@
+@@ -1357,7 +1389,7 @@
      // Load Q data into tile_Q, either temporarily or permanently.
      // Q in registers is faster, but register pressure is the biggest bottleneck.
      // The loading is done with decreasing granularity for D for better memory bandwidth.
@@ -69,8 +71,8 @@
 +    const half2 scale_h2 = post_mma_softcap ? make_half2(1.0f, 1.0f) : make_half2(scale, scale);
  #pragma unroll
      for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
-         const int k0_start  = stride_k == warp_size ? 0 : DKQ/2 - (DKQ/2) % (2*stride_k);
-@@ -1365,7 +1397,7 @@
+         const int k0_start  = stride_k == warp_size ? 0 : DKQp/2 - (DKQp/2) % (2*stride_k);
+@@ -1468,7 +1500,7 @@
              constexpr int  k_VKQ_sup = nbatch_fa;
              flash_attn_ext_f16_iter
                  <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
@@ -79,7 +81,7 @@
                  (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                   ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                   KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
-@@ -1374,7 +1406,7 @@
+@@ -1477,7 +1509,7 @@
          const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
          flash_attn_ext_f16_iter
              <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
@@ -88,7 +90,7 @@
              (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
               ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
               KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
-@@ -1385,7 +1417,7 @@
+@@ -1488,7 +1520,7 @@
              constexpr int  k_VKQ_sup = nbatch_fa;
              flash_attn_ext_f16_iter
                  <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
@@ -97,7 +99,7 @@
                  (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                   ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                   KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
-@@ -1394,7 +1426,7 @@
+@@ -1497,7 +1529,7 @@
          constexpr int  k_VKQ_sup = nbatch_fa;
          flash_attn_ext_f16_iter
              <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,

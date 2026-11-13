@@ -163,8 +163,9 @@ used). Adding a model follows a declarative workflow across four modules:
    reference fleet, its source receipts and spec digest are pinned in
    `src/runtime/approvals.cc`.
 
-The native GGML dependency uses llama.cpp v0.9.0 (`cd959bae`, GGML 0.29.0)
-for D3a; its [current gates](experiments/m35-d3a-ggml-v090/README.md) retain
+The native GGML dependency uses llama.cpp build b12318 (`7021f7e09`, GGML
+0.29.0; slice D3b, [gates](experiments/m35-d3b-ggml-mmq/README.md)), after
+v0.9.0 (`cd959bae`) for D3a; D3a's [current gates](experiments/m35-d3a-ggml-v090/README.md) retain
 source, artifact and reference identities. The final qualified shared-I16 Q8
 and history-consensus runtime passes the [Gemma26 nine-block speed gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
 on actually timed `7c98…` versus v0.6.0. The [Gemma31 seven-block gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)

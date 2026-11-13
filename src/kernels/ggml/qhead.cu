@@ -133,7 +133,7 @@ std::expected<void, KernelFailure> RunDsv4QHead(LaunchContext& launch, ggml_tens
   std::array<float, 2> corr{};
   if (p.extension != 0)
     ggml_rope_yarn_corr_dims(static_cast<int>(p.dims), p.original_context, p.base, p.beta_fast,
-                             p.beta_slow, corr.data());
+                             p.beta_slow, /*truncate=*/true, corr.data());
   const float theta_scale = powf(p.base, -2.0f / static_cast<float>(p.dims));
   const auto* x = static_cast<const float*>(node->src[0]->data);
   const auto* positions = static_cast<const std::int32_t*>(node->src[1]->data);

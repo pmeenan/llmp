@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: MIT AND Apache-2.0
 
-// A copy of ggml mmq.cuh's compact-expert branch of mul_mat_q and of
-// mul_mat_q_process_tile, specialized to the occupancy-two J64 IQ2_XXS and
-// IQ2_XS pair products (patch 0005), with one change: the MMA write-back applies
+// A copy of ggml mmq.cuh's expert branch of mul_mat_q (over upstream's
+// expert tile list, 69ee2ecc0) and of mul_mat_q_process_tile, specialized to
+// the occupancy-two J64 IQ2_XXS (patch 0021) and J128 IQ2_XS pair products,
+// launched with row tiles innermost, with one change: the MMA write-back applies
 // unary.cuh's ggml_cuda_op_swiglu_clamp_single to the separately written
 // gate value and this product, and stores the activation instead of the up
 // product. Products, accumulation order and the activation's arithmetic are
@@ -27,8 +28,8 @@ constexpr bool kFallback = false;
 constexpr ggml_prec kPrec = GGML_PREC_Q8;  // the pair quantizes its activations to Q8_1
 
 // The launch the pair's gate product takes: for IQ2_XXS (the community
-// GGUF's gate/up experts) patch 0005's occupancy-two J64 product, for
-// IQ2_XS (UD-Q2_K_XL's) GGML's ordinary J128 compact product.
+// GGUF's gate/up experts) patch 0021's occupancy-two J64 product, for
+// IQ2_XS (UD-Q2_K_XL's) GGML's ordinary J128 product.
 template <ggml_type kType>
 constexpr int kJOf = kType == GGML_TYPE_IQ2_XXS ? 64 : 128;
 template <ggml_type kType>
@@ -41,11 +42,11 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
                   kOccupancyOf<kType>) __global__
     void Iq2PairGluUpKernel(const char* __restrict__ x, const int* __restrict__ y,
                             const int32_t* __restrict__ ids_dst,
-                            const int32_t* __restrict__ expert_bounds, float* __restrict__ dst,
-                            const float* __restrict__ gate, const float limit,
-                            const uint3 blocks_per_ne00, const int nrows_x, const int stride_row_x,
-                            const int ncols_y, const int stride_col_dst, const uint3 channel_ratio,
-                            const int stride_channel_x, const int2* __restrict__ expert_tiles,
+                            const ggml_cuda_mm_id_tile_spec* __restrict__ tile_spec,
+                            float* __restrict__ dst, const float* __restrict__ gate,
+                            const float limit, const uint3 blocks_per_ne00, const int nrows_x,
+                            const int stride_row_x, const int ncols_y, const int stride_col_dst,
+                            const uint3 channel_ratio, const int stride_channel_x,
                             void* __restrict__ q8, const int q8_ncols) {
 #if defined(TURING_MMA_AVAILABLE)
   constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -68,18 +69,12 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
   }
   __syncthreads();
 
-  const int2 tile = expert_tiles[blockIdx.y];
-  if (tile.x < 0) {
-    return;
-  }
-  const int zt = tile.x;
-  const int jt = tile.y;
+  const ggml_cuda_mm_id_tile_spec tile = tile_spec[blockIdx.y];
+  const int zt = tile.expert;
   const int it = blockIdx.x;
-
-  const int col_low = expert_bounds[zt + 0];
-  const int col_high = expert_bounds[zt + 1];
-  const int col_diff = col_high - col_low;
-  if (jt * kJ >= col_diff) {
+  const int col_low = tile.col_low;
+  const int col_diff = tile.col_high - tile.col_low;
+  if (col_diff <= 0) {
     return;
   }
 #pragma unroll
@@ -88,13 +83,13 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
     if (j0 + nwarps * warp_size > kJ && j >= kJ) {
       break;
     }
-    ids_dst_shared[j] = ids_dst[col_low + jt * kJ + j];
+    ids_dst_shared[j] = ids_dst[col_low + j];
   }
   __syncthreads();
 
-  const int offset_y = (col_low + jt * kJ) * (sizeof(block_q8_1_mmq) / sizeof(int));
+  const int offset_y = col_low * (sizeof(block_q8_1_mmq) / sizeof(int));
   const int offset_dst = it * I;
-  const int tile_y_max_j = col_diff - jt * kJ - 1;
+  const int tile_y_max_j = col_diff - 1;
   const int offset_x = fastdiv(zt, channel_ratio) * stride_channel_x + it * I * stride_row_x;
   const int tile_x_max_i = nrows_x - it * I - 1;
   y += offset_y;
@@ -213,7 +208,7 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
         const int feature = (it * I) + i;
         const int k_block = feature / QK8_1_MMQ;
         const int iqs = feature % QK8_1_MMQ;
-        const int64_t ib = (static_cast<int64_t>(k_block) * q8_ncols) + col_low + (jt * kJ) + j;
+        const int64_t ib = (static_cast<int64_t>(k_block) * q8_ncols) + col_low + j;
         char4* yqs4 = reinterpret_cast<char4*>(q8_blocks[ib].qs);
         yqs4[iqs / 4] = q;
         if (iqs % 16 == 0 && iqs < 96) {
@@ -228,9 +223,9 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(kType, kJ, kFallback, kPrec),
   GGML_UNUSED(tile_x_max_i);
 
 #else
-  GGML_UNUSED_VARS(x, y, ids_dst, expert_bounds, dst, gate, limit, blocks_per_ne00, nrows_x,
-                   stride_row_x, ncols_y, stride_col_dst, channel_ratio, stride_channel_x,
-                   expert_tiles, q8, q8_ncols);
+  GGML_UNUSED_VARS(x, y, ids_dst, tile_spec, dst, gate, limit, blocks_per_ne00, nrows_x,
+                   stride_row_x, ncols_y, stride_col_dst, channel_ratio, stride_channel_x, q8,
+                   q8_ncols);
   NO_DEVICE_CODE;
 #endif  // defined(TURING_MMA_AVAILABLE)
 }
@@ -239,19 +234,21 @@ template <ggml_type kType, bool kQ8>
 cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const float* gate,
                    float limit, void* q8, cudaStream_t stream) {
   constexpr int kJ = kJOf<kType>;
+  static_cast<void>(ctx);  // the caller's pool holds the tile list
   const int device = ggml_cuda_get_device();
   const int cc = ggml_cuda_info().devices[device].cc;
-  // IQ2 gate/up experts over a prefill chunk of
-  // kDsv4StagePairMinRows to kDsv4StageMaxRows tokens.
+  // IQ2 gate/up experts over a prefill chunk of kDsv4StagePairMinRows to
+  // kDsv4StageMaxRows tokens (the caller checks the tokens; here the routed
+  // rows), over upstream's tile list built for kJ.
   if (cc != GGML_CUDA_CC_DGX_SPARK || args.type_x != kType || args.ncols_x < 256 ||
       args.ncols_x % 256 != 0 || args.nrows_x <= 0 || args.nrows_x % 128 != 0 ||
-      args.ncols_max < kDsv4StagePairMinRows || args.ncols_max > kDsv4StageMaxRows ||
-      args.ncols_dst <= 0 || args.ncols_dst % args.ncols_max != 0 ||
-      (args.ncols_dst / args.ncols_max) > args.nchannels_x || args.ncols_y != args.ncols_dst ||
-      args.nrows_dst != args.nrows_x || args.nchannels_x < 64 || args.nchannels_x > 256 ||
-      args.nchannels_y != args.nchannels_x || args.nsamples_x != 1 || args.nsamples_y != 1 ||
-      args.ids_dst == nullptr || args.expert_bounds == nullptr ||
-      !mmq_use_compact_experts(args, kJ)) {
+      args.ncols_dst < kDsv4StagePairMinRows ||
+      args.ncols_dst > static_cast<int64_t>(kDsv4StageMaxRows) * args.nchannels_x ||
+      args.ncols_y != args.ncols_dst || args.nrows_dst != args.nrows_x || args.nchannels_x < 64 ||
+      args.nchannels_x > 256 || args.nchannels_y != 1 || args.nsamples_x != 1 ||
+      args.nsamples_y != 1 || args.ids_dst == nullptr || args.tile_spec == nullptr ||
+      args.J_best != kJ || args.ntj != ((args.ncols_dst + kJ - 1) / kJ) + args.nchannels_x ||
+      args.ntj > 65535) {
     return cudaErrorInvalidValue;
   }
   const int warp_size = ggml_cuda_info().devices[device].warp_size;
@@ -270,19 +267,16 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   const auto nty = static_cast<unsigned>((args.nrows_x + config.I - 1) / config.I);
   const uint3 blocks_per_ne00_fd =
       init_fastdiv_values(static_cast<uint64_t>(args.ncols_x / ggml_cuda_type_traits<kType>::qk));
-  const uint3 channel_ratio_fd =
-      init_fastdiv_values(static_cast<uint64_t>(args.nchannels_y / args.nchannels_x));
-  const auto capacity = static_cast<int>(mmq_compact_expert_capacity(
-      kType, args.nrows_x, args.ncols_max, args.ncols_dst, args.nchannels_x, config.J));
-  ggml_cuda_pool_alloc<int2> tiles(ctx.pool(device), static_cast<size_t>(capacity));
-  mmq_expert_tiles<kJ><<<1, 256, static_cast<size_t>(args.nchannels_x + 1) * sizeof(int), stream>>>(
-      args.expert_bounds, tiles.ptr, static_cast<int>(args.nchannels_x), capacity);
-  const dim3 grid(nty, static_cast<unsigned>(capacity), 1);
+  // Expert products index the weights by the list's expert alone.
+  const uint3 channel_ratio_fd = init_fastdiv_values(1);
+  // Row tiles innermost: a list entry's activation tile stays in L2 while
+  // its expert's row tiles read it.
+  const dim3 grid(nty, static_cast<unsigned>(args.ntj), 1);
   Iq2PairGluUpKernel<kType, kQ8><<<grid, block_dims, nbytes_shared, stream>>>(
-      args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, gate, limit, blocks_per_ne00_fd,
+      args.x, args.y, args.ids_dst, args.tile_spec, args.dst, gate, limit, blocks_per_ne00_fd,
       static_cast<int>(args.nrows_x), static_cast<int>(args.stride_row_x),
       static_cast<int>(args.ncols_y), static_cast<int>(args.nrows_dst), channel_ratio_fd,
-      static_cast<int>(args.stride_channel_x), tiles.ptr, q8, static_cast<int>(args.ncols_y));
+      static_cast<int>(args.stride_channel_x), q8, static_cast<int>(args.ncols_y));
   return cudaGetLastError();
 }
 

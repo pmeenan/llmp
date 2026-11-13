@@ -6,6 +6,8 @@ on the column index. For 16-row tiles the remainder is a no-op on a warp's
 lanes, but it adds work to register-bound kernels: with it, the D512 sparse
 flash-attention kernels spill more. Keep the v0.6.0 index for 16-row tiles.
 
+diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
+index 9fe91a5..9eb3a19 100644
 --- a/ggml/src/ggml-cuda/mma.cuh
 +++ b/ggml/src/ggml-cuda/mma.cuh
 @@ -952,7 +952,10 @@

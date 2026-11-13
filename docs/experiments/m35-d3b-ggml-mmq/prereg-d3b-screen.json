@@ -1,0 +1,26 @@
+{
+  "slice": "D3b (M3.5): GGML MMQ re-derivation, first screens on the prerelease b12318",
+  "written": "2026-11-12, before any run it governs",
+  "status": "screen only: b12318 (7021f7e09) is a GitHub prerelease; no v0.x release holds 69ee2ecc0 yet. The final quality and speed gates and every frozen pin run on the first release that holds it (owner decision via the orchestrator, 2026-11-12).",
+  "arms": {
+    "old": "main 57c3bc88 (GGML v0.9.0 with patches 0001-0019), built on the timing host from git archive",
+    "new": "the D3b working tree: GGML b12318 with patches 0001-0003, 0006-0021 (0004 dropped, 0005 re-derived as 0021, 0020 new)"
+  },
+  "host": "spark (GB10), spark-job --gpu, ordinary configuration, no diagnostic switches",
+  "speed_screen": {
+    "tool": "tools/speed_gate.py plan/run/verdict, unchanged protocol constants",
+    "families": ["deepseek", "gptoss", "qwen38-gguf", "qwen38", "gemma26", "llama32"],
+    "blocks": 2,
+    "rule": "coarse D-085 check: a metric FAILS the screen when the new arm's mean is more than 10% slower than the old arm's (positive slowdown) on any cell; a screen is not the matched 1% gate and gives no PASS for landing. Below 10% the result is reported as the measured slowdown with the gate's two-block bound, descriptive only.",
+    "stop": "a family whose priming run or any run fails is reported INVALID with its error and not repeated in this screen"
+  },
+  "correctness": {
+    "rule": "the touched areas' GPU product tests and model tests (independent references frozen in tests/unit/data and the families' goldens) pass unchanged; no bound or constant is loosened",
+    "suites": "GgmlExtOps|GgmlMmq|GgmlLower|Planner (shared); -L models -R 'Dsv4|GptOss|Gemma26|Qwen38|DenseDecoder' (gpu)"
+  },
+  "expert_group_screen": {
+    "what": "patch 0016's expert group on upstream's tile list against upstream's order (override -1) and groups of 1, 2, 4",
+    "how": "LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP on the new arm's gptoss and deepseek families, one block each, descriptive",
+    "rule": "keep 0016 only if the launcher's group is not slower than upstream's order by more than the screen's two-block spread on gpt-oss C1/C4 prefill; otherwise drop it as superseded"
+  }
+}

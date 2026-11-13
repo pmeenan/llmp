@@ -1,0 +1,27 @@
+{
+ "slice": "D3b screen on prerelease b12318 (not a gate)",
+ "prereg": "prereg-d3b-screen.json (expert_group_screen); the quality controls are descriptive and were not registered",
+ "host": "spark",
+ "expert_group_screen": {
+  "jobs": ["d3b-group3 (d3b-group1 killed while queued; d3b-group2 killed: its '-1' value is not accepted by the runtime's switch, whose upstream-order value is 0)"],
+  "arms": {"old": "the b12318 working tree with LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0 (upstream's tile order)", "new": "the same binary, the launcher's expert group (patch 0016 on the tile list)"},
+  "blocks": 1,
+  "slowdown_percent_new_vs_upstream_order": {
+   "gptoss": {"C1.prefill_s": -26.41, "C4.prefill_s": -26.30, "C1.wall_tok_s": -16.18, "C4.wall_tok_s": -18.68, "C1.decode_tok_s": -0.00, "C4.decode_tok_s": -0.01},
+   "deepseek": {"C1.prefill_s": -8.60, "C2.prefill_s": -9.16, "C4.prefill_s": -8.78, "C1.wall_tok_s": -6.15, "C2.wall_tok_s": -6.73, "C4.wall_tok_s": -7.20, "C1.decode_tok_s": 0.11, "C2.decode_tok_s": -0.17, "C4.decode_tok_s": -0.81}
+  },
+  "rule_result": "the launcher's group is faster than upstream's order on both families: 0016 is kept"
+ },
+ "quality_controls": {
+  "job": "d3b-quality1",
+  "tool": "tools/speed_gate.py quality (two greedy C1 replies' digests and the NLL of the fixed corpus passage via the literal completions route's prompt scores)",
+  "result": "old and new arms bit-identical in every family: same scored tokens, NLL, score digest and reply digests",
+  "families": {
+   "deepseek": {"tokens": 966, "nll": 2.788672, "scores_sha256": "e18e28d4…"},
+   "gemma26": {"tokens": 1070, "nll": 9.911536, "scores_sha256": "1861bfda…"},
+   "qwen38-gguf": {"tokens": 996, "nll": 2.835718, "scores_sha256": "48acee64…"},
+   "gptoss": {"tokens": 924, "nll": 3.728004, "scores_sha256": "27e93525…"}
+  },
+  "limits": "a runtime-level regression control against main, not an independent-truth gate; the passage is about 1K tokens, so long-chunk expert launches (2K/8K prefill) are not exercised by it"
+ }
+}

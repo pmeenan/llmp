@@ -6,6 +6,11 @@
 // d81235049384534c167caea52b85a694f6103d14 (mmf.cu:133, mmvf.cu:793).
 // No device launches or CUDA headers: selection and its expansion gate can
 // inspect precisely the same shape/stride domain in every build profile.
+// Not yet refreshed for llama.cpp b12318 (slice D3b): b12318's MMVF adds, for
+// BF16 weights on NVIDIA, a branch that takes MMVF for few rows times a
+// small batch at K >= 1,024 (mmvf.cu:944-954, which reads the device's SM
+// count) and checks the data pointer's alignment; this mirror omits both, so
+// for those shapes it may report cuBLAS or MMF where the launcher takes MMVF.
 #include "kernels/ggml/float_route.h"
 
 #include <algorithm>

@@ -181,7 +181,8 @@ void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor*
       corr[0] = fmaxf(0.0f, dim(beta_fast));
       corr[1] = fminf(static_cast<float>(n_dims - 1), dim(beta_slow));
     } else {
-      ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr.data());
+      ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow,
+                               /*truncate=*/true, corr.data());
     }
   } else {
     ext_factor = 0.0f;

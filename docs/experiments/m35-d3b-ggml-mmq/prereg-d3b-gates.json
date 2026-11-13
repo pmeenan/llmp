@@ -1,0 +1,29 @@
+{
+ "slice": "D3b (M3.5): GGML pinned at build b12318 (owner-approved 2026-11-12); final gates on the tree rebased onto main 7227082d",
+ "written": "2026-11-12, before any run it governs (the DeepSeek and Qwen3.8 GGUF long-prompt Q-gate has its own earlier prereg, qgate/prereg.json, f44dc979...)",
+ "host": "spark-b (GB10), both arms built there from source with the SDK main's toolchains/manifest.toml selects (one SDK identity for both arms), spark-job --gpu",
+ "arms": {"old": "main 7227082d (git archive, ~/src/llmp-wt/d3b-main)", "new": "the D3b working tree rebased onto 7227082d (~/src/llmp-wt/d3b)"},
+ "quality": {
+  "rule": "rule 11: each arm's teacher-forced dump against an independent truth, within that truth's own pre-registered bounds; the new arm passes. The old arm is scored the same way for context, not as the truth.",
+  "cells": [
+   {"family": "deepseek (UD-Q2_K_XL)", "truth": "llama.cpp v0.6.0 reference, 512-row geometry", "phases": ["depth2k", "depth8k"], "chunks": [2048, 4096], "bounds": "qgate/bounds-deepseek-*.json"},
+   {"family": "qwen38-gguf (UD-IQ3_XXS)", "truth": "llama.cpp v0.6.0 reference, 512-row geometry", "phases": ["depth2k", "depth8k"], "chunks": [2048, 4096], "bounds": "qgate/bounds-qwen38-gguf-*.json"},
+   {"family": "gpt-oss-120b MXFP4 (F4)", "truth": "the exact FP32 transformers forward on the GGUF weights (m35-f4/ref/depth-ggufw-fp32.jsonl, prompts 1b465c07...)", "phases": ["depth (9,215 targets)"], "chunks": [2048, 4096], "bounds": "../m35-gpt-oss-120b/bounds-forward-ggufw-depth.json"},
+   {"family": "Muse Glimmer 30B Q4_K_M (dense, F3)", "truth": "llama.cpp v0.6.0 reference (m35-f3/qg/reference-depth.jsonl)", "phases": ["depth"], "chunks": [2048, 4096], "bounds": "../m35-muse-glimmer-30b/bounds-depth.json"}
+  ],
+  "also": "the touched families' models tests (Dsv4, GptOss, Gemma26/Gemma4 incl. JoinedPromptsScoreWithinLlamaCpp, Qwen38 incl. DecodeProof, DenseDecoder/Qwen2) once at the end, against their existing frozen references; frozen pins are re-recorded only if a test fails on agreement after these quality gates pass"
+ },
+ "speed": {
+  "tool": "tools/speed_gate.py, protocol constants unchanged, families deepseek, gptoss (LLMP_TEST_V1_STORE = m35-f4/store), qwen38-gguf, qwen38, gemma26, llama32",
+  "blocks": 2,
+  "rule": "D-085 coarse check: FAIL when any cell's two-block mean slowdown of new against old exceeds 10%; otherwise PASS for this plan item. The matched 1% gate's upper bounds are reported, not judged."
+ },
+ "g6": {
+  "what": "G6's Q8_1-activation gap re-measured on the new base: gpt-oss-120b default activations (Q8_1) against fp4_activation_encoding = \"fp4\", same new binary, one block, speed_gate with per-arm config templates",
+  "rule": "descriptive (G6 stays open); reported as prefill slowdown of the default against FP4 activations"
+ },
+ "deepseek_prefill_cost": {
+  "what": "the ~1.6% 8K prefill cost of the b12318 screen, re-measured by the speed block above",
+  "rule": "if the rebased gate still shows it, record it with its numbers (it is inside the 10% check); no fix is adopted without its own matched A/B"
+ }
+}

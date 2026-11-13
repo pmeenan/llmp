@@ -1,0 +1,14 @@
+{
+ "slice": "D3b review S1: DeepSeek V4 community IQ2_XXS (v1 a4fb10ccdec2623b9e513dfaecfc3521540b112d91f84508c55511f8b97d62ee), coarse speed check",
+ "prereg": "prereg-d3b-iq2xxs.json (60607b23...)",
+ "host": "spark-b", "job": "d3b-m-iq2speed", "sdk": "aarch64-deb566c1b3e8c436 (CUDA 13.5) for both arms",
+ "arms": {"old": "main f2ed4263, tools/refbuild 205a9253bae16f88, llmp-runtime", "new": "D3b tree rebased onto f2ed4263"},
+ "config": "deepseek family prompts; [models.deepseek] artifact a4fb10cc..., context 32768, prefill_chunk 4096, max_slots 4, no drafter",
+ "verdict": "PASS (largest two-block mean slowdown +1.15%, C4 prefill)",
+ "slowdown_pct_two_block_mean": {
+  "C1": {"prefill": 0.80, "decode": -0.15, "wall": 0.36},
+  "C2": {"prefill": 1.11, "decode": 0.07, "wall": 0.77},
+  "C4": {"prefill": 1.15, "decode": 0.58, "wall": 1.05}
+ },
+ "raw": "outside Git (spark-b ~/.local/share/llmp/m35-d3b/iq2xxs)"
+}

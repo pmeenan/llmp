@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "D3b quality gate, qwen38-gguf, phase depth8k, from llama.cpp v0.6.0's self-variance before any native run (prereg.json's rule, F4's, over the 20 ordered pairs of its 5 geometries): worst hard mismatches 334, worst mean |dNLL| 0.18383, worst |PPL change| 0.2491%.",
+ "bounds": {
+  "expected_targets": 8191,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1002,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.23
+ }
+}

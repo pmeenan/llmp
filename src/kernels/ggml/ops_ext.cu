@@ -1402,27 +1402,32 @@ std::expected<std::uint64_t, KernelFailure> PlanTopK(const LaunchContext& launch
   }
   const auto columns = static_cast<std::uint64_t>(node->src[0]->ne[0]);
   const auto rows = static_cast<std::uint64_t>(ggml_nrows(node->src[0]));
-  if (columns <= 1024) {
+  // ggml_cuda_op_top_k without CUB (top-k.cu at llama.cpp b12318): the
+  // bitonic argsort for rows of at most 512 values, or of at most 1,024 when
+  // 2 to one SM's worth of rows; otherwise, or when the padded row does not
+  // fit shared memory, the radix select. Both process rows in chunks
+  // (ggml_cuda_chunk_nrows); a chunk never holds more than every row, which
+  // the bound below takes.
+  const auto& device = Device(launch);
+  const bool bitonic_short = columns <= 512;
+  const bool bitonic_few_rows =
+      rows > 1 && columns <= 1024 && rows <= static_cast<std::uint64_t>(device.nsm);
+  std::uint64_t padded = 1;
+  while (padded < columns) {
+    padded *= 2;
+  }
+  if ((bitonic_short || bitonic_few_rows) && padded * sizeof(int) <= device.smpb) {
     // The bitonic argsort of every row into scratch, then the first k of
-    // each copied out; its padded row must fit shared memory
-    // (argsort.cu:233-239).
-    std::uint64_t padded = 1;
-    while (padded < columns) {
-      padded *= 2;
-    }
-    if (padded * sizeof(int) > Device(launch).smpb) {
-      return Rejected("a top_k row beyond the device's shared memory");
-    }
-    // The bitonic kernel offsets each row in an int (argsort.cu:166).
+    // each copied out. The bitonic kernel offsets each row in an int.
     if (columns * rows > static_cast<std::uint64_t>(INT32_MAX)) {
       return Rejected("top_k rows beyond the bitonic kernel's 32-bit indexing");
     }
     return columns * rows * sizeof(int);
   }
-  // top_k_radix_cuda: a state per row (top_k_radix_state: two uint32 and
-  // three int), then 256 bins per row block, both held at once; one block
-  // per row block, at most 64 per row.
-  constexpr std::uint64_t kState = 5 * sizeof(std::int32_t);
+  // top_k_radix_cuda: a 128-byte-aligned state per row (top_k_radix_state),
+  // then 256 bins per row block, both held at once; one block per row block,
+  // at most 64 per row.
+  constexpr std::uint64_t kState = 128;
   constexpr std::uint64_t kBins = 256;
   const std::uint64_t blocks_per_row = std::min<std::uint64_t>((columns + 1023) / 1024, 64);
   if (rows * blocks_per_row > static_cast<std::uint64_t>(INT32_MAX)) {
@@ -1459,7 +1464,7 @@ std::expected<void, KernelFailure> LightningIndexer(LaunchContext& launch, ggml_
   if (auto checked = CheckLightningIndexer(node); !checked) {
     return checked;
   }
-  // The launcher's tensor-core kernel (lightning-indexer.cu:447-465), which
+  // The launcher's tensor-core kernel (lightning-indexer.cu:553-588 at llama.cpp b12318), which
   // needs Turing's matrix instructions; elsewhere it would take the vector
   // kernel, which is the same computation but not this implementation.
   if (!GGML_CUDA_CC_IS_NVIDIA(Device(launch).cc) || !turing_mma_available(Device(launch).cc)) {

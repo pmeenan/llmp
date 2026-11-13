@@ -1,3 +1,5 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 973aea2..a763d52 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -450,6 +450,7 @@
@@ -8,6 +10,8 @@
          GGML_PREC_Q4        = 40,
      };
  
+diff --git a/ggml/src/ggml-cuda/mma.cuh b/ggml/src/ggml-cuda/mma.cuh
+index 524db9d..9fe91a5 100644
 --- a/ggml/src/ggml-cuda/mma.cuh
 +++ b/ggml/src/ggml-cuda/mma.cuh
 @@ -1303,6 +1303,32 @@
@@ -43,6 +47,8 @@
      static __device__ __forceinline__ void mma(
              tile<16, 8, float> & D, const tile<16, 8, half2> & A, const tile<8, 8, half2> & B) {
  #ifdef TURING_MMA_AVAILABLE
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+index 8b4c1e8..060602b 100644
 --- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
 @@ -1724,6 +1724,67 @@
@@ -110,9 +116,11 @@
 +}
 +#endif // defined(GGML_LLMP)
 +
- template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4(
          const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kb0, const int i_max, const int stride) {
-     GGML_UNUSED(x_gate);
+     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
+index a75dd04..f71ef5c 100644
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 @@ -1169,6 +1169,70 @@
@@ -186,6 +194,8 @@
  // Shared MMA kernel for MXFP4 and NVFP4 on Blackwell.
  // Both quantizations encode values as e2m1 (FP4) and produce one uint32 scale per
  // m16n8k64 MMA call; only the PTX kind (scale_vec::2X ue8m0 vs scale_vec::4X ue4m3)
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 17c5cce..f0985cc 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -143,6 +143,12 @@
@@ -210,20 +220,20 @@
 +#else
      GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
 +#endif
-     const bool can_use_q4 = (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
+     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
  #if defined(GGML_LLMP)
      // Native dispatch owns precision: FP4 activations are a lossy opt-in, taken
 -    // only on an explicit Q4 request; an undefined request keeps Q8_1.
 +    // only on an explicit Q4 request; MXFP8 activations (MXFP4 weights'
 +    // E2M1 x E4M3 block-scaled MMA) only on an explicit F8 request; an
 +    // undefined request keeps Q8_1.
-+    if (prec == GGML_PREC_F8 && src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc)) {
++    if (prec == GGML_PREC_F8 && type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc)) {
 +        return GGML_PREC_F8;
 +    }
      if (prec != GGML_PREC_Q4 || !can_use_q4) {
          return GGML_PREC_Q8;
      }
-@@ -365,6 +380,11 @@
+@@ -370,6 +385,11 @@
                  quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                          ne11, ne12, ne13, stream);
  
@@ -235,7 +245,7 @@
              } else {
                  quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
-@@ -441,6 +461,14 @@
+@@ -448,6 +468,14 @@
                  quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                          ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
              }
@@ -250,9 +260,11 @@
          } else if (dedup_bcast) {
              quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                      /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 8b37e94..a1aa17e 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
-@@ -732,6 +732,15 @@
+@@ -739,6 +739,15 @@
                      ggml_cuda_mmq_vec_dot_fp4_fp4_mma<type, J, fallback>,
                      ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
              }
@@ -268,7 +280,7 @@
              break;
          case GGML_TYPE_NVFP4:
              if (prec_src1 == GGML_PREC_Q4) {
-@@ -1868,6 +1877,10 @@
+@@ -1765,6 +1774,10 @@
  #define DECL_MMQ_CASE_W4A4(type)                                                   \
      template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
  
@@ -279,7 +291,7 @@
  extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
  extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
  extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
-@@ -1900,6 +1913,9 @@
+@@ -1792,6 +1805,9 @@
  extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
  extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
  extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
@@ -289,6 +301,8 @@
  
  // -------------------------------------------------------------------------------------------------------------------------
  
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 4ec8b77..a62c51e 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
 @@ -556,6 +556,118 @@
@@ -407,12 +421,14 @@
 +}
 +#endif // defined(GGML_LLMP)
 +
- void ggml_cuda_quantize_q8_1_dispatch(
-         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
+ void quantize_row_q8_1_cuda(
+         const float * x, void * vy,
          const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+index 9ae72ee..d42fdba 100644
 --- a/ggml/src/ggml-cuda/quantize.cuh
 +++ b/ggml/src/ggml-cuda/quantize.cuh
-@@ -82,6 +82,27 @@
+@@ -52,6 +52,27 @@
                                     int             n_expert_used,
                                     cudaStream_t    stream);
  
@@ -440,6 +456,8 @@
  void quantize_scatter_mmq_q8_1_cuda(const float *   x,
                                      const int32_t * ids_src1_inv,
                                      void *          vy,
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu b/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu
+index 0c1c7f2..14bb48d 100644
 --- a/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu
 +++ b/ggml/src/ggml-cuda/template-instances/mmq-instance-mxfp4.cu
 @@ -5,3 +5,7 @@

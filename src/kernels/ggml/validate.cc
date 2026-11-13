@@ -261,10 +261,13 @@ std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node) 
   if (input->ne[1] < 1 || input->ne[1] > kFloatVectorMaxColumns) {
     return Rejected("the float vector kernel takes 1 to 8 columns");
   }
-  // ggml_cuda_should_use_mmvf's layout conditions (mmvf.cu:792-807), which
-  // its launcher asserts, without its column thresholds.
+  // ggml_cuda_should_use_mmvf's layout conditions at llama.cpp b12318
+  // (mmvf.cu:869-885: even rows, packed elements, and ggml_cuda_is_aligned,
+  // common.cuh:396-402, for the data pointer and the row, channel and sample
+  // strides), which its launcher asserts, without its column thresholds.
   const std::size_t ts = ggml_type_size(weights->type);
-  bool aligned = weights->ne[0] % 2 == 0 && weights->nb[0] == ts;
+  bool aligned = weights->ne[0] % 2 == 0 && weights->nb[0] == ts &&
+                 reinterpret_cast<std::uintptr_t>(weights->data) % (2 * ts) == 0;
   for (std::size_t i = 1; i < GGML_MAX_DIMS; ++i) {
     aligned = aligned && weights->nb[i] % (2 * ts) == 0;
   }

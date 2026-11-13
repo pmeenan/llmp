@@ -6,9 +6,10 @@ native dispatch packs FP4 weights' activations to FP4 only on an explicit Q4
 request (an undefined request keeps Q8_1; D-130).
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index dfb222b..9f4ba1e 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -114,7 +114,9 @@
+@@ -113,7 +113,9 @@
  #define GGML_CUDA_CC_IS_QY2(cc)      (cc >= GGML_CUDA_CC_QY2 && cc < GGML_CUDA_CC_PH1)
  #define GGML_CUDA_CC_IS_PH1(cc)      (cc >= GGML_CUDA_CC_PH1)
  
@@ -19,7 +20,7 @@ diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
  #    define GGML_CUDA_USE_CUB
  #endif  // !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
  
-@@ -190,7 +192,11 @@
+@@ -189,7 +191,11 @@
  
  #define GGML_CUDA_MAX_STREAMS 8
  
@@ -31,21 +32,8 @@ diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
  void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
  
  #define CUDA_CHECK_GEN(err, success, error_fn)                                      \
-@@ -1712,8 +1718,13 @@
- #if defined(GGML_CUDA_USE_PDL)
- 
-     static const bool env_pdl_enabled = []() {
-+#if defined(GGML_LLMP)
-+        // llmpalooza: launch attributes are fixed by the build, not the environment.
-+        return true;
-+#else
-         const char * env = getenv("GGML_CUDA_PDL");
-         return env == nullptr || std::atoi(env) != 0;
-+#endif
-     }();
- 
-     if (env_pdl_enabled && ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kernel))) {
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 3676575..17c5cce 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -5,71 +5,138 @@
@@ -226,7 +214,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
 @@ -125,9 +200,17 @@
      // Q4 only for the FP4 types on Blackwell
      GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
-     const bool can_use_q4 = (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
+     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
 +#if defined(GGML_LLMP)
 +    // Native dispatch owns precision: FP4 activations are a lossy opt-in, taken
 +    // only on an explicit Q4 request; an undefined request keeps Q8_1.
@@ -241,7 +229,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
      return GGML_PREC_Q4;
  }
  
-@@ -202,7 +285,13 @@
+@@ -209,7 +292,13 @@
  
      // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
      for (const ggml_tensor * t : { src0, gate }) {
@@ -255,7 +243,7 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
              const size_t size_data  = ggml_nbytes(t);
              const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
              if (size_alloc > size_data) {
-@@ -387,33 +476,77 @@
+@@ -394,33 +483,77 @@
      bool mmq_supported;
  
      switch (type) {
@@ -334,9 +322,10 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
              mmq_supported = false;
              break;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index b57b26b..045ae6c 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1538,7 +1538,13 @@
+@@ -1539,7 +1539,13 @@
      }
  
      // If src0 is a temporary compute buffer, clear any potential padding.
@@ -351,6 +340,7 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index c6a080d..59b86b0 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -156,6 +156,10 @@

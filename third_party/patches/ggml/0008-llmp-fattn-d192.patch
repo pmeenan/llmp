@@ -1,6 +1,8 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 151cea6..81f6971 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-@@ -61,6 +61,11 @@
+@@ -71,6 +71,11 @@
      GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 2, true);
      GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 2,  64,  64,  64,  64, 2, true);
  
@@ -12,7 +14,7 @@
      GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128,  8,  64, 4,  64,  96,  64,  64, 2, true);
      GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 16,  64, 4,  32,  96,  64,  64, 2, true);
      GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 32, 128, 2,  32,  96,  64,  64, 2, true);
-@@ -1842,7 +1847,10 @@
+@@ -1949,7 +1954,10 @@
          NO_DEVICE_CODE;
          return;
      }
@@ -24,9 +26,11 @@
          NO_DEVICE_CODE;
          return;
      }
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 02c3c32..3b0f46f 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -491,6 +491,7 @@
+@@ -512,6 +512,7 @@
  
  #pragma unroll
              for (int i0 = 0; i0 < D; i0 += nthreads) {

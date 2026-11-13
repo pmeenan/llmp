@@ -1,7 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
+index 4be3e64..3359878 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
-@@ -373,11 +373,25 @@
+@@ -383,11 +383,25 @@
  }
  
  
@@ -28,7 +29,7 @@ diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
      if (src0->type == GGML_TYPE_F32) {
-@@ -392,6 +406,12 @@
+@@ -402,6 +416,12 @@
          } else {
              set_rows_cuda<half, int32_t>(ctx, src0, src1, dst);
          }
@@ -42,6 +43,7 @@ diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
          GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
      }
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 59b86b0..407e6c4 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -4075,7 +4075,8 @@

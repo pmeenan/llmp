@@ -1,0 +1,118 @@
+From: llmpalooza contributors
+Subject: [PATCH] cuda: IQ2_XXS expert pair at occupancy two
+
+Re-derived from the former 0005 onto upstream's expert tile list
+(69ee2ecc0). A distinct default-false kernel specialization with two
+blocks per SM, instantiated only in the existing O3 IQ2 unit behind a
+guarded GB10 bridge for DeepSeek V4's gate/up experts over 256 to 4,096
+tokens. The caller builds the tile list for J = 64. Generic MMQ
+configuration rows are unchanged.
+
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 7750b47..4054183 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1045,8 +1045,8 @@
+ 
+ // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
+ 
+-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
++template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool iq2_occ2 = false>
++__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), iq2_occ2 ? 2 : ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+ static __global__ void mul_mat_q(
+         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+@@ -1061,6 +1061,8 @@
+ #endif // defined(GGML_LLMP)
+         ) {
+ 
++    static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && !has_fusion && prec_src1 == GGML_PREC_Q8));
++
+ #ifdef TURING_MMA_AVAILABLE
+     constexpr bool fusion_available = true;
+ #else
+@@ -1616,8 +1618,9 @@
+ }
+ #endif // defined(GGML_LLMP)
+ 
+-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
++template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool iq2_occ2 = false>
+ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
++    static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && !has_fusion && prec_src1 == GGML_PREC_Q8));
+     const int id = ggml_cuda_get_device();
+     const int cc = ggml_cuda_info().devices[id].cc;
+     const int nsm = ggml_cuda_info().devices[id].nsm;
+@@ -1630,10 +1633,14 @@
+ 
+     const dim3 block_dims(warp_size, nwarps, 1);
+ 
++    if constexpr (iq2_occ2) {
++        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ false, prec_src1, false, true>), nbytes_shared);
++    } else {
+     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ false, prec_src1, has_fusion>), nbytes_shared);
+     if constexpr (!has_fusion) {
+         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, /*fallback =*/ true, prec_src1, false>), nbytes_shared);
+     }
++    }
+ 
+     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
+     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
+@@ -1655,7 +1662,7 @@
+ 
+     if (has_fusion || !config.stream_k) {
+         GGML_ASSERT(nti <= 65535); // gridDim.y limit
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
++        mul_mat_q<type, J, fallback, prec_src1, has_fusion, iq2_occ2><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+@@ -1694,7 +1701,7 @@
+         mmq_llmp_column_group(id, args.ntj*ntzw, config.J, args.ncols_x,
+             mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), ntzw == 1);
+ #endif // defined(GGML_LLMP)
+-    mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
++    mul_mat_q<type, J, fallback, prec_src1, has_fusion, iq2_occ2><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+@@ -1828,6 +1835,13 @@
+ // -----------------------------------------
+ extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
+ extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
++#ifdef GGML_LLMP
++// Defined in the existing O3 IQ2 instance: DeepSeek V4's IQ2_XXS gate/up experts
++// at J = 64 and occupancy two on a GB10. The caller builds the tile list for
++// J = 64 (mm_ids_helper's tile_width) and funds its entries.
++cudaError_t ggml_cuda_mul_mat_iq2_occ2_pair_product(
++        ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
++#endif
+ extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XS);
+ extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);
+ extern DECL_MMQ_CASE(GGML_TYPE_IQ3_XXS);
+diff --git a/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu b/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu
+index 233d934..78ebf68 100644
+--- a/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu
++++ b/ggml/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu
+@@ -3,3 +3,21 @@
+ #include "../mmq.cuh"
+ 
+ DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
++
++#ifdef GGML_LLMP
++cudaError_t ggml_cuda_mul_mat_iq2_occ2_pair_product(
++        ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
++    constexpr int64_t used = 6;
++    constexpr int64_t experts = 256;
++    const int64_t tokens = args.ncols_dst / used;
++    if (ggml_cuda_info().devices[ctx.device].cc != 1210 || args.type_x != GGML_TYPE_IQ2_XXS ||
++            args.ncols_x != 4096 || args.nrows_x != 2048 || args.ncols_dst % used != 0 || tokens < 256 ||
++            tokens > 4096 || args.ncols_y != args.ncols_dst || args.nrows_dst != 2048 || args.fusion.gate != nullptr ||
++            args.ids_dst == nullptr || args.tile_spec == nullptr || args.nchannels_x != experts || args.nchannels_y != 1 ||
++            args.ntj != (args.ncols_dst + 63) / 64 + experts || args.nsamples_x != 1 || args.nsamples_y != 1) {
++        return cudaErrorInvalidValue;
++    }
++    launch_mul_mat_q<GGML_TYPE_IQ2_XXS, 64, false, GGML_PREC_Q8, false, true>(ctx, args, stream);
++    return cudaGetLastError();
++}
++#endif

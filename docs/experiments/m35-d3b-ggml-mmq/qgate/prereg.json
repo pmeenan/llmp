@@ -1,0 +1,41 @@
+{
+ "format": "llmp-d3b-qgate-prereg/1",
+ "name": "D3b teacher-forced quality gate at 2K and 8K prefill: DeepSeek V4 Flash 0731 UD-Q2_K_XL and Qwen3.8 Flash Next UD-IQ3_XXS, llmp-runtime (old and new GGML) against llama.cpp v0.6.0",
+ "written": "2026-11-12, before any reference or native model run of this gate; the bounds files are derived from the reference dumps by the rule below before any native dump is scored, and are never edited afterwards",
+ "truth": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429) in llmp-llamacpp-reference:20261103 (sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b; tools/reference/images/images.json `llamacpp`), tools/reference/logits.py's llamacpp driver (llamacpp_logits), full-vocabulary float64 log-softmax per position, top 20, on the same GGUF the artifact was imported from; no environment switches (upstream's default arithmetic)",
+ "families": {
+  "deepseek": {
+   "checkpoint": "unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-Q2_K_XL",
+   "shards_sha256": {
+    "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf": "de65c5bb660817b95cc281bf54935f9d1bcc3b22535f2eae63b35a14c7c5724b",
+    "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00002-of-00003.gguf": "c8728a298862cd8736782e2e4056e5e3e03c415ba552a38173264494e41ef327",
+    "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00003-of-00003.gguf": "a4bae0788c025c1b2388754592c98fefa1372981748ac9875039bf6a30e6eeb4"
+   },
+   "artifact": "01a5e5ba5a911528fd58268406ac6cff032e767fd09a20fd4c9cbf84f2043f13 (speed_gate DSV4_V1, the published v1 store `artifacts`)",
+   "native_model_table": "artifact, context 10240, prefill_chunk CHUNK, max_slots 1, kv_cache_encoding f16; the target alone (no drafter, no speculation)"
+  },
+  "qwen38-gguf": {
+   "checkpoint": "unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee97821de2c9009abb7e93950eec396e66/UD-IQ3_XXS",
+   "shards_sha256": {
+    "Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf": "268f81fdedf3149a538f252308927a4d5d1f6e062c178568a51e3b519744f8a8",
+    "Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00003.gguf": "cfe600b236b88c7fad1613a5ca5e83b9f2beb63cbd44c32b2be50a44747c695f",
+    "Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00003.gguf": "f1912ba34c79427d2295a58dcb2b732b5931af5bef7a373c60557a57d9ee7250"
+   },
+   "artifact": "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8 (speed_gate QWEN_GGUF_V1, the published v1 store `artifacts`)",
+   "native_model_table": "artifact, context 10240, prefill_chunk CHUNK, max_slots 1, kv_cache_encoding f16, and speed_gate's qwen38-gguf tokenizer/chat_template files (no MTP drafter)"
+  }
+ },
+ "corpus": "~/.local/share/llmp/m36-baselines/inputs/corpus-1facc957.md, SHA-256 55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb (the same bytes as m3-reference-corpus.txt)",
+ "ids": "qgate.sh prompts: the whole corpus tokenized by the reference image's llama-tokenize (the GGUF's own tokenizer, its default; both GGUFs set add_bos_token false, so no BOS), no special-token parsing beyond llama-tokenize's default; phase depth2k = the first 2,048 IDs (2,047 targets), phase depth8k = the first 8,192 IDs (8,191 targets), one document each, every position after the first scored",
+ "governing_geometry": {
+  "reference": "512-row batches (n-batch = n-ubatch = 512), flash attention on, F16 K/V: reference-PHASE.jsonl",
+  "native": "llmp-runtime serving the family's artifact with one slot, F16 K/V, prefill chunks of CHUNK rows (the builder's 2048 and 4096), the openai driver over /v1/completions prompt_logprobs 20 (run.sh)"
+ },
+ "bound_derivation": {
+  "rule": "Before any native run, llama.cpp scores each phase at five geometries: 8-, 64-, 512- and 2,048-row batches with flash attention on, and 512-row batches with flash attention off. Over all 20 ordered pairs of those dumps (variance.py --all-pairs: R0's logits.py comparison, two-way 0.5-nat near-tie rule), per family and phase: max_hard_mismatches = max(1, 3 x the worst pair's hard mismatches); max_mean_abs_nll_diff = the worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; near_tie 0.5; max_abs_ppl_delta_pct = max(2.0, 2 x the worst pair's |PPL change| in percent); expected_targets = the phase's targets. qgate.sh bounds writes bounds-FAMILY-PHASE.json from these numbers and refuses to overwrite one.",
+  "origin": "F4's derivation (docs/experiments/m35-gpt-oss-120b/prereg.json), reused unchanged by F5 (m35-glm-4-7-flash) and F3 (m35-muse-glimmer-30b): the truth's own spread across batch geometry and attention kernel, so the gate measures quality against the truth within its variance, not agreement with llmpalooza's own output (AGENTS.md rule 11)",
+  "missing_geometry": "If llama.cpp refuses or fails a geometry for a family (an unsupported kernel, not a quality outcome), that geometry is left out for that family and phase, the rule runs over the ordered pairs of the remaining geometries (at least three, so at least 6 pairs), and the bounds note and report say which was left out; a failed geometry is never retried with other settings to fill the set."
+ },
+ "verdict": "A native dump passes when logits.py compare against the governing reference dump (reference-PHASE.jsonl) passes every bound of bounds-FAMILY-PHASE.json; run.sh also reports it against the four other geometries for information only. Each arm (old = main's build, new = D3b's build) is judged against the truth on its own; the gate never compares old with new for agreement. Each of the 8 cells per family (2 builds x 2 chunks x 2 phases) is reported; a failing cell is reported with its numbers and not re-run for another answer.",
+ "host": "spark-b (GB10), spark-job --gpu; raw dumps under ~/.local/share/llmp/m35-d3b/qg/FAMILY (outside Git)"
+}

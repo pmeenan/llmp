@@ -17,6 +17,12 @@
 //   side effects: no process-wide scheduling flag (upstream sets
 //   cudaDeviceScheduleSpin on compute capability 12.1), no peer access, no
 //   environment and no logging.
+// - ggml_cuda_kernel_can_use_pdl is upstream's (ggml-cuda.cu at llama.cpp
+//   b12318) without its GGML_CUDA_PDL environment switch: launch attributes
+//   are fixed by the build (third_party/patches/ggml/0001). A kernel may use
+//   PDL when its loaded PTX is 9.0 or newer, cached per device and kernel.
+// - The launch context's constructor is upstream's (defined out of line in
+//   ggml-cuda.cu since llama.cpp b12318).
 // - The launch context's destructor destroys nothing, since llmpalooza lends
 //   its stream and pool and takes them back first; new_pool_for_device is
 //   fatal, since llmpalooza always lends a pool.
@@ -24,7 +30,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,6 +41,8 @@
 #include "kernels/ggml/ggml_support.h"
 // GGML's CUDA definitions, with the driver and runtime headers.
 #include "common.cuh"
+// ggml_cuda_stream_context, which the launch context holds by pointer.
+#include "graph.cuh"
 
 namespace {
 
@@ -131,6 +141,28 @@ const ggml_cuda_device_info& ggml_cuda_info() {
   static const ggml_cuda_device_info info = DeviceInfo();
   return info;
 }
+
+#if defined(GGML_CUDA_USE_PDL)
+bool ggml_cuda_kernel_can_use_pdl(const void* kernel) {
+  static std::mutex cache_mutex;
+  static std::map<std::pair<int, const void*>, bool> cache;
+  const std::pair<int, const void*> key{ggml_cuda_get_device(), kernel};
+  const std::lock_guard<std::mutex> lock(cache_mutex);
+  if (const auto it = cache.find(key); it != cache.end()) {
+    return it->second;
+  }
+  // PDL device-side primitives are emitted only for PTX 9.0 or newer: a
+  // kernel forward-JIT'ed from older PTX must not opt into PDL.
+  const bool can_use_pdl = ggml_cuda_kernel_attributes(kernel).ptxVersion >= 90;
+  cache.emplace(key, can_use_pdl);
+  return can_use_pdl;
+}
+#endif  // defined(GGML_CUDA_USE_PDL)
+
+ggml_backend_cuda_context::ggml_backend_cuda_context(int device)
+    : device(device),
+      name(GGML_CUDA_NAME + std::to_string(device)),
+      concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {}
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
   // Whatever GGML created itself would be a hidden allocation (D-053).

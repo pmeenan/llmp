@@ -363,7 +363,7 @@ std::expected<void, KernelFailure> RunDsv4OutA(LaunchContext& launch, ggml_tenso
   std::array<float, 2> corr{};
   if (p.extension != 0.0f) {
     ggml_rope_yarn_corr_dims(static_cast<int>(p.dims), p.original_context, p.base, p.beta_fast,
-                             p.beta_slow, corr.data());
+                             p.beta_slow, /*truncate=*/true, corr.data());
   }
   const float corr0 = corr[0];
   const float corr1 = corr[1];

@@ -1,0 +1,190 @@
+{
+ "slice": "D3b final quality gates (pin b12318, tree rebased onto main 7227082d)",
+ "host": "spark-b",
+ "prereg": {
+  "prereg-d3b-gates.json": "1f97d808...",
+  "qgate/prereg.json": "f44dc979..."
+ },
+ "truths": {
+  "deepseek": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103@sha256:026eefe0...), 512-row geometry, unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93 UD-Q2_K_XL",
+  "qwen38-gguf": "same image, unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee UD-IQ3_XXS",
+  "gptoss": "exact FP32 transformers forward on the GGUF weights (F4: m35-f4/ref/depth-ggufw-fp32.jsonl)",
+  "muse": "llama.cpp v0.6.0 reference (F3: m35-f3/qg/reference-depth.jsonl)"
+ },
+ "bounds": {
+  "deepseek/qwen38-gguf": "qgate/bounds-FAMILY-PHASE.json from the reference's own five-geometry spread (F4's rule)",
+  "gptoss": "../m35-gpt-oss-120b/bounds-forward-ggufw-depth.json (hard 1068, mean |dNLL| 0.25, |PPL| 14.08%)",
+  "muse": "../m35-muse-glimmer-30b/bounds-depth.json"
+ },
+ "jobs": [
+  "d3bq-ref-deepseek",
+  "d3bq-ref-qwen38-gguf2",
+  "d3bq-nat-deepseek",
+  "d3bq-nat-qwen38-gguf",
+  "d3b-b-quality"
+ ],
+ "arms": {
+  "old": "main 7227082d, runtime sha256 ad049f69...",
+  "new": "D3b tree, runtime sha256 0ac3f819..."
+ },
+ "result": "every cell passes for both arms; old and new dumps are identical in every cell (rows bit-equal; headers differ only by the runtime digest)",
+ "cells": [
+  {
+   "family": "deepseek",
+   "phase": "depth2k",
+   "chunk": 2048,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 2047,
+   "ppl_delta_pct": -0.0235,
+   "mean_abs_nll_diff": 0.09663,
+   "hard_mismatches": 10,
+   "near_tie_mismatches": 100
+  },
+  {
+   "family": "deepseek",
+   "phase": "depth2k",
+   "chunk": 4096,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 2047,
+   "ppl_delta_pct": -0.0235,
+   "mean_abs_nll_diff": 0.09663,
+   "hard_mismatches": 10,
+   "near_tie_mismatches": 100
+  },
+  {
+   "family": "deepseek",
+   "phase": "depth8k",
+   "chunk": 2048,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 8191,
+   "ppl_delta_pct": 0.1188,
+   "mean_abs_nll_diff": 0.09469,
+   "hard_mismatches": 38,
+   "near_tie_mismatches": 400
+  },
+  {
+   "family": "deepseek",
+   "phase": "depth8k",
+   "chunk": 4096,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 8191,
+   "ppl_delta_pct": 0.1197,
+   "mean_abs_nll_diff": 0.09531,
+   "hard_mismatches": 43,
+   "near_tie_mismatches": 409
+  },
+  {
+   "family": "qwen38-gguf",
+   "phase": "depth2k",
+   "chunk": 2048,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 2047,
+   "ppl_delta_pct": 0.2639,
+   "mean_abs_nll_diff": 0.16951,
+   "hard_mismatches": 83,
+   "near_tie_mismatches": 104
+  },
+  {
+   "family": "qwen38-gguf",
+   "phase": "depth2k",
+   "chunk": 4096,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 2047,
+   "ppl_delta_pct": 0.2639,
+   "mean_abs_nll_diff": 0.16951,
+   "hard_mismatches": 83,
+   "near_tie_mismatches": 104
+  },
+  {
+   "family": "qwen38-gguf",
+   "phase": "depth8k",
+   "chunk": 2048,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 8191,
+   "ppl_delta_pct": -0.0585,
+   "mean_abs_nll_diff": 0.17842,
+   "hard_mismatches": 330,
+   "near_tie_mismatches": 485
+  },
+  {
+   "family": "qwen38-gguf",
+   "phase": "depth8k",
+   "chunk": 4096,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 8191,
+   "ppl_delta_pct": 0.0177,
+   "mean_abs_nll_diff": 0.17981,
+   "hard_mismatches": 306,
+   "near_tie_mismatches": 505
+  },
+  {
+   "family": "gptoss",
+   "phase": "depth",
+   "chunk": 2048,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 9215,
+   "ppl_delta_pct": 5.6485,
+   "mean_abs_nll_diff": 0.2162,
+   "hard_mismatches": 414,
+   "near_tie_mismatches": 667
+  },
+  {
+   "family": "gptoss",
+   "phase": "depth",
+   "chunk": 4096,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 9215,
+   "ppl_delta_pct": 6.5347,
+   "mean_abs_nll_diff": 0.22491,
+   "hard_mismatches": 439,
+   "near_tie_mismatches": 711
+  },
+  {
+   "family": "muse",
+   "phase": "depth",
+   "chunk": 2048,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 9215,
+   "ppl_delta_pct": -0.1829,
+   "mean_abs_nll_diff": 0.0517,
+   "hard_mismatches": 2,
+   "near_tie_mismatches": 234
+  },
+  {
+   "family": "muse",
+   "phase": "depth",
+   "chunk": 4096,
+   "new_pass": true,
+   "old_pass": true,
+   "old_equals_new": true,
+   "targets": 9215,
+   "ppl_delta_pct": -0.0723,
+   "mean_abs_nll_diff": 0.05163,
+   "hard_mismatches": 0,
+   "near_tie_mismatches": 212
+  }
+ ],
+ "raw": "outside Git (spark-b ~/.local/share/llmp/m35-d3b/)"
+}

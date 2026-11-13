@@ -6,22 +6,25 @@
 - **Repository:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp).
   GGML is developed there and synced with
   [ggml-org/ggml](https://github.com/ggml-org/ggml). MIT.
-- **Llmpalooza's pin:** release `v0.9.0`, commit
-  `cd959bae99ff4bed22bef2604f45241c09bbb8c8` (2026-11-04; annotated tag
-  `c4261a74`), since slice D3a (2026-11-07; before it `v0.6.0`,
-  `d81235049384534c167caea52b85a694f6103d14`)
+- **Llmpalooza's pin:** build `b12318`, commit
+  `7021f7e0993c2bae3860a9b7e6507bead16c90af` (2026-11-12), since slice D3b:
+  a published build tag that GitHub marks prerelease, pinned with the
+  owner's approval because no v0.x release yet holds 69ee2ecc0 (the MMQ
+  expert tile list); moving to a later v0.x release is an ordinary refresh.
+  Before it release `v0.9.0`, `cd959bae99ff4bed22bef2604f45241c09bbb8c8`
+  (slice D3a, 2026-11-07), and `v0.6.0`
   ([sources.lock.json](../../third_party/sources.lock.json)). Llmpalooza compiles
   only GGML's tensor code and the CUDA kernels it launches, with its own
   dispatch (D-053, D-077). Its changes are in
-  [third_party/patches/ggml/](../../third_party/patches/ggml/): the first 17
-  regenerated on v0.9.0, plus patch 0018's dense KV-row specialization. The llama.cpp reference images the quality gates
+  [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
+  0006-0019 rebased onto b12318, 0004 dropped, 0020 and 0021 added (D3b,
+  [report](../experiments/m35-d3b-ggml-mmq/README.md)). The llama.cpp reference images the quality gates
   use as truth retain their registered pins: most use `v0.6.0`; the D3a
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references
   (tools/reference/images and the D3a report).
-- **Last upstream check:** 2026-11-07, official release `v0.9.0` at the
-  exact peeled tag commit above (GGML `0.29.0`); master is 80 commits
-  further. Fixed upstream since v0.6.0, among the entries below: the MMA
+- **Last upstream check:** 2026-11-12, build `b12318` (GGML `0.29.0`),
+  master 23 commits further; no v0.x release after `v0.9.0`. Fixed upstream since v0.6.0, among the entries below: the MMA
   flash attention's combine race (1bb2b9fcb, v0.7.0; also ported to
   llmpalooza's `fattn_mma_q16.cuh` copy), MMQ's src1 and output-ID tail
   reads (fc9ce6b9d, v0.7.0; "Routed MMQ dummy-column scratch padding"),
@@ -718,7 +721,11 @@ and current upstream master has not been checked.
     forks a debugger;
   - `common.cuh`: `ggml_cuda_error` is not `[[noreturn]]`, so llmpalooza's
     definition returns the error instead of aborting;
-  - `common.cuh`: PDL is not read from `GGML_CUDA_PDL`;
+  - `common.cuh`: PDL is not read from `GGML_CUDA_PDL` (since b12318 upstream
+    reads it in `ggml_cuda_kernel_can_use_pdl`, now defined in
+    `ggml-cuda.cu`, which llmpalooza does not compile; its definition, with
+    no environment switch, and the launch context's out-of-line
+    constructor live in `src/kernels/ggml/ggml_support.cu`);
   - `mmq.cu`: the type switch names only the compiled MMQ instances;
   - the null-buffer guard (its own entry above) and building without CUB
     (below).
@@ -909,13 +916,25 @@ and current upstream master has not been checked.
   Dense controls are unchanged (0.98-1.05). Whole-model numbers are in the
   report.
 - **Proposed action:** offer it together with the dense column groups.
-  The compact launch (patch 0004) already runs row tiles fastest and is
-  unaffected.
+- **D3b (2026-11-12, pin b12318):** upstream's expert
+  tile list (69ee2ecc0) replaces the per-expert `ntx` slots, so the group
+  is re-derived as the list's seam entries per expert, rounded up
+  (`mmq_llmp_expert_tiles`); whether it still beats upstream's order on the
+  list is screened in [m35-d3b-ggml-mmq](../experiments/m35-d3b-ggml-mmq/README.md).
 
 ## Compact routed MMQ tiles
 
-- **Status:** carried in `0004-llmp-compact-expert-tiles.patch`;
-  enabled only by DeepSeek's fast prefill planner from 2,048 rows.
+- **Status:** superseded upstream by 69ee2ecc0 ("linearize MoE data layout
+  for MMQ/MMF"; first in build b12144, in no v0.x release yet): `mm_ids_helper`
+  builds a `tile_spec` list of (expert, col_low, col_high), one entry per
+  tile-width seam of the expert-sorted columns plus one per expert, the same
+  `ceil(assignments / J) + experts` bound, for every type and both the
+  tiling and stream-k launches. D3b drops `0004-llmp-compact-expert-tiles.patch`
+  (its NVFP4 scale padding moves to 0020); the planner's `compact_experts`
+  switch now only selects llmpalooza's own preparation and the IQ2 pair
+  widths. Its speed against the compact launch is screened in
+  [m35-d3b-ggml-mmq](../experiments/m35-d3b-ggml-mmq/README.md).
+  History below (v0.6.0-v0.9.0).
 - **Technique:** ds4's expert-major scheduling motivated a bounded
   device-built list of `(expert, token tile)` entries over GGML's existing
   routed-row bounds. The same full-K MMQ inner product reads the original
@@ -947,6 +966,9 @@ and current upstream master has not been checked.
 
 ## Scoped IQ2 compact-pair occupancy two
 
+- **D3b:** re-derived on upstream's tile list as
+  `0021-llmp-iq2-pair-occ2.patch` (the caller builds the list for J = 64;
+  the bridge checks the list's layout). History below names its v0.9.0 form.
 - **Patch:** `0005-llmp-iq2-compact-pair-occ2.patch` adds a separate
   default-false MMQ template specialization, leaving every configuration
   row unchanged. The specialized IQ2_XXS/J64/nonfallback/compact kernel
@@ -985,8 +1007,9 @@ and current upstream master has not been checked.
 - **Status:** fixed upstream in `v0.7.0` (fc9ce6b9d):
   `ggml_cuda_mul_mat_q` pads src1 for the tile it chooses (`J_best`,
   rounded to its threads' load chunk) and the output IDs by `J_best - 1`.
-  Since D3a patch 0004 keeps only the NVFP4 scale padding (`+ J_best`),
-  which upstream still lacks, and llmpalooza's scratch planner mirrors
+  Since D3a patch 0004 kept only the NVFP4 scale padding (`+ J_best`),
+  which upstream still lacks (D3b: `0020-llmp-nvfp4-scale-tail.patch`; on
+  b12318 a stream-k fixup still reads a whole tile's J scales), and llmpalooza's scratch planner mirrors
   upstream's arithmetic (`src/kernels/ggml/mul_mat_q.cu`, `Src1Padding`).
 - **Finding (v0.6.0):** the routed host path asked `get_J_max` about the
   activation slot axis, commonly 1 or 6. That rounds to zero, while the
@@ -1140,8 +1163,9 @@ while historical comparisons retain their original source and image.
   patched `ggml_cuda_op_mul_mat_vec_q_dispatch` entry point to time upstream's
   ordinary MMVQ against the VecQ columns. The comparison machinery that needed
   the pointer-free describe records was retired in `3be174f0`, so those records and
-  `ggml_cuda_quantize_q8_1_dispatch` have no caller; narrowing the patch to the
-  one dispatch split (and re-locking it) is an open cleanup, and the patch
+  `ggml_cuda_quantize_q8_1_dispatch` have no caller. D3b drops the
+  quantize.cu/.cuh part (upstream cd4ed902e also removed the quantizer's
+  unused `ids`/`type_src0`); the MMVQ dispatch split stays, and the patch
   goes with the benchmark if that is ever retired.
 - **Original purpose:** comparison validation needed the exact selected MMVQ and Q8_1
   preparation effects. The shared describe/execute endpoints fill pointer-free

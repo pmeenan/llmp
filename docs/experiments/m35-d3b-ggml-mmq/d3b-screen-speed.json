@@ -1,0 +1,457 @@
+{
+ "slice": "D3b screen on prerelease b12318 (not a gate)",
+ "prereg": "prereg-d3b-screen.json",
+ "prereg_sha256": "ad75d19de25038af4e0a58798d225e17fde6921ad2ece6dbdbe91653851d6704",
+ "protocol": "tools/speed_gate.py (protocol constants unchanged), 2 blocks per family, slowdown positive when the new arm is slower",
+ "host": "spark",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "jobs": [
+  "d3b-screen1 (deepseek, qwen38-gguf, gemma26, qwen38, llama32; its gptoss runs failed: artifact outside the default store)",
+  "d3b-screen-gptoss (gptoss with LLMP_TEST_V1_STORE=m35-f4/store)"
+ ],
+ "arms": {
+  "old": "main 57c3bc88, git archive built on spark (~/src/llmp-wt/d3b-main)",
+  "new": "D3b working tree, GGML b12318 7021f7e09, lock tree 7628db6b\u2026"
+ },
+ "raw": "outside Git (~/.local/share/llmp/m35-d3b/screen on spark)",
+ "families": {
+  "deepseek": {
+   "verdict_at_two_blocks": "INCOMPLETE",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "mean": -0.00316,
+     "upper": 0.02749,
+     "sd": 0.00341,
+     "old_mean": 33.75594,
+     "new_mean": 33.86288,
+     "blocks": 2
+    },
+    "C1.prefill_s": {
+     "mean": 0.01748,
+     "upper": 0.04277,
+     "sd": 0.00282,
+     "old_mean": 8.6603,
+     "new_mean": 8.81298,
+     "blocks": 2
+    },
+    "C1.wall_tok_s": {
+     "mean": 0.01123,
+     "upper": 0.01976,
+     "sd": 0.00095,
+     "old_mean": 10.3016,
+     "new_mean": 10.1865,
+     "blocks": 2
+    },
+    "C2.decode_tok_s": {
+     "mean": -0.00527,
+     "upper": -0.00093,
+     "sd": 0.00048,
+     "old_mean": 34.30381,
+     "new_mean": 34.48513,
+     "blocks": 2
+    },
+    "C2.prefill_s": {
+     "mean": 0.01426,
+     "upper": 0.04376,
+     "sd": 0.00328,
+     "old_mean": 18.3499,
+     "new_mean": 18.61338,
+     "blocks": 2
+    },
+    "C2.wall_tok_s": {
+     "mean": 0.009,
+     "upper": 0.02797,
+     "sd": 0.00211,
+     "old_mean": 9.93778,
+     "new_mean": 9.84875,
+     "blocks": 2
+    },
+    "C4.decode_tok_s": {
+     "mean": -0.00371,
+     "upper": 0.04273,
+     "sd": 0.00517,
+     "old_mean": 51.13276,
+     "new_mean": 51.32329,
+     "blocks": 2
+    },
+    "C4.prefill_s": {
+     "mean": 0.01546,
+     "upper": 0.02567,
+     "sd": 0.00114,
+     "old_mean": 36.3228,
+     "new_mean": 36.88855,
+     "blocks": 2
+    },
+    "C4.wall_tok_s": {
+     "mean": 0.01136,
+     "upper": 0.01513,
+     "sd": 0.00042,
+     "old_mean": 11.06598,
+     "new_mean": 10.94097,
+     "blocks": 2
+    },
+    "peak_gib": {
+     "mean": -0.0085,
+     "upper": 0.10955,
+     "sd": 0.01314,
+     "old_mean": 114.89572,
+     "new_mean": 114.88722,
+     "blocks": 2
+    }
+   }
+  },
+  "qwen38-gguf": {
+   "verdict_at_two_blocks": "INCOMPLETE",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "mean": 0.0011,
+     "upper": 0.01103,
+     "sd": 0.0011,
+     "old_mean": 34.71476,
+     "new_mean": 34.67645,
+     "blocks": 2
+    },
+    "C1.prefill_s": {
+     "mean": 0.00405,
+     "upper": 0.0085,
+     "sd": 0.0005,
+     "old_mean": 6.38286,
+     "new_mean": 6.40874,
+     "blocks": 2
+    },
+    "C1.wall_tok_s": {
+     "mean": 0.00292,
+     "upper": 0.00368,
+     "sd": 8e-05,
+     "old_mean": 12.74454,
+     "new_mean": 12.70735,
+     "blocks": 2
+    },
+    "C2.decode_tok_s": {
+     "mean": 0.00689,
+     "upper": 0.14094,
+     "sd": 0.01492,
+     "old_mean": 52.89882,
+     "new_mean": 52.53379,
+     "blocks": 2
+    },
+    "C2.prefill_s": {
+     "mean": 0.00582,
+     "upper": 0.02376,
+     "sd": 0.002,
+     "old_mean": 12.20274,
+     "new_mean": 12.27403,
+     "blocks": 2
+    },
+    "C2.wall_tok_s": {
+     "mean": 0.00483,
+     "upper": 0.03949,
+     "sd": 0.00386,
+     "old_mean": 15.05971,
+     "new_mean": 14.98715,
+     "blocks": 2
+    },
+    "C4.decode_tok_s": {
+     "mean": -0.01276,
+     "upper": 0.02232,
+     "sd": 0.00391,
+     "old_mean": 75.36639,
+     "new_mean": 76.33497,
+     "blocks": 2
+    },
+    "C4.prefill_s": {
+     "mean": -0.00032,
+     "upper": 0.02643,
+     "sd": 0.00298,
+     "old_mean": 23.51409,
+     "new_mean": 23.50666,
+     "blocks": 2
+    },
+    "C4.wall_tok_s": {
+     "mean": -0.00249,
+     "upper": 0.02529,
+     "sd": 0.00309,
+     "old_mean": 16.92772,
+     "new_mean": 16.96986,
+     "blocks": 2
+    },
+    "peak_gib": {
+     "mean": -0.08896,
+     "upper": 0.82039,
+     "sd": 0.10121,
+     "old_mean": 114.15965,
+     "new_mean": 114.0707,
+     "blocks": 2
+    }
+   }
+  },
+  "gemma26": {
+   "verdict_at_two_blocks": "INCOMPLETE",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "mean": -0.00082,
+     "upper": 0.01911,
+     "sd": 0.00222,
+     "old_mean": 50.13208,
+     "new_mean": 50.17312,
+     "blocks": 2
+    },
+    "C1.prefill_s": {
+     "mean": 0.03517,
+     "upper": 0.10316,
+     "sd": 0.00757,
+     "old_mean": 2.1229,
+     "new_mean": 2.19893,
+     "blocks": 2
+    },
+    "C1.wall_tok_s": {
+     "mean": 0.01581,
+     "upper": 0.03591,
+     "sd": 0.00224,
+     "old_mean": 27.47363,
+     "new_mean": 27.04264,
+     "blocks": 2
+    },
+    "C4.decode_tok_s": {
+     "mean": -0.00581,
+     "upper": 0.01864,
+     "sd": 0.00272,
+     "old_mean": 75.69167,
+     "new_mean": 76.13191,
+     "blocks": 2
+    },
+    "C4.prefill_s": {
+     "mean": -0.00059,
+     "upper": 0.00946,
+     "sd": 0.00112,
+     "old_mean": 7.36861,
+     "new_mean": 7.36427,
+     "blocks": 2
+    },
+    "C4.wall_tok_s": {
+     "mean": -0.00362,
+     "upper": 0.01694,
+     "sd": 0.00229,
+     "old_mean": 35.81729,
+     "new_mean": 35.94705,
+     "blocks": 2
+    },
+    "peak_gib": {
+     "mean": -0.00971,
+     "upper": 0.03854,
+     "sd": 0.00537,
+     "old_mean": 40.0677,
+     "new_mean": 40.05799,
+     "blocks": 2
+    }
+   }
+  },
+  "qwen38": {
+   "verdict_at_two_blocks": "INCOMPLETE",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "mean": -0.0042,
+     "upper": 0.04204,
+     "sd": 0.00515,
+     "old_mean": 48.09197,
+     "new_mean": 48.29386,
+     "blocks": 2
+    },
+    "C1.prefill_s": {
+     "mean": -0.00142,
+     "upper": 0.01476,
+     "sd": 0.0018,
+     "old_mean": 3.2817,
+     "new_mean": 3.27703,
+     "blocks": 2
+    },
+    "C1.wall_tok_s": {
+     "mean": -0.00255,
+     "upper": 0.02784,
+     "sd": 0.00338,
+     "old_mean": 21.58342,
+     "new_mean": 21.63829,
+     "blocks": 2
+    },
+    "C2.decode_tok_s": {
+     "mean": -0.00216,
+     "upper": 0.05864,
+     "sd": 0.00677,
+     "old_mean": 69.92802,
+     "new_mean": 70.07954,
+     "blocks": 2
+    },
+    "C2.prefill_s": {
+     "mean": -0.00446,
+     "upper": 0.07889,
+     "sd": 0.00928,
+     "old_mean": 6.92039,
+     "new_mean": 6.88938,
+     "blocks": 2
+    },
+    "C2.wall_tok_s": {
+     "mean": -0.00412,
+     "upper": 0.07426,
+     "sd": 0.00872,
+     "old_mean": 23.55879,
+     "new_mean": 23.65555,
+     "blocks": 2
+    },
+    "C4.decode_tok_s": {
+     "mean": -2e-05,
+     "upper": 0.03527,
+     "sd": 0.00393,
+     "old_mean": 84.38959,
+     "new_mean": 84.39115,
+     "blocks": 2
+    },
+    "C4.prefill_s": {
+     "mean": -0.00361,
+     "upper": 0.03131,
+     "sd": 0.00389,
+     "old_mean": 14.39806,
+     "new_mean": 14.34604,
+     "blocks": 2
+    },
+    "C4.wall_tok_s": {
+     "mean": -0.00181,
+     "upper": 0.03201,
+     "sd": 0.00377,
+     "old_mean": 24.26422,
+     "new_mean": 24.30815,
+     "blocks": 2
+    },
+    "peak_gib": {
+     "mean": -0.00259,
+     "upper": 0.04102,
+     "sd": 0.00485,
+     "old_mean": 114.2872,
+     "new_mean": 114.2846,
+     "blocks": 2
+    }
+   }
+  },
+  "llama32": {
+   "verdict_at_two_blocks": "INCOMPLETE",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "mean": 0.00702,
+     "upper": 0.06444,
+     "sd": 0.00639,
+     "old_mean": 159.12374,
+     "new_mean": 158.01338,
+     "blocks": 2
+    },
+    "C1.prefill_s": {
+     "mean": 0.01233,
+     "upper": 0.02369,
+     "sd": 0.00126,
+     "old_mean": 0.50316,
+     "new_mean": 0.5094,
+     "blocks": 2
+    },
+    "C1.wall_tok_s": {
+     "mean": 0.00872,
+     "upper": 0.04708,
+     "sd": 0.00427,
+     "old_mean": 98.24763,
+     "new_mean": 97.39581,
+     "blocks": 2
+    },
+    "C4.decode_tok_s": {
+     "mean": 0.01137,
+     "upper": 0.05215,
+     "sd": 0.00454,
+     "old_mean": 347.25682,
+     "new_mean": 343.33741,
+     "blocks": 2
+    },
+    "C4.prefill_s": {
+     "mean": 0.01302,
+     "upper": 0.05875,
+     "sd": 0.00509,
+     "old_mean": 1.91173,
+     "new_mean": 1.93679,
+     "blocks": 2
+    },
+    "C4.wall_tok_s": {
+     "mean": 0.01304,
+     "upper": 0.05598,
+     "sd": 0.00478,
+     "old_mean": 149.16123,
+     "new_mean": 147.23074,
+     "blocks": 2
+    },
+    "peak_gib": {
+     "mean": -0.02283,
+     "upper": 0.06497,
+     "sd": 0.00977,
+     "old_mean": 6.31586,
+     "new_mean": 6.29303,
+     "blocks": 2
+    }
+   }
+  },
+  "gptoss": {
+   "verdict_at_two_blocks": "INCOMPLETE",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "mean": -0.0005,
+     "upper": 0.00075,
+     "sd": 0.00014,
+     "old_mean": 54.56634,
+     "new_mean": 54.59351,
+     "blocks": 2
+    },
+    "C1.prefill_s": {
+     "mean": -0.06278,
+     "upper": -0.03021,
+     "sd": 0.00363,
+     "old_mean": 2.91384,
+     "new_mean": 2.73652,
+     "blocks": 2
+    },
+    "C1.wall_tok_s": {
+     "mean": -0.0344,
+     "upper": -0.01718,
+     "sd": 0.00192,
+     "old_mean": 24.42345,
+     "new_mean": 25.27809,
+     "blocks": 2
+    },
+    "C4.decode_tok_s": {
+     "mean": 0.00185,
+     "upper": 0.01363,
+     "sd": 0.00131,
+     "old_mean": 89.6341,
+     "new_mean": 89.46846,
+     "blocks": 2
+    },
+    "C4.prefill_s": {
+     "mean": -0.06336,
+     "upper": -0.05449,
+     "sd": 0.00099,
+     "old_mean": 10.99049,
+     "new_mean": 10.31575,
+     "blocks": 2
+    },
+    "C4.wall_tok_s": {
+     "mean": -0.0405,
+     "upper": -0.03624,
+     "sd": 0.00047,
+     "old_mean": 30.73446,
+     "new_mean": 32.00462,
+     "blocks": 2
+    },
+    "peak_gib": {
+     "mean": 0.02376,
+     "upper": 0.18981,
+     "sd": 0.01848,
+     "old_mean": 114.233,
+     "new_mean": 114.25675,
+     "blocks": 2
+    }
+   }
+  }
+ }
+}

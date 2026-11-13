@@ -1,6 +1,8 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6667ca4..cd5d508 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -806,7 +806,7 @@
+@@ -856,7 +856,7 @@
      }
  
      // Write back final result:
@@ -9,7 +11,7 @@
  }
  
  // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
-@@ -917,7 +917,7 @@
+@@ -967,7 +967,7 @@
      }
  
      // Write back final result:
@@ -18,7 +20,7 @@
  }
  
  template<int D> // D == head size
-@@ -975,7 +975,7 @@
+@@ -1025,7 +1025,7 @@
          VKQ_denominator += KQ_max_scale * meta[l].y;
      }
  
@@ -27,9 +29,11 @@
  }
  
  template <int DV, int ncols1, int ncols2>
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 4c6edb3..151cea6 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-@@ -1765,8 +1765,8 @@
+@@ -1872,8 +1872,8 @@
  
                          if (!needs_fixup && !is_fixup) {
                              const float KQ_rowsum_j = meta_j[1];
