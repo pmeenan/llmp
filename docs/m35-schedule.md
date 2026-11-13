@@ -205,7 +205,7 @@ work, keeping four builders.
 
 **Landed 2026-11-12/13** (plan.md holds each item's status): D5, fill1, tools3a, fail-fast, F11b-1,
 fill2, tools3b, C7, F11b-2, fill3 (N3, N5, N6; N7 closed), D3b, D3a-h, MediaAPI (MP4 spill moved
-to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b. In flight: G4, S1/J1c, F11, P1b. Reopened: G6c
+to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes. In flight: G4, J1c (then S1b), F11, P1c. Reopened: G6c
 (rewrite on b12318). New: F11b-3.
 
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):
