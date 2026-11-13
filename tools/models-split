@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Runs the `models` tests split by model family across the Sparks, and collects both results.
+
+    tools/models-split --tree DIR [--hosts spark,spark-b] [-R REGEX] [--name NAME]
+                       [--class gpu | --class functional] [--timeout S] [--dry-run]
+                       [--pin FAMILY=HOST] [-- CTEST_ARGS...]
+
+`mise run test:models` runs it, from the workstation. DIR is the source
+tree on every host (a path under the remote home, such as
+~/src/llmp-wt/X), already synced and built there (`mise run build --
+spark-native --locked`); each host's `build/spark-native` lists its tests.
+The `models` tests (with -R, those its regex also matches) are grouped by
+model family (FAMILIES below: a test belongs to the first family whose
+regex matches its name, the rest to `other`), and each family goes whole to
+one host: a family that needs v1 artifacts goes only to a host whose
+published store holds them all, and the families are balanced by their
+expected time (the hosts' CTest cost data, a suite's estimated from its
+cases' entries until it has its own). Each host then runs its share as one
+spark-job (`--tests-from-file`), and this tool waits for both and prints
+each host's summary: the failed and skipped tests by name, and its time.
+
+Each host's job is `--gpu` (exclusive) by default. With `--class
+functional`, a share whose families all have a measured peak below a whole
+host runs as `--gpu-functional --mem` the largest of them, beside builds
+that leave that memory free; any other share (one with dsv4, qwen38 or an
+unmeasured family, so plain `-L models`) still runs as `--gpu`
+(docs/workflow.md, "Long runs on the Sparks"). Exit status: 0 when
+every host's job succeeded with no unexpected skip, 3 when they passed but
+skipped a case not in EXPECTED_SKIPS (every skip is named in the summary,
+from each run's LastTest.log), 1 when one failed or could not start (the
+others are then killed), 2 for a usage or setup error. Each job's
+--timeout is twice its share's expected time plus 10 min, at least 3600 s,
+unless --timeout says otherwise; jobs start with `-C` the tree, so their
+owner is the tree's path.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import concurrent.futures
+import json
+import pathlib
+import re
+import shlex
+import subprocess
+import time
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+V1_IDS = REPO / "tests" / "unit" / "data" / "v1_frozen" / "v1-ids.json"
+PRESET = "spark-native"
+UNKNOWN_COST = 30.0  # seconds, for a test without cost data
+
+# name, the test-name regex (Python), the v1 artifacts it needs by v1-ids.json
+# name, and its measured peak memory as a functional job: "host" when it
+# needs the whole host, None while unmeasured. The regexes follow
+# docs/workflow.md's areas; the first that matches a test takes it (image
+# before importer: "ImageRequest" tests import nothing). dsv4 and qwen38 were
+# measured (tools3b, spark and spark-b, 2026-11-12: MemAvailable fell to
+# 2.7-2.9 GiB of 121.7, their servers sizing themselves to the headroom).
+FAMILIES = [
+    ("tokenizer", r"ChatTokens|ChatCorpus|Vocabularies|Nfc|ChatAssets|Agreement", [], None),
+    ("image", r"ImageGeneration|ImageRequest|ImageSpatial|ImageWholeVae|ImageTimestep",
+     ["qwen-image", "qwen-image-text-encoder", "qwen-image-transformer", "qwen-image-vae"], None),
+    ("importer", r"Import|SpecModels|Exl3Trellis|DecodeProof", [], None),
+    ("dsv4", r"Dsv4", ["deepseek", "dspark", "deepseek-iq2xxs"], "host"),
+    ("qwen38", r"Qwen38", ["qwen38-gguf", "qwen38-modelopt", "qwen38-modelopt-mtp"], "host"),
+    ("gemma4", r"Gemma4|Gemma26|Gemma31|GemmaAssistantV1",
+     ["gemma26", "gemma26-assistant", "gemma31", "gemma31-assistant"], None),
+    ("gemma23", r"Gemma2|Gemma3|GemmaEngine|GemmaNativeV1|ComponentRunnerGpu|ComponentsModels",
+     ["gemma2", "gemma3"], None),
+    ("dense", r"DenseDecoder|Qwen2|Exl3|WeightFilesServing",
+     ["qwen2-fp16", "qwen2-exl3-4.0", "qwen2-exl3-4.5", "llama32-1b-q8_0", "llama32-1b-q4_k_m"], None),
+]
+# Tests no family names: they may need any artifact, so only a host holding
+# the whole pinned store (or a --pin) takes them.
+OTHER = ("other", r"", ["*"], None)
+
+
+# Skips that are expected on the Sparks, each with its reason: opt-in halves
+# that need a scratch store or a confined cgroup the plain run does not set
+# up. Every skip is still printed (RE-053); only one not listed here makes
+# the run incomplete.
+EXPECTED_SKIPS = {
+    "ImportMlxNormalizeModelsTest.RealStagedCheckpointNormalizesPublishesAdmitsAndPlansAffineSplitWeights":
+        "the opt-in 106 GB publication half needs LLMP_TEST_MLX_PUBLICATION_STORE",
+    "ImportModelOptModelsTest.ClosedNativeTargetOwnsEverySourceAndPreservesFormats":
+        "opt-in confined proof: an 8 GiB memory.max cgroup (tools/job-proof) and the ModelOpt source/store",
+    "ImportModelOptModelsTest.PublishesPinnedNativeTargetWithCompleteSourceAuthentication":
+        "opt-in confined proof: an 8 GiB memory.max cgroup (tools/job-proof) and the ModelOpt source/store",
+}
+WAIT_RETRIES = 5  # `spark-job wait` reattempts after an ssh drop
+
+
+class SetupError(Exception):
+    pass
+
+
+def ssh(host: str, script: str, check: bool = True) -> subprocess.CompletedProcess:
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", host, script], capture_output=True, text=True)
+    if check and result.returncode:
+        raise SetupError(f"{host}: {script!r} failed: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def remote_dir(tree: str) -> str:
+    """A shell word for DIR on the remote host, with ~ expanded there."""
+    if tree.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(tree[2:])
+    return shlex.quote(tree)
+
+
+def list_tests(host: str, tree: str) -> list[str]:
+    build = f"{remote_dir(tree)}/build/{PRESET}"
+    script = (f"ctest=$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' {build}/CMakeCache.txt) && "
+              f'"$ctest" --test-dir {build} -N -L models --show-only=json-v1')
+    try:
+        tests = json.loads(ssh(host, script).stdout)["tests"]
+    except (ValueError, KeyError) as e:
+        raise SetupError(f"{host}: cannot list the models tests in {tree}: {e}") from None
+    return [t["name"] for t in tests]
+
+
+def costs(host: str, tree: str) -> dict[str, float]:
+    path = f"{remote_dir(tree)}/build/{PRESET}/Testing/Temporary/CTestCostData.txt"
+    out = {}
+    for line in ssh(host, f"cat {path} 2>/dev/null || true").stdout.splitlines():
+        if line.strip() == "---":
+            break
+        parts = line.rsplit(" ", 2)
+        if len(parts) == 3:
+            try:
+                out[parts[0]] = float(parts[2])
+            except ValueError:
+                pass
+    return out
+
+
+def cost_of(name: str, known: dict[str, float]) -> float:
+    """A test's expected seconds: its own entry, else its cases' entries (a suite from before suites)."""
+    if name in known:
+        return known[name]
+    suite = name.removeprefix("unit.").split(".")[0]
+    cases = [c for n, c in known.items()
+             if n.startswith(f"unit.{suite}.") or f"/{suite}." in n]
+    return sum(cases) if cases else UNKNOWN_COST
+
+
+def held_artifacts(host: str) -> set[str]:
+    script = 'ls "${LLMP_TEST_V1_STORE:-$HOME/.local/share/llmp/artifacts}/" 2>/dev/null || true'
+    ids = set(ssh(host, script).stdout.split())
+    pinned = json.loads(V1_IDS.read_text())
+    names, current = pinned["names"], pinned["artifacts"]
+    return {name for v0, name in names.items() if current.get(v0, v0) in ids}
+
+
+def pinned_names() -> set[str]:
+    return set(json.loads(V1_IDS.read_text())["names"].values())
+
+
+def needs(family: tuple) -> set[str]:
+    """The v1 names a family needs; `*` is the whole pinned store."""
+    return pinned_names() if "*" in family[2] else set(family[2])
+
+
+def family_of(name: str) -> tuple:
+    return next((f for f in FAMILIES if re.search(f[1], name)), OTHER)
+
+
+def job_flags(share: list[tuple], cls: str) -> list[str]:
+    """A host share's spark-job class: --gpu-functional only when every family's peak is measured below a
+    whole host; a share with dsv4 or qwen38 (so plain -L models) or an unmeasured family runs as --gpu."""
+    sizes = [f[3] for f, _, _ in share]
+    if cls == "gpu" or any(size in (None, "host") for size in sizes):
+        return ["--gpu"]
+    return ["--gpu-functional", "--mem", f"{max(size_of(x) for x in sizes) >> 30}G"]
+
+
+def size_of(text: str) -> int:
+    return int(float(text[:-1]) * (1 << {"K": 10, "M": 20, "G": 30, "T": 40}[text[-1].upper()]))
+
+
+def partition(tests: list[str], hosts: list[str], known: dict[str, float], held: dict[str, set[str]],
+              pins: dict[str, str]) -> dict[str, list[tuple]]:
+    """Each host's families, each (family, its tests, their expected seconds)."""
+    groups: dict[str, tuple] = {}
+    for name in tests:
+        family = family_of(name)
+        _, members, total = groups.get(family[0], (family, [], 0.0))
+        groups[family[0]] = (family, members + [name], total + cost_of(name, known))
+    shares: dict[str, list[tuple]] = {h: [] for h in hosts}
+    load = {h: 0.0 for h in hosts}
+    for family, members, total in sorted(groups.values(), key=lambda g: -g[2]):
+        able = [h for h in hosts if needs(family) <= held[h]]
+        if family[0] in pins:
+            able = [h for h in able if h == pins[family[0]]]
+        if not able:
+            missing = {h: sorted(needs(family) - held[h]) for h in hosts}
+            raise SetupError(f"no host can run family {family[0]}: missing artifacts {missing}"
+                             + (f" (pinned to {pins[family[0]]})" if family[0] in pins else ""))
+        host = min(able, key=lambda h: load[h])
+        shares[host].append((family, members, total))
+        load[host] += total
+    return shares
+
+
+def skipped_cases(text: str) -> list[str]:
+    """The GoogleTest cases a CTest log shows skipped, once each."""
+    return list(dict.fromkeys(re.findall(r"^(?:\d+: )?\[  SKIPPED \] ([^\s,]+\.[^\s,]+)", text, re.M)))
+
+
+def summary(host: str, name: str, tree: str) -> tuple[str, str]:
+    """Waits for the host's job; its outcome (done, incomplete or failed) and its summary.
+
+    A job that passed with skipped cases is incomplete: a skip in the models
+    set means a missing checkpoint or artifact, so the set did not run whole
+    (RE-053). The cases come from the run's LastTest.log.
+    """
+    for attempt in range(WAIT_RETRIES + 1):  # 255 is ssh's own failure: the job may well run on
+        waited = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", host,
+                                 f"~/.local/bin/spark-job wait {name}"], capture_output=True, text=True)
+        if waited.returncode != 255:
+            break
+        time.sleep(min(60, 5 * (attempt + 1)))
+    status = ssh(host, f"~/.local/bin/spark-job status {name} --json", check=False)
+    try:
+        info = json.loads(status.stdout)
+        log, admitted = info["log"], info.get("admitted") or info.get("start") or 0
+    except (ValueError, KeyError):
+        return "failed", waited.stdout + waited.stderr
+    text = ssh(host, f"cat {shlex.quote(log)}", check=False).stdout
+    last = f"{remote_dir(tree)}/build/{PRESET}/Testing/Temporary/LastTest.log"
+    # Only a LastTest.log this job wrote.
+    ctest_log = ssh(host, f"[ $(stat -c %Y {last}) -ge {int(admitted)} ] && cat {last}", check=False).stdout
+    keep = []
+    for line in text.splitlines():
+        if (re.search(r"tests passed|tests failed|Total Test time|\*\*\*(Failed|Skipped|Not Run|Timeout)"
+                      r"|^failed cases:", line)
+                or line.startswith("The following tests")):
+            keep.append(line)
+        elif keep and keep[-1].startswith("The following tests") and line.startswith("\t"):
+            keep.append(line)
+    skipped = skipped_cases(ctest_log)
+    unexpected = [c for c in skipped if c not in EXPECTED_SKIPS]
+    for case in skipped:
+        keep.append(f"skipped: {case}" + (f" (expected: {EXPECTED_SKIPS[case]})" if case in EXPECTED_SKIPS
+                                          else " (NOT EXPECTED)"))
+    if not ctest_log:
+        keep.append("no LastTest.log from this run: skips unknown")
+    state = "failed" if waited.returncode else ("incomplete" if unexpected or not ctest_log else "done")
+    return state, "\n".join(keep[-200:]) or waited.stdout
+
+
+def share_timeout(expected: float) -> int:
+    """A share's job timeout: twice its expected seconds plus 10 min, at least an hour."""
+    return max(3600, int(2 * expected + 600))
+
+
+def start_jobs(shares: dict, args, ctest_args: list[str], jobs: dict[str, str]) -> None:
+    """Writes each host's test list and starts its job, recording each started job in `jobs`.
+
+    Raises SetupError on any failure (a list write or a start); the caller
+    kills what `jobs` holds by then.
+    """
+    for host, share in shares.items():
+        if not share:
+            continue
+        names = sorted(n for _, members, _ in share for n in members)
+        expected = sum(total for _, _, total in share)
+        flags = job_flags(share, args.cls)
+        timeout = args.timeout or share_timeout(expected)
+        print(f"{host}: {', '.join(f[0] for f, _, _ in share)}: {len(names)} tests, about "
+              f"{expected / 60:.0f} min, {' '.join(flags)}, --timeout {timeout}")
+        if args.dry_run:
+            for name in names:
+                print(f"  {name}")
+            continue
+        name = f"{args.name}-{host}"
+        listing = f".cache/llmp/models-split/{name}.txt"
+        ssh(host, f'mkdir -p "$HOME"/.cache/llmp/models-split && cat > "$HOME"/{listing}'
+                  f" <<'EOF'\n" + "\n".join(names) + "\nEOF")
+        test = (f"~/.local/bin/mise run test -- {PRESET} --locked -- "
+                f'--tests-from-file "$HOME"/{listing} {shlex.join(ctest_args)}').strip()
+        # -C names the tree, so the job's owner is the tree's path (one waiting ticket per owner).
+        start = (f"cd {remote_dir(args.tree)} && ~/.local/bin/spark-job start {' '.join(flags)} "
+                 f'-C "$PWD" --name {name} --timeout {timeout} -- bash -c {shlex.quote(test)}')
+        started = ssh(host, start, check=False)
+        if started.returncode:
+            raise SetupError(f"{host}: not started: {started.stderr.strip()}")
+        print(f"{host}: started {name}")
+        jobs[host] = name
+
+
+def start_or_kill(shares: dict, args, ctest_args: list[str]) -> dict[str, str] | None:
+    """Every share's job started, or none left running: a failure kills those already started."""
+    jobs: dict[str, str] = {}
+    try:
+        start_jobs(shares, args, ctest_args, jobs)
+    except SetupError as e:
+        print(f"models-split: {e}", file=sys.stderr)
+        for host, name in jobs.items():  # never leave a started share running unwatched
+            ssh(host, f"~/.local/bin/spark-job kill {name}", check=False)
+            print(f"{host}: killed {name}", file=sys.stderr)
+        return None
+    return jobs
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    ctest_args = []
+    if "--" in argv:
+        at = argv.index("--")
+        argv, ctest_args = argv[:at], argv[at + 1:]
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--tree", required=True, help="the source tree on each host, synced and built")
+    parser.add_argument("--hosts", default="spark,spark-b", help="comma-separated (default spark,spark-b)")
+    parser.add_argument("-R", "--regex", help="only the models tests this (Python) regex matches")
+    parser.add_argument("--name", default=f"models-{time.strftime('%m%d-%H%M%S')}",
+                        help="the jobs' name prefix (default models-<time>)")
+    parser.add_argument("--class", dest="cls", choices=("gpu", "functional"), default="gpu",
+                        help="each host's job: exclusive (gpu, the default) or --gpu-functional with "
+                             "its families' largest --mem")
+    parser.add_argument("--timeout", type=int,
+                        help="each host job's --timeout, seconds (default: twice its share's expected "
+                             "time plus 10 min, at least 3600)")
+    parser.add_argument("--pin", action="append", default=[], metavar="FAMILY=HOST",
+                        help="run a family on this host")
+    parser.add_argument("--dry-run", action="store_true", help="print the partition; start nothing")
+    args = parser.parse_args(argv)
+    hosts = [h for h in args.hosts.split(",") if h]
+    pins = dict(p.split("=", 1) for p in args.pin)
+    try:
+        tests = list_tests(hosts[0], args.tree)
+        for host in hosts[1:]:
+            other = set(list_tests(host, args.tree))
+            if other != set(tests):
+                raise SetupError(f"{host} lists other models tests than {hosts[0]} "
+                                 f"(differs in {sorted(other ^ set(tests))[:5]}): sync and build both")
+        if args.regex:
+            tests = [t for t in tests if re.search(args.regex, t)]
+        if not tests:
+            raise SetupError("no models test selected")
+        known = {}
+        for host in hosts:
+            for name, cost in costs(host, args.tree).items():
+                known[name] = max(cost, known.get(name, 0.0))
+        held = {h: held_artifacts(h) for h in hosts}
+        shares = partition(tests, hosts, known, held, pins)
+    except SetupError as e:
+        print(f"models-split: {e}", file=sys.stderr)
+        return 2
+    jobs = start_or_kill(shares, args, ctest_args)
+    if jobs is None:
+        return 1
+    if args.dry_run:
+        return 0
+    began = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(len(jobs) or 1) as pool:
+        waits = {host: pool.submit(summary, host, name, args.tree) for host, name in jobs.items()}
+        results = {host: w.result() for host, w in waits.items()}
+    states = {host: state for host, (state, _) in results.items()}
+    for host, (state, text) in results.items():
+        print(f"=== {host} ({jobs[host]}): {state}\n{text}")
+    verdict = ("all passed" if set(states.values()) == {"done"} else
+               "incomplete: cases skipped" if "failed" not in states.values() else "failures above")
+    print(f"models-split: {verdict}; waited {(time.monotonic() - began) / 60:.1f} min")
+    return 0 if verdict == "all passed" else (3 if verdict.startswith("incomplete") else 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

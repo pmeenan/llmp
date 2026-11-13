@@ -214,6 +214,91 @@ function(llmp_cublas_runpath target)
   target_link_options(${target} PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/${runtime}")
 endfunction()
 
+# One CTest test per GoogleTest suite of `target` (its sources scanned as
+# gtest_add_tests scans them), or per GROUPS entry "name=filter" in place
+# of the suites its filter names; their names in `out`.
+function(llmp_gtest_suites target groups out remainders_out)
+  get_property(sources TARGET ${target} PROPERTY SOURCES)
+  set(suites "")
+  foreach(source IN LISTS sources)
+    if(NOT source MATCHES "\\.(cc|cpp|cu)$")
+      continue()
+    endif()
+    if(NOT IS_ABSOLUTE "${source}")
+      set(source "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(READ "${source}" contents)
+    # As gtest_add_tests reads them: no brackets or semicolons to split the list of hits.
+    string(REGEX REPLACE "[][;]" " " contents "${contents}")
+    set(macro "(TYPED_TEST_P|TYPED_TEST|TEST_P|TEST_F|TEST)[ \t\r\n]*\\([ \t\r\n]*([A-Za-z_0-9]+)[ \t\r\n]*,")
+    string(REGEX MATCHALL "(^|[^A-Za-z_0-9])${macro}" hits "${contents}")
+    foreach(hit IN LISTS hits)
+      string(REGEX MATCH "${macro}" hit "${hit}")
+      set(kind "${CMAKE_MATCH_1}")
+      set(suite "${CMAKE_MATCH_2}")
+      if(suite MATCHES "^DISABLED_")
+        continue()
+      elseif(kind STREQUAL "TEST_P" OR kind STREQUAL "TYPED_TEST_P")
+        list(APPEND suites "${suite}=*/${suite}.*")
+      elseif(kind STREQUAL "TYPED_TEST")
+        list(APPEND suites "${suite}=${suite}/*.*")
+      else()
+        list(APPEND suites "${suite}=${suite}.*")
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES suites)
+  if(NOT suites)
+    message(FATAL_ERROR "llmp_gtest_suites(${target}): no GoogleTest suite in its sources")
+  endif()
+  set(names "")
+  set(covered "")
+  set(remainders "")
+  set(group_filters "")
+  foreach(group IN LISTS groups)
+    if(NOT group MATCHES "^([A-Za-z_0-9.]+)=(.+)$")
+      message(FATAL_ERROR "llmp_gtest_suites(${target}): GROUPS entry ${group} is not name=filter")
+    endif()
+    set(name "${CMAKE_MATCH_1}")
+    set(filter "${CMAKE_MATCH_2}")
+    set(named FALSE)
+    foreach(entry IN LISTS suites)
+      string(REGEX REPLACE "=.*" "" suite "${entry}")
+      if(filter MATCHES "(^|[^A-Za-z_0-9])${suite}\\.")
+        list(APPEND covered "${suite}")
+        set(named TRUE)
+      endif()
+    endforeach()
+    if(NOT named)
+      message(FATAL_ERROR "llmp_gtest_suites(${target}): GROUPS filter ${filter} names no suite")
+    endif()
+    if(filter MATCHES "-")
+      message(FATAL_ERROR "llmp_gtest_suites(${target}): GROUPS filter ${filter} has a negative part")
+    endif()
+    list(APPEND group_filters "${filter}")
+    add_test(NAME unit.${name} COMMAND ${target} --gtest_filter=${filter})
+    list(APPEND names unit.${name})
+  endforeach()
+  foreach(entry IN LISTS suites)
+    string(REGEX REPLACE "=.*" "" suite "${entry}")
+    string(REGEX REPLACE "^[^=]*=" "" filter "${entry}")
+    if(NOT suite IN_LIST covered)
+      add_test(NAME unit.${suite} COMMAND ${target} --gtest_filter=${filter})
+      list(APPEND names unit.${suite})
+    else()
+      # What the groups leave of the suite (a parameter added later), which
+      # may be nothing: no case is ever dropped.
+      string(REPLACE ";" ":" negative "${group_filters}")
+      add_test(NAME unit.${suite}.others COMMAND ${target} "--gtest_filter=${filter}-${negative}")
+      list(APPEND names unit.${suite}.others)
+      list(APPEND remainders unit.${suite}.others)
+    endif()
+  endforeach()
+  set(${out} ${names} PARENT_SCOPE)
+  set(${remainders_out} ${remainders} PARENT_SCOPE)
+endfunction()
+
 # A GoogleTest executable that needs a GPU (label `gpu`): a GB10, and for
 # the tests DISCRETE names (Suite.Name, or ALL) also the discrete GPUs a
 # build targets (label `gpu-discrete` as well, where the build has any;
@@ -227,14 +312,39 @@ endfunction()
 # TIMING names the tests (as DISCRETE does) that assert wall-clock or CPU
 # bounds, label `timing`: they run only in exclusive Spark jobs
 # (docs/workflow.md, "Long runs on the Sparks").
+# A MODELS target without DISCRETE or TIMING registers one CTest test per
+# GoogleTest suite instead (unit.<Suite>, running <Suite>.* in one
+# process), so a suite's cases can share a model they load once
+# (docs/workflow.md, "Model tests"). GROUPS "name=filter"... replaces the
+# suites a filter names by a test of its own (unit.<name>): one process per
+# parameter of a parameterized suite whose parameters load different
+# models; unit.<Suite>.others runs whatever the groups leave of the suite
+# (possibly nothing, which passes). A suite process carries LLMP_TEST_SUITE_RUN; its main
+# (tests/support/gtest_main.cc) fails when its filter selects nothing and
+# exits 77, which CTest reports as Skipped, only when every selected case
+# skipped and none failed. LLMP_TEST_CASES, a GoogleTest filter in the
+# caller's environment, narrows each suite process to the cases it matches.
 function(llmp_gpu_gtest target)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "MODELS" "" "DISCRETE;DISCRETE_EXCEPT;ENVIRONMENT;TIMING")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "MODELS" ""
+                        "DISCRETE;DISCRETE_EXCEPT;ENVIRONMENT;TIMING;GROUPS")
   if(arg_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR "llmp_gpu_gtest(${target}): unexpected ${arg_UNPARSED_ARGUMENTS}")
   endif()
   target_link_libraries(${target} PRIVATE llmp_test_main llmp_test_expected llmp_warnings)
   llmp_test_executable(${target})
   llmp_cublas_runpath(${target})
+  if(arg_MODELS AND NOT arg_DISCRETE AND NOT arg_TIMING)
+    llmp_gtest_suites(${target} "${arg_GROUPS}" tests remainders)
+    set(environment ${arg_ENVIRONMENT} LLMP_TEST_SUITE_RUN=1)
+    set_tests_properties(${tests} PROPERTIES LABELS "gpu;models" RESOURCE_LOCK llmp_gpu
+                         SKIP_RETURN_CODE 77 ENVIRONMENT "${environment}")
+    if(remainders)
+      set_property(TEST ${remainders} APPEND PROPERTY ENVIRONMENT LLMP_TEST_SUITE_REMAINDER=1)
+    endif()
+    return()
+  elseif(arg_GROUPS)
+    message(FATAL_ERROR "llmp_gpu_gtest(${target}): GROUPS needs MODELS without DISCRETE or TIMING")
+  endif()
   gtest_add_tests(TARGET ${target} TEST_PREFIX unit. TEST_LIST tests)
   set(labels gpu)
   if(arg_MODELS)

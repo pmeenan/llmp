@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 TOOL = pathlib.Path(__file__).resolve().parent.parent / "spark-job"
@@ -24,6 +25,12 @@ def write_atomic(path: pathlib.Path, value: dict) -> None:
     """As the tool writes its records: a supervisor reading meanwhile sees the old or the new file."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value))
+    os.replace(tmp, path)
+
+
+def write_text_atomic(path: pathlib.Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
     os.replace(tmp, path)
 
 
@@ -45,10 +52,37 @@ class SparkJobTest(unittest.TestCase):
         fake_bin.mkdir()
         (fake_bin / "nvidia-smi").write_text("#!/bin/sh\nexit 0\n")
         (fake_bin / "nvidia-smi").chmod(0o755)
+        # A systemd-run that records its arguments and runs the command after `--`
+        # ($FAKE_SCOPE_FAIL makes it refuse, as a host without a user manager does).
+        self.scopes = self.tmp / "scopes"
+        (fake_bin / "systemd-run").write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> {self.scopes}\n"
+            '[ -n "$FAKE_SCOPE_FAIL" ] && { echo "no user manager" >&2; exit 1; }\n'
+            'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n')
+        (fake_bin / "systemd-run").chmod(0o755)
         self.env = dict(os.environ, LLMP_JOBS_DIR=str(self.tmp / "jobs"),
                         PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
         self.env.pop("LLMP_JOBS_SHARED", None)
+        self.env.pop("LLMP_JOB_OWNER", None)
+        self.env.pop("FAKE_SCOPE_FAIL", None)
+        for name in ("LLMP_JOBS_SHARED_MEM", "LLMP_JOBS_MEM_HEADROOM"):
+            self.env.pop(name, None)
+        # A host of 128 GiB with 8 GiB in use, so admission never depends on this host's memory.
+        self.meminfo = self.tmp / "meminfo"
+        self.set_memory(total_gib=128, available_gib=120)
+        self.env["LLMP_JOBS_MEMINFO"] = str(self.meminfo)
+        # The in-process Admission tests read it too.
+        patcher = unittest.mock.patch.dict(os.environ, {"LLMP_JOBS_MEMINFO": str(self.meminfo)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.started = []
+
+    def set_memory(self, total_gib: float, available_gib: float) -> None:
+        kib = 1 << 20
+        write_text_atomic(self.meminfo, f"MemTotal:       {int(total_gib * kib)} kB\n"
+                                        f"MemFree:        {int(available_gib * kib) // 2} kB\n"
+                                        f"MemAvailable:   {int(available_gib * kib)} kB\n")
 
     def tearDown(self):
         for name in self.started:  # nothing a test started outlives it
@@ -416,7 +450,7 @@ class SparkJobTest(unittest.TestCase):
     def test_flags_are_checked(self):
         both = self.run_tool("start", "--name", "x", "--gpu", "--shared", "--", "true")
         self.assertNotEqual(both.returncode, 0)
-        self.assertIn("not both", both.stderr)
+        self.assertIn("exclusive of one another", both.stderr)
         bad = dict(self.env, LLMP_JOBS_SHARED="0")
         refused = subprocess.run([sys.executable, "-B", str(TOOL), "start", "--name", "x", "--shared",
                                   "--", "true"], env=bad, cwd=self.tmp, capture_output=True, text=True)
@@ -607,8 +641,8 @@ class SparkJobTest(unittest.TestCase):
         cls = runpy.run_path(str(TOOL))["Admission"]
         made = []
 
-        def make(kind, slots=2, ticket=None, name=None):
-            made.append(cls(root, kind, slots, ticket, name))
+        def make(kind, slots=2, ticket=None, name=None, mem=None):
+            made.append(cls(root, kind, slots, ticket, name, mem=mem))
             return made[-1]
 
         self.addCleanup(lambda: [a.close() for a in made])
@@ -993,10 +1027,10 @@ class SparkJobTest(unittest.TestCase):
 
     # ------------------------------------------------------------ arrival order
 
-    def ordered_job(self, name: str, cls: str, partner: str | None = None) -> None:
+    def ordered_job(self, name: str, cls: str, *flags: str, partner: str | None = None) -> None:
         """A job that marks its start and end; with a partner, it ends only once the partner started."""
         meet = f"touch {self.tmp / name}; {self.until(self.tmp / partner)}; " if partner else "sleep 0.3; "
-        self.start(name, cls, "--timeout", "60", "--", "bash", "-c",
+        self.start(name, cls, *flags, "--timeout", "60", "--", "bash", "-c",
                    f"{self.mark(name + '-start')}; {meet}{self.mark(name + '-end')}")
 
     def test_jobs_are_admitted_in_arrival_order_across_classes(self):
@@ -1008,7 +1042,7 @@ class SparkJobTest(unittest.TestCase):
         order = [("s1", "--shared", None), ("e1", "--gpu", None), ("s2", "--shared", "s3"),
                  ("s3", "--shared", "s2"), ("e2", "--gpu", None), ("s4", "--shared", None)]
         for name, cls, partner in order:
-            self.ordered_job(name, cls, partner)
+            self.ordered_job(name, cls, partner=partner)
         for name, _, _ in order:
             self.wait_for(lambda n=name: self.state(n).get("gpu_waiting"))
         for position, (name, _, _) in enumerate(order, 1):
@@ -1119,6 +1153,218 @@ class SparkJobTest(unittest.TestCase):
         for name in ("s1", "e1"):
             self.assertEqual(self.wait(name)[0].returncode, 0)
         self.assertEqual(self.marks(), ["old-start", "old-end", "s1-start", "s1-end", "e1-start", "e1-end"])
+
+    # ------------------------------------------------------------ functional GPU jobs
+
+    def test_functional_flags_are_checked(self):
+        cases = [(["--gpu-functional"], "needs --mem"),
+                 (["--gpu-functional", "--mem", "lots"], "not a size"),
+                 (["--gpu-functional", "--mem", "129G"], "exceeds this host"),
+                 (["--gpu", "--mem", "8G"], "--mem applies"),
+                 (["--mem", "8G"], "--mem applies"),
+                 (["--gpu-functional", "--shared", "--mem", "8G"], "exclusive of one another")]
+        for flags, error in cases:
+            refused = self.run_tool("start", "--name", "x", *flags, "--", "true")
+            self.assertNotEqual(refused.returncode, 0, flags)
+            self.assertIn(error, refused.stderr, flags)
+        self.assertFalse((self.tmp / "jobs" / "x").exists())
+        self.start("fits", "--gpu-functional", "--mem", "112G", "--", "true")  # 8 in use + 112 + 8 = 128
+        self.assertEqual(self.wait("fits")[0].returncode, 0)
+        self.assertEqual(self.state("fits")["mem"], 112 << 30)
+
+    def test_functional_jobs_overlap_each_other_and_shared_jobs_while_memory_fits(self):
+        # Each finishes only once the other two have started: all three run together.
+        names = ("model-a", "model-b", "build")
+        for me in names:
+            others = "; ".join(self.until(self.tmp / o) for o in names if o != me)
+            flags = ["--shared"] if me == "build" else ["--gpu-functional", "--mem", "40G"]
+            self.start(me, *flags, "--", "bash", "-c", f"touch {self.tmp / me}; {others}")
+        for me in names:
+            self.assertEqual(self.wait(me)[0].returncode, 0, me)
+            self.assertNotIn("waiting", pathlib.Path(self.state(me)["log"]).read_text())
+        info = self.state("model-a")
+        self.assertEqual((info["class"], info.get("slot")), ("functional", None))
+        self.assertEqual(self.state("build")["mem"], 16 << 30)  # the shared default
+
+    def test_a_functional_job_waits_for_memory_and_keeps_its_place(self):
+        release = self.tmp / "release"
+        self.start("big", "--gpu-functional", "--mem", "60G", "--", "bash", "-c",
+                   f"{self.mark('big-start')}; {self.until(release)}; {self.mark('big-end')}")
+        self.wait_for(lambda: self.marks() == ["big-start"])
+        # 60 reserved + 70 + 8 headroom > 128: it waits, though no lock holds it.
+        self.ordered_job("next", "--gpu-functional", "--mem", "70G")
+        self.wait_for(lambda: self.state("next").get("gpu_waiting"))
+        self.assertIn("waiting for memory", self.run_tool("status").stdout)
+        # A build would fit beside "big", but arrived after "next": it waits behind it.
+        self.ordered_job("build", "--shared")
+        self.wait_for(lambda: self.state("build").get("gpu_waiting"))
+        busy = self.run_tool("busy")
+        self.assertEqual(busy.returncode, 3, busy.stdout)
+        self.assertIn("functional job big running for", busy.stdout)
+        self.assertIn("60.0G reserved", busy.stdout)
+        self.assertIn("functional job next waiting for memory", busy.stdout)
+        self.assertIn("functional: 1 running, 1 waiting", busy.stdout)
+        self.assertIn("memory: 60.0G reserved, 120.0G of 128.0G available", busy.stdout)
+        refused = self.run_tool("start", "--name", "eager", "--gpu-functional", "--mem", "1G", "--no-wait",
+                                "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("waiting ahead in arrival order: next (functional", refused.stderr)
+        time.sleep(1.5)  # a few admission rounds: neither starts
+        self.assertEqual(self.marks(), ["big-start"])
+        release.touch()
+        self.assertEqual(self.wait("next")[0].returncode, 0)
+        self.assertEqual(self.wait("build")[0].returncode, 0)
+        self.assertEqual(self.marks()[:3], ["big-start", "big-end", "next-start"])
+        log = pathlib.Path(self.state("next")["log"]).read_text()
+        self.assertIn("memory: needs 70.0G with 60.0G of 128.0G committed (60.0G reserved by 1 job(s)", log)
+
+    def hold_memory(self, name="hold", mem="1G") -> pathlib.Path:
+        """A functional job holding `mem` until the returned path exists, so the host is not idle."""
+        release = self.tmp / f"release-{name}"
+        self.start(name, "--gpu-functional", "--mem", mem, "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state(name).get("admitted"))
+        return release
+
+    def test_memory_in_use_outside_the_reservations_counts(self):
+        self.hold_memory()
+        self.set_memory(total_gib=128, available_gib=50)  # 78 GiB used by work outside spark-job
+        self.start("model", "--gpu-functional", "--mem", "60G", "--", "bash", "-c", self.mark("model"))
+        self.wait_for(lambda: self.state("model").get("gpu_waiting"))
+        refused = self.run_tool("start", "--name", "small", "--shared", "--no-wait", "--mem", "1G", "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stdout)  # behind "model" in the queue
+        time.sleep(1.5)
+        self.assertEqual(self.marks(), [])
+        self.set_memory(total_gib=128, available_gib=70)  # 58 used: 58 + 60 + 8 <= 128
+        self.assertEqual(self.wait("model")[0].returncode, 0)
+        self.assertEqual(self.marks(), ["model"])
+
+    def test_an_idle_host_admits_any_need(self):
+        # 78 GiB in use outside spark-job and nothing running: waiting frees nothing.
+        self.set_memory(total_gib=128, available_gib=50)
+        self.start("big", "--gpu-functional", "--mem", "100G", "--", "bash", "-c", "sleep 1")
+        self.wait_for(lambda: self.state("big").get("admitted"))
+        refused = self.run_tool("start", "--name", "next", "--gpu-functional", "--mem", "30G", "--no-wait",
+                                "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stdout)  # 100 reserved + 30 + 8 > 128
+        self.assertIn("memory: needs 30.0G with 100.0G of 128.0G committed", refused.stderr)
+        self.assertEqual(self.wait("big")[0].returncode, 0)
+
+    def test_a_shared_job_waits_for_memory_too(self):
+        self.hold_memory()
+        self.set_memory(total_gib=128, available_gib=20)
+        refused = self.run_tool("start", "--name", "build", "--shared", "--no-wait", "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("no shared slot: hold (functional, running for", refused.stderr)
+        self.assertIn("memory: needs 16.0G with 108.0G of 128.0G committed", refused.stderr)
+        self.start("build", "--shared", "--", "bash", "-c", self.mark("build"))
+        self.wait_for(lambda: self.state("build").get("gpu_waiting"))
+        self.assertEqual(self.state("build").get("slot"), None)  # no slot held while it waits
+        self.set_memory(total_gib=128, available_gib=40)
+        self.assertEqual(self.wait("build")[0].returncode, 0)
+
+    def test_functional_and_exclusive_jobs_never_overlap(self):
+        self.ordered_job("model", "--gpu-functional", "--mem", "20G")
+        self.ordered_job("measure", "--gpu")
+        self.ordered_job("model2", "--gpu-functional", "--mem", "20G")
+        for name in ("model", "measure", "model2"):
+            self.assertEqual(self.wait(name)[0].returncode, 0, name)
+        self.assertEqual(self.marks(), ["model-start", "model-end", "measure-start", "measure-end",
+                                        "model2-start", "model2-end"])
+
+    def test_admission_counts_reservations_of_admitted_and_orphaned_jobs(self):
+        make, _ = self.admission()
+        self.record("build", "shared", 1, admitted=True)  # no --mem: 16 GiB
+        self.record("model", "functional", 2, admitted=True, mem=50 << 30)
+        self.record("waiting", "functional", 3, mem=90 << 30)  # waits: reserves nothing
+        dead = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(dead.kill)
+        lost_dir = self.record("lost", "functional", 4, pid=dead.pid, admitted=True, mem=10 << 30)
+        (lost_dir / "child.json").write_text(json.dumps({"pid": dead.pid, "pgid": os.getpgid(os.getpid())}))
+        dead.kill()
+        dead.wait()
+        self.assertTrue(self.state("lost")["orphans"])  # this process's group survives
+        fits = runpy.run_path(str(TOOL))["memory_room"]
+        # 16 + 50 + 10 reserved; 128 - 76 - 8 = 44 left.
+        self.assertTrue(fits(self.tmp / "jobs", 44 << 30)[0])
+        ok, detail = fits(self.tmp / "jobs", (44 << 30) + 1)
+        self.assertFalse(ok)
+        self.assertIn("76.0G reserved by 3 job(s)", detail)
+        self.set_memory(total_gib=128, available_gib=28)  # 100 in use: more than reserved
+        self.assertTrue(fits(self.tmp / "jobs", 20 << 30)[0])
+        self.assertFalse(fits(self.tmp / "jobs", (20 << 30) + 1)[0])
+        # The waiting job comes first in the queue, whatever memory says.
+        self.set_memory(total_gib=128, available_gib=120)
+        later = make("functional", ticket=5, name="later", mem=1 << 30)
+        self.record("later", "functional", 5, mem=1 << 30)
+        self.assertFalse(later.try_admit())
+        self.assertEqual([i["name"] for i in later.ahead], ["waiting"])
+
+    # ------------------------------------------------------------ one waiting exclusive job per owner
+
+    def test_an_owner_has_one_waiting_exclusive_job_per_host(self):
+        release = self.hold_memory()  # a running functional job keeps exclusive jobs waiting
+        self.start("gate1", "--gpu", "--owner", "d3ai", "--", "true")
+        self.wait_for(lambda: self.state("gate1").get("gpu_waiting"))
+        self.assertEqual(self.state("gate1")["owner"], "d3ai")
+        refused = self.run_tool("start", "--name", "gate2", "--gpu", "--owner", "d3ai", "--", "true")
+        self.assertEqual(refused.returncode, 4, refused.stdout)
+        self.assertIn("d3ai already has a waiting --gpu or --gpu-functional job here: gate1 (exclusive, ticket",
+                      refused.stderr)
+        self.assertIn("--steps", refused.stderr)
+        self.assertFalse((self.tmp / "jobs" / "gate2").exists())
+        # From the environment, and a functional job too: the same owner, the same one ticket.
+        self.env["LLMP_JOB_OWNER"] = "d3ai"
+        self.assertEqual(self.run_tool("start", "--name", "gate2", "--gpu", "--", "true").returncode, 4)
+        self.assertEqual(self.run_tool("start", "--name", "gate2", "--gpu-functional", "--mem", "2G", "--",
+                                       "true").returncode, 4)
+        del self.env["LLMP_JOB_OWNER"]
+        # -C names the owner by its full path: another tree of the same basename is another owner.
+        tree = self.tmp / "a" / "wt"
+        tree.mkdir(parents=True)
+        self.start("tree1", "--gpu", "-C", str(tree), "--", "true")
+        self.assertEqual(self.state("tree1")["owner"], str(tree))
+        self.assertEqual(self.run_tool("start", "--name", "tree2", "--gpu", "-C", str(tree), "--",
+                                       "true").returncode, 4)
+        other = self.tmp / "b" / "wt"
+        other.mkdir(parents=True)
+        self.start("tree3", "--gpu", "-C", str(other), "--", "true")
+        # Other owners, no owner, and other classes are not limited.
+        self.start("other", "--gpu", "--owner", "d5", "--", "true")
+        self.start("anon", "--gpu", "--", "true")
+        self.start("build", "--shared", "--owner", "d3ai", "--", "true")
+        release.touch()
+        self.assertEqual(self.wait("gate1")[0].returncode, 0)
+        # Once it ran, the owner may queue the next.
+        self.start("gate2", "--gpu", "--owner", "d3ai", "--", "true")
+        for name in ("other", "anon", "build", "gate2", "tree1", "tree3"):
+            self.assertEqual(self.wait(name)[0].returncode, 0, name)
+
+    def test_functional_steps_run_in_a_memory_scope_and_see_their_declaration(self):
+        self.start("model", "--gpu-functional", "--mem", "2G", "--", "bash", "-c", "echo mem=$LLMP_JOB_MEM")
+        self.assertEqual(self.wait("model")[0].returncode, 0)
+        log = pathlib.Path(self.state("model")["log"]).read_text()
+        self.assertIn(f"mem={2 << 30}", log)
+        self.assertIn("user scope with MemoryMax=2.0G", log)
+        self.assertIn(f"--user --scope --quiet -p MemoryMax={2 << 30} -p MemorySwapMax=0 -- bash -c", self.scopes.read_text())
+        # A shared job is held to its --mem only when it gave one.
+        self.start("build", "--shared", "--", "bash", "-c", "echo mem=$LLMP_JOB_MEM")
+        self.assertEqual(self.wait("build")[0].returncode, 0)
+        self.assertNotIn("MemoryMax", pathlib.Path(self.state("build")["log"]).read_text())
+        self.assertIn(f"mem={16 << 30}", pathlib.Path(self.state("build")["log"]).read_text())
+
+    def test_without_a_user_scope_the_declaration_is_not_enforced_and_says_so(self):
+        self.env["FAKE_SCOPE_FAIL"] = "1"
+        self.start("model", "--gpu-functional", "--mem", "2G", "--", "true")
+        self.assertEqual(self.wait("model")[0].returncode, 0)
+        self.assertIn("declared, not enforced", pathlib.Path(self.state("model")["log"]).read_text())
+
+    def test_mem_needs_a_unit_and_at_least_1g(self):
+        for value in ("100", "512M", "0.5G"):
+            refused = self.run_tool("start", "--name", "x", "--gpu-functional", "--mem", value, "--", "true")
+            self.assertNotEqual(refused.returncode, 0, value)
+            self.assertIn("at least 1G with its unit", refused.stderr)
+        self.start("ok", "--gpu-functional", "--mem", "1536M", "--", "true")
+        self.assertEqual(self.state("ok")["mem"], 1536 << 20)
 
 
 if __name__ == "__main__":

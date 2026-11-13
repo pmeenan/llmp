@@ -118,6 +118,7 @@ chat::AudioPart Audio(std::string_view bytes) {
 // The suite's store: the two imports, once.
 fs::path g_scratch, g_store;
 std::string g_llm, g_encoder;
+std::string g_unavailable;  // why the suite's inputs are missing, if they are
 
 std::expected<std::string, std::string> Import(const fs::path& source, bool audio) {
   const std::string from = source.string(), store = g_store.string();
@@ -151,15 +152,24 @@ class AudioServingGpu : public ::testing::Test {
     std::error_code error;
     fs::create_directories(root, error);
     std::string name = (root / "audio-serving-XXXXXX").string();
-    if (mkdtemp(name.data()) == nullptr) return;
+    if (mkdtemp(name.data()) == nullptr) {
+      g_unavailable = "cannot create the suite's scratch under " + root.string();
+      return;
+    }
     g_scratch = name;
     g_store = g_scratch / "store";
     fs::create_directory(g_store);
     chmod(g_store.c_str(), 0700);
     auto mtmd = au::Standing("m35-p4-audio-mtmd", "audio_mtmd.safetensors");
-    if (!mtmd) return;
+    if (!mtmd) {
+      g_unavailable = "no standing m35-p4-audio-mtmd reference: " + mtmd.error();
+      return;
+    }
     auto checkpoint = mtmd->checkpoint(kRepo);
-    if (!checkpoint) return;
+    if (!checkpoint) {
+      g_unavailable = "no staged checkpoint " + std::string(kRepo) + ": " + checkpoint.error();
+      return;
+    }
     auto encoder = Import((*checkpoint)->dir / "mmproj-BF16.gguf", true);
     auto llm = Import((*checkpoint)->dir / "gemma-4-E4B-it-Q8_0.gguf", false);
     if (!encoder || !llm) {
@@ -176,6 +186,7 @@ class AudioServingGpu : public ::testing::Test {
   }
 
   void SetUp() override {
+    if (!g_unavailable.empty()) GTEST_SKIP() << g_unavailable;
     ASSERT_FALSE(g_llm.empty() || g_encoder.empty()) << "the suite's imports failed";
     std::string name = (g_scratch / "run-XXXXXX").string();
     ASSERT_NE(mkdtemp(name.data()), nullptr);

@@ -13,6 +13,18 @@ target_link_libraries(qwen38_reference_test PRIVATE llmp_vocab_reference llmp_ba
 llmp_gtest(qwen38_reference_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# The suite-process main that `models` suites run under (llmp_gpu_gtest,
+# tests/support/gtest_main.cc): its exit codes and LLMP_TEST_CASES, run by
+# suite_run_check.cmake (suite_run_test's cases fail and skip on purpose).
+if(NOT CMAKE_CROSSCOMPILING)
+  add_executable(suite_run_test suite_run_test.cc)
+  target_link_libraries(suite_run_test PRIVATE llmp_test_main llmp_test_expected llmp_warnings)
+  add_test(NAME unit.SuiteRunMain
+           COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:suite_run_test>"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/suite_run_check.cmake")
+  set_tests_properties(unit.SuiteRunMain PROPERTIES LABELS unit)
+endif()
+
 add_executable(cli_test cli_test.cc)
 target_link_libraries(cli_test PRIVATE llmp_cli llmp_surface_versions)
 target_compile_definitions(cli_test PRIVATE "LLMP_TEST_PROJECT_VERSION=\"${PROJECT_VERSION}\"")
@@ -1896,7 +1908,10 @@ if(LLMP_CUDA)
                                                                  llmp_components llmp_spec
                                                                  llmp_artifact llmp_runtime
                                                                  llmp_test_v1_frozen)
+  # One process per artifact, whose cases share one loaded runner.
   llmp_gpu_gtest(component_runner_qwen38_gpu_test MODELS
+                   GROUPS "ComponentRunnerQwen38Gpu.modelopt=*/ComponentRunnerQwen38Gpu.*/modelopt"
+                          "ComponentRunnerQwen38Gpu.gguf=*/ComponentRunnerQwen38Gpu.*/gguf"
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
   # I2: the engine's hidden-state export on the real Clef-Flash backbone
@@ -2102,7 +2117,7 @@ if(LLMP_CUDA)
   # The PQ2_0 GPU test reads a real Ternary-Bonsai tensor from the model archive: `models`.
   gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX gpu.
                        TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete\;models"
-                       RESOURCE_LOCK gpu)
+                       RESOURCE_LOCK llmp_gpu)
 endif()
 llmp_gtest(m35_qualification_test TEST_PREFIX unit.
            TEST_FILTER "-*GpuTest.*:*RealWeightsTest.*" PROPERTIES LABELS unit)

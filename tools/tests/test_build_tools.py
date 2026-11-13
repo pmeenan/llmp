@@ -239,6 +239,49 @@ class CtestExclusions(unittest.TestCase):
                 self.invoke(args)
 
 
+class FailedCases(unittest.TestCase):
+    LOG = ("4956: [  FAILED  ] Dsv4EngineTarget.ASmallPrefill (12 ms)\n"
+           "[  FAILED  ] 2 tests, listed below:\n"
+           "[  FAILED  ] Dsv4EngineTarget.ASmallPrefill\n"
+           "[  FAILED  ] Qwen38/Runner.Accept/gguf, where GetParam() = 4-byte object\n"
+           "12: [  SKIPPED ] Gemma.NoCheckpoint (0 ms)\n")
+
+    def run_with_log(self, text, *, fails, stale=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = pathlib.Path(tmp) / "Testing" / "Temporary"
+            log_dir.mkdir(parents=True)
+            path = log_dir / "LastTest.log"
+            path.write_text(text)
+            if stale:
+                os.utime(path, (1, 1))
+            logged = []
+            with mock.patch.object(build, "test_build_dir", return_value=pathlib.Path(tmp)), \
+                    mock.patch.object(build, "run", side_effect=SystemExit(8) if fails else None), \
+                    mock.patch.object(build, "log", side_effect=logged.append):
+                if fails:
+                    with self.assertRaises(SystemExit):
+                        build.run_tests(["ctest"], {}, "spark-native")
+                else:
+                    build.run_tests(["ctest"], {}, "spark-native")
+        return logged
+
+    def test_a_failed_run_names_its_failed_and_skipped_cases_once(self):
+        self.assertEqual(self.run_with_log(self.LOG, fails=True),
+                         ["failed cases: Dsv4EngineTarget.ASmallPrefill, Qwen38/Runner.Accept/gguf",
+                          "skipped cases: Gemma.NoCheckpoint"])
+
+    def test_a_passing_run_still_names_skipped_cases(self):
+        self.assertEqual(self.run_with_log("[  SKIPPED ] Gemma.NoCheckpoint\n", fails=False),
+                         ["skipped cases: Gemma.NoCheckpoint"])
+
+    def test_a_log_older_than_the_run_is_ignored(self):
+        self.assertEqual(self.run_with_log(self.LOG, fails=True, stale=True), [])
+
+    def test_test_presets_read_their_configure_presets_build_directory(self):
+        self.assertEqual(build.test_build_dir("native-gpu"), build.build_dir("native"))
+        self.assertEqual(build.test_build_dir("spark-native"), build.build_dir("spark-native"))
+
+
 class ConfigureArgs(unittest.TestCase):
     SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"))
 

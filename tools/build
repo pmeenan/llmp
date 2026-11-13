@@ -45,10 +45,12 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import llmp_package as packagelib  # noqa: E402
@@ -211,6 +213,50 @@ def package(sdk: sdklib.Sdk, fresh: bool) -> pathlib.Path:
     return debs[0]
 
 
+def test_build_dir(test_preset: str) -> pathlib.Path:
+    """The build directory a test preset reads (its configurePreset, through `inherits`)."""
+    presets = {p["name"]: p for p in json.loads(PRESETS_FILE.read_text())["testPresets"]}
+    name = test_preset
+    while name in presets:
+        preset = presets[name]
+        if preset.get("configurePreset"):
+            return build_dir(preset["configurePreset"])
+        inherits = preset.get("inherits")
+        name = inherits[0] if isinstance(inherits, list) else inherits
+    return build_dir(test_preset)
+
+
+def case_report(text: str) -> list[str]:
+    """`failed cases:` and `skipped cases:` lines for a CTest log's GoogleTest cases."""
+    lines = []
+    for word, marker in (("failed", "FAILED  "), ("skipped", "SKIPPED ")):
+        cases = dict.fromkeys(m.group(1) for m in re.finditer(
+            r"^(?:\d+: )?\[  " + marker + r"\] ([^\s,]+\.[^\s,]+)", text, re.M))
+        if cases:
+            lines.append(f"{word} cases: " + ", ".join(cases))
+    return lines
+
+
+def run_tests(cmd: list, env: dict, test_preset: str) -> None:
+    """Runs CTest, then names the GoogleTest cases that failed or skipped.
+
+    A `models` suite runs its cases as one CTest test (CMakeLists.txt
+    llmp_gpu_gtest), so CTest's summary names only the suite, and a suite
+    with some skipped cases passes (RE-053). Only a log this run wrote is read.
+    """
+    began = time.time()
+    try:
+        run(cmd, env)
+    finally:
+        path = test_build_dir(test_preset) / "Testing" / "Temporary" / "LastTest.log"
+        try:
+            text = path.read_text(errors="replace") if path.stat().st_mtime >= began - 1 else ""
+        except OSError:
+            text = ""
+        for line in case_report(text):
+            log(line)
+
+
 def split_ctest_args(argv: list[str]) -> tuple[list[str], list[str]]:
     if "--" in argv:
         at = argv.index("--")
@@ -261,7 +307,7 @@ def run_ctest(sdk: sdklib.Sdk, preset: str, parallel: int, args: list[str], env:
         index += 1
     # CTest explicitly ignores selection filters with --rerun-failed.
     if not labels or "--rerun-failed" in remaining:
-        run([ctest, "--preset", preset, "--parallel", parallel, *args], env)
+        run_tests([ctest, "--preset", preset, "--parallel", parallel, *args], env, preset)
         return
     # Do not materialize fixture helpers auto-added for selected tests.
     discovery = [ctest, "--preset", preset, *selection, "--show-only=json-v1", "-FA", ".*"]
@@ -292,8 +338,8 @@ def run_ctest(sdk: sdklib.Sdk, preset: str, parallel: int, args: list[str], env:
         for name in names:
             excluded.write(name + "\n")
         excluded.flush()
-        run([ctest, "--preset", preset, "--parallel", parallel,
-             *remaining, "--exclude-from-file", excluded.name, *tail], env)
+        run_tests([ctest, "--preset", preset, "--parallel", parallel,
+                   *remaining, "--exclude-from-file", excluded.name, *tail], env, preset)
 
 
 def main() -> int:

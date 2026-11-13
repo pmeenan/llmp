@@ -3,14 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runs long work detached on a Spark, under a supervisor that always records how it ended.
 
-    spark-job start --name N [--timeout S] [--gpu|--shared [--no-wait]] [-C DIR] -- CMD [ARGS...]
+    spark-job start --name N [--timeout S] [--gpu | --shared [--mem SIZE] | --gpu-functional --mem SIZE]
+                    [--no-wait] [-C DIR] -- CMD [ARGS...]
     spark-job start --name N --steps FILE [--step-timeout S] [--stop-on-fail] ...
     spark-job status [NAME] [--json]      running, done, failed, timed-out, killed or lost
     spark-job wait NAME [--timeout S]     blocks until a final state; 0 only for success
     spark-job tail NAME [-n N] [-f]
     spark-job kill NAME
     spark-job gc [--older-than HOURS]     removes old finished jobs
-    spark-job busy                        what runs here: exit 0 free, 1 busy, 3 shared jobs only
+    spark-job busy                        what runs here: exit 0 free, 1 busy, 3 shared/functional only
 
 Run it on the Spark (over ssh from the workstation). `start` launches a
 supervisor in its own session, which runs CMD in a process group of its own
@@ -43,18 +44,57 @@ started, where, by which supervisor), gpu.json (its admission), child.json
 (the running step's process group), steps.json (queue progress), final.json
 (how it ended) and log.
 
-Two classes of job share a host. An exclusive job (--gpu: measurements,
-gate runs, timing-sensitive and model tests) runs alone: it waits until no
-other exclusive or shared job runs. Shared jobs (--shared: builds and other
-functional tests) run up to $LLMP_JOBS_SHARED at a time (default 2), never
-beside an exclusive job. A job given neither flag takes no lock and runs at
-once. Admission is first come, first served: `start` gives each --gpu or
---shared job a ticket (a counter in the state directory's .ticket, taken
-under .lock), and no job is admitted while a job with an earlier ticket
-still waits, of either class. So shared jobs that arrive together start
-together, up to the slots; a shared job that arrives after a waiting
-exclusive one waits for it, and one that arrived before it goes first.
-Neither class can starve the other, and jobs start in the order they were
+Three classes of job share a host. An exclusive job (--gpu: measurements,
+gate runs, profiles, `timing` tests) runs alone: it waits until no other
+job of any class runs. Shared jobs (--shared: builds, lint, CPU and other
+light tests) run up to $LLMP_JOBS_SHARED at a time (default 2), never
+beside an exclusive job. Functional GPU jobs (--gpu-functional --mem SIZE:
+`models` tests and other functional GPU work that needs memory, not a
+quiet host) never run beside an exclusive job, and run beside shared jobs
+and each other, without a slot, while their memory fits. A job given none
+of these flags takes no lock and runs at once.
+
+Memory is the Spark's one unified budget, shared by CPU and GPU. Every
+admitted shared or functional job reserves its --mem (a shared job without
+one reserves $LLMP_JOBS_SHARED_MEM, default 16G). A shared or functional
+job needing M is admitted only if
+    max(reserved, MemTotal - MemAvailable) + M + headroom <= MemTotal,
+where `reserved` sums the admitted shared and functional jobs'
+reservations (a lost job whose process group survives keeps its own) and
+headroom is $LLMP_JOBS_MEM_HEADROOM (default 8G: the OS and drift). The
+larger term counts because a job admitted a moment ago has not allocated
+its reservation yet (the declared sum is larger), while memory used beyond
+the reservations (work outside spark-job, a job past its declaration)
+shows only in MemAvailable. A host where no other shared or functional job
+runs admits any need (waiting there frees nothing, so the queue's head
+never wedges); `start` refuses a need larger than the host. Memory is read
+from /proc/meminfo ($LLMP_JOBS_MEMINFO names another file, for tests).
+A functional job, and a shared job given --mem, runs each step in a systemd
+user scope with MemoryMax= its declaration (`systemd-run --user --scope`),
+so a step past it is killed instead of starving its neighbours; the GPU
+driver's own allocations may escape that charge. Where no user scope can be
+made, the job logs a warning and its --mem is declared only. Steps of
+shared and functional jobs see their reservation as $LLMP_JOB_MEM (bytes;
+a shared job without --mem sees the 16G default, which is not enforced);
+nothing reads it yet, it is there for a server that sizes itself by
+headroom. --mem takes a unit and at least 1G.
+
+An owner (--owner, else $LLMP_JOB_OWNER, else the full -C path; none
+without them, so a plain `cd DIR && spark-job start` is unlimited) has at
+most one waiting --gpu or --gpu-functional job per host: `start` refuses
+another while one waits (rc 4), so a builder queues its next gate block
+when the previous one starts and builds interleave with them. Over ssh,
+set the owner inside the remote command ($LLMP_JOB_OWNER does not cross
+ssh): pass --owner or -C there.
+
+Admission is first come, first served: `start` gives each --gpu, --shared
+or --gpu-functional job a ticket (a counter in the state directory's
+.ticket, taken under .lock), and no job is admitted while a job with an
+earlier ticket still waits, of any class. So shared and functional jobs
+that arrive together start together while slots and memory allow; a job
+that arrives after a waiting exclusive job, or after a job waiting for
+memory, waits behind it, and one that arrived before it goes first. No
+class can starve another, and jobs start in the order they were
 submitted. A waiting job holds no lock, except that the exclusive job at
 the head of the queue holds .gate.lock, which shared jobs pass through:
 copies of this tool from before tickets ignore the queue but respect the
@@ -64,7 +104,8 @@ replaced the old one keep their place and a stale copy cannot jump the
 queue. A waiting job whose supervisor is gone is `lost` and drops out of
 the queue, and `kill` ends a waiting supervisor that ignores SIGTERM with
 SIGKILL. The locks are flocks in the state directory: .gpu.lock
-(exclusive for --gpu, shared for --shared), .shared.<i>.lock (a shared job
+(exclusive for --gpu, shared for --shared and --gpu-functional),
+.shared.<i>.lock (a shared job
 takes the lowest free one while fewer than its $LLMP_JOBS_SHARED are
 taken) and .gate.lock.
 They hold only on a local file system, and only while nobody removes the
@@ -112,7 +153,11 @@ GPU_POLL = 1.0  # a waiting supervisor's retry of its admission, seconds
 GPU_NOTE = 60.0  # how often a waiting supervisor logs what it waits for, seconds
 SHARED_DEFAULT = 2  # concurrent shared jobs per host unless $LLMP_JOBS_SHARED says otherwise
 BUSY_EXIT = 1  # `busy`: an exclusive job runs, waits or survives, or unattributed GPU work runs
-SHARED_EXIT = 3  # `busy`: only shared jobs run or wait
+SHARED_EXIT = 3  # `busy`: only shared or functional jobs run or wait
+OWNER_EXIT = 4  # `start`: the owner already has a waiting exclusive job here
+GIB = 1 << 30
+SHARED_MEM_DEFAULT = 16 * GIB  # a shared job's reservation unless --mem or $LLMP_JOBS_SHARED_MEM says otherwise
+HEADROOM_DEFAULT = 8 * GIB  # kept free beyond every reservation unless $LLMP_JOBS_MEM_HEADROOM says otherwise
 
 
 # ---------------------------------------------------------------- state files
@@ -134,6 +179,77 @@ def shared_slots() -> int:
     return int(value)
 
 
+def parse_size(text: str) -> int | None:
+    """Bytes from `90G`, `512M`, `1.5T` or a plain byte count (binary units), or None."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)(?:i?B)?", text.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    return int(float(m.group(1)) * (1 << (10 * " KMGT".index(m.group(2).upper() or " "))))
+
+
+def size_text(n: float) -> str:
+    return f"{n / GIB:.1f}G"
+
+
+def env_size(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if not value:
+        return default
+    n = parse_size(value)
+    if n is None:
+        sys.exit(f"spark-job: {name}={value!r} is not a size (such as 16G)")
+    return n
+
+
+def meminfo() -> tuple[int, int]:
+    """MemTotal and MemAvailable in bytes, from /proc/meminfo (or $LLMP_JOBS_MEMINFO)."""
+    fields = {}
+    path = pathlib.Path(os.environ.get("LLMP_JOBS_MEMINFO") or "/proc/meminfo")
+    for line in path.read_text().splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            fields[key] = int(parts[0]) * (1024 if parts[1:2] == ["kB"] else 1)
+    return fields["MemTotal"], fields["MemAvailable"]
+
+
+def job_mem(info: dict) -> int:
+    """What a job reserves while admitted: a functional or shared job its --mem (shared: the default)."""
+    cls = job_class(info)
+    if cls == "functional":
+        return int(info.get("mem") or 0)
+    if cls == "shared":
+        return int(info.get("mem") or env_size("LLMP_JOBS_SHARED_MEM", SHARED_MEM_DEFAULT))
+    return 0
+
+
+def holds_memory(info: dict) -> bool:
+    """An admitted shared or functional job, or a lost one whose process group survives."""
+    return job_class(info) in ("shared", "functional") and (
+        (info["state"] == "running" and bool(info.get("admitted")))
+        or (info["state"] == "lost" and bool(info.get("orphans"))))
+
+
+def memory_room(root: pathlib.Path, need: int, me: str | None = None) -> tuple[bool, str]:
+    """Whether `need` bytes fit beside the jobs holding memory and the host's actual use.
+
+    The host's committed memory is the larger of the reservations and what
+    MemAvailable says is in use (the module's text says why); the job fits
+    if that, its need and the headroom are within MemTotal.
+    """
+    holders = [i for i in scan_jobs(root, unfinished=True) if i["name"] != me and holds_memory(i)]
+    reserved = sum(job_mem(i) for i in holders)
+    total, available = meminfo()
+    headroom = env_size("LLMP_JOBS_MEM_HEADROOM", HEADROOM_DEFAULT)
+    committed = max(reserved, total - available)
+    # With no job beside it, waiting cannot free memory: an idle host admits
+    # any need, as it would an exclusive job, so the queue's head never wedges.
+    fits = committed + need + headroom <= total or not holders
+    return fits, (f"needs {size_text(need)} with {size_text(committed)} of {size_text(total)} committed "
+                  f"({size_text(reserved)} reserved by {len(holders)} job(s), "
+                  f"{size_text(total - available)} in use) and {size_text(headroom)} headroom")
+
+
 def gpu_lock_path(root: pathlib.Path) -> pathlib.Path:
     return root / ".gpu.lock"
 
@@ -151,7 +267,7 @@ def ticket_path(root: pathlib.Path) -> pathlib.Path:
 
 
 def job_class(info: dict) -> str | None:
-    """exclusive, shared or None (no lock); a record from before --shared has only `gpu`."""
+    """exclusive, shared, functional or None (no lock); a record from before --shared has only `gpu`."""
     return info.get("class") or ("exclusive" if info.get("gpu") else None)
 
 
@@ -263,8 +379,10 @@ class Admission:
     """
 
     def __init__(self, root: pathlib.Path, cls: str, slots: int, ticket: int | None,
-                 name: str | None = None, start: float | None = None):
+                 name: str | None = None, start: float | None = None, mem: int | None = None):
         self.root, self.cls, self.slots = root, cls, slots
+        self.mem = job_mem({"class": cls, "mem": mem})  # a shared or functional job's reservation
+        self.memory = None  # why memory refused it at the last try, if it did
         self.me = {"name": name or "", "ticket": ticket, "start": start or time.time()}
         self.gpu_fd = os.open(gpu_lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
         self.gate_fd = None  # held only by an exclusive job at the head of the queue
@@ -281,10 +399,13 @@ class Admission:
         # another never takes a lock the one ahead of it needs.
         self.ahead = in_queue_order(i for i in scan_jobs(self.root, unfinished=True) if is_waiting(i)
                                     and i["name"] != self.me["name"] and precedes(i, self.me))
+        self.memory = None
         if self.ahead:
             self.drop_gate()  # an old-protocol job ahead may need it
             return False
-        return self._exclusive() if self.cls == "exclusive" else self._shared()
+        if self.cls == "exclusive":
+            return self._exclusive()
+        return self._shared() if self.cls == "shared" else self._functional()
 
     def _exclusive(self) -> bool:
         if self.gate_fd is None:  # the head keeps old-protocol shared jobs out while it waits
@@ -317,11 +438,34 @@ class Admission:
             os.close(gate)
         lost = lock_orphans(self.root)
         if not any(job_class(i) == "exclusive" for i in lost) and self._take_slot(lost):
-            return True
+            if self._memory_fits():
+                return True
+            os.close(self.slot_fd)
+            self.slot_fd = self.slot = None
         # Never keep the class lock while waiting for a slot: it would keep
         # an exclusive job out after this one's turn.
         fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
         return False
+
+    def _functional(self) -> bool:
+        """As a shared job, without a slot: the class lock shared, then memory."""
+        gate = os.open(gate_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            if not try_flock(gate, fcntl.LOCK_SH) or not try_flock(self.gpu_fd, fcntl.LOCK_SH):
+                return False
+        finally:
+            os.close(gate)
+        if not any(job_class(i) == "exclusive" for i in lock_orphans(self.root)) and self._memory_fits():
+            return True
+        fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
+        return False
+
+    def _memory_fits(self) -> bool:
+        """Every job admitted before this one has recorded it (ticket order), so its reservation counts."""
+        fits, detail = memory_room(self.root, self.mem, self.me["name"])
+        if not fits:
+            self.memory = detail
+        return fits
 
     def _take_slot(self, lost: list[dict]) -> bool:
         """Takes the lowest free slot if fewer than this job's count of slots are taken.
@@ -361,13 +505,19 @@ class Admission:
         self.gpu_fd = self.slot_fd = None
 
 
+def waiting_for(cls: str | None) -> str:
+    """What a waiting job of the class waits for, as `status`, `busy` and its log say it."""
+    return {"shared": "a shared slot", "functional": "memory"}.get(cls, "the GPU")
+
+
 def waiter_text(info: dict) -> str:
     ticket = f"ticket {info['ticket']}" if info.get("ticket") is not None else "no ticket: old protocol"
     return f"{info['name']} ({job_class(info)}, {ticket})"
 
 
-def blockers(root: pathlib.Path, me: str | None = None, ahead: list[dict] | None = None) -> str:
-    """What holds the host, and the waiting jobs ahead (every waiting job if not given)."""
+def blockers(root: pathlib.Path, me: str | None = None, ahead: list[dict] | None = None,
+             memory: str | None = None) -> str:
+    """What holds the host, the waiting jobs ahead (every waiting job if not given), and memory."""
     infos = [i for i in scan_jobs(root) if i["name"] != me]
     parts = []
     for info in infos:
@@ -382,6 +532,8 @@ def blockers(root: pathlib.Path, me: str | None = None, ahead: list[dict] | None
         ahead = in_queue_order(filter(is_waiting, infos))
     if ahead:
         parts.append(f"waiting ahead in arrival order: {', '.join(map(waiter_text, ahead))}")
+    if memory:
+        parts.append(f"memory: {memory}")
     return "; ".join(parts) or "another job"
 
 
@@ -612,7 +764,7 @@ def describe(info: dict) -> str:
     if state in ("done", "failed") and info.get("rc") is not None:
         return f"{state} (rc {info['rc']})"
     if state == "running" and info.get("gpu_waiting"):
-        what = "a shared slot" if job_class(info) == "shared" else "the GPU"
+        what = waiting_for(job_class(info))
         place = [f"ticket {info['ticket']}"] if info.get("ticket") is not None else []
         if info.get("queue_position"):
             place.append(f"#{info['queue_position']} in the queue")
@@ -664,11 +816,28 @@ def cmd_start(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if bool(command) == bool(args.steps):
         sys.exit("spark-job start: give either -- CMD... or --steps FILE")
-    if args.gpu and args.shared:
-        sys.exit("spark-job start: give --gpu (exclusive) or --shared, not both")
-    cls = "exclusive" if args.gpu else ("shared" if args.shared else None)
+    if args.gpu + args.shared + args.gpu_functional > 1:
+        sys.exit("spark-job start: --gpu, --shared and --gpu-functional are exclusive of one another; "
+                 "give one")
+    cls = "exclusive" if args.gpu else ("shared" if args.shared else
+                                        ("functional" if args.gpu_functional else None))
     if args.no_wait and not cls:
-        sys.exit("spark-job start: --no-wait applies to --gpu and --shared jobs only")
+        sys.exit("spark-job start: --no-wait applies to --gpu, --shared and --gpu-functional jobs only")
+    mem = None
+    if args.mem is not None:
+        if cls not in ("shared", "functional"):
+            sys.exit("spark-job start: --mem applies to --gpu-functional and --shared jobs only")
+        mem = parse_size(args.mem) if re.search(r"[KMGT](i?B)?\s*$", args.mem, re.IGNORECASE) else None
+        if not mem or mem < GIB:
+            sys.exit(f"spark-job start: --mem {args.mem!r} is not a size of at least 1G with its unit "
+                     "(such as 90G or 1536M)")
+    elif cls == "functional":
+        sys.exit("spark-job start: --gpu-functional needs --mem SIZE, the job's peak memory (such as 90G)")
+    if cls in ("shared", "functional"):
+        need = job_mem({"class": cls, "mem": mem})
+        total, _ = meminfo()
+        if need > total:
+            sys.exit(f"spark-job start: --mem {size_text(need)} exceeds this host's {size_text(total)}")
     slots = shared_slots() if cls == "shared" else None
     steps = None
     if args.steps:
@@ -677,6 +846,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not steps:
             sys.exit(f"spark-job start: {args.steps} has no steps")
     cwd = os.path.abspath(args.cwd or os.getcwd())
+    owner = args.owner if args.owner is not None else (
+        os.environ.get("LLMP_JOB_OWNER") or (os.path.normpath(cwd) if args.cwd else ""))
     if not os.path.isdir(cwd):
         sys.exit(f"spark-job start: {cwd} is not a directory")
     job_dir = job_dir_for(args.name)
@@ -684,6 +855,16 @@ def cmd_start(args: argparse.Namespace) -> int:
     root.mkdir(parents=True, exist_ok=True)
     with open(root / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # two starts of one name cannot both pass the check
+        if cls in ("exclusive", "functional") and owner:
+            # One waiting --gpu or --gpu-functional ticket per owner per host
+            # (docs/workflow.md): a pre-queued batch would hold every later build behind it.
+            queued = [i for i in scan_jobs(root, unfinished=True) if is_waiting(i)
+                      and job_class(i) in ("exclusive", "functional") and i.get("owner") == owner]
+            if queued:
+                print(f"spark-job: {owner} already has a waiting --gpu or --gpu-functional job here: "
+                      f"{', '.join(map(waiter_text, queued))}; start the next once it runs, "
+                      "or put back-to-back blocks in one job's --steps", file=sys.stderr)
+                return OWNER_EXIT
         if job_dir.exists():
             info = job_state(job_dir)
             if info["state"] in ("starting", "running", "remote") or info.get("orphans"):
@@ -696,11 +877,12 @@ def cmd_start(args: argparse.Namespace) -> int:
         ticket = next_ticket(root) if cls else None
         started = now()
         if args.no_wait:  # admit here, so the refusal is immediate; the supervisor inherits the locks
-            admission = Admission(root, cls, slots, ticket, args.name, started)
+            admission = Admission(root, cls, slots, ticket, args.name, started, mem)
             if not admission.try_admit():
                 admission.close()
-                what = "the GPU is held by" if cls == "exclusive" else "no shared slot:"
-                print(f"spark-job: {what} {blockers(root, args.name, admission.ahead)}; "
+                what = {"exclusive": "the GPU is held by", "shared": "no shared slot:"}.get(
+                    cls, "no room for this functional job:")
+                print(f"spark-job: {what} {blockers(root, args.name, admission.ahead, admission.memory)}; "
                       "not started (--no-wait)", file=sys.stderr)
                 return 1
         job_dir.mkdir()
@@ -713,6 +895,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         job = {"name": args.name, "host": socket.gethostname(), "cwd": cwd, "log": str(log),
                "command": command or None, "steps_file": os.path.abspath(args.steps) if steps else None,
                "class": cls, "gpu": cls == "exclusive", "shared_slots": slots, "ticket": ticket,
+               "owner": owner or None, "mem_given": mem is not None,
+               "mem": job_mem({"class": cls, "mem": mem}) if cls in ("shared", "functional") else None,
                "timeout": args.timeout, "step_timeout": args.step_timeout,
                "grace": args.grace, "stop_on_fail": args.stop_on_fail, "start": started,
                "umask": caller_umask | 0o022,
@@ -751,6 +935,7 @@ class Supervisor:
         self.log = open(job_dir / "log", "ab", buffering=0)
         self.deadline = None  # set once the job may run (after admission for a --gpu or --shared job)
         self.lock_fds = ()  # held, never closed, until this process ends
+        self.scope = None  # the memory scope prefix, once probed
 
     def start_clock(self) -> None:
         self.deadline = time.monotonic() + self.job["timeout"] if self.job["timeout"] else None
@@ -759,7 +944,7 @@ class Supervisor:
         """Holds the job's locks, waiting for them; a final outcome if killed meanwhile."""
         root = self.dir.parent
         cls = job_class(self.job)
-        what = "the GPU" if cls == "exclusive" else "a shared slot"
+        what = waiting_for(cls)
         passed = self.job.get("lock_fds")
         if passed is None and self.job.get("gpu_fd") is not None:
             passed = [self.job["gpu_fd"]]  # from a `start` older than --shared, as this file is replaced
@@ -783,7 +968,7 @@ class Supervisor:
             slot = self.job.get("lock_slot")
         else:
             admission = Admission(root, cls, self.job.get("shared_slots") or SHARED_DEFAULT, ticket,
-                                  self.job["name"], self.job.get("start"))
+                                  self.job["name"], self.job.get("start"), self.job.get("mem"))
             began = time.monotonic()
             last_note = None
             while not admission.try_admit():
@@ -794,7 +979,8 @@ class Supervisor:
                     write_json(self.dir / "gpu.json", {"waiting_since": now(), "ticket": ticket})
                 if last_note is None or time.monotonic() - last_note >= GPU_NOTE:
                     self.note(f"waiting for {what}: held by "
-                              f"{blockers(root, self.job['name'], admission.ahead)} (ticket {ticket})")
+                              f"{blockers(root, self.job['name'], admission.ahead, admission.memory)} "
+                              f"(ticket {ticket})")
                     last_note = time.monotonic()
                 time.sleep(GPU_POLL)
             if self.stop_reason:  # killed during the last sleep, as the host came free: never start
@@ -824,11 +1010,44 @@ class Supervisor:
             return {"state": "timed-out", "reason": f"the job's --timeout of {self.job['timeout']}s"}
         return None
 
+    def memory_scope(self) -> list[str]:
+        """The prefix that holds a step to its declared --mem, or [] (and a note) where it cannot.
+
+        A functional job, or a shared one given --mem, runs each step in a
+        systemd user scope with MemoryMax= its declaration, so a step past it
+        is killed rather than starving its neighbours. It bounds what the
+        kernel charges the scope (host allocations, page cache); the GPU
+        driver's own allocations may not be charged.
+        """
+        if self.scope is not None:
+            return self.scope
+        self.scope = []
+        cls, mem = job_class(self.job), self.job.get("mem")
+        if not mem or not (cls == "functional" or (cls == "shared" and self.job.get("mem_given"))):
+            return self.scope
+        # MemorySwapMax=0: past its declaration a step is killed, never swapped (both Sparks have swap).
+        prefix = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={mem}",
+                  "-p", "MemorySwapMax=0", "--"]
+        try:
+            probe = subprocess.run(prefix + ["true"], capture_output=True, text=True, timeout=30)
+            if probe.returncode == 0:
+                self.scope = prefix
+                self.note(f"steps run in a user scope with MemoryMax={size_text(mem)}")
+                return self.scope
+            why = (probe.stderr or probe.stdout).strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            why = str(e)
+        self.note(f"warning: no systemd user scope ({why}); --mem {size_text(mem)} is declared, not enforced")
+        return self.scope
+
     def run_one(self, argv: list[str], step_timeout: float | None) -> dict:
         """Runs argv in a new process group; returns its outcome as state, rc, signal and reason."""
         started = time.monotonic()
         name = self.job["name"]
         env = dict(os.environ, LLMP_JOB_NAME=name, LLMP_JOB_LABEL=job_label(name))
+        if self.job.get("mem") and job_class(self.job) in ("shared", "functional"):
+            env["LLMP_JOB_MEM"] = str(self.job["mem"])  # a server sizing itself by headroom may cap at it
+        argv = self.memory_scope() + argv
         try:
             env["PATH"] = f"{install_shim(self.dir)}{os.pathsep}{env.get('PATH', '')}"
         except OSError as e:  # no shim: containers stay unlabelled, the rest of the job runs
@@ -946,7 +1165,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         age = span(time.time() - info.get("start", time.time()))
         stale = info.get("end") and time.time() - info["end"] > args.stale_hours * 3600
         what = shlex.join(info["command"]) if info.get("command") else f"steps {info.get('steps_file')}"
-        cls = {"exclusive": "excl", "shared": "shrd"}.get(job_class(info), "")
+        cls = {"exclusive": "excl", "shared": "shrd", "functional": "func"}.get(job_class(info), "")
         print(f"{info['name']:<24} {describe(info):<30} {age:>6} {cls:<4}"
               f"{' STALE' if stale else ''}  {what[:60]}")
     if not infos:
@@ -1038,6 +1257,13 @@ def cmd_kill(args: argparse.Namespace) -> int:
                     info = job_state(job_dir)
                 break
             time.sleep(POLL)
+        # A supervisor that got SIGTERM before it set its handlers (a kill
+        # right after `start`) died of it before starting anything: record it.
+        if info["state"] == "lost" and not info.get("orphans") and read_json(job_dir / "final.json") is None:
+            write_json(job_dir / "final.json", {"state": "killed", "rc": None, "end": now(),
+                                                "reason": "killed before its supervisor set its handlers"})
+            retire_containers(args.name)
+            info = job_state(job_dir)
     elif info["state"] == "lost" and info.get("orphans"):
         pgid = (read_json(job_dir / "child.json") or {})["pgid"]
         stop_group(None, pgid, info.get("grace", 10))
@@ -1085,16 +1311,18 @@ def cmd_busy(args: argparse.Namespace) -> int:
 
     exclusive, exclusive_lost, exclusive_waiting = of("exclusive")
     shared, shared_lost, shared_waiting = of("shared")
+    functional, functional_lost, functional_waiting = of("functional")
     others = [i for i in infos if i["state"] == "running" and not job_class(i)]
-    for info in sorted(exclusive + shared, key=lambda i: i["admitted"]):
+    for info in sorted(exclusive + shared + functional, key=lambda i: i["admitted"]):
         slot = f", slot {info['slot']}" if info.get("slot") is not None else ""
+        mem = f", {size_text(job_mem(info))} reserved" if job_class(info) != "exclusive" else ""
         print(f"{job_class(info)} job {info['name']} running for {span(time.time() - info['admitted'])}"
-              f"{slot} (cwd {info['cwd']})")
-    for info in exclusive_lost + shared_lost:
+              f"{slot}{mem} (cwd {info['cwd']})")
+    for info in exclusive_lost + shared_lost + functional_lost:
         print(f"{job_class(info)} job {info['name']} has a lost supervisor and a running child "
               f"(cwd {info['cwd']})")
-    for info in in_queue_order(exclusive_waiting + shared_waiting):  # in admission order
-        what = "the GPU" if job_class(info) == "exclusive" else "a shared slot"
+    for info in in_queue_order(exclusive_waiting + shared_waiting + functional_waiting):  # in admission order
+        what = waiting_for(job_class(info))
         since = info.get("gpu_waiting", info["start"])
         ticket = info["ticket"] if info.get("ticket") is not None else "none (old protocol)"
         print(f"{job_class(info)} job {info['name']} waiting for {what} for {span(time.time() - since)}"
@@ -1108,7 +1336,8 @@ def cmd_busy(args: argparse.Namespace) -> int:
     else:
         # A waiting job has no child yet.
         groups = {(read_json(pathlib.Path(i["dir"]) / "child.json") or {}).get("pgid"): i
-                  for i in exclusive + exclusive_lost + shared + shared_lost + others}
+                  for i in exclusive + exclusive_lost + shared + shared_lost + functional
+                  + functional_lost + others}
         print(f"nvidia-smi compute processes: {len(procs)}")
         for line in procs:
             pid = line.split(",")[0].strip()
@@ -1118,19 +1347,27 @@ def cmd_busy(args: argparse.Namespace) -> int:
             except (OSError, ValueError, IndexError):
                 pgid = None
             owner = groups.get(pgid)
-            if owner is None or job_class(owner) != "shared":
-                unattributed += 1  # only a shared job's GPU work leaves the host to shared jobs
+            if owner is None or job_class(owner) not in ("shared", "functional"):
+                unattributed += 1  # only shared and functional jobs' GPU work leaves the host to them
             print(f"  {line}  " + (f"[job {owner['name']}]" if owner else "[not a spark-job job]"))
     held = len(shared) + len(shared_lost)
+    functional_held = len(functional) + len(functional_lost)
     if exclusive or exclusive_lost or exclusive_waiting or unattributed:
         verdict, code = "busy", BUSY_EXIT
-    elif held or shared_waiting:
+    elif held or shared_waiting or functional_held or functional_waiting:
         verdict, code = "shared", SHARED_EXIT
     else:
         verdict, code = "free", 0
+    reserved = sum(job_mem(i) for i in shared + shared_lost + functional + functional_lost)
+    try:
+        total, available = meminfo()
+        memory = f"; memory: {size_text(reserved)} reserved, {size_text(available)} of {size_text(total)} available"
+    except (OSError, KeyError):
+        memory = ""
     print(f"{socket.gethostname()}: {verdict} (exclusive: {len(exclusive) + len(exclusive_lost)} running, "
           f"{len(exclusive_waiting)} waiting; shared: {held} of {slots} running, "
-          f"{len(shared_waiting)} waiting; {len(procs or [])} GPU compute process(es))")
+          f"{len(shared_waiting)} waiting; functional: {functional_held} running, "
+          f"{len(functional_waiting)} waiting; {len(procs or [])} GPU compute process(es){memory})")
     return code
 
 
@@ -1144,16 +1381,28 @@ def main() -> int:
     p.add_argument("--name", required=True)
     p.add_argument("--timeout", type=float, help="the whole job's limit, seconds, counted from admission")
     p.add_argument("--gpu", action="store_true",
-                   help="an exclusive job (measurements, gate runs, timing and model tests): it runs "
-                        "alone, waiting for every --gpu and --shared job here to end (see `busy`)")
+                   help="an exclusive job (measurements, gate runs, profiles, timing tests): it runs "
+                        "alone, waiting for every other job here to end (see `busy`)")
     p.add_argument("--shared", action="store_true",
-                   help="a shared job (builds, other functional tests): up to $LLMP_JOBS_SHARED "
-                        f"(default {SHARED_DEFAULT}) run at once, never beside a --gpu job; both classes "
-                        "are admitted in arrival order")
+                   help="a shared job (builds, lint, and every other test, GPU tests included, but not "
+                        "models or timing ones): up to $LLMP_JOBS_SHARED "
+                        f"(default {SHARED_DEFAULT}) run at once, never beside a --gpu job, each "
+                        "reserving its --mem (default 16G, enforced only when given); every class is "
+                        "admitted in arrival order")
+    p.add_argument("--gpu-functional", action="store_true",
+                   help="a functional GPU job (models tests): never beside a --gpu job; beside shared "
+                        "and other functional jobs while its --mem fits the host's memory")
+    p.add_argument("--mem", metavar="SIZE",
+                   help="the job's peak memory (such as 90G; binary units): required with "
+                        "--gpu-functional; a --shared job reserves $LLMP_JOBS_SHARED_MEM (default 16G) "
+                        "without it")
     p.add_argument("--no-wait", action="store_true",
-                   help="with --gpu or --shared: refuse at once if the job cannot start now, "
-                        "instead of waiting")
+                   help="with --gpu, --shared or --gpu-functional: refuse at once if the job cannot "
+                        "start now, instead of waiting")
     p.add_argument("-C", "--cwd", help="run in this directory (default: the current one)")
+    p.add_argument("--owner", help="who queued the job (default $LLMP_JOB_OWNER, else the full -C path; "
+                                   "none without them): an owner may have one waiting --gpu or "
+                                   "--gpu-functional job per host")
     p.add_argument("--grace", type=float, default=10.0, help="seconds between SIGTERM and SIGKILL")
     p.add_argument("--steps", help="a file of shell commands, one per line, run in order")
     p.add_argument("--step-timeout", type=float, help="each step's limit, seconds (the queue moves on)")
@@ -1185,9 +1434,9 @@ def main() -> int:
     p.add_argument("--older-than", type=float, default=24.0, metavar="HOURS")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_gc)
-    p = sub.add_parser("busy", help="which --gpu and --shared jobs run or wait here, and the GPU's compute "
-                                    "processes; exit 0 free, 1 busy (an exclusive job or unattributed GPU "
-                                    "work), 3 only shared jobs")
+    p = sub.add_parser("busy", help="which jobs run or wait here, the GPU's compute processes and the "
+                                    "memory reserved; exit 0 free, 1 busy (an exclusive job or unattributed "
+                                    "GPU work), 3 only shared or functional jobs")
     p.set_defaults(func=cmd_busy)
     args = parser.parse_args()
     return args.func(args)

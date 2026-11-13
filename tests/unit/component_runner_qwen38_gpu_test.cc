@@ -27,11 +27,17 @@
 // v1 counterpart but the native one.)
 // Speculation (a verify's saves and its commit) runs through the engine in
 // G3c; its steps' lowering is validated on the CPU (ggml_lower_qwen38_test).
+//
+// Loading an artifact's weights is most of a script's time, so the cases
+// share one loaded runner per artifact, each script starting from cleared
+// owners, and CTest runs each artifact's cases in one process
+// (ComponentRunnerQwen38Gpu below; tests/unit/CMakeLists.txt GROUPS).
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -372,32 +378,90 @@ struct Component {
   std::uint64_t checked_commits = 0;
 };
 
-Component Lowered(const Target& t, const fs::path& scratch, std::span<const Planned> script) {
-  Component out;
+// Each weight part's place: a resource or an expert array.
+struct Place {
+  bool array = false;
+  std::uint32_t index = 0;
+};
+
+// One artifact's lowered runner: its node, kernels and runner, set up for
+// `shapes` (the widest a step here takes, measured at Setup), its weights
+// loaded and its owners selected. Loading is most of a script's time (the
+// weights are read whole), so the suite's cases share one per artifact
+// (Shared below); FastFormStepsAreFiniteAndRepeatBitForBit also builds a
+// fresh one, alone: the shared one is retired first and loaded again after.
+struct Loaded {
+  // The artifact, spec and source the step source and weights refer to
+  // (engine/component_source.h binds the spec by address): owned here and
+  // declared first, so they outlive the node and runner, never a case's.
+  std::optional<Target> target;
+  en::PagedNode node{{.slot_bytes = en::kSlabSlotBytes}};
+  std::unique_ptr<KernelSource> source = std::make_unique<KernelSource>(node);
+  std::unique_ptr<en::ModelRunner> runner;
+  std::vector<en::PagedModel*> entered;
+  std::map<std::pair<llmp::ir::WeightRef, llmp::format::PartRole>, Place> place;
+  std::map<llmp::ir::WeightRef, std::uint64_t> pitch_of;
+  std::optional<md::StateLayoutDerived> layout;
+  std::uint32_t scripts = 0;  // the scripts run on it so far
+};
+
+// Every shape a script here takes: the shared runners' setup shapes.
+std::vector<pl::StepShape> ShapesOf(std::span<const std::vector<Planned>> scripts) {
+  std::vector<pl::StepShape> shapes;
+  for (const auto& script : scripts) {
+    for (const Planned& planned : script) {
+      const pl::StepShape shape = ShapeOf(planned);
+      if (std::ranges::find(shapes, shape) == shapes.end()) shapes.push_back(shape);
+    }
+  }
+  return shapes;
+}
+
+// Gives back the node and its runner; false (and the memory left as it is)
+// when the node cannot prove its work retired.
+bool Retire(std::unique_ptr<Loaded> l) {
+  if (!l) return true;
+  if (l->runner) {
+    EXPECT_EQ(l->runner->coverage().violations, 0U) << l->runner->coverage().first_violation;
+  }
+  const auto retired = l->node.TearDown(l->entered);
+  EXPECT_TRUE(retired) << (retired ? "" : retired.error());
+  if (!retired) {
+    std::ignore = l.release();  // its memory may still be in use
+    return false;
+  }
+  l->runner.reset();
+  l->source.reset();
+  return true;
+}
+
+// A runner that never opened its node: nothing to retire.
+std::unique_ptr<Loaded> Discard(std::unique_ptr<Loaded> l) {
+  l.reset();
+  return nullptr;
+}
+
+std::unique_ptr<Loaded> Load(Target target, const fs::path& scratch,
+                             const std::vector<pl::StepShape>& shapes) {
+  // The node exists from here on, so every path retires it.
+  auto out = std::make_unique<Loaded>();
+  Loaded& l = *out;
+  l.target = std::move(target);
+  const Target& t = *l.target;
   const auto& mapping = sp::mappings::Qwen38Mapping();
   auto layout = co::StageLayout(t.spec, 0, kContext, kMaxRows);
   EXPECT_TRUE(layout.has_value()) << layout.error();
-  if (!layout) return out;
-  std::vector<pl::StepShape> shapes;
-  for (const Planned& planned : script) {
-    const pl::StepShape shape = ShapeOf(planned);
-    if (std::ranges::find(shapes, shape) == shapes.end()) shapes.push_back(shape);
-  }
-  // Each weight part's place: a resource or an expert array.
-  struct Place {
-    bool array = false;
-    std::uint32_t index = 0;
-  };
+  if (!layout) return Discard(std::move(out));
   std::map<std::pair<llmp::ir::WeightRef, llmp::format::PartRole>, Place> place;
   std::map<llmp::ir::WeightRef, std::uint64_t> pitch_of;
   std::optional<en::RunnerConfig::RowTable> table;
   auto places = PlacesOf(t);
   EXPECT_TRUE(places.has_value()) << (places ? "" : places.error());
-  if (!places) return out;
+  if (!places) return Discard(std::move(out));
   for (const pl::StepShape& shape : shapes) {
     auto step = co::BuildStep(t.spec, 0, shape, {.tensors = t.source.tensors, .state = &*layout});
     EXPECT_TRUE(step.has_value()) << step.error();
-    if (!step) return out;
+    if (!step) return Discard(std::move(out));
     for (const co::StepWeight& w : step->weights) {
       for (const auto& [name, role] : w.parts) {
         if (w.ref.expert_array) {
@@ -422,28 +486,24 @@ Component Lowered(const Target& t, const fs::path& scratch, std::span<const Plan
       }
     }
   }
-  std::vector<std::vector<std::int32_t>> side;
-  for (const Planned& planned : script) side.push_back(SideRows(t, planned));
-
-  en::PagedNode node{{.slot_bytes = en::kSlabSlotBytes}};
-  auto source = std::make_unique<KernelSource>(node);
-  std::unique_ptr<en::ModelRunner> runner;
-  std::vector<en::PagedModel*> entered;
+  l.layout = std::move(*layout);
+  l.place = std::move(place);
+  l.pitch_of = std::move(pitch_of);
   const auto started = [&]() -> en::Status {
-    if (auto x = node.Open(); !x) return x;
-    const auto stride = [&pitch_of](const llmp::ir::WeightRef& ref) -> std::uint64_t {
-      const auto at = pitch_of.find(ref);
-      return at == pitch_of.end() ? 0 : at->second;
+    if (auto x = l.node.Open(); !x) return x;
+    const auto stride = [&l](const llmp::ir::WeightRef& ref) -> std::uint64_t {
+      const auto at = l.pitch_of.find(ref);
+      return at == l.pitch_of.end() ? 0 : at->second;
     };
-    if (auto x = source->kernels.Create({.lower = {.expert_stride = stride}}); !x) return x;
+    if (auto x = l.source->kernels.Create({.lower = {.expert_stride = stride}}); !x) return x;
     // Native construction has a separate finite fixture allowance. Retained
     // plans still acquire the runner's ordinary paid ownership before transfer.
     const auto available = llmp::platform::AvailableMemoryBytes();
     if (!available) return std::unexpected("native construction physical headroom is unknown");
-    auto paid = en::ExecutionMetadataAllowance::Admit(node.catalog(), node.domain(), 128ULL << 20U,
-                                                      *available, 6ULL << 30U);
+    auto paid = en::ExecutionMetadataAllowance::Admit(l.node.catalog(), l.node.domain(),
+                                                      128ULL << 20U, *available, 6ULL << 30U);
     if (!paid) return std::unexpected(paid.error());
-    if (auto funded = source->kernels->FundConstruction(
+    if (auto funded = l.source->kernels->FundConstruction(
             [paid = *paid](std::uint64_t n) { return paid->Charge(n); },
             [paid = *paid](std::uint64_t n) { paid->Release(n); });
         !funded)
@@ -451,22 +511,21 @@ Component Lowered(const Target& t, const fs::path& scratch, std::span<const Plan
     auto weights = std::make_unique<en::PagedWeights>();
     if (auto x = weights->Open(t.root); !x) return x;
     en::PagedWeights* tw = weights.get();
-    std::vector<std::unique_ptr<en::ComponentStepSource>> sources;
     auto stage0 = en::ComponentStepSource::Create(
         {.spec = &t.spec,
          .stage = 0,
-         .bindings = {.tensors = t.source.tensors, .state = &*layout},
+         .bindings = {.tensors = t.source.tensors, .state = &*l.layout},
          .bound_digest = t.spec.Digest(),
          .mapping = &mapping,
          .values = {},
          .slots = kOwners,
          .policy = t.policy,
-         .backend = source->kernels->Backend()});
+         .backend = l.source->kernels->Backend()});
     if (!stage0) return std::unexpected(stage0.error());
     en::RunnerConfig config;
     config.slots = {.model = "lowered",
                     .slots = kOwners,
-                    .stages = {{.name = "target", .layout = *layout}},
+                    .stages = {{.name = "target", .layout = *l.layout}},
                     .spec = t.spec.Digest(),
                     .read_align = 256,
                     .spill_place = {},
@@ -483,151 +542,167 @@ Component Lowered(const Target& t, const fs::path& scratch, std::span<const Plan
     // Prompt chunks captured on their second run, as decodes (D-090).
     config.capture_phases = 0x1F;
     config.launch =
-        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
-      return source->kernels->Launch(
-          {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)});
+        [&l](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      return l.source->kernels->Launch(
+          {.base = l.node.pool().base, .size = llmp::base::Bytes(l.node.pool().bytes)});
     };
-    llmp::test_support::RunnerKernelConfig(config, source->kernels.backend(), "lowered");
-    config.weight_address = [&place, tw](const llmp::ir::WeightRef& ref,
-                                         llmp::format::PartRole role) -> std::uint64_t {
-      const auto at = place.find({ref, role});
-      if (at == place.end()) return 0;
+    llmp::test_support::RunnerKernelConfig(config, l.source->kernels.backend(), "lowered");
+    config.weight_address = [&l, tw](const llmp::ir::WeightRef& ref,
+                                     llmp::format::PartRole role) -> std::uint64_t {
+      const auto at = l.place.find({ref, role});
+      if (at == l.place.end()) return 0;
       return at->second.array ? tw->array_address(at->second.index)
                               : tw->resource_address(at->second.index);
     };
-    auto created = en::ModelRunner::Create(node, std::move(config), std::move(*stage0), 0, 0);
+    auto created = en::ModelRunner::Create(l.node, std::move(config), std::move(*stage0), 0, 0);
     if (!created) return std::unexpected(created.error());
-    runner = std::move(*created);
-    entered.push_back(runner.get());
-    entered.push_back(source.get());  // released after the runner
-    if (auto x = runner->Setup(); !x) return x;
+    l.runner = std::move(*created);
+    l.entered.push_back(l.runner.get());
+    l.entered.push_back(l.source.get());  // released after the runner
+    if (auto x = l.runner->Setup(); !x) return x;
     if (auto x =
-            node.MapWorkspace(runner->activations_needed(),
-                              std::max<std::uint64_t>(runner->pool_needed(), en::kPagedExtent));
+            l.node.MapWorkspace(l.runner->activations_needed(),
+                                std::max<std::uint64_t>(l.runner->pool_needed(), en::kPagedExtent));
         !x)
       return x;
-    if (auto x = node.Start(llmp::base::Bytes(std::uint64_t{110} << 30U)); !x) return x;
-    if (auto x = runner->Register(); !x) return x;
-    if (auto x = runner->Bind(); !x) return x;
-    node.Run();
+    if (auto x = l.node.Start(llmp::base::Bytes(std::uint64_t{110} << 30U)); !x) return x;
+    if (auto x = l.runner->Register(); !x) return x;
+    if (auto x = l.runner->Bind(); !x) return x;
+    l.node.Run();
     std::vector<en::LoadStats> loads;
-    if (auto x = node.Load(runner->weights(), "lowered weights", loads); !x) return x;
+    if (auto x = l.node.Load(l.runner->weights(), "lowered weights", loads); !x) return x;
     std::vector<std::uint32_t> slots;
     for (std::uint32_t i = 0; i < kOwners; ++i) slots.push_back(i);
-    if (auto x = runner->slots().SelectSlots(slots); !x) return x;
-    return node.WithRequest(0, runner->slots().execution(), "lowered steps", [&]() -> en::Status {
-      std::array<std::uint32_t, kOwners> past{};
-      for (std::size_t w = 0; w < script.size(); ++w) {
-        const Planned& planned = script[w];
-        auto& row = out.outputs.emplace_back();
-        const pl::StepShape shape = ShapeOf(planned);
-        std::vector<std::vector<std::int32_t>> tokens, histories;
-        for (std::size_t i = 0; i < planned.wave.units.size(); ++i) {
-          const Unit& u = planned.wave.units[i];
-          const auto& history = histories.emplace_back(History(u.slot, planned.past[i] + u.rows));
-          tokens.emplace_back(history.end() - u.rows, history.end());
-          past.at(u.slot) = planned.past[i] + (u.discard ? 0 : (u.keep == 0 ? u.rows : u.keep));
-        }
-        std::vector<en::SegmentWork> work;
-        for (const auto& ids : tokens) work.push_back({.tokens = ids, .bytes = {}});
-        if (w == 0) {
-          // Missing or partial side-table indices must refuse before any
-          // model work. Zero-filling them would silently read wrong rows.
-          const auto initialized = runner->slots().live(0, 0).used_bytes();
-          const auto positions = runner->slots().positions(0);
-          for (const std::size_t count : {std::size_t{0}, side[w].size() - 1}) {
-            auto refused = runner->RunStep({.shape = shape,
-                                            .work = work,
-                                            .side_rows = std::span(side[w]).first(count),
-                                            .ahead = {}});
-            if (refused || !refused.error().clean ||
-                runner->slots().live(0, 0).used_bytes() != initialized ||
-                runner->slots().positions(0) != positions) {
-              return en::support::Error(
-                  std::format("incomplete side rows were not cleanly refused: {}",
-                              refused ? "accepted" : refused.error().what));
-            }
-          }
-          auto invalid_rows = side[w];
-          invalid_rows.back() = -1;
-          const auto invalid = runner->RunStep(
-              {.shape = shape, .work = work, .side_rows = invalid_rows, .ahead = {}});
-          if (invalid || !invalid.error().clean ||
-              runner->slots().live(0, 0).used_bytes() != initialized ||
-              runner->slots().positions(0) != positions)
-            return en::support::Error("an invalid side row changed initialized state");
-        }
-        for (std::size_t i = 0; i < work.size(); ++i) work[i].history = histories[i];
-        // Alternate caller-supplied indices with the component callback.
-        // Both must preserve the same exact outputs and state on every form.
-        auto ran = runner->RunStep({.shape = shape,
-                                    .work = work,
-                                    .step_bytes = {},
-                                    .side_rows = w % 2 == 0 ? std::span<const std::int32_t>(side[w])
-                                                            : std::span<const std::int32_t>{},
-                                    .advance = shape.phase != pl::Phase::kVerify,
-                                    .ahead = {}});
-        if (!ran) return std::unexpected(std::format("wave {}: {}", w, ran.error().what));
-        for (const Unit& u : planned.wave.units) {
-          if (u.keep != 0 || u.discard) {
-            EXPECT_FALSE(runner->slots().Accept(u.slot, 0));
-            EXPECT_FALSE(runner->slots().Accept(u.slot, u.rows + 1));
-            EXPECT_FALSE(runner->slots().Accept(u.slot + 99, 1));
-            if (u.discard) {
-              if (auto x = runner->slots().DiscardVerify(u.slot); !x) return x;
-            } else {
-              if (auto x = runner->slots().Accept(u.slot, u.keep); !x) return x;
-              if (auto x = runner->slots().Settle(u.slot); !x) return x;
-            }
-            ++out.checked_commits;
-          }
-        }
-        if (ran->path == en::RunPath::kReplayed) ++out.replayed;
-        if (planned.wave.head == Head::kNone) continue;
-        for (const auto& bytes : ran->outputs) row.emplace_back(bytes.begin(), bytes.end());
-      }
-      // Each owner's state, by tensor.
-      for (std::uint32_t s = 0; s < kOwners; ++s) {
-        if (past.at(s) == 0) continue;
-        std::vector<en::LiveState::Range> ranges;
-        std::vector<std::pair<std::string, std::uint64_t>> names;
-        std::uint64_t total = 0;
-        for (const auto& item : layout->items) {
-          const std::string name = std::format("{}.{}", item.contract.name, item.layer);
-          const std::uint64_t used =
-              UsedBytes(item.contract.name, item.contract.cell_bytes, item.bytes, past.at(s));
-          ranges.push_back({.region = 0, .offset = item.offset, .bytes = used});
-          names.emplace_back(name, used);
-          total += used;
-        }
-        std::vector<llmp::catalog::ExtentId> host_staging;
-        auto host = node.Pinned(std::max<std::uint64_t>(total, 4096), 0, host_staging);
-        if (!host) return std::unexpected(host.error());
-        if (auto x = runner->slots().CopyState(s, *host, ranges, true); !x) return x;
-        auto& state = out.states.emplace_back();
-        const auto* bytes = static_cast<const std::byte*>(*host);
-        for (const auto& [name, used] : names) {
-          state[name] = {bytes, bytes + used};
-          bytes += used;
-        }
-        if (auto x = node.FreePinned(*host); !x) return x;
-      }
-      return {};
-    });
+    return l.runner->slots().SelectSlots(slots);
   }();
   EXPECT_TRUE(started) << (started ? "" : started.error());
-  if (runner) {
-    EXPECT_EQ(runner->coverage().violations, 0U) << runner->coverage().first_violation;
+  if (!started) {
+    // What was built is still retired, never left to a destructor.
+    std::ignore = Retire(std::move(out));
+    return nullptr;
   }
-  const auto retired = node.TearDown(entered);
-  EXPECT_TRUE(retired) << (retired ? "" : retired.error());
-  if (!retired) {
-    std::ignore = runner.release();  // its memory may still be in use
-    std::ignore = source.release();
-    return out;
-  }
-  runner.reset();
-  source.reset();
+  return out;
+}
+
+// Runs `script` from empty owners: each owner's state is cleared first, so
+// a shared runner starts every script as a fresh one does.
+Component RunScript(Loaded& l, std::span<const Planned> script) {
+  const Target& t = *l.target;
+  Component out;
+  std::vector<std::vector<std::int32_t>> side;
+  for (const Planned& planned : script) side.push_back(SideRows(t, planned));
+  en::ModelRunner& runner = *l.runner;
+  const auto ran_all =
+      l.node.WithRequest(0, runner.slots().execution(), "lowered steps", [&]() -> en::Status {
+        if (l.scripts != 0) {
+          for (std::uint32_t s = 0; s < kOwners; ++s) {
+            if (auto x = runner.slots().Clear(s); !x) return x;
+            if (runner.slots().positions(s) != 0)
+              return en::support::Error("a cleared owner kept its positions");
+          }
+        }
+        ++l.scripts;
+        std::array<std::uint32_t, kOwners> past{};
+        for (std::size_t w = 0; w < script.size(); ++w) {
+          const Planned& planned = script[w];
+          auto& row = out.outputs.emplace_back();
+          const pl::StepShape shape = ShapeOf(planned);
+          std::vector<std::vector<std::int32_t>> tokens, histories;
+          for (std::size_t i = 0; i < planned.wave.units.size(); ++i) {
+            const Unit& u = planned.wave.units[i];
+            const auto& history = histories.emplace_back(History(u.slot, planned.past[i] + u.rows));
+            tokens.emplace_back(history.end() - u.rows, history.end());
+            past.at(u.slot) = planned.past[i] + (u.discard ? 0 : (u.keep == 0 ? u.rows : u.keep));
+          }
+          std::vector<en::SegmentWork> work;
+          for (const auto& ids : tokens) work.push_back({.tokens = ids, .bytes = {}});
+          if (w == 0) {
+            // Missing or partial side-table indices must refuse before any
+            // model work. Zero-filling them would silently read wrong rows.
+            const auto initialized = runner.slots().live(0, 0).used_bytes();
+            const auto positions = runner.slots().positions(0);
+            for (const std::size_t count : {std::size_t{0}, side[w].size() - 1}) {
+              auto refused = runner.RunStep({.shape = shape,
+                                             .work = work,
+                                             .side_rows = std::span(side[w]).first(count),
+                                             .ahead = {}});
+              if (refused || !refused.error().clean ||
+                  runner.slots().live(0, 0).used_bytes() != initialized ||
+                  runner.slots().positions(0) != positions) {
+                return en::support::Error(
+                    std::format("incomplete side rows were not cleanly refused: {}",
+                                refused ? "accepted" : refused.error().what));
+              }
+            }
+            auto invalid_rows = side[w];
+            invalid_rows.back() = -1;
+            const auto invalid = runner.RunStep(
+                {.shape = shape, .work = work, .side_rows = invalid_rows, .ahead = {}});
+            if (invalid || !invalid.error().clean ||
+                runner.slots().live(0, 0).used_bytes() != initialized ||
+                runner.slots().positions(0) != positions)
+              return en::support::Error("an invalid side row changed initialized state");
+          }
+          for (std::size_t i = 0; i < work.size(); ++i) work[i].history = histories[i];
+          // Alternate caller-supplied indices with the component callback.
+          // Both must preserve the same exact outputs and state on every form.
+          auto ran =
+              runner.RunStep({.shape = shape,
+                              .work = work,
+                              .step_bytes = {},
+                              .side_rows = w % 2 == 0 ? std::span<const std::int32_t>(side[w])
+                                                      : std::span<const std::int32_t>{},
+                              .advance = shape.phase != pl::Phase::kVerify,
+                              .ahead = {}});
+          if (!ran) return std::unexpected(std::format("wave {}: {}", w, ran.error().what));
+          for (const Unit& u : planned.wave.units) {
+            if (u.keep != 0 || u.discard) {
+              EXPECT_FALSE(runner.slots().Accept(u.slot, 0));
+              EXPECT_FALSE(runner.slots().Accept(u.slot, u.rows + 1));
+              EXPECT_FALSE(runner.slots().Accept(u.slot + 99, 1));
+              if (u.discard) {
+                if (auto x = runner.slots().DiscardVerify(u.slot); !x) return x;
+              } else {
+                if (auto x = runner.slots().Accept(u.slot, u.keep); !x) return x;
+                if (auto x = runner.slots().Settle(u.slot); !x) return x;
+              }
+              ++out.checked_commits;
+            }
+          }
+          if (ran->path == en::RunPath::kReplayed) ++out.replayed;
+          if (planned.wave.head == Head::kNone) continue;
+          for (const auto& bytes : ran->outputs) row.emplace_back(bytes.begin(), bytes.end());
+        }
+        // Each owner's state, by tensor.
+        for (std::uint32_t s = 0; s < kOwners; ++s) {
+          if (past.at(s) == 0) continue;
+          std::vector<en::LiveState::Range> ranges;
+          std::vector<std::pair<std::string, std::uint64_t>> names;
+          std::uint64_t total = 0;
+          for (const auto& item : l.layout->items) {
+            const std::string name = std::format("{}.{}", item.contract.name, item.layer);
+            const std::uint64_t used =
+                UsedBytes(item.contract.name, item.contract.cell_bytes, item.bytes, past.at(s));
+            ranges.push_back({.region = 0, .offset = item.offset, .bytes = used});
+            names.emplace_back(name, used);
+            total += used;
+          }
+          std::vector<llmp::catalog::ExtentId> host_staging;
+          auto host = l.node.Pinned(std::max<std::uint64_t>(total, 4096), 0, host_staging);
+          if (!host) return std::unexpected(host.error());
+          if (auto x = runner.slots().CopyState(s, *host, ranges, true); !x) return x;
+          auto& state = out.states.emplace_back();
+          const auto* bytes = static_cast<const std::byte*>(*host);
+          for (const auto& [name, used] : names) {
+            state[name] = {bytes, bytes + used};
+            bytes += used;
+          }
+          if (auto x = l.node.FreePinned(*host); !x) return x;
+        }
+        return {};
+      });
+  EXPECT_TRUE(ran_all) << (ran_all ? "" : ran_all.error());
+  EXPECT_EQ(runner.coverage().violations, 0U) << runner.coverage().first_violation;
   return out;
 }
 
@@ -730,23 +805,108 @@ std::vector<Wave> DecodeThree() {
   return {{.units = {{0, 10}}}, {.units = {{0, 1}}}, {.units = {{0, 1}}}, {.units = {{0, 1}}}};
 }
 
-class ComponentRunnerQwen38Gpu : public testing::TestWithParam<Case> {};
+// The 10-row prompt, then one wave of three rows: verified keeping `keep`
+// rows (0 with discard: discarded), or kept whole as a prefill (keep 3).
+std::vector<Wave> PromptThen(Unit next) { return {{.units = {{0, 10}}}, {.units = {next}}}; }
+std::vector<Wave> PromptOnly() { return {{.units = {{0, 10}}}}; }
+std::vector<Wave> DecodeOne() { return PromptThen({0, 1}); }
+std::vector<Wave> DecodeTwo() {
+  return {{.units = {{0, 10}}}, {.units = {{0, 1}}}, {.units = {{0, 1}}}};
+}
 
+// Every script the cases run: the shared runners' setup shapes cover them all.
+const std::vector<pl::StepShape>& AllShapes() {
+  static const std::vector<pl::StepShape> shapes = [] {
+    const std::vector<std::vector<Planned>> scripts = {Script(),
+                                                       Script(true),
+                                                       PlanWaves(PromptOnly()),
+                                                       PlanWaves(PromptThen({0, 3, 0, true})),
+                                                       PlanWaves(PromptThen({0, 3, 1})),
+                                                       PlanWaves(PromptThen({0, 3, 2})),
+                                                       PlanWaves(PromptThen({0, 3, 3})),
+                                                       PlanWaves(DecodeOne()),
+                                                       PlanWaves(DecodeTwo()),
+                                                       PlanWaves(DecodeThree())};
+    return ShapesOf(scripts);
+  }();
+  return shapes;
+}
+
+fs::path Scratch(std::string_view leaf) {
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / leaf;
+  fs::create_directories(out);
+  return out;
+}
+
+// The suite's cases share one loaded runner per artifact (Loaded, which
+// owns its Target, since the step source refers to the spec): each
+// script clears its owners first, and a case that failed on it retires it,
+// so the next case loads afresh rather than inherit its state. One runner
+// is held at a time (each artifact's weights take most of the node), and
+// CTest runs each parameter in a process of its own (the GROUPS in
+// tests/unit/CMakeLists.txt), so each process loads its artifact once.
+class ComponentRunnerQwen38Gpu : public testing::TestWithParam<Case> {
+ public:
+  static void TearDownTestSuite() { DropShared(); }
+
+ protected:
+  void SetUp() override {
+    if (!llmp::test_support::V1IdNamed(GetParam().v1_name))
+      GTEST_FAIL() << "no Qwen3.8 v1 artifact " << GetParam().v1_name << " in "
+                   << llmp::test_support::V1Store();
+  }
+  void TearDown() override {
+    if (HasFailure()) DropShared();
+  }
+
+  // `script` on the shared runner of this case's artifact.
+  Component Shared(std::span<const Planned> script) {
+    const std::string name(GetParam().v1_name);
+    if (shared_name_ != name) DropShared();
+    if (!shared_) {
+      const auto began = std::chrono::steady_clock::now();
+      auto target = Open(GetParam().v1_name);
+      if (!target) return {};
+      shared_ = Load(std::move(*target), Scratch("lowered38-shared"), AllShapes());
+      if (!shared_) return {};
+      shared_name_ = name;
+      std::printf("%s: shared runner loaded in %.1f s\n", GetParam().name.c_str(),
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+    }
+    return RunScript(*shared_, script);
+  }
+  // `script` on a runner of its own, built, run and retired here.
+  Component Fresh(std::span<const Planned> script) {
+    DropShared();  // never two artifacts' weights at once
+    auto target = Open(GetParam().v1_name);
+    if (!target) return {};
+    auto loaded = Load(std::move(*target), Scratch("lowered38"), AllShapes());
+    if (!loaded) return {};
+    Component out = RunScript(*loaded, script);
+    Retire(std::move(loaded));
+    return out;
+  }
+
+ private:
+  static void DropShared() {
+    Retire(std::move(shared_));
+    shared_name_.clear();
+  }
+  static inline std::unique_ptr<Loaded> shared_;
+  static inline std::string shared_name_;
+};
+
+// A fresh runner and the shared one (after whatever scripts it ran, its
+// owners cleared) give the same outputs and states bit for bit.
 TEST_P(ComponentRunnerQwen38Gpu, FastFormStepsAreFiniteAndRepeatBitForBit) {
   const Case& c = GetParam();
-  if (!llmp::test_support::V1IdNamed(c.v1_name))
-    GTEST_FAIL() << "no Qwen3.8 v1 artifact " << c.v1_name << " in "
-                 << llmp::test_support::V1Store();
-  const auto target = Open(c.v1_name);
-  ASSERT_TRUE(target.has_value());
-  // NOLINTNEXTLINE(concurrency-mt-unsafe): the test environment is immutable
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
-  const fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "lowered38";
-  fs::create_directories(out);
   const std::vector<Planned> script = Script();
-  const Component first = Lowered(*target, out, script);
+  const Component first = Fresh(script);
   ASSERT_EQ(first.outputs.size(), script.size());
-  const Component second = Lowered(*target, out, script);
+  // The shared runner runs another script first, so its run crosses a reset.
+  std::ignore = Shared(PlanWaves(DecodeThree()));
+  const Component second = Shared(script);
   ASSERT_EQ(second.outputs.size(), script.size());
   EXPECT_GE(first.replayed, 2U);
   EXPECT_GE(second.replayed, 2U);
@@ -780,92 +940,37 @@ TEST_P(ComponentRunnerQwen38Gpu, FastFormStepsAreFiniteAndRepeatBitForBit) {
 // This is exact against the verify's recurrence, without pretending the
 // fast verify has the arithmetic of a shorter plain target step.
 TEST_P(ComponentRunnerQwen38Gpu, VerifiedPrefixesMatchTheSavedRecurrence) {
-  if (!llmp::test_support::V1IdNamed(GetParam().v1_name))
-    GTEST_FAIL() << "no Qwen3.8 v1 artifact " << GetParam().v1_name << " in "
-                 << llmp::test_support::V1Store();
-  const auto target = Open(GetParam().v1_name);
-  ASSERT_TRUE(target);
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
-  const fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "verified38";
-  fs::create_directories(out);
   const auto script = Script(true);
-  const auto lowered = Lowered(*target, out, script);
+  const auto lowered = Shared(script);
   ASSERT_EQ(lowered.outputs.size(), script.size());
   EXPECT_EQ(lowered.checked_commits, 20U);
   EXPECT_GE(lowered.replayed, 2U);
 }
 
 TEST_P(ComponentRunnerQwen38Gpu, AcceptZeroRestoresSnapshotAndTouchesNoDeviceMemory) {
-  const Case& c = GetParam();
-  if (!llmp::test_support::V1IdNamed(c.v1_name))
-    GTEST_FAIL() << "no Qwen3.8 v1 artifact " << c.v1_name << " in "
-                 << llmp::test_support::V1Store();
-  const auto target = Open(c.v1_name);
-  ASSERT_TRUE(target.has_value());
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
-  const fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "accept_zero";
-  fs::create_directories(out);
-  const std::vector<Wave> with_discard = {{.units = {{0, 10}}}, {.units = {{0, 3, 0, true}}}};
-  const std::vector<Wave> baseline = {{.units = {{0, 10}}}};
-  const auto got = Lowered(*target, out, PlanWaves(with_discard));
-  const auto want = Lowered(*target, out, PlanWaves(baseline));
+  const auto got = Shared(PlanWaves(PromptThen({0, 3, 0, true})));
+  const auto want = Shared(PlanWaves(PromptOnly()));
   CompareStates(got.states, want.states);
 }
 
 TEST_P(ComponentRunnerQwen38Gpu, AcceptOneMatchesVerifyRowOne) {
-  const Case& c = GetParam();
-  if (!llmp::test_support::V1IdNamed(c.v1_name))
-    GTEST_FAIL() << "no Qwen3.8 v1 artifact " << c.v1_name << " in "
-                 << llmp::test_support::V1Store();
-  const auto target = Open(c.v1_name);
-  ASSERT_TRUE(target.has_value());
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
-  const fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "accept_one";
-  fs::create_directories(out);
-  const std::vector<Wave> verify_accept = {{.units = {{0, 10}}}, {.units = {{0, 3, 1}}}};
-  const std::vector<Wave> decode_one = {{.units = {{0, 10}}}, {.units = {{0, 1}}}};
-  const std::vector<Wave> verify_three = {{.units = {{0, 10}}}, {.units = {{0, 3, 3}}}};
-  const auto got = Lowered(*target, out, PlanWaves(verify_accept));
-  const auto want = Lowered(*target, out, PlanWaves(decode_one));
-  const auto full_three = Lowered(*target, out, PlanWaves(verify_three));
-  const auto single_three = Lowered(*target, out, PlanWaves(DecodeThree()));
+  const auto got = Shared(PlanWaves(PromptThen({0, 3, 1})));
+  const auto want = Shared(PlanWaves(DecodeOne()));
+  const auto full_three = Shared(PlanWaves(PromptThen({0, 3, 3})));
+  const auto single_three = Shared(PlanWaves(DecodeThree()));
   CompareAcceptedStates(got.states, want.states, full_three.states, single_three.states, 10, 11);
 }
 
 TEST_P(ComponentRunnerQwen38Gpu, AcceptTwoMatchesTwoSingleRowSteps) {
-  const Case& c = GetParam();
-  if (!llmp::test_support::V1IdNamed(c.v1_name))
-    GTEST_FAIL() << "no Qwen3.8 v1 artifact " << c.v1_name << " in "
-                 << llmp::test_support::V1Store();
-  const auto target = Open(c.v1_name);
-  ASSERT_TRUE(target.has_value());
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
-  const fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "accept_two";
-  fs::create_directories(out);
-  const std::vector<Wave> verify_accept = {{.units = {{0, 10}}}, {.units = {{0, 3, 2}}}};
-  const std::vector<Wave> decode_two = {
-      {.units = {{0, 10}}}, {.units = {{0, 1}}}, {.units = {{0, 1}}}};
-  const std::vector<Wave> verify_three = {{.units = {{0, 10}}}, {.units = {{0, 3, 3}}}};
-  const auto got = Lowered(*target, out, PlanWaves(verify_accept));
-  const auto want = Lowered(*target, out, PlanWaves(decode_two));
-  const auto full_three = Lowered(*target, out, PlanWaves(verify_three));
-  const auto single_three = Lowered(*target, out, PlanWaves(DecodeThree()));
+  const auto got = Shared(PlanWaves(PromptThen({0, 3, 2})));
+  const auto want = Shared(PlanWaves(DecodeTwo()));
+  const auto full_three = Shared(PlanWaves(PromptThen({0, 3, 3})));
+  const auto single_three = Shared(PlanWaves(DecodeThree()));
   CompareAcceptedStates(got.states, want.states, full_three.states, single_three.states, 10, 12);
 }
 
 TEST_P(ComponentRunnerQwen38Gpu, RejectsInvalidArguments) {
-  const Case& c = GetParam();
-  if (!llmp::test_support::V1IdNamed(c.v1_name))
-    GTEST_FAIL() << "no Qwen3.8 v1 artifact " << c.v1_name << " in "
-                 << llmp::test_support::V1Store();
-  const auto target = Open(c.v1_name);
-  ASSERT_TRUE(target.has_value());
-  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
-  const fs::path out =
-      fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "accept_invalid";
-  fs::create_directories(out);
-  const std::vector<Wave> waves = {{.units = {{0, 10}}}, {.units = {{0, 3, 2}}}};
-  const auto lowered = Lowered(*target, out, PlanWaves(waves));
+  const auto lowered = Shared(PlanWaves(PromptThen({0, 3, 2})));
   EXPECT_EQ(lowered.checked_commits, 1U);
 }
 

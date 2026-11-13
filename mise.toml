@@ -45,6 +45,10 @@ run = "python3 tools/build build"
 description = "Build presets and run their tests; --host runs a cross build's tests on a Spark over SSH, --gpu the native build's discrete-GPU tests here"
 run = "python3 tools/build test"
 
+[tasks."test:models"]
+description = "Run the models tests split by family across the Sparks and collect both results (from the workstation; --tree DIR, built on each)"
+run = "python3 tools/models-split"
+
 [tasks.deploy]
 description = "Build the cross preset and copy it to a Spark over SSH (--host is required)"
 run = "python3 tools/build deploy"

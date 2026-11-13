@@ -108,7 +108,12 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   `--shared` builds and other builders' work interleave instead of waiting
   hours behind a pre-queued batch (seen 2026-11-12: eight queued blocks on
   spark held every build for 50 min). Blocks that must run back to back go in
-  one job's `--steps`.
+  one job's `--steps`. `spark-job start` enforces it: a second waiting `--gpu`
+  or `--gpu-functional` job of one owner on a host is refused (rc 4). The
+  owner is `--owner`, else `$LLMP_JOB_OWNER`, else the full `-C` path; a
+  plain `ssh HOST 'cd DIR && spark-job start ...'` has none and is not
+  limited, and `LLMP_JOB_OWNER` set on the workstation does not cross ssh,
+  so pass `--owner NAME` or `-C DIR` inside the remote command.
 - **Batch integration.** Land slices on their targeted checks; run the full
   shared set at integration checkpoints every 3–5 slices (rule 10).
 
@@ -325,7 +330,9 @@ downgrade a heavy-path change to the light loop on their own.
   the dense decoders (Llama, Qwen2, EXL3:
   `DenseDecoder|Qwen2|Exl3|WeightFilesServing`) and Qwen-Image
   (`ImageGeneration|ImageRequest|ImageSpatial|ImageWholeVae|ImageTimestep`).
-  Suite names, not file names: list them with `ctest -N -L models`. A round that finds only low-severity
+  Suite names, not file names: list them with `ctest -N -L models`; see
+  [Model tests](#model-tests) for running a single case and splitting the
+  set across both Sparks. A round that finds only low-severity
   issues fixes them without another round.
   *Owner direction, 2026-10-26 (verification in batches):* builders and
   review rounds verify with targeted tests (`-R <touched>`) and the model
@@ -341,8 +348,8 @@ downgrade a heavy-path change to the light loop on their own.
   integration checkpoints, every three to five landed slices or at the end
   of a wave, and at milestone closeout; a checkpoint failure is bisected
   across the commits since the last checkpoint and fixed before more land.
-  CPU-only tests run as `--shared` jobs; only `gpu`-labelled tests take an
-  exclusive `--gpu` job. Slices finishing together land as a pair checked
+  CPU-only tests run as `--shared` jobs; `models` (with DeepSeek or Qwen3.8),
+  `timing` tests and measurements take an exclusive `--gpu` job. Slices finishing together land as a pair checked
   by one run over their union. Heavy-path code keeps its one adversarial
   review; test-, docs- and tooling-only slices get a lighter check.
   *Owner override, 2026-09-29:* during the current M3 optimization run,
@@ -549,8 +556,8 @@ one; later ones hit the cache.
 ## Long runs on the Sparks
 
 Every Spark build, test, lint or measurement job runs through the installed
-`~/.local/bin/spark-job start` with `--gpu` (exclusive) or `--shared`,
-then is waited on with the same installed tool. Detached runs longer than
+`~/.local/bin/spark-job start` with `--gpu` (exclusive), `--gpu-functional
+--mem SIZE` or `--shared`, then is waited on with the same installed tool. Detached runs longer than
 a minute also use it. Use the installed
 supervisor, not a source tree's `tools/spark-job`. Its supervisor records
 how every job ended (exit code, signal, timeout, kill) and `status` reports
@@ -570,24 +577,49 @@ that path (`~/.local/bin/mise run test -- spark-native --locked -- -LE
 not a second time from the internet.
 
 - **Pick the job's class.** Performance tests never overlap builds, but
-  functional tests may (owner, 2026-10-09):
+  functional tests may (owner, 2026-10-09); model tests need memory, not
+  a quiet host (owner, 2026-11-12):
   - `--gpu` (exclusive): measurements and speed or gate runs, nsys and
     other profiles, tests labelled `timing` (they bound wall-clock or CPU
-    time: lags in milliseconds, cores busy) or `models` (they load real
-    models into the 128 GB budget), and anything else whose result
-    depends on having the host to itself. An exclusive job runs alone.
+    time: lags in milliseconds, cores busy), and anything else whose
+    result depends on having the host to itself. An exclusive job runs
+    alone.
+  - `--gpu-functional --mem SIZE`: functional GPU work whose result does
+    not depend on timing and whose peak memory was measured below SIZE.
+    `models` selections that include DeepSeek or Qwen3.8 (plain `-L
+    models` among them) stay `--gpu` ([Model tests](#model-tests)). SIZE is the job's peak memory
+    (CPU and GPU: one budget), such as `--mem 100G`. It never runs beside
+    an exclusive job; it runs beside shared jobs and other functional
+    jobs while its memory fits: with `reserved` the declared memory of
+    the admitted shared and functional jobs (a shared job without `--mem`
+    reserves 16G) and `used` MemTotal less MemAvailable,
+    `max(reserved, used) + SIZE + 8G headroom <= MemTotal`. The larger
+    term counts because a job just admitted has not allocated yet, while
+    memory used outside the declarations shows only in MemAvailable. A
+    host with no other shared or functional job admits any SIZE (waiting
+    there frees nothing). Each step runs in a systemd user scope with
+    `MemoryMax=SIZE` and `MemorySwapMax=0`, so a step past its declaration
+    is killed rather than swapping or starving its neighbours (the GPU
+    driver's own allocations may escape that charge; without a user scope
+    the job warns and the declaration is not enforced). Steps see their
+    reservation as `$LLMP_JOB_MEM` (a shared job without `--mem` sees the
+    unenforced 16G); nothing reads it yet. `--mem` takes a unit and at
+    least 1G.
   - `--shared`: builds, lint, and every other test, GPU tests included:
     `mise run build -- spark-native --locked`, or
     `mise run test -- spark-native --locked -- -LE 'models|timing'`.
     Up to `$LLMP_JOBS_SHARED` (default 2) shared jobs run at once on a
-    host, never beside an exclusive job.
+    host, never beside an exclusive job, and each also needs its `--mem`
+    (default 16G, reserved but enforced only when given) to fit as above.
 
   The per-slice check set is therefore two jobs: the build and
   `-LE 'models|timing'` as `--shared`, then
   `mise run test -- spark-native --locked -- -L 'models|timing'` as
-  `--gpu` (its build step finds the tree built). A job given neither flag
-  takes no lock; use that only for work that loads neither the CPU nor
-  the GPU.
+  `--gpu` (its build step finds the tree built), or the `models` part split
+  across both Sparks with `mise run test:models`. A job given none of these flags takes no lock; use that only
+  for work that loads neither the CPU nor the GPU. (Until the tools3b
+  `spark-job` is installed on a host, its installed tool has no
+  `--gpu-functional`; run `models` tests as `--gpu` there.)
 - **Start** with an explicit timeout (the process group gets SIGTERM, then
   SIGKILL): 600 seconds by default. A longer timeout is fine whenever
   splitting would repeat work (reloading a model, re-prefilling a long
@@ -598,8 +630,10 @@ not a second time from the internet.
   ones deliberately. D-085's needed-now exception above
   still applies to a justified longer run; state its expected time and why
   it is needed before starting it. Jobs are admitted in arrival order
-  (slice T1): `start` gives each `--gpu` or `--shared` job a ticket, and no
-  job starts while one with an earlier ticket waits, whatever its class.
+  (slice T1): `start` gives each `--gpu`, `--gpu-functional` or `--shared`
+  job a ticket, and no job starts while one with an earlier ticket waits,
+  whatever its class (a functional job waiting for memory holds the queue
+  behind it, as a waiting exclusive job does).
   An exclusive job waits until no other exclusive or shared job runs;
   shared jobs whose tickets follow one another start together, up to the
   slots; a shared job that arrived after a waiting exclusive job waits for
@@ -701,11 +735,12 @@ not a second time from the internet.
     `jsonl` takes JSON Lines or one pretty-printed object, as the gate's run
     records are.
 - **Hand a Spark over by checking `~/.local/bin/spark-job busy`**, not by
-  messages alone. It lists both classes' running, orphaned and waiting
+  messages alone. It lists every class's running, orphaned and waiting
   jobs and exits 1 while an exclusive job runs, waits or survives its
-  supervisor, or a GPU compute process outside every shared job runs; 3
-  while only shared jobs run or wait (its last line says how many of the
-  slots are taken); 0 when the host is free. The locks cover `spark-job`
+  supervisor, or a GPU compute process outside every shared or functional
+  job runs; 3 while only shared or functional jobs run or wait (its last
+  line says how many of the slots are taken and how much memory is
+  reserved); 0 when the host is free. The locks cover `spark-job`
   jobs only: GPU work started outside it shows only in `busy`'s
   nvidia-smi listing.
 - **Profiler completion is separate from application completion.** A
@@ -716,3 +751,48 @@ not a second time from the internet.
   model result.
 - **Clean up when finishing:** kill your own jobs that are still running,
   and run `~/.local/bin/spark-job gc` to remove old finished ones.
+
+## Model tests
+
+The `models` tests load real checkpoints, so their cost is mostly loading.
+
+- **One process per suite.** A `models` GPU executable without `DISCRETE`
+  or `TIMING` tests registers one CTest test per GoogleTest suite
+  (`unit.<Suite>`, running `<Suite>.*`), or one per `GROUPS` entry for a
+  parameterized suite whose parameters load different models
+  (CMakeLists.txt `llmp_gpu_gtest`). A suite's cases may then share what
+  they load (a `SetUpTestSuite` or a static, reset or rebuilt where a case
+  changes it, owning everything the loaded model refers to; GROUPS also
+  register `unit.<Suite>.others` for whatever they leave, so no case is
+  dropped). The Qwen3.8 component-runner suite shares one runner per
+  artifact; the server suites do not yet, since each case configures its
+  own server.
+- **Selecting cases.** `-R` matches suite names (`ctest -N -L models` lists
+  them). For single cases, set `LLMP_TEST_CASES` to a GoogleTest filter:
+  `LLMP_TEST_CASES='*Lookahead*' mise run test -- spark-native --locked --
+  -R Dsv4EngineTarget` runs only the matching cases of that suite.
+- **Reading results.** `mise run test` prints `failed cases: ...` and
+  `skipped cases: ...` from the run's `LastTest.log` after every run. A
+  suite is `Skipped` only when every selected case skipped; a partial skip
+  passes, so read those lines (or `-V`) before believing it (RE-053).
+  `LLMP_TEST_CASES` that selects nothing in a suite fails it: narrow with
+  `-R` too.
+- **Both Sparks at once.** `mise run test:models -- --tree ~/src/llmp-wt/X
+  [-R REGEX] [--class functional]` (tools/models-split, from the
+  workstation, with the tree synced and built on both) splits the selected
+  `models` tests by family across `spark` and `spark-b`, each family where
+  its v1 artifacts are, balanced by CTest's cost data, runs each share as
+  one spark-job (with `-C` the tree, so its owner is the tree's path, and a
+  `--timeout` of twice the share's expected time plus 10 min, at least an
+  hour) and prints both summaries, every skipped case among them. It exits
+  3, "incomplete", on a skip outside its `EXPECTED_SKIPS` (each listed with
+  its reason: the opt-in MLX publication store and the two confined ModelOpt
+  proofs); a missing reference or checkpoint on a Spark is a real gap. If a
+  share cannot start, the shares already started are killed. Tests no
+  family names go only to a host holding the whole pinned store.
+- **Their class.** DeepSeek and Qwen3.8 tests drive MemAvailable to about
+  3 GiB (their servers size themselves to the headroom), so any selection
+  that includes them, and so plain `-L models`, runs as `--gpu`. Only
+  families whose peak was measured below their declaration run as
+  `--gpu-functional` (none yet; `models-split --class functional` applies
+  this rule per host).
