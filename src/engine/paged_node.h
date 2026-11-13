@@ -1017,6 +1017,12 @@ class PagedNode {
   // drops. Nothing is acknowledged when the fence is refused.
   Status RecoverAfterFence(PagedModel& model);
   bool InRequest(std::uint32_t stream) const { return requests_.contains(stream); }
+  // How many requests are open (any stream), from any thread: a snapshot
+  // the driver updates as requests open and end (a background worker's
+  // "is the node busy", runtime/state_keeper.h SetBusy).
+  std::size_t open_requests() const noexcept {
+    return open_requests_.load(std::memory_order_acquire);
+  }
   bool HasUnprovenWork(std::uint32_t stream) const noexcept {
     return InRequest(stream) || Quarantining(stream);
   }
@@ -1309,6 +1315,7 @@ class PagedNode {
 
   // Before the scheduler, so it outlives the programs that refer to it.
   std::map<std::uint32_t, std::unique_ptr<OpenRequest>> requests_;  // by stream
+  std::atomic<std::size_t> open_requests_{0};  // requests_.size(), for other threads
   base::WakeFlag wake_;
   std::unique_ptr<scheduler::CompletionBoard> board_;
   std::unique_ptr<scheduler::StorageService> storage_lane_;

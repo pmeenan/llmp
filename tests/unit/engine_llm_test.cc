@@ -372,6 +372,182 @@ TEST_F(EngineLlmTest, ScoringCapacityBackoffRetriesWholeUntouchedBatchAndPublish
   Close();
 }
 
+// D3a-j: a scoring request's batches, and so its rows, do not depend on what
+// idle conversations retain. After a clean capacity refusal the batch asks
+// once for its measured shortfall (Llm::RoomReclaim); the asks here run the
+// production selection and spill loop (RoomVictims, SpillForRoom, as
+// Server::RelieveRoom does) over the fixture's real idle state. Only when
+// that cannot cover the shortfall (active work's pressure, a failed spill)
+// does the batch shrink, and the request still completes with every row.
+class ScoringRoomTest : public EngineLlmTest {
+ protected:
+  struct Scored {
+    std::vector<std::vector<float>> rows;
+    rt::PrefillRun run;
+  };
+  Scored Score(const std::vector<std::int32_t>& prompt) {
+    Scored out;
+    auto& branch = BranchAt(0);
+    Open({&branch});
+    const auto cleared = branch.Clear();
+    EXPECT_TRUE(cleared) << Why(cleared);
+    std::vector<float> last;
+    const auto scored = branch.ScorePrompt(
+        prompt, last,
+        [&](std::int32_t token, std::span<const float> row) {
+          EXPECT_EQ(token, prompt[out.rows.size() + 1]);
+          out.rows.emplace_back(row.begin(), row.end());
+          return true;
+        },
+        {}, &out.run);
+    EXPECT_TRUE(scored) << Why(scored);
+    Close();
+    return out;
+  }
+  // An idle conversation on `index` holding `tokens` positions of state.
+  void Idle(std::size_t index, std::size_t tokens) {
+    auto& branch = BranchAt(index);
+    Open({&branch});
+    std::vector<float> last;
+    ASSERT_TRUE(branch.Prefill(Prompt(tokens, static_cast<std::int32_t>(index)), last));
+    Close();
+  }
+  // The node's budget: what it holds now and `extents` more.
+  void Room(std::uint64_t extents) {
+    const auto stats = node_->Stats();
+    ASSERT_TRUE(stats);
+    auto set = node_->Call(
+        [&]() -> rt::Status {
+          (void)node_->ApplyBudget(
+              Bytes(stats->catalog_occupancy_bytes + extents * kExtent + kExtent / 2));
+          return {};
+        },
+        "setting the scoring room test budget");
+    ASSERT_TRUE(set);
+  }
+  void SetUpRoom() {
+    private_score_ = true;
+    // 256 KiB logits a row: a whole 64-row batch's head (device, DMA and
+    // host) is 48 MiB, an idle 900-position conversation 56 MiB.
+    score_width_ = 1U << 16;
+    cell_bytes_ = 64 * 1024;
+    slot_count_ = 4;
+    Start(false, false);
+  }
+  const rt::IdleStateRates kRates{.spill_rate = 11.0e9, .restore_rate = 14.5e9};
+  // The production ask over the fixture's idle state (no spill budget
+  // limit here; Server::RelieveRoom adds the budget, the release tail and
+  // its log), recording what it was asked. `spill` replaces SpillIdle.
+  std::vector<std::uint64_t> asks;
+  std::function<rt::Status(rt::Llm::Branch&)> spill;
+  void AskRoom() {
+    llm_->set_room_reclaim([this](std::uint64_t bytes) -> std::uint64_t {
+      asks.push_back(bytes);
+      const auto victims =
+          rt::RoomVictims(*llm_, 0, bytes, kRates, [](std::uint64_t) { return true; });
+      return rt::SpillForRoom(*llm_, victims, spill);
+    });
+  }
+};
+
+TEST_F(ScoringRoomTest, IdleStateGivesWayBeforeAScoringBatchShrinks) {
+  SetUpRoom();
+  const auto prompt = Prompt(kChunk + 5, 9);
+  const Scored alone = Score(prompt);
+  ASSERT_EQ(alone.rows.size(), prompt.size() - 1);
+  EXPECT_EQ(alone.run.chunks, 2U);  // a whole chunk, then the rest
+  Idle(1, 900);
+  // Without the idle conversation the batch fits; with it, it does not.
+  Room(10);
+  AskRoom();
+  const Scored pressed = Score(prompt);
+  llm_->set_room_reclaim({});
+  // One ask, after the refusal, for the measured shortfall in whole extents:
+  // more than nothing, less than the room the batch itself needs (its head
+  // alone is 48 MiB a 64-row chunk, its whole batch more), not the head
+  // estimate's 48 MiB on top of what is free.
+  ASSERT_EQ(asks.size(), 1U);
+  EXPECT_GT(asks[0], 0U);
+  EXPECT_EQ(asks[0] % kExtent, 0U);
+  EXPECT_LT(asks[0], 64 * score_width_ * 12);
+  EXPECT_TRUE(BranchAt(1).spilled());
+  EXPECT_EQ(BranchAt(1).history().size(), 900U);  // spilled, not cleared
+  EXPECT_EQ(pressed.run.chunks, alone.run.chunks);
+  EXPECT_EQ(pressed.rows, alone.rows);  // bit for bit
+}
+
+TEST_F(ScoringRoomTest, ActiveWorkStillShrinksTheBatchAndEveryRowIsScored) {
+  SetUpRoom();
+  // One whole chunk alone; a shrunk first batch takes two.
+  const auto prompt = Prompt(kChunk, 9);
+  const Scored alone = Score(prompt);
+  ASSERT_EQ(alone.run.chunks, 1U);
+  Idle(1, 900);
+  Room(10);
+  // Nothing the ask may take: the pressure is active work's.
+  llm_->set_room_reclaim([this](std::uint64_t bytes) -> std::uint64_t {
+    asks.push_back(bytes);
+    return 0;
+  });
+  const Scored pressed = Score(prompt);
+  llm_->set_room_reclaim({});
+  EXPECT_GE(asks.size(), 1U);  // asked once a refused size, each then halved
+  EXPECT_FALSE(BranchAt(1).spilled());
+  EXPECT_GT(pressed.run.chunks, alone.run.chunks);
+  ASSERT_EQ(pressed.rows.size(), alone.rows.size());
+  for (std::size_t i = 0; i < pressed.rows.size(); ++i)
+    EXPECT_EQ(ArgmaxOf(pressed.rows[i]), ArgmaxOf(alone.rows[i])) << i;
+}
+
+TEST_F(ScoringRoomTest, AFailedSpillStopsTheAskAndTheBatchShrinks) {
+  SetUpRoom();
+  // One whole chunk alone; a shrunk first batch takes two.
+  const auto prompt = Prompt(kChunk, 9);
+  const Scored alone = Score(prompt);
+  ASSERT_EQ(alone.run.chunks, 1U);
+  for (std::size_t i = 1; i <= 3; ++i) Idle(i, 900);
+  Room(10);
+  // The first victim's spill fails (as a write error would): nothing after
+  // it is tried, and the batch shrinks.
+  std::size_t tried = 0;
+  spill = [&](rt::Llm::Branch&) -> rt::Status {
+    ++tried;
+    return std::unexpected("an injected spill failure");
+  };
+  AskRoom();
+  const Scored pressed = Score(prompt);
+  llm_->set_room_reclaim({});
+  ASSERT_GE(asks.size(), 1U);
+  EXPECT_EQ(tried, asks.size());  // each ask stopped at its first, failed, spill
+  for (std::size_t i = 1; i <= 3; ++i) EXPECT_FALSE(BranchAt(i).spilled()) << i;
+  EXPECT_GT(pressed.run.chunks, alone.run.chunks);
+  EXPECT_EQ(pressed.rows.size(), alone.rows.size());
+}
+
+TEST_F(ScoringRoomTest, RoomVictimsTakeTheLeastRecentlyUsedAllOrNothing) {
+  SetUpRoom();
+  for (std::size_t i = 1; i <= 3; ++i) Idle(i, 300);
+  const auto one = llm_->ResidentStateBytes(BranchAt(1));
+  ASSERT_GT(one, 0U);
+  const auto any = [](std::uint64_t) { return true; };
+  // The least recently used first, and no more than covers the need.
+  auto victims = rt::RoomVictims(*llm_, 0, 1, kRates, any);
+  ASSERT_EQ(victims.size(), 1U);
+  EXPECT_EQ(victims[0], &BranchAt(1));
+  victims = rt::RoomVictims(*llm_, 0, one + 1, kRates, any);
+  ASSERT_EQ(victims.size(), 2U);
+  EXPECT_EQ(victims[1], &BranchAt(2));
+  // All of it or nothing: more than all three hold, or no room to spill.
+  EXPECT_TRUE(rt::RoomVictims(*llm_, 0, 4 * one, kRates, any).empty());
+  EXPECT_TRUE(rt::RoomVictims(*llm_, 0, 1, kRates, [](std::uint64_t) { return false; }).empty());
+  // A request's leased branches are never victims.
+  Open({&BranchAt(1)});
+  victims = rt::RoomVictims(*llm_, 0, 1, kRates, any);
+  ASSERT_EQ(victims.size(), 1U);
+  EXPECT_EQ(victims[0], &BranchAt(2));
+  Close();
+}
+
 TEST_F(EngineLlmTest, ScoringSourceRefusalIsNotRetriedAsCapacityOrPublished) {
   private_score_ = true;
   Start(false, false);

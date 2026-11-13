@@ -1523,6 +1523,12 @@ void Llm::PreserveKeptFiles() {
 
 Status Llm::SpillIdle(Branch& branch) { return Spill(branch, false); }
 
+bool Llm::SpillsIdle(const Branch& branch) const {
+  CheckBranch(branch);
+  return BranchIdle(branch) && !branch.needs_clear_ && !branch.history_.empty() &&
+         StateUsableFor(branch) && !SpilledFor(branch) && ResidentStateBytes(branch) != 0;
+}
+
 Status Llm::SpillSetAside(Branch& branch) { return Spill(branch, true); }
 
 Status Llm::Spill(Branch& branch, bool set_aside) {

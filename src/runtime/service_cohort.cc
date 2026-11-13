@@ -652,6 +652,14 @@ std::expected<void, std::string> NodeBackend::Advance(
       return !frame.cancelled && frame.exchange.Next(Phase::kPrefill, rows);
     };
     const auto unit_start = Clock::now();
+    // A scoring batch's room comes from idle state before it shrinks
+    // (Llm::RoomReclaim, D3a-j), for this unit only.
+    struct RoomScope {
+      Llm& model;
+      ~RoomScope() { model.set_room_reclaim({}); }
+    };
+    frame.model.set_room_reclaim(SerialRoom(frame.model));
+    const RoomScope room{frame.model};
     const auto advanced = frame.prompt_session->Advance(go_on, true);
     const double measured_unit_seconds =
         ages ? std::chrono::duration<double>(Clock::now() - unit_start).count() : 0.0;

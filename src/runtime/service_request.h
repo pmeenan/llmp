@@ -276,10 +276,15 @@ std::expected<std::shared_ptr<ChatResume>, api::Error> KeepContinuation(
 // duration (Llm::set_capacity_reclaim); cleared when it ends.
 class ScopedReclaim final {
  public:
-  ScopedReclaim(Llm& model, Llm::CapacityReclaim reclaim) : model_(model) {
+  ScopedReclaim(Llm& model, Llm::CapacityReclaim reclaim, Llm::RoomReclaim room = {})
+      : model_(model) {
     model_.set_capacity_reclaim(std::move(reclaim));
+    model_.set_room_reclaim(std::move(room));
   }
-  ~ScopedReclaim() { model_.set_capacity_reclaim({}); }
+  ~ScopedReclaim() {
+    model_.set_capacity_reclaim({});
+    model_.set_room_reclaim({});
+  }
   ScopedReclaim(const ScopedReclaim&) = delete;
   ScopedReclaim& operator=(const ScopedReclaim&) = delete;
   ScopedReclaim(ScopedReclaim&&) = delete;

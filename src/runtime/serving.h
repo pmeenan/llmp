@@ -846,6 +846,16 @@ class Llm : public Served {
   // the refused branch's session still open; empty clears it.
   using CapacityReclaim = std::function<bool(const Branch& refused)>;
   void set_capacity_reclaim(CapacityReclaim reclaim) { capacity_reclaim_ = std::move(reclaim); }
+  // Room for a serial unit's work that is not state (a scoring batch's head
+  // rows, D3a-j): asked for `bytes`, the measured shortfall, it spills idle
+  // conversations for all of it or for nothing (Server::RelieveRoom;
+  // docs/runtime-serving.md "The reclaim order") and returns what it made
+  // available. A scoring batch asks it before it would shrink, so its rows
+  // (and their arithmetic) do not depend on what idle conversations retain
+  // while spilling them covers the shortfall; otherwise it shrinks.
+  // Same thread and lifetime rules as CapacityReclaim; empty clears it.
+  using RoomReclaim = std::function<std::uint64_t(std::uint64_t bytes)>;
+  void set_room_reclaim(RoomReclaim reclaim) { room_reclaim_ = std::move(reclaim); }
   // Spill, not clear (docs/runtime-serving.md#state-capacity-in-a-cohort):
   // an idle branch's state (no session open, not leased by a request)
   // written to its slot's spill file and its backing released, between
@@ -853,6 +863,9 @@ class Llm : public Served {
   // exactly and continues it (the prompt's first unit). A branch whose
   // state cannot be spilled (unknown contents) is cleared instead.
   Status SpillIdle(Branch& branch);
+  // Whether SpillIdle would spill the branch's state exactly (idle, known
+  // contents, resident and not spilled yet), never clear it.
+  bool SpillsIdle(const Branch& branch) const;
   // The same for a cohort member set aside for its peers (its sessions
   // ended at a completed unit, its state still leased): it leaves the
   // request's lease, and begins again from its restored state.
@@ -1615,6 +1628,9 @@ class Llm : public Served {
     Status result;
     ScoreRows scored{};
     bool capacity_refused = false;
+    // With capacity_refused, the room the refused step lacked, as the
+    // engine measured it (engine::StepRefusal::short_bytes; 0: not known).
+    std::uint64_t short_bytes = 0;
     GenerationSession* generation = nullptr;
     std::optional<std::int32_t>* chosen = nullptr;
     bool retired = false;
@@ -1872,6 +1888,7 @@ class Llm : public Served {
   RequestMemory* token_memory_ = &local_token_memory_;
   Branch default_branch_;
   CapacityReclaim capacity_reclaim_;
+  RoomReclaim room_reclaim_;
   std::array<std::unique_ptr<Branch>, kMaxBranches - 1> extra_branches_;
   std::uint32_t branch_count_ = 1;
   bool branches_prepared_ = false;
@@ -2081,6 +2098,21 @@ struct IdleStateRates {
   std::function<std::optional<double>(const Llm::Branch& branch, std::uint64_t bytes)> spill_room =
       {};
 };
+// A room ask's victims (Server::RelieveRoom, D3a-j): `model`'s idle
+// conversations that spill exactly (Llm::SpillsIdle), in the reclaim
+// order's priority within their kind (memory::ReclaimOrder: reuse chance
+// and idle time, the least recently used first), each taken while `fits`
+// admits the spills chosen so far plus its bytes, until `needed` is
+// covered. Empty when they cannot cover it (all of it or nothing).
+std::vector<Llm::Branch*> RoomVictims(Llm& model, std::uint32_t owner, std::uint64_t needed,
+                                      const IdleStateRates& rates,
+                                      const std::function<bool(std::uint64_t)>& fits);
+// Spills `victims` in order with `spill` (Llm::SpillIdle when empty),
+// stopping at the first that fails (a spill that fails part way drops that
+// conversation, Llm::SpillIdle); earlier spills stay. What it spilled, as
+// counted (ResidentStateBytes before each spill).
+std::uint64_t SpillForRoom(Llm& model, std::span<Llm::Branch* const> victims,
+                           const std::function<Status(Llm::Branch&)>& spill = {});
 // One spill Server::DeleteSpilledPast may delete for room: a restored
 // conversation's retained files (released, its state kept) or a spilled
 // conversation, its bytes as SpilledBytes counts them, and what deleting it
@@ -2416,6 +2448,17 @@ class Server {
   // not hold (a later shrink may take it back once the request is done).
   std::uint64_t RelieveRefusedState(std::uint64_t needed,
                                     std::string_view why = "conversation state refused");
+  // Room for a request's work that is not state (a scoring batch's head
+  // rows, Llm::RoomReclaim; docs/runtime-serving.md "The reclaim order").
+  // First an earlier activation's release tail lands (as a swap's room
+  // waits for it), counted toward `needed`; then the resident model's idle
+  // conversations are spilled, never dropped, each within the spill
+  // budget's free room (no spilled conversation deleted for it), cheapest
+  // restore a byte first, until `needed` is covered: all of it or nothing
+  // (nothing is spilled when they cannot cover it). Nothing else is taken:
+  // no plans, graphs, weights, token histories or spill files. What it
+  // made available (at least `needed`, or what the tail alone gave).
+  std::uint64_t RelieveRoom(std::uint64_t needed, std::string_view why);
   // Work in a request that is not conversation state (an image model's) or
   // a reclaim: a shared-mode shrink waits for its end.
   bool HasActiveNonStateWork() const;

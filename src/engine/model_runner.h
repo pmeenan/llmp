@@ -431,6 +431,10 @@ struct StepRefusal {
   // Authenticated clean resource refusal before any numeric batch child.
   // Diagnostic for whole-batch backoff; it grants no execution authority.
   bool capacity_refused = false;
+  // With capacity_refused, the room the refused request lacked when it was
+  // refused, when known (kernels::ResourceFailure::short_of, a step's host
+  // outputs less what was free then). 0: not known.
+  std::uint64_t short_bytes = 0;
 };
 
 struct StepLookaheadStats {

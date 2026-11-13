@@ -919,11 +919,49 @@ plans and graphs, never conversation state; a graph's capture takes only
 what costs less to restore than a graph, and one refused is not asked
 again for the next 1, 2, 4 … 256 uses of its plan. Conversation state is
 displaced only for state (a growth, a restore, pinned staging), a swap,
-or pressure from outside. The order runs when a growth or restore is
+pressure from outside, or a scoring batch's head rows (below). The order runs when a growth or restore is
 refused for capacity (below; each refused member's need on its own),
 when a plan, a graph, a plan's execution metadata or pinned staging does
 not fit (from inside its step, which it spares), before a swap whose incoming model would not
-fit, and under pressure from outside. A swap's room is checked against
+fit, and under pressure from outside.
+
+*A scoring batch's head rows* (D3a-j; `Server::RelieveRoom` through
+`Llm::RoomReclaim`) are the one caller outside that list. A literal
+completion scored with `prompt_logprobs` (or `echo` and `logprobs`) runs
+chunks of full-vocabulary head rows. When a chunk's batch is refused for
+capacity (cleanly, before any numeric work), it asks for the measured
+shortfall, once at each batch size it tries, the engine measured at the refusal: what the refused batch still
+had to allocate less what was free then, in whole extents. That ask works differently
+from the order above:
+- It first waits for an earlier activation's release tail, as a swap's room
+  does.
+- It may then spill only the resident model's idle conversations that spill
+  exactly (`Llm::SpillsIdle`). It never deletes another spilled conversation
+  or trims a turn checkpoint for spill room, and it takes no plans, graphs,
+  weights or token histories.
+- Victims go in the reclaim order's priority within their kind (reuse chance
+  and idle time), so the least recently used goes first, and only as many as
+  cover the shortfall.
+- If those spills cannot cover the shortfall, nothing is spilled.
+- It stops at the first spill that fails. That spill's I/O failure drops
+  the conversation (`Llm::SpillIdle`'s own rule), and earlier spills stay.
+- A request's leased branches (its own and its cohort peers') are never
+  taken.
+
+The same rows run again when the ask is covered; otherwise the chunk
+halves and the smaller size asks for its own shortfall. A spill is made
+only when it lets that size run, and the size chosen is the largest that
+fits once idle conversations give way: the size a fresh process runs. So a repeated scoring request runs the same chunks, and its scores
+agree bit for bit, whenever spilling idle conversations covers the room. A
+chunk still shrinks, and its scores move within the arithmetic's geometry
+noise, in these cases:
+- active work holds the memory;
+- the spill budget lacks room;
+- in shared mode, the budget is not lent back for it;
+- pressure from outside the process;
+- a spill fails.
+
+A swap's room is checked against
 the catalog again after each reclaim, and a swap it cannot make room
 for is refused before anything moves. One that fails partway (a read
 error) is undone: what the swap brought in (the incoming model's weights
@@ -1487,8 +1525,12 @@ worker removes it again once it sees one came); turn
 checkpoints, which never change, are hashed once. The hashing is
 background work: its threads run at the lowest CPU and I/O priority
 (nice 19, the idle I/O class), wait between extents while a swap or a
-prefill runs and for 250 ms after, and stop at the next extent once their
-slot is invalidated. A keeper stopped while it hashes finishes the record
+prefill runs, or while the node has any request open (`StateKeeper::SetBusy`,
+D3a-j: so a spill's record is made when the node is idle, not beside the
+requests that follow it), and for 250 ms after, and stop at the next extent
+once their slot is invalidated. Under continuous requests a record waits;
+until it is written a crash leaves none for that slot, and a drain (the
+service's stop) makes it at once. A keeper stopped while it hashes finishes the record
 it is making (no longer yielding), so its slot's files and checkpoints stay
 listed; what is still queued then is abandoned. A crash at any moment leaves a record that
 describes its files exactly, or none, or one removed just before it (a
@@ -2751,7 +2793,11 @@ its chat requests. Scored prompts advance in completed
 teacher-forcing chunks of up to the model's prefill rows (`prefill_chunk`,
 every row's head kept), interleaved with peer work; a score depends on that
 geometry at the arithmetic's noise, so compare scores at one `prefill_chunk`
-(RE-063). Generated rows
+(RE-063). A chunk's head rows (full-vocabulary F32, on the device, in DMA
+and on the host) need room. Before a refused chunk shrinks, idle conversations are
+spilled for its measured shortfall when they can cover it
+([the reclaim order](#registration-and-the-swap), "A scoring batch's head rows").
+Generated rows
 join the ordinary plain or speculative decode waves. Idle chat branches'
 retained state gives way to it when the state's
 capacity refuses it; one that cannot fit alone fails with a 500

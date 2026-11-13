@@ -313,7 +313,19 @@ bool StateKeeper::GoOn(const Job& job, std::uint64_t seen, const std::stop_token
     const auto now =
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
             .count();
-    const bool quiet = quiet_.load(std::memory_order_acquire) > 0 ||
+    // The node's requests count as a Quiet, with its linger once they end.
+    const bool busy = node_busy_ && node_busy_();
+    if (busy) {
+      was_busy_.store(true, std::memory_order_relaxed);
+    } else if (was_busy_.exchange(false, std::memory_order_relaxed)) {
+      quiet_until_ns_.store(
+          std::max(quiet_until_ns_.load(std::memory_order_acquire),
+                   static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 (Clock::now() + kLinger).time_since_epoch())
+                                                 .count())),
+          std::memory_order_release);
+    }
+    const bool quiet = busy || quiet_.load(std::memory_order_acquire) > 0 ||
                        now < quiet_until_ns_.load(std::memory_order_acquire);
     // Stopping finishes the record being made, unyielding: one cut short
     // would leave its slot's files (or its checkpoints') unlisted, and the

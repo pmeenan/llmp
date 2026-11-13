@@ -823,6 +823,45 @@ TEST(StateKeeper, ARecordDescribesItsFilesExactly) {
 // back after a crash while the file's other extents hold a later
 // conversation's state. The listed extents stay as they were; a file that
 // is not the record's is refused.
+// D3a-j: while the node runs requests (SetBusy), a record's hashing waits
+// as under a Quiet, and it is made once the node is idle; Drain still makes
+// it at once.
+TEST(StateKeeper, ARecordWaitsWhileTheNodeIsBusy) {
+  const fs::path root = Scratch("busy");
+  fs::create_directories(root);
+  Dir model(root / "model");
+  ASSERT_GE(model.fd, 0);
+  const pf::FileIdentity state = WriteExtents(model.fd, "slot-1.state", 2, 5);
+  StateKeeper keeper(1, {});
+  std::atomic<bool> busy{true};
+  keeper.SetBusy([&] { return busy.load(); });
+  const std::size_t index = keeper.AddModel(::dup(model.fd));
+  kept::Record r = Sample();
+  r.slot = 1;
+  r.files = {{.name = kept::StateFileName(1), .id = Id(state), .bytes = 2 * kExtent}};
+  r.regions = {2 * kExtent};
+  r.extents = {{.region = 0, .index = 0, .digest = {}}, {.region = 0, .index = 1, .digest = {}}};
+  r.checkpoints.clear();
+  keeper.Keep(index, r);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_FALSE(keeper.Kept(index, 1));  // waiting for an idle node
+  busy.store(false);
+  bool kept = false;
+  for (int i = 0; i < 2000 && !kept; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    kept = keeper.Kept(index, 1);
+  }
+  EXPECT_TRUE(kept);  // made once idle, after the linger, with no Drain
+  // A record queued while busy is still made by a Drain.
+  busy.store(true);
+  r.files[0].id = Id(WriteExtents(model.fd, "slot-1.state", 2, 7));
+  keeper.Invalidate(index, 1);
+  keeper.Keep(index, r);
+  ASSERT_TRUE(keeper.Drain(std::chrono::steady_clock::now() + std::chrono::seconds(30)));
+  EXPECT_TRUE(keeper.Kept(index, 1));
+  fs::remove_all(root);
+}
+
 TEST(StateKeeper, AdoptionEmptiesWhatTheRecordDoesNotList) {
   const fs::path root = Scratch("unlisted");
   fs::create_directories(root);

@@ -1110,6 +1110,9 @@ Status Server::PrepareKept() {
   }
   // Hashing a record's files: a few cores, off the driver's path.
   keeper_ = std::make_unique<StateKeeper>(4, [this](std::string_view line) { Log(line); });
+  // Records are made when the node runs no request (D3a-j): their hashing
+  // never shares the GPU's memory and reads with a request's work.
+  keeper_->SetBusy([this] { return node_.open_requests() != 0; });
   const std::string build = KeptBuild();
   const std::int64_t now = NowUnixMs();
   const std::int64_t retention_ms =

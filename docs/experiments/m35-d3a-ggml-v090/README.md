@@ -37,6 +37,7 @@ independent-reference checks and frozen-fixture repairs; see also
 | D3a-h: role-scoped evidence, I16 attention | [Below](#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12) | Evidence records scoped to components/roles; no captured plan changed (11 families). `attention.mqa`/`attention.qsa` I16 from their own record: decode-path NLL against llama.cpp PASS (DeepSeek V4 UD-Q2_K_XL and IQ2_XXS, Qwen3.8 UD-Q3_K_XL; chunks 1 and 4), DSpark drafter acceptance PASS; DSpark `fc` **FAIL**, excluded; the landed configuration's widened acceptance re-gate FAILed with the compressor roles (−1.27 pp, bound 1.0) and PASSes without them (+0.11 pp), so `comp_kv`/`comp_gate` stay exact. FixedPrompt 1.4030 of 2.0 with the landed scope (1.9947 with the ten-role scope; main 1.4990); DeepSeek pins re-recorded. DeepSeek V4 **FAIL** at six blocks: decode C1/C2/C4 −0.29/+1.30/+1.24% (C2 FAIL, C4 NOT PASSED), prefill and wall all PASS |
 | D3a-h remainder: injected products, re-gates | [Below](#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12) | The target's step programs carry the drafter stage's own facts: DSpark's injected `fc` (new scoped record) and `kv` run I16; fixed-target 48-turn acceptance 0.6193 against 0.6184 (bound 1.0 pp from its 0.07 pp spread) **PASS**. DeepSeek V4 against v0.6.0 on spark-b: landed tree **FAIL** at five blocks, C2 decode +1.58% (the other eight PASS, C4 decode −2.74%); final tree **FAIL** at three, C2 decode +1.65%. C2 traced: routed experts on different reply content +0.64 ms, the target's exact compressor +0.34 ms, I16 at two rows +0.24 ms a 58 ms step; C2 decode **accepted (orchestrator, 2026-11-12, D-085)**. Copy-workload C1 gap (−19%, main's): D3a-i |
 | D3a-i: the copy workload's C1 gap | [Below](#d3a-i-the-copy-workloads-c1-gap-2026-11-13) | Not a defect: per-prompt DSpark acceptance on different reasoning text. Prompt 1: 44 against 37 verifies (2.89 against 3.43 tokens a verify) with main's step 2.9% cheaper (79.0 against 81.4 ms). Over 24 copy prompts main is 1.6% *faster* (tokens a verify +1.9%, interval −2.9 to +6.6%; step +0.3%, within ±1%); the two earlier diagnostics measured prompts 1 and 7, two of main's three worst. No fix |
+| D3a-j: causal prefix invariant | [Below](#d3a-j-the-causal-prefix-invariant-2026-11-13) | No causal leak: at identical batch geometry P's rows are bit-identical whatever follows, in every arm and in llama.cpp; the D3a-i 0.31 nat is batch geometry. A refused scoring chunk now spills idle conversations for the shortfall the engine measured (once a size, all or nothing, the least recently used first) before it halves: 8 repeated DSpark scoring requests are bit-identical at 4,096 rows (one 252.6 MiB spill a request; main shrank from request 3), and G5-s2 is explained and fixed. Speed: matched pair PASS (0.986, blocks within 1.10) after the keep-record hashing was made to wait for an idle node; one earlier run was +57% (host noise plus that hashing). Residuals and the streamed head: D3a-k |
 | History consensus speed beyond Gemma (S3) | [Below](#d3a-f-review-follow-up-2026-11-11) | Llama 3.2 1B: C1/C4 decode −2.08%/−0.65% against main without consensus; Qwen2.5 descriptive only (harness gap) |
 | Q8_0 outside the I16 grant (S4) | [Below](#d3a-f-review-follow-up-2026-11-11) | E4B Q8_0 PASS on sm_86 (X3 k4/k8, whole-model 10/10) and on the GB10 at 512-row chunks (10/10); grant not extended |
 | Final closure | Final controls above | Normal frozen 10 PASS; shared 4708 PASS/4709 selected, one pre-existing disabled timing test. Original failures and targeted repairs remain recorded; no full shared rerun |
@@ -799,6 +800,208 @@ truth, already qualifies the I16 change.
 acceptance on different reasoning text from two single-prompt samples. Per-step cost is equal, and over 24 prompts main is not slower. Nothing to fix.
 A single-prompt C1 copy cell cannot separate code from content: across these
 prompts the per-prompt rate ratio has a standard deviation of about 10% (ln 0.104).
+
+## D3a-j: the causal prefix invariant (2026-11-13)
+
+**Question.** D3a-i saw a prefix position score differently by up to 0.31 nat
+when only later tokens differed. Do position *i*'s logits depend on tokens after
+*i*? This is an invariant check
+([prereg](prereg-d3aj-causal.json), with two addenda written before their probes;
+[record](d3aj-causal-prefix-invariant.json); spark-b, jobs `d3aj-3-probe`,
+`d3aj-4-probe2` and `d3aj-5-probe3`). Arms: main `bc70951b`, v0.6.0 and
+llama.cpp on the same UD-Q2_K_XL GGUF. Documents: P, and P followed by
+256-token suffixes (two passages, one repeated token, and the first suffix
+again), scored with `prompt_logprobs`. The comparison covers P's rows.
+
+**No causal leak.** At identical batch geometry, P's rows (NLL and top 20) are
+bit-identical whatever follows, in every arm:
+- main's target alone, main with DSpark, and chunk 512;
+- one 4,096 chunk and two chunks (P = 4,400);
+- v0.6.0 and llama.cpp.
+
+So no masking, chunk boundary, KV ring, compressor, indexer or DSpark
+injection reads ahead.
+
+**What moves rows is batch geometry**, in every engine. This rule was written beforehand: mean |Δ| ≤ 0.1102 (the
+truth's own geometry spread, D3a-h) and max ≤ 3 × llama.cpp's max.
+
+| Comparison (P's rows) | main max / mean | v0.6.0 | llama.cpp | Verdict |
+| --- | --- | --- | --- | --- |
+| P alone against P+S, one batch (lengths differ) | 1.937 / 0.089 | 1.117 / 0.090 | 1.139 / 0.103 | within (b) |
+| P alone against P+S, chunk 2 of two (chunk 1 identical) | 0.532 / 0.0037 | | 1.050 / 0.0052 | within (b) |
+| The same request: first chunk 2,048 against 4,096 rows | 1.655 / 0.077 | | | within (b) |
+
+**The history dependence is the scoring batch size.** With DSpark, four slots
+and the gate's configuration, the same document scored repeatedly in one
+process changes its rows. Requests 0–2 match the target alone bit for bit;
+from request 3 on the rows differ from position 1. The `--debug-plans` record
+names the cause. Those later requests run a first chunk of 2,048 rows, then
+2,608, instead of 4,096 + 560. They take 13.39 s against 11.88 s.
+
+`Llm::RunPreparedPrefillWave` sizes a scoring batch from free node memory: the
+candidate is free bytes / (logit width × 12 B), halved on a capacity refusal.
+Each literal completion uses the next of the four branches, and each branch keeps its scored state. Once the fourth branch is used,
+free memory no longer covers 4,096 head rows. The target alone (smaller state)
+and DSpark with one slot keep 4,096 rows on every request and are
+bit-reproducible.
+
+D3a-i's 0.31 nat came from two same-length requests in one gate-configured
+process. That is consistent with this mechanism; it was not re-run. So the arithmetic has no
+causal leak, but a scoring request's rows are not reproducible from request to request.
+Fixing that is a design choice (below). Main's reply depending on its verify
+history (D3a-i) is the same class: arithmetic that depends on the row count.
+
+**The fix (orchestrator's option 2, "C-lite plus B", as amended by two
+reviews; addendum `addendum_fix` of the prereg, written before its runs).**
+When a scoring chunk's batch is refused for capacity (cleanly, before any
+numeric work), it asks, through the request's `Llm::RoomReclaim`, for
+the measured shortfall, once at each batch size it tries: what the refused batch still had to allocate less
+what was free when it was refused, as the engine measures it at the refusal
+(`kernels::ResourceFailure::short_of`, `engine::StepRefusal::short_bytes`),
+in whole extents.
+There is no ask before a run: the head estimate leaves out the batch's
+workspace, pool and staging, so a spill made on it could still be refused.
+With an ask available the estimate no longer caps the first attempt either.
+When no ask is set (no request's reclaim), the estimate still chooses the
+first candidate. `Server::RelieveRoom` answers the ask:
+- It first waits for an earlier activation's release tail, as a swap's room
+  does, and drops the tail once it has landed.
+- It may then spill only the resident model's idle conversations that spill
+  exactly (`Llm::SpillsIdle`), each within the spill budget's room as it
+  stands. It deletes no spilled conversation, trims no turn checkpoint, and
+  takes no plans, graphs, weights or token histories.
+- Victims are chosen by `RoomVictims`, in the reclaim order's priority within
+  their kind (`memory::ReclaimOrder`: reuse chance and idle time, so the
+  least recently used first), and only as many as cover the shortfall.
+- If those spills cannot cover the shortfall, nothing is spilled.
+- `SpillForRoom` stops at the first spill that fails. That spill's I/O
+  failure drops the conversation (`Llm::SpillIdle`'s own rule), and earlier
+  spills stay.
+- A request's leased branches (its own and its cohort peers') are never
+  taken.
+
+When the ask is covered, the same rows run again; otherwise the chunk
+halves and the smaller size asks for its own shortfall. So the size chosen
+is the largest that fits once idle conversations give way, the size a fresh
+process runs. One ask per batch was tried first (the review's wording). On
+the rebased main a fresh request already halves past 4,096 rows in K1's
+configuration, so a single ask at 4,096 would leave the halved sizes free to
+follow idle state again. Serial requests and a cohort member's prompt units both set the ask
+(`service_backend.cc`, `service_cohort.cc`). docs/runtime-serving.md ("The
+reclaim order") records this caller and its exception.
+
+**Tests:**
+- `ScoringRoomTest`, fake backend. Its asks run the production selection and
+  spill loop (`RoomVictims`, `SpillForRoom`) over the fixture's real idle
+  state. The Llm-to-ask-to-spill refusal path is exercised end to end except
+  for `Server`'s budget check, release-tail wait and log.
+  - Idle state gives way: one ask, after the refusal, in whole extents and
+    below the batch's own head bytes. The idle conversation is spilled with
+    its history kept, and the rows are bit-identical.
+  - Active work's pressure: one ask, nothing taken, the batch shrinks.
+  - A spill fails: the ask stops after it, no conversation is spilled, and
+    the batch shrinks.
+  - `RoomVictims` order: least recently used first, no more than needed, all
+    or nothing, leased branches never.
+- `ComponentStartupGpu.RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNothing`,
+  `Server` level with a real small model:
+  - a 1-byte shortfall spills exactly one of three idle conversations;
+  - a shortfall the rest cannot cover takes nothing;
+  - histories are kept;
+  - with no spill budget, nothing is spilled or dropped;
+  - a request's active branch and cohort peers are never taken.
+
+**GPU checks** (spark-b, job `d3aj-31-gpu`, on main `8b60d5d3` plus this
+change; the main arm is the `8b60d5d3` refbuild):
+
+| Run | Chunk rows | Rows | Reliefs | Mean s |
+| --- | --- | --- | --- | --- |
+| Repeat probe, fix (8 requests) | 4,096 + 560 on every request | **8/8 bit-identical** | requests 2–7: 54 MiB short at the 4,096-row refusal, one idle conversation spilled (252.6 MiB) | 21.80 |
+| Repeat probe, main (8 requests) | 4,096 + 560, then 2,048 + 2,608 from request 3 | changed from request 3 | none | 13.87 |
+
+- **Path.** Every relief ran on the refusal path: a clean capacity refusal of
+  the 4,096-row batch, then the shortfall the engine measured at that refusal.
+  There is no other path any more.
+- **Speed in that run: +57%.** The fix's requests with a spill took
+  16.6–31.3 s, against main's 13.4 s. The spilled conversations' keep records
+  (D-105) hashed 1,778 MiB in 96.9 s in that process, beside the requests.
+
+**Speed, matched pairs** (spark-b, an exclusive ticket each, no other job;
+three ABBA blocks of the 8-request probe; bounds written before each pair in
+`addendum_speed_pair` and `addendum_speed_pair_2`).
+- The host sat near full memory throughout: 117 of 121 GiB in use, with
+  kswapd and direct-reclaim stalls. That slowed both arms alike in long
+  stretches, from 13.4 s a request to 20–28 s.
+- After the first pair the keep-record hashing was deferred (option (a)). A
+  record's hashing now also waits while the node has any request open
+  (`StateKeeper::SetBusy`, `PagedNode::open_requests`), plus the Quiet's
+  250 ms linger. So a spill's record is made when the node is idle, not
+  beside the requests after it.
+- A drain (the service's stop) still makes a record at once. Records are
+  read only at the next start, and verified there (D-105, unchanged). Under
+  continuous requests a record waits, and until it is written a crash
+  leaves none for that slot.
+- `StateKeeper.ARecordWaitsWhileTheNodeIsBusy` covers this.
+
+| Pair | Change | Fix mean s | Main mean s | Ratio | Block ratios | Verdict |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `d3aj-32-pair` | refusal-path asks | 18.06 | 17.69 | 1.021 | 0.971, 0.904, 1.145 | mean within 1.10. Blocks disagree: in block 3 main's own requests went from 13.5 to 24 s. The hashing was deferred and the pair re-run, as pre-registered |
+| `d3aj-36-pair2` | + idle-only hashing | 17.87 | 18.09 | 0.988 | 0.783, 1.041, 1.118 | mean within 1.10. Block 3's main runs were 55% slower than the quiet main runs (host noise), so the pair was repeated once, as pre-registered |
+| `d3aj-37-pair3` | the repeat | 23.16 | 23.49 | **0.986** | 0.926, 0.980, 1.050 | **PASS**: the mean and every block within 1.10 (the host slow throughout, both arms alike) |
+
+In the quiet stretch of the second pair, the fix ran 13.79, 13.80 and
+13.82 s a request against main's 13.85 and 13.88 s. Every fix run was 8/8
+bit-identical at 4,096 + 560 rows. Each relief was 64–100 MiB short and
+spilled one idle conversation (252.6 MiB).
+
+**G5-s2** (plan.md; the orchestrator's case, prereg `addendum_g5s2`, written
+before its runs). K1's DeepSeek V4 configuration (DSpark, context 262,144,
+chunk 4,096, four slots) and K1's passage (15,758 targets). In one process:
+score it, run K1's growing-prefix prefills of the same passage, then score
+again.
+
+| Arm | Fresh: chunk rows, NLL | After the prefills: chunk rows, NLL |
+| --- | --- | --- |
+| main `8b60d5d3` (job `d3aj-29-gpu`) | 2,048 × 6, 3,464, 7; 2.4988971920 | 1,972, 1,829, 1,828 × 3, 1,814 × 2, 2,840, 6; 2.4966881676 |
+| fix (job `d3aj-31-gpu`) | 2,048 × 6, 3,464, 7; 2.4988971920 | 2,048 × 6, 3,464, 7; **2.4988971920**, bit-identical |
+
+- Main's fresh NLL is G5's fresh 2.498897. After the prefills its chunks
+  follow the free memory the prefills' retained state leaves, through the
+  head estimate's cap. That is D3a-j's mechanism, so G5-s2 is not a
+  cross-request leak.
+- The fix keeps the fresh chunking. Its 4,096-row attempts ask for their
+  shortfall (about 1.76 GB each after the prefills, 124–168 MiB fresh). They
+  are not covered and take nothing, so each chunk halves to the 2,048 rows a
+  fresh process runs.
+- G5 saw 2.498015 after its own prefills. Its prefill schedule differed from
+  K1's fitting here, so its chunks did too.
+
+Earlier rounds, all superseded:
+- Round 1 asked for the whole head estimate (6.35 GB): all-or-nothing took
+  nothing (`d3aj-13-gpu`), and partial spilled 505 MiB against a far smaller
+  need (`d3aj-15-gpu`).
+- Round 2 asked before the run, on the estimate (`d3aj-20-gpu`,
+  `d3aj-22-gpu`: 8/8, one 252.6 MiB spill against 94–180 MiB short).
+- A first round-3 tree reported the batch's whole bytes less what was free
+  after it closed. That overstated the shortfall (0.45–1.25 GB), so it never
+  spilled and shrank from request 0 (`d3aj-29-gpu`).
+
+**Residual.** A repeated scoring request is reproducible only when spilling
+idle conversations covers its shortfall. The chunk still shrinks, and its
+scores move within the truth's geometry spread, in these cases:
+- active work holds the memory;
+- the spill budget lacks room;
+- in shared mode, the budget is not lent back for the ask;
+- pressure from outside the process;
+- a spill fails.
+
+Streaming the scoring head through a fixed staging buffer was not built.
+Resumable scoring keeps a stopped request's unpublished rows on the host and
+publishes them after a spill and resume
+(`ScoringCallbackStopKeepsRetiredRowsThroughSpillAndResumedPublication`),
+and that publication contract would need redesigning first. Streaming and
+full option C (a head-only program with a fixed head sub-batch) are plan
+item D3a-k.
 
 ## Historical development and earlier snapshots
 

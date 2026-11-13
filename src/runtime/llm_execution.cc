@@ -1688,6 +1688,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     for (const auto i : of) {
       prepared[i].result = Error(report.refusal->what);
       prepared[i].capacity_refused = report.refusal->capacity_refused;
+      prepared[i].short_bytes = report.refusal->short_bytes;
       MarkCapacityRefused(*prepared[i].branch, prepared[i].capacity_refused);
     }
     return Error(report.refusal->what);
@@ -1702,6 +1703,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     if (outcome.refusal) {
       unit.result = Error(outcome.refusal->what);
       unit.capacity_refused = outcome.refusal->capacity_refused;
+      unit.short_bytes = outcome.refusal->short_bytes;
       MarkCapacityRefused(*unit.branch, unit.capacity_refused);
       continue;
     }
@@ -2235,11 +2237,6 @@ Status Llm::RunPreparedPrefillWave(std::span<PreparedPrefill> prepared) {
   // This only chooses a candidate; the exact selected target resources and
   // all results still go through complete-batch admission before progress.
   // A head row needs device output, pinned DMA and immutable host publication.
-  const auto free = node_ref_.FreeBytes();
-  if (!free) {
-    unit.result = Error(free.error());
-    return unit.result;
-  }
   std::uint64_t row_cost = 0;
   if (__builtin_mul_overflow(std::uint64_t{logit_width_}, std::uint64_t{3 * sizeof(float)},
                              &row_cost) ||
@@ -2247,17 +2244,60 @@ Status Llm::RunPreparedPrefillWave(std::span<PreparedPrefill> prepared) {
     unit.result = Error("scoring head resource extent overflows");
     return unit.result;
   }
-  const auto candidate = std::max<std::uint64_t>(1, *free / row_cost);
-  unit.rows = static_cast<std::uint32_t>(std::min(std::uint64_t{unit.rows}, candidate));
+  // Room is asked for in whole extents (the reclaim's granule).
+  const auto granule = [](std::uint64_t bytes) {
+    const std::uint64_t extent = en::kPagedExtent;
+    return bytes > UINT64_MAX - extent ? bytes : (bytes + extent - 1) / extent * extent;
+  };
+  // Idle conversations' retained state gives way before the batch shrinks
+  // (D-007's order, D3a-j): the rows a request scores together, and so
+  // their arithmetic, do not depend on what idle conversations retain. A
+  // clean capacity refusal asks for the measured shortfall only: what the
+  // refused batch still had to allocate less what was free when it was
+  // refused, as the engine measured it (Llm::RoomReclaim). It asks once a
+  // batch size, all of it or nothing, so a spill is made only when it lets
+  // that size run; when it does not, the batch halves and the next size
+  // asks for its own shortfall. The largest size that fits once idle state
+  // gives way is the one a fresh process runs. The head estimate alone
+  // leaves out the batch's workspace, pool and staging, so it never asks.
+  std::uint32_t asked_at = 0;  // the size that last asked
+  const auto relieve = [&](std::uint64_t bytes) {
+    if (asked_at == unit.rows || bytes == 0 || !room_reclaim_) return false;
+    asked_at = unit.rows;
+    return room_reclaim_(bytes) >= bytes;
+  };
+  // Without an ask (no request's reclaim set), the head estimate still
+  // chooses the first candidate, sparing attempts that cannot fit.
+  if (!room_reclaim_) {
+    std::uint64_t estimate = 0;
+    if (__builtin_mul_overflow(std::uint64_t{unit.rows}, row_cost, &estimate)) {
+      unit.result = Error("scoring head resource extent overflows");
+      return unit.result;
+    }
+    const auto free = node_ref_.FreeBytes();
+    if (!free) {
+      unit.result = Error(free.error());
+      return unit.result;
+    }
+    if (estimate > *free) {
+      const auto candidate = std::max<std::uint64_t>(1, *free / row_cost);
+      unit.rows = static_cast<std::uint32_t>(std::min(std::uint64_t{unit.rows}, candidate));
+    }
+  }
   for (;;) {
     unit.all = original.first(std::size_t{unit.past} + unit.rows);
     unit.next = {};
     unit.result = {};
     unit.scored = {};
+    unit.short_bytes = 0;
     const auto result = RunPrefill(prepared);
     if (!unit.capacity_refused || unit.rows == 1) return result;
     // A clean capacity refusal happened before every numeric batch child.
-    // Retry the complete schedule, preserving the exact token/history prefix.
+    // When the engine measured the refused batch's shortfall, it is asked
+    // of idle state once at this size and the same rows run again;
+    // otherwise (or when it cannot be covered) the complete schedule is
+    // retried smaller, preserving the exact token/history prefix.
+    if (relieve(granule(unit.short_bytes))) continue;
     unit.rows = std::max(1U, unit.rows / 2);
   }
 }

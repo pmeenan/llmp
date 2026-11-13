@@ -1,0 +1,76 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "D3a-j (M3.5), written 2026-11-13 before any D3a-j run",
+ "question": "D3a-i saw one prefix position of one arm score differently by up to 0.31 nat when only later tokens of a batched prompt differed (same length, same chunking). Causal invariant check: do position i's logits depend on tokens after i?",
+ "kind": "invariant check, not a quality gate",
+ "inputs": {
+  "ids": "the GGUF's tokenizer (llama-tokenize in the pinned llama.cpp reference image) on three corpus passages (m3-reference-corpus.txt at speed_gate passage offsets 100003, 200003, 300007; 8,000 characters each)",
+  "documents": {
+   "P": "passage A's first 1,025 IDs",
+   "PS1": "P + passage B's first 256 IDs",
+   "PS2": "P + passage C's first 256 IDs",
+   "PS1r": "PS1 again (determinism)",
+   "PSx": "P + 256 copies of one token (an extreme suffix)"
+  },
+  "compared_positions": "P's 1,024 targets (positions 1..1024)"
+ },
+ "arms": {
+  "native-tgt-4096": "main, DeepSeek V4 target alone (01a5e5ba...), F16 KV, one slot, prefill chunk 4096 (every document one chunk); the probe, run first",
+  "native-dspark-4096": "main, the same with DSpark (e14bf29f..., speculation on, wave_form plain): separates the drafter's injection",
+  "native-tgt-512": "main, target alone, chunk 512 (P's positions 1..1023 share the chunk geometry of P alone; S lies in a later chunk)",
+  "native-v060-tgt-4096": "v0.6.0 e8fd6389 refbuild, target alone, chunk 4096",
+  "llamacpp-2048": "llama.cpp v0.6.0 reference image, same GGUF UD-Q2_K_XL, --n-batch 2048 --n-ubatch 2048 --flash-attn on (every document one batch)"
+ },
+ "rules": {
+  "a_truth_spread": "llama.cpp's own spread on this axis, measured here: P's positions in PS1 against PS2 and PSx, and P alone against PS1 (max and mean |delta NLL|). The geometry spread already measured in D3a-h is llama.cpp R1 against R512, mean |delta NLL| 0.1102 over 4,096 DeepSeek V4 targets (d3ah-i16-attention-quality-evidence.json).",
+  "b_numerics_bound": "where the batch/chunk geometry differs (P alone against P+S at chunk 4096; chunk 512 against 4096), differences are numerics-only when mean |delta NLL| <= 0.1102 (the truth's own geometry spread) and max |delta NLL| <= the larger of 1.0 nat and 3 x llama.cpp's own max on the same comparison",
+  "c_pure_prefix": "within one arm at identical geometry (PS1 against PS1r, PS1 against PS2, PS1 against PSx: same length, same chunks), P's 1,024 target rows (NLL and top-20) are bit-identical. At chunk 512, P alone against PS1 at positions 1..1023 is also bit-identical (same chunks before S). Any nonzero difference fails the invariant; PS1 against PS1r separates run-to-run nondeterminism from a dependence on later tokens",
+  "next": "if (c) fails with the drafter off: localize by layer/component with ordinary dumps (does the first differing position sit at or after a compressor/indexer block boundary; which layer first differs), fix in the shared component, add a synthetic causal unit test. If (c) holds with the target alone but fails with DSpark: localize the injection. If (c) holds everywhere: the D3a-i 0.31 nat is numerics; record it with numbers (and the D3a-i scorer's geometry)"
+ },
+ "amendment": "2026-11-13, before any data: the GGUF tokenizer adds no BOS (the first ids step stopped on that assumption), so P has no BOS and the suffixes are B's and C's first 256 IDs; rules unchanged",
+ "addendum_probe2": {
+  "written": "2026-11-13, after probe 1 (d3aj-3-probe) and before probe 2",
+  "probe1_summary": "every arm (main target, main + DSpark, main chunk 512, v0.6.0, llama.cpp) bit-identical for P's 1,024 rows across PS1/PS1r/PS2/PSx; P alone against PS1 bit-identical at chunk 512, and at one 4,096 chunk different everywhere in every engine (llama.cpp max 1.139 / mean 0.103 nat; main 1.937 / 0.089; v0.6.0 1.117 / 0.090)",
+  "why": "probe 1 does not reproduce D3a-i's geometry: same-length 7,785-token documents in two 4,096 chunks, the second chunk holding both the compared position and the differing later tokens, under the speed gate's configuration (four slots, context 262,144, DSpark)",
+  "documents": "P = passage A's first 4,400 IDs (30,000-character passages); PS1/PS2 = P + B's/C's first 256 IDs; PS1r; PSx (256 x one token). Chunk 4096: P's positions 0..4095 in chunk 1, 4096..4399 in chunk 2 beside the suffix",
+  "arms": {
+   "gate-dspark": "main, the speed gate's DeepSeek configuration (DSpark, speculation, wave_form plain, context 262144, prefill chunk 4096, four slots, F16 KV); run first",
+   "gate-tgt": "the same without DSpark",
+   "ctx8k-dspark": "the same as gate-dspark with context 8192",
+   "llamacpp-4096": "llama.cpp, --n-batch 4096 --n-ubatch 4096"
+  },
+  "rules": "unchanged: (c) same-length documents bit-identical on P's 4,399 rows; P alone against PS1 bit-identical at positions < 4096 (identical first chunk); position >= 4096 against (b): mean <= 0.1102, max <= max(1.0, 3 x llama.cpp's max on the same comparison)"
+ },
+ "addendum_probe3": {
+  "written": "2026-11-13, after probe 2 (d3aj-4-probe2), before probe 3",
+  "probe2_summary": "target alone: every same-length comparison bit-identical, P alone against PS1 identical in chunk 1 and within (b) in chunk 2 (max 0.532, mean 0.0037; llama.cpp 1.050 / 0.0052). With DSpark the target's rows depend on the request's place in the process: at context 8192 requests 1-3 equal the target alone bit for bit and requests 4-5 differ from position 1 (PS1r against PS1 max 1.65, mean 0.076); at context 262144 every request differs from the target alone and PS1r differs from PS1 from position 329. Same input, same configuration, different rows: (c) FAILS (no content leak: PS1 = PS2 where the mode agrees)",
+  "probe3": "localize the mode switch: one process, the same document (PS1) scored 8 times with DSpark at context 8192 / 4 slots under --debug-plans, recording each request's rows digest and the plans installed during it; then the target alone (6 times) and DSpark at 1 slot (8 times)",
+  "rule": "a request whose rows differ from request 0's in the same process on the same document violates (c); the plans installed at the switch point name the cause"
+ },
+ "addendum_fix": {
+  "written": "2026-11-13, before any run of the fix (orchestrator's option 2: C-lite plus B)",
+  "change": "Llm::RunPreparedPrefillWave: before a scoring batch shrinks (its head estimate beyond free memory, or a clean capacity refusal), the request's RoomReclaim relieves idle state by the reclaim order (Server::RelieveRefusedState) and the same rows run; only pressure it cannot relieve shrinks the batch",
+  "gpu_repeat": "spark-b, --gpu: main+fix and main (bc70951b) refbuild, each one runtime with DSpark, four slots, context 8192, chunk 4096, F16 KV, the probe-3 document PS1 (4,656 IDs) scored 8 times. PASS when every fix request's rows (prompt_logprobs top 2) are bit-identical to its request 0 and every fix request runs 4,096 + 560 rows (--debug-plans completed_plan); main is the control (expected to switch at request 3)",
+  "speed": "coarse (D-085): the fix's mean request seconds over requests 0-7 at most 1.10 x main's mean over its requests 0-2 (the unpressured 4,096-row case, 11.88 s in probe 3)"
+ },
+ "addendum_g5s2": {
+  "written": "2026-11-13, before its runs (orchestrator's G5-s2 case)",
+  "sequence": "K1's DeepSeek V4 configuration (DSpark, context 262144, chunk 4096, four slots, F16 KV), K1's passage (index 100003, sized in a runtime of its own): in one process, score the passage (prompt_logprobs 0), then K1's growing-prefix prefills of the same passage (fit_passage), then score again; chunk rows from --debug-plans; on main 8b60d5d3 and on the D3a-j tree",
+  "expected": "main: the second score's chunk rows differ from the first's and its NLL differs (G5: 2.498897 fresh, 2.498015 after); the D3a-j tree: the same chunk rows (4,096-row chunks) and a bit-identical NLL",
+  "rule": "if so, G5-s2 is D3a-j's mechanism and closes as fixed; if main's chunk rows do not change, G5-s2 is something else (a possible cross-request leak) and stays open"
+ },
+ "addendum_speed_pair": {
+  "written": "2026-11-13, before its runs (orchestrator, after d3aj-31-gpu's +57%)",
+  "design": "spark-b with no other job (spark-job busy free, one exclusive ticket); main 8b60d5d3 refbuild against main + D3a-j; the 8-request DSpark repeat probe (four slots, ctx 8192, chunk 4096, the 4,656-ID document), one fresh runtime a run; three ABBA blocks (main, fix, fix, main)",
+  "statistic": "each run's mean request seconds over its 8 requests; the fix's mean over its 6 runs against main's mean over its 6",
+  "bound": "PASS when the fix's mean is at most 1.10 x main's; otherwise (or if blocks disagree by more than the bound) the keep-record hashing is made cheap or deferred within the slice and the pair re-run",
+  "also": "every fix run 8/8 bit-identical at 4096 + 560 rows",
+  "result_1": "d3aj-32-pair: fix 18.058 s against main 17.685 s (1.021, within 1.10) but blocks disagree (ratios 0.971, 0.904, 1.145; block 3 slowed both arms: main's own requests from 13.5 to 24 s), so by this addendum's own clause the keep-record hashing is deferred within the slice and the pair re-run"
+ },
+ "addendum_speed_pair_2": {
+  "written": "2026-11-13, after d3aj-32-pair, before its re-run",
+  "change": "StateKeeper::SetBusy: a record's hashing also waits while the node has any open request (PagedNode::open_requests), with the Quiet linger after; Drain still makes it at once; records are read only at the next start (D-105 unchanged)",
+  "design": "same as addendum_speed_pair: idle spark-b, three ABBA blocks main/fix, the 8-request probe",
+  "bound": "PASS when the fix's mean is at most 1.10 x main's and no block's ratio exceeds 1.10; a block whose main runs themselves slow by more than 10% from the first block's main is reported as host noise and the pair repeated once"
+ }
+}

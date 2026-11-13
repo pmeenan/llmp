@@ -5,10 +5,15 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "artifact_writer.h"
 #include "base/media.h"
@@ -622,6 +627,139 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
   rt::ServerTestAccess::resident(server) = nullptr;
   rt::ServerTestAccess::torn_down(server) = true;
   ASSERT_TRUE(node.TearDown({}));
+}
+
+// A scoring batch's room (Server::RelieveRoom, D3a-j): only idle
+// conversations that spill exactly, never dropped, each within the spill
+// budget's room, until the shortfall is covered and no further; all of it or
+// nothing; a request's leased branches (its active branch and its cohort
+// peers) are never taken.
+TEST_F(ComponentStartupGpu, RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNothing) {
+  // The served LLM of NodeBackendRefusesUnservedDecisionAndMediaRoutes, with
+  // four slots.
+  ASSERT_TRUE(plan.spec);
+  auto spec = sp::FromJson(*plan.spec);
+  ASSERT_TRUE(spec);
+  spec->stages[0].context = 1024;
+  spec->stages[0].heads.output->params = {{"rows", std::int64_t{261}}};
+  spec->stages[0].embedding->weights[0].tensor = "head";
+  sp::Canonicalize(*spec);
+  plan.spec = sp::ToJson(*spec);
+  settings.context.value = 1024;
+  settings.max_slots.value = 4;
+  plan.groups[0].resources[0].aliases.clear();
+  plan.groups[0].resources.push_back({.name = "head",
+                                      .format = {.encoding = llmp::format::Encoding::kF32,
+                                                 .layout = llmp::format::Layout::kDense,
+                                                 .shape = {.ne = {32, 261, 1, 1}, .rank = 2}}});
+  plan.meta = {{"tokenizer.model", llmp::test_support::chat_tokenizer::Model()},
+               {"tokenizer_config.json", R"({"bos_token":"<bos>","eos_token":"<eos>"})"}};
+  const auto published = llmp::test::Publish(store, llmp::test::Render(plan));
+  entry.artifact = published.filename().string();
+  entry.chat_template = store / "relieve-template.jinja";
+  std::ofstream(*entry.chat_template) << "{{ messages[0].content }}";
+  const auto run = [&](std::uint32_t spill_gib,
+                       const std::function<void(rt::Server&, rt::Llm&, en::PagedNode&)>& body) {
+    llmp::config::NodeConfig cfg;
+    cfg.storage.spill = store;
+    cfg.memory.spill_budget_gib = spill_gib;
+    llmp::config::RuntimeRoles roles;
+    roles.installed = store;
+    roles.spill = store;
+    roles.state = store;
+    rt::ServingOptions serving_opts;
+    rt::Server server(cfg, roles, serving_opts, stderr);
+    auto& node = rt::ServerTestAccess::node(server);
+    ASSERT_TRUE(node.Open());
+    rt::ComponentBuildOptions build_opts;
+    build_opts.automatic_startup_cap = std::uint64_t{32} << 30U;
+    build_opts.shared_compiler = std::make_shared<en::SharedCompilerAllowance>();
+    auto factory = rt::ComponentLlmBuild(node, store, entry, 0, std::move(build_opts));
+    auto model = std::make_unique<rt::Llm>(node, entry, settings, roles, 0, factory);
+    ASSERT_TRUE(model->Setup()) << Failed(model->Setup()).value_or("");
+    const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+    node.SetHostFloor(0);
+    ASSERT_TRUE(node.MapWorkspace(model->activations_needed(),
+                                  std::max(model->pool_needed(), en::kPagedExtent)));
+    ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 64 * en::kPagedExtent)));
+    ASSERT_TRUE(model->Register());
+    ASSERT_TRUE(model->Bind());
+    node.Run();
+    rt::Llm* llm = model.get();
+    rt::ServerTestAccess::models(server).push_back(std::move(model));
+    rt::ServerTestAccess::resident(server) = llm;
+    rt::ServerTestAccess::started(server) = true;
+    // Three idle conversations (branches 1-3), each its own request's.
+    for (std::size_t i = 1; i <= 3; ++i) {
+      auto branch = llm->branch(i);
+      ASSERT_TRUE(branch);
+      ASSERT_TRUE(node.BeginRequest(llm->paged().stream(), llm->request_closure(), "a turn"));
+      std::array<rt::Llm::Branch*, 1> one{*branch};
+      ASSERT_TRUE(llm->SelectBranches(one));
+      std::vector<std::int32_t> tokens;
+      for (std::int32_t k = 0; k < 40; ++k)
+        tokens.push_back((k * 7 + static_cast<std::int32_t>(i)) % 31);
+      std::vector<float> last;
+      const auto filled = (*branch)->Prefill(tokens, last);
+      ASSERT_TRUE(filled) << Failed(filled).value_or("");
+      ASSERT_TRUE(node.EndRequest(llm->paged().stream()));
+    }
+    body(server, *llm, node);
+    en::PagedModel* paged = &llm->paged();
+    rt::ServerTestAccess::resident(server) = nullptr;
+    rt::ServerTestAccess::torn_down(server) = true;
+    ASSERT_TRUE(node.TearDown({&paged, 1}));
+    rt::ServerTestAccess::models(server).clear();
+  };
+  const auto spilled = [](rt::Llm& llm) {
+    std::vector<bool> out;
+    for (std::size_t i = 0; i < llm.branches(); ++i) out.push_back((*llm.branch(i))->spilled());
+    return out;
+  };
+  const auto resident = [](rt::Llm& llm, std::size_t i) {
+    return llm.ResidentStateBytes(**llm.branch(i));
+  };
+  // Idle state much larger than the shortfall: one conversation spilled.
+  run(1, [&](rt::Server& server, rt::Llm& llm, en::PagedNode&) {
+    const auto one = resident(llm, 1);
+    ASSERT_GT(one, 0U);
+    EXPECT_GE(server.RelieveRoom(1, "a test's head rows"), 1U);
+    const auto now = spilled(llm);
+    EXPECT_EQ(std::ranges::count(now, true), 1);
+    // All or nothing: more than the rest can cover takes nothing.
+    EXPECT_EQ(server.RelieveRoom(3 * one, "a test's head rows"), 0U);
+    EXPECT_EQ(spilled(llm), now);
+    // Spilled, not cleared: each conversation keeps its history.
+    for (std::size_t i = 1; i <= 3; ++i) EXPECT_EQ((*llm.branch(i))->history().size(), 40U);
+  });
+  // No spill budget: nothing is dropped instead.
+  run(0, [&](rt::Server& server, rt::Llm& llm, en::PagedNode&) {
+    std::array<std::uint64_t, 4> before{};
+    for (std::size_t i = 1; i <= 3; ++i) before[i] = resident(llm, i);
+    EXPECT_EQ(server.RelieveRoom(1, "a test's head rows"), 0U);
+    for (std::size_t i = 1; i <= 3; ++i) {
+      EXPECT_FALSE((*llm.branch(i))->spilled());
+      EXPECT_EQ(resident(llm, i), before[i]);
+      EXPECT_EQ((*llm.branch(i))->history().size(), 40U);
+    }
+  });
+  // A request's leased branches (its active branch 0, its cohort peers 1
+  // and 2) are never taken; idle branch 3 is, and nothing more.
+  run(1, [&](rt::Server& server, rt::Llm& llm, en::PagedNode& node) {
+    ASSERT_TRUE(node.BeginRequest(llm.paged().stream(), llm.request_closure(), "a cohort"));
+    std::array<rt::Llm::Branch*, 3> cohort{*llm.branch(0), *llm.branch(1), *llm.branch(2)};
+    ASSERT_TRUE(llm.SelectBranches(cohort));
+    const auto three = resident(llm, 3);
+    EXPECT_EQ(server.RelieveRoom(2 * three, "a test's head rows"), 0U);  // only one idle
+    EXPECT_EQ(std::ranges::count(spilled(llm), true), 0);
+    EXPECT_GE(server.RelieveRoom(three, "a test's head rows"), three);
+    const auto now = spilled(llm);
+    EXPECT_FALSE(now[0]);
+    EXPECT_FALSE(now[1]);
+    EXPECT_FALSE(now[2]);
+    EXPECT_TRUE(now[3]);
+    ASSERT_TRUE(node.EndRequest(llm.paged().stream()));
+  });
 }
 
 // No decision, speech, transcription or video pipeline is served yet: on a

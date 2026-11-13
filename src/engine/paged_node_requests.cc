@@ -381,6 +381,7 @@ Status PagedNode::BeginRequest(std::uint32_t stream, const catalog::Closure& clo
     return Error(std::format("{}: no lease{}", what, ended ? "" : ": " + ended.error()));
   }
   requests_.emplace(stream, std::move(open));
+  open_requests_.store(requests_.size(), std::memory_order_release);
   return {};
 }
 
@@ -813,6 +814,7 @@ Status PagedNode::Step(std::uint32_t stream, OpenRequest& open, const catalog::C
     auto ended = Await(open.done, open.what, open.request);
     if (report && open.done.retired.load()) report->retirement = JobReport::Retirement::kRetired;
     requests_.erase(stream);  // `open` is gone from here on
+    open_requests_.store(requests_.size(), std::memory_order_release);
     if (cancelled) {
       hang_cancelled_ = true;
       hang_cancels_ = counted + 1;
@@ -933,6 +935,7 @@ Status PagedNode::Ended(std::uint32_t stream, std::string_view what, std::string
   // (FenceStream); its task has ended.
   if (open.unproven) return failure;
   requests_.erase(found);  // `open` is gone from here on
+  open_requests_.store(requests_.size(), std::memory_order_release);
   return failure;
 }
 
@@ -1120,12 +1123,14 @@ Status PagedNode::EndRequest(std::uint32_t stream) {
       return Error("the request's step never proved its end; its lease is kept");
     }
     requests_.erase(found);
+    open_requests_.store(requests_.size(), std::memory_order_release);
     return ended;
   }
   open.channel.end = true;
   Signal(open.request);
   auto ended = Await(open.done, open.what, open.request);
   requests_.erase(found);
+  open_requests_.store(requests_.size(), std::memory_order_release);
   return ended;
 }
 

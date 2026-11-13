@@ -196,13 +196,24 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
   runner.node_.KeepModelRoot(data->registered);
   // Before publication every failure closes known untouched resources. A
   // failed/unknown cleanup leaves its complete node-owned root registered.
+  // A capacity refusal names its shortfall once the batch's bytes are
+  // known: what it still had to allocate (`still`) less what is free then,
+  // before anything it holds is released.
+  std::uint64_t still = 0;
   const auto fail = [&](kn::ResourceError kind,
                         std::string what) -> std::expected<PromptBatch, kn::ResourceFailure> {
+    std::uint64_t short_of = 0;
+    if (kind == kn::ResourceError::kCapacity && still != 0) {
+      const auto free = runner.node_.FreeBytes();
+      if (free && still > *free) short_of = still - *free;
+    }
     if (auto closed = data->Close(); !closed) {
       what += "; retained cleanup: " + closed.error();
       kind = kn::ResourceError::kFault;
     }
-    return Refused(kind, std::move(what));
+    auto refused = Refused(kind, std::move(what));
+    refused.error().short_of = short_of;
+    return refused;
   };
   data->entries.resize(count);
   data->views.resize(composer.stages());
@@ -300,6 +311,11 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
   if (data->private_resources && !Add(inputs, 1, data->route_bytes))
     return fail(kn::ResourceError::kBounds, "private batch route DMA extent overflows");
   data->pinned_bytes = inputs;
+  // The whole batch still to allocate: its private workspace and pool, its
+  // DMA staging and the host copy of its outputs (HostOutputs, per step).
+  if (!Add(still, 1, inputs) || !Add(still, 1, maximum.outputs) ||
+      (data->private_resources && (!Add(still, 1, maximum.scratch) || !Add(still, 1, main_pool))))
+    still = 0;
   auto descriptors = RunnerMemory::MetadataBytes(2, inputs ? 1 : 0);
   if (!descriptors) return fail(kn::ResourceError::kBounds, descriptors.error());
   auto backing_paid =
@@ -319,6 +335,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
         !mapped)
       return fail(over_budget ? kn::ResourceError::kCapacity : kn::ResourceError::kFault,
                   mapped.error());
+    still -= std::min(still, maximum.scratch);
     if (auto mapped = main_pool
                           ? data->backing->memory.Map(data->backing->pool, "batch pool", main_pool,
                                                       catalog::MemoryClass::kScratch, &over_budget)
@@ -326,6 +343,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
         !mapped)
       return fail(over_budget ? kn::ResourceError::kCapacity : kn::ResourceError::kFault,
                   mapped.error());
+    still -= std::min(still, main_pool);
   }
   if (inputs) {
     if (data->private_resources) {
@@ -334,6 +352,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
         return fail(over_budget ? kn::ResourceError::kCapacity : kn::ResourceError::kFault,
                     staging.error());
       data->pinned = static_cast<std::byte*>(*staging);
+      still -= std::min(still, inputs);
     } else {
       std::uint64_t host_bytes = inputs;
       if (!Add(host_bytes, 1, kAllocationMetadata))
@@ -348,6 +367,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
       if (!data->backing->host_inputs)
         return fail(kn::ResourceError::kCapacity, "allocating paid batch host inputs failed");
       data->pinned = data->backing->host_inputs.get();
+      still -= std::min(still, inputs);
     }
   }
   for (std::size_t i = 0; i < count; ++i) {

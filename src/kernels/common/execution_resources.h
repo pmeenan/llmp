@@ -100,6 +100,11 @@ enum class ResourceError : std::uint8_t {
 struct ResourceFailure {
   ResourceError error = ResourceError::kUnsupported;
   std::string what;
+  // A capacity refusal's shortfall, when the refuser knows it: what the
+  // request still had to allocate (a private prompt batch's device, DMA and
+  // host bytes from the refused one on) less what was free when it was
+  // refused (0: not known).
+  std::uint64_t short_of = 0;
 };
 
 struct ResourceWorkspace {

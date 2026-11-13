@@ -965,6 +965,83 @@ std::uint64_t Server::RelieveRefusedState(std::uint64_t needed, std::string_view
   return LiftRelief(needed, freed, current, budget_, configured_budget_);
 }
 
+std::uint64_t Server::RelieveRoom(std::uint64_t needed, std::string_view why) {
+  if (reclaiming_ || !started_ || torn_down_ || needed == 0) return 0;
+  const auto free_now = [this]() -> std::uint64_t {
+    const auto free = node_.FreeBytes();
+    return free ? *free : 0;
+  };
+  // An earlier activation's backing still being released counts as
+  // occupancy until it lands: wait for it while it moves (MakeRoomForSwap's
+  // rule, D-007) before spilling anything for room it is about to give.
+  const std::uint64_t free_before = free_now();
+  if (auto tail = release_tail_.lock()) {
+    for (;;) {
+      scheduler::EvictionReceipt::Snapshot snapshot;
+      std::uint64_t evicting = 0;
+      if (!node_.Call(
+              [&]() -> Status {
+                snapshot = tail->Read();
+                evicting = node_.catalog().OccupancyOf(node_.domain()).evicting.value();
+                return {};
+              },
+              "reading an earlier activation's release tail"))
+        break;
+      if (WaitForReleaseTail(snapshot, evicting, Clock::now(), node_.quiet()) != RoomWait::kWait) {
+        release_tail_.reset();  // landed, stalled or holding nothing (as a swap's room)
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  const std::uint64_t free_after = free_now();
+  const std::uint64_t landed = free_after > free_before ? free_after - free_before : 0;
+  if (landed >= needed) return landed;
+  const std::uint64_t short_of = needed - landed;
+  std::uint32_t owner = 0;
+  while (owner < models_.size() && models_[owner].get() != resident_) ++owner;
+  if (resident_ == nullptr || !resident_->llm() || owner == models_.size()) return landed;
+  auto& model = static_cast<Llm&>(*resident_);
+  // The rates the reclaim order prices a spill at: the model's measured
+  // ones once a GiB has moved, else the GB10's.
+  IdleStateRates rates{.spill_rate = kSpillBytesPerSecond, .restore_rate = kRestoreBytesPerSecond};
+  {
+    const Llm::SpillStats& s = model.spill_stats();
+    constexpr std::uint64_t kEnough = std::uint64_t{1} << 30U;
+    if (s.spilled_bytes >= kEnough && s.spill_seconds > 0)
+      rates.spill_rate = static_cast<double>(s.spilled_bytes) / s.spill_seconds;
+    if (s.restored_bytes >= kEnough && s.restore_seconds > 0)
+      rates.restore_rate = static_cast<double>(s.restored_bytes) / s.restore_seconds;
+  }
+  // Each within the spill budget's room as it stands: no spilled
+  // conversation deleted, no turn checkpoint trimmed for it (D3a-k).
+  const std::uint64_t spilled_now = SpilledBytes({});
+  const std::uint64_t checkpoints = TurnCheckpointBytes();
+  const auto victims = RoomVictims(model, owner, short_of, rates, [&](std::uint64_t bytes) {
+    return TurnCheckpointFits(spill_budget_, spilled_now, checkpoints, bytes);
+  });
+  if (victims.empty()) {
+    ++reclaims_short_;
+    return landed;
+  }
+  reclaiming_ = true;
+  struct Guard {
+    bool& active;
+    ~Guard() { active = false; }
+  } guard{reclaiming_};
+  const std::uint64_t spilled = SpillForRoom(model, victims);
+  const std::uint64_t made = landed + spilled;
+  const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / (1U << 20U); };
+  // Counts and bytes only (D-014).
+  Log(
+      std::format("room for {}: {:.1f} MiB short ({:.1f} MiB landed from a release tail); {} idle "
+                  "conversations chosen, {:.1f} MiB spilled{}",
+                  why, mib(short_of), mib(landed), victims.size(), mib(spilled),
+                  made < needed ? "; a spill failed and the rest were not tried" : ""));
+  if (spilled != 0) platform::ReleaseFreeHeap();
+  return made;
+}
+
 bool Server::HasActiveNonStateWork() const {
   if (reclaiming_) return true;
   for (const auto& m : models_) {

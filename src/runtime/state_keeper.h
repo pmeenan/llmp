@@ -113,6 +113,14 @@ class StateKeeper {
   // queued record stays; Invalidate drops that copy immediately. The worker
   // holds at most one other record while hashing it.
   void Keep(std::size_t model, kept::Record record, MemoryCharge tokens = {});
+  // Whether the node runs requests now (thread-safe; the worker asks it
+  // between places): while it says so, and kLinger after, the hashing waits
+  // as under a Quiet, so a spill's record is made when the node is idle,
+  // not beside the requests that follow it (D3a-j). A record waits for
+  // that, never past Drain; until it is written a crash leaves no record
+  // (D-105's "none"), and nothing reads a record before the next start.
+  // Set once, before the first Keep; empty: never busy.
+  void SetBusy(std::function<bool()> busy) { node_busy_ = std::move(busy); }
   // A record adopted at start: it exists (Invalidate removes it); its
   // checkpoints' digests are known.
   void Adopted(std::size_t model, const kept::Record& record);
@@ -222,6 +230,8 @@ class StateKeeper {
   // Invalidates so far: a job compares it with the count read with its
   // sequence check before it looks up its slot's sequence (under the lock).
   std::atomic<std::uint64_t> invalidations_{0};
+  std::function<bool()> node_busy_;              // SetBusy
+  std::atomic<bool> was_busy_{false};            // the worker's last answer
   std::atomic<int> quiet_{0};                    // Quiets alive
   std::atomic<std::int64_t> quiet_until_ns_{0};  // the linger after the last
   std::atomic<bool> draining_{false};            // Drain asked: yield no more

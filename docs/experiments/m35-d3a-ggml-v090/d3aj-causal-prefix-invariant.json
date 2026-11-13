@@ -1,0 +1,1398 @@
+{
+ "slice": "D3a-j (M3.5), 2026-11-13",
+ "label": "invariant check (causal prefix, reproducibility), not a quality gate",
+ "prereg": "prereg-d3aj-causal.json (first registration 011493a9..., amended before data 79d9cf96...; probe 2 and 3 addenda written before their runs)",
+ "host": "spark-b (GB10); jobs d3aj-3-probe, d3aj-4-probe2, d3aj-5-probe3 (spark-job --gpu --stop-on-fail)",
+ "arms": {
+  "main": "bc70951b refbuild d5ffb62c..., runtime 3ac99abc5ff3a583...",
+  "v0.6.0": "e8fd6389 refbuild 4ad1e112..., runtime 1ee8a08928d0fb48...",
+  "llama.cpp": "reference image llmp-llamacpp-reference:20261103 (026eefe0...), same UD-Q2_K_XL GGUF"
+ },
+ "inputs": {
+  "probe1": "prompts.json 9cb7d5bb...: P = 1,025 IDs, PS1/PS2 = P + 256 IDs of other passages, PS1r = PS1 again, PSx = P + 256 x one token",
+  "probe2_3": "prompts.json fa3974fb...: the same with P = 4,400 IDs (two 4,096 chunks)"
+ },
+ "method": "each document scored by /v1/completions prompt_logprobs (tools/reference/logits.py openai; llama.cpp by its llamacpp driver); per pair, P's target rows compared (NLL and top-20): identical count, first differing position, max and mean |delta NLL|",
+ "probe1_one_chunk": {
+  "tgt-4096": {
+   "PS1~PS1r": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 0,
+    "of": 1024,
+    "rows_top_differ": 1024,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.937,
+    "max_at": 39,
+    "mean_abs_dnll": 0.089
+   }
+  },
+  "dspark-4096": {
+   "PS1~PS1r": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 0,
+    "of": 1024,
+    "rows_top_differ": 1024,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.937,
+    "max_at": 39,
+    "mean_abs_dnll": 0.089
+   }
+  },
+  "tgt-512": {
+   "PS1~PS1r": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   }
+  },
+  "v060-tgt-4096": {
+   "PS1~PS1r": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 0,
+    "of": 1024,
+    "rows_top_differ": 1024,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.1172,
+    "max_at": 511,
+    "mean_abs_dnll": 0.0904
+   }
+  },
+  "llamacpp-2048": {
+   "PS1~PS1r": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 1024,
+    "of": 1024,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 0,
+    "of": 1024,
+    "rows_top_differ": 1024,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.139,
+    "max_at": 55,
+    "mean_abs_dnll": 0.1027
+   }
+  }
+ },
+ "probe2_gate_geometry": {
+  "gate-dspark": {
+   "PS1~PS1r": {
+    "identical": 328,
+    "of": 4399,
+    "rows_top_differ": 4071,
+    "first_differing_position": 329,
+    "max_abs_dnll": 1.2127,
+    "max_at": 3412,
+    "mean_abs_dnll": 0.0636
+   },
+   "PS1~PS2": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 0,
+    "of": 4399,
+    "rows_top_differ": 4399,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.5418,
+    "max_at": 2253,
+    "mean_abs_dnll": 0.0778
+   },
+   "P~PS1": {
+    "identical": 2048,
+    "of": 4399,
+    "rows_top_differ": 2351,
+    "first_differing_position": 2049,
+    "max_abs_dnll": 1.2692,
+    "max_at": 2805,
+    "mean_abs_dnll": 0.0362
+   }
+  },
+  "gate-tgt": {
+   "PS1~PS1r": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 4096,
+    "of": 4399,
+    "rows_top_differ": 303,
+    "first_differing_position": 4097,
+    "max_abs_dnll": 0.5321,
+    "max_at": 4305,
+    "mean_abs_dnll": 0.0037
+   }
+  },
+  "ctx8k-dspark": {
+   "PS1~PS1r": {
+    "identical": 0,
+    "of": 4399,
+    "rows_top_differ": 4399,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.6545,
+    "max_at": 2253,
+    "mean_abs_dnll": 0.0764
+   },
+   "PS1~PS2": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 0,
+    "of": 4399,
+    "rows_top_differ": 4399,
+    "first_differing_position": 1,
+    "max_abs_dnll": 1.6545,
+    "max_at": 2253,
+    "mean_abs_dnll": 0.0764
+   },
+   "P~PS1": {
+    "identical": 4096,
+    "of": 4399,
+    "rows_top_differ": 303,
+    "first_differing_position": 4097,
+    "max_abs_dnll": 0.5321,
+    "max_at": 4305,
+    "mean_abs_dnll": 0.0037
+   }
+  },
+  "llamacpp-4096": {
+   "PS1~PS1r": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PS2": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "PS1~PSx": {
+    "identical": 4399,
+    "of": 4399,
+    "rows_top_differ": 0,
+    "first_differing_position": null,
+    "max_abs_dnll": 0.0,
+    "max_at": 1,
+    "mean_abs_dnll": 0.0
+   },
+   "P~PS1": {
+    "identical": 4096,
+    "of": 4399,
+    "rows_top_differ": 303,
+    "first_differing_position": 4097,
+    "max_abs_dnll": 1.0496,
+    "max_at": 4127,
+    "mean_abs_dnll": 0.0052
+   }
+  }
+ },
+ "probe2_dspark_against_target_alone": {
+  "ctx8k-dspark": "requests 1-3 (P, PS1, PS2) bit-identical to the target alone; requests 4-5 (PS1r, PSx) differ from position 1 (PS1r max 1.6545, mean 0.0772)",
+  "gate-dspark (context 262144)": "every request differs from the target alone from position 1 (PS1 max 1.6545, mean 0.0772: the same rows as ctx8k's PS1r)"
+ },
+ "probe3_repeat_PS1": {
+  "ds-ctx8k-s4": [
+   {
+    "request": 0,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 1,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 2,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 3,
+    "digest": "44c03a8521efc419",
+    "first_diff_vs_req0": 1,
+    "max_vs_req0": 1.6545,
+    "mean_vs_req0": 0.07723,
+    "plan_lines": 41727
+   },
+   {
+    "request": 4,
+    "digest": "44c03a8521efc419",
+    "first_diff_vs_req0": 1,
+    "max_vs_req0": 1.6545,
+    "mean_vs_req0": 0.07723,
+    "plan_lines": 41727
+   },
+   {
+    "request": 5,
+    "digest": "44c03a8521efc419",
+    "first_diff_vs_req0": 1,
+    "max_vs_req0": 1.6545,
+    "mean_vs_req0": 0.07723,
+    "plan_lines": 41727
+   },
+   {
+    "request": 6,
+    "digest": "44c03a8521efc419",
+    "first_diff_vs_req0": 1,
+    "max_vs_req0": 1.6545,
+    "mean_vs_req0": 0.07723,
+    "plan_lines": 41727
+   },
+   {
+    "request": 7,
+    "digest": "44c03a8521efc419",
+    "first_diff_vs_req0": 1,
+    "max_vs_req0": 1.6545,
+    "mean_vs_req0": 0.07723,
+    "plan_lines": 41727
+   }
+  ],
+  "tgt-ctx8k-s4": [
+   {
+    "request": 0,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41413
+   },
+   {
+    "request": 1,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41413
+   },
+   {
+    "request": 2,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41413
+   },
+   {
+    "request": 3,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41413
+   },
+   {
+    "request": 4,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41413
+   },
+   {
+    "request": 5,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41413
+   }
+  ],
+  "ds-ctx8k-s1": [
+   {
+    "request": 0,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 1,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 2,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 3,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 4,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 5,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 6,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   },
+   {
+    "request": 7,
+    "digest": "23d9ec527a07e8d5",
+    "first_diff_vs_req0": null,
+    "max_vs_req0": 0.0,
+    "mean_vs_req0": 0.0,
+    "plan_lines": 41769
+   }
+  ]
+ },
+ "probe3_request_seconds_ds_ctx8k_s4": [
+  20.096,
+  11.853,
+  11.915,
+  13.407,
+  13.388,
+  13.399,
+  13.382,
+  13.375
+ ],
+ "probe3_chunks": {
+  "ds-ctx8k-s4 requests 0-2": "4096 + 560 rows",
+  "ds-ctx8k-s4 requests 3-7": "2048 + 2608 rows",
+  "tgt-ctx8k-s4 and ds-ctx8k-s1 (every request)": "4096 + 560 rows"
+ },
+ "verdicts": {
+  "c_pure_prefix": "PASS: at identical batch geometry every engine and arm (main target, main + DSpark, chunk 512, v0.6.0, llama.cpp) gives P's rows bit for bit whatever follows (PS1, PS2, PSx); no causal leak through masking, chunk boundaries, the KV ring, the compressor/indexer or DSpark's injection",
+  "c_reproducibility": "FAIL as a fixed-composition invariant: with DSpark and four slots the same request's rows change once idle branches hold state, because the scoring path sizes its batch from free node memory (Llm::RunPreparedPrefillWave: candidate rows = free bytes / (logit width x 12 B), halved on a capacity refusal) and DSpark's per-branch state is larger; the first chunk drops from 4,096 to 2,048 rows (requests 3-7) and scoring is 12% slower (13.39 against 11.88 s)",
+  "b_numerics": "PASS: every geometry difference is within the truth's own: one-chunk P against PS1 main max 1.937 / mean 0.089 (llama.cpp 1.139 / 0.103, v0.6.0 1.117 / 0.090; bound max 3.42, mean 0.1102); chunk-2 P against PS1 main 0.532 / 0.0037 (llama.cpp 1.050 / 0.0052); the 2,048-row mode against the 4,096-row mode 1.6545 / 0.0772",
+  "d3ai_observation": "D3a-i's 0.31 nat (two same-length requests in one gate-configured process) is consistent with this mechanism (the second request's batch sized after the first's retained state); not re-run"
+ },
+ "raw": "outside Git; deleted at slice cleanup",
+ "fix": {
+  "what": "after a clean capacity refusal a scoring chunk asks Llm::RoomReclaim for the shortfall the engine measured at the refusal (kernels::ResourceFailure::short_of / engine::StepRefusal::short_bytes: what the batch still had to allocate less what was free then), once at each batch size it tries; Server::RelieveRoom waits for a release tail, then RoomVictims picks the resident model's idle conversations that spill exactly in the reclaim order's priority within the kind (memory::ReclaimOrder), within the spill budget's room as it stands, all or nothing, and SpillForRoom stops at the first failed spill (which drops that conversation; earlier spills stay); without an ask the head estimate still caps the first candidate",
+  "prereg": "prereg-d3aj-causal.json addendum_fix (written before its runs)",
+  "tests": [
+   "ScoringRoomTest.IdleStateGivesWayBeforeAScoringBatchShrinks",
+   "ScoringRoomTest.ActiveWorkStillShrinksTheBatchAndEveryRowIsScored",
+   "ScoringRoomTest.AFailedSpillStopsTheAskAndTheBatchShrinks",
+   "ScoringRoomTest.RoomVictimsTakeTheLeastRecentlyUsedAllOrNothing",
+   "ComponentStartupGpu.RelieveRoomSpillsOnlyIdleStateForTheShortfallAllOrNothing"
+  ],
+  "gpu_repeat": [
+   {
+    "job": "d3aj-20-gpu (spark)",
+    "verdict": "PASS: 8 of 8 bit-identical, every request 4096 + 560 rows",
+    "reliefs": "requests 2-7: 180 MiB short each, 1 idle conversation spilled (252.6 MiB)",
+    "seconds": [
+     22.92,
+     12.862,
+     14.017,
+     22.726,
+     14.563,
+     24.617,
+     14.167,
+     22.303
+    ]
+   },
+   {
+    "job": "d3aj-22-gpu (spark, matched pair, fix second)",
+    "verdict": "PASS: 8 of 8 bit-identical, every request 4096 + 560 rows",
+    "reliefs": "requests 3-7: 94 MiB short each, 1 idle conversation spilled (252.6 MiB)",
+    "seconds": [
+     20.05,
+     12.235,
+     14.393,
+     14.304,
+     18.189,
+     13.45,
+     13.384,
+     13.362
+    ]
+   }
+  ],
+  "main_control": {
+   "job": "d3aj-22-gpu (spark, first)",
+   "verdict": "2048 + 2608 rows from request 3, rows changed",
+   "seconds": [
+    20.267,
+    12.164,
+    12.409,
+    13.864,
+    16.006,
+    13.58,
+    14.16,
+    13.636
+   ]
+  },
+  "speed": {
+   "rule": "coarse (D-085)",
+   "fix_mean": 14.921,
+   "main_mean": 14.511,
+   "delta_pct": 2.8,
+   "note": "not faster; the first spark run's requests 3/5/7 (22-25 s) coincided with 69 s of keep-record hashing after G4's jobs and did not recur in the pair"
+  },
+  "superseded": [
+   "all-or-nothing ask for the whole 6.35 GB estimate took nothing (d3aj-13-gpu)",
+   "partial ask for the whole estimate spilled 505 MiB (2 conversations) on requests 2, 4, 6 of d3aj-15-gpu against a 94-180 MiB shortfall: eager eviction, rejected in review"
+  ],
+  "residual": "reproducible only when spilling idle conversations covers the shortfall; not under active work, a full spill budget, shared mode's unlent budget or outside pressure; streamed head and full option C are plan item D3a-k",
+  "touched_set": "spark-b d3aj-30-tests: 643/643 pass",
+  "gpu_repeat_final": {
+   "job": "d3aj-31-gpu (spark-b, main 8b60d5d3 + fix)",
+   "path": "refusal (the only path)",
+   "verdict": "PASS: 8 of 8 bit-identical, every request 4096 + 560 rows",
+   "reliefs": "requests 2-7: 54 MiB short at the 4096-row refusal, 1 idle conversation spilled (252.6 MiB)",
+   "seconds": [
+    21.878,
+    13.56,
+    19.111,
+    29.093,
+    31.278,
+    24.778,
+    16.627,
+    18.084
+   ],
+   "keep_record_hashing": "1778 MiB hashed in 96.87 s in this process"
+  },
+  "main_control_final": {
+   "job": "d3aj-31-gpu",
+   "verdict": "2048 + 2608 rows from request 3",
+   "seconds": [
+    20.079,
+    11.856,
+    11.859,
+    13.446,
+    13.44,
+    13.451,
+    13.472,
+    13.379
+   ]
+  },
+  "speed_final": {
+   "verdict": "PASS on the repeated matched pair (0.986; blocks 0.93/0.98/1.05); the earlier +57% (d3aj-31-gpu) was host noise plus record hashing beside requests, which now waits for an idle node"
+  },
+  "g5s2": {
+   "prereg": "addendum_g5s2",
+   "main": {
+    "job": "d3aj-29-gpu",
+    "fresh": {
+     "nll": 2.4988971920191583,
+     "chunks": [
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      3464,
+      7
+     ]
+    },
+    "after_prefix_prefills": {
+     "nll": 2.4966881676354267,
+     "chunks": [
+      1972,
+      1829,
+      1828,
+      1828,
+      1828,
+      1814,
+      1814,
+      2840,
+      6
+     ]
+    }
+   },
+   "fix": {
+    "job": "d3aj-31-gpu",
+    "fresh": {
+     "nll": 2.4988971920191583,
+     "chunks": [
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      3464,
+      7
+     ]
+    },
+    "after_prefix_prefills": {
+     "nll": 2.4988971920191583,
+     "chunks": [
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      2048,
+      3464,
+      7
+     ]
+    }
+   },
+   "verdict": "main's chunk rows follow the free memory the prefills' retained state leaves (the head estimate's cap): D3a-j's mechanism, not a leak; the fix keeps the fresh chunking and NLL bit for bit; G5-s2 closes"
+  },
+  "speed_pairs": {
+   "prereg": "addendum_speed_pair (e7f5ccee...) then addendum_speed_pair_2 (a36b09b8...), each before its runs",
+   "host": "spark-b, exclusive spark-job tickets, no other job; the host sat near full memory (117 of 121 GiB used, kswapd and direct-reclaim stalls), which slowed both arms in long stretches",
+   "pair1_d3aj-32": {
+    "change": "refusal-path asks; record hashing as before",
+    "fix_mean": 18.058,
+    "main_mean": 17.685,
+    "ratio": 1.0211,
+    "block_ratios": [
+     0.9713,
+     0.9044,
+     1.1452
+    ],
+    "verdict": "mean within 1.10 but blocks disagree (block 3: both arms slow, main's requests 13.5 to 24 s), so by the addendum the hashing was deferred and the pair re-run",
+    "runs": {
+     "b1-fix-a": {
+      "mean": 14.356,
+      "seconds": [
+       23.958,
+       11.845,
+       12.133,
+       13.359,
+       13.388,
+       13.411,
+       13.384,
+       13.371
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.10 s"
+     },
+     "b1-fix-b": {
+      "mean": 14.998,
+      "seconds": [
+       20.105,
+       11.919,
+       11.888,
+       17.504,
+       13.385,
+       18.392,
+       13.356,
+       13.439
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.15 s"
+     },
+     "b1-main-a": {
+      "mean": 15.267,
+      "seconds": [
+       22.388,
+       20.485,
+       11.879,
+       13.467,
+       13.472,
+       13.459,
+       13.486,
+       13.499
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.17 s"
+     },
+     "b1-main-b": {
+      "mean": 14.954,
+      "seconds": [
+       20.117,
+       20.194,
+       11.872,
+       13.472,
+       13.5,
+       13.521,
+       13.512,
+       13.444
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.19 s"
+     },
+     "b2-fix-a": {
+      "mean": 14.851,
+      "seconds": [
+       22.76,
+       11.927,
+       11.855,
+       13.356,
+       16.397,
+       15.164,
+       13.533,
+       13.812
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.23 s"
+     },
+     "b2-fix-b": {
+      "mean": 14.888,
+      "seconds": [
+       26.333,
+       11.904,
+       11.893,
+       13.432,
+       13.957,
+       13.374,
+       13.87,
+       14.344
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 13.02 s"
+     },
+     "b2-main-a": {
+      "mean": 13.882,
+      "seconds": [
+       20.03,
+       11.853,
+       11.854,
+       13.459,
+       13.476,
+       13.464,
+       13.458,
+       13.46
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.19 s"
+     },
+     "b2-main-b": {
+      "mean": 19.0,
+      "seconds": [
+       27.992,
+       12.978,
+       23.829,
+       16.957,
+       18.995,
+       18.744,
+       18.933,
+       13.576
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b3-fix-a": {
+      "mean": 24.432,
+      "seconds": [
+       25.337,
+       23.711,
+       24.76,
+       18.576,
+       26.125,
+       26.316,
+       27.968,
+       22.665
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 21.31 s"
+     },
+     "b3-fix-b": {
+      "mean": 24.821,
+      "seconds": [
+       30.513,
+       12.442,
+       22.533,
+       25.716,
+       27.079,
+       26.154,
+       25.797,
+       28.334
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 27.06 s"
+     },
+     "b3-main-a": {
+      "mean": 22.487,
+      "seconds": [
+       20.772,
+       13.186,
+       21.002,
+       18.422,
+       33.474,
+       24.221,
+       24.207,
+       24.612
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b3-main-b": {
+      "mean": 20.52,
+      "seconds": [
+       26.738,
+       12.369,
+       22.437,
+       24.47,
+       20.326,
+       20.316,
+       17.401,
+       20.104
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     }
+    }
+   },
+   "pair2_d3aj-36": {
+    "change": "+ StateKeeper::SetBusy (record hashing waits while the node has an open request)",
+    "fix_mean": 17.869,
+    "main_mean": 18.094,
+    "ratio": 0.9876,
+    "block_ratios": [
+     0.7828,
+     1.0413,
+     1.1175
+    ],
+    "verdict": "mean within 1.10; block 3 over it with its main runs 55% slower than the quiet main runs (13.85 s): host noise, repeated once as pre-registered",
+    "runs": {
+     "b1-fix-a": {
+      "mean": 13.79,
+      "seconds": [
+       20.11,
+       11.833,
+       11.84,
+       13.301,
+       13.285,
+       13.305,
+       13.297,
+       13.347
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.11 s"
+     },
+     "b1-fix-b": {
+      "mean": 13.802,
+      "seconds": [
+       20.05,
+       11.841,
+       11.81,
+       13.288,
+       13.307,
+       13.387,
+       13.369,
+       13.366
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.10 s"
+     },
+     "b1-main-a": {
+      "mean": 21.372,
+      "seconds": [
+       21.014,
+       14.124,
+       23.987,
+       19.263,
+       22.07,
+       20.836,
+       23.282,
+       26.403
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.15 s"
+     },
+     "b1-main-b": {
+      "mean": 13.877,
+      "seconds": [
+       20.111,
+       11.836,
+       11.838,
+       13.446,
+       13.419,
+       13.436,
+       13.46,
+       13.471
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b2-fix-a": {
+      "mean": 13.822,
+      "seconds": [
+       20.029,
+       11.884,
+       11.836,
+       13.379,
+       13.376,
+       13.384,
+       13.364,
+       13.321
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.07 s"
+     },
+     "b2-fix-b": {
+      "mean": 17.661,
+      "seconds": [
+       20.043,
+       11.834,
+       16.091,
+       17.098,
+       13.404,
+       13.413,
+       13.357,
+       36.051
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 34.84 s"
+     },
+     "b2-main-a": {
+      "mean": 13.852,
+      "seconds": [
+       20.075,
+       11.825,
+       11.819,
+       13.419,
+       13.424,
+       13.411,
+       13.426,
+       13.415
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b2-main-b": {
+      "mean": 16.383,
+      "seconds": [
+       20.089,
+       11.863,
+       16.706,
+       13.509,
+       18.632,
+       13.46,
+       13.471,
+       23.332
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.17 s"
+     },
+     "b3-fix-a": {
+      "mean": 27.683,
+      "seconds": [
+       25.668,
+       37.193,
+       23.944,
+       25.657,
+       27.25,
+       25.668,
+       27.765,
+       28.32
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 27.04 s"
+     },
+     "b3-fix-b": {
+      "mean": 20.458,
+      "seconds": [
+       27.904,
+       23.847,
+       25.949,
+       14.535,
+       28.671,
+       15.168,
+       13.846,
+       13.746
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 12.46 s"
+     },
+     "b3-main-a": {
+      "mean": 18.655,
+      "seconds": [
+       21.914,
+       12.52,
+       12.294,
+       13.514,
+       24.647,
+       22.796,
+       24.188,
+       17.369
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b3-main-b": {
+      "mean": 24.425,
+      "seconds": [
+       27.985,
+       19.856,
+       22.428,
+       25.197,
+       23.877,
+       26.996,
+       23.927,
+       25.135
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.20 s"
+     }
+    }
+   },
+   "pair3_d3aj-37": {
+    "change": "same as pair 2 (the repeat)",
+    "fix_mean": 23.156,
+    "main_mean": 23.485,
+    "ratio": 0.986,
+    "block_ratios": [
+     0.9262,
+     0.9803,
+     1.0499
+    ],
+    "verdict": "PASS: mean and every block within 1.10 (the host slow throughout, both arms alike)",
+    "runs": {
+     "b1-fix-a": {
+      "mean": 18.34,
+      "seconds": [
+       20.105,
+       12.684,
+       12.893,
+       13.872,
+       23.844,
+       13.724,
+       26.457,
+       23.141
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 21.92 s"
+     },
+     "b1-fix-b": {
+      "mean": 24.869,
+      "seconds": [
+       26.269,
+       18.23,
+       20.87,
+       26.54,
+       25.802,
+       28.89,
+       23.371,
+       28.984
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 27.69 s"
+     },
+     "b1-main-a": {
+      "mean": 23.397,
+      "seconds": [
+       20.175,
+       19.935,
+       24.471,
+       24.531,
+       24.104,
+       22.357,
+       24.275,
+       27.328
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.19 s"
+     },
+     "b1-main-b": {
+      "mean": 23.253,
+      "seconds": [
+       23.397,
+       12.538,
+       23.733,
+       25.627,
+       25.681,
+       25.095,
+       25.316,
+       24.638
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b2-fix-a": {
+      "mean": 21.23,
+      "seconds": [
+       22.66,
+       12.626,
+       12.221,
+       25.947,
+       25.981,
+       25.826,
+       21.8,
+       22.776
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 21.44 s"
+     },
+     "b2-fix-b": {
+      "mean": 24.41,
+      "seconds": [
+       27.221,
+       19.119,
+       24.039,
+       26.238,
+       24.312,
+       23.076,
+       22.841,
+       28.432
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 27.11 s"
+     },
+     "b2-main-a": {
+      "mean": 21.61,
+      "seconds": [
+       25.348,
+       26.731,
+       23.48,
+       19.862,
+       21.757,
+       22.444,
+       19.805,
+       13.449
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.19 s"
+     },
+     "b2-main-b": {
+      "mean": 24.945,
+      "seconds": [
+       27.411,
+       12.735,
+       20.67,
+       27.729,
+       27.626,
+       27.768,
+       27.71,
+       27.913
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.20 s"
+     },
+     "b3-fix-a": {
+      "mean": 24.475,
+      "seconds": [
+       35.277,
+       16.639,
+       20.818,
+       26.809,
+       20.982,
+       22.456,
+       26.652,
+       26.164
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 24.82 s"
+     },
+     "b3-fix-b": {
+      "mean": 25.614,
+      "seconds": [
+       28.396,
+       20.474,
+       24.116,
+       25.143,
+       27.79,
+       27.271,
+       25.914,
+       25.805
+      ],
+      "chunks_4096_560": true,
+      "identical": true,
+      "reliefs": 5,
+      "hashed": "1016.0 MiB hashed in 24.61 s"
+     },
+     "b3-main-a": {
+      "mean": 24.119,
+      "seconds": [
+       28.327,
+       12.634,
+       21.964,
+       26.286,
+       26.711,
+       25.915,
+       25.875,
+       25.237
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     },
+     "b3-main-b": {
+      "mean": 23.589,
+      "seconds": [
+       26.406,
+       18.741,
+       23.301,
+       13.449,
+       27.538,
+       26.383,
+       26.716,
+       26.178
+      ],
+      "chunks_4096_560": false,
+      "identical": false,
+      "reliefs": 0,
+      "hashed": "1016.0 MiB hashed in 0.18 s"
+     }
+    }
+   },
+   "quiet_runs": "in pair 2's quiet stretch (blocks 1-2) the fix ran 13.79, 13.80 and 13.82 s against main's 13.85 and 13.88 s"
+  }
+ }
+}

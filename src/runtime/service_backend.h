@@ -297,6 +297,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // it has the node's reclaim order free what its unit asked for (plans,
   // graphs, idle conversations spilled) and runs again.
   Llm::CapacityReclaim SerialReclaim(Llm& model);
+  // A request's room for non-state work (Llm::RoomReclaim), serial or a
+  // cohort member's prompt unit: idle state relieved by the reclaim order.
+  Llm::RoomReclaim SerialRoom(const Llm& model);
 
   // Positions only (D-014).
   void RefusedAlone(const Llm& model);

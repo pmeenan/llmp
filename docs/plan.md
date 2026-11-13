@@ -334,6 +334,55 @@ D1, D2 and T9 landed; details in the audit above):
       step. The replies are reasoning text, and acceptance on them is content variance. Over 24 copy
       prompts main is 1.6% faster (tokens a verify +1.9%, interval −2.9 to +6.6%; step +0.3%). The two
       earlier diagnostics had measured two of main's three worst prompts.
+- [x] **D3a-j** (2026-11-13): causal prefix invariant behind D3a-i's 0.31-nat observation.
+      *Done* ([report](experiments/m35-d3a-ggml-v090/README.md#d3a-j-the-causal-prefix-invariant-2026-11-13),
+      [record](experiments/m35-d3a-ggml-v090/d3aj-causal-prefix-invariant.json)): no causal leak. At identical
+      batch geometry, P's rows are bit-identical whatever follows, in main (with and without DSpark), v0.6.0
+      and llama.cpp. Geometry differences stay within the truth's own spread. The history dependence was the
+      scoring batch shrinking under idle branches' state (`Llm::RunPreparedPrefillWave`). Fixed (orchestrator's
+      option 2, as amended by two reviews): when a scoring chunk's batch is refused for capacity, it
+      asks for the measured shortfall, once at each batch size it tries, as the engine measured it at the refusal (what the batch still
+      had to allocate less what was free then). `Server::RelieveRoom` spills idle conversations for it, the least recently
+      used first (the reclaim order's priority within the kind). If they cannot cover it, nothing is
+      spilled and the chunk halves, the smaller size asking for its own; it stops at the first failed spill. On main `8b60d5d3` plus this
+      change, eight repeated DSpark scoring requests (four slots) are bit-identical at
+      4,096 + 560 rows: each relief was 54 MiB short and spilled one conversation (252.6 MiB). Main
+      shrank to 2,048 rows from request 3. One run was 57% slower: the spills' keep records (D-105)
+      hashed 1.78 GB in 97 s beside the requests, on a host near full memory. That hashing now
+      waits for an idle node (`StateKeeper::SetBusy`), and the repeated matched ABBA pair passes the
+      coarse rule (fix 23.16 s against main 23.49 s, 0.986; blocks 0.93/0.98/1.05). G5-s2 is this
+      mechanism and is fixed (below).
+      Residual: rows can still differ when active work holds the memory, the spill budget lacks
+      room, shared mode does not lend the budget back, under outside pressure, or after a failed
+      spill. Streaming the scoring head through a fixed staging buffer was not built: resumable
+      scoring keeps unpublished rows on the host after a stop
+      (`ScoringCallbackStopKeepsRetiredRowsThroughSpillAndResumedPublication`), which streamed rows
+      cannot, so that publication contract needs redesigning first (D3a-k).
+- [ ] **D3a-k** (follow-up to D3a-j; build only if the residual matters in practice): scoring rows
+      reproducible under more pressure.
+      (a) Stream the scoring head's device-to-host copy and top-k publication through a fixed staging
+      buffer, after redesigning resumable scoring's retained unpublished rows (a stop mid-batch would
+      copy the rest out or recompute them).
+      (b) Full option C: a head-only program kind (a `Segment` flag; `BuildStep` taking final-norm
+      rows as input; hidden and head-only setup shapes measured; a `PrefillOrchestrator` entry
+      minting the head steps' permits; per-sub-batch score publication), with a fixed head sub-batch
+      H so the head's arithmetic never depends on free memory. Estimated 800-1,500 lines across
+      execution, components, engine and runtime, heavy path; measure H's extra head-weight reads
+      against main's fused head.
+      Review follow-ups of `Server::RelieveRoom` (D3a-j):
+      - N1: it considers only the resident model's idle conversations. With more than one LLM
+        resident, another model's idle state is never asked.
+      - N2: its spill and restore rates are the resident model's own, not the node's aggregate the
+        general reclaim measures.
+      - N3: its spill-budget check does not trim turn checkpoints first, as the general reclaim's
+        DeleteSpilledPast does. It would need the trim only once the whole selection is known to fit.
+      - N4: it takes no tier above idle state (idle weights, plans, graphs). The general order may
+        take those first when they are cheaper per GiB.
+      (d) Keep-record hashing (D-105) now waits for an idle node (D3a-j). Under continuous requests
+        a record can wait indefinitely, leaving its slot without crash protection; consider
+        incremental hashing (only the bytes a spill wrote) or a bounded wait. The host noise in
+        D3a-j's pairs was memory pressure (DeepSeek V4 at about 113 GB of 121 GiB, kswapd and
+        direct-reclaim stalls) and slowed both arms alike.
 - [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
       removes nullable-KV-row compiler stack cost while retaining synchronization.
       Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus
@@ -506,12 +555,18 @@ D1, D2 and T9 landed; details in the audit above):
       like the model's (IQ3_XXS, recurrent) sensitivity rather than a
       llmpalooza defect. Candidates: GDN chunk boundaries, F16 KV, attention
       splits. Not investigated in G5.
-- [ ] **G5-s2** (orchestrator to triage, rule 11): on DeepSeek V4, earlier
+- [x] **G5-s2** (orchestrator to triage, rule 11): on DeepSeek V4, earlier
       prefills of a prefix of the same text in one process change a later
       teacher-forced score of the whole text (NLL 2.498015 against a fresh
       process's 2.498897) while 0 cached prompt tokens are reported; an
       unrelated earlier prefill or a repeated score does not
       ([G5 report](experiments/m35-g5-tf32/README.md)).
+      *Done (2026-11-13): explained and fixed by D3a-j*
+      ([report](experiments/m35-d3a-ggml-v090/README.md#d3a-j-the-causal-prefix-invariant-2026-11-13)).
+      Same sequence on main `8b60d5d3`: fresh NLL 2.4988971920 at chunks 2,048 × 6, 3,464, 7;
+      after the prefix prefills, chunks 1,972, 1,829 … (the head estimate's cap following the
+      free memory the prefills' retained state leaves) and NLL 2.4966881676. On the D3a-j tree:
+      the fresh chunking and NLL 2.4988971920 bit for bit. Not a cross-request leak.
 - [ ] **G6** (above) stays open for the Q8_1-activation gap, re-measured on D3b. On b12318, gpt-oss
       prefill with FP4 activations is 8.8% faster than the Q8_1 default.
 - [ ] **G6c** (reopened by D3b, 2026-11-12): the MMQ loop pipeline (parked

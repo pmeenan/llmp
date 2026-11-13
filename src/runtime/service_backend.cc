@@ -306,7 +306,7 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   }
   // Idle branches' retained state gives way to this request, the largest
   // first; a refusal it still meets fails the request alone.
-  const ScopedReclaim reclaim(l, SerialReclaim(l));
+  const ScopedReclaim reclaim(l, SerialReclaim(l), SerialRoom(l));
   SerialCapacity capacity(l);
   const auto run = [&]() -> Status {
     // Between chunks, whatever ends the request (the client gone, the
@@ -546,7 +546,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   PrefillRun prefill;
   // As chat's serial turn: idle branches' retained state gives way to this
   // request, and a refusal it still meets fails the request alone.
-  const ScopedReclaim reclaim(llm, SerialReclaim(llm));
+  const ScopedReclaim reclaim(llm, SerialReclaim(llm), SerialRoom(llm));
   SerialCapacity capacity(llm);
   bool opening_refused = false;
   auto ran = InRequestRelieving(
@@ -1094,6 +1094,16 @@ Llm::CapacityReclaim NodeBackend::SerialReclaim(Llm& model) {
   return [this, &model](const Llm::Branch& refused) {
     const std::uint64_t needed = std::max<std::uint64_t>(model.RefusedBytes(refused), kExtentBytes);
     return server_.RelieveRefusedState(needed) >= needed;
+  };
+}
+
+Llm::RoomReclaim NodeBackend::SerialRoom(const Llm& model) {
+  return [this, &model](std::uint64_t bytes) {
+    const std::uint64_t needed = std::max<std::uint64_t>(bytes, kExtentBytes);
+    const std::uint64_t relieved = server_.RelieveRoom(needed, "a scoring batch's head rows");
+    Say(log_, std::format("{}'s scoring batch asked for room: {} of {} bytes relieved",
+                          model.name(), relieved, needed));
+    return relieved;
   };
 }
 

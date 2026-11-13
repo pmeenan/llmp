@@ -931,8 +931,16 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
   auto owned =
       HostOutputs::Allocate(runner_.node_, std::span(segment_bytes).first(shape.segments.size()),
                             joined_bytes, &over_budget);
-  if (!owned)
-    return std::unexpected(StepRefusal{.what = owned.error(), .capacity_refused = over_budget});
+  if (!owned) {
+    // Its shortfall, while the step's other resources are still held.
+    std::uint64_t needed = joined_bytes, short_bytes = 0;
+    for (std::size_t s = 0; s < shape.segments.size(); ++s)
+      if (__builtin_add_overflow(needed, segment_bytes[s], &needed)) needed = 0;
+    if (const auto free = runner_.node_.FreeBytes(); over_budget && free && needed > *free)
+      short_bytes = needed - *free;
+    return std::unexpected(StepRefusal{
+        .what = owned.error(), .capacity_refused = over_budget, .short_bytes = short_bytes});
+  }
   frame.report.outputs = std::move(*owned);
   frame.report.joined = frame.report.outputs.joined();
   // Inputs, staged by slot.

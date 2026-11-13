@@ -90,12 +90,14 @@ WaveReport RunPromptWave(ModelRunner& runner, const WaveComposer& composer,
       out.refusal =
           StepRefusal{.what = batch.error().what,
                       .clean = true,
-                      .capacity_refused = batch.error().error == kernels::ResourceError::kCapacity};
+                      .capacity_refused = batch.error().error == kernels::ResourceError::kCapacity,
+                      .short_bytes = batch.error().short_of};
     }
     return refused;
   }
   auto report = execute(*batch);
   (void)report.HoldPayment(std::move(control_payment));
+
   if (auto closed = batch->Close(); !closed) {
     for (auto& out : report.outcomes) {
       if (!out.refusal) out.refusal = StepRefusal{.what = closed.error(), .clean = false};
