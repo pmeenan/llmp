@@ -806,58 +806,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   if (!conversation.validated_media.empty()) {
     result.validated_media = std::move(conversation.validated_media);
   }
-  {
-    std::size_t last_user_idx = request.messages.size();
-    for (std::size_t i = request.messages.size(); i > 0; --i) {
-      if (request.messages[i - 1].role == api::Role::kUser) {
-        last_user_idx = i - 1;
-        break;
-      }
-    }
-    bool has_prefix_media = false;
-    base::Sha256 scope_hasher;
-    scope_hasher.Update("llmp.prefix.conditioning.v1");
-    for (std::size_t i = 0; i < request.messages.size(); ++i) {
-      if (const auto* parts = request.messages[i].content.parts()) {
-        std::uint32_t part_idx = 0;
-        for (const auto& p : *parts) {
-          std::string_view media_ref;
-          if (const auto* img = std::get_if<chat::ImagePart>(&p)) {
-            media_ref = img->source;
-          } else if (const auto* aud = std::get_if<chat::AudioPart>(&p)) {
-            media_ref = aud->source;
-          } else if (const auto* vid = std::get_if<chat::VideoPart>(&p)) {
-            media_ref = vid->source;
-          }
-          if (!media_ref.empty()) {
-            base::Sha256 media_hasher;
-            media_hasher.Update(media_ref);
-            const std::string digest = base::ToHex(media_hasher.Finish());
-            result.media_conditioning.push_back(ConditioningInput{
-                .position = static_cast<std::uint32_t>(i * 1024 + part_idx), .digest = digest});
-            // Only media conditioning belonging to the reused prefix turns
-            // (before the final user turn) scopes prefix KV reuse; prompt text,
-            // tools, enable_thinking, effort, and system messages are already
-            // compared via rendered prompt tokens (N8).
-            // A vision LLM's images are keyed in the history itself (each
-            // row's media key, Llm::MediaKey), so they scope reuse there;
-            // a scope by them would keep a follow-up turn from reusing the
-            // turn that showed the image.
-            if (i < last_user_idx && conversation.media == nullptr) {
-              has_prefix_media = true;
-              scope_hasher.Update(std::format(":media[{},{}]={}", i, part_idx, digest));
-            }
-          }
-          ++part_idx;
-        }
-      }
-    }
-    if (has_prefix_media) {
-      result.caller_scope = base::ToHex(scope_hasher.Finish());
-    } else {
-      result.caller_scope.clear();
-    }
-  }
+  // A prompt's media are part of its reuse identity through its tokens: a
+  // media model's rows hold each item's key (Llm::MediaKey), and a model
+  // without a media renderer refuses media at rendering, above. No caller
+  // identity enters it: shared prefixes are node-wide (D-055, 2026-11-13).
   auto held = api::PromptTokens::Hold(std::move(*rendered), memory);
   if (!held) {
     return std::unexpected(held.error());

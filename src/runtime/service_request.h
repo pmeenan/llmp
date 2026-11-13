@@ -79,7 +79,6 @@ struct ChatPrompt {
   const std::vector<std::int32_t>& tokens() const { return token_storage->values(); }
   std::uint32_t stable_boundary = 0;
   std::uint32_t prefix_boundary = 0;
-  std::string caller_scope;
   std::uint32_t max_tokens = 0;
   bool reasoning = false;
   bool may_reason = false;  // ChatRenderOptions::may_reason
@@ -88,7 +87,6 @@ struct ChatPrompt {
   std::vector<chat::ValidatedMediaItem> validated_media = {};
   // The request memory validated_media's decoded audio holds (slice P4b).
   std::shared_ptr<MemoryCharge> media_charge = {};
-  std::vector<ConditioningInput> media_conditioning = {};
   // A vision LLM's images (D-129): validated_media[i]'s rows start at
   // tokens()[media_first[i]] (VisionContract::rows of them, placeholders
   // the encoder's rows replace).

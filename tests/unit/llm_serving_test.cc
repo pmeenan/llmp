@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -35,8 +36,6 @@ TEST_F(LlmServingTest, CrossConversationSharedPrefixReuseAndHitLaunches) {
   const auto suffix_b = Prompt(64, 29);
   prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
 
-  const std::string scope = "user-shared-prefix";
-
   // Conversation A on slot 0: captures SharedPrefixCheckpoint at prefix_boundary=128
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
   EXPECT_EQ(llm_->shared_prefix_reuses(), 0U);
@@ -47,7 +46,7 @@ TEST_F(LlmServingTest, CrossConversationSharedPrefixReuseAndHitLaunches) {
   rt::PrefillRun run_a;
   auto prep_a = BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, &run_a,
                                           /*fresh=*/false, /*state_only=*/false,
-                                          /*prefix_boundary=*/128, scope);
+                                          /*prefix_boundary=*/128);
   ASSERT_TRUE(prep_a) << Why(prep_a);
   EXPECT_EQ(reused_a, 0U);
   EXPECT_TRUE(run_a.hit_launches_verified);
@@ -57,7 +56,7 @@ TEST_F(LlmServingTest, CrossConversationSharedPrefixReuseAndHitLaunches) {
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
   EXPECT_EQ(llm_->shared_prefix_reuses(), 0U);
   EXPECT_GT(llm_->shared_prefix_checkpoint_bytes(), 0U);
-  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, scope));
+  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix));
 
   // Conversation B on slot 1: reuses the 128 prefix tokens
   Open({&BranchAt(1)});
@@ -66,7 +65,7 @@ TEST_F(LlmServingTest, CrossConversationSharedPrefixReuseAndHitLaunches) {
   rt::PrefillRun run_b;
   auto prep_b = BranchAt(1).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, &run_b,
                                           /*fresh=*/false, /*state_only=*/false,
-                                          /*prefix_boundary=*/128, scope);
+                                          /*prefix_boundary=*/128);
   ASSERT_TRUE(prep_b) << Why(prep_b);
   EXPECT_EQ(reused_b, 128U);
   EXPECT_TRUE(run_b.hit_launches_verified);
@@ -84,7 +83,7 @@ TEST_F(LlmServingTest, CrossConversationSharedPrefixReuseAndHitLaunches) {
   rt::PrefillRun run_c;
   auto prep_c = BranchAt(0).PreparePrompt(prompt_b, 0, head_c, reused_c, {}, &run_c,
                                           /*fresh=*/false, /*state_only=*/false,
-                                          /*prefix_boundary=*/128, scope);
+                                          /*prefix_boundary=*/128);
   ASSERT_TRUE(prep_c) << Why(prep_c);
   EXPECT_EQ(reused_c, 128U);
   EXPECT_TRUE(run_c.hit_launches_verified);
@@ -118,14 +117,12 @@ TEST_F(LlmServingTest, SharedPrefixIndependentRetentionAndHitRefresh) {
   const auto suffix_b = Prompt(64, 11);
   prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
 
-  const std::string scope = "test-retention-scope";
-
   // Conversation A captures checkpoint
   Open({&BranchAt(0)});
   std::vector<float> head_a;
   std::uint32_t reused_a = 0;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, nullptr, false, false,
-                                        128, scope));
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, nullptr, false, false, 128));
   Close();
 
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
@@ -139,7 +136,7 @@ TEST_F(LlmServingTest, SharedPrefixIndependentRetentionAndHitRefresh) {
   std::vector<float> head_turn2;
   std::uint32_t reused_turn2 = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a_turn2, 0, head_turn2, reused_turn2, {}, nullptr,
-                                        false, false, 0, scope));
+                                        false, false, 0));
   EXPECT_EQ(reused_turn2, prompt_a.size());
   EXPECT_EQ(llm_->shared_prefix_reuses(), 0U);
   Close();
@@ -153,8 +150,8 @@ TEST_F(LlmServingTest, SharedPrefixIndependentRetentionAndHitRefresh) {
   Open({&BranchAt(0)});
   std::vector<float> head_b;
   std::uint32_t reused_b = 0;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, nullptr, false, false,
-                                        128, scope));
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, nullptr, false, false, 128));
   EXPECT_EQ(reused_b, 128U);
   EXPECT_EQ(llm_->shared_prefix_reuses(), 1U);
   Close();
@@ -173,44 +170,128 @@ TEST_F(LlmServingTest, SharedPrefixIndependentRetentionAndHitRefresh) {
   Stop();
 }
 
-TEST_F(LlmServingTest, SharedPrefixDomainSeparation) {
+// A shared prefix is node-wide per model (owner, 2026-11-13; D-055): no
+// caller identity enters it, so requests from different callers (here two
+// conversations on different branches, and a third after a clear) reuse one
+// entry and get exactly what an uncached prefill gives. Every other part of
+// the identity stays exact: one other token misses.
+TEST_F(LlmServingTest, SharedPrefixIsNodeWideAndExactInIdentity) {
   Start(false, false);
 
   const auto prefix = Prompt(128, 4);
   auto prompt_a = prefix;
   const auto suffix_a = Prompt(64, 8);
   prompt_a.insert(prompt_a.end(), suffix_a.begin(), suffix_a.end());
+  auto prompt_b = prefix;
+  const auto suffix_b = Prompt(64, 12);
+  prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
+  constexpr std::size_t kGenerated = 6;
 
-  const std::string scope_alice = "user-alice";
-  const std::string scope_bob = "user-bob";
-
-  // Capture under scope_alice
+  // The first caller's conversation captures the entry.
   Open({&BranchAt(0)});
   std::vector<float> head_a;
   std::uint32_t reused_a = 0;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, nullptr, false, false,
-                                        128, scope_alice));
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, nullptr, false, false, 128));
   EXPECT_EQ(reused_a, 0U);
   Close();
-
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
-  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, scope_alice));
-  EXPECT_FALSE(llm_->HasSharedPrefixCheckpoint(prefix, scope_bob));
+  EXPECT_EQ(llm_->shared_prefix_reuses(), 0U);
+  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix));
 
-  // Request under scope_bob cannot reuse scope_alice checkpoint
+  // Its control: prompt_b prefilled whole, then its continuation.
+  Open({&BranchAt(1)});
+  std::vector<float> head_fresh;
+  std::uint32_t reused_fresh = 0;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_b, 0, head_fresh, reused_fresh, {}, nullptr,
+                                        /*fresh=*/true));
+  EXPECT_EQ(reused_fresh, 0U);
+  rt::GenerateOptions options;
+  options.max_tokens = kGenerated;
+  rt::Generation out_fresh;
+  ASSERT_TRUE(BranchAt(1).Generate(head_fresh, options, out_fresh));
+  EXPECT_EQ(out_fresh.tokens, Chain(prompt_b, kGenerated));
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+  Close();
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+
+  // A second caller, on the other branch, reuses the first one's entry.
   Open({&BranchAt(1)});
   std::vector<float> head_b;
   std::uint32_t reused_b = 0;
-  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_a, 0, head_b, reused_b, {}, nullptr, false, false,
-                                        128, scope_bob));
-  EXPECT_EQ(reused_b, 0U);  // Refused cross-scope reuse!
+  rt::PrefillRun run_b;
+  ASSERT_TRUE(
+      BranchAt(1).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, &run_b, false, false, 128));
+  EXPECT_EQ(reused_b, 128U);
+  EXPECT_TRUE(run_b.hit_launches_verified);
+  EXPECT_EQ(BranchAt(1).history(), prompt_b);
+  rt::Generation out_b;
+  ASSERT_TRUE(BranchAt(1).Generate(head_b, options, out_b));
   Close();
+  EXPECT_EQ(head_b, head_fresh);
+  EXPECT_EQ(out_b.tokens, out_fresh.tokens);
 
-  // Now both scopes have their own checkpoints
-  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 2U);
-  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, scope_alice));
-  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, scope_bob));
+  // A third, on the first caller's branch after a clear, reuses it again.
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  std::vector<float> head_c;
+  std::uint32_t reused_c = 0;
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(prompt_b, 0, head_c, reused_c, {}, nullptr, false, false, 128));
+  EXPECT_EQ(reused_c, 128U);
+  rt::Generation out_c;
+  ASSERT_TRUE(BranchAt(0).Generate(head_c, options, out_c));
+  Close();
+  EXPECT_EQ(head_c, head_fresh);
+  EXPECT_EQ(out_c.tokens, out_fresh.tokens);
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+  EXPECT_EQ(llm_->shared_prefix_reuses(), 2U);
+
+  // One other token inside the prefix misses the entry.
+  auto prompt_d = prompt_b;
+  prompt_d[5] = prompt_d[5] == 7 ? 8 : 7;
+  EXPECT_FALSE(llm_->HasSharedPrefixCheckpoint(std::span(prompt_d).first(128)));
+  Open({&BranchAt(1)});
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+  std::vector<float> head_d;
+  std::uint32_t reused_d = 0;
+  ASSERT_TRUE(
+      BranchAt(1).PreparePrompt(prompt_d, 0, head_d, reused_d, {}, nullptr, false, false, 128));
+  EXPECT_EQ(reused_d, 0U);
+  Close();
+  EXPECT_EQ(llm_->shared_prefix_reuses(), 2U);
   Stop();
+}
+
+// The rest of the identity, at the index: another artifact, another
+// state-producing plan or layout, other non-text conditioning or other
+// tokens find nothing. (A media model's media are keyed in its tokens,
+// Llm::MediaKey, so other media are other tokens.)
+TEST(LlmServingIdentityTest, SharedPrefixIndexMissesOnEveryOtherIdentity) {
+  const rt::PrefixDomain domain{.artifact_id = "art", .plan_id = "layout-1", .conditioning = {}};
+  std::vector<std::int32_t> prompt(192);
+  for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::int32_t>(100 + i);
+  const auto now = std::chrono::steady_clock::now();
+  rt::PrefixBucketTable table;
+  table.Insert(rt::ComputePrefixEndpointKey(domain, prompt, 128), /*handle=*/1, now);
+
+  const auto hit = table.FindLongest(domain, prompt, now);
+  ASSERT_TRUE(hit.has_value());
+  EXPECT_EQ(hit->handle, 1U);
+  EXPECT_EQ(hit->key.token_count, 128U);
+
+  auto artifact = domain;
+  artifact.artifact_id = "art-other";
+  EXPECT_FALSE(table.FindLongest(artifact, prompt, now).has_value());
+  auto plan = domain;
+  plan.plan_id = "layout-2";
+  EXPECT_FALSE(table.FindLongest(plan, prompt, now).has_value());
+  auto conditioned = domain;
+  conditioned.conditioning = {{.position = 3, .digest = "image-1"}};
+  EXPECT_FALSE(table.FindLongest(conditioned, prompt, now).has_value());
+  auto tokens = prompt;
+  tokens[127] += 1;
+  EXPECT_FALSE(table.FindLongest(domain, tokens, now).has_value());
 }
 
 TEST_F(LlmServingTest, GenericStateContractPreservationWithDrafters) {
@@ -225,14 +306,12 @@ TEST_F(LlmServingTest, GenericStateContractPreservationWithDrafters) {
   const auto suffix_b = Prompt(64, 25);
   prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
 
-  const std::string scope = "drafter-scope";
-
   // Capture with drafter taps active
   Open({&BranchAt(0)});
   std::vector<float> head_a;
   std::uint32_t reused_a = 0;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, nullptr, false, false,
-                                        128, scope));
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, nullptr, false, false, 128));
   EXPECT_EQ(reused_a, 0U);
 
   rt::GenerateOptions opt_a;
@@ -250,8 +329,8 @@ TEST_F(LlmServingTest, GenericStateContractPreservationWithDrafters) {
   std::vector<float> head_b;
   std::uint32_t reused_b = 0;
   rt::PrefillRun run_b;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, &run_b, false, false,
-                                        128, scope));
+  ASSERT_TRUE(
+      BranchAt(0).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, &run_b, false, false, 128));
   EXPECT_EQ(reused_b, 128U);
   EXPECT_TRUE(run_b.hit_launches_verified);
 
@@ -275,13 +354,11 @@ TEST_F(LlmServingTest, SharedPrefixDiskAccountingAndTrimming) {
   Open({&BranchAt(0)});
   std::vector<float> head;
   std::uint32_t reused = 0;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prefix_1, 0, head, reused, {}, nullptr, false, false, 64,
-                                        "scope-trim-1"));
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prefix_1, 0, head, reused, {}, nullptr, false, false, 64));
   Close();
 
   Open({&BranchAt(1)});
-  ASSERT_TRUE(BranchAt(1).PreparePrompt(prefix_2, 0, head, reused, {}, nullptr, false, false, 64,
-                                        "scope-trim-2"));
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prefix_2, 0, head, reused, {}, nullptr, false, false, 64));
   Close();
 
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 2U);
@@ -316,8 +393,6 @@ TEST_F(LlmServingTest,
   const auto suffix_b = Prompt(64, 23);
   prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
 
-  const std::string scope = "multi-page-shared-prefix";
-
   // Conversation A on slot 0: captures SharedPrefixCheckpoint at prefix_boundary=640
   Open({&BranchAt(0)});
   std::vector<float> head_a;
@@ -325,7 +400,7 @@ TEST_F(LlmServingTest,
   rt::PrefillRun run_a;
   auto prep_a = BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, &run_a,
                                           /*fresh=*/false, /*state_only=*/false,
-                                          /*prefix_boundary=*/640, scope);
+                                          /*prefix_boundary=*/640);
   ASSERT_TRUE(prep_a) << Why(prep_a);
   EXPECT_EQ(reused_a, 0U);
   EXPECT_TRUE(run_a.hit_launches_verified);
@@ -334,7 +409,7 @@ TEST_F(LlmServingTest,
 
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
   EXPECT_EQ(llm_->shared_prefix_reuses(), 0U);
-  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, scope));
+  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix));
 
   // Conversation B on slot 1: cross-branch restore of the 640 prefix tokens
   Open({&BranchAt(1)});
@@ -343,7 +418,7 @@ TEST_F(LlmServingTest,
   rt::PrefillRun run_b;
   auto prep_b = BranchAt(1).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, &run_b,
                                           /*fresh=*/false, /*state_only=*/false,
-                                          /*prefix_boundary=*/640, scope);
+                                          /*prefix_boundary=*/640);
   ASSERT_TRUE(prep_b) << Why(prep_b);
   EXPECT_EQ(reused_b, 640U);
   EXPECT_TRUE(run_b.hit_launches_verified);
@@ -378,7 +453,7 @@ TEST_F(LlmServingTest, RealLlmDecisionExecution) {
   std::vector<float> head;
   std::uint32_t reused = 0;
   rt::PrefillRun run;
-  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, &run, false, false, 0, ""));
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, &run, false, false, 0));
   EXPECT_FALSE(head.empty());
 
   // Evaluate decision logits from the real Llm prefill's last logits row
@@ -432,8 +507,7 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
   // 1. Verify SharedPrefixTransfers keeps ticket alive while active follower holds it
   {
     rt::SharedPrefixTransfers transfers;
-    const rt::PrefixDomain domain{
-        .artifact_id = "art", .plan_id = "plan", .caller_scope = "scope-a", .conditioning = {}};
+    const rt::PrefixDomain domain{.artifact_id = "art", .plan_id = "plan", .conditioning = {}};
     const std::vector<std::int32_t> tokens(64, 7);
     const auto key = rt::ComputePrefixEndpointKey(domain, tokens, 64);
     const auto lead = transfers.Acquire(key.endpoint_digest);
@@ -488,14 +562,14 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
   std::uint32_t reused_inactive = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_inactive, 0, head_inactive, reused_inactive, {},
                                         nullptr, /*fresh=*/false, /*state_only=*/false,
-                                        /*prefix_boundary=*/128, "follower-share-scope"));
+                                        /*prefix_boundary=*/128));
   ASSERT_TRUE(BranchAt(0).Clear().has_value());
 
   std::vector<float> head_leader;
   std::uint32_t reused_leader = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_leader, 0, head_leader, reused_leader, {}, nullptr,
                                         /*fresh=*/false, /*state_only=*/false,
-                                        /*prefix_boundary=*/640, "follower-share-scope"));
+                                        /*prefix_boundary=*/640));
   EXPECT_EQ(reused_leader, 0U);
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 2U);
 
@@ -520,11 +594,11 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
   std::uint32_t reused_follower = 0;
   ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_follower, 0, head_follower, reused_follower, go_on,
                                         nullptr, /*fresh=*/false, /*state_only=*/false,
-                                        /*prefix_boundary=*/640, "follower-share-scope"));
+                                        /*prefix_boundary=*/640));
   EXPECT_TRUE(trimmed_during_transfer);
   EXPECT_EQ(reused_follower, 640U);
-  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, "follower-share-scope"));
-  EXPECT_FALSE(llm_->HasSharedPrefixCheckpoint(prefix_inactive, "follower-share-scope"));
+  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix));
+  EXPECT_FALSE(llm_->HasSharedPrefixCheckpoint(prefix_inactive));
   Close();
 
   // Compare with fresh prefill of prompt_follower
@@ -543,7 +617,7 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
 TEST_F(LlmServingTest, IdlePeerCopyOnForkAndShortContextStageCheckpointRestore) {
   // Configure stage 1 (kMtp) with a shorter context (256 < context_rows_ = 1024) to exercise
   // PrepareRestore / ValidateFootprint clamping on a short-context stage (B-13), and exercise the
-  // real Llm idle-peer copy-on-fork path across two conversations in the same caller_scope (B-2).
+  // real Llm idle-peer copy-on-fork path across two conversations (B-2).
   cell_bytes_ = 4096;
   auto custom_build =
       [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
@@ -597,31 +671,21 @@ TEST_F(LlmServingTest, IdlePeerCopyOnForkAndShortContextStageCheckpointRestore) 
   std::uint32_t reused_peer = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(shared_prefix, /*checkpoint=*/320, head_peer, reused_peer,
                                         {}, nullptr, /*fresh=*/false, /*state_only=*/false,
-                                        /*prefix_boundary=*/0, "fork-scope"));
+                                        /*prefix_boundary=*/0));
   EXPECT_EQ(reused_peer, 0U);
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
   Close();
 
-  // 2. Branch 1 does not fork across different caller_scopes ("other-scope"), then forks from idle
-  // Branch 0's live 384-token prefix in the same caller_scope ("fork-scope", B-2).
+  // 2. Branch 1 forks from idle Branch 0's live 384-token prefix (B-2).
   auto forked_prompt = shared_prefix;
   const auto suffix = Prompt(64, 23);
   forked_prompt.insert(forked_prompt.end(), suffix.begin(), suffix.end());
   Open({&BranchAt(1)});
-  std::vector<float> head_other_scope;
-  std::uint32_t reused_other_scope = 0;
-  ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, /*checkpoint=*/0, head_other_scope,
-                                        reused_other_scope, {}, nullptr, /*fresh=*/false,
-                                        /*state_only=*/false, /*prefix_boundary=*/0,
-                                        "other-scope"));
-  EXPECT_EQ(reused_other_scope, 0U);
-  ASSERT_TRUE(BranchAt(1).Clear().has_value());
-
   std::vector<float> head_forked;
   std::uint32_t reused_forked = 0;
   ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, /*checkpoint=*/0, head_forked, reused_forked,
                                         {}, nullptr, /*fresh=*/false, /*state_only=*/false,
-                                        /*prefix_boundary=*/0, "fork-scope"));
+                                        /*prefix_boundary=*/0));
   EXPECT_EQ(reused_forked, 384U);
   Close();
 
@@ -636,7 +700,7 @@ TEST_F(LlmServingTest, IdlePeerCopyOnForkAndShortContextStageCheckpointRestore) 
   std::uint32_t reused_rewound = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(rewind_prompt, /*checkpoint=*/0, head_rewound,
                                         reused_rewound, {}, nullptr, /*fresh=*/false,
-                                        /*state_only=*/false, /*prefix_boundary=*/0, "fork-scope"));
+                                        /*state_only=*/false, /*prefix_boundary=*/0));
   EXPECT_EQ(reused_rewound, 320U);
   Close();
 
@@ -703,7 +767,6 @@ TEST_F(LlmServingTest, MessagePrefixAndReplyDivergenceBoundariesRoundTrip) {
   const llmp::runtime::PrefixDomain domain{
       .artifact_id = "test-artifact",
       .plan_id = "test-plan",
-      .caller_scope = {},
       .conditioning = {},
   };
   const auto boundaries =

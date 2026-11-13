@@ -269,7 +269,6 @@ TEST(TurnReuseTest, PrefixKeysDomainSeparationAndChainedBlocks) {
   rt::PrefixDomain domain_a{
       .artifact_id = "art-1",
       .plan_id = "plan-1",
-      .caller_scope = "user-1",
       .conditioning = {{.position = 10, .digest = "cond-1"}},
   };
 
@@ -278,9 +277,6 @@ TEST(TurnReuseTest, PrefixKeysDomainSeparationAndChainedBlocks) {
 
   rt::PrefixDomain domain_plan = domain_a;
   domain_plan.plan_id = "plan-2";
-
-  rt::PrefixDomain domain_scope = domain_a;
-  domain_scope.caller_scope = "user-2";
 
   rt::PrefixDomain domain_cond_pos = domain_a;
   domain_cond_pos.conditioning[0].position = 20;
@@ -291,7 +287,6 @@ TEST(TurnReuseTest, PrefixKeysDomainSeparationAndChainedBlocks) {
   const auto da = rt::ComputePrefixDomainDigest(domain_a);
   EXPECT_NE(da, rt::ComputePrefixDomainDigest(domain_art));
   EXPECT_NE(da, rt::ComputePrefixDomainDigest(domain_plan));
-  EXPECT_NE(da, rt::ComputePrefixDomainDigest(domain_scope));
   EXPECT_EQ(da, rt::ComputePrefixDomainDigest(domain_cond_pos));
   EXPECT_EQ(da, rt::ComputePrefixDomainDigest(domain_cond_dig));
 
@@ -310,10 +305,6 @@ TEST(TurnReuseTest, PrefixKeysDomainSeparationAndChainedBlocks) {
   const auto chain_plan = rt::ComputePrefixBlockChain(domain_plan, tokens);
   EXPECT_NE(chain_a[0], chain_plan[0]);
   EXPECT_NE(chain_a[1], chain_plan[1]);
-
-  const auto chain_scope = rt::ComputePrefixBlockChain(domain_scope, tokens);
-  EXPECT_NE(chain_a[0], chain_scope[0]);
-  EXPECT_NE(chain_a[1], chain_scope[1]);
 
   const auto chain_cond_pos = rt::ComputePrefixBlockChain(domain_cond_pos, tokens);
   EXPECT_NE(chain_a[0], chain_cond_pos[0]);
@@ -386,7 +377,6 @@ TEST(TurnReuseTest, PrefixBucketTableOneProbePerBlockAndIndependentRetention) {
   rt::PrefixDomain domain{
       .artifact_id = "art-table",
       .plan_id = "plan-table",
-      .caller_scope = "scope-1",
       .conditioning = {},
   };
 
@@ -561,7 +551,6 @@ TEST(TurnReuseTest, DiscoverMessagePrefixAndReplyDivergenceBoundaries) {
   const rt::PrefixDomain domain{
       .artifact_id = "test-art-boundary",
       .plan_id = "test-plan-boundary",
-      .caller_scope = "user-boundary",
       .conditioning = {},
   };
 
@@ -819,7 +808,6 @@ TEST(TurnReuseTest, AgentSystemAndToolPromptsByteStabilityAndPrefixBoundaries) {
   const rt::PrefixDomain domain{
       .artifact_id = "test-art-agent",
       .plan_id = "test-plan-agent",
-      .caller_scope = "user-workspace",
       .conditioning = {},
   };
 

@@ -195,17 +195,16 @@ Status Llm::Branch::ScorePrompt(
 Status Llm::Branch::PreparePrompt(std::span<const std::int32_t> tokens,
                                   std::uint32_t stable_boundary, std::vector<float>& last,
                                   std::uint32_t& reused, const PrefillGoOn& go_on, PrefillRun* run,
-                                  bool fresh, bool resume, std::uint32_t prefix_boundary,
-                                  std::string_view caller_scope) {
+                                  bool fresh, bool resume, std::uint32_t prefix_boundary) {
   return model_.PreparePrompt(*this, tokens, stable_boundary, last, reused, go_on, run, fresh,
-                              resume, prefix_boundary, caller_scope);
+                              resume, prefix_boundary);
 }
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginPrompt(
     std::span<const std::int32_t> tokens, std::uint32_t stable_boundary, bool fresh, bool resume,
-    std::uint32_t prefix_boundary, std::string_view caller_scope) & {
+    std::uint32_t prefix_boundary) & {
   return model_.BeginPrompt(*this, tokens, stable_boundary, fresh, resume, false, {},
-                            prefix_boundary, caller_scope);
+                            prefix_boundary);
 }
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginScoringPrompt(
@@ -261,8 +260,7 @@ std::int32_t Llm::MediaKey(const base::Sha256Digest& digest, std::uint32_t row) 
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginMediaPrompt(
     std::span<const std::int32_t> tokens, std::span<const PromptMedia> media,
-    std::uint32_t stable_boundary, bool fresh, std::uint32_t prefix_boundary,
-    std::string_view caller_scope) & {
+    std::uint32_t stable_boundary, bool fresh, std::uint32_t prefix_boundary) & {
   if (media.empty()) return Error("a media prompt names no media rows");
   // A drafter's steps read the prompt's tokens (and a placeholder is not
   // what the media holds): refused rather than speculating on them.
@@ -323,8 +321,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
       rotary.push_back({.first = m.first, .h = m.grid_h, .w = m.grid_w});
     if (!engine::ValidRotary(rotary)) return Error("a media prompt's grids are not a rotary map");
   }
-  auto opened = model_.BeginPrompt(*this, tokens, stable_boundary, fresh, false, false, {},
-                                   prefix_boundary, caller_scope);
+  auto opened =
+      model_.BeginPrompt(*this, tokens, stable_boundary, fresh, false, false, {}, prefix_boundary);
   if (!opened) return opened;
   auto& session = **opened;
   rotary_ = std::move(rotary);
@@ -404,10 +402,9 @@ Status Llm::ScorePrompt(std::span<const std::int32_t> tokens, std::vector<float>
 
 Status Llm::PreparePrompt(std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
                           std::vector<float>& last, std::uint32_t& reused, const PrefillGoOn& go_on,
-                          PrefillRun* run, bool fresh, bool resume, std::uint32_t prefix_boundary,
-                          std::string_view caller_scope) {
+                          PrefillRun* run, bool fresh, bool resume, std::uint32_t prefix_boundary) {
   return default_branch_.PreparePrompt(tokens, stable_boundary, last, reused, go_on, run, fresh,
-                                       resume, prefix_boundary, caller_scope);
+                                       resume, prefix_boundary);
 }
 
 std::uint64_t Llm::turn_checkpoint_bytes() const {
@@ -686,7 +683,6 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
       const PrefixDomain domain{
           .artifact_id = std::string(name()),
           .plan_id = KeptLayout(),
-          .caller_scope = {},
           .conditioning = {},
       };
       if (auto discovered =
@@ -1640,7 +1636,6 @@ void Llm::Forget(Branch& branch, const PromptSession* prompt) {
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
-  branch.caller_scope_.clear();
   ReleaseTokens(branch.history_, branch.history_charge_);
   branch.needs_clear_ = true;
 }
@@ -1653,7 +1648,6 @@ Status Llm::Clear(Branch& branch, const PromptSession* prompt) {
     return r;
   }
   branch.score_rows_ = {};
-  branch.caller_scope_.clear();
   ReleaseTokens(branch.history_, branch.history_charge_);
   branch.needs_clear_ = false;
   branch.history_used_ = Clock::now();
@@ -1668,7 +1662,6 @@ Status Llm::ReleaseIdleState(Branch& branch) {
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
-  branch.caller_scope_.clear();
   ReleaseTokens(branch.history_, branch.history_charge_);
   if (auto released = ReleaseIdleStateFor(branch); !released) {
     branch.needs_clear_ = true;  // its next use clears whatever is left
@@ -1823,7 +1816,7 @@ std::uint64_t Llm::DropOldestTurnCheckpoint(Branch& branch) {
 }
 
 std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_t> tokens,
-                               bool fresh, bool resume, std::string_view caller_scope) const {
+                               bool fresh, bool resume) const {
   if (fresh) {
     return 0;
   }
@@ -1837,7 +1830,7 @@ std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_
       CommonPrefix(branch.history_, tokens) == tokens.size()) {
     return static_cast<std::uint32_t>(tokens.size());
   }
-  std::size_t best = ReusableSharedPrefix(tokens, caller_scope);
+  std::size_t best = ReusableSharedPrefix(tokens);
   if (tokens.size() > 1 && branch_count_ > 1) {
     const auto now = Clock::now();
     const std::uint32_t my_slot = Slot(branch);
@@ -1847,9 +1840,8 @@ std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_
       const bool peer_expired =
           !peer.HeldByContinuation() && now - peer.history_used_.at >= retention_;
       if (BranchIdle(peer) && !peer.needs_clear_ && StateUsableFor(peer) && !SpilledFor(peer) &&
-          !peer_expired && !peer.history_.empty() && peer.caller_scope_ == caller_scope &&
-          peer.history_.size() < tokens.size() && peer.history_.size() > best &&
-          CursorFor(peer) == peer.history_.size() &&
+          !peer_expired && !peer.history_.empty() && peer.history_.size() < tokens.size() &&
+          peer.history_.size() > best && CursorFor(peer) == peer.history_.size() &&
           CommonPrefix(peer.history_, tokens) == peer.history_.size()) {
         best = peer.history_.size();
       }
@@ -1860,15 +1852,14 @@ std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_
 
 Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t& reused,
                         bool fresh, bool resume, const PrefillGoOn& go_on, bool& stopped,
-                        const PromptSession* prompt, std::string_view caller_scope) {
+                        const PromptSession* prompt) {
   reused = 0;
   branch.last_reuse_ = "nothing";
   const auto now = Clock::now();
   const bool branch_expired =
       !branch.HeldByContinuation() && now - branch.history_used_.at >= retention_;
-  const bool branch_usable = !fresh && !branch.needs_clear_ && StateUsableFor(branch) &&
-                             !branch_expired &&
-                             (branch.history_.empty() || branch.caller_scope_ == caller_scope);
+  const bool branch_usable =
+      !fresh && !branch.needs_clear_ && StateUsableFor(branch) && !branch_expired;
   bool live = false;
   std::optional<std::size_t> match;
   std::size_t common = 0;
@@ -1984,7 +1975,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     ExpireSharedPrefixCheckpoints(now);
   }
   if (!fresh && !shared_prefix_checkpoints_.empty() && tokens.size() > 1) {
-    auto hit = prefix_index_.LookupLongest(PrefixDomainFor(caller_scope), tokens, now, retention_);
+    auto hit = prefix_index_.LookupLongest(PrefixDomainFor(), tokens, now, retention_);
     if (hit) {
       auto it = std::ranges::find_if(
           shared_prefix_checkpoints_,
@@ -1992,7 +1983,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       if (it != shared_prefix_checkpoints_.end()) {
         const std::uint64_t target_handle = hit->handle;
         const auto position = static_cast<std::uint32_t>(it->key.token_count);
-        if (position < tokens.size() && it->caller_scope == caller_scope &&
+        if (position < tokens.size() &&
             (prompt == nullptr || prompt->MediaSafePrefix(position) == position) &&
             it->layout == KeptLayout() && CommonPrefix(it->tokens, tokens) == position) {
           ++it->active_transfers;
@@ -2086,7 +2077,6 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               go_on ? engine::CheckpointFile::Continue([&]() { return go_on(0); })
                     : engine::CheckpointFile::Continue{};
           const auto restored_cursor = c.cursor;
-          const auto restored_decoding = c.decoding;
           const auto restored_taps = c.taps;
 
           bool shared_from_leader = false;
@@ -2100,8 +2090,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               Branch& candidate = s == 0 ? default_branch_ : *extra_branches_[s - 1];
               if (BranchIdle(candidate) && !candidate.HeldByContinuation() &&
                   !candidate.needs_clear_ && StateUsableFor(candidate) && !SpilledFor(candidate) &&
-                  candidate.caller_scope_ == caller_scope && CursorFor(candidate) == position &&
-                  candidate.history_.size() == position &&
+                  CursorFor(candidate) == position && candidate.history_.size() == position &&
                   CommonPrefix(candidate.history_, c.tokens) == position) {
                 source_slot = s;
                 break;
@@ -2147,8 +2136,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             if (peer_selection.ok && BranchIdle(leader_branch) &&
                 !leader_branch.HeldByContinuation() && !leader_branch.needs_clear_ &&
                 StateUsableFor(leader_branch) && !SpilledFor(leader_branch) &&
-                leader_branch.caller_scope_ == caller_scope && SettleFor(leader_branch) &&
-                CursorFor(leader_branch) == position && leader_branch.history_.size() == position &&
+                SettleFor(leader_branch) && CursorFor(leader_branch) == position &&
+                leader_branch.history_.size() == position &&
                 CommonPrefix(leader_branch.history_, c.tokens) == position) {
               const std::uint64_t kStagingBytes = engine::CheckpointStagingBytes();
               struct SlotCopyStaging {
@@ -2271,8 +2260,9 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           c.last_used = now;
           c.reuses = hit->reuses;
           branch.history_.assign(c.tokens.begin(), c.tokens.end());
-          branch.caller_scope_ = std::string(caller_scope);
-          RestoreTurnDecodingStateFor(branch, restored_decoding);
+          // The branch's adaptive draft depth stays as its Clear left it
+          // (the default), as for an uncached prefill: another request's
+          // acceptance statistics are not carried over (D-055, 2026-11-13).
           if (restored_taps.stages != 0 && position == tokens.size())
             std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
           branch.turn_checkpoints_.clear();
@@ -2302,8 +2292,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           !candidate.HeldByContinuation() && now - candidate.history_used_.at >= retention_;
       if (BranchIdle(candidate) && !candidate.needs_clear_ && StateUsableFor(candidate) &&
           !SpilledFor(candidate) && !peer_expired && !candidate.history_.empty() &&
-          candidate.caller_scope_ == caller_scope && candidate.history_.size() < tokens.size() &&
-          candidate.history_.size() > best_len &&
+          candidate.history_.size() < tokens.size() && candidate.history_.size() > best_len &&
           CursorFor(candidate) == candidate.history_.size() &&
           CommonPrefix(candidate.history_, tokens) == candidate.history_.size()) {
         best_slot = s;
@@ -2346,7 +2335,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
         }
       } peer_selection{runner_ ? &*runner_ : nullptr, branch_count_, *best_slot};
       if (peer_selection.ok && SettleFor(peer) && CursorFor(peer) == position &&
-          peer.history_.size() == position && peer.caller_scope_ == caller_scope) {
+          peer.history_.size() == position) {
         if (auto r = Clear(branch, prompt); !r) {
           return r;
         }
@@ -2384,7 +2373,6 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           if (staging_base != nullptr) {
             const auto peer_footprint = UsedStateRangesFor(peer);
             const auto restored_cursor = CursorFor(peer);
-            const auto restored_decoding = TurnDecodingStateFor(peer);
             const auto restored_taps = runner_->SaveTapRows(Slot(peer));
             const auto layout = KeptLayout();
             if (PreparePositionRestoreFor(branch, position, restored_cursor, peer_footprint, layout,
@@ -2430,8 +2418,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               }
               if (copy_ok && CompletePositionRestoreFor(branch, position)) {
                 branch.history_.assign(peer.history_.begin(), peer.history_.end());
-                branch.caller_scope_ = std::string(caller_scope);
-                RestoreTurnDecodingStateFor(branch, restored_decoding);
+                // Draft depth stays at Clear's default, as for an uncached
+                // prefill (the peer's statistics are its own).
                 if (restored_taps.stages != 0 && position == tokens.size())
                   std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
                 branch.turn_checkpoints_.clear();
@@ -2451,8 +2439,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   return Clear(branch, prompt);
 }
 
-Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view caller_scope,
-                                          const PrefillGoOn& go_on, bool& stopped,
+Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool& stopped,
                                           const PromptSession* prompt) {
   if (branch.history_.empty()) {
     return {};
@@ -2468,7 +2455,7 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
       }
     }
   }
-  if (HasSharedPrefixCheckpoint(branch.history_, caller_scope)) {
+  if (HasSharedPrefixCheckpoint(branch.history_)) {
     return {};
   }
   if (auto settled = SettleFor(branch); !settled) {
@@ -2539,7 +2526,7 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
     return {};
   }
   const auto now = Clock::now();
-  PrefixDomain domain = PrefixDomainFor(caller_scope);
+  PrefixDomain domain = PrefixDomainFor();
   PrefixEndpointKey key = ComputePrefixEndpointKey(domain, tokens, position);
   const std::uint64_t handle = next_shared_prefix_handle_++;
   SharedPrefixCheckpoint cp{
@@ -2547,11 +2534,9 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
       .key = key,
       .tokens_charge = std::move(tokens_charge),
       .tokens = std::move(tokens),
-      .caller_scope = std::string(caller_scope),
       .file = std::move(*file),
       .footprint = UsedStateRangesFor(branch),
       .cursor = CursorFor(branch),
-      .decoding = TurnDecodingStateFor(branch),
       .layout = KeptLayout(),
       .taps = runner_->SaveTapRows(Slot(branch)),
       .created = now,
@@ -2584,18 +2569,16 @@ std::uint64_t Llm::shared_prefix_reuses() const {
   return total;
 }
 
-std::size_t Llm::ReusableSharedPrefix(std::span<const std::int32_t> tokens,
-                                      std::string_view caller_scope) const {
+std::size_t Llm::ReusableSharedPrefix(std::span<const std::int32_t> tokens) const {
   if (tokens.size() <= 1 || shared_prefix_checkpoints_.empty()) return 0;
   const auto now = Clock::now();
-  if (const auto hit =
-          prefix_index_.FindLongest(PrefixDomainFor(caller_scope), tokens, now, retention_)) {
+  if (const auto hit = prefix_index_.FindLongest(PrefixDomainFor(), tokens, now, retention_)) {
     const auto it = std::ranges::find_if(
         shared_prefix_checkpoints_,
         [&](const SharedPrefixCheckpoint& cp) { return cp.handle == hit->handle; });
     if (it != shared_prefix_checkpoints_.end() && now >= it->last_used &&
-        now - it->last_used < retention_ && it->caller_scope == caller_scope &&
-        it->layout == KeptLayout() && it->tokens.size() < tokens.size() &&
+        now - it->last_used < retention_ && it->layout == KeptLayout() &&
+        it->tokens.size() < tokens.size() &&
         CommonPrefix(it->tokens, tokens) == it->tokens.size()) {
       return it->tokens.size();
     }
@@ -2603,31 +2586,27 @@ std::size_t Llm::ReusableSharedPrefix(std::span<const std::int32_t> tokens,
   return 0;
 }
 
-bool Llm::HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix,
-                                    std::string_view caller_scope) const {
+bool Llm::HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix) const {
   if (prefix.empty() || shared_prefix_checkpoints_.empty()) return false;
   const auto now = Clock::now();
-  const PrefixEndpointKey key =
-      ComputePrefixEndpointKey(PrefixDomainFor(caller_scope), prefix, prefix.size());
+  const PrefixEndpointKey key = ComputePrefixEndpointKey(PrefixDomainFor(), prefix, prefix.size());
   if (const auto handle = prefix_index_.FindExact(key, now, retention_)) {
     const auto it = std::ranges::find_if(
         shared_prefix_checkpoints_,
         [&](const SharedPrefixCheckpoint& cp) { return cp.handle == *handle; });
     if (it != shared_prefix_checkpoints_.end() && now >= it->last_used &&
-        now - it->last_used < retention_ && it->caller_scope == caller_scope &&
-        it->layout == KeptLayout() && it->tokens.size() == prefix.size() &&
-        CommonPrefix(it->tokens, prefix) == prefix.size()) {
+        now - it->last_used < retention_ && it->layout == KeptLayout() &&
+        it->tokens.size() == prefix.size() && CommonPrefix(it->tokens, prefix) == prefix.size()) {
       return true;
     }
   }
   return false;
 }
 
-PrefixDomain Llm::PrefixDomainFor(std::string_view caller_scope) const {
+PrefixDomain Llm::PrefixDomainFor() const {
   return PrefixDomain{
       .artifact_id = entry_.artifact.value_or(name_),
       .plan_id = KeptLayout(),
-      .caller_scope = std::string(caller_scope),
       .conditioning = {},
   };
 }

@@ -737,12 +737,11 @@ Status Llm::PrepareMediaPrompt(std::span<const std::int32_t> tokens,
                                std::span<const PromptMedia> media, std::uint32_t stable_boundary,
                                std::vector<float>& last, std::uint32_t& reused,
                                const PrefillGoOn& go_on, PrefillRun* run,
-                               std::uint32_t prefix_boundary, std::string_view caller_scope) {
+                               std::uint32_t prefix_boundary) {
   Branch& branch = default_branch_;
   CheckIdleGeneration(branch);
   branch.capacity_refused_ = false;
-  auto opened =
-      branch.BeginMediaPrompt(tokens, media, stable_boundary, false, prefix_boundary, caller_scope);
+  auto opened = branch.BeginMediaPrompt(tokens, media, stable_boundary, false, prefix_boundary);
   if (!opened) return std::unexpected(opened.error());
   auto& session = **opened;
   std::size_t reclaimed = 0;

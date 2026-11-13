@@ -52,12 +52,11 @@ using serving_support::Seconds;
 Status Llm::PreparePrompt(Branch& branch, std::span<const std::int32_t> tokens,
                           std::uint32_t stable_boundary, std::vector<float>& last,
                           std::uint32_t& reused, const PrefillGoOn& go_on, PrefillRun* run,
-                          bool fresh, bool resume, std::uint32_t prefix_boundary,
-                          std::string_view caller_scope) {
+                          bool fresh, bool resume, std::uint32_t prefix_boundary) {
   CheckIdleGeneration(branch);
   branch.capacity_refused_ = false;
-  auto opened = BeginPrompt(branch, tokens, stable_boundary, fresh, resume, false, {},
-                            prefix_boundary, caller_scope);
+  auto opened =
+      BeginPrompt(branch, tokens, stable_boundary, fresh, resume, false, {}, prefix_boundary);
   if (!opened) {
     return std::unexpected(opened.error());
   }
@@ -93,12 +92,11 @@ Status Llm::PreparePrompt(Branch& branch, std::span<const std::int32_t> tokens,
 Llm::PromptSession::PromptSession(Llm& model, Branch& branch, std::uint32_t stable_boundary,
                                   bool fresh, bool resume, bool scoring,
                                   std::function<bool(std::int32_t, std::span<const float>)> on_row,
-                                  std::uint32_t prefix_boundary, std::string_view caller_scope)
+                                  std::uint32_t prefix_boundary)
     : model_(model),
       branch_(branch),
       stable_boundary_(stable_boundary),
       prefix_boundary_(prefix_boundary),
-      caller_scope_(caller_scope),
       fresh_(fresh),
       resume_(resume),
       scoring_(scoring),
@@ -162,7 +160,7 @@ Llm::PromptSession::~PromptSession() {
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt(
     Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t stable_boundary, bool fresh,
     bool resume, bool scoring, std::function<bool(std::int32_t, std::span<const float>)> on_row,
-    std::uint32_t prefix_boundary, std::string_view caller_scope) {
+    std::uint32_t prefix_boundary) {
   CheckBranch(branch);
   if (tokens.empty() || tokens.size() > context_ || stable_boundary >= tokens.size()) {
     return Error("the prompt or its turn boundary is outside the context");
@@ -177,7 +175,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   }
   auto session = std::unique_ptr<PromptSession>(
       new PromptSession(*this, branch, stable_boundary, fresh, resume, scoring, std::move(on_row),
-                        valid_prefix_boundary, caller_scope));
+                        valid_prefix_boundary));
   branch.prompt_session_ = session.get();
   if (!ReserveTokens(branch, session->tokens_, session->tokens_charge_, tokens.size())) {
     session->Cancel();
@@ -248,7 +246,7 @@ std::uint32_t Llm::PromptSession::remaining_rows() const {
   if (phase_ == Phase::kReuse) {
     // Not reused yet: what the reuse would keep (none of a stale history
     // that merely shares a few tokens with the prompt).
-    at = model_.ReusableFor(branch_, tokens_, fresh_, resume_, caller_scope_);
+    at = model_.ReusableFor(branch_, tokens_, fresh_, resume_);
     // ReusePrompt's media rule: none past a span's start it would end in.
     if (MediaSafePrefix(static_cast<std::uint32_t>(at)) != at) at = 0;
   }
@@ -389,7 +387,6 @@ Status Llm::PromptSession::CompleteChunk(std::uint32_t rows, double wall_seconds
     return Fail(std::move(error));
   }
   branch_.history_.insert(branch_.history_.end(), tokens_.begin() + at, tokens_.begin() + end);
-  branch_.caller_scope_ = caller_scope_;
   branch_.history_used_ = Clock::now();
   run_.end = end;
   ++run_.chunks;
@@ -577,8 +574,8 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
                               model_.StateUsableFor(branch_) && model_.CursorFor(branch_) == 0;
     branch_.last_reuse_ = "nothing";
     if (!empty_scorer)
-      reused = model_.ReusePrompt(branch_, tokens_, reused_, fresh_, resume_, go_on, run_.stopped,
-                                  this, caller_scope_);
+      reused =
+          model_.ReusePrompt(branch_, tokens_, reused_, fresh_, resume_, go_on, run_.stopped, this);
     if (!reused) {
       if (defer_capacity && model_.SpilledFor(branch_) && model_.StateRefusedFor(branch_) &&
           model_.StateUsableFor(branch_)) {
@@ -598,15 +595,13 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       Stop();
       return {};
     }
-    prefix_checkpoint_pending_ = !scoring_ && prefix_boundary_ != 0 &&
-                                 prefix_boundary_ >= branch_.history_.size() &&
-                                 !model_.HasSharedPrefixCheckpoint(
-                                     std::span(tokens_).first(prefix_boundary_), caller_scope_);
+    prefix_checkpoint_pending_ =
+        !scoring_ && prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
+        !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_));
     checkpoint_pending_ = stable_boundary_ != 0 && stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
     if (prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
-      auto captured =
-          model_.CaptureSharedPrefixCheckpoint(branch_, caller_scope_, go_on, run_.stopped, this);
+      auto captured = model_.CaptureSharedPrefixCheckpoint(branch_, go_on, run_.stopped, this);
       prefix_checkpoint_pending_ = false;
       if (!captured) {
         return Fail(captured.error());

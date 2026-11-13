@@ -39,12 +39,13 @@ struct ConditioningInput {
 };
 
 // Full D-055 prefix identity (not model identity alone): artifact,
-// state-producing plan, non-text conditioning inputs at their positions,
-// and caller scope.
+// state-producing plan and non-text conditioning inputs at their positions
+// (a media model also keys its media into the tokens, Llm::MediaKey). No
+// caller identity: a shared prefix is node-wide per model, across API keys
+// (owner, 2026-11-13; D-055).
 struct PrefixDomain {
   std::string artifact_id;
   std::string plan_id;
-  std::string caller_scope;
   std::vector<ConditioningInput> conditioning;
 
   bool operator==(const PrefixDomain& other) const noexcept = default;

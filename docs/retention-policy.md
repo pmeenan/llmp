@@ -60,7 +60,7 @@ An entry is usable only when every component matches exactly:
 | Execution | The state-producing numerical plan: selected kernel implementations (D-053), data types, state representation and layout version, position/attention configuration and context profile. FP16 and EXL3 contexts of one base model never share entries (D-052) |
 | Tokens | The exact rendered token sequence from the context origin, after documented client stripping such as Claude Code's attribution block (D-045). Entries keep token IDs and chained block digests for longest-prefix lookup |
 | Other inputs | Non-text input identity once a modality is supported. Until then, a request with non-text input neither creates nor uses entries |
-| Caller scope | The request's authorized inference scope (D-042). No hit crosses scopes, so reuse timing cannot reveal one application's prompts to another; anonymous loopback is one scope |
+| Caller scope | Continuation entries only: the request's authorized inference scope (D-042); anonymous loopback is one scope. A shared-prefix entry is node-wide per model and crosses caller scopes, API keys included (owner, 2026-11-13; D-055). The owner accepts the side channel this leaves: a faster first token, and exactly the reused-token usage counts (D-046), show that a prefix was sent elsewhere, so a short guessable part of an otherwise known prompt can be tested one request per guess. A hit is only at a recorded boundary, needs the exact tokens up to it, and returns nothing but state for tokens the request supplied, so no unknown content can be extracted |
 
 Sampling parameters, request IDs, message labels, session or agent IDs and
 all hints are not identity (D-031). Matching system-prompt text is never a
@@ -105,7 +105,7 @@ output token comes from logits computed in this request.
 
 Lookup, protection and promotion happen in one catalog transaction (D-048's
 single writer). The lookup takes the longest valid match across both classes
-within identity and scope. The reuse length is the largest valid boundary at
+within identity, and for continuations within scope. The reuse length is the largest valid boundary at
 or below the common prefix. Before reuse, the adapter's coverage check passes
 at that boundary, every block (and any paired mutable snapshot) the reuse
 needs has a valid resident or spilled copy of the recorded generation, and the
@@ -347,9 +347,11 @@ Plans and graphs are charged inside the budget past one
 step's floor (D-090 as amended), so growing state reclaims them through
 the same order. M6's state is small next to its weights, so it cannot show
 whether idle state within a large `M_state` starves weight residency. M7
-and M9 measure that on their larger workloads. Entry caps also bound each
-caller scope's share of metadata; they do not isolate resident or spill
-capacity, whose global pressure may evict another scope's entries.
+and M9 measure that on their larger workloads. Continuation entry caps also
+bound each caller scope's share of metadata; shared-prefix entries are
+node-wide, counted once against `N_prefix` and charged to no scope (owner,
+2026-11-13). Neither isolates resident or spill capacity, whose global
+pressure may evict another scope's entries.
 Spill is lazy: an entry is written only when demoted, never merely because
 it exists. Writing entries early, to take writes off the switch path, is a
 candidate for later measurement, not the default.
@@ -407,7 +409,7 @@ their provenance.
 | `M_state` | Resident retained-state cap | At most `B − F − J − max_m(R_m + E_m)`, so idle state never stops the node from holding its largest supported request | M5 exit |
 | `S_spill` | Spill capacity | Within the spill filesystem's free space less a fixed reserve; held back from installs (D-054). M3's runtime: `[memory] spill_budget_gib`, default 128 GiB, the least recently used deleted past it; the seven-day capacity calculation below retains this binding cap. | M5 exit |
 | Spill write budget | Bytes spilled per rolling 24 hours | From the drive's rated endurance, with its source recorded, and the measured M6 workload; past it, entries are dropped instead of spilled and the event is reported | M6 entry |
-| `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of each | Worst-case index metadata (token IDs, block digests and maps at maximum context) fits inside `F` | M5 exit |
+| `N_prefix`, `N_cont` | Entry-count caps per class, with a per-scope share of `N_cont` (shared-prefix entries are node-wide, 2026-11-13) | Worst-case index metadata (token IDs, block digests and maps at maximum context) fits inside `F` | M5 exit |
 | `L_prefix` | Minimum shared-prefix length | Below it, recomputation costs less than an entry's metadata and lookup | M5 exit |
 | Maintenance interval | Maximum delay before expiry and release are processed | Bounded maintenance work, independent of inference queues | M5 exit |
 
@@ -461,7 +463,7 @@ submitted for retention, which stays revocable. Diagnostics give the owner
 miss reasons (none, expired, released, evicted, spill full, write budget,
 incompatible identity, insufficient coverage, integrity failure), per-class
 hits, resident and spilled bytes, spill traffic and demotions. Clients see
-a scope mismatch as an ordinary miss. Token IDs, prompts and state contents
+a continuation's scope mismatch as an ordinary miss. Token IDs, prompts and state contents
 are never logged (D-014).
 
 ## M6 acceptance workload
@@ -664,7 +666,8 @@ without a vendor SDK, as M2's did.
 | S expires while B, which reused S, is admitted or suspended | B is unaffected; blocks stay charged once; S is recreated at the next new-branch retirement that covers it |
 | A's continuation is evicted under capacity while S remains | A's next request reuses S and recomputes the rest, with reason "evicted" and counts reported |
 | Edit an earlier A message | Reuse stops at the edit; the old branch is neither refreshed nor superseded; both branches match their uncached teacher-forced controls |
-| Different content before the same system text; changed template, plan or artifact; FP16 versus EXL3 on the same text; another caller scope | Every case misses; no stale hit; identity changes invalidate affected entries |
+| Different content before the same system text; changed template, plan or artifact; FP16 versus EXL3 on the same text; other non-text input; another caller scope's continuation | Every case misses; no stale hit; identity changes invalidate affected entries |
+| Another caller scope sends S+B after S+A (owner, 2026-11-13) | B reuses S from the one shared entry, refreshing it; its logits and output match its uncached control; A's continuation is not reused |
 | Spill full, write budget exhausted, injected spill I/O error, corrupted, truncated or stale-generation spill object | Drop or recompute with the reason; no false hit; admitted work unaffected; bad data never reaches a request |
 | Close racing an in-flight request, and a turn queued before the close, on its branch; late completion after close or compaction; compaction signal matching several entries by affinity; unknown or foreign handle | Nothing is published on a closed branch; admitted work completes or cancels normally; no resurrection; every earlier matching entry is released; identical no-op results |
 | Compaction while a matching earlier request is admitted or queued, with no published entry (or after its entry expired); queued work admitted after close or compaction | Matching pre-signal requests publish no continuation even after admission; suppression lasts through retirement; later arrivals may start new branches |

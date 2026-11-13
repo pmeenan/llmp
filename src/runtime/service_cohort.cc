@@ -30,7 +30,6 @@ scheduler::BatchCandidate MakeCohortCandidate(const WorkFrame& frame, std::uint6
       std::min<std::size_t>(frame.rendered.prefix_boundary, frame.rendered.tokens().size());
   if (p_bound > 0) {
     base::Xxh3 p_hasher;
-    p_hasher.Update(frame.rendered.caller_scope);
     p_hasher.Update(std::as_bytes(std::span(frame.rendered.tokens().data(), p_bound)));
     prefix_hash = p_hasher.Finish64();
     if (prefix_hash == 0) prefix_hash = 1;
@@ -112,14 +111,12 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     rendered = ChatPrompt{.token_storage = std::move(*held),
                           .stable_boundary = 0,
                           .prefix_boundary = 0,
-                          .caller_scope = {},
                           .max_tokens = request.options.max_tokens.value_or(16),
                           .reasoning = false,
                           .may_reason = false,
                           .tools = nullptr,
                           .output_charge = nullptr,
-                          .validated_media = {},
-                          .media_conditioning = {}};
+                          .validated_media = {}};
   } else {
     rendered = PrepareChat(model, request.options, exchange, *memory_);
   }
@@ -1117,16 +1114,15 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
   if (!frame.media.empty()) {
     // A vision LLM's prompt: its images' rows injected (their storage the
     // frame's, filled before its first unit), keyed by their digests.
-    return budgeted(
-        frame.branch.BeginMediaPrompt(frame.resume ? frame.resume_tokens : frame.rendered.tokens(),
-                                      frame.media, frame.rendered.stable_boundary, false,
-                                      frame.rendered.prefix_boundary, frame.rendered.caller_scope));
+    return budgeted(frame.branch.BeginMediaPrompt(
+        frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.media,
+        frame.rendered.stable_boundary, false, frame.rendered.prefix_boundary));
   }
   const bool started = frame.literal != nullptr && frame.literal->prompt_started();
-  return budgeted(frame.branch.BeginPrompt(
-      frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.rendered.stable_boundary,
-      frame.literal != nullptr && !started, frame.resume || started, frame.rendered.prefix_boundary,
-      frame.rendered.caller_scope));
+  return budgeted(
+      frame.branch.BeginPrompt(frame.resume ? frame.resume_tokens : frame.rendered.tokens(),
+                               frame.rendered.stable_boundary, frame.literal != nullptr && !started,
+                               frame.resume || started, frame.rendered.prefix_boundary));
 }
 
 Status NodeBackend::BeginChatGeneration(ChatWork& frame) {

@@ -52,7 +52,6 @@ base::Xxh3Digest ComputePrefixDomainDigest(const PrefixDomain& domain) {
   h.Update("llmp.prefix.domain.v1");
   HashLengthPrefixed(h, domain.artifact_id);
   HashLengthPrefixed(h, domain.plan_id);
-  HashLengthPrefixed(h, domain.caller_scope);
   return h.Finish();
 }
 

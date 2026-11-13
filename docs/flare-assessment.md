@@ -111,8 +111,9 @@ From `helios/src/cache/hash.rs` and `docs/core-design.md` §4:
 **Generic form:** these are the key and boundary rules of the shared prefix
 store over state contracts (D-031). Hash grain stays independent of each
 contract's block grain. Keys are domain-separated by D-055's whole identity
-(artifact, state-producing plan, non-text inputs, caller scope), not by
-model identity alone as in Flare.
+(artifact, state-producing plan, non-text inputs; caller scope for
+continuations only since 2026-11-13), not by model identity alone as in
+Flare.
 
 ### 5. Tool calls and the Messages profile
 

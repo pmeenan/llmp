@@ -689,7 +689,7 @@ never serialized (D-006):
 | Content generation | A logical range | Advances when contents are replaced or invalidated |
 | Lease, retention claim | Node | Leases protect backing for consumers; claims tie retained entries to blocks (D-055) |
 | Task, operation, with generation | Node | Never reused while anything refers to them (D-048) |
-| Retained entry, with generation | Node and caller scope | D-055 |
+| Retained entry, with generation | Node; a continuation entry also by caller scope (shared prefixes are node-wide per model, 2026-11-13) | D-055 |
 | Request, routed attempt | Conductor and node | Opaque; attempts are qualified by session and sequence (D-038) |
 | Runtime incarnation, authority epoch | Node, cluster | Fence stale traffic after a restart (D-038) |
 
@@ -1048,7 +1048,9 @@ Cache identity covers artifact/model version (every component artifact of a
 composed context, D-068), relevant execution settings
 (including position/attention configuration), state representation/layout,
 and the exact rendered token prefix from the context origin plus non-text
-input identity when supported, within one caller scope (D-055). The same
+input identity when supported; a continuation stays within one caller
+scope, while a shared prefix is node-wide per model (D-055, owner
+2026-11-13). The same
 system-prompt text after different preceding input is not the same prefix;
 matching a message label or its text alone never authorizes a hit.
 Tokenizer and template changes must not produce an incompatible hit. Architecture-specific adapters define which boundaries

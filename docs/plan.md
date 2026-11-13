@@ -2102,7 +2102,8 @@ live LLM step graph) and the remaining open M3.5 items close:
       holds (full and compressed KV, windows, recurrent state, compressor
       carries, drafter state) is what is copied. Exact: identity as D-055
       (same artifact, state-producing plan, rendered tokens and caller
-      scope). As D-031 requires, the retained boundary is its own entry
+      scope; since 2026-11-13 no caller scope: shared prefixes are
+      node-wide per model, D-055 as amended). As D-031 requires, the retained boundary is its own entry
       with its own reuse count and expiry (`T_prefix`), neither a
       conversation's identity nor its lifetime, and a hit refreshes only it.
       First measure, with OpenCode and recorded Claude Code and Codex

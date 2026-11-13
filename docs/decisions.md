@@ -7423,7 +7423,7 @@ provider's backing cannot take a group from a 4 KiB-aligned run; tooling or
 parser evidence favours another container; or D-018's gate records a
 compatibility policy.
 
-## D-055: Capacity-driven state retention with a long idle cap (24 hours, 7 days since 2026-10-20); M4's named workload is the Qwen2.5-0.5B FP16/EXL3 pair  (2026-09-22, status: accepted; specializes D-024, D-031 and D-036; its M3, M4, M5 and M7 are M5, M6, M7 and M9 under D-087; its initial victim order replaced on 2026-10-02 by one reclaim order by measured restore cost, with plans and graphs registered, idle state spilled rather than cleared and `[memory]` retention and spill-budget keys (below); the service's spill files named and kept across a restart by D-105, 2026-10-03; idle cap raised to 7 days by the owner, 2026-10-20)
+## D-055: Capacity-driven state retention with a long idle cap (24 hours, 7 days since 2026-10-20); M4's named workload is the Qwen2.5-0.5B FP16/EXL3 pair  (2026-09-22, status: accepted; specializes D-024, D-031 and D-036; its M3, M4, M5 and M7 are M5, M6, M7 and M9 under D-087; its initial victim order replaced on 2026-10-02 by one reclaim order by measured restore cost, with plans and graphs registered, idle state spilled rather than cleared and `[memory]` retention and spill-budget keys (below); the service's spill files named and kept across a restart by D-105, 2026-10-03; idle cap raised to 7 days by the owner, 2026-10-20; shared-prefix entries node-wide across caller scopes by the owner, 2026-11-13)
 
 **Decision.** Reusable conversation state follows the
 [retention policy](retention-policy.md):
@@ -7436,7 +7436,8 @@ compatibility policy.
   charged once, and are never capacity grants. Admitted state stays under
   D-050 and outside this policy.
 - **Identity and boundaries.** A hit needs the same artifact, state-producing
-  plan, exact rendered tokens, non-text inputs and caller scope. State
+  plan, exact rendered tokens, non-text inputs and caller scope (since
+  2026-11-13, caller scope for continuation entries only; below). State
   adapters declare restore boundaries and coverage; an unvalidated
   representation gets no reuse.
 - **Refresh follows the branch.** A request that continues a branch refreshes
@@ -7659,6 +7660,30 @@ seven days without other spill usage. Checkpoints share that capacity.
 This is a calculated scenario, not measured weekly demand or a retention
 guarantee across models and contexts; capacity-driven deletion still applies.
 
+**Amended by the owner, 2026-11-13 (shared prefixes across callers).** A
+shared-prefix entry is node-wide per model: a hit needs the same artifact,
+state-producing plan and layout, exact rendered tokens and non-text inputs,
+and no longer the same caller scope, so it may cross API keys. The owner
+accepts the side channel this leaves: whether a prefix was sent elsewhere
+shows in a faster first token and, exactly, in the reused-token counts the
+usage fields report (`cached_tokens`, `cache_read_input_tokens`, D-046), so
+a client that already knows a prompt but for a short, guessable part can
+test guesses one request each. What stays unacceptable is extracting
+content it does not already know: a hit is only at a recorded boundary,
+needs the exact tokens up to it, and gives the request nothing but state
+for tokens it supplied itself (its own last prompt row is always computed
+in the request, and the branch's adaptive draft depth starts from its
+default, as for an uncached prefill, not from the source's statistics). Continuation entries keep the caller scope (D-042): a
+continuation is a conversation's own state. Entry caps no longer give each
+scope a share of `N_prefix` (shared entries count once, against no
+scope); `N_cont` keeps its per-scope share. As built (slice PScope), the
+runtime has no caller identity yet; API keys arrive with M5's front door,
+which must then scope continuations, turn checkpoints and the reuse of
+another conversation's live pages (copy-on-fork), not shared prefixes. The
+string the code called `caller_scope` was never a caller: it was a digest
+of prefix-turn media for models without a media renderer, which refuse
+media at rendering, so it was always empty; it is removed. Media identity
+is in the tokens (each media row holds its item's key, `Llm::MediaKey`).
 
 ## D-054: Installed artifacts stay node-local; optional long-term store; one import per cluster with peer replication  (2026-09-22, status: accepted; specializes D-009, D-018, D-034 and D-041; role paths and keys in D-063; its identity rule, staging default and artifact archive amended by D-114's model archive, 2026-10-10)
 
