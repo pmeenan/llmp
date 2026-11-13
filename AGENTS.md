@@ -339,7 +339,9 @@ the commit gate.
    no log-marker or `pgrep` polling loops, an explicit timeout on every
    job (600 s by default; longer whenever splitting would repeat work
    such as a model load or a long prefill, or the work is indivisible:
-   owner, 2026-11-05), and never
+   owner, 2026-11-05; a `--shared` or `--gpu-functional` job whose timeout
+   ends before a waiting `--gpu` job could start anyway is backfilled ahead
+   of it), and never
    copy a build directory between paths (CMake caches absolute paths; sync
    sources with `rsync -rlpc --exclude=/build --exclude=/.env`: the token
    never leaves the workstation). Job steps call

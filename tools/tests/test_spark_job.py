@@ -641,8 +641,8 @@ class SparkJobTest(unittest.TestCase):
         cls = runpy.run_path(str(TOOL))["Admission"]
         made = []
 
-        def make(kind, slots=2, ticket=None, name=None, mem=None):
-            made.append(cls(root, kind, slots, ticket, name, mem=mem))
+        def make(kind, slots=2, ticket=None, name=None, mem=None, timeout=None):
+            made.append(cls(root, kind, slots, ticket, name, mem=mem, timeout=timeout))
             return made[-1]
 
         self.addCleanup(lambda: [a.close() for a in made])
@@ -1365,6 +1365,308 @@ class SparkJobTest(unittest.TestCase):
             self.assertIn("at least 1G with its unit", refused.stderr)
         self.start("ok", "--gpu-functional", "--mem", "1536M", "--", "true")
         self.assertEqual(self.state("ok")["mem"], 1536 << 20)
+
+
+    # ------------------------------------------------------------ backfill
+
+    def running_record(self, name, kind, ticket, admitted_at, timeout, grace=10.0, **extra) -> None:
+        """A running job admitted at `admitted_at` with the given --timeout and --grace."""
+        job_dir = self.record(name, kind, ticket, timeout=timeout, grace=grace, **extra)
+        write_atomic(job_dir / "gpu.json", {"acquired": admitted_at, "ticket": ticket})
+
+    def test_the_2026_11_13_scenario_backfills_one_build_into_the_free_slot(self):
+        # One shared CPU test runs (admitted 17 minutes ago, --timeout 3600), an
+        # exclusive job waits behind it, and two later builds (--timeout 1800)
+        # wait behind the exclusive job. One slot is free and the GPU idle.
+        make, root = self.admission()
+        test = make("shared", ticket=1, name="cpu-test")
+        self.assertTrue(test.try_admit())
+        self.running_record("cpu-test", "shared", 1, time.time() - 17 * 60, 3600)
+        self.record("gate", "exclusive", 2, timeout=600)
+        gate = make("exclusive", ticket=2, name="gate")
+        self.assertFalse(gate.try_admit())
+        for name, ticket in (("build-a", 3), ("build-b", 4)):
+            self.record(name, "shared", ticket, timeout=1800)
+        a = make("shared", ticket=3, name="build-a", timeout=1800)
+        b = make("shared", ticket=4, name="build-b", timeout=1800)
+        self.assertFalse(b.try_admit())  # build-a is backfilled first: it arrived first
+        self.assertIn("build-a (shared, ticket 3) is backfilled first", b.no_backfill)
+        self.assertTrue(a.try_admit())
+        self.assertEqual(a.backfill["ahead_of"], "gate")
+        self.assertEqual(a.backfill["passed"], ["gate"])
+        bound = a.backfill["head_starts_by"]
+        self.assertAlmostEqual(bound, time.time() - 17 * 60 + 3610, delta=5)
+        self.assertLessEqual(a.backfill["ends_by"] + 5, bound)
+        self.assertFalse(b.try_admit())  # one backfill is decided at a time, until it is recorded
+        self.assertEqual(b.no_backfill, "another job is being backfilled")
+        write_atomic(root / "build-a" / "gpu.json", {"acquired": time.time(), "slot": a.slot, "ticket": 3,
+                                                     "backfill": a.backfill})
+        a.recorded()
+        self.assertFalse(b.try_admit())  # both slots are taken now
+        self.assertEqual(b.no_backfill, "no free slot or memory for it")
+        self.assertFalse(gate.try_admit())  # the exclusive job waits for both
+        info = next(i for i in runpy.run_path(str(TOOL))["scan_jobs"](root) if i["name"] == "build-a")
+        self.assertIn("backfilled ahead of gate until", runpy.run_path(str(TOOL))["describe"](info))
+        test.close()
+        a.close()
+        shutil.rmtree(root / "cpu-test")
+        shutil.rmtree(root / "build-a")
+        self.assertFalse(b.try_admit())  # nothing runs: the exclusive job goes first now
+        self.assertIn("about to start", b.no_backfill)
+        self.assertTrue(gate.try_admit())
+
+    def test_backfill_needs_a_timeout_that_ends_before_the_heads_latest_start(self):
+        make, root = self.admission()
+        test = make("shared", ticket=1, name="cpu-test")
+        self.assertTrue(test.try_admit())
+        self.running_record("cpu-test", "shared", 1, time.time(), 600)
+        self.record("gate", "exclusive", 2)
+        self.record("long", "shared", 3, timeout=3600)
+        long = make("shared", ticket=3, name="long", timeout=3600)
+        self.assertFalse(long.try_admit())
+        self.assertIn("would end it by", long.no_backfill)
+        self.assertIsNone(long.slot_fd)
+        none = make("shared", ticket=4, name="none")  # no --timeout: no bound
+        self.record("none", "shared", 4)
+        self.assertFalse(none.try_admit())
+        self.assertIn("it has no --timeout", none.no_backfill)
+        # The 3600 s job is not a candidate, so a short one behind it passes it too.
+        self.record("short", "shared", 5, timeout=60)
+        short = make("shared", ticket=5, name="short", timeout=60)
+        self.assertTrue(short.try_admit())
+        self.assertEqual(short.backfill["passed"], ["gate", "long", "none"])
+        short.close()
+        # A running job without a --timeout leaves the head's start unbounded: no backfill.
+        self.running_record("cpu-test", "shared", 1, time.time(), None)
+        self.assertFalse(short.try_admit())
+        self.assertIn("cpu-test runs without a --timeout", short.no_backfill)
+
+    def test_exclusive_jobs_keep_their_order_and_are_never_backfilled(self):
+        make, _ = self.admission()
+        test = make("shared", ticket=1, name="cpu-test")
+        self.assertTrue(test.try_admit())
+        self.running_record("cpu-test", "shared", 1, time.time(), 3600)
+        self.record("first", "exclusive", 2, timeout=10)
+        self.record("second", "exclusive", 3, timeout=10)
+        first = make("exclusive", ticket=2, name="first", timeout=10)
+        second = make("exclusive", ticket=3, name="second", timeout=10)
+        self.assertFalse(second.try_admit())
+        self.assertEqual([i["name"] for i in second.ahead], ["first"])
+        self.assertIsNone(second.no_backfill)  # exclusive jobs are never backfilled, and say nothing of it
+        test.close()
+        shutil.rmtree(self.tmp / "jobs" / "cpu-test")
+        self.assertFalse(second.try_admit())  # the host is free, but first is ahead
+        self.assertTrue(first.try_admit())
+
+    def test_a_shared_job_ahead_of_the_exclusive_one_is_never_passed_by_it(self):
+        # A shared job waiting for a slot before an exclusive ticket keeps its place:
+        # no backfill past a head that is not exclusive, and the exclusive job waits for it.
+        make, _ = self.admission()
+        holders = [make("shared", ticket=t, name=f"run{t}") for t in (1, 2)]
+        for t, holder in zip((1, 2), holders):
+            self.assertTrue(holder.try_admit())
+            self.running_record(f"run{t}", "shared", t, time.time(), 3600)
+        self.record("early", "shared", 3, timeout=60)
+        self.record("gate", "exclusive", 4)
+        self.record("late", "functional", 5, timeout=60, mem=1 << 30)
+        early = make("shared", ticket=3, name="early", timeout=60)
+        gate = make("exclusive", ticket=4, name="gate")
+        late = make("functional", ticket=5, name="late", timeout=60, mem=1 << 30)
+        self.assertFalse(early.try_admit())  # no slot
+        self.assertFalse(gate.try_admit())
+        self.assertEqual([i["name"] for i in gate.ahead], ["early"])
+        self.assertFalse(late.try_admit())
+        self.assertIn("early (shared, ticket 3), is not a ticketed exclusive job", late.no_backfill)
+
+    def test_a_functional_job_is_backfilled_beside_shared_ones_while_memory_fits(self):
+        make, _ = self.admission()
+        test = make("shared", ticket=1, name="cpu-test")
+        self.assertTrue(test.try_admit())
+        self.running_record("cpu-test", "shared", 1, time.time(), 3600)
+        self.record("gate", "exclusive", 2)
+        self.record("model", "functional", 3, timeout=600, mem=200 << 30)
+        model = make("functional", ticket=3, name="model", timeout=600, mem=200 << 30)
+        self.assertFalse(model.try_admit())  # fits by time, not by memory
+        self.assertIsNotNone(model.memory)
+        self.assertEqual(model.no_backfill, "no free slot or memory for it")
+        fits = make("functional", ticket=3, name="model", timeout=600, mem=8 << 30)
+        self.assertTrue(fits.try_admit())
+        self.assertEqual(fits.backfill["ahead_of"], "gate")
+
+    def test_backfill_no_wait_and_status(self):
+        make, root = self.admission()
+        test = make("shared", ticket=1, name="cpu-test")
+        self.assertTrue(test.try_admit())
+        self.running_record("cpu-test", "shared", 1, time.time(), 3600)
+        self.record("gate", "exclusive", 2)
+        refused = self.run_tool("start", "--name", "long", "--shared", "--no-wait", "--timeout", "7200",
+                                "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("not backfilled: its --timeout, --grace and teardown would end it by", refused.stderr)
+        self.assertFalse((root / "long").exists())
+        self.start("quick", "--shared", "--no-wait", "--timeout", "60", "--", "sleep", "30")
+        self.assertIn("backfilled", self.run_tool("status", "quick").stdout)
+        info = self.state("quick")
+        self.assertEqual((info["backfill"]["ahead_of"], info["ticket"]), ("gate", 4))
+        self.assertIn("backfilled ahead of gate", self.run_tool("status").stdout)
+        busy = self.run_tool("busy").stdout
+        self.assertIn("shared job quick running for", busy)
+        self.assertIn("; backfilled ahead of gate: ends by", busy)
+        self.assertIn("exclusive job gate waiting for the GPU", busy)
+        self.assertIn("at the latest; later shared and functional jobs", busy)
+        # Both slots are taken now: a third --no-wait start is refused.
+        refused = self.run_tool("start", "--name", "third", "--shared", "--no-wait", "--timeout", "60",
+                                "--", "true")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("not backfilled: no free slot or memory for it", refused.stderr)
+        # The waiting exclusive job is refused --no-wait, as before.
+        self.assertEqual(self.run_tool("start", "--name", "g2", "--gpu", "--no-wait", "--", "true").returncode, 1)
+
+    def test_a_waiting_supervisor_is_backfilled_and_the_exclusive_job_starts_after_it(self):
+        # End to end: a running shared job with a bound, an exclusive job behind it,
+        # then a short shared job that is backfilled and ends before the exclusive one starts.
+        release = self.tmp / "release"
+        self.start("cpu-test", "--shared", "--timeout", "600", "--", "bash", "-c",
+                   f"{self.mark('cpu-start')}; {self.until(release)}; {self.mark('cpu-end')}")
+        self.wait_for(lambda: self.state("cpu-test").get("admitted"))
+        self.start("gate", "--gpu", "--timeout", "60", "--", "bash", "-c", self.mark("gate-start"))
+        self.wait_for(lambda: self.state("gate").get("gpu_waiting"))
+        self.start("build", "--shared", "--timeout", "30", "--", "bash", "-c",
+                   f"{self.mark('build-start')}; sleep 1; {self.mark('build-end')}")
+        self.assertEqual(self.wait("build")[0].returncode, 0)
+        self.assertIn("backfilled ahead of gate", pathlib.Path(self.state("build")["log"]).read_text())
+        self.assertNotIn("admitted", self.state("gate"))
+        release.touch()
+        self.assertEqual(self.wait("gate")[0].returncode, 0)
+        self.assertEqual(self.marks(), ["cpu-start", "build-start", "build-end", "cpu-end", "gate-start"])
+
+    def test_timeouts_and_grace_must_be_finite_and_in_range(self):
+        for flags in (("--timeout", "nan"), ("--timeout", "inf"), ("--timeout", "0"), ("--timeout", "-1"),
+                      ("--step-timeout", "nan"), ("--grace", "-86400"), ("--grace", "nan")):
+            refused = self.run_tool("start", "--name", "odd", "--shared", *flags, "--", "true")
+            self.assertNotEqual(refused.returncode, 0, flags)
+            self.assertIn("is not a finite number of seconds", refused.stderr)
+        self.assertFalse((self.tmp / "jobs" / "odd").exists())
+
+
+class BackfillSimulationTest(unittest.TestCase):
+    """The admission rule driven over simulated time: no stream of shared jobs delays the head."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = runpy.run_path(str(TOOL))
+
+    def job(self, name, kind, ticket, timeout, grace=10.0, admitted=None, state="running"):
+        info = {"name": name, "class": kind, "ticket": ticket, "timeout": timeout, "grace": grace,
+                "state": state, "start": float(ticket)}
+        if admitted is not None:
+            info["admitted"] = admitted
+        return info
+
+    def simulate(self, blockers, arrivals, slots=2, until=5000.0):
+        """Admits arrivals by backfill_decision each second, slots permitting; returns when the head starts.
+
+        blockers: (name, admitted, timeout, real length); arrivals: (time, timeout, real length).
+        A job runs for its real length; one that overruns its --timeout holds its locks to the worst
+        case, its --timeout, --grace and the supervisor's teardown. The head starts once nothing runs.
+        """
+        decide = self.tool["backfill_decision"]
+        teardown = self.tool["teardown_bound"]
+
+        def ends(job, at, real):
+            if real <= job["timeout"]:
+                return at + real
+            return at + job["timeout"] + job["grace"] + teardown(job)
+
+        running = [(job, ends(job, a, r)) for i, (n, a, t, r) in enumerate(blockers)
+                   for job in [self.job(n, "shared", i + 1, t, admitted=a)]]
+        head = self.job("head", "exclusive", 100, 600)
+        waiting = []
+        backfilled = []
+        for step in range(int(until)):
+            at = float(step)
+            ended = [(i, end) for i, end in running if end <= at]
+            running = [(i, end) for i, end in running if end > at]
+            if not running:
+                return at, backfilled
+            arrived = [(k, timeout, real) for k, (when, timeout, real) in enumerate(arrivals) if when == at]
+            for k, timeout, real in arrived:
+                waiting.append((self.job(f"s{k}", "shared", 101 + k, timeout), real))
+            if not ended and not arrived and step:
+                continue  # a candidate that did not fit fits no better later until something ends or arrives
+            for job, real in list(waiting):  # in arrival order
+                ahead = [head] + [w for w, _ in waiting if w["ticket"] < job["ticket"]]
+                record, _ = decide(job, ahead, [i for i, _ in running] + [head] + [w for w, _ in waiting], at)
+                if record is None:
+                    continue
+                if len(running) >= slots:
+                    break  # no slot: later candidates wait behind this one
+                waiting.remove((job, real))
+                job["admitted"] = at
+                running.append((job, ends(job, at, real)))
+                backfilled.append((job["name"], at, record["ends_by"], record["head_starts_by"]))
+        self.fail("the head never started")
+
+    def test_a_stream_of_shared_jobs_never_delays_the_head(self):
+        # The blocker runs its full --timeout (the head's latest start is 3610 s, its bound);
+        # a 300 s job arrives every 60 s.
+        arrivals = [(float(t), 300.0, 300.0) for t in range(0, 5000, 60)]
+        start, backfilled = self.simulate([("cpu-test", 0.0, 3600.0, 3600.0)], arrivals)
+        self.assertLessEqual(start, 3610.0)
+        self.assertGreater(len(backfilled), 5)
+        for _, at, ends_by, head_by in backfilled:
+            self.assertLessEqual(ends_by + 5, head_by)
+            self.assertLessEqual(head_by, 3610.0)  # the bound only shrinks
+
+    def test_overrunning_backfills_never_delay_the_head_past_an_overrunning_blockers_release(self):
+        # Every job overruns its --timeout and holds its locks through grace and teardown:
+        # the head starts when the blocker's supervisor lets go, never later.
+        arrivals = [(float(t), 300.0, float("inf")) for t in range(0, 5000, 60)]
+        start, backfilled = self.simulate([("cpu-test", 0.0, 3600.0, float("inf"))], arrivals)
+        self.assertGreater(len(backfilled), 5)
+        release = 3600.0 + 10.0 + self.tool["teardown_bound"]({"grace": 10.0})
+        self.assertLessEqual(start, release + 1)
+
+    def test_odd_records_have_no_bound(self):
+        end_bound = self.tool["end_bound"]
+        for timeout, grace in ((float("nan"), 10), (float("inf"), 10), (-5, 10), (0, 10), (60, -100),
+                               (60, float("nan")), ("x", 10), (None, 10)):
+            self.assertIsNone(end_bound({"timeout": timeout, "grace": grace, "admitted": 100.0}), (timeout, grace))
+        self.assertEqual(end_bound({"timeout": 60, "grace": None, "admitted": 100.0}), 170.0)
+
+    def test_when_the_blocker_ends_early_the_head_waits_at_most_to_its_bound(self):
+        arrivals = [(float(t), 1000.0, 1000.0) for t in range(0, 5000, 60)]
+        start, backfilled = self.simulate([("cpu-test", 0.0, 3600.0, 100.0)], arrivals)
+        self.assertEqual(len(backfilled), 1)  # one slot was free; the blocker's ended at 100 s
+        self.assertLessEqual(start, 3610.0)
+        self.assertEqual(start, 1000.0)  # the backfilled job ran its full 1000 s
+
+    def test_jobs_whose_timeout_does_not_fit_are_never_backfilled(self):
+        arrivals = [(float(t), 4000.0, 10.0) for t in range(0, 1000, 10)]
+        start, backfilled = self.simulate([("cpu-test", 0.0, 3600.0, 3600.0)], arrivals)
+        self.assertEqual((start, backfilled), (3600.0, []))
+
+    def test_no_backfill_without_a_bound(self):
+        decide = self.tool["backfill_decision"]
+        head = self.job("head", "exclusive", 2, 600)
+        me = self.job("me", "shared", 3, 60)
+        for running, why in ((self.job("r", "shared", 1, None, admitted=0.0), "without a --timeout"),
+                             (self.job("r", "exclusive", 1, 60, admitted=0.0), "runs exclusive"),
+                             (dict(self.job("r", "shared", 1, 60, admitted=0.0, state="lost"), orphans=True),
+                              "supervisor is lost")):
+            record, reason = decide(me, [head], [running, head], 10.0)
+            self.assertIsNone(record)
+            self.assertIn(why, reason)
+        record, reason = decide(me, [head], [head], 10.0)
+        self.assertIsNone(record)
+        self.assertIn("about to start", reason)
+        old = dict(head, ticket=None)
+        record, reason = decide(me, [old], [self.job("r", "shared", 1, 3600, admitted=0.0), old], 10.0)
+        self.assertIn("not a ticketed exclusive job", reason)
+        record, _ = decide(me, [head], [self.job("r", "shared", 1, 3600, admitted=0.0), head], 10.0)
+        # From 10 s: --timeout 60, --grace 10, then the supervisor's teardown.
+        self.assertAlmostEqual(record["ends_by"], 80.0 + self.tool["teardown_bound"](me), places=3)
+        self.assertEqual(record["head_starts_by"], 3610.0)
 
 
 if __name__ == "__main__":

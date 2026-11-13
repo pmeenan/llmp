@@ -95,10 +95,39 @@ that arrive together start together while slots and memory allow; a job
 that arrives after a waiting exclusive job, or after a job waiting for
 memory, waits behind it, and one that arrived before it goes first. No
 class can starve another, and jobs start in the order they were
-submitted. A waiting job holds no lock, except that the exclusive job at
-the head of the queue holds .gate.lock, which shared jobs pass through:
-copies of this tool from before tickets ignore the queue but respect the
-gate. A waiting job without a ticket (started by such a copy) is ordered by
+submitted, with one exception, backfill.
+
+Backfill. While the head of the queue is an exclusive job, it waits only
+for jobs admitted before it, which are running. Each running job has a
+bound: its admission plus its --timeout plus its --grace, by which its
+supervisor has stopped it. The latest of those bounds is the latest
+moment the head starts without backfill. A later --shared or
+--gpu-functional job is admitted ahead of it, into a free slot and the
+memory left, when its own bound, counted from now, plus the longest its
+supervisor may hold its locks after it (a poll, a second --grace for a
+group left behind, two 60s docker calls removing its containers), ends
+at least 5s before that moment, and no waiting job between the head and it is itself
+such a candidate (backfills keep their arrival order). So a backfilled
+job has ended, at the latest, when the head would have started at the
+latest without it, and since admissions behind the head are only such
+backfills and that moment only moves earlier as jobs end, no stream of
+shared jobs keeps the head waiting past it. The bound is the declared
+--timeout (from the admission, as recorded), not the job's real length: a backfilled job is not stopped when
+the jobs before it end early, so the head may then wait for it, never past
+that moment. There is no backfill while a running job has no bound (no
+--timeout, or a lost supervisor's surviving process group), while an
+exclusive job runs, or past a functional or shared job at the head (a job
+waiting for memory or a slot). Exclusive jobs never backfill and keep
+their order among themselves and against the jobs that arrived before
+them. `status` and `busy` show a backfilled job as such, with its bound
+and the head's; `busy` shows the head's latest start or why nothing is
+backfilled, and a waiting job's log and a --no-wait refusal say why it
+was not backfilled.
+
+A waiting job holds no lock, except that the exclusive job at
+the head of the queue holds .gate.lock, which shared jobs pass through
+(a backfilled job does not: the head holds it): copies of this tool from
+before tickets ignore the queue but respect the gate. A waiting job without a ticket (started by such a copy) is ordered by
 its start time against the others' starts, so jobs waiting when this file
 replaced the old one keep their place and a stale copy cannot jump the
 queue. A waiting job whose supervisor is gone is `lost` and drops out of
@@ -121,7 +150,8 @@ keeps out exclusive jobs. A waiting job shows as "waiting for the GPU"
 ticket and place in the queue, logging what it waits for once a minute; its
 --timeout counts from its admission, and `kill` ends the wait. With
 --no-wait, `start` takes the locks itself and refuses at once if the job
-cannot be admitted now (a job already waits, or the host is held). The
+cannot be admitted now (a job already waits and it cannot be backfilled,
+or the host is held); it is admitted by backfill as a waiting job would be. The
 locks cover spark-job jobs only: GPU work started outside spark-job is still visible only through
 `busy`'s nvidia-smi listing.
 """
@@ -135,6 +165,7 @@ import errno
 import fcntl
 import functools
 import json
+import math
 import os
 import pathlib
 import re
@@ -158,6 +189,8 @@ OWNER_EXIT = 4  # `start`: the owner already has a waiting exclusive job here
 GIB = 1 << 30
 SHARED_MEM_DEFAULT = 16 * GIB  # a shared job's reservation unless --mem or $LLMP_JOBS_SHARED_MEM says otherwise
 HEADROOM_DEFAULT = 8 * GIB  # kept free beyond every reservation unless $LLMP_JOBS_MEM_HEADROOM says otherwise
+GRACE_DEFAULT = 10.0  # seconds between SIGTERM and SIGKILL unless --grace says otherwise
+BACKFILL_SLACK = 5.0  # a backfilled job's bound must end this much before the exclusive head's, seconds
 
 
 # ---------------------------------------------------------------- state files
@@ -258,6 +291,10 @@ def gate_lock_path(root: pathlib.Path) -> pathlib.Path:
     return root / ".gate.lock"
 
 
+def backfill_lock_path(root: pathlib.Path) -> pathlib.Path:
+    return root / ".backfill.lock"
+
+
 def slot_lock_path(root: pathlib.Path, slot: int) -> pathlib.Path:
     return root / f".shared.{slot}.lock"
 
@@ -340,6 +377,117 @@ def annotate_queue(infos: list[dict]) -> list[dict]:
     return infos
 
 
+def end_bound(info: dict, admitted: float | None = None) -> float | None:
+    """The latest moment the job's supervisor has stopped it: admission + --timeout + --grace.
+
+    None without a --timeout (or, for a job not admitted yet, without the
+    `admitted` moment to count from). The supervisor counts --timeout from
+    admission, sends SIGTERM, and SIGKILL --grace seconds later; its own
+    teardown after that (reaping, removing labelled containers) is outside
+    the bound, for every job alike.
+    """
+    admitted = admitted if admitted is not None else info.get("admitted")
+    grace = info.get("grace")
+    try:
+        values = (float(admitted), float(info.get("timeout")), float(GRACE_DEFAULT if grace is None else grace))
+    except (TypeError, ValueError):  # no admission or --timeout, or an odd record: no bound
+        return None
+    if not all(map(math.isfinite, values)) or values[1] <= 0 or values[2] < 0:
+        return None
+    return sum(values)
+
+
+def teardown_bound(info: dict) -> float:
+    """How long a supervisor may still hold its locks past end_bound: a poll, a second
+    stop of a group left behind (--grace), and the removal of its containers (two docker calls)."""
+    grace = info.get("grace")
+    try:
+        grace = float(GRACE_DEFAULT if grace is None else grace)
+    except (TypeError, ValueError):
+        grace = GRACE_DEFAULT
+    return POLL + grace + 2 * DOCKER_TIMEOUT
+
+
+def head_bound(infos: list[dict]) -> tuple[float | None, str]:
+    """When the exclusive job at the head of the queue starts at the latest, without backfill.
+
+    The head is held only by jobs admitted before it, so it starts once the
+    last of them has ended, and their supervisors end them by their bounds
+    (end_bound): the latest of those bounds is its latest start. Returns it
+    with a text, or None and why there is none: nothing runs (the head is
+    about to start), an exclusive job runs (nothing runs beside it), or a
+    running job has no bound (no --timeout, or a lost supervisor's surviving
+    process group, which nothing will stop).
+    """
+    running = [i for i in infos if job_class(i) and (
+        (i["state"] == "running" and i.get("admitted") is not None)
+        or (i["state"] == "lost" and i.get("orphans")))]
+    if not running:
+        return None, "nothing runs: the exclusive job is about to start"
+    ends = []
+    for info in running:
+        if job_class(info) == "exclusive":
+            return None, f"{info['name']} runs exclusive"
+        if info["state"] == "lost":
+            return None, f"{info['name']}'s supervisor is lost, so nothing bounds its process group"
+        end = end_bound(info)
+        if end is None:
+            return None, f"{info['name']} runs without a --timeout"
+        ends.append((end, info["name"]))
+    end, name = max(ends)
+    return end, f"{stamp(end)}, when {name}'s --timeout and --grace run out"
+
+
+def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float) -> tuple[dict | None, str]:
+    """Whether the waiting job `me` may be admitted now ahead of the waiting jobs `ahead`.
+
+    `me` holds its name, class, ticket, timeout and grace; `ahead` is every
+    waiting job before it, in queue order; `infos` every unfinished job.
+    Returns the backfill record, or None and why not. A shared or
+    functional job is backfilled only when
+      - the head of the queue is an exclusive job with a ticket, so the
+        jobs that hold it are the running ones, admitted before it;
+      - those all have bounds (head_bound): the head's latest start S;
+      - this job's own bound, counted from now, plus the longest its
+        supervisor may hold its locks after it (teardown_bound: a stopped
+        group's leftovers, container removal) is at least BACKFILL_SLACK
+        before S: so it has released its locks, at the latest, when the
+        head would have started at the latest without it; and
+      - no waiting job between the head and this one is itself a backfill
+        candidate (every one with a ticket and a bound within S), so
+        backfills keep their arrival order among themselves.
+    Admissions behind the head are only backfills, each ending within S, and
+    S only shrinks as jobs end, so no stream of backfills ever pushes the
+    head past the latest start it had when it reached the head.
+    """
+    if job_class(me) not in ("shared", "functional"):
+        return None, "only --shared and --gpu-functional jobs are backfilled"
+    head = ahead[0]
+    if job_class(head) != "exclusive" or head.get("ticket") is None or me.get("ticket") is None:
+        return None, f"the head of the queue, {waiter_text(head)}, is not a ticketed exclusive job"
+    if any(i.get("ticket") is None for i in ahead):
+        return None, "a job ahead waits under the protocol from before tickets"
+    bound, why = head_bound(infos)
+    if bound is None:
+        return None, why
+    mine = end_bound(me, at)
+    if mine is None:
+        return None, f"it has no --timeout, and {head['name']} starts by {why}"
+    mine += teardown_bound(me)
+    if mine + BACKFILL_SLACK > bound:
+        return None, (f"its --timeout, --grace and teardown would end it by {stamp(mine)}, after "
+                      f"{head['name']} starts at the latest ({why})")
+    for other in ahead[1:]:
+        theirs = end_bound(other, at)
+        if job_class(other) in ("shared", "functional") and theirs is not None \
+                and theirs + teardown_bound(other) + BACKFILL_SLACK <= bound:
+            return None, f"{waiter_text(other)} is backfilled first, as it arrived first"
+    return {"ahead_of": head["name"], "ahead_of_ticket": head.get("ticket"), "ends_by": round(mine, 3),
+            "head_starts_by": round(bound, 3), "passed": [i["name"] for i in ahead],
+            "reason": (f"ends by {stamp(mine)} at the latest, before {head['name']} "
+                       f"(exclusive, ticket {head.get('ticket')}) could start ({why})")}, ""
+
+
 def next_ticket(root: pathlib.Path) -> int:
     """The next admission ticket; the caller holds root/.lock, so no two starts share one.
 
@@ -376,14 +524,25 @@ class Admission:
     shared jobs from an old copy of the tool, which ignores the queue,
     cannot starve the exclusive job at the head (an exclusive job of the old
     tool holds the gate the same way while it waits).
+
+    The one exception to ticket order is backfill (backfill_decision): while
+    the head of the queue is an exclusive job held only by running jobs with
+    bounds, a later shared or functional job whose own bound ends before the
+    head's latest start is admitted into a free slot and the memory left.
+    It passes the gate, which the head holds against old copies only.
     """
 
     def __init__(self, root: pathlib.Path, cls: str, slots: int, ticket: int | None,
-                 name: str | None = None, start: float | None = None, mem: int | None = None):
+                 name: str | None = None, start: float | None = None, mem: int | None = None,
+                 timeout: float | None = None, grace: float | None = None):
         self.root, self.cls, self.slots = root, cls, slots
         self.mem = job_mem({"class": cls, "mem": mem})  # a shared or functional job's reservation
         self.memory = None  # why memory refused it at the last try, if it did
-        self.me = {"name": name or "", "ticket": ticket, "start": start or time.time()}
+        self.me = {"name": name or "", "ticket": ticket, "start": start or time.time(), "class": cls,
+                   "timeout": timeout, "grace": GRACE_DEFAULT if grace is None else grace}
+        self.backfill = None  # the backfill record if the last try admitted the job by backfill
+        self.no_backfill = None  # why the last try did not backfill it, if jobs waited ahead
+        self.fill_fd = None  # .backfill.lock, held from a backfill's decision until it is recorded
         self.gpu_fd = os.open(gpu_lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
         self.gate_fd = None  # held only by an exclusive job at the head of the queue
         self.slot_fd = None
@@ -397,15 +556,58 @@ class Admission:
     def try_admit(self) -> bool:
         # Ticket order first, before any lock: a job that waits behind
         # another never takes a lock the one ahead of it needs.
-        self.ahead = in_queue_order(i for i in scan_jobs(self.root, unfinished=True) if is_waiting(i)
-                                    and i["name"] != self.me["name"] and precedes(i, self.me))
-        self.memory = None
+        infos = [i for i in scan_jobs(self.root, unfinished=True) if i["name"] != self.me["name"]]
+        self.ahead = in_queue_order(i for i in infos if is_waiting(i) and precedes(i, self.me))
+        self.memory = self.backfill = self.no_backfill = None
         if self.ahead:
             self.drop_gate()  # an old-protocol job ahead may need it
-            return False
+            return self._backfill(infos)
         if self.cls == "exclusive":
             return self._exclusive()
         return self._shared() if self.cls == "shared" else self._functional()
+
+    def _backfill(self, infos: list[dict]) -> bool:
+        """Admits the job ahead of the waiting jobs if backfill_decision allows it.
+
+        Backfills are decided and admitted one at a time, under .backfill.lock,
+        which the admitted job keeps until its admission is recorded
+        (recorded()): ticket order no longer serializes them, and memory
+        and the next backfill's decision count only recorded admissions.
+        A try that finds the lock held for a second is refused this round.
+        """
+        if self.cls not in ("shared", "functional"):
+            return False  # exclusive jobs are never backfilled
+        fd = os.open(backfill_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
+        # Its holders never wait on another lock while they hold it, so a short wait is safe;
+        # it spares a --no-wait start a refusal for another backfill's millisecond.
+        for _ in range(20):
+            if try_flock(fd, fcntl.LOCK_EX):
+                break
+            time.sleep(0.05)
+        else:
+            os.close(fd)
+            self.no_backfill = "another job is being backfilled"
+            return False
+        # Decided again under the lock, from a scan that sees every earlier backfill recorded.
+        infos = [i for i in scan_jobs(self.root, unfinished=True) if i["name"] != self.me["name"]]
+        self.ahead = in_queue_order(i for i in infos if is_waiting(i) and precedes(i, self.me))
+        backfill, self.no_backfill = (backfill_decision(self.me, self.ahead, infos, time.time())
+                                      if self.ahead else (None, "nothing waits ahead any more"))
+        admitted = backfill is not None and (
+            self._shared(gate=False) if self.cls == "shared" else self._functional(gate=False))
+        if not admitted:
+            os.close(fd)
+            if backfill is not None:
+                self.no_backfill = "no free slot or memory for it"
+            return False
+        self.backfill, self.fill_fd = backfill, fd
+        return True
+
+    def recorded(self) -> None:
+        """The admission is in the job's gpu.json: the next backfill may be decided."""
+        if self.fill_fd is not None:
+            os.close(self.fill_fd)
+            self.fill_fd = None
 
     def _exclusive(self) -> bool:
         if self.gate_fd is None:  # the head keeps old-protocol shared jobs out while it waits
@@ -429,13 +631,19 @@ class Admission:
             os.close(self.gate_fd)
             self.gate_fd = None
 
-    def _shared(self) -> bool:
-        gate = os.open(gate_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
+    def _class_lock(self, gate: bool) -> bool:
+        """.gpu.lock shared, through the gate unless backfilling (the exclusive head holds it then)."""
+        if not gate:
+            return try_flock(self.gpu_fd, fcntl.LOCK_SH)
+        fd = os.open(gate_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
         try:  # refused while an old-protocol exclusive job waits holding the gate
-            if not try_flock(gate, fcntl.LOCK_SH) or not try_flock(self.gpu_fd, fcntl.LOCK_SH):
-                return False
+            return try_flock(fd, fcntl.LOCK_SH) and try_flock(self.gpu_fd, fcntl.LOCK_SH)
         finally:
-            os.close(gate)
+            os.close(fd)
+
+    def _shared(self, gate: bool = True) -> bool:
+        if not self._class_lock(gate):
+            return False
         lost = lock_orphans(self.root)
         if not any(job_class(i) == "exclusive" for i in lost) and self._take_slot(lost):
             if self._memory_fits():
@@ -447,14 +655,10 @@ class Admission:
         fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
         return False
 
-    def _functional(self) -> bool:
+    def _functional(self, gate: bool = True) -> bool:
         """As a shared job, without a slot: the class lock shared, then memory."""
-        gate = os.open(gate_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            if not try_flock(gate, fcntl.LOCK_SH) or not try_flock(self.gpu_fd, fcntl.LOCK_SH):
-                return False
-        finally:
-            os.close(gate)
+        if not self._class_lock(gate):
+            return False
         if not any(job_class(i) == "exclusive" for i in lock_orphans(self.root)) and self._memory_fits():
             return True
         fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
@@ -500,6 +704,7 @@ class Admission:
     def close(self) -> None:
         """Gives up every lock (a refused --no-wait start, a killed wait)."""
         self.drop_gate()
+        self.recorded()
         for fd in self.fds():
             os.close(fd)
         self.gpu_fd = self.slot_fd = None
@@ -516,8 +721,9 @@ def waiter_text(info: dict) -> str:
 
 
 def blockers(root: pathlib.Path, me: str | None = None, ahead: list[dict] | None = None,
-             memory: str | None = None) -> str:
-    """What holds the host, the waiting jobs ahead (every waiting job if not given), and memory."""
+             memory: str | None = None, no_backfill: str | None = None) -> str:
+    """What holds the host, the waiting jobs ahead (every waiting job if not given), memory, and
+    why the job was not backfilled."""
     infos = [i for i in scan_jobs(root) if i["name"] != me]
     parts = []
     for info in infos:
@@ -527,13 +733,16 @@ def blockers(root: pathlib.Path, me: str | None = None, ahead: list[dict] | None
         if info["state"] == "lost" and info.get("orphans"):
             parts.append(f"{info['name']} ({cls}; its supervisor is lost; its process group still runs)")
         elif info["state"] == "running" and info.get("admitted"):
-            parts.append(f"{info['name']} ({cls}, running for {span(time.time() - info['admitted'])})")
+            parts.append(f"{info['name']} ({cls}, running for {span(time.time() - info['admitted'])}"
+                         f"{', backfilled' if info.get('backfill') else ''})")
     if ahead is None:
         ahead = in_queue_order(filter(is_waiting, infos))
     if ahead:
         parts.append(f"waiting ahead in arrival order: {', '.join(map(waiter_text, ahead))}")
     if memory:
         parts.append(f"memory: {memory}")
+    if no_backfill:
+        parts.append(f"not backfilled: {no_backfill}")
     return "; ".join(parts) or "another job"
 
 
@@ -717,7 +926,9 @@ def job_state(job_dir: pathlib.Path) -> dict:
     A --gpu or --shared job also has `class`, `ticket` (its place in the
     admission queue), `admitted` (when it was admitted), `gpu_waiting`
     (since when it waits, once it has failed a try) and `slot` (a shared
-    job's slot); scan_jobs adds a waiting job's `queue_position`.
+    job's slot), and `backfill` if it was admitted ahead of a waiting
+    exclusive job (backfill_decision); scan_jobs adds a waiting job's
+    `queue_position`.
     """
     job = read_json(job_dir / "job.json")
     if job is None or "supervisor" not in job:  # `start` is between its writes, or died in them
@@ -736,6 +947,8 @@ def job_state(job_dir: pathlib.Path) -> dict:
             info["admitted"] = gpu["acquired"]
         if gpu.get("slot") is not None:
             info["slot"] = gpu["slot"]
+        if isinstance(gpu.get("backfill"), dict):
+            info["backfill"] = gpu["backfill"]
     final = read_json(job_dir / "final.json")
     if final is None:
         if job.get("host") != socket.gethostname():
@@ -769,9 +982,14 @@ def describe(info: dict) -> str:
         if info.get("queue_position"):
             place.append(f"#{info['queue_position']} in the queue")
         return f"waiting for {what} ({', '.join([span(time.time() - info['gpu_waiting'])] + place)})"
+    fill = info.get("backfill") if state == "running" else None
+    fill = (f", backfilled ahead of {fill.get('ahead_of')} until {stamp(fill.get('ends_by') or 0)}"
+            if fill else "")
     if state == "running" and info.get("steps"):
         done = sum(1 for s in info["steps"] if s["state"] not in ("pending", "running"))
-        return f"running (step {min(done + 1, len(info['steps']))}/{len(info['steps'])})"
+        return f"running (step {min(done + 1, len(info['steps']))}/{len(info['steps'])}{fill})"
+    if fill:
+        return f"running ({fill[2:]})"
     if state == "lost" and info.get("orphans"):
         return "lost (its process group is still alive; `spark-job kill` stops it)"
     return state
@@ -821,6 +1039,11 @@ def cmd_start(args: argparse.Namespace) -> int:
                  "give one")
     cls = "exclusive" if args.gpu else ("shared" if args.shared else
                                         ("functional" if args.gpu_functional else None))
+    for flag, value, least in (("--timeout", args.timeout, None), ("--step-timeout", args.step_timeout, None),
+                               ("--grace", args.grace, 0.0)):
+        if value is not None and (not math.isfinite(value) or (value <= 0 if least is None else value < least)):
+            sys.exit(f"spark-job start: {flag} {value} is not a finite number of seconds "
+                     f"{'above 0' if least is None else 'of at least 0'}")
     if args.no_wait and not cls:
         sys.exit("spark-job start: --no-wait applies to --gpu, --shared and --gpu-functional jobs only")
     mem = None
@@ -877,12 +1100,13 @@ def cmd_start(args: argparse.Namespace) -> int:
         ticket = next_ticket(root) if cls else None
         started = now()
         if args.no_wait:  # admit here, so the refusal is immediate; the supervisor inherits the locks
-            admission = Admission(root, cls, slots, ticket, args.name, started, mem)
+            admission = Admission(root, cls, slots, ticket, args.name, started, mem,
+                                  args.timeout, args.grace)
             if not admission.try_admit():
                 admission.close()
                 what = {"exclusive": "the GPU is held by", "shared": "no shared slot:"}.get(
                     cls, "no room for this functional job:")
-                print(f"spark-job: {what} {blockers(root, args.name, admission.ahead, admission.memory)}; "
+                print(f"spark-job: {what} {blockers(root, args.name, admission.ahead, admission.memory, admission.no_backfill)}; "
                       "not started (--no-wait)", file=sys.stderr)
                 return 1
         job_dir.mkdir()
@@ -905,22 +1129,26 @@ def cmd_start(args: argparse.Namespace) -> int:
         if steps:
             write_json(job_dir / "steps.json", {"steps": [{"cmd": s, "state": "pending"} for s in steps]})
         if admission:  # admitted already: so `status`, `busy` and refusals say so before the supervisor does
-            write_json(job_dir / "gpu.json", {"acquired": now(), "slot": admission.slot, "ticket": ticket})
+            write_json(job_dir / "gpu.json", {"acquired": now(), "slot": admission.slot, "ticket": ticket,
+                                              "backfill": admission.backfill})
         write_json(job_dir / "job.json", job)
         with open(log, "ab") as out:
             sup = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "_supervise",
                                     str(job_dir)], cwd=cwd, stdin=subprocess.DEVNULL, stdout=out,
                                    stderr=out, start_new_session=True,
                                    pass_fds=admission.fds() if admission else ())
-        # The supervisor shares the locks' open file descriptions, so the locks stay held after
-        # these copies of the descriptors close.
-        if admission:
-            admission.close()
         # The supervisor is still this process's child here (a zombie at worst), so its pid is its own.
         job["supervisor"] = {"pid": sup.pid, "start_ticks": proc_stat(sup.pid)[1]}
         write_json(job_dir / "job.json", job)
+        # The supervisor shares the locks' open file descriptions, so the locks stay held after
+        # these copies of the descriptors close. A backfill's .backfill.lock is dropped only now,
+        # once the job reads as admitted and running to the next backfill's decision.
+        if admission:
+            admission.close()
     print(f"started {args.name} (supervisor pid {sup.pid}{', ' + cls if cls else ''}"
           f"{f', ticket {ticket}' if ticket is not None else ''}); log {log}")
+    if admission and admission.backfill:
+        print(f"backfilled ahead of {admission.backfill['ahead_of']}: {admission.backfill['reason']}")
     print(f"wait with: {shlex.join([os.path.abspath(__file__), 'wait', args.name])}")
     return 0
 
@@ -934,11 +1162,18 @@ class Supervisor:
         self.stop_reason = None
         self.log = open(job_dir / "log", "ab", buffering=0)
         self.deadline = None  # set once the job may run (after admission for a --gpu or --shared job)
+        self.admitted = None  # when the job was admitted, as gpu.json records it
         self.lock_fds = ()  # held, never closed, until this process ends
         self.scope = None  # the memory scope prefix, once probed
 
     def start_clock(self) -> None:
-        self.deadline = time.monotonic() + self.job["timeout"] if self.job["timeout"] else None
+        """The --timeout counts from the admission recorded in gpu.json (`start --no-wait` records it
+        before this process starts), the moment backfill bounds count from too."""
+        if not self.job["timeout"]:
+            self.deadline = None
+            return
+        since = max(0.0, time.time() - self.admitted) if self.admitted else 0.0
+        self.deadline = time.monotonic() + self.job["timeout"] - since
 
     def admit(self) -> dict | None:
         """Holds the job's locks, waiting for them; a final outcome if killed meanwhile."""
@@ -963,12 +1198,17 @@ class Supervisor:
             if ticket is None and not passed:
                 ticket = next_ticket(root)
                 write_json(self.dir / "gpu.json", {"ticket": ticket})
+        backfill = admission = None
         if passed:  # `start --no-wait` took them and passed them on
             self.lock_fds = tuple(passed)
             slot = self.job.get("lock_slot")
+            recorded = read_json(self.dir / "gpu.json") or {}
+            backfill = recorded.get("backfill")
+            acquired = recorded.get("acquired")
         else:
             admission = Admission(root, cls, self.job.get("shared_slots") or SHARED_DEFAULT, ticket,
-                                  self.job["name"], self.job.get("start"), self.job.get("mem"))
+                                  self.job["name"], self.job.get("start"), self.job.get("mem"),
+                                  self.job.get("timeout"), self.job.get("grace"))
             began = time.monotonic()
             last_note = None
             while not admission.try_admit():
@@ -979,7 +1219,7 @@ class Supervisor:
                     write_json(self.dir / "gpu.json", {"waiting_since": now(), "ticket": ticket})
                 if last_note is None or time.monotonic() - last_note >= GPU_NOTE:
                     self.note(f"waiting for {what}: held by "
-                              f"{blockers(root, self.job['name'], admission.ahead, admission.memory)} "
+                              f"{blockers(root, self.job['name'], admission.ahead, admission.memory, admission.no_backfill)} "
                               f"(ticket {ticket})")
                     last_note = time.monotonic()
                 time.sleep(GPU_POLL)
@@ -990,7 +1230,17 @@ class Supervisor:
                 self.note(f"got {what} after waiting {span(time.monotonic() - began)}")
             self.lock_fds = admission.fds()
             slot = admission.slot
-        write_json(self.dir / "gpu.json", {"acquired": now(), "slot": slot, "ticket": ticket})
+            backfill = admission.backfill
+            acquired = None
+        if backfill:
+            self.note(f"backfilled ahead of {backfill['ahead_of']}: {backfill['reason']}")
+        if not isinstance(acquired, (int, float)) or not math.isfinite(acquired):
+            acquired = now()
+        self.admitted = acquired
+        write_json(self.dir / "gpu.json", {"acquired": acquired, "slot": slot, "ticket": ticket,
+                                           "backfill": backfill})
+        if admission:
+            admission.recorded()
         if cls == "exclusive":  # what older copies of this tool read
             write_json(root / ".gpu.json", {"name": self.job["name"], "supervisor_pid": os.getpid(),
                                             "since": now()})
@@ -1154,6 +1404,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"  {what}\n  cwd {info.get('cwd')}\n  log {info.get('log')}")
         if info.get("reason"):
             print(f"  reason: {info['reason']}")
+        if info.get("backfill"):
+            fill = info["backfill"]
+            print(f"  backfilled ahead of {fill.get('ahead_of')} (ticket {fill.get('ahead_of_ticket')}), "
+                  f"passing {', '.join(fill.get('passed') or [])}: {fill.get('reason')}")
         print_steps(info)
         return 0
     root = jobs_root()
@@ -1316,8 +1570,12 @@ def cmd_busy(args: argparse.Namespace) -> int:
     for info in sorted(exclusive + shared + functional, key=lambda i: i["admitted"]):
         slot = f", slot {info['slot']}" if info.get("slot") is not None else ""
         mem = f", {size_text(job_mem(info))} reserved" if job_class(info) != "exclusive" else ""
+        end = end_bound(info)
+        end = f", ends by {stamp(end)}" if end else ", no --timeout"
+        fill = f"; backfilled ahead of {info['backfill'].get('ahead_of')}: {info['backfill'].get('reason')}" \
+            if info.get("backfill") else ""
         print(f"{job_class(info)} job {info['name']} running for {span(time.time() - info['admitted'])}"
-              f"{slot}{mem} (cwd {info['cwd']})")
+              f"{slot}{mem}{end} (cwd {info['cwd']}){fill}")
     for info in exclusive_lost + shared_lost + functional_lost:
         print(f"{job_class(info)} job {info['name']} has a lost supervisor and a running child "
               f"(cwd {info['cwd']})")
@@ -1325,8 +1583,13 @@ def cmd_busy(args: argparse.Namespace) -> int:
         what = waiting_for(job_class(info))
         since = info.get("gpu_waiting", info["start"])
         ticket = info["ticket"] if info.get("ticket") is not None else "none (old protocol)"
+        head = ""
+        if info.get("queue_position") == 1 and job_class(info) == "exclusive":
+            bound, why = head_bound([i for i in infos if i["state"] in ("running", "lost")])
+            head = (f"; starts by {why} at the latest; later shared and functional jobs whose --timeout "
+                    "ends before then are backfilled" if bound else f"; no backfill: {why}")
         print(f"{job_class(info)} job {info['name']} waiting for {what} for {span(time.time() - since)}"
-              f" (#{info.get('queue_position')} in the queue, ticket {ticket}; cwd {info['cwd']})")
+              f" (#{info.get('queue_position')} in the queue, ticket {ticket}; cwd {info['cwd']}){head}")
     if others:
         print(f"also running (no lock): {', '.join(i['name'] for i in others)}")
     procs = gpu_processes()
@@ -1379,7 +1642,9 @@ def main() -> int:
                                 metavar="{start,status,wait,tail,kill,gc,busy}")
     p = sub.add_parser("start", help="run CMD (or a queue of steps) detached under a supervisor")
     p.add_argument("--name", required=True)
-    p.add_argument("--timeout", type=float, help="the whole job's limit, seconds, counted from admission")
+    p.add_argument("--timeout", type=float,
+                   help="the whole job's limit, seconds, counted from admission; also the bound by which a "
+                        "--shared or --gpu-functional job may be backfilled ahead of a waiting --gpu job")
     p.add_argument("--gpu", action="store_true",
                    help="an exclusive job (measurements, gate runs, profiles, timing tests): it runs "
                         "alone, waiting for every other job here to end (see `busy`)")
@@ -1388,7 +1653,9 @@ def main() -> int:
                         "models or timing ones): up to $LLMP_JOBS_SHARED "
                         f"(default {SHARED_DEFAULT}) run at once, never beside a --gpu job, each "
                         "reserving its --mem (default 16G, enforced only when given); every class is "
-                        "admitted in arrival order")
+                        "admitted in arrival order, except that a shared or functional job whose "
+                        "--timeout ends before a waiting --gpu job could start anyway is backfilled "
+                        "ahead of it")
     p.add_argument("--gpu-functional", action="store_true",
                    help="a functional GPU job (models tests): never beside a --gpu job; beside shared "
                         "and other functional jobs while its --mem fits the host's memory")
@@ -1398,12 +1665,12 @@ def main() -> int:
                         "without it")
     p.add_argument("--no-wait", action="store_true",
                    help="with --gpu, --shared or --gpu-functional: refuse at once if the job cannot "
-                        "start now, instead of waiting")
+                        "start now (by arrival order or backfill), instead of waiting")
     p.add_argument("-C", "--cwd", help="run in this directory (default: the current one)")
     p.add_argument("--owner", help="who queued the job (default $LLMP_JOB_OWNER, else the full -C path; "
                                    "none without them): an owner may have one waiting --gpu or "
                                    "--gpu-functional job per host")
-    p.add_argument("--grace", type=float, default=10.0, help="seconds between SIGTERM and SIGKILL")
+    p.add_argument("--grace", type=float, default=GRACE_DEFAULT, help="seconds between SIGTERM and SIGKILL")
     p.add_argument("--steps", help="a file of shell commands, one per line, run in order")
     p.add_argument("--step-timeout", type=float, help="each step's limit, seconds (the queue moves on)")
     p.add_argument("--stop-on-fail", action="store_true", help="skip the remaining steps after a failure")

@@ -640,7 +640,42 @@ not a second time from the internet.
   it, and one that arrived before it goes first. Neither class starves the
   other, and alternated A/B jobs start in the order they were submitted.
   So submit builds and CPU tests as `--shared`, never as `--gpu` to get
-  ahead. (Until T1's tool is deployed on a host, its installed tool still
+  ahead. The one exception is **backfill** (slice tools4, after spark
+  held two builds 17 minutes behind a waiting exclusive job beside a free
+  slot and an idle GPU, 2026-11-13). While the head of the queue is an
+  exclusive job, it waits only for running jobs, and each running job has
+  a bound, its admission plus `--timeout` plus `--grace`, by which its
+  supervisor has stopped it; the latest bound is the latest moment the
+  head starts without backfill. A later `--shared` or `--gpu-functional`
+  job is admitted ahead of it, into a free slot and the memory left, when
+  its own bound counted from now, plus the longest its supervisor may hold
+  its locks afterwards (about 2 minutes: a second `--grace` for a group
+  left behind and two docker calls removing its containers), ends at least
+  5 s before that moment, and
+  no waiting job between the head and it is itself such a candidate
+  (backfills keep their own arrival order, one decided at a time under
+  `.backfill.lock`). Why it cannot starve the head: only backfills are
+  admitted behind it, each ends within that moment, and the moment only
+  moves earlier as jobs end, so no stream of shared jobs keeps the head
+  waiting past the latest start it had when it reached the head. The bound
+  is the declared timeout, not the real length: a backfilled job is not
+  stopped when the jobs before it end early, so the head may then wait for
+  it, never past that moment (a rule on real lengths would need
+  preemption, which throws work away). So give shared jobs a realistic
+  `--timeout`: a short one is what lets them backfill. `start` refuses a
+  `--timeout` or `--step-timeout` that is not a finite number above 0 and
+  a `--grace` below 0 (unbounded or negative values made bounds lie). Nothing is
+  backfilled while a running job has no bound (no `--timeout`, or a lost
+  supervisor's surviving group), while an exclusive job runs, or past a
+  head that is itself shared or functional (waiting for a slot or memory).
+  Exclusive jobs are never backfilled: they keep their order among
+  themselves and behind the jobs that arrived before them. Functional jobs
+  take part on both sides: a running one bounds the head like a shared one,
+  and a waiting one is backfilled under the same rule while its `--mem`
+  fits. `status` and `busy` mark a backfilled job and give its bound and
+  the head's; `busy` gives the head's latest start or why nothing is
+  backfilled, and a waiting job's log and a `--no-wait` refusal say why
+  it was not. (Until T1's tool is deployed on a host, its installed tool still
   gives a waiting exclusive job writer preference: no new shared job starts
   while one waits, and exclusive jobs are not admitted in order.) A
   waiting job shows as "waiting for the GPU" (exclusive) or "waiting for a
@@ -648,7 +683,7 @@ not a second time from the internet.
   queue, logs what it waits for, then starts by itself; a waiting job whose
   supervisor died drops out of the queue; its `--timeout` counts from its
   admission, and `--no-wait` refuses at once instead (also when any job
-  already waits). Checking `busy` first is not enough on its own,
+  already waits and the job cannot be backfilled). Checking `busy` first is not enough on its own,
   since two agents can both see the host free. A queue is a `--steps`
   file, one command per line; a failed step is recorded and the queue
   moves on (`--stop-on-fail` to stop, `--step-timeout` for a stalled
