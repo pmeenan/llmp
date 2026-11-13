@@ -193,7 +193,8 @@ struct Rebinding {
   std::vector<RebindBank> banks;
   std::vector<RebindElided> elided;
   std::vector<const ggml_tensor*> bank_attentions;  // CheckFlashAttnMma's, after banks bind
-  // The descriptor each of LoweredStep::tensors was read from.
+  // The descriptor each of LoweredStep::tensors was read from (null: a
+  // workspace range no descriptor names, which no rebind moves).
   std::vector<const ggml_tensor*> uses;
   bool complete = false;  // recorded by a lowering that binds (not a measurement)
   std::uint64_t host_bytes() const {

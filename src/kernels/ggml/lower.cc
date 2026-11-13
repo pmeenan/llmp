@@ -6038,6 +6038,7 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
   }
   const auto base = in_.addresses.measuring() ? kDistinct : in_.addresses.activations;
   out_.tensors.push_back({base + out_.extent, device - out_.extent, ir::Role::kActivation, false});
+  out_.rebinding.uses.push_back(nullptr);  // the routed workspace tail: no descriptor, never moved
   out_.extent = device;
   out_.routing_identity = identity.Finish();
   return {};
@@ -6744,8 +6745,9 @@ std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std
   for (const ggml_tensor* node : r.bank_attentions)
     if (auto valid = CheckFlashAttnMma(node); !valid) return refuse(valid.error().detail);
   for (std::size_t i = 0; i < step.tensors.size(); ++i)
-    step.tensors[i].address =
-        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(r.uses[i]->data));
+    if (r.uses[i] != nullptr)
+      step.tensors[i].address =
+          static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(r.uses[i]->data));
   return {};
 }
 
