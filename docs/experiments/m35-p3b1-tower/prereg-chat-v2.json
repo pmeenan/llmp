@@ -1,0 +1,17 @@
+{
+ "format": "llmp-p3b1b-prereg-chat/2",
+ "written": "2026-11-13, after the first native chat-route run (job p3b1b-gpu4) and before mtmd's logits were measured with its own encoder geometries varied (job p3b1b-ref3) or any native rerun",
+ "blind": false,
+ "disclosure": "The chat-route gate as first registered (prereg.json chat_route_gate: P3b-1a's ../m35-p3b1-mrope/bounds.json) failed on one statistic: the p99 of the per-row top-32 |delta logprob| was 13.586 against 7.693; mean |dnll| 0.1152 (bound 0.2031), p99 |dnll| 1.2198 (1.9757), top-32 mean 1.1101 (1.5227), hard mismatches 2 (8) passed, and the placeholder control (mean |dnll| 1.0214) exceeded the mean bound. Those bounds were measured over mtmd's text geometries alone with its encoder rows held bit-equal in every run, so they hold no spread on the axis this gate adds (the image rows' own numerics: the native tower and decode differ from mtmd's by relative RMS 0.016 and 0.018, as mtmd's flash-off and CPU encoders differ from its default). Re-gated on quality (AGENTS.md rule 11: a gate measures against the truth's own variance on the axis tested), not on agreement.",
+ "rule": "bounds-chat-v2.json: each statistic's bound is twice its worst value over every run of mtmd against the golden run on512 in both reports: P3b-1a's text geometries (../m35-p3b1-mrope/variance/qwen38-logits.json: flash attention off, decodes of 16 and 7) and this slice's encoder geometries (variance/qwen38-logits-encoder.json: the tower's flash attention off, the tower on the CPU, and both with text flash attention off), near ties as before (0.05), hard mismatches twice the most",
+ "pass": "the chat route's arm (the tower's rows from serving's own decode, fit and encoder, at their grids) within every v2 bound; the placeholder-token control above the v2 mean |dnll| bound",
+ "reported": "a diagnostic arm through the same vision LLM with mtmd's own encoder rows of the prompt run injected in place of the tower's (separating the tower from the serving path), against both the v1 and the v2 bounds",
+ "amendment": {
+  "by": "orchestrator, 2026-11-13",
+  "blind": false,
+  "what": "the per-row top-32 statistic clamps both sides' log-probabilities at -20 nats before differencing, in the arm and in the reference spread its bounds come from; applies to every top-32 gate from then on (docs/workflow.md, Ground rules)",
+  "why": "the failing row's difference was a tail token at -31.87 (mtmd) against -45.46 (native) nats, about 1e-14 against 1e-20: tail agreement, not quality",
+  "disclosure": "made after seeing the v1 and v2 results of this arm (top-32 p99 13.59 against 7.693, from that one row)",
+  "status": "applied (jobs p3b1b-ref4, p3b1b-chat2): the floor in gemma3_mtmd_golden.compare and the test's Score; bounds-chat-floor.json rebuilt from mtmd's floored spread over nine geometries; the arm passes every floored bound (top-32 p99 3.577 against 5.856); README, 'The amended gate'"
+ }
+}

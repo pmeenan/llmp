@@ -1,0 +1,142 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Qwen3.8-27B-Q4_K_M.gguf",
+     "sha256": "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747",
+     "size": 18973870528
+    },
+    {
+     "path": "mmproj-Qwen3.8-27B-BF16.gguf",
+     "sha256": "de2a49866988ea272c43dc2a43ee2662c25725a717ca5b9059ea420a97f53fe8",
+     "size": 931145888
+    }
+   ],
+   "repo": "ggml-org/Qwen3.8-27B-GGUF",
+   "revision": "71bc7b627595dc8a91039addd9c791ae548d6747"
+  }
+ ],
+ "command": "tools/reference/qwen_mrope_golden.sh pack-tower OUT gpu-auto (after: encode OUT gpu-auto ...)",
+ "date": "2026-11-13T11:07:47Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "e0583f15896ea170cc81c76d7735a1ddc23a6a1e3b987abaf00f74414faa9eef",
+   "source": "tools/reference/llamacpp_mtmd_mrope.cc"
+  },
+  "photo-a.png": {
+   "path": "docs/experiments/m35-p3b1-tower/inputs/photo-a.png",
+   "sha256": "905acbb7bdb8ab599f9aa9ea38c26b82443d485103658107519ab4985a52368f"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "first_pos": 0,
+     "rows": 1,
+     "type": "text"
+    },
+    {
+     "first": 1,
+     "first_pos": 1,
+     "n_pos": 14,
+     "nx": 14,
+     "ny": 10,
+     "rows": 140,
+     "type": "image"
+    },
+    {
+     "first": 141,
+     "first_pos": 15,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 143,
+     "first_pos": 17,
+     "n_pos": 20,
+     "nx": 20,
+     "ny": 15,
+     "rows": 300,
+     "type": "image"
+    },
+    {
+     "first": 443,
+     "first_pos": 37,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 445,
+     "first_pos": 39,
+     "n_pos": 21,
+     "nx": 9,
+     "ny": 21,
+     "rows": 189,
+     "type": "image"
+    },
+    {
+     "first": 634,
+     "first_pos": 60,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 636,
+     "first_pos": 62,
+     "n_pos": 28,
+     "nx": 28,
+     "ny": 15,
+     "rows": 420,
+     "type": "image"
+    },
+    {
+     "first": 1056,
+     "first_pos": 90,
+     "rows": 1,
+     "type": "text"
+    }
+   ],
+   "encoder_flash_attn": "auto",
+   "encoder_gpu": "on",
+   "flash_attn": "auto",
+   "images": 4,
+   "log_softmax": "float64",
+   "n_batch": 0,
+   "n_ctx": 0,
+   "n_embd": 5120,
+   "n_gpu_layers": -1,
+   "n_ubatch": 0,
+   "n_vocab": 248320,
+   "non_causal": false,
+   "placeholder": "",
+   "placeholder_id": -1,
+   "scored": 0,
+   "scored_text": false,
+   "text_batch": 512
+  },
+  "shapes-a.png": {
+   "path": "docs/experiments/m35-p3b1-tower/inputs/shapes-a.png",
+   "sha256": "7bc5c203990ec26a2c55528ee5031296adb98f7802207284bfefc73a2ad6c70c"
+  },
+  "tall-a.png": {
+   "path": "docs/experiments/m35-p3b1-tower/inputs/tall-a.png",
+   "sha256": "e973cde9d29f84a67295415b757ec5faecf5462cd3df33b01fa50680bba61958"
+  },
+  "wide-a.png": {
+   "path": "docs/experiments/m35-p3b1-tower/inputs/wide-a.png",
+   "sha256": "306acc1b382d1b413716c07d6ff54a8d35a6c194760d8b60d417da0bd30dbce9"
+  }
+ },
+ "outputs": {
+  "qwen38_tower.safetensors": {
+   "bytes": 21485056,
+   "sha256": "c84b657ca4fc0fbd93865a36ae6eb7149a7ccc5f9be5b1c264e9841bdb726a14"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

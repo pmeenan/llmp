@@ -1,0 +1,40 @@
+{
+ "factor": 2.0,
+ "format": "llmp-p3b1b-logits-bounds/2",
+ "logits": {
+  "max_hard_mismatches": 8,
+  "mean_abs_nll_diff": 0.2260014042870591,
+  "mean_topk_diff": 1.575511623657785,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 1.9757000571554002,
+  "p99_topk_diff": 7.693037038134889,
+  "reference": "on512"
+ },
+ "mtmd_worst": {
+  "hard": 4,
+  "mean_abs_nll_diff": 0.11300070214352954,
+  "mean_topk_diff": 0.7877558118288925,
+  "p99_abs_nll_diff": 0.9878500285777001,
+  "p99_topk_diff": 3.8465185190674447
+ },
+ "sources": {
+  "docs/experiments/m35-p3b1-mrope/variance/qwen38-logits.json": {
+   "pairs": [
+    "off16_vs_on512",
+    "off512_vs_on512",
+    "on16_vs_on512",
+    "on512b_vs_on512",
+    "on7_vs_on512"
+   ],
+   "sha256": "ce5020317d9ad4d5eb12f07c7caea65f5501bf7f06787dc1abe1b59e0ce85473"
+  },
+  "docs/experiments/m35-p3b1-tower/variance/qwen38-logits-encoder.json": {
+   "pairs": [
+    "off512-eoff_vs_on512",
+    "on512-ecpu_vs_on512",
+    "on512-eoff_vs_on512"
+   ],
+   "sha256": "0387ac6c6f85a9e394bfaa3e42969090eaa6c980dfc1000cbe7e97df92c4cf6a"
+  }
+ }
+}

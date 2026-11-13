@@ -536,6 +536,16 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(mrope_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # Qwen3-VL's tower (P3b-1b): the qwen3vl_merger mmproj against mtmd's rows,
+  # then served with Qwen3.8-27B through the chat route's path.
+  add_executable(vision_qwen_gpu_test vision_qwen_gpu_test.cc)
+  target_include_directories(vision_qwen_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(vision_qwen_gpu_test PRIVATE llmp_runtime_serving llmp_chat llmp_json
+                                                     llmp_test_golden llmp_test_v1_frozen
+                                                     llmp_test_artifact_writer)
+  llmp_gpu_gtest(vision_qwen_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # D-129's vision LLM for Gemma 4 (P3a-3): 26B-A4B and 31B with their
   # gemma4v towers, images through the chat route's path against mtmd.
   add_executable(vision_serving_gemma4_gpu_test vision_serving_gemma4_gpu_test.cc)
@@ -1982,6 +1992,13 @@ add_executable(vision_mapping_test vision_mapping_test.cc)
 target_link_libraries(vision_mapping_test PRIVATE llmp_import llmp_components llmp_gguf llmp_spec llmp_test_expected
                       llmp_json)
 llmp_gtest(vision_mapping_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
+
+# A vision LLM's contract (P3b-1b): grids from the encoder stage, the media
+# chunk rule; the archived mmprojs.
+add_executable(vision_contract_test vision_contract_test.cc)
+target_link_libraries(vision_contract_test PRIVATE llmp_runtime_llm llmp_fake_device_backend llmp_import llmp_components
+                                                   llmp_gguf llmp_spec)
+llmp_gtest(vision_contract_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 
 # Closed native ModelOpt normalization and separately funded source control.
 add_executable(import_modelopt_normalize_test import_modelopt_normalize_test.cc)

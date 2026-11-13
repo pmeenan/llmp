@@ -218,6 +218,7 @@ const SpatialOps kInput{InputShape, InputEmit, InputReference, 24};
 
 // --------------------------------------------------------- embedding.position
 
+constexpr std::array<std::string_view, 2> kPositionCorners{"aligned", "half_pixel"};
 constexpr std::array kPositionParams{
     ParamSpec{.name = "channels", .type = ParamType::kInt, .least = 1, .most = 65536},
     ParamSpec{.name = "positions", .type = ParamType::kInt, .least = 1, .most = 1U << 24U},
@@ -230,10 +231,68 @@ constexpr std::array kPositionParams{
               .least = 1,
               .most = 2,
               .fallback = 1},
+    // A square table of side x side positions (row y · side + x), resized
+    // to the value's planes bilinearly with aligned corners (Qwen-VL's
+    // fast_pos_embed_interpolate, llama.cpp's resize_position_embeddings
+    // with GGML_SCALE_FLAG_ALIGN_CORNERS), then added. 0: none. Planes only.
+    ParamSpec{.name = "side",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 4096,
+              .fallback = 0},
+    // With side: the resize's sampling grid. aligned (the default): the
+    // corners' centres meet, s = o (side - 1) / (n - 1); half-pixel
+    // (PyTorch's align_corners=False, GGML's bilinear without
+    // ALIGN_CORNERS): s = (o + 1/2) side / n - 1/2, clamped to the table.
+    ParamSpec{.name = "corners",
+              .type = ParamType::kName,
+              .required = false,
+              .choices = kPositionCorners},
 };
 constexpr std::array kPositionRoles{WeightRole{.name = "table", .encodings = kNormEncodings}};
 
 bool TwoAxes(const Instance& in) { return in.params.Int("axes") == 2; }
+std::uint64_t Side(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("side")); }
+bool HalfPixel(const Instance& in) { return in.params.Name("corners") == "half_pixel"; }
+// Output o's source position in a table of `side` resized to n.
+struct Sampling {
+  double ratio = 0, bias = 0;
+  bool clamp = false;
+};
+Sampling SamplingOf(std::uint64_t side, std::uint64_t n, bool half) {
+  if (half)
+    return {.ratio = static_cast<double>(side) / static_cast<double>(n),
+            .bias = (0.5 * static_cast<double>(side) / static_cast<double>(n)) - 0.5,
+            .clamp = true};
+  return {.ratio = n > 1 ? static_cast<double>(side - 1) / static_cast<double>(n - 1) : 0.0};
+}
+ir::TensorId IotaF32(ir::Builder& b, std::uint64_t n);
+// Bilinear weights, F32 [side, n]: output o's source s (SamplingOf:
+// aligned corners, o (side - 1) / (n - 1), 0 for n = 1; or half-pixel,
+// clamped to [0, side - 1]), weight max(0, 1 - |s - i|) at table index i.
+ir::TensorId CornerWeights(ir::Builder& b, ir::TensorId iota, std::uint64_t side, std::uint64_t n,
+                           bool half) {
+  const auto sampling = SamplingOf(side, n, half);
+  const auto first = [&](std::uint64_t m) {
+    return b.Cont(b.View(iota, ir::ShapeOf({m}), {4, m * 4, m * 4, m * 4}, 0));
+  };
+  const auto index =
+      b.Repeat(b.Reshape(first(side), ir::ShapeOf({side, 1})), ir::ShapeOf({side, n}));
+  auto at =
+      b.Scale(first(n), static_cast<float>(sampling.ratio), static_cast<float>(sampling.bias));
+  if (sampling.clamp) at = b.Clamp(at, 0.0F, static_cast<float>(side - 1));
+  const auto source = b.Repeat(b.Reshape(at, ir::ShapeOf({1, n})), ir::ShapeOf({side, n}));
+  const auto distance = b.Unary(b.Sub(source, index), ir::UnaryFn::kAbs);
+  return b.Unary(b.Scale(distance, -1.0F, 1.0F), ir::UnaryFn::kRelu);
+}
+double CornerWeight(std::uint64_t i, std::uint64_t o, std::uint64_t side, std::uint64_t n,
+                    bool half) {
+  const auto sampling = SamplingOf(side, n, half);
+  double at = (static_cast<double>(o) * sampling.ratio) + sampling.bias;
+  if (sampling.clamp) at = std::clamp(at, 0.0, static_cast<double>(side - 1));
+  return std::max(0.0, 1.0 - std::abs(at - static_cast<double>(i)));
+}
 
 std::expected<std::vector<RoleShape>, std::string> PositionRoles(const Instance& in) {
   if (in.site != Site::kLayer) return std::unexpected("a position table requires a layer");
@@ -244,7 +303,7 @@ std::expected<std::vector<RoleShape>, std::string> PositionRoles(const Instance&
 }
 std::expected<FragmentOut, std::string> PositionEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};
-  if (TwoAxes(f.instance))
+  if (TwoAxes(f.instance) || Side(f.instance) != 0)
     return std::unexpected("a two-axis position table needs its value's planes");
   const auto& x = f.b.tensor(f.stream);
   if (!f.stream.valid() ||
@@ -255,7 +314,7 @@ std::expected<FragmentOut, std::string> PositionEmit(Fragment& f) {
   return FragmentOut{.stream = f.b.Add(f.stream, NormScale(f.b, f.Weight(0)))};
 }
 std::expected<void, std::string> PositionReference(RefIO& io) {
-  if (TwoAxes(*io.instance))
+  if (TwoAxes(*io.instance) || Side(*io.instance) != 0)
     return std::unexpected("a two-axis position table's reference needs its value's planes");
   const auto c = static_cast<std::uint64_t>(io.instance->params.Int("channels"));
   const auto n = static_cast<std::uint64_t>(io.instance->params.Int("positions"));
@@ -268,6 +327,16 @@ std::expected<void, std::string> PositionReference(RefIO& io) {
 std::expected<SpatialShape, std::string> PositionShape(const Instance& in, SpatialShape shape,
                                                        std::optional<SpatialShape> auxiliary) {
   const auto positions = static_cast<std::uint64_t>(in.params.Int("positions"));
+  if (HalfPixel(in) && Side(in) == 0)
+    return std::unexpected("a position table's corners apply to a resized (side) table only");
+  if (const auto side = Side(in); side != 0) {
+    if (TwoAxes(in) || auxiliary || !SpatialElements(shape) || shape.images != 1 ||
+        side * side != positions ||
+        shape.channels != static_cast<std::uint64_t>(in.params.Int("channels")) ||
+        shape.width > 65536 || shape.height > 65536)
+      return std::unexpected("a resized position table's geometry does not hold the value's");
+    return shape;
+  }
   if (TwoAxes(in)) {
     if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
         shape.channels != static_cast<std::uint64_t>(in.params.Int("channels")) ||
@@ -284,7 +353,34 @@ std::expected<SpatialShape, std::string> PositionShape(const Instance& in, Spati
 // Two axes: the value's planes [w, h, c] plus the x table's first w rows
 // as [w, 1, c] and the y table's first h rows as [1, h, c] (each
 // broadcast: the patch at (x, y) adds x's then y's, llama.cpp's order).
+// A square table resized (side): its [c, x, y] contracted over x by the
+// columns' weights, then over y by the rows', as two products, the result
+// [c, w, h] laid out as planes and added.
+std::expected<SpatialValue, std::string> ResizedPositionEmit(SpatialFragment& f) {
+  auto shape = PositionShape(f.instance, f.shape, std::nullopt);
+  if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
+    return std::unexpected("a resized position table's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t w = shape->width, h = shape->height, c = shape->channels;
+  const std::uint64_t side = Side(f.instance);
+  const auto iota = IotaF32(b, std::max({side, w, h}));
+  const auto table = b.Reshape(NormScale(b, f.weights[0]), ir::ShapeOf({c, side, side}));
+  // [x, c, y] · columns' [x, w] -> [c y, w], as [y, c, w].
+  const auto by_x =
+      b.Reshape(b.Cont(b.Permute(table, {1, 0, 2, 3})), ir::ShapeOf({side, c * side}));
+  const auto across =
+      b.MatMul(by_x, CornerWeights(b, iota, side, w, HalfPixel(f.instance)));  // [c y, w]
+  const auto by_y =
+      b.Reshape(b.Cont(b.Permute(b.Reshape(across, ir::ShapeOf({c, side, w})), {1, 0, 2, 3})),
+                ir::ShapeOf({side, c * w}));
+  const auto resized =
+      b.MatMul(by_y, CornerWeights(b, iota, side, h, HalfPixel(f.instance)));  // [c w, h]
+  // [c, w, h] -> planes [w, h, c].
+  const auto planes = b.Cont(b.Permute(b.Reshape(resized, ir::ShapeOf({c, w, h})), {2, 0, 1, 3}));
+  return SpatialValue{b.Add(b.Cont(f.input), b.Reshape(planes, ir::ShapeOf({w, h, c, 1}))), *shape};
+}
 std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f) {
+  if (Side(f.instance) != 0) return ResizedPositionEmit(f);
   if (!TwoAxes(f.instance)) return EmitSpatialStream<SpatialStreamLayout::kChannelRows>(f);
   auto shape = PositionShape(f.instance, f.shape, std::nullopt);
   if (!shape || f.weights.size() != 1 || f.auxiliary || f.carry)
@@ -307,6 +403,35 @@ std::expected<SpatialValue, std::string> PositionSpatialEmit(SpatialFragment& f)
   return SpatialValue{b.Add(b.Add(b.Cont(f.input), x), y), *shape};
 }
 std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
+  if (const auto side = Side(io.instance); side != 0) {
+    auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
+    const auto table = !io.kernel.empty()
+                           ? io.kernel
+                           : (io.weights.size() == 1 ? io.weights[0] : std::span<const float>{});
+    if (!shape || io.input.size() != *SpatialElements(io.shape) || !io.carry.empty() ||
+        !io.auxiliary.empty())
+      return std::unexpected("a resized position table reference's operands differ");
+    const std::uint64_t w = shape->width, h = shape->height, c = shape->channels;
+    if (table.size() != c * side * side)
+      return std::unexpected("a resized position table reference's table differs");
+    io.output.resize(io.input.size());
+    for (std::uint64_t ch = 0; ch < c; ++ch)
+      for (std::uint64_t y = 0; y < h; ++y)
+        for (std::uint64_t x = 0; x < w; ++x) {
+          double sum = 0;
+          for (std::uint64_t j = 0; j < side; ++j) {
+            const double wy = CornerWeight(j, y, side, h, HalfPixel(io.instance));
+            if (wy == 0) continue;
+            for (std::uint64_t i = 0; i < side; ++i) {
+              const double wx = CornerWeight(i, x, side, w, HalfPixel(io.instance));
+              if (wx != 0) sum += wx * wy * table[ch + c * (i + side * j)];
+            }
+          }
+          const auto at = x + w * (y + h * ch);
+          io.output[at] = io.input[at] + sum;
+        }
+    return {};
+  }
   if (!TwoAxes(io.instance)) return RunSpatialStreamReference<>(io);
   auto shape = PositionShape(io.instance, io.shape, io.auxiliary_shape);
   const auto table = !io.kernel.empty()
@@ -330,10 +455,15 @@ std::expected<void, std::string> PositionSpatialReference(SpatialRefIO& io) {
 }
 // Two axes: each axis's view, transpose, cont, convert and reshape (10),
 // the input's cont and two adds: 13.
+// Resized: the iota (1 + 2 · 16 at most, sides to 65536), each axis's
+// weights (13, and a clamp for half-pixel), the table's scale (2 at most) and reshape, the columns'
+// permute, cont and reshape (3), two products, the rows' reshape, permute,
+// cont and reshape (4), the planes' reshape, permute and cont (3), the
+// input's cont, the reshape and the add: 77 (79 half-pixel).
 const SpatialOps kPosition{.infer_shape = PositionShape,
                            .emit = PositionSpatialEmit,
                            .reference = PositionSpatialReference,
-                           .max_nodes = 14};
+                           .max_nodes = 80};
 
 // --------------------------------------------------------------- pool.average
 
@@ -402,19 +532,119 @@ std::expected<void, std::string> PoolReference(SpatialRefIO& io) {
 // 1 + 3k + (k - 1) + 3k + (k - 1) + 1 nodes: 64 at k = 8.
 const SpatialOps kPool{PoolShape, PoolEmit, PoolReference, 64};
 
+// --------------------------------------------------------------- merge.spatial
+
+// Each k x k block of the value's patches as one patch of k k times the
+// channels, the block's patches' channels in raster order (row by row, x
+// fastest): Qwen-VL's spatial merge (its tokens grouped by block, then
+// viewed as k k times the width: llama.cpp qwen3vl.cpp's reshape of the
+// block-ordered rows, HF's Qwen3VLVisionPatchMerger).
+// `order`: a merged row's channels by the block's patches in row order,
+// (dy k + dx) c + ch (mtmd's qwen3vl, the default), or column order,
+// (dx k + dy) c + ch.
+constexpr std::array<std::string_view, 2> kMergeOrders{"row", "column"};
+constexpr std::array kMergeParams{
+    ParamSpec{.name = "kernel", .type = ParamType::kInt, .least = 2, .most = 4},
+    ParamSpec{
+        .name = "order", .type = ParamType::kName, .required = false, .choices = kMergeOrders}};
+bool ColumnOrder(const Instance& in) { return in.params.Name("order") == "column"; }
+
+std::expected<SpatialShape, std::string> MergeShape(const Instance& in, SpatialShape shape,
+                                                    std::optional<SpatialShape> auxiliary) {
+  const auto k = static_cast<std::uint64_t>(in.params.Int("kernel"));
+  if (auxiliary || !SpatialElements(shape) || shape.images != 1 || shape.width % k != 0 ||
+      shape.height % k != 0 || shape.channels > (std::uint64_t{1} << 20U))
+    return std::unexpected("a spatial merge's kernel does not tile its value");
+  shape.width /= k;
+  shape.height /= k;
+  shape.channels *= k * k;
+  return shape;
+}
+std::expected<SpatialValue, std::string> MergeEmit(SpatialFragment& f) {
+  auto out = MergeShape(f.instance, f.shape, std::nullopt);
+  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("a spatial merge's operands differ");
+  auto& b = f.builder;
+  const auto k = static_cast<std::uint64_t>(f.instance.params.Int("kernel"));
+  const bool column = ColumnOrder(f.instance);
+  // Column order: the row-order merge of the transposed planes, transposed
+  // back (the block's column then indexes the outer patch).
+  const std::uint64_t w = column ? f.shape.height : f.shape.width;
+  const std::uint64_t h = column ? f.shape.width : f.shape.height;
+  const std::uint64_t c = f.shape.channels;
+  const std::uint64_t wk = w / k, hk = h / k;
+  const auto x = column ? b.Cont(b.Permute(f.input, {1, 0, 2, 3})) : b.Cont(f.input);
+  ir::TensorId merged{};
+  for (std::uint64_t dy = 0; dy < k; ++dy) {
+    // The blocks' row dy: every k-th row from it, [w, h / k, c]; its
+    // columns split as [k, w / k] and the block's column dx moved past the
+    // channels, so channel dx c + ch (a view steps by whole units, so the
+    // columns are not strided).
+    const auto rows = b.Cont(
+        b.View(x, ir::ShapeOf({w, hk, c}), {4, w * k * 4, w * h * 4, w * h * c * 4}, dy * w * 4));
+    const auto split = b.Permute(b.Reshape(rows, ir::ShapeOf({k, wk, hk, c})), {3, 0, 1, 2});
+    const auto part = b.Reshape(b.Cont(split), ir::ShapeOf({wk, hk, c * k}));
+    merged = dy == 0 ? part : b.Concat(merged, part, 2);
+  }
+  if (column) merged = b.Cont(b.Permute(merged, {1, 0, 2, 3}));
+  return SpatialValue{b.Reshape(merged, ir::ShapeOf({out->width, out->height, c * k * k, 1})),
+                      *out};
+}
+std::expected<void, std::string> MergeReference(SpatialRefIO& io) {
+  auto out = MergeShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+      !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("a spatial merge reference's operands differ");
+  const auto k = static_cast<std::uint64_t>(io.instance.params.Int("kernel"));
+  const std::uint64_t w = io.shape.width, h = io.shape.height, c = io.shape.channels;
+  io.output.assign(static_cast<std::size_t>(*SpatialElements(*out)), 0.0);
+  for (std::uint64_t y = 0; y < out->height; ++y)
+    for (std::uint64_t x = 0; x < out->width; ++x)
+      for (std::uint64_t dy = 0; dy < k; ++dy)
+        for (std::uint64_t dx = 0; dx < k; ++dx)
+          for (std::uint64_t ch = 0; ch < c; ++ch) {
+            const std::uint64_t channel =
+                ((ColumnOrder(io.instance) ? dx * k + dy : dy * k + dx) * c) + ch;
+            io.output[x + out->width * (y + out->height * channel)] =
+                io.input[(x * k + dx) + w * ((y * k + dy) + h * ch)];
+          }
+  return {};
+}
+// Its input's cont (and permute), each row's view, cont, reshape, permute,
+// cont, reshape and concat (7 a row, k <= 4), the column order's permute and
+// cont, and the reshape: 33.
+const SpatialOps kMerge{MergeShape, MergeEmit, MergeReference, 33};
+
 // --------------------------------------------------------------- rope.spatial
 
+// `layout`: halves (Gemma 4's: each head's first half NEOX by its patch's
+// column, its second by its row) or vision (Qwen-VL's, GGML's VISION
+// rotation: pairs (i, i + d / 2), the first d / 4 by the patch's row, the
+// next d / 4 by its column, each section's frequencies from its own
+// start). `qkv`: the value is a fused Q, K, V projection's channels (each
+// heads x d), of which Q's and K's rotate and V's pass.
+constexpr std::array<std::string_view, 2> kRopeLayouts{"halves", "vision"};
 constexpr std::array kRopeParams{
     ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 65536},
     ParamSpec{.name = "base", .type = ParamType::kReal, .least = 1.0e-3, .most = 1.0e9},
+    ParamSpec{
+        .name = "layout", .type = ParamType::kName, .required = false, .choices = kRopeLayouts},
+    ParamSpec{.name = "qkv", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
+bool VisionLayout(const Instance& in) { return in.params.Name("layout") == "vision"; }
+// The rotated heads' channels (Q's, or Q's and K's of a fused product).
+std::uint64_t RotatedChannels(const Instance& in, std::uint64_t channels) {
+  return in.params.Flag("qkv") ? channels / 3 * 2 : channels;
+}
 
 std::expected<SpatialShape, std::string> RopeShape(const Instance& in, SpatialShape shape,
                                                    std::optional<SpatialShape> auxiliary) {
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  const std::uint64_t parts = in.params.Flag("qkv") ? 3 : 1;
   // Each head's halves rotate in NEOX pairs: a head of a multiple of 4.
-  if (auxiliary || !SpatialElements(shape) || shape.images != 1 || shape.channels % heads != 0 ||
-      (shape.channels / heads) % 4 != 0 || shape.width > 65536 || shape.height > 65536 ||
+  if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
+      shape.channels % (heads * parts) != 0 || (shape.channels / heads / parts) % 4 != 0 ||
+      shape.width > 65536 || shape.height > 65536 ||
       shape.width * shape.height > std::uint64_t{INT32_MAX})
     return std::unexpected("an axial rotation's heads or grid do not fit its value");
   return shape;
@@ -452,16 +682,41 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   auto& b = f.builder;
   const std::uint64_t w = shape->width, h = shape->height, n = w * h;
   const auto heads = static_cast<std::uint64_t>(f.instance.params.Int("heads"));
-  const std::uint64_t d = shape->channels / heads;
+  const std::uint64_t rotated = RotatedChannels(f.instance, shape->channels);
+  const std::uint64_t d = rotated / heads / (f.instance.params.Flag("qkv") ? 2 : 1);
+  const std::uint64_t all_heads = rotated / d;
   const auto iota = IotaF32(b, std::max(w, h));
   const auto px = GridPositions(b, iota, w, h, true);
   const auto py = GridPositions(b, iota, w, h, false);
-  auto x = b.Cont(b.Permute(b.Reshape(b.Cont(f.input), ir::ShapeOf({n, d, heads})), {2, 0, 1, 3}));
+  const auto input = b.Cont(f.input);
+  // The rotated channels' planes [n, rotated] as [d, heads, n].
+  const auto rows =
+      b.View(input, ir::ShapeOf({n, rotated}), {4, n * 4, n * rotated * 4, n * rotated * 4}, 0);
+  auto x = b.Cont(b.Permute(b.Reshape(b.Cont(rows), ir::ShapeOf({n, d, all_heads})), {2, 0, 1, 3}));
   const auto base = static_cast<float>(f.instance.params.Real("base"));
-  const auto half = static_cast<std::uint32_t>(d / 2);
-  x = b.Rope(x, px, {}, {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
-  x = b.Rope(x, py, {}, {.mode = ir::RopeMode::kNeox, .dims = half, .offset = half, .base = base});
-  const auto planes = b.Cont(b.Permute(x, {1, 2, 0, 3}));
+  if (VisionLayout(f.instance)) {
+    // GGML's VISION over d / 2 pairs: positions (row, column, row, column).
+    const auto quarter = static_cast<std::uint32_t>(d / 4);
+    const auto positions = b.Concat(b.Concat(py, px, 0), b.Concat(py, px, 0), 0);
+    x = b.Rope(x, positions, {},
+               {.mode = ir::RopeMode::kVision,
+                .dims = static_cast<std::uint32_t>(d / 2),
+                .base = base,
+                .sections = {quarter, quarter, quarter, quarter}});
+  } else {
+    const auto half = static_cast<std::uint32_t>(d / 2);
+    x = b.Rope(x, px, {}, {.mode = ir::RopeMode::kNeox, .dims = half, .offset = 0, .base = base});
+    x = b.Rope(x, py, {},
+               {.mode = ir::RopeMode::kNeox, .dims = half, .offset = half, .base = base});
+  }
+  auto planes = b.Reshape(b.Cont(b.Permute(x, {1, 2, 0, 3})), ir::ShapeOf({n, rotated}));
+  if (rotated != shape->channels) {
+    // V's channels pass, after Q's and K's.
+    const std::uint64_t rest = shape->channels - rotated;
+    const auto v = b.Cont(b.View(input, ir::ShapeOf({n, rest}),
+                                 {4, n * 4, n * rest * 4, n * rest * 4}, n * rotated * 4));
+    planes = b.Concat(planes, v, 1);
+  }
   return SpatialValue{b.Reshape(planes, ir::ShapeOf({w, h, shape->channels, 1})), *shape};
 }
 // GGML's angle (op.h kRope: each step rounded to F32), the rotation in
@@ -472,11 +727,33 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
       !io.bias.empty() || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("an axial rotation reference's operands differ");
   const std::uint64_t w = shape->width, n = w * shape->height;
-  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads"));
-  const std::uint64_t d = shape->channels / heads, dims = d / 2, pairs = dims / 2;
+  const auto rotated = RotatedChannels(io.instance, shape->channels);
+  const auto heads = static_cast<std::uint64_t>(io.instance.params.Int("heads")) *
+                     (io.instance.params.Flag("qkv") ? 2 : 1);
+  const std::uint64_t d = rotated / heads, dims = d / 2, pairs = dims / 2;
   const auto base = static_cast<float>(io.instance.params.Real("base"));
-  const float step = std::pow(base, -2.0F / static_cast<float>(dims));
   io.output.assign(io.input.begin(), io.input.end());
+  if (VisionLayout(io.instance)) {
+    // Pairs (i, i + d / 2): the first d / 4 at the patch's row, the next
+    // at its column, each section's angle from step^0 (GGML's VISION).
+    const float step = std::pow(base, -2.0F / static_cast<float>(dims));
+    for (std::uint64_t t = 0; t < n; ++t)
+      for (std::uint64_t head = 0; head < heads; ++head)
+        for (std::uint64_t axis = 0; axis < 2; ++axis) {
+          float theta = static_cast<float>(axis == 0 ? t / w : t % w);
+          for (std::uint64_t i = 0; i < pairs; ++i, theta *= step) {
+            const double c = std::cos(static_cast<double>(theta));
+            const double s = std::sin(static_cast<double>(theta));
+            const auto a = t + n * (head * d + axis * pairs + i);
+            const auto bb = t + n * (head * d + axis * pairs + i + dims);
+            const double x0 = io.input[a], x1 = io.input[bb];
+            io.output[a] = x0 * c - x1 * s;
+            io.output[bb] = x0 * s + x1 * c;
+          }
+        }
+    return {};
+  }
+  const float step = std::pow(base, -2.0F / static_cast<float>(dims));
   for (std::uint64_t t = 0; t < n; ++t)
     for (std::uint64_t head = 0; head < heads; ++head)
       for (std::uint64_t axis = 0; axis < 2; ++axis) {
@@ -495,10 +772,11 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
       }
   return {};
 }
-// Cont, reshape, permute, cont, two rotations, permute, cont, reshape (9);
-// the iota (1 + 2 · 16 at most) and each axis's view, cont, reshape,
-// repeat, reshape and convert (12): 54.
-const SpatialOps kRope{RopeShape, RopeEmit, RopeReference, 54};
+// Cont, view, cont, reshape, permute, cont, two rotations (or three
+// concats and one rotation), permute, cont, reshape, and V's view, cont
+// and concat (16); the iota (1 + 2 · 16 at most) and each axis's view,
+// cont, reshape, repeat, reshape and convert (12): 61.
+const SpatialOps kRope{RopeShape, RopeEmit, RopeReference, 64};
 
 // ---------------------------------------------------------------- glu.spatial
 
@@ -652,6 +930,11 @@ const ComponentDef& EmbeddingPosition() {
                                 .spatial = &kPosition,
                                 .emit = PositionEmit,
                                 .reference = PositionReference};
+  return def;
+}
+const ComponentDef& MergeSpatial() {
+  static const ComponentDef def{
+      .kind = "merge.spatial", .params = kMergeParams, .shapes = NoRoles, .spatial = &kMerge};
   return def;
 }
 const ComponentDef& PoolAverage() {

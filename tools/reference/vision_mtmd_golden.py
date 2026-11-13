@@ -16,6 +16,8 @@ them. This script packs runs into goldens and measures mtmd's own spread.
     vision_mtmd_golden.py pack-logits (the same, plus --prompt FILE)
     vision_mtmd_golden.py encoder-variance --run NAME=DIR... --reference NAME --images N --out FILE
     vision_mtmd_golden.py logits-variance --run NAME=DIR... --reference NAME --near-tie X --out FILE
+    vision_mtmd_golden.py encoder-bounds --variance FILE --name NAME... --factor X --out FILE
+    vision_mtmd_golden.py logits-bounds --variance FILE... --factor X --out FILE
 
 ``pack-encoder`` writes, for the run's image i, ``embd.<name i>`` F32
 [rows, n_embd]. ``pack-logits`` writes ``ids`` I32 [n] (image rows hold the
@@ -30,6 +32,12 @@ side injects its own tower's rows).
 image by image: the largest |difference|, the RMS difference relative to
 the reference's RMS, and the least per-row cosine similarity.
 ``logits-variance`` is slice I3's comparison (gemma3_mtmd_golden.compare).
+``encoder-bounds`` (slice P3b-1b) writes per-image tower bounds from an
+``encoder-variance`` report: ``max_rel_rms`` the factor times the largest
+relative RMS of any run against the reference, ``min_row_cosine`` one less
+the factor times the largest (1 - least row cosine). ``logits-bounds``
+(P3b-1b) writes logits bounds from ``logits-variance`` reports: each
+statistic the factor times its worst over every pair of every report.
 """
 
 from __future__ import annotations
@@ -198,6 +206,70 @@ def run_encoder_variance(args) -> int:
     return 0
 
 
+def run_encoder_bounds(args) -> int:
+    variance_text = Path(args.variance).read_text()
+    variance = json.loads(variance_text)
+    images = {}
+    for i, name in enumerate(args.name):
+        rms = max(pair[i]["rel_rms"] for pair in variance["pairs"].values())
+        gap = max(1.0 - pair[i]["min_row_cosine"] for pair in variance["pairs"].values())
+        images[name] = {"mtmd_worst_rel_rms": rms, "mtmd_worst_cosine_gap": gap,
+                        "max_rel_rms": args.factor * rms,
+                        "min_row_cosine": 1.0 - args.factor * gap}
+    report = {"format": "llmp-p3b1b-bounds/1", "factor": args.factor, "images": images,
+              "reference": variance["reference"], "pairs": sorted(variance["pairs"]),
+              "variance_sha256": hashlib.sha256(variance_text.encode()).hexdigest(),
+              "rule": "per image: max_rel_rms = factor x mtmd's largest relative RMS against "
+                      "its reference run over its other encoder geometries; min_row_cosine = "
+                      "1 - factor x its largest (1 - least row cosine); written before the "
+                      "first native run of the tower (prereg.json)"}
+    Path(args.out).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+    print(json.dumps(report, indent=1, sort_keys=True))
+    return 0
+
+
+def run_logits_bounds(args) -> int:
+    worst = {"mean_abs_nll_diff": 0.0, "p99_abs_nll_diff": 0.0, "mean_topk_diff": 0.0,
+             "p99_topk_diff": 0.0, "hard": 0}
+    sources, near_tie, references, floors = {}, None, set(), set()
+    for path in args.variance:
+        text = Path(path).read_text()
+        report = json.loads(text)
+        sources[path] = {"sha256": hashlib.sha256(text.encode()).hexdigest(),
+                         "pairs": sorted(report["pairs"])}
+        references.add(report["reference"])
+        # /1 reports predate the top-32 floor (2026-11-13): never mixed
+        # with floored ones.
+        floors.add(report.get("topk_floor"))
+        if near_tie is not None and report["near_tie"] != near_tie:
+            raise SystemExit("the reports' near ties differ")
+        near_tie = report["near_tie"]
+        for pair in report["pairs"].values():
+            worst["mean_abs_nll_diff"] = max(worst["mean_abs_nll_diff"], pair["abs_nll_diff"]["mean"])
+            worst["p99_abs_nll_diff"] = max(worst["p99_abs_nll_diff"], pair["abs_nll_diff"]["p99"])
+            worst["mean_topk_diff"] = max(worst["mean_topk_diff"],
+                                          pair["topk_max_abs_logprob_diff"]["mean"])
+            worst["p99_topk_diff"] = max(worst["p99_topk_diff"],
+                                         pair["topk_max_abs_logprob_diff"]["p99"])
+            worst["hard"] = max(worst["hard"], pair["hard_mismatches"])
+    if len(references) != 1:
+        raise SystemExit("the reports name other reference runs")
+    if len(floors) != 1:
+        raise SystemExit("the reports' top-32 floors differ")
+    out = {"format": "llmp-p3b1b-logits-bounds/2", "factor": args.factor, "sources": sources,
+           "topk_floor": floors.pop(),
+           "mtmd_worst": worst,
+           "logits": {"mean_abs_nll_diff": args.factor * worst["mean_abs_nll_diff"],
+                      "p99_abs_nll_diff": args.factor * worst["p99_abs_nll_diff"],
+                      "mean_topk_diff": args.factor * worst["mean_topk_diff"],
+                      "p99_topk_diff": args.factor * worst["p99_topk_diff"],
+                      "max_hard_mismatches": int(args.factor * worst["hard"]),
+                      "near_tie": near_tie, "reference": references.pop()}}
+    Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
+    print(json.dumps(out, indent=1, sort_keys=True))
+    return 0
+
+
 def run_logits_variance(args) -> int:
     runs = {}
     for item in args.run:
@@ -208,7 +280,8 @@ def run_logits_variance(args) -> int:
                       "ids": list(struct.unpack(f"<{len(ids_bytes) // 4}i", ids_bytes)),
                       "embd": b"".join(embd(d, i) for i in range(args.images))}
     ref = runs[args.reference]
-    report = {"format": "llmp-p3a-logits-variance/1", "reference": args.reference,
+    report = {"format": "llmp-p3a-logits-variance/2", "topk_floor": i3.TOPK_FLOOR,
+              "reference": args.reference,
               "near_tie": args.near_tie, "pairs": {}}
     for name, run in runs.items():
         if name == args.reference:
@@ -245,6 +318,15 @@ def main() -> int:
     p.add_argument("--images", type=int, required=True)
     p.add_argument("--width", type=int, required=True)
     p.add_argument("--out", required=True)
+    p = sub.add_parser("encoder-bounds")
+    p.add_argument("--variance", required=True)
+    p.add_argument("--name", nargs="+", required=True)
+    p.add_argument("--factor", type=float, required=True)
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("logits-bounds")
+    p.add_argument("--variance", nargs="+", required=True)
+    p.add_argument("--factor", type=float, required=True)
+    p.add_argument("--out", required=True)
     p = sub.add_parser("logits-variance")
     p.add_argument("--run", action="append", required=True)
     p.add_argument("--reference", required=True)
@@ -253,7 +335,8 @@ def main() -> int:
     p.add_argument("--out", required=True)
     args = parser.parse_args()
     return {"pack-encoder": run_pack_encoder, "pack-logits": run_pack_logits,
-            "encoder-variance": run_encoder_variance,
+            "encoder-variance": run_encoder_variance, "encoder-bounds": run_encoder_bounds,
+            "logits-bounds": run_logits_bounds,
             "logits-variance": run_logits_variance}[args.mode](args)
 
 

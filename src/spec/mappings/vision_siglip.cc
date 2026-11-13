@@ -97,7 +97,7 @@ constexpr auto kMerged = E(K::kDivideExact, kSide, kMerge);
 constexpr auto kVisionProjectorKey = Key("clip.vision.projector_type");
 constexpr auto kFileProjectorKey = Key("clip.projector_type");
 constexpr auto kProjector = ex::First(kVisionProjectorKey, kFileProjectorKey);
-constexpr std::array<std::string_view, 1> kOtherProjectors{"gemma4v"};
+constexpr std::array<std::string_view, 2> kOtherProjectors{"gemma4v", "qwen3vl_merger"};
 constexpr Expr kMatchGemma3{.kind = K::kMatchText,
                             .literal = true,
                             .name = "gemma3",
@@ -105,6 +105,13 @@ constexpr Expr kMatchGemma3{.kind = K::kMatchText,
                             .names = kOtherProjectors};
 constexpr auto kFalse = B(false);
 constexpr auto kIsGemma3 = ex::First(kMatchGemma3, kFalse);
+constexpr std::array<std::string_view, 2> kNotQwen3vl{"gemma3", "gemma4v"};
+constexpr Expr kMatchQwen3vl{.kind = K::kMatchText,
+                             .literal = true,
+                             .name = "qwen3vl_merger",
+                             .left = &kProjector,
+                             .names = kNotQwen3vl};
+constexpr auto kIsQwen3vl = ex::First(kMatchQwen3vl, kFalse);
 constexpr auto kThree = I(3);
 constexpr auto kOne = I(1);
 
@@ -485,14 +492,156 @@ const std::array kGemma4Steps{
     Node(kG4PreNorm),
     Node(kG4Project)};
 
+// ------------------------------------------------------------ qwen3vl_merger
+// Qwen3-VL's tower as Qwen3.5's checkpoints keep it (llama.cpp
+// tools/mtmd/models/qwen3vl.cpp; HF Qwen3VLVisionModel): a dynamic geometry
+// (each image fitted to its own grid of 32-pixel cells, 8 to 2304 merged
+// tokens, bicubic, aspect kept on black; mtmd's set_limit_image_tokens
+// allows 8 to 4096, but the GB10's attention products refuse past about
+// 2,896 cells (an image's scores, patches^2 x heads, address past int32:
+// GGML's mul_mat stride bound) and 2,304 (a 1536-pixel square, 4.8 s) is
+// the largest measured to encode, docs/experiments/m35-p3b1-tower), the pixels normalized by the file's mean and std, 16x16 patches
+// convolved by the two kernels of the temporal patch of 2 (an image's
+// frame twice: one convolution by their sum) plus the bias, the learned
+// 48 x 48 position table resized bilinearly with aligned corners, then
+// `block_count` pre-LayerNorm blocks (a fused, biased Q/K/V projection; Q
+// and K rotated by GGML's VISION rule at base 10000, each head's first
+// quarter of pairs by the patch's row and the next by its column; full
+// bidirectional attention at 1/sqrt(head); the biased output projection
+// and the residual; LayerNorm, a biased GELU-tanh MLP, the residual), the
+// post-LayerNorm, the 2x2 merge (each block's four patches' channels in
+// raster order) and the merger's biased GELU-tanh projection and biased
+// projection into the language model's width. Its image rows are causal in
+// the language model (mtmd_decode_use_non_causal: false), and each image
+// is placed by its merged grid (M-RoPE: the encoder's output's width and
+// height). DeepStack layers' tensors are not read (refused as unread).
+constexpr auto kSpatialMergeKey = Key("clip.vision.spatial_merge_size");
+constexpr auto kTwo = I(2);
+constexpr auto kQMerge = ex::First(kSpatialMergeKey, kTwo);
+constexpr auto kQCell = E(K::kMultiply, kPatch, kQMerge);
+constexpr auto kQCellPixels = E(K::kMultiply, kQCell, kQCell);
+constexpr auto kQLeastCells = I(8);
+constexpr auto kQMostCells = I(2304);  // measured (above); mtmd's is 4096
+constexpr auto kQMinPixels = E(K::kMultiply, kQLeastCells, kQCellPixels);
+constexpr auto kQMaxPixels = E(K::kMultiply, kQMostCells, kQCellPixels);
+constexpr auto kQSixteen = I(16);
+constexpr auto kQSide = E(K::kMultiply, kQSixteen, kQCell);
+const RecipeValue kQBeginText{.literal = Utf8("<|vision_start|>")};
+const RecipeValue kQEndText{.literal = Utf8("<|vision_end|>")};
+const std::array kQInputP{P("width", kQSide),
+                          P("height", kQSide),
+                          P("mean_r", ex::At(kMean, 0)),
+                          P("mean_g", ex::At(kMean, 1)),
+                          P("mean_b", ex::At(kMean, 2)),
+                          P("std_r", ex::At(kStd, 0)),
+                          P("std_g", ex::At(kStd, 1)),
+                          P("std_b", ex::At(kStd, 2)),
+                          P("filter", S("bicubic")),
+                          P("pad", S("ceil")),
+                          P("pad_r", I(0)),
+                          P("pad_g", I(0)),
+                          P("pad_b", I(0)),
+                          P("media_begin", kQBeginText),
+                          P("media_end", kQEndText),
+                          P("align", kQCell),
+                          P("min_pixels", kQMinPixels),
+                          P("max_pixels", kQMaxPixels),
+                          P("span_layers", S("none"))};
+const RecipeNode kQInput{
+    .name = "input", .component_kind = "image.input", .params = kQInputP, .input = Input()};
+const std::array kQPatchP{P("in_channels", kThree), P("out_channels", kWidth),
+                          P("kernel", kPatch),      P("stride", kPatch),
+                          P("padding", I(0)),       P("paired", B(true))};
+const std::array kQPatchW{W("kernel", "v.patch_embd.weight"), W("bias", "v.patch_embd.bias"),
+                          W("kernel2", "v.patch_embd.weight.1")};
+const RecipeNode kQPatches{.name = "patches",
+                           .component_kind = "conv.spatial",
+                           .params = kQPatchP,
+                           .weights = kQPatchW,
+                           .input = Link("input")};
+const std::array kQPositionP{P("channels", kWidth), P("positions", kPositions), P("side", kSide)};
+const RecipeNode kQPosition{.name = "positioned",
+                            .component_kind = "embedding.position",
+                            .params = kQPositionP,
+                            .weights = kPositionW,
+                            .input = Link("patches")};
+constexpr auto kQkvWidth = E(K::kMultiply, kThree, kWidth);
+const std::array kQQkvP{P("in_channels", kWidth), P("out_channels", kQkvWidth), P("bias", B(true))};
+const std::array kQQkvW{W("weight", "v.blk.{block}.attn_qkv.weight"),
+                        W("bias", "v.blk.{block}.attn_qkv.bias")};
+const std::array kQRopeP{P("heads", kHeads), P("base", R(10000.0)), P("layout", S("vision")),
+                         P("qkv", B(true))};
+const RecipeNode kQLn1 =
+    LayerNode("ln1.{block}", "norm.layer", kLayerNormP, kLn1W, Link("stream.{block}"));
+const RecipeNode kQQkv =
+    LayerNode("qkv.{block}", "projection.spatial", kQQkvP, kQQkvW, Link("ln1.{block}"));
+const RecipeNode kQRope =
+    LayerNode("rotated.{block}", "rope.spatial", kQRopeP, kNoWeights, Link("qkv.{block}"));
+const RecipeNode kQAttend{.name = "attended.{block}",
+                          .component_kind = "attention.spatial",
+                          .params = kHeadsP,
+                          .input = Link("rotated.{block}")};
+const RecipeNode kQO =
+    LayerNode("o.{block}", "projection.spatial", kSquareP, kOW, Link("attended.{block}"));
+const RecipeNode kQUp =
+    LayerNode("up.{block}", "projection.spatial", kUpP, kUpW, Link("ln2.{block}"));
+const std::array kQBlockSteps{Node(kQLn1), Node(kQQkv), Node(kQRope), Node(kQAttend), Node(kQO),
+                              Node(kRes1), Node(kLn2),  Node(kQUp),   Node(kDown),    Node(kRes2)};
+const RecipeRepeat kQBlocksRepeat{.index = "block",
+                                  .count = kBlocks,
+                                  .body = kQBlockSteps,
+                                  .input = Link("positioned"),
+                                  .input_name = "stream.{block}",
+                                  .body_yield = "next.{block}",
+                                  .yield = "blocks"};
+const std::array kQMergeP{P("kernel", kQMerge)};
+const RecipeNode kQMerged{
+    .name = "merged", .component_kind = "merge.spatial", .params = kQMergeP, .input = Link("post")};
+constexpr auto kQMergeArea = E(K::kMultiply, kQMerge, kQMerge);
+constexpr auto kQMergedWidth = E(K::kMultiply, kQMergeArea, kWidth);
+const std::array kQFc1P{P("in_channels", kQMergedWidth), P("out_channels", kQMergedWidth),
+                        P("bias", B(true)), P("gelu", B(true))};
+const std::array kQFc1W{W("weight", "mm.0.weight"), W("bias", "mm.0.bias")};
+const RecipeNode kQFc1{.name = "fc1",
+                       .component_kind = "projection.spatial",
+                       .params = kQFc1P,
+                       .weights = kQFc1W,
+                       .input = Link("merged")};
+const std::array kQFc2P{P("in_channels", kQMergedWidth), P("out_channels", kOutWidth),
+                        P("bias", B(true))};
+const std::array kQFc2W{W("weight", "mm.2.weight"), W("bias", "mm.2.bias")};
+const RecipeNode kQFc2{.name = "embeddings",
+                       .component_kind = "projection.spatial",
+                       .params = kQFc2P,
+                       .weights = kQFc2W,
+                       .input = Link("fc1")};
+const std::array kQwen3vlSteps{
+    Node(kQInput),    Node(kQPatches),
+    Node(kQPosition), RecipeStep{.kind = RecipeStep::Kind::kRepeat, .repeat = &kQBlocksRepeat},
+    Node(kPost),      Node(kQMerged),
+    Node(kQFc1),      Node(kQFc2)};
+const RecipeIf kByOtherProjector{.condition = kIsQwen3vl,
+                                 .then_steps = kQwen3vlSteps,
+                                 // gemma4v: the projector type's only other
+                                 // mapped value.
+                                 .else_steps = kGemma4Steps,
+                                 .input = Input(),
+                                 .then_yield = "embeddings",
+                                 .else_yield = "embeddings",
+                                 .yield = "other",
+                                 // (The outer branch names "image".)
+                                 .input_name = "other_image"};
+const std::array kOtherSteps{
+    RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByOtherProjector}};
+
 const RecipeIf kByProjector{.condition = kIsGemma3,
                             .then_steps = kGemma3Steps,
-                            // gemma4v: the projector type's only other mapped
-                            // value (kMatchGemma3 refuses the rest).
-                            .else_steps = kGemma4Steps,
+                            // gemma4v or qwen3vl_merger (kMatchGemma3 refuses
+                            // the rest).
+                            .else_steps = kOtherSteps,
                             .input = Input(),
                             .then_yield = "embeddings",
-                            .else_yield = "embeddings",
+                            .else_yield = "other",
                             .yield = "tower",
                             .input_name = "image"};
 const std::array kSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kByProjector}};
@@ -501,9 +650,12 @@ const std::array kSteps{RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kBy
 // dynamic geometry's (gemma4v) are its planes, the first geometry's here.
 constexpr auto kPixels = E(K::kMultiply, kImageSize, kImageSize);
 constexpr auto kG4Cells = E(K::kDivideExact, kG4Side, kG4Cell);
-constexpr auto kPrimaryWidth = ex::Select(kIsGemma3, kOne, kG4Side);
-constexpr auto kPrimaryHeight = ex::Select(kIsGemma3, kPixels, kG4Side);
-constexpr auto kOutputSide = ex::Select(kIsGemma3, kMerged, kG4Cells);
+constexpr auto kQCells = E(K::kDivideExact, kQSide, kQCell);
+constexpr auto kDynamicSide = ex::Select(kIsQwen3vl, kQSide, kG4Side);
+constexpr auto kDynamicCells = ex::Select(kIsQwen3vl, kQCells, kG4Cells);
+constexpr auto kPrimaryWidth = ex::Select(kIsGemma3, kOne, kDynamicSide);
+constexpr auto kPrimaryHeight = ex::Select(kIsGemma3, kPixels, kDynamicSide);
+constexpr auto kOutputSide = ex::Select(kIsGemma3, kMerged, kDynamicCells);
 const RecipeSpatialOperand kPrimary{
     .shape = {
         .width = kPrimaryWidth, .height = kPrimaryHeight, .channels = kThree, .images = kOne}};
@@ -525,6 +677,9 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"clip.vision.image_size",
                        "gemma4v: its converter's placeholder (224); the geometry is each image's "
                        "own"},
+    AuxiliaryNamespace{"clip.vision.is_deepstack_layers",
+                       "qwen3vl_merger: a DeepStack layer's tensors (v.deepstack.*) are never "
+                       "read, so a tower with one is refused as unread"},
 };
 
 const Mapping kMapping{.architecture = "clip",

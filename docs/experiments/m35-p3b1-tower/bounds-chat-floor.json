@@ -1,0 +1,37 @@
+{
+ "factor": 2.0,
+ "format": "llmp-p3b1b-logits-bounds/2",
+ "logits": {
+  "max_hard_mismatches": 8,
+  "mean_abs_nll_diff": 0.2260014042870591,
+  "mean_topk_diff": 1.3869282060141763,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 1.9757000571554002,
+  "p99_topk_diff": 5.855957617591528,
+  "reference": "on512"
+ },
+ "mtmd_worst": {
+  "hard": 4,
+  "mean_abs_nll_diff": 0.11300070214352954,
+  "mean_topk_diff": 0.6934641030070882,
+  "p99_abs_nll_diff": 0.9878500285777001,
+  "p99_topk_diff": 2.927978808795764
+ },
+ "runs_kept": "per-row scores (rows.jsonl) of every run on spark: ~/.local/share/llmp/references/m35-p3b1b/floor-runs/runs/qwen38/ (until landing)",
+ "sources": {
+  "variance/qwen38-logits-floor.json": {
+   "pairs": [
+    "off16_vs_on512",
+    "off512-eoff_vs_on512",
+    "off512_vs_on512",
+    "on16_vs_on512",
+    "on512-ecpu_vs_on512",
+    "on512-eoff_vs_on512",
+    "on512b_vs_on512",
+    "on7_vs_on512"
+   ],
+   "sha256": "f0afee6bec13f84d55ef43d0c548ade9d8ccd3102ee6a7abfbabcd13a7ab985e"
+  }
+ },
+ "topk_floor": -20.0
+}

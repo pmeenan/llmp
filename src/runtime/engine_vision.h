@@ -43,6 +43,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -117,6 +118,20 @@ components::SpatialShape EncoderInputShape(const VisionContract& contract, std::
 std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
                                                         std::uint32_t width, std::uint32_t height,
                                                         std::uint64_t most = 0);
+// Why a vision LLM whose media chunk holds `chunk` rows cannot take an
+// image of `rows` rows under `spans`: bidirectional rows must fit one
+// chunk; causal rows (kNone) any chunk may split. nullopt: it can.
+std::optional<std::string> MediaChunkRefusal(VisionSpans spans, std::uint32_t chunk,
+                                             std::uint32_t rows);
+// Its rows' grid (the encoder output's width x height, raster, x fastest:
+// a multi-section rotary target's placement of them, M-RoPE); 0 x 0 for a
+// fixed geometry, whose rows state no grid.
+struct EncoderGrid {
+  std::uint32_t width = 0, height = 0;
+};
+std::expected<EncoderGrid, std::string> EncoderGridOf(const VisionContract& contract,
+                                                      std::uint32_t width, std::uint32_t height,
+                                                      std::uint64_t most = 0);
 
 // The decode an image of source size `width` x `height` takes under
 // `contract`, fitted to at most `most` pixels: full scale, or with
@@ -131,9 +146,10 @@ struct VisionImage {
   std::vector<float> planes{};  // F32 [width * height, channels] (chat::PreprocessImage)
   std::uint32_t pixels = 0;
   std::uint32_t channels = 3;
-  std::uint32_t width = 0, height = 0;  // its fitted size (chat::FitSizeOf)
-  std::uint32_t rows = 0;               // its encoder rows (EncoderRowsOf)
-  base::Sha256Digest digest{};          // the media key's digest (above)
+  std::uint32_t width = 0, height = 0;   // its fitted size (chat::FitSizeOf)
+  std::uint32_t rows = 0;                // its encoder rows (EncoderRowsOf)
+  std::uint32_t grid_w = 0, grid_h = 0;  // its rows' grid (EncoderGridOf; 0 for a fixed one)
+  base::Sha256Digest digest{};           // the media key's digest (above)
 };
 
 // The media digest of an image's encoded `bytes` under `contract`

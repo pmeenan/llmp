@@ -233,6 +233,91 @@ TEST(VisionBlocks, AxialRotationTurnsEachHeadsHalvesByColumnAndRow) {
            .owners = {{3, 2, 16, 1}, {5, 3, 16, 1}}});
 }
 
+// Slice P3b-1b (Qwen3-VL's tower, qwen3vl_merger), each against its own
+// independent scalar reference (RunSpatialReference).
+
+TEST(VisionBlocks, VisionRotationTurnsQuartersOfPairsByRowAndColumn) {
+  // Two heads of 8 (GGML's VISION: pairs (i, i + 4), the first 2 by the
+  // patch's row, the next 2 by its column), alone and over a fused Q, K, V
+  // (Q's and K's heads rotated, V's passed).
+  RunCase({.name = "rope.spatial vision",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 10000.0},
+                                    {"heads", std::int64_t{2}},
+                                    {"layout", std::string("vision")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 16, 1}, {5, 3, 16, 1}}});
+  RunCase({.name = "rope.spatial vision qkv",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 10000.0},
+                                    {"heads", std::int64_t{2}},
+                                    {"layout", std::string("vision")},
+                                    {"qkv", true}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{3, 2, 48, 1}, {4, 5, 48, 1}}});
+}
+
+TEST(VisionBlocks, ResizedPositionTableIsBilinearWithAlignedCorners) {
+  // A 4 x 4 table of 3 channels resized to smaller, equal, larger and
+  // one-wide planes.
+  RunCase({.name = "embedding.position side",
+           .component = {.kind = "embedding.position",
+                         .params = {{"channels", std::int64_t{3}},
+                                    {"positions", std::int64_t{16}},
+                                    {"side", std::int64_t{4}}},
+                         .weights = {{.role = "table", .tensor = "table"}}},
+           .tensors = {{"table", ir::Dense(format::Encoding::kF32, ir::ShapeOf({3, 16}))}},
+           .values = {Values(48, 9)},
+           .owners = {{3, 2, 3, 1}, {4, 4, 3, 1}, {7, 5, 3, 1}, {1, 6, 3, 1}}});
+}
+
+TEST(VisionBlocks, ResizedPositionTableWithHalfPixelCorners) {
+  RunCase({.name = "embedding.position side half-pixel",
+           .component = {.kind = "embedding.position",
+                         .params = {{"channels", std::int64_t{3}},
+                                    {"positions", std::int64_t{16}},
+                                    {"side", std::int64_t{4}},
+                                    {"corners", std::string("half_pixel")}},
+                         .weights = {{.role = "table", .tensor = "table"}}},
+           .tensors = {{"table", ir::Dense(format::Encoding::kF32, ir::ShapeOf({3, 16}))}},
+           .values = {Values(48, 9)},
+           .owners = {{3, 2, 3, 1}, {4, 4, 3, 1}, {7, 5, 3, 1}, {1, 6, 3, 1}}});
+}
+
+TEST(VisionBlocks, SpatialMergeConcatenatesEachBlocksPatches) {
+  RunCase({.name = "merge.spatial",
+           .component = {.kind = "merge.spatial", .params = {{"kernel", std::int64_t{2}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{4, 2, 3, 1}, {6, 4, 5, 1}}});
+  RunCase({.name = "merge.spatial column",
+           .component = {.kind = "merge.spatial",
+                         .params = {{"kernel", std::int64_t{2}}, {"order", std::string("column")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{4, 2, 3, 1}, {6, 4, 5, 1}}});
+}
+
+TEST(VisionBlocks, PairedPatchConvolutionSumsItsTwoKernels) {
+  RunCase({.name = "conv.spatial paired",
+           .component = {.kind = "conv.spatial",
+                         .params = {{"in_channels", std::int64_t{3}},
+                                    {"kernel", std::int64_t{2}},
+                                    {"out_channels", std::int64_t{4}},
+                                    {"paired", true},
+                                    {"stride", std::int64_t{2}}},
+                         .weights = {{.role = "bias", .tensor = "b"},
+                                     {.role = "kernel", .tensor = "k0"},
+                                     {.role = "kernel2", .tensor = "k1"}}},
+           .tensors = {{"b", ir::Dense(format::Encoding::kF32, ir::ShapeOf({4}))},
+                       {"k0", ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, 2, 3, 4}))},
+                       {"k1", ir::Dense(format::Encoding::kF32, ir::ShapeOf({2, 2, 3, 4}))}},
+           .values = {Values(4, 10), Values(48, 11), Values(48, 12)},
+           .owners = {{4, 6, 3, 1}}});
+}
+
 TEST(VisionBlocks, StandardizationShiftsThenScalesEachChannel) {
   RunCase({.name = "standardize.channel",
            .component = {.kind = "standardize.channel",

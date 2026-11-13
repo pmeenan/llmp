@@ -59,6 +59,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::LinearRows(),
       &defs::LookupAdd(),
       &defs::LookupRows(),
+      &defs::MergeSpatial(),
       &defs::ModulateScale(),
       &defs::NormAdaptive(),
       &defs::NormChannel(),

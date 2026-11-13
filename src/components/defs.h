@@ -92,6 +92,7 @@ const ComponentDef& DecisionLogits();
 const ComponentDef& ImageInput();
 const ComponentDef& EmbeddingPosition();
 const ComponentDef& PoolAverage();
+const ComponentDef& MergeSpatial();
 const ComponentDef& RopeSpatial();
 const ComponentDef& GluSpatial();
 const ComponentDef& StandardizeChannel();

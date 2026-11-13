@@ -1863,8 +1863,16 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   images (the BF16 mmproj, `qwen3vl_merger`), the 47 teacher-forced rows
   after them are within bounds from mtmd's own spread, alone and joined,
   at default and 64-row prompt chunks
-  ([report](experiments/m35-p3b1-mrope/README.md)). No tower runs yet
-  (P3b-1b), so the chat route takes no image for it.
+  ([report](experiments/m35-p3b1-mrope/README.md)). Its tower
+  (P3b-1b, in review): the BF16 mmproj imported by the clip mapping
+  (`qwen38-vision`, `b397dd9e…`, approval `qwen3.8-27b-vision-bf16`); a
+  model entry with `encoder =` takes images on the chat routes, without a
+  drafter, up to 2,304 cells an image. The tower's rows are within twice
+  mtmd's encoder spread; the chat route's teacher-forced scores pass every
+  bound with the top-32 statistic floored at −20 nats (amended after the
+  first result: disclosed), so image serving is qualified on Q4_K_M with
+  the BF16 mmproj (the Q8_0 mmproj is not gated)
+  ([report](experiments/m35-p3b1-tower/README.md)).
 - **Checkpoint:** `ggml-org/Qwen3.8-27B-GGUF@71bc7b62`, `Qwen3.8-27B-Q4_K_M.gguf`
   (18,973,870,528 bytes, SHA-256 `c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747`).
 - **Artifact:** v1 `d8810caf0a9bdb2156cae2a94b20842545c1099098b8a1e978225ea400cba29c` (first `9bdf990c…`; re-imported in slice P3b-1a, its spec gaining `rope_sections`)

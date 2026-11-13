@@ -856,8 +856,12 @@ placement and every image. Only a target's prompt rows take them
   after an image carries its shift. Drafter steps (prompt catch-up, draft
   passes) pass none: a media prompt runs on a target without drafters
   (`BeginMediaPrompt` refuses one), and the qwen35-mtp mapping carries no
-  `rope_sections`; giving a drafter the target's map, as llama.cpp does, is
-  open for P3b-1b. A model whose target steps take multi-section positions
+  `rope_sections`. P3b-1b keeps that refusal now that a served tower
+  (Qwen3-VL's) brings images to qwen35-family targets: a vision LLM with
+  a drafter is refused at setup, so its image prompts run undrafted;
+  giving a drafter the target's map, as llama.cpp does, stays open. The
+  grids come from the tower's output (`EncoderGridOf`, `VisionImage::
+  grid_w`, `grid_h`, through `FitChatImages`). A model whose target steps take multi-section positions
   (`ModelRunner::rotary_sections`) refuses a media span without a grid; one
   whose steps read block positions (QSA's block keys, Qwen3.8 Flash Next:
   `ModelRunner::reads_block_positions`, whose kernels place blocks by cell)

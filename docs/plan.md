@@ -3373,14 +3373,28 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         QSA's fused prep turns each pair by its section). On Qwen3.8-27B
         Q4_K_M with llama.cpp mtmd's own encoder rows, the teacher-forced
         rows after two images are within bounds from mtmd's own spread
-        ([report](experiments/m35-p3b1-mrope/README.md)). Still open: the
-        tower (P3b-1b: the `qwen3vl_merger` mmproj through the clip mapping,
-        `VisionLlm` passing each image's grid: `PromptMedia::grid_w`/`grid_h`
-        are the merged grid, the tower's output rows; whether Qwen3-VL's
-        image rows are causal must be checked against mtmd, since
-        `bidirectional` comes from the encoder's contract today), the MTP
-        drafter taking the target's map (the qwen35-mtp mapping has no
-        `rope_sections`; media prompts refuse drafters until then), Qwen3.8
+        ([report](experiments/m35-p3b1-mrope/README.md)).
+        *Slice P3b-1b (the tower, in review):* the `qwen3vl_merger` mmproj
+        through the clip mapping (`conv.spatial` `paired`,
+        `embedding.position` `side`, `rope.spatial` `vision`/`qkv`,
+        `merge.spatial`), published as `qwen38-vision` with an encoder
+        approval; `VisionLlm` passes each image's grid from the encoder's
+        output (`EncoderGridOf`); image rows are causal, as mtmd decodes
+        them; at most 2,304 cells (the GB10's measured fit; mtmd allows
+        4,096). The tower's rows are within twice mtmd's own encoder spread
+        on four images, the registered wrong-rotation control outside
+        (blind); a half-pixel resize control is caught on three of the four.
+        The chat route's teacher-forced scores pass every bound with the
+        top-32 statistic floored at −20 nats (the orchestrator's protocol
+        amendment, 2026-11-13, made after the unfloored statistic failed on
+        one tail-token row: not blind), so image serving on Qwen3.8-27B is
+        qualified ([report](experiments/m35-p3b1-tower/README.md)). Still open: the
+        MTP drafter taking the target's map (media prompts keep refusing
+        drafters; a vision LLM with one is refused at setup), the Q8_0
+        mmproj (imports by the same mapping; not gated), the media chunk
+        still raised toward an image's rows for causal-only towers
+        (`media_rows`: a possible memory saving, since their rows may
+        split across chunks), Qwen3.8
         Flash Next's QSA block keys under a rotary map (refused before any
         work) and video grids (P5). The published qwen35-family artifacts
         were re-imported with `rope_sections` (v1-ids.json, approvals).

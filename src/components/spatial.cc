@@ -78,13 +78,20 @@ constexpr std::array kConvParams{
               .least = 0,
               .most = 16,
               .fallback = 0},
+    // Qwen-VL's patch embedding of one image (its Conv3d of temporal patch 2
+    // over the image twice, which llama.cpp's converter splits into two
+    // kernels): a second kernel (`kernel2`) the image is convolved with too,
+    // the two products summed (one convolution by the kernels' sum).
+    ParamSpec{.name = "paired", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 // kConv's node budget: a biased convolution is one node; a bias-free
 // patch embedding 8 a channel and 4 (ConvEmit). Every spatial builder's
 // arena is capped by Graph::kMaxNodes whatever a definition declares.
 constexpr std::uint16_t kConvMaxNodes = 32;
-constexpr std::array kConvRoles{WeightRole{.name = "kernel", .encodings = defs::kSpatialEncodings},
-                                WeightRole{.name = "bias", .encodings = defs::kSpatialEncodings}};
+constexpr std::array kConvRoles{
+    WeightRole{.name = "kernel", .encodings = defs::kSpatialEncodings},
+    WeightRole{.name = "bias", .encodings = defs::kSpatialEncodings},
+    WeightRole{.name = "kernel2", .encodings = defs::kSpatialEncodings}};
 constexpr std::array kUpParams{
     ParamSpec{.name = "factor", .type = ParamType::kInt, .least = 2, .most = 2}};
 
@@ -111,7 +118,14 @@ std::expected<std::vector<RoleShape>, std::string> ConvRoles(const Instance& in)
   const bool bias = ConvHasBias(in);
   if (taps != 0) {
     if (!bias) return std::unexpected("a temporal convolution needs its bias");
+    if (in.params.Flag("paired"))
+      return std::unexpected("a temporal convolution has no second kernel");
     return std::vector{defs::Role(0, {k, k, taps, ci * co}), defs::Role(1, {co})};
+  }
+  if (in.params.Flag("paired")) {
+    if (!bias) return std::unexpected("a paired convolution needs its bias");
+    return std::vector{defs::Role(0, {k, k, ci, co}), defs::Role(1, {co}),
+                       defs::Role(2, {k, k, ci, co})};
   }
   if (!bias) {
     // Without a bias: a patch embedding (ConvEmit), its kernel strided and
@@ -168,9 +182,11 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
   auto out = ConvShape(f.instance, f.shape);
   // Its bound roles: the kernel, and the bias when the instance binds one.
   // (The compiler hands a role it does not bind as an absent tensor.)
-  const bool bias = f.weights.size() == 2 && f.weights[1].valid();
-  if (!out || f.weights.empty() || !f.weights[0].valid() || f.weights.size() > 2 ||
-      (!bias && f.instance.params.Int("temporal_kernel") != 0))
+  const bool paired = f.instance.params.Flag("paired");
+  const bool bias = f.weights.size() >= 2 && f.weights[1].valid();
+  const bool second = f.weights.size() == 3 && f.weights[2].valid();
+  if (!out || f.weights.empty() || !f.weights[0].valid() || f.weights.size() > 3 ||
+      (!bias && (f.instance.params.Int("temporal_kernel") != 0 || paired)) || paired != second)
     return std::unexpected("spatial convolution needs its validated roles");
   // A 1x1 kernel too: its implementations (llmp.image.conv1x1) read the
   // pixel-contiguous layout directly.
@@ -179,6 +195,16 @@ std::expected<SpatialValue, std::string> ConvEmit(SpatialFragment& f) {
       .padding = static_cast<std::uint32_t>(f.instance.params.Int("padding")),
       .dilation = 1};
   ir::TensorId kernel = f.weights[0];
+  // Two kernels over one image: one convolution by their sum, in F32 (no
+  // rounding of the sum to the kernels' encoding).
+  if (paired) {
+    const auto f32 = [&](ir::TensorId w) {
+      return f.builder.tensor(w).format.encoding == format::Encoding::kF32
+                 ? f.builder.Cont(w)
+                 : f.builder.Convert(w, format::Encoding::kF32);
+    };
+    kernel = f.builder.Add(f32(f.weights[0]), f32(f.weights[2]));
+  }
   if (const auto taps = static_cast<std::uint64_t>(f.instance.params.Int("temporal_kernel"));
       taps != 0) {
     // The source is physically [K, K, T, In*Out]: its last temporal plane.
@@ -281,6 +307,13 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
       return std::unexpected("spatial convolution reference has no kernel");
     bound_kernel = std::move(bound->weights[0]);
     if (bound->weights.size() > 1) bound_bias = std::move(bound->weights[1]);
+    // A paired convolution's second kernel, summed into the first (the
+    // two products' sum).
+    if (io.instance.params.Flag("paired")) {
+      if (bound->weights.size() != 3 || bound->weights[2].size() != bound_kernel.size())
+        return std::unexpected("a paired convolution reference needs its second kernel");
+      for (std::size_t i = 0; i < bound_kernel.size(); ++i) bound_kernel[i] += bound->weights[2][i];
+    }
     io.kernel = bound_kernel;
     io.bias = bound_bias;
   }
@@ -473,8 +506,9 @@ std::expected<std::uint64_t, std::string> MetadataBound(
         return std::unexpected("spatial component metadata exceeds its bound");
       const auto* def = Find(ref.kind, ref.version);
       const auto max_nodes = def != nullptr ? MaxSpatialNodes(*def) : 0U;
+      // (96: a resized position table's in-graph bilinear weights, the most.)
       if (def == nullptr || !StatelessRef(*def, ref) || def->roles.size() > 32 || max_nodes == 0 ||
-          max_nodes > 64)
+          max_nodes > 96)
         return std::unexpected("a component has no bounded stateless spatial fragment");
       primitive_count += max_nodes;
       // Params owns every schema entry, including defaults, plus the names

@@ -186,11 +186,100 @@ TEST(VisionMapping, AGemma4TowerWithClampScalarsIsRefused) {
               plan.error().reason.data());
 }
 
+// Slice P3b-1b: Qwen3.8-27B's qwen3vl_merger tower (ggml-org/Qwen3.8-27B-
+// GGUF@71bc7b62 mmproj-Qwen3.8-27B-BF16.gguf): every tensor bound in its
+// source encoding (27 blocks' 12 and 10 others: both patch kernels, the
+// 48 x 48 position table, the merger's two products), image.input on the
+// 32-pixel cell (16-pixel patches merged 2 x 2; at most 2,304 cells, the
+// GB10's measured fit) with causal rows (mtmd's
+// qwen3vl decodes them causally), and the stored stage compiling over two
+// images of their own geometries, each with its merged grid (mtmd's: 448 x
+// 352 is 14 x 11, 640 x 480 is 20 x 15) of 5,120.
+TEST(VisionMapping, Qwen3vlMmprojPlansADynamicEncoderStage) {
+  const std::filesystem::path mmproj =
+      "/mnt/llm/checkpoints/hf/ggml-org/Qwen3.8-27B-GGUF@"
+      "71bc7b627595dc8a91039addd9c791ae548d6747/mmproj-Qwen3.8-27B-BF16.gguf";
+  auto source = im::ReadCheckpoint(mmproj);
+  ASSERT_TRUE(source) << source.error().reason;
+  EXPECT_EQ(source->architecture, "clip");
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  auto expanded = im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,
+                                        source->tensors, source->container);
+  ASSERT_TRUE(expanded) << expanded.error();
+  EXPECT_EQ(source->tensors.size(), 27U * 12U + 10U);
+  EXPECT_EQ(expanded->tensors.size(), source->tensors.size());
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  ASSERT_EQ(plan->spec.stages.size(), 1U);
+  const auto& stage = plan->spec.stages.front();
+  const auto& input = stage.layers.front().components.front();
+  ASSERT_EQ(input.kind, "image.input");
+  const auto param = [&](std::string_view name) { return input.Find(name); };
+  ASSERT_NE(param("align"), nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(param("align")->value), 32);
+  EXPECT_EQ(std::get<std::int64_t>(param("min_pixels")->value), 8 * 32 * 32);
+  EXPECT_EQ(std::get<std::int64_t>(param("max_pixels")->value), 2304 * 32 * 32);
+  EXPECT_EQ(std::get<std::string>(param("filter")->value), "bicubic");
+  EXPECT_EQ(std::get<std::string>(param("span_layers")->value), "none");
+  std::uint64_t paid = 0;
+  const llmp::components::SpatialPayment payment{[&](std::uint64_t n) {
+                                                   paid += n;
+                                                   return true;
+                                                 },
+                                                 [&](std::uint64_t n) { paid -= n; }};
+  const std::array<std::span<const llmp::components::BoundTensor>, 1> tables{
+      plan->canonical.tensors};
+  const std::array owners{llmp::components::SpatialOwner{0, {448, 352, 3, 1}},
+                          llmp::components::SpatialOwner{1, {640, 480, 3, 1}}};
+  auto graph = llmp::components::BuildSpatialStep(
+      plan->spec, tables, owners, payment,
+      {.links = stage.links, .reference_buffers = false, .exports = stage.exports});
+  ASSERT_TRUE(graph) << graph.error();
+  ASSERT_EQ(graph->outputs().size(), 2U);
+  EXPECT_EQ(graph->outputs()[0].shape, (llmp::components::SpatialShape{14, 11, 5120, 1}));
+  EXPECT_EQ(graph->outputs()[1].shape, (llmp::components::SpatialShape{20, 15, 5120, 1}));
+  auto inferred = llmp::components::InferSpatialStage(plan->spec, {448, 352, 3, 1});
+  ASSERT_TRUE(inferred) << inferred.error();
+  EXPECT_EQ(*inferred, (llmp::components::SpatialShape{14, 11, 5120, 1}));
+  // Not a multiple of the 32-pixel cell: refused.
+  EXPECT_FALSE(llmp::components::InferSpatialStage(plan->spec, {448, 340, 3, 1}));
+}
+
+// A qwen3vl_merger tower with a DeepStack layer (v.deepstack.*, which the
+// topology does not map) is refused rather than run without it.
+TEST(VisionMapping, AQwen3vlTowerWithDeepStackIsRefused) {
+  auto source = im::ReadCheckpoint(
+      "/mnt/llm/checkpoints/hf/ggml-org/Qwen3.8-27B-GGUF@"
+      "71bc7b627595dc8a91039addd9c791ae548d6747/mmproj-Qwen3.8-27B-BF16.gguf");
+  ASSERT_TRUE(source) << source.error().reason;
+  const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
+  ASSERT_NE(mapping, nullptr);
+  ASSERT_TRUE(im::PlanSpatialComponent(*source, *mapping));
+  // A small DeepStack tensor (eight values of a vector's encoding) over
+  // the GGUF's header bytes, which no tensor holds: only its name differs
+  // from an admissible tensor's.
+  auto layer = *std::ranges::find_if(
+      source->tensors, [](const auto& tensor) { return tensor.name == "v.post_ln.bias"; });
+  ASSERT_EQ(layer.format.shape.rank, 1U);
+  const std::uint64_t each = layer.extent.bytes / layer.format.shape.ne[0];
+  layer.name = "v.deepstack.8.norm.bias";
+  layer.format.shape.ne[0] = 8;
+  layer.dims = {8};
+  layer.extent.offset = 0;
+  layer.extent.bytes = 8 * each;
+  source->tensors.push_back(layer);
+  auto plan = im::PlanSpatialComponent(*source, *mapping);
+  ASSERT_FALSE(plan) << "a tower with a DeepStack layer was planned";
+  std::printf("refused: %.*s\n", static_cast<int>(plan.error().reason.size()),
+              plan.error().reason.data());
+}
+
 TEST(VisionMapping, AnUnmappedProjectorIsRefused) {
   auto source = im::ReadCheckpoint(kMmproj);
   ASSERT_TRUE(source) << source.error().reason;
   for (auto& entry : source->metadata)
-    if (entry.key == "clip.projector_type") entry.value = std::string("qwen3vl_merger");
+    if (entry.key == "clip.projector_type") entry.value = std::string("pixtral");
   const sp::Mapping* mapping = im::FindImportMapping(source->container, source->architecture);
   ASSERT_NE(mapping, nullptr);
   EXPECT_FALSE(im::ExpandStageRecipe(*mapping->stage_recipe, {}, 512ULL << 20U, source->metadata,

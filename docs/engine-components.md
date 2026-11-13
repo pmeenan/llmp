@@ -3861,6 +3861,37 @@ configured spatial component, `import/image_pipeline.cc`
   `use_bidirectional_attention` "vision"), carried to the target's steps
   as `components::StepOptions::windowed_spans`; `none` (E2B, E4B: mtmd
   decodes their rows causally) and `all` (Gemma 3, absent) otherwise.
+- **Qwen3-VL (qwen3vl_merger, slice P3b-1b):** the mapping's third
+  topology (llama.cpp `tools/mtmd/models/qwen3vl.cpp`): `image.input` of a
+  dynamic geometry on the 32-pixel cell (16-pixel patches merged 2x2;
+  8 to 4,096 cells, mtmd's `set_limit_image_tokens`; bicubic, aspect kept
+  on black; `span_layers` `none`: mtmd decodes the rows causally),
+  `conv.spatial` `paired` (the GGUF's two temporal kernel slices,
+  `v.patch_embd.weight` and `.weight.1`, summed, then the bias),
+  `embedding.position` `side` 48 (the square table resized to the patch
+  grid bilinearly with aligned corners, in the graph: two products with
+  corner weights built from an iota; `corners` `half_pixel` samples
+  PyTorch's `align_corners=False` grid instead, for towers that use it), 27 pre-normed blocks of `norm.layer`,
+  a fused QKV `projection.spatial`, `rope.spatial` `layout` `vision`, `qkv`
+  (GGML's VISION rotation: pairs (i, i + d/2), the first d/4 by the
+  patch's row and the next d/4 by its column, base 10,000; Q's and K's
+  channels rotated, V's passed), `attention.spatial`, the output
+  projection, the residual, `norm.layer` and the GELU-tanh MLP, then the
+  post-LayerNorm, `merge.spatial` (each 2x2 block's patches concatenated,
+  channel (dy·2 + dx)·width + c: mtmd's block order, the merged grid in
+  raster order) and the merger's two products (GELU-tanh between: mtmd's;
+  HF's merger uses erf). Where mtmd and HF differ the mapping follows
+  mtmd deliberately, as the reference it is gated against: 8 to 4,096
+  cells (HF's processor has its own pixel limits), the image letterboxed
+  on black to the cell (HF resizes to the cell without padding) and the
+  merger's GELU-tanh (HF's erf). `merge.spatial` also takes `order`
+  `column` and `embedding.position` `corners` for towers that use them. No DeepStack layers are mapped (the pinned mmproj
+  has none; a tower with one is refused, its `v.deepstack.*` tensors
+  unread). The output grid is the image's merged grid: `EncoderGridOf`
+  gives it from the stage's shapes, `VisionLlm::Fit` records it
+  (`VisionImage::grid_w`, `grid_h`) and `FitChatImages` hands it to each
+  span (`PromptMedia::grid_w`, `grid_h`), which a multi-section rotary
+  target places by (engine.md, "Rotary positions").
 
 ### Audio encoders
 

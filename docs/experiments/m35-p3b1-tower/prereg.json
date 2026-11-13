@@ -1,0 +1,23 @@
+{
+ "format": "llmp-p3b1b-prereg/1",
+ "written": "2026-11-13, before any native run of the tower (only the components' CPU reference tests on small synthetic shapes had run) and before mtmd's encoder spread was measured",
+ "tower_gate": {
+  "reference": "llama.cpp mtmd (llmp-llamacpp-reference:20261103, v0.6.0 d8123504) on mmproj-Qwen3.8-27B-BF16.gguf, its default encoder geometry (encoder flash attention auto, the GPU): run gpu-auto of qwen_mrope_golden.sh encode, packed by pack-tower",
+  "inputs": "inputs/shapes-a.png, photo-a.png, tall-a.png, wide-a.png (qwen_tower_inputs.py: crops to the 32-pixel cell, which mtmd's fit copies unchanged and serving's fit leaves as they are)",
+  "statistics": "per image, the native rows against mtmd's: relative RMS (|native - mtmd| / |mtmd| over all values) and the least row cosine",
+  "bounds_rule": "bounds.json, written from qwen_mrope_golden.sh encoder-variance before the first native run: per image, max_rel_rms = 2 x the largest relative RMS of any of mtmd's other geometries (flash attention on, off; the tower on the CPU; a repeat of the default) against gpu-auto, and min_row_cosine = 1 - 2 x (1 - the least row cosine among them)",
+  "pass": "every image within both bounds"
+ },
+ "discriminating_control": {
+  "arm": "the same imported tower with every rope.spatial instance's layout switched from vision (GGML's VISION sections: pairs (i, i + d/2), the first d/4 by the patch's row, the next d/4 by its column) to halves (Gemma 4's 2D layout: each head's first half NEOX by the column, its second by the row): wrong but plausible, a 2D rotary tower of the same width, positions and frequencies",
+  "required": "outside the tower gate's bounds (relative RMS above or least row cosine below) on every one of the four images; an image on which it is within the bounds is reported as one the gate does not discriminate on, not passed over",
+  "blind": "registered before any native tower output (the gate's or the control's) was seen"
+ },
+ "chat_route_gate": {
+  "path": "the chat route's own path: service_detail::PrepareChat of the two-image request (OpenAI parts: shapes.png, photo.jpg from m35-p3a-vision/inputs), FitChatImages (serving's decode and fit, each span's grid from the encoder's output), VisionLlm::Encode, Llm::Branch::BeginMediaPrompt through the second image and 8 text rows, the remaining 47 rows teacher-forced through decode steps",
+  "required": "each span's rows and grid equal mtmd's chunk layout (154 rows, 14 x 11; 300 rows, 20 x 15); the scores within P3b-1a's logits bounds (../m35-p3b1-mrope/bounds.json, SHA-256 1960b55c13f69cac6d272795db0dc11c0bc293eda7c67dc4c052680f06babf7a: twice mtmd's own logits spread); the placeholder-token control above the mean bound",
+  "reported": "the rendering's text tokens against mtmd's tokenization; serving's rows (its libjpeg-turbo decode and fit) against mtmd's rows of the prompt run (stb_image); the top-32 mean against P3b-1a's placement threshold (1.142)"
+ },
+ "causality": "mtmd_decode_use_non_causal is false for qwen3vl (llamacpp_mtmd_mrope records non_causal false): image rows are causal, so the mapping's image.input states span_layers none and each span is not bidirectional; the chat-route test checks both",
+ "drafters": "media prompts keep refusing drafters (a vision LLM with a drafter is refused at setup; Llm::Branch::BeginMediaPrompt refuses a drafted target): the MTP drafter has no rotary map of the target's media"
+}

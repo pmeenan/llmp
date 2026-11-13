@@ -127,10 +127,10 @@ components::SpatialShape EncoderInputShape(const VisionContract& contract, std::
   return {width, height, 3, 1};
 }
 
-std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
-                                                        std::uint32_t width, std::uint32_t height,
-                                                        std::uint64_t most) {
-  if (contract.input.align == 0) return contract.rows;
+std::expected<EncoderGrid, std::string> EncoderGridOf(const VisionContract& contract,
+                                                      std::uint32_t width, std::uint32_t height,
+                                                      std::uint64_t most) {
+  if (contract.input.align == 0) return EncoderGrid{};
   if (!contract.stage) return Error("the encoder's contract holds no stage");
   auto fitted = chat::FitSizeOf(width, height, chat::WithMostPixels(contract.input, most));
   if (!fitted) return Error(fitted.error());
@@ -143,7 +143,27 @@ std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& co
         "the encoder's output [{}, {}, {}, {}] for a {} x {} image is not "
         "one image's rows",
         out->width, out->height, out->channels, out->images, fitted->width, fitted->height));
-  return static_cast<std::uint32_t>(rows);
+  return EncoderGrid{.width = static_cast<std::uint32_t>(out->width),
+                     .height = static_cast<std::uint32_t>(out->height)};
+}
+
+std::optional<std::string> MediaChunkRefusal(VisionSpans spans, std::uint32_t chunk,
+                                             std::uint32_t rows) {
+  // Bidirectional rows are never split across chunks, so the media chunk
+  // must hold an image's; causal rows (span_layers none: Qwen3-VL's,
+  // Gemma 4 E2B/E4B's) are prompt rows like any other, which any chunk
+  // boundary may cut (the chunk is still raised toward them).
+  if (spans == VisionSpans::kNone || chunk >= rows) return std::nullopt;
+  return std::format("its media chunk holds {} rows, an image takes {}", chunk, rows);
+}
+
+std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
+                                                        std::uint32_t width, std::uint32_t height,
+                                                        std::uint64_t most) {
+  if (contract.input.align == 0) return contract.rows;
+  auto grid = EncoderGridOf(contract, width, height, most);
+  if (!grid) return Error(grid.error());
+  return grid->width * grid->height;
 }
 
 std::expected<std::uint32_t, std::string> AudioRowsOf(const VisionContract& contract,
@@ -310,9 +330,8 @@ Status VisionLlm::Setup() {
         "model {}: its encoder's rows are {} values wide, its injected rows {} bytes (0: the LLM "
         "was not set up for injected rows)",
         name(), parts->contract.width, row));
-  if (media_rows() < parts->contract.rows)
-    return Error(std::format("model {}: its media chunk holds {} rows, an image takes {}", name(),
-                             media_rows(), parts->contract.rows));
+  if (auto refused = MediaChunkRefusal(parts->contract.spans, media_rows(), parts->contract.rows))
+    return Error(std::format("model {}: {}", name(), *refused));
   contract_ = std::move(parts->contract);
   contract_.reduced_decode = reduced_decode_;
   layout_ = std::move(typed.batch_layout);
@@ -522,6 +541,8 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   if (!fitted) return Error(fitted.error());
   auto rows = RowsOf(plan->width, plan->height, most);
   if (!rows) return Error(rows.error());
+  auto grid = EncoderGridOf(contract_, plan->width, plan->height, most);
+  if (!grid) return Error(grid.error());
   auto image = chat::FitImage(*decoded, spec, plan->width, plan->height);
   if (!image) return Error(image.error());
   auto planes = chat::PlanarUnit(*image);
@@ -534,6 +555,8 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
       .width = fitted->width,
       .height = fitted->height,
       .rows = *rows,
+      .grid_w = grid->width,
+      .grid_h = grid->height,
       .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone, *fitted)};
 }
 

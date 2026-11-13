@@ -1353,7 +1353,9 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
                      .rows = images[i].rows,
                      .values = rows[i],
                      .digest = images[i].digest,
-                     .bidirectional = contract.spans != VisionSpans::kNone});
+                     .bidirectional = contract.spans != VisionSpans::kNone,
+                     .grid_w = images[i].grid_w,
+                     .grid_h = images[i].grid_h});
   return std::nullopt;
 }
 

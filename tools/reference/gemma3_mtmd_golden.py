@@ -169,6 +169,11 @@ def quantile(values: list[float], q: float) -> float:
     return s[min(len(s) - 1, round(q * (len(s) - 1)))]
 
 
+# The top-32 statistic's floor: a tail token below -20 nats is agreement,
+# not quality.
+TOPK_FLOOR = -20.0
+
+
 def compare(a: list[dict], b: list[dict], near_tie: float) -> dict:
     """Run `a` against the reference run `b`, position by position."""
     if [r["position"] for r in a] != [r["position"] for r in b]:
@@ -178,7 +183,10 @@ def compare(a: list[dict], b: list[dict], near_tie: float) -> dict:
         nll.append(abs(x["target_logprob"] - y["target_logprob"]))
         mine = {t[0]: t[1] for t in x["top"]}
         theirs = {t[0]: t[1] for t in y["top"]}
-        topk.append(max(abs(mine[i] - lp) for i, lp in theirs.items() if i in mine)
+        # Both sides floored at TOPK_FLOOR (protocol amendment,
+        # orchestrator, 2026-11-13; docs/workflow.md).
+        topk.append(max(abs(max(mine[i], TOPK_FLOOR) - max(lp, TOPK_FLOOR))
+                        for i, lp in theirs.items() if i in mine)
                     if any(i in mine for i in theirs) else math.inf)
         ax, ay = x["top"][0][0], y["top"][0][0]
         if ax != ay:

@@ -1098,6 +1098,13 @@ constexpr Approval Gemma4Vision(std::string_view name, std::span<const SourceRec
 constexpr std::array kGemma4E4bAudioSources{SourceReceipt{
     "mmproj-BF16.gguf", "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
     991552320ULL}};
+// Qwen3.8-27B's Qwen3-VL tower (the clip mapping's qwen3vl_merger
+// projector, slice P3b-1b): its rows within twice llama.cpp mtmd's own
+// encoder spread on four images, the discriminating control outside
+// (docs/experiments/m35-p3b1-tower).
+constexpr std::array kQwen38VisionSources{SourceReceipt{
+    "mmproj-Qwen3.8-27B-BF16.gguf",
+    "de2a49866988ea272c43dc2a43ee2662c25725a717ca5b9059ea420a97f53fe8", 931145888ULL}};
 // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
 // gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
 constexpr std::array kEncoderApprovals{
@@ -1128,6 +1135,15 @@ constexpr std::array kEncoderApprovals{
     Gemma4Vision("gemma-4-31b-it-qat-google-vision", kGemma31GoogleVisionSources,
                  "649ffa9d0a80e446d43ffe0033fc5c8bad676c5642898a59b704446e7146802c",
                  "e780285b54e3d430d3b095b0a893da9742c5b62a529d8f5e58460488eb83ad49"),
+    Approval{.name = "qwen3.8-27b-vision-bf16",
+             .label = "Qwen3VLVision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kQwen38VisionSources,
+             .tensors = 334,
+             .inventory = "36143f70f22c4f381cff48ad01e6b49ab84ac7111ef34d1cbfbbca024d82e060",
+             .spec = "33f9a4e442fdf376e840b19e56b975e25b0fbf537026bdaf990e3e061d0b12b1",
+             .policy = ApprovedPolicy::kNone},
     Approval{.name = "gemma-4-e4b-it-audio-bf16",
              .label = "Gemma4Audio",
              .architecture = "clip",

@@ -1,0 +1,39 @@
+{
+ "factor": 2.0,
+ "format": "llmp-p3b1b-bounds/1",
+ "images": {
+  "photo": {
+   "max_rel_rms": 0.03517009873301441,
+   "min_row_cosine": 0.9913392790950459,
+   "mtmd_worst_cosine_gap": 0.004330360452477033,
+   "mtmd_worst_rel_rms": 0.017585049366507205
+  },
+  "shapes": {
+   "max_rel_rms": 0.018052825911885235,
+   "min_row_cosine": 0.9990756264906093,
+   "mtmd_worst_cosine_gap": 0.0004621867546953373,
+   "mtmd_worst_rel_rms": 0.009026412955942618
+  },
+  "tall": {
+   "max_rel_rms": 0.05641896344730349,
+   "min_row_cosine": 0.97803875869299,
+   "mtmd_worst_cosine_gap": 0.010980620653505024,
+   "mtmd_worst_rel_rms": 0.028209481723651744
+  },
+  "wide": {
+   "max_rel_rms": 0.11063080714110012,
+   "min_row_cosine": 0.8332175226344158,
+   "mtmd_worst_cosine_gap": 0.08339123868279208,
+   "mtmd_worst_rel_rms": 0.05531540357055006
+  }
+ },
+ "pairs": [
+  "cpu_vs_gpu-auto",
+  "gpu-auto2_vs_gpu-auto",
+  "gpu-off_vs_gpu-auto",
+  "gpu-on_vs_gpu-auto"
+ ],
+ "reference": "gpu-auto",
+ "rule": "per image: max_rel_rms = factor x mtmd's largest relative RMS against its reference run over its other encoder geometries; min_row_cosine = 1 - factor x its largest (1 - least row cosine); written before the first native run of the tower (prereg.json)",
+ "variance_sha256": "df8675666cfb4da5ff17c16293b405c366f362ef34ef5e670839cdee51ec55cd"
+}

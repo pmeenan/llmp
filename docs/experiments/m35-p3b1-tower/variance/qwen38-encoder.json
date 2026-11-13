@@ -1,0 +1,126 @@
+{
+ "format": "llmp-p3a-encoder-variance/1",
+ "pairs": {
+  "cpu_vs_gpu-auto": [
+   {
+    "image": 0,
+    "max_abs": 1.6390552520751953,
+    "min_row_cosine": 0.9995378132453047,
+    "reference_rms": 0.7605975039549973,
+    "rel_rms": 0.009026412955942618
+   },
+   {
+    "image": 1,
+    "max_abs": 3.3473167419433594,
+    "min_row_cosine": 0.995669639547523,
+    "reference_rms": 0.8721374127041884,
+    "rel_rms": 0.016825475992061294
+   },
+   {
+    "image": 2,
+    "max_abs": 7.084197998046875,
+    "min_row_cosine": 0.9981651547993476,
+    "reference_rms": 0.8966108111776735,
+    "rel_rms": 0.023532093575084435
+   },
+   {
+    "image": 3,
+    "max_abs": 29.328048706054688,
+    "min_row_cosine": 0.9166087613172079,
+    "reference_rms": 0.8785375072632663,
+    "rel_rms": 0.04971644982843971
+   }
+  ],
+  "gpu-auto2_vs_gpu-auto": [
+   {
+    "image": 0,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.7605975039549973,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 1,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.8721374127041884,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 2,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.8966108111776735,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 3,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.8785375072632663,
+    "rel_rms": 0.0
+   }
+  ],
+  "gpu-off_vs_gpu-auto": [
+   {
+    "image": 0,
+    "max_abs": 1.726654052734375,
+    "min_row_cosine": 0.9997275614104435,
+    "reference_rms": 0.7605975039549973,
+    "rel_rms": 0.008351287216466023
+   },
+   {
+    "image": 1,
+    "max_abs": 3.8976783752441406,
+    "min_row_cosine": 0.9974269292612263,
+    "reference_rms": 0.8721374127041884,
+    "rel_rms": 0.017585049366507205
+   },
+   {
+    "image": 2,
+    "max_abs": 10.873859405517578,
+    "min_row_cosine": 0.989019379346495,
+    "reference_rms": 0.8966108111776735,
+    "rel_rms": 0.028209481723651744
+   },
+   {
+    "image": 3,
+    "max_abs": 32.72096252441406,
+    "min_row_cosine": 0.9226690952895573,
+    "reference_rms": 0.8785375072632663,
+    "rel_rms": 0.05531540357055006
+   }
+  ],
+  "gpu-on_vs_gpu-auto": [
+   {
+    "image": 0,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.7605975039549973,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 1,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.8721374127041884,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 2,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.8966108111776735,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 3,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 0.8785375072632663,
+    "rel_rms": 0.0
+   }
+  ]
+ },
+ "reference": "gpu-auto"
+}
