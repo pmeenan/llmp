@@ -1377,6 +1377,9 @@ TEST(ComponentsDsv4Test, TapLayerBoundsAreCheckedBeforeEnteringAdjustment) {
   std::vector<spec::ReadRule> reads(mapping.reads.begin(), mapping.reads.end());
   mapping.reads = reads;
   const auto count = static_cast<std::int64_t>(target->stages.front().layers.size());
+  // The list must name ascending distinct layers, so an in-range entry at or past
+  // the second one is refused for its order rather than its bounds.
+  const auto next = selected.size() > 1 ? selected[1] : std::numeric_limits<std::int64_t>::max();
   for (const bool entering : {false, true}) {
     reads.front().entering = entering;
     for (const auto entry :
@@ -1387,11 +1390,17 @@ TEST(ComponentsDsv4Test, TapLayerBoundsAreCheckedBeforeEnteringAdjustment) {
       auto composed =
           spec::ComposeDrafter(*target, spec::mappings::Dsv4Mapping(), mapping, source, *values);
       const bool valid = entering ? entry > 0 && entry <= count : entry >= 0 && entry < count;
-      ASSERT_EQ(composed.has_value(), valid);
       if (!valid) {
+        ASSERT_FALSE(composed.has_value());
         EXPECT_NE(composed.error().find("names no layer"), std::string::npos);
         continue;
       }
+      if (entry >= next) {
+        ASSERT_FALSE(composed.has_value());
+        EXPECT_NE(composed.error().find("ascending distinct layers"), std::string::npos);
+        continue;
+      }
+      ASSERT_TRUE(composed.has_value()) << composed.error();
       const auto& taps = composed->stages.front().taps;
       const auto tap = std::ranges::find(taps, "features_0", &spec::FeatureTap::name);
       ASSERT_NE(tap, taps.end());
