@@ -591,6 +591,15 @@ D1, D2 and T9 landed; details in the audit above):
       re-measure C2/C4 budgeted verify. The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
       has no mapping.
+- [ ] **PScope follow-ups** (PScope landed 2026-11-13: shared prefixes are
+      node-wide per model across API keys, D-055 owner note): (F7)
+      `BeginScoringPrompt(resume=true)` passes `fresh=false` and may reach
+      the shared-prefix or copy-on-fork paths, which clear `score_rows_`;
+      check, or gate that reuse on `!scoring_`. (F3) the fake model's logits
+      depend only on the last token and position, so the node-wide prefix
+      test proves the state is present, not its content: add a cell-token
+      check through the fake KV layout. M5 must enforce caller scope on
+      continuations, turn checkpoints and copy-on-fork when API keys arrive.
 - [ ] **HDraft: history drafts beside a drafter, across requests and turns**
       (owner, 2026-11-13; after or beside S1b, which adds the per-request
       acceptance profile). History-copy drafting (`src/execution/history_drafts.cc`)
