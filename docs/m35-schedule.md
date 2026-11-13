@@ -203,6 +203,10 @@ Lane D is the critical path (8+ L items) **(inf)**. When B finishes the FA chain
 one TTS or video item to a second pipeline builder rather than starting more kernel
 work, keeping four builders.
 
+**Landed 2026-11-12/13** (plan.md holds each item's status): D5, fill1, tools3a, fail-fast, F11b-1,
+fill2, tools3b, C7, F11b-2, fill3 (N3, N5, N6; N7 closed), D3b, D3a-h, MediaAPI (MP4 spill moved
+to P8). In flight: G4/G4b, D3a-i, G5. Reopened: G6c (rewrite on b12318). New: F11b-3, D3a-i.
+
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):
 - **IC-1:** after d3ai, D5, tools3a and tools3b land. Afterwards every timing baseline is post-D5.
   *Passed 2026-11-13 on main f2339d8a (spark-b, job `ic1`): 4,744/4,744, none skipped; one
