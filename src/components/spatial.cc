@@ -316,6 +316,10 @@ std::expected<void, std::string> ConvReference(SpatialRefIO& io) {
     }
     io.kernel = bound_kernel;
     io.bias = bound_bias;
+  } else if (io.instance.params.Flag("paired")) {
+    // The kernel and bias alone hold no second kernel: never compute a
+    // paired convolution without it.
+    return std::unexpected("a paired convolution reference takes its weights by role");
   }
   auto out = ConvShape(io.instance, io.shape);
   const auto count = Values(io.shape);

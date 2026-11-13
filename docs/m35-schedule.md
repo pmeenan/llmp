@@ -205,13 +205,22 @@ work, keeping four builders.
 
 **Landed 2026-11-12/13** (plan.md holds each item's status): D5, fill1, tools3a, fail-fast, F11b-1,
 fill2, tools3b, C7, F11b-2, fill3 (N3, N5, N6; N7 closed), D3b, D3a-h, MediaAPI (MP4 spill moved
-to P8). In flight: G4/G4b, D3a-i, G5. Reopened: G6c (rewrite on b12318). New: F11b-3, D3a-i.
+to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b. In flight: G4, S1/J1c, F11, P1b. Reopened: G6c
+(rewrite on b12318). New: F11b-3.
 
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):
 - **IC-1:** after d3ai, D5, tools3a and tools3b land. Afterwards every timing baseline is post-D5.
   *Passed 2026-11-13 on main f2339d8a (spark-b, job `ic1`): 4,744/4,744, none skipped; one
   `DISABLED_` timing benchmark not run by design. It also covers D3b (landed f41c6748).*
-- **IC-2..n:** every 3-5 landed slices.
+- **IC-2:** after D3a-i, G5, P3b-1a, D3a-j and P3b-1b. *Failed 3 of 4,768 on main 3e539765
+  (spark-b, job `ic2`): `merge.spatial` (P3b-1b) missing from the component catalog's CPU and GPU
+  recipes, and G5's `product.tf32` site on `attention.gdn` lacking the sigmoid-gate condition its
+  sibling sites carry. Fixed in slice ic2fix (the catalog recipes also cover the P3b-1b
+  options: paired `conv.spatial`, resized `embedding.position` both corner conventions,
+  `rope.spatial` vision/qkv, `merge.spatial` both orders); then 4,768/4,768 on the fixed tree
+  (spark-b, job `ic2fix-3`), none skipped; one `DISABLED_` timing benchmark not run by design.
+  Qwen3.8 GGUF's frozen heads, state and spill pin unchanged (`ic2fix-pin`).*
+- **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
 

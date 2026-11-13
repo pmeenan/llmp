@@ -609,7 +609,8 @@ const ComponentDef& AttentionGdn() {
                     .change = ir::NumericalChange::kTf32ProductInput,
                     .anchors = numerics::kProductAnchors,
                     .roles = kTf32ProductRoles,
-                    .encodings = numerics::kFloatEncodings},
+                    .encodings = numerics::kFloatEncodings,
+                    .when = kSigmoidGate},
   };
   static const ComponentDef def{
       .kind = "attention.gdn",

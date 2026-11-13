@@ -756,7 +756,9 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
     auto want = test_catalog::GeneralSpatialOracle(sc, instance, input_d, general_ports, roles);
     ASSERT_TRUE(want.has_value()) << sc.ref.kind << " (" << sc.label << "): " << want.error();
     oracle.output = std::move(*want);
-  } else if (sc.ref.kind == "projection.spatial") {
+  } else if (sc.ref.kind == "projection.spatial" ||
+             (sc.ref.kind == "conv.spatial" && instance.params.Flag("paired"))) {
+    // Weights by role (a paired convolution's second kernel too).
     std::vector<std::span<const float>> bound_weights;
     bound_weights.reserve(instance.ref->weights.size());
     for (const spec::WeightBinding& binding : instance.ref->weights) {
@@ -833,7 +835,16 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
   }
   if (sc.ref.kind == "conv.spatial" && !temporal) {
     ASSERT_FALSE(lowered->plan.steps.empty());
-    EXPECT_EQ(lowered->plan.steps.front().implementation, "ggml.conv2d.f32");
+    if (sc.ref.Find("paired") != nullptr) {
+      // Its kernels converted to F32 and summed first, then one convolution
+      // (a patch embedding's: strided by its kernel).
+      EXPECT_TRUE(std::ranges::any_of(lowered->plan.steps, [](const auto& step) {
+        return step.implementation == kg::kConv2dStridedName ||
+               step.implementation == "ggml.conv2d.f32";
+      }));
+    } else {
+      EXPECT_EQ(lowered->plan.steps.front().implementation, "ggml.conv2d.f32");
+    }
   }
 
   for (const kn::InputSlot& slot : lowered->inputs) {

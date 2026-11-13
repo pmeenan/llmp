@@ -620,35 +620,53 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
   recipes.push_back({
       .kind = "conv.spatial",
       .version = 1,
-      .cases = {CatalogSpatialCase{
-                    .label = "bf16-temporal-folded-view-preserves-source-bytes",
-                    .ref =
-                        MakeRef("conv.spatial", 1,
-                                {P("in_channels", I(2)), P("kernel", I(2)), P("out_channels", I(3)),
-                                 P("padding", I(1)), P("temporal_kernel", I(3))},
-                                {{.role = "kernel", .tensor = "kernel"},
-                                 {.role = "bias", .tensor = "bias"}}),
-                    .owner = SpatialOwner{0, {3, 2, 2, 1}},
-                    .inputs = {},
-                    .links = {},
-                    .tensors = {BoundTensor{"kernel",
-                                            ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 6}))},
-                                BoundTensor{"bias", ir::Dense(Encoding::kBF16, ir::ShapeOf({3}))}},
-                },
-                CatalogSpatialCase{
-                    .label = "f32",
-                    .ref = MakeRef("conv.spatial", 1,
-                                   {P("in_channels", I(2)), P("kernel", I(3)),
-                                    P("out_channels", I(3)), P("padding", I(1))},
-                                   {{.role = "kernel", .tensor = "kernel"},
-                                    {.role = "bias", .tensor = "bias"}}),
-                    .owner = SpatialOwner{0, {2, 2, 2, 1}},
-                    .inputs = {},
-                    .links = {},
-                    .tensors = {BoundTensor{"kernel",
-                                            ir::Dense(Encoding::kF32, ir::ShapeOf({3, 3, 2, 3}))},
-                                BoundTensor{"bias", ir::Dense(Encoding::kF32, ir::ShapeOf({3}))}},
-                }},
+      .cases =
+          {CatalogSpatialCase{
+               .label = "bf16-temporal-folded-view-preserves-source-bytes",
+               .ref = MakeRef(
+                   "conv.spatial", 1,
+                   {P("in_channels", I(2)), P("kernel", I(2)), P("out_channels", I(3)),
+                    P("padding", I(1)), P("temporal_kernel", I(3))},
+                   {{.role = "kernel", .tensor = "kernel"}, {.role = "bias", .tensor = "bias"}}),
+               .owner = SpatialOwner{0, {3, 2, 2, 1}},
+               .inputs = {},
+               .links = {},
+               .tensors = {BoundTensor{"kernel",
+                                       ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 6}))},
+                           BoundTensor{"bias", ir::Dense(Encoding::kBF16, ir::ShapeOf({3}))}},
+           },
+           CatalogSpatialCase{
+               .label = "f32",
+               .ref = MakeRef("conv.spatial", 1,
+                              {P("in_channels", I(2)), P("kernel", I(3)), P("out_channels", I(3)),
+                               P("padding", I(1))},
+                              {{.role = "kernel", .tensor = "kernel"},
+                               {.role = "bias", .tensor = "bias"}}),
+               .owner = SpatialOwner{0, {2, 2, 2, 1}},
+               .inputs = {},
+               .links = {},
+               .tensors = {BoundTensor{"kernel",
+                                       ir::Dense(Encoding::kF32, ir::ShapeOf({3, 3, 2, 3}))},
+                           BoundTensor{"bias", ir::Dense(Encoding::kF32, ir::ShapeOf({3}))}},
+           },
+           // Qwen3-VL's patch embedding (slice P3b-1b): two BF16 kernels
+           // summed in F32, strided and unpadded.
+           CatalogSpatialCase{
+               .label = "bf16-paired",
+               .ref = MakeRef("conv.spatial", 1,
+                              {P("in_channels", I(3)), P("kernel", I(2)), P("out_channels", I(4)),
+                               P("paired", B(true)), P("stride", I(2))},
+                              {{.role = "kernel", .tensor = "kernel"},
+                               {.role = "bias", .tensor = "bias"},
+                               {.role = "kernel2", .tensor = "kernel2"}}),
+               .owner = SpatialOwner{0, {4, 6, 3, 1}},
+               .inputs = {},
+               .links = {},
+               .tensors =
+                   {BoundTensor{"kernel", ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 4}))},
+                    BoundTensor{"bias", ir::Dense(Encoding::kF32, ir::ShapeOf({4}))},
+                    BoundTensor{"kernel2", ir::Dense(Encoding::kBF16, ir::ShapeOf({2, 2, 3, 4}))}},
+           }},
   });
 
   // projection.spatial keeps the matrix in its source encoding and widens
@@ -869,27 +887,93 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
       .kind = "embedding.position",
       .version = 1,
       .cases = {CatalogSpatialCase{
-          .label = "f32",
-          .ref = MakeRef("embedding.position", 1, {P("channels", I(2)), P("positions", I(4))},
-                         {{.role = "table", .tensor = "table"}}),
-          .owner = SpatialOwner{0, {2, 2, 2, 1}},
-          .inputs = {},
-          .links = {},
-          .tensors = {{"table", ir::Dense(Encoding::kF32, ir::ShapeOf({2, 4}))}},
-      }},
+                    .label = "f32",
+                    .ref = MakeRef("embedding.position", 1,
+                                   {P("channels", I(2)), P("positions", I(4))},
+                                   {{.role = "table", .tensor = "table"}}),
+                    .owner = SpatialOwner{0, {2, 2, 2, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {{"table", ir::Dense(Encoding::kF32, ir::ShapeOf({2, 4}))}},
+                },
+                // A square table resized to the planes (Qwen3-VL's, slice P3b-1b), with
+                // aligned and half-pixel corners, up and down in each axis.
+                CatalogSpatialCase{
+                    .label = "side-aligned",
+                    .ref = MakeRef("embedding.position", 1,
+                                   {P("channels", I(3)), P("positions", I(16)), P("side", I(4))},
+                                   {{.role = "table", .tensor = "table"}}),
+                    .owner = SpatialOwner{0, {7, 3, 3, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {{"table", ir::Dense(Encoding::kF32, ir::ShapeOf({3, 16}))}},
+                },
+                CatalogSpatialCase{
+                    .label = "side-half-pixel",
+                    .ref = MakeRef("embedding.position", 1,
+                                   {P("channels", I(3)), P("corners", N("half_pixel")),
+                                    P("positions", I(16)), P("side", I(4))},
+                                   {{.role = "table", .tensor = "table"}}),
+                    .owner = SpatialOwner{0, {3, 7, 3, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {{"table", ir::Dense(Encoding::kF32, ir::ShapeOf({3, 16}))}},
+                }},
   });
   // Gemma 4's gemma4v tower (components/vision_blocks.cc, slice P3a-3).
   recipes.push_back({
       .kind = "rope.spatial",
       .version = 1,
       .cases = {CatalogSpatialCase{
-          .label = "f32",
-          .ref = MakeRef("rope.spatial", 1, {P("heads", I(2)), P("base", R(100.0))}),
-          .owner = SpatialOwner{0, {3, 2, 8, 1}},
-          .inputs = {},
-          .links = {},
-          .tensors = {},
-      }},
+                    .label = "f32",
+                    .ref = MakeRef("rope.spatial", 1, {P("heads", I(2)), P("base", R(100.0))}),
+                    .owner = SpatialOwner{0, {3, 2, 8, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                // Qwen3-VL's (slice P3b-1b): GGML's VISION sections over a fused Q, K, V.
+                CatalogSpatialCase{
+                    .label = "vision-qkv",
+                    .ref = MakeRef("rope.spatial", 1,
+                                   {P("heads", I(2)), P("base", R(10000.0)),
+                                    P("layout", N("vision")), P("qkv", B(true))}),
+                    .owner = SpatialOwner{0, {4, 3, 48, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                }},
+  });
+  // Qwen3-VL's 2 x 2 merge (slice P3b-1b), both orders, and a 3 x 3 one.
+  recipes.push_back({
+      .kind = "merge.spatial",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+                    .label = "row",
+                    .ref = MakeRef("merge.spatial", 1, {P("kernel", I(2))}),
+                    .owner = SpatialOwner{0, {6, 4, 5, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "column",
+                    .ref =
+                        MakeRef("merge.spatial", 1, {P("kernel", I(2)), P("order", N("column"))}),
+                    .owner = SpatialOwner{0, {6, 4, 5, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                CatalogSpatialCase{
+                    .label = "column-3x3",
+                    .ref =
+                        MakeRef("merge.spatial", 1, {P("kernel", I(3)), P("order", N("column"))}),
+                    .owner = SpatialOwner{0, {6, 9, 2, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                }},
   });
   recipes.push_back({
       .kind = "glu.spatial",
@@ -1348,7 +1432,11 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
       .auxiliary = aux_d,
       .auxiliary_shape = aux_shape,
   };
-  if (sc.ref.kind == "projection.spatial") {
+  // Weights by role where the kernel and bias do not hold them all (a
+  // paired convolution's second kernel).
+  const bool by_role = sc.ref.kind == "projection.spatial" ||
+                       (sc.ref.kind == "conv.spatial" && instance.params.Flag("paired"));
+  if (by_role) {
     std::vector<std::span<const float>> bound_weights;
     bound_weights.reserve(instance.ref->weights.size());
     for (const spec::WeightBinding& binding : instance.ref->weights) {
