@@ -472,8 +472,9 @@ the commit gate.
     adversarial reviews and debugging; sonnet builds ordinary slices
     (serving, API, config, importer mappings, tools, docs, reference
     scripts, gate runs). Set effort explicitly on every agent: low for
-    mechanical work, medium for ordinary builders, high only for design,
-    debugging and heavy-path review. Agents read logs, diffs and
+    mechanical work, medium for everything else, opus included; high only
+    where a task is expected to really need it (a problem a medium attempt
+    did not crack). Agents read logs, diffs and
     transcripts by `tail`/`grep` or through a sonnet subagent that returns
     only its conclusion, hand off at about 60% context with a state list,
     decide quality questions under rule 11 instead of handing back, and
