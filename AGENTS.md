@@ -427,7 +427,10 @@ the commit gate.
       the axis (it does not batch, or batches differently), measure
       quality against truth rather than borrowing an unrelated spread.
       Exact checks are for invariants that must hold (no cross-request
-      leak, bit-reproducible at a fixed composition). Before refusing a
+      leak, bit-reproducible at a fixed composition). A result measured
+      closer to the truth than the reference passes even where it falls
+      outside the reference's agreement spread: being more accurate than
+      another engine is not a failure (owner, 2026-11-13). Before refusing a
       feature or leaving a quant unqualified on a failed gate, check
       whether the gate measured agreement or quality, and re-gate on
       quality if it was agreement.
