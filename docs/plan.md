@@ -613,10 +613,18 @@ D1, D2 and T9 landed; details in the audit above):
       (c) *a cross-request cache:* an n-gram index shared across a node's
       conversations (subagents reading the same files, the same system
       prompt and tool schemas), with bounded memory from real resources
-      (D-102), eviction by the reclaim order, and per-tenant scoping. Drafts
-      never change output, but acceptance changes timing, so a shared index
-      is a cross-conversation timing channel: scope it to one API key or
-      client by default and record the choice (D-014's privacy default).
+      (D-102) and eviction by the reclaim order. Drafts never change
+      output; acceptance changes timing, a cross-conversation timing
+      channel the owner accepts (2026-11-13: detection is acceptable, raw
+      extraction without existing knowledge is not), so the index is
+      node-wide and never returns its contents to a request.
+      *Workload source (owner, 2026-11-13):* the owner's own Claude Code
+      session transcripts on the workstation
+      (`~/.claude/projects/*/*.jsonl`, dozens of long coding sessions
+      across projects) may be mined for the agent workload in (b) and (c).
+      They stay on the workstation and the Sparks: only derived statistics
+      (match lengths, acceptance, hit rates) go into Git, never transcript
+      text (rule 8), and secrets in them are never printed or logged.
       Also: sampled requests never use history proposals (sampled
       speculation's open item); include them once it lands.
 - [ ] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
