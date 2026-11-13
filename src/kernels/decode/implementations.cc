@@ -303,8 +303,9 @@ std::string TemplateText(Template t, std::string_view mma) {
   switch (t) {
     case Template::kVector:
       return "VectorKernel<D, cols 1|2|4|8|16>: a warp per output row, 8 warps a block; each lane "
-             "decodes 16-value segments at a 32-segment stride into registers and sums each input "
-             "row with fmaf in k order, then a warp sum, times the tensor scale";
+             "decodes 16-value segments at a 32-segment stride into registers (for K >= 8192 and "
+             "up to four rows, four ahead of their sums) and sums each input row with fmaf in k "
+             "order, then a warp sum, times the tensor scale";
     case Template::kPrepareI16:
       return "I16 Prepare kernel only: explicit paid U8 activation [72*(K/32), rows], "
              "align8; block {float d,uint32 padding0,int32 hi[8],lo[8]}, negative d raw-F32 "

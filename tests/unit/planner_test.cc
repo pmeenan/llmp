@@ -924,6 +924,71 @@ TEST(PlannerPolicyTest, NumericalQualificationsBindOnlyTheActiveNonzeroIdentityA
   EXPECT_NE(Digest(qualified), key);
 }
 
+// A block drafter's injection runs in its target's steps: a product of the
+// drafter stage's weight is qualified by that stage's own facts
+// (Policy::injected_numerical) and never by the active stage's, and the
+// active stage's own products never by the injected stage's facts.
+TEST(PlannerPolicyTest, InjectedStageFactsQualifyOnlyThatStagesWeights) {
+  const auto source = base::Sha256{}.Update("target receipts").Finish();
+  const auto semantic = base::Sha256{}.Update("composed spec").Finish();
+  const auto drafter_source = base::Sha256{}.Update("drafter receipts").Finish();
+  NumericalQualification grant{.change = NumericalChange::kBlock32I16ProductInput,
+                               .evidence = base::Sha256{}.Update("drafter evidence").Finish(),
+                               .source = drafter_source,
+                               .semantic = semantic,
+                               .stage = 1,
+                               .component = 3,
+                               .anchor = ir::Primitive(Op::kMatMul),
+                               .arch = 121,
+                               .min_rows = 2,
+                               .max_rows = 2,
+                               .max_k = 64,
+                               .max_n = 32,
+                               .exact_dimensions = true,
+                               .weight_role = 0};
+  auto own = grant;
+  own.source = source;
+  own.stage = 0;
+  own.evidence = base::Sha256{}.Update("target evidence").Finish();
+  const auto drafter = NumericalQualifications::Bind(std::array{grant}, drafter_source, semantic);
+  const auto target = NumericalQualifications::Bind(std::array{own}, source, semantic);
+  ASSERT_TRUE(drafter && target);
+  const auto registry = Registry();
+  const auto qualify = [&](const Policy& policy, std::uint16_t weight_stage) {
+    ir::Builder builder;
+    builder.SetComponent(3);
+    auto ref = W(0);
+    ref.component = 3;
+    ref.stage = weight_stage;
+    const auto weight = builder.Weight(Q8(64, 32), ref);
+    const auto input = builder.Input(F32({64U, 2U}));
+    const auto output = builder.MatMul(weight, input);
+    builder.Output(output);
+    const auto graph = Finish(builder);
+    const SelectionView view(registry, kDevice, policy, false, false);
+    return view.Qualification(grant.change, graph, graph.node(graph.producer(output)));
+  };
+  Policy alone{.numerical = *target, .active_stage = 0};
+  // Without the drafter's facts, its weight is never qualified in the target.
+  EXPECT_FALSE(qualify(alone, 1));
+  ASSERT_TRUE(qualify(alone, 0));
+  EXPECT_EQ(qualify(alone, 0)->evidence, own.evidence);
+  Policy injected = alone;
+  injected.injected_numerical = *drafter;
+  injected.injected_stage = 1;
+  EXPECT_NE(Digest(injected), Digest(alone));
+  ASSERT_TRUE(qualify(injected, 1));
+  EXPECT_EQ(qualify(injected, 1)->evidence, grant.evidence);
+  // The target's own product keeps its own facts, not the drafter's.
+  ASSERT_TRUE(qualify(injected, 0));
+  EXPECT_EQ(qualify(injected, 0)->evidence, own.evidence);
+  // A weight of a third stage is qualified by neither.
+  EXPECT_FALSE(qualify(injected, 2));
+  // The injected facts answer only for the stage they name.
+  injected.injected_stage = 2;
+  EXPECT_FALSE(qualify(injected, 1));
+}
+
 TEST(PlannerPolicyTest, ScalarIncumbentCannotAuthorizeMoreRowsOtherRolesOrGeometry) {
   const auto source = base::Sha256{}.Update("exact scalar checkpoint receipts").Finish();
   const auto semantic = base::Sha256{}.Update("exact scalar admitted spec").Finish();

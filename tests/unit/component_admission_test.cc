@@ -13,6 +13,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <set>
 #include <span>
@@ -49,9 +50,11 @@
 #include "runtime/calibration.h"
 #include "runtime/component_admission_internal.h"
 #include "runtime/numerical_evidence.h"
+#include "spec/mappings/drafters.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
+#include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/stored.h"
 #include "spec_fixtures.h"
@@ -1829,6 +1832,181 @@ TEST(ComponentAdmissionDrafterTest, SelectedHeadsAreIndependentOfAnchoredAndBloc
   std::erase_if(output.weights, [](const auto& w) { return w.role != "weight"; });
   sp::Canonicalize(*block);
   check_selected(*block, target.source, drafter);
+}
+
+// D3a-h remainder: DSpark's Q8_0 injection projection (embedding.inject `fc`)
+// takes the block32 signed-16 grant from its own scoped record only, in the
+// drafter stage's facts (the target's steps consult them for it, never the
+// target's own); its table and norm get none.
+TEST(ComponentAdmissionDrafterTest, InjectFcI16GrantComesFromItsOwnScopedRecord) {
+  namespace co = llmp::components;
+  auto target = llmp::test_support::Dsv4ImportTarget();
+  const auto& profile = fam::DsparkDeepSeekV4Flash();
+  auto drafter = llmp::test_support::dsv4::SourceOf(
+      "dflash", llmp::test_support::dsv4::DrafterResources(profile), sp::mappings::DsparkMapping());
+  auto values = fam::DsparkValues(profile);
+  ASSERT_TRUE(values);
+  auto block = sp::ComposeDrafter(target.model, *target.mapping, sp::mappings::DsparkMapping(),
+                                  drafter, *values);
+  ASSERT_TRUE(block) << block.error();
+  const auto instances = co::InstancesOf(*block, 1).value();
+  ASSERT_TRUE(instances.embedding);
+  const auto& inject = *instances.embedding;
+  ASSERT_EQ(inject.def->kind, "embedding.inject");
+  const auto binding = std::ranges::find(inject.ref->weights, "fc", &sp::WeightBinding::role);
+  ASSERT_NE(binding, inject.ref->weights.end());
+  const auto tensor = std::ranges::find(drafter.tensors, binding->tensor, &sp::SourceTensor::name);
+  ASSERT_NE(tensor, drafter.tensors.end());
+  tensor->format.encoding = fm::Encoding::kQ8_0;
+  const auto table = rt::ComponentNumericalEvidenceTable();
+  const auto own = std::ranges::find(
+      table, "docs/experiments/m35-d3a-ggml-v090/d3ai-inject-i16-quality-evidence.json",
+      &rt::ComponentNumericalEvidence::report);
+  ASSERT_NE(own, table.end());
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts = rt::AdmittedNumerics(*block, drafter, Origins(), block->Digest(),
+                                          {.context = 8192, .slots = 4}, 1, NumericalDevice(),
+                                          NumericalFunder(owner));
+  ASSERT_TRUE(facts && *facts) << (facts ? "" : facts.error());
+  std::set<std::string> roles;
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.change != pl::NumericalChange::kBlock32I16ProductInput ||
+        grant.component != inject.index)
+      continue;
+    EXPECT_EQ(grant.stage, 1);
+    EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest);
+    EXPECT_LE(grant.max_rows, 15U);
+    roles.insert(std::string(inject.def->roles[grant.weight_role].name));
+  }
+  EXPECT_EQ(roles, (std::set<std::string>{"fc"}));
+}
+
+// Review B1 (D3a-h remainder): the injection record covers only the fc it
+// measured (DSpark's 12,288 x 4,096). DFlash2's embedding.inject fc shares the
+// component and role but was never measured: its Q8_0 fc gets no grant, and
+// no other record grants it I16 either.
+TEST(ComponentAdmissionDrafterTest, Dflash2Q8FcTakesNoInjectI16Grant) {
+  namespace co = llmp::components;
+  constexpr std::uint64_t kW = 64, kFf = 96, kVocab = 40, kHeads = 2, kKd = 128, kRank = 8;
+  const auto add = [](sp::Source& source, std::string name, std::vector<std::uint64_t> ne) {
+    fm::TensorFormat f = llmp::ir::Dense(
+        fm::Encoding::kF32, ne.size() == 1   ? llmp::ir::ShapeOf({ne[0]})
+                            : ne.size() == 2 ? llmp::ir::ShapeOf({ne[0], ne[1]})
+                                             : llmp::ir::ShapeOf({ne[0], ne[1], ne[2]}));
+    source.tensors.push_back(
+        {.name = std::move(name), .format = f, .part = fm::PartRole::kData, .experts = false});
+  };
+  sp::Source target_source{.architecture = "qwen35", .container = "gguf"};
+  add(target_source, "token_embd.weight", {kW, kVocab});
+  add(target_source, "output_norm.weight", {kW});
+  add(target_source, "output.weight", {kW, kVocab});
+  for (std::uint32_t l = 0; l < 6; ++l) {
+    const auto n = [&](std::string_view what) { return std::format("blk.{}.{}", l, what); };
+    add(target_source, n("attn_norm.weight"), {kW});
+    add(target_source, n("attn_q.weight"), {kW, 2 * 2 * 32});
+    add(target_source, n("attn_k.weight"), {kW, 32});
+    add(target_source, n("attn_v.weight"), {kW, 32});
+    add(target_source, n("attn_q_norm.weight"), {32});
+    add(target_source, n("attn_k_norm.weight"), {32});
+    add(target_source, n("attn_output.weight"), {2 * 32, kW});
+    add(target_source, n("ffn_norm.weight"), {kW});
+    add(target_source, n("ffn_gate.weight"), {kW, kFf});
+    add(target_source, n("ffn_up.weight"), {kW, kFf});
+    add(target_source, n("ffn_down.weight"), {kFf, kW});
+  }
+  const std::vector<sp::SourceValue> target_values{
+      {"qwen35.context_length", std::int64_t{4096}},
+      {"qwen35.embedding_length", std::int64_t{kW}},
+      {"qwen35.feed_forward_length", std::int64_t{kFf}},
+      {"qwen35.full_attention_interval", std::int64_t{1}},
+      {"qwen35.attention.layer_norm_rms_epsilon", 1e-6},
+      {"qwen35.attention.head_count", std::int64_t{2}},
+      {"qwen35.attention.head_count_kv", std::int64_t{1}},
+      {"qwen35.attention.key_length", std::int64_t{32}},
+      {"qwen35.attention.value_length", std::int64_t{32}},
+      {"qwen35.rope.dimension_count", std::int64_t{16}},
+      {"qwen35.rope.freq_base", 10000000.0},
+      {"qwen35.block_count", std::int64_t{6}},
+  };
+  auto target = sp::Synthesize(sp::mappings::Qwen35Mapping(), target_source, target_values);
+  ASSERT_TRUE(target) << target.error();
+  sp::Source drafter{.architecture = "dflash", .container = "gguf"};
+  add(drafter, "fc.weight", {5 * kW, kW});
+  add(drafter, "enc.output_norm.weight", {kW});
+  add(drafter, "output_norm.weight", {kW});
+  add(drafter, "selector_hidden.weight", {kW, kRank});
+  add(drafter, "selector_predecessor.weight", {kRank, kVocab});
+  add(drafter, "selector_successor.weight", {kRank, kVocab});
+  const std::uint64_t conv = (kW / 16) * 2 * 2;
+  add(drafter, "blk.0.attn_norm.weight", {kW});
+  add(drafter, "blk.0.attn_q.weight", {kW, kHeads * kKd});
+  add(drafter, "blk.0.attn_k.weight", {kW, kKd});
+  add(drafter, "blk.0.attn_v.weight", {kW, kKd});
+  add(drafter, "blk.0.attn_q_norm.weight", {kKd});
+  add(drafter, "blk.0.attn_k_norm.weight", {kKd});
+  add(drafter, "blk.0.attn_output.weight", {kHeads * kKd, kW});
+  add(drafter, "blk.0.attn_conv_base", {kW, 2, 2});
+  add(drafter, "blk.0.attn_conv_proj.weight", {kW, conv});
+  add(drafter, "blk.0.ffn_norm.weight", {kW});
+  add(drafter, "blk.0.ffn_gate.weight", {kW, kFf});
+  add(drafter, "blk.0.ffn_up.weight", {kW, kFf});
+  add(drafter, "blk.0.ffn_down.weight", {kFf, kW});
+  add(drafter, "blk.0.ffn_conv_base", {kW, 2, 2});
+  add(drafter, "blk.0.ffn_conv_proj.weight", {kW, conv});
+  const std::vector<sp::SourceValue> drafter_values{
+      {"dflash.block_count", std::int64_t{1}},
+      {"dflash.context_length", std::int64_t{4096}},
+      {"dflash.embedding_length", std::int64_t{kW}},
+      {"dflash.feed_forward_length", std::int64_t{kFf}},
+      {"dflash.attention.head_count", std::int64_t{kHeads}},
+      {"dflash.attention.head_count_kv", std::int64_t{1}},
+      {"dflash.attention.causal", false},
+      {"dflash.rope.freq_base", 10000000.0},
+      {"dflash.attention.layer_norm_rms_epsilon", 1e-6},
+      {"dflash.attention.key_length", std::int64_t{kKd}},
+      {"dflash.attention.value_length", std::int64_t{kKd}},
+      {"dflash.block_size", std::int64_t{8}},
+      {"dflash.conv_kernel_size", std::int64_t{2}},
+      {"dflash.conv_group_size", std::int64_t{16}},
+      {"dflash.selector_rank", std::int64_t{kRank}},
+      {"dflash.selector_top_k", std::int64_t{4}},
+      {"dflash.target_layers", std::vector<std::int64_t>{1, 2, 3, 4, 5}},
+      {"dflash.attention.sliding_window", std::int64_t{16}},
+      {"dflash.attention.sliding_window_pattern", std::vector<std::int64_t>{1}},
+      {"dflash.rope.dimension_sections",
+       std::vector<std::int64_t>{static_cast<std::int64_t>(kKd / 2), 0, 0, 0}},
+      {"tokenizer.ggml.mask_token_id", std::int64_t{kVocab - 1}},
+  };
+  auto composed = sp::ComposeDrafter(*target, sp::mappings::Qwen35Mapping(),
+                                     sp::mappings::Dflash2GgufMapping(), drafter, drafter_values);
+  ASSERT_TRUE(composed) << composed.error();
+  const auto instances = co::InstancesOf(*composed, 1).value();
+  ASSERT_TRUE(instances.embedding);
+  const auto& inject = *instances.embedding;
+  ASSERT_EQ(inject.def->kind, "embedding.inject");
+  const auto fc = std::ranges::find(drafter.tensors, "fc.weight", &sp::SourceTensor::name);
+  ASSERT_NE(fc, drafter.tensors.end());
+  fc->format.encoding = fm::Encoding::kQ8_0;
+  fc->format.layout = fm::Layout::kGgmlBlocks;
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts = rt::AdmittedNumerics(*composed, drafter, Origins(), composed->Digest(),
+                                          {.context = 4096, .slots = 1}, 1, NumericalDevice(),
+                                          NumericalFunder(owner));
+  ASSERT_TRUE(facts) << facts.error();
+  if (*facts)
+    for (const auto& grant : (*facts)->entries())
+      EXPECT_FALSE(grant.change == pl::NumericalChange::kBlock32I16ProductInput &&
+                   grant.component == inject.index)
+          << "DFlash2's unmeasured fc took an I16 grant";
+  // The record names its measured shape.
+  const auto table = rt::ComponentNumericalEvidenceTable();
+  const auto own = std::ranges::find(
+      table, "docs/experiments/m35-d3a-ggml-v090/d3ai-inject-i16-quality-evidence.json",
+      &rt::ComponentNumericalEvidence::report);
+  ASSERT_NE(own, table.end());
+  ASSERT_EQ(own->weight_shapes.size(), 1U);
+  EXPECT_EQ(own->weight_shapes[0].k, 12288U);
+  EXPECT_EQ(own->weight_shapes[0].n, 4096U);
 }
 
 TEST(ComponentAdmissionDrafterTest, SelectedMapFundingRequiresTheCompleteDenseDescriptor) {

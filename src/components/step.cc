@@ -2457,11 +2457,15 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         failure = std::format("an injection's tap {} was not kept", name);
         return {};
       }
+      // The tap's mean is the framework's; the injection that asked for it
+      // keeps its own component (its products' numerical authority).
       ir::Builder& b = sb.b();
+      const ir::Builder::Context caller = b.context();
       b.SetComponent(kFrameworkComponent);
       const ir::TensorId value = tap->point == spec::TapPoint::kLayerOut
                                      ? kept->second
                                      : TapOfStreams(b, kept->second, tap->point);
+      b.SetContext(caller);
       values.emplace(std::string(name), value);
       return value;
     };

@@ -30,6 +30,7 @@
 
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/numerics.h"
 #include "components/step.h"
 #include "ir/graph.h"
 #include "ir/op.h"
@@ -309,12 +310,24 @@ std::expected<void, std::string> EagleReference(RefIO& io) {
 }  // namespace
 
 const ComponentDef& EmbeddingInject() {
+  // The injection's projection of the target's features (DSpark's Q8_0 fc),
+  // which runs in its target's steps. Its block32 signed-16 evidence is its
+  // own record's (D3a-h remainder: drafter acceptance on fixed target tokens).
+  static constexpr std::array<std::string_view, 1> kI16ProductRoles{"fc"};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "product.block32_i16",
+                    .change = ir::NumericalChange::kBlock32I16ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kI16ProductRoles,
+                    .encodings = numerics::kI16WeightEncodings},
+  };
   static const ComponentDef def{
       .kind = "embedding.inject",
       .version = 1,
       .row_local = true,
       .params = kParams,
       .roles = kRoles,
+      .numerical = kNumericalSites,
       .shapes = Shapes,
 
       .emit = Emit,

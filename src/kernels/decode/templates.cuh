@@ -181,7 +181,10 @@ struct Q8VectorPdlSchedule {
 };
 #endif
 
-template <class D, int Cols, class Schedule = OrdinaryVectorSchedule>
+// Pipelined: the K >= 8,192 form (kPipelinedVectorK) for one to four rows, a separate
+// instantiation so shorter rows keep the one-segment loop's registers.
+inline constexpr std::uint32_t kPipelinedVectorK = 8192;
+template <class D, int Cols, class Schedule = OrdinaryVectorSchedule, bool Pipelined = false>
 __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) {
   const std::uint32_t lane = threadIdx.x & 31U;
   const std::uint32_t n = (blockIdx.x * kVectorWarps) + (threadIdx.x >> 5U);
@@ -196,8 +199,7 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
   for (int t = 0; t < Cols; ++t) {
     acc[t] = 0.0f;
   }
-  for (std::uint32_t seg = lane; seg < segs; seg += 32U) {
-    Values w;
+  const auto load = [&](std::uint32_t seg, Values& w) {
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__MUSACC__)
     if constexpr (std::is_same_v<Schedule, Q8VectorPdlSchedule>) {
       static_assert(std::is_same_v<D, Q8_0Blocks>);
@@ -207,6 +209,26 @@ __global__ void __launch_bounds__(kVectorWarps * 32) VectorKernel(const Args a) 
     {
       D::Load(a.w, row, seg, w);
     }
+  };
+  // Pipelined (K of 8,192 or more): several of a lane's segments are loaded
+  // before any is summed, so more loads are in flight; each row's sum still
+  // takes the segments in k order (the same fmaf sequence, so the same bits
+  // as one segment at a time). Shorter rows measured no gain (D3a-h remainder).
+  constexpr int kDepth = Pipelined && Cols <= 4 ? 4 : 1;
+  std::uint32_t seg = lane;
+  if constexpr (kDepth > 1) {
+    for (; seg + (32U * (kDepth - 1)) < segs; seg += 32U * kDepth) {
+      Values w[kDepth];
+#pragma unroll
+      for (int u = 0; u < kDepth; ++u) load(seg + (32U * static_cast<std::uint32_t>(u)), w[u]);
+#pragma unroll
+      for (int u = 0; u < kDepth; ++u)
+        Accumulate<Cols>(a, seg + (32U * static_cast<std::uint32_t>(u)), w[u], acc, a.x);
+    }
+  }
+  for (; seg < segs; seg += 32U) {
+    Values w;
+    load(seg, w);
     Accumulate<Cols>(a, seg, w, acc, a.x);
   }
   Schedule::After();
@@ -560,8 +582,8 @@ inline Status Launched(const char* what) {
 
 inline unsigned Blocks(std::uint32_t count, std::uint32_t per) { return (count + per - 1) / per; }
 
-template <class D, int Cols, class Schedule>
-Status LaunchVectorColumns(const Args& a, Stream stream) {
+template <class D, int Cols, class Schedule, bool Pipelined>
+Status LaunchVectorForm(const Args& a, Stream stream) {
   const dim3 grid(Blocks(a.outputs, kVectorWarps));
   const dim3 block(kVectorWarps * 32);
   auto* s = static_cast<cudaStream_t>(stream);
@@ -569,7 +591,8 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
   if constexpr (Schedule::kProgrammatic) {
     static_assert(std::is_same_v<D, Q8_0Blocks>);
     cudaFuncAttributes attributes{};
-    const cudaError_t queried = cudaFuncGetAttributes(&attributes, VectorKernel<D, Cols, Schedule>);
+    const cudaError_t queried =
+        cudaFuncGetAttributes(&attributes, VectorKernel<D, Cols, Schedule, Pipelined>);
     if (queried != cudaSuccess) {
       return std::unexpected(std::string("llmp.decode.vector.pdl attributes: ") +
                              cudaGetErrorString(queried));
@@ -585,7 +608,8 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
       config.stream = s;
       config.attrs = &attribute;
       config.numAttrs = 1;
-      const cudaError_t launched = cudaLaunchKernelEx(&config, VectorKernel<D, Cols, Schedule>, a);
+      const cudaError_t launched =
+          cudaLaunchKernelEx(&config, VectorKernel<D, Cols, Schedule, Pipelined>, a);
       if (launched != cudaSuccess) {
         return std::unexpected(std::string("llmp.decode.vector.pdl launch: ") +
                                cudaGetErrorString(launched));
@@ -594,8 +618,18 @@ Status LaunchVectorColumns(const Args& a, Stream stream) {
     }
   }
 #endif
-  VectorKernel<D, Cols><<<grid, block, 0, s>>>(a);
+  VectorKernel<D, Cols, OrdinaryVectorSchedule, Pipelined><<<grid, block, 0, s>>>(a);
   return Launched("llmp.decode.vector");
+}
+
+template <class D, int Cols, class Schedule>
+Status LaunchVectorColumns(const Args& a, Stream stream) {
+  // Four rows at most: at eight the pipelined form measured slower (the
+  // S1 bench, prereg-d3ai-vector-bench.json).
+  if constexpr (Cols <= 4) {
+    if (a.w.k >= kPipelinedVectorK) return LaunchVectorForm<D, Cols, Schedule, true>(a, stream);
+  }
+  return LaunchVectorForm<D, Cols, Schedule, false>(a, stream);
 }
 
 template <class D, class Schedule = OrdinaryVectorSchedule>

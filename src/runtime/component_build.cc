@@ -349,6 +349,33 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
   }
   const auto backend = hold.backend->Backend();
   const bool fp4_device = (backend.Device().features & execution::kFp4Mma) != 0;
+  // Each stage's numerical facts, from its own artifact. A block drafter's
+  // injection runs in its target's steps; those products read the drafter's
+  // weights, so the target's programs also carry the drafter's own facts for
+  // them (planner::Policy::injected_numerical), never the target's.
+  std::vector<std::shared_ptr<const planner::NumericalQualifications>> stage_numerics;
+  for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
+    const auto artifact_index = hold.spec.stages[stage].artifact;
+    const auto& admitted_artifact = artifact_index == 0 ? artifact : *drafter;
+    auto numerical = AdmittedNumerics(hold.spec, hold.sources.at(artifact_index),
+                                      admitted_artifact.sources(), hold.numerical_semantics[stage],
+                                      {.context = context, .slots = slots}, stage, backend);
+    if (!numerical) return Error(numerical.error());
+    stage_numerics.push_back(std::move(*numerical));
+  }
+  // One injecting stage is carried (a composition holds one drafter). With
+  // more than one, none is: every injected product stays on its exact
+  // recipe, as an unqualified foreign-stage weight always does.
+  std::uint16_t injecting = UINT16_MAX;
+  unsigned injectors = 0;
+  for (std::uint16_t stage = 1; stage < hold.spec.stages.size(); ++stage) {
+    auto instances = components::InstancesOf(hold.spec, stage);
+    if (instances && instances->embedding && instances->embedding->def->inject != nullptr) {
+      injecting = stage;
+      ++injectors;
+    }
+  }
+  if (injectors != 1) injecting = UINT16_MAX;
   std::vector<std::unique_ptr<engine::ComponentStepSource>> sources;
   for (std::uint16_t stage = 0; stage < hold.spec.stages.size(); ++stage) {
     auto stage_policy = stage == 0       ? std::optional(target_policy)
@@ -383,11 +410,11 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
                               hold.spec.stages[stage].role == spec::StageRole::kDrafter,
                               HoldsMxfp4Weights(admitted_artifact), fp4_device))
       stage_policy->products.mxfp8_activations = true;
-    auto numerical = AdmittedNumerics(hold.spec, hold.sources.at(artifact_index),
-                                      admitted_artifact.sources(), hold.numerical_semantics[stage],
-                                      {.context = context, .slots = slots}, stage, backend);
-    if (!numerical) return Error(numerical.error());
-    stage_policy->numerical = std::move(*numerical);
+    stage_policy->numerical = stage_numerics[stage];
+    if (stage == 0 && injecting != UINT16_MAX) {
+      stage_policy->injected_numerical = stage_numerics[injecting];
+      stage_policy->injected_stage = injecting;
+    }
     auto made = engine::ComponentStepSource::Create(
         {.spec = &hold.spec,
          .stage = stage,

@@ -98,6 +98,15 @@ constexpr std::array<std::string_view, 8> kMqaI16{"q_a",   "q_b",   "kv",     "o
                                                   "out_b", "idx_q", "idx_kv", "idx_gate"};
 constexpr std::array kAttentionI16Scope{Scope{"attention.mqa", Roles(kMqaI16)},
                                         Scope{"attention.qsa", Roles(kQkvo)}};
+// D3a-h's remainder: DSpark's injection projection, measured by the drafter's
+// acceptance on target tokens held fixed (the product runs in the target's
+// steps under the drafter's own facts and writes only the drafter's ring).
+constexpr std::array<std::string_view, 1> kInjectFc{"fc"};
+constexpr std::array kInjectI16Scope{Scope{"embedding.inject", Roles(kInjectFc)}};
+// Only the shape measured: DSpark's fc (three taps of DeepSeek V4 Flash's
+// 4,096 into 4,096). Another drafter's embedding.inject fc (DFlash2's) shares
+// the component and role but was never measured.
+constexpr std::array kInjectI16Shapes{NumericalEvidenceShape{.k = 12288, .n = 4096}};
 // Every schedule's row is Dot<1>'s bits (D3a-g round 2), so the per-row
 // arithmetic measured at one and four rows (and DSpark's draft/verify rows)
 // is the arithmetic of each listed row.
@@ -220,6 +229,19 @@ constexpr std::array kEvidence{
         .encodings = kI16Weights,
         .scope = kAttentionI16Scope,
         .rows = kAllI16Rows},
+    ComponentNumericalEvidence{
+        .change = NumericalChange::kBlock32I16ProductInput,
+        .semantic = "product.block32_i16",
+        .report = "docs/experiments/m35-d3a-ggml-v090/d3ai-inject-i16-quality-evidence.json",
+        .digest = "6f71db72ed074c5753aa166c65bdf1871d3d2d0b55c50233b79c0090685321e5",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kI16Weights,
+        .scope = kInjectI16Scope,
+        .rows = kAllI16Rows,
+        .weight_shapes = kInjectI16Shapes},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16HyperConnectionIntermediates,
                                .semantic = "hc.sigmoid_per_stream_norm",
                                .report = kNativeReport,

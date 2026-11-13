@@ -35,6 +35,7 @@ independent-reference checks and frozen-fixture repairs; see also
 | D3a-g round 2 (faster I16 dot, same bits) | [Below](#d3a-g-round-2-a-faster-bit-identical-i16-dot-2026-11-11) | Gemma26 (9 blocks) and Gemma31 (7) full gates **PASS**; gpt-oss C4 decode **FAIL** +3.02% (traced to the identical-code MoE expert kernel; workload-dependent: a copy workload is 1.0% faster); DeepSeek C2 decode **FAIL** +1.44%, C4 NOT PASSED +0.91% (about 1 ms of products a two-row step); Qwen3.8 GGUF C4 decode NOT PASSED (mean −0.24%, upper 1.08%). Pins, shared set, touched model tests and PDL audit pass. Timed with the withdrawn I16 attention sites; DeepSeek's row is superseded by the landed-scope gate |
 | D3a-g landed scope (I16 attention withdrawn) | [Below](#d3a-g-landed-scope-2026-11-11) | DeepSeek V4 **FAIL** at three blocks: decode C1/C2/C4 +3.13/+1.68/+4.05%; C4 prefill PASS; other prefill and wall cells open at the stop. FixedPrompt back to main's 1.499; main's DeepSeek pins pass unchanged. gpt-oss, Qwen3.8 GGUF and Gemma keep their round-2 verdicts (their plans have no mqa/qsa Q8_0) |
 | D3a-h: role-scoped evidence, I16 attention | [Below](#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12) | Evidence records scoped to components/roles; no captured plan changed (11 families). `attention.mqa`/`attention.qsa` I16 from their own record: decode-path NLL against llama.cpp PASS (DeepSeek V4 UD-Q2_K_XL and IQ2_XXS, Qwen3.8 UD-Q3_K_XL; chunks 1 and 4), DSpark drafter acceptance PASS; DSpark `fc` **FAIL**, excluded; the landed configuration's widened acceptance re-gate FAILed with the compressor roles (−1.27 pp, bound 1.0) and PASSes without them (+0.11 pp), so `comp_kv`/`comp_gate` stay exact. FixedPrompt 1.4030 of 2.0 with the landed scope (1.9947 with the ten-role scope; main 1.4990); DeepSeek pins re-recorded. DeepSeek V4 **FAIL** at six blocks: decode C1/C2/C4 −0.29/+1.30/+1.24% (C2 FAIL, C4 NOT PASSED), prefill and wall all PASS |
+| D3a-h remainder: injected products, re-gates | [Below](#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12) | The target's step programs carry the drafter stage's own facts: DSpark's injected `fc` (new scoped record) and `kv` run I16; fixed-target 48-turn acceptance 0.6193 against 0.6184 (bound 1.0 pp from its 0.07 pp spread) **PASS**. DeepSeek V4 against v0.6.0 on spark-b: landed tree **FAIL** at five blocks, C2 decode +1.58% (the other eight PASS, C4 decode −2.74%); final tree **FAIL** at three, C2 decode +1.65%. C2 traced: routed experts on different reply content +0.64 ms, the target's exact compressor +0.34 ms, I16 at two rows +0.24 ms a 58 ms step; C2 decode **accepted (orchestrator, 2026-11-12, D-085)**. Copy-workload C1 gap (−19%, main's): D3a-i |
 | History consensus speed beyond Gemma (S3) | [Below](#d3a-f-review-follow-up-2026-11-11) | Llama 3.2 1B: C1/C4 decode −2.08%/−0.65% against main without consensus; Qwen2.5 descriptive only (harness gap) |
 | Q8_0 outside the I16 grant (S4) | [Below](#d3a-f-review-follow-up-2026-11-11) | E4B Q8_0 PASS on sm_86 (X3 k4/k8, whole-model 10/10) and on the GB10 at 512-row chunks (10/10); grant not extended |
 | Final closure | Final controls above | Normal frozen 10 PASS; shared 4708 PASS/4709 selected, one pre-existing disabled timing test. Original failures and targeted repairs remain recorded; no full shared rerun |
@@ -500,7 +501,10 @@ the exact arm's plus R512's.
   0.65360 in three runs on both Sparks, turn for turn identical; the I16
   drafter's is 0.65504 (bound: no more than 1.0 pp lower), with the same
   tokens in all eight turns: **PASS**.
-- *DSpark's `fc` failed and keeps the exact-F32 product.* Its product runs in
+- *DSpark's `fc` failed and keeps the exact-F32 product.* (Later found: `fc` never
+  ran I16 in this arm either, because the injection built it under the framework
+  component, 65535, so the 2.92 pp drop below was all the target's changed
+  content; see the [remainder](#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12).) Its product runs in
   the target's step program (the target writes the drafter's injected rows),
   so it follows the target's policy and the drafter arm never exercised it. A
   pre-registered full arm (the candidate line in both policies: target and
@@ -607,6 +611,140 @@ the three pins pass after it (`d3ah-pins2`); no test skipped. Runtime-wide
 trigger-without-wait warnings. Header check (workstation, under hostlock):
 3749 files, 0 problems. spark: the earlier targeted set 118/118
 (`d3ah-targeted1`).
+
+## D3a-h remainder: injected products, re-gates and the C2 trace (2026-11-12)
+
+**Timing rules** were registered in [prereg-d3ai-speed.json](prereg-d3ai-speed.json)
+(SHA-256 `80c8b8d5…`; D3a-h's protocol, moved to spark-b) and, for the later
+tree, [prereg-d3ai-speed-addendum.json](prereg-d3ai-speed-addendum.json)
+(`e307c7b7…`), each before any block it governs; every gate step prints both
+hashes, both trees' manifests and both runtime digests. The old arm is v0.6.0
+(`e8fd6389`, `4ad1e112…`), rebuilt in `~/src/llmp-wt/d3ai-old` on spark-b
+(runtime `b6466ace…`).
+
+**The landed eight-role scope** (main `31f11a14`, manifest `54c906e7…`, runtime
+`467e9d2c…`; [record](d3ai-landed-deepseek-speed.json)):
+
+| Comparison | Blocks | Verdict | Decode C1 / C2 / C4 | Prefill C1 / C2 / C4 | Wall C1 / C2 / C4 |
+| --- | --- | --- | --- | --- | --- |
+| [DeepSeek V4, main](d3ai-landed-deepseek-speed.json) (spark-b) | 5 (stopped at FAIL) | **FAIL**: C2 decode +1.58% [+1.17, +1.99]; the other eight PASS | −1.80 / **+1.58** / −2.74 | −0.22 / −0.38 / −0.18 | −0.69 / +0.16 / −0.71 |
+| [DeepSeek V4, d3ai final tree](d3ai-final-deepseek-speed.json) (spark-b) | 3 (stopped at FAIL) | **FAIL**: C2 decode +1.65% [+1.35, +1.93]; C1 decode and every C4 cell PASS; C1 prefill/wall and C2 wall open at the stop | −1.34 / **+1.65** / −1.95 | −0.30 / −0.26 / −0.13 | −0.60 / +0.26 / −0.52 |
+
+Against D3a-h's ten-role gate on spark (−0.29/+1.30/+1.24%), C4 decode now
+passes clearly and C1 decode is faster; C2 decode stays about 1.5–1.7% slower
+than v0.6.0, on both trees. The two gates ran on spark-b, D3a-h's on spark.
+
+**The C2 trace** ([diagnostics](d3ai-deepseek-diagnostics.json); counters first:
+the gate isolated C2 decode, then one matched nsys pair of whole gate runs on
+the landed tree, new then old, `d3ai-diag1`). C2 decode steps (one token a
+request, no drafts) are 58.53 ms against 57.21 ms (+1.33 ms); C4 steps are
+1.0 ms *shorter* (76.40 against 77.42 ms). Per C2 step, by kernel time:
+- *routed experts* (`VecQKernel`, the same code in both arms): **+0.64 ms**.
+  The arms' measured replies differ in every C2 request, so their tokens route
+  to different experts; at C4 the same kernel is 1.21 ms *faster* in the new
+  arm. This is D3a-g's content dependence (gpt-oss), and the largest single
+  term.
+- *the target's compressor* (`comp_kv`/`comp_gate`, exact-F32 `VectorKernel`,
+  one launch each a layer, 1.83 ms) against v0.6.0's Q8_1 products of the
+  same launch counts (1.49 ms): **+0.34 ms**. They left the I16 grant in
+  D3a-h (the DSpark acceptance re-gate); no measure can hold the target's
+  tokens fixed while they change.
+- *I16 `MultiDot` at two rows* against v0.6.0's `VecQKernel` on the large
+  attention products: **+0.24 ms**; GGML's `MulMatVecQRowsKernel` against
+  v0.6.0's 1024×8 `VecQKernel`: +0.21 ms.
+- *DSpark's injected `fc`* (exact-F32, K 12288, one launch): 0.27 ms, which
+  the final tree moves to I16 (below).
+- less about 0.3 ms of quantization and elementwise kernels.
+
+**DSpark's injected products** (prereg [prereg-d3ai-quality.json](prereg-d3ai-quality.json),
+`2a7649d2…`, and its [addendum](prereg-d3ai-quality-addendum.json), `2d1fbc5d…`;
+record [d3ai-inject-i16-quality-evidence.json](d3ai-inject-i16-quality-evidence.json),
+`6f71db72…`; the measured binary carried the prereg's digest `2a7649d2…` as a
+placeholder, replaced afterwards, a digest-only change). The injection runs in the *target's* step program, but its
+products read the drafter's weights, so they were qualified by neither stage's
+facts: the target's admission lists only target instances, and a drafter
+entry never matched a target program (stage check). The target's programs now
+carry the drafter stage's own facts for products of drafter weights
+(`planner::Policy::injected_numerical`, set in `runtime/component_build.cc`
+when a later stage's embedding injects; `SelectionView::Qualification` uses
+them only for a product whose weight belongs to that stage). That moves
+DSpark's injected `kv` to I16 under the existing attention record (its role
+was already named; no measure had exercised it) and, with an `embedding.inject`
+`fc` site and a new record scoped to it, `fc`. A first candidate showed `fc`
+unmoved: the injection's tap lambda (`components/step.cc`) set the builder's
+component to the framework's and never restored it, so `fc`, its norm and its
+scale were built outside `embedding.inject` (component 65535) — fixed (the
+caller's context is restored) and pinned by
+`ComponentsDsv4Test.ATargetsStepInjectsItsFeaturesIntoItsDraftersRing`.
+
+The measure holds the target's tokens fixed: these products write only the
+drafter's ring, so every arm's 48 replies are the same tokens (checked turn by
+turn). 48-turn DSpark acceptance on spark-b: exact (main) 0.61838, three runs bit
+for bit; spread arm (the drafter's own attention products exact, as before
+D3a-h) 0.61905, so the bound is max(1.0, 2 × 0.067) = 1.0 pp; candidate with
+the fixed tree 0.61927 (+0.09 pp): **PASS**. The first candidate (only `kv`
+moved; INVALID for `fc`) also measured 0.61927, and per turn the two differ in
+22 of 48 turns, so `fc` did change drafts. Plans: the candidate attributes `fc`
+(rows 2 and 4, K 12288, N 4096) to the new record and 12 more injected `kv`
+products to the attention record, with no missing qualification under
+component 65535. The record covers only the shape measured, DSpark's fc
+(12,288 × 4,096): DFlash2's `embedding.inject` `fc` shares the component and
+role but was never measured and takes no grant (review B1;
+`ComponentAdmissionDrafterTest.Dflash2Q8FcTakesNoInjectI16Grant`). The target's pins pass unchanged; `dsv4_dspark` changed only
+its ring-state digests and was re-recorded after this measure (`d3ai-final-b`).
+
+**The exact vector kernel.** `VectorKernel` loads four of a lane's segments
+before summing them, in the same `fmaf` order (the same bits; the DeepSeek target
+pins pass unchanged on it), for K ≥ 8,192 at one to four rows only, as a separate
+instantiation (`Pipelined`) chosen at launch. The gates and the quality measure ran
+an earlier runtime-gated form of the same arithmetic (review S1: it raised every
+launch's registers, Q8_0 Cols 4 from 48 to 106); the split form needs no new gate.
+Its bench rule was registered first ([prereg-d3ai-vector-bench.json](prereg-d3ai-vector-bench.json),
+`a5ac71fc…`: no K 4096 case slower than base by more than 2%, every K 20480 case at
+rows 2/4/8 faster). On spark-b (`d3ai-m4-gpu`, base = main's kernel, two alternated
+passes) the then depth-2 form at eight rows **failed** it (K 20480 rows 8 +12.0%), and
+that form was dropped; the rest held: K 4096 rows 1/2/4/8 +1.2/−1.1/+0.8/+0.7%,
+K 20480 rows 1/2/4 −1.8/−7.5/−26.7%. The short-K and five-or-more-row
+instantiations keep main's 48 registers (Q8_0 and Q8_K Cols 4; `cuobjdump`), the
+pipelined one has 106. On the final form, merged onto main `f41c6748` (`d3ai-m8-gpu`,
+one pass per arm): K 4096 rows 1/2/4/8 +0.3/+2.8/+1.6/+2.7% (those launches run the
+unchanged one-segment instantiation, same code and 48 registers as base, so this is
+the single pass's noise), K 20480 rows 1/2/4/8 −1.1/−7.0/−27.5/−5.0% (rows 8 now on
+the unchanged form).
+
+**The final tree's C2 decode is unchanged** (+1.65%), as the trace predicts: the
+injected `fc` was about 0.27 ms of a 58 ms step, and the two largest terms are
+the routed experts on different content and the target's exact compressor.
+
+**Accepted (orchestrator, 2026-11-12, D-085).** DeepSeek V4's C2 decode at +1.6%
+against v0.6.0 is accepted under D-085's coarse rule: the matched 1% gate binds only
+M3.6's migration (applied the same way to D5), and the trace's largest term
+(+0.64 ms of +1.33 ms a C2 step) is the identical routed-expert kernel on different
+experts from different replies, not a code regression; the rest is the target's exact
+compressor (+0.34 ms), I16 at two rows (+0.24 ms) and GGML rows (+0.21 ms), less
+about 0.3 ms elsewhere. The copy workload's C1 gap below is plan item D3a-i.
+
+**A copy workload** ([diagnostics](d3ai-deepseek-diagnostics.json), `d3ai-copy`; not a
+gate): the gate harness with only its instruction replaced by a verbatim copy, as
+D3a-g did for gpt-oss, final tree against v0.6.0, two primed ABBA blocks. The
+arms' replies still differ (each repeats its own), so this is other content, not
+forced tokens: C2 decode +1.0% (upper 5.0%, two blocks), C4 decode +2.3%, and C1
+decode **19% slower** (42.7 against 35.9 tok/s). That C1 gap is main's, not this
+slice's: alternated C1 copy runs (`d3ai-copyc1`) give the landed tree 36.64–36.75 and
+the final tree 36.54 tok/s with the same reply, and v0.6.0 42.23–42.24 tok/s with a
+different reply, so the speculation path differs with the text (drafts and
+acceptance on another reply). It is not localized here; the gate workload's C1
+decode passes on both trees.
+
+**Checks** (final tree). spark, `d3ai-tgt-spark` (`--shared`, manifest
+`9f7f65b9…` before the records): `-LE 'models|timing' -R
+'Planner|ComponentAdmission|NumericalEvidence|ComponentsDsv4|DecodeGpu|I16|Decode|GgmlPdlOrder|ComponentBuild|LlmPolicy'`
+407/407 pass, none skipped (including the new `PlannerPolicyTest.InjectedStageFactsQualifyOnlyThatStagesWeights`
+and `ComponentAdmissionDrafterTest.InjectFcI16GrantComesFromItsOwnScopedRecord`);
+runtime-wide `tools/pdl_audit.py`: 0 accesses before a PDL wait, the same 27
+trigger-without-wait warnings. spark-b, `d3ai-final-b` (`--gpu`): `-L models -R
+Dsv4` 23/23 pass, none skipped, after the `dsv4_dspark` re-record; FixedPrompt
+passes (the target's bits are unchanged).
 
 ## Historical development and earlier snapshots
 

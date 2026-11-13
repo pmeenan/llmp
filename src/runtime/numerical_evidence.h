@@ -27,6 +27,11 @@ struct NumericalEvidenceScope {
   std::span<const std::string_view> roles{};
 };
 
+// A product weight's exact dimensions, K (its input width) by N.
+struct NumericalEvidenceShape {
+  std::uint64_t k = 0, n = 0;
+};
+
 struct ComponentNumericalEvidence {
   ir::NumericalChange change;
   std::string_view semantic, report, digest;
@@ -48,6 +53,10 @@ struct ComponentNumericalEvidence {
   // The D128 attention implementation's real head-size requirement, not a
   // benchmark shape or prompt/image geometry. Other checks stay in capability.
   std::uint64_t attention_head_dim = 0;
+  // The exact product weight shapes the report measured, when its claim
+  // covers only those (a component and role several mappings share, measured
+  // on one of them); empty: any shape of the scoped sites.
+  std::span<const NumericalEvidenceShape> weight_shapes{};
 };
 
 std::span<const ComponentNumericalEvidence> ComponentNumericalEvidenceTable();

@@ -179,6 +179,16 @@ struct Policy {
   // They are never parsed from alias policy text. Digest includes their seal.
   std::shared_ptr<const NumericalQualifications> numerical{};
   std::uint16_t active_stage = UINT16_MAX;
+  // Another stage's own authenticated facts, for the nodes of its components
+  // that this stage's programs execute (a block drafter's injection runs in
+  // its target's steps): consulted only for a product whose weight belongs
+  // to `injected_stage`, never for this stage's own nodes; a weight of any
+  // other stage is never qualified (its exact recipe). Only products are
+  // redirected: an injected activation-only node keeps its drafter component
+  // ordinal, which may equal a target ordinal (plan.md, D3a-h follow-up).
+  // Digest includes them.
+  std::shared_ptr<const NumericalQualifications> injected_numerical{};
+  std::uint16_t injected_stage = UINT16_MAX;
   bool operator==(const Policy&) const = default;
 };
 

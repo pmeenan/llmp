@@ -261,7 +261,7 @@ D1, D2 and T9 landed; details in the audit above):
       1.25%, round 2). Next: DeepSeek's remaining gap after D3a-h (below).
       D3a-h also fixed a race in this item's `DecodeGpuTest.I16SchedulesReturnDotOneBits`
       (RE-064: 2 of 50 repetitions failed before, 100 of 100 pass after).
-- [ ] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the
+- [x] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the
       attention roles D3a-g withdrew. First a schema change: evidence records gain a
       component/role scope (`src/runtime/numerical_evidence.cc` and admission in
       `src/runtime/component_admission.cc`), so a semantic's evidence cannot transfer
@@ -289,15 +289,45 @@ D1, D2 and T9 landed; details in the audit above):
       compressor's `comp_kv`/`comp_gate` passes (+0.11 pp), so those two stay exact. FixedPrompt passes
       with its unchanged bound at 1.4030 of 2.0 (main 1.4990; 1.9947 with the ten-role
       scope); the DeepSeek
-      pins were re-recorded after those checks. Open: DSpark's `fc` failed its
-      measure (the full arm's acceptance −2.92 pp with every reply changed, not
-      attributable) and keeps the exact-F32 product; qualifying it needs a measure
-      with the target's tokens fixed. DeepSeek V4 against v0.6.0 at six blocks
-      ([gate](experiments/m35-d3a-ggml-v090/d3ah-deepseek-speed.json)): **FAIL**, decode
-      C1/C2/C4 −0.29/+1.30/+1.24% (C2 FAIL, upper 1.58%; C4 NOT PASSED; main was
-      +3.13/+1.68/+4.05%), every prefill and wall cell PASS; that gate timed the ten-role
-      scope, and the landed eight-role scope is not re-gated. The remaining C2/C4 gap is
-      not traced (no cause is attributed to `fc`); it and `fc`'s qualification stay open.
+      pins were re-recorded after those checks. The ten-role gate on spark
+      ([gate](experiments/m35-d3a-ggml-v090/d3ah-deepseek-speed.json)) was −0.29/+1.30/+1.24%
+      decode C1/C2/C4 (FAIL).
+      Remainder (2026-11-12, [record](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12)):
+      DSpark's injected products run in the target's step program, so the target's
+      programs now carry the drafter stage's own facts for them
+      (`planner::Policy::injected_numerical`); a tap-context bug that built `fc` under
+      the framework component is fixed. Injected `fc` (new scoped record) and `kv` take
+      I16 after a fixed-target-token acceptance measure (48 turns, replies identical in
+      every turn): 0.6193 against 0.6184, bound 1.0 pp from its 0.07 pp spread, PASS;
+      `dsv4_dspark` re-recorded. The exact vector kernel pipelines its loads from K 8,192
+      at one to four rows, as its own instantiation (same bits; review S1). DFlash2's
+      unmeasured `fc` takes no grant (the record covers DSpark's 12,288 × 4,096 only). Re-gates against v0.6.0 on spark-b: the landed tree
+      ([gate](experiments/m35-d3a-ggml-v090/d3ai-landed-deepseek-speed.json)) **FAIL** at
+      five blocks on C2 decode alone (+1.58%; C1/C4 decode −1.80/−2.74%, every prefill and
+      wall cell PASS); the final tree ([gate](experiments/m35-d3a-ggml-v090/d3ai-final-deepseek-speed.json))
+      **FAIL** at three on C2 decode (+1.65%). Traced (nsys pair, landed tree): of a C2
+      step's +1.33 ms, the routed-expert kernel on different reply content +0.64 ms (at
+      C4 it is 1.21 ms faster), the target's exact compressor `comp_kv`/`comp_gate`
+      +0.34 ms, I16 at two rows +0.24 ms, GGML rows +0.21 ms. A copy-instruction
+      diagnostic (not a gate) puts C2 at +1.0% and C1 decode 19% slower than v0.6.0 with
+      different replies; that C1 gap is main's (the landed and final trees agree). C2 decode
+      +1.6% is **accepted (orchestrator, 2026-11-12, D-085)**: the matched 1% gate binds only
+      M3.6's migration, as for D5, and the largest traced term is different routed experts
+      from different replies, not a code regression. Done; the C1 copy gap is D3a-i.
+      Follow-up (review S2, latent): injected activation-only nodes keep their drafter
+      component ordinal, which can equal a target ordinal, so a role-less target grant could
+      match one (not checked pair by pair for DSpark + DeepSeek; the grants also need equal
+      anchor and K), and `planner/partition.cc` `WorkOf` adds injected work to the target component
+      of the same ordinal. Fix by giving IR nodes a (stage, component) identity.
+- [ ] **D3a-i** (2026-11-12): DeepSeek V4 C1 decode on a copy-instruction workload is about
+      19% slower than v0.6.0: 36.54–36.75 tok/s against 42.23–42.24 (`d3ai-copyc1`, spark-b;
+      the gate's ABBA copy diagnostic `d3ai-copy` gives 35.9 against 42.7), already on main
+      (the landed 31f11a14 and the D3a-h final tree agree, with the same reply), while the gate
+      workload's C1 decode is 1.3–1.8% *faster* than v0.6.0. The two arms' replies differ, so
+      the hypothesis is a speculation/acceptance difference on other text (DSpark drafts and
+      their acceptance along a different reply), not a product kernel. Done when it is traced
+      (drafted/accepted counts per arm on the copy workload, then the step costs) and fixed or
+      explained ([record](experiments/m35-d3a-ggml-v090/d3ai-deepseek-diagnostics.json)).
 - [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
       removes nullable-KV-row compiler stack cost while retaining synchronization.
       Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus

@@ -491,6 +491,13 @@ base::Sha256Digest Digest(const Policy& policy) {
                                             static_cast<std::uint8_t>(policy.active_stage >> 8U)};
     hash.Update(std::as_bytes(std::span(stage)));
   }
+  if (policy.injected_numerical) {
+    hash.Update(std::string_view("injected-stage-numerical-facts\n"));
+    hash.Update(std::as_bytes(std::span(policy.injected_numerical->digest())));
+    const std::array<std::uint8_t, 2> stage{static_cast<std::uint8_t>(policy.injected_stage),
+                                            static_cast<std::uint8_t>(policy.injected_stage >> 8U)};
+    hash.Update(std::as_bytes(std::span(stage)));
+  }
   return hash.Finish();
 }
 

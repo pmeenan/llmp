@@ -1,0 +1,125 @@
+{
+ "format": "llmp-numerical-evidence/1",
+ "slice": "D3a-h remainder (M3.5), 2026-11-12: block32 signed-16 products for DSpark's injection, which runs in the target's step program (embedding.inject `fc`; attention.mqa's injected `kv`, whose role the D3a-h attention record already names but no measure had exercised)",
+ "prereg": {
+  "file": "prereg-d3ai-quality.json",
+  "sha256": "2a7649d2b0aba4b3d13c9560399ee8da30d32a872924c15f10c960b4132999e3",
+  "addendum": "prereg-d3ai-quality-addendum.json",
+  "addendum_sha256": "2d1fbc5d1a41fac95275add78fee026c08dd29ac722bd1834984ddf60fbe3be6"
+ },
+ "grant": {
+  "change": "block32_i16_product_input",
+  "semantic": "product.block32_i16",
+  "scope": [
+   {
+    "component": "embedding.inject",
+    "roles": [
+     "fc"
+    ]
+   }
+  ],
+  "encodings": [
+   "q8_0"
+  ],
+  "device": {
+   "class": "sm_121",
+   "model": "NVIDIA GB10",
+   "arch": 121,
+   "multiprocessors": 48
+  },
+  "rows": "1-15 (every schedule's row is Dot<1>'s bits, D3a-g round 2)",
+  "mechanism": "the target's step programs carry the drafter stage's own facts for products of drafter weights (planner::Policy::injected_numerical, runtime/component_build.cc); the target's own products and grants are unchanged",
+  "weight_shapes": [
+   {
+    "k": 12288,
+    "n": 4096
+   }
+  ],
+  "shape_note": "only DSpark's measured fc shape; another drafter's embedding.inject fc (DFlash2's) shares the component and role but was not measured and takes no grant (review B1)"
+ },
+ "measure": "d3ah_dspark.py run --turns 48: DeepSeek V4 (served 01a5e5ba...) with DSpark (e14bf29f...) at speed_gate's deepseek defaults, greedy, 256 tokens a turn, 46 rewrite prompts plus two open prompts (prompts sha256 fd168185...); acceptance = accepted / drafted over all turns, each draft checked against the target's greedy tokens. The changed products write only the drafter's injected ring, so the target's tokens are fixed across arms (checked turn by turn).",
+ "host": "spark-b (GB10, NVIDIA 580.178.04), spark-job --gpu",
+ "jobs": {
+  "first": "d3ai-quality (exact-a, spread [refused], candidate, exact-b)",
+  "rerun": "d3ai-kq (spread, plan capture, candidate2, exact-c)"
+ },
+ "arms": {
+  "exact": {
+   "runtime_sha256": "467e9d2ccfe5ce9f05ddf95aea6b003e4e796c47c3a175d2234cdcaba1b60414",
+   "source_manifest": "54c906e7dee2466df79d3a26e664c0286a19d3027ce0810652bc8a2fff845bda",
+   "tree": "main 31f11a14"
+  },
+  "spread": {
+   "runtime_sha256": "467e9d2ccfe5ce9f05ddf95aea6b003e4e796c47c3a175d2234cdcaba1b60414",
+   "drafter_policy": "max_decode_rows 16 / product vector_floats / disable block32_i16_product (DSpark's own attention.mqa products exact, as before D3a-h)",
+   "note": "its first run (d3ai-quality) was refused at startup: the policy text lacked its final newline (rc 1, no result); rerun in d3ai-kq"
+  },
+  "candidate": {
+   "runtime_sha256": "29949a383de76eb4654acf7d25f6382edbe38927e67acc16a5f6395636ed29fd",
+   "tree": "d3ai-fc: main plus the injected facts and the fc record",
+   "status": "INVALID as the fc measure (addendum): fc was built under the framework component (65535) and kept the exact product; only the injected kv moved. Reported as an observation"
+  },
+  "candidate2": {
+   "runtime_sha256": "f2f1ce11c1b9c172a7b1b42cde5dcafef32d14d21bfc6caa0d03bb2bda6d09c0",
+   "source_manifest": "b2972e7ea4f8588e0192fae881504c635a0452aacad54d4260f9cd8fe1746ed9",
+   "tree": "d3ai-k: d3ai-fc plus the tap-context fix (components/step.cc) and the bit-identical pipelined exact vector kernel",
+   "note": "the measured binary: its fc record carried the provisional digest 2a7649d2... and the runtime-gated pipelined vector loop; the landed tree differs only in the record's digest, the exact-shape restriction (12288 x 4096, which DSpark's fc has) and the vector loop as a separate K >= 8192 instantiation (the same arithmetic)"
+  }
+ },
+ "plans": {
+  "exact": "d3ah_plancap capture (plans-exact): attention record 8447b6e7 attributed 612 times, no inject record",
+  "candidate2": "plans-k: attention record 8447b6e7 attributed 624 times (the injected kv, +12); the inject fc grant twice (rows 2 and 4, stage 1, component 0, role fc, K 12288, N 4096), attributed to the provisional digest 2a7649d2... that the measured binary carried (it is the prereg's SHA-256, a placeholder until this record existed; this record's own digest replaced it afterwards, a digest-only change); no missing I16 qualification at component 65535"
+ },
+ "results": {
+  "exact-a": {
+   "drafted": 12861,
+   "accepted": 7953,
+   "acceptance": 0.6183811523
+  },
+  "exact-b": {
+   "drafted": 12861,
+   "accepted": 7953,
+   "acceptance": 0.6183811523
+  },
+  "exact-c": {
+   "drafted": 12861,
+   "accepted": 7953,
+   "acceptance": 0.6183811523
+  },
+  "spread": {
+   "drafted": 12852,
+   "accepted": 7956,
+   "acceptance": 0.619047619
+  },
+  "candidate (kv only, observation)": {
+   "drafted": 12849,
+   "accepted": 7957,
+   "acceptance": 0.6192699821
+  },
+  "candidate2": {
+   "drafted": 12849,
+   "accepted": 7957,
+   "acceptance": 0.6192699821,
+   "note": "the same totals as the kv-only arm; per turn (drafted, accepted) equal in 26 of 48 turns, so fc's arithmetic did change drafts"
+  },
+  "target_tokens_equal_to_exact": {
+   "spread": "48/48",
+   "candidate": "48/48",
+   "candidate2": "48/48",
+   "exact-b": "48/48",
+   "exact-c": "48/48"
+  }
+ },
+ "bound": {
+  "spread_pp": 0.0667,
+  "formula": "max(1.0, 2 * spread_pp)",
+  "max_acceptance_drop_pp": 1.0,
+  "written": "from exact-a and the spread rerun, before candidate2 was read"
+ },
+ "verdict": {
+  "drop_pp": -0.0889,
+  "limit_pp": 1.0,
+  "validity": "target tokens fixed in every turn; candidate2's plans put fc and the injected kv on I16 under their records; the exact arm reproduced three times bit for bit",
+  "pass": true
+ }
+}

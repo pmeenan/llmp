@@ -805,10 +805,20 @@ std::optional<NumericalQualification> SelectionView::Qualification(
       node.nout > 0 && node.out[0].valid()) {
     grouped = fusions::GroupedProductOf(graph, graph.producer(node.out[0]));
   }
-  for (const auto& entry : policy_.numerical->entries()) {
-    if (entry.change != change || entry.stage != policy_.active_stage ||
-        entry.component != node.component || entry.anchor != anchor || entry.arch != device_.arch ||
-        shape.rows < entry.min_rows || shape.rows > entry.max_rows)
+  // A product of another stage's weight (its injection, run in this stage's
+  // steps) is qualified by that stage's own facts only, never by this stage's.
+  const NumericalQualifications* facts = policy_.numerical.get();
+  std::uint16_t stage = policy_.active_stage;
+  if (product_node && weight && weight->reference.stage != policy_.active_stage) {
+    if (!policy_.injected_numerical || weight->reference.stage != policy_.injected_stage)
+      return std::nullopt;
+    facts = policy_.injected_numerical.get();
+    stage = policy_.injected_stage;
+  }
+  for (const auto& entry : facts->entries()) {
+    if (entry.change != change || entry.stage != stage || entry.component != node.component ||
+        entry.anchor != anchor || entry.arch != device_.arch || shape.rows < entry.min_rows ||
+        shape.rows > entry.max_rows)
       continue;
     if (entry.weight_role != UINT16_MAX || product_contract || viewed_weight) {
       // Follow this product's weight operand, never its sibling's binding or

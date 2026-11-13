@@ -10,12 +10,12 @@
   "history.1": "fab3b5128b723aaa5342559e9b535748b06081e092721fb13a01a2e94a87fae1",
   "logits.0": "6b5fd83f4d5ece3bc76cca47c12edcf2486216f03c338700e5bcda41d62f2cab",
   "logits.1": "3dccf2858e47718f7ad77f7cc6246eb0411f6881565c34426c0cb9c672e694f0",
-  "state.0": "b26421df69708db0433a71b087d429695e35ab8d408429ffddde76fb0e822344:2567:36",
-  "state.1": "b26421df69708db0433a71b087d429695e35ab8d408429ffddde76fb0e822344:2567:36",
-  "state.2": "9e417f7bfbc344666e4cc00b1f98f5b635288d52110d8d992f5ff688089144e7:2575:36",
+  "state.0": "002fd9a26b0fd37a6112a8f80538b6a35d1386d93a764dc216bb813372b74536:2567:36",
+  "state.1": "002fd9a26b0fd37a6112a8f80538b6a35d1386d93a764dc216bb813372b74536:2567:36",
+  "state.2": "b9809f6fd01728f82ccca19d84ea769859d3ab17b6feab205d54f35311f78f28:2575:36",
   "tokens.0": "223,22,16,23,16,20,16,19",
   "tokens.1": "16,20,16,20,16,20,16,20"
  },
  "family": "dsv4_dspark",
- "provenance": "spark-b 2026-11-12, D3a-h final tree (main 61eb6874 plus the scoped block32 I16 grant on attention.mqa q_a/q_b/kv/out_a/out_b/idx_q/idx_kv/idx_gate and attention.qsa q/k/v/output; the compressor comp_kv/comp_gate stay exact; d3ah-i16-attention-quality-evidence.json 8447b6e7...); re-recorded only after independent checks passed: teacher-forced decode-row NLL against llama.cpp v0.6.0 over 4,096 targets at chunks 1 and 4 on the UD-Q2_K_XL and IQ2_XXS targets (prereg-d3ah-quality.json dsv4-*, dsv4iq2-* PASS, measured with the compressor roles also on I16, a superset), DSpark acceptance at the landed defaults on 48 turns within the bound set from its own spread (dspark-wide-roles nocomp PASS), and Dsv4EngineTarget.FixedPrompt against llama.cpp with unchanged bounds (worst watched |d| 1.4030 of 2.0; main 1.4990)."
+ "provenance": "spark-b 2026-11-12, D3a-h remainder final tree (main 31f11a14 plus the drafter stage facts in the target step programs, so DSpark injected fc (d3ai-inject-i16-quality-evidence.json 6f71db72...) and injected attention.mqa kv (d3ah-i16-attention-quality-evidence.json 8447b6e7...) run block32 I16; the target bits unchanged); re-recorded only after the fixed-target DSpark acceptance measure passed (48 turns, target tokens identical in every turn, drop -0.09 pp against a 1.0 pp bound from its own spread)."
 }

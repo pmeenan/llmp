@@ -1,0 +1,146 @@
+{
+ "slice": "D3a-h remainder (M3.5), 2026-11-12",
+ "label": "diagnostic, not a gate: it changes no verdict (prereg-d3ai-speed.json, 'later_trees')",
+ "host": "spark-b (GB10), job d3ai-diag1 (spark-job --gpu, a 300 s idle step first): one whole speed_gate run per arm under nsys --trace=cuda --cuda-graph-trace=node, new (main 31f11a14, runtime 467e9d2c...) then old (v0.6.0 e8fd6389, runtime b6466ace...)",
+ "raw": "outside Git; deleted at slice cleanup",
+ "method": "steps split at 250 us GPU idle gaps and grouped by kernel count; C2 two-row decode steps: 3372 launches new / 3288 old (250 steps each), C4: 5012 / 4928 (254 / 252), C1 verify: 2555 / 2471 (65 / 46). The C2/C4 cells run no drafts. Kernel time per step summed by name and grid.",
+ "step_span_ms": {
+  "C2": {
+   "new": 58.527,
+   "old": 57.21
+  },
+  "C4": {
+   "new": 76.403,
+   "old": 77.422
+  },
+  "C1_verify": {
+   "new": 73.477,
+   "old": 71.368
+  }
+ },
+ "C2_breakdown_us_per_step": {
+  "routed experts VecQKernel (same code both arms; grids 1024x12 and 2048x12)": {
+   "new": 19120.7,
+   "old": 18482.4,
+   "delta": 638.3
+  },
+  "the target's compressor comp_kv/comp_gate (exact-F32 VectorKernel, grids 128 and 64, 42 + 43 launches) against v0.6.0's VecQKernel grids 512 (83) and 256 (42)": {
+   "new": 1833.0,
+   "old": 1488.6,
+   "delta": 344.4
+  },
+  "DSpark's injected fc (exact-F32 VectorKernel, grid 512, one launch, K 12288 N 4096)": {
+   "new": 271.9
+  },
+  "I16 MultiDot against v0.6.0's VecQKernel on the same grids (4096, 32768, 8192)": {
+   "new": 14987.7,
+   "old": 14703.0,
+   "delta": 284.7
+  },
+  "GGML MulMatVecQRowsKernel 1024x8 against v0.6.0's VecQKernel 1024x8": {
+   "new": 7788.6,
+   "old": 7581.3,
+   "delta": 207.3
+  },
+  "all kernels (summed, overlap counted twice)": {
+   "new": 64183,
+   "old": 63027,
+   "delta": 1156
+  }
+ },
+ "C4": "the new arm's step is 1.0 ms shorter (76.40 against 77.42 ms); its routed-expert kernels are 1.21 ms faster (different reply content), the same product terms as C2 otherwise",
+ "replies": "the arms' measured-pass replies differ in every C2 request and in three of four C4 requests (reply digests), so the routed experts differ",
+ "operator_bench": {
+  "job": "d3ai-kq (spark-b), llmp_vecq_bench --i16 1, main against the pipelined exact vector kernel, alternated twice",
+  "f32_vector_us (main / pipelined, median of the two passes)": {
+   "4096x1024 rows 2": [
+    22.3,
+    24.0
+   ],
+   "4096x1024 rows 4": [
+    29.3,
+    35.6
+   ],
+   "4096x4096 rows 4": [
+    97.7,
+    106.8
+   ],
+   "20480x4096 rows 2": [
+    457,
+    419
+   ],
+   "20480x4096 rows 3": [
+    600,
+    444
+   ],
+   "20480x4096 rows 4": [
+    657,
+    489
+   ]
+  },
+  "adopted": "the pipelined loop only for K >= 8192 (no gain or a loss below); every case's output bytes equal the unpipelined loop's by construction (same fmaf order), and the DeepSeek target pins pass unchanged on it"
+ },
+ "copy_workload": {
+  "label": "diagnostic, not a gate",
+  "job": "d3ai-copy (spark-b, --gpu --stop-on-fail, a 300 s idle step first): speed_gate unchanged except its instruction, replaced at run time by 'Copy the following text exactly, character for character, adding nothing before or after it:' (as D3a-g's d3ag3-copy); final tree (runtime a0c41e86...) against v0.6.0, two primed ABBA blocks",
+  "slowdown_ln_x100_mean_and_upper (speed_gate units; C1 decode +17.49 is a 19.1% rate loss)": {
+   "C1.decode_tok_s": [
+    17.49,
+    18.19
+   ],
+   "C1.prefill_s": [
+    -0.04,
+    2.55
+   ],
+   "C1.wall_tok_s": [
+    4.74,
+    6.33
+   ],
+   "C2.decode_tok_s": [
+    1.04,
+    4.96
+   ],
+   "C2.prefill_s": [
+    -0.25,
+    3.45
+   ],
+   "C2.wall_tok_s": [
+    0.07,
+    3.73
+   ],
+   "C4.decode_tok_s": [
+    2.26,
+    5.85
+   ],
+   "C4.prefill_s": [
+    -0.0,
+    1.32
+   ],
+   "C4.wall_tok_s": [
+    0.44,
+    0.62
+   ]
+  },
+  "replies": "the arms' C2 replies still differ (each arm's own two replies repeat in every run), so this is different content, not identical forced tokens",
+  "C1_attribution": {
+   "job": "d3ai-copyc1 (spark-b, --gpu): C1 only, one primed run each, landed/final/old alternated (landed three times, final and old twice)",
+   "C1_decode_tok_s": {
+    "landed 31f11a14 (467e9d2c)": [
+     36.75,
+     36.64,
+     36.74
+    ],
+    "final tree (a0c41e86)": [
+     36.54,
+     36.54
+    ],
+    "v0.6.0 (b6466ace)": [
+     42.23,
+     42.24
+    ]
+   },
+   "replies": "landed and final give the same reply (f7cd4a9c...), v0.6.0 another (c4361c5d...)",
+   "reading": "the copy workload's C1 gap (about 14% here) is the same on main before this slice's change (final -0.4% against landed) and goes with a different reply, so a different speculation path (drafts and acceptance on different text); it is not localized here, and the gate's own C1 decode passes (-1.34% to -1.80%)"
+  }
+ }
+}

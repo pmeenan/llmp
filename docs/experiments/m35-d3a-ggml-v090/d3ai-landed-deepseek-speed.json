@@ -1,0 +1,218 @@
+{
+ "slice": "D3a-h remainder (M3.5), 2026-11-12: DeepSeek V4 re-gated on the landed eight-role attention.mqa I16 scope (main 31f11a14) against v0.6.0",
+ "prereg": "prereg-d3ai-speed.json",
+ "prereg_sha256": "80c8b8d57d7b422d1d9f9730e95bec5fa0eba08e4c5394cf57a62388fc289ba4",
+ "protocol": "tools/speed_gate.py unchanged (main 61eb6874 = 31f11a14); ABBA blocks from `speed_gate.py plan --job-runs 4`, one primed block a job step group, a 300 s idle step before each block; blocks 1-3 (jobs d3ai-ds-01..03), then 4-5 (d3ai-ds-456, whose verdict step stopped the queue at the FAIL after block 5)",
+ "driver": "GB10, NVIDIA 580.178.04, kernel 7.0.0-1025-nvidia",
+ "raw": "outside Git (spark-b ~/d3ai/gate-ds); deleted at slice cleanup",
+ "family": "deepseek",
+ "host": "spark-b",
+ "jobs": [
+  "d3ai-ds-01",
+  "d3ai-ds-02",
+  "d3ai-ds-03",
+  "d3ai-ds-456"
+ ],
+ "arms": {
+  "old": {
+   "commit": "e8fd638979c1de59aa6a893f796686705d945ed5",
+   "source_manifest": "4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc",
+   "runtime_sha256": "b6466aceac0fdfdb9fd192d5e8aa2ed7e4b393c89068a329e125fdcf81a5625a",
+   "build": "~/src/llmp-wt/d3ai-old on spark-b from git archive e8fd6389 (job d3ai-build)"
+  },
+  "new": {
+   "commit": "31f11a14",
+   "source_manifest": "54c906e7dee2466df79d3a26e664c0286a19d3027ce0810652bc8a2fff845bda",
+   "runtime_sha256": "467e9d2ccfe5ce9f05ddf95aea6b003e4e796c47c3a175d2234cdcaba1b60414",
+   "build": "~/src/llmp-wt/d3ai on spark-b (job d3ai-build)"
+  }
+ },
+ "verdict": {
+  "deepseek": {
+   "verdict": "FAIL",
+   "metrics": {
+    "C1.decode_tok_s": {
+     "blocks": 5,
+     "mean": -0.018169093027631485,
+     "sd": 0.0052003310502920785,
+     "half_width": 0.006456028681092351,
+     "upper": -0.011713064346539133,
+     "lower": -0.024625121708723836,
+     "verdict": "PASS",
+     "old_mean": 34.86685587732403,
+     "new_mean": 35.5057399531282,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C1.prefill_s": {
+     "blocks": 5,
+     "mean": -0.002232278133009872,
+     "sd": 0.006259276613243352,
+     "half_width": 0.0077706724720381076,
+     "upper": 0.0055383943390282355,
+     "lower": -0.01000295060504798,
+     "verdict": "PASS",
+     "old_mean": 8.634437600005185,
+     "new_mean": 8.615136600006371,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C1.wall_tok_s": {
+     "blocks": 5,
+     "mean": -0.006914248939632664,
+     "sd": 0.005321161536705622,
+     "half_width": 0.006606035493791778,
+     "upper": -0.0003082134458408858,
+     "lower": -0.013520284433424443,
+     "verdict": "PASS",
+     "old_mean": 10.424289227422992,
+     "new_mean": 10.49653276204112,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C2.decode_tok_s": {
+     "blocks": 5,
+     "mean": 0.015694329481409787,
+     "sd": 0.0032517929829747943,
+     "half_width": 0.004036986984103831,
+     "upper": 0.01973131646551362,
+     "lower": 0.011657342497305956,
+     "verdict": "FAIL",
+     "old_mean": 35.09448988029819,
+     "new_mean": 34.548015985442746,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C2.prefill_s": {
+     "blocks": 5,
+     "mean": -0.003831518948456166,
+     "sd": 0.0017243179057807806,
+     "half_width": 0.002140680227351405,
+     "upper": -0.001690838721104761,
+     "lower": -0.005972199175807571,
+     "verdict": "PASS",
+     "old_mean": 18.267368673603052,
+     "new_mean": 18.19748285280075,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C2.wall_tok_s": {
+     "blocks": 5,
+     "mean": 0.0016061505618627243,
+     "sd": 0.0007757942562924509,
+     "half_width": 0.0009631213706999416,
+     "upper": 0.0025692719325626657,
+     "lower": 0.0006430291911627827,
+     "verdict": "PASS",
+     "old_mean": 10.03568731344177,
+     "new_mean": 10.019578663855635,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C4.decode_tok_s": {
+     "blocks": 5,
+     "mean": -0.02781693522697608,
+     "sd": 0.0031136069771242913,
+     "half_width": 0.0038654339024887024,
+     "upper": -0.023951501324487378,
+     "lower": -0.03168236912946478,
+     "verdict": "PASS",
+     "old_mean": 53.374859838185884,
+     "new_mean": 54.88047307660501,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C4.prefill_s": {
+     "blocks": 5,
+     "mean": -0.0018256917819975207,
+     "sd": 0.0014212701568853655,
+     "half_width": 0.001764457071616082,
+     "upper": -6.123471038143864e-05,
+     "lower": -0.003590148853613603,
+     "verdict": "PASS",
+     "old_mean": 36.09986432101577,
+     "new_mean": 36.03397574120318,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "C4.wall_tok_s": {
+     "blocks": 5,
+     "mean": -0.0071693992979374056,
+     "sd": 0.0012949484804735685,
+     "half_width": 0.0016076331390488614,
+     "upper": -0.005561766158888544,
+     "lower": -0.008777032436986267,
+     "verdict": "PASS",
+     "old_mean": 11.228399429007073,
+     "new_mean": 11.309177651690648,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "slowdown"
+    },
+    "peak_gib": {
+     "blocks": 5,
+     "mean": -0.005682373046875,
+     "sd": 0.12911478952994904,
+     "half_width": 0.1602914845799549,
+     "upper": 0.1546091115330799,
+     "lower": -0.1659738576268299,
+     "verdict": "INFORMATIONAL",
+     "old_mean": 114.88863792419434,
+     "new_mean": 114.88295555114746,
+     "runs": {
+      "old": 10,
+      "new": 10
+     },
+     "unit": "GiB"
+    }
+   },
+   "invalid": [],
+   "ignored_blocks": [],
+   "runtimes": {
+    "old": [
+     "b6466aceac0fdfdb9fd192d5e8aa2ed7e4b393c89068a329e125fdcf81a5625a"
+    ],
+    "new": [
+     "467e9d2ccfe5ce9f05ddf95aea6b003e4e796c47c3a175d2234cdcaba1b60414"
+    ]
+   },
+   "diagnostics": {
+    "old": [
+     "{}"
+    ],
+    "new": [
+     "{}"
+    ]
+   },
+   "problems": [],
+   "errors": []
+  }
+ },
+ "note": "FAIL at five blocks: C2 decode +1.58% (lower bound above 1%); every other metric PASS, C4 decode -2.74% and C1 decode -1.80%. Against D3a-h's ten-role gate on spark (-0.29/+1.30/+1.24%) C4 now passes; C2 stays about 1.5%. Traced in d3ai-deepseek-diagnostics.json."
+}

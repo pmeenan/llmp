@@ -190,6 +190,13 @@ at C1/C2/C4 (+3.13/+1.68/+4.05%; C4 prefill passes)
 With D3a-h's scoped I16 attention grant it is −0.29/+1.30/+1.24% (C2 FAIL, C4 NOT
 PASSED at six blocks; every prefill and wall cell passes)
 ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)).
+Re-gated on spark-b with the landed eight-role scope it FAILs on C2 decode alone
+(+1.58% at five blocks; C1/C4 decode −1.80/−2.74%, every prefill and wall cell
+passes), and with DSpark's injected products on I16 C2 decode is +1.65% (FAIL at three
+blocks); the traced C2 cost is mostly the routed-expert kernel on different reply
+content and the target's exact compressor products, and the C2 gap is accepted (orchestrator, 2026-11-12,
+D-085)
+([D3a-h remainder](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12)).
 Earlier screens, reference re-anchoring and rejected variants remain in the
 linked experiment record. Model-quality and performance results below keep
 their historical source/image identities and do not automatically qualify a
@@ -792,11 +799,18 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
     is 0.6550 against 0.6536 (0.6184 against main's 0.6173 at the landed defaults,
     48 turns). FixedPrompt passes its unchanged bound at 1.4030
     of 2.0 (1.4990 on the exact path); the three DeepSeek pins were re-recorded
-    after those checks. DSpark's `fc` failed its measure and keeps the exact-F32
-    product. Against v0.6.0 decode is −0.29/+1.30/+1.24% at C1/C2/C4 (C2 FAIL,
+    after those checks. DSpark's injected products, which run in the target's
+    steps (`fc` and each layer's `kv`), take I16 from the drafter stage's own
+    facts since the D3a-h remainder: acceptance with the target's tokens held
+    fixed is 0.6193 against 0.6184 (48 turns; bound 1.0 pp), and `dsv4_dspark`
+    was re-recorded. Against v0.6.0 decode is −0.29/+1.30/+1.24% at C1/C2/C4 (C2 FAIL,
     C4 NOT PASSED at six blocks, timed with the compressor roles also on I16);
-    prefill and wall pass
-    ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12);
+    prefill and wall pass; re-gated on spark-b (eight roles, then with the
+    injected products) C2 decode alone FAILs at +1.58%/+1.65% and C4 decode is
+    2–3% faster (C2 accepted, orchestrator 2026-11-12, D-085; a copy-workload
+    C1 gap is D3a-i)
+    ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12),
+    [remainder](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12);
     D3a-g's withdrawn first attempt: [landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
   - Paged, swapped and restored, bit-identical to the unswapped run, with
     decode graphs replayed across swaps

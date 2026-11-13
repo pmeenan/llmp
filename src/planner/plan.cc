@@ -1104,9 +1104,13 @@ void StreamNumericalProofs(const base::json::Stream& out, std::span<const Numeri
     out.Raw(R"(","observed":{"status":)");
     out.Quoted(!observed.weight                      ? "NO_WEIGHT_REF"
                : observed.active_stage == UINT16_MAX ? "ACTIVE_STAGE_UNAVAILABLE"
-               : observed.weight->stage != observed.active_stage ||
-                       observed.weight->component != grant.component
+               : observed.weight->component != grant.component ||
+                       observed.weight->stage != grant.stage
                    ? "FOREIGN_STAGE_OR_COMPONENT"
+               : observed.weight->stage != observed.active_stage
+                   // Another stage's weight qualified by that stage's own
+                   // facts (a drafter's injection in its target's steps).
+                   ? "BOUND_INJECTED_STAGE_WEIGHT_REF"
                    : "BOUND_WEIGHT_REF");
     out.Raw(R"(,"source_status":)");
     out.Quoted(observed.bound_model != base::Sha256Digest{} &&

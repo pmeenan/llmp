@@ -1,0 +1,14 @@
+{
+  "slice": "D3a-h remainder (M3.5), 2026-11-12: re-gate DeepSeek V4 on the landed eight-role attention.mqa I16 scope (comp_kv/comp_gate and DSpark's embedding.inject fc on the exact-F32 product), main 31f11a14 against v0.6.0. Written before any timing run it governs; reuses prereg-d3ah-speed.json's rules, changing only the host and the new arm.",
+  "arms": {
+    "old": "e8fd6389 (GGML v0.6.0, D3a-f's old arm), rebuilt as spark-native llmp-runtime in ~/src/llmp-wt/d3ai-old on spark-b from `git archive e8fd6389` (no Git metadata; tools/source_manifest.py tree digest expected 4ad1e112844b1be0e275ce109bef5fc6d7583b0263669e5e6ff8f4570bd61cbc, printed in each job log)",
+    "new": "main 31f11a14 (the landed D3a-h tree: record d3ah-i16-attention-quality-evidence.json SHA-256 8447b6e7..., eight mqa roles plus qsa q/k/v/output), spark-native llmp-runtime in ~/src/llmp-wt/d3ai on spark-b; its tools/source_manifest.py tree digest and runtime SHA-256 are printed in each job log (this file is kept outside that tree on spark-b)"
+  },
+  "protocol": "tools/speed_gate.py unchanged from main 61eb6874 (identical at 31f11a14): ABBA blocks from `speed_gate.py plan --job-runs 4` (one primed block a job), the matched 1% non-inferiority rule (one-sided 97.5% upper bound at most ln(1.01)), the deepseek family's min_blocks 3 / max_blocks 6 and default configuration (C1/C2/C4, DSpark speculation), spark-job --gpu, no other host work during timing, no diagnostic switches or runtime environment. Both arms use the same published v1 artifacts (the default store). Every job's first step prints this file's SHA-256 and both trees' manifests and runtime digests; its second is a 300 s idle step.",
+  "runs": {
+    "deepseek": "old vs new on spark-b: blocks 1-3, then block by block to max 6 while the verdict is NOT PASSED; a FAIL stops the gate."
+  },
+  "later_trees": "If a later change in this slice changes the new arm's runtime, that tree is gated afresh with these same rules (a new gate directory, blocks from 1), and this file is cited with an addendum naming that tree before its first block; a verdict on one tree is never combined with another tree's blocks. Diagnostics (counters, nsys pairs, operator benches) are not gates and change no verdict.",
+  "verdicts": "speed_gate.py verdict as defined: PASS, FAIL or NOT PASSED at max_blocks. A FAIL or NOT PASSED is reported with its numbers, never re-run to get a different answer. A block whose runs are INVALID is rerun (the tool's own rule).",
+  "expectation": "Recorded before the runs, not a bound: the ten-role scope gated at -0.29/+1.30/+1.24% decode C1/C2/C4 on spark (d3ah-deepseek-speed.json); the landed eight-role scope returns comp_kv/comp_gate to the exact-F32 vector kernel, so C2/C4 decode are expected no better."
+}

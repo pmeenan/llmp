@@ -1481,6 +1481,19 @@ TEST(ComponentsDsv4Test, ATargetsStepInjectsItsFeaturesIntoItsDraftersRing) {
   const planner::StepShape shape{.segments = {Seg(0, 300, 0, read, 1), Seg(1, 5, 2, read, 2)}};
   auto step = BuildStep(made->spec, 0, shape, bindings);
   ASSERT_TRUE(step.has_value()) << step.error();
+  // Every product of a drafter weight in the target's step is its injecting
+  // component's (the fc projection, each layer's kv), never the framework's:
+  // its numerical authority follows that component (D3a-h remainder).
+  unsigned injected_products = 0;
+  for (const ir::Node& n : step->graph.nodes()) {
+    if (n.key != ir::Primitive(ir::Op::kMatMul)) continue;
+    const auto* weight = std::get_if<ir::WeightRef>(&step->graph.tensor(n.src[0]).binding);
+    if (weight == nullptr || weight->stage != 1) continue;
+    ++injected_products;
+    EXPECT_NE(n.component, kFrameworkComponent);
+    EXPECT_EQ(n.component, weight->component);
+  }
+  EXPECT_GE(injected_products, 2U);
   auto exec = ref::Executor::Create(step->graph);
   ASSERT_TRUE(exec.has_value()) << exec.error().detail;
   std::mt19937 rng(11);

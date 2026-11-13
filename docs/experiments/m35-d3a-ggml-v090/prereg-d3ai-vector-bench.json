@@ -1,0 +1,7 @@
+{
+  "slice": "D3a-h remainder (M3.5), 2026-11-12, review S1: the exact F32 vector product's pipelined loop as a separate K >= 8192 instantiation. Written before the bench it governs.",
+  "arms": {"base": "the merged tree (main 1359249b plus d3ai) with src/kernels/decode/templates.cuh's VectorKernel as on main (no pipelined loop)", "new": "the merged tree as it lands (VectorKernel<..., Pipelined> chosen at launch for K >= 8192)"},
+  "measure": "llmp_vecq_bench --i16 1 --shapes 4096x4096,20480x4096 --cols 1-8: the f32_vector_us column (median of five batches, fresh weight copies each launch) at rows 1, 2, 4 and 8, the arms alternated base/new/base/new on spark-b under spark-job --gpu; each case's value is the mean of its two passes",
+  "bound": "PASS when no K 4096 case (rows 1, 2, 4, 8) is slower than base by more than 2% (the bench's noise), and every K 20480 case at rows 2, 4 and 8 is faster than base (the gains kept; rows 1 runs one column, where depth 4 was not expected to matter, and is reported)",
+  "registers": "cuobjdump --dump-resource-usage on both arms' llmp-runtime: the short-K (non-pipelined) VectorKernel instantiations must keep main's register counts; reported against the reviewer's ptxas counts (Q8_0 Cols 4: 48 base, 106 with the runtime branch)"
+}

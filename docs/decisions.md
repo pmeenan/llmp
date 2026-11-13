@@ -438,6 +438,11 @@ borrowed the three I16 reports, whose named roles exclude them). Reports
 written before role naming are scoped to the components that declared their
 semantics at main `61eb6874`, which kept every captured plan identical
 ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)).
+A product whose weight belongs to another stage (a block drafter's injection,
+run in its target's steps) is qualified only by that stage's own admitted
+facts, which the target's programs carry beside their own; neither stage's
+facts ever qualify the other's weights
+([D3a-h remainder](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12)).
 
 ## D-125: Architecture-owned normalization and stored execution semantics (2026-10-21, status: accepted at the owner's direction; amends D-109, D-113 and D-120)
 

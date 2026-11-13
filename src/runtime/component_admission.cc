@@ -972,6 +972,12 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                     k = shape.ne[0];
                     n = shape.ne[1];
                   }
+                  // A record measured on exact shapes covers only those.
+                  if (!evidence.weight_shapes.empty() &&
+                      std::ranges::none_of(evidence.weight_shapes, [&](const auto& measured) {
+                        return measured.k == k && measured.n == n;
+                      }))
+                    continue;
                   const auto emit = [&](std::uint64_t low, std::uint64_t high) {
                     record(planner::NumericalQualification{
                         .change = site.change,
