@@ -319,7 +319,7 @@ D1, D2 and T9 landed; details in the audit above):
       match one (not checked pair by pair for DSpark + DeepSeek; the grants also need equal
       anchor and K), and `planner/partition.cc` `WorkOf` adds injected work to the target component
       of the same ordinal. Fix by giving IR nodes a (stage, component) identity.
-- [ ] **D3a-i** (2026-11-12): DeepSeek V4 C1 decode on a copy-instruction workload is about
+- [x] **D3a-i** (2026-11-12): DeepSeek V4 C1 decode on a copy-instruction workload is about
       19% slower than v0.6.0: 36.54–36.75 tok/s against 42.23–42.24 (`d3ai-copyc1`, spark-b;
       the gate's ABBA copy diagnostic `d3ai-copy` gives 35.9 against 42.7), already on main
       (the landed 31f11a14 and the D3a-h final tree agree, with the same reply), while the gate
@@ -328,6 +328,12 @@ D1, D2 and T9 landed; details in the audit above):
       their acceptance along a different reply), not a product kernel. Done when it is traced
       (drafted/accepted counts per arm on the copy workload, then the step costs) and fixed or
       explained ([record](experiments/m35-d3a-ggml-v090/d3ai-deepseek-diagnostics.json)).
+      *Done (2026-11-13), explained, no defect* ([report](experiments/m35-d3a-ggml-v090/README.md#d3a-i-the-copy-workloads-c1-gap-2026-11-13),
+      [record](experiments/m35-d3a-ggml-v090/d3ai-i-copy-c1-decomposition.json)): on the measured
+      prompt main runs 44 verifies against 37 (2.89 against 3.43 tokens a verify) at a 2.9% cheaper
+      step. The replies are reasoning text, and acceptance on them is content variance. Over 24 copy
+      prompts main is 1.6% faster (tokens a verify +1.9%, interval −2.9 to +6.6%; step +0.3%). The two
+      earlier diagnostics had measured two of main's three worst prompts.
 - [ ] **D3a-fa** (owner, 2026-11-07): dense flash-attention specialization
       removes nullable-KV-row compiler stack cost while retaining synchronization.
       Correctness, sanitizer and PDL controls pass. The current [Gemma31 consensus

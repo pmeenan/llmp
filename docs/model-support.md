@@ -808,9 +808,11 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
     prefill and wall pass; re-gated on spark-b (eight roles, then with the
     injected products) C2 decode alone FAILs at +1.58%/+1.65% and C4 decode is
     2–3% faster (C2 accepted, orchestrator 2026-11-12, D-085; a copy-workload
-    C1 gap is D3a-i)
+    C1 gap, D3a-i, is per-prompt drafter acceptance on different text: over 24 copy
+    prompts C1 decode is 1.6% faster than v0.6.0, at equal step cost)
     ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12),
-    [remainder](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12);
+    [remainder](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12),
+    [D3a-i](experiments/m35-d3a-ggml-v090/README.md#d3a-i-the-copy-workloads-c1-gap-2026-11-13);
     D3a-g's withdrawn first attempt: [landed scope](experiments/m35-d3a-ggml-v090/README.md#d3a-g-landed-scope-2026-11-11)).
   - Paged, swapped and restored, bit-identical to the unswapped run, with
     decode graphs replayed across swaps

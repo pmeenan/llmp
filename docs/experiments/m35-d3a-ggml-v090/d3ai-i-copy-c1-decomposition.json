@@ -1,0 +1,624 @@
+{
+ "slice": "D3a-i (M3.5), 2026-11-13",
+ "label": "diagnostic: traces the copy workload's C1 decode gap (plan D3a-i); not a gate",
+ "host": "spark-b (GB10); jobs d3ai-i-3-probe and d3ai-i-5-probe2 (spark-job --gpu --stop-on-fail)",
+ "arms": {
+  "new": {
+   "commit": "f2339d8a (main)",
+   "refbuild": "98c942fe80eaa79f",
+   "runtime_sha256": "91e085d3e2457e0a880fa24a335f09195c14874545ea3505fdfbf01375edbf4a"
+  },
+  "old": {
+   "commit": "e8fd6389 (v0.6.0)",
+   "refbuild": "4ad1e112844b1be0",
+   "runtime_sha256": "1ee8a08928d0fb48e857590067a38701a0d1cbd466fd3b6f06a54e3a8f539ff5"
+  }
+ },
+ "workload": "speed_gate's deepseek family (v1 artifacts 01a5e5ba.../DSpark e14bf29f...), its instruction replaced by the D3a-h copy instruction; C1, greedy, 128 tokens, one runtime process per arm serving the prompts in order over the chat route; LLMP_DIAGNOSTIC_DRAFT_CALIBRATION on (both arms write the same per-verify record: judged drafts, accepted, steady-clock time)",
+ "method": "per request: verifies = calibration records between its send and last chunk; tok_per_verify = (completion tokens - 1) / verifies; step_ms = first-to-last chunk span / verifies; decode_tok_s is speed_gate's own cell metric. ln(rate_old/rate_new) = ln(tok_per_verify_old/new) + ln(step_new/old)",
+ "rules_written_before_runs": {
+  "probe1": "acceptance explains the gap when its term is >= 75% of the gap on prompt 1 and the step-cost term <= 3%; a step-cost term > 3% is localized with counters",
+  "probe2_a": "24 prompts: a systematic acceptance difference if the 95% t-interval of mean ln(tok_per_verify new/old) excludes 0 and |mean| > 3%; otherwise per-prompt content variance; mean step-cost term > 3% slower is localized",
+  "probe2_b": "prompt 1's forced replies (the chat command's prompt ids and reply tokens per arm) scored by both arms (/v1/completions prompt_logprobs 2): near tie if the two candidates' gap at the first divergent token is <= 0.25 nat in both arms; mean NLL of each forced reply within 2% between the arms (quality not worse)"
+ },
+ "probe1_prompt1": {
+  "note": "d3ai-copyc1's measured prompt; new run twice (bit-identical replies and counts), old once",
+  "new": {
+   "verifies": 44,
+   "tok_per_verify": 2.886,
+   "step_ms": 79.0,
+   "decode_tok_s": [
+    36.45,
+    36.61
+   ],
+   "acceptance": 0.634
+  },
+  "old": {
+   "verifies": 37,
+   "tok_per_verify": 3.432,
+   "step_ms": 81.35,
+   "decode_tok_s": 42.19,
+   "acceptance": 0.802
+  },
+  "decomposition_ln": {
+   "gap": 0.144,
+   "acceptance_term": 0.173,
+   "step_cost_term": -0.029
+  },
+  "verdict": "acceptance explains more than all of the gap; new's step is 2.9% cheaper"
+ },
+ "probe2_sample_24_prompts": {
+  "per_prompt": [
+   {
+    "prompt": 0,
+    "new": {
+     "verifies": 43,
+     "judged": 127,
+     "accepted": 84,
+     "tok_per_verify": 2.953,
+     "step_ms": 78.82,
+     "decode_tok_s": 37.47,
+     "reply_sha256": "b90e1a287f144391"
+    },
+    "old": {
+     "verifies": 44,
+     "judged": 132,
+     "accepted": 83,
+     "tok_per_verify": 2.886,
+     "step_ms": 78.75,
+     "decode_tok_s": 36.65,
+     "reply_sha256": "07a9dafd56eb636b"
+    }
+   },
+   {
+    "prompt": 1,
+    "new": {
+     "verifies": 44,
+     "judged": 131,
+     "accepted": 83,
+     "tok_per_verify": 2.886,
+     "step_ms": 78.52,
+     "decode_tok_s": 36.76,
+     "reply_sha256": "f7cd4a9c6d4c6ac1"
+    },
+    "old": {
+     "verifies": 37,
+     "judged": 111,
+     "accepted": 89,
+     "tok_per_verify": 3.432,
+     "step_ms": 81.07,
+     "decode_tok_s": 42.34,
+     "reply_sha256": "c4361c5d8dfeafa5"
+    }
+   },
+   {
+    "prompt": 2,
+    "new": {
+     "verifies": 49,
+     "judged": 146,
+     "accepted": 78,
+     "tok_per_verify": 2.592,
+     "step_ms": 79.8,
+     "decode_tok_s": 32.48,
+     "reply_sha256": "a254824ecd34b6cc"
+    },
+    "old": {
+     "verifies": 40,
+     "judged": 119,
+     "accepted": 86,
+     "tok_per_verify": 3.175,
+     "step_ms": 82.93,
+     "decode_tok_s": 38.29,
+     "reply_sha256": "dee2d459de1ed00d"
+    }
+   },
+   {
+    "prompt": 3,
+    "new": {
+     "verifies": 39,
+     "judged": 117,
+     "accepted": 88,
+     "tok_per_verify": 3.256,
+     "step_ms": 79.25,
+     "decode_tok_s": 41.09,
+     "reply_sha256": "1e48cfdc317e2742"
+    },
+    "old": {
+     "verifies": 40,
+     "judged": 120,
+     "accepted": 87,
+     "tok_per_verify": 3.175,
+     "step_ms": 78.83,
+     "decode_tok_s": 40.28,
+     "reply_sha256": "3f3d645a736ac03b"
+    }
+   },
+   {
+    "prompt": 4,
+    "new": {
+     "verifies": 37,
+     "judged": 110,
+     "accepted": 90,
+     "tok_per_verify": 3.432,
+     "step_ms": 80.13,
+     "decode_tok_s": 42.83,
+     "reply_sha256": "3505c6d5231ee782"
+    },
+    "old": {
+     "verifies": 41,
+     "judged": 123,
+     "accepted": 85,
+     "tok_per_verify": 3.098,
+     "step_ms": 79.61,
+     "decode_tok_s": 38.91,
+     "reply_sha256": "a927a38a929ffa9a"
+    }
+   },
+   {
+    "prompt": 5,
+    "new": {
+     "verifies": 37,
+     "judged": 111,
+     "accepted": 89,
+     "tok_per_verify": 3.432,
+     "step_ms": 81.4,
+     "decode_tok_s": 42.17,
+     "reply_sha256": "e479f11ad2f83d3a"
+    },
+    "old": {
+     "verifies": 37,
+     "judged": 111,
+     "accepted": 90,
+     "tok_per_verify": 3.432,
+     "step_ms": 80.56,
+     "decode_tok_s": 42.61,
+     "reply_sha256": "c4d23b1ec0ea215c"
+    }
+   },
+   {
+    "prompt": 6,
+    "new": {
+     "verifies": 42,
+     "judged": 126,
+     "accepted": 84,
+     "tok_per_verify": 3.024,
+     "step_ms": 79.41,
+     "decode_tok_s": 38.08,
+     "reply_sha256": "341ec92bc284afd7"
+    },
+    "old": {
+     "verifies": 48,
+     "judged": 143,
+     "accepted": 78,
+     "tok_per_verify": 2.646,
+     "step_ms": 79.13,
+     "decode_tok_s": 33.44,
+     "reply_sha256": "ae9b9a032ea3b3fb"
+    }
+   },
+   {
+    "prompt": 7,
+    "new": {
+     "verifies": 44,
+     "judged": 132,
+     "accepted": 82,
+     "tok_per_verify": 2.886,
+     "step_ms": 79.83,
+     "decode_tok_s": 36.16,
+     "reply_sha256": "332b78fc6a3dcd1f"
+    },
+    "old": {
+     "verifies": 37,
+     "judged": 109,
+     "accepted": 90,
+     "tok_per_verify": 3.432,
+     "step_ms": 79.99,
+     "decode_tok_s": 42.91,
+     "reply_sha256": "d56490fae11d319d"
+    }
+   },
+   {
+    "prompt": 8,
+    "new": {
+     "verifies": 43,
+     "judged": 127,
+     "accepted": 84,
+     "tok_per_verify": 2.953,
+     "step_ms": 78.57,
+     "decode_tok_s": 37.59,
+     "reply_sha256": "09e3c3f2a9953797"
+    },
+    "old": {
+     "verifies": 40,
+     "judged": 119,
+     "accepted": 86,
+     "tok_per_verify": 3.175,
+     "step_ms": 79.52,
+     "decode_tok_s": 39.93,
+     "reply_sha256": "d33b994f379c6d54"
+    }
+   },
+   {
+    "prompt": 9,
+    "new": {
+     "verifies": 41,
+     "judged": 122,
+     "accepted": 86,
+     "tok_per_verify": 3.098,
+     "step_ms": 78.29,
+     "decode_tok_s": 39.57,
+     "reply_sha256": "78792859e7a4fcd8"
+    },
+    "old": {
+     "verifies": 42,
+     "judged": 124,
+     "accepted": 85,
+     "tok_per_verify": 3.024,
+     "step_ms": 77.26,
+     "decode_tok_s": 39.14,
+     "reply_sha256": "2d64aae27912fdc4"
+    }
+   },
+   {
+    "prompt": 10,
+    "new": {
+     "verifies": 38,
+     "judged": 112,
+     "accepted": 89,
+     "tok_per_verify": 3.342,
+     "step_ms": 79.06,
+     "decode_tok_s": 42.27,
+     "reply_sha256": "454dc446692845a9"
+    },
+    "old": {
+     "verifies": 45,
+     "judged": 133,
+     "accepted": 81,
+     "tok_per_verify": 2.822,
+     "step_ms": 80.41,
+     "decode_tok_s": 35.1,
+     "reply_sha256": "44778513a2860207"
+    }
+   },
+   {
+    "prompt": 11,
+    "new": {
+     "verifies": 41,
+     "judged": 121,
+     "accepted": 86,
+     "tok_per_verify": 3.098,
+     "step_ms": 77.83,
+     "decode_tok_s": 39.8,
+     "reply_sha256": "686653073fef2164"
+    },
+    "old": {
+     "verifies": 42,
+     "judged": 124,
+     "accepted": 85,
+     "tok_per_verify": 3.024,
+     "step_ms": 77.43,
+     "decode_tok_s": 39.05,
+     "reply_sha256": "686653073fef2164"
+    }
+   },
+   {
+    "prompt": 12,
+    "new": {
+     "verifies": 41,
+     "judged": 123,
+     "accepted": 85,
+     "tok_per_verify": 3.098,
+     "step_ms": 81.08,
+     "decode_tok_s": 38.2,
+     "reply_sha256": "256b09a1c234351b"
+    },
+    "old": {
+     "verifies": 47,
+     "judged": 141,
+     "accepted": 80,
+     "tok_per_verify": 2.702,
+     "step_ms": 79.04,
+     "decode_tok_s": 34.19,
+     "reply_sha256": "1cb0cf0a058bf555"
+    }
+   },
+   {
+    "prompt": 13,
+    "new": {
+     "verifies": 45,
+     "judged": 135,
+     "accepted": 81,
+     "tok_per_verify": 2.822,
+     "step_ms": 79.77,
+     "decode_tok_s": 35.38,
+     "reply_sha256": "01ea78847c65cc91"
+    },
+    "old": {
+     "verifies": 47,
+     "judged": 141,
+     "accepted": 79,
+     "tok_per_verify": 2.702,
+     "step_ms": 78.65,
+     "decode_tok_s": 34.35,
+     "reply_sha256": "23225fb571935fba"
+    }
+   },
+   {
+    "prompt": 14,
+    "new": {
+     "verifies": 39,
+     "judged": 117,
+     "accepted": 88,
+     "tok_per_verify": 3.256,
+     "step_ms": 79.01,
+     "decode_tok_s": 41.21,
+     "reply_sha256": "05c81e77958c654c"
+    },
+    "old": {
+     "verifies": 38,
+     "judged": 114,
+     "accepted": 88,
+     "tok_per_verify": 3.342,
+     "step_ms": 79.89,
+     "decode_tok_s": 41.84,
+     "reply_sha256": "f1113ae4a3d0d5d0"
+    }
+   },
+   {
+    "prompt": 15,
+    "new": {
+     "verifies": 41,
+     "judged": 123,
+     "accepted": 86,
+     "tok_per_verify": 3.098,
+     "step_ms": 79.06,
+     "decode_tok_s": 39.18,
+     "reply_sha256": "e3037b507cd0af60"
+    },
+    "old": {
+     "verifies": 40,
+     "judged": 119,
+     "accepted": 87,
+     "tok_per_verify": 3.175,
+     "step_ms": 79.28,
+     "decode_tok_s": 40.05,
+     "reply_sha256": "284b1fbb452f3ab8"
+    }
+   },
+   {
+    "prompt": 16,
+    "new": {
+     "verifies": 36,
+     "judged": 108,
+     "accepted": 91,
+     "tok_per_verify": 3.528,
+     "step_ms": 79.47,
+     "decode_tok_s": 44.39,
+     "reply_sha256": "093c3a02f5059649"
+    },
+    "old": {
+     "verifies": 40,
+     "judged": 119,
+     "accepted": 86,
+     "tok_per_verify": 3.175,
+     "step_ms": 79.05,
+     "decode_tok_s": 40.17,
+     "reply_sha256": "d04e4b277f023aba"
+    }
+   },
+   {
+    "prompt": 17,
+    "new": {
+     "verifies": 43,
+     "judged": 127,
+     "accepted": 83,
+     "tok_per_verify": 2.953,
+     "step_ms": 79.47,
+     "decode_tok_s": 37.17,
+     "reply_sha256": "e3e2812e52b3025a"
+    },
+    "old": {
+     "verifies": 43,
+     "judged": 129,
+     "accepted": 83,
+     "tok_per_verify": 2.953,
+     "step_ms": 78.73,
+     "decode_tok_s": 37.52,
+     "reply_sha256": "383bfae334700f83"
+    }
+   },
+   {
+    "prompt": 18,
+    "new": {
+     "verifies": 42,
+     "judged": 124,
+     "accepted": 84,
+     "tok_per_verify": 3.024,
+     "step_ms": 79.5,
+     "decode_tok_s": 38.04,
+     "reply_sha256": "6adefeac038b4b0e"
+    },
+    "old": {
+     "verifies": 41,
+     "judged": 123,
+     "accepted": 86,
+     "tok_per_verify": 3.098,
+     "step_ms": 77.86,
+     "decode_tok_s": 39.78,
+     "reply_sha256": "5410c2b662d96ab3"
+    }
+   },
+   {
+    "prompt": 19,
+    "new": {
+     "verifies": 44,
+     "judged": 132,
+     "accepted": 82,
+     "tok_per_verify": 2.886,
+     "step_ms": 79.29,
+     "decode_tok_s": 36.4,
+     "reply_sha256": "7441e87db40dd100"
+    },
+    "old": {
+     "verifies": 40,
+     "judged": 118,
+     "accepted": 87,
+     "tok_per_verify": 3.175,
+     "step_ms": 78.52,
+     "decode_tok_s": 40.44,
+     "reply_sha256": "ba20693bb1649a09"
+    }
+   },
+   {
+    "prompt": 20,
+    "new": {
+     "verifies": 38,
+     "judged": 112,
+     "accepted": 89,
+     "tok_per_verify": 3.342,
+     "step_ms": 79.38,
+     "decode_tok_s": 42.1,
+     "reply_sha256": "6926c700c08894ae"
+    },
+    "old": {
+     "verifies": 41,
+     "judged": 121,
+     "accepted": 86,
+     "tok_per_verify": 3.098,
+     "step_ms": 78.14,
+     "decode_tok_s": 39.64,
+     "reply_sha256": "113648583fbbf7ad"
+    }
+   },
+   {
+    "prompt": 21,
+    "new": {
+     "verifies": 38,
+     "judged": 113,
+     "accepted": 89,
+     "tok_per_verify": 3.342,
+     "step_ms": 79.2,
+     "decode_tok_s": 42.2,
+     "reply_sha256": "c198ccffa7c97ed5"
+    },
+    "old": {
+     "verifies": 49,
+     "judged": 145,
+     "accepted": 78,
+     "tok_per_verify": 2.592,
+     "step_ms": 77.86,
+     "decode_tok_s": 33.29,
+     "reply_sha256": "73356ab0ba5d4445"
+    }
+   },
+   {
+    "prompt": 22,
+    "new": {
+     "verifies": 45,
+     "judged": 134,
+     "accepted": 82,
+     "tok_per_verify": 2.822,
+     "step_ms": 78.0,
+     "decode_tok_s": 36.18,
+     "reply_sha256": "663b7dcafec9377c"
+    },
+    "old": {
+     "verifies": 44,
+     "judged": 131,
+     "accepted": 83,
+     "tok_per_verify": 2.886,
+     "step_ms": 77.93,
+     "decode_tok_s": 37.04,
+     "reply_sha256": "45765469d71ef7b8"
+    }
+   },
+   {
+    "prompt": 23,
+    "new": {
+     "verifies": 39,
+     "judged": 117,
+     "accepted": 88,
+     "tok_per_verify": 3.256,
+     "step_ms": 80.28,
+     "decode_tok_s": 40.56,
+     "reply_sha256": "1960cb42b2b8e12c"
+    },
+    "old": {
+     "verifies": 45,
+     "judged": 135,
+     "accepted": 82,
+     "tok_per_verify": 2.822,
+     "step_ms": 78.82,
+     "decode_tok_s": 35.81,
+     "reply_sha256": "76da48bb72c1a803"
+    }
+   }
+  ],
+  "mean_ln_tok_per_verify_new_over_old": [
+   0.0186,
+   -0.029,
+   0.0661
+  ],
+  "mean_ln_step_new_over_old": [
+   0.0028,
+   -0.0038,
+   0.0094
+  ],
+  "mean_slowdown_ln_rate_old_over_new": [
+   -0.0158,
+   -0.0598,
+   0.0282
+  ],
+  "mean_decode_tok_s": {
+   "new": 39.05,
+   "old": 38.45
+  },
+  "pooled_acceptance": {
+   "new": 0.696,
+   "old": 0.6758
+  },
+  "verifies": {
+   "new": 989,
+   "old": 1008
+  },
+  "new_faster_on": "13 of 24 prompts; prompts 7 and 1 (the measured C1 prompts of D3a-h's d3ai-copy and d3ai-copyc1) are among new's three worst (rate -15.7% and -13.2%; prompt 2 -15.2%); prompts 21 and 10 are the reverse (+26.8%, +20.4%)",
+  "replies": "differ in 23 of 24 prompts; every reply's 128 tokens are the model's reasoning about the instruction, not the copied text",
+  "verdict": "no systematic acceptance difference (interval includes 0, mean +1.9% in new's favour); no step-cost difference (+0.28%, interval within +-1%)"
+ },
+ "probe2_forced_prompt1": {
+  "chat_command": {
+   "new": {
+    "steps": 38,
+    "accepted": 89,
+    "drafted": 114,
+    "tok_s": 40.72
+   },
+   "old": {
+    "steps": 50,
+    "accepted": 77,
+    "drafted": 150,
+    "tok_s": 32.05
+   },
+   "note": "same 7657 prompt ids in both arms; on this route new is 27% faster on the same prompt; new's chat-command reply differs from its own chat-route reply (old's agree), so the reply depends on the verify history as well as the arm"
+  },
+  "first_divergent_token": 33,
+  "gap_nat_at_divergence": {
+   "old_arm": 0.017,
+   "new_arm": 0.456
+  },
+  "same_position_variation_nat": "the same arm scores the same prefix position differently by up to 0.31 nat when only later tokens differ (batched prefill composition)",
+  "mean_nll": {
+   "new_reply": {
+    "new_arm": 0.1374,
+    "old_arm": 0.1437
+   },
+   "old_reply": {
+    "new_arm": 0.2812,
+    "old_arm": 0.2888
+   }
+  },
+  "verdict": "old arm: near tie (PASS); new arm: 0.456 nat, above the 0.25 rule; NLL differs by more than 2% but in the new arm's favour on both replies (lower NLL), so quality is not worse; D3a-h's decode-path NLL against llama.cpp (independent truth) already covers the I16 change"
+ },
+ "conclusion": "the copy workload's C1 gap is per-prompt content variance in DSpark acceptance on different reasoning text, not a defect: per-step cost is equal (+0.3%), and over 24 prompts main decodes 1.6% faster than v0.6.0 with 1.9% more tokens a verify. The earlier diagnostics measured one prompt each (prompts 1 and 7), two of main's three worst of 24. No fix.",
+ "raw": "outside Git; deleted at slice cleanup"
+}

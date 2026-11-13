@@ -36,6 +36,7 @@ independent-reference checks and frozen-fixture repairs; see also
 | D3a-g landed scope (I16 attention withdrawn) | [Below](#d3a-g-landed-scope-2026-11-11) | DeepSeek V4 **FAIL** at three blocks: decode C1/C2/C4 +3.13/+1.68/+4.05%; C4 prefill PASS; other prefill and wall cells open at the stop. FixedPrompt back to main's 1.499; main's DeepSeek pins pass unchanged. gpt-oss, Qwen3.8 GGUF and Gemma keep their round-2 verdicts (their plans have no mqa/qsa Q8_0) |
 | D3a-h: role-scoped evidence, I16 attention | [Below](#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12) | Evidence records scoped to components/roles; no captured plan changed (11 families). `attention.mqa`/`attention.qsa` I16 from their own record: decode-path NLL against llama.cpp PASS (DeepSeek V4 UD-Q2_K_XL and IQ2_XXS, Qwen3.8 UD-Q3_K_XL; chunks 1 and 4), DSpark drafter acceptance PASS; DSpark `fc` **FAIL**, excluded; the landed configuration's widened acceptance re-gate FAILed with the compressor roles (−1.27 pp, bound 1.0) and PASSes without them (+0.11 pp), so `comp_kv`/`comp_gate` stay exact. FixedPrompt 1.4030 of 2.0 with the landed scope (1.9947 with the ten-role scope; main 1.4990); DeepSeek pins re-recorded. DeepSeek V4 **FAIL** at six blocks: decode C1/C2/C4 −0.29/+1.30/+1.24% (C2 FAIL, C4 NOT PASSED), prefill and wall all PASS |
 | D3a-h remainder: injected products, re-gates | [Below](#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12) | The target's step programs carry the drafter stage's own facts: DSpark's injected `fc` (new scoped record) and `kv` run I16; fixed-target 48-turn acceptance 0.6193 against 0.6184 (bound 1.0 pp from its 0.07 pp spread) **PASS**. DeepSeek V4 against v0.6.0 on spark-b: landed tree **FAIL** at five blocks, C2 decode +1.58% (the other eight PASS, C4 decode −2.74%); final tree **FAIL** at three, C2 decode +1.65%. C2 traced: routed experts on different reply content +0.64 ms, the target's exact compressor +0.34 ms, I16 at two rows +0.24 ms a 58 ms step; C2 decode **accepted (orchestrator, 2026-11-12, D-085)**. Copy-workload C1 gap (−19%, main's): D3a-i |
+| D3a-i: the copy workload's C1 gap | [Below](#d3a-i-the-copy-workloads-c1-gap-2026-11-13) | Not a defect: per-prompt DSpark acceptance on different reasoning text. Prompt 1: 44 against 37 verifies (2.89 against 3.43 tokens a verify) with main's step 2.9% cheaper (79.0 against 81.4 ms). Over 24 copy prompts main is 1.6% *faster* (tokens a verify +1.9%, interval −2.9 to +6.6%; step +0.3%, within ±1%); the two earlier diagnostics measured prompts 1 and 7, two of main's three worst. No fix |
 | History consensus speed beyond Gemma (S3) | [Below](#d3a-f-review-follow-up-2026-11-11) | Llama 3.2 1B: C1/C4 decode −2.08%/−0.65% against main without consensus; Qwen2.5 descriptive only (harness gap) |
 | Q8_0 outside the I16 grant (S4) | [Below](#d3a-f-review-follow-up-2026-11-11) | E4B Q8_0 PASS on sm_86 (X3 k4/k8, whole-model 10/10) and on the GB10 at 512-row chunks (10/10); grant not extended |
 | Final closure | Final controls above | Normal frozen 10 PASS; shared 4708 PASS/4709 selected, one pre-existing disabled timing test. Original failures and targeted repairs remain recorded; no full shared rerun |
@@ -745,6 +746,59 @@ runtime-wide `tools/pdl_audit.py`: 0 accesses before a PDL wait, the same 27
 trigger-without-wait warnings. spark-b, `d3ai-final-b` (`--gpu`): `-L models -R
 Dsv4` 23/23 pass, none skipped, after the `dsv4_dspark` re-record; FixedPrompt
 passes (the target's bits are unchanged).
+
+## D3a-i: the copy workload's C1 gap (2026-11-13)
+
+**Not a defect** ([record](d3ai-i-copy-c1-decomposition.json); spark-b, jobs
+`d3ai-i-3-probe` and `d3ai-i-5-probe2`, `--gpu`). Main `f2339d8a` (refbuild
+`98c942fe…`, runtime `91e085d3…`) against v0.6.0 `e8fd6389` (refbuild
+`4ad1e112…`, runtime `1ee8a089…`), the D3a-h copy instruction, C1, greedy, 128
+tokens, one runtime process an arm serving the prompts in order on the chat
+route, with `LLMP_DIAGNOSTIC_DRAFT_CALIBRATION` on (each verify's judged and
+accepted drafts and its time; the same record in both arms). The rules were
+written before each probe (in the record).
+
+**Decomposition of prompt 1** (`d3ai-copyc1`'s measured prompt; main run
+twice, bit-identical replies and counts):
+
+| Arm | Verifies | Tokens a verify | Step (ms) | Acceptance | Decode tok/s |
+| --- | --- | --- | --- | --- | --- |
+| main | 44 | 2.886 | 79.0 | 0.634 | 36.45 / 36.61 |
+| v0.6.0 | 37 | 3.432 | 81.4 | 0.802 | 42.19 |
+
+The gap (ln 0.144) is more than all acceptance (ln 0.173); main's step is
+2.9% *cheaper*. Both arms draft three rows a verify. The replies differ,
+and all 128 tokens are the model's reasoning about the instruction, not the
+copied text, so their drafts are accepted differently.
+
+**Across 24 copy prompts** (0–23) the gap is content variance. Main is
+faster on 13 of 24 prompts and 1.6% faster on average (39.05 against 38.45
+tok/s). Its tokens a verify are +1.9% (95% interval −2.9 to +6.6%), and its
+pooled acceptance is 0.696 against 0.676. Its step cost is +0.3% (interval
+−0.4 to +0.9%). The per-prompt rate ratio ranges from −15.7% (prompt 7) to
++26.8% (prompt 21). D3a-h's two diagnostics each measured one prompt:
+`d3ai-copyc1` prompt 1 (−13.2% here) and `d3ai-copy`'s C1 prompt 7. Those are
+two of main's three worst prompts. Replies differ in 23 of 24 prompts.
+
+**The divergent replies.** On prompt 1 the arms render the same 7,657 prompt
+IDs. Through the `chat` command, which uses a different verify history from
+the chat route's (main's reply differs between the two routes; v0.6.0's does
+not), main is 27% *faster* on the same prompt: 38 against 50 steps. With each arm's `chat` reply forced and
+scored by both arms (`/v1/completions`, `prompt_logprobs` 2), the replies
+first differ at token 33. There v0.6.0's two candidates are 0.017 nat apart,
+a near tie. Main's scorer separates them by 0.456 nat, above the 0.25-nat
+rule written beforehand. Within one arm, the same prefix position scores
+differently by up to 0.31 nat when only the later tokens of the batched
+prefill differ. Main's scorer gives both replies a lower mean NLL than v0.6.0's
+does (main's reply 0.1374 against 0.1437; v0.6.0's reply 0.2812 against
+0.2888). That breaks the 2% agreement rule, but in main's favour, so quality
+is not worse. D3a-h's decode-path NLL against llama.cpp, an independent
+truth, already qualifies the I16 change.
+
+**Conclusion.** The ~19% C1 gap on the copy workload is the drafter's
+acceptance on different reasoning text from two single-prompt samples. Per-step cost is equal, and over 24 prompts main is not slower. Nothing to fix.
+A single-prompt C1 copy cell cannot separate code from content: across these
+prompts the per-prompt rate ratio has a standard deviation of about 10% (ln 0.104).
 
 ## Historical development and earlier snapshots
 
