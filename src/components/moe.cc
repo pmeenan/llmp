@@ -1126,6 +1126,9 @@ const ComponentDef& FfnMoe() {
       std::string_view{"gate_up_experts"}, std::string_view{"gate_experts"},
       std::string_view{"up_experts"}, std::string_view{"down_experts"}};
   static constexpr std::array kNumericalReduceRoles{std::string_view{"down_experts"}};
+  // G5: the F32 products measured quality-neutral under TF32 multiplicands
+  // (docs/experiments/m35-g5-tf32); the evidence names the roles and shapes.
+  static constexpr std::array<std::string_view, 1> kTf32ProductRoles{"router"};
   static constexpr std::array<std::string_view, 3> kI16ProductRoles{"gate", "up", "down"};
   static constexpr std::array kNumericalSites{
       NumericalSite{.semantic = "product.block32_q8",
@@ -1158,6 +1161,11 @@ const ComponentDef& FfnMoe() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kI16ProductRoles,
                     .encodings = numerics::kI16WeightEncodings},
+      NumericalSite{.semantic = "product.tf32",
+                    .change = ir::NumericalChange::kTf32ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kTf32ProductRoles,
+                    .encodings = numerics::kFloatEncodings},
   };
   static const ComponentDef def{
       .kind = "ffn.moe",

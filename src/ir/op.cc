@@ -38,6 +38,8 @@ std::string_view ProductArithmeticName(ProductArithmetic arithmetic) {
       return "block32_i16_f32";
     case ProductArithmetic::kBlock32Q8SumF32:
       return "block32_q8_sum_f32";
+    case ProductArithmetic::kTf32F32:
+      return "tf32_f32";
   }
   return "unknown";
 }

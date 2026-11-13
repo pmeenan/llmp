@@ -488,6 +488,30 @@ D1, D2 and T9 landed; details in the audit above):
       profile the PREC_F32 roles, test each (except routers and gates) under
       TF32 against truth on DSv4 and Qwen3.8, and where neutral add a declared
       TF32-allowed precision kind. Never a silent downgrade.
+      *Built, in review (2026-11-13):* `ProductArithmetic::kTf32F32` and the
+      `product.tf32` numerical change, granted per component, role, weight
+      shape and device (D-126, [D-135](decisions.md)); routers and gates were
+      measured under the same rule rather than excluded. Qualified on GB10:
+      the Qwen3.8 GGUF's GDN alpha/beta, HC inject and router products.
+      DeepSeek V4's router, HC fn and indexer projection failed and stay exact
+      F32, so its 2.0-2.5% stays (accepted under G1c). Qwen3.8 GGUF prefill
+      is 3.0-3.2% faster than main (decode unchanged), recovering G1c's cost to
+      within about 1% ([report](experiments/m35-g5-tf32/README.md)).
+- [ ] **G5-x** explain the Qwen3.8 GGUF exact forward's chunk dependence
+      (review of G5, 2026-11-13): on K1's 15.8K-target passage the exact-F32
+      forward at chunks 2,048, 1,024 and 16 differs from chunk 4,096 by a mean
+      |ΔNLL| of 0.180, 0.177 and 0.224 nats a target (NLL within 0.006),
+      against DeepSeek V4's 0.062, 0.078 and 0.081. llama.cpp v0.6.0 at exact
+      F32 shows the same between n_ubatch 4,096 and 2,048 (0.180), so it looks
+      like the model's (IQ3_XXS, recurrent) sensitivity rather than a
+      llmpalooza defect. Candidates: GDN chunk boundaries, F16 KV, attention
+      splits. Not investigated in G5.
+- [ ] **G5-s2** (orchestrator to triage, rule 11): on DeepSeek V4, earlier
+      prefills of a prefix of the same text in one process change a later
+      teacher-forced score of the whole text (NLL 2.498015 against a fresh
+      process's 2.498897) while 0 cached prompt tokens are reported; an
+      unrelated earlier prefill or a repeated score does not
+      ([G5 report](experiments/m35-g5-tf32/README.md)).
 - [ ] **G6** (above) stays open for the Q8_1-activation gap, re-measured on D3b. On b12318, gpt-oss
       prefill with FP4 activations is 8.8% faster than the Q8_1 default.
 - [ ] **G6c** (reopened by D3b, 2026-11-12): the MMQ loop pipeline (parked

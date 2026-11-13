@@ -440,6 +440,8 @@ enum class ProductArithmetic : std::uint8_t {
   kBlock32Q8SumF32,  // Block32 max-abs, FP16 scale/sum, roundf int8,
                      // pad512 zero tail and original vector reduction into F32
   kBlock32I16F32,    // FP32 maxabs/32512, signed16 planes, fixed scalar DP4A reduction
+  kTf32F32,          // a float product computed with both multiplicands rounded to TF32
+                     // (cuBLAS's CUBLAS_COMPUTE_32F_FAST_TF32), F32 accumulation and output
 };
 std::string_view ProductArithmeticName(ProductArithmetic arithmetic);
 struct ProductParams {

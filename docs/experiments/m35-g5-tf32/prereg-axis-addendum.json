@@ -1,0 +1,20 @@
+{
+ "addendum_to": "prereg.json (ec5e746ba6d0ab2f8539fc312d251e40602b3344a41d0a97877bf9c09d52904c), prereg-ds-addendum.json (4edb99c0d6c8ef109be7d7d62d2482a4f77f9eae536d130acb471a73be3b73ef), prereg-reference-addendum.json (6b518b597d1fb7bf20e246954a6b1560373ee08e988a40a547e5112f32c6f110)",
+ "written": "2026-11-13, after the adversarial review's S1 (the chunk-spread bound is another axis than the one tested) and before any run below",
+ "why": "The chunk-to-chunk spread of the exact forward (Qwen3.8 GGUF mean |dNLL| up to 0.224 a target) cannot separate TF32 from re-chunking. Two further measures, on the axis tested, must both pass for the Qwen3.8 GGUF grant to stand (review S1); the earlier verdicts are kept and reported",
+ "a_operator": {
+  "inputs": "the three granted products (weights 10240x4 inject, 2560x48 alpha/beta, 2560x512 router) with their real weights and real activations: a scratch-only diagnostic of main d055fa90+G5 (never committed) copies, from eager launches of the Qwen3.8 GGUF prefill of K1's passage at chunk 4,096, each product's weight and 64 activation columns spread evenly over the step, for the first 4 calls of each shape per step over the passage's steps (at most 64 dumps a shape)",
+  "computation": "for each dump: y64 = the product in float64 on the host; y_f32 = cublasSgemm on default math; y_tf32 = cublasGemmEx CUBLAS_COMPUTE_32F_FAST_TF32 (the landed call), on spark-b's GB10 with the SDK's cuBLAS 13.10",
+  "report": "per shape: median and max relative error |y - y64| / sum_i |w_i x_i| for F32 and TF32 and their ratio; for the router, the number of top-10 selections (over the 512 logits of each column) that differ from y64's in each arithmetic",
+  "pass": "every TF32 output element within its rounding-model bound |y_tf32 - y64| <= 2 * 2^-11 * sum_i |w_i x_i| + 1e-5 * sum_i |w_i x_i| (no amplification beyond TF32's per-term rounding on real data), and the router's TF32 top-10 selections differ from y64's in at most 0.1% of the (column, slot) choices (G1's gpt-oss router under TF32 differed in 0.05%)"
+ },
+ "b_model": {
+  "truth": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103, sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b) tools/reference/llamacpp_logits on the same GGUF and the same token IDs as llmpalooza scores (K1's passage, BOS first), with NVIDIA_TF32_OVERRIDE=0 so its cuBLAS products are exact F32, flash attention on, n_batch = n_ubatch = 4096 (llmpalooza's chunk), and a second geometry n_batch = n_ubatch = 2048 for its own spread",
+  "arms": "llmpalooza main d055fa90+G5 runtime at chunk 4,096: F32 (the TF32 grant disabled by the diagnostic target policy `disable tf32_product` added to the family's policy, or main's refbuild runtime) and TF32 (the landed default); each one fresh runtime scoring the passage",
+  "statistics": "for an arm A against llama.cpp at 4,096 (L): mean |lp_A - lp_L| a target and |NLL(A) - NLL(L)|; llama.cpp's own spread S: the same two statistics between L at 4,096 and at 2,048",
+  "pass": "TF32's mean |dNLL| against L is at most F32's + S_mean, and TF32's |NLL - NLL(L)| is at most F32's + S_nll",
+  "agreement_note": "with NVIDIA_TF32_OVERRIDE=0 llama.cpp shares neither arm's TF32; it does share GGML's MMQ/attention kernels with both arms, equally"
+ },
+ "decision": "the Qwen3.8 GGUF grant stands only if a and b both pass; otherwise it is withdrawn (the roles stay exact F32) and the evidence record is removed",
+ "no_adjustment": "as prereg.json"
+}

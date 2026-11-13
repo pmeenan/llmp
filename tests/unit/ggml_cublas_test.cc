@@ -1671,4 +1671,99 @@ TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {
   EXPECT_EQ(cudaEventDestroy(end), cudaSuccess);
 }
 
+// G5: a product lowered with ir::ProductArithmetic::kTf32F32 (the TF32 flag,
+// validate.h Tf32Product) runs the F32 compute type with TF32 multiplicands,
+// and only there. At Qwen3.8's GDN alpha shape (2,560 x 48) and 512 columns
+// on deterministic data: exact F32 stays within 1e-3 of a double evaluation;
+// TF32 is within its own bound (both operands rounded to 10-bit mantissas:
+// at most about 2^-10 of sum |w x| per output) and differs from F32. A TF32
+// product never takes F16 compute, and MMVF/MMF's check refuses it.
+TEST_F(GgmlCublasTest, Tf32ProductsRunTf32OnlyWhereAsked) {
+  constexpr std::int64_t kInner = 2560, kOut = 48, kColumns = 512;
+  auto arena = TensorArena::Create(16).value();
+  ggml_context* context = arena.context();
+  std::vector<float> wv(static_cast<std::size_t>(kInner * kOut));
+  std::vector<float> xv(static_cast<std::size_t>(kInner * kColumns));
+  std::uint32_t state = 12345;
+  const auto next = [&state] {
+    state = (state * 1664525U) + 1013904223U;
+    return (static_cast<float>(state >> 8) / 8388608.0f) - 1.0f;  // [-1, 1)
+  };
+  for (float& v : wv) v = next();
+  for (float& v : xv) v = next();
+  ggml_tensor* w = ggml_new_tensor_2d(context, GGML_TYPE_F32, kInner, kOut);
+  ggml_tensor* x = ggml_new_tensor_2d(context, GGML_TYPE_F32, kInner, kColumns);
+  TensorArena::Bind(w, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(w))));
+  TensorArena::Bind(x, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(x))));
+  Upload(reinterpret_cast<std::uintptr_t>(w->data), wv.data(), ggml_nbytes(w));
+  Upload(reinterpret_cast<std::uintptr_t>(x->data), xv.data(), ggml_nbytes(x));
+  std::vector<double> exact(static_cast<std::size_t>(kOut * kColumns));
+  std::vector<double> magnitude(exact.size());
+  constexpr auto kIn = static_cast<std::size_t>(kInner);
+  constexpr auto kOuts = static_cast<std::size_t>(kOut);
+  for (std::size_t c = 0; c < static_cast<std::size_t>(kColumns); ++c) {
+    for (std::size_t o = 0; o < kOuts; ++o) {
+      double sum = 0.0, abs = 0.0;
+      for (std::size_t i = 0; i < kIn; ++i) {
+        const double term = static_cast<double>(wv[(o * kIn) + i]) * xv[(c * kIn) + i];
+        sum += term;
+        abs += std::fabs(term);
+      }
+      exact[(c * kOuts) + o] = sum;
+      magnitude[(c * kOuts) + o] = abs;
+    }
+  }
+  auto handle = Handle();
+  const auto run = [&](bool tf32) {
+    ggml_tensor* y = ggml_mul_mat(context, w, x);
+    y->op_params[llmp::kernels::ggml::kTf32OpParam] = tf32 ? 1 : 0;
+    TensorArena::Bind(y, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(y))));
+    auto launch = Launcher(handle.get());
+    const auto plan = llmp::kernels::ggml::PlanMulMatCublas(*launch, y);
+    EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().detail);
+    if (plan) {
+      EXPECT_EQ(plan->tf32, tf32);
+      EXPECT_EQ(plan->compute, GGML_TYPE_F32);
+    }
+    const auto ran = llmp::kernels::ggml::MulMatCublas(*launch, y);
+    EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error().detail);
+    Finish();
+    return Download(reinterpret_cast<std::uintptr_t>(y->data), exact.size());
+  };
+  const std::vector<float> f32 = run(false);
+  const std::vector<float> tf32 = run(true);
+  // TF32 is asked per call: the handle stays on default math, and an F32
+  // product after a TF32 one is exact F32 again, bit for bit.
+  cublasMath_t math = CUBLAS_TF32_TENSOR_OP_MATH;
+  ASSERT_EQ(cublasGetMathMode(handle->native(), &math), CUBLAS_STATUS_SUCCESS);
+  EXPECT_EQ(math, CUBLAS_DEFAULT_MATH);
+  EXPECT_EQ(run(false), f32);
+  double f32_worst = 0.0, tf32_excess = 0.0;
+  std::size_t differ = 0;
+  for (std::size_t i = 0; i < exact.size(); ++i) {
+    f32_worst = std::max(f32_worst, std::fabs(f32[i] - exact[i]));
+    // Each product term's relative error is at most about 2 * 2^-11 (both
+    // operands rounded to nearest at 10 stored bits); accumulation adds F32's.
+    const double bound = (2.0 * std::ldexp(1.0, -11) * magnitude[i]) + 1e-3;
+    tf32_excess = std::max(tf32_excess, std::fabs(tf32[i] - exact[i]) - bound);
+    differ += tf32[i] != f32[i] ? 1 : 0;
+  }
+  EXPECT_LT(f32_worst, 1e-3);
+  EXPECT_LE(tf32_excess, 0.0);
+  EXPECT_GT(differ, exact.size() / 2) << "the TF32 run computed exact F32";
+
+  // F16 weights without F32 accumulation compute in F16: refused, as is the
+  // flag on MMVF/MMF's operand check.
+  ggml_tensor* wh = ggml_new_tensor_2d(context, GGML_TYPE_F16, kInner, kOut);
+  TensorArena::Bind(wh, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(wh))));
+  ggml_tensor* yh = ggml_mul_mat(context, wh, x);
+  yh->op_params[llmp::kernels::ggml::kTf32OpParam] = 1;
+  TensorArena::Bind(yh, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(yh))));
+  auto launch = Launcher(handle.get());
+  EXPECT_FALSE(llmp::kernels::ggml::PlanMulMatCublas(*launch, yh).has_value());
+  ggml_prec_set_acc(yh, GGML_PREC_F32);
+  EXPECT_TRUE(llmp::kernels::ggml::PlanMulMatCublas(*launch, yh).has_value());
+  EXPECT_FALSE(llmp::kernels::ggml::CheckMulMat(yh).has_value());
+}
+
 }  // namespace

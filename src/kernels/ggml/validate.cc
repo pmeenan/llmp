@@ -152,6 +152,7 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
       !Bound(node->src[1])) {
     return Rejected("not a bound mul_mat node");
   }
+  if (!cublas && Tf32Product(node)) return Rejected("only cuBLAS computes a TF32 product");
   const ggml_tensor* weights = node->src[0];
   const ggml_tensor* input = node->src[1];
   // cuBLAS alone also reads F16 activations of F16 weights directly.
@@ -465,7 +466,13 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
   const std::uint64_t compute_size = ggml_type_size(compute);
   const std::uint64_t ts0 = ggml_type_size(src0->type);
   const std::uint64_t ts1 = ggml_type_size(src1->type);
-  CublasMulMat plan{.compute = compute, .f32_output = f32_output};
+  // A TF32 product is the F32 compute type with TF32 multiplicands, written
+  // directly in F32 (G5); any other compute type would not honour it.
+  const bool tf32 = Tf32Product(node);
+  if (tf32 && (compute != GGML_TYPE_F32 || f32_output)) {
+    return Rejected("a TF32 product computes in the F32 compute type");
+  }
+  CublasMulMat plan{.compute = compute, .f32_output = f32_output, .tf32 = tf32};
   plan.s01 = static_cast<std::int64_t>(src0->nb[1] / ts0);
   plan.s02 = static_cast<std::int64_t>(src0->nb[2] / ts0);
   plan.s03 = static_cast<std::int64_t>(src0->nb[3] / ts0);
@@ -735,6 +742,7 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor*
   if (compute != GGML_TYPE_F16 && compute != GGML_TYPE_F32) {
     return Rejected("cuBLAS computes quantized weights in F16 or F32");
   }
+  if (Tf32Product(node)) return Rejected("a TF32 product has float weights");
   const ggml_tensor* src0 = node->src[0];
   const ggml_tensor* src1 = node->src[1];
   const std::int64_t src0_elements = ggml_nelements(src0);

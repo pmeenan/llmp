@@ -389,6 +389,7 @@ constexpr MutationExempt kMutationExempt[] = {
      "checks are pattern.cc's batch hazard checks (PlannerBatchTest.ConsecutiveStoresRunAsOne)"},
     {"bf16_branch", kElidesNothing},
     {"block32_i16_product", kElidesNothing},
+    {"tf32_product", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
@@ -6172,6 +6173,96 @@ TEST(PlannerPatternCoverageTest, I16ProductRequiresOrdinaryQ8ShapeAndExplicitNum
       EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
 }
 
+// G5: tf32_product seals a float product the graph computes in F32 (F32
+// weights, or F16/BF16 weights under F32 accumulation) as kTf32F32, only under
+// numerical authority and only where an implementation claims that arithmetic.
+TEST(PlannerPatternCoverageTest, Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority) {
+  static constexpr std::array kFloats = {Encoding::kF32, Encoding::kF16, Encoding::kBF16};
+  static constexpr std::array kFloatRules = {ex::OperandRule{.operand = 0, .encodings = kFloats},
+                                             ex::OperandRule{.operand = 1, .encodings = kF32}};
+  std::vector implementations{Fake("t.product", Any(ir::Primitive(Op::kMatMul)))};
+  ex::Capability tf32{.op = ir::Primitive(Op::kMatMul), .operands = kFloatRules};
+  tf32.product_arithmetic =
+      +[](const ex::CapabilityQuery&) { return ir::ProductArithmetic::kTf32F32; };
+  tf32.accepts = +[](const ex::CapabilityQuery& q) {
+    ir::ProductParams params{};
+    if (q.params.size() < sizeof(params)) return false;
+    std::memcpy(&params, q.params.data(), sizeof(params));
+    return params.arithmetic == ir::ProductArithmetic::kTf32F32;
+  };
+  implementations.push_back(Fake("t.tf32", tf32));
+  const auto registry = Registry(std::move(implementations));
+  const auto graph = [](Encoding weight, ir::Accumulate accumulate,
+                        ir::ProductHint hint = ir::ProductHint::kNone) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w = b.Weight(ir::Dense(weight, ir::ShapeOf({64, 64})), W(0));
+    const auto x = b.Input(F32({64, 512}));
+    b.Output(b.MatMul(w, x, {.accumulate = accumulate, .hint = hint}));
+    return Finish(b);
+  };
+  Policy candidate;
+  candidate.numerical_candidates = {NumericalChange::kTf32ProductInput};
+  for (const auto& positive : std::array{graph(Encoding::kF32, ir::Accumulate::kDefault),
+                                         graph(Encoding::kBF16, ir::Accumulate::kF32),
+                                         graph(Encoding::kF16, ir::Accumulate::kF32)}) {
+    ASSERT_NO_FATAL_FAILURE(CheckMatcherRewrites("tf32_product", positive, registry, &candidate));
+    const auto planned = PlanOf(positive.Clone(), registry, candidate);
+    ASSERT_EQ(planned.applied.size(), 1U);
+    EXPECT_EQ(planned.applied[0].pattern, "tf32_product");
+    EXPECT_TRUE(planned.applied[0].numerical_candidate);
+    EXPECT_EQ(Names(planned, registry), (std::vector<std::string>{"t.tf32"}));
+    // Without authority nothing changes.
+    const auto defaults = PlanOf(positive.Clone(), registry);
+    EXPECT_TRUE(defaults.applied.empty());
+    EXPECT_NE(Names(defaults, registry), (std::vector<std::string>{"t.tf32"}));
+  }
+  const auto pattern = FindPattern("tf32_product");
+  ASSERT_NE(pattern, nullptr);
+  const SelectionView view(registry, kDevice, candidate, false, false);
+  // BF16 weights in their own compute type, a Hadamard hint, quantized weights.
+  for (const auto& bad :
+       std::array{graph(Encoding::kBF16, ir::Accumulate::kDefault),
+                  graph(Encoding::kF16, ir::Accumulate::kDefault),
+                  graph(Encoding::kF32, ir::Accumulate::kDefault, ir::ProductHint::kHadamard)}) {
+    const MatchContext context(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+  }
+  // Neither an exact (row-invariant) step nor a step of several one-row owners
+  // under owner_row_invariant takes it: each owner keeps its solo arithmetic.
+  const auto positive = graph(Encoding::kF32, ir::Accumulate::kDefault);
+  {
+    const SelectionView exact(registry, kDevice, candidate, /*row_invariant=*/true, false);
+    const MatchContext context(positive, exact);
+    for (std::uint32_t i = 0; i < positive.nodes().size(); ++i)
+      if (positive.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+        EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+  }
+  Policy owners = candidate;
+  owners.enabled = {"owner_row_invariant"};
+  const auto one_row_owners = [&](std::uint32_t rows) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 64})), W(0));
+    b.Output(b.MatMul(w, b.Input(F32({64, 2 * rows}))));
+    return Finish(b);
+  };
+  for (const std::uint32_t rows : {1U, 3U}) {
+    StepShape shape{.segments = {{.slot = 0, .rows = rows}, {.slot = 1, .rows = rows}}};
+    const auto planned = PlanOf(one_row_owners(rows), registry, owners, {.shape = &shape});
+    EXPECT_EQ(planned.applied.empty(), rows == 1) << rows;
+  }
+  // The arithmetic needs an implementation that claims it.
+  const auto ordinary = Registry({Fake("t.product", Any(ir::Primitive(Op::kMatMul)))});
+  const SelectionView no_recipe(ordinary, kDevice, candidate, false, false);
+  const MatchContext context(positive, no_recipe);
+  for (std::uint32_t i = 0; i < positive.nodes().size(); ++i)
+    if (positive.node(ir::NodeId{i}).key == ir::Primitive(Op::kMatMul))
+      EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+}
+
 TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts) {
   auto ordinary = Any(ir::Primitive(Op::kMatMul));
   auto sealed = ordinary;
@@ -6277,6 +6368,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"block32_i16_product",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority",
        "PlannerPatternCoverageTest.I16ProductRequiresOrdinaryQ8ShapeAndExplicitNumericalAuthority"},
+      {"tf32_product",
+       "PlannerPatternCoverageTest.Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority",
+       "PlannerPatternCoverageTest.Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority"},
       {"rounded_index_mask",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain"},

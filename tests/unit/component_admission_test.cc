@@ -14,6 +14,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <memory>
 #include <set>
 #include <span>
@@ -2592,6 +2593,95 @@ TEST(ComponentAdmissionGgufTest, QsaI16GrantsFollowTheScopedSiteRoles) {
     roles.insert(std::string(qsa->def->roles[grant.weight_role].name));
   }
   EXPECT_EQ(roles, (std::set<std::string>{"q", "k", "v", "output"}));
+}
+
+// G5: the TF32 grants (kind, role) a checkpoint's F32 products take; every
+// one from the G5 record, over four owners' 4,096-row chunks.
+template <typename Checkpoint>
+std::set<std::pair<std::string, std::string>> Tf32Roles(
+    Checkpoint checkpoint,
+    const std::function<void(const llmp::components::StageInstances&, sp::Source&)>& mutate = {}) {
+  namespace co = llmp::components;
+  std::set<std::pair<std::string, std::string>> roles;
+  const auto bound = llmp::import::NormalizationBound(checkpoint).value();
+  auto normalized =
+      llmp::import::Normalize(std::move(checkpoint), {bound.metadata_bytes, bound.work_units});
+  EXPECT_TRUE(normalized) << (normalized ? "" : normalized.error().ToString());
+  if (!normalized) return roles;
+  auto source = normalized->canonical();
+  const auto& model = normalized->spec();
+  const auto table = rt::ComponentNumericalEvidenceTable();
+  const auto own =
+      std::ranges::find(table, "docs/experiments/m35-g5-tf32/tf32-quality-evidence.json",
+                        &rt::ComponentNumericalEvidence::report);
+  EXPECT_NE(own, table.end());
+  if (own == table.end()) return roles;
+  const auto instances = co::InstancesOf(model, 0).value();
+  if (mutate) mutate(instances, source);
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto facts =
+      rt::AdmittedNumerics(model, source, Origins(), model.Digest(), {.context = 8192, .slots = 4},
+                           0, NumericalDevice(), NumericalFunder(owner));
+  EXPECT_TRUE(facts && *facts) << (facts ? "" : facts.error());
+  if (!facts || !*facts) return roles;
+  for (const auto& grant : (*facts)->entries()) {
+    if (grant.change != pl::NumericalChange::kTf32ProductInput) continue;
+    EXPECT_EQ(llmp::base::ToHex(grant.evidence), own->digest);
+    EXPECT_EQ(grant.min_rows, 1U);
+    EXPECT_EQ(grant.max_rows, 4U * 4096U);
+    const co::Instance* instance = nullptr;
+    for (const auto& layer : instances.layers)
+      for (const auto& candidate : layer)
+        if (candidate.index == grant.component) instance = &candidate;
+    EXPECT_NE(instance, nullptr);
+    if (instance == nullptr) continue;
+    roles.emplace(std::string(instance->def->kind),
+                  std::string(instance->def->roles[grant.weight_role].name));
+  }
+  return roles;
+}
+
+// The Qwen3.8 GGUF's measured F32 products: GDN alpha and beta, the HC inject
+// products and the router.
+TEST(ComponentAdmissionGgufTest, Tf32GrantsCoverTheMeasuredF32Roles) {
+  EXPECT_EQ(Tf32Roles(llmp::test_support::Qwen38GgufCheckpoint()),
+            (std::set<std::pair<std::string, std::string>>{{"attention.gdn", "alpha"},
+                                                           {"attention.gdn", "beta"},
+                                                           {"hc.combine", "inject"},
+                                                           {"ffn.moe", "router"}}));
+}
+
+// The grant names the measured weight shapes: the same roles at another
+// shape (gpt-oss's 2,880 x 128 F32 router, a 5,120 x 48 GDN alpha) get none.
+TEST(ComponentAdmissionGgufTest, Tf32GrantsRefuseUnmeasuredShapesOfTheGrantedRoles) {
+  namespace co = llmp::components;
+  const auto reshape = [](const co::StageInstances& instances, sp::Source& source) {
+    for (const auto& layer : instances.layers)
+      for (const auto& instance : layer)
+        for (const auto& [kind, role, k, n] :
+             {std::tuple{"ffn.moe", "router", 2880ULL, 128ULL},
+              std::tuple{"attention.gdn", "alpha", 5120ULL, 48ULL}}) {
+          if (instance.def->kind != kind) continue;
+          const auto binding = std::ranges::find(instance.ref->weights, std::string_view(role),
+                                                 &sp::WeightBinding::role);
+          if (binding == instance.ref->weights.end()) continue;
+          const auto tensor =
+              std::ranges::find(source.tensors, binding->tensor, &sp::SourceTensor::name);
+          if (tensor == source.tensors.end()) continue;
+          tensor->format.shape.ne[0] = k;
+          tensor->format.shape.ne[1] = n;
+        }
+  };
+  EXPECT_EQ(Tf32Roles(llmp::test_support::Qwen38GgufCheckpoint(), reshape),
+            (std::set<std::pair<std::string, std::string>>{{"attention.gdn", "beta"},
+                                                           {"hc.combine", "inject"}}));
+}
+
+// DeepSeek V4's F32 products (its router, BF16 under F32 sums, the Sinkhorn
+// HC fn and the indexer weights projection) failed the measure: none takes
+// TF32, although its router shares the Qwen3.8 router's component and role.
+TEST(ComponentAdmissionDsv4Test, NoTf32GrantsForItsUnqualifiedF32Products) {
+  EXPECT_TRUE(Tf32Roles(llmp::test_support::Dsv4GgufCheckpoint()).empty());
 }
 
 TEST(ComponentAdmissionGgufTest, RoutedQ8StillProjectsItsQualifiedRows) {

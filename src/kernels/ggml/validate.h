@@ -47,8 +47,17 @@ std::expected<void, KernelFailure> CheckRmsNormThenMul(const ggml_tensor* norm,
 // merges dimensions assuming packed strides only for contiguous operands).
 std::expected<void, KernelFailure> CheckBinary(const ggml_tensor* node, ggml_op op);
 // A ggml_mul_mat node, F16, BF16 or F32 weights and F32 activations and
-// output: what both MMVF and MMF need.
+// output: what both MMVF and MMF need. Refuses a TF32 product (below).
 std::expected<void, KernelFailure> CheckMulMat(const ggml_tensor* node);
+// G5: llmpalooza's MUL_MAT operand slot (GGML uses 0 for the accumulation
+// precision, 1 for the hint and 3 for src1's precision) that marks a product
+// lowered with ir::ProductArithmetic::kTf32F32. Only the cuBLAS launcher
+// computes it (CUBLAS_COMPUTE_32F_FAST_TF32, F32 compute type only); every
+// other launcher's check refuses it, so it never runs as something else.
+inline constexpr int kTf32OpParam = 15;
+inline bool Tf32Product(const ggml_tensor* node) {
+  return node != nullptr && node->op == GGML_OP_MUL_MAT && node->op_params[kTf32OpParam] == 1;
+}
 inline constexpr std::int64_t kFloatVectorMaxColumns = 8;
 std::expected<void, KernelFailure> CheckMulMatVecFRows(const ggml_tensor* node);
 // The same shape/lifetime checks with cuBLAS's element-aligned operands,
@@ -191,6 +200,9 @@ struct CublasMulMat {
   ggml_type compute = GGML_TYPE_F32;
   bool f32_output = false;  // cuBLAS writes F32 into the node; otherwise
                             // compute-type output goes through scratch
+  // G5: the node is a TF32 product (Tf32Product): the F32 compute type with
+  // CUBLAS_COMPUTE_32F_FAST_TF32 instead of exact F32.
+  bool tf32 = false;
   CublasOperand weights = CublasOperand::kDirect;
   CublasOperand input = CublasOperand::kDirect;
   CublasGemm gemm = CublasGemm::kGemmEx;

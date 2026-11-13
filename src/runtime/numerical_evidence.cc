@@ -107,6 +107,23 @@ constexpr std::array kInjectI16Scope{Scope{"embedding.inject", Roles(kInjectFc)}
 // 4,096 into 4,096). Another drafter's embedding.inject fc (DFlash2's) shares
 // the component and role but was never measured.
 constexpr std::array kInjectI16Shapes{NumericalEvidenceShape{.k = 12288, .n = 4096}};
+// G5: F32 products with TF32 multiplicands (cuBLAS CUBLAS_COMPUTE_32F_FAST_TF32),
+// measured against the exact-F32 forward within its own chunk-to-chunk spread
+// on Qwen3.8 Flash Next GGUF UD-IQ3_XXS (docs/experiments/m35-g5-tf32). Only
+// those roles, at only the measured weight shapes: another model's router
+// (gpt-oss's, where G1 found TF32 harmful) or another shape of these roles was
+// never measured and gets nothing. DeepSeek V4 Flash's F32 products (router,
+// HC fn, indexer weights projection) failed the same measure and stay exact.
+constexpr std::array<std::string_view, 2> kTf32Gdn{"alpha", "beta"};
+constexpr std::array<std::string_view, 1> kTf32Inject{"inject"};
+constexpr std::array<std::string_view, 1> kTf32Router{"router"};
+constexpr std::array kTf32Scope{Scope{"attention.gdn", Roles(kTf32Gdn)},
+                                Scope{"hc.combine", Roles(kTf32Inject)},
+                                Scope{"ffn.moe", Roles(kTf32Router)}};
+constexpr std::array kTf32Shapes{
+    NumericalEvidenceShape{.k = 2560, .n = 48},    // GDN alpha, beta
+    NumericalEvidenceShape{.k = 10240, .n = 4},    // hc_attn_inject, hc_ffn_inject
+    NumericalEvidenceShape{.k = 2560, .n = 512}};  // router
 // Every schedule's row is Dot<1>'s bits (D3a-g round 2), so the per-row
 // arithmetic measured at one and four rows (and DSpark's draft/verify rows)
 // is the arithmetic of each listed row.
@@ -242,6 +259,22 @@ constexpr std::array kEvidence{
         .scope = kInjectI16Scope,
         .rows = kAllI16Rows,
         .weight_shapes = kInjectI16Shapes},
+    // G5: prefill chunks of 4,096 rows an owner (four owners, the measured
+    // configuration) and 16-row steps; 1-3 rows stay exact F32 on MMVF.
+    ComponentNumericalEvidence{
+        .change = NumericalChange::kTf32ProductInput,
+        .semantic = "product.tf32",
+        .report = "docs/experiments/m35-g5-tf32/tf32-quality-evidence.json",
+        .digest = "72391a94c551049508bea30eebd9dbe621bb9c4ea34febd974ccdbab6706e256",
+        .device_class = "sm_121",
+        .device_model = "NVIDIA GB10",
+        .arch = 121,
+        .multiprocessors = 48,
+        .encodings = kF32,
+        .scope = kTf32Scope,
+        .rows_per_owner = 4096,
+        .owners = 4,
+        .weight_shapes = kTf32Shapes},
     ComponentNumericalEvidence{.change = NumericalChange::kBf16HyperConnectionIntermediates,
                                .semantic = "hc.sigmoid_per_stream_norm",
                                .report = kNativeReport,

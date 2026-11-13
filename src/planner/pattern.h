@@ -167,6 +167,8 @@ class RewriteSelectionView {
   explicit RewriteSelectionView(const SelectionView& view) : view_(view) {}
   const execution::Registry& registry() const { return view_.registry(); }
   const Policy& policy() const { return view_.policy(); }
+  // Whether final selection requires row-invariant implementations (an exact verify).
+  bool row_invariant() const { return view_.row_invariant(); }
   // Describe the incumbent before rewriting. Replacement lookups below still
   // retain automatic-fusion qualification and every final selection constraint.
   ir::ProductArithmetic IncumbentArithmetic(const ir::Graph& graph, const ir::Node& node) const {

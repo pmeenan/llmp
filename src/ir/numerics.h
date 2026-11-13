@@ -22,6 +22,7 @@ enum class NumericalChange : std::uint8_t {
   kQ8VectorReduction,
   kNvfp4ExpertIntermediates,
   kBlock32I16ProductInput,
+  kTf32ProductInput,  // a float product's multiplicands rounded to TF32 (G5)
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

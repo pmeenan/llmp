@@ -25,6 +25,8 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "block32_i16_product_input";
     case NumericalChange::kNvfp4ExpertIntermediates:
       return "nvfp4_expert_intermediates";
+    case NumericalChange::kTf32ProductInput:
+      return "tf32_product_input";
   }
   return {};
 }

@@ -521,6 +521,10 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
   const cudaDataType_t cu_data_type_b = traits::data_type;
   const void* alpha = traits::alpha();
   const void* beta = traits::beta();
+  // G5: a TF32 product (plan.tf32: the F32 compute type, F32 output).
+  if constexpr (kCompute == GGML_TYPE_F32) {
+    if (plan.tf32) cu_compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
+  }
   if (plan.f32_output) {
     cu_compute_type = Traits<GGML_TYPE_F32>::compute_type;
     cu_data_type = Traits<GGML_TYPE_F32>::data_type;
@@ -543,6 +547,15 @@ void Launch(ggml_backend_cuda_context& ctx, const CublasMulMat& plan, const ggml
   const std::int64_t ne13 = src1->ne[3];
   switch (plan.gemm) {
     case CublasGemm::kSgemm:
+      if (plan.tf32) {
+        // Sgemm's math follows the handle's mode, which stays default (exact
+        // F32, G1); a TF32 product asks for TF32 per call.
+        CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, alpha, src0_ptr,
+                                  CUDA_R_32F, lda, src1_ptr, CUDA_R_32F, ldb, beta, dst_ptr,
+                                  CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        break;
+      }
       CUBLAS_CHECK(cublasSgemm(
           cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, static_cast<const float*>(alpha),
           reinterpret_cast<const float*>(src0_ptr), lda, reinterpret_cast<const float*>(src1_ptr),

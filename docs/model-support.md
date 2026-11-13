@@ -787,8 +787,11 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
     within 2.0 of llama.cpp v0.6.0, with a changed argmax only where
     llama.cpp's own margin is within its fused-to-unfused spread (1.93,
     an accepted re-registration). The scored passage improves (2.7937 →
-    2.7894 nats). Prefill is 2.0–2.5% slower than with TF32 (follow-up G5)
+    2.7894 nats). Prefill is 2.0–2.5% slower than with TF32
     ([G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
+    G5 measured its F32 products (the router, the HC `fn` products and the
+    indexer's weights projection) under TF32 and they were not shown neutral,
+    so all stay exact F32 ([G5](experiments/m35-g5-tf32/README.md)).
   - Its Q8_0 attention products (`attention.mqa`, target and DSpark; not the
     compressor's `comp_kv`/`comp_gate`, which failed DSpark's widened acceptance
     re-gate and stay exact) run the block32 signed-16 (I16) products under their
@@ -1112,10 +1115,13 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   ([publication proof](experiments/m35-source-fold/RESULTS.md)); complete index
   and tensor bytes are unchanged. Structural parameters and fold provenance
   come from the stored spec/manifest; kept GGUF bytes retain source provenance.
-- **F32 products (G1c):** the F32 routers, `ssm_alpha`/`ssm_beta` and
-  `hc_*_inject` products run in F32 instead of TF32 (MMF and cuBLAS). The
-  scored passage improves (2.8432 → 2.8213 nats), and prefill is 3.5–4.2%
-  slower (follow-up G5; [G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
+- **F32 products (G1c, G5):** G1c made the F32 routers, `ssm_alpha`/`ssm_beta`
+  and `hc_*_inject` products exact F32 (3.5–4.2% of prefill;
+  [G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
+  G5 measured each under TF32 against the exact forward within its own
+  chunk-to-chunk spread and found all three neutral, so on GB10 they run
+  cuBLAS's TF32 math by evidence (D-135,
+  [G5](experiments/m35-g5-tf32/README.md)); 1–3-row steps stay exact on MMVF.
 - **Context and slots:** at the approval's 262,144 context, a 230,000-ID
   prompt speculates to completion (11 of 12 drafts accepted), and 12 slots
   at C12 complete with output equal to plain or parted at near ties; a

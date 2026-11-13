@@ -3449,3 +3449,44 @@ Worktree `m35/c7` on main `8e9ce554`.
   parsed (it was silently ignored) and refused without `reference_audio`.
 - **Checks.** See the hand-back for the jobs; no model test is affected
   (no speech model is served).
+
+## G5: TF32 products where measured neutral (2026-11-13, in review)
+
+Worktree `m35/g5` on main `d055fa90`.
+[Report](experiments/m35-g5-tf32/README.md), [D-135](decisions.md).
+
+- **Profile.** The F32 products G1 made exact are, by `--debug-plans` on
+  both families: Qwen3.8 GGUF's HC inject (10,240 x 4), GDN alpha/beta
+  (2,560 x 48) and router (2,560 x 512); DeepSeek V4's HC fn (16,384 x 24),
+  router (BF16 4,096 x 256 under `router_f32`) and indexer projection
+  (4,096 x 64). A cuBLAS microbench puts TF32 at 2.0–5.1x faster on each;
+  the HC inject products alone are ~80 ms of a 4,096-row Qwen3.8 step.
+- **Design.** `ProductArithmetic::kTf32F32` and the `product.tf32` site
+  (`NumericalChange::kTf32ProductInput`), granted by a D-126 evidence record
+  scoped to component kinds, roles, the measured weight shapes and GB10; the
+  `tf32_product` pattern reseals a qualified F32-compute product where the
+  cuBLAS route claims it; the launcher asks TF32 per call (the handle stays
+  default math). Exact steps and several-one-row-owner steps keep their solo
+  arithmetic.
+- **Quality** (pre-registered; exact forward's own chunk spread as the
+  bound): every Qwen3.8 GGUF role passes alone and together, at chunk 4,096
+  and in 16-row steps; DeepSeek V4's chunk-16 arms fail, so none of its roles
+  is adopted. A reference-arm defect (the first arm fitted the passage in its
+  own process) was found and corrected by a rerun; the verdicts hold.
+- **Speed** (two ABBA blocks against main): Qwen3.8 GGUF prefill −3.0 to
+  −3.2%, wall −2.0 to −2.6%, decode within ±0.6%. The first build resealed
+  the joined C4 decode waves' products and ran them as separate steps (C4
+  decode 76 → 22 tok/s); exact and several-one-row-owner steps are now
+  excluded.
+- **Review (S1, S2, nits).** On the tested axis both added measures pass:
+  real-activation TF32 error within its rounding bound (router selections
+  0.015% from float64's), and TF32 no further than exact F32 from llama.cpp
+  at exact F32 (0.178 against 0.182 mean |ΔNLL|). DeepSeek V4 scores change
+  after earlier prefills of a prefix of the same text in one process (no
+  reuse reported): handed to the orchestrator (plan.md G5-s2). Only
+  qualified sites are offered (no missing-qualification flood), F32
+  weights only, and tests for the handle's math mode, unmeasured shapes and
+  one-row-owner steps.
+- **Pins.** `qwen38_gguf.json` re-recorded after the quality measure; the
+  DeepSeek pins are unchanged (its scores are main's bit for bit). The pin
+  still matches after the rebase onto main `bc70951b`.

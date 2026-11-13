@@ -693,6 +693,11 @@ const ComponentDef& HcCombine() {
                     .anchors = numerics::kProductAnchors,
                     .roles = kNumericalProductRoles,
                     .encodings = numerics::kPreparedWeightEncodings},
+      NumericalSite{.semantic = "product.tf32",
+                    .change = ir::NumericalChange::kTf32ProductInput,
+                    .anchors = numerics::kProductAnchors,
+                    .roles = kNumericalProductRoles,
+                    .encodings = numerics::kFloatEncodings},
   };
   static const ComponentDef def{
       .kind = "hc.combine",

@@ -133,7 +133,11 @@ std::expected<std::unique_ptr<CublasHandle>, KernelFailure> CublasHandle::Create
   // declared precision; on gpt-oss's F32 router it carried the depth score's
   // excess at 4,096-row prefill steps (docs/experiments/m35-gpt-oss-120b/
   // README.md, section 4b). MMF's F32 tiles (TF32 MMA) are not reached:
-  // F32 weights never take MMF (ops.cu SelectMulMat). Upstream's order:
+  // F32 weights never take MMF (ops.cu SelectMulMat). TF32 is a per-product
+  // choice instead: a product the planner sealed as ir::ProductArithmetic::
+  // kTf32F32 under its component's measured evidence (G5) asks for
+  // CUBLAS_COMPUTE_32F_FAST_TF32 in its own call (mul_mat_cublas.cu); the
+  // handle's mode stays default. Upstream's order:
   // setting the stream resets the workspace to cuBLAS's own, so the
   // workspace comes last.
   cublasStatus_t status = cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH);

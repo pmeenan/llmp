@@ -1768,6 +1768,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       }
       ggml_tensor* t = ggml_mul_mat(c_, s[0], s[1]);
       if (p.accumulate == ir::Accumulate::kF32) ggml_prec_set_acc(t, GGML_PREC_F32);
+      // G5: TF32 multiplicands in the F32 compute type, which F16/BF16
+      // weights reach only under F32 accumulation (mul_mat_cublas.cu).
+      if (p.arithmetic == ir::ProductArithmetic::kTf32F32) {
+        if (p.hint != ir::ProductHint::kNone) return Refused("a TF32 product with a hint");
+        ggml_prec_set_acc(t, GGML_PREC_F32);
+        t->op_params[kTf32OpParam] = 1;
+      }
       if (p.hint == ir::ProductHint::kHadamard)
         ggml_mul_mat_set_hint(t, GGML_HINT_SRC0_IS_HADAMARD);
       RequestFp4Activations(t);

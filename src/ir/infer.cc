@@ -350,7 +350,7 @@ std::expected<void, VerifyError> CheckProduct(const Ctx& c, const TensorDesc& a)
   LLMP_TRY(Zero(c, 2, 2));
   LLMP_TRY(Zero(c, 5, 3));
   if (static_cast<std::uint8_t>(p.arithmetic) >
-      static_cast<std::uint8_t>(ProductArithmetic::kBlock32I16F32))
+      static_cast<std::uint8_t>(ProductArithmetic::kTf32F32))
     return Fail(GraphError::kParams, c, "an unknown product arithmetic recipe");
   if (static_cast<std::uint8_t>(p.accumulate) > static_cast<std::uint8_t>(Accumulate::kF32) ||
       static_cast<std::uint8_t>(p.hint) > static_cast<std::uint8_t>(ProductHint::kHadamard)) {

@@ -1,0 +1,39 @@
+{
+ "addendum_to": "prereg.json (sha256 ec5e746ba6d0ab2f8539fc312d251e40602b3344a41d0a97877bf9c09d52904c), its role_decision clause",
+ "written": "2026-11-13, after deepseek's verdict under prereg.json (all-c16 FAIL, idxproj-c4096 FAIL; hcfn-c4096 and router-c4096 PASS) and before any run of the arms below",
+ "why": "prereg.json's role_decision: when an all-roles arm fails, the individually passing roles are judged once more as one arm at chunks 4,096 and 16 under the same rule, same draws and same bounds; this file only names those two arms so g5_quality.py verdict can judge them. Nothing else changes",
+ "arms": {
+  "deepseek": {
+   "pass": "256x4096,24x16384 (router and hc.mix fn; idx_proj stays exact F32)"
+  }
+ },
+ "rule": {
+  "late_tokens": 2048,
+  "statistics": "for an arm A against its reference R over the same targets: mean_abs_dnll = mean |lp_A - lp_R| per target; nll_delta = NLL(A) - NLL(R) (positive: worse); late_nll_delta the same over the last 2,048 targets",
+  "bound": "the exact forward's own variance: for each statistic, the largest over the draws (f32-c2048, f32-c1024, f32-c16, each against f32-c4096) of its value (absolute value for the two deltas)",
+  "pass": "a candidate passes when all three statistics are at most their bounds (the deltas signed: a candidate may be better by any amount)",
+  "role_decision": "a role is quality-neutral, and may take TF32 by default, only if its single-role arm passes and the all-roles arms pass at both chunks; if all-c4096 or all-c16 fails, the set of individually passing roles is judged once more as one arm at chunks 4,096 and 16 under this same rule (same draws, same bounds) before adoption, and if that fails no role is adopted. A role that fails stays exact F32; it is not offered as an opt-in by this slice",
+  "rows": "the evidence covers the rows a role's product reaches cuBLAS at (4 or more columns; 1-3 stay on MMVF in exact F32): chunk 4,096 and its tails measure prefill, chunk 16 measures small-row steps (decode C4, speculative verify)",
+  "no_adjustment": "no bound, draw or arm is added or changed after a quality run; a run that errors is rerun as is (an infrastructure failure, recorded), never replaced by a different arm"
+ },
+ "families": {
+  "deepseek": {
+   "reference": "f32-c4096",
+   "draws": [
+    "f32-c2048",
+    "f32-c1024",
+    "f32-c16"
+   ],
+   "candidates": [
+    {
+     "arm": "pass-c4096"
+    },
+    {
+     "arm": "pass-c16",
+     "reference": "f32-c16"
+    }
+   ]
+  }
+ },
+ "decision": "both pass: DeepSeek V4's router and hc.mix fn take TF32; either fails: no DeepSeek V4 role is adopted"
+}

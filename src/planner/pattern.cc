@@ -1279,6 +1279,65 @@ void I16ProductRewrite(RewriteContext& c, const Match& m, std::size_t) {
   c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
 }
 
+// G5: a float product the graph computes in F32 on cuBLAS (F32 weights, or
+// F16/BF16 weights under F32 accumulation) with TF32 multiplicands, where its
+// component, role and device are qualified (kTf32ProductInput). The rewrite
+// changes only the product's arithmetic; its operands and output stay.
+std::optional<Match> Tf32ProductMatch(const MatchContext& c, NodeId anchor) {
+  const auto& p = c.node(anchor);
+  if (p.key != Prim(Op::kMatMul) || c.taken(anchor)) return std::nullopt;
+  // A row-invariant step (an exact verify) and a step of several one-row
+  // owners under owner_row_invariant (each owner's row its solo arithmetic,
+  // which for these products is MMVF's exact F32) keep their products.
+  // Without this, Qwen3.8's joined C4 decode waves lost their owner products
+  // and ran as four separate steps (3.1x slower; docs/experiments/m35-g5-tf32).
+  if (c.view().row_invariant()) return std::nullopt;
+  if (const auto* shape = c.shape();
+      shape != nullptr && shape->segments.size() > 1 &&
+      !Disabled(c.view().policy(), "owner_row_invariant") &&
+      std::ranges::all_of(shape->segments, [](const auto& s) { return s.rows == 1; }))
+    return std::nullopt;
+  auto params = p.Params<ir::ProductParams>();
+  if (params.arithmetic != ir::ProductArithmetic::kImplementation ||
+      params.hint != ir::ProductHint::kNone)
+    return std::nullopt;
+  // Only qualified sites (or an explicit candidate policy) are offered, so an
+  // ungranted F32 product (every other model's routers and gates) adds no
+  // missing-qualification report: those sites declare no product.tf32 need.
+  if (!c.view().Qualification(NumericalChange::kTf32ProductInput, c.graph(), p) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates,
+                             NumericalChange::kTf32ProductInput))
+    return std::nullopt;
+  const auto& w = c.tensor(p.src[0]);
+  const auto& x = c.tensor(p.src[1]);
+  const auto& y = c.tensor(p.out[0]);
+  const bool f32 = w.format.encoding == format::Encoding::kF32;
+  const bool widened = (w.format.encoding == format::Encoding::kF16 ||
+                        w.format.encoding == format::Encoding::kBF16) &&
+                       params.accumulate == ir::Accumulate::kF32;
+  if ((!f32 && !widened) || w.format.layout != format::Layout::kDense ||
+      x.format.encoding != format::Encoding::kF32 || x.format.layout != format::Layout::kDense ||
+      y.format.encoding != format::Encoding::kF32)
+    return std::nullopt;
+  params.arithmetic = ir::ProductArithmetic::kTf32F32;
+  const std::array<const ir::TensorDesc*, 2> src{&w, &x};
+  const std::array<const ir::TensorDesc*, 1> out{&y};
+  if (!HasCandidateNoAllocation(c, p.key, src, out, std::as_bytes(std::span(&params, 1))))
+    return std::nullopt;
+  Match match;
+  match.nodes.push_back(anchor);
+  return match;
+}
+void Tf32ProductRewrite(RewriteContext& c, const Match& m, std::size_t) {
+  const auto& p = c.original().node(m.nodes.front());
+  ContextOf(c, p);
+  auto params = p.Params<ir::ProductParams>();
+  params.arithmetic = ir::ProductArithmetic::kTf32F32;
+  const std::array src{c.Map(p.src[0]), c.Map(p.src[1])};
+  const std::array out{c.original().tensor(p.out[0])};
+  c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
+}
+
 // Share only already explicit, individually authorized I16 products. Every
 // product remains at its original node/context; no weight readiness is moved.
 std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
@@ -2683,6 +2742,14 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &I16ProductRewrite,
             .numerical_change = NumericalChange::kBlock32I16ProductInput,
+            .round = 1},
+    Pattern{.name = "tf32_product",
+            .result = ir::Primitive(Op::kMatMul),
+            .anchors = kProductAnchors,
+            .match = &Tf32ProductMatch,
+            .own_checks = true,
+            .rewrite = &Tf32ProductRewrite,
+            .numerical_change = NumericalChange::kTf32ProductInput,
             .round = 1},
     Pattern{.name = "bf16_branch",
             .version = 2,

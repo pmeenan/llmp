@@ -1,0 +1,49 @@
+{
+ "slice": "G5: a TF32-allowed product arithmetic for F32 products where it is quality-neutral (DeepSeek V4 Flash 0731 UD-Q2_K_XL, Qwen3.8 Flash Next GGUF UD-IQ3_XXS)",
+ "written": "2026-11-13, after the profile (job g5-profile2: cuBLAS microbench; job g5-plans2: the products each family's plans send to ggml.mul_mat.cublas in F32) and before any quality run of a TF32 arm or of the exact arms below",
+ "measure": "docs/experiments/m35-g5-tf32/g5_quality.py: one fresh llmp-runtime per arm, the family's K1 configuration (tools/k1_quality.py, F16 KV) at the arm's prefill chunk, teacher-forcing K1's long passage (corpus index 100003, at most 16,000 targets); every target's log-probability is kept",
+ "truth": "the exact-F32 forward: main's arithmetic (G1: every F32 product computes in F32), the same runtime with the diagnostic unset, at the production chunk 4,096 (reference) and its own draws at chunks 2,048, 1,024 and 16 (benign reduction-order changes the engine already accepts: MMQ tiles, attention splits, GDN chunk boundaries)",
+ "arms": {
+  "runtime": "llmp-runtime built from main d055fa90 plus a scratch-only diagnostic in src/kernels/ggml/mul_mat_cublas.cu (never committed): LLMP_DIAGNOSTIC_G5_TF32=MxK,... runs the cuBLAS F32 products whose weight has M rows of K with CUBLAS_COMPUTE_32F_FAST_TF32; unset, the binary is main's arithmetic",
+  "shapes": {
+   "qwen38-gguf": {"inject": "4x10240 (hc.combine inject: hc_attn_inject, hc_ffn_inject; 94-96 a step)", "gdn": "48x2560 (attention.gdn alpha and beta: one shape, so one arm; 72 a step)", "router": "512x2560 (ffn.moe router; 47-48 a step)"},
+   "deepseek": {"hcfn": "24x16384 (hc.mix fn; 85 a step)", "router": "256x4096 (ffn.moe router, BF16 weights under router_f32; 42 a step)", "idxproj": "64x4096 (attention.mqa idx_proj; 20 a step)"}
+  }
+ },
+ "families": {
+  "qwen38-gguf": {
+   "reference": "f32-c4096",
+   "draws": ["f32-c2048", "f32-c1024", "f32-c16"],
+   "candidates": [
+    {"arm": "all-c4096"},
+    {"arm": "all-c16", "reference": "f32-c16"},
+    {"arm": "inject-c4096"},
+    {"arm": "gdn-c4096"},
+    {"arm": "router-c4096"}
+   ]
+  },
+  "deepseek": {
+   "reference": "f32-c4096",
+   "draws": ["f32-c2048", "f32-c1024", "f32-c16"],
+   "candidates": [
+    {"arm": "all-c4096"},
+    {"arm": "all-c16", "reference": "f32-c16"},
+    {"arm": "hcfn-c4096"},
+    {"arm": "router-c4096"},
+    {"arm": "idxproj-c4096"}
+   ]
+  }
+ },
+ "rule": {
+  "late_tokens": 2048,
+  "statistics": "for an arm A against its reference R over the same targets: mean_abs_dnll = mean |lp_A - lp_R| per target; nll_delta = NLL(A) - NLL(R) (positive: worse); late_nll_delta the same over the last 2,048 targets",
+  "bound": "the exact forward's own variance: for each statistic, the largest over the draws (f32-c2048, f32-c1024, f32-c16, each against f32-c4096) of its value (absolute value for the two deltas)",
+  "pass": "a candidate passes when all three statistics are at most their bounds (the deltas signed: a candidate may be better by any amount)",
+  "role_decision": "a role is quality-neutral, and may take TF32 by default, only if its single-role arm passes and the all-roles arms pass at both chunks; if all-c4096 or all-c16 fails, the set of individually passing roles is judged once more as one arm at chunks 4,096 and 16 under this same rule (same draws, same bounds) before adoption, and if that fails no role is adopted. A role that fails stays exact F32; it is not offered as an opt-in by this slice",
+  "rows": "the evidence covers the rows a role's product reaches cuBLAS at (4 or more columns; 1-3 stay on MMVF in exact F32): chunk 4,096 and its tails measure prefill, chunk 16 measures small-row steps (decode C4, speculative verify)",
+  "no_adjustment": "no bound, draw or arm is added or changed after a quality run; a run that errors is rerun as is (an infrastructure failure, recorded), never replaced by a different arm"
+ },
+ "speed": "D-085's coarse check plus the G1c protocol: tools/speed_gate.py, old = main f2339d8a's refbuild runtime (the code main d055fa90 builds; d055fa90 changed only docs/m35-schedule.md), new = this slice's runtime; two ABBA blocks per family (the tiered rule's two-block confirmation), reported as the slowdown of new against old for prefill, decode and wall at C1/C2/C4. The slice is adopted only if no metric is more than 10% slower (D-085); the expected prefill change is negative (faster)",
+ "plan_text_deviation": "plan.md's G5 says to test each role except routers and gates. The profile shows that DeepSeek V4's router is one of its three cuBLAS F32 products and that the brief names DeepSeek V4's PREC_F32 role, so routers (and gate-like roles: GDN alpha/beta, HC inject and fn, the indexer's weights projection) are measured under the same rule rather than excluded unmeasured; none is adopted without passing it",
+ "disclosure": "Seen before writing: G1c's scored-passage NLLs with all F32 products TF32 (Qwen3.8 GGUF 2.84321 vs F32 2.82131; DeepSeek V4 2.79371 vs 2.78936, 966-996 targets, speed_gate.py quality) and the microbench's TF32-vs-F32 output differences on synthetic data (max |diff| 0.01-0.04). Not seen: any per-target score of any arm above"
+}

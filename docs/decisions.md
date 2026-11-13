@@ -39,6 +39,56 @@ one Spark and on two.
 
 ---
 
+## D-135: TF32 products as a measured, per-role numerical change (2026-11-13, status: proposed, slice G5; extends D-126; applies AGENTS.md rule 11)
+
+**Decision.** A float product may carry `ir::ProductArithmetic::kTf32F32`:
+the cuBLAS F32 compute type with `CUBLAS_COMPUTE_32F_FAST_TF32` (both
+multiplicands rounded to TF32, F32 accumulation and output). It is a sealed
+product contract like `kBlock32I16F32`, reached only through D-126's join:
+components declare `product.tf32` sites (`NumericalChange::kTf32ProductInput`)
+on roles whose products the graph computes in F32, and an evidence record
+grants a device,
+component kinds, roles, weight shapes and an owner/row domain. The planner's
+`tf32_product` pattern reseals a qualified product only where the float
+product group's cuBLAS route claims it, today for F32 weights only (the
+launcher also honours F16/BF16 weights under F32 accumulation, but
+`float_route.cc`'s MMVF mirror is not refreshed for b12318); MMVF (1–3
+columns), exact (row-invariant) steps and steps of several one-row owners
+keep exact F32.
+The cuBLAS handle stays default math (G1): TF32 is asked per call, never
+globally, and every other launcher refuses a TF32 product. A role is
+granted only when its TF32 product is within the exact-F32 forward's own
+chunk-to-chunk spread on mean |ΔNLL|, NLL and late-context NLL, alone and
+with the model's other granted roles, at a prefill chunk and at 16-row
+steps, and when, on the tested axis, the products' real-activation TF32
+error stays within its rounding bound (router selections within 0.1% of
+float64's) and the TF32 forward is no further than the exact one from an
+independent exact-F32 reference (llama.cpp with TF32 off) beyond that
+reference's own geometry spread.
+
+**Granted (GB10, 2026-11-13).** The Qwen3.8 Flash Next GGUF's F32 products:
+`attention.gdn` alpha/beta (2,560 x 48), `hc.combine` inject (10,240 x 4) and
+the `ffn.moe` router (2,560 x 512), F32 weights, 4,096 rows an owner over
+four owners. DeepSeek V4 Flash's (router BF16 4,096 x 256 under F32 sums,
+`hc.mix` fn 16,384 x 24, `attention.mqa` idx_proj 4,096 x 64) failed and stay
+exact F32 ([report](experiments/m35-g5-tf32/README.md)).
+
+**Context.** G1 made every F32 product exact, which cost 2.0–4.2% of prefill
+(G1c); the HC inject products' cuBLAS F32 kernels are most of it. plan.md's
+G5 text excluded routers and gates from testing; this slice measured them
+under the same rule instead, since DeepSeek's only `PREC_F32` product is its
+router and the Qwen3.8 roles are all router- or gate-like. The shape scope
+keeps the grant from reaching gpt-oss's F32 router (2,880 x 128), where G1
+found TF32 harmful.
+
+**Consequences.** A new checkpoint whose same role has another shape, or
+another device, gets exact F32 until measured. The Qwen3.8 GGUF's frozen
+pins moved and were re-recorded after the quality measure passed.
+
+**Reopen if.** A tighter truth than the engine's own chunk spread shows a
+granted role's TF32 harmful, or a measured gain needs TF32 on a role that
+failed here.
+
 ## D-133: Act-order affine weights as `permuted_split`, permuted once at import (2026-11-12, status: proposed, slice F11b; extends D-108 and D-113; applies AGENTS.md rule 11)
 
 **Decision.** A GPTQ (`desc_act: true`) or compressed-tensors (`actorder:

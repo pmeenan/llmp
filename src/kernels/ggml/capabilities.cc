@@ -3889,6 +3889,43 @@ ir::ProductArithmetic Bf16ProductArithmetic(const ex::CapabilityQuery& q) {
     return ir::ProductArithmetic::kBf16F32;
   return ir::ProductArithmetic::kImplementation;
 }
+// G5: the cuBLAS F32 product with TF32 multiplicands (mul_mat_cublas.cu,
+// kTf32F32: CUBLAS_COMPUTE_32F_FAST_TF32), claimed only when the request asks
+// for it and the product reaches cuBLAS in the F32 compute type with F32
+// weights, F32 input and output, one matrix each, on an architecture with
+// TF32 tensor cores. (The launcher also honours F16/BF16 weights under F32
+// accumulation; this claim does not offer them, below.)
+// MMVF (1-3 columns of F32 weights) keeps exact F32 and claims nothing.
+ir::ProductArithmetic Tf32ProductArithmetic(const ex::CapabilityQuery& q) {
+  const auto* weight = Operand(q, 0);
+  const auto* input = Operand(q, 1);
+  const auto* output = Operand(q, ex::kOutputOperand);
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  constexpr auto unknown = ir::ProductArithmetic::kImplementation;
+  if (q.op != ir::Primitive(Op::kMatMul) || !p || !weight || !input || !output ||
+      weight->ne[0] == 0 || !weight->memory || p->hint != ir::ProductHint::kNone ||
+      p->reserved[0] || p->reserved[1] || q.arch < 80 || !CompiledFor(q.arch))
+    return unknown;
+  // F32 weights only, for now: float_route.cc's MMVF mirror is not refreshed
+  // for b12318's BF16 branch (its header), so for F16/BF16 weights under F32
+  // accumulation it may report cuBLAS where the launcher takes MMVF. No
+  // granted role has such weights (G5 review N2).
+  if (weight->encoding != Encoding::kF32 || weight->layout != Layout::kDense ||
+      input->encoding != Encoding::kF32 || input->layout != Layout::kDense ||
+      output->encoding != Encoding::kF32 || output->layout != Layout::kDense ||
+      weight->ne[2] != 1 || weight->ne[3] != 1 || input->ne[2] != 1 || input->ne[3] != 1 ||
+      !FloatProductUsesCublas(q))
+    return unknown;
+  return ir::ProductArithmetic::kTf32F32;
+}
+// The float products' arithmetic facts: TF32 where requested (above), else
+// the BF16 recipe's.
+ir::ProductArithmetic FloatProductArithmetic(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  if (p && p->arithmetic == ir::ProductArithmetic::kTf32F32) return Tf32ProductArithmetic(q);
+  return Bf16ProductArithmetic(q);
+}
+
 // Both ordinary MMVQ and its explicit Prepare use quantize_row_q8_1_cuda:
 // 32-value max-abs blocks, FP16 scale/sum, signed int8 rounded values and
 // zero-filled padding to 512 values. The prepared product calls the original
@@ -3996,6 +4033,9 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
       result.product_arithmetic = &Bf16ProductArithmetic;
     if ((group == "ggml.mul_mat" && accepts == &AcceptsMmvq) || accepts == &AcceptsPrepared)
       result.product_arithmetic = &Q8ProductArithmetic;
+    // Only the float product group's cuBLAS route computes TF32 (G5).
+    if (group == "ggml.mul_mat" && accepts == &AcceptsFloatProduct)
+      result.product_arithmetic = &FloatProductArithmetic;
   }
   return result;
 }

@@ -1,0 +1,187 @@
+{
+ "qwen38-gguf": {
+  "verdict": "INCOMPLETE",
+  "metrics": {
+   "C1.decode_tok_s": {
+    "blocks": 2,
+    "mean": -0.0009860158899162382,
+    "sd": 0.0007168959395267169,
+    "half_width": 0.006440950680985887,
+    "upper": 0.005454934791069649,
+    "lower": -0.007426966570902124,
+    "verdict": "INCOMPLETE",
+    "old_mean": 34.66757891942431,
+    "new_mean": 34.70175407797676,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C1.prefill_s": {
+    "blocks": 2,
+    "mean": -0.03169620833133958,
+    "sd": 0.0073196020563750745,
+    "half_width": 0.06576295561205052,
+    "upper": 0.03406674728071094,
+    "lower": -0.0974591639433901,
+    "verdict": "INCOMPLETE",
+    "old_mean": 6.384766499992111,
+    "new_mean": 6.1856634999858215,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C1.wall_tok_s": {
+    "blocks": 2,
+    "mean": -0.02040319415053321,
+    "sd": 0.004321749663517934,
+    "half_width": 0.03882875450049746,
+    "upper": 0.018425560349964253,
+    "lower": -0.05923194865103067,
+    "verdict": "INCOMPLETE",
+    "old_mean": 12.735863234584958,
+    "new_mean": 12.998479528362136,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C2.decode_tok_s": {
+    "blocks": 2,
+    "mean": 0.00632750842632763,
+    "sd": 0.005618926393880334,
+    "half_width": 0.050483237228217494,
+    "upper": 0.05681074565454512,
+    "lower": -0.044155728801889865,
+    "verdict": "INCOMPLETE",
+    "old_mean": 53.08542704085212,
+    "new_mean": 52.75016474028966,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C2.prefill_s": {
+    "blocks": 2,
+    "mean": -0.03019139506706938,
+    "sd": 0.00900576651160873,
+    "half_width": 0.08091229807221473,
+    "upper": 0.05072090300514535,
+    "lower": -0.11110369313928412,
+    "verdict": "INCOMPLETE",
+    "old_mean": 12.205441250000149,
+    "new_mean": 11.842798927769763,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C2.wall_tok_s": {
+    "blocks": 2,
+    "mean": -0.020567926532415834,
+    "sd": 0.005369953517996503,
+    "half_width": 0.04824634073312832,
+    "upper": 0.027678414200712487,
+    "lower": -0.06881426726554415,
+    "verdict": "INCOMPLETE",
+    "old_mean": 15.073955640006416,
+    "new_mean": 15.387449342291957,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C4.decode_tok_s": {
+    "blocks": 2,
+    "mean": -0.0014777665838286856,
+    "sd": 0.0005605816419231343,
+    "half_width": 0.005036545067721698,
+    "upper": 0.0035587784838930123,
+    "lower": -0.006514311651550383,
+    "verdict": "INCOMPLETE",
+    "old_mean": 76.15091571919336,
+    "new_mean": 76.26345498978512,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C4.prefill_s": {
+    "blocks": 2,
+    "mean": -0.0328686995913208,
+    "sd": 0.0057295350529242865,
+    "half_width": 0.05147700058843741,
+    "upper": 0.018608300997116613,
+    "lower": -0.0843457001797582,
+    "verdict": "INCOMPLETE",
+    "old_mean": 23.433584971513483,
+    "new_mean": 22.67613653324952,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "C4.wall_tok_s": {
+    "blocks": 2,
+    "mean": -0.026225042770623194,
+    "sd": 0.003763206650844256,
+    "half_width": 0.033810525494743185,
+    "upper": 0.007585482724119991,
+    "lower": -0.06003556826536638,
+    "verdict": "INCOMPLETE",
+    "old_mean": 17.00437979995747,
+    "new_mean": 17.45635186089019,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "slowdown"
+   },
+   "peak_gib": {
+    "blocks": 2,
+    "mean": 0.0227813720703125,
+    "sd": 0.07417845337917349,
+    "half_width": 0.6664562225341796,
+    "upper": 0.6892375946044921,
+    "lower": -0.6436748504638671,
+    "verdict": "INFORMATIONAL",
+    "old_mean": 114.20220375061035,
+    "new_mean": 114.22498512268066,
+    "runs": {
+     "old": 4,
+     "new": 4
+    },
+    "unit": "GiB"
+   }
+  },
+  "invalid": [],
+  "ignored_blocks": [],
+  "runtimes": {
+   "old": [
+    "91e085d3e2457e0a880fa24a335f09195c14874545ea3505fdfbf01375edbf4a"
+   ],
+   "new": [
+    "9a73abdd0668947b614dcfa5242e3344f91dc95452bfdcdd902b5f9a35ebf1e7"
+   ]
+  },
+  "diagnostics": {
+   "old": [
+    "{}"
+   ],
+   "new": [
+    "{}"
+   ]
+  },
+  "problems": [],
+  "errors": []
+ }
+}

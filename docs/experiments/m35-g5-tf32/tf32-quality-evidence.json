@@ -1,0 +1,1122 @@
+{
+ "format": "llmp-numerical-evidence/1",
+ "semantic": "product.tf32",
+ "change": "tf32_product_input",
+ "arithmetic": "ir::ProductArithmetic::kTf32F32: cuBLAS CUBLAS_COMPUTE_32F_FAST_TF32 (both multiplicands rounded to TF32), F32 accumulation and output, on the F32 compute type",
+ "device": {
+  "class": "sm_121",
+  "model": "NVIDIA GB10",
+  "arch": 121,
+  "multiprocessors": 48,
+  "host": "spark-b (spark-56f5)",
+  "driver": "580.178.04",
+  "cuda": "13.5.0, cuBLAS 13.10.0.20 (D-131)"
+ },
+ "protocol": {
+  "prereg": "docs/experiments/m35-g5-tf32/prereg.json",
+  "prereg_sha256": "ec5e746ba6d0ab2f8539fc312d251e40602b3344a41d0a97877bf9c09d52904c",
+  "addendum": "docs/experiments/m35-g5-tf32/prereg-ds-addendum.json",
+  "addendum_sha256": "4edb99c0d6c8ef109be7d7d62d2482a4f77f9eae536d130acb471a73be3b73ef",
+  "harness": "docs/experiments/m35-g5-tf32/g5_quality.py",
+  "harness_sha256": "172dec6dd705546656d540251b91f562351b78ee9bb4c251493458270707cc6c",
+  "reference_addendum": "docs/experiments/m35-g5-tf32/prereg-reference-addendum.json",
+  "reference_addendum_sha256": "6b518b597d1fb7bf20e246954a6b1560373ee08e988a40a547e5112f32c6f110",
+  "axis_addendum": "docs/experiments/m35-g5-tf32/prereg-axis-addendum.json",
+  "axis_addendum_sha256": "4d688ff0d7bb9b436eed7629eea69c99caab7f816d763bb91e5dc0f7c7494476"
+ },
+ "runtime": {
+  "sha256": [
+   "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "7b4a84d29dac0cbd183f042bb7f64cc002eb483308df6c29d6b195b341e200f6",
+   "91e085d3e2457e0a880fa24a335f09195c14874545ea3505fdfbf01375edbf4a",
+   "9a73abdd0668947b614dcfa5242e3344f91dc95452bfdcdd902b5f9a35ebf1e7"
+  ],
+  "built_from": "main d055fa90 plus the scratch-only diagnostic LLMP_DIAGNOSTIC_G5_TF32 in mul_mat_cublas.cu (TF32 for the listed weight shapes' cuBLAS F32 products; unset, main's arithmetic)",
+  "arms_by_runtime": "the diagnostic runtime ran every f32-*, all-*, inject/gdn/router/hcfn/idxproj and pass-* arm; main-c4096 ran main d055fa90's refbuild runtime; impl*-c4096 ran this slice's runtime (impl3 after the owner-row guard), whose scores equal the qualified all-c4096 arm (Qwen3.8 GGUF) and main's (DeepSeek V4) bit for bit"
+ },
+ "jobs": {
+  "qwen38-gguf": [
+   "g5-q-qwen2 (f32-c4096)",
+   "g5-q-qwen3"
+  ],
+  "deepseek": [
+   "g5-q-ds2 (f32-c4096)",
+   "g5-q-ds3",
+   "g5-q-dspass"
+  ],
+  "reference": [
+   "g5-dsdet",
+   "g5-dsdet2 (deepseek main-c4096)",
+   "g5-qref (qwen38-gguf main-c4096)",
+   "g5-models, g5-check2 (impl arms)"
+  ]
+ },
+ "checkpoints": {
+  "qwen38-gguf": "unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee UD-IQ3_XXS, v1 artifact b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8",
+  "deepseek": "unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93 UD-Q2_K_XL, v1 artifact 01a5e5ba5a911528fd58268406ac6cff032e767fd09a20fd4c9cbf84f2043f13 (DSpark drafter configured, not drafting while scoring)"
+ },
+ "arms": {
+  "deepseek-all-c16": {
+   "arm": "all-c16",
+   "chunk": 16,
+   "tokens": 15758,
+   "overall_nll": 2.497846711214916,
+   "late_nll": 2.3849002805483717,
+   "early_nll": 3.1752645146288883,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "256x4096,24x16384,64x4096"
+   },
+   "score_s": 202.2395651570405,
+   "ready_s": 7.431525626976509,
+   "chat_reply_sha256": "81b3b3e28495f6bf748812ff5218088158245e4b917db1cf25c2364a70fb09f8",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:33:33-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-all-c4096": {
+   "arm": "all-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.498132466813323,
+   "late_nll": 2.389863777577934,
+   "early_nll": 3.176010773093319,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "256x4096,24x16384,64x4096"
+   },
+   "score_s": 54.85142301599262,
+   "ready_s": 7.227770605008118,
+   "chat_reply_sha256": "1c6ce4381e9861991fb68b9950f731da2c9d16cd7be2a16f92102bea8beda121",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:23:54-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-f32-c1024": {
+   "arm": "f32-c1024",
+   "chunk": 1024,
+   "tokens": 15758,
+   "overall_nll": 2.4976095016883058,
+   "late_nll": 2.3915396302932397,
+   "early_nll": 3.1734278708847894,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 55.80205446999753,
+   "ready_s": 7.026464818045497,
+   "chat_reply_sha256": "1c6ce4381e9861991fb68b9950f731da2c9d16cd7be2a16f92102bea8beda121",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:26:07-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-f32-c16": {
+   "arm": "f32-c16",
+   "chunk": 16,
+   "tokens": 15758,
+   "overall_nll": 2.4977802596731795,
+   "late_nll": 2.3928975471035354,
+   "early_nll": 3.160485591238515,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 213.87420561397448,
+   "ready_s": 6.825127526011784,
+   "chat_reply_sha256": "81b3b3e28495f6bf748812ff5218088158245e4b917db1cf25c2364a70fb09f8",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:29:56-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-f32-c2048": {
+   "arm": "f32-c2048",
+   "chunk": 2048,
+   "tokens": 15758,
+   "overall_nll": 2.497788732215266,
+   "late_nll": 2.3871149604406963,
+   "early_nll": 3.1701589246188084,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 48.008877795014996,
+   "ready_s": 7.431779374019243,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:24:57-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-f32-c4096": {
+   "arm": "f32-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.498294220169856,
+   "late_nll": 2.391964589608684,
+   "early_nll": 3.1701589246188084,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 49.146600173960906,
+   "ready_s": 7.017917108023539,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:03:27-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-hcfn-c4096": {
+   "arm": "hcfn-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.498383744706822,
+   "late_nll": 2.3901873469441433,
+   "early_nll": 3.1729511210075114,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "24x16384"
+   },
+   "score_s": 54.98643756099045,
+   "ready_s": 6.621840930019971,
+   "chat_reply_sha256": "1c6ce4381e9861991fb68b9950f731da2c9d16cd7be2a16f92102bea8beda121",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:34:42-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-idxproj-c4096": {
+   "arm": "idxproj-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.4990946286999978,
+   "late_nll": 2.391986860536712,
+   "early_nll": 3.1701589246188084,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "64x4096"
+   },
+   "score_s": 54.9771655240329,
+   "ready_s": 6.823792630981188,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:37:02-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-impl-c4096": {
+   "arm": "impl-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.4988971920191583,
+   "late_nll": 2.3934980116218028,
+   "early_nll": 3.1701589246188084,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "7b4a84d29dac0cbd183f042bb7f64cc002eb483308df6c29d6b195b341e200f6",
+   "runtime_env": {},
+   "score_s": 55.27055759902578,
+   "ready_s": 7.226947349961847,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T03:04:20-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-impl2-c4096": {
+   "arm": "impl2-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.4988971920191583,
+   "late_nll": 2.3934980116218028,
+   "early_nll": 3.1701589246188084,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "7b4a84d29dac0cbd183f042bb7f64cc002eb483308df6c29d6b195b341e200f6",
+   "runtime_env": {},
+   "score_s": 82.66699760901975,
+   "ready_s": 7.618066776019987,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T03:11:36-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-main-c4096": {
+   "arm": "main-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.4988971920191583,
+   "late_nll": 2.3934980116218028,
+   "early_nll": 3.1701589246188084,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "91e085d3e2457e0a880fa24a335f09195c14874545ea3505fdfbf01375edbf4a",
+   "runtime_env": {},
+   "score_s": 64.4844959230395,
+   "ready_s": 7.42282158404123,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T03:13:30-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-pass-c16": {
+   "arm": "pass-c16",
+   "chunk": 16,
+   "tokens": 15758,
+   "overall_nll": 2.4974041868865107,
+   "late_nll": 2.3930388067930592,
+   "early_nll": 3.1752645146288883,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "256x4096,24x16384"
+   },
+   "score_s": 203.26602695102338,
+   "ready_s": 7.6298949450138025,
+   "chat_reply_sha256": "81b3b3e28495f6bf748812ff5218088158245e4b917db1cf25c2364a70fb09f8",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:45:00-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-pass-c4096": {
+   "arm": "pass-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.4990336102887323,
+   "late_nll": 2.3953966274957286,
+   "early_nll": 3.176010773093319,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "256x4096,24x16384"
+   },
+   "score_s": 54.464416677015834,
+   "ready_s": 7.230860264971852,
+   "chat_reply_sha256": "1c6ce4381e9861991fb68b9950f731da2c9d16cd7be2a16f92102bea8beda121",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:46:10-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "deepseek-router-c4096": {
+   "arm": "router-c4096",
+   "chunk": 4096,
+   "tokens": 15758,
+   "overall_nll": 2.498392558125764,
+   "late_nll": 2.3921305627799336,
+   "early_nll": 3.1704265073595606,
+   "ids_sha256": "2e3aded0d5b24bbd5922eca13c9c2cca62588fc2d13c8604d286b0d23ddb7af0",
+   "prompt_sha256": "5412854691584618a516dd91ab20787cf1f4e5ce5196d2b77022e3cb847eba0a",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "256x4096"
+   },
+   "score_s": 55.046798937022686,
+   "ready_s": 6.82240056298906,
+   "chat_reply_sha256": "59dfb70462fff499b254fb5339589b1438b2a974554eb36e59216020b20e53e2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:35:52-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-all-c16": {
+   "arm": "all-c16",
+   "chunk": 16,
+   "tokens": 15834,
+   "overall_nll": 2.2869318407642356,
+   "late_nll": 2.257105018483178,
+   "early_nll": 2.9359578496299887,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "512x2560,48x2560,4x10240"
+   },
+   "score_s": 390.30832950398326,
+   "ready_s": 3.613143732014578,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:19:54-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-all-c4096": {
+   "arm": "all-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.2949701816536887,
+   "late_nll": 2.262043409342157,
+   "early_nll": 2.9569250452189784,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "512x2560,48x2560,4x10240"
+   },
+   "score_s": 42.88734551501693,
+   "ready_s": 6.014428519003559,
+   "chat_reply_sha256": "8bce3fe3d785e72908ddb731f06a1b841f272c1dcc0e98daf5396ef03f4bca9b",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:04:27-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-f32-c1024": {
+   "arm": "f32-c1024",
+   "chunk": 1024,
+   "tokens": 15834,
+   "overall_nll": 2.2964785333198376,
+   "late_nll": 2.272721001754881,
+   "early_nll": 2.950483519953234,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 50.08912557200529,
+   "ready_s": 4.611790494993329,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:06:26-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-f32-c16": {
+   "arm": "f32-c16",
+   "chunk": 16,
+   "tokens": 15834,
+   "overall_nll": 2.287587816215639,
+   "late_nll": 2.2510355043575303,
+   "early_nll": 2.945932519810415,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 396.39074567798525,
+   "ready_s": 3.614621592045296,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:13:13-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-f32-c2048": {
+   "arm": "f32-c2048",
+   "chunk": 2048,
+   "tokens": 15834,
+   "overall_nll": 2.295076289975188,
+   "late_nll": 2.2619671813171798,
+   "early_nll": 2.9449183398228986,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 45.80939626699546,
+   "ready_s": 4.6185446419985965,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:05:25-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-f32-c4096": {
+   "arm": "f32-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.2934503853902335,
+   "late_nll": 2.2690196979015833,
+   "early_nll": 2.920843320515915,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {},
+   "score_s": 40.47322757600341,
+   "ready_s": 5.619038167991675,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:01:40-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-gdn-c4096": {
+   "arm": "gdn-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.288387861765036,
+   "late_nll": 2.25970454422302,
+   "early_nll": 2.932065847580143,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "48x2560"
+   },
+   "score_s": 43.24097059603082,
+   "ready_s": 5.623791050980799,
+   "chat_reply_sha256": "4dd6b13dbb4974a947dc9f49ea3a5e57e30713d4cee717534dd24acf8707a6a2",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:21:46-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-impl-c4096": {
+   "arm": "impl-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.2949701816536887,
+   "late_nll": 2.262043409342157,
+   "early_nll": 2.9569250452189784,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "7b4a84d29dac0cbd183f042bb7f64cc002eb483308df6c29d6b195b341e200f6",
+   "runtime_env": {},
+   "score_s": 128.78399183799047,
+   "ready_s": 6.821036645967979,
+   "chat_reply_sha256": "8bce3fe3d785e72908ddb731f06a1b841f272c1dcc0e98daf5396ef03f4bca9b",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T03:03:09-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-impl3-c4096": {
+   "arm": "impl3-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.2949701816536887,
+   "late_nll": 2.262043409342157,
+   "early_nll": 2.9569250452189784,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "9a73abdd0668947b614dcfa5242e3344f91dc95452bfdcdd902b5f9a35ebf1e7",
+   "runtime_env": {},
+   "score_s": 43.037220745987725,
+   "ready_s": 5.213350216974504,
+   "chat_reply_sha256": "8bce3fe3d785e72908ddb731f06a1b841f272c1dcc0e98daf5396ef03f4bca9b",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T03:47:22-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-inject-c4096": {
+   "arm": "inject-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.2946538555462808,
+   "late_nll": 2.263662401246835,
+   "early_nll": 2.9515485230086393,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "4x10240"
+   },
+   "score_s": 43.10235049301991,
+   "ready_s": 5.623786982963793,
+   "chat_reply_sha256": "5b1cf200aead001241b46f5c5674a3259c835d07b353990e9f2d9c782a89b9cb",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:20:50-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-main-c4096": {
+   "arm": "main-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.2934503853902335,
+   "late_nll": 2.2690196979015833,
+   "early_nll": 2.920843320515915,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "91e085d3e2457e0a880fa24a335f09195c14874545ea3505fdfbf01375edbf4a",
+   "runtime_env": {},
+   "score_s": 43.41465900599724,
+   "ready_s": 5.416625143960118,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T03:23:29-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  },
+  "qwen38-gguf-router-c4096": {
+   "arm": "router-c4096",
+   "chunk": 4096,
+   "tokens": 15834,
+   "overall_nll": 2.293282561308694,
+   "late_nll": 2.2499588149069334,
+   "early_nll": 2.9338532065714125,
+   "ids_sha256": "ad69a09aff47ee3508f692f34f989708493caa98a2876c9def9ada1fb3ffa29b",
+   "prompt_sha256": "e63e63f04a593fccc86fb5c768e1f44c71c73533cd0149f9b33788f16613b7d8",
+   "runtime_sha256": "6311898689483491cbd9cfecd0844986cb8410f03fb510c5561ec79294c4a6b0",
+   "runtime_env": {
+    "LLMP_DIAGNOSTIC_G5_TF32": "512x2560"
+   },
+   "score_s": 43.391966219001915,
+   "ready_s": 5.623799878987484,
+   "chat_reply_sha256": "eb3ffb28b160c3a8bb23e6e67ec1ac16afa2871074e347a977b3750ce5453a69",
+   "facts": {
+    "host": "spark-56f5",
+    "time": "2026-11-13T02:22:42-0500",
+    "gpu_compute_apps": [],
+    "driver": "580.178.04"
+   }
+  }
+ },
+ "verdicts": {
+  "qwen38-gguf": {
+   "family": "qwen38-gguf",
+   "tokens": 15834,
+   "reference_nll": 2.2934503853902335,
+   "draws": {
+    "f32-c2048": {
+     "mean_abs_dnll": 0.17989169628735008,
+     "nll_delta": 0.0016259045849547071,
+     "late_nll_delta": -0.007052516584403534
+    },
+    "f32-c1024": {
+     "mean_abs_dnll": 0.1774991335500205,
+     "nll_delta": 0.0030281479296041525,
+     "late_nll_delta": 0.0037013038532975884
+    },
+    "f32-c16": {
+     "mean_abs_dnll": 0.22390062662215224,
+     "nll_delta": -0.005862569174594601,
+     "late_nll_delta": -0.017984193544053007
+    }
+   },
+   "bound": {
+    "mean_abs_dnll": 0.22390062662215224,
+    "nll_delta": 0.005862569174594601,
+    "late_nll_delta": 0.017984193544053007
+   },
+   "candidates": {
+    "all-c4096": {
+     "mean_abs_dnll": 0.17816793605753584,
+     "nll_delta": 0.0015197962634552198,
+     "late_nll_delta": -0.006976288559426447,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    },
+    "all-c16": {
+     "mean_abs_dnll": 0.16024904830716005,
+     "nll_delta": -0.000655975451403279,
+     "late_nll_delta": 0.0060695141256474905,
+     "reference": "f32-c16",
+     "verdict": "PASS"
+    },
+    "inject-c4096": {
+     "mean_abs_dnll": 0.1796364426243874,
+     "nll_delta": 0.0012034701560472705,
+     "late_nll_delta": -0.005357296654748378,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    },
+    "gdn-c4096": {
+     "mean_abs_dnll": 0.17468576033984587,
+     "nll_delta": -0.005062523625197546,
+     "late_nll_delta": -0.00931515367856317,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    },
+    "router-c4096": {
+     "mean_abs_dnll": 0.17559983475331373,
+     "nll_delta": -0.00016782408153970252,
+     "late_nll_delta": -0.01906088299464992,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    }
+   }
+  },
+  "deepseek": {
+   "family": "deepseek",
+   "tokens": 15758,
+   "reference_nll": 2.498294220169856,
+   "draws": {
+    "f32-c2048": {
+     "mean_abs_dnll": 0.06163769329912695,
+     "nll_delta": -0.0005054879545900448,
+     "late_nll_delta": -0.00484962916798759
+    },
+    "f32-c1024": {
+     "mean_abs_dnll": 0.07780378733234407,
+     "nll_delta": -0.0006847184815503837,
+     "late_nll_delta": -0.0004249593154441733
+    },
+    "f32-c16": {
+     "mean_abs_dnll": 0.08141123157011794,
+     "nll_delta": -0.0005139604966766242,
+     "late_nll_delta": 0.0009329574948515607
+    }
+   },
+   "bound": {
+    "mean_abs_dnll": 0.08141123157011794,
+    "nll_delta": 0.0006847184815503837,
+    "late_nll_delta": 0.00484962916798759
+   },
+   "candidates": {
+    "all-c4096": {
+     "mean_abs_dnll": 0.07523379112787054,
+     "nll_delta": -0.00016175335653301204,
+     "late_nll_delta": -0.0021008120307497435,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    },
+    "all-c16": {
+     "mean_abs_dnll": 0.08441084234006403,
+     "nll_delta": 6.645154173634538e-05,
+     "late_nll_delta": -0.007997266555163751,
+     "reference": "f32-c16",
+     "verdict": "FAIL"
+    },
+    "hcfn-c4096": {
+     "mean_abs_dnll": 0.07556842407888381,
+     "nll_delta": 8.952453696586815e-05,
+     "late_nll_delta": -0.0017772426645406014,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    },
+    "router-c4096": {
+     "mean_abs_dnll": 0.07591000169704205,
+     "nll_delta": 9.833795590807881e-05,
+     "late_nll_delta": 0.00016597317124977806,
+     "reference": "f32-c4096",
+     "verdict": "PASS"
+    },
+    "idxproj-c4096": {
+     "mean_abs_dnll": 0.0619038506069391,
+     "nll_delta": 0.0008004085301416275,
+     "late_nll_delta": 2.2270928027978698e-05,
+     "reference": "f32-c4096",
+     "verdict": "FAIL"
+    }
+   }
+  },
+  "deepseek_passing_set": {
+   "family": "deepseek",
+   "tokens": 15758,
+   "reference_nll": 2.498294220169856,
+   "draws": {
+    "f32-c2048": {
+     "mean_abs_dnll": 0.06163769329912695,
+     "nll_delta": -0.0005054879545900448,
+     "late_nll_delta": -0.00484962916798759
+    },
+    "f32-c1024": {
+     "mean_abs_dnll": 0.07780378733234407,
+     "nll_delta": -0.0006847184815503837,
+     "late_nll_delta": -0.0004249593154441733
+    },
+    "f32-c16": {
+     "mean_abs_dnll": 0.08141123157011794,
+     "nll_delta": -0.0005139604966766242,
+     "late_nll_delta": 0.0009329574948515607
+    }
+   },
+   "bound": {
+    "mean_abs_dnll": 0.08141123157011794,
+    "nll_delta": 0.0006847184815503837,
+    "late_nll_delta": 0.00484962916798759
+   },
+   "candidates": {
+    "pass-c4096": {
+     "mean_abs_dnll": 0.07646637729319919,
+     "nll_delta": 0.0007393901188761376,
+     "late_nll_delta": 0.0034320378870447144,
+     "reference": "f32-c4096",
+     "verdict": "FAIL"
+    },
+    "pass-c16": {
+     "mean_abs_dnll": 0.08288724189854817,
+     "nll_delta": -0.00037607278666884625,
+     "late_nll_delta": 0.0001412596895238316,
+     "reference": "f32-c16",
+     "verdict": "FAIL"
+    }
+   }
+  },
+  "reference_addendum": [
+   {
+    "family": "qwen38-gguf",
+    "tokens": 15834,
+    "reference_nll": 2.2934503853902335,
+    "draws": {
+     "f32-c2048": {
+      "mean_abs_dnll": 0.17989169628735008,
+      "nll_delta": 0.0016259045849547071,
+      "late_nll_delta": -0.007052516584403534
+     },
+     "f32-c1024": {
+      "mean_abs_dnll": 0.1774991335500205,
+      "nll_delta": 0.0030281479296041525,
+      "late_nll_delta": 0.0037013038532975884
+     },
+     "f32-c16": {
+      "mean_abs_dnll": 0.22390062662215224,
+      "nll_delta": -0.005862569174594601,
+      "late_nll_delta": -0.017984193544053007
+     }
+    },
+    "bound": {
+     "mean_abs_dnll": 0.22390062662215224,
+     "nll_delta": 0.005862569174594601,
+     "late_nll_delta": 0.017984193544053007
+    },
+    "candidates": {
+     "all-c4096": {
+      "mean_abs_dnll": 0.17816793605753584,
+      "nll_delta": 0.0015197962634552198,
+      "late_nll_delta": -0.006976288559426447,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "all-c16": {
+      "mean_abs_dnll": 0.16024904830716005,
+      "nll_delta": -0.000655975451403279,
+      "late_nll_delta": 0.0060695141256474905,
+      "reference": "f32-c16",
+      "verdict": "PASS"
+     },
+     "inject-c4096": {
+      "mean_abs_dnll": 0.1796364426243874,
+      "nll_delta": 0.0012034701560472705,
+      "late_nll_delta": -0.005357296654748378,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "gdn-c4096": {
+      "mean_abs_dnll": 0.17468576033984587,
+      "nll_delta": -0.005062523625197546,
+      "late_nll_delta": -0.00931515367856317,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "router-c4096": {
+      "mean_abs_dnll": 0.17559983475331373,
+      "nll_delta": -0.00016782408153970252,
+      "late_nll_delta": -0.01906088299464992,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     }
+    }
+   },
+   {
+    "family": "deepseek",
+    "tokens": 15758,
+    "reference_nll": 2.4988971920191583,
+    "draws": {
+     "f32-c2048": {
+      "mean_abs_dnll": 0.0623970233929349,
+      "nll_delta": -0.0011084598038921811,
+      "late_nll_delta": -0.006383051181106492
+     },
+     "f32-c1024": {
+      "mean_abs_dnll": 0.0759989894935082,
+      "nll_delta": -0.00128769033085252,
+      "late_nll_delta": -0.0019583813285630747
+     },
+     "f32-c16": {
+      "mean_abs_dnll": 0.08155978837306083,
+      "nll_delta": -0.0011169323459787606,
+      "late_nll_delta": -0.0006004645182673407
+     }
+    },
+    "bound": {
+     "mean_abs_dnll": 0.08155978837306083,
+     "nll_delta": 0.00128769033085252,
+     "late_nll_delta": 0.006383051181106492
+    },
+    "candidates": {
+     "all-c4096": {
+      "mean_abs_dnll": 0.07605296605050844,
+      "nll_delta": -0.0007647252058351484,
+      "late_nll_delta": -0.003634234043868645,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "all-c16": {
+      "mean_abs_dnll": 0.08441084234006403,
+      "nll_delta": 6.645154173634538e-05,
+      "late_nll_delta": -0.007997266555163751,
+      "reference": "f32-c16",
+      "verdict": "FAIL"
+     },
+     "hcfn-c4096": {
+      "mean_abs_dnll": 0.0760048241729563,
+      "nll_delta": -0.0005134473123362682,
+      "late_nll_delta": -0.003310664677659503,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "router-c4096": {
+      "mean_abs_dnll": 0.07548586962271288,
+      "nll_delta": -0.0005046338933940575,
+      "late_nll_delta": -0.0013674488418691233,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "idxproj-c4096": {
+      "mean_abs_dnll": 0.05865404412423514,
+      "nll_delta": 0.00019743668083949117,
+      "late_nll_delta": -0.0015111510850909227,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "pass-c4096": {
+      "mean_abs_dnll": 0.07600033258188404,
+      "nll_delta": 0.00013641826957400127,
+      "late_nll_delta": 0.001898615873925813,
+      "reference": "main-c4096",
+      "verdict": "PASS"
+     },
+     "pass-c16": {
+      "mean_abs_dnll": 0.08288724189854817,
+      "nll_delta": -0.00037607278666884625,
+      "late_nll_delta": 0.0001412596895238316,
+      "reference": "f32-c16",
+      "verdict": "FAIL"
+     }
+    }
+   }
+  ]
+ },
+ "decision": {
+  "qualified": {
+   "scope": {
+    "attention.gdn": [
+     "alpha",
+     "beta"
+    ],
+    "hc.combine": [
+     "inject"
+    ],
+    "ffn.moe": [
+     "router"
+    ]
+   },
+   "weight_shapes": [
+    [
+     2560,
+     48
+    ],
+    [
+     10240,
+     4
+    ],
+    [
+     2560,
+     512
+    ]
+   ],
+   "encodings": [
+    "f32"
+   ],
+   "rows": "rows_per_owner 4096, owners 4 (measured: chunk 4096 single owner, and 16-row steps); 1-3 rows stay on MMVF in exact F32"
+  },
+  "not_qualified": {
+   "deepseek": "router (BF16 4096x256 under F32 sums) and hc.mix fn (16384x24) pass alone, but together fail at chunk 4096 (NLL +0.00074 > 0.00068) and at chunk 16 (mean |dNLL| 0.0829 > 0.0814); idx_proj (4096x64) fails alone (NLL +0.00080 > 0.00068); all stay exact F32"
+  },
+  "robustness": "Under prereg-reference-addendum.json (each family's reference rerun in a fresh process) every Qwen3.8 GGUF arm passes again (its fresh reference equals the original bit for bit); DeepSeek V4's chunk-4,096 arms all pass but its chunk-16 arms (all-c16, pass-c16, judged against f32-c16 in both) still fail, so no DeepSeek role is adopted either way",
+  "review": "The Qwen3.8 GGUF grant stands: prereg-axis-addendum.json's (a) operator measure and (b) llama.cpp exact-F32 truth both pass"
+ },
+ "limitations": "One passage of ~15.8K targets per family, one draw per arm. The bound is the exact engine's own chunk-to-chunk spread (Qwen3.8 GGUF mean |dNLL| up to 0.224 nats a target; DeepSeek V4 0.081), so the measure resolves TF32 only to the size of reduction-order changes the engine already accepts. Shape scoping keeps the grant from transferring to other models' routers (gpt-oss) or to other shapes of these roles",
+ "review_measures": {
+  "job": "g5-review2 (spark-b)",
+  "a_operator": {
+   "shapes": {
+    "48x2560": {
+     "dumps": 64,
+     "elements": 196608,
+     "f32_rel_median": 8.177e-09,
+     "f32_rel_max": 2.042e-07,
+     "tf32_rel_median": 6.64e-06,
+     "tf32_rel_max": 0.0001364,
+     "median_ratio": 812,
+     "bound_violations": 0,
+     "router_choices": 0,
+     "router_flips_f32": 0,
+     "router_flips_tf32": 0
+    },
+    "4x10240": {
+     "dumps": 64,
+     "elements": 16384,
+     "f32_rel_median": 1.093e-08,
+     "f32_rel_max": 2.461e-07,
+     "tf32_rel_median": 3.162e-06,
+     "tf32_rel_max": 3.796e-05,
+     "median_ratio": 289.3,
+     "bound_violations": 0,
+     "router_choices": 0,
+     "router_flips_f32": 0,
+     "router_flips_tf32": 0
+    },
+    "512x2560": {
+     "dumps": 64,
+     "elements": 2097152,
+     "f32_rel_median": 2.312e-08,
+     "f32_rel_max": 4.23e-07,
+     "tf32_rel_median": 5.31e-06,
+     "tf32_rel_max": 0.0001671,
+     "median_ratio": 229.7,
+     "bound_violations": 0,
+     "router_choices": 40960,
+     "router_flips_f32": 0,
+     "router_flips_tf32": 6
+    }
+   },
+   "verdict": "PASS",
+   "note": "64 dumps a shape: the first 64 eager prefill launches of each shape (the first step's layers in order), 64 evenly spaced columns each, not 4 a step as the addendum said; router: 6 of 40,960 top-10 choices differ from float64 under TF32 (0.015%, bound 0.1%), 0 under F32; no element outside the rounding-model bound"
+  },
+  "b_model": {
+   "targets": 15834,
+   "llamacpp_nll_4096": 2.2981136397698165,
+   "llamacpp_nll_2048": 2.29257247573902,
+   "f32_nll": 2.2934503853902335,
+   "tf32_nll": 2.2949701816536887,
+   "spread": {
+    "mean": 0.18037853360565892,
+    "nll": 0.005541164030796519
+   },
+   "f32_vs_llamacpp": {
+    "mean": 0.18221079823454805,
+    "nll": 0.004663254379583037
+   },
+   "tf32_vs_llamacpp": {
+    "mean": 0.17815057373505366,
+    "nll": 0.0031434581161278174
+   },
+   "verdict": "PASS",
+   "truth": "llama.cpp v0.6.0 llamacpp_logits, NVIDIA_TF32_OVERRIDE=0, flash attention on, n_batch = n_ubatch 4096 and 2048, image sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b; rows ll-ub4096.jsonl 37537821903de751, ll-ub2048.jsonl 6a99836cb6aad8aa",
+   "arms": "F32: main d055fa90 refbuild runtime (91e085d3); TF32: this slice's runtime (3802bc49)"
+  },
+  "n7_chunk16": {
+   "landed_runtime_nll": 2.2869318407642356,
+   "qualified_all_c16_nll": 2.2869318407642356,
+   "note": "the landed planner path at chunk 16 scores as the qualified diagnostic arm"
+  },
+  "s2_process_state": {
+   "runtime": "main d055fa90 refbuild (exact F32), DeepSeek V4, K1 passage",
+   "sessions": [
+    {
+     "session": "fresh",
+     "results": [
+      {
+       "nll": 2.4988971920191583,
+       "sha": "2ecb6bfcd69c0ccc",
+       "cached": 0
+      }
+     ]
+    },
+    {
+     "session": "unrelated-first",
+     "results": [
+      {
+       "prefill": 47904
+      },
+      {
+       "nll": 2.4988971920191583,
+       "sha": "2ecb6bfcd69c0ccc",
+       "cached": 0
+      }
+     ]
+    },
+    {
+     "session": "twice",
+     "results": [
+      {
+       "nll": 2.4988971920191583,
+       "sha": "2ecb6bfcd69c0ccc",
+       "cached": 0
+      },
+      {
+       "nll": 2.4988971920191583,
+       "sha": "2ecb6bfcd69c0ccc",
+       "cached": 0
+      }
+     ]
+    },
+    {
+     "session": "fit-like",
+     "results": [
+      {
+       "prefill": 47904
+      },
+      {
+       "prefill": 68435
+      },
+      {
+       "nll": 2.498014825297416,
+       "sha": "76755892f44c9728",
+       "cached": 0
+      }
+     ]
+    }
+   ],
+   "finding": "an earlier unrelated prefill, or scoring the passage twice, leaves the scores bit-identical to a fresh process; earlier prefills of a prefix of the passage itself (the harness's passage fitting) change them (NLL 2.498015 against 2.498897), with 0 cached prompt tokens reported. Not explained in G5; reported to the orchestrator (rule 11's no-cross-request-leak invariant)"
+  }
+ }
+}
