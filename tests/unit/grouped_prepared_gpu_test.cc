@@ -52,7 +52,7 @@ constexpr std::size_t kE = 4, kU = 2, kT = 3, kP = kU * kT, kK = 32, kN = 16;
 constexpr std::uint64_t kDomain = 256ULL << 20, kMetadata = 16ULL << 20;
 constexpr std::uint64_t kProcessAndCacheCap = 10ULL << 30, kPhysicalMargin = 6ULL << 30;
 constexpr std::uint64_t kIds = 0, kRoute = 256, kOffsets = 512, kRows = 768, kSlots = 1024,
-                        kExperts = 1280, kX = 1536, kY = 2304;
+                        kExperts = 1280, kX = 1792, kY = 2560;
 constexpr kg::moe::RouteLayout kRouteLayout{kE, kP, 1};
 static_assert(kRouteLayout.ints() == 32);
 static_assert(sizeof(de::Operand) * kE <= kX - kExperts);
