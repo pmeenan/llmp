@@ -636,10 +636,16 @@ D1, D2 and T9 landed; details in the audit above):
       text (rule 8), and secrets in them are never printed or logged.
       Also: sampled requests never use history proposals (sampled
       speculation's open item); include them once it lands.
-- [ ] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
+- [x] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
       slot's first shape on Qwen3.8-27B); make plans slot-independent (state
       addresses as inputs); re-measure joined prefill on K1's kernel and drop the
-      2,048-row cap if unneeded.
+      2,048-row cap if unneeded. *Done 2026-11-13* ([report](experiments/m35-j1c2-slot-plans/README.md)):
+      a shape is lowered once and bound to each slot assignment
+      (`engine/plan_share.h`, `StepProgram::Rebind`; routed programs are not
+      shared), bit-identical to a fresh lowering; each slot's first lone
+      1,024-ID prompt no longer pays 0.103 s; Qwen3.8-27B chat and joined
+      prefill and DeepSeek V4 within D-085. The 2,048-row cap stays (K1's rule:
+      unbounded 1.011 and 1.034 of it).
 - [ ] **T6** (exists above) and **T5**: a shared-prefix checkpoint is reused by
       cohort 1 but not cohorts 2-3 in VisionServingGpu's batch test
       (`ReusableSharedPrefix`, `llm.cc`); decide missed reuse or intended and make
@@ -4896,11 +4902,9 @@ partial-retention benefit workload are pinned before acceptance runs
       collapsed the duplicate per-owner step builds of joined prompt batches;
       what remains is the per-new-shape plan build, about 12 against 9 ms,
       and decode-first lookahead for a new shape), slot-independent plans
-      (a plan's key holds each segment's slot because lowering binds the
-      owner's state addresses, so the first use of each slot pays its own
-      lowering: about 0.11 s for qwen35's 1,024-row prompt step, every
-      model alike; slice J1c, [report](experiments/m35-j1c-qwen35-joined-adopt/README.md#1-the-c1-slowdown-the-plan-caches-first-use-of-a-slot);
-      binding state addresses per run would plan each shape once), the roughly 0.25 s
+      for routed programs (J1c's follow-up shares every unrouted program across
+      slots, [report](experiments/m35-j1c2-slot-plans/README.md); a routed
+      step, DeepSeek V4's, still lowers per slot assignment), the roughly 0.25 s
       workspace mapping in a Qwen3.8 swap, the decode-template leads (vector
       template register blocking at 16 rows, a grouped warp-per-row decode
       variant, multi-stage tiles), one-shape-per-band probes for the graph

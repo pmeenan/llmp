@@ -50,6 +50,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "catalog/catalog.h"
@@ -62,6 +63,7 @@
 #include "engine/paged_weights.h"
 #include "engine/plan_account.h"
 #include "engine/plan_cache.h"
+#include "engine/plan_share.h"
 #include "engine/ple_rows.h"
 #include "engine/program_lifecycle.h"
 #include "engine/run_stats.h"
@@ -255,6 +257,10 @@ struct RunnerConfig {
   // A stage's commit of a verify's kept rows (LiveState::Commit: Qwen3.8's
   // recurrent state), per slot; unset or empty: none.
   std::function<LiveState::Commit(std::uint32_t slot, std::size_t stage)> commit;
+  // Plans across slots (J1c; plan_share.h): a shape's program is lowered
+  // once and bound to each slot assignment that runs it. Off: lowered per
+  // assignment (a diagnostic and the tests' fresh-lowering control).
+  bool share_plans = true;
 };
 
 // Source validation with fixed part scratch, before row-table storage is created.
@@ -569,6 +575,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   const GraphStats& graph_stats() const { return graph_stats_; }
   const Coverage& coverage() const { return coverage_; }
   const StepLookaheadStats& lookahead_stats() const { return lookahead_; }
+  const PlanShareStats& share_stats() const { return share_stats_; }
+  // Plans across slots on or off for plans made from now on (plans already
+  // made are kept; DropPlans drops them), between jobs.
+  void set_share_plans(bool on);
   // After Setup: every greedy target step it measured keeps the head logits
   // its device choices came from, so a step's HeadRowReadback can read any
   // of its greedy owners' rows (into staging that holds one).
@@ -678,7 +688,24 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::expected<Plans::Entry*, std::string> Install(const planner::StepShape& shape,
                                                     std::unique_ptr<StepPlanned> planned,
                                                     double seconds,
-                                                    const std::function<void()>& transfer);
+                                                    const std::function<void()>& transfer,
+                                                    bool keep = true);
+  // Plans across slots (plan_share.h). Share: a plan for `shape` made from
+  // the kept program of another assignment of it, bound and checked; null
+  // when none is kept or it cannot be (the caller lowers one). Keep: a
+  // lowered program made the shared program of `shape`'s assignments, if it
+  // is rebindable (left as it is otherwise).
+  Plans::Entry* Share(const planner::StepShape& shape);
+  void Keep(const planner::StepShape& shape, std::unique_ptr<kernels::StepProgram>& program,
+            double seconds);
+  // A key with each segment's slot replaced by its ordinal: its plan's
+  // identity across assignments.
+  static planner::PlanKey SlotFree(planner::PlanKey key);
+  // What a lowering for `shape`'s slots reads of their addresses beyond
+  // their offsets: each slot region's (each stage's state, each commit
+  // buffer's rows) residue modulo the reservation alignment. Assignments
+  // with equal residues lower identically but for the addresses bound.
+  std::vector<std::uint64_t> Residues(const planner::StepShape& shape) const;
   std::expected<Copies, std::string> OutputCopies(const kernels::StepProgram& program) const;
   std::expected<Copies, std::string> OutputCopies(const kernels::StepProgram& program,
                                                   std::byte* staging, std::uint64_t bytes) const;
@@ -755,6 +782,12 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   SlotLifecycle slots_;
   RunnerMemory memory_;
   ProgramLifecycle programs_;
+  // Plans across slots: each kept program by its slot-free key (SlotFree),
+  // alive while a plan holds it. Declared before the plans, which outlive
+  // neither.
+  PlanShareStats share_stats_;
+  bool share_plans_ = true;
+  std::unordered_map<planner::PlanKey, std::weak_ptr<SharedProgram>> shared_;
   Plans plans_;
   planner::PlanKey key_base_;
   planner::PlanKey lookup_key_;  // Planned's, reused

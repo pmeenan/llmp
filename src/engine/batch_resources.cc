@@ -233,6 +233,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     auto& entry = data->entries[i];
     if (runner.FillKey(shape, runner.lookup_key_, true))
       entry.cached = runner.plans_.Find(runner.lookup_key_);
+    if (!entry.cached) entry.cached = runner.Share(shape);
     std::unique_ptr<kn::StepProgram> measured;
     bool built_for_shared = false;
     double build_seconds = 0;

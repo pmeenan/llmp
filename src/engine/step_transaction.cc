@@ -1181,6 +1181,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       if (duplicate) continue;
       slot.distinct = true;
       slot.cached = runner_.plans_.Find(owned->key);
+      // Another assignment's program bound for this one costs no build.
+      if (slot.cached == nullptr) slot.cached = runner_.Share(*shapes[k]);
     }
     lookahead_ = std::move(owned);
     return true;

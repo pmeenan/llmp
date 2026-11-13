@@ -1,0 +1,23 @@
+{
+ "slice": "M3.5 J1c follow-up (plans across slots: one lowering a shape, bound to each slot assignment; engine/plan_share.h)",
+ "written": "2026-11-13, before any run of the checks below; not edited after the first job they govern starts",
+ "base": "main cce83cb8 (old arm: tools/refbuild build cce83cb8 --target llmp-runtime on spark-b, entry 5db4f37191d354db)",
+ "host": "spark-b, one spark-job --gpu ticket at a time; every job prints this file's and its runtimes' SHA-256 first",
+ "speed": {
+  "rule": "coarse D-085 check: on every gated metric the new arm is at most 10% slower than the old (a time at most 1.10 x the old, a rate at least the old / 1.10). A metric that misses is rerun once with the arms in the other order and judged on the mean of its two new/old ratios; still missing, the slice FAILS and is reworked",
+  "qwen27_chat": "job.sh chat on each arm (old then new): Qwen3.8-27B Q4_K_M, J1c's chat cells C1, C2, C4 in five rounds, 12 slots, context 4,096, chunk 4,096, joined prompts. Gated per cell: the median decode tok/s and the median 1-token wall",
+  "qwen27_prefill": "job.sh prefill on each arm (old then new): J1c's waves L 64/256/1,024 x C 2/4/8, 8 slots, context 2,048. Gated per cell: the wave's TTFT wall and the median E2E wall",
+  "deepseek": "tools/speed_gate.py plan --family deepseek --blocks 2 (its default configuration: DSpark speculation, wave_form plain, 4 slots, 262,144 context; its own arm order and priming run). Gated: C1, C2 and C4 decode tok/s, prefill s and wall tok/s, each the mean over the two blocks; speed_gate's own 1% verdict is printed for information"
+ },
+ "lone_prompt": {
+  "what": "job.sh c1 on each arm (old then new): each of 12 slots' first lone 1,024-ID prompt (a cold plan in the old arm), then five warm ones (J1c's c1gate.py)",
+  "rule": "the new arm's warm median is at most 1.03 x the old arm's (J1c's lone-prompt rule)",
+  "reported": "each arm's first-use (cold) and warm medians; the first-shape lowering saved a slot, (old cold - old warm) - (new cold - new warm); the runner's shared_plans counters (lowered, shared, rebinds and their seconds)"
+ },
+ "cap_study": {
+  "what": "job.sh cap on the new arm: K1's cap waves (Qwen3.8-27B Q4_K_M, chunk 4,096, 8 slots, context 16,384; 2 x 4,096 and 8 x 1,024 IDs, one warm and five timed waves, grouped MMQ tiles) joined at LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS 2,048 and 0 (unbounded)",
+  "decision": "K1's registered rule, unchanged (docs/experiments/m35-k1-mmq-width/prereg-k1.json cap_study): kQwen35Policies' joined_prompt_rows stays 2,048 unless the unbounded wall is at most 0.97 x the 2,048 cap's on one wave shape and at most 1.01 x on the other; then the cap is dropped, provided J1c's quality checks pass without it. Otherwise 2,048 stays and the numbers are recorded"
+ },
+ "exactness": "a program rebound to a slot assignment binds exactly what a fresh lowering for it binds (unit ComponentsQwen2.RebindBindsWhatLoweringForTheOtherSlotsBinds: every descriptor, input, output and tensor use) and runs bit-identically to one (DensePlansAcrossSlotsGpu on Qwen2.5 0.5B FP16 and EXL3 4.0 at four slots: heads, tokens and logits of lone and joined generations, sharing on against off); bit-reproducibility at a fixed composition holds (the lone owners' outputs equal one another)",
+ "quality": "the touched families' frozen pins do not move: the gpu and models tests of the touched areas (Qwen38|Dsv4, DenseDecoder|Qwen2|Exl3, Gemma4|Gemma26|Gemma31) pass unchanged; a moved pin is explained before anything is re-recorded"
+}

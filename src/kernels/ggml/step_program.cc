@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/bytes.h"
 #include "base/check.h"
@@ -109,6 +110,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
             selected == lowered_.selected.end() ? step.nodes.size() : selected->call->launches();
       }
     }
+    selected_host_ += lowered_.rebinding.host_bytes();
     selected_host_ += lowered_.physical_roots.capacity() * sizeof(PhysicalRoot);
     selected_host_ += lowered_.physical_tensors.capacity() * sizeof(PhysicalTensor);
     selected_host_ += lowered_.saves.capacity() * sizeof(SavedLeaf);
@@ -215,6 +217,26 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     if (!bound) return std::unexpected(Failure(bound.error()));
     bound_.emplace(std::move(*bound));
     bound_generation_ = *generation_;
+    return {};
+  }
+
+  bool rebindable() const override {
+    return lowered_.rebinding.complete && lowered_.routing.empty() && !lowered_.measuring;
+  }
+  std::expected<std::vector<std::uint64_t>, StepFailure> RebindTable(
+      const Addresses& addresses) const override {
+    auto table = ggml::RebindTable(lowered_, addresses);
+    if (!table) return std::unexpected(Failure(table.error()));
+    return std::move(*table);
+  }
+  // The descriptors move; the bound launches go with them (Bind again).
+  std::expected<void, StepFailure> Rebind(std::span<const std::uint64_t> table) override {
+    if (!rebindable())
+      return std::unexpected(StepFailure{.detail = "the program is not rebindable"});
+    if (auto moved = ggml::Rebind(lowered_, table); !moved)
+      return std::unexpected(Failure(moved.error()));
+    bound_.reset();
+    bound_generation_ = 0;
     return {};
   }
 

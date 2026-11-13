@@ -464,8 +464,26 @@ class StepProgram {
   // Once, before its first run, on the driver after the current job (a
   // plan built ahead is bound on its installation): its implementations
   // bound and its scratch checked against the launch. A measurement never
-  // binds.
+  // binds. Again after each Rebind.
   virtual std::expected<void, StepFailure> Bind(StepLaunch& launch) = 0;
+
+  // Plans across slots (slice J1c; docs/engine-components.md, "Plans across
+  // slots"). A program whose only slot-dependent addresses are its state's
+  // and its verify saves' (Addresses::state, Addresses::save) may be bound
+  // to another slot assignment of the same shape instead of lowered again.
+  // RebindTable: those addresses under `addresses` (the other assignment's),
+  // a pure query. Rebind: the program's descriptors, checks and tensor uses
+  // moved to such a table, host work only, never while a run of it is being
+  // queued; it leaves the program unbound (Bind next) or, refused, as it
+  // was. Not rebindable (the default): planned per assignment.
+  virtual bool rebindable() const { return false; }
+  virtual std::expected<std::vector<std::uint64_t>, StepFailure> RebindTable(
+      const Addresses& /*addresses*/) const {
+    return std::unexpected(StepFailure{.detail = "the program is not rebindable"});
+  }
+  virtual std::expected<void, StepFailure> Rebind(std::span<const std::uint64_t> /*table*/) {
+    return std::unexpected(StepFailure{.detail = "the program is not rebindable"});
+  }
   // A program that is not capturable: each segment's positions before its
   // rows (`past`, by the shape's segment order), before each run, on the
   // driver between jobs (no run of it is in flight). Refused (kRejected)
@@ -551,6 +569,14 @@ class ForwardingStepProgram : public StepProgram {
   const RoutedProgram* routed() const override { return program_ ? program_->routed() : nullptr; }
   std::expected<void, StepFailure> Bind(StepLaunch& launch) override {
     return program_->Bind(launch);
+  }
+  bool rebindable() const override { return program_ && program_->rebindable(); }
+  std::expected<std::vector<std::uint64_t>, StepFailure> RebindTable(
+      const Addresses& addresses) const override {
+    return program_->RebindTable(addresses);
+  }
+  std::expected<void, StepFailure> Rebind(std::span<const std::uint64_t> table) override {
+    return program_->Rebind(table);
   }
   std::expected<void, StepFailure> Position(std::span<const std::uint32_t> past) override {
     return program_->Position(past);

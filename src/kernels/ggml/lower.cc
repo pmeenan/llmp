@@ -483,6 +483,7 @@ class Lowering {
   std::expected<void, KernelFailure> BindOwnerProducts();
   std::expected<void, KernelFailure> CheckOwnerRecipes(const GraphPlan& plan) const;
   std::expected<void, KernelFailure> Slots();
+  std::expected<void, KernelFailure> RecordRebinding();
   // `t` in the graph, standing for planned node `planned`; a computed node
   // among those it launches, and with `step` any node (a fused window's
   // views and reshapes, which lowered step lists too).
@@ -4245,6 +4246,7 @@ std::expected<void, KernelFailure> Lowering::Slots() {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
     if (seen.emplace(address, ggml_nbytes(t), role).second) {
       out_.tensors.push_back({.address = address, .bytes = ggml_nbytes(t), .role = role});
+      out_.rebinding.uses.push_back(t);
     }
   };
   for (const ggml_tensor* n : out_.nodes) {
@@ -6041,6 +6043,116 @@ std::expected<void, KernelFailure> Lowering::MakeRouting() {
   return {};
 }
 
+// Capabilities describe shape/format metadata. The actual local fast
+// launches additionally prove their bound strides, addresses and aliasing:
+// after a lowering's final binding and after each rebinding (J1c).
+std::expected<void, KernelFailure> CheckBoundLaunches(const GraphPlan& plan, bool measuring) {
+  for (const auto& step : plan.steps) {
+    std::expected<void, KernelFailure> valid;
+    if (step.implementation == kDsv4HcPostNormF16Name) {
+      if (step.nodes.size() != 2) return Refused("an HC post/norm pair without both outputs");
+      valid = CheckDsv4HcPostNormF16(step.nodes[0], step.nodes[1]);
+    } else if (step.implementation == kDsv4HcPostExpertsNormF16Name) {
+      if (step.nodes.size() != 4) return Refused("an HC post experts/norm without four nodes");
+      valid =
+          CheckDsv4HcPostExpertsNormF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
+    } else if (step.nodes.size() == 1) {
+      const auto* node = step.nodes[0];
+      if (!measuring && step.implementation == kGatedDeltaNetLanesName) {
+        valid = CheckGatedDeltaNetLanes(node);
+      } else if (!measuring && step.implementation == kGatedDeltaNetColumnsName) {
+        valid = CheckGatedDeltaNetColumns(node);
+      } else if (!measuring && step.implementation == kGatedDeltaNetName) {
+        valid = CheckGatedDeltaNet(node);
+      } else if (!measuring && step.implementation == kGdnRectName) {
+        valid = CheckGatedDeltaNetRect(node);
+      } else if (!measuring && step.implementation == kSsmConvName) {
+        valid = CheckSsmConv(node);
+      } else {
+        switch (LlmpOpOf(node)) {
+          case LlmpOp::kMoeRouter:
+            valid = CheckMoeRouter(node);
+            break;
+          case LlmpOp::kMoeGlu:
+            valid = CheckMoeGlu(node);
+            break;
+          case LlmpOp::kMoeCombine:
+            valid = CheckMoeCombine(node);
+            break;
+          case LlmpOp::kDsv4Route:
+            valid = CheckDsv4Route(node);
+            break;
+          case LlmpOp::kDsv4Combine:
+            valid = CheckDsv4Combine(node);
+            break;
+          case LlmpOp::kGdnConv:
+            valid = CheckGdnConv(node);
+            break;
+          case LlmpOp::kGdnHistory:
+            valid = CheckGdnHistory(node);
+            break;
+          case LlmpOp::kGdnStep:
+            valid = CheckGdnStep(node);
+            break;
+          case LlmpOp::kSsmScan:
+            valid = CheckSsmScan(node);
+            break;
+          case LlmpOp::kGatedDeltaNetRect:
+            valid = CheckGatedDeltaNetRect(node);
+            break;
+          case LlmpOp::kGdnGates:
+            valid = CheckGdnGates(node);
+            break;
+          case LlmpOp::kGdnNormGate:
+            valid = CheckGdnNormGate(node);
+            break;
+          case LlmpOp::kSelect:
+            valid = CheckSelect(node);
+            break;
+          case LlmpOp::kDsv4LidTopK:
+            valid = CheckDsv4LidTopK(node);
+            break;
+          case LlmpOp::kDsv4SparseMask:
+            valid = CheckDsv4SparseMask(node);
+            break;
+          case LlmpOp::kRoundedIndexScore:
+            valid = CheckRoundedIndexScore(node);
+            break;
+          case LlmpOp::kDsv4QHead:
+            valid = CheckDsv4QHead(node);
+            break;
+          case LlmpOp::kDsv4Compress:
+            valid = CheckDsv4Compress(node);
+            break;
+          case LlmpOp::kSinkhorn:
+            valid = CheckSinkhorn(node);
+            break;
+          case LlmpOp::kDsv4HcMix:
+            valid = CheckDsv4HcMix(node);
+            break;
+          case LlmpOp::kDsv4HcPre:
+            valid = CheckDsv4HcPre(node);
+            break;
+          case LlmpOp::kDsv4OutA:
+            valid = CheckDsv4OutA(node);
+            break;
+          case LlmpOp::kFlashAttnOwners:
+            if (step.implementation == kFlashAttnOwnersCommonName) {
+              valid = CheckFlashAttnOwnersCommonNode(node);
+            } else {
+              valid = CheckFlashAttnOwnersNode(node);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    if (!valid) return std::unexpected(valid.error());
+  }
+  return {};
+}
+
 std::expected<LoweredStep, KernelFailure> Lowering::Run() {
   auto inventory = LowerConstructionOf(in_);
   if (!inventory) return std::unexpected(inventory.error());
@@ -6262,111 +6374,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
     return std::unexpected(checked.error());
   if (auto checked = CheckSelectedHcRecipe(out_.plan); !checked)
     return std::unexpected(checked.error());
-  // Capabilities describe shape/format metadata. The actual local fast
-  // launches additionally prove their bound strides, addresses and aliasing.
-  for (const auto& step : out_.plan.steps) {
-    std::expected<void, KernelFailure> valid;
-    if (step.implementation == kDsv4HcPostNormF16Name) {
-      if (step.nodes.size() != 2) return Refused("an HC post/norm pair without both outputs");
-      valid = CheckDsv4HcPostNormF16(step.nodes[0], step.nodes[1]);
-    } else if (step.implementation == kDsv4HcPostExpertsNormF16Name) {
-      if (step.nodes.size() != 4) return Refused("an HC post experts/norm without four nodes");
-      valid =
-          CheckDsv4HcPostExpertsNormF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
-    } else if (step.nodes.size() == 1) {
-      const auto* node = step.nodes[0];
-      if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetLanesName) {
-        valid = CheckGatedDeltaNetLanes(node);
-      } else if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetColumnsName) {
-        valid = CheckGatedDeltaNetColumns(node);
-      } else if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetName) {
-        valid = CheckGatedDeltaNet(node);
-      } else if (!in_.addresses.measuring() && step.implementation == kGdnRectName) {
-        valid = CheckGatedDeltaNetRect(node);
-      } else if (!in_.addresses.measuring() && step.implementation == kSsmConvName) {
-        valid = CheckSsmConv(node);
-      } else {
-        switch (LlmpOpOf(node)) {
-          case LlmpOp::kMoeRouter:
-            valid = CheckMoeRouter(node);
-            break;
-          case LlmpOp::kMoeGlu:
-            valid = CheckMoeGlu(node);
-            break;
-          case LlmpOp::kMoeCombine:
-            valid = CheckMoeCombine(node);
-            break;
-          case LlmpOp::kDsv4Route:
-            valid = CheckDsv4Route(node);
-            break;
-          case LlmpOp::kDsv4Combine:
-            valid = CheckDsv4Combine(node);
-            break;
-          case LlmpOp::kGdnConv:
-            valid = CheckGdnConv(node);
-            break;
-          case LlmpOp::kGdnHistory:
-            valid = CheckGdnHistory(node);
-            break;
-          case LlmpOp::kGdnStep:
-            valid = CheckGdnStep(node);
-            break;
-          case LlmpOp::kSsmScan:
-            valid = CheckSsmScan(node);
-            break;
-          case LlmpOp::kGatedDeltaNetRect:
-            valid = CheckGatedDeltaNetRect(node);
-            break;
-          case LlmpOp::kGdnGates:
-            valid = CheckGdnGates(node);
-            break;
-          case LlmpOp::kGdnNormGate:
-            valid = CheckGdnNormGate(node);
-            break;
-          case LlmpOp::kSelect:
-            valid = CheckSelect(node);
-            break;
-          case LlmpOp::kDsv4LidTopK:
-            valid = CheckDsv4LidTopK(node);
-            break;
-          case LlmpOp::kDsv4SparseMask:
-            valid = CheckDsv4SparseMask(node);
-            break;
-          case LlmpOp::kRoundedIndexScore:
-            valid = CheckRoundedIndexScore(node);
-            break;
-          case LlmpOp::kDsv4QHead:
-            valid = CheckDsv4QHead(node);
-            break;
-          case LlmpOp::kDsv4Compress:
-            valid = CheckDsv4Compress(node);
-            break;
-          case LlmpOp::kSinkhorn:
-            valid = CheckSinkhorn(node);
-            break;
-          case LlmpOp::kDsv4HcMix:
-            valid = CheckDsv4HcMix(node);
-            break;
-          case LlmpOp::kDsv4HcPre:
-            valid = CheckDsv4HcPre(node);
-            break;
-          case LlmpOp::kDsv4OutA:
-            valid = CheckDsv4OutA(node);
-            break;
-          case LlmpOp::kFlashAttnOwners:
-            if (step.implementation == kFlashAttnOwnersCommonName) {
-              valid = CheckFlashAttnOwnersCommonNode(node);
-            } else {
-              valid = CheckFlashAttnOwnersNode(node);
-            }
-            break;
-          default:
-            break;
-        }
-      }
-    }
-    if (!valid) return std::unexpected(valid.error());
-  }
+  if (auto checked = CheckBoundLaunches(out_.plan, in_.addresses.measuring()); !checked)
+    return std::unexpected(checked.error());
   // Routing creates executable preparations and their tail backing. Finish it
   // before assigning descriptor IDs or validating the complete physical graph.
   if (save_aux_extent_ < placement_.extent ||
@@ -6555,10 +6564,190 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
          .encoding = Encoding::kF32});
   }
   out_.measuring = in_.addresses.measuring();
+  if (auto recorded = RecordRebinding(); !recorded) return std::unexpected(recorded.error());
   return std::move(out_);
 }
 
+// What the final Bind bound from Addresses::state and Addresses::save, and
+// what it derived from them, for StepProgram::Rebind (J1c). Only the
+// leaves' own references are kept: the step's StepState and StepInput
+// records belong to the build and die with it.
+std::expected<void, KernelFailure> Lowering::RecordRebinding() {
+  auto& r = out_.rebinding;
+  r.complete = false;
+  if (in_.addresses.measuring() || !in_.token) return {};
+  if (r.uses.size() != out_.tensors.size()) return Refused("tensor uses lost their descriptors");
+  r.leaves.reserve(state_leaves_.size() + save_leaves_.size() + external_.size());
+  for (const auto& [t, s] : state_leaves_) {
+    RebindLeaf leaf;
+    leaf.tensor = t;
+    leaf.state = s->ref;
+    r.leaves.push_back(std::move(leaf));
+  }
+  for (const auto& [t, s] : save_leaves_)
+    r.leaves.push_back({.tensor = t,
+                        .save = true,
+                        .layer = s->layer,
+                        .component = s->component,
+                        .what = s->what,
+                        .segment = s->segment});
+  for (const auto& [t, input] : external_)
+    r.leaves.push_back({.tensor = t,
+                        .save = true,
+                        .layer = SavedLayer(*input),
+                        .component = input->component,
+                        .what = input->what,
+                        .segment = input->segment});
+  r.banks.reserve(state_banks_.size());
+  for (const auto& bank : state_banks_)
+    r.banks.push_back({.tensor = bank.tensor,
+                       .raw = bank.roots[0],
+                       .compressed = bank.roots[1],
+                       .raw_bytes = bank.raw_bytes,
+                       .offset = bank.fact.bank.range.offset,
+                       .region_bytes = bank.fact.region_bytes});
+  for (const auto& e : elided_)
+    if (e.read_only_operand) r.elided.push_back({.tensor = e.tensor, .result = e.result});
+  r.bank_attentions.assign(bank_attentions_.begin(), bank_attentions_.end());
+  r.complete = true;
+  return {};
+}
+
 }  // namespace
+
+std::expected<std::vector<std::uint64_t>, KernelFailure> RebindTable(const LoweredStep& step,
+                                                                     const Addresses& addresses) {
+  const Rebinding& r = step.rebinding;
+  if (!r.complete || step.measuring || addresses.measuring() || !step.routing.empty())
+    return Refused("the step records no rebinding");
+  std::vector<std::uint64_t> table;
+  table.reserve(r.leaves.size());
+  for (const RebindLeaf& leaf : r.leaves) {
+    const std::uint64_t address =
+        leaf.save
+            ? (addresses.save ? addresses.save(leaf.layer, leaf.component, leaf.what, leaf.segment)
+                              : 0)
+            : (addresses.state ? addresses.state(leaf.state) : 0);
+    if (address == 0)
+      return Refused(leaf.save ? "a rebound verify save has no buffer"
+                               : "a rebound state tensor has no address");
+    table.push_back(address);
+  }
+  return table;
+}
+
+std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std::uint64_t> table) {
+  Rebinding& r = step.rebinding;
+  if (!r.complete || step.measuring || !step.routing.empty() || !step.arena)
+    return Refused("the step cannot be rebound");
+  if (table.size() != r.leaves.size()) return Refused("a rebinding table of another step");
+  if (r.uses.size() != step.tensors.size()) return Refused("tensor uses lost their descriptors");
+  ggml_context* const context = step.arena->context();
+  // Every descriptor's address as it was, restored if anything is refused.
+  std::vector<std::pair<ggml_tensor*, void*>> before;
+  before.reserve(step.physical_tensors.size());
+  for (auto* t = ggml_get_first_tensor(context); t != nullptr; t = ggml_get_next_tensor(context, t))
+    before.emplace_back(t, t->data);
+  const auto refuse = [&](std::string detail) {
+    for (const auto& [t, data] : before) t->data = data;
+    return Refused(std::move(detail));
+  };
+  // Each leaf's range in the old and the new binding.
+  struct Move {
+    std::uint64_t from = 0, to = 0, bytes = 0;
+  };
+  std::vector<Move> moves;
+  moves.reserve(r.leaves.size());
+  for (std::size_t i = 0; i < r.leaves.size(); ++i) {
+    const ggml_tensor* t = r.leaves[i].tensor;
+    const auto from = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
+    std::uint64_t end = 0;
+    if (from == 0 || table[i] == 0 || __builtin_add_overflow(table[i], ggml_nbytes(t), &end) ||
+        __builtin_add_overflow(from, ggml_nbytes(t), &end))
+      return refuse("a rebound leaf has no bounded address");
+    moves.push_back({.from = from, .to = table[i], .bytes = ggml_nbytes(t)});
+  }
+  const auto within = [](std::uint64_t address, std::uint64_t first, std::uint64_t bytes) {
+    return address >= first && address - first < bytes;
+  };
+  // The step's own inputs and outputs are the workspace's: none may lie in
+  // a range a binding moves.
+  const auto moved = [&](std::uint64_t address) {
+    return std::ranges::any_of(moves, [&](const Move& m) {
+      return within(address, m.from, m.bytes) || within(address, m.to, m.bytes);
+    });
+  };
+  for (const auto& in : step.inputs)
+    if (moved(in.device_address)) return refuse("an input lies in rebound state");
+  for (const auto* list : {&step.outputs, &step.retained})
+    for (const auto& out : *list)
+      if (moved(out.device_address)) return refuse("an output lies in rebound state");
+  for (std::size_t i = 0; i < r.leaves.size(); ++i) TensorArena::Bind(r.leaves[i].tensor, table[i]);
+  for (const RebindBank& bank : r.banks) {
+    const auto raw = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank.raw->data));
+    const auto compressed =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bank.compressed->data));
+    std::uint64_t expected = 0, end = 0;
+    if (raw == 0 || raw < bank.offset || __builtin_add_overflow(raw, bank.raw_bytes, &expected) ||
+        expected != compressed ||
+        __builtin_add_overflow(raw - bank.offset, bank.region_bytes, &end))
+      return refuse("rebound state-bank pointers do not share the declared base and offsets");
+    TensorArena::Bind(bank.tensor, raw);
+  }
+  for (const RebindElided& e : r.elided) {
+    const ggml_tensor* root = e.result;
+    std::uint64_t offset = 0;
+    while (root->view_src != nullptr) {
+      if (__builtin_add_overflow(offset, static_cast<std::uint64_t>(root->view_offs), &offset))
+        return refuse("a rebound rope-store operand offset overflows");
+      root = root->view_src;
+    }
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root->data));
+    std::uint64_t address = 0;
+    if (e.tensor->op != GGML_OP_ROPE || e.tensor->src[0] != e.result || base == 0 ||
+        offset > ggml_nbytes(root) || ggml_nbytes(e.result) > ggml_nbytes(root) - offset ||
+        ggml_nbytes(e.tensor) > ggml_nbytes(e.result) ||
+        __builtin_add_overflow(base, offset, &address))
+      return refuse("a rebound rope-store operand has no bounded source address");
+    TensorArena::Bind(e.tensor, address);
+  }
+  BindViews(step.nodes);
+  // No stale pointer: every descriptor that pointed into a leaf's old range
+  // now points at the same offset of its new range (one of them, where a
+  // joined save's range holds an owner's), and none that did not moved.
+  // The moves by first old address, with the furthest end before each, so
+  // a descriptor's candidates are found by bisection.
+  std::ranges::sort(moves, {}, &Move::from);
+  std::vector<std::uint64_t> reach(moves.size());
+  for (std::size_t i = 0; i < moves.size(); ++i)
+    reach[i] = std::max(i ? reach[i - 1] : 0, moves[i].from + moves[i].bytes);
+  for (const auto& [t, data] : before) {
+    const auto was = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
+    const auto now = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(t->data));
+    bool inside = false, matched = false;
+    auto k = static_cast<std::size_t>(std::ranges::upper_bound(moves, was, {}, &Move::from) -
+                                      moves.begin());
+    while (k > 0 && reach[k - 1] > was) {
+      const Move& m = moves[--k];
+      if (!within(was, m.from, m.bytes)) continue;
+      inside = true;
+      matched = matched || now == m.to + (was - m.from);
+    }
+    if (inside ? !matched : now != was)
+      return refuse(
+          std::format("a descriptor ({}) did not follow its rebound state", ggml_op_desc(t)));
+  }
+  for (const ggml_tensor* t : step.nodes)
+    if (t->data == nullptr) return refuse("a rebound node is not bound");
+  if (auto checked = CheckBoundLaunches(step.plan, false); !checked)
+    return refuse(checked.error().detail);
+  for (const ggml_tensor* node : r.bank_attentions)
+    if (auto valid = CheckFlashAttnMma(node); !valid) return refuse(valid.error().detail);
+  for (std::size_t i = 0; i < step.tensors.size(); ++i)
+    step.tensors[i].address =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(r.uses[i]->data));
+  return {};
+}
 
 namespace {
 

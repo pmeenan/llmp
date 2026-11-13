@@ -8,7 +8,7 @@ arm and prefill chunk, MMQ's stream-k tiles in upstream's order
     arms.py --runtime BIN --store DIR --artifact ID --alias NAME --ids IDS.i32
             --out DIR --chunks 1024,2048,4096 --first upstream|grouped
             --length L [--cells C] [--repeats N] [--slots N] [--context N]
-            [--env K=V ...]
+            [--env K=V ...] [--single]
 
 For each chunk the two arms run in turn, the first arm alternating from
 chunk to chunk (--first names the first chunk's). In each arm: one warm
@@ -16,7 +16,8 @@ wave, then N timed waves of C distinct L-ID prompts released together
 (literal completions, max_tokens 1: the wave's wall is its last time to
 first token). Prompts never repeat within a process (distinct start
 offsets), so no prefix is reused. --env adds a variable to both arms
-(LLMP_DIAGNOSTIC_PROMPTS_ALONE=0 for joined steps). Rows go to
+(LLMP_DIAGNOSTIC_PROMPTS_ALONE=0 for joined steps). --single runs the
+--first arm alone (slice J1c's follow-up cap study, grouped only). Rows go to
 OUT/summary.json and stdout, with each arm's `serving final` counters.
 """
 from __future__ import annotations
@@ -78,6 +79,7 @@ def main() -> int:
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--context", type=int, default=16384)
     parser.add_argument("--env", action="append", default=[])
+    parser.add_argument("--single", action="store_true")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     sha = hashlib.sha256(runtime.read_bytes()).hexdigest()
@@ -88,6 +90,8 @@ def main() -> int:
     if span <= 0:
         raise SystemExit("not enough IDs for this length")
     order = [args.first, "grouped" if args.first == "upstream" else "upstream"]
+    if args.single:
+        order = [args.first]
     rows = []
     status = 0
     for index, chunk in enumerate(args.chunks):

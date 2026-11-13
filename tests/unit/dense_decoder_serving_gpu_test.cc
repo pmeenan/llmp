@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <span>
 #include <string>
@@ -651,6 +652,153 @@ TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedE
     for (const auto& row : out.generated[owner].logits) ASSERT_TRUE(Finite(row, profile().vocab));
   }
 }
+
+// J1c: plans across slots (engine/plan_share.h). Every owner runs the same
+// prompt and greedy generation alone, owner 0 again last (its program bound
+// back, its own recordings replayed), then the owners in joined pairs, first
+// with one program bound to each assignment, then with every assignment
+// lowered afresh: the heads, tokens and logits are bit-identical, and so
+// are the lone owners' to one another (a fixed composition). Last, each
+// owner holds a prompt of its own and their lone decode steps take turns,
+// so the one decode program is bound to another owner's slot at every
+// step while the others' states differ: what reads or writes a slot that
+// is not its own differs from the fresh lowerings' run.
+class DensePlansAcrossSlotsGpu : public DenseDecoderServingGpu {
+ protected:
+  struct Run {
+    std::array<std::vector<float>, 5> heads;
+    std::array<rt::Generation, 5> lone;
+    std::array<rt::Generation, 4> joined;
+    std::array<std::vector<float>, 4> own_heads;
+    std::array<rt::Generation, 4> turns;
+  };
+  rt::Status Prompt(std::uint32_t owner, std::vector<float>& head, std::uint32_t tokens = 0) {
+    if (auto cleared = Branch(owner).Clear(); !cleared) return cleared;
+    auto begun = Branch(owner).BeginPrompt(Tokens(tokens, 9));
+    if (!begun) return std::unexpected(begun.error());
+    life->sessions[owner] = std::move(*begun);
+    while (!life->sessions[owner]->done())
+      if (auto advanced = life->sessions[owner]->Advance(); !advanced) {
+        uncertain = true;
+        return advanced;
+      }
+    head = life->sessions[owner]->last();
+    return FinishSessions();
+  }
+  rt::Status Once(Run& out) {
+    const std::uint32_t slots = profile().slots;
+    for (std::uint32_t i = 0; i <= slots; ++i) {
+      const std::uint32_t owner = i == slots ? 0 : i;
+      if (auto prompted = Prompt(owner, out.heads[i]); !prompted) return prompted;
+      if (auto generated = Branch(owner).Generate(out.heads[i], life->generate, out.lone[i]);
+          !generated) {
+        uncertain = true;
+        return generated;
+      }
+    }
+    for (std::uint32_t pair = 0; pair + 1 < slots; pair += 2) {
+      std::array<std::vector<float>, 2> heads;
+      for (std::uint32_t k = 0; k < 2; ++k)
+        if (auto prompted = Prompt(pair + k, heads[k]); !prompted) return prompted;
+      for (std::uint32_t k = 0; k < 2; ++k) {
+        auto begun =
+            Branch(pair + k).BeginGeneration(heads[k], life->generate, out.joined[pair + k]);
+        if (!begun) return std::unexpected(begun.error());
+        life->generations[pair + k] = std::move(*begun);
+      }
+      uncertain = true;
+      while (!life->generations[pair]->done() || !life->generations[pair + 1]->done()) {
+        std::array<rt::Llm::GenerationSession*, 2> active{};
+        std::size_t count = 0;
+        for (std::uint32_t k = 2; k > 0; --k)
+          if (!life->generations[pair + k - 1]->done())
+            active[count++] = life->generations[pair + k - 1].get();
+        if (auto run = model->RunGenerationWave(std::span(active).first(count)); !run) return run;
+      }
+      uncertain = false;
+      if (auto finished = FinishSessions(); !finished) return finished;
+    }
+    for (std::uint32_t owner = 0; owner < slots; ++owner)
+      if (auto prompted = Prompt(owner, out.own_heads[owner], owner + 1); !prompted)
+        return prompted;
+    for (std::uint32_t owner = 0; owner < slots; ++owner) {
+      auto begun =
+          Branch(owner).BeginGeneration(out.own_heads[owner], life->generate, out.turns[owner]);
+      if (!begun) return std::unexpected(begun.error());
+      life->generations[owner] = std::move(*begun);
+    }
+    uncertain = true;
+    for (bool any = true; any;) {
+      any = false;
+      for (std::uint32_t owner = 0; owner < slots; ++owner) {
+        if (life->generations[owner]->done()) continue;
+        any = true;
+        const std::array one{life->generations[owner].get()};
+        if (auto run = model->RunGenerationWave(one); !run) return run;
+      }
+    }
+    uncertain = false;
+    return FinishSessions();
+  }
+};
+
+TEST_P(DensePlansAcrossSlotsGpu, OneProgramBoundToEachSlotRunsWhatFreshLoweringsRun) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  auto& runner = Engine().runner();
+  const std::uint32_t slots = profile().slots;
+  ASSERT_GE(slots, 2U);
+  Run shared, fresh;
+  const auto ran = Once(shared);
+  ASSERT_TRUE(ran) << (ran ? "" : ran.error());
+  const auto sharing = runner.share_stats();
+  std::printf(
+      "shared plans: lowered %llu, shared %llu, refused %llu, rebinds %llu; %.4f s "
+      "lowering kept programs, %.4f s sharing, %.4f s rebinding\n",
+      static_cast<unsigned long long>(sharing.lowered),
+      static_cast<unsigned long long>(sharing.shared),
+      static_cast<unsigned long long>(sharing.refused),
+      static_cast<unsigned long long>(sharing.rebinds), sharing.lowered_seconds,
+      sharing.shared_seconds, sharing.rebind_seconds);
+  EXPECT_GT(sharing.shared, 0U);
+  EXPECT_GT(sharing.rebinds, 0U);
+  EXPECT_EQ(sharing.refused, 0U);
+  runner.set_share_plans(false);
+  runner.DropPlans();
+  const auto again = Once(fresh);
+  ASSERT_TRUE(again) << (again ? "" : again.error());
+  EXPECT_EQ(runner.share_stats().shared, sharing.shared);
+  EXPECT_EQ(runner.coverage().violations, 0U);
+  for (std::uint32_t i = 0; i <= slots; ++i) {
+    SCOPED_TRACE(std::format("lone run {}", i));
+    EXPECT_TRUE(shared.heads[i] == fresh.heads[i]);
+    EXPECT_EQ(shared.lone[i].tokens, fresh.lone[i].tokens);
+    EXPECT_TRUE(shared.lone[i].logits == fresh.lone[i].logits);
+    EXPECT_TRUE(shared.heads[i] == shared.heads[0]);
+    EXPECT_TRUE(shared.lone[i].logits == shared.lone[0].logits);
+    ASSERT_EQ(shared.lone[i].logits.size(), life->generate.max_tokens);
+  }
+  for (std::uint32_t owner = 0; owner < slots - (slots % 2); ++owner) {
+    SCOPED_TRACE(std::format("joined owner {}", owner));
+    EXPECT_EQ(shared.joined[owner].tokens, fresh.joined[owner].tokens);
+    EXPECT_TRUE(shared.joined[owner].logits == fresh.joined[owner].logits);
+    EXPECT_TRUE(shared.joined[owner].logits == shared.joined[owner % 2].logits);
+    ASSERT_EQ(shared.joined[owner].logits.size(), life->generate.max_tokens);
+  }
+  for (std::uint32_t owner = 0; owner < slots; ++owner) {
+    SCOPED_TRACE(std::format("owner {} in turns", owner));
+    EXPECT_TRUE(shared.own_heads[owner] == fresh.own_heads[owner]);
+    EXPECT_EQ(shared.turns[owner].tokens, fresh.turns[owner].tokens);
+    EXPECT_TRUE(shared.turns[owner].logits == fresh.turns[owner].logits);
+    ASSERT_EQ(shared.turns[owner].logits.size(), life->generate.max_tokens);
+    // Their own prompts: what a slot left behind cannot pass for its owner's.
+    if (owner != 0) EXPECT_FALSE(shared.own_heads[owner] == shared.own_heads[0]);
+  }
+}
+// Plain GGML products (Qwen2 FP16, four owners) and EXL3's selected calls,
+// whose bound launches a rebind binds again (Qwen2 EXL3 4.0, four owners).
+INSTANTIATE_TEST_SUITE_P(Owners, DensePlansAcrossSlotsGpu, ::testing::Values(4U, 7U),
+                         [](const auto& info) { return kProfiles[info.param].name; });
 
 INSTANTIATE_TEST_SUITE_P(Canaries, DenseDecoderServingGpu,
                          ::testing::Range(std::size_t{0}, kProfiles.size()),

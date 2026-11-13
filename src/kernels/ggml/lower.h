@@ -53,6 +53,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -160,6 +161,51 @@ struct PhysicalRoot {
   std::array<std::uint64_t, 4> ne{}, nb{};
   format::Encoding encoding = format::Encoding::kF32;
 };
+// What a step's slot assignment binds (slice J1c; StepProgram::Rebind):
+// every leaf bound at Addresses::state or Addresses::save, and what the
+// lowering derived from them. A lowering reads no other slot-dependent
+// address, so a program rebound to another assignment binds what lowering
+// it for that assignment binds (docs/engine-components.md, "Plans across
+// slots").
+struct RebindLeaf {
+  ggml_tensor* tensor = nullptr;
+  bool save = false;
+  ir::StateRef state{};  // a state leaf's
+  // A save's (Addresses::save's arguments): a verify's save or a commit's
+  // saved rows.
+  std::uint32_t layer = 0;
+  std::uint16_t component = 0;
+  std::string what;
+  std::uint8_t segment = 0;
+};
+struct RebindBank {  // a state bank over its two roots (Lowering::Bind)
+  ggml_tensor* tensor = nullptr;
+  const ggml_tensor* raw = nullptr;
+  const ggml_tensor* compressed = nullptr;
+  std::uint64_t raw_bytes = 0, offset = 0, region_bytes = 0;
+};
+struct RebindElided {  // a fused rope-store's read-only operand, inside its source's root
+  ggml_tensor* tensor = nullptr;
+  const ggml_tensor* result = nullptr;
+};
+struct Rebinding {
+  std::vector<RebindLeaf> leaves;
+  std::vector<RebindBank> banks;
+  std::vector<RebindElided> elided;
+  std::vector<const ggml_tensor*> bank_attentions;  // CheckFlashAttnMma's, after banks bind
+  // The descriptor each of LoweredStep::tensors was read from.
+  std::vector<const ggml_tensor*> uses;
+  bool complete = false;  // recorded by a lowering that binds (not a measurement)
+  std::uint64_t host_bytes() const {
+    std::uint64_t n = leaves.capacity() * sizeof(RebindLeaf) +
+                      banks.capacity() * sizeof(RebindBank) +
+                      elided.capacity() * sizeof(RebindElided) +
+                      (bank_attentions.capacity() + uses.capacity()) * sizeof(void*);
+    for (const auto& leaf : leaves) n += leaf.what.capacity() + 1;
+    return n;
+  }
+};
+
 struct LoweredStep {
   std::optional<TensorArena> arena;  // owns every tensor below
   std::vector<ggml_tensor*> nodes;   // computed nodes and views, in execution order
@@ -192,7 +238,22 @@ struct LoweredStep {
   base::Sha256Digest routing_identity{};
   std::uint64_t routed_pinned_bytes = 0;
   std::optional<std::vector<kernels::RoutedWeight>> weight_reads{};
+  Rebinding rebinding{};
 };
+
+// The addresses `step`'s slot-dependent leaves take under `addresses` (a
+// lowering's Addresses for another slot assignment of the same shape), in
+// Rebinding::leaves' order. Refused if one has none. Reads nothing of the
+// step's own binding.
+std::expected<std::vector<std::uint64_t>, KernelFailure> RebindTable(const LoweredStep& step,
+                                                                     const Addresses& addresses);
+// Binds `step`'s slot-dependent leaves at `table` (RebindTable's), then
+// everything the lowering derived from them (state banks, read-only fused
+// operands, views), checks the bound launches as a lowering does and
+// refreshes the tensor uses. Host work only, between runs that read the
+// descriptors. Refused, with the step as it was, if a check fails or a
+// descriptor still points into a range only the old binding held.
+std::expected<void, KernelFailure> Rebind(LoweredStep& step, std::span<const std::uint64_t> table);
 
 const PhysicalTensor* PhysicalTensorOf(const LoweredStep& step, const ggml_tensor* tensor);
 struct PhysicalReportMetrics {

@@ -6,13 +6,14 @@ served once per arm, prompts alone (LLMP_DIAGNOSTIC_PROMPTS_ALONE=1) or
 joined (=0), in the order given, each time running COMMAND against it.
 
     arms.py --runtime BIN --store DIR --artifact ID --out DIR --arms alone,joined
-            [--slots N] [--context N] [--chunk N] -- COMMAND...
+            [--slots N] [--context N] [--chunk N] [--env K=V ...] -- COMMAND...
 
 COMMAND runs with LLMP_BASE (the runtime's URL), LLMP_MODEL and LLMP_ARM_OUT
 (OUT/<arm>) set. After each arm the runtime's `serving final` line (its
 prompt steps, chunks, rows and joined steps) is written to
 OUT/<arm>/final.json. The configuration is F1's (../m35-qwen38-27b/native.py)
-with only slots, context and chunk set.
+with only slots, context and chunk set. --env adds a diagnostic switch to
+every arm's runtime (slice J1c's follow-up: LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS).
 """
 from __future__ import annotations
 
@@ -66,6 +67,7 @@ def main() -> int:
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=4096)
+    parser.add_argument("--env", action="append", default=[])
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
@@ -76,7 +78,8 @@ def main() -> int:
         out = args.out / arm
         out.mkdir(parents=True, exist_ok=False)
         cfg = config(args, out)
-        env = {"LLMP_DIAGNOSTIC_PROMPTS_ALONE": ARMS[arm]}
+        env = dict(e.split("=", 1) for e in args.env)
+        env["LLMP_DIAGNOSTIC_PROMPTS_ALONE"] = ARMS[arm]
         (out / "launch.json").write_text(json.dumps(
             {"arm": arm, "runtime": str(runtime), "runtime_sha256": sha, "runtime_env": env,
              "artifact": args.artifact, "config": cfg.read_text()}, indent=2) + "\n")

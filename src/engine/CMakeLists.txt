@@ -33,7 +33,7 @@
 add_library(llmp_engine_core STATIC paged_node.cc paged_node_regions.cc paged_node_accounting.cc paged_node_requests.cc
                                       paged_weights.cc live_state.cc checkpoint_file.cc
                                       request_cohort.cc slot_lifecycle.cc ple_rows.cc runner_memory.cc
-                                      plan_account.cc coverage.cc program_lifecycle.cc step_runs.cc step_source.cc model_runner.cc runner_owner.cc
+                                      plan_account.cc plan_share.cc coverage.cc program_lifecycle.cc step_runs.cc step_source.cc model_runner.cc runner_owner.cc
                                       step_transaction.cc step_inputs.cc
                                       wave_composer.cc prefill.cc decoding.cc component_source.cc graph_plan.cc
                                       prompt_wave.cc batch_inventory.cc batch_resources.cc execution_contract.cc

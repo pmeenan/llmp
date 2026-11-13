@@ -9,8 +9,10 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <map>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -322,6 +324,147 @@ TEST(ComponentsQwen2, Fp16FloatFusionsAreSelectedOnlyForOneColumn) {
         EXPECT_NE(invariant.error().detail.find("row-invariant"), std::string::npos);
       }
     }
+  }
+}
+
+// J1c: a lowering depends on its slots only through the state addresses it
+// binds (kernels/common/step_program.h Rebind). A step lowered for one slot
+// assignment and rebound to another binds exactly what lowering it for that
+// assignment binds (every descriptor, input, output and tensor use), alone
+// and joined, with the owners' regions overlapping between the two; rebound
+// back, it binds what it first bound.
+TEST(ComponentsQwen2, RebindBindsWhatLoweringForTheOtherSlotsBinds) {
+  namespace kg = llmp::kernels::ggml;
+  namespace kn = llmp::kernels;
+  namespace ex = llmp::execution;
+  namespace pl = llmp::planner;
+  std::vector<ex::Implementation> implementations;
+  for (auto d : kg::PlanningImplementations()) implementations.push_back(std::move(d));
+  auto registry = ex::Registry::Create(std::move(implementations));
+  ASSERT_TRUE(registry.has_value());
+  const auto source = Source(false);
+  const auto& mapping = sp::mappings::Qwen2Mapping();
+  const auto values = fam::Qwen2Values(fam::Qwen25Instruct05B());
+  ASSERT_TRUE(values.has_value());
+  const auto spec = sp::Synthesize(mapping, source, *values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  const auto state = co::StageLayout(*spec, 0, 2048, 1024);
+  ASSERT_TRUE(state.has_value()) << state.error();
+  const auto policy = pl::ParsePolicy(mapping.policies.front().text);
+  ASSERT_TRUE(policy.has_value()) << policy.error();
+  kg::DeviceChoices choices;
+  choices.mul_mat =
+      [](const ggml_tensor* tensor) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+    return tensor->ne[1] == 1 ? kg::MulMatPath::kVector : kg::MulMatPath::kCublas;
+  };
+  choices.vector_fusible = [](const ggml_tensor* tensor) { return tensor->ne[1] == 1; };
+  // Synthetic, nonoverlapping host addresses (never accessed): each weight
+  // its own 4 GiB, each slot's state its own 64 GiB region, reservation
+  // aligned like a runner's.
+  constexpr std::uint64_t kWeights = 1ULL << 40, kActivations = 1ULL << 42;
+  constexpr std::uint64_t kState = 1ULL << 44, kSlotStride = 1ULL << 36;
+  std::map<ir::WeightRef, std::uint64_t> weights;
+  const auto addresses_for = [&](const pl::StepShape& shape) {
+    kn::Addresses a;
+    a.weight = [&weights](const ir::WeightRef& ref, fmt::PartRole) {
+      const auto at = weights.try_emplace(ref, kWeights + (weights.size() << 32U)).first;
+      return at->second;
+    };
+    a.state = [&state, shape](const ir::StateRef& ref) -> std::uint64_t {
+      if (ref.segment >= shape.segments.size()) return 0;
+      for (const auto& item : state->items)
+        if (item.layer == ref.layer && item.tensor == ref.tensor)
+          return kState + (shape.segments[ref.segment].slot * kSlotStride) + item.offset;
+      return 0;
+    };
+    a.activations = kActivations;
+    a.activation_bytes = 1ULL << 34;
+    a.activation_alignment = 1ULL << 21;
+    return a;
+  };
+  struct Bound {
+    std::vector<std::pair<int, const void*>> descriptors;  // by construction ordinal
+    std::vector<std::tuple<std::uint64_t, std::uint64_t, ir::Role>> uses;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> io;
+    bool operator==(const Bound&) const = default;
+  };
+  const auto bound = [](const kg::LoweredStep& step) {
+    Bound out;
+    std::vector<const kg::PhysicalTensor*> order;
+    for (const auto& p : step.physical_tensors) order.push_back(&p);
+    std::ranges::sort(order, {}, &kg::PhysicalTensor::id);
+    for (const auto* p : order)
+      out.descriptors.emplace_back(static_cast<int>(p->descriptor->op), p->descriptor->data);
+    for (const auto& u : step.tensors) out.uses.emplace_back(u.address, u.bytes, u.role);
+    for (const auto& in : step.inputs) out.io.emplace_back(in.device_address, in.bytes);
+    for (const auto& o : step.outputs) out.io.emplace_back(o.device_address, o.bytes);
+    for (const auto& o : step.retained) out.io.emplace_back(o.device_address, o.bytes);
+    return out;
+  };
+  // Lowered for `shape`'s slots, kept with the step it was built from.
+  struct Lowered {
+    co::StepGraph step;
+    pl::StepPlan plan;
+    kg::LoweredStep lowered;
+  };
+  const auto lower = [&](const pl::StepShape& shape) -> std::expected<Lowered, std::string> {
+    auto step = co::BuildStep(*spec, 0, shape, {.tensors = source.tensors, .state = &*state});
+    if (!step) return std::unexpected(step.error());
+    std::vector<ir::TensorId> staged;
+    for (const auto& input : step->inputs)
+      if (input.kind != co::InputKind::kCellPositions) staged.push_back(input.tensor);
+    auto plan =
+        pl::Plan(step->graph.Clone(), *registry, {.device_class = "sm_121", .arch = 121}, *policy,
+                 {.staged = staged, .written = &kg::WrittenBytes, .shape = &shape});
+    if (!plan) return std::unexpected(plan.error().detail);
+    const auto addresses = addresses_for(shape);
+    const kn::LowerInput input{*plan, *step, shape, addresses, 2048};
+    auto lowered = kg::LowerStep(input, *registry, choices, {.device_masks = true});
+    if (!lowered) return std::unexpected(lowered.error().detail);
+    return Lowered{std::move(*step), std::move(*plan), std::move(*lowered)};
+  };
+  const auto segment = [](std::uint8_t slot, std::uint32_t rows, std::uint32_t past) {
+    return pl::Segment{.slot = slot, .rows = rows, .past = past, .read_cells = 256, .outputs = 1};
+  };
+  const auto with_slots = [](pl::StepShape shape, std::initializer_list<std::uint8_t> slots) {
+    std::size_t i = 0;
+    for (const auto slot : slots) shape.segments.at(i++).slot = slot;
+    return shape;
+  };
+  const std::array cases{
+      pl::StepShape{.segments = {segment(0, 32, 0)}},
+      pl::StepShape{.phase = pl::Phase::kDecode, .segments = {segment(0, 1, 40)}},
+      pl::StepShape{.segments = {segment(0, 7, 0), segment(1, 40, 9)}},
+  };
+  for (const auto& from : cases) {
+    const bool joined = from.segments.size() > 1;
+    const auto to =
+        joined ? with_slots(from, {1, 2}) : with_slots(from, {3});  // joined: owner regions overlap
+    SCOPED_TRACE(std::format("{} rows, {} owners", from.rows(), from.segments.size()));
+    auto first = lower(from);
+    ASSERT_TRUE(first) << first.error();
+    auto fresh = lower(to);
+    ASSERT_TRUE(fresh) << fresh.error();
+    auto& step = first->lowered;
+    ASSERT_TRUE(step.rebinding.complete);
+    ASSERT_FALSE(step.rebinding.leaves.empty());
+    const Bound original = bound(step), expected = bound(fresh->lowered);
+    ASSERT_NE(original, expected);  // the slots' state is all that differs
+    ASSERT_EQ(original.descriptors.size(), expected.descriptors.size());
+    const auto table = kg::RebindTable(step, addresses_for(to));
+    ASSERT_TRUE(table) << table.error().detail;
+    // A table of another step is refused, and nothing moves.
+    auto shorter = *table;
+    shorter.pop_back();
+    EXPECT_FALSE(kg::Rebind(step, shorter));
+    EXPECT_EQ(bound(step), original);
+    const auto moved = kg::Rebind(step, *table);
+    ASSERT_TRUE(moved) << moved.error().detail;
+    EXPECT_EQ(bound(step), expected);
+    const auto back = kg::RebindTable(step, addresses_for(from));
+    ASSERT_TRUE(back) << back.error().detail;
+    ASSERT_TRUE(kg::Rebind(step, *back));
+    EXPECT_EQ(bound(step), original);
   }
 }
 

@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -456,7 +457,8 @@ Lowered Lower(const Import& im, const Case& c, const ex::Registry& registry,
               const pl::Policy* policy_override = nullptr,
               const pl::StepShape* shape_override = nullptr,
               const std::function<void(co::StepGraph&)>& mutate = {},
-              const std::function<void(co::StepGraph&)>& before_plan = {}) {
+              const std::function<void(co::StepGraph&)>& before_plan = {},
+              const kn::Addresses* addresses_override = nullptr) {
   Lowered out;
   const bool with_mtp = c.kind == Kind::kStreams || c.kind == Kind::kVerify || c.drafter();
   const sp::ModelSpec& spec = with_mtp ? *im.spec_mtp : *im.spec;
@@ -535,7 +537,8 @@ Lowered Lower(const Import& im, const Case& c, const ex::Registry& registry,
   if (mutate) mutate(*step);
   out.step.emplace(std::move(*step));
   out.plan.emplace(std::move(*plan));
-  const kn::Addresses addresses{};
+  const kn::Addresses addresses =
+      addresses_override != nullptr ? *addresses_override : kn::Addresses{};
   const kn::LowerInput input{*out.plan, *out.step, shape, addresses, kContext};
   auto lowered =
       kg::LowerStep(input, registry, Device(),
@@ -2640,7 +2643,240 @@ TEST(GgmlLowerQwen38Test, ReservedWeightFactsSelectTypedProductsAndRejectBrokenP
   }
 }
 
+// J1c: what a lowering binds and launches, descriptor by descriptor (each
+// one's operation, type, shape, strides, parameters, sources and address),
+// with its plan's steps, tensor uses, inputs and outputs.
+struct Binding {
+  std::vector<std::string> descriptors;
+  std::vector<std::string> steps;
+  std::vector<std::string> uses;
+  bool operator==(const Binding&) const = default;
+};
+Binding BindingOf(const kg::LoweredStep& step) {
+  Binding out;
+  std::vector<const kg::PhysicalTensor*> order;
+  for (const auto& p : step.physical_tensors) order.push_back(&p);
+  std::ranges::sort(order, {}, &kg::PhysicalTensor::id);
+  const auto id = [&step](const ggml_tensor* t) -> std::int64_t {
+    if (t == nullptr) return -1;
+    const auto* p = kg::PhysicalTensorOf(step, t);
+    return p != nullptr ? static_cast<std::int64_t>(p->id) : -2;
+  };
+  for (const auto* p : order) {
+    const ggml_tensor* t = p->descriptor;
+    std::string text =
+        std::format("{} {} [{},{},{},{}] [{},{},{},{}] view {}+{} @{:#x} (",
+                    static_cast<int>(t->op), static_cast<int>(t->type), t->ne[0], t->ne[1],
+                    t->ne[2], t->ne[3], t->nb[0], t->nb[1], t->nb[2], t->nb[3], id(t->view_src),
+                    t->view_offs, reinterpret_cast<std::uintptr_t>(t->data));
+    for (const ggml_tensor* src : t->src) text += std::format(" {}", id(src));
+    text += " )";
+    for (const auto v : t->op_params) text += std::format(" {}", v);
+    out.descriptors.push_back(std::move(text));
+  }
+  for (const auto& s : step.plan.steps) {
+    std::string text = std::format("{} {}:", s.implementation, s.lane);
+    for (const ggml_tensor* n : s.nodes) text += std::format(" {}", id(n));
+    out.steps.push_back(std::move(text));
+  }
+  for (const auto& u : step.tensors)
+    out.uses.push_back(
+        std::format("use {:#x} {} {}", u.address, u.bytes, static_cast<int>(u.role)));
+  for (const auto& in : step.inputs)
+    out.uses.push_back(std::format("in {:#x} {}", in.device_address, in.bytes));
+  for (const auto* list : {&step.outputs, &step.retained})
+    for (const auto& o : *list)
+      out.uses.push_back(std::format("out {:#x} {} {}", o.device_address, o.bytes, o.segment));
+  for (const auto& save : step.saves)
+    out.uses.push_back(std::format("save {} {} {} {}", save.what, save.layer, save.scratch_offset,
+                                   save.scratch_bytes));
+  return out;
+}
+
 }  // namespace
+
+// J1c (kernels/common/step_program.h Rebind): Qwen3.8's steps with the MTP
+// drafter, lowered for one slot assignment and rebound to another, bind
+// exactly what lowering them for that assignment binds: a verify's saves
+// (Addresses::save, an owner's rows of each commit buffer), a commit's
+// saved rows (its external leaves), the drafter's borrowed target state and
+// the state the target writes for the drafter, alone and joined; rebound
+// back, what they first bound. ComponentsQwen2 covers the dense case.
+TEST(GgmlLowerQwen38Test, RebindBindsWhatLoweringForTheOtherSlotsBinds) {
+  const Import& im = ImportOf(fx::Form::kCutlass);
+  ASSERT_TRUE(im.mtp());
+  const ex::Registry registry = PlanningRegistry();
+  const auto& layouts = im.layouts_mtp;
+  // Synthetic, nonoverlapping addresses (never accessed), reservation aligned.
+  constexpr std::uint64_t kWeights = 1ULL << 45, kActivations = 1ULL << 42;
+  constexpr std::uint64_t kState = 1ULL << 50, kSlotStride = 1ULL << 42, kStageStride = 1ULL << 40;
+  constexpr std::uint64_t kSaves = 1ULL << 54, kBufferStride = 1ULL << 40;
+  constexpr std::uint64_t kOwnerStride = 1ULL << 34;
+  constexpr std::uint32_t kSlots = 4;
+  std::map<std::pair<ir::WeightRef, llmp::format::PartRole>, std::uint64_t> weights;
+  std::map<std::tuple<std::uint32_t, std::uint16_t, std::string>, std::uint64_t> buffers;
+  const auto addresses_for = [&](const pl::StepShape& shape) {
+    std::vector<std::uint8_t> owners;
+    for (const auto& s : shape.segments) owners.push_back(s.slot);
+    kn::Addresses a;
+    a.weight = [&weights](const ir::WeightRef& ref, llmp::format::PartRole part) {
+      const auto at = weights.try_emplace({ref, part}, kWeights + (weights.size() << 32U)).first;
+      return at->second;
+    };
+    a.state = [&layouts, owners](const ir::StateRef& ref) -> std::uint64_t {
+      if (ref.segment >= owners.size() || ref.stage >= layouts.size()) return 0;
+      const std::uint64_t slot = kState + (owners[ref.segment] * kSlotStride);
+      for (const auto& item : layouts[ref.stage].items)
+        if (item.layer == ref.layer && item.tensor == ref.tensor)
+          return slot + (ref.stage * kStageStride) + item.offset;
+      for (const auto& borrowed : layouts[ref.stage].borrowed) {
+        if (borrowed.layer != ref.layer || borrowed.tensor != ref.tensor) continue;
+        const auto* item = md::BorrowedItem(layouts[0], borrowed);
+        return item != nullptr ? slot + item->offset : 0;
+      }
+      return 0;
+    };
+    a.save_rows = std::uint64_t{kDraftRows + 1} * kSlots;
+    a.save = [&buffers, owners](std::uint32_t layer, std::uint16_t component, std::string_view what,
+                                std::uint8_t segment) -> std::uint64_t {
+      if (segment != ir::kJoinedSegment && segment >= owners.size()) return 0;
+      const auto at =
+          buffers.try_emplace({layer, component, std::string(what)}, buffers.size()).first;
+      const std::uint64_t owner = segment == ir::kJoinedSegment ? 0 : owners[segment];
+      return kSaves + (at->second * kBufferStride) + (owner * kOwnerStride);
+    };
+    a.activations = kActivations;
+    a.activation_bytes = 1ULL << 36;
+    a.activation_alignment = kExtent;
+    return a;
+  };
+  const auto with_slots = [](pl::StepShape shape, const std::vector<std::uint8_t>& slots) {
+    std::size_t i = 0;
+    for (const auto slot : slots) shape.segments.at(i++).slot = slot;
+    return shape;
+  };
+  // A step of `owners` (past, rows), as SeveralOwnersStepsLower makes them.
+  const auto wave = [&](Kind kind, std::vector<std::pair<std::uint32_t, std::uint32_t>> owners) {
+    const Case c{.kind = kind, .past = owners[0].first, .rows = owners[0].second};
+    pl::StepShape shape = StepShapeOf(im, c);
+    shape.segments.clear();
+    for (std::size_t s = 0; s < owners.size(); ++s) {
+      const auto [past, rows] = owners[s];
+      const bool head = kind != Kind::kPrefillPass;
+      shape.segments.push_back(
+          {.slot = static_cast<std::uint8_t>(s),
+           .rows = rows,
+           .past = past,
+           .read_cells = std::min<std::uint32_t>((past + rows + 255) / 256 * 256, im.cells),
+           .outputs = !head                   ? 0
+                      : kind == Kind::kVerify ? rows
+                                              : 1,
+           .want_head = head,
+           .greedy = kind == Kind::kDraft || kind == Kind::kVerify});
+    }
+    return std::pair{c, shape};
+  };
+  struct Commit {
+    std::optional<co::StepGraph> step;
+    std::optional<pl::StepPlan> plan;
+    std::optional<kg::LoweredStep> lowered;
+  };
+  const auto commit = [&](const pl::StepShape& kept) -> Commit {
+    std::vector<const md::StateLayoutDerived*> stages;
+    for (const auto& l : layouts) stages.push_back(&l);
+    const std::vector<std::span<const co::BoundTensor>> tables{im.source.tensors,
+                                                               im.mtp_source.tensors};
+    Commit out;
+    auto step = co::BuildCommit(*im.spec_mtp, 0, kept,
+                                {.tensors = im.source.tensors,
+                                 .state = &layouts[0],
+                                 .stages = stages,
+                                 .artifacts = tables});
+    EXPECT_TRUE(step.has_value()) << step.error();
+    if (!step) return out;
+    out.step.emplace(std::move(*step));
+    auto plan = pl::Plan(out.step->graph.Clone(), registry, Gb10(), im.policy,
+                         {.capturable = true,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &kept});
+    EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().detail);
+    if (!plan) return out;
+    out.plan.emplace(std::move(*plan));
+    const auto addresses = addresses_for(kept);
+    const kn::LowerInput input{*out.plan, *out.step, kept, addresses, kContext};
+    auto lowered = kg::LowerStep(input, registry, Device(), {.device_masks = true});
+    EXPECT_TRUE(lowered.has_value()) << (lowered ? "" : lowered.error().detail);
+    if (lowered) out.lowered.emplace(std::move(*lowered));
+    return out;
+  };
+  // Each case's step lowered for `from` and for `to`, the first rebound to
+  // `to` and back.
+  const auto check = [&](kg::LoweredStep& step, const kg::LoweredStep& fresh,
+                         const pl::StepShape& from, const pl::StepShape& to, bool saves) {
+    ASSERT_TRUE(step.rebinding.complete);
+    ASSERT_FALSE(step.rebinding.leaves.empty());
+    if (saves) EXPECT_TRUE(std::ranges::any_of(step.rebinding.leaves, &kg::RebindLeaf::save));
+    const Binding original = BindingOf(step), expected = BindingOf(fresh);
+    ASSERT_NE(original, expected);
+    ASSERT_EQ(original.descriptors.size(), expected.descriptors.size());
+    ASSERT_EQ(original.steps, expected.steps);  // the slots change no decision
+    const auto table = kg::RebindTable(step, addresses_for(to));
+    ASSERT_TRUE(table) << table.error().detail;
+    const auto moved = kg::Rebind(step, *table);
+    ASSERT_TRUE(moved) << moved.error().detail;
+    const Binding rebound = BindingOf(step);
+    EXPECT_EQ(rebound.uses, expected.uses);
+    for (std::size_t i = 0; i < rebound.descriptors.size(); ++i)
+      ASSERT_EQ(rebound.descriptors[i], expected.descriptors[i]) << "descriptor " << i;
+    const auto back = kg::RebindTable(step, addresses_for(from));
+    ASSERT_TRUE(back) << back.error().detail;
+    ASSERT_TRUE(kg::Rebind(step, *back));
+    EXPECT_EQ(BindingOf(step), original);
+  };
+  struct StepCase {
+    Kind kind;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> owners;
+    std::vector<std::uint8_t> to;
+  };
+  const std::vector<StepCase> cases{
+      {Kind::kVerify, {{40, kDraftRows + 1}}, {3}},
+      {Kind::kVerify, {{40, kDraftRows + 1}, {700, kDraftRows + 1}}, {2, 0}},
+      {Kind::kStreams, {{40, 5}, {500, 5}}, {1, 3}},
+      {Kind::kDraft, {{40, kDraftRows + 1}}, {2}},
+      {Kind::kDraft, {{40, kDraftRows + 1}, {500, 1}}, {3, 1}},
+      {Kind::kPrefillPass, {{40, 2}, {500, 7}}, {2, 3}},
+  };
+  for (const StepCase& sc : cases) {
+    const auto [c, from] = wave(sc.kind, sc.owners);
+    const auto to = with_slots(from, sc.to);
+    SCOPED_TRACE(std::format("{}, {} owners", c.Name(), from.segments.size()));
+    const auto from_addresses = addresses_for(from), to_addresses = addresses_for(to);
+    Lowered first = Lower(im, c, registry, nullptr, &from, {}, {}, &from_addresses);
+    ASSERT_TRUE(first.lowered.has_value()) << first.refusal;
+    const Lowered fresh = Lower(im, c, registry, nullptr, &to, {}, {}, &to_addresses);
+    ASSERT_TRUE(fresh.lowered.has_value()) << fresh.refusal;
+    check(*first.lowered, *fresh.lowered, from, to, sc.kind == Kind::kVerify);
+  }
+  for (const std::uint32_t owners : {1U, 2U}) {
+    SCOPED_TRACE(std::format("commit, {} owners", owners));
+    pl::StepShape kept;
+    kept.phase = pl::Phase::kVerify;
+    for (std::uint32_t s = 0; s < owners; ++s)
+      kept.segments.push_back({.slot = static_cast<std::uint8_t>(s),
+                               .rows = 2,
+                               .past = 40 + s,
+                               .read_cells = 256,
+                               .outputs = 0,
+                               .want_head = false});
+    const auto to = owners == 1 ? with_slots(kept, {2}) : with_slots(kept, {3, 1});
+    Commit first = commit(kept);
+    ASSERT_TRUE(first.lowered.has_value());
+    const Commit fresh = commit(to);
+    ASSERT_TRUE(fresh.lowered.has_value());
+    check(*first.lowered, *fresh.lowered, kept, to, true);
+  }
+}
 
 TEST(GgmlLowerQwen38Test, GdnGatesCapabilityUsesRepresentableShapes) {
   using llmp::format::Encoding;

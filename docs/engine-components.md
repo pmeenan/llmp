@@ -720,6 +720,31 @@ primitive ids). It is deterministic. The steps:
   Backend identity also covers device facts, tuning, measured preferences and
   explicit supplied-source preferences, retaining the execution-domain seal.
   Immutable backend facts are hashed once at construction.
+- **Plans across slots** (slice J1c, `engine/plan_share.h`): a step's
+  program depends on its slots only through the state and verify-save
+  addresses it binds (`Addresses::state`, `Addresses::save`), so a shape is
+  lowered once for every slot assignment. The GGML lowering records what it
+  bound from them and what it derived (state banks, fused rope-store
+  operands, views, tensor uses: `LoweredStep::rebinding`);
+  `StepProgram::Rebind` moves a program to another assignment's addresses
+  (host work, no lowering), checks every bound launch as a lowering does,
+  refuses a descriptor left in a range only the old binding held, and
+  leaves the program to be bound again. The runner keeps each lowered,
+  rebindable, unrouted program by its slot-free key (`SlotFree`: each
+  segment's slot replaced by its ordinal) and makes another assignment's
+  plan from it (`ModelRunner::Share`) when the two assignments' regions
+  have the same residues modulo the reservation alignment (`Residues`),
+  the only other way an address reaches a lowering decision (alignment
+  facts, overlap tests). Plan-cache entries stay per assignment, so each
+  keeps its own recordings: a captured graph holds the addresses it was
+  captured with and is replayed only for its entry. Each entry's
+  `SlotProgram` binds the shared program for its own assignment whenever it
+  binds, runs, positions or records it, and holds its assignment's tensor
+  uses for the coverage check. Each is charged the shared program's whole
+  bytes, as when every assignment lowered its own. Routed programs are not
+  shared (a routed step queues its segments across host continuations).
+  `RunnerConfig::share_plans` turns it off (the tests' fresh-lowering
+  control); the runner's report gives `shared_plans`.
 
 On the Gemma 2 and Gemma 3 specs (`planner_gemma_test`, CPU), at every
 shape the runners measure at setup with the serving defaults (Gemma 2 at

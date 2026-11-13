@@ -87,7 +87,8 @@ ModelRunner::ModelRunner(PagedNode& node, RunnerConfig config, std::unique_ptr<S
       stream_(stream),
       slots_(node, LifecycleOptions(this, std::move(config_.slots)), owner, stream),
       memory_(node, owner, stream),
-      programs_(node, owner, config_.graphs) {
+      programs_(node, owner, config_.graphs),
+      share_plans_(config_.share_plans) {
   for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
     frozen_.push_back(stage != 0 && model::ReadsFrozen(slots_.layout(stage)));
   }
@@ -1445,7 +1446,103 @@ void ModelRunner::DropPlans() {
   if (!batch_active_ && !flights_unproven()) {
     ForgetCompletedRouting();
     plans_.Clear();
+    shared_.clear();
   }
+}
+
+void ModelRunner::set_share_plans(bool on) {
+  share_plans_ = on;
+  if (!on) shared_.clear();
+}
+
+pl::PlanKey ModelRunner::SlotFree(pl::PlanKey key) {
+  for (std::size_t i = 0; i < key.shape.segments.size(); ++i)
+    key.shape.segments[i].slot = static_cast<std::uint8_t>(i);
+  return key;
+}
+
+std::vector<std::uint64_t> ModelRunner::Residues(const pl::StepShape& shape) const {
+  const std::uint64_t alignment = node_.memory().ReservationAlignment().value();
+  const auto residue = [alignment](std::uint64_t address) {
+    return alignment != 0 ? address % alignment : address;
+  };
+  std::vector<std::uint64_t> out;
+  for (const pl::Segment& s : shape.segments) {
+    if (s.slot >= slots_.slots()) return {};
+    for (std::size_t stage = 0; stage < slots_.stages(); ++stage)
+      out.push_back(residue(slots_.live(s.slot, stage).base(0)));
+    // An owner's rows of each commit buffer (AddressesFor's save).
+    for (const auto& places : commit_places_)
+      for (const CommitPlace& place : places)
+        out.push_back(
+            residue(commit_saves_.base + place.offset +
+                    (std::uint64_t{s.slot} * config_.max_verify_rows * place.buffer.row_bytes)));
+  }
+  return out;
+}
+
+void ModelRunner::Keep(const pl::StepShape& shape, std::unique_ptr<kn::StepProgram>& program,
+                       double seconds) {
+  if (!share_plans_ || program == nullptr || !program->rebindable() || program->routed()) return;
+  auto key = KeyOf(shape);
+  if (!key) return;
+  auto table = program->RebindTable(AddressesFor(shape, false));
+  if (!table) return;
+  std::vector<std::uint8_t> slots;
+  for (const pl::Segment& s : shape.segments) slots.push_back(s.slot);
+  auto shared = std::make_shared<SharedProgram>();
+  shared->program = std::move(program);
+  shared->slots = slots;
+  shared->residues = Residues(shape);
+  auto kept =
+      std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table), &share_stats_);
+  if (!kept->TakeTensors()) {
+    program = std::move(shared->program);
+    return;
+  }
+  program = std::move(kept);
+  ++share_stats_.lowered;
+  share_stats_.lowered_seconds += seconds;
+  // A program lowered while another of its key is kept (built ahead before
+  // that one was) is used but not kept: the first stays the shared one.
+  auto& slot = shared_[SlotFree(std::move(*key))];
+  if (slot.expired()) slot = shared;
+}
+
+ModelRunner::Plans::Entry* ModelRunner::Share(const pl::StepShape& shape) {
+  if (!share_plans_ || shared_.empty()) return nullptr;
+  auto key = KeyOf(shape);
+  if (!key) return nullptr;
+  const auto found = shared_.find(SlotFree(*key));
+  if (found == shared_.end()) return nullptr;
+  auto shared = found->second.lock();
+  if (!shared) {
+    shared_.erase(found);
+    return nullptr;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  kn::StepLaunch* launch = programs_.launch();
+  const auto refuse = [&]() -> Plans::Entry* {
+    ++share_stats_.refused;
+    return nullptr;
+  };
+  if (launch == nullptr || Residues(shape) != shared->residues) return refuse();
+  auto table = shared->program->RebindTable(AddressesFor(shape, false));
+  if (!table) return refuse();
+  std::vector<std::uint8_t> slots;
+  for (const pl::Segment& s : shape.segments) slots.push_back(s.slot);
+  auto program =
+      std::make_unique<SlotProgram>(shared, std::move(slots), std::move(*table), &share_stats_);
+  // Bound for this assignment now (between jobs), for its own tensor uses.
+  if (!program->Ensure(*launch) || !program->TakeTensors()) return refuse();
+  auto planned = std::make_unique<StepPlanned>();
+  planned->program = std::move(program);
+  const double seconds = support::Seconds(std::chrono::steady_clock::now() - started);
+  auto entry = Install(shape, std::move(planned), seconds, {}, false);
+  if (!entry) return refuse();
+  ++share_stats_.shared;
+  share_stats_.shared_seconds += seconds;
+  return *entry;
 }
 
 void ModelRunner::ReclaimCandidates(std::uint32_t owner, bool running,
@@ -1479,8 +1576,9 @@ Status ModelRunner::CheckPorts(const pl::StepShape& shape, const kn::StepProgram
 
 std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Install(
     const pl::StepShape& shape, std::unique_ptr<StepPlanned> planned, double seconds,
-    const std::function<void()>& transfer) {
+    const std::function<void()>& transfer, bool keep) {
   if (planned == nullptr || planned->program == nullptr) return Error("no program to install");
+  if (keep) Keep(shape, planned->program, seconds);
   kn::StepProgram& program = *planned->program;
   if (auto routed = CheckRouting(program); !routed) return Error(routed.error());
   auto checked = programs_.BindPrepared(
@@ -1513,6 +1611,7 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
   if (auto current = CheckRoutingSource(); !current) return Error(current.error());
   if (auto filled = FillKey(shape, lookup_key_); !filled) return Error(filled.error());
   if (Plans::Entry* found = plans_.Find(lookup_key_); found != nullptr) return found;
+  if (Plans::Entry* shared = Share(shape); shared != nullptr) return shared;
   const auto started = std::chrono::steady_clock::now();
   // Construct over owned stable virtual places. This is not residency or
   // permission to run: the exact program's requirements are admitted below,
@@ -1748,6 +1847,8 @@ std::string ModelRunner::report_json() const {
       R"("coverage":{{"tensors":{},"violations":{}}},)"
       R"("lookahead":{{"attempted":{},"built":{},"cached":{},"refused":{},)"
       R"("captured_ahead":{},"captured_first":{},"dropped_ahead":{},"prepared":{}}},)"
+      R"("shared_plans":{{"on":{},"lowered":{},"shared":{},"refused":{},"rebinds":{},)"
+      R"("lowered_seconds":{:.6f},"shared_seconds":{:.6f},"rebind_seconds":{:.6f}}},)"
       R"("activations":{},"pool":{},"lane_scratch":{},"lane_reserve":{},)"
       R"("host_inputs":{},"plan_floor":{}}})",
       plans_.size(), plans_.graphs(), plans_.host_bytes(), plans_.graph_bytes(),
@@ -1755,8 +1856,11 @@ std::string ModelRunner::report_json() const {
       graph_stats_.captured, graph_stats_.replayed, graph_stats_.refused, coverage_.tensors,
       coverage_.violations, lookahead_.attempted, lookahead_.built, lookahead_.cached,
       lookahead_.refused, lookahead_.captured_ahead, lookahead_.captured_first,
-      lookahead_.dropped_ahead, lookahead_.prepared, activations_needed_, pool_needed_,
-      lane_scratch_, launch_pool_reserve_, host_input_bytes_, plan_floor_bytes_);
+      lookahead_.dropped_ahead, lookahead_.prepared, share_plans_ ? "true" : "false",
+      share_stats_.lowered, share_stats_.shared, share_stats_.refused, share_stats_.rebinds,
+      share_stats_.lowered_seconds, share_stats_.shared_seconds, share_stats_.rebind_seconds,
+      activations_needed_, pool_needed_, lane_scratch_, launch_pool_reserve_, host_input_bytes_,
+      plan_floor_bytes_);
 }
 
 }  // namespace llmp::engine
