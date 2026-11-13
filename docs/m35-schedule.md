@@ -167,7 +167,7 @@ host. Workstation: hostlocked `--gpu` discrete tests and light work only.
 **Lane A (spark-b timing)**
 1. d3ai (in flight) → D3a-close (orch).
 2. G5. Needs d3ai landed and **D5 landed** (`cublas.cc`).
-3. S1 → S1b-1 → S1b-2 → S1b-3. Do J1c first or in the same builder, since S1b-2 and J1c both change plan/graph keys (PLANKEY).
+3. S1 → S1b-1 → S1b-2 → S1b-3 → HDraft (history drafts beside a drafter, across turns and requests; needs S1b's acceptance profile). Do J1c first or in the same builder, since S1b-2 and J1c both change plan/graph keys (PLANKEY).
 4. T6a. It can run in Lane C if A is busy, but must land before step 5.
 5. SampSpec.
 6. P2a-d gate runs (sonnet), F14, F12 timing. These are fillers for spark-b's queue between A's gates.
