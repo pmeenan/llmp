@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <optional>
@@ -160,8 +161,15 @@ std::expected<std::uint32_t, std::string> AudioRowsOf(const VisionContract& cont
   return static_cast<std::uint32_t>(rows);
 }
 
+namespace {
+std::atomic<std::uint64_t> g_audio_plans{0};
+}  // namespace
+
+std::uint64_t AudioPlansMade() { return g_audio_plans.load(std::memory_order_relaxed); }
+
 std::expected<AudioPlan, std::string> PlanAudio(const VisionContract& contract,
                                                 std::span<const std::uint8_t> bytes) {
+  g_audio_plans.fetch_add(1, std::memory_order_relaxed);
   if (!contract.audio) return Error("the encoder takes no audio");
   auto header = chat::InspectAudio(bytes);
   if (!header) return Error(header.error());
@@ -530,10 +538,14 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
 }
 
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
-    std::span<const std::uint8_t> bytes, const std::function<bool()>* cancelled) const {
+    std::span<const std::uint8_t> bytes, const AudioPlan& planned,
+    const std::function<bool()>* cancelled) const {
   if (contract_.rows == 0) return Error("a vision LLM before its setup");
-  auto plan = PlanAudio(contract_, bytes);
-  if (!plan) return Error(plan.error());
+  // `planned` is the plan of these very bytes: the caller pairs the k-th
+  // audio item with the k-th plan (ChatPrompt::audio_plans). A plan of
+  // another clip is caught by the sample count below and by each window's
+  // frame and value counts.
+  const AudioPlan& plan = planned;
   auto decoded = chat::DecodeAudio(bytes);
   if (!decoded) return Error(decoded.error());
   const auto& mel = contract_.audio_input.mel;
@@ -541,10 +553,10 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
   auto samples = chat::Resample(decoded->mono, decoded->header.rate, mel.rate);
   if (!samples) return Error(samples.error());
   decoded->mono = {};
-  if (samples->size() != plan->samples) return Error("the resampled clip differs from its plan");
+  if (samples->size() != plan.samples) return Error("the resampled clip differs from its plan");
   std::vector<VisionImage> out;
-  out.reserve(plan->spans.size());
-  for (const auto& span : plan->spans) {
+  out.reserve(plan.spans.size());
+  for (const auto& span : plan.spans) {
     if (cancelled != nullptr && (*cancelled)()) return Error("cancelled");
     auto features =
         chat::LogMelFeatures(std::span(*samples).subspan(span.start, span.end - span.start), mel);

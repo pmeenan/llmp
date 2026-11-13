@@ -99,6 +99,23 @@ std::uint64_t PlannedHostBytes(const FuturePlan& plan) { return plan.bytes; }
 using Future = en::PrefillLookahead<FuturePlan>;
 using FutureResult = std::expected<std::unique_ptr<FuturePlan>, std::string>;
 
+// N5: a media prompt's future chunks keep their injected-row and span flags.
+TEST(PrefillPredictionTest, CarriesAMediaChunksInjectedRowsAndSpans) {
+  const auto stages = en::PredictPrefill(0, 64, 1024, 512,
+                                         {.rows = 128,
+                                          .after_rows = 64,
+                                          .embeds = true,
+                                          .spans = false,
+                                          .after_embeds = false,
+                                          .after_spans = true});
+  EXPECT_TRUE(stages[0].embeds);
+  EXPECT_FALSE(stages[0].spans);
+  EXPECT_FALSE(stages[1].embeds);
+  EXPECT_TRUE(stages[1].spans);
+  const auto plain = en::PredictPrefill(0, 64, 1024, 512, {.rows = 128, .after_rows = 64});
+  EXPECT_FALSE(plain[0].embeds || plain[0].spans || plain[1].embeds || plain[1].spans);
+}
+
 TEST(PrefillPredictionTest, BoundsCurrentNearFarAndPreservesIntentWithoutPublishingWork) {
   const auto stages = en::PredictPrefill(
       256, 128, 1024, 512,

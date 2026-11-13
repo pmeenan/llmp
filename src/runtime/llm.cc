@@ -305,6 +305,20 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
     return Error("native prompt tokens exceed the execution budget");
   }
   session.step_tokens_.assign(tokens.begin(), tokens.end());
+  // The session's injected rows and spans are host metadata: paid before
+  // they exist, sized exactly (reserved below) so the payment covers them.
+  constexpr std::uint64_t kAllocationMetadata = 64;
+  auto media_paid = model_.node_ref_.PrepayHost(
+      std::uint64_t{media.size()} * (sizeof(engine::InjectedRows) + sizeof(engine::RowSpan)) +
+      2 * kAllocationMetadata);
+  if (!media_paid) {
+    session.Cancel();
+    (void)session.Finish();
+    return Error(std::string(kMediaMetadataRefusal));
+  }
+  session.media_payment_ = std::move(*media_paid);
+  session.injected_.reserve(media.size());
+  session.media_spans_.reserve(media.size());
   for (const PromptMedia& m : media) {
     for (std::uint32_t r = 0; r < m.rows; ++r) session.tokens_[m.first + r] = MediaKey(m.digest, r);
     session.injected_.push_back({.first = m.first,

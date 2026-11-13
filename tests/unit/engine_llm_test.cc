@@ -3432,6 +3432,53 @@ TEST_F(MediaPromptLlmTest, InjectedRowsReachTheStepAndPrefixesAreKeyedByTheMedia
   Close();
 }
 
+// N5: the hints of a media prompt's next chunks say which hold injected rows
+// and spans, so their predicted plans are the chunks' own; a plain prompt's
+// never do. N6: the session's injected rows and spans are paid host metadata,
+// refunded when it ends.
+TEST_F(MediaPromptLlmTest, HintsNameMediaChunksAndTheSessionsMetadataIsPaid) {
+  media_shapes_ = true;
+  Start(false, false);
+  const auto prompt = Prompt(150, 3);
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  std::vector<float> values(40, 5.0F);
+  const std::array media{
+      rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = values, .bidirectional = true}};
+  const std::uint64_t before = node_->host_counted();
+  auto begun = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(begun.has_value()) << begun.error();
+  EXPECT_GE(node_->host_counted() - before,
+            sizeof(llmp::engine::InjectedRows) + sizeof(llmp::engine::RowSpan));
+  // Chunks of 64 that never split [110, 150): [0, 64), [64, 110), [110, 150).
+  const auto from_start = rt::LlmTestAccess::Hint(**begun, 0);
+  EXPECT_EQ(from_start.rows, 64U);
+  EXPECT_FALSE(from_start.embeds || from_start.spans);
+  EXPECT_EQ(from_start.after_rows, 46U);
+  EXPECT_FALSE(from_start.after_embeds || from_start.after_spans);
+  const auto from_64 = rt::LlmTestAccess::Hint(**begun, 64);
+  EXPECT_EQ(from_64.rows, 46U);
+  EXPECT_FALSE(from_64.embeds || from_64.spans);
+  EXPECT_EQ(from_64.after_rows, 40U);
+  EXPECT_TRUE(from_64.after_embeds);
+  EXPECT_TRUE(from_64.after_spans);
+  const auto from_110 = rt::LlmTestAccess::Hint(**begun, 110);
+  EXPECT_EQ(from_110.rows, 40U);
+  EXPECT_TRUE(from_110.embeds && from_110.spans);
+  // Ending the session unrun refunds its payment.
+  (*begun)->Cancel();
+  ASSERT_TRUE((*begun)->Finish());
+  begun->reset();
+  EXPECT_EQ(node_->host_counted(), before);
+  // A plain prompt's hints carry none.
+  auto plain = a.BeginPrompt(prompt);
+  ASSERT_TRUE(plain.has_value()) << plain.error();
+  const auto hint = rt::LlmTestAccess::Hint(**plain, 0);
+  EXPECT_FALSE(hint.embeds || hint.spans || hint.after_embeds || hint.after_spans);
+  RunAlone(**plain);
+  Close();
+}
+
 TEST_F(MediaPromptLlmTest, InjectedRowsFromADevicePortEqualTheHostValues) {
   media_shapes_ = true;
   hidden_port_bytes_ = kExtent;  // a consumer's device range (the fixture's runtime region)

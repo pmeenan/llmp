@@ -1551,18 +1551,24 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     en::PrefillHint next{.rows = unit.next.rows,
                          .want_head = unit.next.want_head,
                          .after_rows = unit.next.after_rows,
-                         .after_want_head = unit.next.after_want_head};
+                         .after_want_head = unit.next.after_want_head,
+                         .embeds = unit.next.embeds,
+                         .spans = unit.next.spans,
+                         .after_embeds = unit.next.after_embeds,
+                         .after_spans = unit.next.after_spans};
     if (prepared.size() == 1 && unit.session && !scoring && !unit.generation) {
       const auto prompt_rows = unit.session->prompt_rows();
       const auto current_end = unit.past + unit.rows;
       if (next.rows == 0 && current_end < prompt_rows) {
         next.rows = unit.session->PlanRows(current_end, prompt_rows, max_rows_);
         next.want_head = current_end + next.rows == prompt_rows;
+        unit.session->MediaShape(current_end, next.rows, next.embeds, next.spans);
       }
       const auto after = current_end + next.rows;
       if (next.rows != 0 && next.after_rows == 0 && after < prompt_rows) {
         next.after_rows = unit.session->PlanRows(after, prompt_rows, max_rows_);
         next.after_want_head = after + next.after_rows == prompt_rows;
+        unit.session->MediaShape(after, next.after_rows, next.after_embeds, next.after_spans);
       }
     }
     units.push_back(

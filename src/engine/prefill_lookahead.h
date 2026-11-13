@@ -24,11 +24,17 @@ struct PrefillHint {
   bool want_head = true;
   std::uint32_t after_rows = 0;
   bool after_want_head = true;
+  // Whether each predicted chunk holds injected rows or bidirectional spans
+  // (a media prompt's: the shape's `embeds` and `spans`), so its plan is the
+  // one the chunk runs rather than a plain shape's.
+  bool embeds = false, spans = false;
+  bool after_embeds = false, after_spans = false;
 };
 
 struct PrefillStage {
   std::uint32_t first = 0, rows = 0;
   bool want_head = true;
+  bool embeds = false, spans = false;
   std::uint32_t end() const { return first + rows; }
 };
 
@@ -43,9 +49,15 @@ inline std::array<PrefillStage, 2> PredictPrefill(std::uint32_t first, std::uint
   std::uint32_t at = first + rows;
   const std::array<std::uint32_t, 2> counts{hint.rows, hint.after_rows};
   const std::array<bool, 2> heads{hint.want_head, hint.after_want_head};
+  const std::array<bool, 2> embeds{hint.embeds, hint.after_embeds};
+  const std::array<bool, 2> spans{hint.spans, hint.after_spans};
   for (std::size_t i = 0; i < out.size(); ++i) {
     if (counts[i] == 0 || counts[i] > max_rows || counts[i] > context - at) break;
-    out[i] = {.first = at, .rows = counts[i], .want_head = heads[i]};
+    out[i] = {.first = at,
+              .rows = counts[i],
+              .want_head = heads[i],
+              .embeds = embeds[i],
+              .spans = spans[i]};
     at += counts[i];
   }
   return out;

@@ -70,6 +70,10 @@ struct PrefillHint {
   // The chunk after that one, likewise (zero rows: none or unknown).
   std::uint32_t after_rows = 0;
   bool after_want_head = true;
+  // A media prompt's predicted chunks holding injected rows or bidirectional
+  // spans (engine::PrefillHint).
+  bool embeds = false, spans = false;
+  bool after_embeds = false, after_spans = false;
 };
 // The ordinary tiled chunk geometry, without consuming any input.
 std::uint32_t PrefillRows(std::uint32_t remaining, std::uint32_t maximum);

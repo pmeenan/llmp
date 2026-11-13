@@ -161,6 +161,9 @@ struct AudioPlan {
 };
 std::expected<AudioPlan, std::string> PlanAudio(const VisionContract& contract,
                                                 std::span<const std::uint8_t> bytes);
+// How many times PlanAudio has been called in this process, refusals
+// included (a request plans each clip once, N3; read by tests).
+std::uint64_t AudioPlansMade();
 // The encoder rows of one window of `frames` frames (its stage's output).
 std::expected<std::uint32_t, std::string> AudioRowsOf(const VisionContract& contract,
                                                       std::uint32_t frames);
@@ -229,8 +232,10 @@ class VisionLlm final : public Llm {
   // (chat::ImageDecodeOptions::cancelled).
   // An audio clip's windows decoded, resampled to the encoder's rate and
   // turned into its features (chat/audio.h), one span each (PlanAudio).
+  // `plan`: the clip's PlanAudio, made once per request by the caller.
   std::expected<std::vector<VisionImage>, std::string> FitAudio(
-      std::span<const std::uint8_t> bytes, const std::function<bool()>* cancelled = nullptr) const;
+      std::span<const std::uint8_t> bytes, const AudioPlan& plan,
+      const std::function<bool()>* cancelled = nullptr) const;
   std::expected<VisionImage, std::string> Fit(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
       std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;

@@ -143,6 +143,18 @@ std::uint32_t Llm::PromptSession::PlanRows(std::uint32_t at, std::uint32_t end,
   return rows;
 }
 
+void Llm::PromptSession::MediaShape(std::uint32_t at, std::uint32_t rows, bool& embeds,
+                                    bool& spans) const {
+  const auto holds = [&](const auto& parts) {
+    return std::ranges::any_of(parts, [&](const auto& s) {
+      return std::uint64_t{s.first} < std::uint64_t{at} + rows &&
+             std::uint64_t{s.first} + s.rows > at;
+    });
+  };
+  embeds = holds(injected_);
+  spans = holds(media_spans_);
+}
+
 Llm::PromptSession::~PromptSession() {
   base::Check(finished_, "an unfinished prompt session was destroyed");
 }
@@ -335,10 +347,12 @@ PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const
     hint.rows = scoring_ ? 1U : PlanRows(current_end, boundary, model_.max_rows_);
     hint.want_head = hidden_ ? HiddenHead(select_, current_end, hint.rows)
                              : scoring_ || current_end + hint.rows == tokens_.size();
+    MediaShape(current_end, hint.rows, hint.embeds, hint.spans);
     if (const auto after = current_end + hint.rows; after < boundary) {
       hint.after_rows = scoring_ ? 1U : PlanRows(after, boundary, model_.max_rows_);
       hint.after_want_head = hidden_ ? HiddenHead(select_, after, hint.after_rows)
                                      : scoring_ || after + hint.after_rows == tokens_.size();
+      MediaShape(after, hint.after_rows, hint.after_embeds, hint.after_spans);
     }
   }
   return hint;

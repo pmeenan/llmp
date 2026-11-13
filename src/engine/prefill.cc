@@ -255,9 +255,10 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       // every row (all_outputs), never tokens.
       next.greedy = next.want_head && unit.prompt_greedy && !unit.hidden;
       next.hidden = next.want_head && unit.hidden;
-      // A future's injected rows are unknown here: predicted plain.
-      next.embeds = false;
-      next.spans = false;
+      // A media prompt's future chunk carries its hint's injected rows and
+      // spans (a plain prompt's hint has none).
+      next.embeds = stages[depth].embeds;
+      next.spans = stages[depth].spans;
       next.outputs = next.want_head ? (unit.all_outputs ? next.rows : 1U) : 0U;
       pending.push_back(next);
     }
@@ -612,7 +613,11 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
          .next = {.rows = next.rows,
                   .want_head = next.want_head,
                   .after_rows = after.rows,
-                  .after_want_head = after.want_head},
+                  .after_want_head = after.want_head,
+                  .embeds = next.embeds,
+                  .spans = next.spans,
+                  .after_embeds = after.embeds,
+                  .after_spans = after.spans},
          .prompt_end =
              prompt.tokens.size() <= UINT32_MAX - prompt.past
                  ? std::optional(prompt.past + static_cast<std::uint32_t>(prompt.tokens.size()))

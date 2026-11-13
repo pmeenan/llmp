@@ -401,15 +401,19 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **N2** tighten the media-key match (`engine::MediaKey` is 31-bit; a
       collision can reuse a prefix mid-span). Done when reuse needs the full
       encoder-input identity and the backstop in `RunPrefill` is unreachable.
-- [ ] **N3** plan each audio clip once per request (not per consumer); done when
+- [x] **N3** plan each audio clip once per request (not per consumer); done when
       a request with one clip plans its windows once, checked in a test.
+      (fill3: `ChatPrompt::audio_plans`; `AudioServingGpu.AClipIsPlannedOncePerRequest`.)
 - [ ] **Audio gates**: multi-sample precision spreads (several clips, repeated
       runs) for future audio gates in place of the single-clip spreads; also
       audio beside images in one model and the safetensors audio tower.
-- [ ] **I3 leftovers**: N5 (`PrefillOrchestrator::Predict` and the runtime hints
-      treat media chunks as plain shapes; wasted plans), N6 (pay
-      `injected_`/`media_spans_` growth in `BeginMediaPrompt` as host metadata),
-      N7 (`PromptWork::last_outputs` has no production caller), M-RoPE (no
+- [ ] **I3 leftovers**: N5 done (fill3: `PrefillHint`/`PrefillStage` carry
+      `embeds`/`spans`, so `Predict`'s future media chunks plan as their own
+      shapes), N6 done (fill3: `BeginMediaPrompt` pays the session's
+      `injected_`/`media_spans_` as host metadata), N7 closed (orchestrator, 2026-11-12:
+      `PromptWork::last_outputs` stays as an engine capability, tested by
+      `injected_rows_gpu_test`'s multi-row heads; no runtime caller is owed
+      until a feature needs a last-N-rows head), M-RoPE (no
       runtime entry passes `SegmentWork::rope_positions`; needed at the first
       M-RoPE family), device-port injected rows going device-to-host-to-device
       (a fixed device slot; discrete GPU).

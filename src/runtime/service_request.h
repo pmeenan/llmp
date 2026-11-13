@@ -93,6 +93,10 @@ struct ChatPrompt {
   // tokens()[media_first[i]] (VisionContract::rows of them, placeholders
   // the encoder's rows replace).
   std::vector<std::uint32_t> media_first = {};
+  // An audio encoder's clips, each planned once for the request (N3): the
+  // plan of the k-th audio item of validated_media, which the fit and the
+  // media keys read instead of planning again.
+  std::vector<std::shared_ptr<const AudioPlan>> audio_plans = {};
   // A vision LLM's images as fitted (P3a-3c): the `llmp` response object's
   // members, JSON ("images":[...]); empty without images.
   std::string media_fit = {};

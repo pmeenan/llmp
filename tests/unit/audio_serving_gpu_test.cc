@@ -421,6 +421,70 @@ TEST_F(AudioServingGpu, ServedAsOneModelWithItsAudioEncoder) {
   EXPECT_TRUE(contract.audio_input.transcribe_before);
 }
 
+// N3: a request with one clip plans its windows once, however many
+// consumers (the render, the fit, the media keys) read the plan.
+TEST_F(AudioServingGpu, AClipIsPlannedOncePerRequest) {
+  TestExchange exchange;
+  const auto before = rt::AudioPlansMade();
+  auto prompt = rt::service_detail::PrepareChat(
+      *model_,
+      Ask({Audio(ClipBytes("lights.wav")), chat::TextPart{.text = "Transcribe this audio."}}, 8),
+      exchange, *memory_);
+  ASSERT_TRUE(prompt) << prompt.error().message;
+  ASSERT_EQ(prompt->audio_plans.size(), 1U);
+  std::vector<rt::VisionImage> images;
+  std::vector<std::vector<float>> rows;
+  std::vector<rt::Llm::PromptMedia> media;
+  rt::MemoryCharge charge;
+  EXPECT_FALSE(
+      rt::service_detail::FitChatImages(*model_, *prompt, *memory_, images, rows, media, charge));
+  EXPECT_EQ(images.size(), prompt->audio_plans[0]->spans.size());
+  const auto keyed = rt::service_detail::KeyedPromptTokens(*model_, *prompt, prompt->tokens());
+  EXPECT_EQ(keyed.size(), prompt->tokens().size());
+  EXPECT_EQ(rt::AudioPlansMade() - before, 1U);
+}
+
+// N3: two clips in one request are each planned once, their windows in
+// order, and the media keys follow each window's digest.
+TEST_F(AudioServingGpu, TwoClipsArePlannedOnceEachWithTheirOwnKeys) {
+  TestExchange exchange;
+  auto garden = au::ClipSamples("garden.wav+forecast.wav");
+  ASSERT_TRUE(garden) << garden.error();
+  const auto before = rt::AudioPlansMade();
+  auto prompt = rt::service_detail::PrepareChat(
+      *model_,
+      Ask({Audio(ClipBytes("lights.wav")), Audio(Wav(*garden, 16000)),
+           chat::TextPart{.text = "Transcribe."}},
+          8),
+      exchange, *memory_);
+  ASSERT_TRUE(prompt) << prompt.error().message;
+  ASSERT_EQ(prompt->audio_plans.size(), 2U);
+  ASSERT_EQ(prompt->audio_plans[0]->spans.size(), 1U);
+  ASSERT_EQ(prompt->audio_plans[1]->spans.size(), 2U);
+  EXPECT_EQ(prompt->audio_plans[0]->spans[0].rows, 95U);
+  EXPECT_EQ(prompt->audio_plans[1]->spans[0].rows, 750U);
+  EXPECT_EQ(prompt->audio_plans[1]->spans[1].rows, 288U);
+  ASSERT_EQ(prompt->media_first.size(), 3U);
+  std::vector<rt::VisionImage> images;
+  std::vector<std::vector<float>> rows;
+  std::vector<rt::Llm::PromptMedia> media;
+  rt::MemoryCharge charge;
+  EXPECT_FALSE(
+      rt::service_detail::FitChatImages(*model_, *prompt, *memory_, images, rows, media, charge));
+  ASSERT_EQ(images.size(), 3U);
+  const auto keyed = rt::service_detail::KeyedPromptTokens(*model_, *prompt, prompt->tokens());
+  std::size_t window = 0;
+  for (const auto& plan : prompt->audio_plans) {
+    for (const auto& span : plan->spans) {
+      EXPECT_EQ(images[window].digest, span.digest);
+      for (std::uint32_t r = 0; r < span.rows; ++r)
+        ASSERT_EQ(keyed[prompt->media_first[window] + r], rt::Llm::MediaKey(span.digest, r));
+      ++window;
+    }
+  }
+  EXPECT_EQ(rt::AudioPlansMade() - before, 2U);
+}
+
 // A clip's windows render as spans of their encoder rows; the report says
 // what was decoded, resampled and split.
 TEST_F(AudioServingGpu, AClipRendersOneSpanAWindowAndReportsItsFit) {

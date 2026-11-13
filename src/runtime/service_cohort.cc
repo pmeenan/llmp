@@ -274,7 +274,11 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     auto prompt = WorkPrompt(*frame);
     if (!prompt) {
       frame->retired = true;  // no session or native work retained a reference
-      return std::unexpected(Failure(500, "the prompt could not be admitted: " + prompt.error()));
+      return std::unexpected(
+          prompt.error() == kMediaMetadataRefusal
+              ? Failure(503, "the prompt could not be admitted: " + prompt.error(),
+                        "capacity_refused")
+              : Failure(500, "the prompt could not be admitted: " + prompt.error()));
     }
     frame->prompt_session = std::move(*prompt);
   }
@@ -1318,7 +1322,10 @@ void NodeBackend::Rebalance() {
   // only restores it (BeginPrompt's `resume`).
   auto prompt = WorkPrompt(frame);
   if (!prompt) {
-    frame.error = Failure(500, "the request could not begin again: " + prompt.error());
+    frame.error = prompt.error() == kMediaMetadataRefusal
+                      ? Failure(503, "the request could not begin again: " + prompt.error(),
+                                "capacity_refused")
+                      : Failure(500, "the request could not begin again: " + prompt.error());
     return;
   }
   frame.prompt_session = std::move(*prompt);

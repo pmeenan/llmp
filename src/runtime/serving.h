@@ -508,6 +508,11 @@ struct RenderCharge {
 //
 // One subclass only: D-129's vision LLM (runtime/engine_vision.h), the LLM
 // with its typed encoder stage on the same stream, served as this model.
+// The error BeginMediaPrompt gives when the host budget cannot hold a media
+// prompt's injected-row metadata: a capacity refusal (503), never a fault.
+inline constexpr std::string_view kMediaMetadataRefusal =
+    "the host budget cannot hold the prompt's media rows' metadata";
+
 class Llm : public Served {
   friend struct LlmTestAccess;
 
@@ -1214,6 +1219,9 @@ class Llm : public Served {
     // A chunk's rows from `at` toward `end` within `cap` (PrefillRows), cut
     // so that no bidirectional media span is split.
     std::uint32_t PlanRows(std::uint32_t at, std::uint32_t end, std::uint32_t cap) const;
+    // Whether the chunk [at, at + rows) holds a media prompt's injected rows
+    // or bidirectional spans (both false for a plain prompt).
+    void MediaShape(std::uint32_t at, std::uint32_t rows, bool& embeds, bool& spans) const;
     // A reusable prefix of `rows` rows, or the start of the bidirectional
     // media span it would end inside.
     std::uint32_t MediaSafePrefix(std::uint32_t rows) const;
@@ -1242,6 +1250,9 @@ class Llm : public Served {
     // A media prompt's injected rows and bidirectional spans (prompt
     // rows), and its tokens as the steps read them (tokens_ holds the
     // media keys the history keeps; these the caller's placeholders).
+    // Their host metadata, paid before they grow (BeginMediaPrompt); declared
+    // first so the vectors are freed before the refund.
+    engine::HostPayment media_payment_{};
     std::vector<engine::InjectedRows> injected_{};
     std::vector<engine::RowSpan> media_spans_{};
     MemoryCharge step_tokens_charge_;

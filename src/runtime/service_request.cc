@@ -402,6 +402,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   // An audio encoder's clips (P4): each its 30 s windows' spans, planned
   // from its header; the `llmp.audio` report of each.
   std::string audio_report;
+  std::vector<std::shared_ptr<const AudioPlan>> audio_plans;
   if (vision != nullptr && vision->vision().audio && chat::HasStructuredContent(conversation)) {
     bool clips = false;
     for (const auto& msg : conversation.messages) {
@@ -466,6 +467,10 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         for (const auto& span : plan->spans) media_render.rows.push_back(span.rows);
         media_render.spans.push_back(static_cast<std::uint32_t>(plan->spans.size()));
         audio_report += (audio_report.empty() ? "" : ",") + AudioReport(vision->vision(), *plan);
+        // A plan holds one small span record per 30 s window, in proportion
+        // to the clip's decoded bytes already charged to media_charge
+        // above: it adds no separate charge.
+        audio_plans.push_back(std::make_shared<const AudioPlan>(std::move(*plan)));
         item.token_count = 0;
         item.estimated_tokens = 0;
       }
@@ -709,6 +714,7 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     if (vision != nullptr && vision->vision().audio) {
       // Each clip as decoded, resampled and split (the `llmp.audio` report).
       result.media_fit = "\"audio\":[" + audio_report + "]";
+      result.audio_plans = std::move(audio_plans);
     } else if (vision != nullptr) {
       // Each new image's fit, kept for its conversation's later turns once
       // the reply is known (the route calls remember_fits with its digest):
@@ -1247,10 +1253,14 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
     images.clear();
     rows.clear();
     media.clear();
+    std::size_t clip = 0;
     for (const auto& item : rendered.validated_media) {
       if (item.kind != chat::MediaKind::kAudio) continue;
-      auto plan = PlanAudio(contract, item.bytes);
-      if (!plan) return Failure(400, plan.error(), "invalid_media", "messages");
+      // The clip's plan, made once with its prompt (PrepareChat).
+      if (clip >= rendered.audio_plans.size() || rendered.audio_plans[clip] == nullptr)
+        return Failure(500, "an audio clip reached its fit without its plan");
+      const auto& planned = rendered.audio_plans[clip++];
+      const auto* plan = planned.get();
       // Its peak while it decodes, beside what its windows hold.
       std::uint64_t held = 0;
       for (const auto& span : plan->spans)
@@ -1261,7 +1271,7 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
       if (!charge.Add(memory, held)) return api::MemoryRefusal(memory, held, "the request's audio");
       MemoryCharge decode;
       if (!decode.Add(memory, peak)) return api::MemoryRefusal(memory, peak, "decoding audio");
-      auto windows = model.FitAudio(item.bytes, cancelled ? &cancelled : nullptr);
+      auto windows = model.FitAudio(item.bytes, *plan, cancelled ? &cancelled : nullptr);
       if (!windows) return Failure(400, windows.error(), "invalid_media", "messages");
       for (auto& window : *windows) images.push_back(std::move(window));
     }
@@ -1349,10 +1359,12 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
   std::size_t image = 0;
   if (model.vision().audio) {
     // Each audio window's rows keyed by its span's digest (PlanAudio).
+    std::size_t clip = 0;
     for (const auto& item : rendered.validated_media) {
       if (item.kind != chat::MediaKind::kAudio) continue;
-      auto plan = PlanAudio(model.vision(), item.bytes);
-      if (!plan) {
+      const auto* plan =
+          clip < rendered.audio_plans.size() ? rendered.audio_plans[clip++].get() : nullptr;
+      if (plan == nullptr) {
         out.resize(image < rendered.media_first.size()
                        ? std::min<std::size_t>(rendered.media_first[image], out.size())
                        : out.size());
