@@ -2846,6 +2846,8 @@ TEST(M35SyntheticFp64ConsistencyTest,
   hf_values.push_back({"hidden_activation", std::string("silu")});
   hf_values.push_back({"rope.scaling.type", std::string("default")});
   hf_values.push_back({"post_norm_eps", 1e-8});
+  // The safetensors form states its layer schedule (the single layer is sliding).
+  hf_values.push_back({"layer_types", std::vector<std::int64_t>{1}});  // 1: sliding_attention
   std::vector<spec::SourceTensor> hf_tensors;
   for (const auto& t : gguf_tensors)
     if (t.name.find("attn_q_norm") == std::string::npos &&
