@@ -205,7 +205,7 @@ work, keeping four builders.
 
 **Landed 2026-11-12/13** (plan.md holds each item's status): D5, fill1, tools3a, fail-fast, F11b-1,
 fill2, tools3b, C7, F11b-2, fill3 (N3, N5, N6; N7 closed), D3b, D3a-h, MediaAPI (MP4 spill moved
-to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job backfill, deployed), PScope. In flight: G4, J1c (then S1b), F11, P1c. Reopened: G6c
+to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job backfill, deployed), PScope, J1c. In flight: G4, S1b, F11, P1c. Reopened: G6c
 (rewrite on b12318). New: F11b-3.
 
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):
@@ -220,6 +220,10 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   `rope.spatial` vision/qkv, `merge.spatial` both orders); then 4,768/4,768 on the fixed tree
   (spark-b, job `ic2fix-3`), none skipped; one `DISABLED_` timing benchmark not run by design.
   Qwen3.8 GGUF's frozen heads, state and spill pin unchanged (`ic2fix-pin`).*
+- **IC-3:** after S1, IC-2 fixes, tools4, PScope and J1c. *Failed 3 of 4,772 on J1c's merged tree
+  (main 963e3bf1 + J1c; spark-b, job `ic3`): routed and selected-expert lowering refused by J1c's
+  new descriptor check. Fixed (the routed workspace tail records no descriptor), then 4,772/4,772
+  (job `j1c-ic3fix`); one `DISABLED_` timing benchmark not run by design.*
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
