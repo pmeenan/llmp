@@ -46,7 +46,11 @@ class DeviceBackend {
 
   virtual std::uint64_t library_workspace_bytes() const = 0;
   virtual std::uint64_t persistent_bytes() const = 0;
-  virtual std::uint64_t lane_pool_reserve() const = 0;
+  // Sizes each concurrent lane's scratch for the launches it makes after
+  // (the runner's measured need, rounded up to 256 bytes), refused while a
+  // launch exists; returns what they carve from the launch pool's end
+  // (zero without lanes). Plans do not depend on it.
+  virtual std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t per_lane) = 0;
   virtual const execution::Registry& registry() const = 0;
   // Physical provider facts, readable before declaration/construction begins.
   virtual const planner::DeviceFacts& device() const = 0;

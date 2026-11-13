@@ -546,6 +546,7 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false) 
     check_gpu(graph->carry2_out, io.carry2, "carry2");
   }
   check_gpu(graph->step.features, io.features_out, "features");
+  check_gpu(graph->step.confidence, io.confidence_out, "confidence");
   // A candidate selector's walk (its greedy tokens) against the reference's
   // (test_catalog::SelectorWalkChecked: F32 weights).
   if (test_catalog::SelectorWalkChecked(tc) && graph->step.greedy.valid()) {

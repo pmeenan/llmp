@@ -143,10 +143,12 @@ class GgmlBackend {
   std::uint64_t persistent_bytes() const {
     return options_.selected ? options_.selected->persistent_bytes() : 0;
   }
-  // Carved from the launch pool, apart from the measured ordinary scratch.
-  std::uint64_t lane_pool_reserve() const {
-    return options_.lanes.count * options_.lanes.scratch_bytes_per_lane;
-  }
+  // Each lane's scratch for the launches made after (a multiple of 256
+  // bytes; the runner's measured need), refused while a launch exists.
+  // Returns the lanes' reserve, carved from the launch pool apart from the
+  // measured ordinary scratch.
+  std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t per_lane);
+  std::uint64_t lane_pool_reserve() const { return options_.lanes.count * lane_scratch_; }
   // The caller owns distinct, cataloged persistent backing for this backend,
   // mapped and charged until completed retirement destroys every launch/call.
   // It must survive scratch eviction/remapping; the node pool cannot supply it.
@@ -181,6 +183,7 @@ class GgmlBackend {
   providers::StreamId stream_;
   CublasHandle* cublas_;
   GgmlBackendOptions options_;
+  std::uint64_t lane_scratch_ = 0;  // each lane's (SizeLanes)
   std::unique_ptr<execution::Registry> registry_;
   std::unique_ptr<LaunchContext> measuring_;
   planner::DeviceFacts facts_{};

@@ -872,6 +872,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     }
     io.tokens_out.clear();
     io.features_out.clear();
+    io.confidence_out.clear();
     std::uint64_t r = 0;
     for (const RefSegment& s : io.segments) {
       std::int64_t prev = io.tokens.at(r);
@@ -888,7 +889,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
             dot += static_cast<double>(conf_proj[width + k]) *
                    static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + k]);
           }
-          io.features_out.push_back(1.0 / (1.0 + std::exp(-dot)));
+          io.confidence_out.push_back(1.0 / (1.0 + std::exp(-dot)));
         }
         double* row = &io.logits[r * vocab];
         for (std::uint64_t v = 0; v < vocab; ++v) {

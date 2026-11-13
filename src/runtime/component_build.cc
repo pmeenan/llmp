@@ -68,10 +68,6 @@ using ConstructionCharge = serving_support::Paid;
 // The largest measured (below) is 26.9 MB, DeepSeek V4's.
 constexpr std::uint64_t kServingReaderScratchBytes = 128ULL << 20;
 
-// Each of a launch's concurrent lanes' scratch at most (the backend's
-// ConfigureLanes), carved from the end of the node's pool.
-constexpr std::uint64_t kLaneScratchBytes = 4ULL * 1024ULL * 1024ULL;
-
 // Called under the Server's parser loan after source/schema validation, and
 // before any BuildStep/lowering. Graph maxima are the existing IR contract;
 // native lowering admits its own actual operation and saved-root inventory.
@@ -556,9 +552,11 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
     return held->backend->BindWorkspaces(bases);
   };
   parts.config.retire = [held] { held->backend->ReleaseWorkspaces(); };
-  // The backend's immutable future launch configuration also governs
-  // measurement. Its lane pools are funded beside measured stream scratch.
-  parts.config.launch_pool_reserve = held->backend->lane_pool_reserve();
+  // The backend's lanes are sized from the widest lane scratch the setup
+  // measured (D-102), and funded beside the measured stream scratch.
+  parts.config.size_lanes = [held](std::uint64_t per_lane) {
+    return held->backend->SizeLanes(per_lane);
+  };
   parts.config.launch = [&node, held](std::uint64_t pool_bytes)
       -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
     if (pool_bytes == 0 || pool_bytes > node.pool().bytes)
@@ -991,7 +989,6 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
          .read_align = settings.wave_read_align.value,
          .read_buckets = settings.wave_read_buckets.value,
          .wave_lanes = settings.wave_lanes.value,
-         .lane_scratch_bytes = kLaneScratchBytes,
          .owners_alone = composition.owners_alone,
          .prompts_alone = composition.prompts_alone,
          .common_read = composition.common_read,

@@ -995,7 +995,7 @@ TEST_F(Dsv4EngineTarget, PrefillLookaheadOnAndOffGiveTheSameHeadsAndState) {
 // measured 35 MiB, the pool took a quarter's margin (44 MiB), and the
 // launch's four concurrent lanes then carved min(4 MiB, pool / 16) each from
 // it, more than the margin. The runner now sizes the pool with the launch's
-// reserve beside the measured need (RunnerConfig::launch_pool_reserve).
+// reserve beside the measured need (RunnerConfig::size_lanes).
 TEST_F(Dsv4EngineTarget, ASmallPrefillChunkServesItsFirstChunk) {
   Shape shape;
   shape.chunk = 512;

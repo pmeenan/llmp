@@ -565,7 +565,7 @@ Status ModelRunner::Setup() {
   for (std::uint16_t stage = 0; stage < slots_.stages(); ++stage) {
     stage_facts_.push_back(source_->StageFacts(stage));
   }
-  std::uint64_t activations = 0, pool = 0, inputs = 0, outputs = 0, head_row = 0;
+  std::uint64_t activations = 0, pool = 0, lanes = 0, inputs = 0, outputs = 0, head_row = 0;
   bool greedy_heads = false, heads_retained = true;
   std::vector<std::uint64_t> carry(slots_.stages(), 0);
   for (const pl::StepShape& shape : config_.setup_shapes) {
@@ -581,6 +581,7 @@ Status ModelRunner::Setup() {
     if (!measured) return Error(measured.error());
     activations = std::max(activations, measured->scratch);
     pool = std::max(pool, measured->pool);
+    lanes = std::max(lanes, measured->lanes);
     for (const kn::OutputSlot& slot : p.outputs()) {
       // A drafter's next features: what one segment's carry holds at most.
       if (slot.features() && shape.stage != 0) {
@@ -645,6 +646,7 @@ Status ModelRunner::Setup() {
       if (!measured) return Error(measured.error());
       activations = std::max(activations, measured->scratch);
       pool = std::max(pool, measured->pool);
+      lanes = std::max(lanes, measured->lanes);
       commit_inputs = std::max(commit_inputs, measured->inputs);
       plan_floor_bytes_ = std::max(plan_floor_bytes_, measured->host);
     }
@@ -659,13 +661,23 @@ Status ModelRunner::Setup() {
   // A quarter's margin over the widest measured, as every family's.
   activations_needed_ =
       Round(std::max<std::uint64_t>(activations + activations / 4, 1), kPagedExtent);
+  // The launch's lanes, each sized from the widest lane scratch measured
+  // with the same quarter's margin (D-102: the real need, not a constant).
+  lane_scratch_ = 0;
+  launch_pool_reserve_ = 0;
+  if (config_.size_lanes) {
+    lane_scratch_ = Round(lanes + lanes / 4, 256);
+    auto reserve = config_.size_lanes(lane_scratch_);
+    if (!reserve) return Error(std::format("sizing the launch's lanes: {}", reserve.error()));
+    launch_pool_reserve_ = *reserve;
+  }
   // The launch's own part comes out of the pool before any step draws on
   // it (a small step's pool otherwise loses its margin and more to it).
   // Its reserve is set apart even when the measured steps draw nothing from
   // the pool: the launch takes it from the pool's end whatever they measure.
-  pool_needed_ = pool == 0 && config_.launch_pool_reserve == 0
+  pool_needed_ = pool == 0 && launch_pool_reserve_ == 0
                      ? 0
-                     : Round(pool + pool / 4 + config_.launch_pool_reserve, kPagedExtent);
+                     : Round(pool + pool / 4 + launch_pool_reserve_, kPagedExtent);
   inputs_staging_bytes_ = Round(std::max<std::uint64_t>(inputs + inputs / 4, 256), 256);
   outputs_staging_bytes_ = Round(std::max<std::uint64_t>(outputs + outputs / 4, 256), 256);
   host_input_bytes_ =
@@ -1513,8 +1525,13 @@ std::expected<ModelRunner::Plans::Entry*, std::string> ModelRunner::Planned(
   auto envelope = ProgramEnvelope::Measure(**program);
   if (!envelope) return Error(envelope.error());
   const auto pool = pool_bytes();
-  if (config_.launch_pool_reserve > pool || envelope->pool > pool - config_.launch_pool_reserve)
+  if (launch_pool_reserve_ > pool || envelope->pool > pool - launch_pool_reserve_)
     return Error("the selected step exceeds its fixed launch pool capacity");
+  if (envelope->lanes > lane_scratch_ && envelope->lanes != 0)
+    return Error(
+        std::format("the selected step's lane scratch ({} bytes) exceeds the launch's "
+                    "lanes ({} bytes each)",
+                    envelope->lanes, lane_scratch_));
   if (envelope->inputs > inputs_staging_bytes_ || envelope->outputs > outputs_staging_bytes_)
     return Error("the selected step exceeds its fixed host staging capacity");
   if (envelope->scratch > activation_bytes()) {
@@ -1731,14 +1748,15 @@ std::string ModelRunner::report_json() const {
       R"("coverage":{{"tensors":{},"violations":{}}},)"
       R"("lookahead":{{"attempted":{},"built":{},"cached":{},"refused":{},)"
       R"("captured_ahead":{},"captured_first":{},"dropped_ahead":{},"prepared":{}}},)"
-      R"("activations":{},"pool":{},"host_inputs":{},"plan_floor":{}}})",
+      R"("activations":{},"pool":{},"lane_scratch":{},"lane_reserve":{},)"
+      R"("host_inputs":{},"plan_floor":{}}})",
       plans_.size(), plans_.graphs(), plans_.host_bytes(), plans_.graph_bytes(),
       plans_.reclaimed_plans(), plans_.reclaimed_graphs(), graph_stats_.eager,
       graph_stats_.captured, graph_stats_.replayed, graph_stats_.refused, coverage_.tensors,
       coverage_.violations, lookahead_.attempted, lookahead_.built, lookahead_.cached,
       lookahead_.refused, lookahead_.captured_ahead, lookahead_.captured_first,
       lookahead_.dropped_ahead, lookahead_.prepared, activations_needed_, pool_needed_,
-      host_input_bytes_, plan_floor_bytes_);
+      lane_scratch_, launch_pool_reserve_, host_input_bytes_, plan_floor_bytes_);
 }
 
 }  // namespace llmp::engine

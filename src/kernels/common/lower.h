@@ -92,11 +92,13 @@ struct LowerOptions {
   std::function<std::uint64_t(const ir::WeightRef&)> expert_stride{};
 };
 
-// Immutable future launch resources, also used while measuring without a
-// configured launch. Zero means every operation runs on the ordinary stream.
+// A backend's concurrent lanes, fixed at its creation. Zero means every
+// operation runs on the ordinary stream. A lane's scratch is not part of it:
+// each program reports its own need (StepProgram::lane_scratch_bytes), and
+// the runner sizes the launch's lanes from the widest it measured
+// (DeviceBackend::SizeLanes), so no plan depends on it (D-102).
 struct LaneConfiguration {
   std::uint32_t count = 0;
-  std::uint64_t scratch_bytes_per_lane = 0;
   bool operator==(const LaneConfiguration&) const = default;
 };
 

@@ -77,7 +77,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   GgmlStepProgram(const GgmlStepLaunch* const* launch, const std::uint64_t* generation,
                   const execution::Registry& registry, LoweredStep lowered, std::uint64_t pool,
                   std::uint64_t private_pool, kernels::LaneConfiguration lanes,
-                  std::shared_ptr<const kernels::BackendOwner> owner)
+                  std::uint64_t lane_scratch, std::shared_ptr<const kernels::BackendOwner> owner)
       : launch_(launch),
         generation_(generation),
         registry_(registry),
@@ -85,6 +85,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
         pool_(pool),
         private_pool_(private_pool),
         lanes_(lanes),
+        lane_scratch_(lane_scratch),
         owner_(std::move(owner)) {
     for (const PlanStep& step : lowered_.plan.steps) {
       if (const auto at = registry_.Find(step.implementation); at && registry_.at(*at).capability)
@@ -150,6 +151,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   std::uint64_t scratch_bytes() const override { return lowered_.extent; }
   std::uint64_t pool_bytes() const override { return pool_; }
   std::uint64_t private_pool_bytes() const override { return private_pool_; }
+  std::uint64_t lane_scratch_bytes() const override { return lane_scratch_; }
   std::uint64_t host_bytes() const override {
     return lowered_.arena->bytes() + (nodes_ * kPlanNodeHostBytes) + selected_host_;
   }
@@ -164,7 +166,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     StreamPhysicalPlanReport(lowered_, registry_, sink,
                              {.pool_bytes = pool_,
                               .lanes = lanes_.count,
-                              .lane_scratch_bytes = lanes_.scratch_bytes_per_lane,
+                              .lane_scratch_bytes = lane_scratch_,
                               .launches = launches_});
   }
   std::span<const InputSlot> inputs() const override { return lowered_.inputs; }
@@ -190,8 +192,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
     }
     LaunchContext& context = (*launch_)->context();
     GraphPlan& plan = lowered_.plan;
-    if (context.lanes() != lanes_.count ||
-        (lanes_.count != 0 && context.scratch_size(1).value() != lanes_.scratch_bytes_per_lane))
+    if (context.lanes() != lanes_.count)
       return std::unexpected(
           StepFailure{.detail = "the launch's lane resources differ from its plan"});
     auto scratch = PlanScratch(context, plan);
@@ -459,6 +460,7 @@ class GgmlStepProgram final : public StepProgram, public RoutedProgram {
   LoweredStep lowered_;
   std::uint64_t pool_ = 0, private_pool_ = 0;
   kernels::LaneConfiguration lanes_{};
+  std::uint64_t lane_scratch_ = 0;  // a lane's need (PlanLaneScratch)
   std::shared_ptr<const kernels::BackendOwner> owner_;
   std::uint64_t nodes_ = 0;
   std::uint64_t launches_ = 0;
@@ -708,8 +710,7 @@ std::expected<void, std::string> GgmlBackend::PrepareDeclaration() {
   recipe.Update("llmp-ggml-declared-recipe-v1");
   build.Update("llmp-ggml-qualified-build-v1");
   selection.Update("llmp-ggml-declared-selection-v2");
-  selection.Update(
-      std::format("lanes:{}:{};", options_.lanes.count, options_.lanes.scratch_bytes_per_lane));
+  selection.Update(std::format("lanes:{};", options_.lanes.count));
   selection.Update(std::as_bytes(std::span(registry_->RankDigest())));
   for (std::size_t i = 0; i < registry_->size(); ++i) {
     recipe.Update(std::as_bytes(std::span(registry_->identity(i))));
@@ -776,11 +777,8 @@ std::expected<std::unique_ptr<GgmlBackend>, std::string> GgmlBackend::Create(
     int device, providers::DeviceExecution& execution, providers::StreamId stream,
     CublasHandle* cublas, GgmlBackendOptions options) {
   const auto lanes = options.lanes;
-  if ((lanes.count == 0 && lanes.scratch_bytes_per_lane != 0) ||
-      (lanes.count != 0 && (lanes.count != kMaxLanes || lanes.scratch_bytes_per_lane == 0 ||
-                            lanes.scratch_bytes_per_lane % 256 != 0 ||
-                            lanes.scratch_bytes_per_lane > UINT64_MAX / lanes.count)))
-    return std::unexpected("the backend needs zero lanes or four funded aligned lane pools");
+  if (lanes.count != 0 && lanes.count != kMaxLanes)
+    return std::unexpected("the backend needs zero lanes or four");
   std::unique_ptr<GgmlBackend> backend(new GgmlBackend(device, execution, stream, cublas, options));
   if (options.lower.selected_source && options.lower.selected_source != options.selected.get())
     return std::unexpected("the selected lowering and owned source differ");
@@ -908,8 +906,8 @@ std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> GgmlBackend::La
   auto context = LaunchContext::Create(device_, execution_, stream_, pool, cublas_);
   if (!context) return std::unexpected(context.error().detail);
   if (options_.lanes.count != 0) {
-    auto configured = (*context)->ConfigureLanes(
-        options_.lanes.count, base::Bytes(options_.lanes.scratch_bytes_per_lane));
+    if (lane_scratch_ == 0) return std::unexpected("the backend's lanes were not sized");
+    auto configured = (*context)->ConfigureLanes(options_.lanes.count, base::Bytes(lane_scratch_));
     if (!configured) return std::unexpected(configured.error().detail);
   }
   if (declaration_) {
@@ -921,6 +919,17 @@ std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> GgmlBackend::La
   ++launch_generation_;
   launch_ = launch.get();
   return launch;
+}
+
+std::expected<std::uint64_t, std::string> GgmlBackend::SizeLanes(std::uint64_t per_lane) {
+  if (launch_ != nullptr) return std::unexpected("the backend's launch was made already");
+  if (options_.lanes.count == 0) return 0;
+  // At least one 256-byte slice a lane: a lane's pool is never empty.
+  const std::uint64_t each = std::max<std::uint64_t>((per_lane / 256) + (per_lane % 256 != 0), 1);
+  if (each > UINT64_MAX / 256 / options_.lanes.count)
+    return std::unexpected("the lanes' scratch overflows");
+  lane_scratch_ = each * 256;
+  return lane_pool_reserve();
 }
 
 std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::Lower(
@@ -956,15 +965,15 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
   if (options_.lanes.count == 0) lowered->plan.regions.clear();
   auto scratch = PlanScratch(*measuring_, lowered->plan);
   if (!scratch) return std::unexpected(scratch.error().detail);
-  std::uint64_t pool = *scratch, private_pool = *scratch;
+  std::uint64_t pool = *scratch, private_pool = *scratch, lane_scratch = 0;
   if (!lowered->plan.regions.empty()) {
     auto lane = PlanLaneScratch(*measuring_, lowered->plan);
     if (!lane) return std::unexpected(lane.error().detail);
-    if (*lane > options_.lanes.scratch_bytes_per_lane)
-      return std::unexpected("the step exceeds its declared per-lane scratch capacity");
-    // This work uses the immutable lane slices carved from the launch pool's
-    // tail. The runner adds lane_pool_reserve() beside the measured ordinary
-    // scratch; charging it here too would fund the same physical slices twice.
+    // This work uses the lane slices carved from the launch pool's tail,
+    // which the runner sizes from the widest need it measured (SizeLanes)
+    // beside the ordinary scratch; charging it here too would fund the same
+    // physical slices twice. Bind holds it against the launch's slices.
+    lane_scratch = *lane;
   }
   for (const auto& selected : lowered->selected) {
     pool = std::max(pool, selected.call->scratch_bytes());
@@ -972,7 +981,7 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> GgmlBackend::L
   }
   auto program =
       std::make_unique<GgmlStepProgram>(launch, generation, *registry_, std::move(*lowered), pool,
-                                        private_pool, options_.lanes, declaration_);
+                                        private_pool, options_.lanes, lane_scratch, declaration_);
   if (!program->HoldConstruction(payment))
     return std::unexpected("native construction payment could not follow its program");
   return program;
@@ -992,7 +1001,9 @@ class GgmlDeviceBackend final : public DeviceBackend {
 
   std::uint64_t library_workspace_bytes() const override { return library_workspace_bytes_; }
   std::uint64_t persistent_bytes() const override { return backend_->persistent_bytes(); }
-  std::uint64_t lane_pool_reserve() const override { return backend_->lane_pool_reserve(); }
+  std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t per_lane) override {
+    return backend_->SizeLanes(per_lane);
+  }
   const execution::Registry& registry() const override { return backend_->registry(); }
   const planner::DeviceFacts& device() const override { return backend_->device(); }
   StepBackend Backend() override { return backend_->Backend(); }

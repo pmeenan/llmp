@@ -45,10 +45,8 @@ std::expected<LlmServingPolicy, std::string> LlmServingPolicy::Resolve(
     return std::unexpected("serving policy needs actual row, context, owner and read bounds");
   if (backend.owner_lanes > planner::kMaxLanes)
     return std::unexpected("serving policy received an invalid backend lane declaration");
-  if (request.wave_lanes && (backend.owner_lanes == 0 || request.lane_scratch_bytes == 0 ||
-                             request.lane_scratch_bytes % 256 != 0 ||
-                             request.lane_scratch_bytes > UINT64_MAX / backend.owner_lanes))
-    return std::unexpected("requested wave lanes lack a backend implementation or valid workspace");
+  if (request.wave_lanes && backend.owner_lanes == 0)
+    return std::unexpected("requested wave lanes lack a backend implementation");
 
   LlmServingPolicy result;
   result.owners_ = request.owners;
@@ -76,8 +74,7 @@ std::expected<LlmServingPolicy, std::string> LlmServingPolicy::Resolve(
   result.batching_.joined_read_align =
       std::max(source.batching.joined_read_align, request.read_align);
   if (request.wave_lanes && result.batching_.max_segments > 1)
-    result.lanes_ = {.count = backend.owner_lanes,
-                     .scratch_bytes_per_lane = request.lane_scratch_bytes};
+    result.lanes_ = {.count = backend.owner_lanes};
   result.device_tokens_ = backend.device_tokens;
   result.indexed_masks_ = source.indexed_masks && backend.indexed_masks;
   result.lookahead_ = request.lookahead;

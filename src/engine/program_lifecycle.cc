@@ -29,6 +29,7 @@ std::expected<ProgramEnvelope, std::string> ProgramEnvelope::Measure(
     const kernels::StepProgram& program, bool stage_features) {
   ProgramEnvelope result{.scratch = program.scratch_bytes(),
                          .pool = program.pool_bytes(),
+                         .lanes = program.lane_scratch_bytes(),
                          .host = program.host_bytes(),
                          .launches = program.launches()};
   for (const auto& slot : program.inputs()) {
@@ -43,6 +44,7 @@ std::expected<ProgramEnvelope, std::string> ProgramEnvelope::Measure(
 void ProgramEnvelope::Include(const ProgramEnvelope& other) {
   scratch = std::max(scratch, other.scratch);
   pool = std::max(pool, other.pool);
+  lanes = std::max(lanes, other.lanes);
   host = std::max(host, other.host);
   launches = std::max(launches, other.launches);
   inputs = std::max(inputs, other.inputs);

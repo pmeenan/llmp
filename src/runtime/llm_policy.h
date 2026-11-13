@@ -30,7 +30,6 @@ struct LlmPolicyRequest {
   std::uint32_t owners = 0, read_align = 256;
   std::uint32_t read_buckets = 0;  // read classes per doubling (execution::ReadCellsFor)
   bool wave_lanes = false;
-  std::uint64_t lane_scratch_bytes = 0;
   // Admitted composition constraints, independently of the requested settings.
   bool owners_alone = false, prompts_alone = false, common_read = false;
   // A joined prompt step's rows (0: unbounded; PolicyRule::joined_prompt_rows).

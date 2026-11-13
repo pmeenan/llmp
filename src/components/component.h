@@ -372,9 +372,10 @@ struct RefSegment {
 // innermost. `stream` is [width, rows] in and out (an embedding's out
 // only); `features` [feature width, rows] the feature a drafter's
 // embedding reads; an output head writes `logits` [vocab, outputs], when
-// `greedy` `tokens_out`, and a drafter's head `features_out` [feature
-// width, outputs]. Weights are decoded to F32 by role (empty where not in
-// use), with their shapes. State is per segment and contract tensor: every
+// `greedy` `tokens_out`, a drafter's head `features_out` [feature
+// width, outputs] and a block drafter's confidence head `confidence_out`
+// [1, outputs] (FragmentOut::confidence, never its features). Weights are decoded to F32 by role
+// (empty where not in use), with their shapes. State is per segment and contract tensor: every
 // cell's values, `state_cells[tensor]` cells, read and written in the
 // contract's encoding (each value stored rounded to it).
 struct RefIO {
@@ -412,6 +413,7 @@ struct RefIO {
   std::vector<double> logits{};
   std::vector<std::int32_t> tokens_out{};
   std::vector<double> features_out{};
+  std::vector<double> confidence_out{};
 
   std::uint32_t rows() const {
     std::uint32_t n = 0;

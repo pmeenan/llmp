@@ -397,6 +397,9 @@ class StepProgram {
   // Exact new main-pool backing for a private view when its producer reuses
   // already paid immutable lanes. This describes resources, never capability.
   virtual std::uint64_t private_pool_bytes() const { return pool_bytes(); }
+  // The scratch each of its concurrent lanes draws (the widest lane's),
+  // from the launch's lane slices; zero without lanes.
+  virtual std::uint64_t lane_scratch_bytes() const { return 0; }
   virtual std::uint64_t host_bytes() const = 0;
   virtual std::uint64_t launches() const = 0;
   // Privacy-safe static plan facts only. No values, addresses or tensor names.
@@ -510,6 +513,9 @@ class ForwardingStepProgram : public StepProgram {
   std::uint64_t pool_bytes() const override { return program_ ? program_->pool_bytes() : 0; }
   std::uint64_t private_pool_bytes() const override {
     return program_ ? program_->private_pool_bytes() : 0;
+  }
+  std::uint64_t lane_scratch_bytes() const override {
+    return program_ ? program_->lane_scratch_bytes() : 0;
   }
   std::uint64_t host_bytes() const override { return program_ ? program_->host_bytes() : 0; }
   std::uint64_t launches() const override { return program_ ? program_->launches() : 0; }

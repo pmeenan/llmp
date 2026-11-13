@@ -1,0 +1,20 @@
+{
+ "slice": "M3.5 S1 (lane scratch from the measured need; DSpark confidence's own reference output)",
+ "written": "2026-11-13, before any run of the checks below",
+ "base": "main 3e539765 (old arm: tools/refbuild build 3e539765 --target llmp-runtime on spark-b)",
+ "host": "spark-b, one spark-job --gpu ticket; cool host (no other job in the minute before)",
+ "speed": {
+  "family": "deepseek (tools/speed_gate.py, its default configuration: DSpark speculation, wave_form plain, 4 slots, 262,144 context)",
+  "blocks": 2,
+  "plan": "speed_gate.py plan --family deepseek --blocks 2 (its own arm order and priming run)",
+  "rule": "coarse D-085 check: for every speed metric speed_gate.py verdict prints (C1/C2/C4 decode and prefill), the mean slowdown of new against old over the 2 blocks is at most +10.0%; otherwise FAIL and the slice is reworked. speed_gate's own 1% verdict is printed for information, not gated",
+  "early_stop": "none (the tool's early stop judges its 1% gate, not this rule)"
+ },
+ "functional": {
+  "what": "DSpark at draft_rows 4 and 5 with max_slots 4, which main refuses at startup (fixed 4 MiB per-lane scratch, kLaneScratchBytes)",
+  "how": "speed_gate.py run --family deepseek --label new --prime with the default configuration plus draft_rows = 4, then = 5",
+  "rule": "the runtime starts and every request of the priming run (C1/C2/C4) completes with no error or problem recorded; nothing else is claimed (acceptance and speed at deeper drafts are S1b's)"
+ },
+ "exactness": "outputs bit-reproducible at a fixed composition stay so: the lane slices' size changes neither a plan nor a kernel's arithmetic (no plan reads it); covered by the targeted unit tests, not by a separate run",
+ "not_run": "Qwen3.8-27B joined prefill: joined prompt steps are not lane steps (lanes tag only multi-owner decode, verify and draft steps, engine/component_source.cc), so S1 does not change their executed path; it is J1c's measurement"
+}

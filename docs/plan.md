@@ -579,14 +579,18 @@ D1, D2 and T9 landed; details in the audit above):
       pool churn is unproven. G8: about 24,000 once-per-run pool regrowth
       creates after a load (1.6-1.8 s of lane time; 95 s unexplained on the
       pre-G3 arm); check swap-table first-output times and batch the creates.
-- [ ] **S1 owed** (`lower.cc`, I1/I2 lowering): `kLaneScratchBytes` (4 MiB,
-      `runtime/component_build.cc`) is a constant, not a measured resource
-      (D-102): size it from the real need (refuses draft_rows >= 4 at four
-      slots). DSpark's confidence leaves through the features output slot: give
-      it its own output kind. Then S1b: per-request acceptance profile,
-      two-graph draft/verify, verify graphs keyed by total rows, and re-measure
-      C2/C4 budgeted verify. The antirez `DeepSeek-V4-Flash-DSpark-support-0731`
-      GGUF (arch `deepseek4-dspark`) has no mapping.
+- [ ] **S1 owed** (`lower.cc`, I1/I2 lowering): *S1 done 2026-11-13*
+      (docs/experiments/m35-s1-lane-scratch/): the fixed `kLaneScratchBytes`
+      is gone; each program reports its lane need and setup sizes the lanes
+      from the widest (D-102), so DSpark `draft_rows` 4 and 5 start at four
+      slots (3.78 MiB per lane at the default depth, 7.58 MiB at 4-5);
+      DSpark's confidence has its own reference output. Still owed: S1b,
+      per-request acceptance profile, two-graph draft/verify, verify graphs
+      keyed by total rows, a typed host confidence span in place of
+      `ExtractDraftConfidences`' size match (`runtime/llm_execution.cc`), and
+      re-measure C2/C4 budgeted verify. The antirez
+      `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
+      has no mapping.
 - [ ] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
       slot's first shape on Qwen3.8-27B); make plans slot-independent (state
       addresses as inputs); re-measure joined prefill on K1's kernel and drop the
@@ -1057,8 +1061,8 @@ family" guide, and its long-context scaling work.
       shapes (65 → 160 plans) and slowed C2/C4 in the screen, and the C1-only
       form gave 2.4% lower C1 decode in two ABBA blocks (lower in all four
       pairs, inside the 2.6% noise band, so no gain); it stays a
-      diagnostic, off. Depths past 3 do not start at four slots (the fixed
-      4 MiB per-lane scratch). Still owed for this item: the per-request
+      diagnostic, off. Depths past 3 did not start at four slots (the fixed
+      4 MiB per-lane scratch; fixed by S1, 2026-11-13). Still owed for this item: the per-request
       acceptance profile, draft and verify as two graphs, and verify graphs
       keyed by total rows (per-request row counts as device inputs), without
       which a per-request budget at C2/C4 multiplies shapes*; [evidence and screen](experiments/m35-dspark-confidence-budget/README.md)).

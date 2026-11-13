@@ -304,6 +304,11 @@ void Compare(const Instance& in, std::span<const format::TensorFormat> formats,
     if (graph->step.features.valid()) {
       check(graph->step.features, io.features_out, "features");
     }
+    // A block drafter's confidence head: its own output, never its features.
+    if (graph->step.confidence.valid()) {
+      ASSERT_FALSE(io.confidence_out.empty());
+      check(graph->step.confidence, io.confidence_out, "confidence");
+    }
     for (const StepState& st : graph->step.state) {
       const std::uint8_t slot = step.shape.segments.at(st.ref.segment).slot;
       auto values = exec->Values(st.tensor);

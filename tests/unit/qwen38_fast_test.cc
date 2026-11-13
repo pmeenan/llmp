@@ -3478,7 +3478,8 @@ struct Environment {
                 pr::CopyKind::kHostToDevice) &&
            Finish();
   }
-  void Open(bool declared = false, kn::LaneConfiguration lanes = {}) {
+  void Open(bool declared = false, kn::LaneConfiguration lanes = {},
+            std::uint64_t lane_scratch = 0) {
     auto opened = pr::cuda::OpenDeviceExecution(0);
     ASSERT_TRUE(opened);
     execution = std::move(*opened);
@@ -3544,6 +3545,10 @@ struct Environment {
     const auto pool = Allocate(kPool);
     pool_base = pool;
     ASSERT_NE(pool, 0U);
+    if (lanes.count != 0) {
+      auto sized = backend->SizeLanes(lane_scratch);
+      ASSERT_TRUE(sized) << (sized ? "" : sized.error());
+    }
     auto made_launch = backend->Launch({.base = pool, .size = Bytes(kPool)}, selected_state);
     ASSERT_TRUE(made_launch) << (made_launch ? "" : made_launch.error());
     launch = std::move(*made_launch);
@@ -4000,15 +4005,16 @@ TEST_F(SelectedHcStepProgramTest, PhysicalReportCountFillMatchesConcreteLaunches
 
 TEST_F(SelectedHcStepProgramTest, DeclaredLaneResourcesBindAndCaptureChangedInputs) {
   auto& e = *environment;
-  constexpr kn::LaneConfiguration lanes{.count = 4, .scratch_bytes_per_lane = 1U << 20};
-  ASSERT_NO_FATAL_FAILURE(e.Open(true, lanes));
+  constexpr kn::LaneConfiguration lanes{.count = 4};
+  constexpr std::uint64_t kLaneScratch = 1U << 20;
+  ASSERT_NO_FATAL_FAILURE(e.Open(true, lanes, kLaneScratch));
   const auto table = e.backend->Backend();
   ASSERT_NE(table.owner, nullptr);
   EXPECT_EQ(table.owner->backend().lanes, lanes);
   EXPECT_EQ(e.backend->lane_pool_reserve(), 4U << 20);
   auto& context = static_cast<kg::GgmlStepLaunch&>(*e.launch).context();
   EXPECT_EQ(context.lanes(), lanes.count);
-  EXPECT_EQ(context.scratch_size(1).value(), lanes.scratch_bytes_per_lane);
+  EXPECT_EQ(context.scratch_size(1).value(), kLaneScratch);
   const std::array rows{1U, 3U};
   ASSERT_NO_FATAL_FAILURE(e.Build(0, rows, e.features, e.host_outputs));
   ASSERT_NO_FATAL_FAILURE(e.Build(1, std::array{1U}, e.features, e.host_outputs + 2 * kW));
@@ -4020,8 +4026,9 @@ TEST_F(SelectedHcStepProgramTest, DeclaredLaneResourcesBindAndCaptureChangedInpu
 
 TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicatingSerialAllowance) {
   auto& e = *environment;
-  constexpr kn::LaneConfiguration lanes{.count = 4, .scratch_bytes_per_lane = 1U << 20};
-  ASSERT_NO_FATAL_FAILURE(e.Open(true, lanes));
+  constexpr kn::LaneConfiguration lanes{.count = 4};
+  constexpr std::uint64_t kLaneScratch = 1U << 20;
+  ASSERT_NO_FATAL_FAILURE(e.Open(true, lanes, kLaneScratch));
   ir::Builder builder;
   // Product groups stay on the serial stream because another concrete
   // member can use cuBLAS. The token path supports VisibleTopK with typed
@@ -4058,7 +4065,7 @@ TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicati
                           .activations = e.activations,
                           .activation_bytes = kActivation,
                           .activation_alignment = 256};
-  std::array<std::uint64_t, 2> ordinary{};
+  std::array<std::uint64_t, 2> ordinary{}, lane_need{};
   for (const bool lane : {false, true}) {
     pl::LaneTags tags;
     if (lane) tags.push_back({step.graph.producer(out), {.lane = 1, .region = 1}});
@@ -4077,19 +4084,23 @@ TEST_F(SelectedHcStepProgramTest, LaneScratchUsesTheReservedTailWithoutDuplicati
     auto program = e.backend->Lower({*plan, step, shape, addresses, 4096});
     ASSERT_TRUE(program) << (program ? "" : program.error());
     ordinary[lane ? 1 : 0] = (*program)->pool_bytes();
+    lane_need[lane ? 1 : 0] = (*program)->lane_scratch_bytes();
     ASSERT_TRUE((*program)->Bind(*e.launch));
   }
   EXPECT_EQ(ordinary[0], 256U);  // Two slices * eight I32 IDs, aligned to 256.
   EXPECT_EQ(ordinary[1], 0U);    // The same draw now uses only the reserved lane tail.
-  EXPECT_EQ(e.backend->lane_pool_reserve(), lanes.count * lanes.scratch_bytes_per_lane);
+  EXPECT_EQ(lane_need[0], 0U);   // Its need moved to the lane, which reports it.
+  EXPECT_EQ(lane_need[1], 256U);
+  EXPECT_EQ(e.backend->lane_pool_reserve(), lanes.count * kLaneScratch);
   auto& context = static_cast<kg::GgmlStepLaunch&>(*e.launch).context();
   EXPECT_EQ(context.scratch_size(0).value(), kPool - e.backend->lane_pool_reserve());
   for (std::uint32_t lane = 1; lane <= lanes.count; ++lane)
-    EXPECT_EQ(context.scratch_size(lane).value(), lanes.scratch_bytes_per_lane);
+    EXPECT_EQ(context.scratch_size(lane).value(), kLaneScratch);
   static_cast<void>(llmp::kernels::RegisterBuildKernels());
   auto independent =
       kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(), {.lanes = lanes});
   ASSERT_TRUE(independent);
+  ASSERT_TRUE((*independent)->SizeLanes(kLaneScratch));
   const auto too_small =
       (*independent)
           ->Launch({.base = e.pool_base, .size = Bytes((*independent)->lane_pool_reserve() - 256)},
@@ -4106,16 +4117,22 @@ TEST_F(SelectedHcStepProgramTest, LaneConfigurationRefusesPartialFundingAndBindi
   auto create = [&](kn::LaneConfiguration lanes) {
     return kg::GgmlBackend::Create(0, *e.execution, e.stream, e.cublas.get(), {.lanes = lanes});
   };
-  EXPECT_FALSE(create({.count = 0, .scratch_bytes_per_lane = 256}));
-  EXPECT_FALSE(create({.count = 2, .scratch_bytes_per_lane = 256}));
-  EXPECT_FALSE(create({.count = 4, .scratch_bytes_per_lane = 0}));
-  EXPECT_FALSE(create({.count = 4, .scratch_bytes_per_lane = 257}));
-  auto backend = create({.count = 4, .scratch_bytes_per_lane = 1U << 20});
+  EXPECT_FALSE(create({.count = 2}));
+  auto backend = create({.count = 4});
   ASSERT_TRUE(backend);
+  // Unsized lanes launch nothing; a size rounds up to whole 256-byte slices.
+  EXPECT_FALSE((*backend)->Launch({.base = e.pool_base, .size = Bytes(kPool)}, e.selected_state));
+  const auto sized = (*backend)->SizeLanes((1U << 20) - 255);
+  ASSERT_TRUE(sized) << (sized ? "" : sized.error());
+  EXPECT_EQ(*sized, 4U << 20);
+  EXPECT_EQ((*backend)->SizeLanes(0).value_or(0), 4U * 256U);  // never an empty lane
+  ASSERT_TRUE((*backend)->SizeLanes(1U << 20));
   EXPECT_FALSE(
       (*backend)->Launch({.base = e.pool_base, .size = Bytes((4U << 20) - 256)}, e.selected_state));
   auto retry = (*backend)->Launch({.base = e.pool_base, .size = Bytes(kPool)}, e.selected_state);
   ASSERT_TRUE(retry) << (retry ? "" : retry.error());
+  // Sizing is the launches' to come, never a live launch's.
+  EXPECT_FALSE((*backend)->SizeLanes(2U << 20));
   ASSERT_TRUE(e.Finish());
   retry->reset();
   (*backend)->LaunchReleased();

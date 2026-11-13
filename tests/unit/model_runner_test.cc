@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <expected>
+#include <format>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -1101,7 +1102,14 @@ class LaunchReserveTest : public ModelRunnerTest {
     options.pool_bytes = kOrdinary;
     return options;
   }
-  void Configure(en::RunnerConfig& config) override { config.launch_pool_reserve = kLaneTail; }
+  void Configure(en::RunnerConfig& config) override {
+    config.size_lanes =
+        [this](std::uint64_t per_lane) -> std::expected<std::uint64_t, std::string> {
+      sized_.push_back(per_lane);
+      return kLaneTail;
+    };
+  }
+  std::vector<std::uint64_t> sized_;
 };
 TEST_F(LaunchReserveTest, AddsImmutableLaneTailOnceOutsideTheOrdinaryScratchMargin) {
   constexpr auto expected =
@@ -1112,6 +1120,48 @@ TEST_F(LaunchReserveTest, AddsImmutableLaneTailOnceOutsideTheOrdinaryScratchMarg
   EXPECT_EQ(runner_->pool_bytes(), expected);
   ASSERT_TRUE(Run(Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}), {{17}}));
   EXPECT_EQ(runner_->pool_needed(), expected);
+  // Setup sized the lanes once, from what its steps measured (none here).
+  EXPECT_EQ(sized_, std::vector<std::uint64_t>{0});
+}
+
+// The lanes are sized from the widest lane scratch the setup measured, with
+// the pool's quarter margin (D-102: the real need, no constant); a later
+// step needing more is refused before it binds, not run on short lanes.
+class LaneSizingTest : public ModelRunnerTest {
+ protected:
+  static constexpr std::uint64_t kWide = 5000;  // a setup verify's lane need
+  ts::FakeSourceOptions SourceOptions() override {
+    auto options = ModelRunnerTest::SourceOptions();
+    options.lane_bytes = [this](const pl::StepShape& shape) -> std::uint64_t {
+      return shape.rows() > rows_ ? kWide * 4 : shape.rows() > 1 ? kWide : 100;
+    };
+    return options;
+  }
+  void Configure(en::RunnerConfig& config) override {
+    config.size_lanes =
+        [this](std::uint64_t per_lane) -> std::expected<std::uint64_t, std::string> {
+      sized_.push_back(per_lane);
+      return per_lane * 4;
+    };
+  }
+  std::uint32_t rows_ = UINT32_MAX;
+  std::vector<std::uint64_t> sized_;
+};
+TEST_F(LaneSizingTest, SizesLanesFromTheWidestMeasuredNeed) {
+  ASSERT_EQ(sized_.size(), 1U);
+  const std::uint64_t each = ((kWide + kWide / 4) + 255) / 256 * 256;
+  EXPECT_EQ(sized_.front(), each);
+  const auto extent_rounded = [](std::uint64_t v) { return (v + kExtent - 1) / kExtent * kExtent; };
+  EXPECT_EQ(launched_pool_, extent_rounded(4 * each));
+  EXPECT_NE(runner_->report_json().find(
+                std::format(R"("lane_scratch":{},"lane_reserve":{})", each, 4 * each)),
+            std::string::npos);
+  ASSERT_TRUE(Run(Shape(pl::Phase::kDecode, {Seg(0, 0, 1, 1)}), {{17}}));
+  // A shape past what setup measured needs more than the lanes hold.
+  rows_ = 1;
+  const auto wider = runner_->PrepareStep(Shape(pl::Phase::kPrefill, {Seg(0, 1, 3, 1)}));
+  ASSERT_FALSE(wider);
+  EXPECT_NE(wider.error().find("lane scratch"), std::string::npos) << wider.error();
 }
 class ExpansionCoverageTest : public ModelRunnerTest {
  protected:

@@ -684,15 +684,18 @@ primitive ids). It is deterministic. The steps:
   implementation sets can differ. Occupancy proves capacity, not speed or
   quality. Pattern digest v3 includes this qualification contract. See
   [the decode-ladder measurements](experiments/decode-ladder-r6.md).
-  The backend declares its future lane count and per-lane scratch before
-  measurement. Sources generate owner-lane tags only for that execution domain;
-  the same facts enter plan/backend identity, configure the launch, and are
-  checked at binding. Binding never silently changes a planned lane schedule.
-  Current four-lane launches reserve four 4 MiB slices beside measured stream
-  scratch. Region-bearing program measurement also includes four lane maxima
-  before the runner's 25% margin. This existing conservative overlap remains
-  safe; physical-placement work must unify the accounting rather than remove
-  the launch reserve without funding ordinary stream scratch.
+  The backend declares its future lane count before measurement. Sources
+  generate owner-lane tags only for that execution domain; the count enters
+  plan/backend identity, configures the launch, and is checked at binding.
+  Binding never silently changes a planned lane schedule. A lane's scratch is
+  in no plan: each program reports its widest lane's need
+  (`StepProgram::lane_scratch_bytes`), the runner sizes the launch's lanes
+  from the widest its setup and commit shapes measured, with the pool's 25%
+  margin (`RunnerConfig::size_lanes`, `DeviceBackend::SizeLanes`; D-102), and
+  reserves those slices at the pool's end beside the measured stream scratch.
+  A later step needing more is refused before binding (`ModelRunner::Planned`,
+  a private batch's resources), and binding still holds each plan's lane need
+  against the launch's slices.
 - **Lanes** (`lanes.h`) and **placement** (`placement.h`): ports of
   `AssignLanes` and `PlaceActivations` onto the IR's steps (largest first,
   lowest free offset, step lifetimes, regions live for their spans). The

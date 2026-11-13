@@ -521,17 +521,18 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadGraphMatchesSameAuthorFormulaOnRe
     auto ref_ok = head_inst->def->reference(ref_io);
     ASSERT_TRUE(ref_ok.has_value()) << ref_ok.error();
 
-    auto ir_features = head_exec->Values(head_graph->step.confidence);
+    auto ir_confidence = head_exec->Values(head_graph->step.confidence);
     auto ir_greedy = head_exec->Ints(head_graph->step.greedy);
-    ASSERT_TRUE(ir_features.has_value());
+    ASSERT_TRUE(ir_confidence.has_value());
     ASSERT_TRUE(ir_greedy.has_value());
-    ASSERT_EQ(ir_features->size(), 8U);
+    ASSERT_EQ(ir_confidence->size(), 8U);
     ASSERT_EQ(ir_greedy->size(), 8U);
-    ASSERT_EQ(ref_io.features_out.size(), 8U);
+    ASSERT_EQ(ref_io.confidence_out.size(), 8U);
+    EXPECT_TRUE(ref_io.features_out.empty());  // its confidence is not its features
     ASSERT_EQ(ref_io.tokens_out.size(), 8U);
     for (std::size_t r = 0; r < 8; ++r) {
-      EXPECT_NEAR((*ir_features)[r], static_cast<float>(ref_io.features_out[r]), 1e-5F);
-      EXPECT_NEAR((*ir_features)[r], row_confs[r], 1e-5F);
+      EXPECT_NEAR((*ir_confidence)[r], static_cast<float>(ref_io.confidence_out[r]), 1e-5F);
+      EXPECT_NEAR((*ir_confidence)[r], row_confs[r], 1e-5F);
       EXPECT_EQ((*ir_greedy)[r], ref_io.tokens_out[r]);
       EXPECT_EQ((*ir_greedy)[r], draft_tokens[r]);
     }

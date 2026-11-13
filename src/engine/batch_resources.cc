@@ -268,8 +268,8 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
       private_route = private_route || !runner.CheckRouting(candidate);
     }
     if (built_for_shared && !private_route && envelope->scratch <= runner.activation_bytes() &&
-        runner.config_.launch_pool_reserve <= runner.pool_bytes() &&
-        envelope->pool <= runner.pool_bytes() - runner.config_.launch_pool_reserve &&
+        runner.launch_pool_reserve_ <= runner.pool_bytes() &&
+        envelope->pool <= runner.pool_bytes() - runner.launch_pool_reserve_ &&
         envelope->inputs <= runner.programs_.runs().staging_bytes() &&
         envelope->outputs <= runner.outputs_staging_bytes_) {
       bool has_later_unbuilt = false;
@@ -291,6 +291,10 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     if (!Add(inputs, 1, envelope->inputs))
       return fail(kn::ResourceError::kBounds, "private batch immutable input extent overflows");
   }
+  // Private resources share the launch's lane slices, sized at setup.
+  if (maximum.lanes != 0 && maximum.lanes > runner.lane_scratch_)
+    return fail(kn::ResourceError::kBounds,
+                "a batch step's lane scratch exceeds the launch's lanes");
   data->private_resources = private_route || maximum.scratch > runner.activation_bytes() ||
                             maximum.pool > runner.pool_bytes() ||
                             maximum.inputs > runner.programs_.runs().staging_bytes() ||
@@ -425,6 +429,7 @@ std::expected<PromptBatch, kn::ResourceFailure> PromptBatch::Prepare(
     const auto& measured = data->entries[i].measured;
     if (actual->scratch > maximum.scratch || (**program).private_pool_bytes() > main_pool ||
         actual->inputs > measured.inputs || actual->outputs > measured.outputs ||
+        (actual->lanes != 0 && actual->lanes > runner.lane_scratch_) ||
         ((**program).routed() && (**program).routed()->pinned_bytes() > data->route_bytes))
       return fail(kn::ResourceError::kBounds, "private bound plan exceeds its measured resources");
     // The source's construction owner remains intact until an independent

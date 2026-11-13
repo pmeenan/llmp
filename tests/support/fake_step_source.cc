@@ -136,6 +136,8 @@ class FakeProgram final : public kn::StepProgram {
 
   std::uint64_t scratch_bytes() const override { return scratch_; }
   std::uint64_t pool_bytes() const override { return options_->pool_bytes; }
+  std::uint64_t lane_scratch_bytes() const override { return lane_; }
+  void SetLane(std::uint64_t lane) { lane_ = lane; }
   kn::PlanCoverage plan_coverage() const override { return options_->plan_coverage; }
   std::uint64_t host_bytes() const override { return host_; }
   std::uint64_t launches() const override { return launches_; }
@@ -361,7 +363,7 @@ class FakeProgram final : public kn::StepProgram {
   std::vector<kn::OutputSlot> retained_;
   std::vector<kn::TensorUse> uses_;
   std::vector<std::size_t> extra_;
-  std::uint64_t scratch_ = 0, host_ = 0, launches_ = 0;
+  std::uint64_t scratch_ = 0, host_ = 0, launches_ = 0, lane_ = 0;
   bool measuring_ = false, bound_ = false;
   const FakeSourceOptions* options_;
   std::shared_ptr<std::atomic<std::uint64_t>> queued_, executed_, positioned_;
@@ -692,6 +694,7 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
       positioned_, shape.phase);
   program->SetExtra(std::move(extra));
   program->SetRetained(std::move(retained));
+  if (options_.lane_bytes) program->SetLane(options_.lane_bytes(shape));
   if (options_.construction_owner && !program->HoldConstruction(options_.construction_owner()))
     return Refuse("fake construction owner was not admitted");
   return program;

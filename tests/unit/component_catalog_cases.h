@@ -1176,6 +1176,7 @@ inline void RunCatalogTokenCpuCase(const CatalogTokenCase& tc) {
     check(graph->carry2_out, io.carry2, "carry2");
   }
   check(graph->step.features, io.features_out, "features");
+  check(graph->step.confidence, io.confidence_out, "confidence");
   // A candidate selector's walk (its greedy tokens), against the reference's,
   // where the arithmetic is near exact (F32 weights: no argmax near ties).
   if (SelectorWalkChecked(tc) && graph->step.greedy.valid()) {

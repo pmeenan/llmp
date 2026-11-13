@@ -127,12 +127,7 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
   if (backend.registry == nullptr || !backend.lower) {
     return std::unexpected("a component step source needs a kernel source");
   }
-  if ((backend.lanes.count == 0 && backend.lanes.scratch_bytes_per_lane != 0) ||
-      backend.lanes.count > planner::kMaxLanes ||
-      (backend.lanes.count != 0 &&
-       (backend.lanes.scratch_bytes_per_lane == 0 ||
-        backend.lanes.scratch_bytes_per_lane % 256 != 0 ||
-        backend.lanes.scratch_bytes_per_lane > UINT64_MAX / backend.lanes.count)))
+  if (backend.lanes.count > planner::kMaxLanes)
     return std::unexpected("the backend's lane configuration is invalid");
   planner::Policy policy;
   if (options.policy) {
@@ -210,8 +205,7 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
   key.capturable = source->o_.require_capture;
   base::Sha256 facts;
   facts.Update("llmp-plan-backend-v2");
-  facts.Update(std::format("lanes:{}:{};", source_backend.lanes.count,
-                           source_backend.lanes.scratch_bytes_per_lane));
+  facts.Update(std::format("lanes:{};", source_backend.lanes.count));
   facts.Update(std::format("{}:", source_backend.device.device_class.size()));
   facts.Update(source_backend.device.device_class);
   facts.Update(std::format(":{}:{}:{}:{}:", source_backend.device.arch,

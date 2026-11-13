@@ -204,10 +204,12 @@ struct RunnerConfig {
   std::function<std::expected<std::unique_ptr<kernels::StepLaunch>, std::string>(
       std::uint64_t pool_bytes)>
       launch;
-  // What `launch` sets apart of the pool for itself (GGML's concurrent
-  // lanes), at most: added to the pool the setup shapes measured (with its
-  // margin), so what a step draws from the rest never shrinks below it.
-  std::uint64_t launch_pool_reserve = 0;
+  // Sizes the launch's concurrent lanes (GGML's) from the widest lane
+  // scratch the setup shapes measured, with the pool's margin, and returns
+  // what `launch` then sets apart of the pool for them: added to the pool
+  // the setup shapes measured (with its margin), so what a step draws from
+  // the rest never shrinks below it. Unset: the launch has no lanes.
+  std::function<std::expected<std::uint64_t, std::string>(std::uint64_t per_lane)> size_lanes;
   // A weight's address by role and part (the spec's binding to the
   // weights); unset: 0, for sources that bind none.
   std::function<std::uint64_t(const ir::WeightRef&, format::PartRole)> weight_address;
@@ -759,6 +761,9 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
 
   std::uint64_t activations_needed_ = 0;
   std::uint64_t pool_needed_ = 0;
+  // The launch's lane slices (RunnerConfig::size_lanes): each lane's scratch
+  // and their reserve at the pool's end.
+  std::uint64_t lane_scratch_ = 0, launch_pool_reserve_ = 0;
   std::uint64_t host_input_bytes_ = 0;
   std::uint64_t plan_floor_bytes_ = 0;
   void* inputs_staging_ = nullptr;

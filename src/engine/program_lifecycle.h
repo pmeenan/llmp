@@ -21,7 +21,7 @@ class PagedNode;
 // does not pay construction: its caller already owns the graph/compiler grant.
 // Input staging excludes device-carried feature ports unless requested.
 struct ProgramEnvelope {
-  std::uint64_t scratch = 0, pool = 0, host = 0, launches = 0;
+  std::uint64_t scratch = 0, pool = 0, lanes = 0, host = 0, launches = 0;
   std::uint64_t inputs = 0, outputs = 0;
   static std::expected<ProgramEnvelope, std::string> Measure(const kernels::StepProgram& program,
                                                              bool stage_features = false);

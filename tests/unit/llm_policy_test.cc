@@ -23,11 +23,7 @@ rt::LlmSourceCapabilities Source() {
 constexpr llmp::kernels::BackendCapabilities kBackend{
     .owner_lanes = 4, .device_tokens = true, .indexed_masks = true};
 rt::LlmPolicyRequest Request() {
-  return {.owners = 4,
-          .read_align = 256,
-          .wave_lanes = true,
-          .lane_scratch_bytes = 4096,
-          .lookahead = 3};
+  return {.owners = 4, .read_align = 256, .wave_lanes = true, .lookahead = 3};
 }
 
 // The read buckets a request names are the policy's (the slots' and the
@@ -56,7 +52,6 @@ TEST(LlmServingPolicyTest, ActualCapabilitiesAndPreferencesDetermineOneOwnedValu
   EXPECT_EQ(policy->batching().max_segment_rows, 128U);
   EXPECT_TRUE(policy->batching().join_prefill);
   EXPECT_EQ(policy->lanes().count, 4U);
-  EXPECT_EQ(policy->lanes().scratch_bytes_per_lane, 4096U);
   EXPECT_TRUE(policy->device_tokens());
   EXPECT_TRUE(policy->indexed_masks());
   EXPECT_EQ(policy->lookahead(), 3U);
@@ -68,7 +63,6 @@ TEST(LlmServingPolicyTest, DisablingLanesRemovesTheirActualWorkspace) {
   const auto policy = rt::LlmServingPolicy::Resolve(Source(), kBackend, request);
   ASSERT_TRUE(policy) << policy.error();
   EXPECT_EQ(policy->lanes().count, 0U);
-  EXPECT_EQ(policy->lanes().scratch_bytes_per_lane, 0U);
 }
 
 TEST(LlmServingPolicyTest, ASettingCannotSupplyAbsentBackendSupport) {
@@ -128,11 +122,10 @@ TEST(LlmServingPolicyTest, MalformedPhysicalDeclarationsFailBeforeAssembly) {
   auto request = Request();
   request.read_align = 257;
   EXPECT_FALSE(rt::LlmServingPolicy::Resolve(Source(), kBackend, request));
-  request = Request();
-  request.lane_scratch_bytes = UINT64_MAX;
-  EXPECT_FALSE(rt::LlmServingPolicy::Resolve(Source(), kBackend, request));
   auto backend = kBackend;
   backend.owner_lanes = 5;
+  EXPECT_FALSE(rt::LlmServingPolicy::Resolve(Source(), backend, Request()));
+  backend.owner_lanes = 0;
   EXPECT_FALSE(rt::LlmServingPolicy::Resolve(Source(), backend, Request()));
 }
 

@@ -26,7 +26,7 @@ class FakeDeviceBackend final : public DeviceBackend {
 
   std::uint64_t library_workspace_bytes() const override { return kFakeLibraryWorkspaceBytes; }
   std::uint64_t persistent_bytes() const override { return 0; }
-  std::uint64_t lane_pool_reserve() const override { return 0; }
+  std::expected<std::uint64_t, std::string> SizeLanes(std::uint64_t) override { return 0; }
   const execution::Registry& registry() const override { return registry_; }
   const planner::DeviceFacts& device() const override { return facts_; }
   StepBackend Backend() override {

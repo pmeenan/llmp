@@ -112,6 +112,9 @@ struct FakeSourceOptions {
   bool joined_inputs = false;  // one joined token and position input
   std::uint64_t host_bytes = 4096;
   std::uint64_t pool_bytes = 0;
+  // Each concurrent lane's scratch a program reports, by its shape's rows
+  // (unset: none).
+  std::function<std::uint64_t(const planner::StepShape&)> lane_bytes;
   // An additional activation root, independent of host staging. Tests use it
   // to exercise exact-shape workspace admission after startup measurement.
   std::uint64_t extra_activation_bytes = 0;
