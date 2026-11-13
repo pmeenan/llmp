@@ -1,0 +1,7 @@
+{
+ "format": "llmp-c9-decode-bounds/1",
+ "registered": "2026-11-12 (F11b), before the first run of the generator or the comparison",
+ "comparison": "our import route (the act-order permuted AffineUnpack and kInputOrder routes on the source bytes) plus DecodeRows of format::Layout::kPermutedSplit against GPTQModel 7.8.0 TorchLinear.dequantize_weight (scales[g_idx] * (q - zeros[g_idx]), after its own GPTQ v1-to-v2 zero-point conversion) on real act-order modules: the shuyuej GPTQ checkpoint (desc_act true) as stored, and the RedHatAI compressed-tensors checkpoint (actorder group), whose codes compressed-tensors 0.20.1's unpack_from_int32 unpacks (0.20.1 has no g_idx path) and the generator repacks to GPTQ's int32 layout with the symmetric zero point 8; F16 and BF16 scales widened exactly to F32 so upstream computes in F32",
+ "reasoning": "q - z is a small integer and the scale an exactly widened F16 or BF16, so the product is exact in F32 on both sides and upstream's output has no variance of its own: the bound is bit equality, and any difference is a permutation, packing, offset or group-indexing bug",
+ "per_case": "bit-equal (SHA-256 of the F32 output rows)"
+}

@@ -577,12 +577,13 @@ std::optional<std::string> CompanionStem(std::string_view name, format::PartRole
   if (part != format::PartRole::kBlockScales && part != format::PartRole::kTensorScale &&
       part != format::PartRole::kBiases && part != format::PartRole::kZeros &&
       part != format::PartRole::kInputSigns && part != format::PartRole::kOutputSigns &&
-      part != format::PartRole::kCodebookMarker) {
+      part != format::PartRole::kCodebookMarker && part != format::PartRole::kInputOrder) {
     return std::nullopt;
   }
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-        ".scales", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+        ".weight_input_order", ".scales", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg",
+        ".mul1"}) {
     if (name.size() > suffix.size() && name.ends_with(suffix)) {
       return std::format("{}.weight", name.substr(0, name.size() - suffix.size()));
     }
@@ -2409,8 +2410,8 @@ Status ValidateMapping(const Mapping& m) {
     }
     // A role bound once a layer type: rules for one role and part may
     // split the layer types between them (no types: all of them).
-    if (!IsName(t.role) ||
-        static_cast<std::uint8_t>(t.part) > static_cast<std::uint8_t>(format::PartRole::kZeros)) {
+    if (!IsName(t.role) || static_cast<std::uint8_t>(t.part) >
+                               static_cast<std::uint8_t>(format::PartRole::kInputOrder)) {
       return Refuse(at, "an invalid role or part, or one bound twice");
     }
     std::string& bound = roles[{t.slot, t.role, t.part}];

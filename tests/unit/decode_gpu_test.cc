@@ -1262,6 +1262,15 @@ TEST_F(DecodeGpuTest, RefusesWhatTheDecodersCannotRead) {
   unsupported.layout = Layout::kGgmlBlocks;
   EXPECT_FALSE(decode::DecoderOf(unsupported).has_value());
   EXPECT_TRUE(Failed(decode::OperandOf({.format = unsupported, .parts = w->parts})).has_value());
+  // Act-order affine weights (kPermutedSplit) have no device decoder yet:
+  // every product refuses them rather than read their codes unpermuted.
+  TensorFormat permuted{
+      .encoding = Encoding::kAffine,
+      .params = {.bits = 4, .group = 32, .scale = format::AffineScale::kF16, .zero_point = true},
+      .layout = Layout::kPermutedSplit,
+      .shape = {.ne = {256, 64, 1, 1}, .rank = 2}};
+  EXPECT_FALSE(decode::DecoderOf(permuted).has_value());
+  EXPECT_TRUE(Failed(decode::OperandOf({.format = permuted, .parts = w->parts})).has_value());
   // A part missing, short, or given twice; a matrix past the format's.
   std::vector<decode::DevicePart> parts = w->parts;
   EXPECT_TRUE(Failed(decode::OperandOf({.format = w->format, .parts = std::span(parts).first(1)}))

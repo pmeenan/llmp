@@ -21,8 +21,9 @@
 //       our own decode); real tensors against ExLlamaV3 are in M35RealWeightsTest.
 //   M35RealWeightsTest (label `models`): archived tensors decoded by our CPU decoder (and, for
 //       safetensors affine formats, the import's AffineUnpack route) against upstream decoders:
-//       ggml's to_float for GGUF; goldens from ExLlamaV3, AutoAWQ, MLX, compressed-tensors and
-//       PrismML's llama.cpp fork (tools/reference/*_decode_golden.py).
+//       ggml's to_float for GGUF; goldens from ExLlamaV3, AutoAWQ, MLX, compressed-tensors,
+//       GPTQModel (act-order GPTQ and compressed-tensors) and PrismML's llama.cpp fork
+//       (tools/reference/*_decode_golden.py).
 //   M35KernelInternalConsistencyTest: component graphs run on the CPU reference executor against
 //       the same component's scalar reference, then planned and lowered. Internal consistency of
 //       one author's two implementations; not an independent reference.
@@ -3291,29 +3292,20 @@ TEST(M35RealWeightsTest, AwqAndMlxAffineDecodeMatchUpstreamDequantizers) {
 // Real compressed-tensors pack-quantized modules (Gemma 4 QAT W4A16, symmetric int4, group 32,
 // actorder null): our import route plus CPU decode against compressed-tensors'
 // PackedQuantizationCompressor.decompress (pinned quant image;
-// tools/reference/ct_decode_golden.py). The archived RedHatAI checkpoint (actorder = group) is
-// refused instead (the next test). Label `models`.
+// tools/reference/ct_decode_golden.py). The act-order checkpoints are compared in the next test.
+// Label `models`.
 TEST(M35RealWeightsTest, CompressedTensorsPackQuantizedDecodeMatchesUpstream) {
   CompareAffineGolden("m35-c9-ct-decode", "ct_decode.json", 3U);
 }
 
-// The archived GPTQ (shuyuej, desc_act = true) and RedHatAI compressed-tensors (actorder = group)
-// checkpoints carry non-static g_idx in every module; the importer refuses them
-// (Rule::kUnsupported, "g_idx is not static group order"). This test pins that refusal. No archived
-// GPTQ checkpoint has static group order, so GPTQ decode has no real-weight comparison yet; static
-// compressed-tensors checkpoints are compared above.
-TEST(M35RealWeightsTest, ArchivedGptqAndCompressedTensorsDescActCheckpointsAreRefused) {
-  const std::filesystem::path hf = golden::DefaultPaths().archive / "hf";
-  for (const std::string_view rel :
-       {"shuyuej/Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8",
-        "RedHatAI/"
-        "Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812"}) {
-    ASSERT_TRUE(std::filesystem::exists(hf / rel)) << rel;
-    auto cp = import::ReadCheckpoint(hf / rel);
-    ASSERT_FALSE(cp.has_value()) << rel << " was read; its g_idx is not static order";
-    EXPECT_EQ(cp.error().rule, import::Rule::kUnsupported) << cp.error().ToString();
-    EXPECT_NE(cp.error().ToString().find("g_idx"), std::string::npos) << cp.error().ToString();
-  }
+// Real act-order modules (format::Layout::kPermutedSplit): the archived GPTQ checkpoint (shuyuej
+// Llama 3.3 70B, desc_act = true) and compressed-tensors checkpoint (RedHatAI Llama 3.3 70B W4A16,
+// actorder = group), whose g_idx is not static group order. Our import route (the permuted codes
+// and the input order from g_idx) plus CPU decode against GPTQModel's
+// TorchLinear.dequantize_weight (pinned quant image; tools/reference/actorder_decode_golden.py),
+// bit-equal. Label `models`.
+TEST(M35RealWeightsTest, ActOrderGptqAndCompressedTensorsDecodeMatchesGptqModel) {
+  CompareAffineGolden("m35-f11b-actorder-decode", "actorder_decode.json", 6U);
 }
 
 // PQ2_0 rows of real Ternary-Bonsai-27B tensors: our CPU decoder against PrismML's llama.cpp fork's

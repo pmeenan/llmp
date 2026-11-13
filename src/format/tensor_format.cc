@@ -137,6 +137,8 @@ bool Holds(Layout layout, const EncodingInfo& info) {
       return BlockScaled(info);
     case Layout::kExl3Tiles:
       return info.id == Encoding::kExl3Trellis;
+    case Layout::kPermutedSplit:
+      return info.id == Encoding::kAffine;
   }
   return false;
 }
@@ -190,9 +192,10 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
       break;
     }
     case Layout::kSplit:
+    case Layout::kPermutedSplit:
     case Layout::kRowInterleaved:
     case Layout::kScaleAtoms: {
-      if (f.encoding == Encoding::kAffine) {  // kSplit only (Holds)
+      if (f.encoding == Encoding::kAffine) {  // kSplit or kPermutedSplit only (Holds)
         if (k % f.params.group != 0) {
           return std::unexpected(FormatError::kBlock);
         }
@@ -204,6 +207,9 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
         if (ok) {
           ok = f.params.zero_point ? add(PartRole::kZeros, Mul(row.zeros, n))
                                    : add(PartRole::kBiases, Mul(row.scales, n));
+        }
+        if (ok && f.layout == Layout::kPermutedSplit) {
+          ok = add(PartRole::kInputOrder, Mul(k, 4));
         }
         break;
       }
@@ -431,7 +437,10 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
       return k / unit.elements * unit.bytes;
     }
     case Layout::kSplit:
+    case Layout::kPermutedSplit:
       if (format.encoding == Encoding::kAffine) {
+        // The input order is one vector a matrix, not a part of rows.
+        if (role == PartRole::kInputOrder) return std::unexpected(FormatError::kLayout);
         const AffineRow row = AffineRowOf(format);
         return role == PartRole::kCodes   ? row.codes
                : role == PartRole::kZeros ? row.zeros

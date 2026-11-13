@@ -49,6 +49,18 @@
 //   kExl3Tiles          ExLlamaV3's trellis, I16 [K / 16, N / 16, 16 · k_bits]
 //                       in container order, with its sign vectors and
 //                       codebook marker as further parts.
+//   kPermutedSplit      the affine encoding's kSplit with its K axis
+//                       permuted so each group's inputs are contiguous
+//                       (GPTQ's desc_act, compressed-tensors' actorder
+//                       group: a g_idx that is not static group order),
+//                       and a fourth part, kInputOrder: K U32 a matrix,
+//                       entry i the source input column stored at
+//                       position i (a permutation of 0..K-1). Stored
+//                       column i holds W[n, order[i]], so a product
+//                       reads input order[i] against it. The importer
+//                       sorts the columns stably by group, chosen by the
+//                       g_idx it reads and the encoding, never the
+//                       architecture.
 
 #ifndef LLMP_FORMAT_LAYOUT_H_
 #define LLMP_FORMAT_LAYOUT_H_
@@ -68,6 +80,7 @@ enum class Layout : std::uint16_t {
   kRowInterleaved,
   kScaleAtoms,
   kExl3Tiles,
+  kPermutedSplit,
 };
 
 struct LayoutInfo {

@@ -369,6 +369,59 @@ TEST(ImportIndexedPartsTest, Fp8ReshapePreservesScaleAxesDespiteEqualPartSizes) 
   }
 }
 
+// Act-order affine experts (format::Layout::kPermutedSplit, D-133) gather as whole matrices,
+// each with its own input order; row shards of one would need one order and are refused.
+TEST(ImportIndexedPartsTest, PermutedAffineExpertsGatherWithTheirOwnOrdersAndRowShardsRefuse) {
+  auto matrix = Fmt(Encoding::kAffine, {64, 2});
+  matrix.layout = Layout::kPermutedSplit;
+  auto gathered = Fmt(Encoding::kAffine, {64, 2, 3});
+  gathered.layout = Layout::kPermutedSplit;
+  const auto parts = format::PartsOf(matrix);
+  ASSERT_TRUE(parts);
+  ASSERT_EQ(parts->size(), 4U);
+  {
+    Fixture f;
+    std::vector<std::array<std::uint32_t, 3>> ids(parts->size());
+    for (std::size_t expert : {1U, 2U, 0U})
+      for (std::size_t p = 0; p < parts->size(); ++p)
+        ids[p][expert] = f.Add("expert" + std::to_string(expert) + ".part" + std::to_string(p),
+                               matrix, (*parts)[p].role, static_cast<unsigned>(expert * 41 + p));
+    TensorAssembly out{.name = "experts", .format = gathered};
+    Payloads expected;
+    for (std::size_t p = 0; p < parts->size(); ++p) {
+      out.parts.push_back({.part = (*parts)[p].role,
+                           .kind = PartAssemblyKind::kMatrices,
+                           .sources = {ids[p][0], ids[p][1], ids[p][2]}});
+      auto& bytes = expected[{0, (*parts)[p].role}];
+      for (auto id : ids[p])
+        bytes.insert(bytes.end(), f.payloads[id].begin(), f.payloads[id].end());
+    }
+    f.outputs.push_back(std::move(out));
+    auto plan = f.Build();
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    EXPECT_EQ(plan->outputs().front().parts.Find(PartRole::kInputOrder)->bytes, 3U * 64U * 4U);
+    Reconstruct(*plan, f, expected);
+  }
+  {
+    Fixture f;
+    auto table = Fmt(Encoding::kAffine, {64, 6});
+    table.layout = Layout::kPermutedSplit;
+    TensorAssembly out{.name = "table", .format = table};
+    for (std::size_t p = 0; p < parts->size(); ++p) {
+      std::vector<std::uint32_t> sources;
+      for (unsigned shard = 0; shard < 3; ++shard)
+        sources.push_back(f.Add("shard" + std::to_string(shard) + ".part" + std::to_string(p),
+                                matrix, (*parts)[p].role, shard * 7 + static_cast<unsigned>(p)));
+      out.parts.push_back(
+          {.part = (*parts)[p].role, .kind = PartAssemblyKind::kRows, .sources = sources});
+    }
+    f.outputs.push_back(std::move(out));
+    auto plan = f.Build();
+    ASSERT_FALSE(plan);
+    EXPECT_TRUE(plan.error().reason.contains("act-order")) << plan.error().ToString();
+  }
+}
+
 TEST(ImportIndexedPartsTest, AffineSingletonReshapeSucceeds) {
   Fixture f;
   const auto destination = Fmt(Encoding::kAffine, {32});

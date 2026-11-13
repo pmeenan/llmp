@@ -17,6 +17,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -1043,9 +1044,73 @@ std::expected<HfDirectory, Error> ParseHfShard(std::span<const std::byte> shard,
 
 namespace {
 
-// Validates that all GPTQ g_idx companion tensors follow static group order.
-std::expected<void, Error> ValidateStaticGidx(Checkpoint& c,
-                                              std::span<const std::byte> memory_shard = {}) {
+// An act-order weight (codes tensor `codes`, its g_idx `g_idx_ti`) in
+// format::Layout::kPermutedSplit: its codes, scales and zero points take the
+// layout, its codes route stores the K axis in `order`, and its g_idx
+// becomes the kInputOrder part, routed from the g_idx bytes.
+std::expected<void, Error> PermuteActOrder(Checkpoint& c, std::size_t codes, std::size_t g_idx_ti,
+                                           std::vector<std::uint32_t> order) {
+  Tensor& w = c.tensors[codes];
+  constexpr std::string_view kWeight = ".weight";
+  if (!w.name.ends_with(kWeight) || w.format.layout != format::Layout::kSplit ||
+      w.part != format::PartRole::kCodes ||
+      (w.affine_pack->kind != AffinePackKind::kGptqCodes &&
+       w.affine_pack->kind != AffinePackKind::kRowPackedCodes)) {
+    return Fail(Rule::kQuantization, "act-order g_idx on a weight that is not packed affine codes",
+                kNoItem, ItemKind::kTensor, codes);
+  }
+  const std::string module = w.name.substr(0, w.name.size() - kWeight.size());
+  const format::TensorFormat split = w.format;
+  format::TensorFormat permuted = split;
+  permuted.layout = format::Layout::kPermutedSplit;
+  if (!format::PartsOf(permuted)) {
+    return Fail(Rule::kQuantization, "act-order weight has no permuted affine format", kNoItem,
+                ItemKind::kTensor, codes);
+  }
+  const auto shared = std::make_shared<const std::vector<std::uint32_t>>(std::move(order));
+  std::size_t moved = 0;
+  for (Tensor& t : c.tensors) {
+    if (t.format != split ||
+        (t.name != w.name && t.name != module + ".weight_scale" &&
+         t.name != module + ".weight_zero" && t.name != module + ".weight_bias"))
+      continue;
+    t.format = permuted;
+    ++moved;
+  }
+  // Codes, scales and zero points (read or synthesized), or biases.
+  if (moved != 3) {
+    return Fail(Rule::kQuantization, "act-order weight lacks its scale or zero-point part", kNoItem,
+                ItemKind::kTensor, codes);
+  }
+  w.affine_pack->g_idx_tensor_index.reset();
+  w.affine_pack->g_idx_sha256.reset();
+  w.affine_pack->input_order = shared;
+  Tensor& g = c.tensors[g_idx_ti];
+  g.name = module + ".weight_input_order";
+  g.format = permuted;
+  g.part = format::PartRole::kInputOrder;
+  g.dtype = "U8";
+  g.dims = {w.affine_pack->k * 4};
+  g.experts = false;
+  g.affine_pack = AffinePackInfo{
+      .kind = AffinePackKind::kInputOrder,
+      .k = w.affine_pack->k,
+      .n = w.affine_pack->n,
+      .group = w.affine_pack->group,
+      .bits = w.affine_pack->bits,
+      .scale_bytes = w.affine_pack->scale_bytes,
+      .input_order = shared,
+  };
+  return {};
+}
+
+// Resolves every GPTQ g_idx companion: static group order is checked and
+// recorded (the weight stays kSplit); an act-order g_idx (whole groups of
+// the group size in another order) puts its weight in kPermutedSplit
+// (PermuteActOrder). Anything else is refused.
+std::expected<void, Error> ResolveGidx(Checkpoint& c,
+                                       std::span<const std::byte> memory_shard = {}) {
+  std::vector<bool> permuted(c.tensors.size(), false);
   std::optional<std::uint32_t> cached_file_idx;
   std::optional<OpenFile> cached_file;
   std::optional<std::size_t> cached_g_idx_ti;
@@ -1089,19 +1154,42 @@ std::expected<void, Error> ValidateStaticGidx(Checkpoint& c,
         if (!ok) {
           return std::unexpected(ok.error());
         }
-      } else if (!memory_shard.empty() &&
-                 g_tensor.extent.offset + g_tensor.extent.bytes <= memory_shard.size()) {
+      } else if (!memory_shard.empty() && g_tensor.extent.offset <= memory_shard.size() &&
+                 g_tensor.extent.bytes <= memory_shard.size() - g_tensor.extent.offset) {
         std::memcpy(cached_g_bytes.data(), memory_shard.data() + g_tensor.extent.offset,
                     g_tensor.extent.bytes);
+      } else {
+        // Neither a file nor the parsed shard holds it: never judge stale bytes.
+        return Fail(Rule::kBounds, "GPTQ g_idx bytes are outside their source",
+                    g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
       }
       cached_sha256 = base::Sha256{}.Update(cached_g_bytes).Finish();
       cached_g_idx_ti = g_idx_ti;
     }
-    if (!HasStaticGidxOrder(cached_g_bytes, k, group)) {
-      return Fail(Rule::kUnsupported, "GPTQ g_idx is not static group order", g_tensor.extent.file,
-                  ItemKind::kTensor, g_idx_ti);
+    if (permuted[g_idx_ti]) {
+      return Fail(Rule::kUnsupported, "an act-order g_idx shared by several weights",
+                  g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
     }
-    tensor.affine_pack->g_idx_sha256 = cached_sha256;
+    if (HasStaticGidxOrder(cached_g_bytes, k, group)) {
+      tensor.affine_pack->g_idx_sha256 = cached_sha256;
+      continue;
+    }
+    auto order = GidxInputOrder(cached_g_bytes, k, group);
+    if (!order) {
+      return Fail(Rule::kQuantization,
+                  "GPTQ g_idx is neither static group order nor whole groups of the group size",
+                  g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
+    }
+    if (std::ranges::any_of(c.tensors, [&](const Tensor& t) {
+          return &t != &tensor && t.affine_pack && t.affine_pack->g_idx_tensor_index == g_idx_ti;
+        })) {
+      return Fail(Rule::kUnsupported, "an act-order g_idx shared by several weights",
+                  g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
+    }
+    if (auto ok = PermuteActOrder(c, i, g_idx_ti, std::move(*order)); !ok) {
+      return ok;
+    }
+    permuted[g_idx_ti] = true;
   }
   return {};
 }
@@ -1120,7 +1208,7 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
   if (auto ok = ApplyQuantization(*quantization, c.tensors, c.skipped_tensors); !ok) {
     return std::unexpected(ok.error());
   }
-  if (auto ok = ValidateStaticGidx(c, memory_shard); !ok) {
+  if (auto ok = ResolveGidx(c, memory_shard); !ok) {
     return std::unexpected(ok.error());
   }
   if (*quantization) {

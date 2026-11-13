@@ -21,7 +21,11 @@
 // multiply-add), or with a zero point z, s · (q − z) (exact for F16 and
 // BF16 scales). MLX's own kernels compute s · q + b in the activations'
 // type, rounding the product and the sum there (bfloat16 for its BF16
-// checkpoints), so they agree within that type's rounding.
+// checkpoints), so they agree within that type's rounding. In
+// kPermutedSplit (act-order GPTQ and compressed-tensors) row r's stored
+// value i is W[r, order[i]] (the kInputOrder part); the rows come back in
+// source column order, and an order that is not a permutation of 0..K-1
+// is kParts.
 //
 // GGML's own NVFP4 and MXFP4 dequantization agree for every scale a valid
 // checkpoint holds; they differ where GGML reads an E4M3 scale as unsigned

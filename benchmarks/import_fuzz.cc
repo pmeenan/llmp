@@ -1582,6 +1582,37 @@ std::vector<std::uint8_t> ReadSeedFile(const std::filesystem::path& path) {
   return raw;
 }
 
+// Branch 6 with a GPTQ desc_act config and a one-module shard (K 64, N 16,
+// group 32) whose g_idx is act-order (k mod 2): mutations of the g_idx bytes
+// reach the reader's act-order resolution (D-133) and its permuted decode.
+std::vector<std::uint8_t> ActOrderGptqSeed() {
+  const std::string config =
+      R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,)"
+      R"("group_size":32,"desc_act":true}})";
+  const std::string header =
+      R"({"m.qweight":{"dtype":"I32","shape":[8,16],"data_offsets":[0,512]},)"
+      R"("m.scales":{"dtype":"F16","shape":[2,16],"data_offsets":[512,576]},)"
+      R"("m.qzeros":{"dtype":"I32","shape":[2,2],"data_offsets":[576,592]},)"
+      R"("m.g_idx":{"dtype":"I32","shape":[64],"data_offsets":[592,848]}})";
+  std::vector<std::uint8_t> seed{6};
+  const auto text = [&](std::string_view t) {
+    seed.push_back(static_cast<std::uint8_t>(t.size() & 0xFFU));
+    seed.push_back(static_cast<std::uint8_t>(t.size() >> 8U));
+    seed.insert(seed.end(), t.begin(), t.end());
+  };
+  text(config);
+  text("");
+  for (unsigned b = 0; b < 8; ++b)
+    seed.push_back(static_cast<std::uint8_t>(header.size() >> (8 * b)));
+  seed.insert(seed.end(), header.begin(), header.end());
+  for (unsigned i = 0; i < 512; ++i) seed.push_back(static_cast<std::uint8_t>(i * 37));
+  for (unsigned i = 0; i < 32; ++i) seed.push_back(i % 2 == 0 ? 0x00 : 0x3C);  // F16 1.0
+  for (unsigned i = 0; i < 16; ++i) seed.push_back(0x77);
+  for (unsigned k = 0; k < 64; ++k)
+    for (unsigned b = 0; b < 4; ++b) seed.push_back(b == 0 ? static_cast<std::uint8_t>(k % 2) : 0);
+  return seed;
+}
+
 std::vector<std::vector<std::uint8_t>> DefaultSeeds() {
   std::vector<std::vector<std::uint8_t>> seeds{
       {7, static_cast<std::uint8_t>('=')},       {8, 0, static_cast<std::uint8_t>('=')},
@@ -1590,6 +1621,7 @@ std::vector<std::vector<std::uint8_t>> DefaultSeeds() {
   };
   for (std::uint8_t base = 0; base < 7; ++base)
     seeds.push_back({0x80, base, static_cast<std::uint8_t>('=')});
+  seeds.push_back(ActOrderGptqSeed());
   return seeds;
 }
 

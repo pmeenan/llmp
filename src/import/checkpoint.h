@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -113,6 +114,9 @@ enum class AffinePackKind : std::uint8_t {
   kRowPackedCodes,
   kSymmetricMidpointZeros,
   kDeinterleaveRows,
+  // A g_idx (K I32 group indices) into the kInputOrder part of
+  // format::Layout::kPermutedSplit: K U32, `input_order` itself.
+  kInputOrder,
 };
 
 struct AffinePackInfo {
@@ -127,6 +131,11 @@ struct AffinePackInfo {
   bool odd_rows = false;
   std::optional<std::size_t> g_idx_tensor_index{};
   std::optional<base::Sha256Digest> g_idx_sha256{};
+  // An act-order weight's input order (format::Layout::kPermutedSplit):
+  // entry i the source input column stored at position i, from its g_idx
+  // (GidxInputOrder). Codes routes store their K axis in this order; the
+  // kInputOrder route checks its g_idx gives the same order and writes it.
+  std::shared_ptr<const std::vector<std::uint32_t>> input_order{};
 };
 
 struct Extent {
@@ -163,6 +172,14 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor);
 // Whether a GPTQ g_idx companion tensor's bytes follow static group order
 // (`g_idx[i] == i / group` for `0 <= i < k`).
 bool HasStaticGidxOrder(std::span<const std::byte> bytes, std::uint64_t k, std::uint32_t group);
+
+// The input order of an act-order g_idx (GPTQ desc_act, compressed-tensors
+// actorder group): its K columns sorted stably by group, so stored
+// position i holds source column order[i] and group i / group. Nullopt
+// unless every entry is a group in [0, K / group) and each group holds
+// exactly `group` columns (the static order gives the identity).
+std::optional<std::vector<std::uint32_t>> GidxInputOrder(std::span<const std::byte> bytes,
+                                                         std::uint64_t k, std::uint32_t group);
 
 // A diffusers pipeline (container "diffusers"; readers/diffusers.h) is a
 // checkpoint of components, each a checkpoint of its own with its role

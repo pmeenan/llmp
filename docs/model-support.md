@@ -113,7 +113,7 @@ evidence for a format, not a model's qualification.
 | AWQ GEMM 4-bit g128 | AutoAWQ 0.2.9 `dequantize_gemm` | llama-3.3-70b AWQ q_proj and down_proj | bit-equal (F32 arithmetic) |
 | MLX affine 4-bit and 8-bit, g64 | MLX 0.32.4 `mx.dequantize` | Qwen3.8-27B MLX down_proj; Qwen3.6-35B MLX router gate | bit-equal |
 | compressed-tensors pack-quantized (symmetric int4, g32, actorder null) | compressed-tensors 0.20.1 `PackedQuantizationCompressor.decompress` | Gemma 4 E2B QAT W4A16 q_proj and down_proj; Gemma 4 12B QAT W4A16 down_proj, 32 rows each | bit-equal (F32 arithmetic) |
-| GPTQ; compressed-tensors with actorder = group | gptqmodel 7.8.0 / compressed-tensors (in the image) | the only archived checkpoints (shuyuej GPTQ, desc_act; RedHatAI w4a16, actorder = group) carry non-static `g_idx`: the importer refuses them (asserted by test) | no comparison possible; GPTQ decode has synthetic tests only |
+| GPTQ (desc_act) and compressed-tensors (actorder = group), 4-bit g128, imported as `permuted_split` (D-133) | GPTQModel 7.8.0 `TorchLinear.dequantize_weight` (compressed-tensors codes unpacked by its 0.20.1 `unpack_from_int32`) | shuyuej Llama 3.3 70B GPTQ and RedHatAI Llama 3.3 70B W4A16: layer-0 q_proj and down_proj, layer-40 v_proj, 32 rows each ([report](experiments/m35-f11b-actorder-decode/README.md)) | bit-equal (F32 arithmetic) |
 | PQ2_0 | PrismML llama.cpp `prism-b12128-d7b2896` (gguf reader and `to_float`) | 5 Ternary-Bonsai-27B tensors | bit-equal |
 
 ### FP4 weights' activations (D-130)
@@ -224,7 +224,7 @@ new pin or source change.
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
-| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | import-only (AWQ GEMM, MLX affine and static compressed-tensors pack-quantized decode match AutoAWQ, MLX and compressed-tensors on real tensors; the archived GPTQ and actorder = group compressed-tensors checkpoints carry non-static `g_idx` and are refused by the importer) |
+| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | import-only (AWQ GEMM, MLX affine and static compressed-tensors pack-quantized decode match AutoAWQ, MLX and compressed-tensors on real tensors; the archived act-order GPTQ and actorder = group compressed-tensors checkpoints import as `permuted_split` and decode bit-equal to GPTQModel on the CPU; serving them is refused at planning until device products exist, F11b-2) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md) |
@@ -2080,13 +2080,18 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 
 ## AWQ, GPTQ and compressed-tensors Models
 
-- **Formats:** 4-bit and 8-bit groupwise asymmetric and symmetric pack-quantized checkpoints
-  with static `g_idx` permutation.
+- **Formats:** 4-bit and 8-bit groupwise asymmetric and symmetric pack-quantized checkpoints,
+  with static `g_idx` order (`split`) or act-order `g_idx` (GPTQ `desc_act`, compressed-tensors
+  `actorder: group`; `permuted_split`, D-133).
 - **Checkpoints:** AWQ (`quant_method: "awq"`, `version: "gemm"`), GPTQ (`quant_method: "gptq"`,
   `bits: 4 | 8`), and `compressed-tensors` (`nvfp4-pack-quantized`, `pack-quantized` with
   symmetric midpoint zeros synthesis).
 - **Status (`Spec & Importer Only`):** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
-  `Layout::kSplit` bytes and executes via `llmp.decode.matrix.affine.split`
+  `Layout::kSplit` bytes and executes via `llmp.decode.matrix.affine.split`. Act-order weights
+  import as `Layout::kPermutedSplit` (K sorted by group at import, plus an `input_order` part)
+  and decode on the CPU bit-equal to GPTQModel
+  ([act-order report](experiments/m35-f11b-actorder-decode/README.md)); no device product takes
+  that layout yet, so their artifacts are refused at planning (F11b-2)
   ([importer report](experiments/m35-awq-gptq-compressed-tensors-import/README.md),
   [symmetric report](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md),
   [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).

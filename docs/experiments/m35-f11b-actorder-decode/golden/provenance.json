@@ -1,0 +1,69 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "fb544209f04cab11cf2c195c588a42ce807e01a0fb50ff62234f378f01740033",
+     "size": 1727
+    },
+    {
+     "path": "model-00001-of-00008.safetensors",
+     "sha256": "7fa1c23d1a104e603fe0465b4e5f3cb070a380bceadd70993f98f67cf0b8a92c",
+     "size": 4949695672
+    },
+    {
+     "path": "model-00004-of-00008.safetensors",
+     "sha256": "6857f4bafa6cafbdfe001c800f1bbf0a40f024a1a6aa6ad85319c88aed05d0df",
+     "size": 4934885512
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "ef8fd8d38932c859c04d223457afa49a382b192ad483fe9d3127b84600a9783a",
+     "size": 210204
+    }
+   ],
+   "repo": "RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16",
+   "revision": "da23851b92f5ea8023d6c70f790feb8e05269812"
+  },
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "38e0d92b9730c9dd4a82bb938961c26ef23f9f2e12449f0eb50646bde0153a15",
+     "size": 1446
+    },
+    {
+     "path": "model-00001-of-00008.safetensors",
+     "sha256": "0f2a8d9e38a031173d533d2f5bb8e8bfd53ab8b0ece6e2257aa3068452d0d6ad",
+     "size": 5336702760
+    },
+    {
+     "path": "model-00004-of-00008.safetensors",
+     "sha256": "a51710044b730678374bd47ffc723738fbf902553f0f62914d542e1bf1319cd5",
+     "size": 5338537784
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "72f9c32919d03c859f432fa40c73c6bc7e768315ab6b6de4dde46ef147cf64f3",
+     "size": 205827
+    }
+   ],
+   "repo": "shuyuej/Llama-3.3-70B-Instruct-GPTQ",
+   "revision": "3a7f7f7d46e362291821aaefb0a38b632f1190a8"
+  }
+ ],
+ "command": "tools/reference/actorder_decode_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-12T21:21:07Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/actorder_decode_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-quant-reference:20261104@sha256:a050e69a09926eb03dde70e10684a599d442b032a0cec401950a18f4d36095ef",
+ "outputs": {
+  "actorder_decode.json": {
+   "bytes": 8469,
+   "sha256": "5242f92f1c9b8ee1cc16938d2eab09db4f0b46bbff4df122d313ef1212ddd5ba"
+  }
+ },
+ "source_pin": "gptqmodel 7.8.0 (sdist); compressed-tensors 0.20.1; torch 2.13.0a0+9186a08b2c.nv26.07"
+}

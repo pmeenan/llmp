@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -68,6 +69,8 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
                tensor.affine_pack->scale_bytes;
       case AffinePackKind::kDeinterleaveRows:
         return tensor.affine_pack->k * tensor.affine_pack->n * 2 * tensor.affine_pack->scale_bytes;
+      case AffinePackKind::kInputOrder:  // K I32 group indices
+        return tensor.affine_pack->k * 4;
     }
     return std::nullopt;
   }
@@ -193,6 +196,35 @@ bool HasStaticGidxOrder(std::span<const std::byte> bytes, std::uint64_t k, std::
     }
   }
   return true;
+}
+
+std::optional<std::vector<std::uint32_t>> GidxInputOrder(std::span<const std::byte> bytes,
+                                                         std::uint64_t k, std::uint32_t group) {
+  if (group == 0 || k == 0 || k % group != 0 || k > std::numeric_limits<std::uint32_t>::max() ||
+      bytes.size() != k * sizeof(std::int32_t)) {
+    return std::nullopt;
+  }
+  const std::uint64_t groups = k / group;
+  // A counting sort: each group's next free position, in column order.
+  std::vector<std::uint64_t> next(static_cast<std::size_t>(groups), 0);
+  for (std::uint64_t i = 0; i < k; ++i) {
+    std::int32_t g = 0;
+    std::memcpy(&g, bytes.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
+    if (g < 0 || static_cast<std::uint64_t>(g) >= groups ||
+        next[static_cast<std::size_t>(g)] == group) {
+      return std::nullopt;
+    }
+    ++next[static_cast<std::size_t>(g)];
+  }
+  for (std::uint64_t g = 0; g < groups; ++g) next[static_cast<std::size_t>(g)] = g * group;
+  std::vector<std::uint32_t> order(static_cast<std::size_t>(k));
+  for (std::uint64_t i = 0; i < k; ++i) {
+    std::int32_t g = 0;
+    std::memcpy(&g, bytes.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
+    order[static_cast<std::size_t>(next[static_cast<std::size_t>(g)]++)] =
+        static_cast<std::uint32_t>(i);
+  }
+  return order;
 }
 
 }  // namespace llmp::import

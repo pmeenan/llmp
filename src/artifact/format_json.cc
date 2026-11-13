@@ -45,6 +45,7 @@ constexpr std::array kPartRoles = {
     PartRole::kData,           PartRole::kCodes,      PartRole::kBlockScales,
     PartRole::kTensorScale,    PartRole::kInputSigns, PartRole::kOutputSigns,
     PartRole::kCodebookMarker, PartRole::kBiases,     PartRole::kZeros,
+    PartRole::kInputOrder,
 };
 
 template <typename T, std::size_t N>

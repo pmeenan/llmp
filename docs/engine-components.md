@@ -2414,11 +2414,17 @@ a scale s per group of values along a row, and per group either a bias b
 GPTQ's arithmetic: s · (q − z)). Its parameters are the bits, the group
 (a multiple of 8, so every group's codes are whole bytes; ne[0] a
 multiple of it), the scales' element type (F16, BF16 or F32; biases
-share it) and whether it has zero points. It is held only in `kSplit`:
+share it) and whether it has zero points. It is held in `kSplit`:
 a row's codes as one little-endian bit stream, code i at bit i · bits
 (MLX's U32 words and its 3-, 5- and 6-bit byte packs are this stream),
 K · bits / 8 bytes; then K / group scales; then K / group biases, or the
 zero points as a bit stream of `bits`-bit codes padded to a byte a row.
+Act-order checkpoints (GPTQ `desc_act`, compressed-tensors `actorder:
+group`) take `kPermutedSplit` (D-133, 2026-11-12): the same parts with
+the K axis sorted stably by group at import, plus an `input_order` part
+(K U32, the source column of each stored one), so a product reads input
+order[i] against stored column i; the CPU reference decodes it, and no
+device decoder takes it yet.
 Quantized, it is `Lossless` only into itself, and it is no state
 encoding. The CPU reference decodes it as the definition: s · q + b
 rounded once to F32 (a fused multiply-add), or s · (q − z); MLX's own

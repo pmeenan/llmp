@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -96,7 +97,7 @@ float BlockScale(Encoding e, std::uint8_t bits) {
 
 // Where one matrix's share of each part starts.
 struct Parts {
-  Bytes data, codes, scales, tensor_scale, input_signs, output_signs, biases, zeros;
+  Bytes data, codes, scales, tensor_scale, input_signs, output_signs, biases, zeros, input_order;
 };
 
 std::expected<Parts, DecodeError> Bind(const TensorFormat& f, const format::PartList& extents,
@@ -147,6 +148,9 @@ std::expected<Parts, DecodeError> Bind(const TensorFormat& f, const format::Part
         break;
       case PartRole::kZeros:
         parts.zeros = mine;
+        break;
+      case PartRole::kInputOrder:
+        parts.input_order = mine;
         break;
     }
   }
@@ -332,8 +336,30 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
     }
     case Layout::kExl3Tiles:
       break;  // a block of rows at a time (DecodeRows)
+    case Layout::kPermutedSplit: {
+      // Stored column i holds W[r, order[i]]: decode in stored order, then
+      // put each value at its source column. DecodeRows checked the order.
+      std::vector<float> stored(static_cast<std::size_t>(k));
+      AffineRow(f, p, r, stored.data());
+      for (std::uint64_t i = 0; i < k; ++i) {
+        y[Load<std::uint32_t>(p.input_order, 4 * i)] = stored[i];
+      }
+      return {};
+    }
   }
   return std::unexpected(DecodeError::kUnsupported);
+}
+
+// Whether a matrix's input order is a permutation of 0..K-1.
+bool IsPermutation(Bytes order, std::uint64_t k) {
+  if (order.size() != 4 * k) return false;
+  std::vector<bool> seen(static_cast<std::size_t>(k), false);
+  for (std::uint64_t i = 0; i < k; ++i) {
+    const std::uint32_t c = Load<std::uint32_t>(order, 4 * i);
+    if (c >= k || seen[c]) return false;
+    seen[c] = true;
+  }
+  return true;
 }
 
 }  // namespace
@@ -464,6 +490,9 @@ std::expected<void, DecodeError> DecodeRows(const format::TensorFormat& format,
   if (!bound) {
     return std::unexpected(bound.error());
   }
+  if (format.layout == Layout::kPermutedSplit && !IsPermutation(bound->input_order, k)) {
+    return std::unexpected(DecodeError::kParts);
+  }
   if (format.layout == Layout::kExl3Tiles) {
     exl3::Rows(format,
                {.codes = bound->codes, .suh = bound->input_signs, .svh = bound->output_signs},
@@ -543,6 +572,8 @@ bool CanDecodeOnCpu(const format::TensorFormat& format) {
              format.encoding == Encoding::kMxfp8;
     case Layout::kExl3Tiles:
       return exl3::Transformable(format);
+    case Layout::kPermutedSplit:
+      return format.encoding == Encoding::kAffine;
   }
   return false;
 }

@@ -106,6 +106,7 @@ enum class PartRole : std::uint8_t {
   kCodebookMarker,  // EXL3's codebook marker (mcg and mul1 only)
   kBiases,          // the affine encoding's bias per group (MLX's biases)
   kZeros,           // the affine encoding's zero point per group (AWQ, GPTQ)
+  kInputOrder,      // the affine encoding's input order (kPermutedSplit): K U32 a matrix
 };
 std::string_view PartRoleName(PartRole role);
 

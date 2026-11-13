@@ -468,7 +468,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         ((container == "safetensors" || container == "mlx") && r.part != format::PartRole::kData &&
          r.part != format::PartRole::kCodes && r.part != format::PartRole::kBlockScales &&
          r.part != format::PartRole::kTensorScale && r.part != format::PartRole::kBiases &&
-         r.part != format::PartRole::kZeros) ||
+         r.part != format::PartRole::kZeros && r.part != format::PartRole::kInputOrder) ||
         (container == "exl3" && r.part != format::PartRole::kData &&
          r.part != format::PartRole::kCodes && r.part != format::PartRole::kInputSigns &&
          r.part != format::PartRole::kOutputSigns && r.part != format::PartRole::kCodebookMarker))

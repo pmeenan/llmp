@@ -197,6 +197,7 @@ inline std::expected<format::TensorFormat, format::FormatError> AssembleParts(
       break;
     }
     case format::Layout::kExl3Tiles:
+    case format::Layout::kPermutedSplit:  // fixtures hold no act-order weights
       return std::unexpected(format::FormatError::kParts);
   }
   const auto extents = format::PartsOf(f);

@@ -1019,6 +1019,51 @@ TEST(ReferenceDecodeTest, AffineIsScaleTimesCodePlusBias) {
   EXPECT_EQ(ref::EncodeRows(f, 0, 0, row, out).error(), ref::DecodeError::kUnsupported);
 }
 
+// kPermutedSplit (act-order GPTQ): stored value i is W[r, order[i]], so each
+// value lands at its source column; an order that is not a permutation of
+// 0..K-1, or a missing order, is refused.
+TEST(ReferenceDecodeTest, PermutedAffinePlacesEachStoredValueAtItsSourceColumn) {
+  TensorFormat f = Affine(16, 2, 4, 8, format::AffineScale::kF16, true);
+  f.layout = Layout::kPermutedSplit;
+  // Row 0 stores codes 0 to 15, row 1 all 15; z = 8, then 3, on both rows.
+  std::vector<std::byte> codes = {std::byte{0x10}, std::byte{0x32}, std::byte{0x54},
+                                  std::byte{0x76}, std::byte{0x98}, std::byte{0xBA},
+                                  std::byte{0xDC}, std::byte{0xFE}};
+  codes.resize(16, std::byte{0xFF});
+  const std::array<std::uint16_t, 4> half = {ref::F32ToF16(0.25f), ref::F32ToF16(-1.0f),
+                                             ref::F32ToF16(0.25f), ref::F32ToF16(-1.0f)};
+  const std::vector<std::byte> zeros = {std::byte{0x38}, std::byte{0x38}};
+  // Group 0 holds the odd source columns, group 1 the even ones.
+  std::array<std::uint32_t, 16> order{};
+  for (std::uint32_t i = 0; i < 8; ++i) {
+    order[i] = (2 * i) + 1;
+    order[8 + i] = 2 * i;
+  }
+  std::vector<ref::PartView> parts = {{PartRole::kCodes, codes},
+                                      {PartRole::kBlockScales, std::as_bytes(std::span(half))},
+                                      {PartRole::kZeros, zeros},
+                                      {PartRole::kInputOrder, std::as_bytes(std::span(order))}};
+  const std::vector<float> rows = Decode(f, parts, 0, 0, 2);
+  for (std::uint64_t i = 0; i < 16; ++i) {
+    const auto q = static_cast<float>(i);
+    EXPECT_EQ(rows[order[i]], i < 8 ? 0.25f * (q - 8.0f) : -1.0f * (q - 3.0f)) << i;
+    EXPECT_EQ(rows[16 + order[i]], i < 8 ? 0.25f * 7.0f : -12.0f) << i;
+  }
+  EXPECT_EQ(Decode(f, parts, 0, 1, 1)[1], 0.25f * 7.0f);
+  EXPECT_TRUE(ref::CanDecodeOnCpu(f));
+  std::vector<float> row(16);
+  EXPECT_EQ(ref::DecodeRows(f, std::span(parts).first(3), 0, 0, 1, row).error(),
+            ref::DecodeError::kParts);
+  for (const std::uint32_t bad : {0U, 16U}) {  // a repeated column; one past K
+    auto wrong = order;
+    wrong[3] = bad;
+    parts[3].bytes = std::as_bytes(std::span(wrong));
+    EXPECT_EQ(ref::DecodeRows(f, parts, 0, 0, 1, row).error(), ref::DecodeError::kParts) << bad;
+  }
+  std::vector<std::byte> out(64);
+  EXPECT_EQ(ref::EncodeRows(f, 0, 0, row, out).error(), ref::DecodeError::kUnsupported);
+}
+
 // MLX's 3-, 5- and 6-bit packs (bytes, not words) are the same bit
 // stream: its CPU unpacking (mlx/backend/cpu/quantized.cpp extract_bits)
 // reads 3 bits' w[2] = ((w0 & 0xc0) >> 6) + ((w1 & 0x1) << 2), 5 bits'

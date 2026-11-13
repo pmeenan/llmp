@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -1338,6 +1339,150 @@ TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
       llmp::execution::FormatCoverageText(*reg, 121, llmp::execution::kBf16Mma);
   EXPECT_TRUE(text.contains("# Format Coverage Matrix"));
   std::cout << "\n" << text << "\n";
+}
+
+// Act-order affine weights (format::Layout::kPermutedSplit, D-133) have no device
+// product yet: no implementation of the full registry (products, expert products, the GLU
+// fusion, row gathers) takes one, so planning refuses them rather than read their codes
+// unpermuted; the same weight in kSplit has one.
+TEST_F(GgmlCublasTest, PermutedAffineWeightsHaveNoDeviceProductYet) {
+  std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
+  for (const auto& impl : llmp::kernels::decode::Implementations()) impls.push_back(impl);
+  for (const auto& impl : llmp::kernels::exl3::Implementations()) impls.push_back(impl);
+  // No declared product, expert product, GLU fusion or row gather takes the
+  // layout as its weight. A weight rule names the formats an operand takes (an
+  // empty list takes any); where it is empty, the implementation's predicate
+  // decides (the mixed-format GLUs, kernels/decode/implementations.cc
+  // Declare and AcceptsMixed, which take exactly their two decoders' encoding
+  // and layout), so the predicate is asked with a permuted weight beside each
+  // format a GLU partner can have.
+  using llmp::format::Layout;
+  using llmp::format::TensorFormat;
+  const llmp::format::EncodingParams affine_params{
+      .bits = 4, .group = 128, .scale = llmp::format::AffineScale::kF16, .zero_point = true};
+  const std::array<std::pair<TensorFormat, bool>, 8> partners = {{
+      {{.encoding = Encoding::kAffine, .params = affine_params, .layout = Layout::kPermutedSplit},
+       true},
+      {{.encoding = Encoding::kAffine, .params = affine_params, .layout = Layout::kSplit}, false},
+      {{.encoding = Encoding::kBF16, .layout = Layout::kDense}, false},
+      {{.encoding = Encoding::kQ8_0, .layout = Layout::kGgmlBlocks}, false},
+      {{.encoding = Encoding::kMxfp8, .layout = Layout::kSplit}, false},
+      {{.encoding = Encoding::kMxfp8, .layout = Layout::kScaleAtoms}, false},
+      {{.encoding = Encoding::kNvfp4, .layout = Layout::kSplit}, false},
+      {{.encoding = Encoding::kMxfp4, .layout = Layout::kSplit}, false},
+  }};
+  const auto operand = [](std::uint8_t at, const TensorFormat& f) {
+    return llmp::execution::OperandFormat{.operand = at,
+                                          .encoding = f.encoding,
+                                          .layout = f.layout,
+                                          .params = f.params,
+                                          .ne = {256, 256, 1, 1}};
+  };
+  const std::array weight_ops = {llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                                 llmp::ir::Primitive(llmp::ir::Op::kMatMulId),
+                                 llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu),
+                                 llmp::ir::Primitive(llmp::ir::Op::kGetRows)};
+  std::size_t scanned = 0, predicated = 0;
+  for (const auto& impl : impls) {
+    if (!impl.capability || !std::ranges::contains(weight_ops, impl.capability->op)) continue;
+    ++scanned;
+    const bool glu = impl.capability->op == llmp::ir::Fused(llmp::ir::FusedKind::kMatMulGlu);
+    bool open = false;  // a weight rule that takes any format
+    for (const auto& rule : impl.capability->operands) {
+      if (rule.operand >= (glu ? 2 : 1)) continue;  // the weights: gate and up for the GLU
+      const bool affine =
+          rule.encodings.empty() || std::ranges::contains(rule.encodings, Encoding::kAffine);
+      const bool permuted =
+          rule.layouts.empty() || std::ranges::contains(rule.layouts, Layout::kPermutedSplit);
+      if (rule.encodings.empty() && rule.layouts.empty()) {
+        open = true;
+        continue;
+      }
+      EXPECT_FALSE(affine && permuted) << impl.name;
+    }
+    if (!open) continue;
+    ++predicated;
+    ASSERT_NE(impl.capability->accepts, nullptr) << impl.name << " takes any weight format";
+    ASSERT_TRUE(glu) << impl.name;
+    const auto query = [&](const TensorFormat& gate, const TensorFormat& up) {
+      llmp::execution::CapabilityQuery q;
+      q.op = impl.capability->op;
+      q.rows = 1;
+      q.k = 256;
+      q.n = 256;
+      q.arch = 121;
+      q.features = llmp::execution::kBf16Mma;
+      const std::array operands = {
+          operand(0, gate), operand(1, up),
+          llmp::execution::OperandFormat{.operand = 2,
+                                         .encoding = Encoding::kF32,
+                                         .layout = Layout::kDense,
+                                         .ne = {256, 1, 1, 1}},
+          llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                         .encoding = Encoding::kF32,
+                                         .layout = Layout::kDense,
+                                         .ne = {256, 1, 1, 1}}};
+      q.operands = operands;
+      return impl.capability->accepts(q);
+    };
+    // The control: the predicate takes some pair of unpermuted formats (its own).
+    bool takes_own = false;
+    for (const auto& [gate, gate_permuted] : partners)
+      for (const auto& [up, up_permuted] : partners)
+        takes_own = takes_own || (!gate_permuted && !up_permuted && query(gate, up));
+    EXPECT_TRUE(takes_own) << impl.name << " takes none of the formats queried";
+    for (const auto& [partner, partner_permuted] : partners) {
+      for (const bool swapped : {false, true}) {
+        const TensorFormat permuted{.encoding = Encoding::kAffine,
+                                    .params = affine_params,
+                                    .layout = Layout::kPermutedSplit};
+        EXPECT_FALSE(swapped ? query(partner, permuted) : query(permuted, partner))
+            << impl.name << " with a permuted weight beside "
+            << llmp::format::Info(partner.encoding).name << " "
+            << llmp::format::Info(partner.layout).name << (swapped ? " (swapped)" : "")
+            << (partner_permuted ? " (both permuted)" : "");
+      }
+    }
+  }
+  EXPECT_GT(scanned, 0U);
+  EXPECT_GT(predicated, 0U);  // the mixed-format GLUs
+  auto reg = llmp::execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+  for (const auto layout : {llmp::format::Layout::kSplit, llmp::format::Layout::kPermutedSplit}) {
+    for (const std::uint64_t rows : {1U, 64U}) {
+      llmp::execution::CapabilityQuery q;
+      q.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul);
+      q.rows = rows;
+      q.k = 256;
+      q.n = 256;
+      q.arch = 121;
+      q.features = llmp::execution::kBf16Mma;
+      q.row_invariant = false;
+      q.capturable = false;
+      const std::array operands = {
+          llmp::execution::OperandFormat{.operand = 0,
+                                         .encoding = Encoding::kAffine,
+                                         .layout = layout,
+                                         .params = {.bits = 4,
+                                                    .group = 128,
+                                                    .scale = llmp::format::AffineScale::kF16,
+                                                    .zero_point = true},
+                                         .ne = {256, 256, 1, 1}},
+          llmp::execution::OperandFormat{.operand = 1,
+                                         .encoding = Encoding::kF32,
+                                         .layout = llmp::format::Layout::kDense,
+                                         .ne = {256, rows, 1, 1}},
+          llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                         .encoding = Encoding::kF32,
+                                         .layout = llmp::format::Layout::kDense,
+                                         .ne = {256, rows, 1, 1}},
+      };
+      q.operands = operands;
+      EXPECT_EQ(llmp::execution::BestCandidate(*reg, q).has_value(),
+                layout == llmp::format::Layout::kSplit)
+          << llmp::format::Info(layout).name << " rows " << rows;
+    }
+  }
 }
 
 TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {

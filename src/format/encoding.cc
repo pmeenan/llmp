@@ -47,6 +47,7 @@ constexpr std::array kAffineParts = {
     PartSpec{.role = PartRole::kBlockScales, .element = Encoding::kF16, .required = true},
     PartSpec{.role = PartRole::kBiases, .element = Encoding::kF16, .required = false},
     PartSpec{.role = PartRole::kZeros, .element = Encoding::kU8, .required = false},
+    PartSpec{.role = PartRole::kInputOrder, .element = Encoding::kU32, .required = false},
 };
 constexpr std::array kFp8ScaledParts = {
     PartSpec{.role = PartRole::kCodes, .element = Encoding::kF8E4M3, .required = true},
@@ -306,6 +307,8 @@ std::string_view PartRoleName(PartRole role) {
       return "biases";
     case PartRole::kZeros:
       return "zeros";
+    case PartRole::kInputOrder:
+      return "input_order";
   }
   return "unknown";
 }

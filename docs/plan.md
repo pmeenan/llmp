@@ -455,7 +455,12 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **F11b** GPTQ `desc_act` and compressed-tensors `actorder=group`
       checkpoints are refused ("g_idx is not static group order",
       `import/readers/safetensors.cc`): support the act-order permutation (every
-      quant). Archived 2026-11-12 for the real-tensor checks: Q5_0
+      quant). *Status 2026-11-12:* Partly landed: import and CPU decode of act-order
+      GPTQ/compressed-tensors (`permuted_split`, D-133); device products owed (F11b-2).
+      F11b-2 must also make QKV and GLU fusion of permuted weights require equal input
+      orders (the fusion matcher, `planner/fusions.cc` near line 1865, compares encoding
+      and layout only).
+      Archived 2026-11-12 for the real-tensor checks: Q5_0
       (`Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db`), IQ1_S/IQ1_M
       (`bartowski/Mistral-7B-Instruct-v0.3-GGUF@61fd4167`), TQ1_0
       (`Mungert/TriLM_1.1B_Unpacked-GGUF@c385941d`; GLM/Scout `UD-TQ1_0` files hold
@@ -1504,10 +1509,9 @@ live LLM step graph) and the remaining open M3.5 items close:
       archived tensors (`M35RealWeightsTest`: ggml block types, MXFP4, EXL3 against ExLlamaV3,
       AWQ against AutoAWQ, MLX affine against MLX, static compressed-tensors pack-quantized
       against compressed-tensors, PQ2_0 against PrismML's llama.cpp fork; goldens
-      `docs/experiments/m35-c9-*`). Owed: GPTQ decode against its library (the only archived
-      GPTQ checkpoint is desc_act, which the importer refuses, as it does the actorder = group
-      compressed-tensors one);
-      EXL3 3inst and ggml Q2_0/Q5_0/IQ1_S/IQ1_M/NVFP4/TQ1_0 on real tensors (the ggml types
+      `docs/experiments/m35-c9-*`), and act-order GPTQ and actorder = group compressed-tensors
+      decode against GPTQModel (F11b, bit-identical, `docs/experiments/m35-f11b-actorder-decode`).
+      Owed: EXL3 3inst and ggml Q2_0/Q5_0/IQ1_S/IQ1_M/NVFP4/TQ1_0 on real tensors (the ggml types
       are archived since 2026-11-12, see F11b; 3inst is not);
       real-weight reference comparisons of the model-step tests (Phi-3.5, Command-R, Bonsai,
       Llama 4, gpt-oss, Nemotron-H, Muse Glimmer) and of Operation1-14, which belong to the

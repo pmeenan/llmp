@@ -417,6 +417,32 @@ TEST(FormatTest, AffineSizesAsItsBitsGroupsAndScales) {
   EXPECT_EQ(format::PartRoleName(PartRole::kZeros), "zeros");
 }
 
+TEST(FormatTest, PermutedSplitAddsTheInputOrderToTheAffineSplitParts) {
+  // An act-order GPTQ q_proj: K 8192, N 8192, 4-bit, group 128, F16 scales,
+  // zero points; two such matrices.
+  TensorFormat f = Matrix(Encoding::kAffine, Layout::kPermutedSplit, 8192, 8192, 2);
+  f.params = {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true};
+  TensorFormat split = f;
+  split.layout = Layout::kSplit;
+  const auto parts = Parts(f);
+  const auto split_parts = Parts(split);
+  ASSERT_EQ(parts.size(), 4U);
+  ASSERT_EQ(split_parts.size(), 3U);
+  for (std::size_t i = 0; i < 3; ++i) EXPECT_EQ(parts[i], split_parts[i]) << i;
+  EXPECT_EQ(parts[3], (format::PartExtent{PartRole::kInputOrder, 2U * 8192 * 4, 2U * 8192 * 4}));
+  EXPECT_EQ(format::RowBytes(f, PartRole::kCodes).value(), 4096U);
+  EXPECT_EQ(format::RowBytes(f, PartRole::kZeros).value(), 32U);
+  EXPECT_EQ(format::RowBytes(f, PartRole::kInputOrder).error(), FormatError::kLayout);
+  EXPECT_EQ(format::RowBytes(split, PartRole::kInputOrder).error(), FormatError::kParts);
+  EXPECT_EQ(format::LayoutByName("permuted_split"), Layout::kPermutedSplit);
+  EXPECT_EQ(format::PartRoleName(PartRole::kInputOrder), "input_order");
+  // The layout holds the affine encoding only.
+  for (const Encoding e : {Encoding::kNvfp4, Encoding::kMxfp8, Encoding::kBF16, Encoding::kQ4_0}) {
+    EXPECT_EQ(Refusal(Matrix(e, Layout::kPermutedSplit, 256, 2)), FormatError::kLayout)
+        << format::Info(e).name;
+  }
+}
+
 TEST(FormatTest, RefusesWhatTheRuleDoesNotTake) {
   // Layouts that do not hold the encoding.
   EXPECT_EQ(Refusal(Matrix(Encoding::kQ4_K, Layout::kDense, 256, 1)), FormatError::kLayout);

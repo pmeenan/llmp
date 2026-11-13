@@ -368,7 +368,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
       }
       for (std::string_view suffix :
            {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-            ".scales", ".scale", ".biases", ".zeros"}) {
+            ".weight_input_order", ".scales", ".scale", ".biases", ".zeros"}) {
         if (!stripped_name.ends_with(suffix)) continue;
         const std::string base =
             std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
@@ -477,6 +477,8 @@ std::string_view PartSuffix(format::PartRole part, format::Encoding encoding) {
       return ".weight_bias";
     case kZeros:
       return ".weight_zero";
+    case kInputOrder:
+      return ".weight_input_order";
     default:
       return ".weight";
   }
@@ -497,7 +499,8 @@ std::string WeightName(std::string_view name, format::PartRole part) {
   }
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-        ".scales", ".scale", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg", ".mul1"})
+        ".weight_input_order", ".scales", ".scale", ".biases", ".zeros", ".trellis", ".suh", ".svh",
+        ".mcg", ".mul1"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
@@ -532,6 +535,11 @@ bool SourceDescriptor(const Tensor& tensor) {
   if (tensor.part == format::PartRole::kTensorScale)
     return (*physical == format::Encoding::kF32 || tensor.scalar_storage) && elements == 1 &&
            tensor.dims.size() <= 1;
+  // An act-order input order (format::Layout::kPermutedSplit): its K U32 as
+  // bytes, one vector a matrix (the size check above holds the part's bytes).
+  if (tensor.part == format::PartRole::kInputOrder)
+    return *physical == format::Encoding::kU8 &&
+           tensor.format.layout == format::Layout::kPermutedSplit && tensor.dims.size() == 1;
   auto expected = tensor.format.shape;
   if (tensor.part == format::PartRole::kData) {
     if (*physical != tensor.format.encoding || tensor.format.layout != format::Layout::kDense)

@@ -2070,15 +2070,144 @@ TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
             R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})")),
         std::nullopt);
 
-    // desc_act: true with non-static g_idx refuses with Rule::kUnsupported
+    // A g_idx whose groups are not whole groups of the group size refuses
+    // (Rule::kQuantization), with desc_act or without.
     auto bad_shard = shard_v1;
     std::int32_t bad_val = 1;
     std::memcpy(bad_shard.data() + g_off, &bad_val, sizeof(std::int32_t));
-    EXPECT_EQ(
-        RuleOf(ParseSafetensors(
-            bad_shard,
-            R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})")),
-        Rule::kUnsupported);
+    for (const std::string_view desc_act : {"true", "false"}) {
+      EXPECT_EQ(
+          RuleOf(ParseSafetensors(
+              bad_shard,
+              std::format(
+                  R"({{"model_type":"t","quantization_config":{{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":{}}}}})",
+                  desc_act))),
+          Rule::kQuantization)
+          << desc_act;
+    }
+
+    // desc_act: true with an act-order g_idx (whole groups in another
+    // order): the weight's parts take format::Layout::kPermutedSplit, the
+    // codes route stores K sorted stably by group, and the g_idx becomes the
+    // kInputOrder part, routed from its own bytes.
+    {
+      auto act = shard_v1;
+      // Code k of column n is (k + n) mod 16; g_idx[k] = k mod 2.
+      const std::size_t q_off = 8 + hlen;
+      for (std::uint64_t wi = 0; wi < 8; ++wi) {
+        for (std::uint64_t n = 0; n < 16; ++n) {
+          std::uint32_t word = 0;
+          for (std::uint64_t j = 0; j < 8; ++j)
+            word |= static_cast<std::uint32_t>(((8 * wi) + j + n) % 16) << (4 * j);
+          std::memcpy(act.data() + q_off + ((wi * 16 + n) * 4), &word, 4);
+        }
+      }
+      for (std::uint64_t k = 0; k < 64; ++k) {
+        const auto val = static_cast<std::int32_t>(k % 2);
+        std::memcpy(act.data() + g_off + k * sizeof(std::int32_t), &val, sizeof(std::int32_t));
+      }
+      const auto cp = ParseSafetensors(
+          act,
+          R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})");
+      ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+      // The g_idx is authoritative (as GPTQModel and transformers apply it):
+      // desc_act false with the same g_idx imports the same permuted weight.
+      {
+        const auto no_flag = ParseSafetensors(
+            act,
+            R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":false}})");
+        ASSERT_TRUE(no_flag.has_value()) << no_flag.error().ToString();
+        const Tensor& nw = Named(*no_flag, "m.weight");
+        EXPECT_EQ(nw.format.layout, format::Layout::kPermutedSplit);
+        ASSERT_NE(nw.affine_pack->input_order, nullptr);
+        EXPECT_EQ(Named(*no_flag, "m.weight_input_order").part, PartRole::kInputOrder);
+      }
+      std::vector<std::uint32_t> want(64);
+      for (std::uint32_t i = 0; i < 32; ++i) {
+        want[i] = 2 * i;
+        want[32 + i] = (2 * i) + 1;
+      }
+      const Tensor& pw = Named(*cp, "m.weight");
+      ASSERT_TRUE(pw.affine_pack.has_value());
+      EXPECT_EQ(pw.format.layout, format::Layout::kPermutedSplit);
+      EXPECT_FALSE(pw.affine_pack->g_idx_tensor_index.has_value());
+      ASSERT_NE(pw.affine_pack->input_order, nullptr);
+      EXPECT_EQ(*pw.affine_pack->input_order, want);
+      EXPECT_EQ(Named(*cp, "m.weight_scale").format, pw.format);
+      EXPECT_EQ(Named(*cp, "m.weight_zero").format, pw.format);
+      const Tensor& order = Named(*cp, "m.weight_input_order");
+      EXPECT_EQ(order.part, PartRole::kInputOrder);
+      EXPECT_EQ(order.format, pw.format);
+      ASSERT_TRUE(order.affine_pack.has_value());
+      EXPECT_EQ(order.affine_pack->kind, AffinePackKind::kInputOrder);
+      EXPECT_EQ(SourcePartBytes(order), 256U);
+      EXPECT_EQ(order.extent.bytes, 256U);
+
+      const auto run =
+          [](const AffinePackInfo& info,
+             std::span<const std::byte> in) -> std::expected<std::vector<std::byte>, Error> {
+        auto plan = PartRoutePlan::AffineUnpack(info);
+        if (!plan) return std::unexpected(plan.error());
+        std::vector<std::byte> ws(static_cast<std::size_t>(plan->workspace_bytes()));
+        auto exec = plan->Start(ws);
+        if (!exec) return std::unexpected(exec.error());
+        std::vector<std::byte> out(static_cast<std::size_t>(plan->output_bytes()));
+        auto ok = exec->Consume(
+            0, in,
+            [&](std::uint64_t at, std::span<const std::byte> b) -> std::expected<void, Error> {
+              std::memcpy(out.data() + at, b.data(), b.size());
+              return {};
+            });
+        if (!ok) return std::unexpected(ok.error());
+        return out;
+      };
+      // Codes: stored code i of row n is the source's code want[i].
+      const auto codes = run(*pw.affine_pack, std::span(act).subspan(q_off, 512));
+      ASSERT_TRUE(codes.has_value()) << codes.error().ToString();
+      ASSERT_EQ(codes->size(), 16U * 32);
+      for (std::uint64_t n = 0; n < 16; ++n) {
+        for (std::uint64_t i = 0; i < 64; ++i) {
+          const auto byte = std::to_integer<std::uint32_t>((*codes)[(n * 32) + (i / 2)]);
+          EXPECT_EQ((byte >> ((i % 2) * 4)) & 0xFU, (want[i] + n) % 16) << n << " " << i;
+        }
+      }
+      // 8-bit codes: stored byte i of row n is the source's code want[i].
+      {
+        AffinePackInfo info8{.kind = AffinePackKind::kGptqCodes,
+                             .k = 64,
+                             .n = 4,
+                             .group = 32,
+                             .bits = 8,
+                             .input_order = pw.affine_pack->input_order};
+        std::vector<std::byte> in8(16U * 4 * 4);
+        for (std::uint64_t wi = 0; wi < 16; ++wi)
+          for (std::uint64_t n = 0; n < 4; ++n)
+            for (std::uint64_t j = 0; j < 4; ++j)
+              in8[((wi * 4 + n) * 4) + j] = static_cast<std::byte>((4 * wi) + j + (7 * n));
+        const auto out8 = run(info8, in8);
+        ASSERT_TRUE(out8.has_value()) << out8.error().ToString();
+        for (std::uint64_t n = 0; n < 4; ++n)
+          for (std::uint64_t i = 0; i < 64; ++i)
+            EXPECT_EQ(std::to_integer<std::uint64_t>((*out8)[(n * 64) + i]), want[i] + (7 * n))
+                << n << " " << i;
+      }
+      // The order, little-endian U32, from the g_idx bytes.
+      const auto bytes = run(*order.affine_pack, std::span(act).subspan(g_off, 256));
+      ASSERT_TRUE(bytes.has_value()) << bytes.error().ToString();
+      ASSERT_EQ(bytes->size(), 256U);
+      EXPECT_EQ(std::memcmp(bytes->data(), want.data(), 256), 0);
+      // A g_idx that changed after the read is refused.
+      auto changed = std::vector<std::byte>(act.begin() + static_cast<std::ptrdiff_t>(g_off),
+                                            act.begin() + static_cast<std::ptrdiff_t>(g_off + 256));
+      std::swap_ranges(changed.begin(), changed.begin() + 4, changed.begin() + 4);
+      const auto stale = run(*order.affine_pack, changed);
+      ASSERT_FALSE(stale.has_value());
+      EXPECT_EQ(stale.error().rule, Rule::kIo);
+      // An input order belongs to codes and g_idx routes only.
+      AffinePackInfo zeros_with_order = *Named(*cp, "m.weight_zero").affine_pack;
+      zeros_with_order.input_order = pw.affine_pack->input_order;
+      EXPECT_FALSE(PartRoutePlan::AffineUnpack(zeros_with_order).has_value());
+    }
 
     // desc_act: true requires g_idx companion
     EXPECT_EQ(
@@ -2491,7 +2620,11 @@ TEST_F(ImportSafetensorsFilesTest, GptqStaticGidxValidationAndRefusal) {
       E("model.layers.0.self_attn.o_proj.weight", "F16", {32, 32}),
       E("model.layers.0.mlp.gate_proj.weight", "F16", {64, 32}),
       E("model.layers.0.mlp.up_proj.weight", "F16", {64, 32}),
-      E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
+      // Act-order (K 64, two groups): format::Layout::kPermutedSplit.
+      E("model.layers.0.mlp.down_proj.qweight", "I32", {8, 32}),
+      E("model.layers.0.mlp.down_proj.scales", "F16", {2, 32}),
+      E("model.layers.0.mlp.down_proj.qzeros", "I32", {2, 4}),
+      E("model.layers.0.mlp.down_proj.g_idx", "I32", {64}),
   };
 
   auto shard_bytes = Shard(entries);
@@ -2500,14 +2633,24 @@ TEST_F(ImportSafetensorsFilesTest, GptqStaticGidxValidationAndRefusal) {
   const std::size_t g_offset = 8 + header_len + 2064;
   std::vector<std::int32_t> static_g(32, 0);
   std::memcpy(shard_bytes.data() + g_offset, static_g.data(), 32 * sizeof(std::int32_t));
+  // Every tensor before down_proj's g_idx: 15,664 bytes.
+  const std::size_t down_g_offset = 8 + header_len + 15664;
+  std::vector<std::int32_t> act_g(64);
+  for (std::size_t k = 0; k < 64; ++k) act_g[k] = static_cast<std::int32_t>(k % 2);
+  std::memcpy(shard_bytes.data() + down_g_offset, act_g.data(), 64 * sizeof(std::int32_t));
 
   Write(dir_ / "config.json", config);
   Write(dir_ / "model.safetensors", shard_bytes);
 
-  // 1. Static group order: g_idx[k] = k / 32 = 0
+  // 1. Static group order: g_idx[k] = k / 32 = 0 (q_proj, kSplit), and an
+  // act-order down_proj, whose input order normalizes as its fourth part.
   {
     auto cp = ReadSafetensors(dir_);
     ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    const Tensor& q = Named(*cp, "model.layers.0.self_attn.q_proj.weight");
+    EXPECT_EQ(q.format.layout, Layout::kSplit);
+    const Tensor& order = Named(*cp, "model.layers.0.mlp.down_proj.weight_input_order");
+    EXPECT_EQ(order.format.layout, Layout::kPermutedSplit);
     auto plan = Normalize(std::move(*cp), kFunded);
     ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
   }
@@ -2524,8 +2667,9 @@ TEST_F(ImportSafetensorsFilesTest, GptqStaticGidxValidationAndRefusal) {
 
     auto cp = ReadSafetensors(dir_);
     ASSERT_FALSE(cp.has_value());
-    EXPECT_EQ(cp.error().rule, Rule::kUnsupported);
-    EXPECT_TRUE(cp.error().reason.contains("GPTQ g_idx is not static group order"));
+    EXPECT_EQ(cp.error().rule, Rule::kQuantization);
+    EXPECT_TRUE(cp.error().reason.contains("GPTQ g_idx is neither static group order"))
+        << cp.error().reason;
   }
 }
 
@@ -3102,26 +3246,32 @@ TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
     EXPECT_FALSE(c->tensors.empty());
   }
 
-  // 3. RedHatAI Llama 3.3 70B Instruct quantized w4a16 (non-static weight_g_idx)
+  // 3. RedHatAI Llama 3.3 70B Instruct quantized w4a16 (actorder group: kPermutedSplit)
   const std::filesystem::path redhat_dir =
       "/mnt/llm/checkpoints/hf/RedHatAI/"
       "Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812";
   if (std::filesystem::exists(redhat_dir)) {
     auto c = ReadSafetensors(redhat_dir);
-    ASSERT_FALSE(c.has_value());
-    EXPECT_EQ(c.error().rule, Rule::kUnsupported);
-    EXPECT_TRUE(c.error().reason.contains("GPTQ g_idx is not static group order"));
+    ASSERT_TRUE(c.has_value()) << c.error().ToString();
+    // Every quantized linear is act-order: 80 layers of seven.
+    const auto permuted = std::ranges::count_if(c->tensors, [](const Tensor& t) {
+      return t.part == PartRole::kInputOrder && t.format.layout == Layout::kPermutedSplit;
+    });
+    EXPECT_EQ(permuted, 80 * 7);
   }
 
-  // 4. Shuyuej Llama 3.3 70B Instruct GPTQ (non-static g_idx)
+  // 4. Shuyuej Llama 3.3 70B Instruct GPTQ (desc_act: kPermutedSplit)
   const std::filesystem::path shuyuej_dir =
       "/mnt/llm/checkpoints/hf/shuyuej/"
       "Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8";
   if (std::filesystem::exists(shuyuej_dir)) {
     auto c = ReadSafetensors(shuyuej_dir);
-    ASSERT_FALSE(c.has_value());
-    EXPECT_EQ(c.error().rule, Rule::kUnsupported);
-    EXPECT_TRUE(c.error().reason.contains("GPTQ g_idx is not static group order"));
+    ASSERT_TRUE(c.has_value()) << c.error().ToString();
+    // Every quantized linear is act-order: 80 layers of seven.
+    const auto permuted = std::ranges::count_if(c->tensors, [](const Tensor& t) {
+      return t.part == PartRole::kInputOrder && t.format.layout == Layout::kPermutedSplit;
+    });
+    EXPECT_EQ(permuted, 80 * 7);
   }
 
   // 5. Kokoro-82M

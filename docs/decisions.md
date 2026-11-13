@@ -39,6 +39,48 @@ one Spark and on two.
 
 ---
 
+## D-133: Act-order affine weights as `permuted_split`, permuted once at import (2026-11-12, status: proposed, slice F11b; extends D-108 and D-113; applies AGENTS.md rule 11)
+
+**Decision.** A GPTQ (`desc_act: true`) or compressed-tensors (`actorder:
+group`) weight whose `g_idx` is not static group order is stored in a new
+layout of the affine encoding, `format::Layout::kPermutedSplit`
+(`permuted_split`): `split`'s codes, scales and zero points (or biases) with
+the K axis sorted stably by group, so every group's inputs are contiguous and
+the scales and zero points keep their static shape, plus a fourth part,
+`input_order` (K little-endian U32 a matrix, entry i the source input column
+stored at position i). The importer chooses it from the `g_idx` it reads and
+the encoding, never the architecture: it accepts a `g_idx` whose groups each
+hold exactly `group` columns and refuses any other non-static one
+(`quantization`). The `g_idx` is authoritative, as GPTQModel and transformers
+apply it: a non-static `g_idx` under `desc_act: false` is applied and permuted
+the same way, not refused (owner, 2026-11-12). The codes
+route stores each row's codes in that order; the `input_order` part is
+routed from the `g_idx` bytes and refused (`io`) if they no longer give the
+order the codes were stored in. Bulk weights keep their size; the order adds
+4 bytes an input column.
+
+**Context.** Act-order quantizes columns in activation order and records each
+column's group in `g_idx`. Reading such codes as `split` (group k / group)
+silently mixes every group's scale; expanding scales to one per column widens
+them by the group size. Sorting the columns once at import keeps every
+decoder's group arithmetic and moves the permutation to the input side, where
+a product reads input order[i] against stored column i (the arrangement
+GPTQ's act-order kernels, such as ExLlama's and Marlin's, use; current vLLM
+refuses `desc_act` checkpoints instead).
+
+**Consequences.** An additive layout and part in experimental artifact v1;
+existing formats and identities are unchanged, older readers refuse the
+unknown layout. The CPU reference decodes it (each stored value placed at its
+source column; an order that is not a permutation is refused). No device
+decoder takes it yet: products refuse it at operand binding and planning
+rather than read the codes unpermuted, so serving these checkpoints needs the
+device products' input-order loads first. Import and CPU decoding are checked
+bit-equal against GPTQModel on both archived act-order checkpoints
+([evidence](experiments/m35-f11b-actorder-decode/README.md)).
+
+**Reopen if.** An act-order checkpoint's groups are not whole groups of the
+group size, or a fused (stacked) weight's matrices need different orders.
+
 ## D-132: Builds compile through a pinned, host-wide, path-independent compiler cache (2026-11-12, status: proposed, slice tools3a; owner request 2026-11-12 to cut build cycle time)
 
 **Decision.** The SDK carries ccache (4.14.3, the static musl release,

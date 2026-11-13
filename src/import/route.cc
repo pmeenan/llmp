@@ -8,6 +8,7 @@
 #include <limits>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -197,6 +198,23 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
   if (info.k == 0 || info.n == 0) {
     return Bad("affine unpack dimensions must be positive");
   }
+  if (info.input_order &&
+      (info.input_order->size() != info.k ||
+       (info.kind != AffinePackKind::kGptqCodes && info.kind != AffinePackKind::kRowPackedCodes &&
+        info.kind != AffinePackKind::kInputOrder) ||
+       permutation.has_value())) {
+    return Bad("an input order needs act-order codes or a g_idx of K entries, unpermuted heads");
+  }
+  if (info.kind == AffinePackKind::kInputOrder) {
+    if (!info.input_order || info.k > std::numeric_limits<std::uint32_t>::max() ||
+        info.group == 0 || info.k % info.group != 0) {
+      return Bad("invalid input order route parameters");
+    }
+    PartRoutePlan out;
+    out.affine_pack_ = info;
+    out.input_bytes_ = out.output_bytes_ = out.row_bytes_ = info.k * 4;
+    return out;
+  }
   if (info.group != 32 && info.group != 64 && info.group != 128) {
     return Bad("affine unpack group size must be 32, 64, or 128");
   }
@@ -284,6 +302,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
       role = format::PartRole::kZeros;
       break;
     case AffinePackKind::kDeinterleaveRows:
+    case AffinePackKind::kInputOrder:
       return Bad("invalid interleaved row unpack parameters");
   }
 
@@ -520,6 +539,46 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     constexpr std::array<unsigned, 8> kAwqInv = {0, 4, 1, 5, 2, 6, 3, 7};
     const std::byte* in = workspace_.data();
 
+    if (pack.kind == AffinePackKind::kInputOrder) {
+      // The g_idx read now must give the order the codes were stored in.
+      const auto order =
+          GidxInputOrder(std::span(in, static_cast<std::size_t>(input_bytes_)), K, pack.group);
+      if (!order || *order != *pack.input_order) {
+        return Bad("act-order g_idx changed since the checkpoint was read", Rule::kIo);
+      }
+      auto out_buf = workspace_.subspan(static_cast<std::size_t>(input_bytes_),
+                                        static_cast<std::size_t>(row_bytes_));
+      for (std::uint64_t i = 0; i < K; ++i) {
+        const std::uint32_t v = (*order)[static_cast<std::size_t>(i)];
+        for (std::uint64_t b = 0; b < 4; ++b) {
+          out_buf[static_cast<std::size_t>((4 * i) + b)] = static_cast<std::byte>(v >> (8U * b));
+        }
+      }
+      if (auto ok = emit(0, out_buf); !ok) return ok;
+      acknowledged_ = output_bytes_;
+      complete = true;
+      return {};
+    }
+    // An act-order weight's row in stored order: code i is the source's
+    // code order[i] (4- or 8-bit codes, a little-endian bit stream).
+    std::vector<std::byte> source_row;
+    const auto reorder = [&](std::span<std::byte> out_row) {
+      if (!pack.input_order) return;
+      source_row.assign(out_row.begin(), out_row.end());
+      const auto& order = *pack.input_order;
+      if (bits == 8U) {
+        for (std::uint64_t i = 0; i < K; ++i) out_row[i] = source_row[order[i]];
+        return;
+      }
+      for (std::uint64_t i = 0; i < K; ++i) {
+        const auto c = order[i];
+        const auto code = (std::to_integer<unsigned>(source_row[c / 2U]) >> ((c % 2U) * 4U)) & 0xFU;
+        const auto keep =
+            std::to_integer<unsigned>(out_row[i / 2U]) & ((i % 2U) != 0 ? 0x0FU : 0xF0U);
+        out_row[i / 2U] = static_cast<std::byte>(keep | (code << ((i % 2U) * 4U)));
+      }
+    };
+
     const auto unpack_row = [&](std::uint64_t n, std::span<std::byte> out_row) {
       switch (pack.kind) {
         case AffinePackKind::kAwqCodes: {
@@ -558,10 +617,12 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           for (std::uint64_t w_idx = 0; w_idx < K / P; ++w_idx) {
             out_words[w_idx] = ReadU32Le(in + (w_idx * N + n) * 4U);
           }
+          reorder(out_row);
           break;
         }
         case AffinePackKind::kRowPackedCodes: {
           std::memcpy(out_row.data(), in + n * row_bytes_, static_cast<std::size_t>(row_bytes_));
+          reorder(out_row);
           break;
         }
         case AffinePackKind::kGptqZeros: {
@@ -617,6 +678,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           break;
         }
         case AffinePackKind::kDeinterleaveRows:
+        case AffinePackKind::kInputOrder:
           break;
       }
     };

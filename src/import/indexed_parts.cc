@@ -59,7 +59,10 @@ bool GatherEncoding(const format::TensorFormat& f) {
           (f.encoding == format::Encoding::kNvfp4 || f.encoding == format::Encoding::kMxfp8 ||
            f.encoding == format::Encoding::kMxfp4 || f.encoding == format::Encoding::kAffine ||
            f.encoding == format::Encoding::kFp8Scaled)) ||
-         (f.layout == format::Layout::kExl3Tiles && f.encoding == format::Encoding::kExl3Trellis);
+         (f.layout == format::Layout::kExl3Tiles && f.encoding == format::Encoding::kExl3Trellis) ||
+         // Act-order affine (D-133): whole matrices only, each with its own
+         // input order (row shards would need equal orders; refused below).
+         (f.layout == format::Layout::kPermutedSplit && f.encoding == format::Encoding::kAffine);
 }
 }  // namespace
 
@@ -320,6 +323,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             valid = DenseReshape(t.format, out.format);
             break;
           case PartAssemblyKind::kRows:
+            if (out.format.layout == format::Layout::kPermutedSplit)
+              return std::unexpected(
+                  Bad("row shards of an act-order weight would need one input order; refused"));
             valid =
                 out.format.encoding != format::Encoding::kFp8Scaled && GatherEncoding(out.format) &&
                 out.format.stacked == 1 && out.format.shape.rank == 2 && t.format.shape.rank == 2 &&
