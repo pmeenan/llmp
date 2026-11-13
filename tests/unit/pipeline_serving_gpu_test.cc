@@ -274,7 +274,7 @@ TEST_F(PipelineServingGpu, ASpeechShapedCompositionRunsBatchedAndSwapsLikeAnLlm)
     rt::api::AudioSpeechRequest speech;
     speech.model = "speech";
     speech.input = "hello";
-    speech.reference_audio = std::vector<std::byte>(16);
+    speech.reference_audio = std::vector<std::uint8_t>(16);
     auto cloned = backend.SynthesizeSpeech(speech, ex);
     ASSERT_FALSE(cloned.has_value());
     EXPECT_EQ(cloned.error().status, 400);
@@ -285,7 +285,7 @@ TEST_F(PipelineServingGpu, ASpeechShapedCompositionRunsBatchedAndSwapsLikeAnLlm)
     ASSERT_FALSE(plain.has_value());
     EXPECT_EQ(plain.error().code, "invalid_model_type");
     speech.model = "qwen";
-    speech.reference_audio = std::vector<std::byte>(16);
+    speech.reference_audio = std::vector<std::uint8_t>(16);
     auto llm_model = backend.SynthesizeSpeech(speech, ex);
     ASSERT_FALSE(llm_model.has_value());
     EXPECT_EQ(llm_model.error().code, "invalid_model_type");

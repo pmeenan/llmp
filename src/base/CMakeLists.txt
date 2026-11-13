@@ -21,7 +21,7 @@ target_link_libraries(llmp_json PRIVATE llmp_warnings)
 # (sha256.h) and XXH3 (xxh3.h).
 add_library(llmp_base STATIC check.cc media.cc process_retention.cc sha256.cc sha256_aarch64.cc xxh3.cc)
 target_include_directories(llmp_base PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_base PRIVATE llmp_json llmp_warnings)
+target_link_libraries(llmp_base PRIVATE llmp_warnings)
 
 # Diagnostic reports (report.h), such as `llmp doctor` prints.
 add_library(llmp_report STATIC report.cc)

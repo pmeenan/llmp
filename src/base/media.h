@@ -1,16 +1,14 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Shared untrusted-input media, Base64, and safetensors header codecs
-// (Design 2: one parser per untrusted format):
+// Shared untrusted-input media and Base64 codecs (Design 2: one parser per
+// untrusted format):
 // - Base64 decoded-byte bound, decode (with pre-allocation max_bytes check),
 //   and encode.
 // - Pre-decode header inspection for PNG/JPEG/WebP images, RIFF/WAVE audio,
 //   and ISO-BMFF/MP4 video.
 // - PNG 8-bit RGB/RGBA encoding and RGB8 decoding (stored deflate blocks).
 // - WAV PCM16/24/32 and IEEE Float32 mono decoding and 16-bit PCM WAV encoding.
-// - Safetensors file header parsing with overflow-checked shape and offset
-//   validation before any tensor buffer allocation.
 
 #ifndef LLMP_BASE_MEDIA_H_
 #define LLMP_BASE_MEDIA_H_
@@ -115,24 +113,6 @@ struct WavHeaderInfo {
   }
 };
 
-// Estimates peak memory bytes required to decode a WAV header's frames into
-// mono float32 plus raw channel buffers, returning std::nullopt on overflow.
-std::optional<std::uint64_t> EstimateWavDecodePeakBytes(const WavHeaderInfo& info) noexcept;
-
-template <typename HeaderT>
-  requires(!std::is_same_v<std::remove_cvref_t<HeaderT>, WavHeaderInfo>)
-inline std::optional<std::uint64_t> EstimateWavDecodePeakBytes(const HeaderT& info) noexcept {
-  return EstimateWavDecodePeakBytes(WavHeaderInfo{
-      .sample_rate = info.sample_rate,
-      .channels = info.channels,
-      .bits_per_sample = info.bits_per_sample,
-      .audio_format = info.audio_format,
-      .num_frames = info.num_frames,
-      .data_offset = info.data_offset,
-      .data_bytes = info.data_bytes,
-  });
-}
-
 // Inspects RIFF/WAVE audio headers without decoding sample payloads, enforcing
 // `max_bytes` and `max_duration_seconds` bounds before any sample allocation.
 std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::uint8_t> bytes,
@@ -180,37 +160,6 @@ inline std::expected<Mp4HeaderInfo, std::string> ParseMp4Summary(
     std::span<const std::uint8_t> bytes, std::uint64_t max_bytes = 0) {
   return InspectMp4Header(bytes, max_bytes);
 }
-
-// ----------------------------------------------------------------- safetensors
-
-struct SafetensorsTensorHeader {
-  std::string name;
-  std::string dtype;
-  std::vector<std::uint64_t> shape;
-  std::uint64_t data_begin = 0;
-  std::uint64_t data_end = 0;
-  std::uint64_t expected_bytes = 0;
-
-  static std::optional<std::uint64_t> ElementSizeForDtype(std::string_view dtype) noexcept;
-  std::optional<std::uint64_t> ElementSize() const noexcept { return ElementSizeForDtype(dtype); }
-  std::optional<std::uint64_t> CheckedBytes() const noexcept;
-  std::uint64_t TotalBytes() const noexcept { return expected_bytes; }
-};
-
-struct SafetensorsFileHeader {
-  std::uint64_t header_len = 0;
-  std::uint64_t data_base = 0;
-  std::uint64_t file_size = 0;
-  std::vector<SafetensorsTensorHeader> tensors;
-
-  const SafetensorsTensorHeader* FindTensor(std::string_view name) const noexcept;
-};
-
-// Reads and validates a `.safetensors` file header, checking that every tensor
-// entry has a supported dtype, non-overflowing shape byte count, ordered
-// `[data_begin, data_end]` matching `expected_bytes`, and `data_base + data_end <= file_size`.
-std::expected<SafetensorsFileHeader, std::string> ReadSafetensorsFileHeader(
-    std::string_view path, std::uint64_t max_header_bytes = std::uint64_t{64} << 20U);
 
 }  // namespace llmp::base
 

@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <expected>
 #include <format>
 #include <memory>
@@ -55,6 +54,30 @@ std::string FormatVttTimestamp(double seconds) {
   return std::format("{:02d}:{:02d}:{:02d}.{:03d}", h, m, s, ms);
 }
 
+// A base64 or data-URI media field's bytes, decoded once into what the
+// request keeps (MediaAPI). They are charged to `charge` before decoding as
+// exactly the bytes they decode to (an invalid payload's bound, which the
+// decode then refuses), and only by memory (D-102). Only a header is read
+// at parse: decoding the media itself is the consumer's work, whose peak is
+// charged where it runs. `invalid` (at `param`) answers what is not
+// base64 or a base64 data URI; remote URLs are refused.
+std::expected<std::vector<std::uint8_t>, Error> DecodeMediaField(
+    std::string_view value, RequestMemory* memory, MemoryCharge& charge, std::string_view what,
+    std::string_view invalid, std::string_view param, std::string_view fallback_type) {
+  // Base64 holds no comma: a payload that decodes is after the first one.
+  const auto comma = value.find(',');
+  const std::string_view payload =
+      comma == std::string_view::npos ? value : value.substr(comma + 1);
+  if (auto err = ChargeParser(memory, charge, base::Base64DecodedByteBound(payload), what)) {
+    return std::unexpected(*err);
+  }
+  auto parsed = chat::ParseMediaSource(value, fallback_type, 0, false);
+  if (!parsed || parsed->bytes.empty()) {
+    return Bad(parsed ? std::string(invalid) : std::format("{}: {}", invalid, parsed.error()),
+               std::string(param));
+  }
+  return std::move(parsed->bytes);
+}
 }  // namespace
 
 std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
@@ -224,37 +247,16 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       return Bad("image is required for image edit", "image");
     }
     const auto process_image =
-        [&](std::string_view b64_str) -> std::expected<std::vector<std::byte>, Error> {
-      MemoryCharge decode_charge;
-      const std::uint64_t b64_upper_bound = (b64_str.size() * 3) / 4 + 64;
-      if (auto err = ChargeParser(memory, decode_charge, b64_upper_bound, "reference image",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      auto decoded = Base64Decode(b64_str);
-      if (!decoded || decoded->empty()) {
-        return Bad("image must be valid non-empty base64 or data-URI", "image");
-      }
+        [&](std::string_view b64_str) -> std::expected<std::vector<std::uint8_t>, Error> {
+      auto decoded = DecodeMediaField(b64_str, memory, req_charge, "reference image",
+                                      "image must be valid non-empty base64 or data-URI", "image",
+                                      "image/png");
+      if (!decoded) return std::unexpected(decoded.error());
       auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid image: {}", info.error()), "image");
       }
-      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
-      if (!peak_bytes) {
-        return Bad("image decode peak memory overflows", "image");
-      }
-      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "reference image decode",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      if (auto err =
-              ChargeParser(memory, req_charge, sizeof(std::vector<std::byte>) + decoded->size(),
-                           "reference image", decode_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      std::vector<std::byte> result(decoded->size());
-      std::memcpy(result.data(), decoded->data(), decoded->size());
-      return result;
+      return decoded;
     };
 
     if (image_node->is_string()) {
@@ -282,35 +284,15 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       if (!mask_node->is_string()) {
         return Bad("mask must be a string", "mask");
       }
-      MemoryCharge decode_charge;
-      const std::uint64_t b64_upper_bound = (mask_node->string().size() * 3) / 4 + 64;
-      if (auto err = ChargeParser(memory, decode_charge, b64_upper_bound, "mask image",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      auto decoded = Base64Decode(mask_node->string());
-      if (!decoded || decoded->empty()) {
-        return Bad("mask must be valid non-empty base64 or data-URI", "mask");
-      }
+      auto decoded =
+          DecodeMediaField(mask_node->string(), memory, req_charge, "mask image",
+                           "mask must be valid non-empty base64 or data-URI", "mask", "image/png");
+      if (!decoded) return std::unexpected(decoded.error());
       auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid mask: {}", info.error()), "mask");
       }
-      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
-      if (!peak_bytes) {
-        return Bad("mask decode peak memory overflows", "mask");
-      }
-      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "mask image decode",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      if (auto err = ChargeParser(memory, req_charge, decoded->size(), "mask image",
-                                  decode_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      std::vector<std::byte> result(decoded->size());
-      std::memcpy(result.data(), decoded->data(), decoded->size());
-      request.mask_image = std::move(result);
+      request.mask_image = std::move(*decoded);
     }
   }
 
@@ -572,39 +554,15 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
       return Bad("init_images must be a non-empty array", "init_images");
     }
     const auto process_image =
-        [&](std::string_view b64_str) -> std::expected<std::vector<std::byte>, Error> {
-      MemoryCharge decode_charge;
-      const std::uint64_t b64_upper_bound = (b64_str.size() * 3) / 4 + 64;
-      if (auto err = ChargeParser(memory, decode_charge, b64_upper_bound, "init_images",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      auto parsed_media = chat::ParseMediaSource(b64_str, "image/png", 64ULL * 1024 * 1024, false);
-      if (!parsed_media) {
-        return Bad(std::format("invalid image media source: {}", parsed_media.error()),
-                   "init_images");
-      }
-      auto info =
-          model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+        [&](std::string_view b64_str) -> std::expected<std::vector<std::uint8_t>, Error> {
+      auto decoded = DecodeMediaField(b64_str, memory, req_charge, "init_images",
+                                      "invalid image media source", "init_images", "image/png");
+      if (!decoded) return std::unexpected(decoded.error());
+      auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid image header: {}", info.error()), "init_images");
       }
-      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
-      if (!peak_bytes) {
-        return Bad("init_images decode peak memory overflows", "init_images");
-      }
-      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "init_images decode",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      if (auto err = ChargeParser(memory, req_charge,
-                                  sizeof(std::vector<std::byte>) + parsed_media->bytes.size(),
-                                  "init_images", decode_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      std::vector<std::byte> result(parsed_media->bytes.size());
-      std::memcpy(result.data(), parsed_media->bytes.data(), parsed_media->bytes.size());
-      return result;
+      return decoded;
     };
 
     for (std::size_t i = 0; i < init_images_node->size(); ++i) {
@@ -621,37 +579,14 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
       if (!mask_node->is_string() || mask_node->string().empty()) {
         return Bad("mask must be a non-empty string", "mask");
       }
-      MemoryCharge decode_charge;
-      const std::uint64_t b64_upper_bound = (mask_node->string().size() * 3) / 4 + 64;
-      if (auto err = ChargeParser(memory, decode_charge, b64_upper_bound, "mask image",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      auto parsed_media =
-          chat::ParseMediaSource(mask_node->string(), "image/png", 64ULL * 1024 * 1024, false);
-      if (!parsed_media) {
-        return Bad(std::format("invalid mask media source: {}", parsed_media.error()), "mask");
-      }
-      auto info =
-          model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+      auto decoded = DecodeMediaField(mask_node->string(), memory, req_charge, "mask image",
+                                      "invalid mask media source", "mask", "image/png");
+      if (!decoded) return std::unexpected(decoded.error());
+      auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid mask header: {}", info.error()), "mask");
       }
-      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
-      if (!peak_bytes) {
-        return Bad("mask decode peak memory overflows", "mask");
-      }
-      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "mask image decode",
-                                  req_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      if (auto err = ChargeParser(memory, req_charge, parsed_media->bytes.size(), "mask image",
-                                  decode_charge.bytes())) {
-        return std::unexpected(*err);
-      }
-      std::vector<std::byte> result(parsed_media->bytes.size());
-      std::memcpy(result.data(), parsed_media->bytes.data(), parsed_media->bytes.size());
-      request.mask_image = std::move(result);
+      request.mask_image = std::move(*decoded);
     }
   }
 
@@ -862,35 +797,16 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
         return Bad("reference_audio must be a base64 string", "reference_audio");
       }
       if (v.is_string() && !v.string().empty()) {
-        const std::uint64_t b64_upper_bound = (v.string().size() * 3) / 4 + 64;
-        MemoryCharge decode_charge;
-        if (auto err = ChargeParser(memory, decode_charge, b64_upper_bound, "reference audio",
-                                    req_charge.bytes())) {
-          return std::unexpected(*err);
-        }
-        auto decoded = Base64Decode(v.string());
-        if (!decoded || decoded->empty()) {
-          return Bad("reference_audio must be valid base64 or data-URI", "reference_audio");
-        }
+        // Its samples are the cloning encoders' to decode (P6a).
+        auto decoded = DecodeMediaField(v.string(), memory, req_charge, "reference audio",
+                                        "reference_audio must be valid base64 or data-URI",
+                                        "reference_audio", "audio/wav");
+        if (!decoded) return std::unexpected(decoded.error());
         auto info = base::InspectWavHeader(*decoded, std::numeric_limits<std::size_t>::max(), 0.0);
         if (!info) {
           return Bad(std::format("invalid reference_audio: {}", info.error()), "reference_audio");
         }
-        auto peak_bytes = base::EstimateWavDecodePeakBytes(*info);
-        if (!peak_bytes) {
-          return Bad("reference_audio decode peak memory overflows", "reference_audio");
-        }
-        if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "reference audio decode",
-                                    req_charge.bytes())) {
-          return std::unexpected(*err);
-        }
-        if (auto err = ChargeParser(memory, req_charge, decoded->size(), "reference audio",
-                                    decode_charge.bytes())) {
-          return std::unexpected(*err);
-        }
-        std::vector<std::byte> result(decoded->size());
-        std::memcpy(result.data(), decoded->data(), decoded->size());
-        request.reference_audio = std::move(result);
+        request.reference_audio = std::move(*decoded);
       }
     } else if (key == "reference_text") {
       if (v.is_null()) continue;
@@ -1411,11 +1327,10 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
               .param = "file",
               .code = "invalid_wav_header"});
   }
-  auto wav_peak_bytes = base::EstimateWavDecodePeakBytes(*inspect_res);
-  if (!wav_peak_bytes) {
-    return Bad("audio WAV decode peak memory overflows", "file");
-  }
-
+  // Only the header is read here: the clip is decoded by the chat turn
+  // that transcribes it, which shares these bytes rather than copying them
+  // and charges that decode's peak where it runs (FitMedia's `decode`
+  // charge).
   AudioTranscriptionRequest req;
   req.model = std::move(model);
   req.audio = std::make_shared<const std::vector<std::uint8_t>>(std::move(audio_bytes));
@@ -1493,35 +1408,15 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
       has_prompt = true;
     } else if (key == "image") {
       if (v.is_string() && !v.string().empty()) {
-        const std::uint64_t b64_upper_bound = (v.string().size() * 3) / 4 + 64;
-        MemoryCharge decode_charge;
-        if (auto err = ChargeParser(memory, decode_charge, b64_upper_bound, "reference image",
-                                    req_charge.bytes())) {
-          return std::unexpected(*err);
-        }
-        auto decoded = Base64Decode(v.string());
-        if (!decoded || decoded->empty()) {
-          return Bad("image must be valid base64 or data-URI", "image");
-        }
+        auto decoded =
+            DecodeMediaField(v.string(), memory, req_charge, "reference image",
+                             "image must be valid base64 or data-URI", "image", "image/png");
+        if (!decoded) return std::unexpected(decoded.error());
         auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
         if (!info) {
           return Bad(std::format("invalid image: {}", info.error()), "image");
         }
-        auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
-        if (!peak_bytes) {
-          return Bad("image decode peak memory overflows", "image");
-        }
-        if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "reference image decode",
-                                    req_charge.bytes())) {
-          return std::unexpected(*err);
-        }
-        if (auto err = ChargeParser(memory, req_charge, decoded->size(), "reference image",
-                                    decode_charge.bytes())) {
-          return std::unexpected(*err);
-        }
-        std::vector<std::byte> result(decoded->size());
-        std::memcpy(result.data(), decoded->data(), decoded->size());
-        request.image = std::move(result);
+        request.image = std::move(*decoded);
       }
     } else if (key == "size") {
       if (!v.is_string()) {

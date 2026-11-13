@@ -392,7 +392,7 @@ TEST_F(EnginePipelineTest, SpeechShapedBatchJoinsTokenWavesAndOneTypedInvocation
   rt::api::AudioSpeechRequest clone;
   clone.model = "speech";
   clone.input = "hi";
-  clone.reference_audio = std::vector<std::byte>(16);
+  clone.reference_audio = std::vector<std::uint8_t>(16);
   const auto refused = rt::RefuseCloning(clone, "speech", &speech->voices());
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->status, 400);

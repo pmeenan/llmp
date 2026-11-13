@@ -5,15 +5,19 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "base/media.h"
 #include "expected_error.h"
+#include "support/safetensors_header.h"
 
 namespace llmp::chat {
 namespace {
@@ -122,6 +126,51 @@ TEST(MediaIntakeTest, InspectAndValidateChatMediaAcceptsEncodedPngAndWav) {
   EXPECT_EQ((*items)[1].audio_windows, 1U);
 }
 
+// A vector converts to MediaBytes only by moving it in: an lvalue would be
+// a silent copy.
+static_assert(std::is_convertible_v<std::vector<std::uint8_t>&&, MediaBytes>);
+static_assert(!std::is_convertible_v<std::vector<std::uint8_t>&, MediaBytes>);
+static_assert(!std::is_convertible_v<const std::vector<std::uint8_t>&, MediaBytes>);
+
+// A clip the request already holds (a transcription's upload) is shared by
+// its item, not copied, and needs no more memory, so no byte bound refuses
+// it; a source clip is decoded within the bound (MediaAPI).
+TEST(MediaIntakeTest, ASharedClipIsHeldOnceAndNotBoundedAgain) {
+  const std::vector<float> pcm(1600, 0.1f);
+  const auto wav = base::EncodeWavPcm16(pcm, 16000, 1);
+  ASSERT_TRUE(wav.has_value()) << ErrorOrEmpty(wav);
+  const auto shared = std::make_shared<const std::vector<std::uint8_t>>(*wav);
+  const auto conversation = [](AudioPart part) {
+    Conversation conv;
+    std::vector<MessagePart> parts;
+    parts.push_back(std::move(part));
+    conv.messages.push_back(Message{.role = Role::kUser, .content = Content(std::move(parts))});
+    return conv;
+  };
+  MediaIntakeBounds bounds = DeriveMediaIntakeBounds(1ULL << 30U, 8192, 64);
+  bounds.max_audio_bytes = wav->size() - 1;
+
+  const auto held = InspectAndValidateChatMedia(
+      conversation(AudioPart{.media_type = "audio/wav", .source = {}, .bytes = shared}), bounds);
+  ASSERT_TRUE(held.has_value()) << ErrorOrEmpty(held);
+  ASSERT_EQ(held->size(), 1U);
+  EXPECT_TRUE((*held)[0].bytes.Shares(shared.get()));
+  EXPECT_EQ((*held)[0].bytes.size(), wav->size());
+  EXPECT_EQ((*held)[0].audio_windows, 1U);
+
+  const auto decoded = InspectAndValidateChatMedia(
+      conversation(AudioPart{.media_type = "audio/wav", .source = base::Base64Encode(*wav)}),
+      bounds);
+  EXPECT_FALSE(decoded.has_value());
+  bounds.max_audio_bytes = wav->size();
+  const auto fits = InspectAndValidateChatMedia(
+      conversation(AudioPart{.media_type = "audio/wav", .source = base::Base64Encode(*wav)}),
+      bounds);
+  ASSERT_TRUE(fits.has_value()) << ErrorOrEmpty(fits);
+  EXPECT_FALSE((*fits)[0].bytes.Shares(shared.get()));
+  EXPECT_TRUE(std::ranges::equal((*fits)[0].bytes.span(), *wav));
+}
+
 TEST(MediaBaseTest, ReadSafetensorsFileHeaderValidatesOffsetsAndBounds) {
   const auto tmp_dir = std::filesystem::temp_directory_path();
   const auto st_path = tmp_dir / "llmp_media_intake_test_header.safetensors";
@@ -139,7 +188,7 @@ TEST(MediaBaseTest, ReadSafetensorsFileHeaderValidatesOffsetsAndBounds) {
     out.write(data.data(), static_cast<std::streamsize>(data.size()));
   }
 
-  const auto parsed = base::ReadSafetensorsFileHeader(st_path.string());
+  const auto parsed = test_support::ReadSafetensorsFileHeader(st_path.string());
   std::error_code ec;
   std::filesystem::remove(st_path, ec);
 
@@ -285,14 +334,6 @@ TEST(MediaBaseTest, WavAndMp4ParsersRejectNonPcmDeepRecursionAndCorruptTables) {
   EXPECT_FALSE(base::EstimatePngDecodePeakBytes(huge_png).has_value());
   base::PngHeaderInfo valid_png{.format = "png", .width = 100, .height = 200, .channels = 3};
   EXPECT_TRUE(base::EstimatePngDecodePeakBytes(valid_png).has_value());
-
-  base::WavHeaderInfo huge_wav{
-      .sample_rate = 48000,
-      .channels = 2,
-      .bits_per_sample = 16,
-      .data_bytes = std::numeric_limits<std::uint64_t>::max(),
-  };
-  EXPECT_FALSE(base::EstimateWavDecodePeakBytes(huge_wav).has_value());
 }
 
 // The fit memo's key (P3a-3c): an image's conversation through the turn

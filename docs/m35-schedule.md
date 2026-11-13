@@ -143,7 +143,7 @@ plan routes to the owner although rule 3 would not.
 | P6c | Kokoro-82M (misaki G2P native; espeak-ng fallback in the copyleft tier, D-080) | L | F | I1 cumsum/interp/LSTM; pickle import exists | copyleft module already allowed by D-080 | opus |
 | P7a | Qwen-Image edits (`/v1/images/edits`, `/sdapi/v1/img2img`) | M-L | F | reference-image tower (P3b-1 family **(inf)**); ImgPin first so the image gate is citable | no | opus |
 | P7b | Image `n > 1` batching; Ming-Image-0.1-Design composition (RGBA) | L | F, X | after P7a | no | opus |
-| P8 | MiniMax H3 text/image-to-video on `/v1/videos` jobs | L | F | after P5/P7 phase sharing; MP4 spill (MediaAPI) | no (license informational, D-087) | opus |
+| P8 | MiniMax H3 text/image-to-video on `/v1/videos` jobs; MP4 result spill (moved from MediaAPI) | L | F | after P5/P7 phase sharing | no (license informational, D-087) | opus |
 | StoredImgSpec | Stored per-geometry image spec (with U8; carried from M3.6) | M | C, F | with P7a/P7b | no | opus |
 | IC6 | Closeout: full all-models sweep (split across both Sparks), `cpu` preset build, `check:full`/`check:spark`, TensorFold re-pin, support matrix, M3.5 record | L | X (both hosts), W | everything | commit of record only (standing auth) | opus orch, sonnet runs |
 
@@ -196,7 +196,7 @@ host. Workstation: hostlocked `--gpu` discrete tests and light work only.
 3. P1b/P1c Clef-Omni and Clef images (+ClefSeed, Clef-ctx).
 4. P6a Qwen3-TTS (shares the talker/code2wav with Omni) → P6b → P6c.
 5. ImgPin (filler, before P7) → P7a → P7b (+Ming, StoredImgSpec).
-6. P5 video input → P8 MiniMax H3 (+MediaAPI MP4 spill).
+6. P5 video input → P8 MiniMax H3 (with the MP4 result spill).
 7. AudioG towers, P3b-2 towers as each family LLM lands in Lane C.
 
 Lane D is the critical path (8+ L items) **(inf)**. When B finishes the FA chain, move

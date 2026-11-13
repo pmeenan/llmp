@@ -21,11 +21,11 @@
 #include <vector>
 
 #include "base/json.h"
-#include "base/media.h"
 #include "format/encoding.h"
 #include "ir/builder.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/exec.h"
+#include "support/safetensors_header.h"
 
 namespace llmp::model {
 namespace {
@@ -397,7 +397,7 @@ std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_v
 
 std::expected<DrafterInspectionResult, std::string> InspectDrafterSafetensorsHeader(
     std::string_view safetensors_path, const DrafterConfigInfo& info) {
-  auto hdr = base::ReadSafetensorsFileHeader(safetensors_path, 100ULL * 1024ULL * 1024ULL);
+  auto hdr = test_support::ReadSafetensorsFileHeader(safetensors_path, 100ULL * 1024ULL * 1024ULL);
   if (!hdr) {
     return std::unexpected(hdr.error());
   }
@@ -408,7 +408,7 @@ std::expected<DrafterInspectionResult, std::string> InspectDrafterSafetensorsHea
   result.safetensors_path = std::string(safetensors_path);
   result.tensor_names.reserve(tensors.size());
 
-  auto FindTensor = [&](std::string_view name) -> const base::SafetensorsTensorHeader* {
+  auto FindTensor = [&](std::string_view name) -> const test_support::SafetensorsTensorHeader* {
     return hdr->FindTensor(name);
   };
 
@@ -631,11 +631,13 @@ std::expected<MaskedEmbeddingCentroidData, std::string> LoadMaskedEmbeddingCentr
     return std::unexpected("centroid element count overflow");
   }
 
-  auto hdr = base::ReadSafetensorsFileHeader(safetensors_path, 100ULL * 1024ULL * 1024ULL);
+  auto hdr = test_support::ReadSafetensorsFileHeader(safetensors_path, 100ULL * 1024ULL * 1024ULL);
   if (!hdr) return std::unexpected(hdr.error());
 
-  const base::SafetensorsTensorHeader* c_hdr = hdr->FindTensor("masked_embedding.centroids.weight");
-  const base::SafetensorsTensorHeader* o_hdr = hdr->FindTensor("masked_embedding.token_ordering");
+  const test_support::SafetensorsTensorHeader* c_hdr =
+      hdr->FindTensor("masked_embedding.centroids.weight");
+  const test_support::SafetensorsTensorHeader* o_hdr =
+      hdr->FindTensor("masked_embedding.token_ordering");
 
   if (!c_hdr || !o_hdr) {
     return std::unexpected("safetensors missing masked_embedding centroids or token_ordering");

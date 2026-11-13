@@ -133,17 +133,6 @@ Error MemoryLimitError(std::string message) {
 
 std::string Base64Encode(std::span<const std::uint8_t> data) { return base::Base64Encode(data); }
 
-std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input) {
-  if (input.starts_with("data:")) {
-    const auto comma = input.find(',');
-    if (comma == std::string_view::npos) return std::nullopt;
-    input.remove_prefix(comma + 1);
-  }
-  auto decoded = base::Base64Decode(input);
-  if (!decoded) return std::nullopt;
-  return std::move(*decoded);
-}
-
 Error MemoryRefusal(const RequestMemory& memory, std::uint64_t bytes, std::string_view what) {
   if (bytes > memory.capacity()) {
     return Error{
@@ -244,12 +233,12 @@ std::uint64_t RequestBytes(const ImageGenerationRequest& request) {
   if (request.negative_prompt) {
     bytes += request.negative_prompt->capacity();
   }
-  bytes += request.reference_images.capacity() * sizeof(std::vector<std::byte>);
+  bytes += request.reference_images.capacity() * sizeof(std::vector<std::uint8_t>);
   for (const auto& img : request.reference_images) {
-    bytes += img.capacity() * sizeof(std::byte);
+    bytes += img.capacity();
   }
   if (request.mask_image) {
-    bytes += request.mask_image->capacity() * sizeof(std::byte);
+    bytes += request.mask_image->capacity();
   }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {
@@ -283,7 +272,7 @@ std::uint64_t RequestBytes(const AudioSpeechRequest& request) {
     bytes += request.instructions->capacity();
   }
   if (request.reference_audio) {
-    bytes += request.reference_audio->capacity() * sizeof(std::byte);
+    bytes += request.reference_audio->capacity();
   }
   if (request.reference_text) {
     bytes += request.reference_text->capacity();
@@ -299,7 +288,7 @@ std::uint64_t RequestBytes(const VideoJobRequest& request) {
   std::uint64_t bytes = sizeof(VideoJobRequest) + request.model.capacity() +
                         request.prompt.capacity() + request.size.capacity();
   if (request.image) {
-    bytes += request.image->capacity() * sizeof(std::byte);
+    bytes += request.image->capacity();
   }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {

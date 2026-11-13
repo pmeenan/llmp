@@ -592,11 +592,23 @@ D1, D2 and T9 landed; details in the audit above):
       under D-017 (owner, 2026-11-12: approved as a reference-only tool, never
       shipped or linked). Bounds-before-run is convention: the orchestrator must see
       bounds committed before a run.
-- [ ] **Media API**: `ParseAudioSpeechRequest` base64-decodes `reference_audio`
-      and charges a WAV-decode peak nothing performs (`api_media.cc`);
-      transcription copies audio only to inspect the header; MP4 video results are
-      not spillable (revisit with the video route); `base::ReadSafetensorsFileHeader`
-      is used only by `tests/support`.
+- [x] **Media API** (MediaAPI): `ParseAudioSpeechRequest` decodes
+      `reference_audio` once, into the request, charged before decoding as
+      exactly its decoded bytes, with no WAV-decode peak (the cloning encoders
+      charge their decode where it runs, P6a), and so do image edits' `image`
+      and `mask`, img2img's `init_images` and `mask` and a video job's
+      `image` (one `DecodeMediaField`; their PNG decode peaks are charged
+      where P7/P8 decode them); a transcription's clip is shared
+      by chat intake (`chat::MediaBytes`), not copied or charged a second time;
+      `ReadSafetensorsFileHeader` moved to `tests/support/safetensors_header.h`
+      and the unused `base::EstimateWavDecodePeakBytes` was removed. MP4 video
+      results spilling to disk moved to P8 (the video route).
+      (`ApiMediaRoutes.AudioSpeechReference*`, `ApiMediaRoutes.MediaField*`,
+      `MediaIntakeTest.ASharedClipIsHeldOnceAndNotBoundedAgain`.) Left for
+      P7's edits and P8: the image fields' header check still caps them at
+      32 MiB and 4096² pixels (`model::InspectImageHeader` at parse), bounds
+      not taken from real resources (D-102); the decode's own planned peak
+      belongs where it runs.
 - [ ] **Clef rebuild seed**: the `SystemOneRequest` to `ClefQuestionSpec`
       translation was deleted; recover from `service_backend.cc@9b8a29dc:536-906`
       when Clef Omni/images land (P1b). Also consider the upstream copyright
@@ -3418,7 +3430,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         a second pipeline.
       - `/v1/videos` asynchronous jobs for MiniMax H3 text-to-video and
         image-to-video, on D-041's job machinery, with generated media kept
-        only until fetched or expired ([HTTP routes and async video jobs](experiments/m35-media-generation-routes/README.md), [MiniMax-H3 33B DiT, video/audio VAE config and 3D spatio-temporal/40 Hz audio token grids](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
+        only until fetched or expired. A completed MP4 the request memory
+        cannot hold now fails its job (`VideoJobStore::CompleteJob`); P8
+        makes it spillable instead: written to a private spill file with the
+        job's retention, served from it, and in the reclaim order as
+        persistable state (from MediaAPI, which had no video producer to
+        test it against) ([HTTP routes and async video jobs](experiments/m35-media-generation-routes/README.md), [MiniMax-H3 33B DiT, video/audio VAE config and 3D spatio-temporal/40 Hz audio token grids](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
       - `/v1/audio/speech` on three text-to-speech testbeds (owner,
         2026-10-02; Qwen3-TTS added 2026-10-09; *HTTP route and funded parser are implemented; the standalone CPU reference/config helpers (including the English phoneme rule table) were removed in slice 0g; no speech pipeline exists and production `/v1/audio/speech` returns `400` until declarative speech components and `Server::Start` runner registration land under `C8`*: [speech TTS pipelines, English phoneme rule table, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
         - **Breeze-TTS-2:** 3.47B in BF16. A T5Gemma2 text encoder (26
@@ -3468,7 +3485,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             `EngineSpeech::voices().SetEncoders` with its `CloningNeeds`
             (Qwen3-TTS: the defaults), calls `VoiceCache::Resolve` for a
             request's reference, and wires `VoiceCache::bytes()` and
-            `Trim` into the reclaim order;
+            `Trim` into the reclaim order; and charges the reference's
+            WAV-to-PCM decode peak (raw samples plus mono F32, and any
+            resample) to the request memory where `VoiceReference.pcm` is
+            built, since the parser charges only the decoded WAV bytes
+            (MediaAPI);
           - client playback buffering and resampling stay the client's
             (the article's clicks and artifacts were playback, not
             synthesis) and are documented for client authors.

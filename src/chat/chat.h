@@ -68,6 +68,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -206,10 +207,35 @@ struct Message {
 
 enum class MediaKind : std::uint8_t { kImage, kAudio, kVideo };
 
+// A media item's encoded bytes, held once: decoded at intake from a part's
+// source, or the part's own bytes shared with the request that holds (and
+// is charged for) them, never copied (AudioPart::bytes). Read as a span;
+// made implicitly from either, a vector only by moving it in (an lvalue
+// does not convert: no silent copy).
+class MediaBytes {
+ public:
+  MediaBytes() = default;
+  MediaBytes(std::vector<std::uint8_t>&& bytes)
+      : held_(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes))) {}
+  MediaBytes(std::shared_ptr<const std::vector<std::uint8_t>> shared) : held_(std::move(shared)) {}
+
+  const std::uint8_t* data() const { return held_ ? held_->data() : nullptr; }
+  std::size_t size() const { return held_ ? held_->size() : 0; }
+  bool empty() const { return size() == 0; }
+  const std::uint8_t* begin() const { return data(); }
+  const std::uint8_t* end() const { return data() + size(); }
+  std::span<const std::uint8_t> span() const { return {data(), size()}; }
+  // Whether these bytes are `shared`'s own (not a copy).
+  bool Shares(const std::vector<std::uint8_t>* shared) const { return held_.get() == shared; }
+
+ private:
+  std::shared_ptr<const std::vector<std::uint8_t>> held_;
+};
+
 struct ValidatedMediaItem {
   MediaKind kind = MediaKind::kImage;
   std::string media_type;
-  std::vector<std::uint8_t> bytes;
+  MediaBytes bytes;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   double duration_seconds = 0.0;

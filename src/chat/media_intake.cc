@@ -270,7 +270,7 @@ void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedM
     if (next >= items.size()) return;
     auto& item = items[next];
     item.ordinal = static_cast<std::uint32_t>(next);
-    item.digest = base::Sha256().Update(std::as_bytes(std::span(item.bytes))).Finish();
+    item.digest = base::Sha256().Update(std::as_bytes(item.bytes.span())).Finish();
     awaiting.push_back(next++);
     field(tag, Bytes(item.digest));
     field('d', std::string_view(reinterpret_cast<const char*>(&detail), 1));
@@ -409,19 +409,26 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
             fallback = "audio/" + aud->format;
           }
         }
-        std::expected<ParsedMediaSource, std::string> parsed =
-            aud->bytes != nullptr ? std::expected<ParsedMediaSource, std::string>(ParsedMediaSource{
-                                        .media_type = fallback, .bytes = *aud->bytes})
-                                  : ParseMediaSource(aud->source, fallback, bounds.max_audio_bytes,
-                                                     bounds.allow_remote_urls);
-        if (!parsed.has_value()) {
-          return Refused(std::format("audio intake failed: {}", parsed.error()));
+        // A clip the request already holds (AudioPart::bytes) is shared,
+        // not copied, and needs no more memory (no byte bound); a source is
+        // decoded once, within the bound.
+        std::string media_type = fallback;
+        MediaBytes clip(aud->bytes);
+        const std::uint64_t most_bytes = aud->bytes != nullptr ? 0 : bounds.max_audio_bytes;
+        if (aud->bytes == nullptr) {
+          auto parsed = ParseMediaSource(aud->source, fallback, bounds.max_audio_bytes,
+                                         bounds.allow_remote_urls);
+          if (!parsed.has_value()) {
+            return Refused(std::format("audio intake failed: {}", parsed.error()));
+          }
+          media_type = std::move(parsed->media_type);
+          clip = std::move(parsed->bytes);
         }
-        if (parsed->bytes.size() > bounds.max_audio_bytes) {
+        if (most_bytes != 0 && clip.size() > most_bytes) {
           return Refused("audio intake failed: the clip is larger than the memory that holds it");
         }
-        auto geom = base::InspectAudioHeader(parsed->bytes, bounds.max_audio_bytes,
-                                             bounds.max_audio_duration_seconds);
+        auto geom =
+            base::InspectAudioHeader(clip.span(), most_bytes, bounds.max_audio_duration_seconds);
         if (!geom.has_value()) {
           return Refused(std::format("audio header inspection failed: {}", geom.error()));
         }
@@ -444,8 +451,8 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         total_media_tokens += part_tokens64;
         items.push_back(ValidatedMediaItem{
             .kind = MediaKind::kAudio,
-            .media_type = std::move(parsed->media_type),
-            .bytes = std::move(parsed->bytes),
+            .media_type = std::move(media_type),
+            .bytes = std::move(clip),
             .width = 0,
             .height = 0,
             .duration_seconds = duration,

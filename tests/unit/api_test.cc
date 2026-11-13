@@ -1952,7 +1952,7 @@ TEST(ApiMediaRoutes, ImageGenerationRequestParsingAndAdjustment) {
   }
   auto b64_png = api::EncodeImageAsBase64Png(rgba_pixels, 16, 16, 4);
   ASSERT_TRUE(b64_png.has_value()) << b64_png.error().message;
-  auto decoded_png = api::Base64Decode(*b64_png);
+  auto decoded_png = llmp::base::Base64Decode(*b64_png);
   ASSERT_TRUE(decoded_png.has_value());
   auto img_hdr = llmp::model::InspectImageHeader(*decoded_png, 1024 * 1024, 1024 * 1024);
   ASSERT_TRUE(img_hdr.has_value()) << img_hdr.error();
@@ -2107,6 +2107,234 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   auto bad_speed_high = api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","speed":5.0})");
   EXPECT_FALSE(bad_speed_high.has_value());
   EXPECT_EQ(bad_speed_high.error().param, "speed");
+}
+
+// The smallest request memory `parse` succeeds in: the parse's peak charge.
+template <typename Parse>
+std::uint64_t PeakParseCharge(Parse parse) {
+  std::uint64_t lo = 0;
+  std::uint64_t hi = std::uint64_t{1} << 32U;
+  while (lo + 1 < hi) {
+    const std::uint64_t mid = lo + (hi - lo) / 2;
+    llmp::runtime::RequestMemory memory(mid);
+    if (parse(memory)) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return hi;
+}
+
+// The reference clip is decoded once, into the request, and charged as the
+// bytes it holds: no second copy and no WAV decode peak the route never
+// performs (MediaAPI). The body is the client's (charged by the connection).
+TEST(ApiMediaRoutes, AudioSpeechReferencePeakIsTheDecodedClip) {
+  std::vector<float> samples(std::size_t{24000} * 10, 0.25f);  // 10 s, 24 kHz, mono
+  auto wav = llmp::base::EncodeWavPcm16(samples, 24000, 1);
+  ASSERT_TRUE(wav.has_value()) << wav.error();
+  for (const std::string_view prefix : {"", "data:audio/wav;base64,"}) {
+    const std::string body = std::format(R"({{"model":"m","input":"hi","reference_audio":"{}{}"}})",
+                                         prefix, api::Base64Encode(*wav));
+    const std::uint64_t peak = PeakParseCharge([&](llmp::runtime::RequestMemory& memory) {
+      auto parsed = api::ParseAudioSpeechRequest(body, &memory);
+      return parsed.has_value() && parsed->reference_audio &&
+             parsed->reference_audio->size() == wav->size();
+    });
+    const std::uint64_t working = json::ParseWorkingBytes(body);
+    std::printf(
+        "speech reference: %zu-byte clip, %zu-byte body: peak charge %llu bytes "
+        "(parse working set %llu)\n",
+        wav->size(), body.size(), static_cast<unsigned long long>(peak),
+        static_cast<unsigned long long>(working));
+    // The working set, the clip once and the request's small fields.
+    EXPECT_GE(peak, working + wav->size()) << prefix;
+    EXPECT_LE(peak, working + wav->size() + 1024) << prefix;
+  }
+}
+
+TEST(ApiMediaRoutes, AudioSpeechReferenceRefusesMalformedBase64) {
+  std::vector<float> samples(240, 0.0f);
+  auto wav = llmp::base::EncodeWavPcm16(samples, 24000, 1);
+  ASSERT_TRUE(wav.has_value()) << wav.error();
+  const std::string good = api::Base64Encode(*wav);
+  // Not a multiple of 4.
+  const std::string truncated_b64 = good.substr(0, good.size() - 1);
+  // Valid base64 of a WAV cut short: its data chunk runs past the end.
+  const std::string truncated_wav =
+      api::Base64Encode(std::span<const std::uint8_t>(*wav).first(wav->size() - 64));
+  // A header declaring a 4 GiB data chunk over a 44-byte file (0xFFFFFFFE:
+  // 0xFFFFFFFF is the streaming writers' "to the end").
+  std::vector<std::uint8_t> huge(wav->begin(), wav->begin() + 44);
+  huge[40] = 0xFE;
+  huge[41] = huge[42] = huge[43] = 0xFF;
+  const std::string huge_b64 = api::Base64Encode(huge);
+  for (const std::string& value :
+       {std::string("!!!!"), std::string("QQ=A"), std::string("QUJD===="), truncated_b64,
+        std::string("data:audio/wav;base64"), std::string("data:audio/wav;base64,"), truncated_wav,
+        huge_b64, std::string("UklGRg==")}) {
+    llmp::runtime::RequestMemory memory(std::uint64_t{64} << 20U);
+    auto parsed = api::ParseAudioSpeechRequest(
+        std::format(R"({{"model":"m","input":"hi","reference_audio":"{}"}})", value), &memory);
+    ASSERT_FALSE(parsed.has_value()) << value.substr(0, 32);
+    EXPECT_EQ(parsed.error().status, 400) << value.substr(0, 32);
+    EXPECT_EQ(parsed.error().param, "reference_audio") << value.substr(0, 32);
+    EXPECT_EQ(memory.used(), 0U);
+  }
+  // A clip larger than the memory is a memory refusal (413), before decoding.
+  std::vector<float> long_clip(24000, 0.0f);
+  auto long_wav = llmp::base::EncodeWavPcm16(long_clip, 24000, 1);
+  ASSERT_TRUE(long_wav.has_value());
+  const std::string body = std::format(R"({{"model":"m","input":"hi","reference_audio":"{}"}})",
+                                       api::Base64Encode(*long_wav));
+  llmp::runtime::RequestMemory small(json::ParseWorkingBytes(body) + 1024);
+  auto refused = api::ParseAudioSpeechRequest(body, &small);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().status, 413);
+  EXPECT_EQ(small.used(), 0U);
+}
+
+// Every parser that takes base64 media (image edits and their mask, the
+// WebUI's img2img init_images and mask, a video job's image) decodes each
+// once, into the request, charged as exactly its decoded bytes: no second
+// copy and no decode peak the route never performs (MediaAPI).
+struct MediaFieldCase {
+  std::string_view name;
+  std::string_view param;  // the field a malformed value is refused at
+  std::function<std::string(std::string_view image, std::string_view mask)> body;
+  std::function<std::expected<std::uint64_t, api::Error>(std::string_view body,
+                                                         llmp::runtime::RequestMemory* memory)>
+      parse;  // the media bytes the request holds
+};
+
+std::vector<MediaFieldCase> MediaFieldCases() {
+  const auto held = [](const api::ImageGenerationRequest& r) {
+    std::uint64_t bytes = r.mask_image ? r.mask_image->size() : 0;
+    for (const auto& image : r.reference_images) bytes += image.size();
+    return bytes;
+  };
+  return {
+      {.name = "image edit",
+       .param = "image",
+       .body =
+           [](std::string_view image, std::string_view mask) {
+             return std::format(R"({{"model":"m","prompt":"p","image":"{}","mask":"{}"}})", image,
+                                mask);
+           },
+       .parse = [held](std::string_view body, llmp::runtime::RequestMemory* memory)
+           -> std::expected<std::uint64_t, api::Error> {
+         auto r = api::ParseImageGenerationRequest(body, memory, /*is_edit=*/true);
+         if (!r) return std::unexpected(r.error());
+         return held(*r);
+       }},
+      {.name = "image edit mask",
+       .param = "mask",
+       .body =
+           [](std::string_view image, std::string_view mask) {
+             return std::format(R"({{"model":"m","prompt":"p","image":"{}","mask":"{}"}})", mask,
+                                image);
+           },
+       .parse = [held](std::string_view body, llmp::runtime::RequestMemory* memory)
+           -> std::expected<std::uint64_t, api::Error> {
+         auto r = api::ParseImageGenerationRequest(body, memory, /*is_edit=*/true);
+         if (!r) return std::unexpected(r.error());
+         return held(*r);
+       }},
+      {.name = "img2img",
+       .param = "init_images",
+       .body =
+           [](std::string_view image, std::string_view mask) {
+             return std::format(R"({{"prompt":"p","init_images":["{}"],"mask":"{}"}})", image,
+                                mask);
+           },
+       .parse = [held](std::string_view body, llmp::runtime::RequestMemory* memory)
+           -> std::expected<std::uint64_t, api::Error> {
+         auto r = api::ParseSdWebUiRequest(body, memory, /*is_img2img=*/true, "m");
+         if (!r) return std::unexpected(r.error());
+         return held(*r);
+       }},
+      {.name = "img2img mask",
+       .param = "mask",
+       .body =
+           [](std::string_view image, std::string_view mask) {
+             return std::format(R"({{"prompt":"p","init_images":["{}"],"mask":"{}"}})", mask,
+                                image);
+           },
+       .parse = [held](std::string_view body, llmp::runtime::RequestMemory* memory)
+           -> std::expected<std::uint64_t, api::Error> {
+         auto r = api::ParseSdWebUiRequest(body, memory, /*is_img2img=*/true, "m");
+         if (!r) return std::unexpected(r.error());
+         return held(*r);
+       }},
+      {.name = "video image",
+       .param = "image",
+       .body =
+           [](std::string_view image, std::string_view /*mask*/) {
+             return std::format(R"({{"model":"m","prompt":"p","image":"{}"}})", image);
+           },
+       .parse = [](std::string_view body, llmp::runtime::RequestMemory* memory)
+           -> std::expected<std::uint64_t, api::Error> {
+         auto r = api::ParseVideoJobRequest(body, memory);
+         if (!r) return std::unexpected(r.error());
+         return r->image ? r->image->size() : 0;
+       }},
+  };
+}
+
+TEST(ApiMediaRoutes, MediaFieldPeakIsTheDecodedMedia) {
+  std::vector<std::uint8_t> pixels(std::size_t{256} * 256 * 3);
+  for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::uint8_t>(i * 7);
+  auto png = llmp::model::EncodePng(pixels, 3, 256, 256);
+  ASSERT_TRUE(png.has_value()) << png.error();
+  const std::string b64 = "data:image/png;base64," + api::Base64Encode(*png);
+  for (const auto& c : MediaFieldCases()) {
+    const std::string body = c.body(b64, b64);
+    const auto solo = c.parse(body, nullptr);
+    ASSERT_TRUE(solo.has_value()) << c.name << ": " << solo.error().message;
+    const std::uint64_t media = *solo;
+    const std::uint64_t peak = PeakParseCharge(
+        [&](llmp::runtime::RequestMemory& memory) { return c.parse(body, &memory).has_value(); });
+    const std::uint64_t working = json::ParseWorkingBytes(body);
+    std::printf("%.*s: %llu media bytes, %zu-byte body: peak charge %llu (working set %llu)\n",
+                static_cast<int>(c.name.size()), c.name.data(),
+                static_cast<unsigned long long>(media), body.size(),
+                static_cast<unsigned long long>(peak), static_cast<unsigned long long>(working));
+    // The working set, the media once and the request's small fields.
+    EXPECT_GE(peak, working + media) << c.name;
+    EXPECT_LE(peak, working + media + 2048) << c.name;
+  }
+}
+
+TEST(ApiMediaRoutes, MediaFieldsRefuseMalformedBase64) {
+  std::vector<std::uint8_t> pixels(std::size_t{16} * 16 * 3, 100);
+  auto png = llmp::model::EncodePng(pixels, 3, 16, 16);
+  ASSERT_TRUE(png.has_value()) << png.error();
+  const std::string good = api::Base64Encode(*png);
+  const std::string signature_only = api::Base64Encode(std::span(*png).first(8));
+  for (const auto& c : MediaFieldCases()) {
+    for (const std::string& value :
+         {std::string("!!!!"), std::string("QQ=A"), std::string("QUJD===="),
+          good.substr(0, good.size() - 1), std::string("data:image/png;base64"),
+          std::string("data:image/png;base64,"), std::string("data:image/png;utf8,AAAA"),
+          std::string("https://example.com/a.png"), std::string("aGVsbG8="), signature_only}) {
+      llmp::runtime::RequestMemory memory(std::uint64_t{64} << 20U);
+      auto parsed = c.parse(c.body(value, good), &memory);
+      ASSERT_FALSE(parsed.has_value()) << c.name << ": " << value.substr(0, 32);
+      EXPECT_EQ(parsed.error().status, 400) << c.name << ": " << value.substr(0, 32);
+      EXPECT_EQ(parsed.error().param, c.param) << c.name << ": " << value.substr(0, 32);
+      EXPECT_EQ(memory.used(), 0U);
+    }
+    // Media larger than the memory is a memory refusal (413), before decoding.
+    std::vector<std::uint8_t> big_pixels(std::size_t{128} * 128 * 3, 1);
+    auto big = llmp::model::EncodePng(big_pixels, 3, 128, 128);
+    ASSERT_TRUE(big.has_value());
+    const std::string body = c.body(api::Base64Encode(*big), good);
+    llmp::runtime::RequestMemory small(json::ParseWorkingBytes(body) + 4096);
+    auto refused = c.parse(body, &small);
+    ASSERT_FALSE(refused.has_value()) << c.name;
+    EXPECT_EQ(refused.error().status, 413) << c.name;
+    EXPECT_EQ(small.used(), 0U);
+  }
 }
 
 TEST(ApiMediaRoutes, MediaParserMemoryRefusals) {
@@ -7049,7 +7277,7 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     api::VideoJobRequest req;
     req.model = "image";
     req.prompt = std::string(2048, 'p');
-    req.image = std::vector<std::byte>(4096, std::byte{0x7F});
+    req.image = std::vector<std::uint8_t>(4096, 0x7F);
     const std::uint64_t req_bytes = api::RequestBytes(req);
     llmp::runtime::MemoryCharge charge;
     ASSERT_TRUE(charge.Add(job_pool, req_bytes));

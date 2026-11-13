@@ -36,7 +36,7 @@ target_link_libraries(mcp_media_test PRIVATE llmp_cli llmp_base llmp_json)
 llmp_gtest(mcp_media_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(media_intake_test media_intake_test.cc)
-target_link_libraries(media_intake_test PRIVATE llmp_chat llmp_base)
+target_link_libraries(media_intake_test PRIVATE llmp_chat llmp_base llmp_test_safetensors)
 llmp_gtest(media_intake_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
@@ -1217,7 +1217,7 @@ add_executable(clef_pipeline_test clef_pipeline_test.cc ../support/clef_referenc
                                   ../support/clef_head_oracle.cc)
 target_include_directories(clef_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(clef_pipeline_test PRIVATE llmp_reference_kernels llmp_ir llmp_format llmp_base
-                                                 llmp_json llmp_test_golden)
+                                                 llmp_json llmp_test_golden llmp_test_safetensors)
 llmp_gtest(clef_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
@@ -1245,7 +1245,7 @@ llmp_gtest(golden_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(drafter_pipeline_test drafter_pipeline_test.cc "${PROJECT_SOURCE_DIR}/tests/support/drafter_pipeline.cc")
 target_include_directories(drafter_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(drafter_pipeline_test PRIVATE llmp_import llmp_components llmp_spec llmp_model llmp_reference_kernels llmp_ir llmp_format llmp_base llmp_json llmp_artifact)
+target_link_libraries(drafter_pipeline_test PRIVATE llmp_import llmp_components llmp_spec llmp_model llmp_reference_kernels llmp_ir llmp_format llmp_base llmp_json llmp_artifact llmp_test_safetensors)
 llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Archived*:*Live*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(drafter_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.

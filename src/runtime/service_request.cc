@@ -426,18 +426,22 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       auto bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
       bounds.context_tokens = 0;
       // No fixed byte or duration cap (D-102): a clip's decoded bytes within
-      // the memory that holds them, its decode's peak charged below, and its
+      // the memory that holds them, its decode's peak checked against what is
+      // free below (and charged by FitMedia's `decode` when it runs), and its
       // windows' rows checked against the context once rendered.
       bounds.max_audio_bytes = std::max<std::uint64_t>(avail, 1);
       bounds.max_audio_duration_seconds = std::numeric_limits<double>::infinity();
-      // The clips' decoded bytes intake copies (D-097): a shared clip's
-      // size, a data URI's at most 3/4 of its text; held with the prompt.
+      // The clips' bytes intake decodes (D-097): a data URI's at most 3/4
+      // of its text, held with the prompt. A clip the request already holds
+      // (a transcription's upload, charged with the request) is shared, not
+      // copied, and costs nothing more here.
       std::uint64_t decoded = 0;
       for (const auto& msg : conversation.messages) {
         if (const auto* parts = msg.content.parts()) {
           for (const auto& p : *parts) {
-            if (const auto* a = std::get_if<chat::AudioPart>(&p))
-              decoded += a->bytes != nullptr ? a->bytes->size() : a->source.size() / 4 * 3 + 3;
+            if (const auto* a = std::get_if<chat::AudioPart>(&p);
+                a != nullptr && a->bytes == nullptr)
+              decoded += a->source.size() / 4 * 3 + 3;
           }
         }
       }

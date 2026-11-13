@@ -112,7 +112,7 @@ TEST(Voice, RouteRefusesCloningWithoutABoundEncoder) {
   request.input = "hi";
   EXPECT_FALSE(RefuseCloning(request, "tts", nullptr).has_value());
 
-  request.reference_audio = std::vector<std::byte>(16);
+  request.reference_audio = std::vector<std::uint8_t>(16);
   const auto unbound = RefuseCloning(request, "tts", nullptr);
   ASSERT_TRUE(unbound.has_value());
   EXPECT_EQ(unbound->status, 400);

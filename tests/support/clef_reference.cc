@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "base/json.h"
-#include "base/media.h"
+#include "support/safetensors_header.h"
 
 namespace llmp::test_support {
 namespace {
@@ -141,8 +141,8 @@ std::vector<ExpectedTensor> BuildExpectedTensors(const ClefHeadConfig& cfg) {
   return list;
 }
 
-std::expected<void, std::string> ValidateClefSafetensorsHeader(
-    const base::SafetensorsFileHeader& parsed, const ClefHeadConfig& cfg) {
+std::expected<void, std::string> ValidateClefSafetensorsHeader(const SafetensorsFileHeader& parsed,
+                                                               const ClefHeadConfig& cfg) {
   if (auto ok = ValidateClefHeadConfig(cfg); !ok) {
     return std::unexpected(ok.error());
   }
@@ -843,7 +843,7 @@ std::expected<ClefHeadConfig, std::string> ParseClefHeadConfig(std::string_view 
 
 std::expected<void, std::string> InspectClefJointHeadSafetensors(std::string_view path,
                                                                  const ClefHeadConfig& cfg) {
-  auto parsed = base::ReadSafetensorsFileHeader(path);
+  auto parsed = ReadSafetensorsFileHeader(path);
   if (!parsed) {
     return std::unexpected(parsed.error());
   }
@@ -852,7 +852,7 @@ std::expected<void, std::string> InspectClefJointHeadSafetensors(std::string_vie
 
 std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
     std::string_view path, const ClefHeadConfig& cfg) {
-  auto parsed = base::ReadSafetensorsFileHeader(path);
+  auto parsed = ReadSafetensorsFileHeader(path);
   if (!parsed) {
     return std::unexpected(parsed.error());
   }

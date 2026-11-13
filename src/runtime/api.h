@@ -346,8 +346,8 @@ struct ImageGenerationRequest {
   std::string response_format = "b64_json";
   std::string background = "auto";
   bool is_edit = false;
-  std::vector<std::vector<std::byte>> reference_images;
-  std::optional<std::vector<std::byte>> mask_image;
+  std::vector<std::vector<std::uint8_t>> reference_images;
+  std::optional<std::vector<std::uint8_t>> mask_image;
   std::vector<std::string> ignored;
 };
 
@@ -368,7 +368,7 @@ struct AudioSpeechRequest {
   std::optional<std::string> instructions;
   // Voice cloning's reference (a WAV) and its transcript (in-context
   // cloning); refused unless the model binds the encoders (runtime/voice.h).
-  std::optional<std::vector<std::byte>> reference_audio;
+  std::optional<std::vector<std::uint8_t>> reference_audio;
   std::optional<std::string> reference_text;
   std::string response_format = "wav";
   float speed = 1.0f;
@@ -379,7 +379,7 @@ struct AudioSpeechRequest {
 struct VideoJobRequest {
   std::string model;
   std::string prompt;
-  std::optional<std::vector<std::byte>> image;
+  std::optional<std::vector<std::uint8_t>> image;
   std::string size = "832x480";
   std::uint32_t adjusted_width = 832;
   std::uint32_t adjusted_height = 480;
@@ -496,7 +496,6 @@ class VideoJobStore {
 };
 
 std::string Base64Encode(std::span<const std::uint8_t> data);
-std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input);
 
 std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
     std::string_view body, RequestMemory* memory = nullptr, bool is_edit = false,
