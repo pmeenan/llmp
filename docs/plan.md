@@ -591,6 +591,34 @@ D1, D2 and T9 landed; details in the audit above):
       re-measure C2/C4 budgeted verify. The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
       has no mapping.
+- [ ] **HDraft: history drafts beside a drafter, across requests and turns**
+      (owner, 2026-11-13; after or beside S1b, which adds the per-request
+      acceptance profile). History-copy drafting (`src/execution/history_drafts.cc`)
+      runs only without a drafter; S3 tried it beside one only as a
+      substitute for MTP's token (0.97-1.00 of MTP, prompts not
+      repetition-heavy). Explore, each measured C1/C2/C4 against the drafter
+      alone (coarse D-085 rule; drafts are always verified, so output quality
+      is the target's):
+      (a) *beside a drafter:* a hook after the drafters that fills the rows
+      a drafter leaves free, and prefers or extends a unanimous history
+      match longer than the drafter's depth (DSpark stops at 3; a history
+      match proposes up to 8), chosen by the acceptance profile;
+      (b) *multi-turn agent sessions:* a coding agent (Claude Code, Codex,
+      OpenCode, Cursor) re-sends long transcripts and re-emits file contents
+      and tool output. Measure acceptance and speed on a recorded agent
+      workload, not chat prompts; replace the fixed 4,096-token search window
+      (`kDefaultHistoryWindow`, a speed knob) with an index over the whole
+      context (suffix or n-gram hash, maintained incrementally as rows
+      commit) so matches reach earlier turns at 262K;
+      (c) *a cross-request cache:* an n-gram index shared across a node's
+      conversations (subagents reading the same files, the same system
+      prompt and tool schemas), with bounded memory from real resources
+      (D-102), eviction by the reclaim order, and per-tenant scoping. Drafts
+      never change output, but acceptance changes timing, so a shared index
+      is a cross-conversation timing channel: scope it to one API key or
+      client by default and record the choice (D-014's privacy default).
+      Also: sampled requests never use history proposals (sampled
+      speculation's open item); include them once it lands.
 - [ ] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
       slot's first shape on Qwen3.8-27B); make plans slot-independent (state
       addresses as inputs); re-measure joined prefill on K1's kernel and drop the
