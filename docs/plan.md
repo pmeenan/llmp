@@ -1464,13 +1464,30 @@ live LLM step graph) and the remaining open M3.5 items close:
       and set `ended = false` while a background video job holds the cohort request;
       set `mcp_media`'s default port to `8114`, make its generation timeout
       configurable (`--timeout 0` for unlimited), and send video duration under `seconds`.
-- [ ] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
+- [x] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
       remove fabricated modulo-sum PCM speaker embeddings and index-derived
       dummy codec codes from the speech reference helper (`tests/support/`); include sample rate
       and embedding dimension in the voice cache key; clear cached voices on
       `SetEncoders` and default reference codec extraction to 16 codebooks; and
       execute real model stages or explicitly refuse reference-audio cloning when
       no speaker encoder / codec artifact is bound.
+      *Done (2026-11-12; [record](m35-record.md#c7-honest-voice-cloning-2026-11-12)):* the
+      fabricating helper went with slice 0g's deletion of `tests/support/speech_pipeline.*`,
+      and nothing on the speech paths synthesizes an embedding or codes. Voice cloning's
+      seam is `runtime/voice.h`: `SpeakerEncoder` and `ReferenceCodecEncoder` (16 codebooks
+      unless stated) bound on `EngineSpeech::voices()`, a `VoiceCache` keyed by SHA-256 over
+      both encoders' identities, sample rates, embedding width and codebooks, the resampler,
+      the reference's rate and samples and its transcript, cleared by `SetEncoders` (a
+      computation racing it is not cached), byte-accounted and LRU-trimmable without a count
+      cap. What a model's cloning takes is its binding's data (`CloningNeeds`: speaker
+      embedding, codes, required transcript; Qwen3-TTS's are the defaults, Breeze-TTS-2's
+      codes plus exact transcript fit without rework). `NodeBackend::SynthesizeSpeech` answers
+      a model that is no `EngineSpeech` with `invalid_model_type` first, then refuses
+      `reference_audio` (and `reference_text`, now parsed) with `400 / unsupported_parameter`
+      while the encoders the needs name are not bound. The parser and `llmp mcp-media` refuse
+      a non-string reference instead of dropping it (`null` is absent). In production the
+      route still answers `invalid_model_type` first, since no model lists `speech`. P6a binds
+      Qwen3-TTS's real encoders there (its plan item lists what it inherits).
 - [ ] **C8 Production `NodeBackend` and `Server::Make` wiring for decision, media, multimodal chat and speculative/scheduler helpers (P1-6, P1-7, re-review P1-1, P1-6, P1-7, P1-12):**
       - *Completed so far:* aligned per-proposal `DraftProposalMeta` (`kPointMass` vs
         `kSampledDistribution`) across all drafters in a cascade with pre-reserved,
@@ -3370,6 +3387,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             cloning) are computed once per voice and cached, and voices
             can be added without a restart (per-request encoding of a 5 s
             clip costs 50–80 ms, about doubling time to first audio);
+          - *inherited from C7 (2026-11-12):* the voice cache and the
+            refusal already exist (`runtime/voice.h`); P6a sets
+            `ModelInfo.speech` for a served speech model in
+            `NodeBackend::Models()`, binds the model's real speaker
+            encoder and reference codec through
+            `EngineSpeech::voices().SetEncoders` with its `CloningNeeds`
+            (Qwen3-TTS: the defaults), calls `VoiceCache::Resolve` for a
+            request's reference, and wires `VoiceCache::bytes()` and
+            `Trim` into the reclaim order;
           - client playback buffering and resampling stay the client's
             (the article's clicks and artifacts were playback, not
             synthesis) and are documented for client authors.

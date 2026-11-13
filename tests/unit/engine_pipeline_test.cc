@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -41,6 +42,7 @@
 #include "kernels/ggml/capabilities.h"
 #include "llm_fixture.h"
 #include "providers/fake/fake_device_execution.h"
+#include "runtime/voice.h"
 
 namespace {
 using namespace llmp::test_support::llm_fixture;
@@ -382,8 +384,19 @@ class EnginePipelineTest : public LlmFixture {
 
 TEST_F(EnginePipelineTest, SpeechShapedBatchJoinsTokenWavesAndOneTypedInvocation) {
   ASSERT_NO_FATAL_FAILURE(StartPipeline(sp::PipelineEdgeKind::kTokens, {}));
-  ASSERT_NE(dynamic_cast<rt::EngineSpeech*>(pipeline_.get()), nullptr);
+  auto* speech = dynamic_cast<rt::EngineSpeech*>(pipeline_.get());
+  ASSERT_NE(speech, nullptr);
   EXPECT_FALSE(pipeline_->llm());
+  // No speaker encoder is bound: cloning from reference audio is refused (C7).
+  EXPECT_FALSE(speech->voices().CanClone());
+  rt::api::AudioSpeechRequest clone;
+  clone.model = "speech";
+  clone.input = "hi";
+  clone.reference_audio = std::vector<std::byte>(16);
+  const auto refused = rt::RefuseCloning(clone, "speech", &speech->voices());
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->status, 400);
+  EXPECT_EQ(refused->param, "reference_audio");
   const std::array prompts{Prompt(17, 3), Prompt(23, 5)};
   std::vector<rt::PipelineInput> inputs(2);
   for (std::size_t i = 0; i < 2; ++i) {

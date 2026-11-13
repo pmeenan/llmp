@@ -366,7 +366,10 @@ struct AudioSpeechRequest {
   std::string input;
   std::string voice = "alloy";
   std::optional<std::string> instructions;
+  // Voice cloning's reference (a WAV) and its transcript (in-context
+  // cloning); refused unless the model binds the encoders (runtime/voice.h).
   std::optional<std::vector<std::byte>> reference_audio;
+  std::optional<std::string> reference_text;
   std::string response_format = "wav";
   float speed = 1.0f;
   bool stream = false;

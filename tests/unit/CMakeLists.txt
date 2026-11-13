@@ -174,6 +174,12 @@ add_executable(swap_room_test swap_room_test.cc)
 target_link_libraries(swap_room_test PRIVATE llmp_runtime)
 llmp_gtest(swap_room_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# Voice cloning's seam (C7): refusal without bound encoders, the voice
+# cache's key, invalidation and trimming, over recording test encoders.
+add_executable(voice_test voice_test.cc)
+target_link_libraries(voice_test PRIVATE llmp_runtime)
+llmp_gtest(voice_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc)

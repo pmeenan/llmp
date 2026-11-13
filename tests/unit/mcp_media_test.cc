@@ -13,9 +13,12 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <expected>
+#include <format>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "base/build_info.h"
@@ -25,6 +28,7 @@
 namespace {
 
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::StartsWith;
 
 class Capture {
@@ -250,6 +254,44 @@ TEST(McpMedia, ToolsCallWithCustomTransport) {
   EXPECT_TRUE(speech_called);
   EXPECT_THAT(*speech_res, HasSubstr(R"("type":"audio")"));
   EXPECT_THAT(*speech_res, HasSubstr(R"("mimeType":"audio/wav")"));
+
+  // A voice-cloning reference is forwarded as given, or refused as a tool
+  // error when it is not a string; null is absent (C7).
+  speech_called = false;
+  std::string forwarded;
+  llmp::cli::HttpPostFn reference_transport =
+      [&](std::string_view, std::string_view, std::string_view,
+          std::string_view body) -> std::expected<std::pair<int, std::string>, std::string> {
+    speech_called = true;
+    forwarded = std::string(body);
+    return std::pair<int, std::string>{400, R"({"error":{"message":"refused"}})"};
+  };
+  auto with_reference = llmp::cli::HandleMcpMediaMessage(
+      R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"generate_speech","arguments":{"input":"Hi","reference_audio":"UklGRg==","reference_text":"words"}}})",
+      options, reference_transport);
+  ASSERT_TRUE(with_reference.has_value());
+  EXPECT_TRUE(speech_called);
+  EXPECT_THAT(forwarded, HasSubstr(R"("reference_audio":"UklGRg==")"));
+  EXPECT_THAT(forwarded, HasSubstr(R"("reference_text":"words")"));
+  for (const std::string_view bad : {R"("reference_audio":7)", R"("reference_text":{})"}) {
+    speech_called = false;
+    auto refused = llmp::cli::HandleMcpMediaMessage(
+        std::format(
+            R"({{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"generate_speech","arguments":{{"input":"Hi",{}}}}}}})",
+            bad),
+        options, reference_transport);
+    ASSERT_TRUE(refused.has_value()) << bad;
+    EXPECT_FALSE(speech_called) << bad;
+    EXPECT_THAT(*refused, HasSubstr(R"("isError":true)")) << bad;
+    EXPECT_THAT(*refused, HasSubstr("must be a string")) << bad;
+  }
+  speech_called = false;
+  auto null_reference = llmp::cli::HandleMcpMediaMessage(
+      R"({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"generate_speech","arguments":{"input":"Hi","reference_audio":null}}})",
+      options, reference_transport);
+  ASSERT_TRUE(null_reference.has_value());
+  EXPECT_TRUE(speech_called);
+  EXPECT_THAT(forwarded, Not(HasSubstr("reference_audio")));
 
   // 4. transcribe_audio
   bool trsc_called = false;

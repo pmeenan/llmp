@@ -165,7 +165,7 @@ constexpr std::string_view kToolsListJson =
     R"({"tools":[)"
     R"({"name":"generate_image","description":"Generate an image using the llmp image generation pipeline.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired image."},"model":{"type":"string","description":"Image model name (default: 'image')."},"negative_prompt":{"type":"string","description":"Negative prompt to guide generation."},"size":{"type":"string","description":"Image dimensions in WxH (e.g. '1024x1024')."},"n":{"type":"integer","description":"Number of images to generate (1-16, default: 1)."},"num_inference_steps":{"type":"integer","description":"Denoising steps (1-200)."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed for reproducibility."}},"required":["prompt"]}},)"
     R"({"name":"edit_image","description":"Edit an existing image using prompt guidance and an optional mask.","inputSchema":{"type":"object","properties":{"image":{"type":"string","description":"Base64 or data-URI encoded input image."},"prompt":{"type":"string","description":"Description of the desired modification."},"model":{"type":"string","description":"Image model name (default: 'image')."},"mask":{"type":"string","description":"Optional base64 or data-URI encoded mask image."},"negative_prompt":{"type":"string","description":"Negative prompt."},"size":{"type":"string","description":"Target dimensions WxH."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed."}},"required":["image","prompt"]}},)"
-    R"({"name":"generate_speech","description":"Synthesize speech audio from text using the speech pipeline.","inputSchema":{"type":"object","properties":{"input":{"type":"string","description":"Text to speak."},"model":{"type":"string","description":"Speech model name (default: 'alpha')."},"voice":{"type":"string","description":"Voice identifier (e.g. 'alloy')."},"speed":{"type":"number","description":"Speaking speed rate (default: 1.0)."},"reference_audio":{"type":"string","description":"Optional base64 or data-URI reference audio for voice cloning."},"reference_text":{"type":"string","description":"Optional transcript of reference audio."}},"required":["input"]}},)"
+    R"({"name":"generate_speech","description":"Synthesize speech audio from text using the speech pipeline.","inputSchema":{"type":"object","properties":{"input":{"type":"string","description":"Text to speak."},"model":{"type":"string","description":"Speech model name (default: 'alpha')."},"voice":{"type":"string","description":"Voice identifier (e.g. 'alloy')."},"speed":{"type":"number","description":"Speaking speed rate (default: 1.0)."},"reference_audio":{"type":"string","description":"Optional base64 or data-URI WAV reference audio for voice cloning; refused unless the model binds a speaker encoder."},"reference_text":{"type":"string","description":"Optional transcript of the reference audio (in-context cloning; needs reference_audio and a bound reference codec)."}},"required":["input"]}},)"
     R"({"name":"transcribe_audio","description":"Transcribe speech audio into text.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"Base64 or data-URI encoded WAV audio."},"model":{"type":"string","description":"Audio model name (default: 'whisper')."},"language":{"type":"string","description":"Language code (e.g. 'en')."},"prompt":{"type":"string","description":"Optional guide text for transcription."},"response_format":{"type":"string","description":"Format: 'json', 'verbose_json', 'text', 'srt', 'vtt' (default: 'json')."}},"required":["file"]}},)"
     R"({"name":"generate_video","description":"Submit an asynchronous video generation job.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired video."},"model":{"type":"string","description":"Video model name (default: 'image')."},"size":{"type":"string","description":"Video resolution WxH (e.g. '832x480')."},"seconds":{"type":"number","description":"Video duration in seconds."},"duration_seconds":{"type":"number","description":"Video duration in seconds."},"fps":{"type":"integer","description":"Frames per second."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG scale."},"seed":{"type":"integer","description":"RNG seed."},"image":{"type":"string","description":"Optional base64 or data-URI initial frame for image-to-video."}},"required":["prompt"]}},)"
     R"({"name":"get_video_status","description":"Check the status of a video generation job and optionally retrieve video content.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."},"include_content":{"type":"boolean","description":"Fetch video MP4 content if completed (default: true)."}},"required":["id"]}})"
@@ -364,13 +364,15 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
   if (auto speed = args.find("speed"); speed && speed->is_number()) {
     body += std::format(",\"speed\":{:.3f}", speed->float64().value_or(1.0));
   }
-  if (auto ref_audio = args.find("reference_audio"); ref_audio && ref_audio->is_string()) {
-    body += ",\"reference_audio\":";
-    base::json::AppendQuoted(ref_audio->string(), body);
-  }
-  if (auto ref_text = args.find("reference_text"); ref_text && ref_text->is_string()) {
-    body += ",\"reference_text\":";
-    base::json::AppendQuoted(ref_text->string(), body);
+  // A voice-cloning reference is forwarded or refused, never dropped: the
+  // route then refuses what the model cannot clone (C7).
+  for (const std::string_view field : {"reference_audio", "reference_text"}) {
+    auto ref = args.find(field);
+    if (!ref || ref->is_null()) continue;
+    if (!ref->is_string())
+      return MakeMcpTextError(id_raw, std::format("{} must be a string", field));
+    body += std::format(",\"{}\":", field);
+    base::json::AppendQuoted(ref->string(), body);
   }
   body += "}";
 

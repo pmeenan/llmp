@@ -858,6 +858,9 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
         request.instructions = std::string(v.string());
       }
     } else if (key == "reference_audio") {
+      if (!v.is_null() && !v.is_string()) {
+        return Bad("reference_audio must be a base64 string", "reference_audio");
+      }
       if (v.is_string() && !v.string().empty()) {
         const std::uint64_t b64_upper_bound = (v.string().size() * 3) / 4 + 64;
         MemoryCharge decode_charge;
@@ -889,6 +892,17 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
         std::memcpy(result.data(), decoded->data(), decoded->size());
         request.reference_audio = std::move(result);
       }
+    } else if (key == "reference_text") {
+      if (v.is_null()) continue;
+      if (!v.is_string()) {
+        return Bad("reference_text must be a string", "reference_text");
+      }
+      if (!v.string().empty()) {
+        if (auto err = ChargeParser(memory, req_charge, v.string().size(), "reference_text")) {
+          return std::unexpected(*err);
+        }
+        request.reference_text = std::string(v.string());
+      }
     } else if (key == "response_format") {
       if (!v.is_string()) {
         return Bad("response_format must be a string", "response_format");
@@ -917,6 +931,9 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
   }
   if (!has_input) {
     return Bad("input is required", "input");
+  }
+  if (request.reference_text && !request.reference_audio) {
+    return Bad("reference_text needs reference_audio", "reference_text");
   }
   if (const std::uint64_t total_bytes = parse_bytes + RequestBytes(request);
       total_bytes > req_charge.bytes()) {

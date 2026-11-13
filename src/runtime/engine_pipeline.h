@@ -56,6 +56,7 @@
 #include "runtime/api.h"
 #include "runtime/decision_record.h"
 #include "runtime/serving.h"
+#include "runtime/voice.h"
 #include "spec/stored.h"
 
 namespace llmp::runtime {
@@ -352,9 +353,17 @@ class EngineEmbedding final : public EnginePipeline {
  public:
   using EnginePipeline::EnginePipeline;
 };
+// A speech pipeline. Its voice cache is voice cloning's seam (C7): P6a binds
+// the model's own speaker encoder and reference codec there; until one is
+// bound, a request with reference audio is refused (runtime/voice.h).
 class EngineSpeech final : public EnginePipeline {
  public:
   using EnginePipeline::EnginePipeline;
+  VoiceCache& voices() { return voices_; }
+  const VoiceCache& voices() const { return voices_; }
+
+ private:
+  VoiceCache voices_;
 };
 class EngineVideo final : public EnginePipeline {
  public:

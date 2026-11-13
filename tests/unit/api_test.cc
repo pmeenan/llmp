@@ -2042,7 +2042,8 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   std::string body =
       std::format(R"({{"model":"breeze-tts-2","input":"Hello world","voice":"custom",)"
                   R"("instructions":"speak softly with a warm tone",)"
-                  R"("reference_audio":"{}","speed":1.25,"response_format":"wav"}})",
+                  R"("reference_audio":"{}","reference_text":"Hello there",)"
+                  R"("speed":1.25,"response_format":"wav"}})",
                   b64_wav);
   auto parsed = api::ParseAudioSpeechRequest(body);
   ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
@@ -2053,6 +2054,8 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   EXPECT_EQ(*parsed->instructions, "speak softly with a warm tone");
   ASSERT_TRUE(parsed->reference_audio.has_value());
   EXPECT_EQ(parsed->reference_audio->size(), wav->size());
+  EXPECT_EQ(parsed->reference_text, "Hello there");
+  EXPECT_TRUE(parsed->ignored.empty());
   EXPECT_FLOAT_EQ(parsed->speed, 1.25f);
   EXPECT_EQ(parsed->response_format, "wav");
 
@@ -2069,6 +2072,32 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
       R"({"model":"m","input":"hi","reference_audio":"aW52YWxpZF93YXZfZGF0YQ=="})");
   EXPECT_FALSE(invalid_audio.has_value());
   EXPECT_EQ(invalid_audio.error().param, "reference_audio");
+
+  // A transcript is the reference audio's: alone it is refused.
+  auto text_alone =
+      api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","reference_text":"words"})");
+  ASSERT_FALSE(text_alone.has_value());
+  EXPECT_EQ(text_alone.error().param, "reference_text");
+  auto text_not_string =
+      api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","reference_text":7})");
+  ASSERT_FALSE(text_not_string.has_value());
+  EXPECT_EQ(text_not_string.error().param, "reference_text");
+  // A reference that is not a string is refused, never dropped; null is
+  // absent.
+  for (const std::string_view value : {"7", "{}", "[\"aGk=\"]", "true"}) {
+    auto not_string = api::ParseAudioSpeechRequest(
+        std::format(R"({{"model":"m","input":"hi","reference_audio":{}}})", value));
+    ASSERT_FALSE(not_string.has_value()) << value;
+    EXPECT_EQ(not_string.error().status, 400) << value;
+    EXPECT_EQ(not_string.error().param, "reference_audio") << value;
+    EXPECT_EQ(not_string.error().message, "reference_audio must be a base64 string") << value;
+  }
+  auto nulls = api::ParseAudioSpeechRequest(
+      R"({"model":"m","input":"hi","reference_audio":null,"reference_text":null})");
+  ASSERT_TRUE(nulls.has_value()) << nulls.error().message;
+  EXPECT_FALSE(nulls->reference_audio.has_value());
+  EXPECT_FALSE(nulls->reference_text.has_value());
+  EXPECT_TRUE(nulls->ignored.empty());
 
   // Refusal of out-of-range speed
   auto bad_speed_low = api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","speed":0.1})");

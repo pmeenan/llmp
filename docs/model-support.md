@@ -274,8 +274,17 @@ breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
   register `kDecision` runners (`C8` open).
 - **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
   `NodeBackend` refuses every model with `400 / invalid_model_type` (`404` for an unknown model)
-  before admission or any audio decode (slice 0g removed the test-only `Served` callback hooks); `Server::Make` registers only `PipelineKind::kLlm`
-  and `PipelineKind::kImage`, never `kSpeech`, `kVideo`, `kDecision`, or `kEmbedding` (`C8` open).
+  before admission or any audio decode (slice 0g removed the test-only `Served` callback hooks);
+  `Server::Make` registers decision, embedding, speech and video compositions as their
+  `EnginePipeline` adapters (I4), but none is served (`C8` open).
+  Voice cloning (C7, 2026-11-12): a `/v1/audio/speech` request with `reference_audio` (or its
+  transcript `reference_text`, which needs `reference_audio`) is refused with
+  `400 / unsupported_parameter` unless the speech model's `EngineSpeech` voice cache
+  (`runtime/voice.h`) binds the encoders its `CloningNeeds` name (Qwen3-TTS: a speaker encoder,
+  and for a transcript a reference codec); no model binds one until P6a, and no speaker
+  embedding or codec code is ever synthesized in their place.
+  While no model lists `speech` in `/v1/models`, the route's `invalid_model_type` refusal comes
+  first.
 - **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
   validates inline image, audio, and video headers, dimensions, and context token
   budgets, and chat media parts (`image_url`, `input_audio`, `video_url`) are refused
@@ -2223,7 +2232,9 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     skipped the ConvTranspose upsampling and approximated `sin`), the Kokoro rule-table G2P and the
     other test-support helpers, none of which had a reference generator. The `/v1/audio/speech` and
     `/v1/audio/transcriptions` HTTP routes parse and bound their inputs;
-    `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` refuse every model with `400` (`Server::Make` does not register `kSpeech` runners; `C8` open)
+    `NodeBackend::SynthesizeSpeech` refuses every model with `400` (a `kSpeech` composition is
+    registered as `EngineSpeech` since I4, but none is served; P6a), and refuses reference-audio
+    voice cloning as unsupported while no speaker encoder is bound (C7)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
   - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0;
     against a runtime only `generate_image` (no edits) can succeed, since the speech, transcription

@@ -285,6 +285,9 @@ std::uint64_t RequestBytes(const AudioSpeechRequest& request) {
   if (request.reference_audio) {
     bytes += request.reference_audio->capacity() * sizeof(std::byte);
   }
+  if (request.reference_text) {
+    bytes += request.reference_text->capacity();
+  }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {
     bytes += name.capacity();

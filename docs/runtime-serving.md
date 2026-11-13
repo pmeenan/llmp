@@ -1181,7 +1181,13 @@ embedding, speech, video) through `ComponentPipelineBuild`
 (`src/runtime/component_build_pipeline.h`: `ReadPipelineAdmission`, the token
 stage as the `Llm` its component artifact serves, the typed stages over the
 device backend) onto their `EnginePipeline` adapter, whose routes still
-refuse (`400`) until a composition of the kind is qualified, gated by `src/runtime/component_admission.h`
+refuse (`400`) until a composition of the kind is qualified (C7: the
+speech backend refuses a request's `reference_audio` as
+`unsupported_parameter` until the model binds the encoders its
+`CloningNeeds` name on `EngineSpeech::voices()`, `runtime/voice.h`; in
+production the route answers `invalid_model_type` first, since no model
+sets `speech` yet, and `reference_text` without `reference_audio` gets the
+parser's `400`), gated by `src/runtime/component_admission.h`
 (validating every stored v1 `spec.json`, tensor formats, component catalog,
 fold receipts and mapping recipes directly under D-119). Historical LLM
 approvals are retained only when their complete source and execution contracts

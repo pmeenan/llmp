@@ -1392,6 +1392,7 @@ Following independent cross-reviews of the M3.5 changes and the `fa0acbda` / `5b
   - Released `request.image` in `VideoJobStore::CompleteJob` / `FailJob` while charging `mp4_bytes` (`Force`) to `RequestMemory` until `DeleteJob` or `PruneExpiredLocked` (and any in-flight `GetContent` download completes), wired `DeleteJob` (`ch->gone = true`) into `DELETE /v1/videos/{id}` and `HandleVideoJobSubmit` to abort in-flight background video jobs, and set `ended = false` in `api_dispatch.cc` when a background video job holds the cohort request (`MediaParserRefusalsPeakPrechargeAndVideoCancellation`).
   - Updated `mcp_media` default port to `8114`, added configurable `--timeout` (`0` = unlimited, default `0`), and mapped video `duration_seconds` / `seconds`.
 - **`C7` (`[P1-9]` — Honest voice cloning and speech cache key completeness):**
+  - *Superseded: slice 0g deleted this helper and its cache; C7 was redone in production code on 2026-11-12 ([C7](#c7-honest-voice-cloning-2026-11-12)).*
   - Removed fabricated PCM-modulo speaker embeddings and index-derived codec codes from the speech reference helper (`tests/support/`), included `sample_rate` and `embedding_dim` in `SpeechVoiceCache` keys, cleared cached entries on `SetEncoders`, and defaulted reference codec extraction to 16 codebooks (`VoiceCacheClonedDeterministicAndCached`).
 - **`C8` (`[P1-6]`, `[P1-7]` — In Progress: Production `NodeBackend` route execution and speculative/scheduler/multimodal component wiring):**
   - Replaced compact `draft_logits_` with aligned, typed per-proposal `DraftProposalMeta` (`kPointMass` vs `kSampledDistribution`, `.token`, `.position`, `.logits_offset`, `.logits_count`) across all drafters in `Llm::Policy()` (`src/runtime/llm_execution.cc`) with pre-reserved, host-accounted `draft_logits_scratch_` (`sampling_scratch_bytes()`) and padded-head sampling scratch support (`MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals`, `PaddedHeadModelSupportsNonGreedySamplingAndPreallocatesDraftLogitsScratch`).
@@ -3407,3 +3408,44 @@ before theirs.
   copy-instruction workload puts the new arm 1.0% faster at C4 and C1;
   `d3ag2-gptoss-diagnostics.json`). Accepted on that evidence without a
   forced-token gate.
+
+## C7: honest voice cloning (2026-11-12)
+
+Worktree `m35/c7` on main `8e9ce554`.
+
+- **Fabrication audit.** The modulo-sum PCM speaker embeddings and
+  index-derived codec codes lived in `tests/support/speech_pipeline.*`,
+  which slice 0g deleted with its cache and tests. No source, test or tool
+  on the speech paths synthesizes an embedding, codes or audio:
+  `NodeBackend::SynthesizeSpeech` refuses every model, and the route
+  refuses earlier while no model lists `speech`. The one speech body left
+  in the tests is `api_test`'s fake HTTP backend (route plumbing only).
+- **Seam for P6a** (`src/runtime/voice.{h,cc}`). `SpeakerEncoder` and
+  `ReferenceCodecEncoder` (16 codebooks unless the codec states another,
+  Qwen3-TTS's 12 Hz tokenizer and Breeze-TTS-2's codec) are bound on
+  `EngineSpeech::voices()`. `VoiceCache::Resolve` resamples the reference
+  to each encoder's rate (`chat::Resample`), validates the encoders'
+  output (width, finiteness, whole frames) and caches the voice under a
+  SHA-256 of both encoders' identities, sample rates, embedding width and
+  codebooks, the resampler's identity, the reference's rate and samples and
+  its transcript. `SetEncoders` clears it; a computation that started
+  before a rebinding is returned to its request but not cached. Encoders
+  run outside the lock; entries are byte-accounted and `Trim` drops the
+  least recently used (no count cap, D-102; P6a wires it into reclaim).
+- **Needs as data (review).** `CloningNeeds {speaker, codec, transcript}`
+  is set with the binding: Qwen3-TTS's defaults (speaker encoder at
+  24 kHz; codec, 16 codebooks, only with a transcript), Breeze-TTS-2's
+  codes plus exact transcript without a speaker encoder. A transcript
+  the model requires but the request lacks is `400 invalid_request` at
+  `reference_text`.
+- **Refusal.** `RefuseCloning` answers a request carrying `reference_audio`
+  or `reference_text` with `400 / unsupported_parameter` (param
+  `reference_audio`, or `reference_text` when only the codec is missing)
+  unless the model is an `EngineSpeech` whose cache binds the encoders;
+  `NodeBackend::SynthesizeSpeech` answers a model that is no `EngineSpeech`
+  with `invalid_model_type` first, then calls it. A non-string
+  `reference_audio`/`reference_text` is refused by the parser and by
+  `llmp mcp-media` (it was dropped); `null` is absent. `reference_text` is now
+  parsed (it was silently ignored) and refused without `reference_audio`.
+- **Checks.** See the hand-back for the jobs; no model test is affected
+  (no speech model is served).

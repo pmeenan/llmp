@@ -718,6 +718,11 @@ TEST_F(ComponentStartupGpu, NodeBackendRefusesUnservedDecisionAndMediaRoutes) {
   RecordingImageExchange ex;
   refused(backend.Decide(decide_req, ex), 400, "invalid_model_type");
   refused(backend.SynthesizeSpeech(speech_req, ex), 400, "invalid_model_type");
+  // A voice-cloning reference to a model that is no speech pipeline is the
+  // model's refusal, not the reference's (C7).
+  speech_req.reference_audio = std::vector<std::byte>(16);
+  refused(backend.SynthesizeSpeech(speech_req, ex), 400, "invalid_model_type");
+  speech_req.reference_audio.reset();
   refused(backend.TranscribeAudio(trans_req, ex), 400, "invalid_model_type");
   refused(backend.GenerateVideo(video_req, ex), 400, "invalid_model_type");
   EXPECT_EQ(ex.admit_calls, 0U);

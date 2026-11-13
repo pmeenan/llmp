@@ -14,6 +14,7 @@
 #include "base/media.h"
 #include "base/work_pulse.h"
 #include "runtime/engine_pipeline.h"
+#include "runtime/voice.h"
 
 namespace llmp::runtime::service_detail {
 namespace {
@@ -970,12 +971,24 @@ std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpee
     const api::AudioSpeechRequest& request, api::Exchange& exchange) {
   (void)exchange;
   server_.TouchActivity();
-  if (server_.Find(request.model) == nullptr) {
+  Served* model = server_.Find(request.model);
+  if (model == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
-  // No speech pipeline is served yet (docs/plan.md, M3.5): the route refuses.
+  const auto* speech = dynamic_cast<const EngineSpeech*>(model);
+  if (speech == nullptr) {
+    return std::unexpected(
+        Failure(400, std::format("model '{}' does not support speech synthesis", request.model),
+                "invalid_model_type", "model"));
+  }
+  // Voice cloning only from the model's own bound encoders (C7, rule 11):
+  // without them a reference is refused, never stood in for.
+  if (auto refused = RefuseCloning(request, request.model, &speech->voices())) {
+    return std::unexpected(std::move(*refused));
+  }
+  // No speech pipeline is served yet (docs/plan.md, P6a): the route refuses.
   return std::unexpected(
-      Failure(400, std::format("model '{}' does not support speech synthesis", request.model),
+      Failure(400, std::format("model '{}': speech synthesis is not served yet", request.model),
               "invalid_model_type", "model"));
 }
 

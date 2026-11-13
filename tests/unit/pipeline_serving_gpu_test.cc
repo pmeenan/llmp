@@ -27,12 +27,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "artifact/artifact.h"
@@ -43,6 +45,7 @@
 #include "providers/device_runtime.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/model_settings.h"
+#include "runtime/service_backend.h"
 #include "runtime/serving.h"
 #include "spec/spec.h"
 #include "spec/stored.h"
@@ -53,6 +56,16 @@ namespace fs = std::filesystem;
 namespace cfg = llmp::config;
 namespace rt = llmp::runtime;
 namespace sp = llmp::spec;
+
+// The speech backend's refusals call no exchange.
+class NoExchange final : public rt::api::Exchange {
+ public:
+  bool Admit(const Admission&) override { return true; }
+  bool Next(rt::Phase, std::uint64_t) override { return true; }
+  bool Reasoning(std::string_view) override { return true; }
+  bool Content(std::string_view) override { return true; }
+  bool Continue() override { return true; }
+};
 
 constexpr std::uint64_t kResultBytes = 64ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
@@ -251,6 +264,32 @@ TEST_F(PipelineServingGpu, ASpeechShapedCompositionRunsBatchedAndSwapsLikeAnLlm)
   auto* pipeline = dynamic_cast<rt::EngineSpeech*>(server_->Find("speech"));
   ASSERT_NE(pipeline, nullptr) << "the composition was not registered as the speech adapter";
   EXPECT_FALSE(pipeline->llm());
+  {
+    // The speech route's backend (C7): reference audio is refused as
+    // unsupported while the pipeline binds no speaker encoder; without one,
+    // speech is not served yet; a plain LLM is the wrong model either way.
+    auto memory = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
+    rt::service_detail::NodeBackend backend(*server_, config_, memory, log_.get());
+    NoExchange ex;
+    rt::api::AudioSpeechRequest speech;
+    speech.model = "speech";
+    speech.input = "hello";
+    speech.reference_audio = std::vector<std::byte>(16);
+    auto cloned = backend.SynthesizeSpeech(speech, ex);
+    ASSERT_FALSE(cloned.has_value());
+    EXPECT_EQ(cloned.error().status, 400);
+    EXPECT_EQ(cloned.error().code, "unsupported_parameter");
+    EXPECT_EQ(cloned.error().param, "reference_audio");
+    speech.reference_audio.reset();
+    auto plain = backend.SynthesizeSpeech(speech, ex);
+    ASSERT_FALSE(plain.has_value());
+    EXPECT_EQ(plain.error().code, "invalid_model_type");
+    speech.model = "qwen";
+    speech.reference_audio = std::vector<std::byte>(16);
+    auto llm_model = backend.SynthesizeSpeech(speech, ex);
+    ASSERT_FALSE(llm_model.has_value());
+    EXPECT_EQ(llm_model.error().code, "invalid_model_type");
+  }
   ASSERT_NE(pipeline->token(), nullptr);
   EXPECT_EQ(pipeline->stages().edges.front().kind, sp::PipelineEdgeKind::kTokens);
   auto* llm = dynamic_cast<rt::Llm*>(server_->Find("qwen"));
