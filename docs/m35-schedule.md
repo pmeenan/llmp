@@ -205,6 +205,8 @@ work, keeping four builders.
 
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):
 - **IC-1:** after d3ai, D5, tools3a and tools3b land. Afterwards every timing baseline is post-D5.
+  *Passed 2026-11-13 on main f2339d8a (spark-b, job `ic1`): 4,744/4,744, none skipped; one
+  `DISABLED_` timing benchmark not run by design. It also covers D3b (landed f41c6748).*
 - **IC-2..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
