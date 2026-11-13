@@ -3516,6 +3516,34 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         configurable, permissive by default (D-102). The image, audio and
         video decoders are chosen under D-017 and D-080, and they and the
         intake take the heavy path ([multimodal chat intake, data URI decode and context bounds](experiments/m35-multimodal-chat-intake/README.md)).
+      - **MediaIn: one media intake layer on ffmpeg** (owner, 2026-11-13).
+        libavformat/libavcodec become the decoder for images, audio and
+        video (P5), and the MP4 writer for the generation routes. Built
+        LGPL-only (`--disable-gpl`, no x264/x265), `--disable-everything`
+        plus an allowlist: PNG, JPEG, WebP, HEIF/HEVC, AVIF (dav1d), GIF
+        (first frame), TIFF/BMP, and P5's video and audio codecs; linked
+        dynamically as a D-080 optional module, shipped by default, its
+        obligations recorded (D-017). The copyleft-disabled profile keeps
+        today's libjpeg-turbo and stb path for PNG and JPEG and refuses other
+        formats with `400`. Bounds stay before decode (D-102); ffmpeg tracks
+        its latest releases; our boundary into it is fuzzed. Decode is on the
+        CPU by default, NVDEC (ffmpeg hwaccel) where measured faster: first
+        check that NVDEC works on the GB10 under the current driver (rule 3),
+        then measure it for video and for single HEIC/AVIF stills. The
+        resize stays the reference processor's Pillow-compatible filter; a
+        GPU resize (`scale_cuda`, NPP or our own kernel) is a later item,
+        gated on every vision model's quality. ImageMagick is not used (its
+        record on untrusted input). Encode time is dominated by the tower's
+        attention, so encoder flash attention (VEncFA) comes first.
+      - **VEncFA: flash attention for encoder towers** (owner, 2026-11-13).
+        The vision and audio towers' bidirectional attention materializes
+        the full score matrix through `mul_mat`; route it to GGML's flash
+        attention with a non-causal mask in the shared attention component.
+        This lifts the 2,304-cell image cap (P3b-1b, GGML's int32 stride on
+        the score matrix) toward mtmd's 4,096 and should cut Clef-Flash's
+        image encode (0.05-0.28 s against a 0.15-0.24 s token stage, P1c).
+        Add counters for host decode and resize, so the host's share is
+        measured, not assumed.
 - [ ] **Decision models over the Jev API** (D-101, the owner,
       2026-10-02; *Clef-Flash and Clef served (slice P1): `EngineDecision`
       over the decision-head components (`src/components/decision_head.cc`,
