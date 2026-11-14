@@ -1,0 +1,41 @@
+{
+  "slice": "HDraft-a: exact-repeat structure of an agent workload (offline, token streams)",
+  "written": "2026-11-14, before the full-workload run it governs",
+  "workload": {
+    "source": "the owner's Claude Code transcripts on the workstation (~/.claude/projects/**/*.jsonl, main sessions and subagents), extracted by extract_transcripts.py; never leave the workstation; only the statistics below enter Git",
+    "requests": "each session file split at compaction boundaries; rendered through the target's own chat template (native renderer) and tokenizer; an assistant message's generation header is context, the rest is decoded",
+    "proxy_caveat": "the decoded tokens are Claude's outputs, not the target's greedy outputs; acceptance is exact-match against them. The end-to-end runs of any built piece are the confirmation."
+  },
+  "tokenizers": {
+    "qwen38": "Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6 (tokenizer.json, chat_template.jinja): the MTP target",
+    "deepseek": "unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93 UD-Q2_K_XL first shard (GGUF tokenizer and template): the DSpark target",
+    "qwen25": "Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db fp16: the drafterless dense model (history_rows = 7). Llama 3.2 1B was the first choice; its template refuses an assistant message with several tool calls, which these sessions make"
+  },
+  "populations": {
+    "primary": "within_262144: decode positions at a context of at most 262,144 tokens (the targets' context); walks over messages that start within it",
+    "secondary": "all positions (Claude's own sessions run past 262K)"
+  },
+  "proposal_rule": "ProposeHistoryCopyDrafts': suffix n-grams 8 down to 4, most recent occurrence's continuation cut to the common prefix of the in-scope occurrences, an ambiguous longest n-gram proposes nothing; lengths measured to 64",
+  "scopes": {
+    "window4096": "today's rule (kDefaultHistoryWindow), every occurrence in the window",
+    "whole_all": "the whole own context, every occurrence",
+    "whole_recent8": "the whole own context, unanimity among the 8 most recent occurrences",
+    "cross_recent8": "whole_recent8, and where the own context holds no occurrence of the suffix at all, a node-wide index of every other conversation's tokens seen so far (causal by message timestamp), 8 most recent"
+  },
+  "drafter_models": {
+    "dspark": {"depth": 3, "tokens_per_step": 2.82, "row_cost": 0.15,
+               "from": "S1b-3 C1 r3: 164 accepted of 270 drafted (90 steps); r4 against r3: C1 decode 35.33 -> 30.75 tok/s at nearly the same acceptance, so one more verify row costs about 15% of a step"},
+    "mtp": {"depth": 3, "tokens_per_step": 3.0, "row_cost": 0.16,
+            "from": "S3: 84% of MTP drafts accepted (about 3.0 tokens a step at depth 3); speed_gate's calibrated depth_cost_ratio 1.16 taken as one more row's cost (conservative)"}
+  },
+  "metrics": {
+    "solo_R": "drafterless tokens per verify step at 7 rows: N / solo_steps7",
+    "beside": "per policy (0: history where its proposal is longer than the drafter's depth; 1: only at a full 8), S_dr drafter steps, S_h history steps committing T_h tokens at cost C_h (1 + row_cost per row beyond the drafter's). Baseline (pessimistic: the drafter would have committed its full depth + 1 wherever history committed) B = S_dr + T_h/(depth+1). gain_cost = B / (S_dr + C_h); gain_steps = B / (S_dr + S_h)"
+  },
+  "decision_tree": {
+    "a_beside_drafter": "Build (a) iff the better policy's gain_cost on window4096 >= 1.05 for either drafter model (primary population). If window4096 is below 1.05 but the best larger scope reaches 1.05, build (a) together with that scope's index. Below 1.05 everywhere: (a) is not built; the numbers are recorded.",
+    "b_whole_context": "Build (b) iff max(solo_R whole_all, whole_recent8) / solo_R window4096 >= 1.10 on Qwen2.5 or Qwen3.8 tokens, or (when (a) is built) its gain_cost exceeds window4096's by >= 0.03. The unanimity variant with the larger solo_R is built.",
+    "c_cross_request": "Build (c) iff solo_R cross_recent8 / best whole solo_R >= 1.10, or (when (a) is built) its gain_cost exceeds the best whole scope's by >= 0.03.",
+    "then": "Each built piece is measured end to end at C1/C2/C4 against the drafter alone (or plain history_rows for drafterless) on a transcript replay and the standard gates (Qwen3.8 MTP, DeepSeek DSpark, one drafterless dense model): no cell slower than 1.10x (D-085), greedy output unchanged within the engine's own verify noise and bit-reproducible at a fixed composition; gains reported. A piece that gains nothing end to end ships off by default or not at all."
+  }
+}

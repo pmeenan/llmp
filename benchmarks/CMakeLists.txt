@@ -47,6 +47,12 @@ target_link_libraries(llmp_sampling_bench PRIVATE llmp_sampling llmp_warnings)
 add_executable(llmp_history_copy_replay history_copy_replay.cc)
 target_link_libraries(llmp_history_copy_replay PRIVATE llmp_sampling llmp_warnings)
 
+# How far exact repeats reach on a recorded agent workload: offline, CPU-only
+# (docs/experiments/m35-hdraft/).
+add_executable(llmp_history_reach history_reach.cc)
+target_link_libraries(llmp_history_reach PRIVATE llmp_chat llmp_tokenizer llmp_json
+                                                 llmp_base llmp_warnings)
+
 # The tool-call sampler's host cost a generated token on the served
 # vocabularies (chat/tool_sampling.h; docs/experiments/tool-sampling-speed/).
 add_executable(llmp_tool_mask_bench tool_mask_bench.cc)

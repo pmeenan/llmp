@@ -698,6 +698,20 @@ D1, D2 and T9 landed; details in the audit above):
       text (rule 8), and secrets in them are never printed or logged.
       Also: sampled requests never use history proposals (sampled
       speculation's open item); include them once it lands.
+      *HDraft-a (2026-11-14, measured offline;
+      [report](experiments/m35-hdraft/README.md)):* 1,311 transcript
+      request sequences, about 40 M decode positions per tokenizer. (a) is
+      **not built under the prereg's baseline**: its cost-weighted gain
+      beside MTP or DSpark is at most 0.965 against the 1.05 bar, and DSpark
+      pays 0.15 of a step a verify row. The verdict is not settled: credit
+      the drafter only its average rate and DeepSeek reaches 1.07–1.10, while
+      Qwen3.8 stays below 1.04. The open item is DSpark's measured acceptance
+      at history-covered positions. (b)
+      **builds**: a whole-context index, recent-8 unanimity, gives 1.18–1.21×
+      the window's drafterless tokens a step, and 33–39% of accepted history
+      tokens lie beyond 4,096 tokens. (c) **builds** as a fallback where the
+      own context has no occurrence: 1.12–1.14× over (b), drafterless only.
+      Next: HDraft-b, then HDraft-c, each gated end to end.
 - [x] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
       slot's first shape on Qwen3.8-27B); make plans slot-independent (state
       addresses as inputs); re-measure joined prefill on K1's kernel and drop the
