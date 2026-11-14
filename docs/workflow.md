@@ -172,6 +172,20 @@ downgrade a heavy-path change to the light loop on their own.
   rather than wait for a Spark slot; tests, gates and anything that must
   run on a GB10 still go to a Spark, and the slice's landing check still
   builds natively on a Spark.
+  *Owner, 2026-11-13:* a builder may also compile the `cross` preset on the
+  workstation under `hostlock shared` (about 12 minutes cold, ccache after) when
+  it is free, to keep the Sparks' CPUs for tests and gates, and run the static
+  `build/cross/tests/unit/*_test` binaries on a Spark with
+  `tools/cross-run --name JOB [--class gpu-functional|shared|gpu] BINARY... [-- GTEST_ARGS]`.
+  It rsyncs the tree and binaries, links `build/cross/cublas` to the Spark's
+  own copy of the same SDK's cuBLAS (the tests' RUNPATH; without it the system
+  cuBLAS loads and the pinned-version check aborts the test in its
+  environment's constructor, as the first probe did), and runs under
+  spark-job, never `mise run test -- cross --host` (no admission). `cross` is
+  the package profile, built without libstdc++ assertions (D-083): the
+  landing check still builds `spark-native` on a Spark. Say in the note
+  which tests ran cross-built; speed gates compare like with like (both arms
+  from the same preset).
 - **Judgment calls are the agent's.** Thresholds, bounds, calibrations and
   comparison criteria are derived from measured baselines and fixed in the
   docs before the run they govern, never adjusted after a failure (D-079,

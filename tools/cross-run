@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Runs workstation-built `cross` test binaries on a Spark, under spark-job.
+
+    tools/cross-run --name JOB [--host spark] [--class gpu-functional|shared|gpu]
+                    [--mem 8G] [--timeout 600] [--env K=V ...] [--no-sync]
+                    build/cross/tests/unit/NAME_test... [-- GTEST_ARGS]
+
+Build on the workstation first, under the hold:
+`hostlock shared --label "llmp: <slice> cross" -- mise run build -- cross --target NAME_test`.
+This copies the sources (the standard rsync, build/ excluded), the named
+binaries at the same relative path, and links build/cross/cublas on the Spark
+to its own copy of the same SDK's cuBLAS (the tests' RUNPATH; the loaded
+cuBLAS must be the pinned one or the handle refuses and the test aborts), then
+starts one spark-job running the binaries in order and waits for it. The
+exit status is the job's. Never `mise run test -- cross --host`: it bypasses
+spark-job's admission. Binaries are the `cross` package profile (no libstdc++
+assertions): run the test suites that need assertions on a spark-native build.
+"""
+
+import argparse
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, check=True, **kwargs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--name", required=True, help="the spark-job name")
+    parser.add_argument("--host", default="spark")
+    parser.add_argument("--class", dest="klass", default="gpu-functional",
+                        choices=["gpu-functional", "shared", "gpu"],
+                        help="spark-job class: gpu-functional (models tests; needs --mem), "
+                             "shared, or gpu (exclusive: timing and gates)")
+    parser.add_argument("--mem", default="8G")
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--env", action="append", default=[], metavar="K=V")
+    parser.add_argument("--no-sync", action="store_true", help="skip the source rsync")
+    parser.add_argument("--no-wait", action="store_true")
+    parser.add_argument("binaries", nargs="+", help="paths under build/cross/, relative to the repo")
+    argv = sys.argv[1:]
+    gtest_args = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, gtest_args = argv[:split], argv[split + 1:]
+    args = parser.parse_args(argv)
+    binaries = args.binaries
+    for binary in binaries:
+        if not binary.startswith("build/cross/") or not (ROOT / binary).is_file():
+            sys.exit(f"cross-run: {binary} is not a built file under build/cross/")
+    tree = f"src/llmp-wt/{ROOT.name}" if ROOT.parent.name == "llmp-wt" else f"src/{ROOT.name}"
+    cache = (ROOT / "build/cross/CMakeCache.txt").read_text()
+    sdk = re.search(r"^LLMP_SDK:PATH=.*/sdk/x86_64-([0-9a-f]+)$", cache, re.M)
+    if not sdk:
+        sys.exit("cross-run: build/cross has no SDK identity; configure the cross preset first")
+    lib = f"$HOME/.local/share/llmp/sdk/aarch64-{sdk.group(1)}/cuda/targets/sbsa-linux/lib"
+    host = args.host
+    if not args.no_sync:
+        run(["rsync", "-rlpc", "--delete", "--exclude=/build", "--exclude=/.env",
+             "--exclude=.git", f"{ROOT}/", f"{host}:{tree}/"])
+    run(["ssh", host, f"mkdir -p {tree}/build/cross/cublas"])
+    data = "build/cross/tests/unit/data"
+    run(["rsync", "-rlpcR", "--delete", *binaries, data, f"{host}:{tree}/"], cwd=ROOT)
+    run(["ssh", host, f"for l in libcublas.so.13 libcublasLt.so.13; do test -e {lib}/$l || "
+         f"{{ echo 'the Spark lacks the SDK {sdk.group(1)}: run mise run setup there' >&2; exit 1; }}; "
+         f"ln -sfn {lib}/$l {tree}/build/cross/cublas/$l; done"])
+    # As ctest runs them: from the binary's directory, with its data and scratch.
+    exports = ["LLMP_TEST_DATA=\"$PWD/build/cross/tests/unit/data\"",
+               "LLMP_TEST_SCRATCH=\"$PWD/build/cross/tests/unit/scratch\"",
+               *(shlex.quote(e) for e in args.env)]
+    script = "export " + " ".join(exports) + "; rc=0; " + " ".join(
+        f"(cd {shlex.quote(os.path.dirname(b))} && {shlex.quote('./' + os.path.basename(b))} "
+        f"{' '.join(map(shlex.quote, gtest_args))}) || rc=1;" for b in binaries) + " exit $rc"
+    flag = {"gpu-functional": ["--gpu-functional", "--mem", args.mem],
+            "shared": ["--shared", "--mem", args.mem], "gpu": ["--gpu"]}[args.klass]
+    start = ["~/.local/bin/spark-job", "start", "--name", args.name, "--timeout", str(args.timeout),
+             *flag, "--", "sh", "-c", shlex.quote(script)]
+    run(["ssh", host, f"cd {tree} && " + " ".join(start)])
+    if args.no_wait:
+        return
+    done = subprocess.run(["ssh", host, f"~/.local/bin/spark-job wait {args.name}"]).returncode
+    subprocess.run(["ssh", host, f"~/.local/bin/spark-job tail {args.name} | grep -v 'waiting for' | tail -40"])
+    sys.exit(done)
+
+
+if __name__ == "__main__":
+    main()
