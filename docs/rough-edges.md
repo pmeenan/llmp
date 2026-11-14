@@ -279,6 +279,15 @@ the file's other I16 tests already had, passed 100 of 100 (jobs `d3ah-i16rep`,
 `d3ah-i16rep2`). Device tests that upload with pageable copies and then use a
 nonblocking stream need that completion.
 
+A third time in `ComponentsCatalogGpuTest` (CatFlake, 2026-11-14): its
+harness zeroed with `cudaMemset` (asynchronous on device memory) and uploaded
+with pageable `cudaMemcpy`, both on the legacy stream, then launched on the
+provider's nonblocking stream. It passed alone and failed rarely in the `-j6`
+shared set; beside looping GPU test binaries it failed 157 of 200 runs, and
+with its fills and copies queued on the work stream it passed 100 of 100 (jobs
+`cf-before`, `cf-after`). The same pattern was fixed in six other GPU tests.
+Prefer queueing harness transfers on the work stream to legacy-stream calls.
+
 ## RE-063: Prompt scores depend on the scoring geometry, by up to 13% PPL  (2026-10-29, status: wontfix)
 
 `spark` (GB10, driver 580.178.04), `c36589b2`'s runtime and the gate

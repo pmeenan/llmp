@@ -662,13 +662,20 @@ D1, D2 and T9 landed; details in the audit above):
       shapes are captured once and never replayed (chunk tails, joined compositions)
       and whether running them eager, capturing ahead, or keying them coarser pays;
       measure against main with the per-phase `capture` counters in `report_json`.
-- [ ] **CatFlake** (2026-11-13): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`
-      failed once in S1b's full `-LE 'models|timing'` run (`s1b-shared5`, spark-b):
-      `embedding.token/f32 (1 parameters, first segment past 0)` gap 1.76 against
-      0.02. It passed in that slice's earlier full run, in IC-3 and P1c's merged run,
-      and 20/20 alone (`catflake`). Suspect a race or uninitialized device memory under
-      concurrent GPU tests (`-j6`). Reproduce under parallel load and fix the cause
-      (test harness or kernel); never widen the tolerance.
+- [x] **CatFlake** (2026-11-13; fixed 2026-11-14): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`
+      failed intermittently under the full `-LE 'models|timing' -j6` set (S1b's
+      `embedding.token/f32` gap 1.76 against 0.02; HDraft-b's `ffn.glu q8_0` 0.84
+      against 0.25), never alone. Cause, in the test harness: the provider's work
+      stream is `CU_STREAM_NON_BLOCKING`, but the harness zeroed buffers with
+      `cudaMemset` and uploaded with pageable `cudaMemcpy` on the legacy default
+      stream, which is not ordered with it (the memset is asynchronous and a
+      pageable upload may return before its DMA lands), so under concurrent GPU
+      work kernels read zeroed inputs. The harness now queues its fills and copies
+      on the work stream; `glm_mla`, `media_ops`, `soft_max`, `gpt_oss`,
+      `decode_gpu` and `component_runner_qwen2_exl3` GPU tests, which had the same
+      latent pattern, synchronize before launching. On spark-b the test beside
+      looping GPU test binaries failed 157/200 runs before and passed 100/100
+      after (20/20 alone).
 - [ ] **PScope follow-ups** (PScope landed 2026-11-13: shared prefixes are
       node-wide per model across API keys, D-055 owner note): (F7)
       `BeginScoringPrompt(resume=true)` passes `fresh=false` and may reach

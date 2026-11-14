@@ -2626,6 +2626,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
                                         {.base = d_scratch, .bytes = scratch_bytes});
     ASSERT_TRUE(bound_call.has_value()) << bound_call.error().detail;
 
+    // The legacy-stream weight copies above are not ordered with the
+    // non-blocking work stream (CatFlake).
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto native_stream = (*execution)->Submission(*stream);
     ASSERT_TRUE(native_stream.has_value()) << native_stream.error().detail;
     auto run_status = (*bound_call)->Run(*native_stream);

@@ -88,6 +88,18 @@ struct DeviceBufferScope {
   StreamId stream;
   std::vector<void*> ptrs;
 
+  // The work stream is non-blocking (CU_STREAM_NON_BLOCKING), so the legacy
+  // default stream that plain cudaMemset/cudaMemcpy use is not ordered with
+  // the kernels the test launches on it: a cudaMemset is asynchronous, and a
+  // pageable host-to-device cudaMemcpy may return before its DMA lands.
+  // Under concurrent GPU work that let a kernel read zeroed or stale inputs
+  // (CatFlake), so every fill and copy here is queued on the work stream.
+  cudaStream_t Native() {
+    const auto native = execution.Submission(stream);
+    EXPECT_TRUE(native.has_value());
+    return native.has_value() ? static_cast<cudaStream_t>(native->handle) : nullptr;
+  }
+
   ~DeviceBufferScope() {
     for (void* p : ptrs) {
       EXPECT_EQ(cudaFree(p), cudaSuccess);
@@ -98,24 +110,28 @@ struct DeviceBufferScope {
     const std::size_t rounded = std::max<std::size_t>(((bytes + 255) / 256) * 256, 256);
     void* ptr = nullptr;
     EXPECT_EQ(cudaMalloc(&ptr, rounded), cudaSuccess);
-    EXPECT_EQ(cudaMemset(ptr, 0, rounded), cudaSuccess);
+    EXPECT_EQ(cudaMemsetAsync(ptr, 0, rounded, Native()), cudaSuccess);
     ptrs.push_back(ptr);
     return reinterpret_cast<std::uintptr_t>(ptr);
   }
 
   void Upload(std::uint64_t dst, std::span<const std::byte> src) {
     if (src.empty()) return;
-    EXPECT_EQ(
-        cudaMemcpy(reinterpret_cast<void*>(dst), src.data(), src.size(), cudaMemcpyHostToDevice),
-        cudaSuccess);
+    const cudaStream_t native = Native();
+    EXPECT_EQ(cudaMemcpyAsync(reinterpret_cast<void*>(dst), src.data(), src.size(),
+                              cudaMemcpyHostToDevice, native),
+              cudaSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(native), cudaSuccess);
   }
 
   std::vector<std::byte> DownloadBytes(std::uint64_t src, std::size_t bytes) {
     std::vector<std::byte> out(bytes);
     if (bytes != 0) {
-      EXPECT_EQ(
-          cudaMemcpy(out.data(), reinterpret_cast<const void*>(src), bytes, cudaMemcpyDeviceToHost),
-          cudaSuccess);
+      const cudaStream_t native = Native();
+      EXPECT_EQ(cudaMemcpyAsync(out.data(), reinterpret_cast<const void*>(src), bytes,
+                                cudaMemcpyDeviceToHost, native),
+                cudaSuccess);
+      EXPECT_EQ(cudaStreamSynchronize(native), cudaSuccess);
     }
     return out;
   }
@@ -232,6 +248,15 @@ class CatalogGpuEnvironment {
   }
 
   ~CatalogGpuEnvironment() {
+    // The harness's last copies follow the last Finish: fence them so the
+    // stream can be destroyed.
+    if (execution_) {
+      if (const auto fence = execution_->Record(stream_); fence.has_value()) {
+        while (execution_->Query(*fence).value_or(FenceState::kComplete) == FenceState::kPending)
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+        (void)execution_->Release(*fence);
+      }
+    }
     launch_.reset();
     cublas_.reset();
     if (cublas_ptr_ != nullptr) (void)cudaFree(cublas_ptr_);

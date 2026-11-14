@@ -125,6 +125,9 @@ struct Device {
     const std::size_t rounded = std::max<std::size_t>(((bytes + 255) / 256) * 256, 256);
     EXPECT_EQ(cudaMalloc(&p, rounded), cudaSuccess);
     EXPECT_EQ(cudaMemset(p, 0, rounded), cudaSuccess);
+    // The work stream is non-blocking, so legacy-stream fills and pageable
+    // copies are not ordered with its kernels: wait for them (CatFlake).
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     blocks.push_back(p);
     return reinterpret_cast<std::uintptr_t>(p);
   }
@@ -193,6 +196,7 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
                          staged_bytes.size(), cudaMemcpyHostToDevice),
               cudaSuccess);
   }
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // see Device::Allocate
   auto bound = kg::BoundGraph::Bind(gpu.registry(), lowered->plan);
   if (!bound) return std::unexpected("bind: " + bound.error().detail);
   if (auto run = bound->Run(gpu.launch()); !run)

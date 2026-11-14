@@ -118,6 +118,9 @@ class Buffer {
   template <typename T>
   explicit Buffer(const std::vector<T>& host) : Buffer(host.size() * sizeof(T)) {
     EXPECT_EQ(cudaMemcpy(p_, host.data(), bytes_, cudaMemcpyHostToDevice), cudaSuccess);
+    // Kernels run on non-blocking streams, which the legacy stream's fills
+    // and pageable copies are not ordered with (CatFlake).
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   }
   Buffer(const Buffer&) = delete;
   Buffer& operator=(const Buffer&) = delete;
@@ -136,7 +139,10 @@ class Buffer {
               cudaSuccess);
     return out;
   }
-  void Fill(int byte) const { EXPECT_EQ(cudaMemset(p_, byte, bytes_), cudaSuccess); }
+  void Fill(int byte) const {
+    EXPECT_EQ(cudaMemset(p_, byte, bytes_), cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // see Buffer(host)
+  }
 
  private:
   void* p_ = nullptr;
