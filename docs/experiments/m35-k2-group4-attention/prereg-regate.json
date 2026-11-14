@@ -1,0 +1,14 @@
+{
+  "slice": "K2+I2D256",
+  "written": "2026-11-14, after the operator run (results/prec-*.jsonl) and the E4B and Llama 3.2 1B family runs, before the Clef-Flash, DFlash2-drafter and speed runs",
+  "why": "prereg.json's operator rule failed on every 'coherent' cell of the 4-head tiles (e.g. q35-d256-gqa4 at 131072 cells: 2.38e-4 against a 1.7e-6 F16-operand floor). The unchanged 8-head control (clef-d256-gqa6, main's own MMA kernel) fails the same rule (4.0e-4 against 1.65e-6), as did every MMA path in G4, whose diagnostic rule excluded coherent data because its floor is unrealistically small (exact sums cancel P's rounding). The rule's other arm compared against the old paths' own error: vec_d256 and the decomposition keep Q and P in F32 (1e-7 to 7e-6), so '1.10 x old' measured agreement with a different arithmetic, not distance from truth. Under AGENTS.md rule 11 ('Gates measure quality, not agreement') the slice is re-gated on model quality against independent references; prereg.json's operator verdict is reported as failed, not rewritten.",
+  "operator_rule_kept": "flat and sharp data: new <= 1.10 x old or <= 2 x floor (G4's diagnostic rule): must pass for every case (it does); coherent: reported only",
+  "model_gates": {
+    "gemma4-e4b-q8_0": "gate.sh compareall short and depth against all five llama.cpp geometries, bounds-short.json / bounds-depth.json unchanged",
+    "llama32-1b-q8_0": "speed_gate.py quality passage NLL (923 targets) within the old arm's distance of llama.cpp v0.6.0's recorded 4.258337 (model-support.md), or within 0.00214 (the larger recorded llama.cpp agreement)",
+    "clef-flash": "decision_serving_gpu_test ClefFlash* against upstream and llama.cpp, recorded bounds (bounds.json, bounds-v4.json) unchanged",
+    "qwen38-27b-dflash2-drafter": "its served drafter's D128 32/8 attention also takes the 4-head tiles: its existing models gate must pass unchanged",
+    "models_ctests": "dense_decoder_serving (Llama profiles), verify_equivalence (E4B KvShared) pass"
+  },
+  "on_fail": "the failing family's shape is routed back to the old kernel by shape (D, ratio) and re-measured; never a widened bound"
+}

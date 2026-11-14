@@ -33,6 +33,10 @@ DECL_FATTN_MMA_F16_CASE(192, 192, 32, 1);
 namespace llmp::kernels::ggml::detail {
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
                                                                    int device, int group) {
+  if (group == 4) {
+    if (head != value) return std::unexpected(std::string("no 4-group common-head MMA case"));
+    return FlashAttnMmaShapeGroup4(head, columns, device);
+  }
   if (group == 8) {
     if (head == 64 && value == 64 && columns == 8) return MmaShape<64, 8, false, 8>(device);
     if (head == 128 && value == 128) return FlashAttnMmaShape128Group8(columns, device);
@@ -73,6 +77,7 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int
   return std::unexpected(std::string("no common-head MMA specialization"));
 }
 MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group) {
+  if (group == 4) return head == value ? FlashAttnMmaCaseGroup4(head, columns) : nullptr;
   if (group == 8) {
     if (head == 64 && value == 64 && columns == 8)
       return &ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 8, 8>;

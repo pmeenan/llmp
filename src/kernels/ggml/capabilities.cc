@@ -1067,10 +1067,13 @@ bool AcceptsAttention(const ex::CapabilityQuery& q) {
 }
 // A declared sparse-at-any-length D512 recipe can share each query tile's
 // visible KV union. The ordinary attention declarations keep their defaults.
+std::uint64_t QueryHeadGroup(const ex::CapabilityQuery& q);
 bool AcceptsWideAttention(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::AttnParams>(q);
-  return AcceptsAttention(q) && q.k == 512 && p && p->sparse_any && p->n_kv_max > 0 &&
-         p->n_kv_max <= std::numeric_limits<std::int32_t>::max();
+  const auto group = QueryHeadGroup(q);
+  // The wide gather is compiled for 8-head tiles (a group above 4).
+  return AcceptsAttention(q) && q.k == 512 && (group == 0 || group > 4) && p && p->sparse_any &&
+         p->n_kv_max > 0 && p->n_kv_max <= std::numeric_limits<std::int32_t>::max();
 }
 bool AcceptsStateBankAttention(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::AttnParams>(q);
@@ -1237,9 +1240,9 @@ bool AcceptsAttention256(const ex::CapabilityQuery& q) {
 }
 // The query heads a KV head serves, when the query names both operands
 // (validate_ext.cc CheckFlashAttnMmaGroup: the grouped MMA kernels are
-// compiled for a group of more than 4, or exactly 2 with group2); 0 when
-// unknown. A ratio no rung's check takes must not select it (I2: Qwen3.5-9B,
-// 16 query heads over 4 KV heads, D256).
+// compiled for tiles of 4 query heads (a group of 3 or 4, K2) or 8 (more
+// than 4), or exactly 2 with group2); 0 when unknown. A ratio no rung's
+// check takes must not select it (a group of 1 at D256/D512).
 std::uint64_t QueryHeadGroup(const ex::CapabilityQuery& q) {
   const auto* query = Operand(q, 0);
   const auto* key = Operand(q, 1);
@@ -1249,7 +1252,12 @@ std::uint64_t QueryHeadGroup(const ex::CapabilityQuery& q) {
 }
 bool AcceptsAttentionMma(const ex::CapabilityQuery& q) {
   const auto group = QueryHeadGroup(q);
-  return AcceptsAttention(q) && (group == 0 || group > 4);
+  if (!AcceptsAttention(q) || (group != 0 && group <= 2)) return false;
+  if (group == 0 || group > 4) return true;
+  // The 4-head tiles (a group of 3 or 4) are dense, and read a whole tile of
+  // sinks (CheckFlashAttnMmaGroup); lowering makes a sparse node wide.
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  return p && !p->sparse_any && (!Has(q, 4) || group % 4 == 0);
 }
 bool AcceptsAttentionGqa2(const ex::CapabilityQuery& q) {
   const auto group = QueryHeadGroup(q);

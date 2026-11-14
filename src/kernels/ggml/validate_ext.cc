@@ -1484,12 +1484,20 @@ static std::expected<void, KernelFailure> CheckFlashAttnMmaGroup(const ggml_tens
                            sinks->nb[0] != sizeof(float) || !Aligned(sinks, sizeof(float)))) {
     return Rejected("one F32 sink per query head");
   }
-  // The kernel reads a whole group of 8 sinks from each group's first query
-  // head, past the last head when the heads per KV head are not a multiple
-  // of 8 (fattn-mma-f16.cuh:1402, 1889; the Q loads and output writes are
-  // bounded there, the sinks are not).
-  if (sinks != nullptr && (q->ne[2] / k->ne[2]) % 8 != 0) {
-    return Rejected("sinks need a multiple of 8 query heads per KV head");
+  // The query heads a tile: 2 (group2), 4 for a group of 3 or 4 (K2), 8
+  // above that (fattn.cu switch_ncols2).
+  const std::int64_t ratio = q->ne[2] / k->ne[2];
+  const std::int64_t tile_group = group2 ? 2 : ratio > 4 ? 8 : 4;
+  // The kernel reads a whole tile group of sinks from each group's first
+  // query head, past the last head when the heads per KV head are not a
+  // multiple of the tile group (fattn-mma-f16.cuh:1402, 1889; the Q loads
+  // and output writes are bounded there, the sinks are not).
+  if (sinks != nullptr && ratio % tile_group != 0) {
+    return Rejected("sinks need a whole tile group of query heads per KV head");
+  }
+  // Only the 8-group D512 cases have an F16-Q copy (fattn_mma_d512_q16.cu).
+  if (q->type == GGML_TYPE_F16 && tile_group != 8) {
+    return Rejected("F16 Q only at a query-head group above 4");
   }
   if (group2 &&
       (d != 256 || sinks != nullptr || node->op_params[4] != 0 || !(ParamF32(node, 0) > 0.0f) ||
@@ -1497,8 +1505,9 @@ static std::expected<void, KernelFailure> CheckFlashAttnMmaGroup(const ggml_tens
     return Rejected("group2 MMA requires D256, positive finite scale, no sinks or sparse gather");
   }
   // The GQA-grouped kernels (fattn.cu:218-268): padded cells, a query-head
-  // group of 2 or 8, and 16-byte strides everywhere.
-  if (k->ne[1] % 256 != 0 || (group2 ? q->ne[2] / k->ne[2] != 2 : q->ne[2] / k->ne[2] <= 4)) {
+  // group of 2 (group2) or above 2 (tiles of 4 or 8), and 16-byte strides
+  // everywhere.
+  if (k->ne[1] % 256 != 0 || (group2 ? ratio != 2 : ratio <= 2)) {
     return Rejected("padded cells and the compiled query-head group ratio are required");
   }
   if (q->nb[0] != ggml_type_size(q->type) || k->nb[0] != sizeof(ggml_fp16_t) ||

@@ -3732,14 +3732,20 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] == 2 * node->src[1]->ne[2])
       return device_.flash_attn_vec256 && device_.flash_attn_vec256(node) ? kFlashAttnVec256Name
                                                                           : kFlashAttnMmaGqa2Name;
-    // D256 at 3 or 4 query heads a KV head (Qwen3.5-9B's 16 over 4, I2):
-    // the grouped MMA kernels are compiled for a group of more than 4 or of
-    // 2 only (CheckFlashAttnMmaGroup), GGML's vector kernel takes any group.
-    // Correct, not tuned: an MMA instance of that group is owed (M3.5
-    // follow-up), never a refusal at measurement.
+    // D256 at 1, 3 or 4 query heads a KV head. A group of 3 or 4 (Qwen3.5-9B
+    // and Clef-Flash at 16 over 4, Gemma 4 E4B at 8 over 2; I2D256, K2)
+    // takes the MMA kernel's 4-head tiles, but the vector kernel where the
+    // device prefers it (one row; upstream's choice, fattn.cu
+    // get_best_fattn_kernel); a group of 1, and whatever the MMA check
+    // refuses, the vector kernel, which takes any group.
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] % node->src[1]->ne[2] == 0 &&
-        node->src[0]->ne[2] / node->src[1]->ne[2] <= 4 && CheckFlashAttnVec256(node))
-      return kFlashAttnVec256Name;
+        node->src[0]->ne[2] / node->src[1]->ne[2] <= 4) {
+      const auto ratio = node->src[0]->ne[2] / node->src[1]->ne[2];
+      if (ratio > 2 && !(device_.flash_attn_vec256 && device_.flash_attn_vec256(node)) &&
+          CheckFlashAttnMma(node))
+        return kFlashAttnMmaName;
+      if (CheckFlashAttnVec256(node)) return kFlashAttnVec256Name;
+    }
     if (device_.ds4_hca && device_.ds4_hca_fits && device_.ds4_hca_fits(node))
       return kDsv4HcaTokentileName;
     const auto name = registry_.at(selected.implementation).name;

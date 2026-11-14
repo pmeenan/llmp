@@ -1659,10 +1659,14 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   speculation:
   - 8K prefill −4%;
   - C1/C2/C4 decode +11/+2/**−9.98%** (C4 is at the D-085 line);
-  - **32K prefill −29%, decode −50%** (32K decode was measured with history
-    speculation, then still on). E4B's attention groups four query heads a KV
-    head, which no grouped flash-attention tile takes, so it decomposes (open
-    gap K2).
+  - Before K2: 32K prefill −29%, decode −50%; E4B's attention groups four
+    query heads a KV head, which no grouped tile took, so it decomposed.
+  - **Since K2** (4-head tiles, 2026-11-14, against main's own arm): 8K/32K
+    prefill 6,592/6,132 tok/s (1.67x/2.35x), 32K decode 35.5 tok/s (2.83x),
+    C1/C2/C4 unchanged (38.5/64.8/104.0); against llama.cpp's recorded
+    numbers +60%/+67% prefill, +15% 32K decode, C4 −8.9%
+    ([K2 report](experiments/m35-k2-group4-attention/README.md)); quality
+    re-gated against llama.cpp (short and depth pass).
   - No speed evidence for the other approved formats or for E2B.
 - **Not covered:** the E4B assistant, the image and audio towers (P4), and
   media prompts with per-layer inputs (refused).

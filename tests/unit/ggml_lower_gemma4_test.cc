@@ -599,6 +599,66 @@ TEST(GgmlLowerGemma4Test, OwnerAttentionOfGemma4FormsOnTheGb10Only) {
   }
 }
 
+// K2: the 4-head MMA tiles take a query-head group of 3 or 4 at D256 and
+// D512 (E4B's 8 over 2), dense and with sinks only for a whole tile of
+// heads; groups of 1 and 2 stay refused, and the wide sparse gather stays
+// with 8-head tiles.
+TEST(GgmlLowerGemma4Test, GroupedMmaAttentionTakesGroupsOfThreeAndFour) {
+  const ex::Capability* mma = kg::CapabilityOf("ggml.flash_attn_ext.mma");
+  const ex::Capability* wide = kg::CapabilityOf(kg::kFlashAttnMmaWideName);
+  ASSERT_NE(mma, nullptr);
+  ASSERT_NE(wide, nullptr);
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  struct Case {
+    std::uint64_t d, heads, kv;
+    bool sinks, sparse, accepted;
+  };
+  for (const Case c : {Case{256, 8, 2, false, false, true}, Case{512, 8, 2, false, false, true},
+                       Case{256, 6, 2, false, false, true}, Case{512, 8, 2, true, false, true},
+                       Case{512, 6, 2, true, false, false}, Case{512, 8, 2, false, true, false},
+                       Case{256, 4, 2, false, false, false}, Case{512, 2, 2, false, false, false},
+                       Case{512, 24, 2, false, false, true}, Case{512, 16, 2, false, true, true}}) {
+    SCOPED_TRACE(
+        std::format("D {} heads {}/{} sinks {} sparse {}", c.d, c.heads, c.kv, c.sinks, c.sparse));
+    const std::uint64_t cells = 1024;
+    std::vector<ex::OperandFormat> operands{{.operand = 0,
+                                             .encoding = Encoding::kF32,
+                                             .layout = Layout::kDense,
+                                             .ne = {c.d, 7, c.heads, 1}},
+                                            {.operand = 1,
+                                             .encoding = Encoding::kF16,
+                                             .layout = Layout::kDense,
+                                             .ne = {c.d, cells, c.kv, 1}},
+                                            {.operand = 2,
+                                             .encoding = Encoding::kF16,
+                                             .layout = Layout::kDense,
+                                             .ne = {c.d, cells, c.kv, 1}},
+                                            {.operand = 3,
+                                             .encoding = Encoding::kF16,
+                                             .layout = Layout::kDense,
+                                             .ne = {cells, 32, 1, 1}}};
+    if (c.sinks) {
+      operands.push_back({.operand = 4,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {c.heads, 1, 1, 1}});
+    }
+    const ir::AttnParams params{
+        .sinks = c.sinks, .sparse_any = c.sparse, .n_kv_max = c.sparse ? 256U : 0U};
+    const ex::CapabilityQuery q{.op = mma->op,
+                                .operands = operands,
+                                .rows = 7,
+                                .k = c.d,
+                                .n = c.d,
+                                .arch = kGb10,
+                                .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_EQ(mma->accepts(q), c.accepted);
+    // The wide gather keeps 8-head tiles (16 over 2 is its positive control).
+    if (c.sparse) EXPECT_EQ(wide->accepts(q), c.heads / c.kv > 4);
+  }
+}
+
 // The assistant's draft passes: one query an owner at its target's
 // committed endpoint, over the target's last local and global caches,
 // with host masks of its frozen reads (inputs, each frozen); with device

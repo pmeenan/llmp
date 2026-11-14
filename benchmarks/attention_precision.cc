@@ -116,6 +116,14 @@ constexpr Case kCases[] = {
     // Clef's full-attention layers (Cloudflare/clef config.json, qwen3_5_text):
     // D256 at 24 query heads over 4 KV heads (GQA 6).
     {"clef-d256-gqa6", 256, 24, 4, false, 0.0625F},
+    // K2 and I2D256's 4-head tiles: Gemma 4 E4B (8 query heads over 2 KV heads
+    // at D256 and D512, its config.json), Qwen3.5-9B and Clef-Flash (D256 at
+    // 16 over 4), and a group of 3 (a partial head tile).
+    {"e4b-d256-gqa4", 256, 8, 2, false, 0.0625F},
+    {"e4b-d512-gqa4", 512, 8, 2, false, 0.04419417F},
+    {"q35-d256-gqa4", 256, 16, 4, false, 0.0625F},
+    {"d256-gqa3", 256, 6, 2, false, 0.0625F},
+    {"d512-gqa3", 512, 6, 2, false, 0.04419417F},
 };
 
 class Gpu {

@@ -462,10 +462,16 @@ D1, D2 and T9 landed; details in the audit above):
 
 *Gemma 4 and attention:*
 
-- [ ] **K2** grouped flash-attention tile for query-head group 4
-      (`src/kernels/ggml/lower.cc`, `fattn*`): E4B decomposes (32K prefill -29%,
-      decode -50%, C4 -10% against llama.cpp). Generic by head group; check
-      groups 1, 3 and 6 and Llama 3.2 1B (group 4); done when E4B is within 10%.
+- [x] **K2** grouped flash-attention tile for query-head group 4: done
+      2026-11-14 (with I2D256). Upstream's 4-head tiles (ncols2 4,
+      `fattn_mma_group4.cu`) take a group of 3 or 4 at D64/D128/D256/D512.
+      E4B against main: 32K prefill 2.35x, 32K decode 2.83x, C1-C4 unchanged,
+      now ahead of llama.cpp's recorded 32K numbers; Llama 3.2 1B prefill
+      -15%. Re-gated on model quality: E4B (llama.cpp, both phases), Llama,
+      Clef-Flash and the DFlash2 drafter pass. The pre-registered operator
+      rule failed on coherent data: the old vector and decomposed paths keep
+      Q and P in F32, and the MMA tiles sit at the 8-head tiles' level
+      ([K2 report](experiments/m35-k2-group4-attention/README.md)).
 - [x] **F16f** E2B Q8_0's PPL with flash attention on: resolved on main, in
       both of G4's arms (2026-11-12, `native-short-g4f16` and `-g4f32`: all five
       llama.cpp geometries pass, PPL -0.33% to +1.62% against 3.911%); the
@@ -474,10 +480,12 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **F16f-q** (filler) re-gate E2B Q8_0 on quality against transformers
       (the passing gate measured agreement with llama.cpp, whose flash attention
       accumulates P·V in F16), then approve E2B.
-- [ ] **I2 D256** attention at 3-4 query heads per KV head runs GGML's vector
-      kernel for prefill (`lower.cc` "D256 at 3 or 4"; Clef-Flash, Qwen3.5-9B
-      16/4): compile the grouped MMA instance (ncols2 = 4); measure against
-      llama.cpp. May be folded into K2.
+- [x] **I2 D256**: folded into K2 (2026-11-14). D256 at 3 or 4 query heads
+      a KV head now runs the 4-head MMA tiles for prefill (16/4 attention at
+      512 rows: 0.074 of the vector kernel's time); one-row decode keeps the
+      vector kernel on Ada and later. Clef-Flash's record latencies were not
+      re-measured end to end
+      ([K2 report](experiments/m35-k2-group4-attention/README.md)).
 - [ ] **VQ/Gemma verify**: D-092 row-invariant verify plans for Gemma 3 (refuses
       at planning though `mmvq_rows` lists Q4_0) and Gemma 4 26B-A4B/31B, and
       D256 vec attention for verify rows. Needed wherever speculative == plain

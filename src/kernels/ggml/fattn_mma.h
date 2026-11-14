@@ -69,6 +69,14 @@ MmaCase FlashAttnMmaCase128Group8(int columns);
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
                                                                    int device, int group = 1);
 MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group = 1);
+// Four query heads a tile (ncols2 4: a query-head group of 3 or 4) at D64
+// (columns 8, 16), D128, D256 and D512 (columns 2, 4, 8, 16), and the column
+// count upstream's switch_ncols1 picks for a query tile of `rows`
+// (fattn_mma_group4.cu).
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeGroup4(int head, int columns,
+                                                                   int device);
+MmaCase FlashAttnMmaCaseGroup4(int head, int columns);
+int FlashAttnMmaColumnsGroup4(int head, long long rows, bool turing_only);
 // The absorbed-MLA case, head 576 and value 512 (fattn_mma_mla.cu): group
 // (query heads a tile) 4, 16 or 32, and the column tiles upstream picks for it.
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int columns, int group, int device);

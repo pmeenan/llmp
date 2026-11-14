@@ -223,7 +223,13 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
   if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc)) {
     return Rejected("the MMA flash-attention kernels need Turing or later");
   }
-  const int kGroup = group2 ? 2 : 8;
+  // Query heads a tile: switch_ncols2's 2, then 4 for a query-head group of
+  // 3 or 4 (K2: 8 would waste half of each tile), then 8.
+  const std::int64_t ratio = q->ne[2] / k->ne[2];
+  const int kGroup = group2 ? 2 : ratio > 4 ? 8 : 4;
+  if (kGroup == 4 && wide_sparse) {
+    return Rejected("the wide sparse gather is compiled for 8 query heads a tile");
+  }
   FlashAttnMmaPlan plan;
   plan.group = kGroup;
   plan.head = static_cast<int>(q->ne[0]);
@@ -233,7 +239,11 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
   const bool any = node->op_params[kFlashAttnSparseParam] == 1;
   const bool sparse_eligible = n_kv_max > 0 && mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1] &&
                                k->ne[1] >= std::max<std::int64_t>(any ? 0 : 4096, 2LL * n_kv_max);
-  if (group2) {
+  if (kGroup == 4) {
+    // Dense only: the sparse cases are compiled for 8 query heads a tile.
+    plan.columns = detail::FlashAttnMmaColumnsGroup4(
+        plan.head, q->ne[1], ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING);
+  } else if (group2) {
     plan.columns = q->ne[1] <= 4   ? 4
                    : q->ne[1] <= 8 ? 8
                    : (q->ne[1] <= 16 || ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING)
@@ -252,8 +262,9 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
     plan.columns = 8;
   }
   auto shape =
-      group2 ? detail::FlashAttnMmaShapeGqa2(plan.columns, launch.device(),
-                                             detail::ParamF32(node, 2) != 0.0f)
+      kGroup == 4 ? detail::FlashAttnMmaShapeGroup4(plan.head, plan.columns, launch.device())
+      : group2    ? detail::FlashAttnMmaShapeGqa2(plan.columns, launch.device(),
+                                                  detail::ParamF32(node, 2) != 0.0f)
       : plan.head == 512
           ? (q->type == GGML_TYPE_F16
                  // The F16-Q copy's kernel, which its case launches.
@@ -266,8 +277,7 @@ static std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaGroup(
   // launch_fattn<DV, columns, group> with stream-k (fattn-common.cuh:1085-1180).
   const std::int64_t ncols = static_cast<std::int64_t>(plan.columns) * kGroup;
   const std::int64_t ntiles_x = (q->ne[1] + plan.columns - 1) / plan.columns;
-  const std::int64_t gqa = q->ne[2] / k->ne[2];
-  const std::int64_t ntiles_z = (gqa + kGroup - 1) / kGroup;
+  const std::int64_t ntiles_z = (ratio + kGroup - 1) / kGroup;
   const std::int64_t ntiles_dst = ntiles_x * ntiles_z * k->ne[2] * q->ne[3];
   if (ntiles_dst > INT32_MAX) {
     return Rejected("flash attention beyond the launcher's tile count");
@@ -384,13 +394,22 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   // two, four or eight rows a head group (switch_ncols1<128, 128, 8>).
   const bool d64 = plan.head == 64 && v_tensor->ne[0] == 64 && q->ne[1] > 4;
   const bool d128 = plan.head == 128 && v_tensor->ne[0] == 128;
-  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && (d64 || d128) && k->ne[2] > 0 &&
-                 (q->ne[2] / k->ne[2]) % 8 == 0 && m_tensor->ne[2] == 1 &&
-                 ggml_get_op_params_f32(node, 1) == 0.0f;
+  // A ratio of 3 or 4 takes upstream's 4-head tiles (K2: Llama 3.2 1B's 32
+  // over 8; a ratio of 3 leaves a partial head tile, whose Q loads and
+  // writes the kernel bounds). Sinks never reach a ratio that is not a
+  // multiple of 8 (CheckFlashAttnMmaCommon).
+  const std::int64_t ratio = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
+  const int tile_group = ratio % 8 == 0 ? 8 : (ratio == 3 || ratio == 4) ? 4 : 0;
+  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && (d64 || d128) && ratio > 0 &&
+                 tile_group > 0 && m_tensor->ne[2] == 1 && ggml_get_op_params_f32(node, 1) == 0.0f;
   for (const ggml_tensor* t : {q, k, v_tensor, m_tensor}) {
     for (int i = 1; gqa_opt && i < GGML_MAX_DIMS; ++i) gqa_opt = t->nb[i] % 16 == 0;
   }
-  if (gqa_opt) {
+  if (gqa_opt && tile_group == 4) {
+    plan.group = 4;
+    plan.columns = detail::FlashAttnMmaColumnsGroup4(
+        plan.head, q->ne[1], ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING);
+  } else if (gqa_opt) {
     plan.group = 8;
     plan.columns = d128 ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : q->ne[1] <= 4 ? 4 : 8) : 8;
   } else if (plan.head != 128 && plan.head != 72) {
@@ -413,7 +432,10 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   // The optional mask scan reads full query tiles, including the tail.
   const std::int64_t ncols = static_cast<std::int64_t>(plan.columns) * plan.group;
   const std::int64_t ntiles_x = (q->ne[1] + plan.columns - 1) / plan.columns;
-  const std::int64_t ntiles_dst = ntiles_x * (q->ne[2] / plan.group) * q->ne[3];
+  // launch_fattn's ntiles_z: a partial head tile (a ratio of 3 in 4-head
+  // tiles) still takes a whole tile per KV head.
+  const std::int64_t ntiles_z = (q->ne[2] / k->ne[2] + plan.group - 1) / plan.group;
+  const std::int64_t ntiles_dst = ntiles_x * ntiles_z * k->ne[2] * q->ne[3];
   if (const auto* mask = node->src[3]; mask && k->ne[1] % 256 == 0 && q->ne[1] >= 1024) {
     if (mask->ne[1] < ntiles_x * plan.columns)
       return Rejected("common-head mask scan needs complete padded query tiles");
@@ -497,10 +519,11 @@ std::expected<void, KernelFailure> FlashAttnMma(LaunchContext& launch, ggml_tens
     return std::unexpected(plan.error());
   }
   const bool q16 = node->src[0]->type == GGML_TYPE_F16;
-  const detail::MmaCase run = plan->head == 512
-                                  ? (q16 ? detail::FlashAttnMmaCase512Q16(plan->columns)
-                                         : detail::FlashAttnMmaCase512(plan->columns))
-                                  : detail::FlashAttnMmaCase256(plan->columns);
+  const detail::MmaCase run =
+      plan->group == 4    ? detail::FlashAttnMmaCaseGroup4(plan->head, plan->columns)
+      : plan->head == 512 ? (q16 ? detail::FlashAttnMmaCase512Q16(plan->columns)
+                                 : detail::FlashAttnMmaCase512(plan->columns))
+                          : detail::FlashAttnMmaCase256(plan->columns);
   if (run == nullptr) {
     return Rejected("no MMA case for this head size and column count");
   }

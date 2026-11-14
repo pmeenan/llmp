@@ -3721,9 +3721,13 @@ TEST_F(GgmlExtOpsTest, Head128GroupedAttentionTakesUpstreamsKernelChoiceAndMatch
     std::int64_t rows, cells, window;  // window 0: causal
     bool vector;
     int columns;
+    std::int64_t head = 128, heads = 32, kv_heads = 2;
+    int group = 8;  // query heads a tile
   };
-  constexpr std::int64_t kHead = 128, kHeads = 32, kKvHeads = 2;
-  const std::array<Case, 11> cases = {{
+  // D128 at 16 query heads a KV head (8-head tiles), and K2's 4-head tiles:
+  // Llama 3.2 1B's D64 at 32 over 8, D128 at that ratio, and a ratio of 3
+  // (a partial head tile) at both.
+  const std::array<Case, 21> cases = {{
       {1, 512, 0, true, 0},
       {1, 2304, 2048, true, 0},
       {1, 8448, 0, false, 1},
@@ -3735,10 +3739,22 @@ TEST_F(GgmlExtOpsTest, Head128GroupedAttentionTakesUpstreamsKernelChoiceAndMatch
       {64, 1024, 0, false, 8},
       {96, 1536, 2048, false, 8},
       {512, 2560, 2048, false, 8},
+      {5, 512, 0, false, 8, 64, 32, 8, 4},
+      {9, 1024, 0, false, 16, 64, 32, 8, 4},
+      {300, 2304, 2048, false, 16, 64, 32, 8, 4},
+      {20, 1024, 0, false, 16, 64, 24, 8, 4},
+      {1, 512, 0, false, 2, 128, 32, 8, 4},
+      {3, 1024, 2048, false, 4, 128, 32, 8, 4},
+      {7, 1024, 0, false, 8, 128, 32, 8, 4},
+      {100, 1536, 0, false, 16, 128, 32, 8, 4},
+      {9, 1024, 0, false, 16, 128, 24, 8, 4},
+      {1, 512, 0, false, 2, 128, 24, 8, 4},
   }};
   const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
   for (const Case& test : cases) {
-    SCOPED_TRACE(std::format("rows {} cells {} window {}", test.rows, test.cells, test.window));
+    SCOPED_TRACE(std::format("D{} heads {}/{} rows {} cells {} window {}", test.head, test.heads,
+                             test.kv_heads, test.rows, test.cells, test.window));
+    const std::int64_t kHead = test.head, kHeads = test.heads, kKvHeads = test.kv_heads;
     const std::vector<float> q = Normal(171, n(kHead * test.rows * kHeads));
     const std::vector<ggml_fp16_t> k16 = Halves(Normal(172, n(kHead * test.cells * kKvHeads)));
     const std::vector<ggml_fp16_t> v16 = Halves(Normal(173, n(kHead * test.cells * kKvHeads)));
@@ -3767,7 +3783,7 @@ TEST_F(GgmlExtOpsTest, Head128GroupedAttentionTakesUpstreamsKernelChoiceAndMatch
     } else {
       const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
       ASSERT_TRUE(plan.has_value()) << plan.error().detail;
-      EXPECT_EQ(plan->group, 8);
+      EXPECT_EQ(plan->group, test.group);
       EXPECT_EQ(plan->columns, test.columns);
       launch().ResetScratchPeak();
       Launched(kg::FlashAttnMmaCommon(launch(), node), "head 128 grouped");
@@ -4775,8 +4791,11 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
   // DeepSeek V4: D = 512, 64 query heads over one KV head that is both K and
   // V, with sinks; one row, a few, a chunk, and one row over a long
   // compressed cache whose mask leaves at most 256 cells (sparse). Qwen3.8:
-  // D = 256, 24 heads over 2 KV heads.
-  const std::array<Attention, 16> cases = {{
+  // D = 256, 24 heads over 2 KV heads. K2: Gemma 4 E4B's D256 and D512 at 8
+  // query heads over 2 KV heads and Qwen3.5-9B's D256 at 16 over 4 (tiles of
+  // 4 query heads), partial query tiles, a group of 3 (a partial head tile)
+  // and of 6 (an 8-head tile, partial).
+  const std::array<Attention, 28> cases = {{
       {512, 64, 1, 1, 512, true, 0, "deepseek decode"},
       {512, 64, 1, 3, 512, true, 0, "deepseek 3 rows"},
       {512, 64, 1, 9, 768, true, 0, "deepseek 9 rows"},
@@ -4793,6 +4812,18 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
       {256, 24, 2, 13, 4096, false, 128, "D256 overlapping lists and finite bias", 1},
       {256, 24, 2, 17, 4096, false, 128, "D256 disjoint lists and dummy cells", 2},
       {512, 8, 1, 17, 4096, false, 128, "D512 sparse empty tail without sinks", 0, true},
+      {256, 8, 2, 1, 512, false, 0, "D256 group 4 decode"},
+      {256, 8, 2, 3, 512, false, 0, "D256 group 4, 3 rows"},
+      {256, 8, 2, 20, 1024, false, 0, "D256 group 4, 20 rows (partial 16-row tile)"},
+      {256, 16, 4, 33, 1024, false, 0, "D256 16 over 4, 33 rows"},
+      {512, 8, 2, 1, 512, false, 0, "D512 group 4 decode"},
+      {512, 8, 2, 2, 512, false, 0, "D512 group 4, 2 rows (8 columns, DV split)"},
+      {512, 8, 2, 7, 768, false, 0, "D512 group 4, 7 rows"},
+      {512, 8, 2, 37, 1024, false, 0, "D512 group 4, 37 rows"},
+      {512, 8, 2, 5, 512, true, 0, "D512 group 4 with sinks"},
+      {256, 6, 2, 9, 512, false, 0, "D256 group 3 (partial head tile)"},
+      {512, 6, 2, 9, 512, false, 0, "D512 group 3 (partial head tile)"},
+      {256, 12, 2, 5, 512, false, 0, "D256 group 6 (partial 8-head tile)"},
   }};
   const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
   for (const bool q16 : {false, true}) {
@@ -4800,6 +4831,8 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
       // Exercise the experimental D512 Q16 copy on dense and sparse cases.
       if (q16 && test.head != 512) continue;
       SCOPED_TRACE(q16 ? "F16 queries" : "F32 queries");
+      // Tiles of 4 query heads for a group of 3 or 4 (K2), dense only.
+      const bool group4 = test.heads / test.kv_heads <= 4;
       const bool shared_kv = test.kv_heads == 1;
       const auto q_raw = Normal(161, n(test.head * test.rows * test.heads));
       const auto q = q16 ? Widen(Halves(q_raw)) : q_raw;
@@ -4867,28 +4900,41 @@ TEST_F(GgmlExtOpsTest, TensorCoreFlashAttentionMatchesTheReference) {
       ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       TensorArena::Bind(node, output_address + guard_bytes);
       const auto original = kg::PlanFlashAttnMma(launch(), node);
-      ASSERT_TRUE(original.has_value()) << test.name;
-      EXPECT_EQ(original->sparse, test.n_kv_max > 0 && test.head == 512) << test.name;
+      if (q16 && group4) {
+        // Only the 8-head D512 cases have an F16-Q copy: refused, not run.
+        EXPECT_FALSE(original.has_value()) << test.name;
+        continue;
+      }
+      ASSERT_TRUE(original.has_value()) << test.name << ": " << original.error().detail;
+      EXPECT_EQ(original->group, group4 ? 4 : 8) << test.name;
+      EXPECT_EQ(original->sparse, !group4 && test.n_kv_max > 0 && test.head == 512) << test.name;
       if (original->sparse) {
         EXPECT_EQ(original->columns, 1) << test.name;
       }
-      const auto plan = kg::PlanFlashAttnMma(launch(), node, true);
+      // The wide sparse gather is compiled for 8-head tiles only.
+      EXPECT_EQ(kg::PlanFlashAttnMma(launch(), node, true).has_value(), !group4) << test.name;
+      const bool wide = !group4;
+      const auto plan = kg::PlanFlashAttnMma(launch(), node, wide);
       ASSERT_TRUE(plan.has_value()) << test.name << ": " << plan.error().detail;
-      EXPECT_EQ(plan->sparse, test.n_kv_max > 0) << test.name;
-      EXPECT_EQ(plan->columns, test.n_kv_max > 0 ? (test.rows > 4 ? 8 : 1)
-                               : test.rows <= 1  ? 1
-                               : test.rows <= 2  ? 2
-                               : test.rows <= 4  ? 4
-                                                 : 8)
+      EXPECT_EQ(plan->sparse, wide && test.n_kv_max > 0) << test.name;
+      EXPECT_EQ(plan->columns, group4              ? (test.rows <= 2   ? 2
+                                                      : test.rows <= 4 ? 4
+                                                      : test.rows <= 8 ? 8
+                                                                       : 16)
+                               : test.n_kv_max > 0 ? (test.rows > 4 ? 8 : 1)
+                               : test.rows <= 1    ? 1
+                               : test.rows <= 2    ? 2
+                               : test.rows <= 4    ? 4
+                                                   : 8)
           << test.name;
       launch().ResetScratchPeak();
-      Launched(kg::FlashAttnMma(launch(), node, true), test.name);
+      Launched(kg::FlashAttnMma(launch(), node, wide), test.name);
       EXPECT_LE(launch().scratch_peak().value(), plan->scratch) << test.name;
       const auto got = Download(node);
       // Repeated launches exercise shared alias reuse across KV/query tiles,
       // including partial tiles and the grid's fixup seams.
       for (int repeat = 0; repeat < 4; ++repeat) {
-        Launched(kg::FlashAttnMma(launch(), node, true), test.name);
+        Launched(kg::FlashAttnMma(launch(), node, wide), test.name);
       }
       EXPECT_EQ(got, Download(node)) << test.name;
       std::array<std::uint8_t, guard_bytes> prefix{}, suffix{};
@@ -5385,15 +5431,23 @@ TEST_F(GgmlExtOpsTest, FlashAttentionChecksRefuseWhatTheKernelsWouldNotTake) {
   rejects_indexed(mla, kg::CheckFlashAttnMmaMla);
   EXPECT_TRUE(kg::CheckFlashAttnMma(build(512, 64, 1, 256, 0.0f)).has_value());
   EXPECT_TRUE(kg::CheckFlashAttnMma(build(256, 24, 2, 256, 0.0f)).has_value());
+  // A query-head group of 3 or 4 takes the 4-head tiles (K2).
+  EXPECT_TRUE(kg::CheckFlashAttnMma(build(256, 8, 2, 256, 0.0f)).has_value());
+  EXPECT_TRUE(kg::CheckFlashAttnMma(build(512, 6, 2, 256, 0.0f)).has_value());
   // Head sizes without these kernels, ALiBi, unpadded cells, and a query
-  // group of 4 or fewer.
+  // group of 2 or fewer.
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(128, 16, 2, 256, 0.0f))),
             KernelError::kRejected);
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(512, 64, 1, 256, 1.0f))),
             KernelError::kRejected);
   EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(512, 64, 1, 300, 0.0f))),
             KernelError::kRejected);
-  EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(256, 8, 2, 256, 0.0f))), KernelError::kRejected);
+  EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(256, 4, 2, 256, 0.0f))), KernelError::kRejected);
+  EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(build(512, 2, 2, 256, 0.0f))), KernelError::kRejected);
+  // Sinks where a 4-head tile would read past the last head's (a group of 3).
+  ggml_tensor* three = build(256, 6, 2, 256, 0.0f);
+  ggml_flash_attn_ext_add_sinks(three, Place(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 6)));
+  EXPECT_EQ(FailedCode(kg::CheckFlashAttnMma(three)), KernelError::kRejected);
   // Sinks where a group of 8 would read past the last head's: Qwen3.8's 12
   // query heads per KV head. DeepSeek's 64 take them.
   ggml_tensor* qwen = build(256, 24, 2, 256, 0.0f);

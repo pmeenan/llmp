@@ -1,0 +1,34 @@
+{
+  "slice": "K2+I2D256",
+  "written": "2026-11-14, before any gated run",
+  "arms": {
+    "old": "main 2d21278a refbuild (spark-native): E4B group-4 attention decomposes (D512) or runs vec_d256 (D256); Qwen3.5/Clef D256 16/4 runs vec_d256 at every row count; Llama 3.2 1B D64 32/8 runs mma_common with one query head a tile",
+    "new": "this slice: 4-query-head MMA tiles (ncols2 4) for a group of 3 or 4 at D64/D128/D256/D512; one-row D256 decode stays on the vector kernel where the device prefers it (Ada and later)"
+  },
+  "operator_quality": {
+    "tool": "benchmarks/attention_precision.cc precision, cases d64-gqa4, d128-gqa4, e4b-d256-gqa4, e4b-d512-gqa4, q35-d256-gqa4, d256-gqa3, d512-gqa3, clef-d256-gqa6 (control), cells 32768,131072, rows 64, data flat,sharp,coherent, both arms on spark",
+    "metric": "relative RMS error against the FP64 truth over the sampled rows",
+    "pass": "for every case/data/cells cell: new <= 1.10 x old, or new <= 2 x the F16-operand floor (G4's diagnostic rule); closer to truth than old always passes",
+    "fail": "any cell outside both: stop, diagnose the kernel (partial tiles, combine), never widen the bound"
+  },
+  "unit_tests": "GgmlExtOpsTest tensor-core and common-head attention cases (group 3, 4, 6; partial query and head tiles; DV split; sinks; F16-Q refusal) against the FP64 reference within kFlashAttnNmse, on spark (sm_121) and the RTX 3080 Ti (sm_86, under hostlock)",
+  "family_quality": {
+    "gemma4-e4b-q8_0": "docs/experiments/m35-f16-gemma4-e4b gate.sh native short 512 + compareall short against llama.cpp (bounds-short.json), unchanged bounds",
+    "llama32-1b": "speed_gate.py quality (fixed-passage NLL) for Q8_0 and Q4_K_M, new within the old arm's passage NLL +- 0.002 nats mean |dNLL| (model-support's recorded llama.cpp agreement is 0.0018/0.0021); and the models ctest dense_decoder_serving_gpu_test Llama profiles",
+    "clef-flash": "decision_serving_gpu_test ClefFlash* (BF16 vs upstream, Q4_K_M/Q8_0 vs llama.cpp, bounds-v4 unchanged)",
+    "pins": "no v1_frozen pin covers E4B, Llama 3.2 1B or Clef-Flash; a pin that moves is re-recorded only after its family gate passes"
+  },
+  "speed": {
+    "rule": "D-085: every cell new/old throughput >= 1/1.10 (no more than 1.10x slower); reported either way",
+    "llama32": "speed_gate.py --family llama32 (C1/C4 decode and prefill), Q8_0, 2 ABBA blocks, old = main refbuild runtime",
+    "e4b": "gate.sh speed (bench.py 8K/32K prefill and decode, 3 repeats, arm order old,new,new,old) and gate.sh batch (C1/C2/C4)",
+    "clef-flash": "decision_serving request latencies of both arms (prefill only; no decode route)",
+    "early_stop": "a cell > 1.10x slower in the first block: diagnose before further arms"
+  },
+  "decision_tree": {
+    "all pass and faster": "adopt as default; record numbers; close K2 and I2D256 in plan.md",
+    "quality pass, a speed cell > 1.10x slower": "route that shape (head, rows) back to the old kernel by capability/shape in lower.cc or fattn_mma.cu, re-measure that cell only",
+    "quality fail at a shape": "refuse that shape to the 4-head tiles (fall back to the old path) and record the finding; never loosen the bound",
+    "E4B still > 10% behind llama.cpp at 32K": "record the remaining gap as open in plan.md (K2 done-criterion not met) and hand back the numbers"
+  }
+}
