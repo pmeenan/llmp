@@ -1637,14 +1637,19 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   | `google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d` | `683d6200…` | vs llama.cpp 0.079 |
   | `google/gemma-4-E4B-it@ee0ef602` BF16 safetensors | `79665e8b…` | vs transformers 0.094 (BF16) / 0.029 (F32), after F16's RoPE-fusion fix |
   | `unsloth/gemma-4-E2B-it-GGUF@0314792d` Q8_0 | `69a38355…` (shared K/V not imported) | **fails** its own pre-registered PPL bound (+4.0–5.8% against 3.911%) with flash attention on; passes with it off (+3.8%); mean and hard pass; not approved |
-- **Not running:** qat UD-Q2_K_XL (paged TQ2_0 per-layer table; F16a) and
-  the w4a16 compressed-tensors exports (publication of `weight_shape`
-  receipts; F16b). The other archived E2B and E4B formats normalize
-  (`Gemma4SmallModelsTest`) but are not gated.
+- **qat UD-Q2_K_XL** (F16e-rest, 2026-11-14,
+  [section 8](experiments/m35-f16-gemma4-e4b/README.md#8-f16e-rest-qat-ud-q2_k_xl-2026-11-14)):
+  `unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4f`, artifact `493ff8dd…`.
+  Against llama.cpp, 0.022 / 0 hard / −0.16% PPL, within its own spread's bounds
+  at all five geometries. Speed against llama-server on the same Spark: 8K/32K
+  prefill +77%/+83%, decode +63%/+49%, C1/C2/C4 +45%/+26%/+13%.
+- **Not gated:** the w4a16 compressed-tensors exports import (E4B `8ee7d07c…`),
+  but their gate against vLLM is owed. The other archived E2B and E4B formats
+  normalize (`Gemma4SmallModelsTest`) but are not gated.
 - X3's re-gate imported Q4_K_M as `9ec0a562…`, BF16 as `f55c162d…` and the BF16
   safetensors as `78fff840…` (666 tensors; QAT UD-Q4_K_XL and google q4_0 were 666 already).
-- **Approvals (X3):** E4B Q8_0, Q4_K_M (on its quality gate), BF16, qat
-  UD-Q4_K_XL and google qat q4_0 GGUFs, envelope C4 at 8K (`runtime/approvals.cc`; inventories
+- **Approvals (X3; qat UD-Q2_K_XL F16e-rest):** E4B Q8_0, Q4_K_M (on its quality gate), BF16, qat
+  UD-Q4_K_XL, qat UD-Q2_K_XL and google qat q4_0 GGUFs, envelope C4 at 8K (`runtime/approvals.cc`; inventories
   and spec pinned by `Gemma4SmallModelsTest`). Not E2B. The policy for
   per-layer-input targets takes 512-row prompt chunks.
 - **Q8_0 outside the GB10 I16 grant (D3a-f, 2026-11-11):** the prepared-I16

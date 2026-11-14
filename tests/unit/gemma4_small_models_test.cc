@@ -133,7 +133,7 @@ INSTANTIATE_TEST_SUITE_P(
              42, 18, 2560, 666, "dd589c105cbb7cb5f6459209b8829d0a8421cc75e6bedff1cfee67f05b479ae4"},
         Case{"unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/"
              "gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf",
-             42, 18, 2560},
+             42, 18, 2560, 666, "17db63fea6961f88143497dde531688eb6048ecfdbc9ee1977b9c099e7cd0272"},
         Case{"google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d584be7264f87aac328a1bc739ce81b6c/"
              "gemma-4-E4B_q4_0-it.gguf",
              42, 18, 2560, 666, "682fcb2c77d22d940ea9fa0df4bb220d924107d2ab3b2a9923e09a48c5dd31c5"},

@@ -21,6 +21,9 @@
 #                                         $LLMP_QG_DATA/qg-hf/reference-short-bf16.jsonl
 #                                         (F16_HF_DTYPE float32, F16_HF_TAG f32: its FP32 dump)
 #   gate.sh hfbounds                      bounds-short-hf.json from those two dumps
+#                                         (F16_HF_CKPT: another transformers checkpoint)
+#   gate.sh boundsquant QUANT NAME        bounds-short-NAME.json from QUANT's own five geometries
+#   gate.sh qualitybounds QUANT NAME TRUTH  bounds-short-NAME.json: QUANT's geometries vs TRUTH
 #   gate.sh speed|batch ENGINE NAME       F1's job.sh/bench.py (native or llama) into
 #                                         $LLMP_QG_DATA/NAME
 #   gate.sh contamination NAME            F5's contamination.py against llmp-runtime at 4 slots
@@ -65,7 +68,7 @@ case "$mode" in
     python3 -c "import json,sys;d=json.load(open(sys.argv[1]));r=d['result'];print(sys.argv[2],'pass' if d['pass'] else 'FAIL',r['targets'],round(r['ppl_delta_pct'],4),round(r['mean_abs_nll_diff'],5),r['hard_mismatches'],r['near_tie_mismatches'])" "$out/compare-$phase$tag-vs-$name.json" "$name"
     exit $status ;;
   hf)
-    bf16=google/gemma-4-E4B-it@ee0ef6023621cff504d758262d4e04895a5af4a2
+    bf16="${F16_HF_CKPT:-google/gemma-4-E4B-it@ee0ef6023621cff504d758262d4e04895a5af4a2}"
     hf_image=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['hf']['image_id'])" "$ref/images/images.json")
     hf_out="$LLMP_QG_DATA/qg-hf"
     mkdir -p "$hf_out"
@@ -198,6 +201,40 @@ bounds = {"expected_targets": 1023, "near_tie": 0.5, "max_hard_mismatches": int(
           "max_mean_abs_nll_diff": math.ceil(mean * 1000) / 1000}
 note = ("F16 Q4_K_M quality gate (prereg-q4km-quality.json): llama.cpp's five geometries against "
         "the transformers BF16 truth, max + spread: " +
+        ", ".join(f"{r['mean_abs_nll_diff']:.4f}/{r['hard_mismatches']}/{r['ppl_delta_pct']:.3f}%" for r in rows))
+target.write_text(json.dumps({"format": "llmp-logit-bounds/1", "note": note, "bounds": bounds},
+                             indent=1) + "\n")
+print(target.name, bounds)
+PY
+    ;;
+  qualitybounds)
+    # bounds-short-NAME.json (prereg-q2kxl.json): QUANT's five llama.cpp geometries against
+    # TRUTH (a transformers dump), max + spread per statistic (prereg-q4km-quality.json's rule).
+    q="${1:?QUANT}" name="${2:?NAME}" truth="${3:?TRUTH}" qd="$LLMP_QG_DATA/qg-$1"
+    for g in "" -b8 -b64 -b2048 -faoff; do
+      python3 -I -B "$ref/logits.py" compare --candidate "$qd/reference-short$g.jsonl" \
+        --reference "$truth" --bounds "$here/bounds-short-hf.json" \
+        --report "$qd/truth-reference-short${g:--512}.json" --json > /dev/null || true
+    done
+    python3 -I -B - "$qd" "$here" "$name" << 'PY'
+import json, math, pathlib, sys
+qd, here, name = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+target = here / f"bounds-short-{name}.json"
+if target.exists():
+    raise SystemExit(f"{target} exists: bounds are never rewritten")
+rows = [json.loads((qd / f"truth-reference-short{g}.json").read_text())["result"]
+        for g in ("-512", "-b8", "-b64", "-b2048", "-faoff")]
+assert all(r["targets"] == 1023 for r in rows)
+def bound(values):
+    return max(values) + (max(values) - min(values))
+mean = bound([r["mean_abs_nll_diff"] for r in rows])
+hard = bound([r["hard_mismatches"] for r in rows])
+ppl = bound([abs(r["ppl_delta_pct"]) for r in rows])
+bounds = {"expected_targets": 1023, "near_tie": 0.5, "max_hard_mismatches": int(math.ceil(hard)),
+          "max_abs_ppl_delta_pct": round(ppl, 4),
+          "max_mean_abs_nll_diff": math.ceil(mean * 1000) / 1000}
+note = (f"F16 {name} quality gate: llama.cpp's five geometries against the transformers truth, "
+        "max + spread: " +
         ", ".join(f"{r['mean_abs_nll_diff']:.4f}/{r['hard_mismatches']}/{r['ppl_delta_pct']:.3f}%" for r in rows))
 target.write_text(json.dumps({"format": "llmp-logit-bounds/1", "note": note, "bounds": bounds},
                              indent=1) + "\n")

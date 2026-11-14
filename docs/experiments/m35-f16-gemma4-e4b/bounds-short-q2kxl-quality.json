@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F16 q2kxl-quality quality gate: llama.cpp's five geometries against the transformers truth, max + spread: 1.9107/434/-66.777%, 1.9358/434/-67.584%, 1.9087/436/-66.567%, 1.9253/434/-67.303%, 1.9142/434/-66.880%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 438,
+  "max_abs_ppl_delta_pct": 68.6007,
+  "max_mean_abs_nll_diff": 1.963
+ }
+}

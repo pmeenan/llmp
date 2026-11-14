@@ -77,7 +77,7 @@ plan routes to the owner although rule 3 would not.
 | VQ | D-092 row-invariant verify plans for Gemma 3 and Gemma 4 26B/31B; D256 vec attention for verify rows; measure DSv4 and Qwen3.8 MTP verify-vs-decode parity | M | F, X | `lower.cc` verify selection (FA-adjacent: after K2); SPEC | no | opus |
 | J3 | Gemma 4 joined owners beyond 8,192 ctx / 4 slots; lift `owners_alone` where quality and speed hold | M | F, X | `gemma4.cc` (MAP-G4), after VQ | no | opus |
 | F16-N | F16 N2-N4 (`CheckReads` borrow, `PleLandingBound` default, `FromTensorAbsent` overload); S5 is M4 | S | C | none | no | sonnet |
-| F16e-rest | E4B/E2B leftovers: qat UD-Q2_K_XL (paged TQ2_0 rows, F16a); w4a16 ct (`weight_shape` receipts, F16b); E2B's other formats (after F16f); history speculation for PLE/KV-shared targets (S3g-style gate) | L (4×S-M) | F, X | IMP for F16b; after F16f | no | opus; gate runs sonnet |
+| F16e-rest | E4B/E2B leftovers: ~~qat UD-Q2_K_XL~~ (approved 2026-11-14); w4a16 ct (imports since F11-1; gate vs vLLM owed, speed after F11-2b); E2B's other formats (after F16f); history speculation for PLE/KV-shared targets (S3g-style gate) | L (4×S-M) | F, X | IMP for F16b; after F16f | no | opus; gate runs sonnet |
 | P4b-mt | Read the media token id from the checkpoint (not a mapping constant) | S | C, F | MAP-G4, IMP | no | sonnet + opus review |
 | N2 | Full encoder-input identity for media-key reuse; `RunPrefill` backstop unreachable | S-M | C, F | MEDIA | no | opus |
 | N3 | Plan each audio clip once per request, with a test | S | C | MEDIA | no | sonnet |

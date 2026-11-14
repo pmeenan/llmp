@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <span>
 #include <string>
@@ -43,7 +44,23 @@ struct Geometry {
   std::optional<detail::WeightGeometry> resident{};
   std::array<std::int64_t, 4> ids_ne{}, out_ne{};
   std::array<std::uint64_t, 4> ids_nb{}, out_nb{};
+  // A paged GGML-block table: parts[0] is the native slot tensor.
+  bool native = false;
 };
+// The native slot tensor holds exactly the effective format's one data
+// extent (effective.shape.ne[1] is the slot count).
+bool NativeSlots(const Geometry& g) {
+  const auto& t = g.parts[0];
+  if (!t) return false;
+  const auto facts = t.facts();
+  const auto extents = format::PartsOf(g.effective);
+  return extents && extents->size() == 1 && (*extents)[0].role == Role::kData &&
+         detail::NativeType(facts.type, g.effective) && facts.contiguous &&
+         facts.ne[0] == static_cast<std::int64_t>(g.effective.shape.ne[0]) &&
+         facts.ne[1] == static_cast<std::int64_t>(g.effective.shape.ne[1]) && facts.ne[2] == 1 &&
+         facts.ne[3] == 1 && facts.bytes >= (*extents)[0].bytes &&
+         facts.bytes <= (*extents)[0].readable;
+}
 std::expected<Geometry, Failure> Shape(const ir::Node& node,
                                        std::span<const SelectedOperand> inputs,
                                        std::span<const SelectedOperand> outputs) {
@@ -89,18 +106,31 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
     return g;
   }
   const auto parts = format::PartsOf(f);
-  if (!parts || f.layout != format::Layout::kSplit || f.shape.ne[2] != 1 || f.shape.ne[3] != 1 ||
-      f.stacked != 1 || f.shape.ne[0] >= (1ULL << 30) || f.shape.ne[1] >= (1ULL << 31) ||
-      !w.paged_weight || w.paged_weight->expert_array || !ids.side_rows_component ||
-      *ids.side_rows_component != w.paged_weight->component || w.parts.size() != parts->size())
+  // A paged table is either split parts (one I8 slot tensor a part) or one
+  // GGML-block data part carried as its native type with slots for rows
+  // (lower.cc's row-paged leaf; e.g. TQ2_0, which GGML's get_rows lacks).
+  const bool native = f.layout == format::Layout::kGgmlBlocks && w.parts.empty() && parts &&
+                      parts->size() == 1 && (*parts)[0].role == Role::kData;
+  if (!parts || (f.layout != format::Layout::kSplit && !native) || f.shape.ne[2] != 1 ||
+      f.shape.ne[3] != 1 || f.stacked != 1 || f.shape.ne[0] >= (1ULL << 30) ||
+      f.shape.ne[1] >= (1ULL << 31) || !w.paged_weight || w.paged_weight->expert_array ||
+      !ids.side_rows_component || *ids.side_rows_component != w.paged_weight->component ||
+      (!native && w.parts.size() != parts->size()))
     return Reject("selected rows require a complete split table and its checked side-row input");
   if (ids.desc.format.encoding != format::Encoding::kI32 ||
-      ids.desc.format.layout != format::Layout::kDense || ids.desc.shape().rank != 1 ||
-      !ir::IsContiguous(ids.desc) || !ids.parts.empty() || !out.parts.empty() ||
+      ids.desc.format.layout != format::Layout::kDense || ids.desc.shape().rank > 1 ||
+      !ir::IsContiguous(ids.desc) || !ids.parts.empty() || ids.desc.ne(0) >= (1ULL << 31))
+    return Reject(std::format("selected rows require complete dense I32 IDs ({} [{}, {}] rank {})",
+                              format::Info(ids.desc.format.encoding).name, ids.desc.ne(0),
+                              ids.desc.ne(1), ids.desc.shape().rank));
+  if (!out.parts.empty() ||
       out.desc.format !=
           ir::Dense(format::Encoding::kF32, ir::ShapeOf({f.shape.ne[0], ids.desc.ne(0)})) ||
-      !ir::IsContiguous(out.desc) || ids.desc.ne(0) >= (1ULL << 31))
-    return Reject("selected rows require complete dense I32 IDs and F32 output rows");
+      !ir::IsContiguous(out.desc))
+    return Reject(std::format(
+        "selected rows require dense F32 output rows ({} {} [{}, {}] rank {})",
+        format::Info(out.desc.format.encoding).name, format::Info(out.desc.format.layout).name,
+        out.desc.ne(0), out.desc.ne(1), out.desc.shape().rank));
   Geometry g{.effective = f,
              .parts = {},
              .roles = {},
@@ -112,6 +142,19 @@ std::expected<Geometry, Failure> Shape(const ir::Node& node,
       !Packed(g.out, StorageType::kF32, f.shape.ne[0], g.rows))
     return Reject("selected row input or output physical geometry differs");
   std::uint64_t resident = 0;
+  if (native) {
+    const auto slots = w.tensor ? w.tensor.facts().ne[1] : 0;
+    if (slots <= 0) return Reject("selected row slots are empty");
+    if (static_cast<std::uint64_t>(slots) > f.shape.ne[1])
+      return Reject("selected row slots exceed their table");
+    g.parts[0] = w.tensor;
+    g.roles[0] = Role::kData;
+    g.native = true;
+    g.effective.shape.ne[1] = static_cast<std::uint64_t>(slots);
+    if (!NativeSlots(g))
+      return Reject("selected native row table has inconsistent physical geometry");
+    return g;
+  }
   for (std::size_t i = 0; i < g.count; ++i) {
     const auto role = (*parts)[i].role;
     const auto at = std::ranges::find(w.parts, role, &SelectedPart::role);
@@ -146,7 +189,9 @@ std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> BindParts
         idf.nb != g.ids_nb || outf.ne != g.out_ne || outf.nb != g.out_nb)
       return Reject("selected resident row geometry changed after lowering");
   }
-  if (!g.resident) {
+  if (g.native) {
+    if (!NativeSlots(g)) return Reject("selected row geometry changed after lowering");
+  } else if (!g.resident) {
     for (std::size_t i = 0; i < g.count; ++i) {
       if (g.roles[i] == Role::kTensorScale) {
         if (!Packed(g.parts[i], StorageType::kF32, 1, 1))
@@ -158,10 +203,10 @@ std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> BindParts
           return Reject("selected row geometry changed after lowering");
       }
     }
-    if (!Packed(g.ids, StorageType::kI32, g.rows, 1) ||
-        !Packed(g.out, StorageType::kF32, g.effective.shape.ne[0], g.rows))
-      return Reject("selected row geometry changed after lowering");
   }
+  if (!g.resident && (!Packed(g.ids, StorageType::kI32, g.rows, 1) ||
+                      !Packed(g.out, StorageType::kF32, g.effective.shape.ne[0], g.rows)))
+    return Reject("selected row geometry changed after lowering");
   std::array<DevicePart, format::PartList::kMax> result{};
   std::array<TensorFacts, 6> all{};
   std::size_t all_count = 0;

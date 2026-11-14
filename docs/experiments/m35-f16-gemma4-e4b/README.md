@@ -42,8 +42,8 @@ gated inventories and spec digest are pinned in
 | E4B qat UD-Q4_K_XL GGUF (unsloth) | vs llama.cpp, 512, bounds-short | **pass**: 0.125, 7 hard |
 | E4B qat q4_0 GGUF (google) | vs llama.cpp, 512, bounds-short | **pass**: 0.079, 1 hard |
 | E2B Q8_0 GGUF (unsloth) | vs llama.cpp, five geometries, against E2B's own spread ([prereg-e2b](prereg-e2b.json), [bounds-short-e2b](bounds-short-e2b.json): mean 0.281, 102 hard, PPL 3.911%; job `f16-rev1`) | **FAIL on PPL**: +4.0 / +4.8 / +4.8 / +5.8% against the 512, b8, b64 and b2048 geometries (pass at FA off, +3.8%). Mean 0.207–0.231 and hard 21–35 pass (job `f16-rev2`). No approval. An earlier comparison against E4B's bounds passed (0.207, +4.0% ≤ 4.455), but that bound was not E2B's |
-| E4B qat UD-Q2_K_XL GGUF | — | **does not run**: its TQ2_0 per-layer table is paged by rows, and no paged-row kernel decodes TQ2_0 (section 6) |
-| E4B qat w4a16 compressed-tensors | — | **does not import**: publication finds no semantic receipt for the packed weights' `weight_shape` tensors (section 6) |
+| E4B qat UD-Q2_K_XL GGUF (unsloth) | vs llama.cpp, five geometries, against its own spread ([prereg-q2kxl](prereg-q2kxl.json), [bounds-short-q2kxl](bounds-short-q2kxl.json)) | **pass** (F16e-rest, section 8): 0.022 / 0 hard / −0.16% at 512; all five pass |
+| E4B qat w4a16 compressed-tensors | — | **imports** since F11-1's `weight_shape` publication (artifact `8ee7d07c…`, F16e-rest); **not gated** (owed against vLLM; its affine decode products carry F11-2b's speed exception) |
 | E4B qat q4_0 unquantized (BF16 safetensors); E2B BF16 GGUF, Q4_K_M, QAT GGUFs, safetensors | normalization only (`Gemma4SmallModelsTest`, 18 archived formats) | imported or normalized; **not gated** |
 
 ## 1. Design
@@ -147,7 +147,7 @@ gated inventories and spec digest are pinned in
 | --- | --- |
 | Q8_0 | `unsloth/gemma-4-E4B-it-GGUF@bfc15c38…` `gemma-4-E4B-it-Q8_0.gguf`, 8,192,953,472 bytes, SHA-256 `f8854aa4…7012`; artifact `b1d9b230…` (666 tensors, the shared layers' K/V not imported); the gates of section 3 ran first on `724d98e3…1211` (720 tensors) |
 | Q4_K_M / BF16 GGUF | same revision; artifacts `36c97e34…` / `f8ea4fc9…` |
-| qat UD-Q4_K_XL / UD-Q2_K_XL | `unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4f…`; artifacts `248bf443…` / `f291d86f…` |
+| qat UD-Q4_K_XL / UD-Q2_K_XL | `unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4f…`; artifacts `248bf443…` / `493ff8dd…` (666 tensors, F16e-rest; the earlier `f291d86f…` was never served) |
 | google qat q4_0 GGUF | `google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d…`; artifact `683d6200…` |
 | BF16 safetensors | `google/gemma-4-E4B-it@ee0ef602…`; artifact `79665e8b…` |
 | qat q4_0 unquantized | `google/gemma-4-E4B-it-qat-q4_0-unquantized@476025a0…`; artifact `53fe9dac…` |
@@ -402,6 +402,70 @@ clang-format was applied after these runs (formatting only).
 | CPU set `-LE 'gpu\|models\|timing'` (`--shared`, with the rules restored) | `f16-r2-cpu` | 4,102 of 4,102 |
 | `-V -R 'MappingTest\|ImportNormalize\|Gemma4SmallModels\|ModelSettings'` (with the rules restored) | `f16-r2-recheck` | 166 of 166, none skipped |
 | Portability boundaries; clang-format on the changed files | workstation | clean (831 files); the only format findings are in lines main already had (`spec/mapping.cc`, `component_catalog_cases.h`) |
+
+## 8. F16e-rest: qat UD-Q2_K_XL (2026-11-14)
+
+**Fix.** The file's per-layer table is GGML-block TQ2_0, paged by rows.
+GGML's `get_rows` has no TQ2_0 case, so the decode library's rows source
+took it, and its paged path accepted split layouts only. It now also takes
+a GGML-block table carried as one native slot tensor (the row-paged leaf of
+`kernels/ggml/lower.cc`, `ne[1]` = slots), checked against the table's data
+extent at lowering and again at binding (`kernels/decode/selected_rows.cc`).
+Its ID check also accepts a one-row step's IDs, whose canonical rank is 0.
+Only a side input of one row a token (the per-layer table) produces those:
+Qwen3.8's n-gram table reads several heads a token. Paged Q8_0 and K-quant
+tables still take `ggml.get_rows.ext`, which outranks the decode rows source
+for every encoding it decodes. Test: `DecodeSelectedRows.GgmlBlockPagedRowsLowerOverTheirNativeSlots`.
+
+**Gate** ([prereg-q2kxl](prereg-q2kxl.json), written before every run below).
+Inputs: artifact `493ff8dd…` (666 tensors); llama.cpp v0.6.0's five geometries
+(job `f16e-ref`, `spark`); the truth, transformers BF16 on
+`google/gemma-4-E4B-it-qat-q4_0-unquantized@476025a0`, the checkpoint this
+GGUF was quantized from. The bounds (SHA-256 `9b05d180…` agreement,
+`39633174…` quality) were printed by `f16e-ref` before any native dump. A
+later sync deleted them on the Spark. They were regenerated from the same
+dumps by the same script, with the same hashes, before the native run (job
+`f16e-nat4`, which prints them first).
+
+| Comparison | Native (mean \|ΔNLL\| / hard / PPL) | Bound |
+| --- | --- | --- |
+| vs llama.cpp 512 / b8 / b64 / b2048 / FA off | 0.022 / 0 / −0.16%; 0.130 / 8 / +2.33%; 0.027 / 1 / −0.79%; 0.045 / 3 / +1.45%; 0.024 / 0 / +0.15% | 0.174 / 30 / 6.27% (this file's own spread: worst pair 0.139, 10 hard, 3.14%) |
+| vs the qat BF16 truth (not governing, see below) | 1.912 / 435 / −66.8% | 1.963 / 438 / 68.6% (llama.cpp's five: 1.909–1.936) |
+
+The agreement arm governs. The 2-bit file is about 1.9 nats a token from its
+own BF16 checkpoint in both engines, which also score PPL 59 against the
+truth's 178 on this corpus. That bound is 11 times the agreement bound, so the
+quality arm shows only that native is no worse than llama.cpp's Q2. The qat
+Q4_K_XL dump is 0.107 from the same truth, so the truth itself is sound.
+
+**Speed** (job `f16e-spd`, `spark`, native runtime `208c3416…` against llama-server b11429, same Spark):
+
+| | native | llama.cpp | native vs llama.cpp |
+| --- | ---: | ---: | ---: |
+| 8K prefill tok/s | 7,967 / 7,943 | 4,513 / 4,470 | +77% |
+| 8K decode tok/s | 68.6 / 70.7 | 42.5 / 42.8 | +63% |
+| 32K prefill tok/s | 7,214 / 7,194 | 3,929 / 3,937 | +83% |
+| 32K decode tok/s | 57.0 / 57.7 | 38.7 / 38.5 | +49% |
+| C1 / C2 / C4 aggregate decode | 67.9 / 96.6 / 139.0 | 46.7 / 76.7 / 122.5 | +45% / +26% / +13% |
+
+C8 and C12 are 141.9 and 140.0 against 125.1 and 120.8. The greedy rule holds
+in every cell, and C1–C4 are exact. Approved as `gemma-4-e4b-it-qat-ud-q2_k_xl`
+(envelope C4 at 8K, as the other E4B formats).
+
+**Final binary** (job `f16e-fin`, runtime `d9b84908…`, the reviewed sources
+after clang-format): the 512-chunk dump reproduces every number above to the
+printed digits. The review asked for a check on the one-row decode path (IDs of
+canonical rank 0), which the 512-row dump never runs. A dump at one-row chunks
+(1,024 one-row steps, `native short 1 -r1`), against the same bounds, passes
+all five geometries: 0.030 / 1 / +0.38% at 512, worst 0.136 / 9 / +2.88% at b8.
+The batch rerun gives C1/C2/C4 67.2 / 88.6 / 139.8, greedy rule held.
+
+**Checks** (`spark`): `DecodeSelectedRows` 26 of 26 (`f16e-fin`); the shared
+`-LE 'models|timing'` set, 4,861 of 4,861 with one disabled timing test
+(`f16e-shared`, before the last test-only edit); Gemma `models` tests 33 of
+33 (`f16e-fin`, whose 60-minute step ended during the long vision suite),
+then the other three, `ComponentRunnerGemma4Gpu`, `ComponentsGemma4ModelsGpu`
+and `KvSharedVerifyEquivalenceGpu` (`f16e-mod2`): 3 of 3, none skipped.
 
 ## Files
 

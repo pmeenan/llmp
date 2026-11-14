@@ -3223,8 +3223,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         - Found and fixed in the shared planner: a proportional rotation
           (`rotated_dims`) taken by the norm-rope-sections fusion as a whole one
           (Gemma 4 from transformers configs; nothing served).
-        - **Not done:** qat UD-Q2_K_XL (paged TQ2_0 rows, F16a); w4a16 ct
-          (`weight_shape` receipts, F16b); E2B's other formats ungated.
+        - **F16e-rest (2026-11-14):** qat UD-Q2_K_XL approved. Its paged
+          TQ2_0 per-layer table runs on the decode library's native-slot rows.
+          Against llama.cpp: 0.022 mean, 0 hard, −0.16% PPL, inside its own
+          spread's bounds at all five geometries. Speed: +13% to +83% against
+          llama-server (C1–C4, 8K/32K)
+          ([section 8](experiments/m35-f16-gemma4-e4b/README.md#8-f16e-rest-qat-ud-q2_k_xl-2026-11-14)).
+        - **Still open (F16e-rest):**
+          - E4B w4a16 ct now imports (F11-1's `weight_shape` publication).
+            Its gate against vLLM is owed, and its affine decode products
+            wait on F11-2b's speed exception.
+          - E2B's other formats are ungated. Q8_0 waits on F16f-q. Then the
+            E2B BF16, Q4_K_M, qat GGUFs, safetensors and w4a16 follow, by the
+            same recipe as E4B's (`gate.sh`, `F16_QUANT`).
+          - History speculation for per-layer-input and KV-shared targets,
+            behind an S3g-style gate.
         - **Open:**
           - E4B's group-4 attention decomposes: 32K prefill −29%, decode
             −50%, C4 −9.98% (K2).

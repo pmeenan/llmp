@@ -1707,6 +1707,67 @@ TEST(DecodeSelectedRows, Fp8ScaledRowsLoweringResidentAndPaged) {
   }
 }
 
+// A row-paged GGML-block table (Gemma 4 E4B qat UD-Q2_K_XL's TQ2_0 per-layer
+// table, which GGML's get_rows cannot read) is one native slot tensor.
+TEST(DecodeSelectedRows, GgmlBlockPagedRowsLowerOverTheirNativeSlots) {
+  auto source = de::RowsSelectedSource();
+  ASSERT_TRUE(source) << source.error();
+  const auto impl = (*source)->Implementations();
+  const auto at = std::ranges::find(impl, "llmp.decode.rows.tq2_0.ggml_blocks",
+                                    &llmp::execution::Implementation::name);
+  ASSERT_NE(at, impl.end());
+  constexpr std::int64_t kBlocksWidth = 512;
+  // 0 well formed; 1 a slot count above the table; 2 a foreign native type;
+  // 3 split parts beside the native tensor; 4 no checked side-row input;
+  // 5 well formed at one row (a decode step: canonical rank 0 IDs); 6 a slot
+  // tensor narrower than the table; 7 rank-2 IDs.
+  for (int malformed = 0; malformed != 8; ++malformed) {
+    SCOPED_TRACE(malformed);
+    kg::TensorArena arena = std::move(*kg::TensorArena::Create(8));
+    auto* ctx = arena.context();
+    std::array<kg::SelectedOperand, 2> inputs;
+    std::array<kg::SelectedOperand, 1> outputs;
+    auto& w = inputs[0];
+    w.desc.format = fmt::TensorFormat{.encoding = fmt::Encoding::kTQ2_0,
+                                      .layout = fmt::Layout::kGgmlBlocks,
+                                      .shape = ir::ShapeOf({kBlocksWidth, kTableRows})};
+    w.paged_weight = kWeight;
+    const std::int64_t slots = malformed == 1 ? kTableRows + 1 : kRows;
+    const std::int64_t rows = malformed == 5 ? 1 : kRows;
+    w.tensor = kg::Ref(ggml_new_tensor_2d(ctx, malformed == 2 ? GGML_TYPE_Q8_0 : GGML_TYPE_TQ2_0,
+                                          malformed == 6 ? kBlocksWidth / 2 : kBlocksWidth, slots));
+    if (malformed == 3)
+      w.parts = {{Role::kData, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 132, kRows))}};
+    auto& ids = inputs[1];
+    ids.desc.format =
+        ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({static_cast<std::uint64_t>(rows)}));
+    if (malformed == 7)
+      ids.desc.format =
+          ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({static_cast<std::uint64_t>(rows) / 2, 2}));
+    ids.desc.nb = ir::NaturalStrides(ids.desc.format);
+    ids.tensor = kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows));
+    if (malformed != 4) ids.side_rows_component = kWeight.component;
+    auto& out = outputs[0];
+    out.desc.format = ir::Dense(fmt::Encoding::kF32,
+                                ir::ShapeOf({kBlocksWidth, static_cast<std::uint64_t>(rows)}));
+    out.desc.nb = ir::NaturalStrides(out.desc.format);
+    out.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kBlocksWidth, rows));
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kGetRows);
+    node.nsrc = 2;
+    node.nout = 1;
+    auto call = (*source)->Lower(*at, node, inputs, outputs);
+    if (malformed != 0 && malformed != 5) {
+      EXPECT_FALSE(call);
+      continue;
+    }
+    ASSERT_TRUE(call) << call.error().detail;
+    EXPECT_EQ((*call)->launches(), 1U);
+    EXPECT_EQ((*call)->scratch_bytes(), 0U);
+    EXPECT_EQ(inputs[0].desc.format.shape.ne[1], kTableRows);
+  }
+}
+
 TEST(DecodeSelectedRows, DenseQ8F32VectorPreferenceUsesRealBackendAndMeasuredRanks) {
   namespace ex = llmp::execution;
   auto source = de::DecodeResidentSelectedSource().value();

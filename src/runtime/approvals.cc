@@ -82,6 +82,11 @@ constexpr std::array kGemma4E4bQatQ4kxlSources{
                   "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3",
                   4215695776ULL},
 };
+constexpr std::array kGemma4E4bQatQ2kxlSources{
+    SourceReceipt{"gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf",
+                  "79dde517866cfbb5c00230b530de17910fc7fc78f8827554d0e14281ce5faf03",
+                  3219532192ULL},
+};
 constexpr std::array kGemma4E4bQatQ40Sources{
     SourceReceipt{"gemma-4-E4B_q4_0-it.gguf",
                   "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
@@ -610,6 +615,20 @@ constexpr std::array kApprovals{
              .sources = kGemma4E4bQatQ4kxlSources,
              .tensors = 666,
              .inventory = "dd589c105cbb7cb5f6459209b8829d0a8421cc75e6bedff1cfee67f05b479ae4",
+             .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
+    // qat UD-Q2_K_XL (F16e-rest): its TQ2_0 per-layer table pages through the
+    // decode library's native rows (docs/experiments/m35-f16-gemma4-e4b, section 8).
+    Approval{.name = "gemma-4-e4b-it-qat-ud-q2_k_xl",
+             .label = "Gemma4 E4B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E4bQatQ2kxlSources,
+             .tensors = 666,
+             .inventory = "17db63fea6961f88143497dde531688eb6048ecfdbc9ee1977b9c099e7cd0272",
              .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
              .tied_output = true,
              .max_context = kGemma4E4bContext,

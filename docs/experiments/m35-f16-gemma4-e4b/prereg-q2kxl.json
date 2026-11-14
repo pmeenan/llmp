@@ -1,0 +1,19 @@
+{
+  "format": "llmp-f16-qgate-prereg/1",
+  "name": "Gemma 4 E4B qat UD-Q2_K_XL GGUF (TQ2_0 per-layer table, paged rows): native vs llama.cpp v0.6.0, and vs the transformers truth (slice F16e-rest)",
+  "written": "2026-11-14, before any reference, truth or native run of this slice on this file (an older 512-row llama.cpp dump from 2026-11-07 exists and is regenerated; no native dump of this file has ever completed: it refused at planning)",
+  "checkpoint": "unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf (sha256 79dde517866cfbb5c00230b530de17910fc7fc78f8827554d0e14281ce5faf03)",
+  "truth": "transformers 5.22.1 BF16 (llmp-hf-reference:20261103) on google/gemma-4-E4B-it-qat-q4_0-unquantized@476025a01dbf99361c062bbeca3d6a76bb4c4566, the QAT checkpoint the GGUF was quantized from (qg-hf/reference-short-qatbf16.jsonl)",
+  "phase": "short (1,024 IDs, 1,023 targets), prompts-short.json",
+  "agreement": "gate.sh boundsquant QAT_Q2_K_XL q2kxl: prereg-e2b.json's rule on this file's own five llama.cpp geometries (512, 8, 64, 2,048 rows FA on; 512 FA off) -> bounds-short-q2kxl.json. Native (512-row chunks, one slot) against the 512-row dump.",
+  "quality": "gate.sh qualitybounds QAT_Q2_K_XL q2kxl-quality TRUTH: prereg-q4km-quality.json's rule (per statistic: max over the five geometries' distance to the truth plus their max-min spread) -> bounds-short-q2kxl-quality.json. Native's own distance to the truth within every bound.",
+  "order": "Both bounds files are written by one job before its native run; the job prints their SHA-256 before the native dump; neither is edited afterwards.",
+  "decision": {
+    "both_pass": "approve the format (runtime/approvals.cc) if the speed rule also passes",
+    "agreement_fails_quality_passes": "approve on quality (rule 11: gates measure quality, not agreement), recorded as such, as Q4_K_M was",
+    "quality_fails": "not approved; record the numbers; investigate the TQ2_0 rows path (CPU-reference decode of the paged table) before any re-gate; bounds are never changed",
+    "native_refuses_or_crashes": "fix the code, re-run the native step only (bounds stay)"
+  },
+  "speed": "gate.sh speed and batch, native (policy chunk) and llama-server b11429 (ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f..., FA on, F16 K/V) on the same Spark (spark): 8K/32K prefill and decode, two repeats after a warmup; C1/C2/C4 aggregate decode tok/s on 1,024-ID prompts with 128 greedy tokens. A cell more than 10% slower than llama-server fails (D-085); the greedy rule of prereg.json's concurrency section applies to C2/C4. A failed speed cell blocks approval and is recorded as open.",
+  "not_governed": "depth phase (other non-Q8_0 formats were gated on short only)"
+}

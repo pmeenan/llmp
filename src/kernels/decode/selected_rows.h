@@ -10,8 +10,9 @@
 #include "format/encoding.h"
 #include "kernels/common/selected_operation.h"
 namespace llmp::kernels::decode {
-// Every decoder over resident tables; NVFP4/affine split over the runner's
-// authenticated multipart row slots. Batched resident IDs follow IR GetRows.
+// Every decoder over resident tables; split layouts over the runner's
+// authenticated multipart row slots, and GGML-block layouts over one native
+// slot tensor. Batched resident IDs follow IR GetRows.
 // Does not admit models or advertise products. The source outlives all calls.
 std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> RowsSelectedSource(
     std::optional<format::Encoding> encoding = std::nullopt);

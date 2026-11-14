@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F16 q2kxl short gate (prereg-e2b.json), from its own llama.cpp spread before the governing native run: worst hard 10, mean |dNLL| 0.13911, |PPL change| 3.1372%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 30,
+  "max_abs_ppl_delta_pct": 6.2744,
+  "max_mean_abs_nll_diff": 0.174
+ }
+}
