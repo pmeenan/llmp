@@ -205,7 +205,7 @@ work, keeping four builders.
 
 **Landed 2026-11-12/13** (plan.md holds each item's status): D5, fill1, tools3a, fail-fast, F11b-1,
 fill2, tools3b, C7, F11b-2, fill3 (N3, N5, N6; N7 closed), D3b, D3a-h, MediaAPI (MP4 spill moved
-to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job backfill, deployed), PScope, J1c, xbuild (tools/cross-run), P1c, S1b-1, S1b-2, G4 (one orchestrator-accepted Clef exception). In flight: F11-1 (re-gate on G4), VEncFA (measured, not adopted; landing), S1b-3. Planned: MediaIn, DocIn, HDraft. Reopened: G6c
+to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job backfill, deployed), PScope, J1c, xbuild (tools/cross-run), P1c, S1b-1, S1b-2, G4 (one orchestrator-accepted Clef exception). Also landed: VEncFA (measured, not adopted), F11-1, F11-2c, S1b-3, HDraft-a, K2+I2D256. In flight: F11-2a, HDraft-b, MediaIn. Planned: MediaIn, DocIn, HDraft. Reopened: G6c
 (rewrite on b12318). New: F11b-3.
 
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):
@@ -227,6 +227,10 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
 - **IC-4:** after S1b-1, P1c, xbuild, S1b-2 and G4. *2026-11-14 on main cb410f9c (G4's merged tree;
   spark, job `g4-merge`): 4,777/4,777 shared, then FrozenDigests, GGML attention ops, VerifyEquivalence
   and DecisionServing 96/96; one `DISABLED_` timing benchmark not run.*
+- **IC-5:** after VEncFA, F11-1, S1b-3 and K2. *2026-11-14 on K2's merged tree (spark, job `ic5`): 4,787/4,788
+  shared and 98/99 FrozenDigests, attention and model tests; the one failure was K2's stale
+  `CommonMmaGroupsEightQueryHeadsForGptOssPrefill` expectation (ratio 4 now takes the 4-head tile),
+  fixed, then GgmlExtOpsTest 94/94 (job `k2-fix`).*
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
