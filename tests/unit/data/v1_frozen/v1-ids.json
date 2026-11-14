@@ -36,7 +36,9 @@
   "ed89ed270cf840965565d42eb61220b07399ff147e4f1de9ffcb7cbfd5ae86cf": "32fa6658867f6b8daceba8a01d76d63ed42c43bf232dc3a40c5e61841345756f",
   "f8a1a48e7c1e16b5c1a6b8ca3390bdbef997dc207064659ce2f9e89d035e3f92": "f8a1a48e7c1e16b5c1a6b8ca3390bdbef997dc207064659ce2f9e89d035e3f92",
   "fae45ab254176070d2a94db8bea65d0049a0dd5f9469a5fabd4b805dbc6c5c41": "e2eec20839477a4b808710adb1994728a88002c0221ca816de8243a3f9e89626",
-  "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d": "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d"
+  "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d": "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d",
+  "810bbcce3adcda2267e99ef7357d046e839ed25ea89714c15d1ba9b7b61a8c29": "810bbcce3adcda2267e99ef7357d046e839ed25ea89714c15d1ba9b7b61a8c29",
+  "c85750c24a83db469d1648d39f030d88d90a63ee3505e14cfe4026d0231f775f": "c85750c24a83db469d1648d39f030d88d90a63ee3505e14cfe4026d0231f775f"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
  "compositions": {
@@ -67,7 +69,7 @@
  },
  "format": "llmp-v1-ids",
  "image_note": "qwen-image is a v1 composition (llmp import of the diffusers pipeline, 2026-10-16): its key is the v0 composition's ID, and its components' keys their v0 artifacts'",
- "mlx_note": "qwen38-mlx, llama32-1b, qwen38-27b-q4_k_m (M3.5 F1), ornith-1.5-35b-a3b-q4_k_m (M3.5 F2), muse-glimmer-30b-q4_k_m (M3.5 F3), glm-4.7-flash-q8_0 (M3.5 F5), qwen38-27b-mtp-q4_0 (M3.5 P2a), qwen38-27b-dflash2-q4_0 (M3.5 P2b) and qwen38-vision (M3.5 P3b-1b) have no v0 artifact: their keys are their own v1 IDs",
+ "mlx_note": "qwen38-mlx, llama32-1b, qwen38-27b-q4_k_m (M3.5 F1), ornith-1.5-35b-a3b-q4_k_m (M3.5 F2), muse-glimmer-30b-q4_k_m (M3.5 F3), glm-4.7-flash-q8_0 (M3.5 F5), qwen38-27b-mtp-q4_0 (M3.5 P2a), qwen38-27b-dflash2-q4_0 (M3.5 P2b) qwen38-vision (M3.5 P3b-1b), clef-vision and clef-flash-vision (M3.5 P1c) have no v0 artifact: their keys are their own v1 IDs",
  "names": {
   "00d77caf056c45b6fa05ebdbeff8b38da79d0556a2fd4f1b661e7e21ef9ed83a": "qwen2-exl3-4.5",
   "1040a0299a459e00ad0a77efd77bd319ac593986ba2c9ef29eb03d07ce97db42": "gemma26-assistant",
@@ -105,7 +107,9 @@
   "ed89ed270cf840965565d42eb61220b07399ff147e4f1de9ffcb7cbfd5ae86cf": "qwen-image-text-encoder",
   "f8a1a48e7c1e16b5c1a6b8ca3390bdbef997dc207064659ce2f9e89d035e3f92": "gemma3-vision",
   "fae45ab254176070d2a94db8bea65d0049a0dd5f9469a5fabd4b805dbc6c5c41": "llama32-1b-q8_0",
-  "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d": "qwen38-vision"
+  "b397dd9ebd751ebe8877319f0276e508d217aa227922e01ffd01570e4a868a4d": "qwen38-vision",
+  "810bbcce3adcda2267e99ef7357d046e839ed25ea89714c15d1ba9b7b61a8c29": "clef-vision",
+  "c85750c24a83db469d1648d39f030d88d90a63ee3505e14cfe4026d0231f775f": "clef-flash-vision"
  },
- "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13."
+ "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder. qwen38-27b-q4_k_m, qwen38-27b-mtp-q4_0, qwen38-27b-dflash2-q4_0 and ornith-1.5-35b-a3b-q4_k_m were re-imported on 2026-11-13 (slice P3b-1a: the qwen35 mapping's rope_sections), published on spark and spark-b. qwen38-vision (the qwen3vl_merger mmproj, slice P3b-1b) was imported and published on both on 2026-11-13. clef-vision and clef-flash-vision (the Clef and Clef-Flash mmprojs, slice P1c) were imported on spark and published on both on 2026-11-13."
 }

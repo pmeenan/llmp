@@ -705,7 +705,9 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
       out[i] = std::unexpected(Failure(500, "a decision batch spans two models"));
       continue;
     }
-    auto one = decision->Prepare(*requests[i]);
+    // Its images decoded and fitted here, charged to the request memory
+    // until the batch ends (their rows' storage included).
+    auto one = decision->Prepare(*requests[i], memory_.get());
     if (!one) {
       out[i] = std::unexpected(one.error());
       continue;
@@ -752,9 +754,24 @@ std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::Decide
     batch.push_back(requests[i]);
     records.push_back(&*prepared[i]);
   }
-  auto decided = decision->Decide(batch, records, [&] {
+  const auto go_on = [&] {
     return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
-  });
+  };
+  auto decided = decision->Decide(batch, records, go_on);
+  // The token stage's encoder refused for room (P1c: a record's images; its
+  // page-in or a new geometry's install): the node's reclaim order frees
+  // what it fell short and the batch runs again, as the chat route's
+  // encoding does (a geometry's install again while relief made its room).
+  // Still refused, every member is answered 503 (a retry may fit).
+  if (auto* vision = dynamic_cast<VisionLlm*>(decision->token()); vision != nullptr)
+    for (bool first = true;
+         !decided && decided.error().type == "capacity_refused" && vision->capacity_refused() &&
+         (first || vision->install_refused_for_room());
+         first = false) {
+      const std::uint64_t needed = vision->encoder_bytes();
+      if (server_.RelieveRefusedState(needed, kEncoderRefused) < needed) break;
+      decided = decision->Decide(batch, records, go_on);
+    }
   if (!decided) {
     std::optional<api::Error> hung;
     if (server_.node().TakeHangCancelled())

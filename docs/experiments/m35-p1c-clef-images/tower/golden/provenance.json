@@ -1,0 +1,74 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "c42e88892bd3fd84e8276b2ad90df58c1c3b797676ea161035006a72ad468c58",
+     "size": 3688
+    },
+    {
+     "path": "model-00012-of-00012.safetensors",
+     "sha256": "7505eed910a84ea18e66953572476f8a8a6a6ef54192a6643d6e9cd21a3bb978",
+     "size": 2789094896
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "a600c6626eb1eb653a3f078ab3dd1c7a8fab2e71185c7ef3aa923a39aaa637be",
+     "size": 111110
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1",
+     "size": 1191
+    }
+   ],
+   "repo": "Cloudflare/clef",
+   "revision": "2f3de3dd85f379784083b0814d997ab627200f0c"
+  }
+ ],
+ "command": "tools/reference/qwen_tower_hf_golden.sh OUT",
+ "date": "2026-11-13T20:27:05Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen_tower_hf_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "images": {
+   "square": {
+    "crop": [
+     0,
+     0,
+     480,
+     480
+    ],
+    "file": "photo-a.png",
+    "file_sha256": "905acbb7bdb8ab599f9aa9ea38c26b82443d485103658107519ab4985a52368f",
+    "rgb_sha256": "3b96db0432fabdb29c43c056dfe51603c25a22afc53b9a0afa6bc04d34a55f65"
+   },
+   "tall": {
+    "crop": null,
+    "file": "tall-a.png",
+    "file_sha256": "e973cde9d29f84a67295415b757ec5faecf5462cd3df33b01fa50680bba61958",
+    "rgb_sha256": "604174bad4a95a32dd51585f0598e3f6f88523e35946b6680bdd10c2abcd369a"
+   },
+   "wide": {
+    "crop": null,
+    "file": "wide-a.png",
+    "file_sha256": "306acc1b382d1b413716c07d6ff54a8d35a6c194760d8b60d417da0bd30dbce9",
+    "rgb_sha256": "c698be8ab7acbaa73277f84ae002dce50ba06ada298234c70c1b590ec43668bf"
+   }
+  }
+ },
+ "outputs": {
+  "qwen_tower_hf.json": {
+   "bytes": 4618,
+   "sha256": "4295f8ac5fec6b7a35d79b5e43d425fbbc9ad65d0b2eb82c97c88d59de9542a2"
+  },
+  "qwen_tower_hf.safetensors": {
+   "bytes": 88819184,
+   "sha256": "b67205dfd0bfed83ee1b08c685cff43071022218c7b1e3b60a583a965826f6dc"
+  }
+ },
+ "source_pin": "transformers==5.22.1 Qwen3_5VisionModel, torch 2.13.0a0+9186a08b2c.nv26.07"
+}

@@ -1771,6 +1771,46 @@ TEST(SystemOneRequest, IgnoresUnknownFields) {
   EXPECT_THAT(parsed->ignored, ::testing::Contains("questions.q1.custom_tag"));
 }
 
+// A decision record's images (slice P1c): upstream's `images`, as Jev and
+// llama.cpp's /v1/systemone take them (base64 data URLs; raw base64 too),
+// decoded at parse in order; remote URLs, non-image media and malformed
+// entries are refused naming `images`; a non-empty `videos` is refused (P5),
+// an empty one is no video.
+TEST(SystemOneRequest, ReadsImagesAndRefusesRemoteAndVideos) {
+  const std::array<std::uint8_t, 6> first{0x89, 'P', 'N', 'G', 1, 2};
+  const std::array<std::uint8_t, 3> second{0xFF, 0xD8, 0xFF};
+  const auto body = [](std::string_view images, std::string_view extra = {}) {
+    return std::format(R"({{"model":"m","state":"x","questions":{{"q":{{"type":"noul"}}}},)"
+                       R"("images":{}{}}})",
+                       images, extra);
+  };
+  auto parsed = api::ParseSystemOneRequest(
+      body(std::format(R"(["data:image/png;base64,{}","{}"])", api::Base64Encode(first),
+                       api::Base64Encode(second)),
+           R"(,"videos":[])"));
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  ASSERT_EQ(parsed->images.size(), 2U);
+  EXPECT_EQ(parsed->images[0].media_type, "image/png");
+  EXPECT_EQ(parsed->images[0].bytes, std::vector<std::uint8_t>(first.begin(), first.end()));
+  EXPECT_EQ(parsed->images[1].bytes, std::vector<std::uint8_t>(second.begin(), second.end()));
+  EXPECT_TRUE(parsed->ignored.empty());
+  EXPECT_GE(api::RequestBytes(*parsed), first.size() + second.size());
+  for (const std::string_view bad :
+       {R"("data:image/png;base64,AAAA")", R"(["https://example.com/a.png"])", R"([7])",
+        R"([""])", R"(["data:audio/wav;base64,AAAA"])", R"(["data:image/png;base64,***"])"}) {
+    auto refused = api::ParseSystemOneRequest(body(bad));
+    ASSERT_FALSE(refused) << bad;
+    EXPECT_EQ(refused.error().status, 400) << bad;
+    EXPECT_EQ(refused.error().param, "images") << bad;
+  }
+  auto video = api::ParseSystemOneRequest(body("[]", R"(,"videos":["data:video/mp4;base64,AAAA"])"));
+  ASSERT_FALSE(video);
+  EXPECT_EQ(video.error().param, "videos");
+  auto none = api::ParseSystemOneRequest(body("null"));
+  ASSERT_TRUE(none) << none.error().message;
+  EXPECT_TRUE(none->images.empty());
+}
+
 TEST(SystemOneEvaluation, NoulConfidenceAndProbabilities) {
   api::SystemOneQuestion q;
   q.id = "q1";

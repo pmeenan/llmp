@@ -3,18 +3,23 @@
 #include "runtime/engine_pipeline.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <map>
 #include <utility>
 
 #include "base/check.h"
 #include "base/sha256.h"
+#include "chat/image_decode.h"
+#include "chat/image_preprocess.h"
 #include "format/tensor_format.h"
 #include "ir/graph.h"
 #include "runtime/decision_record.h"
+#include "runtime/engine_vision.h"
 #include "spec/decision.h"
 
 namespace llmp::runtime {
@@ -24,7 +29,10 @@ std::unexpected<std::string> Error(std::string what) { return std::unexpected(st
 
 // A typed candidate's ID: the staged executor's handle with this bit set
 // (the token stage's handles never carry it; one that would is not offered).
-constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
+// Bit 62, not 63: a token stage with an encoder (a VisionLlm) names its own
+// encoder's candidates by bit 63 (engine_vision.cc), which pass through.
+constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 62U;
+constexpr std::uint64_t kTokenEncoderCandidate = std::uint64_t{1} << 63U;
 
 void Unique(std::vector<catalog::ExtentId>& ids) {
   std::ranges::sort(ids);
@@ -442,7 +450,8 @@ HiddenExportRun EngineHiddenExport() {
     for (const auto& request : requests) {
       if (request.branch == nullptr)
         return FinishPrompts(prompts, Error("a request has no branch"));
-      auto begun = request.branch->BeginHiddenPrompt(request.tokens, request.rows, request.port);
+      auto begun = request.branch->BeginHiddenPrompt(request.tokens, request.rows, request.port,
+                                                     request.media);
       if (!begun) return FinishPrompts(prompts, Error(begun.error()));
       prompts.push_back(std::move(*begun));
     }
@@ -669,7 +678,7 @@ void EnginePipeline::ReclaimCandidates(std::uint32_t owner, bool running,
     std::vector<memory::ReclaimCandidate> typed;
     typed_->ReclaimCandidates(owner, running, typed);
     for (auto& candidate : typed) {
-      if ((candidate.id & kTypedCandidate) != 0) continue;
+      if ((candidate.id & (kTypedCandidate | kTokenEncoderCandidate)) != 0) continue;
       candidate.id |= kTypedCandidate;
       out.push_back(candidate);
     }
@@ -759,7 +768,49 @@ Status EnginePipeline::InstallBatch(std::span<const PipelineOwner> owners) {
   return RefreshClosures();
 }
 
+// Each image once, one invocation an image (VisionLlm::Encode), before any
+// lease of the batch's: the encoder installs a new geometry for an image
+// of another size, which allocates (refused beneath a lease). Its rows
+// are host values the prompt chunks stage (PromptMedia::values), held
+// until the batch's token work ended.
+Status EnginePipeline::EncodeMedia(std::span<const PipelineInput> inputs,
+                                   std::vector<std::vector<std::vector<float>>>& rows,
+                                   std::vector<std::vector<Llm::PromptMedia>>& media,
+                                   const std::function<bool()>& go_on) {
+  encode_refused_for_room_ = false;
+  rows.assign(inputs.size(), {});
+  media.assign(inputs.size(), {});
+  if (std::ranges::all_of(inputs, [](const auto& input) { return input.images.empty(); }))
+    return {};
+  auto* vision = dynamic_cast<VisionLlm*>(token_.get());
+  if (vision == nullptr) return Error("this pipeline's token stage takes no images (no encoder)");
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const auto& input = inputs[i];
+    if (input.images.size() != input.media_first.size())
+      return Error("a request's images and their rows' positions differ");
+    if (input.images.empty()) continue;
+    auto encoded = vision->Encode(input.images, go_on);
+    if (!encoded) {
+      encode_refused_for_room_ = vision->capacity_refused();
+      return Error(encoded.error());
+    }
+    rows[i] = std::move(*encoded);
+    for (std::size_t k = 0; k < input.images.size(); ++k)
+      media[i].push_back({.first = input.media_first[k],
+                          .rows = input.images[k]->rows,
+                          .values = rows[i][k],
+                          .digest = input.images[k]->digest,
+                          .bidirectional = vision->vision().spans != VisionSpans::kNone,
+                          .grid_w = input.images[k]->grid_w,
+                          .grid_h = input.images[k]->grid_h});
+  }
+  // The encoder's geometry may have changed: the pipeline's closures are
+  // the union again.
+  return RefreshClosures();
+}
+
 Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
+                                     std::span<const std::vector<Llm::PromptMedia>> media,
                                      std::span<std::vector<std::int32_t>> generated,
                                      const std::function<bool()>& go_on) {
   const auto& edge = stages_.edges.front();
@@ -822,12 +873,16 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
       exports.push_back({.branch = branches[i],
                          .tokens = inputs[i].tokens,
                          .rows = inputs[i].rows,
-                         .port = std::move(*port)});
+                         .port = std::move(*port),
+                         .media = i < media.size() ? std::span<const Llm::PromptMedia>(media[i])
+                                                   : std::span<const Llm::PromptMedia>()});
     }
     return settle(hidden_(*token_, edge, exports, go_on));
   }
   // A tokens edge: the prompts' prefill joined in waves, then their
   // generations joined.
+  if (std::ranges::any_of(media, [](const auto& one) { return !one.empty(); }))
+    return settle(Error("a tokens edge's prompts take no media rows"));
   std::vector<std::unique_ptr<Llm::PromptSession>> prompts;
   for (std::size_t i = 0; i < inputs.size(); ++i) {
     auto begun = branches[i]->BeginPrompt(inputs[i].tokens, 0, /*fresh=*/true);
@@ -887,6 +942,7 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
 
 std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
     std::span<const PipelineInput> inputs, const std::function<bool()>& go_on) {
+  encode_refused_for_room_ = false;
   if (!typed_ || stages_.edges.empty()) return Error("pipeline before setup");
   if (inputs.empty()) return Error("a pipeline batch needs a request");
   if (inputs.size() > batch_capacity())
@@ -900,6 +956,9 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
   std::vector<std::vector<std::int32_t>> generated(inputs.size());
   for (std::size_t i = 0; i < inputs.size(); ++i) {
     const auto& input = inputs[i];
+    // Images enter a token stage's prompt only (a request edge has none).
+    if (!input.images.empty() && edge.kind == spec::PipelineEdgeKind::kRequest)
+      return Error("a request edge's pipeline takes no images");
     switch (edge.kind) {
       case spec::PipelineEdgeKind::kTap:
         if (input.tokens.empty() || !RowsWithin(input) || ExportedRows(input) == 0 ||
@@ -924,10 +983,27 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
         return Error("a pipeline's first edge carries nothing");
     }
   }
+  // The requests' images first (their encoder takes its own leases and
+  // may install a geometry), their rows held until the token work ended.
+  std::vector<std::vector<std::vector<float>>> media_rows;
+  std::vector<std::vector<Llm::PromptMedia>> media;
+  const auto seconds_since = [](std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  };
+  last_encode_seconds_ = last_token_seconds_ = 0;
+  if (edge.kind != spec::PipelineEdgeKind::kRequest) {
+    const auto start = std::chrono::steady_clock::now();
+    if (auto encoded = EncodeMedia(inputs, media_rows, media, go_on); !encoded)
+      return Error(encoded.error());
+    last_encode_seconds_ = seconds_since(start);
+  }
   if (edge.kind == spec::PipelineEdgeKind::kTap || edge.kind == spec::PipelineEdgeKind::kRequest)
     if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
-  if (edge.kind != spec::PipelineEdgeKind::kRequest)
-    if (auto ran = RunTokenStage(inputs, generated, go_on); !ran) return Error(ran.error());
+  if (edge.kind != spec::PipelineEdgeKind::kRequest) {
+    const auto start = std::chrono::steady_clock::now();
+    if (auto ran = RunTokenStage(inputs, media, generated, go_on); !ran) return Error(ran.error());
+    last_token_seconds_ = seconds_since(start);
+  }
   if (edge.kind == spec::PipelineEdgeKind::kTokens) {
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       if (generated[i].empty()) return Error("a speech request generated no token");
@@ -963,7 +1039,7 @@ api::Error DecisionFailure(int status, std::string message, std::string type = "
 }  // namespace
 
 std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
-    const api::SystemOneRequest& request) {
+    const api::SystemOneRequest& request, RequestMemory* memory) {
   const auto* form = spec::DecisionTemplateOf(architecture());
   if (form == nullptr || token() == nullptr || stages().edges.empty() ||
       stages().edges.front().kind != spec::PipelineEdgeKind::kTap)
@@ -973,12 +1049,86 @@ std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
   // upstream's max_length, within what the token stage holds.
   const auto context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
       form->max_length, std::max<std::uint64_t>(token()->usable_context(), 1)));
-  auto record = EncodeDecisionRecord(token()->tokenizer(), *form, request, context);
+  const auto refused = [](std::string message) {
+    auto e = DecisionFailure(400, std::move(message), "invalid_request_error");
+    e.param = "images";
+    return std::unexpected(std::move(e));
+  };
+  // Each image's rows from its header (upstream's processor fits it to its
+  // grid; the native fit is the encoder's image.input contract), so the
+  // record's length is known before any pixel is decoded.
+  const VisionLlm* vision = nullptr;
+  std::vector<std::uint32_t> image_rows;
+  std::vector<chat::ImageShape> shapes;
+  if (!request.images.empty()) {
+    vision = dynamic_cast<const VisionLlm*>(token());
+    if (vision == nullptr || vision->vision().audio)
+      return refused(std::format(
+          "model '{}' takes no images (its entry configures no vision encoder)", name()));
+    if (form->media_begin.empty() || vision->vision().begin != form->media_begin ||
+        vision->vision().end != form->media_end)
+      return refused(std::format(
+          "model '{}': its encoder wraps an image in other texts than its record's", name()));
+    for (std::size_t i = 0; i < request.images.size(); ++i) {
+      const auto& bytes = request.images[i].bytes;
+      auto shape =
+          chat::InspectImage(bytes, bytes.size(), std::numeric_limits<std::uint64_t>::max());
+      if (!shape) return refused(std::format("images[{}]: {}", i, shape.error()));
+      auto rows = vision->RowsOf(shape->width, shape->height);
+      if (!rows) return refused(std::format("images[{}]: {}", i, rows.error()));
+      shapes.push_back(*shape);
+      image_rows.push_back(*rows);
+    }
+  }
+  auto record = EncodeDecisionRecord(token()->tokenizer(), *form, request, context, image_rows);
   if (!record) return std::unexpected(record.error());
   auto need =
       components::DecisionNeeds(static_cast<std::uint32_t>(record->tokens.size()), record->spans);
   if (!need) return std::unexpected(DecisionFailure(400, need.error(), "invalid_request_error"));
-  return Prepared{.record = std::move(*record), .need = *need};
+  Prepared out{.record = std::move(*record), .need = *need};
+  if (vision == nullptr) return out;
+  // What the images hold while the batch runs: each one's fitted pixels and
+  // its encoded rows; and while each decodes, its decode's own peak.
+  const auto& contract = vision->vision();
+  std::uint64_t held = 0;
+  for (std::size_t i = 0; i < shapes.size(); ++i) {
+    auto fitted = chat::FitSizeOf(shapes[i].width, shapes[i].height, contract.input);
+    if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
+    const std::uint64_t each = (std::uint64_t{fitted->width} * fitted->height * 3 +
+                                std::uint64_t{image_rows[i]} * contract.width) *
+                                   sizeof(float) +
+                               sizeof(VisionImage);
+    if (__builtin_add_overflow(held, each, &held))
+      return std::unexpected(
+          DecisionFailure(413, "the request's images exceed memory", "invalid_request_error"));
+  }
+  if (memory != nullptr) {
+    auto charge = std::make_shared<MemoryCharge>();
+    if (!charge->Add(*memory, held))
+      return std::unexpected(api::MemoryRefusal(*memory, held, "the request's images"));
+    out.charge = std::move(charge);
+  }
+  for (std::size_t i = 0; i < request.images.size(); ++i) {
+    const auto& bytes = request.images[i].bytes;
+    auto plan =
+        chat::PlanImageDecode(bytes,
+                              {.max_bytes = bytes.size(),
+                               .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+                               .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
+                              DecodeOptionsOf(contract, shapes[i].width, shapes[i].height));
+    if (!plan) return refused(std::format("images[{}]: {}", i, plan.error()));
+    MemoryCharge decode;
+    if (memory != nullptr && !decode.Add(*memory, plan->peak_bytes))
+      return std::unexpected(api::MemoryRefusal(*memory, plan->peak_bytes, "decoding an image"));
+    auto fitted = vision->Fit(bytes, {.max_bytes = bytes.size(),
+                                      .max_pixels = std::uint64_t{plan->width} * plan->height,
+                                      .max_decode_bytes = plan->peak_bytes});
+    if (!fitted) return refused(std::format("images[{}]: {}", i, fitted.error()));
+    if (fitted->rows != out.record.media_rows[i])
+      return std::unexpected(DecisionFailure(500, "an image's fit differs from its header's rows"));
+    out.images.push_back(std::make_shared<const VisionImage>(std::move(*fitted)));
+  }
+  return out;
 }
 
 std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Decide(
@@ -1036,12 +1186,25 @@ std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Dec
     inputs[i].typed_rows = geometry_[i].rows;
     inputs[i].typed_ports = std::move(ports->ports);
     inputs[i].typed_port_bytes = std::move(ports->bytes);
+    if (prepared[i]->images.size() != prepared[i]->record.media_first.size())
+      return std::unexpected(DecisionFailure(500, "a record's images and their rows differ"));
+    for (const auto& image : prepared[i]->images) inputs[i].images.push_back(image.get());
+    inputs[i].media_first = prepared[i]->record.media_first;
   }
   auto ran = Run(inputs, go_on);
   if (!ran) {
     // A failed batch leaves no geometry this adapter relies on.
     geometry_.clear();
     if (go_on && !go_on()) return std::unexpected(DecisionFailure(499, "cancelled", "cancelled"));
+    // The token stage's encoder refused for room (its page-in, or a new
+    // image size's geometry install, over the budget: a clean refusal, no
+    // lease taken): 503, which the route relieves and retries (P1c).
+    // This run's encode refused for room (EncodeMedia), never a flag an
+    // earlier batch's encoder left.
+    if (encode_refused_for_room())
+      return std::unexpected(
+          DecisionFailure(503, "the request's images could not be encoded for room: " + ran.error(),
+                          "capacity_refused"));
     return std::unexpected(DecisionFailure(500, "the decision pipeline failed: " + ran.error()));
   }
   std::vector<api::SystemOneResult> out;

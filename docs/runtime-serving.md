@@ -370,6 +370,34 @@ Gemma 3 4B QAT with its SigLIP tower
 with their gemma4v towers run (slice P3a-3, in review; its gates pass as re-registered: the
 same report).
 
+*A decision composition's images (slice P1c).* A `composition` entry of
+the decision kind may name `encoder` too: its token stage is then built as
+a `VisionLlm` (`component_build_pipeline.cc`), set up for hidden prompts
+with injected rows (`ComponentSetupShapes` measures that chunk), and a
+`/v1/systemone` request's `images` (base64 data URLs, as Jev and llama.cpp
+take them; raw base64 too; remote URLs refused; decoded at parse within the
+request memory; no count or size cap) become part of its record as
+upstream's `encode_record` places them: after the system turn's `STATE:`
+line, each image's rows between the template's `media_begin` and
+`media_end` (which must be the encoder's wrap texts), then `media_after`
+(spec/decision.h). `EngineDecision::Prepare` takes each image's rows from
+its header first (the record's length; upstream truncates the state, never
+an image), then decodes and fits it on the host, its pixels, decode peak and
+encoded rows charged to the request memory until the batch ends.
+`EnginePipeline::Run` encodes every request's images (one invocation an
+image, before the batch's leases: an image of a new size installs the
+encoder's graphs) and the token stage's hidden prompt takes their rows
+(`Llm::Branch::BeginHiddenPrompt`'s `media`), placed by their grids on an
+M-RoPE backbone. `videos` are refused (`400`) until P5. A decision model
+without an encoder refuses a request with images (`400`, `images`). An
+encoder refused for room is relieved and retried as on the chat route, then
+answered `503` (`capacity_refused`). Gated with the BF16 mmprojs
+([P1c](experiments/m35-p1c-clef-images/README.md)): every image case passes on all six
+arms; Clef BF16 against upstream with a float32 tower (upstream's BF16 tower is itself the
+larger error). Clef-Flash's image records run 1.3 to 1.6 times slower than the
+references, the encoder up to half of a record (owed). The fit is llama.cpp mtmd's, so a record
+equals upstream's only for 32-aligned images of 64 to 2,304 cells.
+
 ### Audio encoders
 
 An `encoder` may instead be an audio tower: the GGUF mmproj imported with

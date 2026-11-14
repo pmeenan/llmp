@@ -62,6 +62,8 @@
 namespace llmp::runtime {
 
 // One request of a composite pipeline.
+struct VisionImage;
+
 struct PipelineInput {
   std::vector<std::int32_t> tokens{};  // the token stage's prompt (none for video)
   // A tap edge's exported rows (engine::RowSpan: [first, first + rows)
@@ -86,6 +88,14 @@ struct PipelineInput {
   std::uint32_t typed_rows = 0;
   std::vector<components::SpatialInput> typed_ports{};
   std::vector<std::vector<std::byte>> typed_port_bytes{};
+  // Its prompt's images (slice P1c), fitted on the host by the token
+  // stage's encoder (VisionLlm::Fit), whose rows replace prompt rows
+  // [media_first[i], + images[i]->rows): Run encodes them before the token
+  // work (no lease on the stream: the encoder takes its own), and the
+  // token stage's prompt takes their rows (Branch::BeginHiddenPrompt's
+  // media). Needs a token stage with an encoder.
+  std::vector<const VisionImage*> images{};
+  std::vector<std::uint32_t> media_first{};
 };
 
 // One request's result: the last typed stage's F32 output of its owner,
@@ -182,6 +192,8 @@ struct HiddenExport {
   std::span<const std::int32_t> tokens{};
   std::span<const engine::RowSpan> rows{};
   engine::HiddenPort port{};
+  // Its prompt's injected media rows (an encoder's, PipelineInput::media).
+  std::span<const Llm::PromptMedia> media{};
 };
 using HiddenExportRun = std::function<Status(Llm& token, const spec::PipelineEdge& edge,
                                              std::span<const HiddenExport> requests,
@@ -266,6 +278,13 @@ class EnginePipeline : public Served {
   std::expected<engine::HiddenPort, std::string> external_port(std::uint32_t owner) const;
   // The token stage (null for a pipeline of typed stages only).
   Llm* token() { return token_.get(); }
+  // The last Run's image encode refused for room (a clean refusal: 503).
+  bool encode_refused_for_room() const { return encode_refused_for_room_; }
+  // The last Run's wall seconds encoding its images (EncodeMedia, 0
+  // without) and running its token stage (RunTokenStage: prefill and
+  // heads): ordinary counters for the time's breakdown.
+  double last_encode_seconds() const { return last_encode_seconds_; }
+  double last_token_seconds() const { return last_token_seconds_; }
   // The most requests one batch takes: the typed graph's owners, and the
   // token stage's slots.
   std::size_t batch_capacity() const;
@@ -283,7 +302,14 @@ class EnginePipeline : public Served {
 
  private:
   Status SetupOnce();
+  // Every input's images through the token stage's encoder (no lease on
+  // the stream), each request's media spans over their rows in `media`.
+  Status EncodeMedia(std::span<const PipelineInput> inputs,
+                     std::vector<std::vector<std::vector<float>>>& rows,
+                     std::vector<std::vector<Llm::PromptMedia>>& media,
+                     const std::function<bool()>& go_on);
   Status RunTokenStage(std::span<const PipelineInput> inputs,
+                       std::span<const std::vector<Llm::PromptMedia>> media,
                        std::span<std::vector<std::int32_t>> generated,
                        const std::function<bool()>& go_on);
   Status InstallBatch(std::span<const PipelineOwner> owners);
@@ -293,6 +319,9 @@ class EnginePipeline : public Served {
   EnginePipelineBuild build_;
   spec::PipelineStages stages_;
   std::unique_ptr<Llm> token_;
+  // The last Run's image encode refused for room (EncodeMedia; reset per Run).
+  bool encode_refused_for_room_ = false;
+  double last_encode_seconds_ = 0, last_token_seconds_ = 0;
   engine::StagedExecutionOwner typed_;
   EnginePipelineTyped::Results results_ = std::make_shared<std::vector<PipelineOutput>>();
   std::function<base::Sha256Digest(std::span<const PipelineOwner>)> layout_;
@@ -332,8 +361,18 @@ class EngineDecision final : public EnginePipeline {
   struct Prepared {
     DecisionRecord record;
     components::DecisionGeometry need;
+    // Its images fitted on the host (slice P1c; the record's media rows'
+    // order), and what they and their encoded rows hold of the request
+    // memory until the batch ends.
+    std::vector<std::shared_ptr<const VisionImage>> images{};
+    std::shared_ptr<const MemoryCharge> charge{};  // shared by its copies
   };
-  std::expected<Prepared, api::Error> Prepare(const api::SystemOneRequest& request);
+  // A request with images needs a token stage with an encoder (`encoder =`
+  // on the composition's entry): each image's rows from its header first
+  // (the record's length), then each decoded and fitted, its pixels, its
+  // decode's peak and its encoded rows charged to `memory` when given.
+  std::expected<Prepared, api::Error> Prepare(const api::SystemOneRequest& request,
+                                              RequestMemory* memory = nullptr);
   // `prepared[i]` is `requests[i]`'s.
   std::expected<std::vector<api::SystemOneResult>, api::Error> Decide(
       std::span<const api::SystemOneRequest* const> requests,

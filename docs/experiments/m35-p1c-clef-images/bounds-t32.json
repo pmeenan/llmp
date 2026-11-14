@@ -1,0 +1,23 @@
+{
+ "clef-bf16-t32": {
+  "batched_abs": 0.010284597936130013,
+  "per_case_abs": {
+   "0": 0.001,
+   "1": 0.001,
+   "2": 0.0010758993565249675,
+   "3": 0.009465484328161855,
+   "4": 0.010284597936130013
+  },
+  "probability_abs": 0.010284597936130013,
+  "reference": "upstream modes bf16, bf16_batched, bf16_order; truth bf16",
+  "spread": {
+   "0": 0.00016334400049589082,
+   "1": 7.070760736616055e-05,
+   "2": 0.0005379496782624837,
+   "3": 0.0047327421640809275,
+   "4": 0.005142298968065007
+  }
+ },
+ "format": "llmp-p1c-bounds/1",
+ "rule": "per case: max(2 x the reference's own largest per-option difference between two of its runs, 1e-3) (prereg.json)"
+}

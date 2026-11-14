@@ -64,6 +64,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -161,13 +162,18 @@ struct Rows {
 // A committed golden's tensor (`standing`: a large golden kept on the
 // Sparks beside its committed provenance, LLMP_TEST_MODELS/references/
 // m35-p3b1b; the provenance must be the committed one).
-std::expected<Rows, std::string> GoldenRows(std::string_view experiment, std::string_view file,
-                                            std::string_view tensor, bool standing) {
+// A tensor of any rank, F32, and its shape.
+struct Tensor {
+  std::vector<std::uint64_t> shape;
+  std::vector<float> values;
+};
+std::expected<Tensor, std::string> GoldenTensor(std::string_view experiment, std::string_view file,
+                                                std::string_view tensor,
+                                                std::string_view standing = "m35-p3b1b") {
   auto paths = gd::DefaultPaths();
-  if (standing) {
+  if (!standing.empty()) {
     const fs::path committed = paths.experiments / experiment / "golden" / "provenance.json";
-    paths.experiments =
-        fs::path(llmp::test_support::StandingModelsDir()) / "references" / "m35-p3b1b";
+    paths.experiments = fs::path(llmp::test_support::StandingModelsDir()) / "references" / standing;
     const fs::path held = paths.experiments / experiment / "golden" / "provenance.json";
     const std::string want = ReadText(committed), have = ReadText(held);
     if (want.empty() || want != have)
@@ -179,8 +185,18 @@ std::expected<Rows, std::string> GoldenRows(std::string_view experiment, std::st
   auto t = g->find(tensor);
   if (!t) return std::unexpected(t.error());
   auto values = (*t)->AsFloats();
-  if (!values || (*t)->shape.size() != 2) return std::unexpected("not F32 [rows, width]");
-  return Rows{.rows = (*t)->shape[0], .width = (*t)->shape[1], .values = std::move(*values)};
+  if (!values) return std::unexpected("not F32");
+  Tensor out{.shape = {}, .values = std::move(*values)};
+  for (const auto d : (*t)->shape) out.shape.push_back(static_cast<std::uint64_t>(d));
+  return out;
+}
+std::expected<Rows, std::string> GoldenRows(std::string_view experiment, std::string_view file,
+                                            std::string_view tensor, bool standing,
+                                            std::string_view root = "m35-p3b1b") {
+  auto t = GoldenTensor(experiment, file, tensor, standing ? root : std::string_view{});
+  if (!t) return std::unexpected(t.error());
+  if (t->shape.size() != 2) return std::unexpected("not F32 [rows, width]");
+  return Rows{.rows = t->shape[0], .width = t->shape[1], .values = std::move(t->values)};
 }
 
 struct Spread {
@@ -214,6 +230,8 @@ Spread Compare(std::span<const float> native, const Rows& reference, bool planes
 
 class QwenTowerGpu : public ::testing::Test {
  protected:
+  // The published tower (an override: LLMP_TEST_QWEN_VISION_STORE/ARTIFACT).
+  virtual const char* Named() const { return "qwen38-vision"; }
   void SetUp() override {
     const char* store =
         std::getenv("LLMP_TEST_QWEN_VISION_STORE");  // NOLINT(concurrency-mt-unsafe)
@@ -224,9 +242,10 @@ class QwenTowerGpu : public ::testing::Test {
       published = store;
       id_ = artifact;
     } else {
-      const auto id = llmp::test_support::V1IdNamed("qwen38-vision");
+      const auto id = llmp::test_support::V1IdNamed(Named());
       if (!id)
-        GTEST_FAIL() << "no published v1 qwen38-vision in " << llmp::test_support::V1IdsPath();
+        GTEST_FAIL() << "no published v1 " << Named() << " in "
+                     << llmp::test_support::V1IdsPath();
       published = llmp::test_support::V1Store();
       id_ = *id;
     }
@@ -269,7 +288,8 @@ class QwenTowerGpu : public ::testing::Test {
     alone_ = spec;
     llmp::test::CompositionPlan composition;
     composition.architecture = "VisionEncoderFixture";
-    composition.components = {{"vision", id_, vision->model().architecture}};
+    architecture_ = vision->model().architecture;
+    composition.components = {{"vision", id_, architecture_}};
     composition.spec = sp::ToJson(spec);
     cfg::ModelEntry entry;
     entry.name = "vision";
@@ -363,7 +383,7 @@ class QwenTowerGpu : public ::testing::Test {
   }
 
   fs::path scratch_, store_;
-  std::string id_;
+  std::string id_, architecture_;
   sp::Stage stage_;
   sp::ModelSpec alone_;
   cfg::NodeConfig config_;
@@ -498,6 +518,177 @@ TEST_F(QwenTowerGpu, TowerMatchesMtmdsEncoderRows) {
         order.max_abs, order.rel_rms, order.min_cosine,
         order.rel_rms > bound_rms || order.min_cosine < bound_cos ? "outside the bounds"
                                                                   : "WITHIN the bounds");
+  }
+}
+
+// ------------------------------------------- the tower against transformers
+
+// Slice P1c's tower check (tower/prereg.json): Clef's tower, fed the
+// pixels transformers' processor made (so preprocessing is identical),
+// against Qwen3_5VisionModel in float32 stage by stage
+// (tools/reference/qwen_tower_hf_golden.sh; the golden held on the Sparks
+// at LLMP_TEST_MODELS/references/m35-p1c), bounded by twice transformers'
+// own BF16-against-float32 spread.
+constexpr std::string_view kClefTower = "m35-p1c-clef-images/tower";
+
+class ClefTowerGpu : public QwenTowerGpu {
+ protected:
+  const char* Named() const override { return "clef-vision"; }
+};
+
+// The stage cut after its first `keep` components (value IDs are 1-based
+// across layers, so the kept components' links refer to kept values only).
+sp::ModelSpec CutAfter(const sp::ModelSpec& spec, std::size_t keep) {
+  sp::ModelSpec out = spec;
+  auto& stage = out.stages.front();
+  std::vector<sp::Layer> layers;
+  std::size_t n = 0;
+  for (const auto& layer : stage.layers) {
+    sp::Layer kept;
+    for (const auto& c : layer.components) {
+      if (n == keep) break;
+      kept.components.push_back(c);
+      ++n;
+    }
+    if (!kept.components.empty()) layers.push_back(std::move(kept));
+    if (n == keep) break;
+  }
+  stage.layers = std::move(layers);
+  if (stage.links.size() > keep) stage.links.resize(keep);
+  stage.exports.clear();
+  stage.taps.clear();
+  sp::Canonicalize(out);
+  return out;
+}
+
+TEST_F(ClefTowerGpu, TowerStagesMatchTransformersFp32) {
+  auto prereg = Registered(kClefTower, "prereg.json");
+  ASSERT_TRUE(prereg.has_value()) << prereg.error();
+  ASSERT_EQ(prereg->root().find("format")->string(), "llmp-p1c-tower-prereg/1");
+  auto spread = Registered(kClefTower, "golden/qwen_tower_hf.json");
+  ASSERT_TRUE(spread.has_value()) << spread.error();
+  const auto images = *spread->root().find("images");
+  constexpr double kFactor = 2;  // prereg.json bounds.rule
+
+  // Where to cut: after the patch convolution, the position table, and
+  // block 0 (its second residual).
+  std::size_t patch = 0, embed = 0, block0 = 0, residuals = 0, n = 0;
+  for (const auto& layer : alone_.stages.front().layers)
+    for (const auto& c : layer.components) {
+      ++n;
+      if (c.kind == "conv.spatial" && patch == 0) patch = n;
+      if (c.kind == "embedding.position" && embed == 0) embed = n;
+      if (c.kind == "residual.spatial" && ++residuals == 2) block0 = n;
+    }
+  ASSERT_GT(patch, 0U);
+  ASSERT_EQ(embed, patch + 1);
+  ASSERT_GT(block0, embed);
+  const std::vector<std::pair<std::string, std::size_t>> cuts{
+      {"patch", patch}, {"embed", embed}, {"block0", block0}};
+  for (const auto& [name, keep] : cuts) {
+    const auto cut = CutAfter(alone_, keep);
+    ASSERT_TRUE(sp::Validate(cut)) << name << ": " << sp::Validate(cut).error();
+    llmp::test::CompositionPlan composition;
+    composition.architecture = "VisionEncoderCut" + name;
+    composition.components = {{"vision", id_, architecture_}};
+    composition.spec = sp::ToJson(cut);
+    cfg::ModelEntry entry;
+    entry.name = "tower-" + name;
+    entry.composition =
+        llmp::test::Publish(store_, llmp::test::Render(composition)).filename().string();
+    config_.models.push_back(entry);
+  }
+
+  const std::vector<std::string> names{"wide", "tall", "square"};
+  std::vector<rt::PipelineInput> fed(names.size());
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> patches;  // (columns, rows)
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    auto pixels = GoldenTensor(kClefTower, "qwen_tower_hf.safetensors", "pixels." + names[i],
+                               "m35-p1c");
+    ASSERT_TRUE(pixels) << pixels.error();
+    ASSERT_EQ(pixels->shape.size(), 3U);
+    ASSERT_EQ(pixels->shape[0], 3U);
+    const auto h = static_cast<std::uint32_t>(pixels->shape[1]);
+    const auto w = static_cast<std::uint32_t>(pixels->shape[2]);
+    const auto raw = std::as_bytes(std::span(pixels->values));
+    fed[i].input.assign(raw.begin(), raw.end());
+    fed[i].input_rows = w * h;
+    fed[i].input_shape = llmp::components::SpatialShape{w, h, 3, 1};
+    patches.emplace_back(w / 16, h / 16);
+  }
+
+  server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());
+  const auto started = server_->Start(true);
+  ASSERT_TRUE(started) << started.error() << "\n" << Log();
+  const auto run_all = [&](std::string_view model) {
+    std::vector<std::vector<float>> out(names.size());
+    auto* pipeline = dynamic_cast<rt::EnginePipeline*>(server_->Find(model));
+    EXPECT_NE(pipeline, nullptr) << model;
+    if (pipeline == nullptr) return out;
+    rt::SwapParts in;
+    auto active = server_->Activate(*pipeline, in);
+    EXPECT_TRUE(active) << (active ? "" : active.error());
+    if (!active) return out;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      auto ran = pipeline->Run(std::span(fed).subspan(i, 1));
+      EXPECT_TRUE(ran) << model << ": " << (ran ? "" : ran.error()) << "\n" << Log();
+      if (ran && ran->size() == 1) out[i] = (*ran)[0].values;
+    }
+    return out;
+  };
+  std::map<std::string, std::vector<std::vector<float>>> native;
+  native["patch"] = run_all("tower-patch");
+  native["embed"] = run_all("tower-embed");
+  native["block0"] = run_all("tower-block0");
+  native["merged"] = run_all("vision");
+  native["table"] = native["embed"];
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    ASSERT_EQ(native["table"][i].size(), native["patch"][i].size());
+    for (std::size_t k = 0; k < native["table"][i].size(); ++k)
+      native["table"][i][k] -= native["patch"][i][k];
+  }
+
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    SCOPED_TRACE(names[i]);
+    const auto image = *images.find(names[i]);
+    const auto ref_spread = *image.find("bf16_vs_fp32");
+    for (const std::string stage : {"patch", "table", "embed", "block0", "merged"}) {
+      auto theirs = GoldenRows(kClefTower, "qwen_tower_hf.safetensors", stage + "." + names[i],
+                               true, "m35-p1c");
+      ASSERT_TRUE(theirs) << theirs.error();
+      const std::uint64_t rows = stage == "merged"
+                                     ? std::uint64_t{patches[i].first / 2} * (patches[i].second / 2)
+                                     : std::uint64_t{patches[i].first} * patches[i].second;
+      ASSERT_EQ(theirs->rows, rows) << stage;
+      ASSERT_EQ(native[stage][i].size(), theirs->rows * theirs->width) << stage;
+      const auto s = *ref_spread.find(stage);
+      const double bound_rms = kFactor * *s.find("rel_rms")->float64();
+      const double bound_cos = 1 - (kFactor * (1 - *s.find("min_row_cosine")->float64()));
+      const auto ours = Compare(native[stage][i], *theirs, true);
+      std::printf(
+          "clef tower %s %-6s (%llu rows) vs transformers fp32: rel_rms %.6g min_row_cosine "
+          "%.9f max_abs %.6g (bounds %.6g, %.9f; bf16's own %.6g, %.9f): %s\n",
+          names[i].c_str(), stage.c_str(), static_cast<unsigned long long>(rows), ours.rel_rms,
+          ours.min_cosine, ours.max_abs, bound_rms, bound_cos, *s.find("rel_rms")->float64(),
+          *s.find("min_row_cosine")->float64(),
+          ours.rel_rms <= bound_rms && ours.min_cosine >= bound_cos ? "within" : "OUTSIDE");
+      EXPECT_LE(ours.rel_rms, bound_rms) << stage;
+      EXPECT_GE(ours.min_cosine, bound_cos) << stage;
+    }
+    // Reported: mtmd's P3b-1b rows (it encoded the committed PNG) against
+    // the same truth, and against native.
+    if (names[i] == "square") continue;
+    auto mtmd = GoldenRows(kTower, "qwen38_tower.safetensors", "embd." + names[i], true);
+    ASSERT_TRUE(mtmd) << mtmd.error();
+    auto truth = GoldenRows(kClefTower, "qwen_tower_hf.safetensors", "merged." + names[i], true,
+                            "m35-p1c");
+    ASSERT_TRUE(truth) << truth.error();
+    const auto theirs = Compare(mtmd->values, *truth, false);
+    const auto against = Compare(native["merged"][i], *mtmd, true);
+    std::printf(
+        "  reported: mtmd vs transformers fp32: rel_rms %.6g min_row_cosine %.9f; native vs "
+        "mtmd: rel_rms %.6g min_row_cosine %.9f\n",
+        theirs.rel_rms, theirs.min_cosine, against.rel_rms, against.min_cosine);
   }
 }
 

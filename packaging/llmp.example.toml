@@ -126,6 +126,12 @@ schema_version = 2
 # must match) and denoising steps (2 to 100).
 # image_size = 1024
 # image_steps = 40
+#
+# [models.clef]
+# A decision composition (/v1/systemone); with its vision encoder's
+# artifact, its requests' images are part of the record.
+# composition = "<64 hex digits>"
+# encoder = "<64 hex digits>"
 
 [client]
 # Where the service listens for /v1/chat/completions and /v1/models when

@@ -1,0 +1,29 @@
+{
+ "format": "llmp-p1c-tower-prereg/1",
+ "written": "2026-11-13, before the transformers tower reference ran and before any native run on its pixels",
+ "question": "Clef BF16 misses its P1c bound on image cases 2 (1.31e-3 against 1e-3) and 3 (1.73e-2 against 3.7e-3); its truth is transformers, the GGUF arms' llama.cpp mtmd. Does the native Qwen3-VL tower (clef-vision 810bbcce..., the clip mapping's embedding.position with aligned corners) compute what transformers' Qwen3_5VisionModel computes, on the same pixels, stage by stage?",
+ "reference": "tools/reference/qwen_tower_hf_golden.sh on spark-b: Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c's model.visual.* tensors in Qwen3_5VisionModel, the revision's image processor, float32 (TF32 off, eager attention) as the truth and BF16 (sdpa) as the reference's own spread; images wide-a (28 x 15 cells, 56 x 30 patches: the 48 x 48 table resized up across, down vertically), tall-a (9 x 21 cells) and square-a (photo-a's top-left 480 x 480, 15 x 15 cells: the square control)",
+ "native": "vision_qwen_gpu_test ClefTowerGpu.TowerStagesMatchTransformersFp32: the published clef-vision artifact fed the golden's pixels.<image> (the processor's pixel_values un-normalized to unit range, so preprocessing is identical on both sides), its spec truncated after conv.spatial (patch), after embedding.position (embed), after block 0's second residual (block0), and whole (merged); table = native embed - native patch",
+ "metrics": "per image and stage, against the float32 truth's rows in raster order: relative RMS (||native - truth|| / ||truth||) and least row cosine",
+ "bounds": {
+  "rule": "from the reference alone: max_rel_rms = 2 x the BF16 run's relative RMS from float32; min_row_cosine = 1 - 2 x (1 - the BF16 run's least row cosine); same factor 2 as P3b-1b and P1c",
+  "source": "tower/golden/qwen_tower_hf.json bf16_vs_fp32, written by the reference before the native run"
+ },
+ "reported": "mtmd's held P3b-1b encoder rows (m35-p3b1-tower golden embd.wide, embd.tall) against the same float32 merged rows, with the same metrics (mtmd encoded the committed PNG; the golden records how far the processor's unit pixels sit from byte / 255)",
+ "decision_tree": {
+  "a": "table (or a later stage) outside its bound on wide-a or tall-a while square-a is within, and mtmd sits near native: an mtmd-versus-HF divergence in the resize. Closer to the truth wins (rule 11): fix embedding.position in the shared component (interpolation order or orientation), re-run P3b-1b's tower and chat gates, re-import and re-pin the touched artifacts, update the P1c gate",
+  "b": "every stage of every image within its bound: the tower matches transformers. The Clef BF16 miss then comes from preprocessing or P1c's record: compare the decision records' image rows and pixels; if it is the documented preprocessing difference, re-gate the BF16 arm with matched preprocessing and keep the decision-specific fit as owed",
+  "c": "anything else (a stage outside its bound on the square control too, or patch outside): find and fix it; if not fixable in this slice, refuse images on Clef BF16 honestly (400 / kUnsupported) and record it as owed. An arm that fails is never served"
+ },
+ "amendment_1": {
+  "written": "2026-11-13, after the transformers tower reference (job p1c-tower-ref) and before any native tower run or any native decision run against the new truth below",
+  "finding": "the processor's unit pixels equal byte / 255 within 1.5e-8 on all three images (cell-aligned: no resize), so for the registered P1c inputs mtmd's fit, the native fit and transformers' processor give the same pixels: branch b's preprocessing explanation cannot hold for them. Transformers' own BF16 tower is far from its float32 tower at the merged rows (wide-a: rel RMS 0.030, least row cosine 0.977; tall-a 0.035 / 0.995; square-a 0.028 / 0.998), an axis P1c's BF16 truth never measured (its bf16, batched and order modes share the BF16 tower)",
+  "b_regate": "if branch b holds (every native stage within bound), the Clef BF16 image arm is re-gated on quality against a truth with an exact tower: upstream's decision code in BF16 with the visual tower in float32 (clef_decision_golden.sh clef OUT images-t32: arm clef-bf16-t32), bounds from bounds.py over that golden alone (its bf16, batched and order modes; twice its worst spread, floor 1e-3). The native arm passes a case within that bound, or, under the closer-to-truth rule, when its worst |p - truth| is at most upstream's BF16-tower decision's on the same case. The old BF16-tower comparison stays reported",
+  "c_if": "a native stage outside its bound on square-a, or patch outside anywhere: branch c"
+ },
+ "amendment_2": {
+  "written": "2026-11-13, after the native tower check (job p1c-tower3: branch b, every stage within bound) and the first fp32-tower golden, before any native decision run against either golden below",
+  "finding": "the review found the pinned image enables TF32 by default (TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1) and the first fp32-tower run's TF32-off also changed the backbone's float32 products (Qwen3.5's GatedDeltaNet chunk rule runs in float32): the text-only case 4 moved 8.2e-3 between the goldens, so that pair did not isolate the tower",
+  "regate": "both goldens are regenerated with TF32 off and the image's TF32 overrides cleared: the truth clef-bf16-t32 (BF16 backbone, float32 tower) and its matched reference clef-bf16-nt (the same with the tower BF16). bounds-t32.json is rewritten by bounds.py from the new clef-bf16-t32 alone. The native arm passes a case within that bound, or when its worst |p - truth| is at most clef-bf16-nt's on the same case (closer to truth). The old ClefImagesBf16AgainstUpstream gate against the TF32-on BF16-tower golden is retired, its gate6 numbers kept in the README"
+ }
+}

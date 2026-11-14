@@ -28,6 +28,20 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-071: The NGC PyTorch reference image runs "float32" products in TF32 by default  (2026-11-13, status: worked-around, slice P1c)
+
+`llmp-hf-reference:20261103` (NGC PyTorch) sets
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`, so `torch.backends.cuda.matmul.allow_tf32`
+is on and a transformers run "in float32" multiplies in TF32 unless the
+script turns it off. On Clef's backbone that matters even in a BF16 run:
+Qwen3.5's GatedDeltaNet chunk rule runs in float32 without fla, and turning
+TF32 off moved a text-only Clef decision by 8.2e-3 (P1c's tower check). A
+float32 truth must set `allow_tf32 = False` (matmul and cuDNN) and clear
+the image's overrides (`-e TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0 -e
+NVIDIA_TF32_OVERRIDE=0`, as `gpt_oss_forward.sh` and `clef_decision_golden.sh`'s
+`images-t32`/`images-nt` sets do). Clef-Flash's "fp32" truths (P1, P1c)
+ran with TF32 on: re-gating them is owed (plan.md, P1).
+
 ## RE-070: GGML's MMVQ one-column schedule depends on VDR, so a GGML refresh can break incidental row equality  (2026-11-07, status: worked-around, slice D3a)
 
 - **Where:** GB10 (`sm_121`), GGML v0.9.0 `mmvq.cu`. 2744e48d1 raised

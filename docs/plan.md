@@ -750,11 +750,19 @@ D1, D2 and T9 landed; details in the audit above):
       32 MiB and 4096² pixels (`model::InspectImageHeader` at parse), bounds
       not taken from real resources (D-102); the decode's own planned peak
       belongs where it runs.
-- [ ] **Clef rebuild seed**: the `SystemOneRequest` to `ClefQuestionSpec`
+- [x] **Clef rebuild seed**: the `SystemOneRequest` to `ClefQuestionSpec`
       translation was deleted; recover from `service_backend.cc@9b8a29dc:536-906`
       when Clef Omni/images land (P1b). Also consider the upstream copyright
       line (Alibaba Cloud, Apache-2.0) on `tests/support/clef_head_oracle.*`
-      (rule 12).
+      (rule 12). *Closed in P1c:* nothing to recover: P1's
+      `runtime/decision_record.cc` replaced that translation (its records equal
+      upstream's `encode_record` token for token) and P1c added the images; the
+      seed held text records only. The ports of `joint_schema_model.py`
+      (`tests/support/clef_head_oracle.{h,cc}`, `src/components/decision_head.cc`)
+      carry the release's copyright line beside ours (`2026 Alibaba Cloud`:
+      both releases' `LICENSE` ends "Copyright 2026 Alibaba Cloud", inherited
+      from the Qwen base; `joint_schema_model.py` has no header of its own;
+      Apache-2.0 on both sides, no NOTICE to carry).
 - [ ] **Importer helper**: flattened-array parent classification is duplicated
       in `src/import/image_pipeline.cc` and `normalize.cc` `Classify`; share one.
       *fill1:* `FlattenedArrayParent` (`import/checkpoint.h`).
@@ -3582,6 +3590,28 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - `|batched − solo|` is printed, not gated.
 
       Slices J1 and J1b measured joining and did not adopt it.
+      Slice P1c, in review: records take `images` (an `encoder` on the
+      composition's entry: the repository's BF16 mmproj); records equal
+      upstream's; every image case of all six arms (Clef-Flash and Clef, BF16,
+      Q4_K_M, Q8_0) passes solo and batched, a text-only control outside every
+      bound ([P1c report](experiments/m35-p1c-clef-images/README.md)). The
+      tower check found the native Qwen3-VL tower equal to transformers' float32
+      tower at every stage (the 48 x 48 table resize exact); Clef BF16's earlier
+      miss was upstream's own BF16 tower, so its truth is now upstream with a
+      float32 tower and TF32 off. Owed from P1c, P1 items: Clef-Flash Q8_0's
+      text record on main's Q8_0 text path (0.0073 against 0.0033; native
+      0.0094 from upstream, llama.cpp 0.0023; bit-equal with and without the
+      encoder); the pinned reference image runs "float32" in TF32 (RE-071), so
+      Clef-Flash's fp32 truths (P1 text and P1c images) and Clef's BF16 truths
+      are re-gated with `--no-tf32` goldens (new P1 text set and image set;
+      Clef BF16's text record already misses the TF32-off truth, 0.0184 against
+      0.0103). Owed from P1c: Clef-Flash image records 1.3 to 1.6 times the
+      references' time (D-085 debt), the encoder up to 53% of a record (0.28 s
+      for wide-a's 1,680 patches, the same on Clef; compare with mtmd's encode
+      of the same image, attention over the patch grid the lead); a
+      decision-specific fit (upstream's `Qwen2VLImageProcessor`: 64 to 16,384
+      cells, stretched; native is mtmd's); the image decode at prepare is not
+      cancellable.
       Open: Clef-Omni (P1b); an explicit 262,144 context refuses at setup (the
       default, twice the record's `max_length`, serves); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
       owed speed debt (D-085): the

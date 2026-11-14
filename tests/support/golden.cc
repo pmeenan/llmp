@@ -365,8 +365,13 @@ namespace {
 // The provenance, checked, and the golden's bytes, which it records.
 std::expected<std::pair<std::string, Provenance>, std::string> LoadProvenanceAndBytes(
     const Paths& paths, std::string_view experiment, std::string_view output) {
-  if (experiment.empty() || experiment.contains('/') || experiment.contains("..") ||
-      output.empty() || output.contains('/') || output == "provenance.json") {
+  // An experiment, or one arm of it (experiment/arm, its own golden/: P1c).
+  const auto slash = experiment.find('/');
+  const bool nested_ok = slash == std::string_view::npos ||
+                         (slash > 0 && slash + 1 < experiment.size() &&
+                          experiment.find('/', slash + 1) == std::string_view::npos);
+  if (experiment.empty() || !nested_ok || experiment.contains("..") || output.empty() ||
+      output.contains('/') || output == "provenance.json") {
     return Fail(std::format("bad golden name {}/{}", experiment, output));
   }
   const fs::path path = paths.experiments / experiment / "golden" / "provenance.json";

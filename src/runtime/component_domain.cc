@@ -62,7 +62,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // The ordinary construction payment owns this schedule inventory. Explicit
   // diagnostic entries add exactly their separately prepaid vector capacity.
   std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
-                         (injected_prompts ? 4U : 0U);
+                         (injected_prompts ? 4U : 0U) +
+                         (hidden_prompts && injected_prompts ? 2U : 0U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -135,6 +136,14 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       // A hidden prompt's chunk publishes every row's final norm (I2).
       if (hidden_prompts && !greedy && (width == 1 || batching.front().join_prefill))
         if (auto result = add(0, planner::Phase::kPrefill, width, chunk, chunk, false, true);
+            !result)
+          return Error(result.error());
+      // A hidden prompt with injected rows (a decision record's images,
+      // P1c): both at once.
+      if (hidden_prompts && injected_prompts && !greedy &&
+          (width == 1 || batching.front().join_prefill))
+        if (auto result =
+                add(0, planner::Phase::kPrefill, width, chunk, chunk, false, true, true);
             !result)
           return Error(result.error());
       if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy); !result)

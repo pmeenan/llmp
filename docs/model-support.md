@@ -235,7 +235,7 @@ new pin or source change.
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | import-only (AWQ GEMM, MLX affine and static compressed-tensors pack-quantized decode match AutoAWQ, MLX and compressed-tensors on real tensors; the archived act-order GPTQ and actorder = group compressed-tensors checkpoints import as `permuted_split` and decode bit-equal to GPTQModel on the CPU; the device decoder `affine.permuted_split` takes them, and model-level serving is F11's) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
 | [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | Not implemented: `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/videos` refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
@@ -2207,6 +2207,19 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
+- **Images (slice P1c, in review):** with `encoder =` the repository's BF16 mmproj
+  (`clef-vision` `810bbcce…`, `clef-flash-vision` `c85750c2…`), records take `images`
+  placed as upstream's `encode_record` does (records equal upstream's on every arm). Per
+  [P1c](experiments/m35-p1c-clef-images/README.md): every image case of all six arms passes
+  against upstream and llama.cpp, solo and batched. Clef BF16's truth is upstream with a
+  float32 tower and TF32 off; the native tower equals transformers' float32 tower stage by
+  stage. Owed to P1: the text-only record on Clef-Flash Q8_0 (main's Q8_0 text path, 0.0094
+  from upstream against llama.cpp's 0.0023) and the TF32-off re-gate of the fp32 truths. The fit is llama.cpp mtmd's (8 to 2,304 cells, letterboxed),
+  not upstream's processor (64 to 16,384 cells, stretched): equal only for 32-aligned images
+  of 64 to 2,304 cells. Clef-Flash's image records take 1.3 to 1.6 times the references'
+  time (owed, D-085). The re-imported backbones (`rope_sections`): Clef-Flash BF16
+  `70ed76f2…`, Q4_K_M `bbe14d4d…`, Q8_0 `02a18a51…`; Clef BF16 `10f14b5a…`, Q4_K_M
+  `ee2e70af…`, Q8_0 `ef71cc10…`.
 - **Status (Clef-Flash and Clef served; Clef-Omni not served):** `POST /v1/systemone`
   answers through `EngineDecision` (slice P1): the head is decision-head components
   (`src/components/decision_head.cc`) composed by `src/spec/mappings/clef.cc` over the

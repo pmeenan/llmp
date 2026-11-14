@@ -13,6 +13,10 @@ probabilities in the record's option order (noul: true, false; choice:
 sorted keys; score: levels). The requests are the upstream golden's as llama.cpp can take
 them (gguf_requests: the same upstream records).
 
+With ``--images DIR`` (slice P1c) the requests are the upstream golden's
+IMAGE_REQUESTS instead, each image a ``data:image/png;base64,`` URL of its
+file in DIR (the server started with the GGUF's ``--mmproj``).
+
 With ``--batches`` it then posts compositions of the requests at once
 (slice J1; its ``batched`` step compares an ``-np 4`` server's answers
 with the ``-np 1`` run's). Run only through ``clef_gguf_golden.sh``; its ``pack`` step (host Python,
@@ -42,15 +46,23 @@ def sorted_keys(value):
     return value
 
 
-def gguf_requests():
+def gguf_requests(images=None):
     """The upstream golden's requests as llama.cpp can take them, each the
     same upstream record: a question without instructions states its ID (what
     upstream falls back to; llama.cpp refuses a question without them), and a
     JSON state's keys come pre-sorted (upstream renders them sorted; llama.cpp
-    renders them as sent)."""
+    renders them as sent). With `images` (a directory), IMAGE_REQUESTS, each
+    image file a base64 PNG data URL."""
+    import base64
     out = []
-    for request in clef_decision_golden.REQUESTS:
+    source = clef_decision_golden.IMAGE_REQUESTS if images else clef_decision_golden.REQUESTS
+    for request in source:
         request = json.loads(json.dumps(request))
+        if "images" in request:
+            request["images"] = [
+                "data:image/png;base64," +
+                base64.b64encode((Path(images) / name).read_bytes()).decode()
+                for name in request["images"]]
         for qid, question in request["questions"].items():
             if not question.get("instructions"):
                 question["instructions"] = qid
@@ -101,8 +113,15 @@ def pack(args):
     golden.write_provenance(
         args.out_dir, generator="tools/reference/clef_gguf_golden.py", command=args.command,
         image=LL_IMAGE, source_pin=LL_PIN,
-        checkpoints=[golden.archive_files(args.hf_root, args.repo, [args.file])],
-        outputs=[name], inputs={"requests": gguf_requests()})
+        checkpoints=[golden.archive_files(args.hf_root, args.repo,
+                                         [args.file] + ([args.mmproj] if args.mmproj else []))],
+        outputs=[name], inputs={"requests": clef_decision_golden.IMAGE_REQUESTS
+                                if args.images else gguf_requests(),
+                                **({"images": {n: golden.sha256_file(Path(args.images) / n)
+                                               for n in sorted({i for r in
+                                                                clef_decision_golden.IMAGE_REQUESTS
+                                                                for i in r.get("images", [])})}}
+                                   if args.images else {})})
 
 
 def variance(args):
@@ -216,6 +235,9 @@ def main():
         parser = argparse.ArgumentParser()
         for flag in ("--hf-root", "--repo", "--file", "--out-dir", "--command"):
             parser.add_argument(flag, required=True)
+        parser.add_argument("--images", default="")
+        parser.add_argument("--mmproj", default="",
+                            help="the mmproj the server ran (its archive hash recorded)")
         pack(parser.parse_args(sys.argv[2:]))
         return
     parser = argparse.ArgumentParser()
@@ -228,6 +250,8 @@ def main():
                         help="compositions posted concurrently after the solo runs, e.g. "
                              "'0,1:1,2,3,4' (request indices), each --batch-repeats times")
     parser.add_argument("--batch-repeats", type=int, default=3)
+    parser.add_argument("--images", default="",
+                        help="IMAGE_REQUESTS with their files from this directory (slice P1c)")
     args = parser.parse_args()
     for _ in range(540):  # the server up within 9 minutes (a 27B GGUF read from the NAS), or it failed
         try:
@@ -235,19 +259,22 @@ def main():
             break
         except Exception:  # noqa: BLE001 - waiting for the server
             time.sleep(1)
-    cases = []
-    for request in gguf_requests():
+    cases, requests = [], []
+    for request in gguf_requests(args.images or None):
         if args.no_cache_prompt:
             request = dict(request, cache_prompt=False)
         post(args.port, request)  # warm
         timed = [post(args.port, request) for _ in range(5)]
         response = timed[-1][0]
         seconds = sorted(t for _, t in timed)[2]  # the median of five
-        cases.append({"request": request, "response": response, "seconds": seconds,
+        requests.append(request)
+        stored = request
+        if "images" in request:  # the files' names, not their data URLs
+            stored = dict(request, images=clef_decision_golden.IMAGE_REQUESTS[len(cases)]["images"])
+        cases.append({"request": stored, "response": response, "seconds": seconds,
                       "probabilities": [probabilities(request["questions"][q], a)
                                         for q, a in response["answers"].items()]})
     runs = []
-    requests = [c["request"] for c in cases]
     for text in filter(None, args.batches.split(":")):
         batch = [int(i) for i in text.split(",")]
         together(args.port, [requests[i] for i in batch])  # warm

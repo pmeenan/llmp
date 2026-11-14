@@ -122,6 +122,22 @@ TEST_F(GoldenTest, LoadsJsonWithVerifiedCheckpoint) {
   EXPECT_FALSE(golden->checkpoint("org/other").has_value());
 }
 
+// One arm of an experiment (experiment/arm, its own golden/: slice P1c);
+// deeper, empty or escaping names are refused.
+TEST_F(GoldenTest, LoadsAnArmsGoldenAndRefusesOtherNestedNames) {
+  WriteGolden("values.json", R"({"logits": [1.5]})");
+  const fs::path arm = paths_.experiments / "exp" / "arm" / "golden";
+  fs::create_directories(arm);
+  fs::copy(golden_dir(), arm, fs::copy_options::recursive);
+  auto golden = LoadJson(paths_, "exp/arm", "values.json");
+  ASSERT_TRUE(golden.has_value()) << golden.error();
+  for (const std::string_view bad : {"exp/arm/golden", "/exp", "exp/", "exp//arm", "exp/../exp"}) {
+    auto refused = LoadJson(paths_, bad, "values.json");
+    ASSERT_FALSE(refused.has_value()) << bad;
+    EXPECT_NE(Err(refused).find("bad golden name"), std::string::npos) << bad;
+  }
+}
+
 TEST_F(GoldenTest, RefusesMissingProvenance) {
   Write(golden_dir() / "values.json", "{}");
   auto golden = LoadJson(paths_, "exp", "values.json");

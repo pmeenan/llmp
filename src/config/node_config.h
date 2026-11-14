@@ -184,7 +184,9 @@ struct ModelEntry {
   std::optional<std::string> drafter;
   // With an artifact: its vision encoder's component artifact (a GGUF
   // mmproj import, the clip mapping's encoder stage; D-129): the model is
-  // served as one LLM with a typed encoder stage, taking chat images.
+  // served as one LLM with a typed encoder stage, taking chat images. With
+  // a decision composition (slice P1c): its token stage's encoder, taking
+  // the records' images.
   std::optional<std::string> encoder;
   // With an artifact whose kept metadata has no tokenizer or chat template
   // (M3's Qwen3.8 import kept config.json only): the checkpoint's

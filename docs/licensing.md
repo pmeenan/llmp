@@ -251,6 +251,12 @@ lock pin):
   (`llmp_reference_kernels`) links only into tests and the import fuzz
   harness, so no package carries ExLlamaV3's notice for it yet; a shipped
   binary that links it must.
+- Clef's `joint_schema_model.py` (Apache-2.0; `2026 Alibaba Cloud`, the
+  only copyright line its releases' `LICENSE` states, inherited from the
+  Qwen base; slice P1c): `src/components/decision_head.cc` (the joint
+  schema head's graph) and `tests/support/clef_head_oracle.{h,cc}`
+  (`encode_record` and `JointSchemaHead`). Both sides Apache-2.0, so the
+  tag stays `Apache-2.0`; the releases carry no NOTICE.
 
 Independent, Apache-2.0 only: the other component files (`ffn.cc`, whose
 gated block is the arithmetic in llmpalooza's own emission order, the gate's

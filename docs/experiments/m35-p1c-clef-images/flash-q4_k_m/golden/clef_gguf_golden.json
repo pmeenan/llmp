@@ -1,0 +1,653 @@
+{
+ "fa_off": {
+  "cases": [
+   {
+    "probabilities": [
+     [
+      0.9769383271972226,
+      0.011416980658017528,
+      0.011644692144759682
+     ],
+     [
+      0.9689852439021338,
+      0.031014756097866192
+     ]
+    ],
+    "request": {
+     "images": [
+      "shapes-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "has_green": {
+       "instructions": "Is any of the shapes green?",
+       "type": "noul"
+      },
+      "leftmost": {
+       "criteria": {
+        "circle": "A round shape.",
+        "square": "A shape with four equal sides.",
+        "triangle": "A shape with three sides."
+       },
+       "instructions": "Which shape is furthest to the left?",
+       "type": "choice"
+      }
+     },
+     "state": "Three coloured shapes on a white background."
+    },
+    "response": {
+     "answers": {
+      "has_green": {
+       "noul": 0.9689852439021338,
+       "type": "noul"
+      },
+      "leftmost": {
+       "choice": "circle",
+       "confidence": 0.9654074907958338,
+       "probabilities": {
+        "circle": 0.9769383271972226,
+        "square": 0.011416980658017528,
+        "triangle": 0.011644692144759682
+       },
+       "type": "choice"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 390,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.20821620401693508
+   },
+   {
+    "probabilities": [
+     [
+      0.007091859548337652,
+      0.007938136608880712,
+      0.009139763306478367,
+      0.9657022805658348,
+      0.010127959970468404
+     ],
+     [
+      0.005378773777417634,
+      0.9946212262225824
+     ]
+    ],
+    "request": {
+     "images": [
+      "shapes-a.png",
+      "tall-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "count": {
+       "criteria": [
+        "none",
+        "one",
+        "two",
+        "three",
+        "four or more"
+       ],
+       "instructions": "How many coloured shapes does the first image show?",
+       "type": "score"
+      },
+      "same": {
+       "instructions": "Are the two images identical?",
+       "type": "noul"
+      }
+     },
+     "state": {
+      "source": "test card",
+      "task": "compare the two images"
+     }
+    },
+    "response": {
+     "answers": {
+      "count": {
+       "confidence": 0.9529836873835658,
+       "legend": {
+        "0": "none",
+        "1": "one",
+        "2": "two",
+        "3": "three",
+        "4": "four or more"
+       },
+       "probabilities": {
+        "0": 0.007091859548337652,
+        "1": 0.007938136608880712,
+        "2": 0.009139763306478367,
+        "3": 0.9657022805658348,
+        "4": 0.010127959970468404
+       },
+       "score": 2.9638363448012157,
+       "type": "score"
+      },
+      "same": {
+       "noul": 0.005378773777417634,
+       "type": "noul"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 607,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.31972529098857194
+   },
+   {
+    "probabilities": [
+     [
+      0.003982189880006925,
+      0.9528493222395361,
+      0.038586735145022345,
+      0.004581752735434442
+     ],
+     [
+      0.9268614818798416,
+      0.07313851812015837
+     ]
+    ],
+    "request": {
+     "images": [
+      "photo-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "colourful": {
+       "instructions": "Does it use many colours?",
+       "type": "noul"
+      },
+      "pattern": {
+       "criteria": {
+        "faces": "Human faces.",
+        "rings": "Concentric rings.",
+        "stripes": "Parallel stripes.",
+        "text": "Printed text."
+       },
+       "instructions": "What does the pattern consist of?",
+       "type": "choice"
+      }
+     },
+     "state": "A display test pattern."
+    },
+    "response": {
+     "answers": {
+      "colourful": {
+       "noul": 0.9268614818798416,
+       "type": "noul"
+      },
+      "pattern": {
+       "choice": "rings",
+       "confidence": 0.9371324296527148,
+       "probabilities": {
+        "faces": 0.003982189880006925,
+        "rings": 0.9528493222395361,
+        "stripes": 0.038586735145022345,
+        "text": 0.004581752735434442
+       },
+       "type": "choice"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 556,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.32930133800255135
+   },
+   {
+    "probabilities": [
+     [
+      0.0060634908663710066,
+      0.993936509133629
+     ],
+     [
+      0.04250738510628171,
+      0.04980902250416158,
+      0.9076835923895568
+     ]
+    ],
+    "request": {
+     "images": [
+      "wide-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "blank": {
+       "instructions": "Is the image blank?",
+       "type": "noul"
+      },
+      "quality": {
+       "criteria": [
+        "blurry",
+        "soft",
+        "sharp"
+       ],
+       "instructions": "How sharp is the image?",
+       "type": "score"
+      }
+     },
+     "state": "ok"
+    },
+    "response": {
+     "answers": {
+      "blank": {
+       "noul": 0.0060634908663710066,
+       "type": "noul"
+      },
+      "quality": {
+       "confidence": 0.7977643109249125,
+       "legend": {
+        "0": "blurry",
+        "1": "soft",
+        "2": "sharp"
+       },
+       "probabilities": {
+        "0": 0.04250738510628171,
+        "1": 0.04980902250416158,
+        "2": 0.9076835923895568
+       },
+       "score": 1.8651762072832752,
+       "type": "score"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 646,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.410253971000202
+   },
+   {
+    "probabilities": [
+     [
+      0.17366737958206765,
+      0.3743072838262427,
+      0.4520253365916896
+     ],
+     [
+      0.23703847607223733,
+      0.7629615239277627
+     ]
+    ],
+    "request": {
+     "model": "clef",
+     "questions": {
+      "has_green": {
+       "instructions": "Is any of the shapes green?",
+       "type": "noul"
+      },
+      "leftmost": {
+       "criteria": {
+        "circle": "A round shape.",
+        "square": "A shape with four equal sides.",
+        "triangle": "A shape with three sides."
+       },
+       "instructions": "Which shape is furthest to the left?",
+       "type": "choice"
+      }
+     },
+     "state": "Three coloured shapes on a white background."
+    },
+    "response": {
+     "answers": {
+      "has_green": {
+       "noul": 0.23703847607223733,
+       "type": "noul"
+      },
+      "leftmost": {
+       "choice": "triangle",
+       "confidence": 0.17803800488753438,
+       "probabilities": {
+        "circle": 0.17366737958206765,
+        "square": 0.3743072838262427,
+        "triangle": 0.4520253365916896
+       },
+       "type": "choice"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 247,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.10022378101712093
+   }
+  ],
+  "label": "fa off"
+ },
+ "fa_on": {
+  "cases": [
+   {
+    "probabilities": [
+     [
+      0.9783506478384474,
+      0.010850447939730636,
+      0.010798904221822034
+     ],
+     [
+      0.9688239313271861,
+      0.03117606867281386
+     ]
+    ],
+    "request": {
+     "images": [
+      "shapes-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "has_green": {
+       "instructions": "Is any of the shapes green?",
+       "type": "noul"
+      },
+      "leftmost": {
+       "criteria": {
+        "circle": "A round shape.",
+        "square": "A shape with four equal sides.",
+        "triangle": "A shape with three sides."
+       },
+       "instructions": "Which shape is furthest to the left?",
+       "type": "choice"
+      }
+     },
+     "state": "Three coloured shapes on a white background."
+    },
+    "response": {
+     "answers": {
+      "has_green": {
+       "noul": 0.9688239313271861,
+       "type": "noul"
+      },
+      "leftmost": {
+       "choice": "circle",
+       "confidence": 0.9675259717576711,
+       "probabilities": {
+        "circle": 0.9783506478384474,
+        "square": 0.010850447939730636,
+        "triangle": 0.010798904221822034
+       },
+       "type": "choice"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 390,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.19610174500849098
+   },
+   {
+    "probabilities": [
+     [
+      0.007052341290380184,
+      0.007876223606301757,
+      0.009106710965424383,
+      0.9663178075984659,
+      0.009646916539427963
+     ],
+     [
+      0.005381067616102391,
+      0.9946189323838976
+     ]
+    ],
+    "request": {
+     "images": [
+      "shapes-a.png",
+      "tall-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "count": {
+       "criteria": [
+        "none",
+        "one",
+        "two",
+        "three",
+        "four or more"
+       ],
+       "instructions": "How many coloured shapes does the first image show?",
+       "type": "score"
+      },
+      "same": {
+       "instructions": "Are the two images identical?",
+       "type": "noul"
+      }
+     },
+     "state": {
+      "source": "test card",
+      "task": "compare the two images"
+     }
+    },
+    "response": {
+     "answers": {
+      "count": {
+       "confidence": 0.953614084509503,
+       "legend": {
+        "0": "none",
+        "1": "one",
+        "2": "two",
+        "3": "three",
+        "4": "four or more"
+       },
+       "probabilities": {
+        "0": 0.007052341290380184,
+        "1": 0.007876223606301757,
+        "2": 0.009106710965424383,
+        "3": 0.9663178075984659,
+        "4": 0.009646916539427963
+       },
+       "score": 2.96363073449026,
+       "type": "score"
+      },
+      "same": {
+       "noul": 0.005381067616102391,
+       "type": "noul"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 607,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.28636976901907474
+   },
+   {
+    "probabilities": [
+     [
+      0.003959144275566759,
+      0.9522779950959331,
+      0.03914472757689437,
+      0.004618133051605763
+     ],
+     [
+      0.9243524820175298,
+      0.07564751798247016
+     ]
+    ],
+    "request": {
+     "images": [
+      "photo-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "colourful": {
+       "instructions": "Does it use many colours?",
+       "type": "noul"
+      },
+      "pattern": {
+       "criteria": {
+        "faces": "Human faces.",
+        "rings": "Concentric rings.",
+        "stripes": "Parallel stripes.",
+        "text": "Printed text."
+       },
+       "instructions": "What does the pattern consist of?",
+       "type": "choice"
+      }
+     },
+     "state": "A display test pattern."
+    },
+    "response": {
+     "answers": {
+      "colourful": {
+       "noul": 0.9243524820175298,
+       "type": "noul"
+      },
+      "pattern": {
+       "choice": "rings",
+       "confidence": 0.9363706601279108,
+       "probabilities": {
+        "faces": 0.003959144275566759,
+        "rings": 0.9522779950959331,
+        "stripes": 0.03914472757689437,
+        "text": 0.004618133051605763
+       },
+       "type": "choice"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 556,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.2875625020242296
+   },
+   {
+    "probabilities": [
+     [
+      0.005986248667305823,
+      0.9940137513326942
+     ],
+     [
+      0.04162325963215571,
+      0.045802772252220354,
+      0.912573968115624
+     ]
+    ],
+    "request": {
+     "images": [
+      "wide-a.png"
+     ],
+     "model": "clef",
+     "questions": {
+      "blank": {
+       "instructions": "Is the image blank?",
+       "type": "noul"
+      },
+      "quality": {
+       "criteria": [
+        "blurry",
+        "soft",
+        "sharp"
+       ],
+       "instructions": "How sharp is the image?",
+       "type": "score"
+      }
+     },
+     "state": "ok"
+    },
+    "response": {
+     "answers": {
+      "blank": {
+       "noul": 0.005986248667305823,
+       "type": "noul"
+      },
+      "quality": {
+       "confidence": 0.8064260627252023,
+       "legend": {
+        "0": "blurry",
+        "1": "soft",
+        "2": "sharp"
+       },
+       "probabilities": {
+        "0": 0.04162325963215571,
+        "1": 0.045802772252220354,
+        "2": 0.912573968115624
+       },
+       "score": 1.8709507084834682,
+       "type": "score"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 646,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.336519226024393
+   },
+   {
+    "probabilities": [
+     [
+      0.17471582622197512,
+      0.39252967737818056,
+      0.4327544963998443
+     ],
+     [
+      0.22916587531571386,
+      0.7708341246842861
+     ]
+    ],
+    "request": {
+     "model": "clef",
+     "questions": {
+      "has_green": {
+       "instructions": "Is any of the shapes green?",
+       "type": "noul"
+      },
+      "leftmost": {
+       "criteria": {
+        "circle": "A round shape.",
+        "square": "A shape with four equal sides.",
+        "triangle": "A shape with three sides."
+       },
+       "instructions": "Which shape is furthest to the left?",
+       "type": "choice"
+      }
+     },
+     "state": "Three coloured shapes on a white background."
+    },
+    "response": {
+     "answers": {
+      "has_green": {
+       "noul": 0.22916587531571386,
+       "type": "noul"
+      },
+      "leftmost": {
+       "choice": "triangle",
+       "confidence": 0.14913174459976647,
+       "probabilities": {
+        "circle": 0.17471582622197512,
+        "square": 0.39252967737818056,
+        "triangle": 0.4327544963998443
+       },
+       "type": "choice"
+      }
+     },
+     "model": "/model/Clef-Flash-Q4_K_M.gguf",
+     "usage": {
+      "input_tokens": 247,
+      "output_tokens": 0
+     }
+    },
+    "seconds": 0.098616998991929
+   }
+  ],
+  "label": "fa on"
+ },
+ "file": "Clef-Flash-Q4_K_M.gguf",
+ "generator": "tools/reference/clef_gguf_golden.py",
+ "reference": "llama.cpp /v1/systemone on the GGUF",
+ "repo": "ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d",
+ "variance": {
+  "fa_on_vs_off": 0.019270840191845273
+ }
+}

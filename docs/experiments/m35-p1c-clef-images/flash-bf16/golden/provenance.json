@@ -1,0 +1,182 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "66f87f6fb2616b46604daf2a9c67ddc87938296d07156efa34d59b5be49e3238",
+     "size": 2832
+    },
+    {
+     "path": "joint_head.safetensors",
+     "sha256": "19cdcec8c81dc9212be320fff47462ab342fbc1278be4368fb3da71241cf5ba0",
+     "size": 243538016
+    },
+    {
+     "path": "joint_head_config.json",
+     "sha256": "77efe959a38b5b17b241543e129e695f3c77465ece55a25985279bd8176279a0",
+     "size": 119
+    },
+    {
+     "path": "joint_schema_model.py",
+     "sha256": "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3",
+     "size": 23263
+    },
+    {
+     "path": "processor_config.json",
+     "sha256": "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1",
+     "size": 1191
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+     "size": 19989325
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "91a08f825d370d085d692e04cf117cdd7faad7bf18e996f1e6031b6dab03db72",
+     "size": 1075
+    }
+   ],
+   "repo": "Cloudflare/clef-flash",
+   "revision": "17f0b0ad64efb65d273590632833508766b2aae6"
+  }
+ ],
+ "command": "tools/reference/clef_decision_golden.sh flash OUT images",
+ "date": "2026-11-13T14:46:41Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/clef_decision_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "images": {
+   "photo-a.png": "905acbb7bdb8ab599f9aa9ea38c26b82443d485103658107519ab4985a52368f",
+   "shapes-a.png": "7bc5c203990ec26a2c55528ee5031296adb98f7802207284bfefc73a2ad6c70c",
+   "tall-a.png": "e973cde9d29f84a67295415b757ec5faecf5462cd3df33b01fa50680bba61958",
+   "wide-a.png": "306acc1b382d1b413716c07d6ff54a8d35a6c194760d8b60d417da0bd30dbce9"
+  },
+  "requests": [
+   {
+    "images": [
+     "shapes-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "has_green": {
+      "instructions": "Is any of the shapes green?",
+      "type": "noul"
+     },
+     "leftmost": {
+      "criteria": {
+       "circle": "A round shape.",
+       "square": "A shape with four equal sides.",
+       "triangle": "A shape with three sides."
+      },
+      "instructions": "Which shape is furthest to the left?",
+      "type": "choice"
+     }
+    },
+    "state": "Three coloured shapes on a white background."
+   },
+   {
+    "images": [
+     "shapes-a.png",
+     "tall-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "count": {
+      "criteria": [
+       "none",
+       "one",
+       "two",
+       "three",
+       "four or more"
+      ],
+      "instructions": "How many coloured shapes does the first image show?",
+      "type": "score"
+     },
+     "same": {
+      "instructions": "Are the two images identical?",
+      "type": "noul"
+     }
+    },
+    "state": {
+     "source": "test card",
+     "task": "compare the two images"
+    }
+   },
+   {
+    "images": [
+     "photo-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "colourful": {
+      "instructions": "Does it use many colours?",
+      "type": "noul"
+     },
+     "pattern": {
+      "criteria": {
+       "faces": "Human faces.",
+       "rings": "Concentric rings.",
+       "stripes": "Parallel stripes.",
+       "text": "Printed text."
+      },
+      "instructions": "What does the pattern consist of?",
+      "type": "choice"
+     }
+    },
+    "state": "A display test pattern."
+   },
+   {
+    "images": [
+     "wide-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "blank": {
+      "instructions": "Is the image blank?",
+      "type": "noul"
+     },
+     "quality": {
+      "criteria": [
+       "blurry",
+       "soft",
+       "sharp"
+      ],
+      "instructions": "How sharp is the image?",
+      "type": "score"
+     }
+    },
+    "state": "ok"
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "has_green": {
+      "instructions": "Is any of the shapes green?",
+      "type": "noul"
+     },
+     "leftmost": {
+      "criteria": {
+       "circle": "A round shape.",
+       "square": "A shape with four equal sides.",
+       "triangle": "A shape with three sides."
+      },
+      "instructions": "Which shape is furthest to the left?",
+      "type": "choice"
+     }
+    },
+    "state": "Three coloured shapes on a white background."
+   }
+  ]
+ },
+ "outputs": {
+  "clef_decision_golden.json": {
+   "bytes": 41458,
+   "sha256": "71a60bc71556b1a9f0f211c30d6bc676f07e6cbbe896c47b709bc2e254832c49"
+  }
+ },
+ "source_pin": "upstream joint_schema_model.py of the revision; transformers==5.22.1, torch 2.13.0a0+9186a08b2c.nv26.07"
+}

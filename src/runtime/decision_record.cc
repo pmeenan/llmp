@@ -225,7 +225,8 @@ std::string RenderPythonJson(json::Value value) {
 
 std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
     const tokenizer::Tokenizer& tokenizer, const spec::DecisionTemplate& form,
-    const api::SystemOneRequest& request, std::uint32_t max_length) {
+    const api::SystemOneRequest& request, std::uint32_t max_length,
+    std::span<const std::uint32_t> image_rows) {
   const tokenizer::EncodeOptions options{.special = tokenizer::SpecialTokens::kParse,
                                          .max_bytes = std::size_t{1} << 30U,
                                          .max_tokens = std::size_t{1} << 30U};
@@ -289,6 +290,34 @@ std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
   std::vector<std::int32_t> prefix, suffix, state;
   append(form.prefix, prefix);
   append(form.suffix, suffix);
+  // upstream's _encode_media: after the prefix, each image's placeholder
+  // (its begin token, its rows, its end token), then media_after once.
+  if (image_rows.size() != request.images.size())
+    return Bad("the request's images and their rows differ", "images");
+  if (!image_rows.empty()) {
+    if (form.media_begin.empty())
+      return Bad("this decision model's record takes no images", "images");
+    std::vector<std::int32_t> begin, end;
+    append(form.media_begin, begin);
+    append(form.media_end, end);
+    if (failed) return std::unexpected(std::move(*failed));
+    if (begin.size() != 1)
+      return Bad("the record's image placeholder is not one token", "images");
+    for (const std::uint32_t rows : image_rows) {
+      if (rows == 0) return Bad("an image takes no rows", "images");
+      // At most the record's length: bounded before its rows are written.
+      if (prefix.size() + begin.size() + end.size() + rows > max_length)
+        return Bad(std::format("an image's {} rows exceed the record's {} tokens", rows,
+                               max_length),
+                   "images");
+      prefix.insert(prefix.end(), begin.begin(), begin.end());
+      record.media_first.push_back(static_cast<std::uint32_t>(prefix.size()));
+      record.media_rows.push_back(rows);
+      prefix.insert(prefix.end(), rows, begin.front());
+      prefix.insert(prefix.end(), end.begin(), end.end());
+    }
+    append(form.media_after, prefix);
+  }
   if (request.state_json) {
     std::string rendered;
     const json::Limits limits{.max_bytes = request.state.size() + 1,

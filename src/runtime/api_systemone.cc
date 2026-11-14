@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
+#include "chat/media_intake.h"
 #include "runtime/api.h"
 
 namespace llmp::runtime::api {
@@ -77,6 +79,42 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       }
     } else if (key == "questions") {
       questions_node = v;
+    } else if (key == "images") {
+      // Upstream's record images (slice P1c), as Jev and llama.cpp's
+      // /v1/systemone take them: base64 data URLs (or raw base64), each
+      // decoded here within the request memory; remote URLs are refused
+      // (D-014). Their pixels are bounded where they are decoded, by memory
+      // and the record's length (D-102): no count or size cap here.
+      if (v.is_null()) continue;
+      if (!v.is_array()) return Bad("images must be an array of data URLs", "images");
+      request.images.reserve(v.size());
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        const json::Value item = v.at(i);
+        if (!item.is_string() || item.string().empty())
+          return Bad(std::format("images[{}] must be a base64 data URL", i), "images");
+        const std::string_view value = item.string();
+        const auto comma = value.find(',');
+        const std::string_view payload =
+            comma == std::string_view::npos ? value : value.substr(comma + 1);
+        if (auto err = ChargeParser(memory, charge, base::Base64DecodedByteBound(payload),
+                                    "a decision image"))
+          return std::unexpected(*err);
+        auto parsed = chat::ParseMediaSource(value, "image/png", 0, false);
+        if (!parsed || parsed->bytes.empty())
+          return Bad(std::format("images[{}] is not a base64 image{}{}", i, parsed ? "" : ": ",
+                                 parsed ? std::string() : parsed.error()),
+                     "images");
+        if (!parsed->media_type.starts_with("image/"))
+          return Bad(std::format("images[{}] is {}, not an image", i, parsed->media_type),
+                     "images");
+        request.images.push_back(
+            {.media_type = std::move(parsed->media_type), .bytes = std::move(parsed->bytes)});
+      }
+    } else if (key == "videos") {
+      // Upstream's record videos: not served yet (P5's video input); an
+      // empty list is no video.
+      if (v.is_null() || (v.is_array() && v.size() == 0)) continue;
+      return Bad("videos are not supported on /v1/systemone yet", "videos", "unsupported_media");
     } else if (key == "stream") {
       if (!v.is_bool()) {
         return Bad("stream must be a boolean", "stream");

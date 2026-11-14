@@ -47,6 +47,12 @@ struct DecisionTemplate {
   std::string_view option_end;    // after an option's semantics
   std::string_view field_end;     // after a field's options
   std::string_view suffix;        // after the schema
+  // A record's images (upstream's IMAGE_PLACEHOLDER * n + "\n", its
+  // processor expanding each placeholder to the image's rows): after the
+  // prefix, before the state, each image's rows between media_begin and
+  // media_end, then media_after once. Empty media_begin: the record takes
+  // no images. The model's encoder must wrap its rows in the same texts.
+  std::string_view media_begin, media_end, media_after;
   // noul's default criteria (overridden by a request's)
   std::string_view noul_true, noul_false;
   // encode_record's max_length (systemone()'s default): a record is at

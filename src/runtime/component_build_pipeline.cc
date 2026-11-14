@@ -19,6 +19,8 @@
 #include "engine/paged_weights.h"
 #include "runtime/audio_input.h"
 #include "runtime/component_admission.h"
+#include "runtime/component_build_vision.h"
+#include "runtime/engine_vision.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving_support.h"
 #include "runtime/vision_input.h"
@@ -108,6 +110,10 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
     auto admission = std::make_shared<const PipelineAdmission>(std::move(*admitted));
     EnginePipelineParts parts{.stages = admission->stages};
     parts.architecture = composition->architecture();
+    // An encoder serves a token stage's prompt only (P1c): refused, never
+    // ignored, on a pipeline without one.
+    if (entry.encoder && !admission->token_component)
+      return Error("a composition without a token stage takes no encoder");
     if (admission->token_component) {
       // The LLM its component artifact serves, as an alias of that
       // artifact with this entry's overrides would be.
@@ -132,9 +138,34 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       auto token_options = options.token;
       token_options.hidden_prompts =
           admission->stages.edges.front().kind == spec::PipelineEdgeKind::kTap;
-      parts.token = std::make_unique<Llm>(
-          node, token, *settings, roles, index,
-          ComponentLlmBuild(node, store, token, index, std::move(token_options)), options.reader);
+      if (entry.encoder) {
+        // A token stage with its vision encoder (slice P1c: a decision
+        // record's images), served as D-129's vision LLM is: its prompts
+        // take the encoder's rows (injected prompts, its media chunk the
+        // encoder's rows an image, known once the encoder's first geometry
+        // compiled: VisionLlm::Setup, before the LLM's build).
+        if (options.startup_cap == 0)
+          return Error("the token stage's encoder needs paid startup host memory");
+        if (admission->stages.edges.front().kind != spec::PipelineEdgeKind::kTap)
+          return Error("only a tap edge's token stage takes an encoder's rows");
+        auto layout = std::make_shared<VisionLayout>();
+        token_options.injected_prompts = true;
+        LlmBuild inner = [&node, store, token, index, token_options,
+                          layout](const ModelSettings& resolved) mutable {
+          auto built = token_options;
+          built.media_rows = layout->media_rows;
+          built.windowed_spans = layout->windowed_spans;
+          return ComponentLlmBuild(node, store, token, index, std::move(built))(resolved);
+        };
+        parts.token = std::make_unique<VisionLlm>(
+            node, token, *settings, roles, index, std::move(inner), options.reader,
+            ComponentVisionEncoderBuild(node, store, *entry.encoder, index, options.startup_cap),
+            layout);
+      } else {
+        parts.token = std::make_unique<Llm>(
+            node, token, *settings, roles, index,
+            ComponentLlmBuild(node, store, token, index, std::move(token_options)), options.reader);
+      }
     }
     parts.hidden = EngineHiddenExport();
     parts.typed = [&node, index, cap = options.startup_cap, store = store, composition, artifacts,

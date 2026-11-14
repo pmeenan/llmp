@@ -1,0 +1,21 @@
+{
+ "format": "llmp-p1c-prereg/1",
+ "written": "2026-11-13, before any native decision run with images (only llama.cpp's Clef-Flash Q4_K_M fa on/off reference had run, job p1b-ref1 step 1); the bounds files follow this rule from the reference runs alone, before the native runs they govern",
+ "requests": "tools/reference/clef_decision_golden.py IMAGE_REQUESTS: four records with images (shapes-a; shapes-a and tall-a; photo-a; wide-a, from ../m35-p3b1-tower/inputs: crops to the 32-pixel cell, which transformers' smart_resize, llama.cpp mtmd's fit and the native fit leave unchanged) and case 4, case 0's text without its image (the control)",
+ "arms": {
+  "clef-flash-bf16": "Cloudflare/clef-flash BF16 against upstream joint_schema_model.py over transformers, its processor (truth: fp32)",
+  "clef-bf16": "Cloudflare/clef BF16 against upstream (truth: bf16, its float32 copy does not fit a Spark)",
+  "clef-flash-q4_k_m, clef-flash-q8_0, clef-q4_k_m, clef-q8_0": "each GGUF with its repository's mmproj-*-BF16.gguf against llama.cpp v0.6.0's own /v1/systemone on the same files (truth: flash attention on, the encoder on the GPU), on the cases whose llama.cpp record has upstream's token count"
+ },
+ "record": "exact: the native record equals upstream's encode_record token for token, its image rows' placeholder aside (upstream's <|image_pad|>, the native begin token), each image's rows and merged grid upstream's processor's, the first image's begin token at upstream's media token_offset",
+ "bounds_rule": "per arm and case, twice the reference's own largest per-option probability difference between any two of its runs on that case, floor 1e-3: upstream's modes bf16, bf16_batched, bf16_order and (Clef-Flash) fp32; llama.cpp's fa-on, fa-off, mmcpu (the encoder on the CPU, --no-mmproj-offload) and host (-ngl 0: the weights in host memory)",
+ "gate": "every case alone within its bound against the truth; every case in one batch of all five, and in the reverse order, within its bound against the truth (|batched - solo| printed, not gated: AGENTS.md rule 11); no live state outlives a request; case 0 bit-equal twice in a row",
+ "closer_to_truth": "amended before any native run (owner rule, 2026-11-13, AGENTS.md rule 11): on a llama.cpp arm a case outside its bound still passes when the native answer's largest per-option difference from upstream's own answers to the same record (the truth arm: fp32 for Clef-Flash, bf16 for Clef) is at most llama.cpp's; the test prints which way each case passed",
+ "discriminating_control": "case 4 (no image) against case 0's truth must be outside case 0's bound on some option: the image's rows move the answers. Registered before any native output",
+ "speed": "reported, not gated in this slice: each case's native median of five beside llama.cpp's (its golden's median of five) and transformers' (one run)",
+ "amendment_after_gate8": {
+  "written": "2026-11-13, AFTER spark-b job p1c-gate8 (disclosed as a post-run amendment, the orchestrator's ruling)",
+  "change": "on every arm (all six quants), the image tests gate cases 0-3 solo and batched and the control (case 4 against case 0's truth must fall outside case 0's bound); case 4's own score against its truth is printed as a diagnostic, not asserted",
+  "reason": "case 4 is text only and unchanged by P1c (bit-equal with and without the encoder, job p1c-chk2); its misses are text-path findings, gated by P1's text tests and recorded as owed P1 items: Clef-Flash Q8_0 (0.0073 against 0.0033; native 0.0094 from upstream, llama.cpp 0.0023) and Clef BF16 against the TF32-off truth (0.0184 against 0.0103). On the other arms case 4 was within its bound in p1c-gate8. Each arm's text records stay gated by P1's text tests (DecisionServingGpu without Images), which passed in p1c-gate8"
+ }
+}

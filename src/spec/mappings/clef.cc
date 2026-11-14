@@ -295,6 +295,9 @@ const DecisionTemplate& ClefRecordTemplate() {
       .suffix =
           "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA "
           "DECISIONS:",
+      .media_begin = "<|vision_start|>",
+      .media_end = "<|vision_end|>",
+      .media_after = "\n",
       .noul_true = "The proposition is true or the answer is yes.",
       .noul_false = "The proposition is false or the answer is no.",
       .max_length = 16384,

@@ -1,0 +1,152 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Clef-Flash-Q8_0.gguf",
+     "sha256": "d7c352faf1bdd9ea24d0b9347e8eb1eb4bbadeff6c02383bf750215a74f2f1f1",
+     "size": 9657260192
+    }
+   ],
+   "repo": "ggml-org/Clef-Flash-GGUF",
+   "revision": "4a192915ef971886004b5b13294f2b4c7a7fc39d"
+  }
+ ],
+ "command": "MMPROJ=mmproj-Clef-Flash-BF16.gguf tools/reference/clef_gguf_golden.sh ggml-org/Clef-Flash-GGUF@4a192915ef971886004b5b13294f2b4c7a7fc39d Clef-Flash-Q8_0.gguf OUT",
+ "date": "2026-11-13T15:12:44Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/clef_gguf_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "images": {
+   "photo-a.png": "905acbb7bdb8ab599f9aa9ea38c26b82443d485103658107519ab4985a52368f",
+   "shapes-a.png": "7bc5c203990ec26a2c55528ee5031296adb98f7802207284bfefc73a2ad6c70c",
+   "tall-a.png": "e973cde9d29f84a67295415b757ec5faecf5462cd3df33b01fa50680bba61958",
+   "wide-a.png": "306acc1b382d1b413716c07d6ff54a8d35a6c194760d8b60d417da0bd30dbce9"
+  },
+  "requests": [
+   {
+    "images": [
+     "shapes-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "has_green": {
+      "instructions": "Is any of the shapes green?",
+      "type": "noul"
+     },
+     "leftmost": {
+      "criteria": {
+       "circle": "A round shape.",
+       "square": "A shape with four equal sides.",
+       "triangle": "A shape with three sides."
+      },
+      "instructions": "Which shape is furthest to the left?",
+      "type": "choice"
+     }
+    },
+    "state": "Three coloured shapes on a white background."
+   },
+   {
+    "images": [
+     "shapes-a.png",
+     "tall-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "count": {
+      "criteria": [
+       "none",
+       "one",
+       "two",
+       "three",
+       "four or more"
+      ],
+      "instructions": "How many coloured shapes does the first image show?",
+      "type": "score"
+     },
+     "same": {
+      "instructions": "Are the two images identical?",
+      "type": "noul"
+     }
+    },
+    "state": {
+     "source": "test card",
+     "task": "compare the two images"
+    }
+   },
+   {
+    "images": [
+     "photo-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "colourful": {
+      "instructions": "Does it use many colours?",
+      "type": "noul"
+     },
+     "pattern": {
+      "criteria": {
+       "faces": "Human faces.",
+       "rings": "Concentric rings.",
+       "stripes": "Parallel stripes.",
+       "text": "Printed text."
+      },
+      "instructions": "What does the pattern consist of?",
+      "type": "choice"
+     }
+    },
+    "state": "A display test pattern."
+   },
+   {
+    "images": [
+     "wide-a.png"
+    ],
+    "model": "clef",
+    "questions": {
+     "blank": {
+      "instructions": "Is the image blank?",
+      "type": "noul"
+     },
+     "quality": {
+      "criteria": [
+       "blurry",
+       "soft",
+       "sharp"
+      ],
+      "instructions": "How sharp is the image?",
+      "type": "score"
+     }
+    },
+    "state": "ok"
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "has_green": {
+      "instructions": "Is any of the shapes green?",
+      "type": "noul"
+     },
+     "leftmost": {
+      "criteria": {
+       "circle": "A round shape.",
+       "square": "A shape with four equal sides.",
+       "triangle": "A shape with three sides."
+      },
+      "instructions": "Which shape is furthest to the left?",
+      "type": "choice"
+     }
+    },
+    "state": "Three coloured shapes on a white background."
+   }
+  ]
+ },
+ "outputs": {
+  "clef_gguf_golden.json": {
+   "bytes": 14120,
+   "sha256": "2e0eced8aaad54c524407b1fd559e92cf391867bc763617df34a15a02b7d6c7c"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

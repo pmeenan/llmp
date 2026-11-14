@@ -648,9 +648,12 @@ class Llm : public Served {
     // the rows once the session completed without error. It joins
     // RunPromptWave with other hidden sessions only, generates nothing, and
     // leaves state the caller discards (Branch::Clear) after Finish.
+    // With `media` (slice P1c: a decision record's images), its injected
+    // rows as BeginMediaPrompt takes them, from an empty history; the model
+    // must have been set up for both (hidden and injected prompt shapes).
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginHiddenPrompt(
         std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
-        engine::HiddenPort port) &;
+        engine::HiddenPort port, std::span<const PromptMedia> media = {}) &;
     // A prompt with injected media rows (PromptMedia, sorted and disjoint
     // within the tokens; the tokens at its rows are placeholders, any row of
     // the token table), otherwise as BeginPrompt: reuse of the history up to

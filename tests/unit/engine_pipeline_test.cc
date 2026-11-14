@@ -684,16 +684,19 @@ TEST_F(EnginePipelineTest, OneModelToTheNodeBothHalvesWeightsClosuresReclaimAndF
   EXPECT_TRUE(contains(pipeline_->token()->everything()));
   std::vector<llmp::memory::ReclaimCandidate> candidates;
   pipeline_->ReclaimCandidates(0, true, candidates);
-  const auto typed = std::ranges::count_if(
-      candidates, [](const auto& c) { return (c.id & (std::uint64_t{1} << 63U)) != 0; });
-  const auto token = std::ranges::count_if(
-      candidates, [](const auto& c) { return (c.id & (std::uint64_t{1} << 63U)) == 0; });
+  // A typed stage's candidates carry bit 62; bit 63 names a token stage's
+  // own encoder candidates, which pass through (engine_pipeline.cc).
+  constexpr std::uint64_t kTypedBit = std::uint64_t{1} << 62U;
+  const auto typed =
+      std::ranges::count_if(candidates, [](const auto& c) { return (c.id & kTypedBit) != 0; });
+  const auto token =
+      std::ranges::count_if(candidates, [](const auto& c) { return (c.id & kTypedBit) == 0; });
   // Both halves offer their plans.
   EXPECT_GE(typed, 1);
   EXPECT_GE(token, 1);
   // A typed plan reclaimed frees its bytes; the next batch plans again.
   for (const auto& c : candidates)
-    if ((c.id & (std::uint64_t{1} << 63U)) != 0 && c.kind == llmp::memory::ReclaimKind::kPlan) {
+    if ((c.id & kTypedBit) != 0 && c.kind == llmp::memory::ReclaimKind::kPlan) {
       EXPECT_GT(pipeline_->Reclaim(c.kind, c.id), 0U);
       break;
     }

@@ -1,0 +1,224 @@
+{
+ "generator": "tools/reference/qwen_tower_hf_golden.py",
+ "image_processor": "Qwen2VLImageProcessor",
+ "images": {
+  "square": {
+   "bf16_vs_fp32": {
+    "block0": {
+     "max_abs": 0.04951143264770508,
+     "min_row_cosine": 0.9999829417854954,
+     "rel_rms": 0.004913593150860666
+    },
+    "embed": {
+     "max_abs": 0.03867053985595703,
+     "min_row_cosine": 0.9999941105427596,
+     "rel_rms": 0.0028329008641353533
+    },
+    "merged": {
+     "max_abs": 14.501068115234375,
+     "min_row_cosine": 0.997679909509862,
+     "rel_rms": 0.028039604210660957
+    },
+    "patch": {
+     "max_abs": 0.028174877166748047,
+     "min_row_cosine": 0.9999964876877636,
+     "rel_rms": 0.002266981006705947
+    },
+    "table": {
+     "max_abs": 0.015086174011230469,
+     "min_row_cosine": 0.9999975904072143,
+     "rel_rms": 0.0016512159610815155
+    }
+   },
+   "crop": [
+    0,
+    0,
+    480,
+    480
+   ],
+   "file": "photo-a.png",
+   "file_sha256": "905acbb7bdb8ab599f9aa9ea38c26b82443d485103658107519ab4985a52368f",
+   "grid_thw": [
+    1,
+    30,
+    30
+   ],
+   "height": 480,
+   "max_unit_minus_byte": 1.4725853425545665e-08,
+   "rgb_sha256": "3b96db0432fabdb29c43c056dfe51603c25a22afc53b9a0afa6bc04d34a55f65",
+   "rows": {
+    "block0": [
+     900,
+     1152
+    ],
+    "embed": [
+     900,
+     1152
+    ],
+    "merged": [
+     225,
+     5120
+    ],
+    "patch": [
+     900,
+     1152
+    ],
+    "table": [
+     900,
+     1152
+    ]
+   },
+   "source_size": [
+    480,
+    480
+   ],
+   "width": 480
+  },
+  "tall": {
+   "bf16_vs_fp32": {
+    "block0": {
+     "max_abs": 0.047743797302246094,
+     "min_row_cosine": 0.9999838670874837,
+     "rel_rms": 0.004736615182599023
+    },
+    "embed": {
+     "max_abs": 0.04238605499267578,
+     "min_row_cosine": 0.9999937384501724,
+     "rel_rms": 0.002827808131902902
+    },
+    "merged": {
+     "max_abs": 9.186233520507812,
+     "min_row_cosine": 0.9954724567770551,
+     "rel_rms": 0.03512882840268988
+    },
+    "patch": {
+     "max_abs": 0.029613971710205078,
+     "min_row_cosine": 0.9999965174232208,
+     "rel_rms": 0.0022574744140190367
+    },
+    "table": {
+     "max_abs": 0.0152435302734375,
+     "min_row_cosine": 0.9999978270792358,
+     "rel_rms": 0.0016306028469722012
+    }
+   },
+   "crop": null,
+   "file": "tall-a.png",
+   "file_sha256": "e973cde9d29f84a67295415b757ec5faecf5462cd3df33b01fa50680bba61958",
+   "grid_thw": [
+    1,
+    42,
+    18
+   ],
+   "height": 672,
+   "max_unit_minus_byte": 1.4725853425545665e-08,
+   "rgb_sha256": "604174bad4a95a32dd51585f0598e3f6f88523e35946b6680bdd10c2abcd369a",
+   "rows": {
+    "block0": [
+     756,
+     1152
+    ],
+    "embed": [
+     756,
+     1152
+    ],
+    "merged": [
+     189,
+     5120
+    ],
+    "patch": [
+     756,
+     1152
+    ],
+    "table": [
+     756,
+     1152
+    ]
+   },
+   "source_size": [
+    288,
+    672
+   ],
+   "width": 288
+  },
+  "wide": {
+   "bf16_vs_fp32": {
+    "block0": {
+     "max_abs": 0.0491490364074707,
+     "min_row_cosine": 0.9999823620500978,
+     "rel_rms": 0.0049550064209293535
+    },
+    "embed": {
+     "max_abs": 0.04036092758178711,
+     "min_row_cosine": 0.9999928652081107,
+     "rel_rms": 0.002836485030165176
+    },
+    "merged": {
+     "max_abs": 10.583343505859375,
+     "min_row_cosine": 0.9769015433251956,
+     "rel_rms": 0.029963704947154047
+    },
+    "patch": {
+     "max_abs": 0.03014516830444336,
+     "min_row_cosine": 0.9999958669895869,
+     "rel_rms": 0.002269856750739931
+    },
+    "table": {
+     "max_abs": 0.015086174011230469,
+     "min_row_cosine": 0.9999972148439007,
+     "rel_rms": 0.0016406190870508455
+    }
+   },
+   "crop": null,
+   "file": "wide-a.png",
+   "file_sha256": "306acc1b382d1b413716c07d6ff54a8d35a6c194760d8b60d417da0bd30dbce9",
+   "grid_thw": [
+    1,
+    30,
+    56
+   ],
+   "height": 480,
+   "max_unit_minus_byte": 1.4725853425545665e-08,
+   "rgb_sha256": "c698be8ab7acbaa73277f84ae002dce50ba06ada298234c70c1b590ec43668bf",
+   "rows": {
+    "block0": [
+     1680,
+     1152
+    ],
+    "embed": [
+     1680,
+     1152
+    ],
+    "merged": [
+     420,
+     5120
+    ],
+    "patch": [
+     1680,
+     1152
+    ],
+    "table": [
+     1680,
+     1152
+    ]
+   },
+   "source_size": [
+    896,
+    480
+   ],
+   "width": 896
+  }
+ },
+ "interpolation": {
+  "align_corners": true,
+  "mode": "bilinear"
+ },
+ "repo": "Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c",
+ "spread": "bfloat16 as stored, sdpa attention, against the truth",
+ "stored_dtypes": [
+  "torch.bfloat16"
+ ],
+ "torch": "2.13.0a0+9186a08b2c.nv26.07",
+ "transformers": "5.22.1",
+ "truth": "float32 (BF16 weights widened), TF32 off, eager attention"
+}

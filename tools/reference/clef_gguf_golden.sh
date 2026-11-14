@@ -27,6 +27,14 @@
 #                                           compositions posted concurrently
 #                                           (BATCHES, 3 repeats each); then the
 #                                           `batched` step (OUT/batched-j1.json)
+#   MMPROJ=FILE clef_gguf_golden.sh REPO@REV FILE OUT [VARIANT...]
+#                                           slice P1c: the IMAGE_REQUESTS (files of
+#                                           docs/experiments/m35-p3b1-tower/inputs,
+#                                           mounted read-only, sent as data URLs) with
+#                                           the repository's mmproj FILE; the variant
+#                                           mmcpu keeps the encoder on the CPU
+#                                           (--no-mmproj-offload); `variance` compares
+#                                           every request
 set -euo pipefail
 umask 077
 repo="${1:?repo}" file="${2:?file}" out="$(realpath -m "${3:?OUT}")"
@@ -34,6 +42,15 @@ shift 3
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
 mkdir -p "$out"
+inputs="$(cd "$here/../../docs/experiments/m35-p3b1-tower/inputs" && pwd)"
+media="" media_client="" media_mount="" compared="0 1 2 3 5" pack_images=""
+if [ -n "${MMPROJ:-}" ]; then
+  media="--mmproj /model/$MMPROJ"
+  media_client="--images /inputs"
+  media_mount="-v $inputs:/inputs:ro"
+  compared="0 1 2 3 4"
+  pack_images="--images $inputs"
+fi
 # The compositions slice J1's native test runs (request indices), and two
 # that put each compared request beside a peer.
 BATCHES="0,1:1,0:1,2,3,4:4,3,2,1:2,4,1,3:0,4:0,5:5,1,2,3"
@@ -44,11 +61,12 @@ run() {  # NAME LABEL [--no-cache-prompt] [--batched] FLAGS...  (-np 1 -c 16384 
   if [ "${1:-}" = --batched ]; then client="--batches $BATCHES --batch-repeats 3"; shift; fi
   sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
     --tmpfs /tmp:rw,exec,size=4g -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --gpus all \
-    -v "/mnt/llm/checkpoints/hf/$repo:/model:ro" -v "$here:/gen:ro" -v "$out:/out" \
+    -v "/mnt/llm/checkpoints/hf/$repo:/model:ro" -v "$here:/gen:ro" -v "$out:/out" $media_mount \
     --entrypoint /bin/sh "$ll_id" -c "
-      cd /app && LD_LIBRARY_PATH=/app ./llama serve -m /model/$file --host 127.0.0.1 --port 8099 \
-        -np ${NP:-1} -c ${CTX:-16384} $* > /out/server-$name.log 2>&1 &
-      python3 -I -B /gen/clef_gguf_golden.py --port 8099 --label '$label' --out /out/$name.json $client
+      cd /app && LD_LIBRARY_PATH=/app ./llama serve -m /model/$file $media --host 127.0.0.1 \
+        --port 8099 -np ${NP:-1} -c ${CTX:-16384} $* > /out/server-$name.log 2>&1 &
+      python3 -I -B /gen/clef_gguf_golden.py --port 8099 --label '$label' --out /out/$name.json \
+        $client $media_client
       status=\$?; kill %1; exit \$status"
 }
 if [ $# -gt 0 ]; then
@@ -62,6 +80,8 @@ if [ $# -gt 0 ]; then
       host) run host "fa on, weights in host memory (-ngl 0)" -ngl 0 -fa on -b 16384 -ub 16384 ;;
       nocache) run nocache "fa on, cache_prompt false (timing)" --no-cache-prompt -ngl 999 -fa on \
         -b 16384 -ub 16384 ;;
+      mmcpu) run mmcpu "fa on, the encoder on the CPU (--no-mmproj-offload)" -ngl 999 -fa on \
+        -b 16384 -ub 16384 --no-mmproj-offload ;;
       np1) run np1 "fa on, -np 1 (J1 solo)" -ngl 999 -fa on -b 16384 -ub 16384 ;;
       np4) NP=4 CTX=65536 run np4 "fa on, -np 4, concurrent compositions (J1 batched)" --batched \
         -ngl 999 -fa on -b 16384 -ub 16384 ;;
@@ -76,11 +96,12 @@ if [ $# -gt 0 ]; then
   fi
   [ ${#ran[@]} -gt 0 ] || exit 1
   python3 -I -B "$here/clef_gguf_golden.py" variance --repo "$repo" --file "$file" \
-    --out-dir "$out" --compared 0 1 2 3 5 --variants "${ran[@]}"
+    --out-dir "$out" --compared $compared --variants "${ran[@]}"
   exit 0
 fi
 for fa in on off; do
   run "fa-$fa" "fa $fa" -ngl 999 -fa "$fa" -b 16384 -ub 16384
 done
 python3 -I -B "$here/clef_gguf_golden.py" pack --hf-root /mnt/llm/checkpoints/hf --repo "$repo" \
-  --file "$file" --out-dir "$out" --command "tools/reference/clef_gguf_golden.sh $repo $file OUT"
+  --file "$file" --out-dir "$out" $pack_images ${MMPROJ:+--mmproj "$MMPROJ"} \
+  --command "${MMPROJ:+MMPROJ=$MMPROJ }tools/reference/clef_gguf_golden.sh $repo $file OUT"

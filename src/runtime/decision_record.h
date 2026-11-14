@@ -35,6 +35,11 @@ struct DecisionRecord {
   // order (noul: true, false; choice: by key; score: by level).
   std::vector<components::DecisionQuestion> spans;
   std::vector<std::vector<std::string>> option_ids;
+  // Its images' rows (slice P1c): image i's rows start at media_first[i]
+  // and are media_rows[i] long (the encoder's rows, which replace the
+  // placeholder tokens there; each a copy of the template's media_begin
+  // token, as the chat route's media rows are).
+  std::vector<std::uint32_t> media_first, media_rows;
 };
 
 // json.dumps(value, ensure_ascii=False, separators=(",", ":"),
@@ -51,9 +56,13 @@ std::expected<std::vector<DecisionOption>, api::Error> DecisionOptions(
 
 // The record; refused (400) for a record whose fixed parts exceed
 // `max_length` tokens (the state is cut to what fits, as upstream does).
+// `image_rows`: each of the request's images' encoder rows, in order (its
+// fit's), which upstream counts among the fixed parts; refused when the
+// template takes no images.
 std::expected<DecisionRecord, api::Error> EncodeDecisionRecord(
     const tokenizer::Tokenizer& tokenizer, const spec::DecisionTemplate& form,
-    const api::SystemOneRequest& request, std::uint32_t max_length);
+    const api::SystemOneRequest& request, std::uint32_t max_length,
+    std::span<const std::uint32_t> image_rows = {});
 
 // The answers of every question from its options' logits (the record's
 // order): each question's softmax; noul P(true); choice the argmax and

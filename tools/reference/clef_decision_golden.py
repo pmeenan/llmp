@@ -24,7 +24,13 @@ Run only through ``clef_decision_golden.sh`` (the pinned llmp-hf-reference
 image, GPU, no network, archive read-only). Usage:
 
   clef_decision_golden.py --hf-root ROOT --repo REPO@REVISION --out-dir OUT
-      --image IMAGE --command CMD [--no-fp32]
+      --image IMAGE --command CMD [--no-fp32] [--images DIR]
+
+With ``--images DIR`` (slice P1c) it runs IMAGE_REQUESTS instead, each
+record's images from DIR through the revision's own processor
+(``encode_record(..., processor=...)``: its placeholders after the system
+turn's STATE line, the image rows the processor's grid), and records each
+case's media offset and grids beside its tokens.
 """
 
 import argparse
@@ -96,6 +102,47 @@ REQUESTS = [
     {"model": "clef", "state": "ok", "questions": {"is_greeting": {"type": "noul"}}},
 ]
 
+# Slice P1c: records with images (upstream's `images`, each a file of
+# docs/experiments/m35-p3b1-tower/inputs/: crops to the 32-pixel cell, which
+# transformers' smart_resize, llama.cpp mtmd's fit and the native fit all
+# leave unchanged, so every reference encodes the same pixels). Each
+# request's "images" name files; the generators pass them as upstream's
+# processor takes them (PIL images) or as Jev's data URLs (llama.cpp and
+# the native route). The last request is the first one's text alone: the
+# control (the image must move its answers by more than the bounds).
+IMAGE_REQUESTS = [
+    {"model": "clef", "images": ["shapes-a.png"],
+     "state": "Three coloured shapes on a white background.",
+     "questions": {
+         "leftmost": {"type": "choice", "instructions": "Which shape is furthest to the left?",
+                      "criteria": {"circle": "A round shape.", "square": "A shape with four "
+                                   "equal sides.", "triangle": "A shape with three sides."}},
+         "has_green": {"type": "noul", "instructions": "Is any of the shapes green?"}}},
+    {"model": "clef", "images": ["shapes-a.png", "tall-a.png"],
+     "state": {"task": "compare the two images", "source": "test card"},
+     "questions": {
+         "count": {"type": "score",
+                   "instructions": "How many coloured shapes does the first image show?",
+                   "criteria": ["none", "one", "two", "three", "four or more"]},
+         "same": {"type": "noul", "instructions": "Are the two images identical?"}}},
+    {"model": "clef", "images": ["photo-a.png"], "state": "A display test pattern.",
+     "questions": {
+         "pattern": {"type": "choice", "instructions": "What does the pattern consist of?",
+                     "criteria": {"rings": "Concentric rings.", "stripes": "Parallel stripes.",
+                                  "text": "Printed text.", "faces": "Human faces."}},
+         "colourful": {"type": "noul", "instructions": "Does it use many colours?"}}},
+    {"model": "clef", "images": ["wide-a.png"], "state": "ok",
+     "questions": {"blank": {"type": "noul", "instructions": "Is the image blank?"},
+                   "quality": {"type": "score", "instructions": "How sharp is the image?",
+                               "criteria": ["blurry", "soft", "sharp"]}}},
+    {"model": "clef", "state": "Three coloured shapes on a white background.",
+     "questions": {
+         "leftmost": {"type": "choice", "instructions": "Which shape is furthest to the left?",
+                      "criteria": {"circle": "A round shape.", "square": "A shape with four "
+                                   "equal sides.", "triangle": "A shape with three sides."}},
+         "has_green": {"type": "noul", "instructions": "Is any of the shapes green?"}}},
+]
+
 
 def load_upstream(directory: Path):
     name = "clef_joint_schema_model_" + hashlib.sha256(str(directory).encode()).hexdigest()[:12]
@@ -114,6 +161,17 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--command", required=True)
     parser.add_argument("--no-fp32", action="store_true")
+    parser.add_argument("--fp32-tower", action="store_true",
+                        help="slice P1c's tower check: the bf16 modes with the visual tower in "
+                             "float32 (its rows cast to the backbone's BF16 where they enter "
+                             "it), the truth for the BF16 image arm (with --no-tf32)")
+    parser.add_argument("--no-tf32", action="store_true",
+                        help="TF32 off for every float32 product (the pinned image enables it "
+                             "by default; the wrapper also clears its overrides)")
+    parser.add_argument("--images", default="",
+                        help="IMAGE_REQUESTS (slice P1c), their files read from this directory "
+                             "and passed through the revision's own processor, in place of "
+                             "REQUESTS")
     args = parser.parse_args()
 
     import torch
@@ -121,10 +179,28 @@ def main():
     from safetensors.torch import load_file
 
     torch.manual_seed(0)
+    if args.no_tf32:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     directory = Path(args.hf_root) / args.repo
     upstream = load_upstream(directory)
     tokenizer = transformers.AutoTokenizer.from_pretrained(directory, local_files_only=True)
-    records = [upstream.encode_record(tokenizer, r) for r in REQUESTS]
+    requests, processor = REQUESTS, None
+    if args.images:
+        from PIL import Image
+        requests = IMAGE_REQUESTS
+        processor = transformers.AutoProcessor.from_pretrained(directory, local_files_only=True)
+
+        def opened(request):
+            out = dict(request)
+            if "images" in request:
+                out["images"] = [Image.open(Path(args.images) / name).convert("RGB")
+                                 for name in request["images"]]
+            return out
+        records = [upstream.encode_record(tokenizer, opened(r), processor=processor)
+                   for r in requests]
+    else:
+        records = [upstream.encode_record(tokenizer, r) for r in requests]
     head_config = json.loads((directory / "joint_head_config.json").read_text())
     head_state = load_file(directory / "joint_head.safetensors")
 
@@ -132,6 +208,13 @@ def main():
         backbone = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(
             directory, dtype=dtype, device_map={"": "cuda"}, local_files_only=True)
         backbone.config.use_cache = False
+        if args.fp32_tower:
+            visual = backbone.model.visual.to(torch.float32)
+
+            def narrowed(module, inputs, out):
+                out.pooler_output = out.pooler_output.to(dtype)
+                return out
+            visual.register_forward_hook(narrowed)
         head = upstream.JointSchemaHead(**head_config)
         head.load_state_dict({k: v.to(dtype) for k, v in head_state.items()}, strict=True)
         head = head.to(device="cuda", dtype=dtype)
@@ -189,7 +272,7 @@ def main():
     variance["bf16_batched_or_order_vs_bf16"] = worst
 
     cases = []
-    for r, (request, record) in enumerate(zip(REQUESTS, records)):
+    for r, (request, record) in enumerate(zip(requests, records)):
         questions = []
         for q, question in enumerate(record.questions):
             entry = {"question_id": question.question_id, "type": question.question_type,
@@ -200,10 +283,18 @@ def main():
                 entry[f"logits_{mode}"] = modes[mode][r][q]
                 entry[f"probabilities_{mode}"] = probs(modes[mode][r][q])
             questions.append(entry)
-        cases.append({"request": request, "input_ids": list(record.input_ids),
-                      "questions": questions})
+        case = {"request": request, "input_ids": list(record.input_ids),
+                "questions": questions}
+        if record.media:
+            # Where the media's tokens start and each image's grid (t, h, w
+            # in patches): what the native record and fit must equal.
+            case["media_offset"] = record.media["token_offset"]
+            case["image_grid_thw"] = record.media["image_grid_thw"].tolist()
+        cases.append(case)
     out_dir = Path(args.out_dir)
     output = {"generator": "tools/reference/clef_decision_golden.py", "repo": args.repo,
+              "tower": "float32" if args.fp32_tower else "as the backbone",
+              "tf32": "off" if args.no_tf32 else "the image's default (on)",
               "truth": truth, "variance": variance, "timing": timing,
               "transformers": transformers.__version__, "torch": torch.__version__,
               "cases": cases}
@@ -211,6 +302,8 @@ def main():
     print(json.dumps({"variance": variance, "timing": timing}, indent=1, sort_keys=True))
     files = ["config.json", "tokenizer.json", "tokenizer_config.json", "joint_head.safetensors",
              "joint_head_config.json", "joint_schema_model.py"]
+    if args.images:
+        files.append("processor_config.json")
     golden.write_provenance(
         out_dir, generator="tools/reference/clef_decision_golden.py", command=args.command,
         image=args.image,
@@ -219,7 +312,10 @@ def main():
         checkpoints=[golden.archive_files(args.hf_root, args.repo, files,
                                           verify_bytes=("joint_schema_model.py",
                                                         "joint_head_config.json"))],
-        outputs=[OUTPUT], inputs={"requests": REQUESTS})
+        outputs=[OUTPUT], inputs={"requests": requests, **(
+            {"images": {name: golden.sha256_file(Path(args.images) / name)
+                        for name in sorted({n for r in requests for n in r.get("images", [])})}}
+            if args.images else {})})
 
 
 if __name__ == "__main__":

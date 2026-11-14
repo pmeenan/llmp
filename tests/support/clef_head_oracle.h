@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 Alibaba Cloud
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
@@ -7,7 +8,7 @@
 // pipeline). Its golden values come from upstream joint_schema_model.py
 // (tools/reference/clef_head_golden.py). Also the record prompt encoding that
 // joint_schema_model.py's encode_record performs, with the token spans the
-// head reads. Clef is not served: /v1/systemone refuses (D-128).
+// head reads. The served head is components/decision_head.h (slice P1).
 
 #pragma once
 

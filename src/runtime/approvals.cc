@@ -1105,6 +1105,18 @@ constexpr std::array kGemma4E4bAudioSources{SourceReceipt{
 constexpr std::array kQwen38VisionSources{SourceReceipt{
     "mmproj-Qwen3.8-27B-BF16.gguf",
     "de2a49866988ea272c43dc2a43ee2662c25725a717ca5b9059ea420a97f53fe8", 931145888ULL}};
+// Clef's and Clef-Flash's Qwen3-VL towers (slice P1c), the decision
+// models' encoders. Clef's mmproj holds Qwen3.8-27B's tower tensor for
+// tensor (all 334 byte-equal; its inventory and spec are the qwen38
+// approval's); Clef-Flash's projects to 4,096. Gated by their decisions
+// with images against upstream and llama.cpp; not every arm passes yet
+// (docs/experiments/m35-p1c-clef-images/README.md).
+constexpr std::array kClefVisionSources{SourceReceipt{
+    "mmproj-Clef-BF16.gguf", "2a3e89934a6dbd7d4c53868cd810b89c50095dd324f846d62f4e8c779547e234",
+    931146304ULL}};
+constexpr std::array kClefFlashVisionSources{SourceReceipt{
+    "mmproj-Clef-Flash-BF16.gguf",
+    "a98ed89767816b8505e126904c4f9102976d35c88321d9deb97ac67d1626d143", 921704928ULL}};
 // Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
 // gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
 constexpr std::array kEncoderApprovals{
@@ -1143,6 +1155,24 @@ constexpr std::array kEncoderApprovals{
              .tensors = 334,
              .inventory = "36143f70f22c4f381cff48ad01e6b49ab84ac7111ef34d1cbfbbca024d82e060",
              .spec = "33f9a4e442fdf376e840b19e56b975e25b0fbf537026bdaf990e3e061d0b12b1",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "clef-vision-bf16",
+             .label = "Qwen3VLVision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kClefVisionSources,
+             .tensors = 334,
+             .inventory = "36143f70f22c4f381cff48ad01e6b49ab84ac7111ef34d1cbfbbca024d82e060",
+             .spec = "33f9a4e442fdf376e840b19e56b975e25b0fbf537026bdaf990e3e061d0b12b1",
+             .policy = ApprovedPolicy::kNone},
+    Approval{.name = "clef-flash-vision-bf16",
+             .label = "Qwen3VLVision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kClefFlashVisionSources,
+             .tensors = 334,
+             .inventory = "33895af0af29bd033ca774615f54018277c29e3352c8128aa8db20d3b6a22e20",
+             .spec = "3335e821e460446184a5d4a31974d436b9f0cba696e080fba02cca646d65a832",
              .policy = ApprovedPolicy::kNone},
     Approval{.name = "gemma-4-e4b-it-audio-bf16",
              .label = "Gemma4Audio",

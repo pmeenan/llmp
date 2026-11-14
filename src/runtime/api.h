@@ -260,6 +260,15 @@ struct SystemOneQuestion {
   std::string true_json, false_json;
 };
 
+// One of a decision request's images (upstream's `images`): its encoded
+// bytes, from a base64 data URL (or raw base64) decoded at parse; its media
+// type as the URL stated it. Decoded and fitted by the decision model's
+// encoder (slice P1c).
+struct SystemOneImage {
+  std::string media_type;
+  std::vector<std::uint8_t> bytes;
+};
+
 struct SystemOneRequest {
   std::string model;
   // The state as sent: a string's text, or (state_json) a JSON value's
@@ -267,6 +276,9 @@ struct SystemOneRequest {
   std::string state;
   bool state_json = false;
   std::vector<SystemOneQuestion> questions;
+  // Its images in order (upstream's record places them after the system
+  // turn's STATE line, before the state); empty: a text record.
+  std::vector<SystemOneImage> images;
   std::vector<std::string> ignored;
 };
 

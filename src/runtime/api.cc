@@ -194,6 +194,9 @@ std::uint64_t RequestBytes(const CompletionRequest& request) {
 std::uint64_t RequestBytes(const SystemOneRequest& request) {
   std::uint64_t bytes =
       sizeof(SystemOneRequest) + request.model.capacity() + request.state.capacity();
+  bytes += request.images.capacity() * sizeof(SystemOneImage);
+  for (const SystemOneImage& image : request.images)
+    bytes += image.media_type.capacity() + image.bytes.capacity();
   bytes += request.questions.capacity() * sizeof(SystemOneQuestion);
   for (const SystemOneQuestion& q : request.questions) {
     bytes += q.id.capacity() + q.prompt.capacity();

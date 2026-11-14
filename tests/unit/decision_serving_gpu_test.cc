@@ -49,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -57,6 +58,7 @@
 
 #include "artifact/composition.h"
 #include "base/json.h"
+#include "base/media.h"
 #include "base/sha256.h"
 #include "catalog/catalog.h"
 #include "engine/paged_node.h"
@@ -69,6 +71,7 @@
 #include "spec/decision.h"
 #include "spec/mappings/clef.h"
 #include "support/golden.h"
+#include "tokenizer/tokenizer.h"
 #include "v1_frozen.h"
 
 namespace {
@@ -79,6 +82,20 @@ namespace json = llmp::base::json;
 namespace gd = llmp::test_support::golden;
 
 constexpr std::string_view kExperiment = "m35-p1-clef-decision";
+// The published backbones (P1c's re-imports with the qwen35 mapping's
+// rope_sections, P3b-1a; the text tests take them too).
+constexpr std::string_view kP1cFlashBf16 =
+    "70ed76f278313568e1de791948f985548bfd978af0abcedd36058d9bf5cb7816";
+constexpr std::string_view kP1cFlashQ4 =
+    "bbe14d4db9a54082f21108d9f06640fa8b9b3094deb10fdbffe5a452b6c62d0a";
+constexpr std::string_view kP1cFlashQ8 =
+    "02a18a51c8809c75f335154ae82c28941850efe47c70a8e1e978bac7ffaeb857";
+constexpr std::string_view kP1cClefBf16 =
+    "10f14b5af6e0322d1db6036bf9e2cf11dc6e64e96fa9a663819929fd3ba88b25";
+constexpr std::string_view kP1cClefQ4 =
+    "ee2e70afd8bbeb99e2242f2b727a8c147f4b9a1cae10c9b0569020e238fe2d60";
+constexpr std::string_view kP1cClefQ8 =
+    "ef71cc1084025cc1048a28a873fdcceb2add91acf6593128ba182f2faa1f5d41";
 // The requests llama.cpp's record matches upstream's on (by token count),
 // for Clef-Flash and Clef alike,
 // written from the reference runs (p1-ref4-*), before the native ones.
@@ -194,7 +211,14 @@ struct Case {
   std::vector<std::vector<double>> upstream;
   // llama.cpp's answers (a GGUF case it references): its response fields.
   std::optional<json::Value> reference{};
+  // A record with images (slice P1c): where upstream's media tokens start
+  // (its first image's begin token) and each image's grid in patches (h, w).
+  std::optional<std::uint32_t> media_offset{};
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> grids{};
 };
+
+// The images' directory (slice P1c's inputs: P3b-1b's crops to the cell).
+fs::path ImageInputs() { return gd::DefaultPaths().experiments / "m35-p3b1-tower" / "inputs"; }
 
 class DecisionServingGpu : public ::testing::Test {
  protected:
@@ -210,6 +234,20 @@ class DecisionServingGpu : public ::testing::Test {
       first = false;
       json::AppendQuoted(request.key(m), body);
       body += ':';
+      if (request.key(m) == "images") {
+        // The golden names its images' files (P1c); sent as Jev's data URLs.
+        const auto names = request.member(m);
+        body += '[';
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          std::ifstream in(ImageInputs() / std::string(names.at(i).string()), std::ios::binary);
+          const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                                std::istreambuf_iterator<char>());
+          if (i > 0) body += ',';
+          body += "\"data:image/png;base64," + llmp::runtime::api::Base64Encode(bytes) + '"';
+        }
+        body += ']';
+        continue;
+      }
       json::AppendValue(request.member(m), body);
     }
     body += ",\"questions\":{";
@@ -248,6 +286,14 @@ class DecisionServingGpu : public ::testing::Test {
     cfg::ModelEntry entry;
     entry.name = "clef";
     entry.composition = *id;
+    if (!encoder_.empty()) {
+      // Slice P1c: the token stage's vision encoder (the composition's
+      // images), its published v1 artifact by name.
+      const auto vision = llmp::test_support::V1IdNamed(encoder_);
+      ASSERT_TRUE(vision) << "no published v1 " << encoder_ << " in "
+                          << llmp::test_support::V1IdsPath();
+      entry.encoder = *vision;
+    }
     // No context: a decision composition's token stage defaults to twice
     // its record's max_length (the trained 262,144 refuses at setup in the
     // D256 vector attention, README).
@@ -289,6 +335,13 @@ class DecisionServingGpu : public ::testing::Test {
       // the only order the record depends on (state and criteria are
       // rendered sorted, choice options by key).
       k.body = Body(*jc.find("request"), *jc.find("questions"));
+      if (const auto offset = jc.find("media_offset")) {
+        k.media_offset = static_cast<std::uint32_t>(offset->int64().value());
+        const auto grids = *jc.find("image_grid_thw");
+        for (std::size_t g = 0; g < grids.size(); ++g)
+          k.grids.push_back({static_cast<std::uint32_t>(grids.at(g).at(1).int64().value()),
+                             static_cast<std::uint32_t>(grids.at(g).at(2).int64().value())});
+      }
       const auto ids = *jc.find("input_ids");
       for (std::size_t i = 0; i < ids.size(); ++i)
         k.ids.push_back(static_cast<std::int32_t>(ids.at(i).int64().value()));
@@ -399,6 +452,68 @@ class DecisionServingGpu : public ::testing::Test {
       for (std::size_t o = 0; o < a.answers[q].probabilities.size() && o < truth[q].size(); ++o)
         worst = std::max(worst, std::abs(a.answers[q].probabilities[o] - truth[q][o]));
     return worst;
+  }
+
+  // The largest option difference between two references' answers.
+  static double WorstBetween(const std::vector<std::vector<double>>& a,
+                             const std::vector<std::vector<double>>& b) {
+    double worst = 0;
+    for (std::size_t q = 0; q < a.size() && q < b.size(); ++q)
+      for (std::size_t o = 0; o < a[q].size() && o < b[q].size(); ++o)
+        worst = std::max(worst, std::abs(a[q][o] - b[q][o]));
+    return worst;
+  }
+  // The owner's rule (2026-11-13, AGENTS.md rule 11): an answer outside the
+  // reference's bound still passes when it is at least as close to the truth
+  // arm (upstream's own answers, where the reference is another engine) as
+  // the reference is. Prints which way a case passed.
+  bool PassesQuality(std::size_t c, const rt::api::SystemOneResult& got, double bound,
+                     std::string_view what) {
+    const double d = WorstOf(got, cases_[c].truth);
+    if (d <= bound) return true;
+    if (cases_[c].upstream.empty()) return false;
+    if (upstream_is_reference_) {
+      // The truth is the better-founded run (P1c's float32-tower truth);
+      // `upstream` is the reference it replaced (upstream's BF16 tower).
+      const double theirs = WorstBetween(cases_[c].truth, cases_[c].upstream);
+      std::printf(
+          "%s case %zu: outside the truth's bound (%.6g > %.6g); the replaced reference's "
+          "distance from the truth %.6g: %s\n",
+          std::string(what).c_str(), c, d, bound, theirs,
+          d <= theirs ? "closer, passes" : "farther, fails");
+      return d <= theirs;
+    }
+    const double mine = WorstOf(got, cases_[c].upstream);
+    const double theirs = WorstBetween(cases_[c].truth, cases_[c].upstream);
+    std::printf(
+        "%s case %zu: outside the reference's bound (%.6g > %.6g); against upstream's truth "
+        "native %.6g, reference %.6g: %s\n",
+        std::string(what).c_str(), c, d, bound, mine, theirs,
+        mine <= theirs ? "closer, passes" : "farther, fails");
+    return mine <= theirs;
+  }
+
+  // Another upstream golden's `mode` answers as the reference a better
+  // truth replaced (PassesQuality's closer-to-truth arm).
+  void LoadReplaced(std::string_view golden_dir, std::string_view mode) {
+    auto doc = gd::LoadJson(golden_dir, "clef_decision_golden.json");
+    ASSERT_TRUE(doc) << doc.error();
+    const auto cases = *doc->root().find("cases");
+    ASSERT_EQ(cases.size(), cases_.size());
+    for (std::size_t c = 0; c < cases_.size(); ++c) {
+      const auto ids = *cases.at(c).find("input_ids");
+      ASSERT_EQ(ids.size(), cases_[c].ids.size()) << "case " << c;
+      for (std::size_t i = 0; i < ids.size(); ++i)
+        ASSERT_EQ(ids.at(i).int64().value(), cases_[c].ids[i]) << "case " << c << " token " << i;
+      const auto qs = *cases.at(c).find("questions");
+      cases_[c].upstream.clear();
+      for (std::size_t q = 0; q < qs.size(); ++q) {
+        auto& row = cases_[c].upstream.emplace_back();
+        const auto p = *qs.at(q).find("probabilities_" + std::string(mode));
+        for (std::size_t o = 0; o < p.size(); ++o) row.push_back(p.at(o).float64().value());
+      }
+    }
+    upstream_is_reference_ = true;
   }
 
   // `requests[i]` decided from `prepared[i]` (a record the test altered).
@@ -754,7 +869,157 @@ class DecisionServingGpu : public ::testing::Test {
     EXPECT_LE(Worst(after->front(), solo[4]), bounds->BatchedOf(4));
   }
 
+  // Slice P1c: the records with images. Each record equals upstream's
+  // encode_record (its image rows after the STATE line, each image's rows
+  // and grid its processor's; the native placeholder at those rows is the
+  // begin token, upstream's the image pad); each request alone, then all of
+  // them in one batch and reversed, within the bound against the
+  // reference; the record without its image (the last case, the first
+  // one's text alone) outside the bound against the first case's truth on
+  // some option (the registered control: the image's rows matter). No
+  // state outlives a request; solo timing printed.
+  void RunImages(std::string_view experiment, std::string_view bounds_key,
+                 std::string_view bounds_file) {
+    auto bounds = LoadBounds(experiment, bounds_key, bounds_file);
+    ASSERT_TRUE(bounds) << bounds.error();
+    ASSERT_GT(bounds->probability, 0);
+    const auto* form =
+        llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
+    ASSERT_NE(form, nullptr);
+    std::int32_t image_pad = -1;
+    {
+      std::vector<std::int32_t> pad;
+      ASSERT_TRUE(decision_->token()->tokenizer().Encode(
+          "<|image_pad|>",
+          {.special = llmp::tokenizer::SpecialTokens::kParse, .max_bytes = 64, .max_tokens = 64},
+          pad));
+      ASSERT_EQ(pad.size(), 1U);
+      image_pad = pad.front();
+    }
+    for (std::size_t c = 0; c < cases_.size(); ++c) {
+      auto prepared = decision_->Prepare(requests_[c]);
+      ASSERT_TRUE(prepared) << "case " << c << ": " << prepared.error().message;
+      auto tokens = prepared->record.tokens;
+      ASSERT_EQ(prepared->images.size(), cases_[c].grids.size()) << "case " << c;
+      for (std::size_t i = 0; i < prepared->images.size(); ++i) {
+        const auto first = prepared->record.media_first[i];
+        const auto rows = prepared->record.media_rows[i];
+        // upstream's grid in patches, merged 2 x 2: the native fit's.
+        const auto [h, w] = cases_[c].grids[i];
+        EXPECT_EQ(prepared->images[i]->grid_h * 2, h) << "case " << c << " image " << i;
+        EXPECT_EQ(prepared->images[i]->grid_w * 2, w) << "case " << c << " image " << i;
+        EXPECT_EQ(rows, h * w / 4) << "case " << c << " image " << i;
+        if (i == 0 && cases_[c].media_offset) EXPECT_EQ(first, *cases_[c].media_offset + 1);
+        for (std::uint32_t r = 0; r < rows && first + r < tokens.size(); ++r)
+          tokens[first + r] = image_pad;
+        std::printf("case %zu image %zu: rows [%u, +%u), grid %u x %u\n", c, i, first, rows,
+                    prepared->images[i]->grid_w, prepared->images[i]->grid_h);
+      }
+      EXPECT_EQ(tokens, cases_[c].ids) << "case " << c << ": the record differs from upstream's";
+      records_.push_back(prepared->record);
+      ASSERT_EQ(prepared->record.spans.size(), cases_[c].question_spans.size());
+      for (std::size_t q = 0; q < prepared->record.spans.size(); ++q) {
+        EXPECT_EQ(prepared->record.spans[q].span, cases_[c].question_spans[q]) << c << "/" << q;
+        EXPECT_EQ(prepared->record.spans[q].options, cases_[c].option_spans[q]) << c << "/" << q;
+      }
+    }
+    std::vector<rt::api::SystemOneResult> solo;
+    for (std::size_t c = 0; c < cases_.size(); ++c) {
+      const auto live = Live();
+      const std::array one{c};
+      (void)Decide(one);  // warm: the encoder's geometry, the head's plans
+      std::vector<double> timed, encode, token;
+      std::expected<std::vector<rt::api::SystemOneResult>, std::string> out =
+          std::unexpected("not run");
+      for (int r = 0; r < 5; ++r) {
+        const auto start = std::chrono::steady_clock::now();
+        out = Decide(one);
+        timed.push_back(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        ASSERT_TRUE(out) << "case " << c << ": " << out.error();
+        encode.push_back(decision_->last_encode_seconds());
+        token.push_back(decision_->last_token_seconds());
+      }
+      std::ranges::sort(timed);
+      std::ranges::sort(encode);
+      std::ranges::sort(token);
+      // The breakdown (medians of the same five runs): the images' encode,
+      // the token stage (prefill and heads), and the rest (prepare: decode
+      // and fit; the decision head's softmax and results).
+      std::printf("case %zu breakdown: encode %.4f s, token stage %.4f s, rest %.4f s\n", c,
+                  encode[2], token[2], timed[2] - encode[2] - token[2]);
+      EXPECT_EQ(Live(), live) << "case " << c << " left live state";
+      for (std::size_t i = 0; i < decision_->batch_capacity(); ++i) {
+        auto branch = decision_->token()->branch(i);
+        if (branch) EXPECT_TRUE((*branch)->history().empty());
+      }
+      const double worst = WorstOf(out->front(), cases_[c].truth);
+      std::printf(
+          "case %zu: %zu tokens, worst |p - truth| %.6g (bound %.6g), %.4f s (median of 5)\n", c,
+          cases_[c].ids.size(), worst, bounds->ProbabilityOf(c), timed[2]);
+      for (std::size_t q = 0; q < out->front().answers.size(); ++q) {
+        std::printf("  q%zu native", q);
+        for (const double p : out->front().answers[q].probabilities) std::printf(" %.5f", p);
+        std::printf(" | truth");
+        for (const double p : cases_[c].truth[q]) std::printf(" %.5f", p);
+        std::printf("\n");
+      }
+      if (cases_[c].truth.empty()) {
+        ADD_FAILURE() << "case " << c << " has no reference";
+      } else if (c + 1 == cases_.size()) {
+        // The text-only control record (P1c amendment, after gate8): P1c
+        // leaves it unchanged (bit-equal with and without the encoder), so
+        // its own score is P1's text tests' to gate; here it is printed.
+        std::printf("case %zu (text only, diagnostic): %s\n", c,
+                    PassesQuality(c, out->front(), bounds->ProbabilityOf(c), "solo")
+                        ? "within"
+                        : "outside (a text-path finding, gated by P1)");
+      } else {
+        EXPECT_TRUE(PassesQuality(c, out->front(), bounds->ProbabilityOf(c), "solo"))
+            << "case " << c << " against the reference";
+      }
+      solo.push_back(std::move(out->front()));
+    }
+    // The control: the first case's text without its image, against the
+    // first case's truth (the same questions and options).
+    const std::size_t control = cases_.size() - 1;
+    const double moved = WorstOf(solo[control], cases_[0].truth);
+    std::printf("control: case %zu (no image) against case 0's truth %.6g (bound %.6g)\n", control,
+                moved, bounds->ProbabilityOf(0));
+    EXPECT_GT(moved, bounds->ProbabilityOf(0)) << "the image's rows did not move the answers";
+    // Every request batched, within the bound against the reference (|p -
+    // solo| printed): batches of at most the model's capacity (4, so the
+    // prereg's one batch of all five is these four; README), image records
+    // alone and with the text-only record, each in both orders.
+    const std::vector<std::vector<std::size_t>> batches{
+        {0, 1, 2, 3}, {3, 2, 1, 0}, {4, 0, 1, 2}, {2, 1, 0, 4}};
+    for (const auto& batch : batches) {
+      ASSERT_LE(batch.size(), decision_->batch_capacity());
+      const auto live = Live();
+      auto out = Decide(batch);
+      ASSERT_TRUE(out) << out.error();
+      EXPECT_EQ(Live(), live) << "the batch left live state";
+      for (std::size_t i = 0; i < batch.size(); ++i) {
+        const auto c = batch[i];
+        const double q = WorstOf((*out)[i], cases_[c].truth);
+        std::printf(
+            "batch {%zu,%zu,%zu,%zu} case %zu: |p - truth| %.6g (bound %.6g), |p - solo| %.6g\n",
+            batch[0], batch[1], batch[2], batch[3], c, q, bounds->ProbabilityOf(c),
+            Worst((*out)[i], solo[c]));
+        const bool passes = PassesQuality(c, (*out)[i], bounds->ProbabilityOf(c), "batched");
+        if (c + 1 != cases_.size())  // the text-only control: a diagnostic (above)
+          EXPECT_TRUE(passes) << "case " << c << " in a batch";
+      }
+    }
+    // Reproducible: case 0 twice in a row, bit-equal.
+    auto a = Decide(std::array{std::size_t{0}});
+    auto b = Decide(std::array{std::size_t{0}});
+    ASSERT_TRUE(a && b);
+    EXPECT_TRUE(BitEqual(a->front(), b->front())) << "case 0 not reproducible";
+  }
+
   bool twin_ = false;
+  std::string encoder_;  // P1c: the token stage's encoder (a v1 name)
   fs::path scratch_;
   cfg::NodeConfig config_;
   cfg::RuntimeRoles roles_;
@@ -763,13 +1028,14 @@ class DecisionServingGpu : public ::testing::Test {
   std::unique_ptr<rt::Server> server_;
   rt::EngineDecision* decision_ = nullptr;
   std::vector<Case> cases_;
+  bool upstream_is_reference_ = false;  // LoadReplaced
   std::vector<rt::DecisionRecord> records_;
   std::expected<gd::JsonGolden, std::string> ll_ = std::unexpected("none");
   std::vector<rt::api::SystemOneRequest> requests_;
 };
 
 TEST_F(DecisionServingGpu, ClefFlashBf16AgainstUpstream) {
-  Open("0dbb73c7615e9866de4867f24864f16d3dafdb4516c1d55802fc8f2a10dbbf55", kExperiment, "fp32");
+  Open(kP1cFlashBf16, kExperiment, "fp32");
   if (HasFatalFailure()) return;
   RunAll(kExperiment, "clef-flash-bf16");
 }
@@ -779,8 +1045,7 @@ TEST_F(DecisionServingGpu, ClefFlashBf16AgainstUpstream) {
 // upstream records (bounds-v4: per request, llama.cpp's variance over more of its own
 // axes, registered after v2 failed on Q8_0; README).
 TEST_F(DecisionServingGpu, ClefFlashQ4KmAgainstLlamaCpp) {
-  Open("2caec9568e12109437bb9a8820e393697ced66ef52e279ee00c4f683449a79e0", kExperiment, "fp32",
-       "m35-p1-clef-decision-gguf-q4-k-m", kGgufCompared);
+  Open(kP1cFlashQ4, kExperiment, "fp32", "m35-p1-clef-decision-gguf-q4-k-m", kGgufCompared);
   if (HasFatalFailure()) return;
   // Request 2 joined: 0.00207 and 0.00215 from llama.cpp in two batches of
   // 4 against its alone bound of 0.00205 (twice llama.cpp's own spread for
@@ -789,8 +1054,7 @@ TEST_F(DecisionServingGpu, ClefFlashQ4KmAgainstLlamaCpp) {
          {{std::size_t{2}, 0.00215}});
 }
 TEST_F(DecisionServingGpu, ClefFlashQ80AgainstLlamaCpp) {
-  Open("b123e24c24a0e68d8076e9f034fef7104e904c2f352c1083eaee62374b4222c6", kExperiment, "fp32",
-       "m35-p1-clef-decision-gguf-q8-0", kGgufCompared);
+  Open(kP1cFlashQ8, kExperiment, "fp32", "m35-p1-clef-decision-gguf-q8-0", kGgufCompared);
   if (HasFatalFailure()) return;
   RunAll("m35-p1-clef-decision-gguf-q8-0", "clef-flash-gguf", "bounds-v4.json");
 }
@@ -803,7 +1067,7 @@ TEST_F(DecisionServingGpu, ClefFlashQ80AgainstLlamaCpp) {
 // batch's whole work.
 TEST_F(DecisionServingGpu, BackendBatchAnswersEachMemberAlone) {
   twin_ = true;
-  Open("0dbb73c7615e9866de4867f24864f16d3dafdb4516c1d55802fc8f2a10dbbf55", kExperiment, "fp32");
+  Open(kP1cFlashBf16, kExperiment, "fp32");
   if (HasFatalFailure()) return;
   ASSERT_GE(decision_->batch_capacity(), 4U);
   for (auto& request : requests_) request.model = "clef";
@@ -914,22 +1178,103 @@ TEST_F(DecisionServingGpu, BackendBatchAnswersEachMemberAlone) {
 // it), and its GGUF quants against llama.cpp on the same files.
 constexpr std::string_view kClefExperiment = "m35-p1-clef-decision-clef";
 TEST_F(DecisionServingGpu, ClefBf16AgainstUpstream) {
-  Open("ffa569b33c041a5e99e0cf0b4a9ad45ddce18cf9a1b8d7c24d82314df167b040", kClefExperiment, "bf16");
+  Open(kP1cClefBf16, kClefExperiment, "bf16");
   if (HasFatalFailure()) return;
   RunAll(kClefExperiment, "clef-bf16");
 }
 TEST_F(DecisionServingGpu, ClefQ4KmAgainstLlamaCpp) {
-  Open("cbca637a765a9c259f6f7ccb6e0e063ada1f782b74407a8482b44e76aa0c4bac", kClefExperiment, "bf16",
-       "m35-p1-clef-decision-clef-gguf-q4-k-m", kGgufCompared);
+  Open(kP1cClefQ4, kClefExperiment, "bf16", "m35-p1-clef-decision-clef-gguf-q4-k-m", kGgufCompared);
   if (HasFatalFailure()) return;
   RunAll("m35-p1-clef-decision-clef-gguf-q4-k-m", "clef-gguf");
 }
 
 TEST_F(DecisionServingGpu, ClefQ80AgainstLlamaCpp) {
-  Open("54339f8c3a0fc0851f10b64ee610106774d2995f2a3833e7ca96bdb52f9b8dd4", kClefExperiment, "bf16",
-       "m35-p1-clef-decision-clef-gguf-q8-0", kGgufCompared);
+  Open(kP1cClefQ8, kClefExperiment, "bf16", "m35-p1-clef-decision-clef-gguf-q8-0", kGgufCompared);
   if (HasFatalFailure()) return;
   RunAll("m35-p1-clef-decision-clef-gguf-q8-0", "clef-gguf");
+}
+
+// Slice P1c: the records with images (docs/experiments/m35-p1c-clef-images),
+// each composition's token stage with its mmproj's tower (`encoder`), its
+// backbone re-imported with the qwen35 mapping's rope_sections (P3b-1a).
+// Against upstream (BF16) or llama.cpp's /v1/systemone with the same mmproj
+// (GGUF; a case outside llama.cpp's bound passes when it is at least as close
+// to upstream's truth as llama.cpp is: the owner's rule, 2026-11-13).
+constexpr std::string_view kImages = "m35-p1c-clef-images";
+const std::vector<std::size_t> kImagesCompared{0, 1, 2, 3, 4};
+constexpr std::string_view kImagesFlash = "m35-p1c-clef-images/flash-bf16";
+constexpr std::string_view kImagesClef = "m35-p1c-clef-images/clef-bf16";
+TEST_F(DecisionServingGpu, ClefFlashImagesBf16AgainstUpstream) {
+  encoder_ = "clef-flash-vision";
+  Open(kP1cFlashBf16, kImagesFlash, "fp32");
+  if (HasFatalFailure()) return;
+  RunImages(kImages, "flash-bf16", "bounds.json");
+}
+TEST_F(DecisionServingGpu, ClefFlashImagesQ4KmAgainstLlamaCpp) {
+  encoder_ = "clef-flash-vision";
+  Open(kP1cFlashQ4, kImagesFlash, "fp32", "m35-p1c-clef-images/flash-q4_k_m", kImagesCompared);
+  if (HasFatalFailure()) return;
+  RunImages(kImages, "flash-q4_k_m", "bounds.json");
+}
+TEST_F(DecisionServingGpu, ClefFlashImagesQ80AgainstLlamaCpp) {
+  encoder_ = "clef-flash-vision";
+  Open(kP1cFlashQ8, kImagesFlash, "fp32", "m35-p1c-clef-images/flash-q8_0", kImagesCompared);
+  if (HasFatalFailure()) return;
+  RunImages(kImages, "flash-q8_0", "bounds.json");
+}
+// Clef BF16 with images, re-gated by the tower check (tower/prereg.json
+// amendments 1 and 2): the truth is upstream's decision with its visual
+// tower in float32 and TF32 off (clef-bf16-t32); the reference it replaced
+// is the same with the tower BF16 (clef-bf16-nt). Upstream's BF16-tower,
+// TF32-on golden (clef-bf16) is no longer gated against: its tower alone
+// moves case 3 by more than the bound (README).
+TEST_F(DecisionServingGpu, ClefImagesBf16AgainstUpstreamFp32Tower) {
+  encoder_ = "clef-vision";
+  Open(kP1cClefBf16, "m35-p1c-clef-images/clef-bf16-t32", "bf16");
+  if (HasFatalFailure()) return;
+  LoadReplaced("m35-p1c-clef-images/clef-bf16-nt", "bf16");
+  if (HasFatalFailure()) return;
+  RunImages(kImages, "clef-bf16-t32", "bounds-t32.json");
+}
+TEST_F(DecisionServingGpu, ClefImagesQ4KmAgainstLlamaCpp) {
+  encoder_ = "clef-vision";
+  Open(kP1cClefQ4, kImagesClef, "bf16", "m35-p1c-clef-images/clef-q4_k_m", kImagesCompared);
+  if (HasFatalFailure()) return;
+  RunImages(kImages, "clef-q4_k_m", "bounds.json");
+}
+TEST_F(DecisionServingGpu, ClefImagesQ80AgainstLlamaCpp) {
+  encoder_ = "clef-vision";
+  Open(kP1cClefQ8, kImagesClef, "bf16", "m35-p1c-clef-images/clef-q8_0", kImagesCompared);
+  if (HasFatalFailure()) return;
+  RunImages(kImages, "clef-q8_0", "bounds.json");
+}
+
+// P1c's owed check: Clef-Flash Q8_0's text-only record (the images
+// golden's case 4) decided without an encoder and with one (the vision
+// token stage, its injected setup shapes) is bit-equal, so its distance
+// from llama.cpp is the text path's, not the encoder wiring's.
+TEST_F(DecisionServingGpu, ClefFlashQ80TextRecordEqualWithAndWithoutEncoder) {
+  std::vector<rt::api::SystemOneResult> runs;
+  for (const bool with : {false, true}) {
+    encoder_ = with ? "clef-flash-vision" : "";
+    Open(kP1cFlashQ8, kImagesFlash, "fp32", "m35-p1c-clef-images/flash-q8_0", kImagesCompared);
+    if (HasFatalFailure()) return;
+    auto out = Decide(std::array{std::size_t{4}});
+    ASSERT_TRUE(out) << out.error();
+    std::printf("%s encoder:", with ? "with" : "without");
+    for (const auto& answer : out->front().answers)
+      for (const double p : answer.probabilities) std::printf(" %.17g", p);
+    std::printf("\n");
+    runs.push_back(std::move(out->front()));
+    TearDown();
+    scratch_.clear();
+    log_ = nullptr;
+    cases_.clear();
+    records_.clear();
+    requests_.clear();
+    ll_ = std::unexpected("none");
+  }
+  EXPECT_TRUE(BitEqual(runs[0], runs[1])) << "the encoder's token stage changes text numerics";
 }
 
 }  // namespace
