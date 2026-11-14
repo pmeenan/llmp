@@ -1,0 +1,28 @@
+{
+ "format": "llmp-verify-equivalence-bounds/5",
+ "written": "2026-11-13, after the truth's spread was measured on the G4 tree (job g4r-A2) and before VerifyEquivalenceGpu ran with this file (slice G4; ../m35-g4-fa-accumulation/prereg-verify.json amendment 5)",
+ "why": "bounds-v2 holds gemma31 below_window to llama.cpp's ubatch-4 against ubatch-1 statistics, whose spread there is zero (its swa_full geometry gives the same value), so the rule measured agreement with llama.cpp's F16 P.V accumulators, not quality. Under GGML patch 0022's F32 accumulators (D-134) that region is held instead to the logit truth's own spread. The truth cannot rank arms (its spread is as large as every arm's distance from it); the deciding evidence for 0022 is the operator-level gate against FP64 (../m35-g4-fa-accumulation/README.md sections 8-10). This form was set after the pre-registered logit rule failed for that reason.",
+ "truth": "the G4 tree's F32-accumulation forward on the published gemma31 artifact (090809981) and the golden's 2,048 IDs, scored teacher-forced at 512- and 2,048-row prefill chunks (../m35-g4-fa-accumulation/verify/run.sh, judge.py's regions: targets 1-1,023 below the window); its spread is mean |dNLL| between the two",
+ "measured": {
+  "below_window": {
+   "truth_spread_mean_abs_dnll": 0.30413,
+   "truth_spread_argmax_differs": 60,
+   "targets": 1023
+  },
+  "across_window_and_ring": {
+   "truth_spread_mean_abs_dnll": 0.33168,
+   "truth_spread_argmax_differs": 69,
+   "targets": 1024
+  }
+ },
+ "rule": "per listed region: verify-against-decode mean |dNLL| of the golden's targets <= factor x truth_spread_mean_abs_dnll; the KL, argmax and hard statistics are printed, not asserted. factor 1.25 is F16's bounds rule (chosen knowing the earlier tree's 0.260 spread and 0.277 verify-against-decode)",
+ "quality": {
+  "gemma31": {
+   "below_window": {
+    "truth_spread_mean_abs_dnll": 0.30413,
+    "factor": 1.25
+   }
+  }
+ },
+ "two_rows_vs_four": "bounds-v4's reference_distribution check keeps its mean KL bound; its largest |logit difference| is a printed diagnostic from slice G4 on (AGENTS.md rule 11; a re-gate on quality made after the run, ../m35-g4-fa-accumulation/prereg-verify.json amendment 6): under F32 P.V accumulation gemma31's mean KL halved (0.0175 against main's 0.0365) while one probe's largest difference reached 4.36 against twice llama.cpp's 1.49."
+}

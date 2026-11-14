@@ -60,8 +60,9 @@ std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) 
   const std::size_t kv2 = size(batch) * size(tile_k + tile_v) * sizeof(half2);
   const std::size_t q = std::size_t(cols) * (D / 2 + 4) * sizeof(half2);
   const std::size_t mask = size(Columns) * size(batch / 2 + 4) * sizeof(half2);
-  const std::size_t join =
-      size(warps) * size(std::min(cols, get_cols_per_warp(cc))) * size(combine + 4) * sizeof(half2);
+  // The combine buffer, sized by GGML patch 0022's helper (F32 partials, thin tiles).
+  const std::size_t join = llmp_fattn_mma_combine_bytes(
+      warps, std::min(cols, llmp_fattn_thin_f32(D) ? 8 : get_cols_per_warp(cc)), combine, cc);
   const auto kv = stages <= 1 ? kv1 : kv2;
   plan.shared_bytes = std::max(join, q_in_reg ? std::max(q, kv + mask) : q + kv + mask);
   plan.threads = threads;

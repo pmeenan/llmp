@@ -12,7 +12,11 @@ literal completions refuse `stream`), greedy, no prompt cache:
         a 1-token request (its wall time is the prefill) and a GEN-token
         request; decode tok/s = (tokens - 1) / (wall_gen - wall_1). With --gen-long N
         (F5) a third request of N tokens: decode_slope_tok_s =
-        (tokens_N - tokens) / (wall_N - wall_gen).
+        (tokens_N - tokens) / (wall_N - wall_gen). Use the slope for decode
+        A/Bs (G4b, 2026-11-13): decode_tok_s divides GEN - 1 tokens by the
+        difference of two walls that each prefill DEPTH tokens, and at 32K and
+        128 tokens prefill variance (0.1-0.4 s) is a large part of the 1.6 s it
+        divides by (docs/experiments/m35-g4-fa-accumulation/README.md, section 6).
     bench.py batch --api llmp|llama --base URL --ids IDS.i32 --out FILE
                    [--cells 1,2,4,8,12] [--prompt 1024] [--gen 128]
         For each cell C, C distinct prompts released together, each with

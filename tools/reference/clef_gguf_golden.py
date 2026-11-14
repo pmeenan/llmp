@@ -216,7 +216,52 @@ def batched(args):
     print(json.dumps({"per_case": per_case, "observed": observed}))
 
 
+def f32truth(args):
+    """Slice G4's F32-accumulating truth on the GGUF's own weights: OUT/f32.json
+    (-fa off -ctk f32 -ctv f32, -np 1) is T; its own composition spread s_T is
+    the largest difference of any OUT/f32np4.json answer (alone or in a
+    composition) from T, pooled over the compared requests; |L - T| is the
+    arm's llama.cpp fa-on answer (GOLDEN's fa_on) from T, per request.
+    Written to OUT/f32-truth.json (prereg-verify.json amendment 8)."""
+    out = Path(args.out_dir)
+    truth = json.loads((out / "f32.json").read_text())
+    np4 = json.loads((out / "f32np4.json").read_text())
+    golden = json.loads(Path(args.golden).read_text())
+
+    def worst(a, b):
+        return max(max(abs(x - y) for x, y in zip(pa, pb)) for pa, pb in zip(a, b))
+
+    spread, reference, cases = 0.0, {}, {}
+    for c in args.compared:
+        t = truth["cases"][c]["probabilities"]
+        cases[str(c)] = t
+        answers = [np4["cases"][c]["probabilities"]]
+        answers += [b["probabilities"][b["batch"].index(c)] for b in np4.get("batched", [])
+                    if c in b["batch"]]
+        spread = max([spread] + [worst(a, t) for a in answers])
+        reference[str(c)] = worst(golden["fa_on"]["cases"][c]["probabilities"], t)
+    result = {"generator": "tools/reference/clef_gguf_golden.py f32truth", "repo": args.repo,
+              "file": args.file, "truth": truth["label"], "spread_run": np4["label"],
+              "compared": args.compared, "probabilities": cases, "own_spread": spread,
+              "llama_cpp_fa_on_from_truth": reference}
+    (out / "f32-truth.json").write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+    print(json.dumps({"own_spread": spread, "llama_cpp_fa_on_from_truth": reference}))
+    import golden as golden_files
+    golden_files.write_provenance(
+        out, generator="tools/reference/clef_gguf_golden.py", command=args.command,
+        image=LL_IMAGE, source_pin=LL_PIN,
+        checkpoints=[golden_files.archive_files(args.hf_root, args.repo, [args.file])],
+        outputs=["f32-truth.json"], inputs={"requests": gguf_requests()})
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "f32truth":
+        parser = argparse.ArgumentParser()
+        for flag in ("--hf-root", "--repo", "--file", "--out-dir", "--golden", "--command"):
+            parser.add_argument(flag, required=True)
+        parser.add_argument("--compared", type=int, nargs="+", required=True)
+        f32truth(parser.parse_args(sys.argv[2:]))
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "batched":
         parser = argparse.ArgumentParser()
         for flag in ("--repo", "--file", "--out-dir"):

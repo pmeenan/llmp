@@ -1,0 +1,11 @@
+{
+ "format": "llmp-g4-bounds/1",
+ "note": "prereg.json's model-level rule, written 2026-11-12 after the F16 arm's scores (g4-m1) and before any F32 score or gate: per band and chunk, f16(c) against f32(c), bounded by the f32 arm's own chunk pair.",
+ "bands": "0,8192,32768,65536,131072,262144",
+ "rule": {
+  "mean_factor": 1.25,
+  "ppl_factor": 2.0,
+  "ppl_floor_pct": 0.1,
+  "top1_factor": 3
+ }
+}

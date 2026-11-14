@@ -45,6 +45,12 @@ defaults to FP4 on Blackwell. Llmpalooza's lowering makes that request only
 where D-130 says: the per-alias `fp4_activation_encoding = "fp4"`, and
 drafter stages while the alias leaves it unset
 (docs/experiments/m35-g2-activation-precision/).
+Patch 0022 makes the tensor-core flash attention accumulate P·V in F32, as
+every attention node asks (`Accumulate::kF32`; RE-068, D-134): float VKQ tiles,
+thin 8-column tiles for head sizes of 256 and up, and a DV split across a
+column's warps at D512 decode, and an F32 combine of the warps' partial sums
+(docs/experiments/m35-g4-fa-accumulation/).
+`LLMP_FATTN_VKQ_F32=0` rebuilds upstream's F16 accumulators.
 Patch 0021 (formerly 0005) adds an IQ2 expert-pair kernel specialization for
 the measured GB10 shape over upstream's expert tile list; ordinary MMQ
 configurations remain unchanged.

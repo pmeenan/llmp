@@ -24,7 +24,8 @@ std::expected<::llmp::kernels::ggml::detail::MmaKernelShape, std::string> MmaSha
   const int nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(D, V, ncols, cc);
   const bool q_in_reg = ggml_cuda_fattn_mma_get_Q_in_reg(D, V, ncols, cc);
   const int nstages = ggml_cuda_fattn_mma_get_nstages(D, V, kColumns, kGroup, cc);
-  const int cols_per_warp = std::min(ncols, get_cols_per_warp(cc));
+  // Thin (8-column) tiles under F32 accumulators (GGML patch 0022, G4b).
+  const int cols_per_warp = std::min(ncols, llmp_fattn_thin_f32(D) ? 8 : get_cols_per_warp(cc));
   const int warp_size = ggml_cuda_info().devices[device].warp_size;
   if (warp_size <= 0 || nthreads % warp_size != 0) {
     return std::unexpected(std::string("no MMA configuration for this device"));
@@ -41,12 +42,22 @@ std::expected<::llmp::kernels::ggml::detail::MmaKernelShape, std::string> MmaSha
   const std::size_t kv_2stage = size(nbatch_fa) * size(stride_tile_k + stride_tile_v) * half2_size;
   const std::size_t q_bytes = size(ncols) * size(D / 2 + 4) * half2_size;
   const std::size_t mask_bytes = size(kColumns) * size(nbatch_fa / 2 + 4) * half2_size;
+  // The combine buffer, sized by GGML patch 0022's helper (F32 partials).
   const std::size_t combine_bytes =
-      size(nwarps) * size(cols_per_warp) * size(nbatch_combine + 4) * half2_size;
+      llmp_fattn_mma_combine_bytes(nwarps, cols_per_warp, nbatch_combine, cc);
   const std::size_t kv_bytes = nstages <= 1 ? kv_1stage : kv_2stage;
   const std::size_t shared =
       std::max(combine_bytes, q_in_reg ? std::max(q_bytes, kv_bytes + mask_bytes)
                                        : q_bytes + kv_bytes + mask_bytes);
+  if (shared > static_cast<std::size_t>(ggml_cuda_info().devices[device].smpbo)) {
+    return std::unexpected(std::string("the MMA kernel's shared memory exceeds the device's"));
+  }
+  // The DV split gathers each column's ncols x V F32 accumulators in dynamic
+  // shared memory (patch 0022).
+  if (D != 576 && llmp_fattn_dv_split(V, ncols, cols_per_warp, nwarps * cols_per_warp / ncols) &&
+      shared < size(ncols) * size(V) * sizeof(float)) {
+    return std::unexpected(std::string("the MMA kernel's DV split needs more shared memory"));
+  }
   const auto kernel = flash_attn_ext_f16<D, V, kColumns, kGroup, /*use_logit_softcap=*/kSoftcap,
                                          /*V_is_K_view=*/D == 576, kSparse>;
   // As the case does before launch_fattn queries the occupancy.

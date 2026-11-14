@@ -379,6 +379,21 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_owner_attention_corridor_bench PRIVATE llmp_ggml_kernels llmp_warnings)
   target_link_options(llmp_owner_attention_corridor_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+  # Flash attention's P·V accumulation at 32K-262K cells against an FP64
+  # evaluation, and its speed (G4, docs/experiments/m35-g4-fa-accumulation/).
+  add_executable(llmp_attention_precision attention_precision.cc)
+  target_include_directories(llmp_attention_precision SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_attention_precision PRIVATE llmp_components llmp_planner
+                        llmp_reference_kernels llmp_ggml_kernels llmp_cuda_device_memory
+                        llmp_warnings)
+  target_link_options(llmp_attention_precision PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+  # The device's m16n8k16 F16-operand MMA rate, accumulating in F16 against
+  # F32 (G4b).
+  add_executable(llmp_mma_accum_rate mma_accum_rate.cu)
+  set_target_properties(llmp_mma_accum_rate PROPERTIES CUDA_ARCHITECTURES
+                                                       "${mmq_width_architectures}")
   add_executable(llmp_owner_attention_bench owner_attention_bench.cc)
   target_include_directories(llmp_owner_attention_bench SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")

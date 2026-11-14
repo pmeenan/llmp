@@ -18,7 +18,8 @@
   dispatch (D-053, D-077). Its changes are in
   [third_party/patches/ggml/](../../third_party/patches/ggml/): 0001-0003,
   0006-0019 rebased onto b12318, 0004 dropped, 0020 and 0021 added (D3b,
-  [report](../experiments/m35-d3b-ggml-mmq/README.md)). The llama.cpp reference images the quality gates
+  [report](../experiments/m35-d3b-ggml-mmq/README.md)), 0022 added (G4: F32 P·V
+  accumulators, RE-068). The llama.cpp reference images the quality gates
   use as truth retain their registered pins: most use `v0.6.0`; the D3a
   Gemma likelihood/verify/components, dense row-count and Gemma 3 mtmd
   re-gates use their separately registered `v0.9.0` references
@@ -67,7 +68,28 @@ sinks bound (RE-030).
 
 ## F16 P·V accumulation in the tensor-core flash attention (RE-068)
 
-- **Status:** open in llmpalooza (slice G4); report upstream with G4's numbers.
+- **Status:** measured by G4 (2026-11-12,
+  [report](../experiments/m35-g4-fa-accumulation/README.md)); llmpalooza carries
+  patch 0022 (G4b). Still the case at b12318. Ready to report
+  upstream with these numbers:
+  - Against FP64 at 262,144 cells, relative RMS error is 1.4e-2 (D64, flat)
+    and 0.42 (D64, values with a per-channel mean), growing with length.
+  - Model-level NLL departs from an F32-accumulating forward beyond its
+    chunk spread from 64K on (gpt-oss-120b, Gemma 4 E2B and 26B-A4B).
+  - F32 accumulation runs at the F16 MMA rate on the GB10; the cost is
+    register pressure. Thin tiles at D256 and up, a DV split at D512 decode
+    and an F32 combine keep the worst model cells within a few percent of F16
+    (patch 0022; numbers in the report).
+  - **Before sending patch 0022 upstream** (it is written for the NVIDIA
+    builds llmpalooza compiles, sm_86 and sm_121): the host thins
+    `cols_per_warp` to 8 for D256 and up on every architecture, while the
+    device thins only under `TURING_MMA_AVAILABLE`. On Volta (32 columns a
+    warp) and AMD (16) the combine buffer would be sized for too few rows
+    (Volta D512 at 64 columns: 17,408 bytes sized, 69,632 written; hidden
+    today by the larger Q/KV buffer it aliases). One host helper that thins
+    only on Turing-class NVIDIA is the fix. The launcher's shared-memory
+    assert should also count the DV split's static scratch (1,152 bytes at
+    D512 1x8).
 - **Upstream:** `fattn-mma-f16.cuh`'s `mma_tile_sizes` on Turing-class MMA
   declare `T_C_VKQ` as `tile<16, 8, half2>`: the P·V accumulator, and its
   rescaling at each new running maximum, are F16 whatever precision the node

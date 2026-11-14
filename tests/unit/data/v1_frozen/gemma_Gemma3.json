@@ -1,22 +1,22 @@
 {
  "digests": {
-  "continued.0": "2a264b68ecd0d29ef77f146ffdfa16c7a8cb7f3813f37e4c99a83bbafe51d7cc",
-  "continued.1": "0de7caffd62c385c26c3d46b1077735d8d0ba70b989da03d8f5d9503faf23f54",
-  "heads.0": "e4672cfd3b4d1f22b201746b25f37aee6d19eac75245fd8198040ed318ad4a5a",
-  "heads.1": "df75b13c87ddafa8d2b835e0bf2c6801aad5bc867f97df49fa3bf8c6c662f317",
+  "continued.0": "761eb791202cc14d5d8e1c32f28f7dbb8aa63861043e4c2eb29607a0887e5e36",
+  "continued.1": "823e2bb56cc65bd2d39e44cfeb3341d7bff6e31db6e0b5e9380c0f9e63e957df",
+  "heads.0": "91aeb3567887e877cb99d3a4779c79f7ef1214ed8b33c9c9745b828d44a9f5c6",
+  "heads.1": "3bab1aa2e490806e8b1eebe7e7adbbfd25357cc351f477bc107d4951595e6b06",
   "history.0": "fb602b5677d7e76f17218b33c9d50bd3aa5c5ed026ca28979e2ea0bbe37b9ca9",
   "history.1": "b3636a6b84286272cc3a2b7c97d426f8ef465cd839855c7d519b2af9f41543ff",
-  "logits.0": "6f4ea0d9d2938b28b75253ba35ee60902b5f2fade6283e1dcd637bc94591a1e3",
-  "logits.1": "dab8a570e706688f352f06d809107d19bb55119b9bac2d58f1d47ff5e41ac648",
-  "restored.0": "d1344562d61ef52a5ffdaf2141f03e9ec55334419f7e2c79e44a38254f4bc906:142606336:10",
-  "restored.1": "e3923fbd9e78c6fc1c6bf68c48213ec7a9a528842ec44256078cc96c0a5da785:142606336:10",
-  "resumed.0": "e7fd6cb9698a66b55ccc68e968c5e5f3a009d0b870d2ecaf8f5f0643274c7acf:142606336:11",
-  "resumed.1": "3b3a64408103467808ed384c8a6f1263ca6f8cd913f51811c6fa7a9ba3ba88a3:142606336:11",
-  "state.0": "d1344562d61ef52a5ffdaf2141f03e9ec55334419f7e2c79e44a38254f4bc906:142606336:10",
-  "state.1": "e3923fbd9e78c6fc1c6bf68c48213ec7a9a528842ec44256078cc96c0a5da785:142606336:10",
+  "logits.0": "ae71a26d5acb274c5f34deb5934e57f1d2587856b0df7fd7bbfdf34e37415eb4",
+  "logits.1": "7550b0322767bc5a4af97464348154855108acbc25c1552275006bc9188f27a0",
+  "restored.0": "6851d943bdf344400a96a746c12a35baa7f67fbe8f0d1712c4851052c570dc84:142606336:10",
+  "restored.1": "d3e04680ebbf05ed23de3f20a83f269eb81c3813b71df3ee4a72ade32a5508fd:142606336:10",
+  "resumed.0": "98c789e6336c78ac187597452edb3020d91a5c808254e8ad608393139f5efcb0:142606336:11",
+  "resumed.1": "e8e282925405e0fbbe498bbcd974bc4b1eea3c8599da072e2b826509868117cb:142606336:11",
+  "state.0": "6851d943bdf344400a96a746c12a35baa7f67fbe8f0d1712c4851052c570dc84:142606336:10",
+  "state.1": "d3e04680ebbf05ed23de3f20a83f269eb81c3813b71df3ee4a72ade32a5508fd:142606336:10",
   "tokens.0": "818,236743,236770,236771",
   "tokens.1": "506,1883,529,188819"
  },
  "family": "gemma_Gemma3",
- "provenance": "Refreshed 2026-11-08 on Spark-b GB10 from final D3a GGML v0.9.0 and qualified original-arithmetic prepared I16/shared preparation, selected output-pair scheduling and norm/planner changes. Exact ELF hashes and recording/unset normal receipts retained with this refresh. Original independent references and bounds unchanged. Gemma2 remains bounded-controls-only; Gemma26 target independent V2 checks passed, assistant state/target verification controls passed without claiming an independent assistant oracle."
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

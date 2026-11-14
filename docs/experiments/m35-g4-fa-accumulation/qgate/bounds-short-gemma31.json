@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "G4 pin re-qualification (gemma31, short), from llama.cpp's own five-geometry spread before any native run (F16's rule): worst hard 170, mean |dNLL| 1.04341, |PPL change| 23.1738%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 510,
+  "max_abs_ppl_delta_pct": 46.3476,
+  "max_mean_abs_nll_diff": 1.305
+ }
+}

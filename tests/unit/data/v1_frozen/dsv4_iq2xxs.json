@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "c6bab2d1719a1c33adc0b5e1a36900e56a8415830d9495871eee65f524d02904",
-  "heads.1": "ed6c8ed35208a4103e5119572cf3ff7bd82f2f19b2cf8c7a0ecec67dec06e4a6",
-  "history.0": "28e299c73b382738c810c5eb1d256e2bf4f65f9c96195a548177b6305bf1f13e",
-  "history.1": "22050d3b45304e7af0872de20a630bcfb5e50650be32b938fa5f9ff2e65dbbac",
-  "logits.0": "aab3255c889d4c9584a805a4b28b5b91e9d0bcdb1c0240fda6e6347b6465bfe3",
-  "logits.1": "6cb78b3228bd29819e7b4f17217ba96871ee4a31e99c54ae8df8abdafc0304dc",
-  "state.0": "5d11fe8eb8cb9d508830509e3eddadc3ece90f73c1f569508020027233b2c80b:2567:35",
-  "state.1": "5d11fe8eb8cb9d508830509e3eddadc3ece90f73c1f569508020027233b2c80b:2567:35",
-  "state.2": "f94419738ec847dae851811ce55debce22af0470aaab7d1c25f372e9e76a3a25:2575:35",
-  "tokens.0": "223,22,16,23,201,223,128822,201",
-  "tokens.1": "3648,303,531,6617,18780,6561,320,4482"
+  "heads.0": "2d7d84dca66b0265b21fd3ed1ce8553f4ead2f106eea1f8c248852df7a5dc09e",
+  "heads.1": "1756ca34b339674f83d9bb85520ca61ae3e9fc589dfebba0c18b789e2f5a5891",
+  "history.0": "6673cf3db03ceacd2d43792a1aab4bab318c74b05fe43c3a4e5e8c3ef189b9a8",
+  "history.1": "5632285c1108bc8ec91a823ae3988681758dd870c9bee1b7e89afc98bce434e3",
+  "logits.0": "421add89eb14ee962977b8fa8d81cff22392c84c1b8a1841f0cc8a00808df479",
+  "logits.1": "6fa5d287f9ef3da2371dfe7380dd2e73a92aa29e951cf4125cb4257f5fa61f13",
+  "state.0": "8a583fd6230c374b32c7c205befd3cfa9c51d2caae59371730ecebfe88c3306a:2567:35",
+  "state.1": "8a583fd6230c374b32c7c205befd3cfa9c51d2caae59371730ecebfe88c3306a:2567:35",
+  "state.2": "7fe94b9a3046ae0892b61ab014f73e19fd080b01df981040991ed100ee40215b:2575:35",
+  "tokens.0": "223,22,16,18,201,223,128822,223",
+  "tokens.1": "19,16,18,201,223,4256,223,20"
  },
  "family": "dsv4_iq2xxs",
- "provenance": "spark-b 2026-11-12, D3a-h final tree (main 61eb6874 plus the scoped attention.mqa/attention.qsa block32 I16 grant, d3ah-i16-attention-quality-evidence.json); re-recorded only after independent checks passed: teacher-forced decode-row NLL against llama.cpp v0.6.0 over 4,096 targets at chunks 1 and 4 on the UD-Q2_K_XL target (prereg-d3ah-quality.json dsv4-c1/c4 PASS) and on the IQ2_XXS AProjQ8 target, whose Q8_0 attn_q_a the UD-Q2_K_XL run does not exercise (dsv4iq2-c1/c4 PASS, run after the pins were recorded; the recorded bits are the same grant's), DSpark's drafter acceptance against its target (PASS), and Dsv4EngineTarget.FixedPrompt against llama.cpp with unchanged bounds (worst watched |d| 1.9947 of 2.0; main 1.4990). The record's digest changed after recording (review B1 added the IQ2_XXS results); the arithmetic and these digests did not."
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

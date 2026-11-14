@@ -89,6 +89,101 @@ pins moved and were re-recorded after the quality measure passed.
 granted role's TF32 harmful, or a measured gain needs TF32 on a role that
 failed here.
 
+## D-134: Attention sums P·V in F32: the tensor-core kernels' F32 accumulators, retuned to keep their speed (2026-11-13, status: proposed by slices G4/G4b; the orchestrator ruled F32 lands only with G4b's speed recovery (2026-11-12); applies op.h's `Accumulate::kF32` and AGENTS.md rule 11)
+
+**Context.** Every IR attention node asks for `Accumulate::kF32`, which op.h
+defines as "sum in F32 or wider". GGML's tensor-core flash attention (every
+Turing-class MMA kernel through `fattn-mma-f16.cuh`, and llmp's copies)
+accumulated and rescaled P·V in F16 (RE-068), as upstream still does at
+b12318. G4 measured both arms
+([report](experiments/m35-g4-fa-accumulation/README.md)):
+- **Against FP64:** F16's error grows with context, to 1.4e-2 relative RMS
+  error at 262K cells, and 0.42 when values add up across cells.
+- **Against the F32 forward's own chunk spread:** from 64K on, F16 fails for
+  gpt-oss-120b, Gemma 4 E2B and Gemma 4 26B-A4B.
+
+An untuned F32 path cost up to 12% of E2B's 32K prefill. On the GB10, F32
+accumulation runs at the tensor cores' F16 rate (1.008×), so the cost was
+register pressure, not throughput.
+
+**Decision.**
+- `kF32` keeps its meaning, and GGML patch 0022 implements it:
+  - float VKQ tiles, F32 rescales, and a combine that keeps each warp's
+    partial sums in F32 (its buffer sized by one helper,
+    `llmp_fattn_mma_combine_bytes()`, at all four launch sites);
+  - thin 8-column tiles for head sizes of 256 and up;
+  - at D512 with 8 columns, the column's warps split DV (one shared running
+    maximum, P published through shared memory).
+- The default is F32 everywhere. No length- or shape-chosen F16 remains, and
+  no per-alias F16 mode exists until one is asked for. If one were added, it
+  would be off by default (rule 11).
+- `LLMP_FATTN_VKQ_F32=0` rebuilds upstream's F16 accumulators, as a build
+  diagnostic only.
+- **No F16 rounding remains** between the P·V accumulators and the output
+  on Turing-class GPUs: Q, K, V and P stay F16 MMA operands (the
+  F16-operand floor), everything summed after them is F32. The F16
+  combine's overflow bound (|Σ p·v| above 65,504 under nearly flat
+  attention over very long rows) no longer applies there.
+
+**Cost and coverage, as measured** (final tree, with the F32 combine, on
+main c451c2bd; GGML b12318, CUDA 13.5; 32K; arms f16/f32/f32/f16 against
+main's reference build; bound 10%):
+- prefill: Llama 3.2 1B −0.1%, gpt-oss-120b −0.3%, Gemma 4 E2B −3.0%,
+  DeepSeek V4 Flash −1.6%, Qwen3.8 Flash Next NVFP4 +0.1%, Gemma 4 26B-A4B
+  −1.4%, Gemma 4 31B −2.2%, Gemma 3 4B +2.1%;
+- plain decode (slope): within ±1% for all eight.
+
+**Quality.**
+- F16 fails against F32 at long context for gpt-oss, E2B and 26B-A4B.
+- Kernel level, final tree: every shape tested within twice the F16-operand
+  floor against FP64.
+- Operator level at Gemma 4 31B's verify and decode shapes (synthetic
+  N(0,1) data; real Q/K magnitudes not measured): the final tree is closer
+  to FP64 than main in all 36 cells on relative RMS error and in 35 on the
+  worst element. The one miss, D256 `mma_gqa2` verify below the window on
+  sharp data with a partial last tile, is +4.5% on the worst element
+  (2.82e-3 against 2.70e-3) with a better RMS error. Its pre-registered
+  fallback (drop the F32 combine for the F16 head/remainder form) was
+  overridden by the orchestrator, because that form is worse on every
+  measure (6 worst-element misses, up to +37%); the override was written
+  after the run (prereg-verify amendment 5).
+- The moved frozen pins (Gemma 2/3/26/31, DeepSeek UD, IQ2_XXS and DSpark,
+  Qwen3.8 GGUF, Qwen2 EXL3, the Gemma assistants) pass against llama.cpp
+  or ExLlamaV3 on the final tree before being re-recorded.
+- `VerifyEquivalenceGpu`'s gemma31 `below_window` bound was an agreement
+  with llama.cpp's F16 arithmetic (zero reference spread). It is now in
+  quality form: verify against decode within 1.25 × the F32 logit truth's
+  own chunk-size spread (mean |ΔNLL| 0.304, bounds-v5.json), set after the
+  pre-registered logit rule failed for lack of discriminating power.
+- Two agreement-style checks against llama.cpp failed under the F32
+  combine and passed on main. They were ruled on 2026-11-13 (prereg-verify
+  amendments 6-8, written after the failures).
+  - `VerifyEquivalenceGpu`'s two- against four-row largest |logit
+    difference| is now a diagnostic; its mean KL stays asserted and halves.
+  - `DecisionServingGpu`'s Clef Q4_K_M case 1 was traced at operator level.
+    Clef's attention calls (D256, GQA 6, 169-440 rows, solo and joined, both
+    orders) are bit-identical batched and solo. 0022 is 1.3-9.1× closer to
+    FP64 than main there, at the F16-operand floor.
+  - Re-gated on an F32-attention llama.cpp truth over the same Q4_K_M
+    weights, case 1 is still farther from that truth than main: worst 0.0220
+    against 0.0153 over the test's compositions; solo 0.0144 against 0.0102.
+- That one case failed the pre-registered rule. It is an exception
+  accepted by the orchestrator, not the owner (2026-11-13), at 0.0150 from
+  llama.cpp batched (measured 0.01496, alone bound 0.0141). The reasons:
+  - on Clef's exact attention calls, 0022 is at the F16-operand floor and
+    main is 1.3-9.1× farther from FP64, with batched equal to solo;
+  - T computes at about F16-operand precision, so it cannot rank the two;
+  - both engines swing about 0.01 on case 1 across compositions.
+
+  See the report, section 11.
+
+Not measured:
+- other head sizes' model-level speed (D80–D192, MLA's D576);
+- Turing hardware (sm_75 builds the configuration; the host thins tiles on
+  every architecture, which upstream needs fixed before a handoff,
+  docs/upstream/ggml.md);
+- the 1M DeepSeek profile.
+
 ## D-133: Act-order affine weights as `permuted_split`, permuted once at import (2026-11-12, status: proposed, slice F11b; extends D-108 and D-113; applies AGENTS.md rule 11)
 
 **Decision.** A GPTQ (`desc_act: true`) or compressed-tensors (`actorder:

@@ -1,22 +1,22 @@
 {
  "digests": {
-  "continued.0": "cefba4fcc8224e993840a91ea6fa4e19bfbad2e16da58d2feef0ddecd0c09bce",
-  "continued.1": "c3490c9bc81b4d364828dd249c2ac51fbfce7de5440073828845bc87f5ada8c0",
-  "heads.0": "517e86d5e47847809837d7eb6799bf53c7b12d54b3d88ead57f80b5158b523d5",
-  "heads.1": "e5b1d6c5a55ba8cf71910628f2d29b669ad5473f4a1e8122bcd1e1447a1dfd41",
+  "continued.0": "e59448e1c6e056e840b47f4b4f51cf3d94faf2c66f47cd5864b16bb4ce16056c",
+  "continued.1": "5e7a851da483db8642b4d4aa1fc5aabb26810c014f5ef1ebbdfa51a0c4b9e6c3",
+  "heads.0": "3237a707a966d1ebeb0bcda5df496ea0f44636322677e058c7fdf6acb3e85e3e",
+  "heads.1": "0ddb0233b994c24e16b9f0d94341bbe438a7db74d5929bc77e76c0d6fe3d5a03",
   "history.0": "c6eead671677034cdbf243fb7a1c60ee855594dd2543294b9748e24951dfbc3d",
   "history.1": "870107af51139b2ac0511a824b5d77c6a5f1e86c7d639e4f48914ed6992be27e",
-  "logits.0": "b8bc8ed2508bc60449838f67133e04bb9f17de9ccab7cec6e1e663561cd41390",
-  "logits.1": "ace781bc98392b487987626b5bf4be4d5ed65124732c476f746e45222b13f5cb",
-  "restored.0": "41c7bf09115d0273aa99ed690760729762280ea658b37678de1c2a1408eb2f35:251658240:10",
-  "restored.1": "1ee61d7b7947c9aac5d65a2eb84d50dde5bd61f304361cd93e7dbaf4a63f0c64:251658240:10",
-  "resumed.0": "790082850ef5d42d78705739664681585ed6491299866b8d3cdead33f3d75bf3:251658240:11",
-  "resumed.1": "02cd578839150a51cc0a52803905bb572507888950462d33308d96a02788dac0:251658240:11",
-  "state.0": "41c7bf09115d0273aa99ed690760729762280ea658b37678de1c2a1408eb2f35:251658240:10",
-  "state.1": "1ee61d7b7947c9aac5d65a2eb84d50dde5bd61f304361cd93e7dbaf4a63f0c64:251658240:10",
+  "logits.0": "248ccab096b14bdc9a30ae4edfd52d5d054465e330b89a9c6b7bfb6aacd5bb5d",
+  "logits.1": "d5595cccb4eb39da65320bea54309449388f123c6b796123f84c9b407c98e792",
+  "restored.0": "5fe4f8f65d791c90a0c1a87983ac39532486aa0df68e29f655300d0c8eb11a29:251658240:10",
+  "restored.1": "6dcd3b7af3a41ec92c610d15307ddadf23580e95c20e09d51a93935b8231e4d5:251658240:10",
+  "resumed.0": "166b6a51fdb138999833d817c458a3d6383396763cc17b1e73db2179d8ab30c6:251658240:11",
+  "resumed.1": "0b1336a961bea99e8e032701f0a303b7a13127e4ad50f95bd4b70e1a4d6ec637:251658240:11",
+  "state.0": "5fe4f8f65d791c90a0c1a87983ac39532486aa0df68e29f655300d0c8eb11a29:251658240:10",
+  "state.1": "6dcd3b7af3a41ec92c610d15307ddadf23580e95c20e09d51a93935b8231e4d5:251658240:10",
   "tokens.0": "236773,9079,236761,9079",
   "tokens.1": "506,3640,4184,563"
  },
  "family": "gemma_Gemma31",
- "provenance": "spark 2026-11-07, D3a (m35/d3a over 0bcb0c7a, builder 3): GGML v0.9.0 cd959bae with the float4 rms_norm order (623c16393; patch 0018 dropped, src/kernels/ggml/rms_norm_order.cuh), 8fc037672 Q8_1 sums, 2744e48d1 MMVQ VDR 2, 74bca3950 log1pf softplus; gates passed on the same tree (job d3a-b3-gemma1): VerifyEquivalenceGpu (Gemma 4 31B below the window 0.039985 against llama.cpp v0.9.0 0.039976), Gemma4ServingGpu.CompleteLikelihoodRows (31B), ComponentsGemma4ModelsGpu.Gemma31, and every other Gemma 2 and Gemma 31B models test; docs/experiments/m35-d3a-ggml-v090"
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

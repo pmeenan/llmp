@@ -466,9 +466,14 @@ D1, D2 and T9 landed; details in the audit above):
       (`src/kernels/ggml/lower.cc`, `fattn*`): E4B decomposes (32K prefill -29%,
       decode -50%, C4 -10% against llama.cpp). Generic by head group; check
       groups 1, 3 and 6 and Llama 3.2 1B (group 4); done when E4B is within 10%.
-- [ ] **F16f** E2B Q8_0 fails its PPL bound with flash attention on (+4.0-5.8%
-      against 3.911%; passes off); E2B groups eight heads, so the MMA kernel is
-      suspect (see G4 below). Done when it passes with FA on and E2B is approved.
+- [x] **F16f** E2B Q8_0's PPL with flash attention on: resolved on main, in
+      both of G4's arms (2026-11-12, `native-short-g4f16` and `-g4f32`: all five
+      llama.cpp geometries pass, PPL -0.33% to +1.62% against 3.911%); the
+      cause of the earlier +4.0-5.8% is not established, and G4 did not fix it
+      ([G4 report](experiments/m35-g4-fa-accumulation/README.md#5-f16f)).
+- [ ] **F16f-q** (filler) re-gate E2B Q8_0 on quality against transformers
+      (the passing gate measured agreement with llama.cpp, whose flash attention
+      accumulates P·V in F16), then approve E2B.
 - [ ] **I2 D256** attention at 3-4 query heads per KV head runs GGML's vector
       kernel for prefill (`lower.cc` "D256 at 3 or 4"; Clef-Flash, Qwen3.5-9B
       16/4): compile the grouped MMA instance (ncols2 = 4); measure against
@@ -481,11 +486,22 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **J3** Gemma 4 outside the measured envelope (>8,192 context, >4 slots)
       keeps `owners_alone` (`src/spec/mappings/gemma4.cc`): measure joined
       owners there and lift the rule where quality and speed hold.
-- [ ] **G4** `mma_common` flash attention accumulates P.V in F16 even when the
-      node asks for F32 (`fattn-mma-f16.cuh` `T_C_VKQ`; RE-068): measure
-      quality against truth at 32K-262K with F16 and F32 accumulators, A/B
-      speed, then make F32 the default or change the IR contract and record a
-      decision.
+- [x] **G4** (with G4b) attention sums P·V in F32 (RE-068, D-134 proposed;
+      GGML patch 0022, `fattn_mma_q16.cuh`): F16 accumulation failed the F32
+      forward's own spread from 64K on (gpt-oss-120b, Gemma 4 E2B and 26B-A4B).
+      F32 is the default, with thin tiles at D256 and up, a DV split at D512
+      decode and an F32 combine. On main c451c2bd it is within 3.0% of F16 at
+      32K on eight families. The moved frozen pins pass llama.cpp/ExLlamaV3 and
+      are re-recorded, and `VerifyEquivalenceGpu` gemma31 `below_window` is in
+      quality form. Of two agreement checks against llama.cpp ruled after the
+      run, the largest-|dlogit| check is now a diagnostic. `DecisionServingGpu`'s
+      Clef Q4_K_M case 1 was traced: at operator level, Clef's attention is
+      closer to FP64 than main and batched equals solo. Against an F32-attention
+      llama.cpp truth on the same weights, it is still farther than main (worst
+      0.0220 against 0.0153). It is an exception accepted by the orchestrator,
+      not the owner, at 0.0150 from llama.cpp: the truth computes at about
+      F16-operand precision, and both engines swing about 0.01 across
+      compositions ([report](experiments/m35-g4-fa-accumulation/README.md#11-the-two-agreement-checks-ruled-and-traced-2026-11-13)).
 - [ ] **F16 S5** (N2-N4 done, fill2: `CheckReads` refuses a borrow of a
       target tensor that is `shared_in_stage`; `PleLandingBound` takes its
       `row_bytes` with no default and `MeasurePleRowReuse` passes the table's;

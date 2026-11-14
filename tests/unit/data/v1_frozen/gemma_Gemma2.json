@@ -1,20 +1,20 @@
 {
  "digests": {
-  "continued.0": "246813f6f9dca4044a8605136553d2dcb559e7d0f7bfb4d0d133a6abd49b23a4",
-  "continued.1": "35acfe00cbe0a8cfd0fd31a55dbda691ce3c1fa819584e1d1f2b7aaab6cb7794",
-  "heads.0": "f5d1566ca32b798699a1011777f0a0c9575d923cda40bdfe9b6bd05a8adc9105",
-  "heads.1": "071ebf5c6eb214694350785d6ec47b3906c5e4bae12977f51866fac60ad8a704",
+  "continued.0": "738337441f8cf179c14b56d9d25281f2ff992aabe98d44849ab902166a458e14",
+  "continued.1": "3e2436210ff6eb625bc191b61482f47cbc8b19a2be7a1425f64933d49f918d5b",
+  "heads.0": "e8b7800ea07df492b93d8e73a9f62d2e448e722905febaeef155eda9c1b3da17",
+  "heads.1": "f4f641f3ab0acbbaff95e1e77e9439e833eb04a461ad2b4b5fa37e6e141e2869",
   "history.0": "34934b56a74ca1a5db9d2de7294fcba041f076a3958025a0a2cbb2ad85c53ea7",
   "history.1": "9ce681dc788fcdb6ded77de30e8840533ed5901c1aa90268321dfb245f035a13",
-  "logits.0": "7ffb8441a6b6464e077559abd041a7bfa2f1b7d6c14fd5ea0e7db5eee4771059",
-  "logits.1": "c46b2c97d1caca1a3ad60b8139d6464276eff1b23e59266479fa6d791e700f7a",
-  "resumed.0": "4d6dc0ea786ca0a1c1547d479e14c12fa6ae0ac504c7a0acc9693d2e5756f924",
-  "resumed.1": "882cf71bfe0bbe4d752f47315a2bff7f3e71565498d0d6f3f5ad3d266d963212",
-  "state.0": "443f275fcf6924775e45f71a5158db0f152b30346b131a7470cca4971e89baad",
-  "state.1": "6edcde19da66d4c893e412358c2881b158804f6f22128acf203c40cada793d54",
+  "logits.0": "d588bac2362bc331fa76aa0451556ae1589de85ee034eb15c49411f2787b65ce",
+  "logits.1": "ec2a1d929db42be72ddf5751e33a3c9b411c84699ee56ba1bc47a7fa8d7522c6",
+  "resumed.0": "e16436628664e318d44410afff2f0432d6f7d51173a1e90076d5a28a6214dbad",
+  "resumed.1": "7788e31ee470383ef0992e5a1bdef39adaece186723960e47e269570388a7cb6",
+  "state.0": "0ef019dfb6fa0b41ca5fdb7be91a8bfedd486f6191b672017edd77e551c5cba6",
+  "state.1": "f28fc926a9efbf252563bcaed60e9f5490dbc43215ad680ca440157f89c8d30c",
   "tokens.0": "235322,235279,235313,591",
   "tokens.1": "529,235262,818,5279"
  },
  "family": "gemma_Gemma2",
- "provenance": "Refreshed 2026-11-08 on Spark-b GB10 from final D3a GGML v0.9.0 and qualified original-arithmetic prepared I16/shared preparation, selected output-pair scheduling and norm/planner changes. Exact ELF hashes and recording/unset normal receipts retained with this refresh. Original independent references and bounds unchanged. Gemma2 remains bounded-controls-only; Gemma26 target independent V2 checks passed, assistant state/target verification controls passed without claiming an independent assistant oracle."
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

@@ -372,20 +372,11 @@ TEST(GptOssAttentionGpuTest, SinksMatchTheReferenceOnTheDeviceAndDecomposed) {
 // precision. The vector kernel keeps Q in F32 on NVIDIA and is held to
 // the same rule, as is the tensor-core kernel at scale 1.
 //
-// The tensor-core kernel at scale 4 against its declared numerics (G1b,
-// orchestrator's ruling 2026-11-05): mma_common accumulates P·V in F16
-// although the node asks for Accumulate::kF32 (the pinned GGML's
-// fattn-mma-f16.cuh, mma_tile_sizes on Turing-class MMA: T_C_VKQ is
-// tile<16, 8, half2>). Against the exact truth it misses the rule above
-// there (job g1b-j1b: worst 7.4e-3 at 1,024 rows and 1.1e-2 at 4,096,
-// full attention; the BF16 artifact still passes its model-level truth
-// gate, 0.162 against 0.249). Those cases are held to the 2e-3 bound
-// against the same double evaluation with the kernel's declared
-// arithmetic: Q and P in F16, the row sum in F32, and the P·V accumulator
-// rounded to F16 after each 16-cell MMA step and rescaled in F16 at each
-// 64-cell KV tile's new running maximum (offset by FATTN_KQ_MAX_OFFSET).
-// So a real bug still fails. Slice G4 owns the precision itself (F32 VKQ
-// accumulators, measured for speed and for quality at long context).
+// The tensor-core kernel at scale 4 (G4, RE-068): before GGML patch 0022 it
+// accumulated P·V in F16 although the node asks for Accumulate::kF32, and
+// missed the rule above there (job g1b-j1b: worst 7.4e-3 at 1,024 rows and
+// 1.1e-2 at 4,096), so it was held to an evaluation of its F16 arithmetic.
+// With F32 accumulators every case is held to the exact rule.
 TEST(GptOssAttentionGpuTest, WideChunksMatchADirectEvaluation) {
   constexpr std::uint64_t kHead = 64;
   constexpr std::uint64_t kHeads = 64;
@@ -456,8 +447,6 @@ TEST(GptOssAttentionGpuTest, WideChunksMatchADirectEvaluation) {
               vector_rows == 0 ? "ggml.flash_attn_ext.vec" : "ggml.flash_attn_ext.mma_common"))
               << "ran" << ran;
           ASSERT_EQ(planned->values.size(), kHead * kHeads * rows) << ran;
-          // The tensor-core kernel at scale 4: its declared arithmetic.
-          const bool declared = vector_rows == 8 && query_scale == 4.0F;
           double worst = 0.0, f16_gap = 0.0, exact_worst = 0.0;
           std::uint64_t worst_row = 0;
           std::vector<double> scores(cells), scores16(cells);
@@ -496,42 +485,6 @@ TEST(GptOssAttentionGpuTest, WideChunksMatchADirectEvaluation) {
               }
               std::array<double, kHead> want{};
               for (std::uint64_t d = 0; d < kHead; ++d) want[d] = acc[d] / sum;
-              if (declared) {
-                constexpr double kMaxOffset = 3.0 * 0.6931;  // fattn-common.cuh
-                constexpr std::uint64_t kTile = 64, kStep = 16;
-                const auto f16 = [](double x) {
-                  return static_cast<double>(__half2float(__float2half(static_cast<float>(x))));
-                };
-                std::array<double, kHead> vkq{};
-                double running = -INFINITY, rowsum = 0.0;
-                for (std::uint64_t t = 0; t < cells; t += kTile) {
-                  const std::uint64_t end = std::min(cells, t + kTile);
-                  double next = running;
-                  for (std::uint64_t c = t; c < end; ++c)
-                    if (std::isfinite(scores16[c])) next = std::max(next, scores16[c] + kMaxOffset);
-                  if (!std::isfinite(next)) continue;
-                  if (std::isfinite(running)) {
-                    const double rescale = std::exp(running - next);
-                    rowsum *= rescale;
-                    for (double& x : vkq) x = f16(x * f16(rescale));
-                  }
-                  running = next;
-                  for (std::uint64_t c0 = t; c0 < end; c0 += kStep) {
-                    std::array<double, kHead> step{};
-                    for (std::uint64_t c = c0; c < std::min(end, c0 + kStep); ++c) {
-                      if (!std::isfinite(scores16[c])) continue;
-                      const double pc = std::exp(scores16[c] - running);
-                      rowsum += pc;
-                      const double ph = f16(pc);
-                      for (std::uint64_t d = 0; d < kHead; ++d)
-                        step[d] += ph * vv[((kvh * cells + c) * kHead) + d];
-                    }
-                    for (std::uint64_t d = 0; d < kHead; ++d) vkq[d] = f16(vkq[d] + step[d]);
-                  }
-                }
-                const double total = rowsum + std::exp(sv[h] - running);
-                for (std::uint64_t d = 0; d < kHead; ++d) want[d] = vkq[d] / total;
-              }
               for (std::uint64_t d = 0; d < kHead; ++d) {
                 const double got = planned->values[((r * kHeads + h) * kHead) + d];
                 exact_worst = std::max(exact_worst, std::fabs(got - (acc[d] / sum)));
@@ -544,10 +497,10 @@ TEST(GptOssAttentionGpuTest, WideChunksMatchADirectEvaluation) {
               }
             }
           }
-          const double bound = declared ? kAttentionBound : std::max(kAttentionBound, 2 * f16_gap);
+          const double bound = std::max(kAttentionBound, 2 * f16_gap);
           const std::string summary =
-              std::format("worst {:.3g} exact_worst {:.3g} f16_gap {:.3g} bound {:.3g}{}", worst,
-                          exact_worst, f16_gap, bound, declared ? " (declared numerics)" : "");
+              std::format("worst {:.3g} exact_worst {:.3g} f16_gap {:.3g} bound {:.3g}", worst,
+                          exact_worst, f16_gap, bound);
           ::testing::Test::RecordProperty(
               std::format("r{}_w{}_s{}_v{}", rows, window, query_scale, vector_rows), summary);
           std::printf("wide attention: %s: %s\n",

@@ -1,21 +1,21 @@
 {
  "digests": {
   "accepted.0": "1",
-  "accepted.1": "3",
+  "accepted.1": "5",
   "drafted.0": "18",
-  "drafted.1": "12",
-  "heads.0": "e65387b177bf2b8109eeddfca66fc8f96fb9496219b4659389d8cc7328041e69",
-  "heads.1": "a38f3a361b7098d75046ea2eaaaa7cb54191a08bbbd81b771e7f5b0e14fc1af5",
+  "drafted.1": "6",
+  "heads.0": "8a81f67af7b6c25f347a37330c6b16c0f0b1eb67534a7beacdd53c310fb4e4d7",
+  "heads.1": "d214629b539f01b10c43006db1b533dea6214cec22bf4e0cd5540cebebbd4916",
   "history.0": "20bf492401552f2c270d8c72db6bce432508f9ee5be4afd8d908ae43bcbbbb3f",
-  "history.1": "fab3b5128b723aaa5342559e9b535748b06081e092721fb13a01a2e94a87fae1",
-  "logits.0": "6b5fd83f4d5ece3bc76cca47c12edcf2486216f03c338700e5bcda41d62f2cab",
-  "logits.1": "3dccf2858e47718f7ad77f7cc6246eb0411f6881565c34426c0cb9c672e694f0",
-  "state.0": "002fd9a26b0fd37a6112a8f80538b6a35d1386d93a764dc216bb813372b74536:2567:36",
-  "state.1": "002fd9a26b0fd37a6112a8f80538b6a35d1386d93a764dc216bb813372b74536:2567:36",
-  "state.2": "b9809f6fd01728f82ccca19d84ea769859d3ab17b6feab205d54f35311f78f28:2575:36",
-  "tokens.0": "223,22,16,23,16,20,16,19",
+  "history.1": "d3da9c380a09e28c0990a5134834ebe1e68f05fce55373846edf134b9b5dd1bd",
+  "logits.0": "0bdf5016d75b7be2bff7b41b169084fafc8ae14663eea5b8bad8c4e64b428d44",
+  "logits.1": "ec82ac0babbe85430d389d9fa60e78c2b6f944004f89f1a3888328acd05d3695",
+  "state.0": "6e4d1c37a72cacef01d9ae2d25b035c13cd77849a37c8c8c05bfec5f5d3d7cf0:2567:36",
+  "state.1": "6e4d1c37a72cacef01d9ae2d25b035c13cd77849a37c8c8c05bfec5f5d3d7cf0:2567:36",
+  "state.2": "cfad2f4e9ca5a741edf19d971abf40cdf907008debb672fc55f545123f9a47a7:2575:36",
+  "tokens.0": "223,22,16,23,16,20,16,20",
   "tokens.1": "16,20,16,20,16,20,16,20"
  },
  "family": "dsv4_dspark",
- "provenance": "spark-b 2026-11-12, D3a-h remainder final tree (main 31f11a14 plus the drafter stage facts in the target step programs, so DSpark injected fc (d3ai-inject-i16-quality-evidence.json 6f71db72...) and injected attention.mqa kv (d3ah-i16-attention-quality-evidence.json 8447b6e7...) run block32 I16; the target bits unchanged); re-recorded only after the fixed-target DSpark acceptance measure passed (48 turns, target tokens identical in every turn, drop -0.09 pp against a 1.0 pp bound from its own spread)."
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

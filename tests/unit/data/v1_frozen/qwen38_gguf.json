@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "2a68f676aef2bfc00799c1e86ef8a243a5f243568896d52cb2489c5097a561cf",
-  "heads.1": "a90adbb4369c00b63e5c5b61e8736843dc4a0edba4cb7b387008adc4e91444c0",
-  "history.0": "0ab0f78346e04da90e815734d75c0ad36d9d2dc1d1cce322242b5c14ef4d15c7",
-  "history.1": "9db72603c59ed13c286b42da2ef565e3c318cf08f0e615e87720f89953c1f56e",
-  "logits.0": "f29425795ec817a40134a13f13e9d176f17f60c2a51579d997b492b059ae357b",
-  "logits.1": "91095baaffccbdee2266937332a8fc8be8f10f4e893bf459e2924863ee7b8011",
-  "state.0": "250836e2f48f11cddf789e9fc7b54472bf12c50a57559fb6439c6e70c403b180:14:64",
-  "state.1": "250836e2f48f11cddf789e9fc7b54472bf12c50a57559fb6439c6e70c403b180:14:64",
-  "state.2": "37e7f634391758960fb699be5c380f370da3bfa72cf1dc9ba289f48d01317f46:22:64",
-  "tokens.0": "78744,9008,242,240,63,1892,2496,1558",
-  "tokens.1": "2468,63,4558,5836,43675,25,1510,1767"
+  "heads.0": "1c123066673dba04b167176e8be453b6c045e78588773fa22dface793b026a25",
+  "heads.1": "e2d9240754aefc89e5afdc25f4c94d17ae3a067cb32fc413d734c0bc1ff9e9d0",
+  "history.0": "9989f14efb0df93a3835f01fd49e03b167dc81503f624ec46e0b8291bf5bc7b4",
+  "history.1": "144f95b5e770bb99c529eb76c563c983c35c25514ac938f85d1734f4e6936bd2",
+  "logits.0": "34eb17445bc96236cc393a5bafea1a639e334b27b4390745f6c2124a81727db8",
+  "logits.1": "1424266c406120d04eaa205b164aa0ccb1df27f10ef3479394a1563e6eee1e26",
+  "state.0": "5ab7531aee49abd793ad472c02038992d7b4b642e77235c26d4a2848167bc042:14:64",
+  "state.1": "5ab7531aee49abd793ad472c02038992d7b4b642e77235c26d4a2848167bc042:14:64",
+  "state.2": "7f3363e4a367c01202ddf06845ec17ed013ed5e0e01ffc66d6d5b56dd9f41747:22:64",
+  "tokens.0": "5628,21251,11,1814,0,31789,11069,220",
+  "tokens.1": "16,13329,13,4844,36688,80255,4718,10993"
  },
  "family": "qwen38_gguf",
- "provenance": "Re-recorded 2026-11-13 on spark-b GB10 (driver 580.178.04, CUDA 13.5 / cuBLAS 13.10) by slice G5 on main d055fa90: the Qwen3.8 GGUF F32 products (GDN alpha/beta, HC inject, router) run cuBLAS TF32 math by D-135 evidence; re-recorded only after G5 quality measure passed (docs/experiments/m35-g5-tf32, prereg ec5e746b, jobs g5-q-qwen2/3, g5-qref)."
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

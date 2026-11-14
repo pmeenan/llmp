@@ -1,18 +1,18 @@
 {
  "digests": {
-  "40g.checkpoint_state": "7d385f336c5a67cccf83ef4748fafb845cc4c95476e1ffd0e64e93f6ce6949eb:6291456:3",
-  "40g.final_state": "d7927983e533f298ea21b81f0a7ce5ed1e9f91d11ba06276d1f9d40250326cd2:6291456:3",
-  "40g.rows": "e32764ada1a90272e4cf7954d39755fc69c62e4da3fe2e0feedd543b0130096a",
-  "40o.checkpoint_state": "7d385f336c5a67cccf83ef4748fafb845cc4c95476e1ffd0e64e93f6ce6949eb:6291456:3",
-  "40o.final_state": "76b9a29beae36c7bfc428b56ee1844668b9ee9bf9a39477428f2e12cbd477b39:6291456:3",
-  "40o.rows": "3ce442ca12e6f0329167ca34acafa3a0706c0cc58b70e74cdfd45c767f0c25a7",
-  "45g.checkpoint_state": "6b45f9ae59806b4cc0ab70d55b1252513039e7a2a3d4d5de8c4ea7ed97b46023:6291456:3",
-  "45g.final_state": "5afb869e1aa21fb18d8221b5738b95680eb42b80c9fe04739e6d7d2a55e6bc0e:6291456:3",
-  "45g.rows": "511a474c87ddbf66d8735e4e235136ad4b8bf1c123cc047a5fac856467115bc9",
-  "45o.checkpoint_state": "6b45f9ae59806b4cc0ab70d55b1252513039e7a2a3d4d5de8c4ea7ed97b46023:6291456:3",
-  "45o.final_state": "ba811f7bb2c594b3bdd7515881b6f543c79130105a3cef46898ec395a6d8ebf0:6291456:3",
-  "45o.rows": "43b131edfb88127708bec20a3b4628dd1a37fcd2195c8e09bd4bb1601d2f0f7a"
+  "40g.checkpoint_state": "753a114caa4a79c4c16497e2e6954746d758361c33259afab7aa0abe18610abb:6291456:3",
+  "40g.final_state": "43f0cae4b578c8d77493ff8dd77d010a54c858427e084611324ba9bd5f5270fa:6291456:3",
+  "40g.rows": "daa0280844f83e6aff5fe5bb5fef138268e3bf513884318a1560978fe48d7910",
+  "40o.checkpoint_state": "753a114caa4a79c4c16497e2e6954746d758361c33259afab7aa0abe18610abb:6291456:3",
+  "40o.final_state": "e9a1510e1c3921c8968c463b18bdf9b28893ac13fccb4293ef87aad52e9531c3:6291456:3",
+  "40o.rows": "68574c1b9a38dd55cb51a7222ab743911c4830e1c4d9382875d2009953b57281",
+  "45g.checkpoint_state": "818c8fcf7695e722e16f81b9cf3d184213681b9c9d969c0ebb71e9679886fafc:6291456:3",
+  "45g.final_state": "abb32ebe41c4609c40d8d90b8a23ff974cfe125c42198c87040d3329a065bd18:6291456:3",
+  "45g.rows": "5bab5dfe5c19f0563b6fbab810922aea0e1f85e8231cb06d835e64e2a5b874df",
+  "45o.checkpoint_state": "818c8fcf7695e722e16f81b9cf3d184213681b9c9d969c0ebb71e9679886fafc:6291456:3",
+  "45o.final_state": "da32fde90c77a9a390c3da89682191d3b960c77915009fd5642c14b39ae8cd68:6291456:3",
+  "45o.rows": "6aef9d757953c67eb0f50e7b72f9dce33662db8ab27abbd2e89313f850aa5bb4"
  },
  "family": "qwen2_exl3",
- "provenance": "Recorded 2026-11-12 on spark (GB10, driver 580.178.04, kernel 7.0.0-1025-nvidia, SDK aarch64-983f7660271c56fd: CUDA 13.5.37, cuBLAS 13.10.0.20; slice D5, D-131) on main 31f11a14 with the D5 SDK. NVCC 13.5 changes code generation, so the bits move; kernel sources are unchanged. All four 40G/40O/45G/45O controls retain byte-exact uninterrupted/checkpoint/spill full-head and complete-state equality. Re-pinned after both same-format independent ExLlamaV3 v1.6.6 controls (SameFormat40/45IndependentReferenceQuality, 802 targets each; bounds |mean NLL gap| <= 0.01, paired mean |d| <= 0.0056, max |d| <= 0.5 nats) passed on the 13.5 build: paired mean 0.004585/0.004477, max 0.038183/0.037848 nats (4.0/4.5). Those controls run the production device-selected EXL3 GEMM (exl3.device.linear.gemm.row_tiles) whatever their profile flag, not the frozen G or O profiles' pinned products; the profiles' fixed-teacher corpus controls (255 targets) pass on the same build (total NLL 40G 271.2267, 40O 271.1995, 45G 273.6661, 45O 273.6524). Earlier pin: 2026-11-09, SDK aarch64-8486b6bf58a61039 (CUDA 13.4.92), GGML v0.9.0 on 3b58f28c; see docs/experiments/m35-d3a-ggml-v090/exl3-requalification-20261109.md."
+ "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
 }

@@ -106,7 +106,7 @@ PDL copy) read zeros. Coherent loads (no `__ldg`) after the wait fixed both. Ker
 `__ldg` loads sit in a loop after the wait (`Dot<1>`, `MultiDot`) were not moved. `MultiDot` still uses `__ldg` in a loop that runs at most once for K ≤ 1,024, the case
 that broke `PackedDot`, and only `tools/pdl_audit.py` in `check:spark` guards it.
 
-## RE-068: GGML's tensor-core flash attention accumulates P·V in F16  (2026-11-06, status: open, owner slice G4)
+## RE-068: GGML's tensor-core flash attention accumulates P·V in F16  (2026-11-06, status: fixed by GGML patch 0022, 2026-11-13; slices G4/G4b)
 Environment: `spark`, GB10, the pinned GGML's `ggml.flash_attn_ext.mma_common`
 (`fattn-mma-f16.cuh`, `mma_tile_sizes` on Turing-class MMA: `T_C_VKQ` is `tile<16, 8, half2>`),
 which served prefill takes. Observed: the IR's attention node asks for `Accumulate::kF32`, but
@@ -123,6 +123,17 @@ context. `GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation` holds the sca
 cases to a reference that models the kernel's declared arithmetic. Slice G4 measures F32 VKQ
 accumulators for speed and for quality at 32K-262K.
 [Report](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05).
+G4 (2026-11-12, [report](experiments/m35-g4-fa-accumulation/README.md)): the cause is every Turing-class
+MMA kernel, not only `mma_common`: all share `flash_attn_ext_f16_process_tile` (`mma`, `mma_gqa2`,
+`mma_wide`, `mma_mla`, the owner kernels; also llmp's `fattn_mma_q16.cuh`), and b12318 is unchanged.
+Against an FP64 evaluation at 262,144 cells, F16 accumulation reaches relative RMS error 1.4e-2 (D64,
+flat) and 0.42 (D64, coherent values), growing with length; F32 accumulators stay within twice the
+F16-operand floor. At model level F16 fails the F32 truth's own chunk spread from 64K on for gpt-oss,
+Gemma 4 E2B and 26B-A4B (26B at 128K-262K: mean |dNLL| 0.105 against 0.052, PPL -1.6% against 0.05%).
+Fix: patch 0022 (proposed D-134), F32 accumulators with thin tiles at D256 and up and a DV split
+at D512 decode. F32 accumulation runs at the F16 tensor rate on the GB10; the untuned path's cost
+was register spills. The landed patch also keeps the combine's partial sums in F32. On b12318/CUDA 13.5
+the worst 32K cell of eight families is within 3.0% of F16 (Gemma 4 E2B prefill; report section 10).
 
 ## RE-067: cuBLAS TF32 tensor-op math and MMF's TF32 MMA round F32 products, a router's included  (2026-11-05, status: worked-around)
 Environment: `spark`, GB10, the pinned cuBLAS 13.8.0 and GGML; GGML's cuBLAS path on

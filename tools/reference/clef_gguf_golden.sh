@@ -27,6 +27,14 @@
 #                                           compositions posted concurrently
 #                                           (BATCHES, 3 repeats each); then the
 #                                           `batched` step (OUT/batched-j1.json)
+#   clef_gguf_golden.sh REPO@REV FILE OUT f32 f32np4
+#                                           slice G4's F32-accumulating truth on the
+#                                           same weights: flash attention off and an
+#                                           F32 K/V cache (-fa off -ctk f32 -ctv f32:
+#                                           attention as F32 cuBLAS matmuls), -np 1,
+#                                           then -np 4 with the J1 compositions; then
+#                                           the `f32truth` step (OUT/f32-truth.json,
+#                                           against GOLDEN=the arm's clef_gguf_golden.json)
 #   MMPROJ=FILE clef_gguf_golden.sh REPO@REV FILE OUT [VARIANT...]
 #                                           slice P1c: the IMAGE_REQUESTS (files of
 #                                           docs/experiments/m35-p3b1-tower/inputs,
@@ -85,6 +93,10 @@ if [ $# -gt 0 ]; then
       np1) run np1 "fa on, -np 1 (J1 solo)" -ngl 999 -fa on -b 16384 -ub 16384 ;;
       np4) NP=4 CTX=65536 run np4 "fa on, -np 4, concurrent compositions (J1 batched)" --batched \
         -ngl 999 -fa on -b 16384 -ub 16384 ;;
+      f32) run f32 "fa off, F32 K/V cache (-ctk/-ctv f32), -np 1 (G4 truth)" -ngl 999 -fa off \
+        -ctk f32 -ctv f32 -b 16384 -ub 16384 ;;
+      f32np4) NP=4 CTX=65536 run f32np4 "fa off, F32 K/V cache, -np 4, concurrent compositions" \
+        --batched -ngl 999 -fa off -ctk f32 -ctv f32 -b 16384 -ub 16384 ;;
       *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac || echo "variant $variant failed: see $out/server-$variant.log"
     [ -s "$out/$variant.json" ] && [ "$variant" != nocache ] && ran+=("$variant")
@@ -92,6 +104,13 @@ if [ $# -gt 0 ]; then
   [ ${#ran[@]} -gt 0 ] || exit 0  # timing only
   if [ "${ran[*]}" = "np1 np4" ]; then
     python3 -I -B "$here/clef_gguf_golden.py" batched --repo "$repo" --file "$file" --out-dir "$out"
+    exit 0
+  fi
+  if [ "${ran[*]}" = "f32 f32np4" ]; then
+    python3 -I -B "$here/clef_gguf_golden.py" f32truth --hf-root /mnt/llm/checkpoints/hf \
+      --repo "$repo" --file "$file" --out-dir "$out" \
+      --golden "${GOLDEN:?GOLDEN=the arm clef_gguf_golden.json}" --compared $compared \
+      --command "GOLDEN=... tools/reference/clef_gguf_golden.sh $repo $file OUT f32 f32np4"
     exit 0
   fi
   [ ${#ran[@]} -gt 0 ] || exit 1
