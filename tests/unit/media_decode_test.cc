@@ -20,6 +20,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -334,6 +335,134 @@ TEST(MediaDecode, AudioBoundsRefuse) {
   std::vector<std::uint8_t> cut(bytes.begin(), bytes.begin() + 64);
   auto refused = DecodeAudio(cut);
   (void)refused;  // a truncated stream: refused or short, never a crash
+}
+
+
+// ------------------------------------------------------------------ video
+// Slice P5: the committed clips' headers and frames (their sampling and
+// pixels against transformers' processor are video_reference_test's).
+
+std::vector<std::uint8_t> Video(const std::string& name) {
+  return Read(Data() / "inputs" / "video" / name);
+}
+
+const char* const kVideos[] = {"h264.mp4",          "h264-320x240.mp4", "hevc.mp4",
+                               "hevc-320x240.mp4",  "vp9.webm",         "vp9-320x240.webm",
+                               "av1.mkv",           "av1-320x240.mkv"};
+
+TEST(MediaDecode, VideoHeadersAndFrames) {
+  if (!media::Available()) GTEST_SKIP() << "the core profile refuses video (CoreProfile tests)";
+  for (const char* name : kVideos) {
+    SCOPED_TRACE(name);
+    const auto bytes = Video(name);
+    auto header = media::InspectVideo(bytes, {});
+    ASSERT_TRUE(header.has_value()) << Why(header);
+    EXPECT_FALSE(header->codec.empty());
+    EXPECT_GT(header->frames, 0u);
+    EXPECT_GT(header->fps, 0.0);
+    EXPECT_NEAR(header->duration_seconds, double(header->frames) / header->fps, 1e-9);
+    // The first, a middle and the last frame, at the header's size.
+    const std::vector<std::uint64_t> idx{0, header->frames / 2, header->frames - 1};
+    auto frames = media::DecodeVideoFrames(
+        bytes, {.indices = idx, .width = header->width, .height = header->height});
+    ASSERT_TRUE(frames.has_value()) << Why(frames);
+    ASSERT_EQ(frames->size(), idx.size());
+    for (const auto& f : *frames) {
+      EXPECT_EQ(f.width, header->width);
+      EXPECT_EQ(f.height, header->height);
+      EXPECT_EQ(f.rgb.size(), std::size_t{f.width} * f.height * 3);
+    }
+    // Frames move: the first and the last differ.
+    EXPECT_LT(Psnr((*frames)[0].rgb, (*frames)[2].rgb), 30.0);
+    // The sink takes the same frames, one at a time, in order.
+    std::vector<std::size_t> seen;
+    std::function<std::expected<void, std::string>(std::size_t, RgbImage&&)> sink =
+        [&](std::size_t i, RgbImage&& f) -> std::expected<void, std::string> {
+      EXPECT_TRUE(f.rgb == (*frames)[i].rgb) << i;
+      seen.push_back(i);
+      return {};
+    };
+    auto sunk = media::DecodeVideoFrames(
+        bytes, {.indices = idx, .width = header->width, .height = header->height, .sink = &sink});
+    ASSERT_TRUE(sunk.has_value()) << Why(sunk);
+    EXPECT_TRUE(sunk->empty());
+    EXPECT_EQ(seen, (std::vector<std::size_t>{0, 1, 2}));
+  }
+}
+
+TEST(MediaDecode, VideoBoundsAndRefusals) {
+  if (!media::Available()) GTEST_SKIP();
+  const auto bytes = Video("h264-320x240.mp4");
+  auto header = media::InspectVideo(bytes, {});
+  ASSERT_TRUE(header.has_value()) << Why(header);
+  const std::uint32_t w = header->width, h = header->height;
+  // Pixel and frame bounds refuse before decoding.
+  EXPECT_FALSE(media::InspectVideo(bytes, {.max_pixels = std::uint64_t{w} * h - 1}).has_value());
+  EXPECT_TRUE(media::InspectVideo(bytes, {.max_pixels = std::uint64_t{w} * h}).has_value());
+  EXPECT_FALSE(media::InspectVideo(bytes, {.max_frames = header->frames - 1}).has_value());
+  EXPECT_TRUE(media::InspectVideo(bytes, {.max_frames = header->frames}).has_value());
+  // Matroska states no count: its packets are counted, and bounded as they are.
+  const auto mkv = Video("av1-320x240.mkv");
+  auto counted = media::InspectVideo(mkv, {});
+  ASSERT_TRUE(counted.has_value()) << Why(counted);
+  EXPECT_TRUE(counted->frames_counted);
+  EXPECT_FALSE(media::InspectVideo(mkv, {.max_frames = counted->frames - 1}).has_value());
+  // An index past the stream, indices out of order, a wrong size: refused.
+  const std::vector<std::uint64_t> past{header->frames};
+  auto refused = media::DecodeVideoFrames(bytes, {.indices = past, .width = w, .height = h});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(Why(refused).find("ends at frame"), std::string::npos) << Why(refused);
+  const std::vector<std::uint64_t> backwards{3, 1};
+  EXPECT_FALSE(
+      media::DecodeVideoFrames(bytes, {.indices = backwards, .width = w, .height = h}).has_value());
+  const std::vector<std::uint64_t> first{0};
+  EXPECT_FALSE(
+      media::DecodeVideoFrames(bytes, {.indices = first, .width = w + 2, .height = h}).has_value());
+  // Cancellation stops both.
+  std::function<bool()> cancelled = [] { return true; };
+  refused = media::DecodeVideoFrames(
+      bytes, {.indices = first, .width = w, .height = h, .cancelled = &cancelled});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(Why(refused).find("cancelled"), std::string::npos) << Why(refused);
+  EXPECT_FALSE(media::InspectVideo(bytes, {.cancelled = &cancelled}).has_value());
+  // A sink's error stops the decode with it.
+  std::function<std::expected<void, std::string>(std::size_t, RgbImage&&)> sink =
+      [](std::size_t, RgbImage&&) -> std::expected<void, std::string> {
+    return std::unexpected("sink full");
+  };
+  refused = media::DecodeVideoFrames(bytes,
+                                     {.indices = first, .width = w, .height = h, .sink = &sink});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(Why(refused), "sink full");
+  // Truncated: refused or short, never a crash; audio alone is not a video.
+  for (std::size_t cut : {std::size_t{64}, bytes.size() / 2}) {
+    std::vector<std::uint8_t> part(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(cut));
+    if (auto hdr = media::InspectVideo(part, {}))
+      (void)media::DecodeVideoFrames(part, {.indices = first, .width = hdr->width,
+                                            .height = hdr->height});
+  }
+  EXPECT_FALSE(media::InspectVideo(Clip("mono16k.m4a"), {}).has_value());
+  // A sample table counting 89M samples in a few hundred bytes (the
+  // review's input: mov.c would size a 2 GB index from it): refused before
+  // the demuxer reads it, as is a time table doing the same.
+  for (const char* table : {"stsz", "stts"}) {
+    SCOPED_TRACE(table);
+    const std::uint32_t n = 89'000'000;
+    std::vector<std::uint8_t> body = std::string_view(table) == "stsz"
+        ? std::vector<std::uint8_t>{0, 0, 0, 0, 0, 0, 0, 1, std::uint8_t(n >> 24),
+                                    std::uint8_t(n >> 16), std::uint8_t(n >> 8), std::uint8_t(n)}
+        : std::vector<std::uint8_t>{0, 0, 0, 0, 0, 0, 0, 1, std::uint8_t(n >> 24),
+                                    std::uint8_t(n >> 16), std::uint8_t(n >> 8), std::uint8_t(n),
+                                    0, 0, 0, 1};
+    auto bomb = Box("ftyp", {'i', 's', 'o', 'm', 0, 0, 2, 0, 'i', 's', 'o', 'm'});
+    const auto moov = Box("moov", Box("trak", Box("mdia", Box("minf", Box("stbl",
+                                                                         Box(table, body))))));
+    bomb.insert(bomb.end(), moov.begin(), moov.end());
+    auto bombed = media::InspectVideo(bomb, {});
+    ASSERT_FALSE(bombed.has_value());
+    EXPECT_NE(Why(bombed).find("samples"), std::string::npos) << Why(bombed);
+  }
+  EXPECT_TRUE(media::SniffVideo(Image("webp-lossy.webp")).empty());
 }
 
 }  // namespace

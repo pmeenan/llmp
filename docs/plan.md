@@ -3542,7 +3542,32 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           [report](experiments/m35-p4-audio/README.md)).
         - Video: scale each frame by the image rules. Resample the frame
           rate to the processor's fps and frame limits, and cap the frame
-          count to fit context with the applied fps reported (slice P5).
+          count to fit context with the applied fps reported (slice P5,
+          Gemma 4 built and in review, **refused (`400`, "video not yet
+          qualified") pending G4**: `video_url` through MediaIn's decoders,
+          the processor's sampling, frames and prompt ids matched (G1-G3),
+          the frame cap over the context; G4 against HF F32 on 26B-A4B
+          passes on 1080p but not 320x240's p99, and its dropped-frames
+          control is blind, so video is not qualified; serving is guarded by
+          `kGemma4VideoQualified` (`src/runtime/engine_vision.cc`, false) and
+          the G3 test enables it for itself and G4 runs with `LLMP_VIDEO_G4=1`;
+          [report](experiments/m35-p5-video/README.md)). **Slice P5b**
+          (flip the guard once G4 passes), owed:
+          - G4 on a clip and prompt whose answer depends on frame order and
+            count, with longer replies, per
+            [bounds-g4.json](experiments/m35-p5-video/bounds-g4.json)'s
+            decision tree;
+          - video decode moved off the driver thread, or keyframe seeks:
+            today a long stream (about 25M frames in 256 MB) stalls the node;
+          - frame rate derived from timestamps where the stream states none,
+            instead of refusing (common MediaRecorder WebMs);
+          - a per-conversation fit memo, so earlier turns are not resampled,
+            and frames dropped before images shrink;
+          - container size checked against the SPS-cropped size;
+          - MP4 `iloc`;
+          - NVDEC, which needs nv-codec-headers in the lock and a
+            hardware-frame path;
+          - Qwen3-VL video.
       - **Qwen3-VL vision tower** (27 layers, patch 16, 2×2 merge,
         interleaved M-RoPE): Qwen3.8 Flash Next (from M3), Qwen3.8-27B,
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video

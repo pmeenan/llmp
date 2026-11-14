@@ -29,6 +29,11 @@ std::uint64_t Nanoseconds(std::chrono::steady_clock::duration d) {
 // A typed candidate's ID: the staged executor's handle with this bit set
 // (the LLM's handles never carry it; one that would is not offered), as
 // the composite runner's (engine_pipeline.cc).
+// Gemma 4's video recipe (image.input video_*) is served only when its
+// reply-score gate (G4) has passed: it has not (slice P5; P5b flips this
+// once a clip whose answer depends on frame order and count passes).
+constexpr bool kGemma4VideoQualified = false;
+
 constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
 
 // image.input's text parameter (UTF-8 bytes, a spec string being a name).
@@ -98,6 +103,21 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
     out.spans = *name == "windowed" ? VisionSpans::kWindowed
                 : *name == "none"   ? VisionSpans::kNone
                                     : VisionSpans::kAll;
+  }
+  if (const spec::Param* p = first.Find("video_frames"); p != nullptr) {
+    const auto* n = std::get_if<std::int64_t>(&p->value);
+    const spec::Param* c = first.Find("video_cells");
+    const spec::Param* t = first.Find("video_text");
+    const auto* cells = c != nullptr ? std::get_if<std::int64_t>(&c->value) : nullptr;
+    const auto* text = t != nullptr ? std::get_if<std::string>(&t->value) : nullptr;
+    if (n == nullptr || *n < 0 || *n > (1 << 16) || cells == nullptr || *cells <= 0 ||
+        text == nullptr || *text != "mmss" || out.input.align == 0)
+      return Error("image.input's video_frames needs video_cells, video_text mmss and an align");
+    out.video = {.frames = static_cast<std::uint32_t>(*n),
+                 .cells = static_cast<std::uint32_t>(*cells),
+                 .align = out.input.align,
+                 .text = chat::VideoText::kMmSs,
+                 .qualified = kGemma4VideoQualified};
   }
   base::Sha256 identity;
   identity.Update("llmp-vision-encoder-v1");
@@ -286,6 +306,40 @@ base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const s
                                          contract.reduced_decode ? 1U : 0U};
   key.Update(std::as_bytes(std::span(fit)));
   return key.Finish();
+}
+
+base::Sha256Digest VideoFrameDigest(const VisionContract& contract,
+                                    const base::Sha256Digest& content, bool bidirectional,
+                                    std::uint64_t index, chat::FittedSize fitted) {
+  base::Sha256 key;
+  key.Update("llmp-media-video-frame-v1");
+  key.Update(chat::kImagePixelsIdentity);
+  key.Update(chat::media::Identity());
+  key.Update(std::as_bytes(std::span(contract.identity)));
+  key.Update(std::as_bytes(std::span(content)));
+  const std::uint8_t mask = bidirectional ? 1 : 0;
+  key.Update(std::as_bytes(std::span(&mask, 1)));
+  const std::array<std::uint64_t, 4> place{index, fitted.width, fitted.height,
+                                           static_cast<std::uint64_t>(contract.input.filter)};
+  key.Update(std::as_bytes(std::span(place)));
+  return key.Finish();
+}
+
+std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contract,
+                                                    std::uint32_t width, std::uint32_t height) {
+  const auto align = contract.input.align;
+  if (align == 0 || !contract.stage) return Error("the encoder takes no frames of its own size");
+  if (width == 0 || height == 0 || width % align != 0 || height % align != 0)
+    return Error("a frame's sides are not multiples of the encoder's cell");
+  auto out =
+      components::InferSpatialStage(*contract.stage, EncoderInputShape(contract, width, height));
+  if (!out) return Error(out.error());
+  const std::uint64_t rows = out->width * out->height;
+  if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
+    return Error(std::format("a {} x {} frame's encoder output is not one image's rows", width,
+                             height));
+  return EncoderGrid{.width = static_cast<std::uint32_t>(out->width),
+                     .height = static_cast<std::uint32_t>(out->height)};
 }
 
 // ------------------------------------------------------------ the adapter
@@ -583,6 +637,58 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
       .grid_w = grid->width,
       .grid_h = grid->height,
       .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone, *fitted)};
+}
+
+std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
+    std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
+    const chat::VideoSampling& sampling, const std::function<bool()>* cancelled) const {
+  if (contract_.rows == 0) return Error("a vision LLM before its setup");
+  if (contract_.video.frames == 0) return Error("this model takes no video");
+  auto grid = FrameGridOf(contract_, sampling.frame.width, sampling.frame.height);
+  if (!grid) return Error(grid.error());
+  if (grid->width * grid->height != sampling.rows)
+    return Error("a frame's encoder rows differ from its sampling's");
+  std::vector<VisionImage> out;
+  out.reserve(sampling.indices.size());
+  const std::uint64_t pixels = std::uint64_t{sampling.frame.width} * sampling.frame.height;
+  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  std::uint64_t resize_ns = 0;
+  // Each frame resized as it decodes: one source frame held at a time.
+  const std::function<std::expected<void, std::string>(std::size_t, chat::RgbImage&&)> sink =
+      [&](std::size_t i, chat::RgbImage&& frame) -> std::expected<void, std::string> {
+    const auto start = std::chrono::steady_clock::now();
+    auto resized =
+        chat::ResizeImage(frame, sampling.frame.width, sampling.frame.height, contract_.input.filter);
+    if (!resized) return std::unexpected(resized.error());
+    frame = {};
+    auto planes = chat::PlanarUnit(*resized);
+    if (planes.size() != pixels * 3)
+      return std::unexpected("a fitted frame differs from the encoder's input");
+    out.push_back(VisionImage{
+        .planes = std::move(planes),
+        .pixels = static_cast<std::uint32_t>(pixels),
+        .width = sampling.frame.width,
+        .height = sampling.frame.height,
+        .rows = sampling.rows,
+        .grid_w = grid->width,
+        .grid_h = grid->height,
+        .digest = VideoFrameDigest(contract_, content, contract_.spans != VisionSpans::kNone,
+                                   sampling.indices[i], sampling.frame)});
+    resize_ns += Nanoseconds(std::chrono::steady_clock::now() - start);
+    return {};
+  };
+  const auto decode_start = std::chrono::steady_clock::now();
+  auto decoded = chat::media::DecodeVideoFrames(bytes, {.indices = sampling.indices,
+                                                        .width = width,
+                                                        .height = height,
+                                                        .cancelled = cancelled,
+                                                        .sink = &sink});
+  if (!decoded) return Error(decoded.error());
+  if (out.size() != sampling.indices.size()) return Error("the video's frames were not all kept");
+  const auto all = Nanoseconds(std::chrono::steady_clock::now() - decode_start);
+  decode_ns_ += all - std::min(all, resize_ns);
+  resize_ns_ += resize_ns;
+  return out;
 }
 
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(

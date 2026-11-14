@@ -65,6 +65,8 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "chat/image_decode.h"
+#include "chat/image_preprocess.h"
 #include "chat/media_intake.h"
 #include "runtime/api.h"
 #include "runtime/engine_vision.h"
@@ -727,6 +729,305 @@ TEST_P(VisionServingGpuGemma4, ChatImagePromptScoresMatchMtmd) {
                   control.p99_nll, control.hard);
       EXPECT_GT(control.mean_nll, num("mean_abs_nll_diff"));
     }
+  }
+}
+
+// Video (slice P5, G3; docs/experiments/m35-p5-video/bounds.json): a
+// video_url part through the chat route's parse and Prepare renders the
+// tokens transformers' Gemma4Processor gives the same conversation (its
+// timestamps, wraps and text), every sampled frame's rows at their places.
+// The clips and the processor's ids are the standing references
+// (tools/reference/video_gemma4_golden.sh) on the Sparks.
+// Video is refused until G4 qualifies it (slice P5, rule 11): a 400 naming
+// the reason, before any decode.
+TEST_P(VisionServingGpuGemma4, AVideoRequestIsRefusedUntilQualified) {
+  ASSERT_FALSE(vision_->vision().video.qualified);
+  const std::string body = std::format(
+      R"({{"model":"{}","temperature":0,"messages":[{{"role":"user","content":[)"
+      R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,AAAAAAAA"}}}},)"
+      R"({{"type":"text","text":"What happens?"}}]}}]}})",
+      tower_->name);
+  auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  TestExchange exchange;
+  auto prepared = rt::service_detail::PrepareChat(*vision_, *parsed, exchange, *memory_);
+  ASSERT_FALSE(prepared);
+  EXPECT_EQ(prepared.error().status, 400);
+  EXPECT_NE(prepared.error().message.find("video not yet qualified"), std::string::npos)
+      << prepared.error().message;
+}
+
+TEST_P(VisionServingGpuGemma4, AVideoPromptRendersAsTheProcessors) {
+  const fs::path refs =
+      fs::path(llmp::test_support::StandingModelsDir()) / "references" / "m35-p5";
+  const std::string index_text = ReadText(refs / "golden" / "index.json");
+  if (index_text.empty()) GTEST_SKIP() << "no video references at " << refs;
+  vision_->SetVideoQualifiedForGate(true);  // G3 exercises the rendering itself
+  auto index = json::Parse(index_text);
+  ASSERT_TRUE(index.has_value());
+  const auto files = *index->root().find("files");
+  const std::string prompt_text(index->root().find("prompt")->string());
+  int checked = 0;
+  for (std::size_t f = 0; f < files.size(); ++f) {
+    const auto e = files.at(f);
+    const std::string name(e.find("name")->string());
+    if (name != "h264-320x240.mp4" && name != "h264-1080p.mp4" && name != "vp9-321x241.webm" &&
+        name != "h264-75s.mp4" && name != "h264.mp4" && name != "av1-320x240.mkv")
+      continue;
+    SCOPED_TRACE(name);
+    const std::string ids_bytes = ReadText(refs / "golden" / (name + ".ids.i32"));
+    ASSERT_EQ(ids_bytes.size() % 4, 0U);
+    std::vector<std::int32_t> want(ids_bytes.size() / 4);
+    std::memcpy(want.data(), ids_bytes.data(), ids_bytes.size());
+    ASSERT_EQ(want.size(), static_cast<std::size_t>(*e.find("ids")->int64()));
+    const auto frames = static_cast<std::size_t>(*e.find("num_frames")->int64());
+    const auto rows = static_cast<std::uint32_t>(*e.find("rows")->int64());
+    const std::string type = name.ends_with(".mp4") ? "video/mp4"
+                             : name.ends_with(".webm") ? "video/webm"
+                                                       : "video/x-matroska";
+    const std::string body = std::format(
+        R"({{"model":"{}","temperature":0,"messages":[{{"role":"user","content":[)"
+        R"({{"type":"video_url","video_url":{{"url":"data:{};base64,{}"}}}},)"
+        R"({{"type":"text","text":"{}"}}]}}]}})",
+        tower_->name, type, Base64(ReadText(refs / "inputs" / "video" / name)), prompt_text);
+    auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    auto prompt = Prepare(*parsed);
+    ASSERT_TRUE(prompt) << prompt.error();
+    const auto& tokens = prompt->tokens();
+    ASSERT_EQ(prompt->media_first.size(), frames);
+    ASSERT_EQ(tokens.size(), want.size());
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      const bool frame = std::ranges::any_of(prompt->media_first, [&](std::uint32_t first) {
+        return i >= first && i < first + rows;
+      });
+      if (!frame && tokens[i] != want[i] && differ++ < 8)
+        std::printf("token %zu: native %d, processor %d\n", i, tokens[i], want[i]);
+    }
+    EXPECT_EQ(differ, 0U) << "the rendering differs from the processor's";
+    // Each frame's rows sit where the processor put its video tokens.
+    const auto video_token = vision_->tokenizer().Find("<|video|>");
+    if (video_token) {
+      for (const std::uint32_t first : prompt->media_first)
+        for (std::uint32_t r = 0; r < rows; ++r) EXPECT_EQ(want[first + r], *video_token) << first;
+    }
+    if (name == "h264-320x240.mp4") {
+      // Past the context's room the frames are fewer, spread over the same
+      // stream (the most that leave max_tokens room), each at its size.
+      const std::uint32_t usable = vision_->usable_context();
+      const std::uint32_t room = 1200;
+      ASSERT_GT(usable, room);
+      auto request = *parsed;
+      request.max_tokens = usable - room;
+      auto capped = Prepare(request);
+      ASSERT_TRUE(capped) << capped.error();
+      const std::size_t kept = capped->media_first.size();
+      std::printf("[ video ] %u tokens of room: %zu frames of %zu, %zu tokens\n", room, kept,
+                  frames, capped->tokens().size());
+      EXPECT_GT(kept, 0U);
+      EXPECT_LT(kept, frames);
+      EXPECT_LE(capped->tokens().size(), room);
+      // One more frame (its rows and its "MM:SS " text) would not fit.
+      EXPECT_GT(capped->tokens().size() + rows + 4, room);
+      // The first frame is still the stream's first.
+      EXPECT_EQ(capped->tokens()[0], tokens[0]);
+      // No room for a frame: the context overflows as any prompt does.
+      request.max_tokens = usable - 20;
+      auto refused = Prepare(request);
+      EXPECT_FALSE(refused);
+    }
+    ++checked;
+  }
+  EXPECT_EQ(checked, 6);
+}
+
+// Video (slice P5, G4; docs/experiments/m35-p5-video/bounds-g4.json):
+// teacher-forced reply scores against HF's F32 forward on the processor's
+// frames (the truth). Ours (the chat route: decode, SampleVideo, FitVideo,
+// the tower) against the reference (our LLM and tower fed the processor's
+// own fitted frames, ref.png): ours - reference within 2x HF's BF16-vs-F32
+// spread on each statistic. The dropped-frames and grey controls must
+// exceed the gate on mean |delta target logprob|. 26B is gated; 31B runs it
+// as a smoke (its truth is the 26B's, printed only).
+TEST_P(VisionServingGpuGemma4, AVideoPromptScoresWithinTheBounds) {
+  const fs::path refs =
+      fs::path(llmp::test_support::StandingModelsDir()) / "references" / "m35-p5";
+  if (!fs::exists(refs / "golden" / "index.json")) GTEST_SKIP() << "no video references at " << refs;
+  // Video is refused until this gate passes (it fails on gemma26v today, P5b):
+  // it runs when LLMP_VIDEO_G4=1, so the standing suites stay green.
+  if (std::getenv("LLMP_VIDEO_G4") == nullptr) GTEST_SKIP() << "G4 runs with LLMP_VIDEO_G4=1";
+  vision_->SetVideoQualifiedForGate(true);  // G4 is the gate that qualifies it
+  const bool gated = tower_->name == "gemma26v";
+  const fs::path golden_dir = gd::DefaultPaths().experiments / "m35-p5-video" / "golden";
+  const std::string bounds_text =
+      ReadText(gd::DefaultPaths().experiments / "m35-p5-video" / "bounds-g4.json");
+  ASSERT_FALSE(bounds_text.empty());
+  std::printf("bounds-g4.json sha256 %s\n",
+              llmp::base::ToHex(llmp::base::Sha256().Update(bounds_text).Finish()).c_str());
+  Activate(*vision_);
+  for (const std::string clip : {"h264-320x240.mp4", "h264-1080p.mp4"}) {
+    SCOPED_TRACE(clip);
+    const std::string truth_text = ReadText(golden_dir / ("g4-" + clip + ".float32.json"));
+    ASSERT_FALSE(truth_text.empty()) << clip;
+    auto truth = json::Parse(truth_text);
+    ASSERT_TRUE(truth.has_value());
+    const auto root = truth->root();
+    LogitsGolden golden;
+    const auto ids = *root.find("ids");
+    for (std::size_t i = 0; i < ids.size(); ++i)
+      golden.ids.push_back(static_cast<std::int32_t>(*ids.at(i).int64()));
+    const auto frames = *root.find("frames");
+    for (std::size_t i = 0; i < frames.size(); ++i)
+      golden.images.emplace_back(static_cast<std::uint32_t>(*frames.at(i).at(0).int64()),
+                                 static_cast<std::uint32_t>(*frames.at(i).at(1).int64()));
+    const auto rows_json = *root.find("rows");
+    for (std::size_t i = 0; i < rows_json.size(); ++i) {
+      const auto r = rows_json.at(i);
+      LogitsGolden::Row row{.position = static_cast<std::uint32_t>(*r.find("position")->int64()),
+                            .target = static_cast<std::int32_t>(*r.find("target")->int64()),
+                            .target_logprob = *r.find("target_logprob")->float64(),
+                            .top_ids = {},
+                            .top_logprob = {}};
+      const auto top = *r.find("top");
+      for (std::size_t t = 0; t < top.size(); ++t) {
+        row.top_ids.push_back(static_cast<std::int32_t>(*top.at(t).at(0).int64()));
+        row.top_logprob.push_back(*top.at(t).at(1).float64());
+      }
+      golden.rows.push_back(std::move(row));
+    }
+    const auto spread = *root.find("spread_bf16_vs_f32");
+    const auto sp = [&](std::string_view key) { return *spread.find(key)->float64(); };
+    const auto prompt_len = static_cast<std::size_t>(*root.find("prompt_len")->int64());
+
+    // Ours: the chat route's rendering and fit.
+    const std::string body = std::format(
+        R"({{"model":"{}","temperature":0,"messages":[{{"role":"user","content":[)"
+        R"({{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},)"
+        R"({{"type":"text","text":"Describe what moves in this video."}}]}}]}})",
+        tower_->name, Base64(ReadText(refs / "inputs" / "video" / clip)));
+    auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    auto prompt = Prepare(*parsed);
+    ASSERT_TRUE(prompt) << prompt.error();
+    ASSERT_EQ(prompt->tokens().size(), prompt_len);
+    ASSERT_EQ(prompt->media_first.size(), golden.images.size());
+    for (std::size_t m = 0; m < golden.images.size(); ++m)
+      ASSERT_EQ(prompt->media_first[m], golden.images[m].first) << m;
+    std::vector<std::int32_t> tokens(prompt->tokens().begin(), prompt->tokens().end());
+    for (std::size_t i = prompt_len; i < golden.ids.size(); ++i) tokens.push_back(golden.ids[i]);
+    auto ours = Encode(*prompt);
+    ASSERT_TRUE(ours) << ours.error();
+    ASSERT_EQ(ours->spans.size(), golden.images.size());
+
+    // An arm's frames encoded under their own media keys.
+    const auto arm = [&](std::string_view label, std::vector<std::vector<float>> planes) {
+      Media out;
+      out.images = ours->images;
+      for (std::size_t m = 0; m < out.images.size(); ++m) {
+        out.images[m].planes = std::move(planes[m]);
+        out.images[m].digest =
+            llmp::base::Sha256()
+                .Update(label)
+                .Update(std::as_bytes(std::span(ours->images[m].digest)))
+                .Finish();
+      }
+      std::vector<const rt::VisionImage*> views;
+      for (const auto& image : out.images) views.push_back(&image);
+      auto encoded = vision_->Encode(views);
+      EXPECT_TRUE(encoded) << (encoded ? "" : encoded.error());
+      if (!encoded) return out;
+      out.rows = std::move(*encoded);
+      out.spans = ours->spans;
+      for (std::size_t m = 0; m < out.spans.size(); ++m) {
+        out.spans[m].values = out.rows[m];
+        out.spans[m].digest = out.images[m].digest;
+      }
+      return out;
+    };
+    // The reference: the processor's fitted frames (ref.png, stacked).
+    const std::size_t n = ours->images.size();
+    const std::uint32_t fw = ours->images[0].width, fh = ours->images[0].height;
+    auto png = chat::DecodeImage(
+        [&] {
+          const std::string text = ReadText(refs / "golden" / (clip + ".ref.png"));
+          return std::vector<std::uint8_t>(text.begin(), text.end());
+        }(),
+        {.max_bytes = std::uint64_t{1} << 30, .max_pixels = std::uint64_t{1} << 30,
+         .max_decode_bytes = std::uint64_t{1} << 32});
+    ASSERT_TRUE(png) << png.error();
+    ASSERT_EQ(png->width, fw);
+    ASSERT_EQ(png->height, std::uint64_t{fh} * n);
+    std::vector<std::vector<float>> ref_planes, grey_planes, dropped_planes;
+    const std::size_t frame_bytes = std::size_t{fw} * fh * 3;
+    for (std::size_t m = 0; m < n; ++m) {
+      chat::RgbImage frame{.width = fw, .height = fh};
+      frame.rgb.assign(png->rgb.begin() + static_cast<std::ptrdiff_t>(m * frame_bytes),
+                       png->rgb.begin() + static_cast<std::ptrdiff_t>((m + 1) * frame_bytes));
+      ref_planes.push_back(chat::PlanarUnit(frame));
+      std::ranges::fill(frame.rgb, std::uint8_t{128});
+      grey_planes.push_back(chat::PlanarUnit(frame));
+      dropped_planes.push_back(ours->images[m % 2 == 1 ? m - 1 : m].planes);
+    }
+    const Media reference = arm("reference", std::move(ref_planes));
+    const Media grey = arm("grey", std::move(grey_planes));
+    const Media dropped = arm("dropped", std::move(dropped_planes));
+
+    auto branch = vision_->branch(0);
+    ASSERT_TRUE(branch) << branch.error();
+    const std::array branches{*branch};
+    const auto run = [&](const Media& media) {
+      std::vector<std::vector<float>> out(golden.rows.size());
+      EXPECT_TRUE(server_->SelectRequestBranches(*vision_, branches));
+      EXPECT_TRUE((*branch)->Clear());
+      for (std::size_t i = 0; i < golden.rows.size(); ++i) {
+        const auto prefix = std::span(tokens).first(golden.rows[i].position);
+        auto begun = (*branch)->BeginMediaPrompt(prefix, media.spans);
+        EXPECT_TRUE(begun) << (begun ? "" : begun.error());
+        if (!begun) break;
+        auto& session = **begun;
+        while (!session.done()) {
+          auto advanced = session.Advance();
+          EXPECT_TRUE(advanced) << (advanced ? "" : advanced.error());
+          if (!advanced) break;
+        }
+        out[i] = session.last();
+        EXPECT_TRUE(session.Finish());
+      }
+      EXPECT_TRUE(server_->EndRequestBranches(*vision_));
+      return out;
+    };
+    const double near_tie = 0.05;
+    const auto s_ours = Score(golden, run(*ours), near_tie);
+    const auto s_ref = Score(golden, run(reference), near_tie);
+    const auto s_grey = Score(golden, run(grey), near_tie);
+    const auto s_drop = Score(golden, run(dropped), near_tie);
+    const auto print = [&](const char* what, const Scored& c) {
+      std::printf(
+          "[ G4 ] %s %s %s: %u rows, hard %u, ties %u; |nll| mean %.6g p99 %.6g; top-32 mean %.6g "
+          "p99 %.6g\n",
+          tower_->name.c_str(), clip.c_str(), what, c.rows, c.hard, c.ties, c.mean_nll, c.p99_nll,
+          c.mean_topk, c.p99_topk);
+    };
+    print("ours", s_ours);
+    print("reference", s_ref);
+    print("grey", s_grey);
+    print("dropped", s_drop);
+    std::printf("[ G4 ] spread (HF BF16 vs F32): |nll| mean %.6g p99 %.6g; top-32 mean %.6g p99 %.6g; "
+                "hard %g\n",
+                sp("mean_abs_nll_diff"), sp("p99_abs_nll_diff"), sp("mean_topk_diff"),
+                sp("p99_topk_diff"), sp("hard_mismatches"));
+    EXPECT_EQ(s_ours.rows, golden.rows.size());
+    if (!gated) continue;
+    EXPECT_LE(s_ours.mean_nll - s_ref.mean_nll, 2 * sp("mean_abs_nll_diff"));
+    EXPECT_LE(s_ours.p99_nll - s_ref.p99_nll, 2 * sp("p99_abs_nll_diff"));
+    EXPECT_LE(s_ours.mean_topk - s_ref.mean_topk, 2 * sp("mean_topk_diff"));
+    EXPECT_LE(s_ours.p99_topk - s_ref.p99_topk, 2 * sp("p99_topk_diff"));
+    EXPECT_LE(double(s_ours.hard), double(s_ref.hard) + 2 * sp("hard_mismatches"));
+    EXPECT_GT(s_grey.mean_nll - s_ref.mean_nll, 2 * sp("mean_abs_nll_diff"))
+        << "the grey control is inside the gate";
+    EXPECT_GT(s_drop.mean_nll - s_ref.mean_nll, 2 * sp("mean_abs_nll_diff"))
+        << "the dropped-frames control is inside the gate";
   }
 }
 

@@ -1,0 +1,210 @@
+{
+ "format": "llmp-video-inputs/1",
+ "av": "19.0.2",
+ "av_libraries": {
+  "libavutil": [
+   61,
+   1,
+   102
+  ],
+  "libavcodec": [
+   63,
+   1,
+   102
+  ],
+  "libavformat": [
+   63,
+   1,
+   102
+  ],
+  "libavdevice": [
+   63,
+   1,
+   102
+  ],
+  "libavfilter": [
+   12,
+   1,
+   102
+  ],
+  "libswscale": [
+   10,
+   1,
+   102
+  ],
+  "libswresample": [
+   7,
+   1,
+   102
+  ]
+ },
+ "files": [
+  {
+   "file": "av1-320x240.mkv",
+   "bytes": 25027,
+   "sha256": "8fea22103ee829ab2620cbb994a9645cb59fcf098ae7716bbb89e20d68daa1fb",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "av1.mkv",
+   "bytes": 2767,
+   "sha256": "2d8d7f550eeee7d02f768e8764f07ba80cddc1a78da43bb30d3a43521b47ceba",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "h264-320x240.mp4",
+   "bytes": 39169,
+   "sha256": "adc3405077e3e62064b829cf9ce6bacac17288e7a486cb75394d586ce9f7da4b",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "h264.mp4",
+   "bytes": 4181,
+   "sha256": "0802246a90159e87b3f7aba4b1c22cf462bb0484d6fb834a6d9c5204e51a2cac",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "hevc-320x240.mp4",
+   "bytes": 32950,
+   "sha256": "457878608fd5d49b15dfd8211271287bc8aa3df43e287a7630dc3b5876ec3a20",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "hevc.mp4",
+   "bytes": 5679,
+   "sha256": "270b73365fcfe9ea3faef6b98f690cccf67c569ff9a6aafbc9a11c6c31e3620a",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "vp9-320x240.webm",
+   "bytes": 37154,
+   "sha256": "a356ef7b824eb3b1a8959db5ad53549d8f7435bba02330c0a17a6fa2ac20a2dc",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "vp9.webm",
+   "bytes": 3416,
+   "sha256": "65dd3dd611d67dcec70d4f931138bdfb09ae2b6ea1733d67a9078fc90fc702e4",
+   "note": "MediaIn's committed clip (media_golden.py)",
+   "width": 0,
+   "height": 0,
+   "rate": "25/1"
+  },
+  {
+   "file": "vp9-320x240.mp4",
+   "bytes": 57960,
+   "sha256": "6deb59e4ac19c21664a684b2d624109c92b4b28aac7651760c2ff072eb25856e",
+   "note": "320x240 50 frames at 25 fps, libvpx-vp9 yuv420p in mp4 (PyAV FFmpeg)",
+   "width": 320,
+   "height": 240,
+   "rate": "25/1"
+  },
+  {
+   "file": "h264-64f.mkv",
+   "bytes": 80589,
+   "sha256": "9fcb7d61fb29cbfea0c0faaf770e880af7780bd1e0ccc54f52b4de32e2b301d2",
+   "note": "320x240 64 frames at 25 fps, libx264 yuv420p in matroska (PyAV FFmpeg)",
+   "width": 320,
+   "height": 240,
+   "rate": "25/1"
+  },
+  {
+   "file": "h264-321x241.mp4",
+   "bytes": 60896,
+   "sha256": "85fe04d9ad4d524f1927bc7232d75adb457e52339761d03ff41bdc883f0a95cf",
+   "note": "321x241 40 frames at 25 fps, libx264 yuv444p in mp4 (PyAV FFmpeg)",
+   "width": 321,
+   "height": 241,
+   "rate": "25/1"
+  },
+  {
+   "file": "hevc-321x241.mp4",
+   "bytes": 47263,
+   "sha256": "1fd660faf8a9f8f821d42fe030c647fe50eada983a261b1469be619de03afaea",
+   "note": "321x241 40 frames at 25 fps, libx265 yuv444p in mp4 (PyAV FFmpeg)",
+   "width": 321,
+   "height": 241,
+   "rate": "25/1"
+  },
+  {
+   "file": "vp9-321x241.webm",
+   "bytes": 47218,
+   "sha256": "9cbcc5c7a357c2745bf5a612707bc395acdc7a3205d96fed07027015d3a98695",
+   "note": "321x241 40 frames at 25 fps, libvpx-vp9 yuv420p in webm (PyAV FFmpeg)",
+   "width": 321,
+   "height": 241,
+   "rate": "25/1"
+  },
+  {
+   "file": "h264-1080p.mp4",
+   "bytes": 746468,
+   "sha256": "c2f77db1c160e0c486918677f530e76d6ead0d1e214a601459c7e5f048b575c9",
+   "note": "1920x1080 40 frames at 25 fps, libx264 yuv420p in mp4 (PyAV FFmpeg)",
+   "width": 1920,
+   "height": 1080,
+   "rate": "25/1"
+  },
+  {
+   "file": "hevc-1080p.mp4",
+   "bytes": 528699,
+   "sha256": "c6c80d709c4aa1422ec3566731a294eba69d6b72c4110a927939b404ba38ab3b",
+   "note": "1920x1080 40 frames at 25 fps, libx265 yuv420p in mp4 (PyAV FFmpeg)",
+   "width": 1920,
+   "height": 1080,
+   "rate": "25/1"
+  },
+  {
+   "file": "vp9-1080p.webm",
+   "bytes": 666595,
+   "sha256": "45f81b1a05333227a8d86fdcc02e2d3597e417dcc1c665e6f2b2fb682ad7ed7b",
+   "note": "1920x1080 40 frames at 25 fps, libvpx-vp9 yuv420p in webm (PyAV FFmpeg)",
+   "width": 1920,
+   "height": 1080,
+   "rate": "25/1"
+  },
+  {
+   "file": "h264-75s.mp4",
+   "bytes": 45632,
+   "sha256": "ef515e30469ad5dcf7c5ded12c5442a122da87cbb0fb4dc4fea336d78654c858",
+   "note": "64x48 150 frames at 2 fps, libx264 yuv420p in mp4 (PyAV FFmpeg)",
+   "width": 64,
+   "height": 48,
+   "rate": "2/1"
+  },
+  {
+   "file": "h264-ntsc.mp4",
+   "bytes": 16563,
+   "sha256": "6f9f5269bbf7150b140e3356ae967e2d08783e4529cf12435a8bb4bc396b2631",
+   "note": "64x48 100 frames at 30000/1001 fps, libx264 yuv420p in mp4 (PyAV FFmpeg)",
+   "width": 64,
+   "height": 48,
+   "rate": "30000/1001"
+  }
+ ],
+ "skipped": [
+  "av1-320x240.webm (libaom-av1 yuv420p): libaom-av1",
+  "av1-321x241.webm (libaom-av1 yuv420p): libaom-av1",
+  "av1-1080p.webm (libaom-av1 yuv420p): libaom-av1"
+ ]
+}

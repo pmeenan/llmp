@@ -484,24 +484,20 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (!parsed.has_value()) {
           return Refused(std::format("video intake failed: {}", parsed.error()));
         }
-        auto geom = base::InspectMp4Header(parsed->bytes, bounds.max_video_bytes);
+        // The stream's header through the media module (slice P5), nothing
+        // decoded: its frame size within the pixels a decode may hold, its
+        // frames at most one a byte (a packet holds at least one), counted
+        // where the container states none. Which frames a model sees is
+        // its own sampling's (chat/video_sample.h), made by serving.
+        auto geom = media::InspectVideo(
+            parsed->bytes, {.max_pixels = bounds.max_video_pixels,
+                            .max_frames = std::max<std::uint64_t>(parsed->bytes.size(), 1),
+                            .cancelled = bounds.cancelled});
         if (!geom.has_value()) {
           return Refused(std::format("video header inspection failed: {}", geom.error()));
         }
-        if (!std::isfinite(geom->duration_seconds) || geom->duration_seconds < 0.0) {
-          return Refused("video header inspection failed: invalid duration");
-        }
-        const double raw_frames = std::max(1.0, std::ceil(geom->duration_seconds * 2.0));
-        if (bounds.max_video_frames > 0 &&
-            raw_frames > static_cast<double>(bounds.max_video_frames)) {
-          return Refused(std::format(
-              "sampled video frames {:.0f} (at 2 fps for {:.2f}s) exceed max_video_frames bound {}",
-              raw_frames, geom->duration_seconds, bounds.max_video_frames));
-        }
-        if (raw_frames > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
-          return Refused("video duration produces too many frames");
-        }
-        const auto frames = static_cast<std::uint32_t>(raw_frames);
+        const auto frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            geom->frames, bounds.max_video_frames > 0 ? bounds.max_video_frames : geom->frames));
         const std::uint64_t est_tokens64 =
             static_cast<std::uint64_t>(frames) * bounds.tokens_per_video_frame;
         const std::uint64_t part_tokens64 =
@@ -520,6 +516,8 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
             .audio_windows = 0,
             .video_frames = frames,
             .estimated_tokens = est_tokens,
+            .video_total_frames = geom->frames,
+            .video_fps = geom->fps,
         });
       }
     }

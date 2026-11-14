@@ -75,6 +75,7 @@ std::expected<std::vector<RoleShape>, std::string> NoRoles(const Instance& in) {
 constexpr std::array<std::string_view, 3> kFilters{"bilinear", "bicubic", "lanczos"};
 constexpr std::array<std::string_view, 3> kPads{"none", "ceil", "nearest"};
 constexpr std::array<std::string_view, 3> kSpanLayers{"all", "windowed", "none"};
+constexpr std::array<std::string_view, 1> kVideoText{"mmss"};
 constexpr ParamSpec Real(std::string_view name) {
   return {.name = name, .type = ParamType::kReal, .least = -1.0e6, .most = 1.0e6};
 }
@@ -144,6 +145,28 @@ constexpr std::array kInputParams{
     // mtmd_decode_use_non_causal).
     ParamSpec{
         .name = "span_layers", .type = ParamType::kName, .required = false, .choices = kSpanLayers},
+    // Video (slice P5; data for serving, no device work): a video's frames
+    // as images of this input, sampled as the reference video processor
+    // does. `video_frames` uniform frames (transformers' default sampler:
+    // index i * total / n; 0, absent: the encoder takes no video), each
+    // fitted to at most `video_cells` cells (align x align pixels a cell)
+    // by the processor's aspect-preserving floor, and `video_text` the text
+    // around each frame's rows ("mmss": "MM:SS " before each, frames joined
+    // by a space; Gemma 4's processor).
+    ParamSpec{.name = "video_frames",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1 << 16,
+              .fallback = 0},
+    ParamSpec{.name = "video_cells",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1 << 20,
+              .fallback = 0},
+    ParamSpec{.name = "video_text", .type = ParamType::kName, .required = false,
+              .choices = kVideoText},
 };
 constexpr std::array<std::string_view, 3> kMean{"mean_r", "mean_g", "mean_b"};
 constexpr std::array<std::string_view, 3> kStd{"std_r", "std_g", "std_b"};

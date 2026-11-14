@@ -328,7 +328,16 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         has_text = true;
         text += kMediaMarker;
       } else if (std::holds_alternative<VideoPart>(part)) {
-        return fail("video content requires a multimodal renderer");
+        // A video's frames render as its encoder's images (slice P5), where
+        // the model's rendering takes video.
+        if (!media || audio || conversation.media == nullptr || !conversation.media->video)
+          return fail("video content requires a multimodal renderer");
+        if (calls) {
+          return fail("a video after tool use cannot be represented by this template boundary");
+        }
+        if (m.role != Role::kUser) return fail("videos are taken in user messages only");
+        has_text = true;
+        text += kMediaMarker;
       }
     }
     m.content = calls && !has_text ? Content(std::nullopt) : Content(std::move(text));

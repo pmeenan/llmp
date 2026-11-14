@@ -6,7 +6,9 @@
 // chat::InspectImage, PlanImageDecode and DecodeImage (stb_image,
 // libjpeg-turbo, and FFmpeg's WebP, GIF, TIFF, BMP, HEIF and AVIF through
 // chat/media_decode_ffmpeg.cc), and chat::InspectAudio and DecodeAudio (WAV,
-// and FFmpeg's demuxers and audio decoders), under small bounds so a
+// and FFmpeg's demuxers and audio decoders), and chat::media::InspectVideo
+// and DecodeVideoFrames (slice P5: MP4/MOV and Matroska/WebM, H.264, HEVC,
+// VP8, VP9 and AV1), under small bounds so a
 // mutation that inflates is refused rather than decoded.
 //
 // The entry aborts when an accepted decode breaks its contract: an image
@@ -27,6 +29,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +47,7 @@
 #include "chat/audio.h"
 #include "chat/image_decode.h"
 #include "chat/media_decode.h"
+#include "chat/video_sample.h"
 
 namespace {
 
@@ -57,6 +61,7 @@ void Check(bool ok, const char* what) {
 // Bounds small enough that the fuzzer explores refusals as well as decodes.
 constexpr std::uint64_t kMostBytes = std::uint64_t{8} << 20;
 constexpr std::uint64_t kMostPixels = std::uint64_t{4096} * 4096;
+constexpr std::uint64_t kMostVideoPixels = std::uint64_t{1920} * 1088;
 
 void RunOne(std::span<const std::uint8_t> bytes) {
   using namespace llmp;
@@ -74,6 +79,24 @@ void RunOne(std::span<const std::uint8_t> bytes) {
             "an image whose size is not its plan's");
       Check(image->rgb.size() == std::size_t{image->width} * image->height * 3,
             "an image whose pixels are not its size");
+    }
+  }
+  if (auto video = chat::media::InspectVideo(
+          bytes, {.max_pixels = kMostVideoPixels, .max_frames = bytes.size()})) {
+    Check(video->width > 0 && video->height > 0, "a video header of zero size");
+    Check(std::uint64_t{video->width} * video->height <= kMostVideoPixels,
+          "a video header past its pixel bound");
+    Check(video->frames > 0 && video->frames <= bytes.size(), "a video's frames past its bytes");
+    Check(video->fps > 0 && std::isfinite(video->fps), "a video without a frame rate");
+    // A sampling's frames as Gemma 4 takes them (at most 8 here).
+    const auto indices = chat::UniformFrameIndices(video->frames, 8);
+    if (auto frames = chat::media::DecodeVideoFrames(
+            bytes, {.indices = indices, .width = video->width, .height = video->height})) {
+      Check(frames->size() == indices.size(), "a video decode without its sampled frames");
+      for (const auto& f : *frames)
+        Check(f.width == video->width && f.height == video->height &&
+                  f.rgb.size() == std::size_t{f.width} * f.height * 3,
+              "a video frame whose pixels are not its header's size");
     }
   }
   if (auto header = chat::InspectAudio(bytes, 600.0)) {

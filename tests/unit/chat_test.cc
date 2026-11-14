@@ -1636,7 +1636,10 @@ TEST(MediaIntake, SplitsLongAudioInto30SecondWindowsAndChecksContextBudget) {
   EXPECT_EQ(res->front().estimated_tokens, 2250U);
 }
 
-TEST(MediaIntake, InspectsMp4VideoHeaderAndSamples2FpsFrames) {
+// A video's header is the media module's (slice P5): a box skeleton with
+// no decodable stream is refused before any frame is decoded, in every
+// profile (the core one decodes no video at all).
+TEST(MediaIntake, AVideoWithoutADecodableStreamIsRefusedAtItsHeader) {
   const auto mp4_bytes = MakeMinimalMp4(640, 480, 1000, 5000);
   const std::string b64 = "data:video/mp4;base64," + Base64Encode(mp4_bytes);
   chat::Conversation conv;
@@ -1645,17 +1648,10 @@ TEST(MediaIntake, InspectsMp4VideoHeaderAndSamples2FpsFrames) {
       .content = std::vector<chat::MessagePart>{chat::VideoPart{"video/mp4", b64}},
   });
   chat::MediaIntakeBounds bounds;
-  bounds.tokens_per_video_frame = 256;
   bounds.context_tokens = 32768;
   auto res = chat::InspectAndValidateChatMedia(conv, bounds);
-  ASSERT_TRUE(res.has_value()) << res.error();
-  ASSERT_EQ(res->size(), 1U);
-  EXPECT_EQ(res->front().kind, chat::MediaKind::kVideo);
-  EXPECT_EQ(res->front().width, 640U);
-  EXPECT_EQ(res->front().height, 480U);
-  EXPECT_NEAR(res->front().duration_seconds, 5.0, 0.01);
-  EXPECT_EQ(res->front().video_frames, 10U);
-  EXPECT_EQ(res->front().estimated_tokens, 2560U);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("video header inspection failed"), std::string::npos) << res.error();
 }
 
 TEST(MediaIntake, RefusesWhenAggregateMediaTokensExceedContextBudget) {

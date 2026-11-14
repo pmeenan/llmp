@@ -1095,13 +1095,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   }
   if (desc.requires_text_model && (!model->vision || !model->audio)) {
     // Media a model does not take: images without a vision encoder, audio
-    // without an audio one (P4), video always.
+    // without an audio one (P4), video without a vision encoder (a vision
+    // model whose encoder takes no video refuses it in its own intake, P5).
     for (const Message& m : parsed->messages) {
       if (const auto* parts = m.content.parts()) {
         for (const auto& p : *parts) {
           if ((std::holds_alternative<chat::ImagePart>(p) && !model->vision) ||
               (std::holds_alternative<chat::AudioPart>(p) && !model->audio) ||
-              std::holds_alternative<chat::VideoPart>(p)) {
+              (std::holds_alternative<chat::VideoPart>(p) && !model->vision)) {
             const std::string_view kind = std::holds_alternative<chat::ImagePart>(p)   ? "image"
                                           : std::holds_alternative<chat::AudioPart>(p) ? "audio"
                                                                                        : "video";

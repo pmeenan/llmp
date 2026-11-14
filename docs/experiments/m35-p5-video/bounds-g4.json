@@ -1,0 +1,20 @@
+{
+  "slice": "P5 video input, G4 made concrete",
+  "written": "2026-11-14, before any G4 run (no HF score, no native score taken yet)",
+  "why": "bounds.json's G4 compares ours with the HF forward. The served gemma26 LLM is UD-Q4_K_M and the HF forward is BF16/F32 weights, so the LLM's quantization error (common to every input, not on the axis tested) would dominate any statistic against HF and the gate would measure the quant, not the video path (rule 11: quality on the axis tested). The axis is the video front end (decode, sampling, fit) and the tower on frames.",
+  "arms": {
+    "truth": "HF Gemma4ForConditionalGeneration F32 (google/gemma-4-26B-A4B-it@4d7ae498), video through Gemma4Processor (32 frames, 70 cells), teacher-forced on a fixed reply (the HF BF16 greedy reply, 48 tokens, recorded first); per answer position target_logprob and top 32",
+    "spread": "the same HF forward in BF16 against F32 (the reference's own spread)",
+    "reference": "our served gemma26 + gemma26-vision fed the HF processor's frames (the golden ref.png, injected as the frame images), the same prompt ids",
+    "ours": "our served gemma26 + gemma26-vision on the video bytes through the chat route (decode, SampleVideo, FitVideo)"
+  },
+  "statistics": "P3a-3's form against the F32 truth: mean and p99 |delta target logprob|, mean and p99 of the worst |delta| over the truth's top 32, hard top-1 mismatches (near_tie 0.05)",
+  "gate": "for each statistic, ours - reference <= 2 x spread (spread = BF16 vs F32 on that statistic); hard mismatches ours <= reference + 2 x the spread's hard mismatches",
+  "controls": "ours with every other sampled frame replaced by its neighbour, and ours with every frame grey (128): each must exceed the gate on mean |delta target logprob| or the gate is blind (strengthen the statistic: answer rows only, then per-position max)",
+  "clips": "h264-320x240.mp4 (50 frames) and h264-1080p.mp4 (40 frames); 26B only as bounds.json says, 31B runs the same test as a smoke only",
+  "decision_tree": {
+    "pass": "video served for gemma26v (and gemma31v once its smoke passes)",
+    "fail while G1-G3 pass": "dump per-position deltas; check the frame size path (frames below the image minimum of 70 cells pass through FrameGridOf); report, do not ship video for that model",
+    "F32 26B does not fit a Spark": "spread from BF16 against F32 with the LLM's layers streamed (accelerate cpu offload is the same memory domain; use device_map with max_memory and disk offload); record the memory used"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "slice": "P5 video input",
+  "written": "2026-11-14, before any native or reference run",
+  "reference": "transformers 5.22.1 Gemma4VideoProcessor and Gemma4Processor (llmp-hf-reference:20261103) on frames decoded by PyAV 19.0.2 (llmp-media-reference:20261114), the processor's own sampling from the stream's metadata (total frames, average rate)",
+  "fixtures": "synthetic clips whose source frames are the truth (moving shapes and gradients, a frame counter), encoded H.264, HEVC, VP9 and AV1 in MP4 and WebM at 320x240 (odd 321x241 too) and 1920x1080",
+  "gates": {
+    "G1_sampling": "invariant: our sampled indices, timestamps text and per-frame rows equal the reference processor's exactly for every fixture",
+    "G2_frame_pixels": "quality: PSNR of our fitted frame against the truth frame resized by the same reference resize, ours >= reference - 0.5 dB on every sampled frame; and ours vs reference >= 35 dB mean",
+    "G3_prompt_ids": "invariant: the chat route's prompt token ids (text, timestamps, wraps; rows as placeholders) equal the reference processor's input_ids for the same conversation",
+    "G4_model": "quality: teacher-forced reply scores on Gemma 4 26B-A4B with a video, ours against the reference forward fed the reference's pixel values; bound = 2x the reference's own spread (its BF16 vs F32 rerun) on the same statistic used in P3a-3 (bounds-gemma4-26.json form)",
+    "controls": "a frames-dropped control (every other sampled frame replaced by its neighbour) and a blank-video control (all frames grey) must fall outside G2 and G4",
+    "speed": "D-085 coarse: our decode+sample+fit+tower time for a 32-frame 1080p clip within 1.10x of the reference's processor+tower time on the same host, or recorded as an exception",
+    "nvdec": "adopt NVDEC only where its median of 5 on the 1080p (and 4K if staged) clip is faster than the CPU decoder at the same sampled output; otherwise CPU decode stays and the numbers are recorded",
+    "regression": "image and audio serving tests (vision_serving*, audio_serving*) pass unchanged"
+  },
+  "decision_tree": {
+    "G1 fails": "fix our sampler (the reference's arithmetic is the definition); never adjust the reference",
+    "G2 fails on chroma or resize": "try the reference's conversion (swscale rgb24) and resize (torchvision antialiased bicubic) as candidates; adopt whichever is closer to truth; never loosen 0.5 dB",
+    "G3 fails": "fix the rendering (span text, separators) to the processor's text",
+    "G4 fails while G1-G3 pass": "check the gate measured quality, not agreement (rule 11); if quality, debug the tower path for frame sizes below the image minimum; report, do not ship video for that model",
+    "controls inside a bound": "the gate is blind; strengthen the statistic before any claim",
+    "speed > 1.10x": "profile decode vs tower; record as an exception for the owner if the tower dominates (VEncFA open)"
+  }
+}

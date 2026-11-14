@@ -775,6 +775,8 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
   if (first_span[markers.size()] != media.rows.size())
     return refuse(
         "the conversation's text holds the media marker <__media__> besides its media's own");
+  if (!media.span_text.empty() && media.span_text.size() != media.rows.size())
+    return refuse("a media rendering's span texts differ from its spans");
   for (const std::size_t at : markers)
     for (const auto& special : in.specials)
       if (special.offset < at + kMediaMarker.size() && at < special.offset + special.length)
@@ -785,7 +787,9 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
   for (std::size_t m = 0; m < media.rows.size(); ++m) {
     const std::uint64_t rows = media.rows[m];
     if (rows == 0) return refuse("a media span takes no rows");
-    if (__builtin_add_overflow(added, (rows + 1) * media.begin.size() + media.end.size(), &added))
+    const std::size_t before = media.span_text.empty() ? 0 : media.span_text[m].size();
+    if (__builtin_add_overflow(added, (rows + 1) * media.begin.size() + media.end.size() + before,
+                               &added))
       return refuse("the images' rows overflow the rendering");
   }
   out.text.reserve(in.text.size() + added);
@@ -813,6 +817,7 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     // Each span (an image, an audio window) in its own wrap, or a clip's
     // windows back to back in one (MediaRender::wrap_clip, mtmd's).
     for (std::size_t span = first_span[m]; span < first_span[m + 1]; ++span) {
+      if (!media.span_text.empty()) out.text.append(media.span_text[span]);
       if (!media.wrap_clip || span == first_span[m]) mark(media.begin);
       out.media.push_back(out.specials.size());
       for (std::uint32_t r = 0; r < media.rows[span]; ++r) mark(media.begin);

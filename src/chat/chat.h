@@ -267,6 +267,10 @@ struct ValidatedMediaItem {
   // In the request's latest turn: no assistant message follows it (the
   // user's or tools' new content), so its fit is chosen now.
   bool latest_turn = false;
+  // A video's stream (slice P5; media::VideoHeader): its frames and their
+  // rate, from which a model samples (`video_frames` then its sampled count).
+  std::uint64_t video_total_frames = 0;
+  double video_fps = 0;
 };
 using MediaItem = ValidatedMediaItem;
 
@@ -306,6 +310,12 @@ struct Conversation {
     // A part's spans in one begin/end around them all (llama.cpp mtmd's
     // clip), not each in its own.
     bool wrap_clip = false;
+    // Video parts are taken beside images (slice P5): each a part of its
+    // frames' spans (`spans`).
+    bool video = false;
+    // Text before each span's `begin` (a video frame's timestamp), as
+    // ordinary text, one entry a span; empty: none.
+    std::vector<std::string> span_text{};
   };
   const MediaRender* media = nullptr;
 };

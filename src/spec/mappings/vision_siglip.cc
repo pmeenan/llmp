@@ -302,6 +302,13 @@ constexpr auto kG4Side = E(K::kMultiply, kG4Sixteen, kG4Cell);
 // guesses causal decoding for E2B and E4B by the LLM's width); E2B and E4B
 // towers are refused at import by their unread clamp scalars.
 constexpr auto kG4SpanLayers = S("windowed");
+// Video as frames (slice P5): the 26B-A4B and 31B releases'
+// processor_config.json video_processor (Gemma4VideoProcessor, transformers
+// 5.22.1): num_frames 32 sampled uniformly, max_soft_tokens 70 a frame,
+// each frame "MM:SS " then its image wrap, joined by spaces. The mmproj
+// states none of it.
+constexpr auto kG4VideoFrames = I(32);
+constexpr auto kG4VideoCells = I(70);
 const RecipeValue kG4BeginText{.literal = Utf8("<|image>")};
 const RecipeValue kG4EndText{.literal = Utf8("<image|>")};
 const std::array kG4InputP{P("width", kG4Side),
@@ -322,7 +329,10 @@ const std::array kG4InputP{P("width", kG4Side),
                            P("align", kG4Cell),
                            P("min_pixels", kG4MinPixels),
                            P("max_pixels", kG4MaxPixels),
-                           P("span_layers", kG4SpanLayers)};
+                           P("span_layers", kG4SpanLayers),
+                           P("video_frames", kG4VideoFrames),
+                           P("video_cells", kG4VideoCells),
+                           P("video_text", S("mmss"))};
 const RecipeNode kG4Input{
     .name = "input", .component_kind = "image.input", .params = kG4InputP, .input = Input()};
 // patches = 2 (patches - 0.5) (llama.cpp's ggml_scale_bias(2, -1)).

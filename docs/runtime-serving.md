@@ -362,8 +362,27 @@ the P3a-3c review); no time, scan or count cap applies (D-102). A media
 prompt's chunk
 is raised to hold an image's rows whole; other chunks keep
 `prefill_chunk`. A follow-up turn reuses the turn that showed the image
-(the history keys an image's rows by its digest). Audio and video parts
-are refused (`400`) on a vision model; a vision model with a `drafter`, or
+(the history keys an image's rows by its digest). **Video is refused
+(`400`, "video not yet qualified") for every model until its reply-score
+gate (G4) passes** (slice P5, P5b flips `kGemma4VideoQualified` in
+`src/runtime/engine_vision.cc`); the rest of this paragraph describes the
+path the guard fronts. Video parts
+(`video_url`, inline `data:` URLs; slice P5) are taken by a vision model
+whose recipe states a video sampling (Gemma 4 26B-A4B and 31B: 32 frames,
+70 cells a frame, `MM:SS` text): the first video stream is demuxed and
+decoded by MediaIn's FFmpeg on the host (chroma as swscale's `rgb24`
+converts it), frames sampled uniformly as transformers'
+`Gemma4VideoProcessor` samples them, each fitted to the processor's size
+and run through the tower as an image of its own, keyed by the video's
+content digest and the frame's index. A decode's peak is charged to the
+request memory before it starts; containers whose sample tables count more
+samples than they have bytes, and streams stating no frame rate, are
+refused (`400`). When the frames leave the completion no room, every video
+in the conversation is sampled at the most frames that fit (fewer frames
+spread over the same stream; an earlier turn's video is resampled too, so
+its rows are prefilled again); the response's `llmp.media_fit` reports
+each video's frames and applied rate. Other vision models refuse video
+(`400`). Audio parts are refused (`400`) on a vision model; a vision model with a `drafter`, or
 whose target reads its history by token ID, refuses to start. Served:
 Gemma 3 4B QAT with its SigLIP tower
 ([P3a](experiments/m35-p3a-vision/README.md)); Gemma 4 26B-A4B and 31B

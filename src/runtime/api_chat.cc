@@ -164,6 +164,38 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       }
       text.emplace_back(
           chat::AudioPart{.media_type = std::move(media_type), .source = std::string(data_sv)});
+    } else if (ptype == "video_url") {
+      // vLLM's video part (slice P5): {"type": "video_url", "video_url":
+      // {"url": "data:video/mp4;base64,..."}}, inline data only.
+      auto vid = part.find("video_url");
+      std::string_view url_sv;
+      if (vid && vid->is_object()) {
+        if (auto u = vid->find("url"); u && u->is_string()) url_sv = u->string();
+      } else if (vid && vid->is_string()) {
+        url_sv = vid->string();
+      }
+      if (url_sv.empty()) {
+        return Bad(std::format("{}.video_url has no url", where), where + ".video_url");
+      }
+      const std::uint64_t b64_bound = (url_sv.size() * 3) / 4 + 64;
+      if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
+        return std::unexpected(MemoryRefusal(*memory, b64_bound, "video content part"));
+      }
+      auto parsed = chat::ParseMediaSource(url_sv, "video/mp4", chat::MediaIntakeBounds{}.max_video_bytes,
+                                           false);
+      if (!parsed) {
+        return Bad(std::format("{}.video_url: {}", where, parsed.error()), where + ".video_url");
+      }
+      std::string media_type = std::move(parsed->media_type);
+      parsed = std::expected<chat::ParsedMediaSource, std::string>();
+      for (std::size_t k = 0; k < part.size(); ++k) {
+        const std::string_view key = part.key(k);
+        if (key != "type" && key != "video_url" && key != "cache_control") {
+          ignored.Add("messages[].content[].", key);
+        }
+      }
+      text.emplace_back(
+          chat::VideoPart{.media_type = std::move(media_type), .source = std::string(url_sv)});
     } else {
       return Bad(std::format("{}.type is {}: this route takes text only", where, Quoted(ptype)),
                  where + ".type", "unsupported_content_type");

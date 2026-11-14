@@ -64,6 +64,24 @@ target_include_directories(audio_reference_test PRIVATE "${PROJECT_SOURCE_DIR}/t
 target_link_libraries(audio_reference_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_golden)
 llmp_gtest(audio_reference_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 
+add_executable(video_sample_test video_sample_test.cc)
+target_link_libraries(video_sample_test PRIVATE llmp_chat llmp_base)
+llmp_gtest(video_sample_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+# Video against transformers' Gemma4VideoProcessor (P5, bounds.json G1/G2):
+# the committed clips as unit tests; every clip and the fitted frames from
+# <models>/references/m35-p5 under the models label.
+add_executable(video_reference_test video_reference_test.cc)
+target_include_directories(video_reference_test PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+target_link_libraries(video_reference_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_v1_frozen)
+llmp_gtest(video_reference_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT_MODIFICATION "LLMP_TEST_DATA=set:${CMAKE_CURRENT_SOURCE_DIR}/data")
+add_executable(video_reference_models_test video_reference_test.cc)
+target_compile_definitions(video_reference_models_test PRIVATE LLMP_VIDEO_REFERENCE_MODELS)
+target_include_directories(video_reference_models_test PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+target_link_libraries(video_reference_models_test PRIVATE llmp_chat llmp_base llmp_json
+                                                         llmp_test_v1_frozen)
+llmp_gtest(video_reference_models_test TEST_PREFIX unit. PROPERTIES LABELS models
+             ENVIRONMENT_MODIFICATION "LLMP_TEST_DATA=set:${CMAKE_CURRENT_SOURCE_DIR}/data")
 add_executable(image_preprocess_test image_preprocess_test.cc)
 target_include_directories(image_preprocess_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(image_preprocess_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_golden)

@@ -27,12 +27,14 @@
 #ifndef LLMP_CHAT_MEDIA_DECODE_H_
 #define LLMP_CHAT_MEDIA_DECODE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "chat/audio.h"
 #include "chat/image_decode.h"
@@ -89,6 +91,67 @@ struct AudioRequest {
 // are trimmed.
 std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_t> bytes,
                                                      const AudioRequest& request);
+
+// ------------------------------------------------------------------ video
+// Video (slice P5): H.264, HEVC, VP8, VP9 and AV1 in MP4/MOV and
+// Matroska/WebM, the first video stream only (a soundtrack is not read).
+
+// The container a video's bytes name ("mp4" for ISO-BMFF/QuickTime,
+// "matroska" for Matroska/WebM), or empty.
+std::string_view SniffVideo(std::span<const std::uint8_t> bytes) noexcept;
+
+// A video's stream as its container states it, nothing decoded: what the
+// reference processors' metadata holds (transformers' VideoMetadata through
+// PyAV: total_num_frames, fps from the stream's average rate, duration
+// frames / fps).
+struct VideoHeader {
+  std::string container;  // SniffVideo's name
+  std::string codec;      // FFmpeg's codec name ("h264", "hevc", "vp9", "av1", ...)
+  std::uint32_t width = 0, height = 0;
+  // The stream's frames: its stated count, or, where the container states
+  // none (Matroska), its packets counted (a packet per frame; nothing decoded).
+  std::uint64_t frames = 0;
+  bool frames_counted = false;
+  // The stream's average frame rate, as its container states it (a video
+  // stating none is refused: the reference estimates one by decoding).
+  double fps = 0;
+  double duration_seconds = 0;  // frames / fps
+};
+
+struct VideoInspect {
+  // Refused when the stream's coded size passes it (0: none).
+  std::uint64_t max_pixels = 0;
+  // Refused when the stream states, or its packets count, more frames (0: none).
+  std::uint64_t max_frames = 0;
+  const std::function<bool()>* cancelled = nullptr;
+};
+
+std::expected<VideoHeader, std::string> InspectVideo(std::span<const std::uint8_t> bytes,
+                                                     const VideoInspect& request);
+
+struct VideoRequest {
+  // The frames kept, by their presentation ordinal (0-based), ascending:
+  // the processor's sampled indices. Decoding stops after the last.
+  std::span<const std::uint64_t> indices{};
+  // The header's size: every decoded frame must be it.
+  std::uint32_t width = 0, height = 0;
+  // Polled at every read and packet: true stops the decode, refused as cancelled.
+  const std::function<bool()>* cancelled = nullptr;
+  // Each kept frame handed over as it decodes (its ordinal among the
+  // kept), so only one is held at a time; an error stops the decode. Null:
+  // the frames are returned.
+  const std::function<std::expected<void, std::string>(std::size_t, RgbImage&&)>* sink = nullptr;
+};
+
+// The kept frames as RGB8, in `indices` order (none when `sink` takes them). A frame whose size differs
+// from the header's, a bitstream error, or a stream that ends before its
+// last index is refused.
+std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
+    std::span<const std::uint8_t> bytes, const VideoRequest& request);
+
+// Peak bytes a decode of `width` x `height` holds beside its kept frames:
+// the decoder's reference and threaded frames and its state.
+std::uint64_t VideoDecodePeakBytes(std::uint32_t width, std::uint32_t height) noexcept;
 
 }  // namespace llmp::chat::media
 

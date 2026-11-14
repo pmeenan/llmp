@@ -54,6 +54,7 @@
 #include "catalog/catalog.h"
 #include "chat/image_decode.h"
 #include "chat/image_preprocess.h"
+#include "chat/video_sample.h"
 #include "config/node_config.h"
 #include "engine/paged_node.h"
 #include "engine/staged_execution.h"
@@ -96,6 +97,9 @@ struct VisionContract {
   // rows (rows: the most a window takes), `input` unused.
   bool audio = false;
   AudioInput audio_input{};
+  // Video as frames of this image input (slice P5; image.input's video_*
+  // parameters): frames 0 when the encoder takes no video.
+  chat::VideoFrameSpec video{};
 };
 
 // The input contract, wrap texts and identity of `stage` (an encoder
@@ -161,6 +165,16 @@ struct VisionImage {
 // the size).
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
                                bool bidirectional, chat::FittedSize fitted);
+// A video frame's media key (slice P5): the video's content digest (the
+// SHA-256 of its bytes, taken once a video, not once a frame), the frame's
+// index and fitted size, the decoder and the encoder's identity.
+base::Sha256Digest VideoFrameDigest(const VisionContract& contract,
+                                    const base::Sha256Digest& content, bool bidirectional,
+                                    std::uint64_t index, chat::FittedSize fitted);
+// The grid of a frame already at `width` x `height` (each side a multiple
+// of the input's align; no fit of its own).
+std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contract,
+                                                    std::uint32_t width, std::uint32_t height);
 
 // An audio clip's spans under an audio contract, planned from its header
 // alone (no samples decoded): its source, the 16 kHz samples its resample
@@ -243,6 +257,8 @@ class VisionLlm final : public Llm {
 
   // Set up: the encoder's contract.
   const VisionContract& vision() const { return contract_; }
+  // Gate runs only (P5's G3/G4 tests): serve video before it is qualified.
+  void SetVideoQualifiedForGate(bool qualified) { contract_.video.qualified = qualified; }
   // An image's encoded bytes decoded within `bounds`, fitted (to at most
   // `most` pixels when given: its detail or the context's scale) and keyed.
   // `cancelled`, when given, is polled during a JPEG's decode
@@ -253,6 +269,12 @@ class VisionLlm final : public Llm {
   std::expected<std::vector<VisionImage>, std::string> FitAudio(
       std::span<const std::uint8_t> bytes, const AudioPlan& plan,
       const std::function<bool()>* cancelled = nullptr) const;
+  // A video's sampled frames (slice P5): decoded (chat::media), each
+  // resized to the sampling's frame size by the input's filter, one image a
+  // frame, keyed by VideoFrameDigest.
+  std::expected<std::vector<VisionImage>, std::string> FitVideo(
+      std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
+      const chat::VideoSampling& sampling, const std::function<bool()>* cancelled = nullptr) const;
   std::expected<VisionImage, std::string> Fit(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
       std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;

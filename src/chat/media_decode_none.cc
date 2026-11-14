@@ -39,4 +39,21 @@ std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_
       container.empty() ? std::string_view{"this"} : container));
 }
 
+std::string_view SniffVideo(std::span<const std::uint8_t> /*bytes*/) noexcept { return {}; }
+
+std::uint64_t VideoDecodePeakBytes(std::uint32_t /*width*/, std::uint32_t /*height*/) noexcept {
+  return 0;
+}
+
+std::expected<VideoHeader, std::string> InspectVideo(std::span<const std::uint8_t> /*bytes*/,
+                                                     const VideoInspect& /*request*/) {
+  return std::unexpected(
+      "video is not decoded by this build (the copyleft-disabled profile has no video decoder; "
+      "the media module decodes MP4 and WebM)");
+}
+
+std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
+    std::span<const std::uint8_t> /*bytes*/, const VideoRequest& /*request*/) {
+  return std::unexpected("video is not decoded by this build");
+}
 }  // namespace llmp::chat::media

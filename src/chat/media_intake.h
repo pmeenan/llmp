@@ -34,6 +34,12 @@ struct MediaIntakeBounds {
   double max_audio_duration_seconds = 3600.0;
   std::uint64_t max_video_bytes = 256ULL << 20;
   std::uint32_t max_video_frames = 1024;
+  // A video's frame size (its stream's coded pixels), from what decoding
+  // it can hold (D-102).
+  std::uint64_t max_video_pixels = 1ULL << 26;
+  // Polled while a video's header is read (a Matroska file's packets are
+  // counted). Null: never.
+  const std::function<bool()>* cancelled = nullptr;
   std::uint32_t context_tokens = 32768;
   std::uint32_t used_prompt_tokens = 0;
   std::uint32_t image_patch_merge = 32;
