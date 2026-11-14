@@ -1,0 +1,8 @@
+{
+ "slice": "J3 (M3.5), 2026-11-14: re-registration of prereg-j3.json's Q2 histories only, written after the first Q2 run (job j3-t2, gemma26) and before any run it governs. prereg-j3.json (SHA-256 a54c51eb...8d92) governs everything this file does not replace.",
+ "reason": "The v1 filler (golden-passage IDs in a stride pattern) is token salad: on gemma26 the scored document tail's mean target NLL was 11.53 nats alone and 11.53 joined, close to a uniform distribution's ln(262,144) = 12.48. The gate passed (shift -0.0015, |moved| mean 0.230, p99 1.63, hard 4 of a 48 bound, content_dependent 0), but rows the model cannot predict are a weak quality probe. v1's result is reported, not withdrawn.",
+ "Q2_histories_v2": "Owner o's history is BOS, then 2,000 + 2,500 o IDs of the other golden document's running text (document (o + 1) mod 2 without its BOS, cycled from offset 1 + 97 o + 389 v for peer-content variant v; owner 0 always v = 0), then its own document (o mod 2)'s first 640 IDs. The scored span (that document's IDs 640 to 672) never appears in its filler. Arms, statistics, bounds and exact checks unchanged.",
+ "bounds_frozen": "This file is not edited after the first job it governs starts.",
+ "speed_cell_M": "Added after the review (plan churn at unequal reads), before any run of it: M) context 32,768, max_slots 8, mixed.py: eight prompts of 2,048 (i + 1) IDs (i = 0..7) released together, max_tokens 1 then 64, the second of two passes recorded. Same rule as prereg-j3.json speed (prefill_wall_s and wall_s <= 1.10, decode_tok_s >= 1/1.10, j3/main medians over two jobs in alternating order).",
+ "admission_262k": "Also: both arms started at context 262,144 x 12 slots (the approval's corner), recorded as the other startups."
+}

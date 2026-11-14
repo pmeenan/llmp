@@ -470,7 +470,7 @@ The existing runtime driver registers both approved 26B-A4B and dense31 artifact
 through one adapter in `runtime/serving.cc`. Its factory opens the trusted artifact
 and requires complete approved tensor binding before selecting the immutable
 engine variant; setup repeats that binding. No configuration schema is added. Chat and literal completions share the native runner,
-state skeleton, settings, continuation and restart machinery. Up to twelve independent owners can use the scalar route.
+state skeleton, settings, continuation and restart machinery. Up to twelve owners; outside the bounded envelope they join since slice J3 ([J3](experiments/m35-j3-gemma4-wide/README.md)).
 The [bounded dense31 production bridge](experiments/gemma31-serving-bridge/README.md)
 selects ordinary joined serving, both norm chains and eligible owner attention for
 approved 31B artifacts with resolved context at most 8,192 and at most four slots.

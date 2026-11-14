@@ -1171,9 +1171,9 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
     for (const auto& policy : {*bounded, *envelope, *outside, *unknown})
       EXPECT_EQ(policy, expected_policy);
     // How serving composes them: one future planned and none captured
-    // (M3's Gemma 4 serving); inside the envelope prompt chunks join, with
-    // no joined-step cap (slice J2, docs/experiments/m35-j2-gemma4-joined);
-    // outside, every owner alone.
+    // (M3's Gemma 4 serving); prompt chunks join, with no joined-step cap
+    // (slice J2, docs/experiments/m35-j2-gemma4-joined), and owners join at
+    // every context and cohort (slice J3, docs/experiments/m35-j3-gemma4-wide).
     for (const Envelope e :
          {Envelope{.context = 4096, .slots = 2}, Envelope{.context = 8192, .slots = 4},
           Envelope{.context = 8448, .slots = 2}, Envelope{}}) {
@@ -1182,7 +1182,7 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
       ASSERT_TRUE(rule.has_value() && *rule != nullptr);
       EXPECT_FALSE((*rule)->prompts_alone);
       EXPECT_EQ((*rule)->joined_prompt_rows, 0U);
-      EXPECT_EQ((*rule)->owners_alone, e.context == 0 || e.context > 8192);
+      EXPECT_FALSE((*rule)->owners_alone);
       EXPECT_EQ((*rule)->prefill_lookahead, 1U);
       EXPECT_FALSE((*rule)->capture_ahead);
     }

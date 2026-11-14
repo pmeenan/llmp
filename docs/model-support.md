@@ -216,7 +216,7 @@ new pin or source change.
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | Served (M3), one prompt a process | paged-correct |
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
-| [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
+| [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; joined owners beyond (J3) | not verified; bounded controls only (below) |
 | [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | E4B's five gated GGUFs approved (M3.5 slices F16e, X3): per-layer inputs and KV-shared layers, C4 at 8K; E2B gated, not approved (fails its PPL bound) | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
@@ -1520,16 +1520,23 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Envelope:** at context at most 8,192 and at most four slots, each
   profile selects its checked optimized recipe (joined serving, norm chains
   and owner attention; 26B-A4B adds MoE route/reduce and 1,024-row prefill);
-  larger configurations keep the scalar route with 128-row chunks, up to
-  twelve independent owners
-  ([dense31 bridge](experiments/gemma31-serving-bridge/README.md),
+  larger configurations take the same rule text with 128-row chunks, up to
+  twelve owners, and since slice J3 their owners join too (prompt chunks
+  and decode steps): joined prompts' quality against llama.cpp's own batch
+  spread at context 32,768 with up to eight owners (reads to 1,152),
+  joined decodes of eight owners at reads to 20K, and speed against owners
+  alone
+  ([J3](experiments/m35-j3-gemma4-wide/README.md),
+  [dense31 bridge](experiments/gemma31-serving-bridge/README.md),
   [Gemma26 recipe](experiments/gemma26-production/README.md)). Each
-  approval admits both domains at M3's bounded admission: twelve scalar
-  owners qualified; context to the trained 262,144, long context not
-  verified (memory bounding it below). A configuration that names no
-  context takes the joined recipes' 8,192.
+  approval admits both domains at M3's bounded admission: twelve owners;
+  context to the trained 262,144, long-context quality not verified past
+  J3's reads (memory bounding it below). A configuration that names no
+  context takes the bounded recipes' 8,192.
 - **Verified:** seeded histories and own frontier rows agree across solo and
-  1–12 scalar owners, with rollback, spill, kept restart and cross-profile
+  1–12 scalar owners as M3 served them (owners alone; since J3 the 1–12
+  owner cohorts join and each composition replays its own tokens bit for
+  bit, the joined quality gated in J3), with rollback, spill, kept restart and cross-profile
   switch controls ([gemma31-serving](experiments/gemma31-serving/README.md));
   31B's C1/C4 8K continuations have zero predicted-ID differences and its
   1,024-row corpus complete head parity; 26B-A4B reproduces stock's exact

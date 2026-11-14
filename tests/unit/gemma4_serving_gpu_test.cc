@@ -19,6 +19,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -107,6 +108,11 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
   // The approved 8K/C4 envelope (context 8,192, four slots, the profile's
   // prefill chunk) instead of the 4K fixture with twelve slots.
   virtual bool Envelope() const { return false; }
+  // The served context and slots, and the prompt chunk set (0: the served
+  // rule's own): the fixtures above unless a derived one names others.
+  virtual std::uint32_t Context() const { return Envelope() ? 8192 : 4096; }
+  virtual std::uint32_t Slots() const { return Envelope() ? 4 : 12; }
+  virtual std::uint32_t Chunk() const { return Envelope() ? (GetParam() == 26 ? 1024 : 256) : 16; }
   // The profile's assistant, as the model's `drafter`.
   virtual bool Assistant() const { return false; }
   void SetUp() override {
@@ -137,10 +143,9 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
       if (assistant.empty()) GTEST_FAIL() << "no published v1 Gemma 4 assistant in " << installed;
       entry.drafter = assistant;
     }
-    entry.overrides["context"] = std::int64_t{Envelope() ? 8192 : 4096};
-    entry.overrides["prefill_chunk"] =
-        std::int64_t{Envelope() ? (GetParam() == 26 ? 1024 : 256) : 16};
-    entry.overrides["max_slots"] = std::int64_t{Envelope() ? 4 : 12};
+    entry.overrides["context"] = std::int64_t{Context()};
+    if (Chunk() != 0) entry.overrides["prefill_chunk"] = std::int64_t{Chunk()};
+    entry.overrides["max_slots"] = std::int64_t{Slots()};
     // These controls count one token a wave and size one-row staging;
     // drafterless history-copy speculation (the recipe's default since slice
     // S3g, docs/experiments/m35-history-copy-drafts section 10) is covered by
@@ -705,20 +710,25 @@ void GateAgainstSolo(std::string_view arm, const JoinedScore& x, const JoinedSco
 }  // namespace
 
 void Gemma4EnvelopeServingGpu::ScoreJoinedPrompts(std::string_view golden) {
-  ASSERT_EQ(model->settings().max_slots.value, 4U);
-  ASSERT_GT(model->prefill_wave_capacity(), 1U) << "the envelope rule prefills prompts alone";
+  ASSERT_EQ(model->settings().context.value, Context());
+  ASSERT_EQ(model->settings().max_slots.value, Slots());
+  ASSERT_GT(model->prefill_wave_capacity(), 1U) << "the serving rule prefills prompts alone";
   auto truth = LoadJoinedTruth(golden, TargetName(GetParam()));
   ASSERT_TRUE(truth) << truth.error();
   const auto& docs = truth->documents;
-  // Other content of each length: C and D, IDs of the passage's own range.
-  std::array<std::vector<std::int32_t>, 2> other;
-  for (std::size_t k = 0; k < 2; ++k) {
+  // Other content of each length: C to H, IDs of the passage's own range
+  // (C and D J2's; E to H only beside seven peers, slice J3).
+  std::array<std::vector<std::int32_t>, 6> other;
+  constexpr std::array<std::size_t, 6> kStride{37, 53, 41, 59, 43, 61};
+  for (std::size_t k = 0; k < other.size(); ++k) {
     other[k].resize(docs[0].size());
     other[k][0] = 2;
+    const auto& from = docs[(k + 1) % 2];
     for (std::size_t i = 1; i < other[k].size(); ++i)
-      other[k][i] = docs[1 - k][(i * (k == 0 ? 37 : 53) + 11) % docs[1 - k].size()];
+      other[k][i] = from[(i * kStride[k] + 11 + (k / 2) * 7) % from.size()];
   }
-  HostCopies copies(*this, 8ULL * 262144 * sizeof(float));
+  const bool eight = Slots() >= 8;
+  HostCopies copies(*this, (eight ? 24ULL : 8ULL) * 262144 * sizeof(float));
   ASSERT_TRUE(copies.funded);
   // The prompts (each of `length` IDs) prefilled from empty histories, one
   // a branch, in prompt waves of every session whose unit joins the first's;
@@ -775,7 +785,7 @@ void Gemma4EnvelopeServingGpu::ScoreJoinedPrompts(std::string_view golden) {
   const std::vector<std::int32_t>* const b = &docs[1];
   const std::vector<std::int32_t>* const c = &other[0];
   const std::vector<std::int32_t>* const d = &other[1];
-  JoinedScore alone, joined2, joined4;
+  JoinedScore alone, joined2, joined4, joined8;
   std::size_t leaks = 0, unrepeated = 0, unjoined = 0;
   double worst_leak = 0, worst_shift = 0;
   for (std::size_t i = 0; i < truth->rows[0].size(); ++i) {
@@ -818,12 +828,28 @@ void Gemma4EnvelopeServingGpu::ScoreJoinedPrompts(std::string_view golden) {
     for (std::size_t v = 0; v < beside_b[0].size(); ++v)
       worst_shift =
           std::max(worst_shift, std::abs(double{beside_b[0][v]} - double{beside_three[0][v]}));
+    if (eight) {
+      const auto& e = other[2];
+      const auto& f = other[3];
+      const auto& g = other[4];
+      const auto& h = other[5];
+      const std::array eight_prompts{a, b, c, d, &e, &f, &g, &h};
+      const auto beside_seven = prefill(eight_prompts, p);
+      if (HasFailure()) return;
+      unjoined += joined == 0 ? 1 : 0;
+      joined8.Add(*truth, want_a, beside_seven[0]);
+      joined8.Add(*truth, want_b, beside_seven[1]);
+    }
   }
   alone.Report("alone", *truth);
   joined2.Report("beside one peer", *truth);
   joined4.Report("beside three peers", *truth);
   GateAgainstSolo("beside one peer", joined2, alone, *truth);
   GateAgainstSolo("beside three peers", joined4, alone, *truth);
+  if (eight) {
+    joined8.Report("beside seven peers", *truth);
+    GateAgainstSolo("beside seven peers", joined8, alone, *truth);
+  }
   std::printf(
       "GEMMA4_JOINED_EXACT profile=%u positions=%zu unjoined=%zu unrepeated=%zu "
       "content_dependent=%zu worst_content_difference=%.6g; beside one vs three peers (printed, "
@@ -850,6 +876,245 @@ TEST_P(Gemma4EnvelopeServingGpu, JoinedShortPromptsScoreWithinLlamaCppAndLeakNot
 }
 
 INSTANTIATE_TEST_SUITE_P(ApprovedProfiles, Gemma4EnvelopeServingGpu, ::testing::Values(26U, 31U),
+                         [](const auto& info) { return "Gemma" + std::to_string(info.param); });
+
+// Slice J3 (docs/experiments/m35-j3-gemma4-wide, prereg-j3.json): past the
+// bounded recipes' domains (context 32,768 and eight slots, the served
+// rule's own prompt chunk) owners join. J2's prompt gates there, with an arm
+// of eight owners.
+class Gemma4WideServingGpu : public Gemma4EnvelopeServingGpu {
+ protected:
+  std::uint32_t Context() const override { return 32768; }
+  std::uint32_t Slots() const override { return 8; }
+  std::uint32_t Chunk() const override { return 0; }
+};
+
+TEST_P(Gemma4WideServingGpu, JoinedPromptsScoreWithinLlamaCppAndLeakNothing) {
+  ScoreJoinedPrompts("joined_rows.json");
+}
+TEST_P(Gemma4WideServingGpu, JoinedShortPromptsScoreWithinLlamaCppAndLeakNothing) {
+  ScoreJoinedPrompts("joined_short_rows.json");
+}
+
+INSTANTIATE_TEST_SUITE_P(ApprovedProfiles, Gemma4WideServingGpu, ::testing::Values(26U, 31U),
+                         [](const auto& info) { return "Gemma" + std::to_string(info.param); });
+
+// Slice J3's decode gate (prereg-j3.json, rule Q2): eight owners, their
+// histories BOS, 2,000 to 19,500 IDs of the other golden document's text
+// cycled, and then 640 IDs of golden document A or B, teacher-force the document's next 33 IDs,
+// every owner alone and then all eight joined in one generation wave a step (the joined decode at
+// long, unequal reads past the 8,192 envelope). The truth is the document's own next ID: each
+// decode row's target NLL, paired over the same 256 rows, joined against alone, within the
+// joined-prompt golden's own batch-axis movement (its bounds, from llama.cpp's geometries against
+// its n_ubatch 1). Exact: owner 0's rows are bit-equal whichever content its
+// peers hold at the same lengths. The prompt chunk is the bounded recipe's
+// (it sets only how fast the histories fill).
+class Gemma4WideDecodeServingGpu : public Gemma4ServingGpu {
+ protected:
+  std::uint32_t Context() const override { return 32768; }
+  std::uint32_t Slots() const override { return 8; }
+  std::uint32_t Chunk() const override { return GetParam() == 26 ? 1024 : 256; }
+};
+
+TEST_P(Gemma4WideDecodeServingGpu, JoinedDecodesAtLongReadsScoreAsAloneAndLeakNothing) {
+  constexpr std::uint32_t kOwners = 8, kTail = 640, kTokens = 33;
+  ASSERT_EQ(model->settings().context.value, 32768U);
+  ASSERT_EQ(model->settings().max_slots.value, kOwners);
+  // The serving rule joins owners (owners_alone would make it one).
+  ASSERT_EQ(model->prefill_wave_capacity(), kOwners);
+  ASSERT_EQ(model->generation_wave_capacity(), kOwners);
+  auto truth = LoadJoinedTruth("joined_rows.json", TargetName(GetParam()));
+  ASSERT_TRUE(truth) << truth.error();
+  const auto& docs = truth->documents;
+  ASSERT_GE(docs[0].size(), kTail + kTokens);
+  ASSERT_GE(docs[1].size(), kTail + kTokens);
+  // Each owner's prompt for a peer-content variant: BOS, filler, then its
+  // document's first kTail IDs; its teacher, the document's next kTokens.
+  std::array<std::vector<std::int32_t>, kOwners> teacher;
+  const auto prompt = [&](std::uint32_t owner, std::uint32_t variant) {
+    const auto& doc = docs[owner % 2];
+    // The other document's running text, cycled from an offset of the
+    // owner's and variant's (prereg-j3-v2.json: language, not a stride
+    // pattern, so the scored tail reads as text; never the scored span).
+    const auto& from = docs[(owner + 1) % 2];
+    const std::uint32_t filler = 2000 + (2500 * owner);
+    std::vector<std::int32_t> out;
+    out.reserve(1 + filler + kTail);
+    out.push_back(2);
+    const std::size_t offset = 1 + (97 * owner) + (389 * variant);
+    for (std::size_t i = 0; i < filler; ++i) {
+      const std::size_t at = (offset + i) % (from.size() - 1);
+      out.push_back(from[1 + at]);
+    }
+    out.insert(out.end(), doc.begin(), doc.begin() + kTail);
+    return out;
+  };
+  for (std::uint32_t o = 0; o < kOwners; ++o)
+    teacher[o].assign(docs[o % 2].begin() + kTail, docs[o % 2].begin() + kTail + kTokens);
+  struct Row {
+    double target_lp = 0, margin = 0;
+    std::int32_t argmax = 0;
+    std::string digest;
+  };
+  using Rows = std::array<std::vector<Row>, kOwners>;
+  // Every owner prefilled alone (Branch::Prefill), then its teacher-forced
+  // decode, alone (`together` false) or in one wave of all eight.
+  const auto run = [&](std::uint32_t variant, bool together, Rows& rows) -> rt::Status {
+    if (auto r = Select(kOwners); !r) return r;
+    std::array<std::vector<float>, kOwners> last;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      if (auto r = Branch(o).Clear(); !r) return r;
+      // Owner 0's prompt never varies; its peers' content does.
+      if (auto r = Branch(o).Prefill(prompt(o, o == 0 ? 0 : variant), last[o]); !r) return r;
+      rows[o].clear();
+    }
+    std::array<rt::GenerateOptions, kOwners> options;
+    std::array<rt::Generation, kOwners> output;
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      options[o].max_tokens = kTokens;
+      options[o].stop = false;
+      options[o].teacher = teacher[o];
+      // Row k chose token k: its teacher's token's log probability, its
+      // argmax and top-1 margin, and its digest (the exact check).
+      options[o].on_logits = [&rows, &teacher, o](std::int32_t, std::span<const float> row) {
+        double top = -INFINITY, second = -INFINITY;
+        std::int32_t argmax = 0;
+        for (std::size_t v = 0; v < row.size(); ++v) {
+          const double l = row[v];
+          if (l > top) {
+            second = top;
+            top = l;
+            argmax = static_cast<std::int32_t>(v);
+          } else if (l > second) {
+            second = l;
+          }
+        }
+        double total = 0;
+        for (const float l : row) total += std::exp(double{l} - top);
+        const double shift = top + std::log(total);
+        const std::size_t k = rows[o].size();
+        if (k >= teacher[o].size()) return false;
+        rows[o].push_back(
+            {.target_lp = double{row[static_cast<std::size_t>(teacher[o][k])]} - shift,
+             .margin = top - second,
+             .argmax = argmax,
+             .digest =
+                 llmp::base::ToHex(llmp::base::Sha256().Update(std::as_bytes(row)).Finish())});
+        return true;
+      };
+    }
+    const auto waves = [&](std::span<const std::uint32_t> owners) -> rt::Status {
+      std::array<std::unique_ptr<rt::Llm::GenerationSession>, kOwners> session;
+      std::array<rt::Llm::GenerationSession*, kOwners> work{};
+      rt::Status status = [&]() -> rt::Status {
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+          const auto o = owners[i];
+          auto began = Branch(o).BeginGeneration(last[o], options[o], output[o]);
+          if (!began) return std::unexpected(began.error());
+          session[i] = std::move(*began);
+          work[i] = session[i].get();
+        }
+        for (std::uint32_t step = 0; step + 1 < kTokens; ++step)
+          if (auto r = model->RunGenerationWave(std::span(work).first(owners.size())); !r) return r;
+        return {};
+      }();
+      for (std::size_t i = 0; i < owners.size(); ++i) {
+        if (!session[i]) continue;
+        session[i]->Cancel();
+        if (auto r = session[i]->Finish(); !r && status) status = r;
+        session[i].reset();
+      }
+      return status;
+    };
+    if (together) {
+      std::array<std::uint32_t, kOwners> all{};
+      for (std::uint32_t o = 0; o < kOwners; ++o) all[o] = o;
+      if (auto r = waves(all); !r) return r;
+    } else {
+      for (std::uint32_t o = 0; o < kOwners; ++o) {
+        const std::array one{o};
+        if (auto r = waves(one); !r) return r;
+      }
+    }
+    for (std::uint32_t o = 0; o < kOwners; ++o) {
+      if (output[o].tokens != teacher[o])
+        return std::unexpected(std::format("owner {} did not take its teacher's tokens", o));
+      if (rows[o].size() != kTokens)
+        return std::unexpected(std::format("owner {} scored {} rows", o, rows[o].size()));
+    }
+    return {};
+  };
+  Rows alone, joined, swapped;
+  const auto waves_before = model->counts().joined_waves;
+  ASSERT_TRUE(run(0, false, alone));
+  EXPECT_EQ(model->counts().joined_waves, waves_before) << "a lone decode joined";
+  ASSERT_TRUE(run(0, true, joined));
+  EXPECT_EQ(model->counts().joined_waves, waves_before + kTokens - 1);
+  ASSERT_TRUE(run(1, true, swapped));
+  // Row 0 is the prefill's (the same alone and joined); rows 1 to 32 decode.
+  std::vector<double> nll_alone, nll_joined, moved;
+  std::size_t hard = 0, leaks = 0;
+  for (std::uint32_t o = 0; o < kOwners; ++o) {
+    EXPECT_EQ(alone[o][0].digest, joined[o][0].digest) << "owner " << o << "'s prefill row";
+    for (std::uint32_t k = 1; k < kTokens; ++k) {
+      const Row& a = alone[o][k];
+      const Row& j = joined[o][k];
+      nll_alone.push_back(-a.target_lp);
+      nll_joined.push_back(-j.target_lp);
+      moved.push_back(std::abs(j.target_lp - a.target_lp));
+      if (j.argmax != a.argmax && a.margin > truth->near_tie) ++hard;
+    }
+  }
+  for (std::uint32_t k = 0; k < kTokens; ++k)
+    if (joined[0][k].digest != swapped[0][k].digest) ++leaks;
+  const std::size_t n = moved.size();
+  const auto mean = [](const std::vector<double>& v) {
+    double s = 0;
+    for (const double x : v) s += x / static_cast<double>(v.size());
+    return s;
+  };
+  const auto p99 = [](std::vector<double> v) {
+    std::ranges::sort(v);
+    return v[static_cast<std::size_t>(std::llround(0.99 * static_cast<double>(v.size() - 1)))];
+  };
+  // Q2a: the target NLL's paired shift within the golden's mean bound plus
+  // twice its paired bootstrap's standard deviation (10,000 resamples).
+  std::vector<double> shift(n);
+  for (std::size_t i = 0; i < n; ++i) shift[i] = nll_joined[i] - nll_alone[i];
+  std::mt19937_64 random(20261114);
+  std::uniform_int_distribution<std::size_t> draw(0, n - 1);
+  double sum = 0, square = 0;
+  constexpr int kResamples = 10000;
+  for (int r = 0; r < kResamples; ++r) {
+    double s = 0;
+    for (std::size_t i = 0; i < n; ++i) s += shift[draw(random)];
+    s /= static_cast<double>(n);
+    sum += s;
+    square += s * s;
+  }
+  const double boot = sum / kResamples;
+  const double sigma = std::sqrt(std::max(0.0, (square / kResamples) - (boot * boot)));
+  const double point = mean(shift);
+  const double hard_bound = truth->hard * static_cast<double>(n) / 80.0;
+  std::printf(
+      "GEMMA4_WIDE_DECODE profile=%u rows=%zu nll alone %.6g joined %.6g; shift %.6g <= %.6g + "
+      "2 x %.6g = %.6g %s; |moved| mean %.6g <= %.6g %s, p99 %.6g <= %.6g %s; hard %zu <= %.4g "
+      "%s; content_dependent=%zu\n",
+      GetParam(), n, mean(nll_alone), mean(nll_joined), point, truth->mean_nll, sigma,
+      truth->mean_nll + (2 * sigma), point <= truth->mean_nll + (2 * sigma) ? "pass" : "FAIL",
+      mean(moved), truth->mean_nll, mean(moved) <= truth->mean_nll ? "pass" : "FAIL", p99(moved),
+      truth->p99_nll, p99(moved) <= truth->p99_nll ? "pass" : "FAIL", hard, hard_bound,
+      static_cast<double>(hard) <= hard_bound ? "pass" : "FAIL", leaks);
+  EXPECT_LE(point, truth->mean_nll + (2 * sigma));
+  EXPECT_LE(mean(moved), truth->mean_nll);
+  EXPECT_LE(p99(moved), truth->p99_nll);
+  EXPECT_LE(static_cast<double>(hard), hard_bound);
+  EXPECT_EQ(leaks, 0U) << "owner 0's decode rows depend on its peers' content";
+  EXPECT_TRUE(model->violations().empty());
+  EXPECT_TRUE(server->RetireRequestBranches(*model, true).references_retired);
+}
+
+INSTANTIATE_TEST_SUITE_P(ApprovedProfiles, Gemma4WideDecodeServingGpu, ::testing::Values(26U, 31U),
                          [](const auto& info) { return "Gemma" + std::to_string(info.param); });
 
 // The profile's assistant served as the model's drafter at the envelope: it
@@ -922,13 +1187,21 @@ TEST_P(Gemma4ServingGpu, PinnedPublicationCapacityMatchesServingSlotsNotInputChu
     staging += view->descriptor.size.value();
     output |= view->descriptor.size.value() == 12 * row_bytes;
   }
-  // Outside the envelope (twelve slots) every step is one owner's: the
-  // runner's pinned output staging holds one row and the setup's margin,
-  // not a row a slot.
+  // Outside the bounded envelope (twelve slots) owners join since slice J3:
+  // the runner's pinned output staging holds a row a slot (one joined
+  // decode step's outputs) and the setup's margin, not a row an input chunk
+  // row (16 here); no single extent is twelve rows.
   EXPECT_FALSE(output);
-  EXPECT_GE(staging, row_bytes);
-  EXPECT_LT(staging, 4 * row_bytes);
+  EXPECT_GE(staging, 12 * row_bytes);
+  EXPECT_LT(staging, 16 * row_bytes);
 }
+// Cohorts of 1 to 12 owners, each owner's seeded sampling replayed. Since
+// slice J3 the owners join outside the bounded envelope: a joined decode
+// step's arithmetic differs from a lone one's within the model's batch
+// sensitivity (Gemma4WideDecodeServingGpu gates its quality), so a seeded
+// draw near a boundary may part from the lone run's. What must hold exactly:
+// a lone owner replays its lone tokens, and every composition replays its
+// own tokens bit for bit.
 TEST_P(Gemma4ServingGpu, IndependentScalarCohortsOneTwoFourEightTwelveReplaySeededTokens) {
   EXPECT_EQ(model->generation_wave_capacity(), 12U);
   EXPECT_EQ(model->branches(), 12U);
@@ -943,7 +1216,7 @@ TEST_P(Gemma4ServingGpu, IndependentScalarCohortsOneTwoFourEightTwelveReplaySeed
     generate[i].sampling = llmp::execution::SamplingParams{.temperature = 0.7F, .top_k = 16};
     generate[i].seed = 2718 + i;
   }
-  std::array<std::vector<std::int32_t>, 12> expected;
+  std::array<std::vector<std::int32_t>, 12> expected, replay;
   std::array<std::vector<float>, 12> frontiers;
   for (const auto count : {1U, 2U, 4U, 8U, 12U}) {
     ASSERT_TRUE(Select(count));
@@ -958,33 +1231,40 @@ TEST_P(Gemma4ServingGpu, IndependentScalarCohortsOneTwoFourEightTwelveReplaySeed
       ASSERT_TRUE(r) << (r ? "" : r.error());
       expected[i] = out.tokens;
     }
-    std::array<rt::Generation, 12> output;
-    std::array<std::unique_ptr<rt::Llm::GenerationSession>, 12> session;
-    std::array<rt::Llm::GenerationSession*, 12> work{};
-    auto exercised = [&]() -> rt::Status {
+    for (int pass = 0; pass < 2; ++pass) {
+      std::array<rt::Generation, 12> output;
+      std::array<std::unique_ptr<rt::Llm::GenerationSession>, 12> session;
+      std::array<rt::Llm::GenerationSession*, 12> work{};
+      auto exercised = [&]() -> rt::Status {
+        for (std::uint32_t i = 0; i < count; ++i) {
+          if (auto r = Branch(i).Clear(); !r) return r;
+          std::vector<float> last;
+          if (auto r = Branch(i).Prefill(prompt, last); !r) return r;
+          EXPECT_EQ(last, frontiers[i]);
+          auto began = Branch(i).BeginGeneration(last, generate[i], output[i]);
+          if (!began) return std::unexpected(began.error());
+          session[i] = std::move(*began);
+          work[i] = session[i].get();
+        }
+        for (std::uint32_t step = 0; step < 3; ++step)
+          if (auto r = model->RunGenerationWave(std::span(work).first(count)); !r) return r;
+        return {};
+      }();
       for (std::uint32_t i = 0; i < count; ++i) {
-        if (auto r = Branch(i).Clear(); !r) return r;
-        std::vector<float> last;
-        if (auto r = Branch(i).Prefill(prompt, last); !r) return r;
-        EXPECT_EQ(last, frontiers[i]);
-        auto began = Branch(i).BeginGeneration(last, generate[i], output[i]);
-        if (!began) return std::unexpected(began.error());
-        session[i] = std::move(*began);
-        work[i] = session[i].get();
+        if (!session[i]) continue;
+        session[i]->Cancel();
+        EXPECT_TRUE(session[i]->Finish());
+        session[i].reset();
+        if (pass == 0) {
+          replay[i] = output[i].tokens;
+          if (count == 1) EXPECT_EQ(output[i].tokens, expected[i]) << "a lone owner";
+        } else {
+          EXPECT_EQ(output[i].tokens, replay[i]) << count << " owners, owner " << i;
+        }
+        EXPECT_EQ(Branch(i).history().size(), prompt.size() + 3);
       }
-      for (std::uint32_t step = 0; step < 3; ++step)
-        if (auto r = model->RunGenerationWave(std::span(work).first(count)); !r) return r;
-      return {};
-    }();
-    for (std::uint32_t i = 0; i < count; ++i) {
-      if (!session[i]) continue;
-      session[i]->Cancel();
-      EXPECT_TRUE(session[i]->Finish());
-      session[i].reset();
-      EXPECT_EQ(output[i].tokens, expected[i]);
-      EXPECT_EQ(Branch(i).history().size(), prompt.size() + 3);
+      ASSERT_TRUE(exercised) << (exercised ? "" : exercised.error());
     }
-    ASSERT_TRUE(exercised) << (exercised ? "" : exercised.error());
     const auto retired = server->RetireRequestBranches(*model, true);
     ASSERT_TRUE(retired.result);
     ASSERT_TRUE(retired.references_retired);
@@ -1479,45 +1759,57 @@ TEST_P(Gemma4ServingGpu, CallbackStopPublishesCompletedPeerAndReleasesEachSample
   rt::Generation expected;
   ASSERT_TRUE(Branch(1).Generate(baseline, options, expected));
   ASSERT_TRUE(Branch(1).Clear());
-  std::array<std::vector<float>, 2> last;
-  std::array<rt::Generation, 2> output;
-  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
-  std::vector<std::int32_t> visible;
-  auto stopping = options;
-  stopping.on_tokens = [&](std::span<const std::int32_t> ids) {
-    visible.insert(visible.end(), ids.begin(), ids.end());
-    return visible.size() < 2;
-  };
-  const auto exercised = [&]() -> rt::Status {
-    for (std::uint32_t slot = 0; slot < 2; ++slot) {
-      if (auto r = Branch(slot).Prefill(prompt, last[slot]); !r) return r;
-      auto began =
-          Branch(slot).BeginGeneration(last[slot], slot == 0 ? stopping : options, output[slot]);
-      if (!began) return std::unexpected(began.error());
-      sessions[slot] = std::move(*began);
-    }
-    std::array<rt::Llm::GenerationSession*, 2> work{sessions[0].get(), sessions[1].get()};
-    if (auto r = model->RunGenerationWave(work); !r) return r;
-    EXPECT_TRUE(sessions[0]->done());
-    EXPECT_EQ(output[0].tokens.size(), 2U);
-    // History publishes only when this completed session is finished.
-    EXPECT_EQ(Branch(0).history().size(), prompt.size());
-    const std::array<rt::Llm::GenerationSession*, 1> peer{sessions[1].get()};
-    while (!sessions[1]->done())
-      if (auto r = model->RunGenerationWave(peer); !r) return r;
-    return {};
-  }();
-  for (auto& session : sessions)
-    if (session) {
-      session->Cancel();
-      EXPECT_TRUE(session->Finish());
-    }
-  EXPECT_TRUE(exercised) << (exercised ? "" : exercised.error());
-  EXPECT_EQ(Branch(0).history().size(), prompt.size() + 1);
-  EXPECT_EQ(visible, output[0].tokens);
-  EXPECT_EQ(output[1].tokens, expected.tokens);
-  EXPECT_EQ(Branch(0).sampling_scratch_bytes(), 0U);
-  EXPECT_EQ(Branch(1).sampling_scratch_bytes(), 0U);
+  // The schedule (a joined first wave, since slice J3 at twelve slots, then
+  // the peer alone), run twice: the second run's tokens equal the first's
+  // bit for bit (an exact check at a fixed composition), and the peer's
+  // first token, from its prefill, equals the lone run's.
+  std::array<std::array<rt::Generation, 2>, 2> outputs;
+  std::array<std::vector<std::int32_t>, 2> seen;
+  for (std::size_t run = 0; run < 2; ++run) {
+    for (std::uint32_t slot = 0; slot < 2; ++slot) ASSERT_TRUE(Branch(slot).Clear());
+    auto& output = outputs[run];
+    auto& visible = seen[run];
+    std::array<std::vector<float>, 2> last;
+    std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+    auto stopping = options;
+    stopping.on_tokens = [&](std::span<const std::int32_t> ids) {
+      visible.insert(visible.end(), ids.begin(), ids.end());
+      return visible.size() < 2;
+    };
+    const auto exercised = [&]() -> rt::Status {
+      for (std::uint32_t slot = 0; slot < 2; ++slot) {
+        if (auto r = Branch(slot).Prefill(prompt, last[slot]); !r) return r;
+        auto began =
+            Branch(slot).BeginGeneration(last[slot], slot == 0 ? stopping : options, output[slot]);
+        if (!began) return std::unexpected(began.error());
+        sessions[slot] = std::move(*began);
+      }
+      std::array<rt::Llm::GenerationSession*, 2> work{sessions[0].get(), sessions[1].get()};
+      if (auto r = model->RunGenerationWave(work); !r) return r;
+      EXPECT_TRUE(sessions[0]->done());
+      EXPECT_EQ(output[0].tokens.size(), 2U);
+      // History publishes only when this completed session is finished.
+      EXPECT_EQ(Branch(0).history().size(), prompt.size());
+      const std::array<rt::Llm::GenerationSession*, 1> peer{sessions[1].get()};
+      while (!sessions[1]->done())
+        if (auto r = model->RunGenerationWave(peer); !r) return r;
+      return {};
+    }();
+    for (auto& session : sessions)
+      if (session) {
+        session->Cancel();
+        EXPECT_TRUE(session->Finish());
+      }
+    EXPECT_TRUE(exercised) << (exercised ? "" : exercised.error());
+    EXPECT_EQ(Branch(0).history().size(), prompt.size() + 1);
+    EXPECT_EQ(visible, output[0].tokens);
+    ASSERT_EQ(output[1].tokens.size(), expected.tokens.size());
+    EXPECT_EQ(output[1].tokens.front(), expected.tokens.front());
+    EXPECT_EQ(Branch(0).sampling_scratch_bytes(), 0U);
+    EXPECT_EQ(Branch(1).sampling_scratch_bytes(), 0U);
+  }
+  EXPECT_EQ(outputs[1][0].tokens, outputs[0][0].tokens);
+  EXPECT_EQ(outputs[1][1].tokens, outputs[0][1].tokens);
   EXPECT_TRUE(server->RetireRequestBranches(*model, true).references_retired);
 }
 
@@ -1651,12 +1943,53 @@ TEST_P(Gemma4ServingGpu, CapacityRefusalPreservesCompletedPrefixAndPeerProgress)
       EXPECT_TRUE(session->Finish());
     }
   EXPECT_TRUE(exercised) << (exercised ? "" : exercised.error());
-  EXPECT_EQ(output[1].tokens, peer_expected.tokens);
-  ASSERT_TRUE(Branch(0).Clear());
-  ASSERT_TRUE(Branch(0).Prefill(long_prompt, last[0]));
-  rt::Generation target_expected;
-  ASSERT_TRUE(Branch(0).Generate(last[0], options, target_expected));
-  EXPECT_EQ(output[0].tokens, target_expected.tokens);
+  // The same schedule replayed without pressure (the peer's first step
+  // alone, then both joined, as the refusal left it) gives both owners'
+  // tokens bit for bit. Since slice J3 the owners join here (twelve slots),
+  // so a joined step's seeded draw is compared with the same composition's,
+  // not a lone run's (rule 11: an exact check at a fixed composition).
+  std::array<rt::Generation, 2> replayed;
+  {
+    std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> again;
+    const auto replay = [&]() -> rt::Status {
+      for (std::uint32_t slot = 0; slot < 2; ++slot) {
+        if (auto r = Branch(slot).Clear(); !r) return r;
+        if (auto r = Branch(slot).Prefill(slot == 0 ? std::span<const std::int32_t>(long_prompt)
+                                                    : std::span<const std::int32_t>(prompt),
+                                          last[slot]);
+            !r)
+          return r;
+      }
+      for (std::uint32_t slot = 0; slot < 2; ++slot) {
+        auto began = Branch(slot).BeginGeneration(last[slot], options, replayed[slot]);
+        if (!began) return std::unexpected(began.error());
+        again[slot] = std::move(*began);
+      }
+      std::array<rt::Llm::GenerationSession*, 1> peer{again[1].get()};
+      if (auto r = model->RunGenerationWave(peer, true); !r) return r;
+      while (!again[0]->done() || !again[1]->done()) {
+        std::array<rt::Llm::GenerationSession*, 2> active{};
+        std::size_t count = 0;
+        for (const auto& session : again)
+          if (!session->done()) active[count++] = session.get();
+        if (auto r = model->RunGenerationWave(std::span(active).first(count), true); !r) return r;
+      }
+      return {};
+    }();
+    for (auto& session : again)
+      if (session) {
+        session->Cancel();
+        EXPECT_TRUE(session->Finish());
+      }
+    EXPECT_TRUE(replay) << (replay ? "" : replay.error());
+  }
+  EXPECT_EQ(output[1].tokens, replayed[1].tokens);
+  EXPECT_EQ(output[0].tokens, replayed[0].tokens);
+  // The peer's first two tokens come from lone steps in both runs.
+  ASSERT_GE(output[1].tokens.size(), 2U);
+  ASSERT_GE(peer_expected.tokens.size(), 2U);
+  EXPECT_TRUE(std::ranges::equal(std::span(output[1].tokens).first(2),
+                                 std::span(peer_expected.tokens).first(2)));
   EXPECT_EQ(Branch(0).sampling_scratch_bytes(), 0U);
   EXPECT_EQ(Branch(1).sampling_scratch_bytes(), 0U);
   EXPECT_TRUE(server->RetireRequestBranches(*model, true).references_retired);

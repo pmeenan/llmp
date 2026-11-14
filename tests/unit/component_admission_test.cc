@@ -1527,24 +1527,24 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
     EXPECT_TRUE(rt::ComponentAdmissionPolicy(model, source, origins,
                                              {.context = context, .slots = slots + 1}));
   } else {
-    // Past the joined recipes' domains, the owners-alone route at M3's
-    // bounded admission: twelve scalar owners qualified; context to the
-    // trained 262,144, long context not verified. Beyond it, none.
+    // Past the bounded recipes' domains, owners still join (slice J3,
+    // docs/experiments/m35-j3-gemma4-wide) at M3's bounded admission: twelve
+    // owners; context to the trained 262,144. Beyond it, none.
     for (const auto& envelope : {sp::Envelope{.context = context + 1, .slots = slots},
                                  sp::Envelope{.context = context, .slots = slots + 1},
                                  sp::Envelope{.context = 262144, .slots = 12}}) {
-      const auto alone = rt::ComponentAdmissionPolicy(model, source, origins, envelope);
-      ASSERT_TRUE(alone) << (alone ? "" : alone.error());
-      EXPECT_TRUE(alone->owners_alone);
-      EXPECT_EQ(alone->text, rule->text);
+      const auto wide = rt::ComponentAdmissionPolicy(model, source, origins, envelope);
+      ASSERT_TRUE(wide) << (wide ? "" : wide.error());
+      EXPECT_FALSE(wide->owners_alone);
+      EXPECT_EQ(wide->text, rule->text);
     }
     EXPECT_FALSE(
         rt::ComponentAdmissionPolicy(model, source, origins, {.context = 262145, .slots = 1}));
-    // Past the approved twelve owners: admitted, owners alone.
+    // Past the approved twelve owners: admitted, owners joined.
     const auto more =
         rt::ComponentAdmissionPolicy(model, source, origins, {.context = 4096, .slots = 13});
     ASSERT_TRUE(more) << (more ? "" : more.error());
-    EXPECT_TRUE(more->owners_alone);
+    EXPECT_FALSE(more->owners_alone);
   }
   EXPECT_FALSE(
       rt::ComponentAdmissionPolicy(model, source, origins, {.context = 0, .slots = slots}));

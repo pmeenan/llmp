@@ -495,9 +495,23 @@ D1, D2 and T9 landed; details in the audit above):
       default verify and its speed are unchanged. DeepSeek V4 and Qwen3.8
       verify-vs-decode parity was measured as a diagnostic
       ([VQ](experiments/m35-vq-verify-equivalence/README.md#exact-verify-slice-vq-2026-11-14)).
-- [ ] **J3** Gemma 4 outside the measured envelope (>8,192 context, >4 slots)
-      keeps `owners_alone` (`src/spec/mappings/gemma4.cc`): measure joined
-      owners there and lift the rule where quality and speed hold.
+- [x] **J3** Gemma 4 26B-A4B and 31B join owners outside the bounded
+      envelope too (>8,192 context or >4 slots): the two unbounded rules of
+      `src/spec/mappings/gemma4.cc` no longer set `owners_alone`. Quality
+      passes against llama.cpp's own batch spread at context 32,768 with
+      2, 4 and 8 joined prompts (reads to 1,152), and on teacher-forced
+      decodes of 8 owners at reads to 20K; no row depends on a peer's
+      content. Speed against main's
+      owners-alone serving: see the
+      [J3 report](experiments/m35-j3-gemma4-wide/README.md). E2B/E4B (approved
+      only within 8,192/4) keep `owners_alone` outside it.
+      Open after J3 (follow-up): a long-read joined prompt-chunk quality
+      gate, a reference-checked 12-owner gate (replay only now), a
+      `ggml_lower` recipe above 4 owners, and speed above about 16K reads.
+      26B W C2 decode (0.823) is a speculation-content exception (plain
+      decode passes at 1.51x); the activation reservation grew 8-12x
+      (under 1.4 GiB), a pre-registered bound miss accepted by the
+      orchestrator.
 - [x] **G4** (with G4b) attention sums P·V in F32 (RE-068, D-134 proposed;
       GGML patch 0022, `fattn_mma_q16.cuh`): F16 accumulation failed the F32
       forward's own spread from 64K on (gpt-oss-120b, Gemma 4 E2B and 26B-A4B).

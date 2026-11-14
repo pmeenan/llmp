@@ -305,8 +305,12 @@ constexpr auto kParams = Concat(kBaseParams, GgufAttentionParams<false>("attenti
 // prompt chunks take each owner's own attention (`owner_solo_prompts`):
 // owner attention's prompt form made a 31B 2 x 1,024-ID wave 8% slower than
 // its prompts alone, and each owner's own 3% (26B-A4B 0.955 of alone).
-// Outside the envelope each owner still steps alone (`owners_alone`), as M3
-// served.
+// Outside the envelope (context above 8,192 or more than four slots) owners
+// join too (slice J3, docs/experiments/m35-j3-gemma4-wide: quality against
+// llama.cpp's own batch spread at 32,768 and eight owners, decodes at reads
+// to 20K, and speed against owners alone); those rules name no prompt chunk,
+// so serving takes the recipe's 128 rows there. E2B and E4B (approved only
+// within 8,192 and four owners) still step each owner alone outside it.
 // E2B and E4B (gated by their per-layer inputs) take 512-row prompt chunks
 // at every context: F16's 8K prefill sweep (docs/experiments/
 // m35-f16-gemma4-e4b) measured 3,947 tok/s at 512, 3,690 at 1,024, 3,235 at
@@ -365,7 +369,6 @@ constexpr std::array kPolicies = {
                        "compact_expert_min_rows 1024\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .owners_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false},
     PolicyRule{.gate = kPolicyExperts,
@@ -393,7 +396,6 @@ constexpr std::array kPolicies = {
                .text = "max_decode_rows 16\n"
                        "enable owner_solo_prompts\n"
                        "disable owner_padded_reads\n",
-               .owners_alone = true,
                .prefill_lookahead = 1,
                .capture_ahead = false},
 };

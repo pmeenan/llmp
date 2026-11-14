@@ -422,10 +422,10 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
         {.architecture = ir_.sources[0].architecture, .container = ir_.sources[0].container});
     ASSERT_TRUE(rule.has_value());
     ASSERT_NE(*rule, nullptr);
-    // Prompt chunks join (slice J2): inside the envelope with peers, outside
-    // it each owner steps alone.
+    // Prompt chunks join (slice J2), and owners join at every context and
+    // cohort (slice J3).
     EXPECT_FALSE((*rule)->prompts_alone);
-    EXPECT_EQ((*rule)->owners_alone, r.context > 8192) << r.name;
+    EXPECT_FALSE((*rule)->owners_alone) << r.name;
     // Structural eligibility is common to all serving envelopes; concrete
     // owner/row geometry determines the implementations below.
     EXPECT_FALSE(pl::Disabled(ir_.policy, "narrow_final")) << r.name;

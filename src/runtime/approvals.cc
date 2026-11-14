@@ -498,13 +498,14 @@ constexpr std::array<std::string_view, 1> kGemma4Experts{"gemma4.expert_count"};
 // E4B's per-layer inputs (the mapping's gate for its policy).
 constexpr std::array<std::string_view, 1> kGemma4PerLayer{
     "gemma4.embedding_length_per_layer_input"};
-// Gemma 4's envelope is its mapping's rule domains: the joined recipes
-// within a context of 8,192 and four owners, and beyond them the scalar
-// owners-alone route at M3's bounded admission: twelve scalar owners
-// qualified; context to the trained 262,144, long context not verified
+// Gemma 4's envelope is its mapping's rule domains: the bounded joined
+// recipes within a context of 8,192 and four owners, and beyond them the
+// unbounded rule at M3's bounded admission: twelve owners, joined since slice
+// J3 (docs/experiments/m35-j3-gemma4-wide); context to the trained 262,144,
+// long-context quality not verified past J3's 20K reads
 // (docs/experiments/gemma31-serving; docs/model-support.md, "Envelope").
-// Memory bounds it below. A default context stays within the joined
-// domains (ApprovedDefaultContext).
+// Memory bounds it below. A default context stays within the bounded
+// recipes' domains (ApprovedDefaultContext).
 constexpr std::uint32_t kGemma4Context = 262144;
 constexpr std::uint32_t kGemma4Owners = 12;
 // F16e's measured envelope for E4B: 8K contexts at four owners (C1 to C4).
