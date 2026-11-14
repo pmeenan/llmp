@@ -127,6 +127,14 @@ struct HfDirectory {
   bool mlx = false;
 };
 std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& directory);
+
+// Whether `config` (config.json's root) says the model computes in F16:
+// its `dtype` (transformers 5) or `torch_dtype` is "float16", at the root or,
+// when the root names neither, in `text_config`. Every affine tensor of such
+// a checkpoint gets format::EncodingParams::f16_activations (F11-2a): its
+// products round to F16 as the model's own arithmetic does.
+bool ComputesInF16(base::json::Value config);
+void MarkF16Activations(base::json::Value config, std::vector<Tensor>& tensors);
 // The same of one shard's bytes (ParseSafetensors's file).
 std::expected<HfDirectory, Error> ParseHfShard(std::span<const std::byte> shard,
                                                std::string_view config,

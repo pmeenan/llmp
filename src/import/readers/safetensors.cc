@@ -1211,6 +1211,7 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
   if (auto ok = ResolveGidx(c, memory_shard); !ok) {
     return std::unexpected(ok.error());
   }
+  MarkF16Activations(dir.config.root(), c.tensors);
   if (*quantization) {
     if ((*quantization)->algorithm.empty() ||
         (*quantization)->algorithm == (*quantization)->method) {
@@ -1223,6 +1224,28 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
 }
 
 }  // namespace
+
+bool ComputesInF16(json::Value config) {
+  const auto named = [](json::Value object) -> std::optional<std::string_view> {
+    if (!object.is_object()) return std::nullopt;
+    for (const std::string_view key : {"dtype", "torch_dtype"}) {
+      if (const auto v = object.find(key); v && v->is_string()) return v->string();
+    }
+    return std::nullopt;
+  };
+  auto dtype = named(config);
+  if (!dtype && config.is_object()) {
+    if (const auto text = config.find("text_config")) dtype = named(*text);
+  }
+  return dtype == "float16";
+}
+
+void MarkF16Activations(json::Value config, std::vector<Tensor>& tensors) {
+  if (!ComputesInF16(config)) return;
+  for (Tensor& t : tensors) {
+    if (t.format.encoding == format::Encoding::kAffine) t.format.params.f16_activations = true;
+  }
+}
 
 std::expected<Checkpoint, Error> ReadSafetensorsSidecar(const std::filesystem::path& directory,
                                                         std::string_view weights,

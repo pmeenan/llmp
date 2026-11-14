@@ -171,6 +171,12 @@ class CompositeSource final : public SelectedSource {
   std::expected<std::unique_ptr<SelectedLaunch>, KernelFailure> Launch(
       int device, providers::DeviceExecution& execution, providers::StreamId stream,
       SelectedWorkspace persistent) const override {
+    return LaunchWithBlas(device, execution, stream, persistent, nullptr);
+  }
+  // Each child is lent the same handle.
+  std::expected<std::unique_ptr<SelectedLaunch>, KernelFailure> LaunchWithBlas(
+      int device, providers::DeviceExecution& execution, providers::StreamId stream,
+      SelectedWorkspace persistent, void* blas) const override {
     const auto needed = AlignedTotal(sources_);
     if (!needed || persistent.bytes < *needed ||
         (*needed > 0 && (persistent.base == 0 || persistent.base % kChildAlign != 0)) ||
@@ -186,7 +192,7 @@ class CompositeSource final : public SelectedSource {
       SelectedWorkspace child_ws{.base = persistent.base + offset, .bytes = bytes};
       // AlignedTotal proved that each round-up and the complete sum fit.
       offset += (bytes + kChildAlign - 1) / kChildAlign * kChildAlign;
-      auto l = s->Launch(device, execution, stream, child_ws);
+      auto l = s->LaunchWithBlas(device, execution, stream, child_ws, blas);
       if (!l) return std::unexpected(l.error());
       launches.push_back(std::move(*l));
     }

@@ -768,16 +768,20 @@ D1, D2 and T9 landed; details in the audit above):
       Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors import and run on
       the dense decoder; none is approved in `approvals.cc` or served. Quality against vLLM (v0.33.0 for AWQ; the pre-#54809 build for
       act-order, RE-072) and an FP32 truth of the same weights: GPTQ and compressed-tensors
-      pass (native is 3–4× closer to the truth than BF16 vLLM); AWQ fails (0.0046 against
-      vLLM's 0.0027 short, BF16 affine tiles on an F16 model), so AWQ is not
-      quality-qualified. **Speed exception (recorded 2026-11-13, open until F11-2; not
-      owner-accepted):** GPTQ and compressed-tensors are quality-qualified but not
-      speed-qualified, and no format is: 8K prefill −58% to −60%, decode −12% to −13%,
-      C4 −58% to −59% against vLLM, all from the plain affine products. None may be
+      pass (native is 3–4× closer to the truth than BF16 vLLM); since F11-2a
+      (2026-11-14, [report](experiments/m35-f11-2a/README.md)) AWQ passes too (short
+      0.00106 and depth 0.00141 against vLLM's 0.0027/0.0030): F16 tiles for F16 models,
+      by config `dtype`/`torch_dtype` recorded at import (`f16_activations`). F11-2a's
+      affine prefill GEMM (decode slices to F16/BF16, cuBLAS F32, from 512 rows) puts 8K
+      prefill at 404 (AWQ) and 402 (GPTQ) tok/s against vLLM's 393/384 (2.5× main).
+      **Speed exception (recorded 2026-11-13, narrowed 2026-11-14, open until F11-2b; not
+      owner-accepted):** decode −12% to −13% and C4 −58% to −59% against vLLM, from the
+      affine vector products. None may be
       approved until its speed passes D-085 or the owner accepts the gap. Fixed on the way: compressed-tensors `weight_shape` publication,
       `tokenizer.json` truncation/padding refusal, F16 cuBLAS products in F32 (RE-073).
-      Owed: an affine prefill GEMM; affine decode GEMV and multi-row decode; affine tile
-      arithmetic by the model's activation dtype (F16 for AWQ); NVFP4/FP8 Llama 3.3. The
+      Owed: affine decode GEMV and multi-row decode (F11-2b); an end-to-end MLX affine
+      prefill run (F11-2a measured MLX's format at the product level only); NVFP4/FP8
+      Llama 3.3. The
       position-growing depth error was flash attention's F16 P·V accumulation, removed by
       G4, not RoPE: on main it is flat in all three Llama 3.3 formats, in Llama 3.2 1B and in
       Qwen2.5, and main rebuilt with F16 P·V reproduces it (F11-2c,

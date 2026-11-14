@@ -167,6 +167,14 @@ class SelectedSource {
   virtual std::expected<std::unique_ptr<SelectedLaunch>, KernelFailure> Launch(
       int device, providers::DeviceExecution&, providers::StreamId,
       SelectedWorkspace persistent) const = 0;
+  // The same, lent the step program's vendor BLAS handle (a cublasHandle_t
+  // bound to `stream`, kernels/ggml/cublas.h), or null: borrowed for the
+  // launch's life, never reconfigured. Sources that need none keep Launch.
+  virtual std::expected<std::unique_ptr<SelectedLaunch>, KernelFailure> LaunchWithBlas(
+      int device, providers::DeviceExecution& execution, providers::StreamId stream,
+      SelectedWorkspace persistent, void* /*blas*/) const {
+    return Launch(device, execution, stream, persistent);
+  }
 };
 
 }  // namespace llmp::kernels

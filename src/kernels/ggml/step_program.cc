@@ -919,7 +919,9 @@ std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> GgmlBackend::La
         (bytes && persistent.base < pool.base + pool.size.value() &&
          pool.base < persistent.base + bytes))
       return std::unexpected("selected-source state needs distinct owned persistent backing");
-    auto made = options_.selected->Launch(device_, execution_, stream_, {persistent.base, bytes});
+    auto made =
+        options_.selected->LaunchWithBlas(device_, execution_, stream_, {persistent.base, bytes},
+                                          cublas_ != nullptr ? cublas_->native() : nullptr);
     if (!made) return std::unexpected(made.error().detail);
     selected = std::move(*made);
     if (!selected || selected->owner() != options_.selected.get())

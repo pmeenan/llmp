@@ -1917,6 +1917,38 @@ TEST(ImportQuantizationTest, PairsModelOptNvfp4AndMxfp4Csf) {
             Rule::kQuantization);
 }
 
+// The model's activation dtype (config.json's `dtype` or `torch_dtype`, at the
+// root or in `text_config`) marks its affine tensors for F16 tiles (F11-2a);
+// the scales' F16 element alone does not.
+TEST(ImportQuantizationTest, AffineTensorsOfAnF16ModelGetF16Activations) {
+  const std::string awq =
+      R"("quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"zero_point":true,"version":"gemm"})";
+  const auto shard = Shard({
+      E("m.qweight", "I32", {64, 2}),
+      E("m.scales", "F16", {2, 16}),
+      E("m.qzeros", "I32", {2, 2}),
+      E("m.norm", "F16", {16}),
+  });
+  for (const auto& [dtype, f16] : std::initializer_list<std::pair<std::string_view, bool>>{
+           {"", false},
+           {R"("torch_dtype":"float16",)", true},
+           {R"("dtype":"float16",)", true},
+           {R"("torch_dtype":"bfloat16",)", false},
+           {R"("dtype":"bfloat16","torch_dtype":"float16",)", false},
+           {R"("text_config":{"torch_dtype":"float16"},)", true},
+           {R"("torch_dtype":"bfloat16","text_config":{"dtype":"float16"},)", false},
+           {R"("torch_dtype":"float32",)", false},
+       }) {
+    SCOPED_TRACE(dtype);
+    const auto c = ParseSafetensors(shard, std::format(R"({{"model_type":"t",{}{}}})", dtype, awq));
+    ASSERT_TRUE(c.has_value()) << c.error().ToString();
+    for (const char* name : {"m.weight", "m.weight_scale", "m.weight_zero"}) {
+      EXPECT_EQ(Named(*c, name).format.params.f16_activations, f16) << name;
+    }
+    EXPECT_FALSE(Named(*c, "m.norm").format.params.f16_activations);
+  }
+}
+
 TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
   // 1. AWQ: bits 4, group 32, zero_point true, version "gemm"
   {

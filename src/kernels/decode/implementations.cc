@@ -89,8 +89,8 @@ constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
 }};
 
 constexpr std::array<std::string_view, static_cast<std::size_t>(Template::kCount)> kTemplateNames =
-    {"vector", "vector_glu", "matrix",      "matrix_fma",          "grouped",
-     "rows",   "vector_i16", "prepare_i16", "prepared_i16_product"};
+    {"vector", "vector_glu", "matrix",      "matrix_fma",           "grouped",
+     "rows",   "vector_i16", "prepare_i16", "prepared_i16_product", "dequant_gemm"};
 
 bool Dense(DecoderId id) { return id == DecoderId::kBf16Dense || id == DecoderId::kF16Dense; }
 
@@ -349,6 +349,14 @@ std::string TemplateText(Template t, std::string_view mma) {
     case Template::kRows:
       return "RowsKernel<D>: a block of 128 threads per id, segments decoded to F32 times the "
              "tensor scale; an id outside the matrix writes zeros and sets the flag";
+    case Template::kDequantGemm:
+      return std::format(
+          "ConvertInputKernel (the input rounded to {0}, gathered by the input order for "
+          "act-order weights) into the call's scratch, then per slice of at most {1} MiB of "
+          "{0} weight rows DequantRowsKernel (AffineSplit's F32 values rounded once) and one "
+          "cublasGemmEx (CUBLAS_COMPUTE_32F, F32 output, the step program's cuBLAS handle, "
+          "default math) into the output",
+          mma, kDequantSliceBytes >> 20U);
     case Template::kCount:
       break;
   }
@@ -370,8 +378,11 @@ Declared Declare(const Bound& b) {
   d.bound = b;
   d.name = ImplementationName(b);
   const std::uint32_t k_multiple = std::max(DecoderKMultiple(b.gate), DecoderKMultiple(b.up));
-  d.variant = std::format("{}; decoder {}", TemplateText(b.tmpl, DecoderMmaElement(b.gate)),
-                          DecoderName(b.gate));
+  // Affine tiles and GEMMs take F16 for a format with f16_activations (F11-2a).
+  const std::string mma = DecoderEncoding(b.gate) == Encoding::kAffine
+                              ? std::string("bf16 (f16 for f16_activations)")
+                              : std::string(DecoderMmaElement(b.gate));
+  d.variant = std::format("{}; decoder {}", TemplateText(b.tmpl, mma), DecoderName(b.gate));
   if (b.tmpl == Template::kVectorGlu) {
     d.variant += std::format(" (gate), {} (up)", DecoderName(b.up));
   }
@@ -394,6 +405,7 @@ Declared Declare(const Bound& b) {
     case Template::kVectorI16:
     case Template::kMatrix:
     case Template::kMatrixFma:
+    case Template::kDequantGemm:
       d.rules = {WeightRule(0, b.gate), DenseRule(1, kF32), {}};
       d.rule_count = 2;
       break;
@@ -434,6 +446,9 @@ const std::vector<Declared>& Table() {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
         if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
+        if (static_cast<Template>(j) == Template::kDequantGemm && id != DecoderId::kAffineSplit &&
+            id != DecoderId::kAffinePermuted)
+          continue;
         if ((static_cast<Template>(j) == Template::kVectorI16 ||
              static_cast<Template>(j) == Template::kPrepareI16 ||
              static_cast<Template>(j) == Template::kPreparedI16Product) &&
@@ -503,6 +518,19 @@ Implementation Declaration(const Declared& d) {
       c.op = ir::Primitive(ir::Op::kMatMul);
       c.shape.max_rows = kMaxMatrixRows;
       c.priority = 1;
+      break;
+    case Template::kDequantGemm:
+      // Above kDequantGemmMinRows (measured, F11-2a) it beats the tiles;
+      // cuBLAS's algorithm may depend on the row count, so it is not
+      // row-invariant (verify plans keep the tiles).
+      c.op = ir::Primitive(ir::Op::kMatMul);
+      c.shape.min_rows = kDequantGemmMinRows;
+      c.shape.max_rows = kMaxMatrixRows;
+      c.device.min_arch = 80;
+      c.device.needs = execution::kBf16Mma;
+      c.expansion = execution::Expansion::kTransientWorkspace;
+      c.row_invariant = false;
+      c.priority = 4;
       break;
     case Template::kVectorGlu:
       c.op = ir::Fused(ir::FusedKind::kMatMulGlu);

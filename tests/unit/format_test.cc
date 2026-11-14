@@ -417,6 +417,22 @@ TEST(FormatTest, AffineSizesAsItsBitsGroupsAndScales) {
   EXPECT_EQ(format::PartRoleName(PartRole::kZeros), "zeros");
 }
 
+// F16 activations (F11-2a) are an affine parameter: the parts are the same,
+// and another encoding refuses them.
+TEST(FormatTest, F16ActivationsAreAffineOnly) {
+  TensorFormat f = Matrix(Encoding::kAffine, Layout::kSplit, 256, 64, 1);
+  f.params = {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true};
+  TensorFormat f16 = f;
+  f16.params.f16_activations = true;
+  EXPECT_TRUE(format::Validate(f16).has_value());
+  const auto a = Parts(f16), b = Parts(f);
+  ASSERT_EQ(a.size(), b.size());
+  for (std::size_t i = 0; i < a.size(); ++i) EXPECT_EQ(a[i], b[i]) << i;
+  TensorFormat dense = Matrix(Encoding::kF16, Layout::kDense, 256, 64, 1);
+  dense.params.f16_activations = true;
+  EXPECT_EQ(format::Validate(dense).error(), FormatError::kParams);
+}
+
 TEST(FormatTest, PermutedSplitAddsTheInputOrderToTheAffineSplitParts) {
   // An act-order GPTQ q_proj: K 8192, N 8192, 4-bit, group 128, F16 scales,
   // zero points; two such matrices.

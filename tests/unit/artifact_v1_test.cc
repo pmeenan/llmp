@@ -400,6 +400,8 @@ TEST(ArtifactV1Test, FormatsRoundTripThroughTheirJson) {
   TensorFormat zeros = Affine(64, 8);
   zeros.params.zero_point = true;
   zeros.params.scale = format::AffineScale::kF16;
+  TensorFormat f16_zeros = zeros;
+  f16_zeros.params.f16_activations = true;
   TensorFormat three = Trellis(32, 16);
   three.params.codebook = format::Codebook::k3Inst;
   three.params.k_bits = 8;
@@ -411,9 +413,9 @@ TEST(ArtifactV1Test, FormatsRoundTripThroughTheirJson) {
   fp8.params.block_rows = 3;
   fp8.params.block_cols = 2;
   for (const TensorFormat& f :
-       {scalar, four, zeros, three, interleaved, fp8, Nvfp4Atoms(64, 256), Mxfp8Split(64, 32),
-        Blocks(Encoding::kNvfp4, {128, 2}), Blocks(Encoding::kIQ2_XXS, {256, 4}),
-        Dense(Encoding::kE8M0, {7})}) {
+       {scalar, four, zeros, f16_zeros, three, interleaved, fp8, Nvfp4Atoms(64, 256),
+        Mxfp8Split(64, 32), Blocks(Encoding::kNvfp4, {128, 2}),
+        Blocks(Encoding::kIQ2_XXS, {256, 4}), Dense(Encoding::kE8M0, {7})}) {
     std::string text;
     artifact::AppendFormatJson(f, text);
     // A document is canonical with its one trailing newline.

@@ -93,6 +93,11 @@ LLMP_DECODE_HD constexpr std::uint64_t AtomOffset(std::uint64_t row, std::uint64
 // at the matrix's share, its row length, and its tensor scale. Trivially
 // copyable, the same on the host and the device: a grouped product reads
 // an array of them, one per expert, from device memory.
+// Operand::scale_type's bits beside the scales' element.
+inline constexpr std::uint8_t kAffineZeroPoint = 0x80U;
+inline constexpr std::uint8_t kAffineF16Tiles = 0x40U;
+inline constexpr std::uint8_t kAffineScaleElement = 0x3FU;
+
 struct Operand {
   // kData, or kCodes for the split arrangements (split, atoms).
   // kFp8ScaledSplit: PartRole::kCodes (k * n E4M3FN bytes per matrix, 16-byte aligned).
@@ -115,7 +120,9 @@ struct Operand {
                                       // f.params.block_rows (rows per scale block)
   std::uint16_t group = 0;            // values a group (affine: 32, 64, 128)
   std::uint8_t bits = 0;              // 4 or 8 bits a code (affine)
-  std::uint8_t scale_type = 0;        // 1: F16, 2: BF16, 3: F32 (affine); | 0x80 if zero_point
+  // Affine: 1: F16, 2: BF16, 3: F32 scales; | 0x80 if zero_point; | kAffineF16Tiles if the
+  // model computes in F16 (format::EncodingParams::f16_activations).
+  std::uint8_t scale_type = 0;
   // kAffinePermuted: the matrix's input order (K U32, format::Layout::kPermutedSplit's
   // kInputOrder): stored column i multiplies input order[i]. Null for every other decoder.
   const std::uint32_t* input_order = nullptr;

@@ -146,6 +146,11 @@ struct EncodingParams {
   std::uint32_t group = 0;
   AffineScale scale = AffineScale::kNone;
   bool zero_point = false;
+  // Affine: the model computes in F16 (its config's `torch_dtype` or
+  // `dtype` is float16, recorded at import), so the tile products round
+  // their inputs and decoded weights to F16, not BF16 (F11-2a). The
+  // scales' element is no signal: GPTQ stores F16 scales on BF16 models.
+  bool f16_activations = false;
   bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;

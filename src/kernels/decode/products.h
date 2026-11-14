@@ -136,6 +136,25 @@ Status RunVector(const Product& product, Stream stream);
 enum class MatrixPath : std::uint8_t { kMma, kFma };
 Status RunMatrix(const Product& product, MatrixPath path, Stream stream);
 
+// Prefill-sized affine products (F11-2a, Template::kDequantGemm): the input
+// rounded to F16 for a format with f16_activations, else BF16 (gathered by
+// the input order first for act-order weights), then for each slice of at
+// most DequantGemmSlice output rows, that slice decoded to the same element
+// and one cuBLAS GEMM (F32 compute and output) into y. Scratch: the input's
+// rows · K elements (rounded up to 256 bytes), then one slice's. `blas` is the
+// step program's cuBLAS handle (kernels/ggml/cublas.h), bound to `stream`.
+// Affine weights only; refused, with nothing queued, as RunMatrix refuses.
+inline constexpr std::uint64_t kDequantSliceBytes = std::uint64_t{64} << 20U;
+// The rows from which the planner prefers it to the tile template
+// (implementations.cc), measured on the GB10 (docs/experiments/m35-f11-2a): the
+// smallest measured count (32 to 4096, doubling) from which it is faster in every
+// Llama 3.3 70B shape of AWQ's and MLX's formats (at 256 rows q_proj and
+// down_proj are still 8-17% slower).
+inline constexpr std::uint32_t kDequantGemmMinRows = 512;
+std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs);
+std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows);
+Status RunDequantGemm(const Product& product, void* blas, Stream stream);
+
 // out[t, j] = glu(gate[t, j], up[t, j]) of the two products' rows
 // gate_first + j and up_first + j (one weight may be both, as a stacked
 // gate and up), 1 to 16 rows; the weights may differ in format, not in K.

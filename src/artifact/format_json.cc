@@ -106,13 +106,16 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
       if (!n) return std::unexpected(n.error());
       (key == "block_rows" ? p.block_rows : p.block_cols) = static_cast<std::uint32_t>(*n);
-    } else if (key == "tensor_scale" || key == "zero_point" || key == "half_bit") {
+    } else if (key == "tensor_scale" || key == "zero_point" || key == "half_bit" ||
+               key == "f16_activations") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
       }
       if (key == "half_bit") {
         p.half_bit = true;
+      } else if (key == "f16_activations") {
+        p.f16_activations = true;
       } else {
         (key == "tensor_scale" ? p.tensor_scale : p.zero_point) = true;
       }
@@ -233,6 +236,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.codebook != Codebook::kNone) {
     key("codebook");
     Quoted(out, NameOf(kCodebooks, p.codebook));
+  }
+  if (p.f16_activations) {
+    key("f16_activations");
+    out += "true";
   }
   if (p.group != 0) {
     key("group");

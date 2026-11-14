@@ -86,7 +86,8 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
   }
   const bool affine = f.encoding == Encoding::kAffine;
   if (!affine) {
-    if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point) {
+    if (p.bits != 0 || p.group != 0 || p.scale != AffineScale::kNone || p.zero_point ||
+        p.f16_activations) {
       return std::unexpected(FormatError::kParams);
     }
     return {};

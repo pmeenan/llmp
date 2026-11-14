@@ -31,10 +31,15 @@
 // replay's time per launch is reported (JSON lines), with the batches'
 // range. Informational: nothing here selects an implementation.
 //
-//   llmp_decode_templates [--case all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect] [--rows
-//   1|16|512]
+//   affine      F11-2a: the affine prefill GEMM against the tile template,
+//               Llama 3.3 70B linears in AWQ's and MLX's formats, rows 32 to 4096
+//               (--case affine only).
+//
+//   llmp_decode_templates [--case all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine]
+//   [--rows 1|16|512]
 //                         [--reps 64] [--batches 7]
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -168,6 +173,7 @@ class Bench {
   }
 
   bool RowsEnabled(std::int64_t rows) const { return rows_ == 0 || rows_ == rows; }
+  cudaStream_t native() const { return native_; }
 
   std::uint64_t Allocate(std::uint64_t bytes, int fill = 0) {
     void* p = nullptr;
@@ -1265,12 +1271,95 @@ void ActOrder(Bench& b, bool probe) {
   }
 }
 
+// F11-2a: the affine prefill GEMM (weight slices decoded to F16/BF16, then
+// cuBLAS) against the tile template, on Llama 3.3 70B's linears, AWQ's format
+// (4-bit, group 128, F16 scales, zero points, F16 activations) and MLX's
+// (4-bit, group 64, BF16 scales and biases), 2 copies each.
+void Affine(Bench& b) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+  };
+  constexpr std::array<Shape, 4> kShapes = {{{"q_proj", 8192, 8192},
+                                             {"v_proj", 8192, 1024},
+                                             {"gate_proj", 8192, 28672},
+                                             {"down_proj", 28672, 8192}}};
+  constexpr std::size_t kCopies = 2;
+  cublasHandle_t blas = nullptr;
+  if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) Die("cublasCreate");
+  const std::uint64_t ws = std::uint64_t{32} << 20U;
+  void* workspace = Pointer<void>(b.Allocate(ws));
+  if (cublasSetStream(blas, b.native()) != CUBLAS_STATUS_SUCCESS ||
+      cublasSetWorkspace(blas, workspace, ws) != CUBLAS_STATUS_SUCCESS)
+    Die("cublas stream and workspace");
+  std::mt19937 rng(13);
+  for (const bool mlx : {false, true}) {
+    for (const Shape& s : kShapes) {
+      const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+      format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, s.k, s.n);
+      f.params =
+          mlx ? format::EncodingParams{.bits = 4, .group = 64, .scale = format::AffineScale::kBF16}
+              : format::EncodingParams{.bits = 4,
+                                       .group = 128,
+                                       .scale = format::AffineScale::kF16,
+                                       .zero_point = true,
+                                       .f16_activations = true};
+      std::vector<std::vector<decode::DevicePart>> parts;
+      for (std::size_t c = 0; c < kCopies; ++c) {
+        auto& sp = parts.emplace_back();
+        for (const auto& e : format::PartsOf(f).value().parts()) {
+          std::vector<std::uint8_t> bytes(e.bytes);
+          if (e.role == PartRole::kBlockScales || e.role == PartRole::kBiases) {
+            for (std::size_t j = 0; j + 1 < bytes.size(); j += 2) {
+              // Small positive F16 (0x2000..) or BF16 (0x3a00..) values.
+              const auto h =
+                  static_cast<std::uint16_t>((mlx ? 0x3A00U : 0x2000U) + (rng() % 0x0100U));
+              std::memcpy(bytes.data() + j, &h, 2);
+            }
+          } else {
+            for (auto& v : bytes) v = static_cast<std::uint8_t>(rng());
+          }
+          sp.push_back({.role = e.role, .address = b.Upload(bytes), .bytes = e.bytes});
+        }
+      }
+      for (const std::int64_t rows : {32, 64, 128, 256, 512, 1024, 2048, 4096}) {
+        if (!b.RowsEnabled(rows)) continue;
+        const auto r64 = static_cast<std::uint64_t>(rows);
+        float* x = b.Upload(Normal(k * r64, 5));
+        auto* y0 = Pointer<float>(b.Allocate(n * r64 * 4));
+        auto* y1 = Pointer<float>(b.Allocate(n * r64 * 4));
+        const std::uint64_t scratch_bytes = decode::DequantGemmScratch(k, n, r64);
+        void* scratch = Pointer<void>(b.Allocate(scratch_bytes));
+        const auto arm = [&](bool gemm) {
+          float* y = gemm ? y1 : y0;
+          return b.Ours([&, gemm, y](void* stream, std::size_t r) -> Status {
+            const decode::Product p{.weight = {.format = f, .parts = parts[r % kCopies]},
+                                    .outputs = n,
+                                    .x = x,
+                                    .rows = r64,
+                                    .x_stride = k,
+                                    .y = y,
+                                    .y_stride = n,
+                                    .scratch = scratch,
+                                    .scratch_bytes = scratch_bytes};
+            return gemm ? decode::RunDequantGemm(p, blas, stream)
+                        : decode::RunMatrix(p, decode::MatrixPath::kMma, stream);
+          });
+        };
+        b.Report(mlx ? "affine.mlx" : "affine.awq", std::format("{} K{} N{}", s.name, s.k, s.n),
+                 rows, {"llmp.decode.matrix.affine.split", "llmp.decode.dequant_gemm.affine.split"},
+                 {arm(false), arm(true)}, y0, y1, static_cast<std::size_t>(n * r64), 0.05);
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   const auto selected = Case(argc, argv);
   if (selected != "all" && selected != "mxfp8" && selected != "glu" && selected != "grouped" &&
       selected != "rows" && selected != "dense" && selected != "onebit" &&
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
-      selected != "actorder_probe")
+      selected != "actorder_probe" && selected != "affine")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -1291,6 +1380,7 @@ int main(int argc, char** argv) {
   if (selected == "all" || selected == "dense") Dense(b);
   if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
   if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
+  if (selected == "affine") Affine(b);
   if (selected == "actorder" || selected == "actorder_probe")
     ActOrder(b, selected == "actorder_probe");
   std::_Exit(0);  // the process ends; its GPU resources go with it

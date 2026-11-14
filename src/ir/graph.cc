@@ -250,7 +250,8 @@ void Format(Hasher& h, const format::TensorFormat& f) {
     h.U8(f.params.bits);
     h.U32(f.params.group);
     h.U8(static_cast<std::uint8_t>(f.params.scale));
-    h.U8(f.params.zero_point ? 1 : 0);
+    // F16 activations add 2; a format without them hashes as before.
+    h.U8((f.params.zero_point ? 1 : 0) | (f.params.f16_activations ? 2 : 0));
   }
   if (f.encoding == format::Encoding::kFp8Scaled) {
     h.U32(f.params.block_rows);

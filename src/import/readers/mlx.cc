@@ -409,6 +409,7 @@ std::expected<Checkpoint, Error> MlxCheckpoint(HfDirectory dir) {
     return std::unexpected(ok.error());
   }
   MarkExpertArrays(c.tensors);
+  MarkF16Activations(dir.config.root(), c.tensors);
   c.quantization = "mlx " + std::string(quantization->mode);
   return std::move(c);
 }

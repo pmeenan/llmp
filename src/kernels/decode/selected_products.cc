@@ -310,11 +310,12 @@ std::expected<void, Failure> CurrentPrepared(const SingleGeometry& g) {
 
 class Runtime final : public SelectedLaunch {
  public:
-  Runtime(const SelectedSource* owner, providers::NativeStream stream)
-      : SelectedLaunch(owner, stream) {}
+  Runtime(const SelectedSource* owner, providers::NativeStream stream, void* blas)
+      : SelectedLaunch(owner, stream), blas(blas) {}
   bool faulted() const override { return failed; }
   bool capturable() const override { return true; }
   bool failed = false;
+  void* blas;  // the step program's cuBLAS handle on the stream, or null
 };
 
 class BoundCall final : public BoundSelectedCall {
@@ -366,6 +367,8 @@ class BoundCall final : public BoundSelectedCall {
             status = RunMatrix(p, MatrixPath::kMma, stream.handle);
           } else if (g.tmpl == Template::kMatrixFma) {
             status = RunMatrix(p, MatrixPath::kFma, stream.handle);
+          } else if (g.tmpl == Template::kDequantGemm) {
+            status = RunDequantGemm(p, runtime_.blas, stream.handle);
           }
           if (!status) {
             runtime_.failed = true;
@@ -428,6 +431,10 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return (g->k / 32) * g->rows * sizeof(i16::I16Block);
+    // The prefill GEMM (F11-2a): the rounded input and one decoded slice.
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && g->tmpl == Template::kDequantGemm)
+      return DequantGemmScratch(g->k, g->outputs, g->rows);
     // Act-order weights (D-133): the input gathered by the order, reused by
     // every batch in turn on the call's stream.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
@@ -449,6 +456,12 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kVectorI16)
       return 2;
+    // The input's conversion, then a decode and a GEMM per slice.
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
+        g && g->tmpl == Template::kDequantGemm) {
+      const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
+      return (1 + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
+    }
     // An act-order product gathers first (a GLU's gate and up each).
     const std::uint64_t each =
         !permuted() ? 1 : (std::holds_alternative<GluGeometry>(geometry_) ? 3 : 2);
@@ -480,21 +493,27 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
-      if (g.tmpl == Template::kVectorI16 || permuted()) {
+      if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm || permuted()) {
         const auto bytes = scratch_bytes();
         if (workspace.base == 0 ||
             workspace.base % std::max<std::uint64_t>(alignof(i16::I16Block), 16) ||
             workspace.bytes < bytes || bytes > UINT64_MAX - workspace.base)
           return Reject(
-              permuted() ? "act-order product workspace is absent, misaligned, short or overflows"
-                         : "I16 product workspace is absent, misaligned, short or overflows");
+              g.tmpl == Template::kDequantGemm
+                  ? "affine prefill GEMM workspace is absent, misaligned, short or overflows"
+              : permuted() ? "act-order product workspace is absent, misaligned, short or overflows"
+                           : "I16 product workspace is absent, misaligned, short or overflows");
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject(permuted() ? "act-order product workspace overlaps operands"
-                                     : "I16 product workspace overlaps operands");
+            return Reject(g.tmpl == Template::kDequantGemm
+                              ? "affine prefill GEMM workspace overlaps operands"
+                          : permuted() ? "act-order product workspace overlaps operands"
+                                       : "I16 product workspace overlaps operands");
         }
       }
+      if (g.tmpl == Template::kDequantGemm && static_cast<Runtime&>(launch).blas == nullptr)
+        return Reject("the affine prefill GEMM needs the step program's cuBLAS handle");
     } else {
       const auto& g = std::get<GluGeometry>(geometry_);
       if (bound->tmpl != Template::kVectorGlu || DecoderOf(g.gate.format) != bound->gate ||
@@ -584,6 +603,12 @@ class Source final : public SelectedSource {
       if (DecoderOf(geom->weight.format) != bound->gate)
         return Reject("product decoder and format differ");
       return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
+    } else if (bound->tmpl == Template::kDequantGemm) {
+      auto geom = ShapeSingle(Template::kDequantGemm, node, inputs, outputs);
+      if (!geom) return std::unexpected(geom.error());
+      if (DecoderOf(geom->weight.format) != bound->gate)
+        return Reject("product decoder and format differ");
+      return std::make_unique<Call>(this, *geom, execution::IdentityOf(implementation));
     } else if (bound->tmpl == Template::kMatrixFma) {
       auto geom = ShapeSingle(Template::kMatrixFma, node, inputs, outputs);
       if (!geom) return std::unexpected(geom.error());
@@ -602,12 +627,17 @@ class Source final : public SelectedSource {
   std::expected<std::unique_ptr<SelectedLaunch>, Failure> Launch(
       int device, providers::DeviceExecution& execution, providers::StreamId stream,
       SelectedWorkspace persistent) const override {
+    return LaunchWithBlas(device, execution, stream, persistent, nullptr);
+  }
+  std::expected<std::unique_ptr<SelectedLaunch>, Failure> LaunchWithBlas(
+      int device, providers::DeviceExecution& execution, providers::StreamId stream,
+      SelectedWorkspace persistent, void* blas) const override {
     const auto facts = providers::QueryDeviceFacts(device);
     if (!facts || !CompiledFor(facts->architecture / 10) || persistent.bytes != 0)
       return Reject("selected products device or persistent workspace differs");
     const auto native = execution.Submission(stream);
     if (!native) return Reject(native.error().detail);
-    return std::make_unique<Runtime>(this, *native);
+    return std::make_unique<Runtime>(this, *native, blas);
   }
 
  private:
@@ -626,7 +656,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Produ
     if (bound &&
         (bound->tmpl == Template::kPreparedI16Product || bound->tmpl == Template::kVector ||
          bound->tmpl == Template::kVectorI16 || bound->tmpl == Template::kVectorGlu ||
-         bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma) &&
+         bound->tmpl == Template::kMatrix || bound->tmpl == Template::kMatrixFma ||
+         bound->tmpl == Template::kDequantGemm) &&
         (!encoding || DecoderEncoding(bound->gate) == *encoding)) {
       matched.push_back(impl);
     }

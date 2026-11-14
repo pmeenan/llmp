@@ -325,7 +325,7 @@ if(LLMP_CUDA)
   target_include_directories(llmp_decode_templates SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_decode_templates PRIVATE llmp_ggml_kernels llmp_decode_kernels
-                                                      llmp_planner llmp_warnings)
+                                                      llmp_planner llmp_warnings llmp_cublas)
   target_link_options(llmp_decode_templates PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 

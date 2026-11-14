@@ -32,6 +32,7 @@ enum class Template : std::uint8_t {
   kVectorI16,           // explicit block32 signed16 activation recipe, caller-owned scratch
   kPrepareI16,          // explicit graph activation, one launch
   kPreparedI16Product,  // explicit sealed product reading raw X and prepared payload
+  kDequantGemm,         // affine prefill: weight slices decoded to F16/BF16, then cuBLAS (F11-2a)
   kCount
 };
 
@@ -107,6 +108,49 @@ struct GatherPairsArgs {
   std::int32_t* out_rows = nullptr;
 };
 Status LaunchGatherPairs(const GatherPairsArgs& args, Stream stream);
+
+// The affine prefill path (F11-2a, kDequantGemm): rows [first, first + rows)
+// of an affine weight (AffineSplit's values, in stored column order) decoded
+// to `out`, K values a row, as F16 (f16) or BF16, each one rounding of
+// AffineSplit::Load's F32 value.
+struct DequantRowsArgs {
+  Operand w;
+  std::uint32_t first = 0;
+  std::uint32_t rows = 0;
+  void* out = nullptr;
+  bool f16 = false;
+};
+Status LaunchDequantRows(const DequantRowsArgs& args, Stream stream);
+
+// The input's rows rounded to the same element: out[t, i] = x[t, order[i]]
+// (x[t, i] without an order; 0 where order[i] >= k), row t at out + t * k.
+struct ConvertInputArgs {
+  const float* x = nullptr;
+  std::uint32_t rows = 0;
+  std::uint64_t x_stride = 0;
+  std::uint32_t k = 0;
+  const std::uint32_t* order = nullptr;
+  void* out = nullptr;
+  bool f16 = false;
+};
+Status LaunchConvertInput(const ConvertInputArgs& args, Stream stream);
+
+// y[t, j] = sum_i w[j, i] x[t, i] for t < m, j < n, with w and x row-major
+// F16 or BF16 (K a row) and y F32 with row pitch ldy: one cublasGemmEx,
+// CUBLAS_COMPUTE_32F, on `blas` (a cublasHandle_t whose stream must be
+// `stream`; dequant_gemm.cc).
+struct GemmArgs {
+  void* blas = nullptr;
+  bool f16 = false;
+  std::uint32_t n = 0, m = 0, k = 0;
+  const void* w = nullptr;
+  const void* x = nullptr;
+  float* y = nullptr;
+  std::uint64_t ldy = 0;
+};
+Status LaunchGemm(const GemmArgs& args, Stream stream);
+// LaunchGemm's checks, queueing nothing.
+Status CheckGemm(const GemmArgs& args, Stream stream);
 
 using Launcher = Status (*)(const Args& args, Stream stream);
 

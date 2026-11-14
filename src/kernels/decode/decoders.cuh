@@ -343,7 +343,7 @@ struct AffineSplit {
     const std::uint64_t scale_row_offset = row * static_cast<std::uint64_t>(p.scale_row_bytes);
 
     float s = 0.0f;
-    const std::uint8_t scale_elem = p.scale_type & 0x7FU;
+    const std::uint8_t scale_elem = p.scale_type & kAffineScaleElement;
     if (scale_elem == 3U) {
       s = __ldg(reinterpret_cast<const float*>(p.scales + scale_row_offset + (g * 4U)));
     } else if (scale_elem == 2U) {
@@ -356,7 +356,7 @@ struct AffineSplit {
       s = __half2float(__ushort_as_half(u));
     }
 
-    const bool zero_point = (p.scale_type & 0x80U) != 0;
+    const bool zero_point = (p.scale_type & kAffineZeroPoint) != 0;
     std::int32_t z = 0;
     float b = 0.0f;
     if (zero_point) {
@@ -432,6 +432,14 @@ struct AffineSplit {
       }
     }
   }
+};
+
+// The same values for a model that computes in F16 (AWQ's checkpoints,
+// any `torch_dtype` float16 model: Operand::scale_type's kAffineF16Tiles):
+// the tile products round inputs and decoded weights to F16, as the model's
+// own arithmetic does, rather than to BF16. Its range is the model's.
+struct AffineSplitF16 : AffineSplit {
+  using Mma = __half;
 };
 
 // AffineSplit's values over format::Layout::kPermutedSplit (act-order GPTQ and

@@ -1,0 +1,32 @@
+{
+ "slice": "F11-2a (M3.5): affine tile dtype by the model's activation dtype, then an affine prefill GEMM",
+ "written": "2026-11-14, before any measured run of this slice",
+ "changes": {
+  "dtype": "import records config.json's dtype/torch_dtype == float16 (root, else text_config) as format::EncodingParams::f16_activations on every affine tensor; the tile (mma.sync) and grouped templates and the prefill GEMM round inputs and decoded weights to F16 for those formats, BF16 otherwise. AWQ's Llama 3.3 checkpoint (torch_dtype float16) gets F16; GPTQ's (bfloat16, F16 scales) and compressed-tensors' (bfloat16) keep BF16; Qwen3.8 MLX requires dtype bfloat16 and keeps BF16 and its pins",
+  "gemm": "Template::kDequantGemm for affine.split and affine.permuted_split (MLX affine and AWQ/GPTQ/CT): the input rounded (gathered for act-order) to the element, then per <= 64 MiB weight slice a decode to the element and one cublasGemmEx (COMPUTE_32F, F32 output) on the step program's cuBLAS handle; offered from kDequantGemmMinRows rows at priority 4, never for verify (row-invariant) plans or at decode rows (transient-workspace expansion)"
+ },
+ "threshold": {
+  "harness": "llmp_decode_templates --case affine on spark-b (--gpu), AWQ and MLX formats, q/v/gate/down shapes of Llama 3.3 70B, rows 32..4096",
+  "rule": "kDequantGemmMinRows = the smallest measured row count at which the GEMM's median is <= the tile template's in every shape of both formats, and stays so at every larger measured count; if the GEMM is slower somewhere at 4096 rows the GEMM is not adopted for that format and F11-2a reports it"
+ },
+ "quality": {
+  "rule": "F11's gate.sh quality (prereg ../m35-f11-llama33-70b/prereg.json quality.truth_rule): per phase (short 1,024 IDs, depth 9,216 IDs) native passes if its mean |dNLL| from the FP32 truth <= vLLM's smallest, |PPL change| <= vLLM's largest and hard mismatches <= vLLM's largest (or the agreement bounds pass); unchanged bounds and truth dumps on spark-b ~/.local/share/llmp/m35-f11",
+  "formats": ["awq", "gptq", "ct"],
+  "expect": "AWQ passes short and depth (F16 tiles measured 0.0011 short against vLLM 0.0027); GPTQ and CT keep passing",
+  "served_pins": "unit tests over the approvals (approvals_test, frozen v1 digests) must not move; a moved served pin needs its own quality gate before landing"
+ },
+ "speed": {
+  "comparators": "vLLM (F11 section 5 baselines, same hosts: AWQ 393.3 / GPTQ 383.9 / CT 383.3 tok/s 8K prefill; decode 5.54-5.58) and the refbuild of current main (same host, same artifacts' formats re-imported only where the ID moved)",
+  "cells": "F11's gate.sh native-bench C1 (8K prompt, 128 tokens, 3 repeats, medians) for AWQ and GPTQ; prefill tok/s at prompt lengths 512, 1024, 2048, 4096 and 8K (bench.py prompt lengths, one prompt each, 3 repeats); one MLX affine checkpoint (TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac) prefill 4K and decode against main only (vLLM serves no MLX)",
+  "bound": "D-085: prefill passes against vLLM when native >= vLLM / 1.10; decode (C1 tok/s) must be >= main / 1.10 (no regression beyond 10%); prefill must be >= main at every measured length >= the threshold",
+  "fail_fast": "probe: AWQ 8K C1 first (the gap's worst cell)"
+ },
+ "decision_tree": [
+  "A. Quality passes for all three, prefill within 1.10x of vLLM and decode within 1.10x of main: land; F11's speed exception narrows to decode/C4 (F11-2b).",
+  "B. Quality passes, prefill faster than main but still more than 1.10x behind vLLM: land the faster path (it is strictly better), record the remaining prefill gap in F11's exception with the measured per-shape GEMM vs decode split, and hand the rest (fused decode-in-GEMM / Marlin-class kernel) to a follow-up slice.",
+  "C. AWQ fails quality with F16 tiles: check whether the failure is the GEMM or the tiles (run with the GEMM disabled by threshold); fix where it belongs; never loosen the rule.",
+  "D. GPTQ or CT fails quality where they passed on main: the GEMM's BF16 rounding is not the tiles' (it should be equal); debug before landing.",
+  "E. Decode regresses beyond 1.10x of main: the change must not touch decode rows (the GEMM expands only above max_decode_rows); find and fix the cause before landing.",
+  "F. A served model's pin moves: gate that model's quality and speed before landing, or make the change not move it."
+ ]
+}

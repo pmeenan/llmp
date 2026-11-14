@@ -31,6 +31,7 @@
 // Each product is also row-invariant: an input row's outputs at 16 or 64
 // rows equal, bit for bit, its own one-row product.
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -520,6 +521,130 @@ TEST_F(DecodeGpuTest, AffineZeroPointsOfEveryGroup) {
       }
     }
   }
+}
+
+// A model that computes in F16 (f16_activations, F11-2a) gets F16 tiles:
+// the operand carries the flag beside the scales' element, the vector and
+// F32 tile products are unchanged, and the MMA tile product's error against
+// the exact product is several times smaller than the same weight's with
+// BF16 tiles (F16 keeps 3 more mantissa bits of both operands).
+TEST_F(DecodeGpuTest, AffineF16ActivationsRoundTilesToF16) {
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    const std::uint64_t k = KFor(id);
+    HostWeight host = MakeWeight(id, k, kN, 1, rng_, true, 2, 128, 128, true);
+    const auto bf16 = Upload(host);
+    host.format.params.f16_activations = true;
+    const auto f16 = Upload(host);
+    const auto op = decode::OperandOf(f16->weight());
+    ASSERT_TRUE(op.has_value()) << op.error();
+    EXPECT_EQ(op->scale_type & decode::kAffineF16Tiles, decode::kAffineF16Tiles);
+    EXPECT_EQ(op->scale_type & decode::kAffineScaleElement,
+              static_cast<std::uint8_t>(host.format.params.scale));
+    EXPECT_NE(op->scale_type & decode::kAffineZeroPoint, 0);
+    for (const decode::Template t :
+         {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      double worst[2] = {0, 0};
+      for (const std::uint64_t rows : kRows) {
+        if (t == decode::Template::kVector && rows > decode::kMaxVectorRows) continue;
+        const Inputs x = MakeInputs(rows, k, rng_);
+        for (int half = 0; half < 2; ++half) {
+          const DeviceWeight& w = half == 0 ? *bf16 : *f16;
+          const std::string what =
+              std::format("{}.{} {} rows {}", decode::TemplateName(t), decode::DecoderName(id),
+                          half ? "f16" : "bf16", rows);
+          SCOPED_TRACE(what);
+          const std::uint64_t y_stride = kOutputs + 1;
+          const Buffer y(rows * y_stride * sizeof(float));
+          const auto ran = RunProduct(t, w, x, y, y_stride);
+          ASSERT_TRUE(ran.has_value()) << ran.error();
+          worst[half] = std::max(
+              worst[half], ExpectProduct(y.Get<float>(), y_stride, x, w, 0,
+                                         Tolerance(id, t == decode::Template::kMatrix, k), what));
+        }
+      }
+      SCOPED_TRACE(decode::TemplateName(t));
+      if (t == decode::Template::kMatrix) {
+        EXPECT_LT(worst[1] * 3, worst[0]) << "bf16 " << worst[0] << ", f16 " << worst[1];
+      } else {
+        EXPECT_EQ(worst[1], worst[0]);  // the same arithmetic
+      }
+    }
+  }
+}
+
+// The affine prefill path (F11-2a): the input and each slice of weight rows
+// rounded to BF16 (F16 with f16_activations), then cuBLAS in F32. Within the
+// tile product's bound of the exact product, across a slice boundary (K 4096:
+// 8,192 rows a slice), for split and act-order weights; refused, with y
+// untouched, without a handle, with short scratch or a handle on another stream.
+TEST_F(DecodeGpuTest, AffineDequantGemmMatchesTheExactProduct) {
+  cublasHandle_t blas = nullptr;
+  ASSERT_EQ(cublasCreate(&blas), CUBLAS_STATUS_SUCCESS);
+  ASSERT_EQ(cublasSetStream(blas, nullptr), CUBLAS_STATUS_SUCCESS);
+  struct Case {
+    std::uint64_t k, n, first, outputs, rows;
+  };
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    for (const bool f16 : {false, true}) {
+      for (const Case c :
+           {Case{KFor(id), kN, kFirst, kOutputs, 17}, Case{KFor(id), kN, 0, kN, 64},
+            Case{KFor(id), kN, 3, kN - 3, 200}, Case{4096, 8192 + 192, 64, 8192 + 100, 3}}) {
+        const std::string what =
+            std::format("{} {} k {} n {} [{}, +{}) rows {}", decode::DecoderName(id),
+                        f16 ? "f16" : "bf16", c.k, c.n, c.first, c.outputs, c.rows);
+        SCOPED_TRACE(what);
+        HostWeight host = MakeWeight(id, c.k, c.n, 1, rng_, true, 2, 128, 128, true);
+        host.format.params.f16_activations = f16;
+        const auto w = Upload(host);
+        const Inputs x = MakeInputs(c.rows, c.k, rng_);
+        const std::uint64_t y_stride = c.outputs + 3;
+        const std::vector<float> poison(c.rows * y_stride, std::numeric_limits<float>::quiet_NaN());
+        const Buffer y(poison);
+        const std::uint64_t need = decode::DequantGemmScratch(c.k, c.outputs, c.rows);
+        const Buffer scratch(need);
+        decode::Product p{.weight = w->weight(),
+                          .first = c.first,
+                          .outputs = c.outputs,
+                          .x = x.device->as<float>(),
+                          .rows = c.rows,
+                          .x_stride = x.stride,
+                          .y = y.as<float>(),
+                          .y_stride = y_stride,
+                          .scratch = scratch.as<void>(),
+                          .scratch_bytes = need};
+        EXPECT_FALSE(decode::RunDequantGemm(p, nullptr, nullptr).has_value());
+        auto short_scratch = p;
+        short_scratch.scratch_bytes = need - 1;
+        EXPECT_FALSE(decode::RunDequantGemm(short_scratch, blas, nullptr).has_value());
+        cudaStream_t other = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking), cudaSuccess);
+        EXPECT_FALSE(decode::RunDequantGemm(p, blas, other).has_value());
+        ASSERT_EQ(cudaStreamDestroy(other), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        for (const float v : y.Get<float>()) ASSERT_TRUE(std::isnan(v)) << "a refusal wrote y";
+        const auto ran = decode::RunDequantGemm(p, blas, nullptr);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const std::vector<float> got = y.Get<float>();
+        const double tolerance = Tolerance(DecoderId::kAffineSplit, true, c.k);
+        const std::uint64_t slice = decode::DequantGemmSlice(c.k, c.outputs);
+        for (std::uint64_t t = 0; t < c.rows; ++t) {
+          for (std::uint64_t j = 0; j < c.outputs; ++j) {
+            // Sparse over the wide case: its edges and the slice boundary.
+            if (c.outputs > 1024 && j > 8 && j + 8 < c.outputs && (j + 8 < slice || j > slice + 8))
+              continue;
+            const Dot d = DotOf(w->row(0, c.first + j), x.row(t), c.k);
+            const double error = std::abs(got[(t * y_stride) + j] - d.sum);
+            ASSERT_LE(error, Bound(d, tolerance))
+                << what << ": row " << t << " output " << j << " want " << d.sum;
+          }
+          for (std::uint64_t j = c.outputs; j < y_stride; ++j)
+            ASSERT_TRUE(std::isnan(got[(t * y_stride) + j])) << "wrote past the outputs";
+        }
+      }
+    }
+  }
+  ASSERT_EQ(cublasDestroy(blas), CUBLAS_STATUS_SUCCESS);
 }
 
 // This is a distinct approximate arithmetic contract. It does not reuse or
@@ -1460,7 +1585,8 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
   const auto no_mma = static_cast<std::size_t>(
       std::ranges::count_if(kDecoders, [](DecoderId id) { return !decode::DecoderHasMma(id); }));
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 - no_mma);  // one sealed Q8 I16 recipe
+  // One sealed Q8 I16 recipe; two affine prefill GEMMs (F11-2a).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 - no_mma);
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -1468,7 +1594,15 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     ASSERT_TRUE(bound.has_value()) << bound.error();
     EXPECT_EQ(decode::ImplementationName(*bound), impl.name);
     ASSERT_TRUE(impl.capability.has_value());
-    EXPECT_EQ(impl.capability->expansion, execution::Expansion::kNone);
+    // Only the affine prefill GEMM expands (its decoded slices): never at decode rows.
+    EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm
+                                              ? execution::Expansion::kTransientWorkspace
+                                              : execution::Expansion::kNone);
+    if (bound->tmpl == decode::Template::kDequantGemm) {
+      EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
+      EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
+      EXPECT_FALSE(impl.capability->row_invariant);
+    }
     EXPECT_EQ(impl.capability->rung,
               (bound->gate == DecoderId::kBf16Dense || bound->gate == DecoderId::kF16Dense) &&
                       (bound->up == DecoderId::kBf16Dense || bound->up == DecoderId::kF16Dense)
@@ -1511,6 +1645,28 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
                                       "llmp.decode.matrix_fma.nvfp4.split"}));
   q.rows = std::uint64_t{decode::kMaxMatrixRows} + 1;  // past the matrix templates' grid
   EXPECT_TRUE(execution::Candidates(*registry, q).empty());
+  {
+    // Affine weights (F11-2a): the prefill GEMM first from kDequantGemmMinRows rows,
+    // the tiles below it, the vector template at decode rows.
+    const std::array affine = {
+        execution::OperandFormat{
+            .operand = 0, .encoding = Encoding::kAffine, .layout = Layout::kSplit},
+        execution::OperandFormat{
+            .operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense}};
+    execution::CapabilityQuery a = q;
+    a.operands = affine;
+    a.k = 8192;
+    a.n = 1024;
+    a.rows = 512;
+    EXPECT_EQ(names(execution::Candidates(*registry, a)),
+              (std::vector<std::string>{"llmp.decode.dequant_gemm.affine.split",
+                                        "llmp.decode.matrix.affine.split",
+                                        "llmp.decode.matrix_fma.affine.split"}));
+    a.rows = decode::kDequantGemmMinRows - 1;
+    EXPECT_EQ(names(execution::Candidates(*registry, a)),
+              (std::vector<std::string>{"llmp.decode.matrix.affine.split",
+                                        "llmp.decode.matrix_fma.affine.split"}));
+  }
   q.rows = 512;
   q.k = 2568;  // not whole blocks
   EXPECT_TRUE(execution::Candidates(*registry, q).empty());

@@ -1110,7 +1110,7 @@ if(LLMP_CUDA)
   target_include_directories(decode_gpu_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(decode_gpu_test PRIVATE llmp_decode_selected llmp_reference_kernels
-                                              llmp_ggml_kernels)
+                                              llmp_ggml_kernels llmp_cublas)
   llmp_gpu_gtest(decode_gpu_test DISCRETE ALL)
 
   # Block-quantized KV caches (kernels/ggml/kv_quant.h): the quantizing

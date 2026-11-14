@@ -3,6 +3,7 @@
 
 #include "kernels/decode/products.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -253,7 +254,10 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     op.bits = f.params.bits;
     op.scale_type = static_cast<std::uint8_t>(f.params.scale);
     if (f.params.zero_point) {
-      op.scale_type |= 0x80U;
+      op.scale_type |= kAffineZeroPoint;
+    }
+    if (f.params.f16_activations) {
+      op.scale_type |= kAffineF16Tiles;
     }
     const std::uint64_t groups = k / f.params.group;
     const std::uint64_t scale_elem_bytes = f.params.scale == format::AffineScale::kF32 ? 4 : 2;
@@ -420,6 +424,88 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   return launch(a, stream);
 }
 
+std::uint64_t DequantGemmSlice(std::uint64_t k, std::uint64_t outputs) {
+  if (k == 0 || outputs == 0) return 0;
+  const std::uint64_t fit = std::max<std::uint64_t>(kDequantSliceBytes / (k * 2) / 64 * 64, 64);
+  return std::min(outputs, fit);
+}
+std::uint64_t DequantGemmScratch(std::uint64_t k, std::uint64_t outputs, std::uint64_t rows) {
+  const std::uint64_t input = ((rows * k * 2) + 255) / 256 * 256;
+  return input + (DequantGemmSlice(k, outputs) * k * 2);
+}
+
+Status RunDequantGemm(const Product& p, void* blas, Stream stream) {
+  const auto op = OperandOf(p.weight);
+  if (!op) return std::unexpected(op.error());
+  const DecoderId id = *DecoderOf(p.weight.format);
+  if (id != DecoderId::kAffineSplit && id != DecoderId::kAffinePermuted)
+    return Refused("dequant gemm: affine weights only");
+  if (p.rows == 0 || p.rows > kMaxMatrixRows || p.outputs == 0 || p.first > op->rows ||
+      p.outputs > op->rows - p.first)
+    return Refused(std::format("dequant gemm: rows {} (1 to {}), outputs [{}, {}) of {}", p.rows,
+                               kMaxMatrixRows, p.first, p.first + p.outputs, op->rows));
+  if (auto ok = CheckRows(p.x, p.rows, p.x_stride, op->k, p.y, p.y_stride, p.outputs); !ok)
+    return ok;
+  const std::uint64_t need = DequantGemmScratch(op->k, p.outputs, p.rows);
+  if (auto ok = CheckScratch(p.scratch, p.scratch_bytes, need, p.x, p.rows * p.x_stride * 4, p.y,
+                             p.rows * p.y_stride * 4);
+      !ok)
+    return ok;
+  const bool f16 = p.weight.format.params.f16_activations;
+  auto* base = static_cast<std::byte*>(p.scratch);
+  void* x = base;
+  void* w = base + ((p.rows * op->k * 2) + 255) / 256 * 256;
+  const std::uint64_t slice = DequantGemmSlice(op->k, p.outputs);
+  // Every slice's GEMM checks as the first's (the last is narrower).
+  if (auto ok = CheckGemm({.blas = blas,
+                           .f16 = f16,
+                           .n = static_cast<std::uint32_t>(slice),
+                           .m = static_cast<std::uint32_t>(p.rows),
+                           .k = op->k,
+                           .w = w,
+                           .x = x,
+                           .y = p.y,
+                           .ldy = p.y_stride},
+                          stream);
+      !ok)
+    return ok;
+  if (auto ok =
+          LaunchConvertInput({.x = p.x,
+                              .rows = static_cast<std::uint32_t>(p.rows),
+                              .x_stride = p.x_stride,
+                              .k = op->k,
+                              .order = id == DecoderId::kAffinePermuted ? op->input_order : nullptr,
+                              .out = x,
+                              .f16 = f16},
+                             stream);
+      !ok)
+    return ok;
+  for (std::uint64_t j = 0; j < p.outputs; j += slice) {
+    const std::uint64_t n = std::min(slice, p.outputs - j);
+    if (auto ok = LaunchDequantRows({.w = *op,
+                                     .first = static_cast<std::uint32_t>(p.first + j),
+                                     .rows = static_cast<std::uint32_t>(n),
+                                     .out = w,
+                                     .f16 = f16},
+                                    stream);
+        !ok)
+      return ok;
+    if (auto ok = LaunchGemm({.blas = blas,
+                              .f16 = f16,
+                              .n = static_cast<std::uint32_t>(n),
+                              .m = static_cast<std::uint32_t>(p.rows),
+                              .k = op->k,
+                              .w = w,
+                              .x = x,
+                              .y = p.y + j,
+                              .ldy = p.y_stride},
+                             stream);
+        !ok)
+      return ok;
+  }
+  return {};
+}
+
 Status RunVectorGlu(const GluProduct& p, Stream stream) {
   const auto gate = OperandOf(p.gate);
   if (!gate) {
@@ -527,6 +613,9 @@ Status RunGrouped(const GroupedProduct& p, Stream stream) {
   Args a;
   a.w.k = static_cast<std::uint32_t>(k);  // each expert's operand must match
   a.w.rows = static_cast<std::uint32_t>(n);
+  if (p.format.encoding == Encoding::kAffine && p.format.params.f16_activations) {
+    a.w.scale_type = kAffineF16Tiles;  // the launcher's tile element; each expert's own
+  }
   a.experts = p.experts;
   a.first = static_cast<std::uint32_t>(p.first);
   a.outputs = static_cast<std::uint32_t>(p.outputs);

@@ -1165,6 +1165,7 @@ void StreamNumericalProofs(const base::json::Stream& out, std::span<const Numeri
         out.Number(tensor_format.params.block_rows);
         out.Raw(",");
         out.Number(tensor_format.params.block_cols);
+        if (tensor_format.params.f16_activations) out.Raw(",true");  // absent: as before
         out.Raw("]");
         out.Raw(R"(,"shape":[)");
         for (std::size_t k = 0; k < 4; ++k) {

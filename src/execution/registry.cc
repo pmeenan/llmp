@@ -486,7 +486,8 @@ base::Sha256Digest RankDataDigest(const RankData& data) {
                             static_cast<unsigned>(r.params.codebook), r.params.half_bit,
                             r.params.tensor_scale, r.params.bits, r.params.group,
                             static_cast<unsigned>(r.params.scale), r.params.zero_point,
-                            r.params.block_rows, r.params.block_cols));
+                            r.params.block_rows, r.params.block_cols) +
+                    (r.params.f16_activations ? ":f16" : ""));
     Field(hash, ir::OpKeyName(r.op));
     Field(hash, std::format("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", r.arch, r.multiprocessors,
                             static_cast<unsigned>(r.encoding), static_cast<unsigned>(r.layout),
