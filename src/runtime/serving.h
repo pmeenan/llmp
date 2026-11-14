@@ -66,6 +66,7 @@
 #include <thread>
 #include <vector>
 
+#include "base/check.h"
 #include "base/sha256.h"
 #include "catalog/catalog.h"
 #include "chat/chat.h"
@@ -85,9 +86,9 @@
 #include "engine/runner_owner.h"
 #include "engine/wave_composer.h"
 #include "execution/acceptance_profile.h"
-#include "execution/adaptive_depth.h"
 #include "execution/adaptive_wave_mode.h"
 #include "execution/confidence_budget.h"
+#include "execution/draft_schedule.h"
 #include "execution/history_drafts.h"
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
@@ -523,7 +524,7 @@ class Llm : public Served {
     engine::CheckpointFile file;
     std::vector<engine::LiveState::Range> footprint;
     std::uint32_t cursor = 0;
-    execution::AdaptiveDepth decoding;
+    execution::DraftSchedule decoding;
     // The kept layout ID (D-105) of the state it holds: the process's own
     // (KeptLayout) for one it saved, its kept record's for one adopted.
     std::string layout;
@@ -769,8 +770,8 @@ class Llm : public Served {
       rotary_payment_ = {};
     }
     const GenerationSession* generation_session_ = nullptr;
-    execution::AdaptiveDepth decoding_{1};
-    execution::AdaptiveDepth saved_decoding_{1};
+    execution::DraftSchedule decoding_{1};
+    execution::DraftSchedule saved_decoding_{1};
   };
 
   engine::PagedModel& paged() override;
@@ -1489,11 +1490,11 @@ class Llm : public Served {
     std::uint64_t head_rows = 0;  // refused device choices' rows read back
   };
   const Counts& counts() const { return counts_; }
-  const execution::AcceptanceProfile& acceptance_profile(std::uint32_t slot) const noexcept {
-    return acceptance_profiles_.at(slot);
-  }
-  execution::AcceptanceProfile& acceptance_profile(std::uint32_t slot) noexcept {
-    return acceptance_profiles_.at(slot);
+  // The acceptance profile of the request on `slot` (its schedule's,
+  // carried with its conversation).
+  const execution::AcceptanceProfile& acceptance_profile(std::uint32_t slot) const {
+    base::Check(slot < branch_count_, "an acceptance profile of a prepared slot");
+    return (slot == 0 ? default_branch_ : *extra_branches_.at(slot - 1)).decoding_.profile();
   }
   void set_min_draft_confidence(float threshold) noexcept { min_draft_confidence_ = threshold; }
   float min_draft_confidence() const noexcept { return min_draft_confidence_; }
@@ -1591,8 +1592,8 @@ class Llm : public Served {
   Status PrepareBranches(std::uint32_t count, std::uint32_t draft_depth);
   std::uint32_t BranchIndex(const Branch& branch) const;
   bool AnyBranchHasRetainedState() const;
-  execution::AdaptiveDepth& BranchDecoding(Branch& branch);
-  const execution::AdaptiveDepth& BranchDecoding(const Branch& branch) const;
+  execution::DraftSchedule& BranchDecoding(Branch& branch);
+  const execution::DraftSchedule& BranchDecoding(const Branch& branch) const;
   void SaveBranchDecoding(Branch& branch);
   void RestoreBranchDecoding(Branch& branch);
 
@@ -1651,6 +1652,7 @@ class Llm : public Served {
   // Runs any pending restore or commit (the last verify's).
   Status SettleFor(Branch& branch);
   Status ClearStateFor(Branch& branch);
+  void ResetDecodingFor(Branch& branch);
   bool StateUsableFor(const Branch& branch) const;
   // After a failed RunChunkFor or PrepareDecodeStateFor of this branch: true
   // when only the state's capacity refused it, before any dispatch, leaving
@@ -1738,10 +1740,10 @@ class Llm : public Served {
 
   void SaveDecodingStateFor(Branch& branch) { SaveBranchDecoding(branch); }
   void RestoreDecodingStateFor(Branch& branch) { RestoreBranchDecoding(branch); }
-  execution::AdaptiveDepth TurnDecodingStateFor(const Branch& branch) const {
+  execution::DraftSchedule TurnDecodingStateFor(const Branch& branch) const {
     return BranchDecoding(branch);
   }
-  void RestoreTurnDecodingStateFor(Branch& branch, const execution::AdaptiveDepth& state) {
+  void RestoreTurnDecodingStateFor(Branch& branch, const execution::DraftSchedule& state) {
     BranchDecoding(branch) = state;
   }
 
@@ -1817,7 +1819,7 @@ class Llm : public Served {
   std::optional<std::int32_t> think_start_;
   std::optional<std::int32_t> think_end_;
   // Adaptive draft depth's cost of a third draft over two (its settings',
-  // where a conversation owns its depth; 0: AdaptiveDepth's own prior).
+  // where a conversation owns its depth; 0: DraftSchedule's own prior).
   double depth_cost_ratio_ = 0;
   CalibrationSamples calibration_samples_;
   CalibrationRecord calibration_record_;
@@ -1994,7 +1996,6 @@ class Llm : public Served {
   std::array<std::vector<std::vector<float>>, kMaxBranches> verified_rows_{};
   std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
-  std::array<execution::AcceptanceProfile, kMaxBranches> acceptance_profiles_{};
   std::unique_ptr<execution::DraftCalibrationLog> draft_calibration_;
   BudgetCosts budget_costs_{};
   std::uint32_t speculative_wave_width_ = 0;  // RunSpeculative's units, for the record

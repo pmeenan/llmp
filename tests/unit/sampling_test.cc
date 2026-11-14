@@ -1070,8 +1070,11 @@ TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
   const double d1 = profile.Conditional(ex::ProposalSource::kLearnedDrafter, 1);
   const double d2 = profile.Conditional(ex::ProposalSource::kLearnedDrafter, 2);
   const double d3 = profile.Conditional(ex::ProposalSource::kLearnedDrafter, 3);
-  EXPECT_NEAR(d1, 0.5 + (1.0 - 0.5) / 128.0, 1e-9);
-  EXPECT_NEAR(d2, 0.5 + (0.0 - 0.5) / 128.0, 1e-9);
+  // The prior weighs as one observation (a running mean until the memory).
+  EXPECT_NEAR(d1, 0.5 + (1.0 - 0.5) / 2.0, 1e-9);
+  EXPECT_NEAR(d2, 0.5 + (0.0 - 0.5) / 2.0, 1e-9);
+  EXPECT_EQ(profile.Seen(ex::ProposalSource::kLearnedDrafter, 1), 1U);
+  EXPECT_EQ(profile.Seen(ex::ProposalSource::kLearnedDrafter, 3), 0U);
   EXPECT_DOUBLE_EQ(d3, 0.5);
 
   // HistoryCopy source remains at prior.
@@ -1093,6 +1096,9 @@ TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
   bad_state.conditional[0][0] = -0.1;
   EXPECT_FALSE(loaded.Load(bad_state));
   bad_state.conditional[0][0] = NAN;
+  EXPECT_FALSE(loaded.Load(bad_state));
+  bad_state = saved;
+  bad_state.seen[0][0] = 129;  // past the memory
   EXPECT_FALSE(loaded.Load(bad_state));
 }
 

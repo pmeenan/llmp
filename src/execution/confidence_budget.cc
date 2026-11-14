@@ -16,40 +16,21 @@
 
 namespace llmp::execution {
 
-std::expected<std::vector<float>, std::string> ExtractDraftConfidences(
-    std::span<const std::byte> outputs, std::uint32_t rows, bool device_tokens,
-    std::size_t logit_width) {
-  if (rows == 0) return std::vector<float>{};
-  std::size_t prefix_bytes = 0;
-  if (device_tokens) {
-    prefix_bytes = std::size_t{rows} * sizeof(std::int32_t);
-  } else {
-    std::size_t elems = 0;
-    if (__builtin_mul_overflow(std::size_t{rows}, logit_width, &elems) ||
-        __builtin_mul_overflow(elems, sizeof(float), &prefix_bytes)) {
-      return std::unexpected("draft confidence prefix size overflows");
-    }
+std::expected<std::span<const float>, std::string> DraftConfidences(
+    std::span<const float> confidences, std::uint32_t rows) {
+  if (confidences.size() < rows) {
+    return std::unexpected(std::format("the draft returned {} confidences for {} proposals",
+                                       confidences.size(), rows));
   }
-  const std::size_t conf_bytes = std::size_t{rows} * sizeof(float);
-  std::size_t required_bytes = 0;
-  if (__builtin_add_overflow(prefix_bytes, conf_bytes, &required_bytes)) {
-    return std::unexpected("draft confidence total size overflows");
-  }
-  if (outputs.size() < required_bytes) {
-    return std::unexpected(
-        std::format("outputs buffer too small for draft confidences (got {} bytes, need {} bytes)",
-                    outputs.size(), required_bytes));
-  }
-  std::vector<float> conf(rows);
-  std::memcpy(conf.data(), outputs.data() + prefix_bytes, conf_bytes);
-  for (std::size_t i = 0; i < rows; ++i) {
-    const float c = conf[i];
+  const auto first = confidences.first(rows);
+  for (std::size_t i = 0; i < first.size(); ++i) {
+    const float c = first[i];
     if (!std::isfinite(c) || c < 0.0F || c > 1.0F) {
       return std::unexpected(
           std::format("confidence score at row {} out of [0, 1] bounds or non-finite: {}", i, c));
     }
   }
-  return conf;
+  return first;
 }
 
 std::uint32_t AdmitDraftsByConfidence(std::span<const float> row_confidences, float threshold) {

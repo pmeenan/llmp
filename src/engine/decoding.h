@@ -41,7 +41,7 @@
 //   with `features` reads, beside its tokens, the target's tapped features
 //   on a unit's first pass and its own last next features after (the
 //   runner copies both on the device).
-// - Depth adapts between units (execution::AdaptiveDepth, per slot and
+// - Depth adapts between units (execution::DraftSchedule, per slot and
 //   drafter), and only complete steps teach it (a verify cut by the
 //   reply's end or the context, or a cascade's earlier drafter rejected,
 //   says nothing of this drafter's acceptance).
@@ -78,7 +78,7 @@
 #include "engine/model_runner.h"
 #include "engine/run_stats.h"
 #include "engine/wave_composer.h"
-#include "execution/adaptive_depth.h"
+#include "execution/draft_schedule.h"
 
 namespace llmp::engine {
 
@@ -120,7 +120,7 @@ struct DrafterSpec {
   // (the target's features there), a later pass its own last pass's next
   // feature (the runner's carry).
   bool features = false;
-  // Its depth adapts between units (execution::AdaptiveDepth over
+  // Its depth adapts between units (execution::DraftSchedule over
   // max_depth and max_depth - 1, at that cost ratio); else max_depth.
   bool adaptive = false;
   double depth_cost = 1.16;
@@ -220,10 +220,12 @@ struct Verdict {
 
 struct DecodingPolicy {
   // A drafter step's proposals from its segment's own outputs: at most
-  // `want` (fewer stop the drafter for this unit).
+  // `want` (fewer stop the drafter for this unit). `confidences`: the step's
+  // per-row confidence output for the segment, typed (OutputKind::
+  // kConfidence; empty: the drafter has none).
   std::function<std::expected<std::vector<std::int32_t>, std::string>(
       std::uint32_t slot, std::size_t drafter, std::span<const std::byte> outputs,
-      std::uint32_t want)>
+      std::uint32_t want, std::span<const float> confidences)>
       propose;
   // The verdict on a verify of `verified` (the anchor, then the proposals)
   // from its segment's own outputs (every row's); refused: the verify is
@@ -368,8 +370,8 @@ class DecodingOrchestrator {
   std::uint32_t CatchUpPrompt(std::span<const PromptCatchUp> work);
   std::uint32_t cursor(std::uint32_t slot, std::size_t drafter) const;
   // A slot's drafter's adaptive depth (a kept conversation's, D-105).
-  const execution::AdaptiveDepth& depth(std::uint32_t slot, std::size_t drafter) const;
-  void SetDepth(std::uint32_t slot, std::size_t drafter, const execution::AdaptiveDepth& depth);
+  const execution::DraftSchedule& depth(std::uint32_t slot, std::size_t drafter) const;
+  void SetDepth(std::uint32_t slot, std::size_t drafter, const execution::DraftSchedule& depth);
   const DrafterChoice& choice(std::uint32_t slot) const { return choice_.at(slot); }
 
  private:
@@ -390,7 +392,7 @@ class DecodingOrchestrator {
   DecodingMode mode_;
   DecodingPolicy policy_;
   std::vector<std::uint32_t> cursor_;               // by slot, then drafter
-  std::vector<execution::AdaptiveDepth> adaptive_;  // by slot, then drafter
+  std::vector<execution::DraftSchedule> adaptive_;  // by slot, then drafter
   std::vector<DrafterChoice> choice_;               // by slot
 };
 

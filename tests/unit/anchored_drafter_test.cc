@@ -272,8 +272,8 @@ class AnchoredDrafterTest : public ::testing::Test {
     // Each pass proposes the truth after its row's token (anchored rows
     // all sit at the anchor's position).
     policy.propose =
-        [this](std::uint32_t slot, std::size_t, std::span<const std::byte> out,
-               std::uint32_t want) -> std::expected<std::vector<std::int32_t>, std::string> {
+        [this](std::uint32_t slot, std::size_t, std::span<const std::byte> out, std::uint32_t want,
+               std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
       const auto rows = Rows(out.first(std::min<std::size_t>(out.size(), sizeof(ts::FakeRow))));
       drafts_.at(slot).insert(drafts_.at(slot).end(), rows.begin(), rows.end());
       std::vector<std::int32_t> proposed;

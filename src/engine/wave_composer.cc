@@ -444,6 +444,12 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
           outcome.phase = composed.shape.segments[s].origin_phase.value_or(composed.shape.phase);
           outcome.rows = composed.shape.segments[s].rows;
           outcome.outputs = ran->outputs[s];
+          const auto& confidence = ran->confidence.at(s);
+          outcome.confidence =
+              confidence.bytes == 0
+                  ? HostBuffer{}
+                  : outcome.outputs.Slice(static_cast<std::size_t>(confidence.offset),
+                                          static_cast<std::size_t>(confidence.bytes));
           outcome.joined = ran->joined;
           outcome.path = ran->path;
           outcome.step = report.steps;

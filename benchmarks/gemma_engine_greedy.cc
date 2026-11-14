@@ -252,8 +252,8 @@ class Screen {
   en::DecodingPolicy Policy() {
     en::DecodingPolicy policy;
     policy.propose =
-        [this](std::uint32_t, std::size_t, std::span<const std::byte> outputs,
-               std::uint32_t want) -> std::expected<std::vector<std::int32_t>, std::string> {
+        [this](std::uint32_t, std::size_t, std::span<const std::byte> outputs, std::uint32_t want,
+               std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
       if (outputs.size() < kVocab * sizeof(float) || want == 0) {
         return Error("a draft without its head");
       }

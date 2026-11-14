@@ -18,7 +18,7 @@ namespace llmp::execution {
 // calibration recorded per model (each width's draft-verify wave time over
 // its plain wave time, measured); kept is a moving average of the tokens
 // draft-verify waves commit a request, counted from the tokens alone. So,
-// as AdaptiveDepth says, wall time never changes a schedule: the same
+// as DraftSchedule says, wall time never changes a schedule: the same
 // requests in the same waves choose the same forms, and runs with the same
 // waves repeat. Only full verifies in joined waves without a sampling
 // member feed the average.
@@ -79,7 +79,7 @@ class AdaptiveWaveMode {
 
   // A completed wave of `width` requests in `mode`. For a draft-verify
   // wave, the tokens committed by its `complete` requests: those whose
-  // verify took its full rows in the joined wave (as AdaptiveDepth counts
+  // verify took its full rows in the joined wave (as DraftSchedule counts
   // only complete steps: a verify cut short by a mask width or the reply's
   // end, or run alone, says little about acceptance). A draft-verify wave
   // with none is not observed. Waves chosen for a sampling member should

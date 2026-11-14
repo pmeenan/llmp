@@ -663,9 +663,13 @@ llmp_gtest(tokenizer_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;mod
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # Greedy and seeded sampling (execution/sampling.h).
-add_executable(adaptive_depth_test adaptive_depth_test.cc)
-target_link_libraries(adaptive_depth_test PRIVATE llmp_execution)
-llmp_gtest(adaptive_depth_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_executable(adaptive_wave_mode_test adaptive_wave_mode_test.cc)
+target_link_libraries(adaptive_wave_mode_test PRIVATE llmp_execution)
+llmp_gtest(adaptive_wave_mode_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(draft_schedule_test draft_schedule_test.cc)
+target_link_libraries(draft_schedule_test PRIVATE llmp_execution)
+llmp_gtest(draft_schedule_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(confidence_budget_test confidence_budget_test.cc)
 target_link_libraries(confidence_budget_test PRIVATE llmp_execution)

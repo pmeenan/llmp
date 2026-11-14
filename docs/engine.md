@@ -700,7 +700,7 @@ unit of generation for a set of slots on the runner:
   target's features there, which its steps with outputs write) and on a
   later pass its own last pass's next features (the runner's carry); none
   drafts at position 0;
-- depth adapts per slot and drafter (`execution::AdaptiveDepth`), taught
+- depth adapts per slot and drafter (`execution::DraftSchedule`: an acceptance profile per depth and source, the depth with the most expected tokens for its calibrated cost; the serving adapter keeps one per conversation), taught
   only by complete steps (not cut by the reply's end or the context, and
   in a cascade only once every earlier proposal was accepted); the wave's
   form (`DecodingPolicy::speculate`, `execution::AdaptiveWaveMode`'s

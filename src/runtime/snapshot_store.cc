@@ -28,7 +28,7 @@ struct CaptureHeader {
   std::uint64_t layout_at = 0, layout_bytes = 0;
   std::uint32_t cursor = 0;
   std::optional<base::Sha256Digest> execution_identity;
-  std::array<std::uint64_t, execution::AdaptiveDepth::kWords> decoding{};
+  std::array<std::uint64_t, execution::DraftSchedule::kWords> decoding{};
 };
 static_assert(std::is_trivially_copyable_v<CaptureHeader>);
 static_assert(std::is_trivially_destructible_v<CaptureHeader>);
@@ -103,7 +103,7 @@ std::expected<void, std::string> SnapshotStore::CheckNode(const engine::PagedNod
 std::expected<void, std::string> SnapshotStore::Prepare(
     std::weak_ptr<const std::byte> issuer, std::optional<base::Sha256Digest> execution_identity,
     std::string_view layout, std::uint32_t cursor, std::span<const Range> ranges,
-    std::span<const std::int32_t> history, const execution::AdaptiveDepth& decoding) {
+    std::span<const std::int32_t> history, const execution::DraftSchedule& decoding) {
   if (auto checked = CheckNode(node_); !checked) return checked;
   if (issuer.expired() || control_->generation == std::numeric_limits<std::uint64_t>::max()) {
     return std::unexpected("the snapshot issuer or capture generation is expired");
@@ -259,7 +259,7 @@ std::expected<SnapshotStore::CaptureView, std::string> SnapshotStore::Read(
   if (header.execution_identity != execution_identity || captured_layout != layout) {
     return std::unexpected("the snapshot execution or kept layout is incompatible");
   }
-  const auto decoding = execution::AdaptiveDepth::Load(header.decoding);
+  const auto decoding = execution::DraftSchedule::Load(header.decoding);
   if (!decoding) return std::unexpected("the captured decoding metadata is invalid");
   return CaptureView{
       .payload = control_->allocation,

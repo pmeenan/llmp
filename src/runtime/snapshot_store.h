@@ -17,7 +17,7 @@
 #include "base/sha256.h"
 #include "engine/live_state.h"
 #include "engine/tap_rows.h"
-#include "execution/adaptive_depth.h"
+#include "execution/draft_schedule.h"
 #include "runtime/score_rows.h"
 
 namespace llmp::engine {
@@ -87,7 +87,7 @@ class SnapshotStore {
     std::span<const std::int32_t> history;
     std::string_view layout;
     std::uint32_t cursor = 0;
-    execution::AdaptiveDepth decoding;
+    execution::DraftSchedule decoding;
   };
   bool NodeAlive() const;
   std::expected<void, std::string> CheckNode(const engine::PagedNode* node) const;
@@ -96,7 +96,7 @@ class SnapshotStore {
                                            std::string_view layout, std::uint32_t cursor,
                                            std::span<const engine::LiveState::Range> ranges,
                                            std::span<const std::int32_t> history,
-                                           const execution::AdaptiveDepth& decoding);
+                                           const execution::DraftSchedule& decoding);
   void* WriteAddress() const;
   StateSnapshot Publish();
   // A copy into or out of the allocation has an unproven end on `stream`

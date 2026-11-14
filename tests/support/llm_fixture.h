@@ -473,7 +473,7 @@ class LlmFixture : public ::testing::Test {
   void ObserveDepth(std::size_t slot, std::uint32_t depth, std::uint32_t kept) {
     rt::LlmTestAccess::ObserveDepth(*llm_, BranchAt(slot), depth, kept);
   }
-  const llmp::execution::AdaptiveDepth& Depth(std::size_t slot) {
+  const llmp::execution::DraftSchedule& Depth(std::size_t slot) {
     return rt::LlmTestAccess::Depth(*llm_, BranchAt(slot));
   }
 

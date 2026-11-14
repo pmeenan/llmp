@@ -1,107 +1,14 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "execution/adaptive_depth.h"
+#include "execution/adaptive_wave_mode.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <span>
 
-#include "execution/adaptive_wave_mode.h"
-
 namespace {
-using llmp::execution::AdaptiveDepth;
-
-TEST(AdaptiveDepthTest, StartsAtLongerDepthBeforeLearningTheShorterCost) {
-  AdaptiveDepth policy;
-  for (std::uint32_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(policy.Choose(), 3U);
-    policy.Observe(policy.Choose(), 4);
-  }
-  for (std::uint32_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(policy.Choose(), 2U);
-    policy.Observe(policy.Choose(), 3);
-  }
-  EXPECT_EQ(policy.Choose(), 3U);
-}
-
-TEST(AdaptiveDepthTest, HighAcceptanceSelectsLongerDepthAndLowAcceptanceSelectsShorter) {
-  for (const bool accepts : {false, true}) {
-    AdaptiveDepth policy(3, 1.25);
-    for (std::uint32_t i = 0; i < 38; ++i) {
-      const auto d = policy.Choose();
-      policy.Observe(d, accepts ? d + 1 : 1);
-    }
-    EXPECT_EQ(policy.Choose(), accepts ? 3U : 2U);
-    const auto chosen = policy.Choose();
-    policy.Observe(chosen, accepts ? chosen + 1 : 1);
-    EXPECT_EQ(policy.Choose(), accepts ? 2U : 3U);  // bounded probe
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      const auto d = policy.Choose();
-      EXPECT_EQ(d, accepts ? 2U : 3U);
-      policy.Observe(d, accepts ? d + 1 : 1);
-    }
-    EXPECT_EQ(policy.Choose(), accepts ? 3U : 2U);
-  }
-}
-
-TEST(AdaptiveDepthTest, ProbesAllowThePolicyToFollowChangingAcceptance) {
-  AdaptiveDepth policy;
-  for (std::uint32_t i = 0; i < 96; ++i) {
-    const auto d = policy.Choose();
-    policy.Observe(d, d + 1);
-  }
-  for (std::uint32_t i = 0; i < 512; ++i) {
-    const auto d = policy.Choose();
-    policy.Observe(d, 1);
-  }
-  std::uint32_t short_steps = 0;
-  for (std::uint32_t i = 0; i < 64; ++i) {
-    const auto d = policy.Choose();
-    short_steps += d == 2 ? 1 : 0;
-    policy.Observe(d, 1);
-  }
-  EXPECT_GE(short_steps, 48U);
-}
-
-TEST(AdaptiveDepthTest, TruncatedOrInvalidStepsDoNotChooseTheDepth) {
-  AdaptiveDepth policy;
-  for (std::uint32_t i = 0; i < 8; ++i) {
-    const auto d = policy.Choose();
-    policy.Observe(d, d + 1);
-  }
-  EXPECT_EQ(policy.Choose(), 3U);
-  for (std::uint32_t i = 0; i < 100; ++i) {
-    policy.Observe(3, 1, false);
-    policy.Observe(0, 1);
-    policy.Observe(3, 5);
-    policy.Observe(3, 0);
-  }
-  EXPECT_EQ(policy.Choose(), 3U);
-}
-
-TEST(AdaptiveDepthTest, ACheckpointRestoresTheSameChoicesThroughRejectionsAndProbes) {
-  AdaptiveDepth policy;
-  for (std::uint32_t i = 0; i < 91; ++i) {
-    const auto d = policy.Choose();
-    policy.Observe(d, i % 7 == 0 ? 1 : d + 1);
-  }
-  const auto saved = policy;
-  auto uninterrupted = policy;
-  for (std::uint32_t i = 0; i < 20; ++i) {
-    policy.Observe(policy.Choose(), 1);
-  }
-  policy = saved;
-  for (std::uint32_t i = 0; i < 256; ++i) {
-    const auto d = uninterrupted.Choose();
-    EXPECT_EQ(policy.Choose(), d);
-    const auto kept = i % 5 == 0 ? 1 : d + 1;
-    uninterrupted.Observe(d, kept);
-    policy.Observe(d, kept);
-    EXPECT_EQ(policy, uninterrupted);
-  }
-}
 
 using llmp::execution::AdaptiveWaveMode;
 using Mode = AdaptiveWaveMode::Mode;
@@ -245,40 +152,6 @@ TEST(AdaptiveWaveModeTest, ACutVerifyCountsAgainstItsRowsAndDoesNotFeedTheAverag
 // A kept conversation's record carries the depth's whole state (D-105):
 // loaded back it makes the same choices as the one saved, through its
 // probes; words no state could have are refused.
-TEST(AdaptiveDepthTest, ItsStateSavesAndLoadsWhole) {
-  AdaptiveDepth depth(3);
-  for (std::uint32_t i = 0; i < 45; ++i) {
-    depth.Observe(depth.Choose(), (i % 3) + 1);
-  }
-  const auto words = depth.Save();
-  const auto load = AdaptiveDepth::Load(words);
-  ASSERT_TRUE(load.has_value());
-  AdaptiveDepth loaded = load.value_or(AdaptiveDepth(1));
-  EXPECT_EQ(loaded, depth);
-  for (std::uint32_t i = 0; i < 80; ++i) {
-    ASSERT_EQ(loaded.Choose(), depth.Choose()) << i;
-    loaded.Observe(loaded.Choose(), (i % 4) + 1);
-    depth.Observe(depth.Choose(), (i % 4) + 1);
-  }
-  EXPECT_FALSE(AdaptiveDepth::Load(std::span(words).first(10)).has_value());
-  auto bad = words;
-  bad[0] = 9;  // a depth past 7
-  EXPECT_FALSE(AdaptiveDepth::Load(bad).has_value());
-  bad = words;
-  bad[2] = 5;  // a preferred depth that is neither
-  EXPECT_FALSE(AdaptiveDepth::Load(bad).has_value());
-  bad = words;
-  bad[8] = 0x7ff8000000000000ULL;  // a NaN average
-  EXPECT_FALSE(AdaptiveDepth::Load(bad).has_value());
-  bad = words;
-  bad[6] = 5;  // a probe longer than any
-  EXPECT_FALSE(AdaptiveDepth::Load(bad).has_value());
-  bad = words;
-  bad[5] = 0;  // a probe still to run, of no depth (Choose would give 0)
-  bad[6] = 2;
-  EXPECT_FALSE(AdaptiveDepth::Load(bad).has_value());
-}
-
 TEST(AdaptiveWaveModeTest, OnlyCompleteVerifiesFeedTheAverage) {
   // Two of four requests verified their full rows and kept 3 each; the
   // others' cut-short verifies do not dilute the average.

@@ -571,7 +571,8 @@ en::Status Decoder(Lifetime& life) {
   en::DecodingPolicy policy;
   policy.propose =
       [&](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> bytes,
-          std::uint32_t want) -> std::expected<std::vector<std::int32_t>, std::string> {
+          std::uint32_t want,
+          std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
     if (slot >= 2 || drafter != 0 || want != 1 || life.draft_pass[slot] >= 2)
       return std::unexpected("drafter contribution coordinate differs");
     auto token = Head(life, bytes, life.draft_width, 1);

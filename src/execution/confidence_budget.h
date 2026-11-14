@@ -17,11 +17,12 @@
 
 namespace llmp::execution {
 
-// Extract trailing F32 draft confidence scores from draft step output bytes.
-// Validates that each value is finite and in [0.0, 1.0].
-std::expected<std::vector<float>, std::string> ExtractDraftConfidences(
-    std::span<const std::byte> outputs, std::uint32_t rows, bool device_tokens,
-    std::size_t logit_width = 0);
+// A draft step's confidences of its first `rows` proposals, from the step's
+// typed confidence output (one F32 a row, engine::WaveOutcome::confidence):
+// refused unless it holds at least `rows` values, each finite and in
+// [0.0, 1.0].
+std::expected<std::span<const float>, std::string> DraftConfidences(
+    std::span<const float> confidences, std::uint32_t rows);
 
 // Causal prefix admission: returns the longest prefix count k in [0, D] where
 // cumulative product prod_{j=0}^{i-1} c_j >= threshold for every 1 <= i <= k.

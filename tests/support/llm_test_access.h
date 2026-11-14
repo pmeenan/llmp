@@ -102,7 +102,7 @@ struct LlmTestAccess {
                            std::uint32_t kept) {
     model.BranchDecoding(branch).Observe(depth, kept);
   }
-  static const execution::AdaptiveDepth& Depth(const Llm& model, const Llm::Branch& branch) {
+  static const execution::DraftSchedule& Depth(const Llm& model, const Llm::Branch& branch) {
     return model.BranchDecoding(branch);
   }
   static Status UseChat(Llm& model, tokenizer::Tokenizer tokenizer, std::string_view text) {
@@ -275,11 +275,12 @@ struct LlmTestAccess {
     auto policy = model.Policy();
     auto propose = std::move(policy.propose);
     auto judge = std::move(policy.judge);
-    policy.propose =
-        [&model, &observation, propose = std::move(propose)](
-            std::uint32_t slot, std::size_t drafter, std::span<const std::byte> outputs,
-            std::uint32_t want) mutable -> std::expected<std::vector<std::int32_t>, std::string> {
-      auto result = propose(slot, drafter, outputs, want);
+    policy.propose = [&model, &observation, propose = std::move(propose)](
+                         std::uint32_t slot, std::size_t drafter,
+                         std::span<const std::byte> outputs, std::uint32_t want,
+                         std::span<const float> confidences) mutable
+        -> std::expected<std::vector<std::int32_t>, std::string> {
+      auto result = propose(slot, drafter, outputs, want, confidences);
       if (observation.count >= observation.limit || slot >= observation.ordinals.size() ||
           drafter >= model.drafter_specs_.size() || want > observation.token_limit) {
         observation.incomplete = true;

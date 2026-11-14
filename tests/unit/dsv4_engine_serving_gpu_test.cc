@@ -811,7 +811,7 @@ TEST_F(Dsv4EngineDspark, TheConfidenceHeadScoresEachDraftRowOnTheDevice) {
     for (std::size_t d = 0; d < c->size(); ++d) {
       const auto v = c->at(d).float64();
       // A probability: the F32 sigmoid saturates to exactly 1 (272 of the
-      // screen's 18,154 rows), which ExtractDraftConfidences admits.
+      // screen's 18,154 rows), which DraftConfidences admits.
       ASSERT_TRUE(v && std::isfinite(*v) && *v >= 0.0 && *v <= 1.0) << line;
       if (a + 1 < d + 1) continue;  // row d + 1 not reached: an earlier draft was refused
       const std::size_t outcome = a >= d + 1 ? 1 : 0;

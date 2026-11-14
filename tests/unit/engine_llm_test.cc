@@ -3319,11 +3319,10 @@ TEST_F(EngineLlmTest,
   // Drafter 0's 2-row proposal failed on row 1 and rolled back; Drafter 1 proposed 1 draft (token
   // 2) at position base_pos + 0, which verify accepted and then stopped on.
   // AcceptanceProfile::Observe must record 1 accepted draft out of 1 proposed (updating the 0.5
-  // prior upward to 64.5/128 rather than downward to 63.5/128).
+  // prior, which weighs as one observation, upward to 0.75 rather than down to 0.25).
   const auto& profile = llm_->acceptance_profile(0);
   EXPECT_EQ(profile.Steps(llmp::execution::ProposalSource::kLearnedDrafter), 1U);
-  EXPECT_DOUBLE_EQ(profile.Conditional(llmp::execution::ProposalSource::kLearnedDrafter, 1),
-                   64.5 / 128.0);
+  EXPECT_DOUBLE_EQ(profile.Conditional(llmp::execution::ProposalSource::kLearnedDrafter, 1), 0.75);
   Close();
   Stop();
 }

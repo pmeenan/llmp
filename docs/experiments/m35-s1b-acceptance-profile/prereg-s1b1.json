@@ -1,0 +1,25 @@
+{
+ "slice": "M3.5 S1b-1 (a per-request draft schedule: the acceptance profile carried with conversation state and choosing MTP's greedy depth in place of AdaptiveDepth; the drafter's confidences read from the step's typed confidence output, not by a size match)",
+ "written": "2026-11-13, before any run of the checks below",
+ "base": "main 1174135c (old arm: tools/refbuild build of main's tip, llmp-runtime, on spark-b); new arm: the S1b-1 worktree rebased on that tip, spark-native",
+ "host": "spark-b, one spark-job --gpu ticket a family; cool host (no other job in the minute before)",
+ "speed": {
+  "families": {
+   "qwen38": "tools/speed_gate.py's qwen38 family, its default configuration (Qwen3.8 NVFP4 with its MTP drafter, adaptive depth 2/3): this slice changes the greedy depth choice",
+   "deepseek": "tools/speed_gate.py's deepseek family, its default configuration (DSpark, draft_rows 3): a regression guard (the confidence read and the profile's place changed, not the schedule)"
+  },
+  "blocks": 2,
+  "plan": "speed_gate.py plan --family F --blocks 2 (its own arm order and priming run), qwen38 first",
+  "rule_land": "coarse D-085 check: for every metric speed_gate.py prints (C1/C2/C4 decode, prefill, wall), the mean slowdown of new against old over the 2 blocks is at most +10.0%; else FAIL and the slice is reworked",
+  "rule_adopt": "the profile replaces AdaptiveDepth for greedy MTP only where it measures no worse: qwen38 C1, C2 and C4 decode tok/s mean slowdown each at most +2.0% (the 2.6% ABBA noise band of the DSpark confidence screen, rounded down). speed_gate's own 1% verdict is printed for information, not gated",
+  "early_stop": "none"
+ },
+ "decision_tree": {
+  "qwen38 all cells within +2.0% and deepseek within +10%": "land S1b-1 as built; AdaptiveDepth leaves the runtime (the engine's policy-less fallback follows in the same slice)",
+  "qwen38 any cell slower than +2.0% but every metric within +10%": "the per-request profile still lands (carried with conversation state, sampled depth, DSpark's record), but greedy MTP keeps AdaptiveDepth's choice inside the schedule; rerun qwen38 (2 blocks) on that form and land it under rule_land",
+  "any family past +10% on any metric": "FAIL: find the cause (a counter comparison of accepted tokens a unit first), fix, rerun; never loosen the bound",
+  "a functional failure (a refused draft, an error in a run)": "fix before any timing run counts"
+ },
+ "exactness": "greedy output is the target's: a draft's depth or its confidences change which drafts are verified, never the verdict; covered by the targeted unit tests and the GPU serving tests of DSpark and Qwen3.8 MTP (speed_gate does not compare outputs)",
+ "not_run": "DSpark at draft_rows 4 and 5: S1b-1 changes neither their draft nor their verify (the profile chooses no DSpark depth yet); they are measured in the S1b slice that keys verify graphs by total rows and splits draft and verify, against depth 3 on main"
+}

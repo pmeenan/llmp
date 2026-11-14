@@ -27,7 +27,7 @@
 #include "chat/chat.h"
 #include "engine/checkpoint_file.h"
 #include "engine/live_state.h"
-#include "execution/adaptive_depth.h"
+#include "execution/draft_schedule.h"
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
 #include "platform/files.h"

@@ -34,7 +34,7 @@ struct SnapshotStoreTestAccess {
                         std::optional<base::Sha256Digest> identity = {},
                         std::string_view layout = {},
                         std::span<const engine::LiveState::Range> ranges = {}) {
-    return store.Prepare(issuer, identity, layout, 0, ranges, {}, execution::AdaptiveDepth{});
+    return store.Prepare(issuer, identity, layout, 0, ranges, {}, execution::DraftSchedule{});
   }
   static StateSnapshot Publish(SnapshotStore& store) { return store.Publish(); }
   static Status Read(const SnapshotStore& store, const StateSnapshot& saved,
@@ -174,15 +174,30 @@ TEST_F(SnapshotStoreTest, EmptyPayloadChargesThePinnedMinimumAndBoundsItBeforeAl
   StartBoundaryNode();
   const auto before = Occupancy();
   const auto issuer = std::make_shared<const std::byte>();
-  rt::SnapshotStore too_small(*node_, 255);
+  // An empty payload's capture is its header alone (the conversation's
+  // draft schedule among it), at least the pinned minimum of 256 bytes.
+  std::uint64_t minimum = 0;
+  {
+    rt::SnapshotStore probe(*node_, 1U << 20U);
+    ASSERT_TRUE(Access::Prepare(probe, issuer));
+    minimum = probe.capacity();
+  }
+  // The header: nine u64 (generation, payload and total bytes, three offset
+  // and count pairs: 72), the cursor (4), the
+  // optional execution identity (33, then 3 of padding) and the draft
+  // schedule's 37 words (296): 408 bytes, past the pinned minimum of 256.
+  static_assert(llmp::execution::DraftSchedule::kWords == 37);
+  EXPECT_EQ(minimum, 408U);
+  EXPECT_EQ(Occupancy(), before);
+  rt::SnapshotStore too_small(*node_, minimum - 1);
   EXPECT_FALSE(Access::Prepare(too_small, issuer));
   EXPECT_EQ(too_small.capacity(), 0U);
   EXPECT_EQ(Occupancy(), before);
-  rt::SnapshotStore enough(*node_, 256);
+  rt::SnapshotStore enough(*node_, minimum);
   ASSERT_TRUE(Access::Prepare(enough, issuer));
   auto saved = Access::Publish(enough);
-  EXPECT_EQ(enough.capacity(), 256U);
-  EXPECT_EQ(Occupancy() - before, 256U);
+  EXPECT_EQ(enough.capacity(), minimum);
+  EXPECT_EQ(Occupancy() - before, minimum);
   ASSERT_TRUE(enough.Digest(saved));
   EXPECT_EQ(*enough.Digest(saved), llmp::base::Sha256().Finish());
 }

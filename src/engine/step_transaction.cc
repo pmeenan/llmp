@@ -919,9 +919,19 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
   // allocating one duplicate of the joined output for every owner.
   std::array<std::uint64_t, Frame::kOwners> segment_bytes{};
   std::uint64_t joined_bytes = 0;
+  // Each owner's confidence rows sit where the publication's copy (in this
+  // same order) puts them.
+  frame.report.confidence = {};
   for (const auto& output : program.outputs()) {
     if (output.segment != ir::kJoinedSegment && output.segment >= shape.segments.size())
       return Refused("an output names no admitted segment");
+    if (output.kind == kn::OutputKind::kConfidence) {
+      if (output.segment == ir::kJoinedSegment ||
+          frame.report.confidence.at(output.segment).bytes != 0)
+        return Refused("a step's confidence rows are not one per owner");
+      frame.report.confidence.at(output.segment) = {.offset = segment_bytes[output.segment],
+                                                    .bytes = output.bytes};
+    }
     auto& count =
         output.segment == ir::kJoinedSegment ? joined_bytes : segment_bytes[output.segment];
     if (__builtin_add_overflow(count, output.bytes, &count))

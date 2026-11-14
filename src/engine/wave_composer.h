@@ -163,6 +163,9 @@ struct WaveOutcome {
   std::optional<StepRefusal> refusal{};  // none: it ran
   HostBuffer outputs{};                  // its own output slots
   HostBuffer joined{};                   // its step's joined outputs
+  // Its confidence rows (F32 one a row, a slice of `outputs`; empty: the
+  // step returns none), StepReport::confidence.
+  HostBuffer confidence{};
   planner::Phase phase = planner::Phase::kDecode;
   std::uint32_t rows = 0;
   RunPath path = RunPath::kEager;

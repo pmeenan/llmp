@@ -203,9 +203,9 @@ class PromptWaveTest : public ::testing::Test {
                                         .borrows_target = BorrowsTarget(),
                                         .features = true}}};
     en::DecodingPolicy policy;
-    policy.propose = [this](
-                         std::uint32_t slot, std::size_t, std::span<const std::byte> bytes,
-                         std::uint32_t) -> std::expected<std::vector<std::int32_t>, std::string> {
+    policy.propose =
+        [this](std::uint32_t slot, std::size_t, std::span<const std::byte> bytes, std::uint32_t,
+               std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
       CheckDraftBorrow(slot);
       drafts_[slot].emplace_back();
       std::memcpy(&drafts_[slot].back(), bytes.data(), sizeof(ts::FakeRow));

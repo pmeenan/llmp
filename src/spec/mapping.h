@@ -369,7 +369,7 @@ struct ServingRecipe {
   // three passes); a draft-verify wave's time over a plain wave's by
   // width from 2 (at most config::kMaxWaveCostWidths, D-104; widths past
   // the list 0); the draft head's rows a pass reads (0: all); a three-draft
-  // step's time over a two-draft step's (execution/adaptive_depth.h; 0:
+  // step's time over a two-draft step's (execution/draft_schedule.h; 0:
   // its own prior); a request's drafts in a wave of several; how many
   // requests draft in one joined wave (0: no bound); the state a joined
   // wave reads, rounded up to this; and the read classes per doubling of

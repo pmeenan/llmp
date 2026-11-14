@@ -35,7 +35,7 @@
 #include "chat/chat.h"
 #include "engine/checkpoint_file.h"
 #include "engine/live_state.h"
-#include "execution/adaptive_depth.h"
+#include "execution/draft_schedule.h"
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
 #include "platform/files.h"
@@ -1126,12 +1126,12 @@ Status Llm::PrepareBranches(std::uint32_t count, std::uint32_t draft_depth) {
   }
   for (std::uint32_t slot = 1; slot < count; ++slot) {
     extra_branches_[slot - 1] = std::unique_ptr<Branch>(new Branch(*this, slot));
-    extra_branches_[slot - 1]->decoding_ = execution::AdaptiveDepth(draft_depth, depth_cost_ratio_);
+    extra_branches_[slot - 1]->decoding_ = execution::DraftSchedule(draft_depth, depth_cost_ratio_);
     extra_branches_[slot - 1]->saved_decoding_ =
-        execution::AdaptiveDepth(draft_depth, depth_cost_ratio_);
+        execution::DraftSchedule(draft_depth, depth_cost_ratio_);
   }
-  default_branch_.decoding_ = execution::AdaptiveDepth(draft_depth, depth_cost_ratio_);
-  default_branch_.saved_decoding_ = execution::AdaptiveDepth(draft_depth, depth_cost_ratio_);
+  default_branch_.decoding_ = execution::DraftSchedule(draft_depth, depth_cost_ratio_);
+  default_branch_.saved_decoding_ = execution::DraftSchedule(draft_depth, depth_cost_ratio_);
   branch_count_ = count;
   branches_prepared_ = true;
   return {};
@@ -1384,17 +1384,17 @@ Status Llm::Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_char
   // machine's, calibrated (D-103) and perhaps measured again since: the
   // model's own now, never a reason to refuse.
   const double cost = BranchDecoding(branch).relative_cost();
-  const auto same = [&](const execution::AdaptiveDepth& depth) {
+  const auto same = [&](const execution::DraftSchedule& depth) {
     return depth.maximum() == BranchDecoding(branch).maximum();
   };
-  const auto loaded = execution::AdaptiveDepth::Load(record.decoding);
-  if (!loaded.has_value() || !same(*loaded)) {
-    return refused("its adaptive draft depth is not this model's");
-  }
-  const execution::AdaptiveDepth decoding = loaded->WithCost(cost);
   if (record.version != kept::kVersion) {
     return refused("its format version is not this model's");
   }
+  const auto loaded = execution::DraftSchedule::Load(record.decoding);
+  if (!loaded.has_value() || !same(*loaded)) {
+    return refused("its draft schedule is not this model's (or not this build's form)");
+  }
+  const execution::DraftSchedule decoding = loaded->WithCost(cost);
   // The slot's spill files, reopened since the start checked them, are the
   // very ones the record names (a stage each): one put in a name's place
   // since was not used (LiveState::RegisterSpill), and is refused here.
@@ -1426,7 +1426,7 @@ Status Llm::Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_char
   // Its checkpoints, each opened (one that does not is left out).
   std::vector<TurnCheckpoint> checkpoints;
   for (kept::Checkpoint& c : record.checkpoints) {
-    const auto depth = execution::AdaptiveDepth::Load(c.decoding);
+    const auto depth = execution::DraftSchedule::Load(c.decoding);
     if (!depth.has_value() || !same(*depth)) {
       Say(
           std::format("{}: a kept turn checkpoint at {} tokens was left out: its draft depth is "
@@ -1608,12 +1608,12 @@ bool Llm::sampling(const Branch& branch) const {
   return branch.sampling_.has_value();
 }
 
-execution::AdaptiveDepth& Llm::BranchDecoding(Branch& branch) {
+execution::DraftSchedule& Llm::BranchDecoding(Branch& branch) {
   CheckBranch(branch);
   return branch.decoding_;
 }
 
-const execution::AdaptiveDepth& Llm::BranchDecoding(const Branch& branch) const {
+const execution::DraftSchedule& Llm::BranchDecoding(const Branch& branch) const {
   CheckBranch(branch);
   return branch.decoding_;
 }

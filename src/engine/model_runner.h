@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,6 +67,7 @@
 #include "engine/plan_share.h"
 #include "engine/ple_rows.h"
 #include "engine/program_lifecycle.h"
+#include "engine/request_cohort.h"
 #include "engine/run_stats.h"
 #include "engine/runner_memory.h"
 #include "engine/runner_owner.h"
@@ -413,8 +415,16 @@ struct StepRequest {
 
 struct StepReport {
   RunPath path = RunPath::kEager;
-  HostOutputs outputs;          // immutable paid descriptors/payload, by segment
-  HostBuffer joined;            // shares the same private paid backing
+  HostOutputs outputs;  // immutable paid descriptors/payload, by segment
+  HostBuffer joined;    // shares the same private paid backing
+  // Each segment's confidence rows within its outputs (a confidence
+  // drafter's OutputKind::kConfidence, F32 one a row): where they start and
+  // their bytes (0: none), so the host reads them typed, never by a size
+  // match (WaveOutcome::confidence).
+  struct OutputPart {
+    std::uint64_t offset = 0, bytes = 0;
+  };
+  std::array<OutputPart, std::numeric_limits<SlotMask>::digits> confidence{};
   bool captured_first = false;  // captured on its first run (a hinted repeat)
   std::uint32_t built_ahead = 0, cached_ahead = 0;
   bool captured_ahead = false;

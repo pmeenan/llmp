@@ -28,69 +28,35 @@ using llmp::execution::BudgetCostsByTotalRows;
 using llmp::execution::ChooseWaveConfidenceBudgets;
 using llmp::execution::DraftCalibrationLog;
 using llmp::execution::DraftCalibrationRecord;
-using llmp::execution::ExtractDraftConfidences;
+using llmp::execution::DraftConfidences;
 using llmp::execution::FormatDraftCalibrationRecord;
 using llmp::execution::ParseBudgetCostTable;
 
-TEST(ConfidenceBudgetTest, ExtractDraftConfidencesHandlesEmptyAndZeroRows) {
-  std::vector<std::byte> buf;
-  auto res = ExtractDraftConfidences(buf, 0, true);
-  ASSERT_TRUE(res.has_value());
-  EXPECT_TRUE(res->empty());
+TEST(ConfidenceBudgetTest, DraftConfidencesTakesTheTypedRowsItNeeds) {
+  // No proposals: nothing to read, whatever the step returned.
+  auto none = DraftConfidences({}, 0);
+  ASSERT_TRUE(none.has_value());
+  EXPECT_TRUE(none->empty());
+
+  std::array<float, 5> confs = {0.95F, 0.85F, 0.75F, 0.65F, 0.55F};
+  auto first = DraftConfidences(confs, 4);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  ASSERT_EQ(first->size(), 4U);
+  for (std::size_t i = 0; i < 4; ++i) EXPECT_FLOAT_EQ((*first)[i], confs[i]);
+
+  // Fewer confidences than proposals: refused (never read past the output).
+  EXPECT_FALSE(DraftConfidences(std::span(confs).first(3), 4).has_value());
 }
 
-TEST(ConfidenceBudgetTest, ExtractDraftConfidencesValidatesSizeAndPayload) {
-  // Device tokens format: 4 tokens (uint32_t) + 4 confidences (float)
-  const std::uint32_t rows = 4;
-  std::vector<std::byte> buf(rows * sizeof(std::uint32_t) + rows * sizeof(float));
-
-  // Write valid token IDs
-  std::uint32_t tokens[4] = {101, 102, 103, 104};
-  std::memcpy(buf.data(), tokens, sizeof(tokens));
-
-  // Write valid confidences
-  float confs[4] = {0.95F, 0.85F, 0.75F, 0.65F};
-  std::memcpy(buf.data() + rows * sizeof(std::uint32_t), confs, sizeof(confs));
-
-  auto extracted = ExtractDraftConfidences(buf, rows, true);
-  ASSERT_TRUE(extracted.has_value()) << extracted.error();
-  ASSERT_EQ(extracted->size(), 4U);
-  for (std::size_t i = 0; i < 4; ++i) {
-    EXPECT_FLOAT_EQ((*extracted)[i], confs[i]);
+TEST(ConfidenceBudgetTest, DraftConfidencesRefusesValuesOutsideAProbability) {
+  std::array<float, 4> confs = {0.95F, 0.85F, 0.75F, 0.65F};
+  for (const float bad : {1.05F, -0.01F, std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity()}) {
+    confs[2] = bad;
+    EXPECT_FALSE(DraftConfidences(confs, 4).has_value()) << bad;
+    // A bad value past the rows asked for is not read.
+    EXPECT_TRUE(DraftConfidences(confs, 2).has_value()) << bad;
   }
-
-  // Too short buffer returns error
-  std::vector<std::byte> short_buf(buf.size() - 1);
-  EXPECT_FALSE(ExtractDraftConfidences(short_buf, rows, true).has_value());
-
-  // Out of bounds confidence (< 0 or > 1) returns error
-  confs[2] = 1.05F;
-  std::memcpy(buf.data() + rows * sizeof(std::uint32_t), confs, sizeof(confs));
-  EXPECT_FALSE(ExtractDraftConfidences(buf, rows, true).has_value());
-
-  confs[2] = -0.01F;
-  std::memcpy(buf.data() + rows * sizeof(std::uint32_t), confs, sizeof(confs));
-  EXPECT_FALSE(ExtractDraftConfidences(buf, rows, true).has_value());
-
-  // Non-finite confidence returns error
-  confs[2] = std::numeric_limits<float>::quiet_NaN();
-  std::memcpy(buf.data() + rows * sizeof(std::uint32_t), confs, sizeof(confs));
-  EXPECT_FALSE(ExtractDraftConfidences(buf, rows, true).has_value());
-}
-
-TEST(ConfidenceBudgetTest, ExtractDraftConfidencesHandlesCpuLogitsPayload) {
-  const std::uint32_t rows = 2;
-  const std::size_t logit_width = 16;
-  std::vector<std::byte> buf(rows * logit_width * sizeof(float) + rows * sizeof(float));
-
-  float confs[2] = {0.88F, 0.72F};
-  std::memcpy(buf.data() + rows * logit_width * sizeof(float), confs, sizeof(confs));
-
-  auto extracted = ExtractDraftConfidences(buf, rows, false, logit_width);
-  ASSERT_TRUE(extracted.has_value()) << extracted.error();
-  ASSERT_EQ(extracted->size(), 2U);
-  EXPECT_FLOAT_EQ((*extracted)[0], 0.88F);
-  EXPECT_FLOAT_EQ((*extracted)[1], 0.72F);
 }
 
 TEST(ConfidenceBudgetTest, AdmitDraftsByConfidenceCausalPrefixProperty) {

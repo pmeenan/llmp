@@ -283,13 +283,13 @@ std::uint32_t DecodingOrchestrator::cursor(std::uint32_t slot, std::size_t draft
   return cursor_.at(At(slot, drafter));
 }
 
-const execution::AdaptiveDepth& DecodingOrchestrator::depth(std::uint32_t slot,
+const execution::DraftSchedule& DecodingOrchestrator::depth(std::uint32_t slot,
                                                             std::size_t drafter) const {
   return adaptive_.at(At(slot, drafter));
 }
 
 void DecodingOrchestrator::SetDepth(std::uint32_t slot, std::size_t drafter,
-                                    const execution::AdaptiveDepth& depth) {
+                                    const execution::DraftSchedule& depth) {
   adaptive_.at(At(slot, drafter)) = depth;
 }
 
@@ -856,7 +856,19 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           u.caught_up[d] = true;
         }
         const std::uint32_t want = block ? u.depth[d] : 1;
-        auto proposed = policy_.propose(work[i].slot, d, ran.outputs, want);
+        // The step's confidence rows, typed (never found by the outputs' size).
+        std::span<const float> confidences;
+        if (!ran.confidence.empty()) {
+          if (ran.confidence.size() % sizeof(float) != 0 ||
+              reinterpret_cast<std::uintptr_t>(ran.confidence.data()) % alignof(float) != 0) {
+            run.refusal = Refusal("a draft's confidence rows are not F32 rows", work[i].slot);
+            drafting[i] = false;
+            continue;
+          }
+          confidences = std::span(reinterpret_cast<const float*>(ran.confidence.data()),
+                                  ran.confidence.size() / sizeof(float));
+        }
+        auto proposed = policy_.propose(work[i].slot, d, ran.outputs, want, confidences);
         if (!proposed) {
           run.refusal = Refusal(proposed.error(), work[i].slot);
           drafting[i] = false;

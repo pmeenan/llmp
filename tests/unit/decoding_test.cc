@@ -410,9 +410,10 @@ class DecodingFixture : public ::testing::Test {
 
   en::DecodingPolicy Policy() {
     en::DecodingPolicy p;
-    p.propose = [this](
-                    std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
-                    std::uint32_t want) -> std::expected<std::vector<std::int32_t>, std::string> {
+    p.propose =
+        [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> out,
+               std::uint32_t want,
+               std::span<const float>) -> std::expected<std::vector<std::int32_t>, std::string> {
       if (in_propose_) in_propose_(slot, drafter);
       const auto rows = Rows(out);
       auto& kept = draft_rows_[{slot, drafter}];
@@ -994,7 +995,7 @@ TEST_F(DecodingTest, ADrafterRefusedForOneSlotLeavesItsUnitAndItsPeers) {
 
 // --------------------------------------------------------- adaptive depth
 
-TEST_F(DecodingTest, AdaptiveDepthChangesBetweenUnitsFromCompleteStepsOnly) {
+TEST_F(DecodingTest, DraftScheduleChangesBetweenUnitsFromCompleteStepsOnly) {
   en::DrafterSpec mtp = Mtp(3);
   mtp.adaptive = true;
   auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
@@ -1013,11 +1014,13 @@ TEST_F(DecodingTest, AdaptiveDepthChangesBetweenUnitsFromCompleteStepsOnly) {
     ASSERT_FALSE(report.outcomes[0].refusal.has_value()) << report.outcomes[0].refusal->what;
     depths.push_back(report.outcomes[0].drafts.at(0).depth);
   }
-  // Four complete units at the deepest, then the shallower explored.
-  EXPECT_EQ(depths, (std::vector<std::uint32_t>{1, 3, 3, 3, 3, 2, 2}));
-  const auto saved = o.depth(0, 0).Save();
-  EXPECT_EQ(saved[7], 2U);  // the shallower's units seen
-  EXPECT_EQ(saved[9], 4U);  // the deepest's
+  // Four complete units at the deepest first (the cut one teaches nothing),
+  // then the schedule's choice; every complete unit teaches its profile.
+  EXPECT_EQ(std::vector<std::uint32_t>(depths.begin(), depths.begin() + 5),
+            (std::vector<std::uint32_t>{1, 3, 3, 3, 3}));
+  const auto& schedule = o.depth(0, 0);
+  EXPECT_EQ(schedule.Save()[4], llmp::execution::DraftSchedule::kExplore);
+  EXPECT_EQ(schedule.profile().Steps(llmp::execution::ProposalSource::kLearnedDrafter), 6U);
 }
 
 // --------------------------------------------------------- borrowed state

@@ -55,7 +55,7 @@ struct LlmBuildParts {
   // A greedy verify may return one native I32 token per output row.
   bool device_verify = false;
   // The sole drafter's adaptive schedule lives with the conversation's
-  // existing persisted AdaptiveDepth, rather than the orchestrator instance.
+  // existing persisted DraftSchedule, rather than the orchestrator instance.
   std::uint32_t branch_depth = 0;  // persisted policy ceiling; 0 uses the ordinary bound
   // Lookahead, capture ahead and prepare ahead of prompt chunks (the chunk
   // rows are the settings').

@@ -552,19 +552,21 @@ en::DecodingPolicy Llm::Policy() {
   // A drafter's proposal a row: its head's most likely token (or sampled draft
   // under stochastic sampling).
   // (A drafter that returns its next features has them after its logits.)
-  policy.propose =
-      [this](std::uint32_t slot, std::size_t drafter, std::span<const std::byte> outputs,
-             std::uint32_t want) -> std::expected<std::vector<std::int32_t>, std::string> {
+  policy.propose = [this](std::uint32_t slot, std::size_t drafter,
+                          std::span<const std::byte> outputs, std::uint32_t want,
+                          std::span<const float> confidences)
+      -> std::expected<std::vector<std::int32_t>, std::string> {
     if (drafter >= drafter_specs_.size()) return Error("unknown drafter output mode");
     const auto b = this->branch(slot);
-    std::optional<std::vector<float>> readback_confs;
-    if (drafter_specs_[drafter].device_tokens && !drafter_specs_[drafter].features && want > 0 &&
-        outputs.size() ==
-            std::size_t{want} * sizeof(std::int32_t) + std::size_t{want} * sizeof(float)) {
-      if (auto confs = execution::ExtractDraftConfidences(outputs, want, /*device_tokens=*/true)) {
-        readback_confs = std::move(*confs);
-      }
-    }
+    // The drafter's per-row confidences of `rows` proposals, from the step's
+    // typed confidence output (none: the drafter has no confidence head).
+    const auto confidences_of =
+        [&](std::size_t rows) -> std::expected<std::span<const float>, std::string> {
+      if (confidences.empty()) return std::span<const float>{};
+      auto checked = execution::DraftConfidences(confidences, static_cast<std::uint32_t>(rows));
+      if (!checked) return Error(std::format("{}'s draft: {}", name_, checked.error()));
+      return *checked;
+    };
     const bool drafter_supports_sampled_readback = [&]() {
       const auto& d = drafter_specs_[drafter];
       if (!d.device_tokens || d.point_mass) return false;
@@ -587,10 +589,10 @@ en::DecodingPolicy Llm::Policy() {
           return Error("a draft returned a token outside the target vocabulary");
       // The drafter's per-row confidences, for the wave's admission
       // (policy.admit) and the calibration record.
-      if (readback_confs) {
-        auto& slot_confs = draft_confidences_.at(slot);
-        slot_confs.insert(slot_confs.end(), readback_confs->begin(), readback_confs->end());
-      }
+      auto confs = confidences_of(want);
+      if (!confs) return std::unexpected(confs.error());
+      auto& slot_confs = draft_confidences_.at(slot);
+      slot_confs.insert(slot_confs.end(), confs->begin(), confs->end());
       auto& slot_proposals = draft_proposals_.at(slot);
       if (slot_proposals.empty() && b) {
         (*b)->draft_logits_scratch_.clear();
@@ -646,19 +648,11 @@ en::DecodingPolicy Llm::Policy() {
         .initial_confidences = draft_confidences_.at(slot).size(),
     };
     const std::size_t max_rows = rows;
-    std::optional<std::vector<float>> extracted_confs = std::move(readback_confs);
-    if (!extracted_confs && !drafter_spec.features &&
-        outputs.size() == rows * row_bytes + rows * sizeof(float)) {
-      if (auto confs = execution::ExtractDraftConfidences(outputs, static_cast<std::uint32_t>(rows),
-                                                          /*device_tokens=*/false, width)) {
-        extracted_confs = std::move(*confs);
-      }
-    }
-    if (extracted_confs) {
+    {
+      auto confs = confidences_of(rows);
+      if (!confs) return std::unexpected(confs.error());
       auto& slot_confs = draft_confidences_.at(slot);
-      const std::size_t count = std::min(rows, extracted_confs->size());
-      slot_confs.insert(slot_confs.end(), extracted_confs->begin(),
-                        extracted_confs->begin() + static_cast<std::ptrdiff_t>(count));
+      slot_confs.insert(slot_confs.end(), confs->begin(), confs->end());
     }
     // A head's rows that are its tokens (no selected-ID map): only the
     // tokenizer's, as a bounded device argmax proposes (RE-050). A padding
@@ -834,8 +828,9 @@ en::DecodingPolicy Llm::Policy() {
       auto verdict = DeviceVerdict(**branch, verified, tokens, read ? &*read : nullptr, nullptr);
       if (verdict && !branch_depth_ && verified.size() > 1) {
         const std::size_t accepted_drafts = verdict->keep > 0 ? verdict->keep - 1 : 0;
-        acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter,
-                                              verified.size() - 1, accepted_drafts);
+        BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
+                                               static_cast<std::uint32_t>(verified.size() - 1),
+                                               static_cast<std::uint32_t>(accepted_drafts));
         record_calibration(verified.size() - 1, accepted_drafts);
       }
       return verdict;
@@ -914,8 +909,9 @@ en::DecodingPolicy Llm::Policy() {
       }
     }
     if (!branch_depth_ && verified.size() > 1) {
-      acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter,
-                                            verified.size() - 1, accepted_drafts);
+      BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
+                                             static_cast<std::uint32_t>(verified.size() - 1),
+                                             accepted_drafts);
       record_calibration(verified.size() - 1, accepted_drafts);
     }
     draft_proposals_.at(slot).clear();
@@ -971,7 +967,7 @@ en::DecodingPolicy Llm::Policy() {
       if (!b) return 0U;
       const auto maximum = drafter_specs_.front().max_depth;
       if (sampling(**b) || maximum < 3) {
-        const auto recommended = acceptance_profiles_.at(slot).RecommendWidth(
+        const auto recommended = BranchDecoding(**b).profile().RecommendWidth(
             execution::ProposalSource::kLearnedDrafter, std::min(2U, maximum));
         return static_cast<std::uint32_t>(std::max<std::size_t>(1, recommended));
       }
@@ -980,10 +976,15 @@ en::DecodingPolicy Llm::Policy() {
     policy.observe = [this](std::uint32_t slot, std::size_t, std::uint32_t depth,
                             std::uint32_t kept, bool complete) {
       const auto b = branch(slot);
-      if (b && !sampling(**b)) BranchDecoding(**b).Observe(depth, kept, complete);
       const std::uint32_t accepted = kept > 0 ? kept - 1 : 0;
-      acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter, depth,
-                                            accepted);
+      // The request's schedule: a greedy unit teaches its depth choice (and
+      // its profile), a sampled one its profile only; a cut unit nothing.
+      if (b && !sampling(**b)) {
+        BranchDecoding(**b).Observe(depth, kept, complete);
+      } else if (b && complete && kept != 0 && kept <= depth + 1) {
+        BranchDecoding(**b).ObserveDrafts(execution::ProposalSource::kLearnedDrafter, depth,
+                                          accepted);
+      }
       // The calibration screen's record (a diagnostic): an adaptive-depth
       // drafter's judged drafts and how many the target kept (it has no
       // confidences).
@@ -2388,10 +2389,21 @@ Status Llm::SettleFor(Branch& branch) {
                             : Error(std::format("{}'s conversation state is unusable", name_));
 }
 
+// A new conversation's draft schedule: its own acceptance profile, never the
+// slot's last conversation's (every drafter's, DSpark's included).
+void Llm::ResetDecodingFor(Branch& branch) {
+  const auto& now = BranchDecoding(branch);
+  BranchDecoding(branch) = branch_depth_
+                               ? execution::DraftSchedule(branch_depth_, depth_cost_ratio_)
+                               : execution::DraftSchedule(now.maximum(), now.relative_cost());
+}
+
 Status Llm::ClearStateFor(Branch& branch) {
   if (auto built = Built(); !built) return built;
-  if (branch_depth_)
-    BranchDecoding(branch) = execution::AdaptiveDepth(branch_depth_, depth_cost_ratio_);
+  // MTP's schedule restarts with cleared state, as on main. Open (S1b): a
+  // block drafter's profile is not reset here, since a restore clears state
+  // too; the reset belongs at the conversation boundary.
+  if (branch_depth_) ResetDecodingFor(branch);
   return runner_->slots().Clear(Slot(branch));
 }
 
@@ -2408,8 +2420,10 @@ bool Llm::StateRefusedFor(const Branch& branch) const {
 
 Status Llm::ReleaseIdleStateFor(Branch& branch) {
   if (auto built = Built(); !built) return built;
-  if (branch_depth_)
-    BranchDecoding(branch) = execution::AdaptiveDepth(branch_depth_, depth_cost_ratio_);
+  // An idle conversation's released state keeps its draft schedule, as a
+  // spilled one does: the schedule is the conversation's (its next turn
+  // re-prefills the same history and schedules as an uninterrupted one);
+  // only a new conversation (ClearStateFor) starts another.
   return runner_->slots().ClearIdle(Slot(branch));
 }
 

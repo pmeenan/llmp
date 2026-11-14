@@ -360,9 +360,9 @@ constexpr std::array kPolicies = {
 // envelopes; its QSA selection's F32 [read cells, rows] tensors bound a
 // prompt chunk's rows (RE-037: their plane strides in 32 bits); the MTP
 // keys, with their measured defaults: drafts a step at most (depths 2-3
-// chosen by acceptance, AdaptiveDepth), the draft head's rows (the fastest
+// chosen by acceptance, DraftSchedule), the draft head's rows (the fastest
 // of 32,768 rows to the whole vocabulary, docs/experiments/qwen38-mtp),
-// depth 3's cost over depth 2's (execution/adaptive_depth.h), a wave's
+// depth 3's cost over depth 2's (execution/draft_schedule.h), a wave's
 // drafts a request (C2/C4 HTTP screens: +8%/+15% over adaptive depth), how
 // many requests draft in one joined wave (past two each drafts alone: 3.6%
 // faster at C4), and the state a wave reads, rounded up (the plans' reuse
