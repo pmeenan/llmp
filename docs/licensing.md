@@ -1168,6 +1168,46 @@ The audits are in the source lock (`license.scope`, `evidence`,
   obligation and are not assessed here; the owner decides where the package is
   distributed.
 
+## PDFium and its dependencies: the pdf module (DocIn-2)
+
+Optional module `pdf` (`"default": true`, so llmpalooza's builds ship it,
+D-080; `--modules ''` is the core profile, which refuses PDF documents).
+Twelve components, each `category: implementation`, `tier: optional`,
+`use: product`, all permissive; the audits (files read, license choice,
+obligations) are in the source lock. They are linked statically into one
+executable, the out-of-process extractor `llmp-pdf`, never into
+`llmp-runtime`.
+
+- **PDFium (commit 1f02bc7d, 2026-11-14): BSD-3-Clause**, plus **AGG 2.3**
+  (`third_party/agg23`, 'Copyright (C) 2002-2005 Maxim Shemanarev'), whose
+  `copying` text permits copying, use, modification, sale and distribution if
+  the copyright notice appears in all copies, with no warranty. PDFium's
+  README calls it MIT, but the text is AGG's original notice, so the lock
+  records it as `LicenseRef-AGG-2.3`: permissive, no copyleft, no field-of-use
+  restriction (D-091). **The owner may want to confirm this reading** (a
+  non-SPDX permissive text; AGENTS.md says a `LicenseRef-` read and found
+  permissive needs no decision). The archive is the lukas-w/pdfium GitHub
+  mirror of a googlesource commit (compared identical; googlesource's own
+  `+archive` tarballs are not byte-stable and chromium/pdfium is archived).
+- **FreeType 2.15.0: FTL** of the FTL-or-GPL-2.0 choice; binaries credit the
+  project (obligation in the lock; the package's notices carry it).
+  `fthash.h` adds an MIT notice, the PostScript hinter files Adobe's patent
+  grant under the FTL.
+- **zlib 1.4 (Zlib), Brotli 1.2.1 (MIT), Little CMS 2.20 (MIT), OpenJPEG
+  2.5.4 (BSD-2-Clause), libyuv 4f559b66 (BSD-3-Clause, with Google's patent
+  grant `PATENTS`; the GitHub mirror lemenkov/libyuv, compared identical),
+  Highway 1.4.0 (Apache-2.0 of its Apache-2.0-or-BSD-3-Clause), abseil
+  20260817.0 (Apache-2.0; its `tzfile.h` is public domain), dragonbox 1.1.3
+  (BSL-1.0 of its Apache-2.0-with-LLVM-exception-or-BSL-1.0), fast_float
+  8.3.3 (MIT of Apache-2.0, MIT or BSL-1.0), ICU 79.1 common library
+  (Unicode-3.0).** ICU's data package is neither kept nor linked: PDFium's
+  character-property and bidi calls use tables compiled into the library, so
+  the dictionary and converter data with its other notices never ships.
+- **libjpeg-turbo** is the core component (IJG), reused for PDFium's JPEG
+  decoder. Not used from PDFium's DEPS: HarfBuzz (only the font subsetter,
+  excluded), libpng and libtiff (XFA only), Skia, V8, simdutf, fp16,
+  cpu_features, bigint.
+
 ## Pinned reference inventory
 
 The links below identify the exact trees inspected; moving branch names are

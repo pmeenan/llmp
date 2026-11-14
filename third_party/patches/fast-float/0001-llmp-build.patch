@@ -1,0 +1,29 @@
+Llmpalooza's build of fast_float's headers (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,21 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's use of fast_float's headers for PDFium's string-to-number
++# conversion (slice DocIn-2; D-017, D-057). third_party/patches/fast_float/
++# adds this file to the pinned release tree, and the source lock adds this
++# directory. Header-only. PDFium includes it as
++# "third_party/fast_float/src/include/fast_float/fast_float.h", so the target's
++# include directory is a generated one that holds that path as a link to the
++# prepared tree:
++#
++#   llmp_fast_float  interface library.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_fast_float LANGUAGES CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
++file(MAKE_DIRECTORY "${gen}/third_party/fast_float")
++file(CREATE_LINK "${root}" "${gen}/third_party/fast_float/src" SYMBOLIC)
++add_library(llmp_fast_float INTERFACE)
++target_include_directories(llmp_fast_float INTERFACE "${gen}")

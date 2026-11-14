@@ -8,6 +8,10 @@
     "media": {
       "description": "Media intake on FFmpeg (slice MediaIn): LGPL-2.1-or-later libavformat, libavcodec, libswresample, libswscale and libavutil, linked dynamically, with dav1d for AV1; decodes WebP, HEIF, AVIF, GIF, TIFF and BMP stills, compressed audio and (P5) video. Shipped by default (D-080); the core profile keeps stb_image and libjpeg-turbo for PNG and JPEG and refuses other formats.",
       "default": true
+    },
+    "pdf": {
+      "description": "PDF document intake on PDFium (slice DocIn-2): BSD-3-Clause PDFium with its permissively licensed dependencies (zlib, brotli, lcms2, openjpeg, FreeType under the FreeType License, ICU, highway, libyuv, abseil, dragonbox, fast_float and AGG 2.3), compiled into the out-of-process text extractor llmp-pdf. Shipped by default (D-080); the core profile refuses PDF documents with 400.",
+      "default": true
     }
   },
   "components": {
@@ -1028,6 +1032,745 @@
         "obligations": "Linked dynamically into the shipped llmp-runtime as separate shared libraries (module media) under LGPL-2.1-or-later section 6: they ship unmodified in /usr/lib/llmp as the files named by their sonames, which a user may replace with a build of the same sonames, and llmpalooza's code is not derived from them; the LGPL text and the license notices above go in the package's third-party notices, with a statement that the libraries are LGPL and where the corresponding source is (the pinned archive's URL and SHA-256, patches/ffmpeg and llmpalooza's CMake in the source repository, or a written offer). The terms must not forbid modification for the customer's own use or reverse engineering to debug such modifications. The permissive texts require their notices in binary documentation (Zlib: only that the origin is not misrepresented; IJG: state that 'this software is based in part on the work of the Independent JPEG Group', which NOTICE and the notices carry; BSD-2/3: copyright, conditions and disclaimer; MIT, ISC and BSL-1.0: the notice; BSL-1.0 waives it for machine-executable object code). The BSD-3 files name the MIPS Technologies and Ts'o names as not endorsing. "
       },
       "verification": "Pinned to 9.0.2 by slice MediaIn (owner direction 2026-11-13, docs/plan.md). The archive (ffmpeg-9.0.2.tar.xz) is verified by the SHA-256 and size recorded above on every use; upstream.tag and commit record n9.0.2's commit. Its release signature and a comparison with the tag's tree were not recorded for this entry. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with patch 0001 applied. The license classification was made on 2026-11-14 from the compiled-file lists of the x86-64 build and the aarch64 build's Makefile selection. The decoders are checked against independent references' goldens by tests/unit/media_decode_test.cc (tools/reference/)."
+    },
+    "zlib": {
+      "version": "1.4",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/madler/zlib",
+        "release": "https://github.com/madler/zlib/releases/tag/v1.4",
+        "tag": "v1.4",
+        "commit": "99623ef7097352da7993ba614161fd6a311e046e"
+      },
+      "archive": {
+        "file": "zlib-1.4.tar.xz",
+        "urls": [
+          "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz"
+        ],
+        "sha256": "4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c",
+        "size": 1320316,
+        "keep": [
+          "LICENSE",
+          "adler32.c",
+          "compress.c",
+          "crc32.c",
+          "crc32.h",
+          "deflate.c",
+          "deflate.h",
+          "gzguts.h",
+          "infback.c",
+          "inffast.c",
+          "inffast.h",
+          "inffixed.h",
+          "inflate.c",
+          "inflate.h",
+          "inftrees.c",
+          "inftrees.h",
+          "trees.c",
+          "trees.h",
+          "uncompr.c",
+          "zconf.h",
+          "zlib.h",
+          "zutil.c",
+          "zutil.h"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/zlib/0001-llmp-build.patch",
+          "sha256": "d648aa3c5bf8f953ae90599a42f92738cc7f2e6907ad914218662f3f4488bb33"
+        }
+      ],
+      "tree_sha256": "ac786946b0d91c60effe53118f939fdd73a9498e7e07f3b5c6df25fd0f2807ea",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_zlib"
+        ]
+      },
+      "license": {
+        "expression": "Zlib",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: adler32.c, compress.c, crc32.c, deflate.c, infback.c, inffast.c, inflate.c, inftrees.c, trees.c, uncompr.c and zutil.c, by llmp/CMakeLists.txt (added by patches/zlib/0001-llmp-build.patch) into static, position-independent library llmp_zlib, which PDFium's Flate filter links. No assembly, contrib or gz* file API (gzguts.h is kept because zutil.c includes it). archive.keep is those files, their headers and LICENSE. Not used: the Makefile, upstream's CMake and Bazel builds, the examples, tests and contrib trees, the gz* sources and the other platform directories.",
+        "evidence": "LICENSE (SHA-256 e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2) is the zlib License ('as-is' warranty disclaimer; the origin must not be misrepresented, altered versions must be marked, the notice may not be removed from source). zlib.h carries the same text. Every kept source file carries the zlib notice or none.",
+        "obligations": "Binary redistribution owes nothing under the zlib License; the package's third-party notices still reproduce LICENSE. No source offer and no endorsement clause apply."
+      },
+      "verification": "Pinned to 1.4 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (zlib-1.4.tar.xz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: LICENSE and zlib.h state the Zlib text, which is permissive and in the core allowlist."
+    },
+    "brotli": {
+      "version": "1.2.1",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/google/brotli",
+        "release": "https://github.com/google/brotli/releases/tag/v1.2.1",
+        "tag": "v1.2.1",
+        "commit": "db24a98aed38a16de78cc05ca15cdd8dc2a0d92d"
+      },
+      "archive": {
+        "file": "brotli-1.2.1.tar.gz",
+        "urls": [
+          "https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz"
+        ],
+        "sha256": "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f",
+        "size": 646598,
+        "keep": [
+          "LICENSE",
+          "c/common",
+          "c/dec",
+          "c/include"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/brotli/0001-llmp-build.patch",
+          "sha256": "737ce0b5e0bb21871f25468d70315ea982826cae70e7b4fb6f9a96fbddf91610"
+        }
+      ],
+      "tree_sha256": "084733b2c42eaeb21c439cc6c31a8abd302ce017a5e572feee5084b8b4f2924e",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_brotli_dec"
+        ]
+      },
+      "license": {
+        "expression": "MIT",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: every .c file of c/common (shared dictionary, transforms, constants, platform) and c/dec (the decoder), by llmp/CMakeLists.txt (added by patches/brotli/0001-llmp-build.patch) into static, position-independent library llmp_brotli_dec, which PDFium's BrotliDecode filter links. archive.keep is c/common, c/dec, c/include and LICENSE. Not used: the encoder (c/enc), the tools, the Python, Java and JS bindings, the research code, the CMake and Bazel builds, the test data and the bundled dictionary generator.",
+        "evidence": "LICENSE (SHA-256 3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94) is the MIT License, 'Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors'. Every compiled file (31 headers and sources read through the compiler's dependency output on 2026-11-14) carries 'Distributed under MIT license' and the Google copyright line.",
+        "obligations": "Binary redistribution must reproduce the copyright notice and the permission notice (the package's third-party notices carry LICENSE). No source offer and no endorsement clause apply."
+      },
+      "verification": "Pinned to 1.2.1 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (brotli-1.2.1.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: every compiled file states the MIT text."
+    },
+    "lcms2": {
+      "version": "2.20",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/mm2/Little-CMS",
+        "release": "https://github.com/mm2/Little-CMS/releases/tag/lcms2.20",
+        "tag": "lcms2.20",
+        "commit": "7717fce0d85447ef3b2df0cca2e99207c15eeecd"
+      },
+      "archive": {
+        "file": "lcms2-2.20.tar.gz",
+        "urls": [
+          "https://github.com/mm2/Little-CMS/releases/download/lcms2.20/lcms2-2.20.tar.gz"
+        ],
+        "sha256": "18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9",
+        "size": 5477898,
+        "keep": [
+          "LICENSE",
+          "include",
+          "src"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/lcms2/0001-llmp-build.patch",
+          "sha256": "5d6390dab2b5ed569be24a508469de2407ec01a7cfa5be6fe33014bce44d1e09"
+        }
+      ],
+      "tree_sha256": "8584beeb248652b9db5f6efa983ecba0ae95d2f875c20bf3f9686f12c11f5af1",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_lcms2"
+        ]
+      },
+      "license": {
+        "expression": "MIT",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: src/cms*.c (the library's 27 sources: color management, interpolation, ICC profile reading and transforms; no plugins, no utilities, no testbed), by llmp/CMakeLists.txt (added by patches/lcms2/0001-llmp-build.patch) into static, position-independent library llmp_lcms2, which PDFium's ICC color spaces link. archive.keep is include/, src/ and LICENSE; the Makefiles, meson files and lcms2.def under src/ are present in the unpacked tree but compiled by nothing. Not used: the utils, plugins, testbed, Projects and Lib trees.",
+        "evidence": "LICENSE (SHA-256 6dbd60437f8ef91d8de1f08ad75882547fd4931bfcc3566a0735f28db1484d31) is the MIT License, 'Copyright (c) 2023 Marti Maria Saguer'; the compiled files (29 read on 2026-11-14) carry the same MIT text under Marti Maria Saguer's name.",
+        "obligations": "Binary redistribution must reproduce the copyright and permission notice (the package's third-party notices carry LICENSE). No source offer and no endorsement clause apply."
+      },
+      "verification": "Pinned to 2.20 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (lcms2-2.20.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the compiled files state the MIT text."
+    },
+    "openjpeg": {
+      "version": "2.5.4",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/uclouvain/openjpeg",
+        "release": "https://github.com/uclouvain/openjpeg/releases/tag/v2.5.4",
+        "tag": "v2.5.4",
+        "commit": "6c4a29b00211eb0430fa0e5e890f1ce5c80f409f"
+      },
+      "archive": {
+        "file": "openjpeg-2.5.4.tar.gz",
+        "urls": [
+          "https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz"
+        ],
+        "sha256": "a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a",
+        "size": 2157028,
+        "keep": [
+          "LICENSE",
+          "src/lib/openjp2"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/openjpeg/0001-llmp-build.patch",
+          "sha256": "21fa8629978a248fb815cdebb3eb07d003cdffba81d69e2ec7e3f85526595368"
+        }
+      ],
+      "tree_sha256": "e4dfe55b52c647c6c1175bda75b60531b968c4e3873b46b1987c891d0cc28fd5",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_openjpeg"
+        ]
+      },
+      "license": {
+        "expression": "BSD-2-Clause",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: the 22 sources of upstream's openjp2 library target (thread, bio, cio, dwt, event, ht_dec, image, invert, j2k, jp2, mct, mqc, openjpeg, opj_clock, pi, t1, t2, tcd, tgt, function_list, opj_malloc and sparse_array) with the default options (threads on; no index-manager sources, codec tools or wrappers), by llmp/CMakeLists.txt (added by patches/openjpeg/0001-llmp-build.patch) into static, position-independent library llmp_openjpeg, which PDFium's JPXDecode filter links. opj_config.h and opj_config_private.h are generated there with fixed values for 64-bit Linux with glibc. archive.keep is src/lib/openjp2 and LICENSE.",
+        "evidence": "LICENSE (SHA-256 a6af136f3e15038a666b61f376612a07d9a4e48cb7c01adbf3e33b3f14ab49b6) is the 2-clause BSD License with the note that the software may be subject to third-party and contributor rights, patent rights included, which it does not grant. The compiled files (51 read on 2026-11-14) carry that text under UCLouvain, Mathieu Malaterre, Herve Drolon, FreeImage Team and other contributors' names; t1_ht_luts.h, which holds generated tables, carries no notice and opj_config*.h are generated here.",
+        "obligations": "Binary redistribution must reproduce the copyright notice, the two conditions and the disclaimer (the package's third-party notices carry LICENSE). The patent note grants nothing: JPEG 2000's patent licensing is not addressed by the license. No source offer and no endorsement clause apply."
+      },
+      "verification": "Pinned to 2.5.4 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (openjpeg-2.5.4.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the compiled files state the 2-clause BSD text."
+    },
+    "highway": {
+      "version": "1.4.0",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/google/highway",
+        "release": "https://github.com/google/highway/releases/tag/1.4.0",
+        "tag": "1.4.0",
+        "commit": "2607d3b5b0113992fe84d3848859eae13b3b52c1"
+      },
+      "archive": {
+        "file": "highway-1.4.0.tar.gz",
+        "urls": [
+          "https://github.com/google/highway/releases/download/1.4.0/highway-1.4.0.tar.gz"
+        ],
+        "sha256": "36f672ab48ddb3c8555e9e89e16fe400cd7d16c6eb455a1a3d0c146a63ababdc",
+        "size": 3691557,
+        "keep": [
+          "LICENSE",
+          "hwy"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/highway/0001-llmp-build.patch",
+          "sha256": "6af2081b08c41329ec4673fa40ac024b1f75ff3ec7b1e40b22ae0ab54170be69"
+        }
+      ],
+      "tree_sha256": "1ef6de93c5d1e2e537db6392a2352e145bb0aef390a4f5d0aa7f7e8d036c0431",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_highway"
+        ]
+      },
+      "license": {
+        "expression": "Apache-2.0",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: hwy/abort.cc, aligned_allocator.cc, per_target.cc, print.cc, profiler.cc, targets.cc, timer.cc, perf_counters.cc and nanobenchmark.cc, by llmp/CMakeLists.txt (added by patches/highway/0001-llmp-build.patch) into static, position-independent library llmp_highway; PDFium's two SIMD units include its headers (highway.h, foreach_target.h and the per-target ops). archive.keep is hwy/ and LICENSE. Not used: hwy/contrib (sorting, image, math, random, thread pool), the tests and examples, the Bazel, Meson and CMake builds, the docs.",
+        "evidence": "LICENSE (SHA-256 e340270d4f64384569a91d546acb5b094d69ce47f0c015db77abb74dc6f815af) says the project is primarily dual-licensed under the Apache License 2.0 or the BSD 3-Clause License and lists files under other terms (hwy/contrib/random/random-inl.h, CC0, not kept in use). The tarball carries the Apache-2.0 text only; the 36 compiled or included files read on 2026-11-14 state 'SPDX-License-Identifier: Apache-2.0' (some also 'BSD-3-Clause'). llmpalooza takes Apache-2.0.",
+        "obligations": "Binary redistribution under Apache-2.0 must include the license text and any NOTICE (the tarball has no NOTICE file); the package's third-party notices carry LICENSE. Modified files must say so (none are modified)."
+      },
+      "verification": "Pinned to 1.4.0 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (highway-1.4.0.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the compiled files state Apache-2.0."
+    },
+    "dragonbox": {
+      "version": "1.1.3",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/jk-jeon/dragonbox",
+        "release": "https://github.com/jk-jeon/dragonbox/releases/tag/1.1.3",
+        "tag": "1.1.3",
+        "commit": "3053a74ac81099591a12a55341a203d9688fbb92"
+      },
+      "archive": {
+        "file": "dragonbox-1.1.3.tar.gz",
+        "urls": [
+          "https://github.com/jk-jeon/dragonbox/archive/refs/tags/1.1.3.tar.gz"
+        ],
+        "sha256": "09d63b05e9c594ec423778ab59b7a5aa1d76fdd71d25c7048b0258c4ec9c3384",
+        "size": 4337233,
+        "keep": [
+          "LICENSE-Apache2-LLVM",
+          "LICENSE-Boost",
+          "include"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/dragonbox/0001-llmp-build.patch",
+          "sha256": "c0aa4caad02d3b20755c9eac0cc7657707df1cd85e3b076afbbfd420682426c5"
+        }
+      ],
+      "tree_sha256": "2d31914820151a0c31b5f22dbaf6fc8020b23449c44158e8494af77d625f4528",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_dragonbox"
+        ]
+      },
+      "license": {
+        "expression": "BSL-1.0",
+        "files": [
+          "LICENSE-Boost"
+        ],
+        "notices": [
+          "LICENSE-Boost"
+        ],
+        "scope": "Used: include/dragonbox/dragonbox.h, the one header PDFium's number writer (core/fxcrt/stream_write_utils.cpp) includes; llmp/CMakeLists.txt (added by patches/dragonbox/0001-llmp-build.patch) defines interface target llmp_dragonbox over include/. archive.keep is include/ and the two license files. Not used: the sources, tests, subprojects and CMake files.",
+        "evidence": "The header states it may be used under the Apache License v2.0 with LLVM Exceptions or the Boost Software License 1.0, whichever the user chooses (LICENSE-Apache2-LLVM and LICENSE-Boost, SHA-256 c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566 for the Boost text). llmpalooza takes the Boost Software License 1.0.",
+        "obligations": "The Boost Software License requires its notice in source copies only; compiled binary distribution owes nothing. The package's third-party notices still carry LICENSE-Boost."
+      },
+      "verification": "Pinned to 1.1.3 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (dragonbox-1.1.3.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the header offers both licenses; BSL-1.0 is chosen. 1.1.3 (2022-06-18) is the latest release; PDFium's DEPS pins a newer Chromium snapshot, which the compile accepts."
+    },
+    "abseil": {
+      "version": "20260817.0",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/abseil/abseil-cpp",
+        "release": "https://github.com/abseil/abseil-cpp/releases/tag/20260817.0",
+        "tag": "20260817.0",
+        "commit": "2065f4ded0558c6f89fee67c8e5228feb4eb960e"
+      },
+      "archive": {
+        "file": "abseil-cpp-20260817.0.tar.gz",
+        "urls": [
+          "https://github.com/abseil/abseil-cpp/releases/download/20260817.0/abseil-cpp-20260817.0.tar.gz"
+        ],
+        "sha256": "f7e05179df39c45434cad433f5783840bb3788ef322976f9138bc6b72b3a107d",
+        "size": 2430876,
+        "keep": [
+          "CMake",
+          "CMakeLists.txt",
+          "LICENSE",
+          "absl"
+        ]
+      },
+      "patches": [],
+      "tree_sha256": "4ecd35590bd0cebeed3bdb1d1986a2cdf1991215e03840cb951fa5d7028afcac",
+      "depends": [],
+      "cmake": {
+        "subdirectory": ".",
+        "options": {
+          "ABSL_PROPAGATE_CXX_STD": "ON",
+          "ABSL_BUILD_TESTING": "OFF",
+          "ABSL_ENABLE_INSTALL": "OFF",
+          "BUILD_TESTING": "OFF"
+        },
+        "platform_packages": [
+          "Threads"
+        ],
+        "targets": [
+          "absl::flat_hash_set",
+          "absl::inlined_vector",
+          "absl::cleanup"
+        ]
+      },
+      "license": {
+        "expression": "Apache-2.0",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: upstream's own CMake targets for absl::flat_hash_set, absl::inlined_vector and absl::cleanup and what they depend on (base, hash, container internals, numeric, strings), through add_subdirectory with the locked options (no tests, no installation, C++ standard propagated); no patch. archive.keep is CMake/, CMakeLists.txt, absl/ and LICENSE. Not used: the targets nothing links (log, flags, synchronization, time and random compile only if a dependency asks), the Bazel files, the docs and the CI tree.",
+        "evidence": "LICENSE (SHA-256 c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747) is the Apache License 2.0; every file of the closure compiled for PDFium (453 headers and sources read on 2026-11-14) carries the Apache-2.0 header, with one exception outside it: absl/time/internal/cctz/include/cctz/... files and tzfile.h state public domain and are compiled only if absl/time is, which this closure does not pull.",
+        "obligations": "Binary redistribution under Apache-2.0 must include the license text and any NOTICE (abseil ships none); the package's third-party notices carry LICENSE. Modified files must say so (none are modified)."
+      },
+      "verification": "Pinned to 20260817.0 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (abseil-cpp-20260817.0.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the closure's files state Apache-2.0."
+    },
+    "libyuv": {
+      "version": "0+git20261113.4f559b6",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://chromium.googlesource.com/libyuv/libyuv",
+        "release": "https://github.com/lemenkov/libyuv/commit/4f559b66e4bc336dd519a9330a02d6d8b8ceff17",
+        "commit": "4f559b66e4bc336dd519a9330a02d6d8b8ceff17"
+      },
+      "archive": {
+        "file": "libyuv-4f559b66e4bc336dd519a9330a02d6d8b8ceff17.tar.gz",
+        "urls": [
+          "https://github.com/lemenkov/libyuv/archive/4f559b66e4bc336dd519a9330a02d6d8b8ceff17.tar.gz"
+        ],
+        "sha256": "fe68e6f0b5e3c26e9af66911283e075c9d72ecd030346dfedaedd69b9728eced",
+        "size": 968197,
+        "keep": [
+          "LICENSE",
+          "PATENTS",
+          "include",
+          "source"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/libyuv/0001-llmp-build.patch",
+          "sha256": "495334edd75fc5f81a355525e0a3d63edbe4b9f4f2434fa386a426dfc8170f8a"
+        }
+      ],
+      "tree_sha256": "b1512fbc6073f8fc179c379251131c5a5577ffee48c27e73c985c93a9dfd09d3",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_libyuv"
+        ]
+      },
+      "license": {
+        "expression": "BSD-3-Clause",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: the sources of upstream's libyuv_internal target (BUILD.gn) that this build selects (compare, convert, planar functions, rotate, row, scale and cpu_id, with their x86-64 GCC-syntax and portable variants; no JPEG support) and, on aarch64, libyuv_neon with -march=armv8-a+dotprod+i8mm; the SVE, SME, RVV, LSX and LASX kernels are disabled as upstream's default does, by llmp/CMakeLists.txt (added by patches/libyuv/0001-llmp-build.patch) into static, position-independent library llmp_libyuv. archive.keep is include/, source/, LICENSE and PATENTS. Not used: the tools, tests, build files, the Windows and Hexagon kernels.",
+        "evidence": "LICENSE (SHA-256 2b2cc1180c7e6988328ad2033b04b80117419db9c4c584918bbb3cfec7e9364f) is the 3-clause BSD License, 'Copyright 2011 The LibYuv Project Authors'; PATENTS grants Google's patent license for the implementation. The compiled files (51 read on 2026-11-14) state that BSD-style license.",
+        "obligations": "Binary redistribution must reproduce the copyright notice, the two conditions and the disclaimer, and the name of the LibYuv Project and its contributors may not endorse llmpalooza (the package's third-party notices carry LICENSE). PATENTS grants a license and ends it for a user who sues over the implementation."
+      },
+      "verification": "Pinned to 0+git20261113.4f559b6 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest commit on 2026-11-14. The archive (libyuv-4f559b66e4bc336dd519a9330a02d6d8b8ceff17.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the commit's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the code at commit 4f559b66e4bc (2026-11-13) is taken from the lemenkov/libyuv GitHub mirror, whose tree was compared with the googlesource archive of the same commit (diff -r: identical); googlesource's own archives are not byte-stable, so the mirror's are locked. libyuv has no releases; DEPS pins 1e2e3a35 and the project follows the latest commit (D-121)."
+    },
+    "icu": {
+      "version": "79.1",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/unicode-org/icu",
+        "release": "https://github.com/unicode-org/icu/releases/tag/release-79.1",
+        "tag": "release-79.1",
+        "commit": "ddc6b66926bfac6036144ca9902992a0d6d50af9"
+      },
+      "archive": {
+        "file": "icu4c-79.1-sources.tgz",
+        "urls": [
+          "https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz"
+        ],
+        "sha256": "06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99",
+        "size": 28162455,
+        "keep": [
+          "LICENSE",
+          "source/common"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/icu/0001-llmp-build.patch",
+          "sha256": "dc896127292075405ae52a0bc3ce6fd7748b28f5b255bf260bccc4c31f8fe503"
+        }
+      ],
+      "tree_sha256": "abe881227be7accd4c2c727a491ffe573de3205ffc14ea22653fc608ee277d7c",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_icuuc"
+        ]
+      },
+      "license": {
+        "expression": "Unicode-3.0",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE:1-42"
+        ],
+        "scope": "Compiled: the sources upstream lists in source/common/sources.txt (libicuuc: strings, character properties, the bidirectional algorithm, the break and normalization code, locale and resource bundles; no i18n, io, layout or tools), by llmp/CMakeLists.txt (added by patches/icu/0001-llmp-build.patch) into static, position-independent library llmp_icuuc. No data package is linked or kept: PDFium calls only u_islower, u_isupper, u_tolower, u_toupper, u_isalpha, u_isalnum, u_isspace and ubidi_*, whose tables the library compiles in (ubidi_props_data.h, ucase_props_data.h, uchar_props_data.h). archive.keep is source/common and LICENSE. Not used: the data in source/data (icudt79l.dat and its dictionary, locale and converter data, whose third-party notices in LICENSE therefore do not apply), i18n, io, tools, test, the autoconf scripts (whose GPL-with-exception notices LICENSE lists), samples.",
+        "evidence": "LICENSE (SHA-256 e09827667e0bb3c808b2a463548ba814a5e6249b67353234d70c8dfc2bcc417d) opens with the Unicode License v3 (SPDX Unicode-3.0, 'Copyright (c) 1991-2026 Unicode, Inc.') and then lists third-party notices for ICU's data and build scripts (BSD word-break dictionaries, MIT json.hpp, GPL-with-exception autoconf files); none concerns source/common, where the compiled and included files (413 read on 2026-11-14) carry the Unicode License.",
+        "obligations": "Binary redistribution must reproduce the Unicode copyright and permission notice (the package's third-party notices carry LICENSE lines 1-42). The Unicode-3.0 license has no endorsement clause beyond not using Unicode's name in advertising."
+      },
+      "verification": "Pinned to 79.1 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (icu4c-79.1-sources.tgz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: the used files state the Unicode License; the data and scripts with other terms are not kept."
+    },
+    "freetype": {
+      "version": "2.15.0",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://gitlab.freedesktop.org/freetype/freetype",
+        "release": "https://download.savannah.gnu.org/releases/freetype/",
+        "tag": "VER-2-15-0",
+        "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d"
+      },
+      "archive": {
+        "file": "freetype-2.15.0.tar.xz",
+        "urls": [
+          "https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz"
+        ],
+        "sha256": "93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5",
+        "size": 2716928,
+        "keep": [
+          "LICENSE.TXT",
+          "docs/FTL.TXT",
+          "include",
+          "src/base",
+          "src/cff",
+          "src/cid",
+          "src/psaux",
+          "src/pshinter",
+          "src/psnames",
+          "src/raster",
+          "src/sfnt",
+          "src/smooth",
+          "src/truetype",
+          "src/type1"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/freetype/0001-llmp-build.patch",
+          "sha256": "f6b41ebeada9ce9e011d6a8c55ef72b2f758f702e2a18a484f37fc884c8135d6"
+        }
+      ],
+      "tree_sha256": "17514d33a1d24c897df43a1945c38893622086a34b540f5796fa1aa42460503f",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_freetype_tree"
+        ]
+      },
+      "license": {
+        "expression": "FTL",
+        "files": [
+          "LICENSE.TXT",
+          "docs/FTL.TXT"
+        ],
+        "notices": [
+          "docs/FTL.TXT"
+        ],
+        "scope": "Compiled, by the pdfium component's CMake (patches/pdfium/0001-llmp-build.patch) and not by this component's own: src/base/{ftbase,ftbitmap,ftdebug,ftfstype,ftglyph,ftinit,ftmm,ftsystem}.c, cff/cff.c, cid/type1cid.c, psaux/psaux.c, pshinter/pshinter.c, psnames/psmodule.c, raster/raster.c, sfnt/sfnt.c, smooth/smooth.c, truetype/truetype.c and type1/type1.c (PDFium's fx_freetype list) with PDFium's own ftoption.h and ftmodule.h (no zlib, bzip2, PNG, HarfBuzz or Brotli support; no autofit, PFR, Type 42, PCF, BDF or Windows FNT module). This component's llmp/CMakeLists.txt only defines interface target llmp_freetype_tree, whose LLMP_FREETYPE_ROOT property names the tree. archive.keep is include/, the compiled module directories and the two license files. Not used: the other modules, builds, docs and tests.",
+        "evidence": "LICENSE.TXT (SHA-256 bd36c8b474855fa294c2ec5c184544478ef3720aad37d65a6296a4f264fd2d3b) says FreeType is dual-licensed and that the user must choose one of the FreeType License (docs/FTL.TXT, SHA-256 5a5ee54c5001bbad1cdc1a57cc3dd4c42199b2da09d39c7ee41fab002d02967f) or the GNU GPL version 2. llmpalooza chooses the FreeType License, so no copyleft applies. Of the 259 files read on 2026-11-14, 253 carry the FreeType License notice; the PostScript hinter files (psaux/ps*.{c,h}) carry Adobe's grant under it with a patent license; include/freetype/internal/fthash.h carries an additional MIT notice (Computing Research Labs, New Mexico State University; Francesco Zappa Nardelli), and sfnt/pngshim.c names libpng but compiles to nothing with PNG support off.",
+        "obligations": "Binary redistribution under the FreeType License must credit the project in the accompanying documentation: 'Portions of this software are copyright (c) <year> The FreeType Project (www.freetype.org). All rights reserved.' (NOTICE and the package's third-party notices carry it), and may not use the contributors' names for advertising. fthash.h's MIT notice is carried with them. No source offer is owed."
+      },
+      "verification": "Pinned to 2.15.0 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (freetype-2.15.0.tar.xz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: FreeType 2.15.0 is the latest release on download.savannah.gnu.org; PDFium builds against Chromium's fork at a pinned snapshot, but only the public and internal headers it names are used, and the compile accepts 2.15.0 with PDFium's config."
+    },
+    "pdfium": {
+      "version": "0+git20261114.1f02bc7",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://pdfium.googlesource.com/pdfium",
+        "release": "https://github.com/lukas-w/pdfium/commit/1f02bc7d908ab301fa2a2babd87226a19311ff38",
+        "commit": "1f02bc7d908ab301fa2a2babd87226a19311ff38"
+      },
+      "archive": {
+        "file": "pdfium-1f02bc7d908ab301fa2a2babd87226a19311ff38.tar.gz",
+        "urls": [
+          "https://github.com/lukas-w/pdfium/archive/1f02bc7d908ab301fa2a2babd87226a19311ff38.tar.gz"
+        ],
+        "sha256": "7e6995774e9583c3ce0284e770cccf89263c356cfa2dcd0987daa9750d476c24",
+        "size": 10633945,
+        "keep": [
+          "LICENSE",
+          "constants",
+          "core",
+          "fpdfsdk",
+          "fxjs",
+          "public",
+          "third_party/agg23",
+          "third_party/freetype/include"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/pdfium/0001-llmp-build.patch",
+          "sha256": "a38d2beb4502ae689356c19134cab8f3c8aeb218dfead6134896581ea4cd27de"
+        }
+      ],
+      "tree_sha256": "d8ef5e718917a53006a7e52e73401ecf80badc1a0016925c5c73e3993335ce78",
+      "depends": [
+        "abseil",
+        "brotli",
+        "dragonbox",
+        "fast-float",
+        "freetype",
+        "highway",
+        "icu",
+        "lcms2",
+        "libjpeg-turbo",
+        "libyuv",
+        "openjpeg",
+        "zlib"
+      ],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_pdfium"
+        ]
+      },
+      "license": {
+        "expression": "BSD-3-Clause AND LicenseRef-AGG-2.3",
+        "files": [
+          "LICENSE",
+          "third_party/agg23/copying"
+        ],
+        "notices": [
+          "LICENSE",
+          "third_party/agg23/copying"
+        ],
+        "scope": "Compiled: the 434 .c and .cpp sources of the GN targets of commit 1f02bc7d (core/fxcrt, fxcrt/css, fxge, fxcodec, fdrm, fpdfapi/{parser,page,font,render,cmaps,edit}, fpdfdoc, fpdftext, fpdfsdk with formfiller and pwl, and fxjs's V8-free sources; third_party/agg23's five sources), evaluated for 64-bit Linux with Clang and pdf_enable_v8=false, pdf_enable_xfa=false, pdf_use_skia=false, pdf_enable_fontations=false and the Rust decoders off, by llmp/CMakeLists.txt (added by patches/pdfium/0001-llmp-build.patch) into static library llmp_pdfium, with the 18 FreeType units of fx_freetype built from the freetype component with PDFium's own third_party/freetype/include config. The patch also writes the build/build_config.h PDFium includes (Chromium's, otherwise taken from //build) with fixed values. fpdfapi/edit's cpdf_fontsubsetter.cpp, the only HarfBuzz user, is left out. archive.keep is LICENSE, constants/, core/, fpdfsdk/, fxjs/, public/, third_party/agg23 and third_party/freetype/include. Not used: xfa/, skia/, fxbarcode/, testing/, samples/, tools/, docs, the test resources and the other third_party directories (their DEPS closure is replaced by the locked components of this module).",
+        "evidence": "LICENSE (SHA-256 1fe9dea718fbd75cf149adaf4d8a22a4335604d964ddb76d1b45383dec8668c9) is the 3-clause BSD License, 'Copyright 2014 The PDFium Authors'. Every compiled and included file under core/, fpdfsdk/, fxjs/, public/ and constants/ (922 files read on 2026-11-14) carries 'Copyright ... The PDFium Authors' or the Foxit Software original-code line under that license; fx_ucddata.inc holds generated Unicode property tables without a notice. third_party/agg23 (25 compiled or included files) is Anti-Grain Geometry 2.3, 'Copyright (C) 2002-2005 Maxim Shemanarev', whose 'copying' file (SHA-256 0e16f9c2285583269242e94c6f502de0c9910dfcbbc7b386e236cdf29ecd4333) permits copying, use, modification, sale and distribution if the copyright notice appears in all copies, and gives no warranty; PDFium's README.pdfium calls it MIT, but the text is the original AGG 2.3 permission notice, so it is recorded as LicenseRef-AGG-2.3 (permissive; read on 2026-11-14). agg_rasterizer_scanline_aa.cpp and agg_curves.cpp acknowledge the FreeType authors' algorithm in comments only. third_party/freetype/include's ftoption.h, ftmodule.h and pstables.h are FreeType's files under the FreeType License.",
+        "obligations": "Binary redistribution must reproduce the 3-clause BSD copyright notice, conditions and disclaimer, and the PDFium Authors' and Foxit's names may not endorse llmpalooza; AGG's notice must appear in all copies (the package's third-party notices carry LICENSE and third_party/agg23/copying); the FreeType notice is carried with the freetype component's. No source offer is owed."
+      },
+      "verification": "Pinned to 0+git20261114.1f02bc7 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest commit on 2026-11-14. The archive (pdfium-1f02bc7d908ab301fa2a2babd87226a19311ff38.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the commit's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: commit 1f02bc7d (2026-11-14, pdfium.googlesource.com main) is taken from the lukas-w/pdfium GitHub mirror, the only mirror of a live PDFium branch (chromium/pdfium is archived since 2025-11); the unpacked archive was compared with a clone of googlesource at the same commit (diff -r: identical), and googlesource's own +archive tarballs are not byte-stable, so the mirror's are locked. Its licenses were read from the tree as recorded. AGG 2.3's permissive but non-SPDX text is a license-tier question the owner may want to confirm; it is recorded as a LicenseRef and, as an optional module, is not in the core allowlist."
+    },
+    "fast-float": {
+      "version": "8.3.3",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "optional",
+      "module": "pdf",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/fastfloat/fast_float",
+        "release": "https://github.com/fastfloat/fast_float/releases/tag/v8.3.3",
+        "tag": "v8.3.3",
+        "commit": "dbeabeeb3e6791cb96994c2a7a084c36e62ccfb2"
+      },
+      "archive": {
+        "file": "fast_float-8.3.3.tar.gz",
+        "urls": [
+          "https://github.com/fastfloat/fast_float/archive/refs/tags/v8.3.3.tar.gz"
+        ],
+        "sha256": "4dd695f051893c8218faf2ed9871fa4a4990aa6aee2d3190ed7bfa2e83092245",
+        "size": 156846,
+        "keep": [
+          "LICENSE-APACHE",
+          "LICENSE-BOOST",
+          "LICENSE-MIT",
+          "include"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/fast-float/0001-llmp-build.patch",
+          "sha256": "a526e7b71be00ecfe9a557571cbfee4071fe3a2d211d4eb2bfbfb1fbbd0e103d"
+        }
+      ],
+      "tree_sha256": "bbf4a531160bbc3d8f54d6b3e2f488f0f5f5b66f87855417b6826db8c52888c5",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_fast_float"
+        ]
+      },
+      "license": {
+        "expression": "MIT",
+        "files": [
+          "LICENSE-MIT"
+        ],
+        "notices": [
+          "LICENSE-MIT"
+        ],
+        "scope": "Used: include/fast_float, the header-only library PDFium's string-to-number code (core/fxcrt/fx_string.cpp, fx_extension.cpp) includes; llmp/CMakeLists.txt (added by patches/fast-float/0001-llmp-build.patch) defines interface target llmp_fast_float, whose generated include directory exposes the tree as third_party/fast_float/src, the path PDFium names. archive.keep is include/ and the three license files.",
+        "evidence": "fast_float is licensed under Apache-2.0, MIT or the Boost Software License at the user's choice (LICENSE-APACHE, LICENSE-MIT, LICENSE-BOOST); LICENSE-MIT has SHA-256 e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6. llmpalooza takes the MIT License.",
+        "obligations": "Binary redistribution must reproduce the copyright and permission notice (the package's third-party notices carry LICENSE-MIT). No source offer and no endorsement clause apply."
+      },
+      "verification": "Pinned to 8.3.3 by slice DocIn-2 (owner direction 2026-11-13, docs/plan.md), the latest release on 2026-11-14. The archive (fast_float-8.3.3.tar.gz) is verified by the SHA-256 and size recorded above on every use; upstream.commit records the tag's commit. tree_sha256 is computed by tools/llmp_sources.py over the unpacked archive with the kept paths and patch 0001 applied. The license classification was made on 2026-11-14 from the unpacked tree: three license texts are offered; MIT is chosen."
     }
   }
 }

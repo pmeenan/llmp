@@ -1,0 +1,50 @@
+Llmpalooza's build of OpenJPEG's openjp2 library (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,42 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of OpenJPEG for PDFium's JPXDecode filter (slice DocIn-2;
++# D-017, D-057, D-080). third_party/patches/openjpeg/ adds this file to the
++# pinned release tree, and the source lock adds this directory. It compiles the
++# sources of upstream's openjp2 library target (src/lib/openjp2, with the
++# default options: threads, no index-manager sources, no codec tools) into:
++#
++#   llmp_openjpeg  static, position-independent library; its include directory
++#                  holds openjpeg.h and the generated opj_config.h.
++#
++# Upstream's configure-time probes are fixed here for 64-bit Linux with glibc
++# (no try_run, so cross builds configure as native ones do).
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_openjpeg LANGUAGES C)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++set(lib "${root}/src/lib/openjp2")
++set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
++file(WRITE "${gen}/opj_config.h"
++  "#ifndef OPJ_CONFIG_H_INCLUDED\n#define OPJ_CONFIG_H_INCLUDED\n"
++  "#define OPJ_VERSION_MAJOR 2\n#define OPJ_VERSION_MINOR 5\n#define OPJ_VERSION_BUILD 4\n"
++  "#endif\n")
++file(WRITE "${gen}/opj_config_private.h"
++  "#define OPJ_PACKAGE_VERSION \"2.5.4\"\n#define _LARGEFILE_SOURCE\n"
++  "#define _FILE_OFFSET_BITS 64\n#define OPJ_HAVE_FSEEKO 1\n#define OPJ_HAVE_MALLOC_H\n"
++  "#define OPJ_HAVE_ALIGNED_ALLOC\n#define OPJ_HAVE_MEMALIGN\n#define OPJ_HAVE_POSIX_MEMALIGN\n"
++  "#if !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200112L\n#endif\n")
++set(names thread bio cio dwt event ht_dec image invert j2k jp2 mct mqc openjpeg opj_clock pi t1
++    t2 tcd tgt function_list opj_malloc sparse_array)
++list(TRANSFORM names PREPEND "${lib}/")
++list(TRANSFORM names APPEND ".c")
++add_library(llmp_openjpeg STATIC ${names})
++target_include_directories(llmp_openjpeg PRIVATE "${gen}" "${lib}")
++target_include_directories(llmp_openjpeg INTERFACE "${gen}" "${lib}")
++target_compile_definitions(llmp_openjpeg PUBLIC OPJ_STATIC)
++target_compile_options(llmp_openjpeg PRIVATE -w -fvisibility=hidden)
++set_target_properties(llmp_openjpeg PROPERTIES POSITION_INDEPENDENT_CODE ON)
++set(THREADS_PREFER_PTHREAD_FLAG ON)
++find_package(Threads REQUIRED)
++target_link_libraries(llmp_openjpeg PUBLIC Threads::Threads m)

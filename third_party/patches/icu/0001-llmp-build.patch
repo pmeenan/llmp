@@ -1,0 +1,47 @@
+Llmpalooza's build of ICU4C's common library (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,39 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of ICU4C's common library for PDFium's bidirectional text
++# order and character properties (slice DocIn-2; D-017, D-057, D-080).
++# third_party/patches/icu/ adds this file to the pinned release tree, and the
++# source lock adds this directory. It compiles the sources upstream lists in
++# source/common/sources.txt (libicuuc; no i18n, io, layout or tools) into:
++#
++#   llmp_icuuc  static, position-independent library; its include directory
++#               holds unicode/*.h.
++#
++# No data package is linked: PDFium calls only the character properties
++# (u_isalpha, u_toupper and the like) and the bidirectional algorithm
++# (ubidi_*), whose tables upstream compiles into the library (uchar_props_data.h,
++# ucase_props_data.h, ubidi_props_data.h). Anything that needs a data file
++# (converters, locales, normalization, break iteration) fails with
++# U_MISSING_RESOURCE_ERROR, and nothing here reads a file at run time.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_icu LANGUAGES C CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++set(common "${root}/source/common")
++file(STRINGS "${common}/sources.txt" names REGEX "\\.cpp$")
++list(TRANSFORM names PREPEND "${common}/")
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${common}/sources.txt")
++
++add_library(llmp_icuuc STATIC ${names})
++target_include_directories(llmp_icuuc PRIVATE "${common}")
++target_include_directories(llmp_icuuc INTERFACE "${common}")
++target_compile_definitions(llmp_icuuc PRIVATE U_COMMON_IMPLEMENTATION U_STATIC_IMPLEMENTATION
++    U_ENABLE_DYLOAD=0 U_CHARSET_IS_UTF8=1 U_USING_ICU_NAMESPACE=0 U_ENABLE_TRACING=0
++   )
++target_compile_definitions(llmp_icuuc INTERFACE U_STATIC_IMPLEMENTATION U_USING_ICU_NAMESPACE=0)
++target_compile_options(llmp_icuuc PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> -w -fvisibility=hidden)
++set_target_properties(llmp_icuuc PROPERTIES POSITION_INDEPENDENT_CODE ON)
++set(THREADS_PREFER_PTHREAD_FLAG ON)
++find_package(Threads REQUIRED)
++target_link_libraries(llmp_icuuc PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

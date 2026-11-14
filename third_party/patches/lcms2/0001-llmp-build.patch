@@ -1,0 +1,31 @@
+Llmpalooza's build of Little CMS (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,23 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of Little CMS for PDFium's ICC color transforms (slice
++# DocIn-2; D-017, D-057, D-080). third_party/patches/lcms2/ adds this file to
++# the pinned release tree, and the source lock adds this directory. It
++# compiles the sources of upstream's lcms2 library target (src/*.c; no
++# plugins, no utilities, no testbed) with the default options into:
++#
++#   llmp_lcms2  static, position-independent library; its include directory
++#               holds lcms2.h.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_lcms2 LANGUAGES C)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++file(GLOB sources CONFIGURE_DEPENDS "${root}/src/cms*.c")
++add_library(llmp_lcms2 STATIC ${sources})
++target_include_directories(llmp_lcms2 PRIVATE "${root}/include" "${root}/src")
++target_include_directories(llmp_lcms2 INTERFACE "${root}/include")
++target_compile_definitions(llmp_lcms2 PRIVATE CMS_NO_REGISTER_KEYWORD=1)
++target_compile_options(llmp_lcms2 PRIVATE -w -fvisibility=hidden)
++set_target_properties(llmp_lcms2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
++target_link_libraries(llmp_lcms2 INTERFACE m)

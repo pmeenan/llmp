@@ -1,0 +1,39 @@
+Llmpalooza's build of Highway's hwy library (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,31 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of Highway for PDFium's SIMD image code (slice DocIn-2;
++# D-017, D-057, D-080). third_party/patches/highway/ adds this file to the
++# pinned release tree, and the source lock adds this directory. It compiles the
++# sources of upstream's hwy library target (abort, allocator, per-target
++# dispatch, print, profiler, targets and timer; no contrib, tests or
++# examples) into:
++#
++#   llmp_highway  static, position-independent library. PDFium includes it as
++#                 "third_party/highway/src/hwy/highway.h", so its include
++#                 directory is a generated one that holds that path as a link
++#                 to the prepared tree.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_highway LANGUAGES CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
++file(MAKE_DIRECTORY "${gen}/third_party/highway")
++file(CREATE_LINK "${root}" "${gen}/third_party/highway/src" SYMBOLIC)
++add_library(llmp_highway STATIC
++  "${root}/hwy/abort.cc" "${root}/hwy/aligned_allocator.cc" "${root}/hwy/per_target.cc"
++  "${root}/hwy/print.cc" "${root}/hwy/profiler.cc" "${root}/hwy/targets.cc"
++  "${root}/hwy/timer.cc" "${root}/hwy/perf_counters.cc" "${root}/hwy/nanobenchmark.cc")
++target_include_directories(llmp_highway PUBLIC "${root}")
++target_include_directories(llmp_highway INTERFACE "${gen}")
++target_compile_definitions(llmp_highway PRIVATE HWY_STATIC_DEFINE)
++target_compile_definitions(llmp_highway INTERFACE HWY_STATIC_DEFINE)
++target_compile_options(llmp_highway PRIVATE -w -fvisibility=hidden)
++set_target_properties(llmp_highway PROPERTIES POSITION_INDEPENDENT_CODE ON)

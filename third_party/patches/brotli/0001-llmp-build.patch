@@ -1,0 +1,36 @@
+Llmpalooza's build of Brotli's decoder (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,28 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of Brotli's decoder for PDFium's BrotliDecode filter
++# (slice DocIn-2; D-017, D-057, D-080). third_party/patches/brotli/ adds this
++# file to the pinned release tree, and the source lock adds this directory.
++# It compiles the sources of upstream's brotlidec and brotlicommon targets
++# (c/dec, c/common; no encoder, no tools, no shared libraries) into:
++#
++#   llmp_brotli_dec  static, position-independent library; its include
++#                    directory holds brotli/decode.h (PDFium includes it as
++#                    "third_party/brotli/include/brotli/decode.h", so a generated
++#                    include directory also holds that path, a link to c/).
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_brotli LANGUAGES C)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++file(GLOB common_sources CONFIGURE_DEPENDS "${root}/c/common/*.c")
++file(GLOB dec_sources CONFIGURE_DEPENDS "${root}/c/dec/*.c")
++set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
++file(MAKE_DIRECTORY "${gen}/third_party")
++file(CREATE_LINK "${root}/c" "${gen}/third_party/brotli" SYMBOLIC)
++add_library(llmp_brotli_dec STATIC ${common_sources} ${dec_sources})
++target_include_directories(llmp_brotli_dec PRIVATE "${root}/c/include")
++target_include_directories(llmp_brotli_dec INTERFACE "${root}/c/include" "${gen}")
++target_compile_definitions(llmp_brotli_dec PRIVATE BROTLI_BUILD_ENC_EXTRA_API=0 OS_LINUX)
++target_compile_options(llmp_brotli_dec PRIVATE -w -fvisibility=hidden)
++set_target_properties(llmp_brotli_dec PROPERTIES POSITION_INDEPENDENT_CODE ON)

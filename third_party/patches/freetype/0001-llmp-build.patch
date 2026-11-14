@@ -1,0 +1,30 @@
+Llmpalooza's build of FreeType's source tree (compiled by the pdfium component) (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,22 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's use of FreeType's sources for PDFium's font handling (slice
++# DocIn-2; D-017, D-057, D-080). third_party/patches/freetype/ adds this file
++# to the pinned release tree, and the source lock adds this directory. The
++# library is compiled by PDFium's own build (third_party/patches/pdfium/), as
++# upstream PDFium builds it, from the single-file module units of upstream's
++# own amalgamated build (src/base/ftbase.c and the other units of PDFium's
++# third_party/BUILD.gn fx_freetype list) with PDFium's custom ftoption.h and
++# ftmodule.h (PDFium's tree, third_party/freetype/include/freetype-custom-
++# config): no module the config disables is compiled, and no zlib, bzip2,
++# PNG or HarfBuzz dependency is enabled. This target only names the tree:
++#
++#   llmp_freetype_tree  interface library; its LLMP_FREETYPE_ROOT property is
++#                       the prepared tree's root.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_freetype LANGUAGES C)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++add_library(llmp_freetype_tree INTERFACE)
++set_target_properties(llmp_freetype_tree PROPERTIES LLMP_FREETYPE_ROOT "${root}")

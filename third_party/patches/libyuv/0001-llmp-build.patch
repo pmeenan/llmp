@@ -1,0 +1,57 @@
+Llmpalooza's build of libyuv (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,49 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of libyuv for PDFium's pixel-format conversions (slice
++# DocIn-2; D-017, D-057, D-080). third_party/patches/libyuv/ adds this file to
++# the pinned tree, and the source lock adds this directory. It compiles the
++# sources of upstream's libyuv_internal target (BUILD.gn; no JPEG support, so no
++# HAVE_JPEG) and, on aarch64, libyuv_neon with its -march flags (the SVE and
++# SME kernels are disabled, as upstream's default does), into:
++#
++#   llmp_libyuv  static, position-independent library. PDFium includes it as
++#                "third_party/libyuv/include/libyuv/...", so its include
++#                directory is a generated one that holds that path as a link
++#                to the prepared tree.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_libyuv LANGUAGES C CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++set(gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
++file(MAKE_DIRECTORY "${gen}/third_party")
++file(CREATE_LINK "${root}" "${gen}/third_party/libyuv" SYMBOLIC)
++
++set(names compare compare_common compare_gcc convert convert_argb convert_from
++    convert_from_argb convert_jpeg convert_to_argb convert_to_i420 cpu_id mjpeg_decoder
++    mjpeg_validate planar_functions rotate rotate_any rotate_argb rotate_common rotate_gcc
++    row_any row_common row_gcc scale scale_any scale_argb scale_common scale_gcc
++    scale_rgb scale_uv video_common)
++list(TRANSFORM names PREPEND "${root}/source/")
++list(TRANSFORM names APPEND ".cc")
++set(defines CHROMIUM LIBYUV_DISABLE_SVE LIBYUV_DISABLE_SME LIBYUV_DISABLE_RVV LIBYUV_DISABLE_LSX
++    LIBYUV_DISABLE_LASX)
++set(neon_names compare_neon compare_neon64 rotate_neon rotate_neon64 row_neon row_neon64
++    scale_neon scale_neon64)
++list(TRANSFORM neon_names PREPEND "${root}/source/")
++list(TRANSFORM neon_names APPEND ".cc")
++if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
++  add_library(llmp_libyuv STATIC ${names} ${neon_names})
++  set_source_files_properties(${neon_names} PROPERTIES COMPILE_OPTIONS "-march=armv8-a+dotprod+i8mm")
++elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
++  add_library(llmp_libyuv STATIC ${names})
++  list(APPEND defines LIBYUV_DISABLE_NEON)
++else()
++  message(FATAL_ERROR "llmp_libyuv: no build for ${CMAKE_SYSTEM_PROCESSOR}")
++endif()
++target_include_directories(llmp_libyuv PUBLIC "${root}/include")
++target_include_directories(llmp_libyuv INTERFACE "${gen}")
++target_compile_definitions(llmp_libyuv PUBLIC ${defines})
++target_compile_options(llmp_libyuv PRIVATE -w -ffp-contract=fast)
++set_target_properties(llmp_libyuv PROPERTIES POSITION_INDEPENDENT_CODE ON)

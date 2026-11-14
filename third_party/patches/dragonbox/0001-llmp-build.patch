@@ -1,0 +1,23 @@
+Llmpalooza's build of dragonbox's headers (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,15 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's use of dragonbox's headers for PDFium's number writer (slice
++# DocIn-2; D-017, D-057). third_party/patches/dragonbox/ adds this file to the
++# pinned release tree, and the source lock adds this directory. Header-only:
++#
++#   llmp_dragonbox  interface library; its include directory holds
++#                   dragonbox/dragonbox.h.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_dragonbox LANGUAGES CXX)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++add_library(llmp_dragonbox INTERFACE)
++target_include_directories(llmp_dragonbox INTERFACE "${root}/include")

@@ -3738,18 +3738,36 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (`unsupported_content_type`). Tests: `DocumentIntake.*`,
         `MessagesRequest.ReadsTextDocumentBlocks`,
         `ChatRequest.ReadsTextFileParts` in `api_test`. **Open, in order:**
-        **DocIn-2** PDF. PDFium's tree (checked 2026-11-14 at
-        `1f02bc7d`: BSD-3-Clause `LICENSE`) has no CMake build or source
-        archive: it builds with GN over a DEPS closure of abseil, freetype,
-        harfbuzz, icu, libjpeg_turbo, libpng, zlib, lcms, openjpeg, libtiff,
-        agg23, bigint, dragonbox, fast_float, fp16, highway, simdutf, brotli
-        and libyuv, each to be locked (category and license recorded) and
-        built by our own CMake as `media` was, behind an out-of-process
-        converter; then the text-per-page gate against pdftotext or
-        pypdfium2 in a pinned `tools/reference` container on generated
-        fixtures, page images through the image preprocessing for vision
-        models, and the fuzz run of the boundary. Also open: (3) the Files
-        API, (4) Office formats on demand, and the Responses `input_file`
+        **DocIn-2** PDF. *DocIn-2a landed (dependency lock, build and the
+        extractor program; nothing serves PDF yet).* The optional source-lock
+        module `pdf` (default on, D-080) holds PDFium at `1f02bc7d` (BSD-3-Clause,
+        with AGG 2.3 recorded as `LicenseRef-AGG-2.3`) and eleven dependencies
+        at their latest releases (zlib, Brotli's decoder, lcms2, OpenJPEG,
+        FreeType under the FTL, ICU's common library without data, Highway,
+        libyuv, abseil, dragonbox, fast_float; libjpeg-turbo from the core),
+        built by our own CMake ([third_party/README.md](../third_party/README.md),
+        [licensing.md](licensing.md)); PDFium has no CMake build, so the lists
+        are its GN targets evaluated for Linux with V8, XFA and Skia off.
+        `src/pdf/llmp_pdf.cc` builds `llmp-pdf`: one PDF on stdin, the text of
+        each page on stdout (`llmp-pdf 1`, `page N BYTES`, `end N`), bounds on
+        input, pages, output and address space as arguments, Landlock and
+        seccomp confinement before it parses, exit codes for bad, over-limit,
+        encrypted and unconfinable input; smoke-checked against pdftotext on
+        two generated pages. **Still open for DocIn-2, in order:** (b) the
+        runtime side: spawn `llmp-pdf` (pipes, cancellable kill, limits from
+        real memory), the `<document>` framing per page, `document` and `file`
+        parts on both routes, an honest `400` for an encrypted or text-layer-free
+        PDF, the core profile's refusal, the intake memory charge as the real
+        peak (framed string plus decoded bytes), and `file` parts in non-user
+        messages refused on Chat Completions (matching the Messages side);
+        (c) the gate: text per page against poppler's `pdftotext` in a pinned
+        `tools/reference` container on generated fixtures, with a
+        pre-registered normalized-text measure and decision tree, then the
+        600 s ASan/UBSan fuzz of the boundary under hostlock, the package
+        (`llmp-pdf` into libexec, notices incl. FreeType's credit) and the
+        shared set; (d) **DocIn-2b**: page images through the image
+        preprocessing for vision models. Also open: (3) the Files API, (4)
+        Office formats on demand, and the Responses `input_file` part.
         part. Original entry: today an Anthropic
         `document` block or an OpenAI `file`/`input_file` part is refused
         with `400`. Hosted APIs never show the model PDF bytes: each page

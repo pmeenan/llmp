@@ -1,0 +1,32 @@
+Llmpalooza's build of zlib's library (slice DocIn-2; D-017, D-057, D-080): adds llmp/CMakeLists.txt, which the source lock adds as the component's project. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,24 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of zlib for PDFium's Flate filter (slice DocIn-2; D-017,
++# D-057, D-080). third_party/patches/zlib/ adds this file to the pinned release
++# tree, and the source lock adds this directory. It compiles the library
++# sources of upstream's zlib target (deflate, inflate and checksums; no gz*
++# file API, no assembly, no contrib) into:
++#
++#   llmp_zlib  static, position-independent library; its include directory
++#              holds zlib.h and zconf.h.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_zlib LANGUAGES C)
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH root)
++add_library(llmp_zlib STATIC
++  "${root}/adler32.c" "${root}/compress.c" "${root}/crc32.c" "${root}/deflate.c"
++  "${root}/infback.c" "${root}/inffast.c" "${root}/inflate.c" "${root}/inftrees.c"
++  "${root}/trees.c" "${root}/uncompr.c" "${root}/zutil.c")
++target_include_directories(llmp_zlib PRIVATE "${root}")
++target_include_directories(llmp_zlib INTERFACE "${root}")
++target_compile_definitions(llmp_zlib PRIVATE _LARGEFILE64_SOURCE=1 Z_HAVE_UNISTD_H HAVE_STDARG_H)
++target_compile_options(llmp_zlib PRIVATE -w -fvisibility=hidden)
++set_target_properties(llmp_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
