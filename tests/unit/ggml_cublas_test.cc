@@ -64,6 +64,20 @@
 namespace {
 
 using llmp::base::Bytes;
+
+// Whether this device's F16 cuBLAS products write F32 (mul_mat_cublas.cu
+// F32Output): the GB10 since F11, and Volta as upstream; other NVIDIA parts
+// keep upstream's F16 output.
+bool F16ProductsWriteF32() {
+  int device = 0;
+  cudaDeviceProp props{};
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaGetDeviceProperties(&props, device) != cudaSuccess) {
+    return false;
+  }
+  const int cc = (100 * props.major) + (10 * props.minor);
+  return cc == 700 || cc == 1210;
+}
 using llmp::execution::CapabilityQuery;
 using llmp::execution::OperandFormat;
 using llmp::format::Encoding;
@@ -536,11 +550,14 @@ class GgmlCublasMemoryTest : public GgmlCublasTest {
       EXPECT_EQ(launch->scratch_peak().value(), plan->scratch);  // the bound is exact
       EXPECT_FALSE(launch->faulted());
     };
-    // Alignments: 256 unless a row of 64 F16 elements (128 bytes) or the
-    // loose weights set it.
+    // Alignments: 256 unless a row of 64 F16 elements (128 bytes: an input's
+    // F16 copy or an F16 output row) or the loose weights set it. Since F11
+    // F16 products write F32 rows on the GB10, so there kqv's 64 outputs a
+    // row no longer set 128.
     expect(linear, CublasGemm::kGemmEx, GGML_TYPE_F16, CublasOperand::kDirect, 256);
     expect(kq, CublasGemm::kGemmBatchedEx, GGML_TYPE_F32, CublasOperand::kConverted, 256);
-    expect(kqv, CublasGemm::kGemmBatchedEx, GGML_TYPE_F16, CublasOperand::kDirect, 128);
+    expect(kqv, CublasGemm::kGemmBatchedEx, GGML_TYPE_F16, CublasOperand::kDirect,
+           F16ProductsWriteF32() ? 256 : 128);
     expect(strided, CublasGemm::kGemmStridedBatchedEx, GGML_TYPE_F16, CublasOperand::kDirect, 128);
     expect(packed, CublasGemm::kGemmBatchedEx, GGML_TYPE_F32, CublasOperand::kPacked, 256);
     expect(single, CublasGemm::kSgemm, GGML_TYPE_F32, CublasOperand::kDirect, 256);
@@ -731,9 +748,8 @@ TEST_F(GgmlCublasMemoryTest, HostAndDeviceVmmMatchCudaMallocBitForBit) {
       loose[static_cast<std::size_t>((t * 128) + o)] = sum;
     }
   }
-  // F16 accumulation (COMPUTE_16F) for the F16 products; F32 for the F32
-  // ones. These catch a misplaced operand, head or stride, which is off by
-  // O(1).
+  // F32 accumulation for every product (F16 ones too on the GB10, since F11). These
+  // catch a misplaced operand, head or stride, which is off by O(1).
   EXPECT_LT(Worst(control.linear, linear), 5e-2);
   EXPECT_LT(Worst(control.kq, kq), 1e-2);
   EXPECT_LT(Worst(control.kqv, kqv), 5e-2);
@@ -745,9 +761,10 @@ TEST_F(GgmlCublasMemoryTest, HostAndDeviceVmmMatchCudaMallocBitForBit) {
   EXPECT_LT(Worst(control.loose, loose), 5e-2);
 }
 
-// GGML's pool peaks for the output head, recorded from the FP16 bridge in
-// P0 (docs/experiments/backend-proof-p0/README.md, "FP16 executed plan and
-// workspace"): its F16 output temporary plus the F16 copy of its input.
+// The output head's pool peaks: the F16 copy of its input. The F16 output
+// temporary the FP16 bridge recorded in P0 (docs/experiments/backend-proof-p0/
+// README.md, "FP16 executed plan and workspace") is gone since F11: F16
+// products accumulate and write F32 on the GB10 (mul_mat_cublas.cu F32Output).
 TEST_F(GgmlCublasTest, TheOutputHeadDrawsTheRecordedPoolPeaks) {
   auto arena = TensorArena::Create(8).value();
   ggml_tensor* head = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F16, kWidth, kVocab);
@@ -760,8 +777,14 @@ TEST_F(GgmlCublasTest, TheOutputHeadDrawsTheRecordedPoolPeaks) {
            std::min(zeros.size() * 2, ggml_nbytes(head) - done));
   }
   auto handle = Handle();
-  for (const auto& [rows, peak] : {std::pair<std::int64_t, std::uint64_t>{17, 5'196'288},
-                                   std::pair<std::int64_t, std::uint64_t>{32, 9'781'248}}) {
+  // F32 output: the F16 copy of the input alone; F16 output (upstream, off
+  // the GB10): that copy plus the F16 output temporary.
+  const bool f32_output = F16ProductsWriteF32();
+  const auto peaks = f32_output ? std::array{std::pair<std::int64_t, std::uint64_t>{17, 30'464},
+                                             std::pair<std::int64_t, std::uint64_t>{32, 57'344}}
+                                : std::array{std::pair<std::int64_t, std::uint64_t>{17, 5'196'288},
+                                             std::pair<std::int64_t, std::uint64_t>{32, 9'781'248}};
+  for (const auto& [rows, peak] : peaks) {
     ggml_tensor* x = ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, kWidth, rows);
     TensorArena::Bind(x, Vmm(BackingKind::kDevice, Bytes(ggml_nbytes(x))));
     Upload(reinterpret_cast<std::uintptr_t>(x->data), zeros.data(), ggml_nbytes(x));
@@ -773,7 +796,7 @@ TEST_F(GgmlCublasTest, TheOutputHeadDrawsTheRecordedPoolPeaks) {
     EXPECT_EQ(plan->gemm, CublasGemm::kGemmEx);
     EXPECT_EQ(plan->weights, CublasOperand::kDirect);
     EXPECT_EQ(plan->input, CublasOperand::kConverted);
-    EXPECT_FALSE(plan->f32_output);
+    EXPECT_EQ(plan->f32_output, f32_output);
     EXPECT_EQ(plan->alignment, 256U);
     EXPECT_EQ(plan->scratch, peak) << rows;
     ASSERT_TRUE(llmp::kernels::ggml::MulMatCublas(*launch, logits).has_value());
@@ -803,8 +826,9 @@ TEST_F(GgmlCublasTest, WhatThePathCannotRunIsRefusedBeforeLaunch) {
   EXPECT_FALSE(bare->faulted());
 
   auto handle = Handle();
-  // Scratch for the F16 input copy and output, but less than both.
-  auto tight = Launcher(handle.get(), Bytes(2ULL << 20));
+  // Scratch short of the F16 input copy (1.75 MiB; the F32 output is the
+  // node's own since F11).
+  auto tight = Launcher(handle.get(), Bytes(1ULL << 20));
   ggml_tensor* wide = ggml_new_tensor_2d(context, GGML_TYPE_F32, kWidth, 1024);
   TensorArena::Bind(wide, memory + (24ULL << 20));
   ggml_tensor* big = ggml_mul_mat(context, w, wide);

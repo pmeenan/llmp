@@ -440,10 +440,20 @@ ggml_type ComputeType(const ggml_tensor* node, int cc) {
   return compute;
 }
 
-// The impl's prefer_f32_output: whether cuBLAS writes F32 directly.
+// The impl's prefer_f32_output: whether cuBLAS writes F32 directly, and so
+// accumulates in F32 (CUBLAS_COMPUTE_32F). Upstream accumulates F16 products
+// in F16 and rounds their output to F16 on NVIDIA since Turing; on the GB10
+// they accumulate and write F32 as BF16 products do (F11, 2026-11-13: a 70B
+// F16 output head's logits so rounded cost Llama 3.3 AWQ ten times vLLM's
+// distance from an FP32 forward of the same weights, and F32 output made
+// Qwen2.5 FP16's prefill 7% faster there; docs/experiments/
+// m35-f11-llama33-70b, section 8). Other NVIDIA parts keep upstream's choice
+// until measured: GeForce tensor cores run F16 products with F32
+// accumulation at half rate.
 bool F32Output(ggml_type compute, int cc) {
   if (compute == GGML_TYPE_F16) {
-    return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+    return cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_DGX_SPARK || GGML_CUDA_CC_IS_RDNA4(cc) ||
+           GGML_CUDA_CC_IS_CDNA(cc);
   }
   if (compute == GGML_TYPE_BF16) {
     return !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);

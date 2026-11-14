@@ -1,0 +1,11 @@
+{
+  "slice": "F11-1, 2026-11-13: quality re-gate of DeepSeek V4 community IQ2_XXS (v1 a4fb10cc..., antirez/deepseek-v4-gguf@f71f23d5) after F16 cuBLAS products accumulate and write F32 on NVIDIA (mul_mat_cublas.cu F32Output). Its dsv4_iq2xxs FrozenDigests pins moved; they are re-recorded only if this gate passes (prereg-f16-cublas.json). Written before any run it governs.",
+  "method": "D3a-h's decode-path quality measure and formulas unchanged (../m35-d3a-ggml-v090/prereg-d3ah-quality.json: truth, ids, quantities, formulas; d3ah-qgate.sh, d3ah_quality.py), with one change of axis: native arms score in 512-row prefill chunks, so every scored row runs the prefill products that reach F16 cuBLAS (1- and 4-row chunks do not). exact = refbuild of main 2e3d4102 (upstream F16 output), candidate = this tree; same config, one slot, F16 K/V, context 8192, spark-b.",
+  "truth": "llama.cpp v0.6.0 R1 (one-row batches) is the truth; R512 its own spread. Their dumps are deterministic: D3a-h recorded R1 5ad341e7... and R512 90bd7171...; a differing dump is reported, not a failure.",
+  "bounds": "computed by D3a-h's four formulas from this run's R1, R512 and exact arm, written to OUT/prereg-run.json by a step before the candidate arm runs",
+  "early_stop": "fail_only",
+  "decision_tree": {
+    "pass": "re-record dsv4_iq2xxs and keep F32 output on NVIDIA",
+    "fail": "do not re-record; limit F32 output so that DeepSeek's products keep upstream F16 output (by shape or to the vocabulary head) and rerun"
+  }
+}

@@ -1578,3 +1578,17 @@ integrated shared/model gates remain pending.
 - **Upstream:** the index change is a candidate fix (no behaviour change,
   fewer instructions for 16-row tiles); not yet submitted (upstream policy
   needs human-authored PR text).
+
+## F16 cuBLAS products accumulate in F16 and write F16 (llmpalooza deviates)
+
+`ggml_cuda_mul_mat_cublas` runs an F16 weight's product with
+`CUBLAS_COMPUTE_16F` and an F16 destination on NVIDIA from Turing on, so an F16
+output head's logits are summed over the hidden width in F16 and rounded to
+F16. On Llama 3.3 70B AWQ (K 8,192, 128,256 logits) that put the teacher-forced
+mean |ΔNLL| at 0.024 from an FP32 forward of the same weights, against vLLM's
+0.003 (RE-073). Llmpalooza's copy (`mul_mat_cublas.cu` `F32Output`) now writes
+F32 with `CUBLAS_COMPUTE_32F` on the GB10, as GGML already does for BF16; there
+it was also faster (Qwen2.5 0.5B FP16 prefill −7%). Suggested upstream: F16
+inputs with F32 accumulation and output for F16 products where the hardware
+runs it at full rate, or at least for a vocabulary head (a `GGML_PREC_F32` node
+already gets F32 compute, by upcasting the weights).

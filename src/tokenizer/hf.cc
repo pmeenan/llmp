@@ -440,9 +440,10 @@ std::expected<TokenizerSpec, Error> ReadHfTokenizer(std::string_view text) {
   if (!root.is_object()) {
     return Fail(Rule::kFormat, "tokenizer.json is not an object");
   }
-  if (!Off(root, "truncation") || !Off(root, "padding")) {
-    return Fail(Rule::kUnsupported, "truncation or padding");
-  }
+  // "truncation" and "padding" are encode-call settings a checkpoint may
+  // ship enabled (RedHatAI's Llama 3.3 W4A16: truncation to 8,196 tokens).
+  // transformers and vLLM override them per call and never apply them to a
+  // prompt unless asked, so they are ignored: the context bound decides.
   TokenizerSpec spec;
   const auto decoder = root.find("decoder");
   const bool raw = decoder && StringMember(*decoder, "type") == "Sequence";

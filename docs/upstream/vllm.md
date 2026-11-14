@@ -143,3 +143,13 @@ actual draft IDs and target heads, and repeat the reference. The original
 four-anchor 9/12 versus 11/12 observation is not a stable-deficit proof. No
 engine patch or upstream report is ready; preserve the linked reproduction
 and isolate the cache/math path before attributing a defect.
+
+## Act-order GPTQ and compressed-tensors `actorder: group` are refused since #54809
+
+vLLM #54809 (2026-09-08) removed group activation ordering. `desc_act: true` GPTQ
+and compressed-tensors `actorder: group`/`dynamic` checkpoints, such as
+`shuyuej/Llama-3.3-70B-Instruct-GPTQ` and `RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16`,
+fail at load in v0.33.0, although many published checkpoints use it. Llmpalooza
+runs them, with the order applied as an input gather (D-133), and compares them
+against the last vLLM build from before the change (RE-072). Nothing to send
+unless upstream wants the format back; recorded for reference choices.

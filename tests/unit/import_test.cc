@@ -2723,8 +2723,19 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesCompressedTensorsSymmetricPackQuant
       E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
   };
 
+  // weight_shape states the weight's [N, K] (checked by normalization).
+  std::vector<std::byte> shard = Shard(entries);
+  std::uint64_t data = 0, at = 0;
+  for (const Entry& e : entries) {
+    if (e.name.ends_with(".weight_shape")) at = data;
+    data += e.bytes;
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::ranges::copy(
+        Le(32, 8), shard.begin() + static_cast<std::ptrdiff_t>(shard.size() - data + at + (i * 8)));
+  }
   Write(dir_ / "config.json", config);
-  Write(dir_ / "model.safetensors", Shard(entries));
+  Write(dir_ / "model.safetensors", shard);
 
   auto cp = ReadSafetensors(dir_);
   ASSERT_TRUE(cp.has_value()) << cp.error().ToString();

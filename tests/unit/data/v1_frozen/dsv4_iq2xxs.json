@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "2d7d84dca66b0265b21fd3ed1ce8553f4ead2f106eea1f8c248852df7a5dc09e",
-  "heads.1": "1756ca34b339674f83d9bb85520ca61ae3e9fc589dfebba0c18b789e2f5a5891",
-  "history.0": "6673cf3db03ceacd2d43792a1aab4bab318c74b05fe43c3a4e5e8c3ef189b9a8",
-  "history.1": "5632285c1108bc8ec91a823ae3988681758dd870c9bee1b7e89afc98bce434e3",
-  "logits.0": "421add89eb14ee962977b8fa8d81cff22392c84c1b8a1841f0cc8a00808df479",
-  "logits.1": "6fa5d287f9ef3da2371dfe7380dd2e73a92aa29e951cf4125cb4257f5fa61f13",
-  "state.0": "8a583fd6230c374b32c7c205befd3cfa9c51d2caae59371730ecebfe88c3306a:2567:35",
-  "state.1": "8a583fd6230c374b32c7c205befd3cfa9c51d2caae59371730ecebfe88c3306a:2567:35",
-  "state.2": "7fe94b9a3046ae0892b61ab014f73e19fd080b01df981040991ed100ee40215b:2575:35",
-  "tokens.0": "223,22,16,18,201,223,128822,223",
-  "tokens.1": "19,16,18,201,223,4256,223,20"
+  "heads.0": "b9be0e93fead70094179f006ee5da67254a98c292bb44759aefc4a2832cb8c11",
+  "heads.1": "aea86766e0c809647945e70b6753dc5a8c6b570c9cf70833cd535d7905863aa2",
+  "history.0": "28e299c73b382738c810c5eb1d256e2bf4f65f9c96195a548177b6305bf1f13e",
+  "history.1": "22050d3b45304e7af0872de20a630bcfb5e50650be32b938fa5f9ff2e65dbbac",
+  "logits.0": "a63556e8d53cab0ec573e9819f435271433dd07828af6cc0a66c1916400bcf4a",
+  "logits.1": "1dc66e73be4699b946e205330efe84a0a91e5a5d33295d410a135c31f41aeae7",
+  "state.0": "06f248055ccb5bbb2879cf34159039273b04293cef748b669fe3df6805869602:2567:35",
+  "state.1": "06f248055ccb5bbb2879cf34159039273b04293cef748b669fe3df6805869602:2567:35",
+  "state.2": "7e5c5a13790d573e035eb91656c249076df6767ce6843e2002cc154f51c49f6e:2575:35",
+  "tokens.0": "223,22,16,23,201,223,128822,201",
+  "tokens.1": "3648,303,531,6617,18780,6561,320,4482"
  },
  "family": "dsv4_iq2xxs",
- "provenance": "spark (GB10), G4 patch 0022 (F32 P.V accumulators and F32 combine) on main c451c2bd, 2026-11-13: re-qualified against llama.cpp (Gemma 2/3/26/31, DeepSeek UD and IQ2_XXS, Qwen3.8 GGUF with G5's TF32) and ExLlamaV3 (qwen2 EXL3), docs/experiments/m35-g4-fa-accumulation/"
+ "provenance": "spark-b, F11-1 on main cb410f9c (G4 F32 P.V attention): F16 cuBLAS products accumulate and write F32 on the GB10 (RE-073); dsv4_iq2xxs passes D3a-h measure at 512-row chunks against main cb410f9c (docs/experiments/m35-f11-llama33-70b/f16-cublas-dsv4iq2-g4-gate.json)"
 }

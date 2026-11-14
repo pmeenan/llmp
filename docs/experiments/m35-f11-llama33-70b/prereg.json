@@ -1,0 +1,41 @@
+{
+ "format": "llmp-f11-prereg/1",
+ "name": "Llama 3.3 70B Instruct in vLLM's quantized formats (AWQ, act-order GPTQ, act-order compressed-tensors): native against vLLM",
+ "written": "2026-11-13, before any reference or native model run of this slice; the truth arm added the same day (owner rule of 2026-11-13, AGENTS.md rule 11), still before any model run",
+ "checkpoints": {
+  "awq": "casperhansen/llama-3.3-70b-instruct-awq@64d255621f40b42adaf6d1f32a47e1d4534c0f14 (AWQ GEMM, 4-bit, group 128, zero points, F16)",
+  "gptq": "shuyuej/Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8 (GPTQModel 1.4.0-dev, 4-bit, group 128, symmetric, desc_act true)",
+  "ct": "RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812 (compressed-tensors pack-quantized, 4-bit, group 128, symmetric, actorder group)"
+ },
+ "references": {
+  "awq": "vLLM v0.33.0 (llmp-vllm-reference:20261103, tools/reference/images/images.json)",
+  "gptq_ct": "vLLM v0.33.0 refuses both act-order formats at load (vLLM #54809, 2026-09-08: 'GPTQ group activation ordering (desc_act=True) is no longer supported'; 'Compressed-tensors group/dynamic activation ordering ... is no longer supported'). Their reference is the last vLLM build on these hosts from before that change: vllm/vllm-openai:qwen38-flash-next (local image sha256:fc120ece..., vLLM 0.1.dev20073+g8e685d198, built 2026-08-26; Mia's pinned launcher image, docs/experiments/fast-swap/baselines.md), whose GPTQ-Marlin and compressed-tensors WNA16 paths still apply the act-order permutation. The same old image also runs AWQ once as a cross-version control of the speed comparator."
+ },
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "the checkpoints' shared tokenizer.json (6b9e4e7f... for AWQ and GPTQ; the compressed-tensors file differs in bytes and is not used) through transformers in the vLLM v0.33.0 image: BOS 128000 then the corpus text's IDs without special tokens; every engine scores the same IDs",
+ "phases": {
+  "short": {
+   "ids": 1024,
+   "targets": 1023
+  },
+  "depth": {
+   "ids": 9216,
+   "targets": 9215
+  }
+ },
+ "quality": {
+  "native_geometry": "llmp-runtime, one slot, prefill chunk 512, F16 K/V, production defaults otherwise",
+  "reference_geometry": "vLLM, max-num-seqs 1, --enforce-eager, --kv-cache-dtype auto (the checkpoint's 16-bit dtype), raw_logprobs, at three max-num-batched-tokens geometries: 512, 1024 and 2048 (chunked prefill)",
+  "bounds_rule": "per format and phase, from vLLM's own spread: over all six ordered pairs of its three dumps (logits.py compare, 0.5-nat two-way near-tie rule), max_hard_mismatches = max(1, ceil(1.25 x the worst pair's hard mismatches)); max_mean_abs_nll_diff = the worst pair's mean |dNLL| x 1.25 rounded up to 3 decimals; max_abs_ppl_delta_pct = max(1.0, 1.25 x the worst pair's |PPL change| in percent), rounded to 4 decimals; near_tie 0.5. Written by `gate.sh vllm-bounds` to bounds-PHASE-FMT.json before any native run of that format, never edited; the floor of one hard mismatch is part of this rule (it is not 'the spread' when vLLM's own worst pair has none, and the report says so where it binds).",
+  "verdict": "a format's phase passes if EITHER (a) agreement: native's dump passes bounds-PHASE-FMT.json against each of the three vLLM dumps of its format, OR (b) truth: native is measured at least as close to the truth as vLLM (truth_rule). Both are run and reported for every format and phase; a phase that passes only by (b) says so.",
+  "truth": "tools/reference/llama_quant_forward.sh in llmp-hf-reference:20261103: transformers 5.22.1's LlamaDecoderLayer, LlamaRotaryEmbedding and LlamaRMSNorm in float32 (TF32 off, eager attention over query chunks, float64 log-softmax) over the checkpoint's own weights dequantized to float32 by the upstream libraries' formulas; it refuses to run unless its dequantization of every committed upstream golden module of the revision (AutoAWQ 0.2.9, GPTQModel 7.8.0, compressed-tensors 0.20.1; m35-c9-affine-decode, m35-f11b-actorder-decode) is SHA-256-equal. One run per format scores both phases.",
+  "truth_rule": "against the truth dump, per phase (logits.compare, 0.5-nat near-tie rule): native's mean |dNLL| <= the smallest of the three vLLM dumps' mean |dNLL|, native's |PPL change| <= the largest of theirs, and native's hard mismatches <= the largest of theirs (gate.sh quality)"
+ },
+ "speed": {
+  "comparator": "vLLM on the same checkpoint and Spark (the reference image of that format), --max-model-len 16384, --gpu-memory-utilization 0.6, CUDA graphs on, no prefix cache, --kv-cache-dtype auto; native: production defaults, F16 K/V, context 16384",
+  "c1": "bench.py speed --depths 8192 --gen 128 --repeats 3 --warmup, max-num-seqs 1 / one slot: prefill tok/s (a 1-token request) and decode tok/s ((tokens - 1) / (wall_gen - wall_1)), medians of the repeats",
+  "batch": "bench.py batch --cells 1,2,4 --prompt 1024 --gen 128, max-num-seqs 4 / four slots: aggregate decode tok/s per cell; F1's greedy rule (equal to solo or parting at a solo near tie under 0.5 nats) recorded",
+  "rule": "D-085: a cell where native is more than 10% slower than its vLLM comparator (native tok/s < comparator tok/s / 1.10) fails and is recorded as a failure; the act-order formats are additionally reported against native AWQ on the same model (same shapes, the same affine.split product after the gather)",
+  "f11b3_decision": "F11b-3 (removing the act-order gather) is needed now if either act-order format fails a speed cell against its vLLM comparator, or is more than 10% slower than native AWQ in prefill or decode at 8K; otherwise it is recorded as not needed by F11's workload and stays an optional optimization"
+ }
+}

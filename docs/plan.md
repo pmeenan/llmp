@@ -715,7 +715,27 @@ D1, D2 and T9 landed; details in the audit above):
       was already archived (Ternary-Bonsai-27B, 498 type-42 tensors). Still
       unarchived: EXL3 3inst (candidate `Volko76/Qwen2.5-Coder-0.5B-Instruct-exl3@783e470d`,
       early EXL3 0.0.1 with no `mcg`/`mul1`), Q8_1 and Q8_K (no checkpoint ships them).
-- [ ] **F11b-3** Remove most of the act-order input gather (D-133), measured end to end
+- [ ] **F11** (part 1 done 2026-11-13, [report](experiments/m35-f11-llama33-70b/README.md)):
+      Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors import and run on
+      the dense decoder; none is approved in `approvals.cc` or served. Quality against vLLM (v0.33.0 for AWQ; the pre-#54809 build for
+      act-order, RE-072) and an FP32 truth of the same weights: GPTQ and compressed-tensors
+      pass (native is 3–4× closer to the truth than BF16 vLLM); AWQ fails (0.0046 against
+      vLLM's 0.0027 short, BF16 affine tiles on an F16 model), so AWQ is not
+      quality-qualified. **Speed exception (recorded 2026-11-13, open until F11-2; not
+      owner-accepted):** GPTQ and compressed-tensors are quality-qualified but not
+      speed-qualified, and no format is: 8K prefill −58% to −60%, decode −12% to −13%,
+      C4 −58% to −59% against vLLM, all from the plain affine products. None may be
+      approved until its speed passes D-085 or the owner accepts the gap. Fixed on the way: compressed-tensors `weight_shape` publication,
+      `tokenizer.json` truncation/padding refusal, F16 cuBLAS products in F32 (RE-073).
+      Owed: an affine prefill GEMM; affine decode GEMV and multi-row decode; affine tile
+      arithmetic by the model's activation dtype (F16 for AWQ); the position-growing depth
+      error (RoPE suspected); NVFP4/FP8 Llama 3.3. The F16-cuBLAS change passed speed
+      (Qwen2.5 FP16 prefill 7% faster) and quality on the two families whose pins moved
+      (Qwen2.5 FP16, DeepSeek V4 IQ2_XXS), which were re-recorded (report, section 8). Then Nemotron 3 Super (part 2).
+- [ ] **F11b-3** *Not needed for F11 (2026-11-13):* end to end, act-order costs 3.3% (GPTQ)
+      and 2.7% (compressed-tensors) of 8K prefill and 0.1% of decode against AWQ on the same
+      host; the gap to vLLM is the affine products'. Kept as an optional optimization.
+      Remove most of the act-order input gather (D-133), measured end to end
       on the Llama 3.3 70B GPTQ checkpoint against vLLM as part of F11:
       (a) at import, fold `down_proj`'s input order into gate/up's output rows (their
       codes, scales, zero points and any bias, a lossless row permutation chosen by

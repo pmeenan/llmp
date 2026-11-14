@@ -1,0 +1,19 @@
+{
+  "slice": "F11-1",
+  "written": "2026-11-13, before the runs it governs",
+  "question": "Does accumulating and writing F16 cuBLAS products in F32 on NVIDIA (mul_mat_cublas.cu F32Output) slow or degrade models already served with F16 weights?",
+  "speed": {
+    "protocol": "speed_gate.py, family qwen25 (Qwen2.5 0.5B FP16, the served model whose prefill runs F16 cuBLAS products), 3 ABBA blocks, old = refbuild of main 2e3d4102, new = this tree, spark-b",
+    "bound": "D-085 coarse check: median new/old prefill_s <= 1.10 and median new/old decode_tok_s >= 1/1.10 at every cell",
+    "early_stop": "fail_only"
+  },
+  "quality": {
+    "rule": "every moved FrozenDigests pin is re-recorded only after the same family's independent-reference quality tests pass on the new tree (rule 11); a family with a moved pin and no passing quality test keeps upstream F16 output",
+    "tests": "the models label (models-split), read with -V for skips"
+  },
+  "decision_tree": {
+    "speed pass and quality pass": "keep F32 output for every F16 cuBLAS product on NVIDIA; re-record moved pins",
+    "speed fail": "limit F32 output to the products that need it (the output head) and rerun this check and the moved suites",
+    "quality fail in a family": "limit as above; never loosen a bound"
+  }
+}

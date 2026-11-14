@@ -232,7 +232,7 @@ new pin or source change.
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
-| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | import-only (AWQ GEMM, MLX affine and static compressed-tensors pack-quantized decode match AutoAWQ, MLX and compressed-tensors on real tensors; the archived act-order GPTQ and actorder = group compressed-tensors checkpoints import as `permuted_split` and decode bit-equal to GPTQModel on the CPU; the device decoder `affine.permuted_split` takes them, and model-level serving is F11's) |
+| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | Llama 3.3 70B AWQ, act-order GPTQ and act-order compressed-tensors import and run (F11 part 1, not approved): teacher-forced against vLLM and an FP32 forward of the same weights, GPTQ and compressed-tensors pass and are quality-qualified (native 3–4× closer to the truth than BF16 vLLM); AWQ fails and is not (0.0046 against vLLM's 0.0027, BF16 affine tiles on an F16 model); none is speed-qualified, a recorded exception open until F11-2: speed fails in every format (8K prefill −58% to −60%, decode −12% to −13%, C4 −58%), [report](experiments/m35-f11-llama33-70b/README.md) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
@@ -891,6 +891,9 @@ products (`attn_q_a`, `q_b`, `kv`, `output_a/b`) run the scoped I16 grant; their
 decode-row NLL against llama.cpp v0.6.0 on this GGUF (4,096 targets, chunks 1
 and 4) passes the pre-registered bounds, and its frozen pin was re-recorded
 ([D3a-h](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)).
+F11 (2026-11-13) moved it again (F16 cuBLAS products in F32): the same measure at 512-row
+chunks passes against llama.cpp v0.6.0, and the pin was re-recorded
+([F11](experiments/m35-f11-llama33-70b/README.md#8-the-f32-f16-cublas-change-on-served-models)).
 
 In M3, its IQ2_XXS gate/up, Q2_K down and F16 compressor APE tables retain
 their original bytes and precision. Plain greedy runs
@@ -2135,6 +2138,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 - **Checkpoints:** AWQ (`quant_method: "awq"`, `version: "gemm"`), GPTQ (`quant_method: "gptq"`,
   `bits: 4 | 8`), and `compressed-tensors` (`nvfp4-pack-quantized`, `pack-quantized` with
   symmetric midpoint zeros synthesis).
+- **Model-level (F11 part 1, 2026-11-13):** Llama 3.3 70B in the three formats runs on the dense
+  decoder; quality and speed against vLLM and an FP32 truth are in the
+  [F11 report](experiments/m35-f11-llama33-70b/README.md). Not approved or served: GPTQ and
+  compressed-tensors are quality-qualified but not speed-qualified (a recorded exception, open
+  until F11-2); AWQ is neither.
 - **Status (`Spec & Importer Only`):** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
   `Layout::kSplit` bytes and executes via `llmp.decode.matrix.affine.split`. Act-order weights
   import as `Layout::kPermutedSplit` (K sorted by group at import, plus an `input_order` part)

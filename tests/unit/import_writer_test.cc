@@ -286,6 +286,63 @@ class ImportWriterTest : public fixtures::ScratchTest {
     EXPECT_FALSE(std::filesystem::exists(destination));
   }
 };
+// compressed-tensors' weight_shape companions are semantic sources: checked
+// against the weight the reader assembled and published with their receipt
+// (F11: the archived RedHatAI Llama 3.3 W4A16 failed publication coverage).
+TEST_F(ImportWriterTest, CompressedTensorsWeightShapeIsCheckedAndPublished) {
+  using fixtures::E;
+  using fixtures::Entry;
+  const std::string config = R"({"model_type":"llama","architectures":["LlamaForCausalLM"],
+    "hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,
+    "num_key_value_heads":1,"head_dim":16,"max_position_embeddings":128,"rms_norm_eps":0.000001,
+    "rope_theta":10000,"hidden_act":"silu","vocab_size":10,"tie_word_embeddings":false,
+    "quantization_config":{"quant_method":"compressed-tensors","format":"pack-quantized",
+      "config_groups":{"group_0":{"weights":{"num_bits":4,"group_size":32,"strategy":"group",
+        "symmetric":true}}}}})";
+  const std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "F16", {10, 32}),
+      E("model.norm.weight", "F16", {32}),
+      E("lm_head.weight", "F16", {10, 32}),
+      E("model.layers.0.input_layernorm.weight", "F16", {32}),
+      E("model.layers.0.post_attention_layernorm.weight", "F16", {32}),
+      E("model.layers.0.self_attn.q_proj.weight_packed", "I32", {32, 4}),
+      E("model.layers.0.self_attn.q_proj.weight_scale", "F16", {32, 1}),
+      E("model.layers.0.self_attn.q_proj.weight_shape", "I64", {2}),
+      E("model.layers.0.self_attn.k_proj.weight", "F16", {16, 32}),
+      E("model.layers.0.self_attn.v_proj.weight", "F16", {16, 32}),
+      E("model.layers.0.self_attn.o_proj.weight", "F16", {32, 32}),
+      E("model.layers.0.mlp.gate_proj.weight", "F16", {64, 32}),
+      E("model.layers.0.mlp.up_proj.weight", "F16", {64, 32}),
+      E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
+  };
+  std::uint64_t data = 0, at = 0;
+  for (const Entry& e : entries) {
+    if (e.name.ends_with(".weight_shape")) at = data;
+    data += e.bytes;
+  }
+  for (const std::int64_t k : {32, 31}) {
+    std::vector<std::byte> shard = fixtures::Shard(entries);
+    const std::size_t shape = shard.size() - data + at;
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto le = fixtures::Le(static_cast<std::uint64_t>(i == 0 ? 32 : k), 8);
+      std::ranges::copy(le, shard.begin() + static_cast<std::ptrdiff_t>(shape + (i * 8)));
+    }
+    const auto source = dir_ / std::format("ct-{}", k);
+    Write(source / "config.json", config);
+    Write(source / "model.safetensors", shard);
+    auto checkpoint = ReadSafetensors(source);
+    ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+    auto plan = Normalize(std::move(*checkpoint), kFunded);
+    if (k != 32) {
+      ASSERT_FALSE(plan);
+      EXPECT_EQ(plan.error().reason, "weight_shape disagrees with its quantized weight");
+      continue;
+    }
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const auto written = WriteArtifact(*plan, Options("ct-store"));
+    ASSERT_TRUE(written) << test_support::Failed(written, &Error::ToString).value_or("");
+  }
+}
 TEST_F(ImportWriterTest, BuildProvenanceDoesNotChangeIdentityOrWeakenReceipts) {
   auto plan = Plan();
   ASSERT_TRUE(plan);

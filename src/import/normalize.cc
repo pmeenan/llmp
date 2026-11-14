@@ -2323,6 +2323,42 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       plan.semantic_.push_back({static_cast<std::uint32_t>(g_idx_ti), g_tensor.extent, digest});
     }
   }
+  // compressed-tensors' weight_shape companions: the logical [N, K] of the
+  // quantized weight the reader assembled beside them (hf_quant.cc), which
+  // they must state; each is a semantic source with its receipt.
+  constexpr std::string_view kWeightShape = ".weight_shape";
+  for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
+    const auto& st = plan.source_.tensors[ti];
+    if (!st.name.ends_with(kWeightShape) || SemanticTensor(table, st.name) ||
+        std::ranges::contains(plan.semantic_, static_cast<std::uint32_t>(ti),
+                              &SemanticReceipt::source))
+      continue;
+    const std::string weight = st.name.substr(0, st.name.size() - kWeightShape.size()) + ".weight";
+    const auto w = std::ranges::find(plan.source_.tensors, weight, &Tensor::name);
+    if (w == plan.source_.tensors.end() || !w->affine_pack)
+      return Bad("weight_shape without its quantized weight", ItemKind::kTensor, ti,
+                 Rule::kQuantization);
+    const std::uint64_t element = st.dtype == "I64" ? 8 : st.dtype == "I32" ? 4 : 0;
+    if (element == 0 || st.extent.bytes != 2 * element)
+      return Bad("weight_shape is not two I64 or I32 values", ItemKind::kTensor, ti,
+                 Rule::kQuantization);
+    std::vector<std::byte> bytes(static_cast<std::size_t>(st.extent.bytes));
+    if (auto read = input.Read(st.extent, 0, bytes); !read) return std::unexpected(read.error());
+    std::array<std::int64_t, 2> shape{};
+    for (std::size_t i = 0; i < 2; ++i) {
+      std::uint64_t value = 0;
+      for (std::uint64_t b = 0; b < element; ++b)
+        value |= std::to_integer<std::uint64_t>(bytes[(i * element) + b]) << (8 * b);
+      shape[i] = element == 8 ? std::bit_cast<std::int64_t>(value)
+                              : std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+    }
+    if (shape[0] < 0 || shape[1] < 0 || static_cast<std::uint64_t>(shape[0]) != w->affine_pack->n ||
+        static_cast<std::uint64_t>(shape[1]) != w->affine_pack->k)
+      return Bad("weight_shape disagrees with its quantized weight", ItemKind::kTensor, ti,
+                 Rule::kQuantization);
+    plan.semantic_.push_back(
+        {static_cast<std::uint32_t>(ti), st.extent, base::Sha256{}.Update(bytes).Finish()});
+  }
   const bool drafter = table.role == spec::StageRole::kDrafter;
   if (drafter) {
     if (target == nullptr)

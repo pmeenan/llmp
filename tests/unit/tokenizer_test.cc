@@ -2386,6 +2386,23 @@ std::string HfJson(
   return json;
 }
 
+// A checkpoint's encode-call truncation and padding (transformers and vLLM
+// override them per call) neither refuse nor change the tokenizer.
+TEST(HfTokenizer, EncodeCallTruncationAndPaddingAreIgnored) {
+  const auto plain = tok::ReadHfTokenizer(HfJson());
+  ASSERT_TRUE(plain);
+  std::string json = HfJson();
+  const std::string_view off = R"("truncation": null, "padding": null)";
+  json.replace(json.find(off), off.size(),
+               R"("truncation": {"direction": "Right", "max_length": 8196,
+      "strategy": "LongestFirst", "stride": 0}, "padding": {"strategy": "BatchLongest",
+      "direction": "Right", "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 0,
+      "pad_token": "<|end|>"})");
+  const auto spec = tok::ReadHfTokenizer(json);
+  ASSERT_TRUE(spec) << spec.error().reason;
+  EXPECT_EQ(spec->tokens.size(), plain->tokens.size());
+}
+
 TEST(HfTokenizer, ExtraSpecialTokenListsAndNamedMapsShareControlSemantics) {
   for (
       const std::string_view extras :

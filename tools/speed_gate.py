@@ -339,7 +339,7 @@ FAMILIES = {f.name: f for f in (
     Family("llama32", "llm", "llama32", V1_STORE, _dense("llama32", LLAMA32_Q8_V1),
            prompt_chars=26000, cells=(1, 4), template_prefix_tokens=26),
     Family("qwen25", "llm", "qwen25", V1_STORE, _dense("qwen25", QWEN25_FP16_V1),
-           prompt_chars=26000, cells=(1, 4)),
+           prompt_chars=26000, cells=(1, 4), template_prefix_tokens=21),
     # gpt-oss-120b MXFP4 (M3.5 F4): its import lives in F4's own store, not
     # yet the published one, so its runs name that store in LLMP_TEST_V1_STORE
     # (docs/experiments/m35-gpt-oss-120b); its production chunk, four slots.

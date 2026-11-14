@@ -28,6 +28,47 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-073: GGML accumulates F16 cuBLAS products in F16 and rounds their output to F16  (2026-11-13, status: worked-around, slice F11)
+
+- **Where:** GB10 (`sm_121`). GGML's `ggml_cuda_mul_mat_cublas` and
+  llmpalooza's copy (`src/kernels/ggml/mul_mat_cublas.cu`) used
+  `CUBLAS_COMPUTE_16F` with F16 output for F16 weights on NVIDIA from Turing
+  on; only Volta, RDNA4 and CDNA wrote F32.
+- **Observed:** Llama 3.3 70B AWQ has an F16 output head, and its 128,256
+  logits a row were summed over K 8,192 in F16. Teacher-forced over 1,023
+  targets, native sat 0.0238 nats mean |ΔNLL| from an FP32 forward of the same
+  weights, where vLLM sat 0.0027. With F32 accumulation and output (BF16
+  products already had it) native went to 0.0046 (0.0011 with the F16 affine
+  tiles F11 tried and reverted).
+- **Worked around:** F16 products accumulate in F32 and write F32 on the GB10
+  (`F32Output`); other NVIDIA parts keep upstream's choice until measured. The F16 output temporary is gone from the output head's pool
+  peak.
+- **Impact:** any F16 dense or dequantized-to-F16 cuBLAS product of any model.
+  On the GB10 it is faster, not slower, where measured: Qwen2.5 0.5B FP16 prefill −7.3% (C1)
+  and −6.8% (C4) time against main, decode unchanged (3 ABBA blocks), since
+  the F16 output temporary and its conversion are gone. Not measured on
+  GeForce parts, where F32 accumulation is half rate, so they keep F16 output. Pins moved for Qwen2.5
+  FP16 and DeepSeek V4 IQ2_XXS; both passed quality against their truths
+  before re-recording ([F11 report](experiments/m35-f11-llama33-70b/README.md#8-the-f32-f16-cublas-change-on-served-models)).
+- **Links:** [upstream/ggml.md](upstream/ggml.md),
+  [F11 report](experiments/m35-f11-llama33-70b/README.md).
+
+## RE-072: vLLM refuses act-order GPTQ and compressed-tensors checkpoints since #54809  (2026-11-13, status: worked-around, slice F11)
+
+- **Where:** vLLM v0.33.0 (`llmp-vllm-reference:20261103`). vLLM #54809
+  (2026-09-08) removed group activation ordering. `desc_act: true` GPTQ fails
+  at load ("GPTQ group activation ordering (desc_act=True) is no longer
+  supported", `gptq_utils.py`), as do compressed-tensors `actorder: group` or
+  `dynamic` ("... is no longer supported", `compressed_tensors.py`).
+- **Cost:** the pinned reference cannot serve the archived shuyuej GPTQ or the
+  RedHatAI W4A16 Llama 3.3 70B checkpoints.
+- **Workaround:** use the last vLLM build on the Sparks from before the change,
+  `vllm/vllm-openai:qwen38-flash-next` (local image `fc120ece…`, vLLM
+  `0.1.dev20073+g8e685d198`). On AWQ it ran within 1% of v0.33.0
+  ([F11](experiments/m35-f11-llama33-70b/README.md)). Pair it with an FP32
+  truth, because these builds run BF16 models in BF16.
+- **Links:** [upstream/vllm.md](upstream/vllm.md).
+
 ## RE-071: The NGC PyTorch reference image runs "float32" products in TF32 by default  (2026-11-13, status: worked-around, slice P1c)
 
 `llmp-hf-reference:20261103` (NGC PyTorch) sets

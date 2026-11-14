@@ -173,7 +173,8 @@ struct HostWeight {
 // with a tensor scale per stacked half.
 HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint64_t matrices,
                       std::mt19937& rng, bool tensor_scale = true, std::uint8_t stacked = 2,
-                      std::uint32_t block_rows = 128, std::uint32_t block_cols = 128) {
+                      std::uint32_t block_rows = 128, std::uint32_t block_cols = 128,
+                      bool zero_point = false) {
   HostWeight w;
   TensorFormat& f = w.format;
   f.encoding = decode::DecoderEncoding(id);
@@ -186,6 +187,7 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
     f.params.bits = 4;
     f.params.group = 32;
     f.params.scale = format::AffineScale::kBF16;
+    f.params.zero_point = zero_point;
   } else if (f.encoding == Encoding::kFp8Scaled) {
     f.params.block_rows = block_rows;
     f.params.block_cols = block_cols;
@@ -281,6 +283,9 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
           const std::uint16_t b = static_cast<std::uint16_t>(0x3a00U + (rng() % 0x0400U));
           std::memcpy(bytes.data() + i, &b, 2);
         }
+        break;
+      case PartRole::kZeros:  // every 4-bit zero point, each group its own
+        for (std::byte& b : bytes) b = B(static_cast<std::uint8_t>(rng()));
         break;
       case PartRole::kInputOrder: {  // a random permutation of 0..K-1 each matrix
         std::vector<std::uint32_t> order(k);
@@ -487,6 +492,32 @@ TEST_F(DecodeGpuTest, VectorAndMatrixProductsOfEveryDecoder) {
       std::printf("%s.%s: largest error %.3f of its bound\n",
                   std::string(decode::TemplateName(t)).c_str(),
                   std::string(decode::DecoderName(id)).c_str(), worst);
+    }
+  }
+}
+
+// Affine zero points (AWQ's, GPTQ's): every 4-bit zero its own, each group
+// reading its own, through the vector, tile and F32 tile products.
+TEST_F(DecodeGpuTest, AffineZeroPointsOfEveryGroup) {
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    const std::uint64_t k = KFor(id);
+    const auto w = Upload(MakeWeight(id, k, kN, 1, rng_, true, 2, 128, 128, true));
+    ASSERT_TRUE(w->format.params.zero_point);
+    for (const decode::Template t :
+         {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      for (const std::uint64_t rows : kRows) {
+        if (t == decode::Template::kVector && rows > decode::kMaxVectorRows) continue;
+        const std::string what =
+            std::format("{}.{} rows {}", decode::TemplateName(t), decode::DecoderName(id), rows);
+        SCOPED_TRACE(what);
+        const Inputs x = MakeInputs(rows, k, rng_);
+        const std::uint64_t y_stride = kOutputs + 1;
+        const Buffer y(rows * y_stride * sizeof(float));
+        const auto ran = RunProduct(t, *w, x, y, y_stride);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        ExpectProduct(y.Get<float>(), y_stride, x, *w, 0,
+                      Tolerance(id, t == decode::Template::kMatrix, k), what);
+      }
     }
   }
 }
