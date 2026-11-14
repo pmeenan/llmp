@@ -553,8 +553,12 @@ D1, D2 and T9 landed; details in the audit above):
       attention projections on `fp8_scaled.split` (Ornith/Muse prefill -36% to
       -66% vs vLLM); EXL3 8K prefill -76%, decode -21% (Muse); a serving-level
       ExLlamaV3 comparison (`exl3_speed.py` is a one-prompt harness).
-- [ ] **F4 follow-ups**: sinks operand on `fused.owner_attention` and
-      `ggml.flash_attn_ext.owners*` (+2.2 ms a C4 step); host turnaround between
+- [ ] **F4 follow-ups**: ~~sinks operand on `fused.owner_attention` and
+      `ggml.flash_attn_ext.owners*` (+2.2 ms a C4 step)~~ *done (F4a,
+      2026-11-14): the common owner MMA recipe takes the sinks at decode
+      (`GGML_MAX_SRC` 12, patch 0023); gpt-oss C2 +6.0%, C4 +3.3% (1.67 of the
+      2.2 ms a C4 step), greedy rule passes at C2/C4
+      ([F4a](experiments/m35-f4a-owner-sinks/README.md))*; host turnaround between
       decode steps (6.2-7.3 ms idle against 4.1 ms; the C8 gap); MMVQ bias/GLU
       fusion (`mul_mat_vec_q_moe`: 2 expert launches a layer against 4 + 3).
 - [ ] **G5** recover the 3-4% prefill cost of exact declared-F32 products:

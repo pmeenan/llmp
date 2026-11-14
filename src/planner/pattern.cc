@@ -1989,6 +1989,7 @@ struct OwnerPlan final : MatchDetail {
     std::uint64_t kd = 0, vd = 0, kv_heads = 0;
     std::vector<TensorId> k, v;       // each owner's cache view [D, Hk, C_o]
     std::vector<int> k_tail, v_tail;  // into tails, or -1
+    TensorId sinks{};                 // the layer's per-head sinks [H] (F4a), or none
     std::uint16_t component = 0;
   };
   std::vector<Kind> kinds;
@@ -2015,7 +2016,8 @@ constexpr std::uint32_t kOwnerGroup = 4;  // the owners of one node at most (op.
 // One owner's attention of a layer as the components emit it (attention.
 // dense): its queries a view of the layer's joined queries, K and V views
 // of the owner's cache leaves, each permuted and read once, its mask a
-// kMaskBuild's, no sinks, and its result's rows reshaped.
+// kMaskBuild's, its sinks (where its parameters have them) a dense F32
+// [H], and its result's rows reshaped.
 struct OwnerAttention {
   NodeId attention{};
   std::array<NodeId, 6> views{};  // q view, q permute, k view, k permute, v view, v permute
@@ -2023,6 +2025,7 @@ struct OwnerAttention {
   TensorId q{};                   // the joined queries
   TensorId k{}, v{};              // the cache views [D, Hk, C_o]
   TensorId mask{};
+  TensorId sinks{};
   std::uint8_t owner = 0;
   std::uint64_t first_row = 0, query_rows = 0;
 };
@@ -2030,10 +2033,11 @@ struct OwnerAttention {
 std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id) {
   const ir::Node& a = c.node(id);
   if (a.key != Prim(Op::kAttention) || c.taken(id) || a.batch != ir::Batch::kPerOwner ||
-      a.nsrc < 4 || a.source(4).valid() || !a.src[3].valid()) {
+      a.nsrc < 4 || !a.src[3].valid() || a.source(4).valid() != a.Params<ir::AttnParams>().sinks) {
     return std::nullopt;
   }
   OwnerAttention o;
+  o.sinks = a.source(4);
   o.attention = id;
   o.owner = c.tensor(a.out[0]).segment;
   // A permute (0, 2, 1, 3) of a view, each read once, by the next.
@@ -2088,6 +2092,13 @@ std::optional<OwnerAttention> OwnerAttentionAt(const MatchContext& c, NodeId id)
   if (c.producer(o.mask).key != Prim(Op::kMaskBuild)) {
     return std::nullopt;
   }
+  if (o.sinks.valid()) {
+    const ir::TensorDesc& s = c.tensor(o.sinks);
+    if (s.format.encoding != format::Encoding::kF32 || s.format.layout != format::Layout::kDense ||
+        !ir::IsContiguous(s) || s.ne(0) != q.ne(1) || ir::Elements(s.shape()) != s.ne(0)) {
+      return std::nullopt;
+    }
+  }
   const auto rows = c.OnlyReader(a.out[0]);
   if (!rows || c.node(*rows).key != Prim(Op::kReshape) || c.taken(*rows)) {
     return std::nullopt;
@@ -2129,6 +2140,7 @@ bool OwnerNodesImplemented(const MatchContext& c, const OwnerPlan& plan, bool bo
                      {view.ne(0), bounded ? view.ne(2) : kind.cells, view.ne(1), 1}));
         }
       }
+      if (layer.sinks.valid()) add(DescOf(format::Encoding::kF32, {plan.heads}));
       const ir::TensorDesc out =
           DescOf(format::Encoding::kF32, {layer.vd, plan.heads, plan.rows, active});
       const std::array<const ir::TensorDesc*, 1> outputs = {&out};
@@ -2192,7 +2204,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
       const auto o = OwnerAttentionAt(c, g.producer(c.node(rows).src[0]));
       const OwnerAttention& prev = owners.back();
       if (!o || o->rows != rows || o->owner != prev.owner + 1 || o->q != first->q ||
-          o->first_row != prev.first_row + prev.query_rows) {
+          o->sinks != first->sinks || o->first_row != prev.first_row + prev.query_rows) {
         return std::nullopt;
       }
       owners.push_back(*o);
@@ -2225,6 +2237,7 @@ std::optional<Match> OwnerAttentionMatch(const MatchContext& c, NodeId anchor) {
     layer.kd = q.ne(0);
     layer.vd = c.tensor(first->v).ne(0);
     layer.kv_heads = c.tensor(first->k).ne(1);
+    layer.sinks = first->sinks;
     std::vector<TensorId> masks;
     std::vector<NodeId> group;
     for (const OwnerAttention& o : owners) {
@@ -2573,6 +2586,7 @@ void OwnerRewrite(RewriteContext& c, const Match& m, std::size_t index) {
         b.SetJoined();
       }
     }
+    if (layer.sinks.valid()) sources.at(source_count++) = c.Map(layer.sinks);
     const TensorId attention = b.Fused(
         FusedKind::kOwnerAttention, std::span(sources).first(source_count),
         ir::OwnerAttnParams{.attn = plan.attn, .owners = active, .cohort = n, .offset = first})[0];

@@ -216,19 +216,18 @@ std::expected<std::uint64_t, KernelFailure> PlanStableTopK(const LaunchContext& 
 std::expected<void, KernelFailure> RunStableTopK(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunSelectedMask(LaunchContext& launch, ggml_tensor* node);
 
-// Explicit owner attention only. Fixed ten-source layout: Q, mask, four K
-// slots, four V slots; inactive slots are null. Cohort2/3 uses all active
-// roots; cohort4/8/12 retains four roots per call. Equal-width partial cohorts
-// use canonical offset groups of up to four roots on the whole original grid.
-// The planner selects it for the fused owner attention where its capability
-// accepts (capabilities.cc).
+// Explicit owner attention only. Fixed layout: Q, mask, four K
+// slots, four V slots, the optional sinks (source 10, F4a); inactive slots are null. Cohort2/3 uses
+// all active roots; cohort4/8/12 retains four roots per call. Equal-width partial cohorts use
+// canonical offset groups of up to four roots on the whole original grid. The planner selects it
+// for the fused owner attention where its capability accepts (capabilities.cc).
 inline constexpr const char* kFlashAttnOwnersName = "llmp.flash_attn.owner_roots";
 ggml_tensor* FlashAttnOwnersNode(ggml_context* context, ggml_tensor* q, ggml_tensor* mask,
                                  const std::array<ggml_tensor*, 4>& k,
                                  const std::array<ggml_tensor*, 4>& v,
                                  std::uint32_t logical_cohort = 4, std::uint32_t owner_count = 4,
                                  std::uint32_t owner_offset = 0, float logit_softcap = 0,
-                                 bool bounded_roots = false);
+                                 bool bounded_roots = false, ggml_tensor* sinks = nullptr);
 
 // F16 or F32 [cells, rows or Pad(rows,32)] causal, local-ring or block mask. Positions is a
 // packed I32 vector; first_row selects the independent segment. window=0

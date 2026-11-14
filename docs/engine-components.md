@@ -146,7 +146,7 @@ take from MLX, vLLM/FlashInfer, SGLang, ExLlamaV3 and TensorRT-LLM, is
 **As built** (`src/ir`, `kernels/reference/exec.h`). Op set v1's
 semantics are written in `ir/op.h`: GGML's at the pin wherever GGML has
 the op (shapes, broadcasting, `nb` strides and views), and the cited model
-definitions for the composites. A node has up to ten sources and four
+definitions for the composites. A node has up to eleven sources (ten before F4a) and four
 outputs (routing's ids and weights, the gated delta rule's attention and
 state); a store's output is a view of its cache, and node
 order is execution order. Shape rules are one function the builder makes

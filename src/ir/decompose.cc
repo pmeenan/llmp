@@ -1482,13 +1482,15 @@ Outputs DecomposeOwnerAttention(D& d, const ParamBytes& params) {
   const auto p = Get<OwnerAttnParams>(params);
   const std::uint64_t n = p.owners;
   const std::uint64_t cohort = p.cohort == 0 ? n : p.cohort;
-  if (!d.check(n >= 1 && n <= 4 && !p.attn.sinks, GraphError::kParams,
-               "one to four owners, no sinks") ||
+  const std::uint64_t sinks = p.attn.sinks ? 1 : 0;
+  if (!d.check(n >= 1 && n <= 4, GraphError::kParams, "one to four owners") ||
       !d.check(cohort <= kMaxOwnerCohort && std::uint64_t{p.offset} + n <= cohort,
                GraphError::kParams, "a group within its cohort") ||
-      !d.need(2 + (2 * n), 2 + (2 * n))) {
+      !d.need(2 + (2 * n) + sinks, 2 + (2 * n) + sinks)) {
     return {};
   }
+  // Every owner's attention reads the layer's one sinks vector.
+  const TensorId sink = sinks != 0 ? d.s(2 + (2 * n)) : TensorId{};
   const TensorDesc& q = d.t(d.s(0));
   const TensorDesc& mask = d.t(d.s(1));
   if (!d.check(q.ne(3) == n && mask.ne(3) == n && mask.ne(2) == 1, GraphError::kShape,
@@ -1507,7 +1509,7 @@ Outputs DecomposeOwnerAttention(D& d, const ParamBytes& params) {
     }
     const TensorId qo = b.View(d.s(0), S(q.ne(0), r, q.ne(2), 1), q.nb, o * q.nb[3]);
     const TensorId mo = b.View(d.s(1), S(cells, r, 1, 1), mask.nb, o * mask.nb[3]);
-    const TensorId a = b.Attention(qo, k, v, mo, {}, p.attn);
+    const TensorId a = b.Attention(qo, k, v, mo, sink, p.attn);
     out = out.valid() ? b.Concat(out, a, 3) : a;
   }
   return One(out);

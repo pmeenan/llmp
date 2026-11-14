@@ -274,13 +274,15 @@ LLMP_FUSED(kAddId, "add_id", 0, 3, 3, InferFused, ValidateNone, kFixed, kWhole, 
 // o] and its mask mask[:C_o, :R, 0, o] (the first C_o cells and R rows
 // of its own matrix, so each owner keeps its mask's row padding);
 // [Dv, H, R, owners], owner o's attention at o. One to four owners.
+// With its attention's sinks (F4a) a last source, sinks [H] F32, every
+// owner's (the layer's one weight).
 // Its cohort and offset (amended 2026-10-09) place the node among a
 // step's joined owners when they run as several nodes of up to four
 // (GGML's four-root carriers): the cohort is every joined owner, the
 // offset the node's first one there. Like a product's accumulation, they
 // are hashed choices that do not change the definition (an
 // implementation partitions its grid by them); 0 and 0 is a lone node.
-LLMP_FUSED(kOwnerAttention, "owner_attention", sizeof(OwnerAttnParams), 4, 10, InferFused,
+LLMP_FUSED(kOwnerAttention, "owner_attention", sizeof(OwnerAttnParams), 4, 11, InferFused,
            ValidateAttention, kFixed, kWhole, true, DecomposeOwnerAttention, kDecomposition, 0, -1,
            -1)
 // A batch key, never a node (the builder and verifier refuse one, and it

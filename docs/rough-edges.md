@@ -1316,6 +1316,13 @@ reference (`unit.Qwen38OpsTest.TensorCoreAttentionAtTwelveQueryHeadsPerKvHead`),
 and the check still refuses sinks at that ratio
 ([qwen38-native](experiments/qwen38-native/README.md#re-030)).
 
+**Owner roots (F4a, 2026-11-14):** the common owner MMA recipe reads sinks
+the same way (`sinks_f[column % group]` from the tile's first head). It
+takes them only on tiles of one head, or of eight where eight divides the
+ratio (gpt-oss's 64 over 8), and refuses sinks on any other group and on
+its runtime fallback, which has no sink term (`fattn_owner_common.{cc,cu}`,
+`AcceptsOwnerAttentionCommon`).
+
 ---
 
 ## RE-029: A job's kernel launches can block its lane while the stream is busy  (2026-09-27, status: worked-around)

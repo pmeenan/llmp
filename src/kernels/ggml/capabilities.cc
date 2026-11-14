@@ -1347,16 +1347,15 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
   return !bounded || (rows == 1 && lone_pair && widest == cells);
 }
 
-// Group-one compiled owner MMA. The qualified owner implementation has
-// priority; this accepts the same shared operation over additional shapes.
+// Compiled owner MMA (group one, or eight at decode where it divides the ratio). The qualified
+// owner implementation has priority; this accepts the same shared operation over additional shapes.
 bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::OwnerAttnParams>(q);
   if (!Built(q) || !p || p->owners < 1 || p->owners > 4) return false;
   const std::int64_t cohort = p->cohort == 0 ? p->owners : p->cohort;
   if (!OwnerCohortCarrierValid(cohort, p->owners, p->offset)) return false;
   const auto& a = p->attn;
-  if (a.scale != 1.0F || a.max_bias != 0 || a.sinks || a.sparse_any || a.n_kv_max != 0)
-    return false;
+  if (a.scale != 1.0F || a.max_bias != 0 || a.sparse_any || a.n_kv_max != 0) return false;
   if (!std::isfinite(a.softcap) || a.softcap < 0.0F) return false;
 
   const auto* query = Operand(q, 0);
@@ -1367,7 +1366,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
 
   const auto sources = std::ranges::count_if(
       q.operands, [](const ex::OperandFormat& o) { return o.operand < ex::kOutputOperand; });
-  if (sources != 2 + 2 * static_cast<std::ptrdiff_t>(p->owners)) return false;
+  if (sources != 2 + 2 * static_cast<std::ptrdiff_t>(p->owners) + (a.sinks ? 1 : 0)) return false;
 
   const auto kd = static_cast<std::int64_t>(query->ne[0]);
   const auto vd = static_cast<std::int64_t>(val0->ne[0]);
@@ -1435,6 +1434,20 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   shape.mma_compiled =
       OwnerCommonMmaCompiled(kd, vd, cells, a.softcap) && (!bounded || all_aligned);
   if (!shape.mma_compiled && cells > 512) return false;
+  // Sinks (F4a): the layer's dense F32 [heads], at one row an owner (decode),
+  // on the MMA kernel only (the
+  // runtime fallback has no sink term). Its tiles take one or eight heads of
+  // a KV head, eight only where they divide the ratio, so every tile's sinks
+  // are real heads' (RE-030; fattn_owner_common.cu).
+  if (a.sinks) {
+    const auto* sinks = Operand(q, static_cast<std::uint8_t>(2 + (2 * p->owners)));
+    // Decode rows only: the multirow (prompt) tiles with sinks are not qualified.
+    if (!shape.mma_compiled || rows != 1 || sinks == nullptr || sinks->encoding != Encoding::kF32 ||
+        sinks->layout != Layout::kDense ||
+        sinks->ne != std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(q_heads), 1, 1, 1} ||
+        !KnownAligned(*sinks, 4) || !NativePacked(*sinks, 4))
+      return false;
+  }
 
   if (!CheckOwnerCommonShape(shape).has_value()) return false;
 

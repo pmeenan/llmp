@@ -2157,16 +2157,21 @@ std::expected<void, KernelFailure> Lowering::MakeFused(NodeId id, const ir::Node
 // fused.owner_attention as GGML's owner-root node (fattn_owner.h): its
 // queries, mask and each owner's K and V views as the node's sources, the
 // cohort's partition (an offset for a partial cohort's groups only, as
-// the builders give it), the original F32 softcap, and
-// bounded roots where a cache is narrower than the mask.
+// the builders give it), the original F32 softcap,
+// bounded roots where a cache is narrower than the mask, and the layer's
+// sinks where the attention has them (its last source; F4a).
 std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Node& n) {
   const auto p = n.Params<ir::OwnerAttnParams>();
   const std::uint32_t owners = p.owners;
   const std::uint32_t cohort = p.cohort == 0 ? owners : p.cohort;
-  if (owners < 1 || owners > 4 || n.nsrc != 2 + (2 * owners) || n.nout != 1) {
+  const std::uint32_t sinks = p.attn.sinks ? 1 : 0;
+  if (owners < 1 || owners > 4 || n.nsrc != 2 + (2 * owners) + sinks || n.nout != 1) {
     return Refused("an owner attention of other than one to four owners");
   }
-  if (p.attn.scale != 1.0F || p.attn.max_bias != 0.0F || p.attn.sinks || p.attn.sparse_any ||
+  if (sinks != 0 && Selected(id) != kFlashAttnOwnersCommonName) {
+    return Refused("owner attention sinks need the common owner recipe");
+  }
+  if (p.attn.scale != 1.0F || p.attn.max_bias != 0.0F || p.attn.sparse_any ||
       p.attn.n_kv_max != 0 || !std::isfinite(p.attn.softcap) || p.attn.softcap < 0.0F) {
     return Refused("an owner attention the owner-root kernel does not take");
   }
@@ -2181,11 +2186,13 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
     if (k.at(o) == nullptr || v.at(o) == nullptr) return Refused("an owner's cache was not made");
   }
   if (q == nullptr || mask == nullptr) return Refused("an owner attention's sources were not made");
+  ggml_tensor* sink = sinks != 0 ? source(2 + (2 * owners)) : nullptr;
+  if (sinks != 0 && sink == nullptr) return Refused("an owner attention's sinks were not made");
   for (std::uint32_t o = 0; o < owners; ++o) bounded = bounded || k.at(o)->ne[1] != mask->ne[0];
   const std::uint32_t node_offset =
       (Selected(id) == kFlashAttnOwnersName && !detail::PartialOwnerCohort(cohort)) ? 0U : p.offset;
-  ggml_tensor* t =
-      FlashAttnOwnersNode(c_, q, mask, k, v, cohort, owners, node_offset, p.attn.softcap, bounded);
+  ggml_tensor* t = FlashAttnOwnersNode(c_, q, mask, k, v, cohort, owners, node_offset,
+                                       p.attn.softcap, bounded, sink);
   if (auto m = Matches(p_.tensor(n.out[0]), t, "owner attention"); !m) {
     return std::unexpected(m.error());
   }

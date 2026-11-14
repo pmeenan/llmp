@@ -208,7 +208,7 @@ static_assert(sizeof(pl::RootAlignmentFact) <= 16 && sizeof(kn::InputSlot) <= 51
 static_assert(sizeof(std::pair<llmp::ir::TensorDesc, std::uint64_t>) <= 176);
 static_assert(sizeof(kg::PlanStep) <= 64 && sizeof(kn::TensorUse) <= 64);
 static_assert(llmp::execution::Registry::kMaxImplementations == 512);
-static_assert(llmp::ir::kMaxSources == 10 && llmp::ir::kMaxOutputs == 4);
+static_assert(llmp::ir::kMaxSources == 11 && llmp::ir::kMaxOutputs == 4);
 // Exact logical rank adds eight ABI bytes per transient operand descriptor.
 // These bounded selection vectors remain within the metadata allowance below.
 static_assert(sizeof(llmp::execution::OperandMemory) <= 48 &&
@@ -225,9 +225,11 @@ struct BoundStepAbi {
 };
 static_assert(sizeof(BoundStepAbi) <= 128 && sizeof(llmp::execution::Choice) <= 40 &&
               sizeof(llmp::execution::Plan::Step) <= 80);
+// Source pointers at GGML_MAX_SRC (12 since GGML patch 0023, F4a), which
+// covers ir::kMaxSources (11).
 constexpr std::uint64_t kBindCopies =
-    3 * kLaunches * (40 + 80 + 2 * 129 + 128 + 10 * 8 + 8 + 128) + 256 * 1024 + kMiB;
-static_assert(kBindCopies == 10182656);
+    3 * kLaunches * (40 + 80 + 2 * 129 + 128 + 12 * 8 + 8 + 128) + 256 * 1024 + kMiB;
+static_assert(kBindCopies == 10379264);
 constexpr std::uint64_t kMetadataOwners =
     3 * ar::kMaxDirectoryEntries * (32 + 2 * 256) +  // directory names/growth
     192 * kMiB +                                     // overlapping bounded JSON documents

@@ -14,7 +14,7 @@
 
 namespace llmp::kernels::ggml {
 inline constexpr const char* kFlashAttnOwnersCommonName = "llmp.flash_attn.owner_roots.mma_common";
-// Compiled tile coverage, not model head/slot policy. The ten-source carrier
+// Compiled tile coverage, not model head/slot policy. The carrier (ten sources, eleven with sinks)
 // holds at most four roots; wider logical cohorts retain their existing recipe.
 struct OwnerCommonShape {
   std::int64_t head = 0;  // alias of kd for existing callers

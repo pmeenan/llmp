@@ -3856,16 +3856,17 @@ ggml_tensor* FlashAttnOwnersNode(ggml_context* context, ggml_tensor* q, ggml_ten
                                  const std::array<ggml_tensor*, 4>& k,
                                  const std::array<ggml_tensor*, 4>& v, std::uint32_t logical_cohort,
                                  std::uint32_t owner_count, std::uint32_t owner_offset,
-                                 float logit_softcap, bool bounded_roots) {
-  static_assert(GGML_MAX_SRC == 10);
-  // The pinned factory requires fewer than GGML_MAX_SRC arguments, although
-  // descriptors and traversal support all ten slots. Preserve its custom tag
-  // parameters, then install the final real dependency in the remaining slot.
+                                 float logit_softcap, bool bounded_roots, ggml_tensor* sinks) {
+  static_assert(GGML_MAX_SRC == 12);
+  // q, mask, k0..k3, v0..v3 and the optional sinks (source 10). The factory
+  // takes nine arguments here; the last V and the sinks are installed
+  // directly after it, as real dependencies of the node.
   const auto vd = v[0] != nullptr ? v[0]->ne[0] : q->ne[0];
   auto* node =
       Custom(context, GGML_TYPE_F32, {vd, q->ne[2], q->ne[1], owner_count},
              {q, mask, k[0], k[1], k[2], k[3], v[0], v[1], v[2]}, kTagFlashAttnOwners.data());
   node->src[9] = v[3];
+  node->src[10] = sinks;
   // The softcap is an F32 operation parameter, including fractional values.
   WithInts(node, {static_cast<std::int32_t>(logical_cohort),
                   owner_count == 4 ? 0 : static_cast<std::int32_t>(owner_count),

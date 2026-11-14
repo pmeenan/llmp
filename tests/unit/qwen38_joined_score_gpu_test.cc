@@ -132,7 +132,7 @@ static_assert(kFactoryRequired <= kFactoryHostBytes && kFactoryHostBytes <= kHos
 static_assert(ir::Graph::kMaxNodes == 65536 && ir::Graph::kMaxTensors == 131072);
 static_assert(sizeof(ir::Node) <= 160 && sizeof(ir::TensorDesc) <= 160);
 static_assert(sizeof(pl::Selected) <= 128);
-static_assert(ir::kMaxSources == 10 && ir::kMaxOutputs == 4);
+static_assert(ir::kMaxSources == 11 && ir::kMaxOutputs == 4);
 static_assert(sizeof(llmp::kernels::ggml::PlanStep) <= 64);
 static_assert(sizeof(std::string) <= 32 && sizeof(en::SlotLifecycle::Range) <= 24);
 static_assert(kShapes * (4096 * (32 + 129) + 64 * 1024) + 2 * 8 * kMiB +

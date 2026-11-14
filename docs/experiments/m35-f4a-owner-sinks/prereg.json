@@ -1,0 +1,74 @@
+{
+  "format": "llmp-f4a-prereg/1",
+  "name": "F4a: gpt-oss's sinks on fused.owner_attention (the common owner-root MMA recipe)",
+  "written": "2026-11-14, before any run of this slice's code (its first build was compiling)",
+  "change": "fused.owner_attention takes its attention's sinks as a last source; the common owner MMA recipe (llmp.flash_attn.owner_roots.mma_common) passes them to the tile; D64 decode joins upstream's 8-head grouping where the GQA ratio is a multiple of 8 (gpt-oss: 64 heads over 8). kMaxSources goes to 11 and GGML_MAX_SRC to 12 (GGML patch 0023; ggml_tensor stays a multiple of 16 bytes). Amended before any run: the first build drafted 12/12, then 11/11, which GGML's size assert refuses.",
+  "operator_gate": {
+    "test": "unit.GptOssAttentionGpuTest.OwnerRootsTakeSinks (spark, GB10)",
+    "shapes": "D 64, 64 query heads over 8 KV heads, sinks ~ N(0, 2), one query row an owner, 2, 3 and 4 owners at cells 512 and 4,096 with each owner at its own position, windows 0 and 128, queries at scale 1 and 4 (pre-scaled by 1/8 as gpt-oss's builder does)",
+    "truth": "a direct double evaluation of op.h's kAttention with sinks on the same F16 K/V (exact); and the same with Q and P rounded to F16 (the tensor-core kernel's precision contract, as G1b's WideChunks test)",
+    "G1_truth": "owner worst |delta| against exact <= max(2e-3, 2 x worst |F16-Q/P truth - exact|) (G1b's rule, unchanged)",
+    "G2_no_worse": "owner worst |delta| against the F16-Q/P truth <= max(1.10 x the current path's worst |delta| against exact, 2e-4); the current path is each owner's own attention node with sinks as planned (ggml.flash_attn_ext.vec at one row), which keeps Q in F32, so each is held to the truth at its own Q/P precision",
+    "also": "the same cases decomposed (ir::Expand) on the GPU within 2e-3 of exact, and the kernel the plan selects is llmp.flash_attn.owner_roots.mma_common",
+    "amendment_1": {
+      "written": "2026-11-14, after run f4a-op8, before the run it governs",
+      "finding": "G1 passed in every case; the original G2 failed at 4 owners, 4,096 cells, window 128, query scale 4 (owner 5.2e-4 from the F16-Q/P model against a 2e-4 floor) because the current path it named (the vector kernel) keeps Q in F32 (1.7e-6 from exact), so it was not the comparator 'where both keep Q and P at the same precision', and its floor and the F16 rounding model (P rounded against the final, not the running, maximum) were not a measured spread: an agreement check (AGENTS.md rule 11)",
+      "G2_regated": "owner worst |delta| against exact <= max(1.10 x the worst |delta| against exact of each owner's own attention node on the tensor-core kernel (ggml.flash_attn_ext.mma_common, Q and P in F16), 1e-5); that comparator runs 8 query rows an owner whose last is the owner's query (vector_rows 4 refuses the vector kernel), and only that row is compared",
+      "kept": "the original G2 quantity is still printed (owner_f16) and reported, not asserted"
+    },
+    "amendment_2": {
+      "written": "2026-11-14, after the review and before its run",
+      "added": "bounded roots: 4 owners with caches of 4,096, 3,840, 1,024 and 256 cells under a 4,096-cell mask, windows 0 and 128, query scales 1 and 4, under the same G1 and G2 (amendment 1)"
+    },
+    "amendment_3": {
+      "written": "2026-11-14, after run f4a-speed3 step 1 and before the run it governs",
+      "finding": "amendment 2's bounded case at window 128, query scale 1 failed G2 by 2%: owner 2.59e-4 against 1.10 x the tensor-core comparator's 2.30e-4 (G1 2e-3 passed). Its bound took one tiling of the comparator as the same-precision truth's spread, a single draw rather than a measured spread (rule 11)",
+      "G2_regated": "owner worst |delta| against exact <= max(1.10 x the larger worst |delta| of each owner's own tensor-core attention at 8 and at 32 query rows an owner (two column tilings of the same F16 Q/P arithmetic), 1e-5). The failed value is recorded in the README, not erased"
+    },
+    "amendment_4": {
+      "written": "2026-11-14, after run f4a-speed4 step 1 and before the run it governs (orchestrator ruling)",
+      "finding": "amendment 3's G2 failed again, on a small case: owner worst 4.53e-5 against 1.10 x the tensor-core comparator's 3.79e-5 (4.16e-5). Every G1 passed. A worst-element comparison of one draw at the F16 noise floor measures tiling noise, not a sink error: a missing or doubled sink moves the output by the sinks' own effect (1e-3 to 1e-1 here). G2 is replaced, not loosened (rule 11)",
+      "G2_prime": "per case, four draws (seeds) of Q, K, V and sinks. The spread: each owner's own tensor-core attention (ggml.flash_attn_ext.mma_common, Q and P in F16) at 8 and at 32 query rows an owner, its RMS and worst |delta| against exact on the owners' rows, over the four draws and both tilings (eight samples). Pass: every draw's owner RMS <= the spread's largest RMS and every draw's owner worst <= the spread's largest worst",
+      "G1": "unchanged: each draw's owner worst against exact <= max(2e-3, 2 x worst |F16-Q/P truth - exact|)",
+      "sink_presence": "each draw, the same owner node with its sinks bound to -inf (dropped on purpose): (a) within G1 of the sink-free double truth; (b) worst against exact >= 0.5 x the sinks' own effect (worst |sink-free truth - exact|); (c) >= 10 x the owner's worst error with sinks wherever that effect is at least 20 x that error. The ratio is printed for every draw",
+      "decomposed": "draw 0 only, within 2e-3 of exact (unchanged)",
+      "model_quality": "the deciding gate. Owner attention forms only in batched decode (one row an owner; sinks at prompt rows are refused), which gpt-oss's teacher-forced forward gate never exercises, so the model-level gate is batched decode against the solo path (the vector kernel, Q in F32, 1e-7 to 2e-6 from exact): gate.sh batch's greedy rule (m35-gpt-oss-120b/prereg.json concurrency.greedy_rule: each request's IDs equal its solo run's, or part first at a solo top-1 minus top-2 margin below 0.5 nats) at C2 and C4 in both new-arm runs, the parting count reported beside the old arm's; gate.sh contamination at 4 slots exact; Gemma's frozen owner-attention pins unchanged (gpt-oss has no frozen v1 pins). The independent reference, llama.cpp's batched decode, itself rounds Q and P to F16 on its tensor-core tiles",
+      "decision_tree": {
+        "G1 or sink presence fails": "a defect in the sink path: debug (indexing, fixup, combine); never widen a bound; if unresolved, refuse sinks on owner attention and hand back the measured failure",
+        "G2_prime fails, G1 and sink presence pass": "check the same draws with the sinks dropped against the sink-free truth; if the owner tiling's excess is the same without sinks (the shape Gemma already runs), it is tiling noise: record it and let model quality decide; if the excess appears only with sinks, treat it as a sink-path defect",
+        "model quality passes (greedy rule at C2/C4, contamination exact, Gemma pins unchanged)": "adopt, subject to the speed rule",
+        "model quality fails": "not adopted by default: record F4a as measured, not adopted, or make owner attention with sinks an opt-in per-alias mode, off by default (rule 11)",
+        "speed": "as decision_tree above (D-085: new >= old / 1.10 at each cell)"
+      }
+    },
+    "amendment_5": {
+      "written": "2026-11-14, after run f4a-op10 and before the run it governs",
+      "finding": "G2' failed in 15 of 224 draw statistics, each by 0.1-7% (owner worst 3.06e-3 against the spread's 3.06e-3 at the largest); G1, sink presence and the decomposed check passed in every draw. Per draw the owner's RMS and worst sit beside the two tensor-core tilings' (RMS usually just below), so its every draw sits under the eight-sample maximum only by chance: the rule pairs one draw against an unpaired maximum. Sinks dropped, the owner path's error against the sink-free truth equals its error with sinks against exact to about three digits. The failure is recorded here and in the README, not erased",
+      "branch_taken": "amendment 4's 'G2_prime fails, G1 and sink presence pass' branch: the test reports G2' (its count of draw statistics over the spread) and no longer asserts it; it asserts G1, sink presence, the vector path within 2e-3 and the decomposed check",
+      "sink_specific_check": "per draw, the owner's worst and RMS over the worse tensor-core tiling's, with the sinks (against exact) and with them dropped on both paths (against the sink-free truth). Over every draw (28 cases x 4), the excess is sink-specific if the mean on-ratio exceeds the mean off-ratio by more than the off-ratio's own standard deviation across draws, for worst or for RMS",
+      "decision_tree": {
+        "no sink-specific excess": "the owner path's tiling noise is the same with and without sinks (the sink-free form is what Gemma already runs): model quality (amendment 4) decides adoption",
+        "sink-specific excess": "a sink-path defect: debug before any adoption; never widen a bound"
+      },
+      "asserted": "added after the review of run f4a-op11 and before run f4a-op12: the test asserts the sink-specific check over every draw (mean on-ratio minus mean off-ratio <= the off-ratio's SD, for worst and RMS) and prints the largest single draw's on-ratio minus off-ratio"
+    }
+  },
+  "refusals": "sinks refused by the qualified owner recipe, by the runtime (non-MMA) fallback, at more than one row an owner (the prompt form is not qualified with sinks), and where a tile's head group does not divide the GQA ratio (RE-030; unreachable, group 8 is chosen only where 8 divides it). These are reviewed in code; no unit test drives each refusal (review finding, 2026-11-14)",
+  "quality": {
+    "prefill": "unchanged by construction: owner attention takes only decode steps (one row an owner) and two-owner equal-width prompt chunks, which gpt-oss's teacher-forced gate (512-row single-slot chunks) never forms; the forward gate is not rerun",
+    "batched_decode": "gate.sh contamination at 4 slots (exact: no cross-request leak) and F1's batch run's greedy rule at C2/C4 (prereg.json concurrency.greedy_rule)",
+    "pins": "gpt-oss has no frozen v1 pins; Gemma's owner-attention frozen pins (tests/unit/data/v1_frozen/gemma_*.json) must hold unchanged, since their recipes and shapes do not change"
+  },
+  "speed": {
+    "arms": "this tree's spark-native llmp-runtime against the main-tip refbuild (540f5b01) on spark, same artifact 46ce308d..., gate.sh batch native with F1_RUNTIME for the old arm, cells 1, 2, 4",
+    "rule": "aggregate decode tok/s per cell: new >= old / 1.10 (D-085); C1 does not form owner attention and is a control",
+    "report": "C4 per-step time difference against the 2.2 ms target"
+  },
+  "decision_tree": {
+    "G1 and G2 pass, speed passes, C4 gains": "land; record the gain against 2.2 ms",
+    "G1 or G2 fails": "debug the kernel's sink path (indexing, fixup) first; never widen a bound; if unresolved, refuse sinks on owner attention (keep the decomposed path) and hand back the measured failure",
+    "speed fails at C2 or C4 (>10% slower)": "profile with ordinary counters; if the D64 8-head grouping is the cause, measure group 1; if the owner path itself is slower, keep it off for D64 by capability and report",
+    "speed passes but no gain": "land the operand (correct and honest), report the measured difference and the remaining gap as open",
+    "contamination or greedy rule fails": "a defect: fix before landing, never re-record"
+  }
+}

@@ -21,6 +21,10 @@ struct FlashAttnOwners {
   const ggml_tensor* q = nullptr;
   const ggml_tensor* mask = nullptr;
   std::array<const ggml_tensor*, 4> k{}, v{};
+  // The layer's per-query-head sinks, F32 [heads] (every owner's; F4a), or
+  // null. Only the common MMA recipe takes them (fattn_owner_common.h); the
+  // qualified recipe refuses them.
+  const ggml_tensor* sinks = nullptr;
   ggml_tensor* output = nullptr;
   // Two/three roots use their whole physical-stream grid directly. Four roots
   // per call in an eligible whole-eight or whole-twelve wave split
@@ -72,7 +76,8 @@ struct FlashAttnOwners {
 // cap50 and every one-query contract retain the previous 16384-cell limit.
 std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& inputs);
 
-// Graph adapter for the distinct ten-source custom node. These never reinterpret
+// Graph adapter for the distinct custom node: q, mask, k0..k3, v0..v3 and,
+// from F4a, the sinks in source 10 (GGML_MAX_SRC 12, GGML patch 0023). These never reinterpret
 // a legacy FLASH descriptor or invent a contiguous K/V source allocation.
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersFromNode(ggml_tensor* node);
 std::expected<void, KernelFailure> CheckFlashAttnOwnersNode(const ggml_tensor* node);

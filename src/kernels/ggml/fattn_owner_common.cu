@@ -27,15 +27,19 @@ bool AllKvCellsAligned(const FlashAttnOwners& in) {
   return true;
 }
 
-// Upstream's query head grouping (switch_ncols2, fattn.cu:194-286), built for head size 128
-// and one row an owner (decode): a GQA ratio that is a multiple of 8 takes 8 query heads of
-// a KV head a tile, which reads each K/V cell once for the eight where the group-one tile
-// reads it eight times over (Muse Glimmer's 32 heads over 2, in a twelve-owner decode).
+// Upstream's query head grouping (switch_ncols2, fattn.cu:194-286), built for head sizes
+// 128 and 64 and one row an owner (decode): a GQA ratio that is a multiple of 8 takes 8
+// query heads of a KV head a tile, which reads each K/V cell once for the eight where the
+// group-one tile reads it eight times over (Muse Glimmer's 32 heads over 2 at D128, in a
+// twelve-owner decode; gpt-oss's 64 over 8 at D64 with sinks, F4a). A tile's sinks are
+// read from its first head, so the group must divide the ratio (it does here).
 constexpr int kOwnerGroup = 8;
 bool OwnerGrouped(const FlashAttnOwners& in) {
   const auto kv_heads = in.k[0]->ne[2];
-  return in.q->ne[0] == 128 && in.v[0]->ne[0] == 128 && in.q->ne[1] == 1 && in.logit_softcap == 0 &&
-         kv_heads > 0 && in.q->ne[2] % kv_heads == 0 && (in.q->ne[2] / kv_heads) % kOwnerGroup == 0;
+  const auto d = in.q->ne[0];
+  return (d == 128 || d == 64) && in.v[0]->ne[0] == d && in.q->ne[1] == 1 &&
+         in.logit_softcap == 0 && kv_heads > 0 && in.q->ne[2] % kv_heads == 0 &&
+         (in.q->ne[2] / kv_heads) % kOwnerGroup == 0;
 }
 
 template <int D, int Columns, int Group, bool Softcap, bool Bounded = false>
@@ -125,9 +129,9 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
   ggml_cuda_kernel_launch(
       flash_attn_owner_f16<D, D, Columns, Group, Softcap, false, false, Bounded, true>, main_launch,
       static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
-      static_cast<const char*>(nullptr), maximum.ptr, static_cast<float*>(in.output->data),
-      metadata.ptr, 1.0f, 0.0f, 1.0f, 1.0f, static_cast<std::uint32_t>(heads),
-      static_cast<float>(in.logit_softcap), D,
+      in.sinks != nullptr ? static_cast<const char*>(in.sinks->data) : nullptr, maximum.ptr,
+      static_cast<float*>(in.output->data), metadata.ptr, 1.0f, 0.0f, 1.0f, 1.0f,
+      static_cast<std::uint32_t>(heads), static_cast<float>(in.logit_softcap), D,
       init_fastdiv_values(static_cast<std::uint64_t>(query_rows)), heads, owners,
       static_cast<std::int32_t>(in.q->nb[1]), static_cast<std::int32_t>(in.q->nb[2]),
       static_cast<std::int32_t>(in.q->nb[3]), D, cells, kvheads, owners,
@@ -171,7 +175,7 @@ std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Ca
     }
     return call.template operator()<D, Columns, 1, false, Bounded>();
   };
-  if constexpr (D == 128) {
+  if constexpr (D == 128 || D == 64) {
     if (OwnerGrouped(in)) return call.template operator()<D, 1, kOwnerGroup, false, Bounded>();
   }
   return in.q->ne[1] <= 8 ? column.template operator()<8>() : column.template operator()<32>();
@@ -406,6 +410,9 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   plan.columns = plan.group > 1 ? 1 : in.q->ne[1] <= 8 ? 8 : 32;
   plan.query_tiles = static_cast<int>((in.q->ne[1] + plan.columns - 1) / plan.columns);
   plan.gqa = static_cast<int>(in.q->ne[2] / in.k[0]->ne[2]);
+  // A tile reads its heads' sinks from its first head (RE-030): whole groups only.
+  if (in.sinks != nullptr && plan.gqa % plan.group != 0)
+    return Rejected("owner common MMA sinks need whole query-head groups");
   const auto dispatch_res =
       in.bounded_roots
           ? Dispatch<true>(in,

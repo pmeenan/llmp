@@ -118,6 +118,7 @@ std::expected<detail::OwnerPartition, KernelFailure> detail::PlanOwnerPartition(
 }
 
 std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& in) {
+  if (in.sinks != nullptr) return Rejected("owner attention sinks need the common recipe");
   const bool partial = detail::PartialOwnerCohort(in.logical_cohort);
   if (partial) {
     if (in.owner_offset >= in.logical_cohort || in.owner_offset % 4 != 0 ||
@@ -217,9 +218,12 @@ std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& i
   return {};
 }
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersFromNode(ggml_tensor* node) {
-  static_assert(GGML_MAX_SRC == 10);
+  static_assert(GGML_MAX_SRC == 12);
   if (!node || LlmpOpOf(node) != LlmpOp::kFlashAttnOwners || node->view_src)
-    return Rejected("not a ten-source owner attention custom node");
+    return Rejected("not an owner attention custom node");
+  // The qualified recipe takes no sinks (the common one does).
+  if (node->src[10] != nullptr || node->src[11] != nullptr)
+    return Rejected("owner attention sinks need the common recipe");
   const auto cohort = LlmpOpInt(node, 0);
   if (cohort != 2 && cohort != 3 && cohort != 4 && cohort != 8 && cohort != 12 &&
       !detail::PartialOwnerCohort(static_cast<std::uint32_t>(cohort)))

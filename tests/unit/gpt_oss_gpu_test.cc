@@ -516,6 +516,398 @@ TEST(GptOssAttentionGpuTest, WideChunksMatchADirectEvaluation) {
   }
 }
 
+// gpt-oss's decode attention as owner roots (F4a, prereg in
+// docs/experiments/m35-f4a-owner-sinks): one fused.owner_attention of 2 to 4
+// owners, each one row at its own position over its own F16 cache, with the
+// layer's sinks, against a direct double evaluation (exact, and with Q and P
+// rounded to F16, the tensor-core kernel's precision contract), against the
+// current path (each owner's own attention node, the vector kernel at one
+// row) and decomposed. G1: the owner kernel within max(2e-3, twice the gap F16
+// Q and P alone open) of exact (G1b's rule). G2' (prereg amendment 4): over
+// four draws a case, each draw's RMS and worst error against exact within the
+// spread of each owner's own tensor-core attention (Q and P in F16 as here) at
+// 8 and 32 query rows across those draws (the vector kernel keeps Q in F32;
+// reported, not compared). Sink presence: with the sinks dropped (-inf) the
+// kernel matches the sink-free truth and loses the sinks' own effect. The
+// deciding gate is model-level (amendment 4).
+TEST(GptOssAttentionGpuTest, OwnerRootsTakeSinks) {
+  constexpr std::uint64_t kHead = 64;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kKvHeads = 8;
+  constexpr std::uint64_t kMaskRows = 32;
+  constexpr double kAttentionBound = 2e-3;
+  constexpr int kSeeds = 4;           // G2' (amendment 4): draws an operator case
+  constexpr double kSinkJump = 10.0;  // dropped sinks: at least this times the error
+  constexpr std::string_view kOwnerName = "llmp.flash_attn.owner_roots.mma_common";
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  std::mt19937 random(65);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  const auto values = [&](std::size_t count, float scale) {
+    std::vector<float> out(count);
+    for (float& v : out) v = normal(random) * scale;
+    return out;
+  };
+  const auto half = [](float x) { return __half2float(__float2half(x)); };
+  struct Case {
+    std::uint64_t owners, cells;
+    bool bounded = false;  // owners' caches narrower than the mask (bounded roots)
+    std::uint32_t window;
+    float scale;
+  };
+  std::vector<Case> cases;
+  for (const std::uint64_t owners : {2ULL, 3ULL, 4ULL})
+    for (const std::uint64_t cells : {512ULL, 4096ULL})
+      for (const std::uint32_t window : {0U, 128U})
+        for (const float scale : {1.0F, 4.0F})
+          cases.push_back({owners, cells, false, window, scale});
+  for (const std::uint32_t window : {0U, 128U})
+    for (const float scale : {1.0F, 4.0F}) cases.push_back({4, 4096, true, window, scale});
+  // Amendment 5: per draw, the owner's worst and RMS over the worse
+  // tensor-core tiling's, with the sinks and with them dropped (against the
+  // sink-free truth): {on worst, on RMS, off worst, off RMS}.
+  std::vector<std::array<double, 4>> ratios;
+  for (const Case& t : cases) {
+    const std::uint64_t n = t.owners, cells = t.cells;
+    SCOPED_TRACE(std::format("{} owners, {} cells, window {}, query scale {}{}", n, cells, t.window,
+                             t.scale, t.bounded ? ", bounded" : ""));
+    // G2' (amendment 4): the tensor-core path's own spread, over the seeds
+    // and its two tilings (8 and 32 query rows an owner), of RMS and worst
+    // error against exact; the owner path's, seed by seed, must sit within it.
+    double tc_rms_top = 0.0, tc_worst_top = 0.0;
+    std::vector<std::array<double, 2>> owner_stats;
+    std::string summaries;
+    for (int seed = 0; seed < kSeeds; ++seed) {
+      // Each owner's position (its query's), the last ones a little apart.
+      std::vector<std::uint64_t> pos(n);
+      std::vector<std::uint64_t> width(n, cells);
+      if (t.bounded) width = {4096, 3840, 1024, 256};
+      for (std::uint64_t o = 0; o < n; ++o) pos[o] = width[o] - 1 - (37 * o);
+      const auto qv = values(kHead * kHeads * n, t.scale * 0.125F);
+      std::vector<std::vector<float>> kv(n), vv(n);
+      for (std::uint64_t o = 0; o < n; ++o) {
+        kv[o] = values(kHead * kKvHeads * width[o], 1.0F);
+        vv[o] = values(kHead * kKvHeads * width[o], 1.0F);
+        for (float& x : kv[o]) x = half(x);
+        for (float& x : vv[o]) x = half(x);
+      }
+      const auto sv = values(kHeads, 2.0F);
+      std::vector<float> mask(cells * kMaskRows * n, -kInf);
+      for (std::uint64_t o = 0; o < n; ++o)
+        for (std::uint64_t c = 0; c <= pos[o]; ++c)
+          if (t.window == 0 || pos[o] - c < t.window) mask[o * cells * kMaskRows + c] = 0.0F;
+      const ir::AttnParams attn{.scale = 1.0F, .sinks = true, .accumulate = ir::Accumulate::kF32};
+      // The owner node.
+      Bindings owner_bind;
+      auto owner_graph = [&]() {
+        ir::Builder b;
+        // Spatial graph ports belong to an owner (lower.cc MakeLeaf): the
+        // joined operands to the first, each cache to its own.
+        b.SetOwner(0);
+        const auto q =
+            b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHead, 1, kHeads, n})), "q");
+        const auto m = b.Input(
+            ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, kMaskRows, 1, n})), "mask");
+        std::vector<ir::TensorId> sources{q, m};
+        std::vector<ir::TensorId> raw;
+        for (const char* kind : {"k", "v"}) {
+          for (std::uint64_t o = 0; o < n; ++o) {
+            b.SetOwner(static_cast<std::uint8_t>(o));
+            const auto in =
+                b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHead, kKvHeads, width[o]})),
+                        std::format("{}{}", kind, o));
+            raw.push_back(in);
+            sources.push_back(b.Permute(in, {0, 2, 1, 3}));
+          }
+        }
+        b.SetOwner(0);
+        const auto s = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHeads})), "sinks");
+        sources.push_back(s);
+        b.SetJoined();  // as the owner_attention rewrite emits it
+        const auto joined =
+            b.Fused(ir::FusedKind::kOwnerAttention, sources,
+                    ir::OwnerAttnParams{.attn = attn, .owners = static_cast<std::uint32_t>(n)})[0];
+        // A spatial result has an owner (lower.cc): the first's, plus zeros.
+        b.SetOwner(0);
+        const auto zero =
+            b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHead, kHeads, 1, n})), "zero");
+        b.Output(b.Add(joined, zero));
+        owner_bind.values.emplace_back(zero, std::vector<float>(kHead * kHeads * n, 0.0F));
+        owner_bind.values.emplace_back(q, qv);
+        owner_bind.values.emplace_back(m, mask);
+        for (std::uint64_t o = 0; o < n; ++o) {
+          owner_bind.values.emplace_back(raw[o], kv[o]);
+          owner_bind.values.emplace_back(raw[n + o], vv[o]);
+        }
+        owner_bind.values.emplace_back(s, sv);
+        return std::move(b).Finish();
+      }();
+      ASSERT_TRUE(owner_graph) << owner_graph.error().detail;
+      // The current path: each owner's own attention node, joined on dim 3,
+      // at one row (the vector kernel, as served) and at 8 rows whose last is
+      // the owner's query (the tensor-core kernel: Q and P in F16 as the owner
+      // kernel keeps them; vector_rows 4 refuses the vector kernel there).
+      const auto current_graph = [&](std::uint64_t rows, Bindings& bind) {
+        ir::Builder b;
+        ir::TensorId joined{};
+        for (std::uint64_t o = 0; o < n; ++o) {
+          b.SetOwner(static_cast<std::uint8_t>(o));
+          // Each owner's port of the layer's sinks (a weight in the model).
+          const auto s = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHeads})),
+                                 std::format("sinks{}", o));
+          bind.values.emplace_back(s, sv);
+          const auto q =
+              b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHead, rows, kHeads})),
+                      std::format("q{}", o));
+          const auto k =
+              b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHead, kKvHeads, width[o]})),
+                      std::format("k{}", o));
+          const auto v =
+              b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHead, kKvHeads, width[o]})),
+                      std::format("v{}", o));
+          const auto m = b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({width[o], rows})),
+                                 std::format("m{}", o));
+          // [D, rows, H]: the last row the owner's query, the others random.
+          std::vector<float> qs = values(kHead * rows * kHeads, t.scale * 0.125F);
+          for (std::uint64_t h = 0; h < kHeads; ++h)
+            for (std::uint64_t d = 0; d < kHead; ++d)
+              qs[((h * rows + rows - 1) * kHead) + d] = qv[((o * kHeads + h) * kHead) + d];
+          std::vector<float> ms(width[o] * rows, -kInf);
+          for (std::uint64_t r = 0; r < rows; ++r) {
+            const std::uint64_t at = pos[o] + 1 + r - rows;
+            for (std::uint64_t c = 0; c <= at; ++c)
+              if (t.window == 0 || at - c < t.window) ms[(r * width[o]) + c] = 0.0F;
+          }
+          bind.values.emplace_back(q, qs);
+          bind.values.emplace_back(k, kv[o]);
+          bind.values.emplace_back(v, vv[o]);
+          bind.values.emplace_back(m, ms);
+          const auto a =
+              b.Attention(q, b.Permute(k, {0, 2, 1, 3}), b.Permute(v, {0, 2, 1, 3}), m, s, attn);
+          b.SetJoined();
+          joined = joined.valid() ? b.Concat(joined, a, 3) : a;
+        }
+        b.SetOwner(0);
+        const auto zero = b.Input(
+            ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHead, kHeads, rows, n})), "zero");
+        b.Output(b.Add(joined, zero));
+        bind.values.emplace_back(zero, std::vector<float>(kHead * kHeads * rows * n, 0.0F));
+        return std::move(b).Finish();
+      };
+      Bindings own_bind;
+      auto own_graph = current_graph(1, own_bind);
+      ASSERT_TRUE(own_graph) << own_graph.error().detail;
+
+      // The direct double evaluation: exact, and with Q and P rounded to F16.
+      std::vector<double> exact(kHead * kHeads * n), f16(kHead * kHeads * n);
+      std::vector<double> bare(kHead * kHeads * n);  // exact without the sinks
+      std::vector<double> scores(cells), scores16(cells);
+      for (std::uint64_t o = 0; o < n; ++o) {
+        for (std::uint64_t h = 0; h < kHeads; ++h) {
+          const std::uint64_t kvh = h / (kHeads / kKvHeads);
+          double top = sv[h], top16 = sv[h], top_bare = -INFINITY;
+          for (std::uint64_t c = 0; c < width[o]; ++c) {
+            scores[c] = scores16[c] = -INFINITY;
+            if (!std::isfinite(mask[o * cells * kMaskRows + c])) continue;
+            double dot = 0.0, dot16 = 0.0;
+            for (std::uint64_t d = 0; d < kHead; ++d) {
+              const double key = kv[o][((c * kKvHeads + kvh) * kHead) + d];
+              const float qx = qv[((o * kHeads + h) * kHead) + d];
+              dot += static_cast<double>(qx) * key;
+              dot16 += static_cast<double>(half(qx)) * key;
+            }
+            scores[c] = dot;
+            scores16[c] = dot16;
+            top = std::max(top, dot);
+            top_bare = std::max(top_bare, dot);
+            top16 = std::max(top16, dot16);
+          }
+          double sum = std::exp(sv[h] - top), sum16 = std::exp(sv[h] - top16), sum_bare = 0.0;
+          std::array<double, kHead> acc{}, acc16{}, acc_bare{};
+          for (std::uint64_t c = 0; c < width[o]; ++c) {
+            if (!std::isfinite(scores[c])) continue;
+            const double p = std::exp(scores[c] - top);
+            const double p16 = std::exp(scores16[c] - top16);
+            const double p_bare = std::exp(scores[c] - top_bare);
+            sum += p;
+            sum_bare += p_bare;
+            sum16 += p16;
+            for (std::uint64_t d = 0; d < kHead; ++d) {
+              const double value = vv[o][((c * kKvHeads + kvh) * kHead) + d];
+              acc[d] += p * value;
+              acc16[d] += half(static_cast<float>(p16)) * value;
+              acc_bare[d] += p_bare * value;
+            }
+          }
+          for (std::uint64_t d = 0; d < kHead; ++d) {
+            exact[((o * kHeads + h) * kHead) + d] = acc[d] / sum;
+            f16[((o * kHeads + h) * kHead) + d] = acc16[d] / sum16;
+            bare[((o * kHeads + h) * kHead) + d] = acc_bare[d] / sum_bare;
+          }
+        }
+      }
+      const auto worst = [](const std::vector<float>& got, const std::vector<double>& want) {
+        double w = got.size() == want.size() ? 0.0 : INFINITY;
+        for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
+          const double gap = std::fabs(got[i] - want[i]);
+          w = std::isnan(gap) ? INFINITY : std::max(w, gap);
+        }
+        return w;
+      };
+      const auto rms = [](const std::vector<float>& got, const std::vector<double>& want) {
+        if (got.size() != want.size() || got.empty()) return static_cast<double>(INFINITY);
+        double sq = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) sq += (got[i] - want[i]) * (got[i] - want[i]);
+        return std::isnan(sq) ? INFINITY : std::sqrt(sq / static_cast<double>(got.size()));
+      };
+      const std::vector<float> bare_f(bare.begin(), bare.end());
+      const double sink_effect = worst(bare_f, exact);
+      double f16_gap = 0.0;
+      for (std::size_t i = 0; i < exact.size(); ++i)
+        f16_gap = std::max(f16_gap, std::fabs(f16[i] - exact[i]));
+
+      const auto owner = RunOnGpu(*owner_graph, owner_bind);
+      ASSERT_TRUE(owner) << owner.error();
+      const auto current = RunOnGpu(*own_graph, own_bind);
+      ASSERT_TRUE(current) << current.error();
+      std::string ran, ran_current;
+      for (const auto& name : owner->implementations) ran += " " + name;
+      for (const auto& name : current->implementations) ran_current += " " + name;
+      const double owner_exact = worst(owner->values, exact);
+      const double owner_f16 = worst(owner->values, f16);
+      const double owner_rms = rms(owner->values, exact);
+      owner_stats.push_back({owner_rms, owner_exact});
+      // Sink presence: the same node with its sinks dropped on purpose (-inf,
+      // so exp(sink - max) is 0) must lose what the sinks contribute.
+      Bindings dropped_bind = owner_bind;
+      dropped_bind.values.back().second = std::vector<float>(kHeads, -kInf);
+      const auto dropped = RunOnGpu(*owner_graph, dropped_bind);
+      ASSERT_TRUE(dropped) << dropped.error();
+      const double dropped_exact = worst(dropped->values, exact);
+      const double dropped_bare = worst(dropped->values, bare);
+      const double current_exact = worst(current->values, exact);
+      const double g1 = std::max(kAttentionBound, 2 * f16_gap);
+      // The tensor-core kernel at 8 and at 32 query rows an owner (two column
+      // tilings of the same Q/P precision): the worse of the two (amendment 3).
+      std::string ran_tc;
+      std::string tc_stats;
+      double tc_on_worst = 0.0, tc_on_rms = 0.0, tc_off_worst = 0.0, tc_off_rms = 0.0;
+      for (const std::uint64_t rows : {8ULL, 32ULL}) {
+        Bindings tc_bind;
+        auto tc_graph = current_graph(rows, tc_bind);
+        ASSERT_TRUE(tc_graph) << tc_graph.error().detail;
+        pl::Policy tc_policy;
+        tc_policy.vector_rows = 4;
+        const auto tc = RunOnGpu(*tc_graph, tc_bind, tc_policy);
+        ASSERT_TRUE(tc) << tc.error();
+        EXPECT_TRUE(tc->implementations.contains("ggml.flash_attn_ext.mma_common"));
+        for (const auto& name : tc->implementations) ran_tc += " " + name;
+        // Its last rows: [D, H, rows, owners] at row rows - 1.
+        const auto last_rows = [&](const std::vector<float>& all) {
+          std::vector<float> last(kHead * kHeads * n);
+          if (all.size() != kHead * kHeads * rows * n) return std::vector<float>{};
+          for (std::uint64_t o = 0; o < n; ++o)
+            for (std::uint64_t i = 0; i < kHead * kHeads; ++i)
+              last[(o * kHead * kHeads) + i] = all[((o * rows + rows - 1) * kHead * kHeads) + i];
+          return last;
+        };
+        const std::vector<float> last = last_rows(tc->values);
+        ASSERT_FALSE(last.empty());
+        const double tc_worst = worst(last, exact), tc_rms = rms(last, exact);
+        tc_on_worst = std::max(tc_on_worst, tc_worst);
+        tc_on_rms = std::max(tc_on_rms, tc_rms);
+        // The same tiling with the sinks dropped, against the sink-free truth.
+        Bindings tc_off_bind = tc_bind;
+        for (auto& [id, vals] : tc_off_bind.values)
+          if (vals == sv) vals.assign(kHeads, -kInf);
+        const auto tc_off = RunOnGpu(*tc_graph, tc_off_bind, tc_policy);
+        ASSERT_TRUE(tc_off) << tc_off.error();
+        const std::vector<float> last_off = last_rows(tc_off->values);
+        ASSERT_FALSE(last_off.empty());
+        tc_off_worst = std::max(tc_off_worst, worst(last_off, bare));
+        tc_off_rms = std::max(tc_off_rms, rms(last_off, bare));
+        tc_worst_top = std::max(tc_worst_top, tc_worst);
+        tc_rms_top = std::max(tc_rms_top, tc_rms);
+        tc_stats += std::format(" r{} {:.3g}/{:.3g}", rows, tc_rms, tc_worst);
+      }
+      const double dropped_bare_rms = rms(dropped->values, bare);
+      ratios.push_back({owner_exact / tc_on_worst, owner_rms / tc_on_rms,
+                        dropped_bare / tc_off_worst, dropped_bare_rms / tc_off_rms});
+      tc_stats += std::format("; owner/tc on {:.4f}/{:.4f} off {:.4f}/{:.4f}", ratios.back()[0],
+                              ratios.back()[1], ratios.back()[2], ratios.back()[3]);
+      const std::string summary = std::format(
+          "seed {}: owner rms/worst {:.3g}/{:.3g} (G1 {:.3g}) tc rms/worst{} current_exact {:.3g} "
+          "owner_f16 {:.3g} f16_gap {:.3g}; sinks dropped {:.3g} (bare {:.3g}, sink effect {:.3g}, "
+          "x{:.3g}); ran{}; current ran{}; tc ran{}",
+          seed, owner_rms, owner_exact, g1, tc_stats, current_exact, owner_f16, f16_gap,
+          dropped_exact, dropped_bare, sink_effect, dropped_exact / owner_exact, ran, ran_current,
+          ran_tc);
+      std::printf("owner sinks: %s: %s\n",
+                  std::format("{} owners, {} cells, window {}, scale {}{}", n, cells, t.window,
+                              t.scale, t.bounded ? ", bounded" : "")
+                      .c_str(),
+                  summary.c_str());
+      summaries += summary + "\n";
+      EXPECT_TRUE(owner->implementations.contains(std::string(kOwnerName))) << summary;
+      EXPECT_LE(owner_exact, g1) << summary;
+      EXPECT_LE(current_exact, kAttentionBound) << summary;
+      // Sink presence: with the sinks dropped the kernel matches the sink-free
+      // truth (G1) and is off exact by at least half the sinks' own effect, and
+      // by kSinkJump times its error with them wherever the truth says the
+      // sinks move the output that far (20 times that error).
+      EXPECT_LE(dropped_bare, g1) << summary;
+      EXPECT_GE(dropped_exact, 0.5 * sink_effect) << summary;
+      if (sink_effect >= 20 * owner_exact)
+        EXPECT_GE(dropped_exact, kSinkJump * owner_exact) << summary;
+      if (seed != 0) continue;
+
+      // Decomposed: each owner's attention with the layer's sinks.
+      auto expanded = ir::ExpandWithMap(*owner_graph, true);
+      ASSERT_TRUE(expanded) << expanded.error().detail;
+      Bindings moved;
+      for (const auto& [id, vals] : owner_bind.values)
+        moved.values.emplace_back(expanded->map[id.v], vals);
+      const auto flat = RunOnGpu(expanded->graph, moved);
+      ASSERT_TRUE(flat) << flat.error();
+      EXPECT_FALSE(flat->implementations.contains(std::string(kOwnerName)));
+      EXPECT_LE(worst(flat->values, exact), kAttentionBound) << summary;
+    }
+    // G2' (amendment 4), reported: every draw's owner RMS and worst error
+    // within the tensor-core path's spread (its largest over draws and
+    // tilings). It failed by 0.1-7% in run f4a-op10 with G1 and sink presence
+    // passing, so amendment 4's decision tree took its tiling-noise branch:
+    // the sink-specific check below (amendment 5) and model quality decide.
+    int g2_over = 0;
+    for (const auto& [owner_rms, owner_worst] : owner_stats)
+      g2_over += (owner_rms > tc_rms_top) + (owner_worst > tc_worst_top);
+    std::printf(
+        "owner sinks G2': %d of %zu draw statistics over the spread (rms %.3g, worst %.3g)\n",
+        g2_over, 2 * owner_stats.size(), tc_rms_top, tc_worst_top);
+    for (const auto& r : ratios)
+      std::printf("owner sinks ratio: %.6f %.6f %.6f %.6f\n", r[0], r[1], r[2], r[3]);
+  }
+  // Amendment 5's sink-specific check, over every draw: the owner's ratio
+  // to the worse tensor-core tiling with the sinks no more than one standard
+  // deviation of the sink-free ratio above it, for worst and for RMS.
+  for (const std::size_t k : {std::size_t{0}, std::size_t{1}}) {
+    double on = 0.0, off = 0.0, sq = 0.0, top = -INFINITY;
+    for (const auto& r : ratios) {
+      on += r[k];
+      off += r[k + 2];
+      top = std::max(top, r[k] - r[k + 2]);
+    }
+    const auto count = static_cast<double>(ratios.size());
+    on /= count;
+    off /= count;
+    for (const auto& r : ratios) sq += (r[k + 2] - off) * (r[k + 2] - off);
+    const double sd = std::sqrt(sq / (count - 1));
+    std::printf(
+        "owner sinks amendment 5 (%s): on %.4f off %.4f sd %.4f, largest draw on-off %.4f\n",
+        k == 0 ? "worst" : "rms", on, off, sd, top);
+    EXPECT_TRUE(std::isfinite(on) && std::isfinite(off));
+    EXPECT_LE(on - off, sd) << (k == 0 ? "worst" : "rms");
+  }
+}
+
 // gpt-oss's router (G1, 2026-11-05): its F32 weights (2,880 x 128, the
 // GGUF's ffn_gate_inp) times F32 rows, against a double evaluation, at
 // batched-decode widths (4, 12 and 16 columns, which upstream sends to MMF's

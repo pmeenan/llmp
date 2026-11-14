@@ -547,6 +547,9 @@ and current upstream master has not been checked.
   (`src/kernels/ggml/validate_ext.cc`) refuses sinks unless the ratio is a
   multiple of 8. DeepSeek V4 (64) passes, and Qwen3.8 has no sinks, so there
   is no cost for current models.
+  The owner-root recipe (`fattn_owner_common.cu`, F4a, 2026-11-14) takes
+  sinks only on tiles of one head or of 8 heads where 8 divides the ratio
+  (gpt-oss's 64 over 8), and refuses any other group.
 - **Upstream master:** unchanged at `8019dc563` (`sinks_f[jc % ncols2]`).
 - **Upstream refs:** none found.
 - **Proposed action:** a small issue and PR bounding the read by the head
@@ -1592,3 +1595,19 @@ it was also faster (Qwen2.5 0.5B FP16 prefill −7%). Suggested upstream: F16
 inputs with F32 accumulation and output for F16 products where the hardware
 runs it at full rate, or at least for a vocabulary head (a `GGML_PREC_F32` node
 already gets F32 compute, by upcasting the weights).
+
+## `GGML_MAX_SRC` is 12 in llmpalooza's build (patch 0023; no upstream defect)
+
+- **Status:** llmpalooza deviates; nothing to send.
+- **Why:** llmpalooza's owner-root attention node (`FlashAttnOwnersNode`,
+  `src/kernels/ggml/llmp_ops.cc`) carries a query, a mask, four owners' K
+  and V and, since F4a (2026-11-14), the layer's attention sinks: eleven
+  real dependencies, one past upstream's ten. Patch 0023 raises the define
+  to 12 (`ggml.c` asserts `sizeof(struct ggml_tensor) % 16 == 0`, so an
+  odd count does not build);
+  every upstream use of it is a loop bound or an array size (`ggml.c`,
+  `ggml-alloc.c`, `ggml-backend.cpp`, `ggml-cuda/graph.cuh`), so each tensor
+  grows by two pointers and nothing else changes. Upstream has no node of
+  more than ten sources, so this is not proposed there.
+- **Links:** `third_party/patches/ggml/0023-llmp-max-src-12.patch`,
+  [m35-f4a-owner-sinks](../experiments/m35-f4a-owner-sinks/README.md).

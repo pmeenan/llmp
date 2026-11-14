@@ -177,6 +177,22 @@ std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwn
   }
 
   if (auto checked = CheckOwnerCommonShape(s); !checked) return checked;
+  // Sinks (F4a): the MMA tile reads a tile's heads' sinks from its first
+  // head (sinks_f[column % group]); the plan's group divides the GQA ratio
+  // (PlanFlashAttnOwnersCommon), so every read is a real head's. The
+  // runtime fallback has no sink term and refuses them.
+  if (in.sinks != nullptr) {
+    if (!s.mma_compiled) return Rejected("owner common attention sinks need the MMA kernel");
+    if (s.rows != 1) return Rejected("owner common attention sinks are qualified at decode only");
+    if (!Shape(
+            in.sinks, GGML_TYPE_F32, {static_cast<std::uint64_t>(s.q_heads), 1, 1, 1},
+            {4, static_cast<std::uint64_t>(s.q_heads) * 4,
+             static_cast<std::uint64_t>(s.q_heads) * 4, static_cast<std::uint64_t>(s.q_heads) * 4},
+            4))
+      return Rejected("owner common attention sinks must be a dense F32 vector of query heads");
+    if (detail::Overlap(in.output, in.sinks))
+      return Rejected("owner common attention output overlaps its sinks");
+  }
 
   const std::size_t align = s.mma_compiled ? 16 : 4;
   const std::size_t f16_align = s.mma_compiled ? 16 : 2;
@@ -255,10 +271,13 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml
       .logit_softcap = LlmpOpFloat(node, 3),
       .bounded_roots = LlmpOpInt(node, 4) != 0,
   };
+  static_assert(GGML_MAX_SRC == 12);
   for (std::size_t o = 0; o < 4; ++o) {
     in.k[o] = node->src[2 + o];
     in.v[o] = node->src[6 + o];
   }
+  in.sinks = node->src[10];
+  if (node->src[11] != nullptr) return Rejected("owner common MMA has an unknown source");
   if (auto checked = CheckFlashAttnOwnersCommon(in); !checked)
     return std::unexpected(checked.error());
   return in;
