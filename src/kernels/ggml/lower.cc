@@ -432,7 +432,13 @@ class Lowering {
         g_(in.io.graph),
         registry_(registry),
         device_(device),
-        options_(options) {}
+        options_(options) {
+    // A D-092 exact verify's plan (StepShape::row_invariant): its products
+    // take the one-column launch's arithmetic for every column.
+    if (in.token && in.token->shape.row_invariant &&
+        in.token->shape.phase == planner::Phase::kVerify)
+      device_.row_invariant = true;
+  }
 
   std::expected<LoweredStep, KernelFailure> Run();
 
@@ -540,7 +546,7 @@ class Lowering {
   const ir::Graph& p_;  // the planned graph
   const ir::Graph& g_;  // the primitive graph
   const execution::Registry& registry_;
-  const DeviceChoices& device_;
+  DeviceChoices device_;  // a copy: an exact verify sets row_invariant
   const LowerOptions& options_;
   ggml_context* c_ = nullptr;
 

@@ -204,7 +204,13 @@ bool Computes(const Capability& c, const CapabilityQuery& q) {
     return false;
   }
   if (c.needs_state_span && !q.state_span) return false;
-  if ((c.lossy && !q.policy.allow_lossy) || (q.row_invariant && !c.row_invariant) ||
+  // A row-invariant plan (D-092) takes row-invariant implementations, and
+  // any implementation of a one-query-row attention: an exact verify's
+  // per-row attention (components/attention.cc) is the one-row decode
+  // step's own node, so it takes that step's kernel.
+  const bool one_row_attention = q.op == ir::Primitive(ir::Op::kAttention) && q.rows == 1;
+  if ((c.lossy && !q.policy.allow_lossy) ||
+      (q.row_invariant && !c.row_invariant && !one_row_attention) ||
       (q.capturable && !c.capturable)) {
     return false;
   }

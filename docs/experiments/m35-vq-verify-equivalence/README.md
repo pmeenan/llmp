@@ -271,3 +271,57 @@ digit.
   changes (203), 88 hard (92); across the window and ring 0.3257 (0.3457),
   203 (189), 101 (88), each within its v2 bound.
 
+
+## Exact verify (slice VQ, 2026-11-14)
+
+D-092's exact mode is back as the opt-in model setting `exact_verify`
+(off by default; [prereg-exact.json](prereg-exact.json), written before
+any run). In exact mode a verify of several rows runs a row-invariant plan:
+
+- products take `llmp.mul_mat*.mmvq_rows` and `llmp.mul_mat.mmvf_rows`,
+  which use the one-column launch's arithmetic for each of up to 8 columns
+  (`kernels/ggml/capabilities.cc`);
+- attention runs once per verify row, over that row's query and mask row
+  and the same cells. It therefore takes the kernel decode takes, `vec_d256`
+  at D256 (`components/attention.cc`). A one-query-row attention is the only
+  node that may take a non-row-invariant implementation
+  (`execution/registry.cc`);
+- a verify ends before its rows cross a read class (`engine/decoding.cc`;
+  `ModelRunner::CheckShape` refuses one that does);
+- each owner verifies in its own step;
+- a one-row verify is the decode step's own shape and takes the ordinary plan.
+
+The setting is refused outside Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF
+stores. That includes E2B/E4B, whose per-layer side inputs are unproved, and
+other head sizes. It is also refused without speculation (a drafter or
+`history_rows`) and past 8 verify rows.
+
+**Invariant (`Gemma/VerifyEquivalenceGpu.ExactVerifyRowsEqualDecodesBitForBit`):**
+every verify row's logits equal the one-row decode's (memcmp) on all three
+models. Three cases ran:
+
+- 4 rows a verify over 2,048 IDs;
+- 7 rows over 1,400;
+- 5 rows over 600, where the one-row verifies at 255 and 511 take the
+  ordinary plan.
+
+The full `Gemma/VerifyEquivalenceGpu.*` set ran on spark-b: 9 of 9 tests passed, 0 skipped (`-V`). That covers the exact memcmp on 3 models x 3 cases, and the default parity and two-row invariance tests, unchanged.
+
+**Default path unchanged.** ABBA gates of the new build against the refbuild of c048fecb (spark-native both arms, 2 blocks, so the 1% verdict reads INCOMPLETE; the D-085 check is the 1.10x point estimate and it holds in every cell). Worst cell per family (positive = slower than old): gemma3 +0.96% (C2 prefill_s; decode within +-0.13%); gemma26 -0.22% to +0.03% on decode, worst wall -0.18%; gemma31 +0.63% (C4 prefill_s; C1 decode +0.48%); gemma26-assistant worst -0.16% decode (C1), all cells negative or zero; gemma31-assistant worst +0.40% (C4 decode_tok_s, upper +7.2%). Upper bounds from two blocks run up to +15% on gemma3 prefill (sd +1.5%) and stay within the noise of a 2-block sample; peak memory within 0.07 GiB.
+
+**Exact mode's cost (reported, not gated).** `exact_verify=true` against default on spark-b, 2 blocks (positive = slower): gemma3 decode +14.3% (C1), +14.6% (C2), wall +8.6%/+6.1%; gemma26 decode +0.6% (C1), +6.0% (C4), wall +0.35%/+3.0%; gemma31 decode +1.9% (C1), +11.0% (C4), wall +1.1%/+4.3%. Prefill unchanged (within 0.3%); peak memory +0.14 to +0.16 GiB on gemma26/31.
+
+**DeepSeek V4 and Qwen3.8 (diagnostic, default batched verify).** The
+harness now passes each segment's token history (`Wave::history`), so
+DeepSeek's side rows run. Both used 512 rows of the passage and 4 rows a
+verify, on spark-b (job `vq-diag-run`):
+
+| Target | Mean KL | Max KL | Argmax changes | Hard (margin > 0.5) |
+| --- | --- | --- | --- | --- |
+| DeepSeek V4 Flash (store `deepseek`, DSpark's target) | 7.17e-3 | 0.133 | 23 (4.5%) | 0 |
+| Qwen3.8-27B Q4_K_M (the MTP pair's target) | 2.58e-4 | 1.72e-3 | 6 (1.2%) | 0 |
+
+Neither run has a reference arm: the pinned llama.cpp has no DeepSeek V4,
+and this Qwen run has no llama.cpp arm. So these numbers do not separate
+batch sensitivity from error. Neither model has an exact mode on the
+component engine.

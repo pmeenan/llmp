@@ -139,6 +139,8 @@ struct Arm {
   // advanced): the next chunk restarts at its first position, so every arm
   // over the same script reads the same state at each probe.
   bool probe = false;
+  // A multi-row verify takes D-092's row-invariant (exact) plan.
+  bool exact = false;
 };
 
 Wave Chunk(std::span<const std::int32_t> ids, std::uint32_t slot, std::uint32_t past,
@@ -156,6 +158,21 @@ std::vector<Wave> Stream(std::span<const std::int32_t> ids, std::uint32_t count,
   for (std::uint32_t p = 0; p + rows <= count; p += rows) {
     out.push_back(Chunk(ids, 0, p, rows, Kind::kMulti));
     for (std::uint32_t i = 0; i < rows; ++i) out.push_back(Chunk(ids, 1, p + i, 1, Kind::kSingle));
+  }
+  return out;
+}
+
+// As Stream, an exact verify's: a verify ends before its rows cross a
+// 256-cell read class (decoding.cc shortens it there).
+std::vector<Wave> ExactStream(std::span<const std::int32_t> ids, std::uint32_t count,
+                              std::uint32_t rows) {
+  std::vector<Wave> out;
+  for (std::uint32_t p = 0; p < count;) {
+    std::uint32_t n = std::min(rows, count - p);
+    while (n > 1 && (p + n + 255) / 256 != (p + 1 + 255) / 256) --n;
+    out.push_back(Chunk(ids, 0, p, n, Kind::kMulti));
+    for (std::uint32_t i = 0; i < n; ++i) out.push_back(Chunk(ids, 1, p + i, 1, Kind::kSingle));
+    p += n;
   }
   return out;
 }
@@ -184,6 +201,9 @@ pl::StepShape ShapeOf(const Arm& r, const Wave& w) {
                 : w.kind == Kind::kMulti
                     ? (r.multi == Multi::kPrefill ? pl::Phase::kPrefill : pl::Phase::kVerify)
                     : (w.rows > 1 ? pl::Phase::kPrefill : pl::Phase::kDecode);
+  // As decoding.cc sends it: a one-row verify is the decode step's own
+  // shape and takes its ordinary plan.
+  shape.row_invariant = r.exact && shape.phase == pl::Phase::kVerify && w.rows > 1;
   const std::uint32_t end = w.past + w.rows;
   shape.segments.push_back({.slot = static_cast<std::uint8_t>(w.slot),
                             .rows = w.rows,
@@ -752,6 +772,55 @@ void Parity(std::string_view experiment, std::string_view bounds_file, const std
 
 TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
   Parity(kExperiment, "bounds-v2.json", GetParam().name, GetParam().name);
+}
+
+// ------------------------------------------------------------ exact verify
+
+// D-092's exact verify (StepShape::row_invariant): every verify row's logits
+// equal its one-row decode step's bit for bit, an invariant of the plan
+// (row-invariant products, attention per row; slice VQ). Four rows a verify
+// over the golden's 2,048 IDs (the window's edge and the ring's wrap), then
+// seven over the first 1,400 (verifies shortened at each read class), then
+// five over the first 600 (one-row verifies at 255 and 511, ordinary plans).
+TEST_P(VerifyEquivalenceGpu, ExactVerifyRowsEqualDecodesBitForBit) {
+  auto doc = golden::LoadJson(kExperiment, "batch_sensitivity.json");
+  ASSERT_TRUE(doc) << doc.error();
+  const auto ids_value = Member(doc->root(), "ids");
+  ASSERT_TRUE(ids_value.has_value());
+  std::vector<std::int32_t> ids;
+  for (std::size_t i = 0; i < ids_value->size(); ++i)
+    ids.push_back(static_cast<std::int32_t>(ids_value->at(i).int64().value_or(-1)));
+  for (const auto& [rows, count] :
+       {std::pair<std::uint32_t, std::uint32_t>{4, 2048}, {7, 1400}, {5, 600}}) {
+    ASSERT_LE(count, ids.size());
+    const Arm arm{.store = GetParam().name, .rows = rows, .exact = true};
+    const std::vector<Wave> script = ExactStream(ids, count, rows);
+    const auto got = RunScript(arm, script, Scratch());
+    ASSERT_EQ(got.size(), script.size());
+    std::uint32_t compared = 0, differ = 0, first = UINT32_MAX;
+    double largest = 0;
+    for (std::size_t w = 0; w < script.size(); ++w) {
+      if (script[w].kind != Kind::kMulti) continue;
+      const std::size_t vocab = got[w].size() / script[w].rows;
+      for (std::uint32_t i = 0; i < script[w].rows; ++i) {
+        const auto& single = got.at(w + 1 + i);
+        ASSERT_EQ(single.size(), vocab);
+        const auto multi = std::span<const float>(got[w]).subspan(i * vocab, vocab);
+        ++compared;
+        if (std::memcmp(single.data(), multi.data(), vocab * sizeof(float)) == 0) continue;
+        ++differ;
+        first = std::min(first, script[w].past + i);
+        for (std::size_t j = 0; j < vocab; ++j)
+          largest = std::max(largest, std::fabs(double{single[j]} - double{multi[j]}));
+      }
+    }
+    std::printf(
+        "%s exact verify, %u rows a step: %u rows compared, %u differ (first p %u, "
+        "largest |dlogit| %.6g)\n",
+        GetParam().name.c_str(), rows, compared, differ, differ ? first : 0U, largest);
+    EXPECT_EQ(compared, count);
+    EXPECT_EQ(differ, 0U) << rows << " rows a step: first differing position " << first;
+  }
 }
 
 // ------------------------------------------------------------ invariants

@@ -1648,7 +1648,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                   .outputs = 1,
                   .want_head = true,
                   .greedy = device_greedy_ && !sampling(*branch) && DeviceChooses(*branch),
-                  .row_invariant = speculative_ && speculative_->mode().row_invariant,
+                  .row_invariant = false,  // decodes are ordinary (decoding.cc)
                   .alone = false},
          .ready = true,
          .verify_greedy = device_verify_ && !sampling(*branch) && DeviceChooses(*branch),

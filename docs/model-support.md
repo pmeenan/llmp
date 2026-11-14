@@ -1592,7 +1592,11 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   ubatch-1 rows, which on these GGUFs includes argmax changes at margins of
   several nats (26B-A4B 100, 31B 21 of 1,200 teacher-forced rows above 0.5
   nats), so greedy speculative and plain replies part
-  ([VQ](experiments/m35-vq-verify-equivalence/README.md)).
+  ([VQ](experiments/m35-vq-verify-equivalence/README.md)). The opt-in
+  `exact_verify` setting removes this per owner. Every verify row then
+  equals its one-row decode bit for bit, at a measured cost
+  ([exact verify](experiments/m35-vq-verify-equivalence/README.md#exact-verify-slice-vq-2026-11-14)).
+  The same setting is qualified for Gemma 3 4B.
 
 - **GGML v0.9.0 (D3a, 2026-11-07):** against a llama.cpp v0.9.0 reference
   the likelihood rows, two-row check and verify parity pass after dropping

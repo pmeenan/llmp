@@ -1079,6 +1079,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.wave_lanes = Pick<bool>(entry.Bool("wave_lanes"), basis("wave_lanes"), {}, {}, {}, {},
                             recipe.default_wave_lanes,
                             "enabled when admitted backend lanes and workspace permit");
+  s.exact_verify = Pick<bool>(entry.Bool("exact_verify"), basis("exact_verify"), {}, {}, {}, {},
+                              false, "off: row-invariant verify plans are slower (D-092)");
   s.image_reduced_decode =
       Pick<bool>(entry.Bool("image_reduced_decode"), basis("image_reduced_decode"), {}, {}, {}, {},
                  false, "off: lossy against the reference processor's full decode (P3a-3c's gate)");
@@ -1126,6 +1128,33 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   if (has_drafter && s.history_rows.value != 0) {
     s.history_rows = {0U, SettingSource::kDerived, "a drafter speculates"};
     s.ignored.emplace_back("history_rows (has a drafter)");
+  }
+  // D-092's exact verify holds where it was proved bit for bit (the
+  // recipe's exact_verify_qualified on Gemma 3 4B and Gemma 4 26B-A4B/31B
+  // GGUF stores: docs/experiments/
+  // m35-vq-verify-equivalence), needs a speculative verify, and its row
+  // products take at most kExactVerifyRows columns (kernels/ggml's
+  // kRowInvariantColumns).
+  if (s.exact_verify.value) {
+    constexpr std::uint32_t kExactVerifyRows = 8;
+    // qualified_class: the measured head sizes, and no per-layer side inputs
+    // or KV-shared attention (Gemma 4 E2B/E4B, unproved).
+    if (!recipe.exact_verify_qualified || !qualified_class || facts.container != "gguf")
+      return Error(std::format(
+          "exact_verify is qualified only where its verify rows were proved equal to one-row "
+          "decodes bit for bit (Gemma 3 4B, Gemma 4 26B-A4B and 31B GGUF stores), and this {} {} "
+          "store is not",
+          arch, facts.container));
+    const std::uint32_t verify_rows = has_drafter                 ? s.draft_rows.value + 1
+                                      : s.history_rows.value != 0 ? s.history_rows.value + 1
+                                                                  : 0U;
+    if (verify_rows == 0)
+      return Error("exact_verify needs speculation (a drafter or history_rows)");
+    if (verify_rows > kExactVerifyRows)
+      return Error(
+          std::format("exact_verify takes at most {} verify rows (D-092's row "
+                      "products), and this model's verify has {}",
+                      kExactVerifyRows, verify_rows));
   }
   return s;
 }
@@ -1233,6 +1262,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, history_rows);
     } else if (k == "wave_lanes") {
       add(k, wave_lanes);
+    } else if (k == "exact_verify") {
+      add(k, exact_verify);
     } else if (k == "image_reduced_decode") {
       add(k, image_reduced_decode);
     } else if (k == "wave_read_align") {

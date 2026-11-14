@@ -486,11 +486,15 @@ D1, D2 and T9 landed; details in the audit above):
       vector kernel on Ada and later. Clef-Flash's record latencies were not
       re-measured end to end
       ([K2 report](experiments/m35-k2-group4-attention/README.md)).
-- [ ] **VQ/Gemma verify**: D-092 row-invariant verify plans for Gemma 3 (refuses
-      at planning though `mmvq_rows` lists Q4_0) and Gemma 4 26B-A4B/31B, and
-      D256 vec attention for verify rows. Needed wherever speculative == plain
-      is claimed; DeepSeek V4 and Qwen3.8 MTP verify-vs-decode parity is
-      unmeasured.
+- [x] **VQ/Gemma verify**: D-092's exact verify is the opt-in
+      `exact_verify` setting, qualified on Gemma 3 4B and Gemma 4
+      26B-A4B/31B GGUF stores and refused elsewhere. Its plans are
+      row-invariant: row products of up to 8 columns, attention per verify
+      row (D256 takes vec), and a verify shortened at read classes. Verify
+      rows equal one-row decodes bit for bit on all three models. The
+      default verify and its speed are unchanged. DeepSeek V4 and Qwen3.8
+      verify-vs-decode parity was measured as a diagnostic
+      ([VQ](experiments/m35-vq-verify-equivalence/README.md#exact-verify-slice-vq-2026-11-14)).
 - [ ] **J3** Gemma 4 outside the measured envelope (>8,192 context, >4 slots)
       keeps `owners_alone` (`src/spec/mappings/gemma4.cc`): measure joined
       owners there and lift the rule where quality and speed hold.

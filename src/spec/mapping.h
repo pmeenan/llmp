@@ -392,6 +392,11 @@ struct ServingRecipe {
   // verify's attention kernel classes; the qualification holds for what was
   // measured). Empty: any.
   std::span<const std::uint32_t> multirow_verify_head_dims{};
+  // Whether D-092's exact verify (the exact_verify setting) is proved for
+  // this family: every verify row's logits equal its one-row decode's bit
+  // for bit (docs/experiments/m35-vq-verify-equivalence). A recipe that does
+  // not mark it refuses the setting.
+  bool exact_verify_qualified = false;
   std::span<const double> default_wave_costs{};
   std::uint32_t default_draft_vocab = 0;
   double default_depth_cost_ratio = 0;

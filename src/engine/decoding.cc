@@ -12,6 +12,7 @@
 
 #include "engine/prompt_wave.h"
 #include "engine/support.h"
+#include "execution/step_shape.h"
 #include "model/state_contract.h"
 
 namespace llmp::engine {
@@ -918,11 +919,22 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   for (std::size_t i = 0; i < work.size(); ++i) {
     Unit& u = units[i];
     if (!u.live) continue;
-    const auto count =
+    auto count =
         (full_block_verify && std::uint64_t{u.positions} + 1 + u.proposed.size() <= target_context)
             ? u.proposed.size()
             : std::min<std::size_t>(u.proposed.size(),
                                     std::min(work[i].left, target_context - u.positions) - 1U);
+    // D-092's exact verify reads, in every row, the cells its one-row
+    // decode step reads: it ends before its rows would cross a read class.
+    if (mode_.row_invariant) {
+      const auto read_class = [&](std::uint64_t end) {
+        return execution::ReadCellsFor(end, slots.read_align(0), slots.read_buckets(),
+                                       target_context);
+      };
+      while (count > 0 && read_class(std::uint64_t{u.positions} + 1 + count) !=
+                              read_class(std::uint64_t{u.positions} + 1))
+        --count;
+    }
     std::vector<std::int32_t> rows = {work[i].history.back()};
     rows.insert(rows.end(), u.proposed.begin(),
                 u.proposed.begin() + static_cast<std::ptrdiff_t>(count));
@@ -936,8 +948,12 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                        .outputs = static_cast<std::uint32_t>(rows.size()),
                        .want_head = true,
                        .greedy = work[i].greedy,
-                       .row_invariant = mode_.row_invariant,
-                       .alone = false});
+                       // A one-row verify is the decode step's own shape:
+                       // its ordinary plan computes what decode computes.
+                       .row_invariant = mode_.row_invariant && rows.size() > 1,
+                       // An exact verify's products take at most 8 columns
+                       // (mmvq_rows): each owner verifies in its own step.
+                       .alone = mode_.row_invariant});
     histories.push_back(target_history ? std::span<const std::int32_t>(u.history).first(
                                              work[i].history.size() + count)
                                        : std::span<const std::int32_t>{});

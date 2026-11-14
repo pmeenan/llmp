@@ -338,7 +338,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       next.rows = next.outputs = 1;
       next.want_head = true;
       next.greedy = unit.decode_greedy;
-      next.row_invariant = continuation.row_invariant;
+      next.row_invariant = false;
       cohort.push_back(
           {.next = next,
            .ready = true,
@@ -367,7 +367,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
     next.rows = next.outputs = 1;
     next.want_head = true;
     next.greedy = unit.decode_greedy;
-    next.row_invariant = continuation.row_invariant;
+    next.row_invariant = false;
     cohort.push_back({.next = next,
                       .ready = true,
                       .verify_greedy = unit.verify_greedy,
@@ -422,10 +422,13 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
         if (peer.remaining && (plain || min_verify == 1))
           next.rows = std::min(next.rows, *peer.remaining - elapsed);
         next.outputs = next.rows;
-        next.row_invariant = continuation.row_invariant;
         if (!plain) {
           next.phase = pl::Phase::kVerify;
           next.greedy = peer.verify_greedy;
+          // As DecodingOrchestrator::Speculate sends it: an exact verify of
+          // several rows is row-invariant, and each owner verifies alone.
+          next.row_invariant = continuation.row_invariant && next.rows > 1;
+          next.alone = continuation.row_invariant;
         }
         pending.push_back(next);
       }
@@ -493,7 +496,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
         auto next = peer.next;
         next.past += elapsed;
         next.rows = next.outputs = 1;
-        next.row_invariant = continuation.row_invariant;
+        next.row_invariant = false;
         pending.push_back(next);
       }
       if (!compose()) return std::unexpected("continuation geometry");

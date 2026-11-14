@@ -1040,12 +1040,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .head_ids = hold->draft_head_ids,
                   .head_rows = hold->draft_head_rows}},
               .combine = engine::DecodingMode::Drafters::kCascade,
-              .row_invariant = false};
+              .row_invariant = settings.exact_verify.value};
     else if (history_rows != 0)
       mode = {.kind = engine::DecodingMode::Kind::kSpeculative,
               .drafters = {},
               .combine = engine::DecodingMode::Drafters::kCascade,
-              .row_invariant = false,
+              .row_invariant = settings.exact_verify.value,
               .history_depth = history_rows};
     auto execution_domain = options.execution_domain;
     if (!execution_domain && !metadata) {

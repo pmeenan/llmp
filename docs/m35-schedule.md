@@ -205,7 +205,7 @@ work, keeping four builders.
 
 **Landed 2026-11-12/13** (plan.md holds each item's status): D5, fill1, tools3a, fail-fast, F11b-1,
 fill2, tools3b, C7, F11b-2, fill3 (N3, N5, N6; N7 closed), D3b, D3a-h, MediaAPI (MP4 spill moved
-to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job backfill, deployed), PScope, J1c, xbuild (tools/cross-run), P1c, S1b-1, S1b-2, G4 (one orchestrator-accepted Clef exception). Also landed: VEncFA (measured, not adopted), F11-1, F11-2c, S1b-3, HDraft-a, K2+I2D256. In flight: F11-2a, HDraft-b, MediaIn. Planned: MediaIn, DocIn, HDraft. Reopened: G6c
+to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job backfill, deployed), PScope, J1c, xbuild (tools/cross-run), P1c, S1b-1, S1b-2, G4 (one orchestrator-accepted Clef exception). Also landed: VEncFA (measured, not adopted), F11-1, F11-2c, S1b-3, HDraft-a, K2+I2D256, VQ. In flight: F11-2a, HDraft-b, MediaIn. Planned: MediaIn, DocIn, HDraft. Reopened: G6c
 (rewrite on b12318). New: F11b-3.
 
 **Integration checkpoints** (full shared `-LE 'models|timing'` set on the merged tree):

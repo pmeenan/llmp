@@ -1145,9 +1145,33 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     auto mask = f.step.Mask(s, cells, d.window, d.injected, false, d.chunked_attention);
     if (!mask) return std::unexpected(mask.error());
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
     const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read);
     const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read);
+    if (f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores) {
+      // D-092's exact verify: the attention kernel's column tiles and KV
+      // split follow the query rows, so each row attends alone, as its
+      // one-row decode step does: its query row and mask row over the same
+      // cells (the runner keeps a row-invariant verify within one read
+      // class, ModelRunner::Validate).
+      const ir::TensorDesc md = Desc(b, *mask);
+      for (std::uint32_t r = 0; r < seg.rows; ++r) {
+        SegmentRows one = seg;
+        one.first_row = seg.first_row + r;
+        one.rows = 1;
+        one.past = seg.past + r;
+        one.outputs = 1;
+        const format::Shape row_shape = Shape({md.ne(0), 1});
+        const ir::TensorId row_mask =
+            b.View(*mask, row_shape, ViewStrides(md.nb[0], md.nb[1], 0, row_shape),
+                   std::uint64_t{r} * md.nb[1]);
+        outputs.push_back(EmitSegmentAttention(b, EmitSegmentQueries(b, q, d.kd, d.heads, one),
+                                               keys, values, row_mask, sinks, attn_params, d.vd,
+                                               d.heads, 1, false));
+      }
+      b.SetJoined();
+      continue;
+    }
+    const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
     outputs.push_back(EmitSegmentAttention(b, queries, keys, values, *mask, sinks, attn_params,
                                            d.vd, d.heads, seg.rows, d.explicit_scores));
     b.SetJoined();

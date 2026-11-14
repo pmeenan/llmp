@@ -81,6 +81,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         (caps.max_step_rows != 0 && rows > caps.max_step_rows))
       return Error("a complete setup unit exceeds its actual component row capacity");
     auto width = std::min(wanted_owners, caps.max_segments);
+    // An exact verify steps one owner at a time (decoding.cc PendingWork::alone).
+    if (phase == planner::Phase::kVerify && mode.row_invariant) width = 1;
     if (caps.max_step_rows != 0) width = std::min(width, caps.max_step_rows / rows);
     std::vector<engine::StageReads> reads;
     reads.reserve(layouts.size());
@@ -93,17 +95,19 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::vector<engine::PendingWork> work;
     work.reserve(width);
     for (std::uint32_t i = 0; i < width; ++i)
-      work.push_back({.slot = i,
-                      .stage = stage,
-                      .phase = phase,
-                      .past = state.context - rows,
-                      .rows = rows,
-                      .outputs = outputs,
-                      .want_head = outputs != 0,
-                      .greedy = greedy,
-                      .hidden = hidden,
-                      .embeds = injected,
-                      .spans = injected});
+      work.push_back(
+          {.slot = i,
+           .stage = stage,
+           .phase = phase,
+           .past = state.context - rows,
+           .rows = rows,
+           .outputs = outputs,
+           .want_head = outputs != 0,
+           .greedy = greedy,
+           .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant && rows > 1,
+           .hidden = hidden,
+           .embeds = injected,
+           .spans = injected});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {
@@ -142,8 +146,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       // P1c): both at once.
       if (hidden_prompts && injected_prompts && !greedy &&
           (width == 1 || batching.front().join_prefill))
-        if (auto result =
-                add(0, planner::Phase::kPrefill, width, chunk, chunk, false, true, true);
+        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, chunk, false, true, true);
             !result)
           return Error(result.error());
       if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy); !result)
@@ -294,7 +297,11 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
       if (batching[i].max_step_rows != 0)
         total = std::min(total, std::uint64_t{batching[i].max_step_rows});
       stage.phases.push_back(
-          {.phase = phase, .max_owners = owners, .max_owner_rows = rows, .max_total_rows = total});
+          {.phase = phase,
+           .max_owners = owners,
+           .max_owner_rows = rows,
+           .max_total_rows = total,
+           .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant});
     };
     if (i == 0) {
       add(planner::Phase::kPrefill, layouts[i].max_rows);

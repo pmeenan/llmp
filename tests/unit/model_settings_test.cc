@@ -751,6 +751,52 @@ TEST(ModelSettings, OwnerCanDisableConcurrentWaveLanes) {
   EXPECT_THAT(q.Summary(), HasSubstr("wave_lanes=false (override)"));
 }
 
+TEST(ModelSettings, ExactVerifyIsOffByDefaultAndRefusedWhereUnproved) {
+  const auto gemma = [](const char* arch) {
+    auto facts = Facts(arch);
+    facts.container = "gguf";
+    facts.attention_head_dims = {256};
+    return facts;
+  };
+  ModelEntry entry = Model("g");
+  const ModelSettings off = Resolved(entry, gemma("gemma3"));
+  EXPECT_FALSE(off.exact_verify.value);
+  entry.overrides["exact_verify"] = true;
+  // Proved on Gemma 3/4 GGUF stores, with history copies at their default 7.
+  for (const char* arch : {"gemma3", "gemma4"}) {
+    const ModelSettings on = Resolved(entry, gemma(arch));
+    EXPECT_TRUE(on.exact_verify.value) << arch;
+    EXPECT_EQ(on.exact_verify.source, SettingSource::kOverride) << arch;
+  }
+  // Another container or family is refused by name.
+  auto exl3 = gemma("gemma3");
+  exl3.container = "exl3";
+  const auto other = ResolveSettings(entry, exl3, nullptr, false);
+  ASSERT_FALSE(other);
+  EXPECT_THAT(other.error(), HasSubstr("exact_verify is qualified only"));
+  for (const char* arch : {"gemma2", "deepseek4", "qwen4exp"}) {
+    const auto refused = ResolveSettings(entry, Facts(arch), nullptr, false);
+    ASSERT_FALSE(refused) << arch;
+    EXPECT_THAT(refused.error(), HasSubstr("exact_verify is qualified only")) << arch;
+  }
+  // So is a Gemma 4 with per-layer side inputs (E2B/E4B) or another head size.
+  auto side = gemma("gemma4");
+  side.unqualified_verify_components = true;
+  EXPECT_FALSE(ResolveSettings(entry, side, nullptr, false));
+  auto wide = gemma("gemma3");
+  wide.attention_head_dims = {128};
+  EXPECT_FALSE(ResolveSettings(entry, wide, nullptr, false));
+  // Without speculation it would do nothing; past 8 verify rows its products cannot.
+  entry.overrides["history_rows"] = std::int64_t{0};
+  const auto idle = ResolveSettings(entry, gemma("gemma3"), nullptr, false);
+  ASSERT_FALSE(idle);
+  EXPECT_THAT(idle.error(), HasSubstr("needs speculation"));
+  entry.overrides["history_rows"] = std::int64_t{8};
+  const auto nine = ResolveSettings(entry, gemma("gemma3"), nullptr, false);
+  ASSERT_FALSE(nine);
+  EXPECT_THAT(nine.error(), HasSubstr("at most 8 verify rows"));
+}
+
 // An approved checkpoint's envelope is its default (D-119), not a bound: a
 // configuration that names no slots resolves within it, the basis saying
 // so; one that names more owners or a wider context than it qualified is

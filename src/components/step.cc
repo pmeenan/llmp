@@ -128,6 +128,7 @@ class StepBuilder {
   StepBuilder(std::uint16_t stage, const planner::StepShape& shape)
       : stage_(stage), ctx_(b_, Segments(shape), Greedy(shape)) {
     ctx_.SetPhase(shape.phase);
+    ctx_.SetRowInvariant(shape.row_invariant && shape.phase == planner::Phase::kVerify);
   }
 
   static std::vector<SegmentRows> Segments(const planner::StepShape& shape) {

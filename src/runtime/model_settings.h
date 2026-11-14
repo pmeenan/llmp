@@ -334,6 +334,9 @@ struct ModelSettings {
   Setting<std::uint32_t> draft_rows;
   // Without a drafter: drafts copied from the request's own history (0: off).
   Setting<std::uint32_t> history_rows;
+  // D-092's exact verify: each verify row computes what its one-row decode
+  // step computes, bit for bit (row-invariant plans; slower); off by default.
+  Setting<bool> exact_verify;
   // Adaptive waves (ServingRecipe::adaptive_waves).
   Setting<config::WaveForm> wave_form;
   Setting<std::vector<double>> wave_costs;  // widths 2 up

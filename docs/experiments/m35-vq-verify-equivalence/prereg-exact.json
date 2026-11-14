@@ -1,0 +1,21 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "VQ (M3.5): D-092 exact verify for Gemma 3 4B QAT, Gemma 4 26B-A4B and 31B",
+ "written": "2026-11-14, before any run of the exact verify or of the speed checks below",
+ "change": "an opt-in row-invariant verify plan (model setting exact_verify, StepShape::row_invariant): quantized and float products of up to 8 columns through llmp.mul_mat*.mmvq_rows / mmvf_rows; attention per verify row (each row's query and mask row over the same cells, so D256 rows take the one-row vector kernel decode takes); a verify ends before its rows cross a read class. The default (batched) verify is unchanged.",
+ "gates": {
+  "exact_invariant": "D-092 makes it an invariant: VerifyEquivalenceGpu.ExactVerifyRowsEqualDecodesBitForBit, every verify row's logits equal the one-row decode's bit for bit (memcmp) on all three models, 4 rows a step over the golden's 2,048 IDs and 7 rows over the first 1,400. No tolerance.",
+  "default_quality": "VerifyEquivalenceGpu (parity under bounds-v2/v5's quality form, the two-row check under bounds-v4/v5) passes unchanged on all three models.",
+  "default_speed": "speed_gate.py families gemma3, gemma26, gemma31 (default serving: history-copy at history_rows 7) and the 26B/31B assistant-drafter configuration, new against main's refbuild, 2 ABBA blocks: every metric's mean slowdown <= ln(1.10) (D-085). Arms are spark-native builds on spark.",
+  "exact_cost": "measured and reported, not gated: the exact mode's C1/C2/C4 decode and wall tok/s against the default on the same tree (2 blocks), and its mean accepted rows a verify."
+ },
+ "diagnostics": {
+  "dsv4_qwen38_parity": "DeepSeek V4 (DSpark) and Qwen3.8 MTP verify-against-decode parity: reported (mean KL, argmax changes), not gated; where a harness cannot run a model the reason is recorded."
+ },
+ "decision_tree": {
+  "exact passes, default quality and speed pass": "land; exact_verify documented as the opt-in exact mode; default unchanged (D-092's owner note: the batched verify stays default).",
+  "exact fails on a model": "find the operation whose kernel follows the row count (bisect by layer outputs); give it a row-invariant form or refuse exact_verify on that model honestly (Rule::kUnsupported) and record why; never loosen the memcmp.",
+  "default speed > 1.10x on any metric": "treat as a regression of this change (it should not touch the default path): find and fix it before landing; rerun the same protocol.",
+  "default quality fails": "same: the default path must be unchanged; fix, do not re-bound."
+ }
+}

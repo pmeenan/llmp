@@ -717,10 +717,21 @@ bool Routed(const ex::CapabilityQuery& q) {
   return w != nullptr && MmvqRouted(w->encoding, q.arch, q.rows);
 }
 bool AcceptsMmvq(const ex::CapabilityQuery& q) { return Built(q) && Routed(q); }
+// A D-092 exact verify's products (lower.cc lowers them through
+// llmp.mul_mat*.mmvq_rows and llmp.mul_mat.mmvf_rows, each column with the
+// one-column launch's arithmetic): requested only by a row-invariant plan,
+// so ordinary selection is unchanged.
+bool AcceptsQuantRows(const ex::CapabilityQuery& q) {
+  return q.row_invariant && Built(q) && q.rows >= 1 &&
+         q.rows <= static_cast<std::uint64_t>(kRowInvariantColumns);
+}
 bool AcceptsMmq(const ex::CapabilityQuery& q) { return Built(q) && !Routed(q); }
 bool AcceptsFloatProduct(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ProductParams>(q);
   return Built(q) && (!p || p->hint == ir::ProductHint::kNone);
+}
+bool AcceptsFloatRows(const ex::CapabilityQuery& q) {
+  return AcceptsQuantRows(q) && AcceptsFloatProduct(q);
 }
 // A deliberately narrow, packed two-dimensional descriptor domain. The
 // physical column count comes from the actual operands, never owner counts.
@@ -4058,13 +4069,15 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
     result.expands = &FloatProductUsesCublas;
   }
   if (op.op == Op::kMatMul) {
-    if (group == "ggml.mul_mat" && accepts == &AcceptsFloatProduct)
+    if (group == "ggml.mul_mat" &&
+        (accepts == &AcceptsFloatProduct || accepts == &AcceptsFloatRows))
       result.product_arithmetic = &Bf16ProductArithmetic;
     if (std::ranges::any_of(rules, [](const Rule& rule) {
           return rule.operand == 1 && std::ranges::contains(rule.encodings, Encoding::kBF16);
         }))
       result.product_arithmetic = &Bf16ProductArithmetic;
-    if ((group == "ggml.mul_mat" && accepts == &AcceptsMmvq) || accepts == &AcceptsPrepared)
+    if ((group == "ggml.mul_mat" && (accepts == &AcceptsMmvq || accepts == &AcceptsQuantRows)) ||
+        accepts == &AcceptsPrepared)
       result.product_arithmetic = &Q8ProductArithmetic;
     // Only the float product group's cuBLAS route computes TF32 (G5).
     if (group == "ggml.mul_mat" && accepts == &AcceptsFloatProduct)
@@ -4272,6 +4285,10 @@ const std::array kEntries = {
           Cap(P(Op::kMatMul), kQuantProduct, &AcceptsMmvq, false, kMulMatGroup, 1), kMmvqText},
     Entry{"ggml.mul_mat.mmq", Cap(P(Op::kMatMul), kQuantProduct, &AcceptsMmq, false, kMulMatGroup),
           kMmqText},
+    Entry{"ggml.mul_mat.mmvq_rows",
+          Cap(P(Op::kMatMul), kQuantProduct, &AcceptsQuantRows, true, kMulMatGroup),
+          "; a D-092 exact verify's quantized product of 1..8 columns, each with the "
+          "one-column MMVQ launch's arithmetic (llmp.mul_mat.mmvq_rows)"},
     Entry{kMulMatVecFRows, Bf16VectorProduct(),
           "; exact output-typed tuning; packed BF16/F32/F32 product, 1..8 physical columns"},
     Entry{"ggml.mul_mat.mmvf",
@@ -4280,6 +4297,10 @@ const std::array kEntries = {
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup, 1), kBuilt},
     Entry{"ggml.mul_mat.cublas",
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup), kBuilt},
+    Entry{"ggml.mul_mat.mmvf_rows",
+          Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatRows, true, kMulMatGroup),
+          "; a D-092 exact verify's float product of 1..8 columns, each with the one-column "
+          "MMVF launch's arithmetic (llmp.mul_mat.mmvf_rows)"},
     Entry{kMulMatCublasQ, CublasQProduct(),
           "; contiguous Q1_0 or IQ1_M weights dequantized into transient workspace for cuBLAS"},
     Entry{"ggml.mul_mat.fwht", Cap(P(Op::kMatMul), kFloatProduct, &AcceptsHadamard, false, {}, 3),
@@ -4301,6 +4322,10 @@ const std::array kEntries = {
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup, 1), kBuilt},
     Entry{kMulMatIdQ, Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup),
           kBuilt},
+    Entry{"ggml.mul_mat_id.mmvq_rows",
+          Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsQuantRows, true, kMulMatIdGroup),
+          "; a D-092 exact verify's expert products of 1..8 tokens, each token's the one-token "
+          "launch's (llmp.mul_mat_id.mmvq_rows)"},
     Entry{kMulMatIdQCompact,
           Cap(P(Op::kMatMulId), kQuantExperts, &AcceptsAny, false, kMulMatIdGroup), kBuilt},
     Entry{kMulMatIdQCompactPrequant,

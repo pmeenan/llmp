@@ -3544,6 +3544,27 @@ at k + 1 columns, and no row-invariant (exact) mode is built for it
   between a rejected step and the next;
 - sampled speculation passes the total-variation bound.
 
+*The component engine's exact mode (slice VQ, 2026-11-14):* the exact
+verify returns on the shared engine as the opt-in `exact_verify` model
+setting, off by default. It is qualified where it was proved bit for bit:
+Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF stores
+([VQ](experiments/m35-vq-verify-equivalence/README.md#exact-verify-slice-vq-2026-11-14)).
+Elsewhere, and without speculation, the setting is refused. Consequences
+beyond the decision's:
+
+- a one-row verify is the decode step's own shape and takes the ordinary
+  plan. In a multi-row verify, only a one-query-row attention may take a
+  non-row-invariant implementation (`execution/registry.cc`);
+- each owner verifies in its own step, because the row products take at
+  most 8 columns. So C2/C4 verifies run one after another, and the setting
+  refuses more than 8 verify rows;
+- a verify ends before its rows cross a read class (`decoding.cc`), the
+  component engine's form of `Dsv4SameWidths`. Prompt-wave predictions do
+  not shorten it, so about one predicted verify in 256/rows is refused by
+  `CheckShape` and only its look-ahead work is lost;
+- exact mode equals non-speculative output only per owner. Joined C2/C4
+  decode is itself not solo-invariant.
+
 ## D-091: Any permissive license may enter the core without a decision of its own; CUB is approved  (2026-09-28, status: accepted by the owner on 2026-09-28; amends D-017's core allowlist and D-002 where they require a license to be named before use; subsumes D-088's admission of Unicode-3.0)
 
 **Decision.** The owner, on 2026-09-28: "All permissive licenses are

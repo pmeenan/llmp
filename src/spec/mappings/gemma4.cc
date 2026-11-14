@@ -420,6 +420,7 @@ constexpr ServingRecipe kServing{.family = "Gemma",
                                  .default_history_rows = 7,
                                  .multirow_verify_qualified = true,
                                  .multirow_verify_head_dims = kVerifyHeads,
+                                 .exact_verify_qualified = true,
                                  .chat_thinking = false,
                                  .chat_tools = false,
                                  .chat_stops = kChatStops};

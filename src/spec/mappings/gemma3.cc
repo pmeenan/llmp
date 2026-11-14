@@ -124,6 +124,7 @@ constexpr ServingRecipe kServing{.family = "Gemma",
                                  .default_history_rows = 7,
                                  .multirow_verify_qualified = true,
                                  .multirow_verify_head_dims = kVerifyHeads,
+                                 .exact_verify_qualified = true,
                                  .wide_context = 4096};
 
 constexpr std::array kGemma3Requirements{ScalarRequirement{

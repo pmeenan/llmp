@@ -437,6 +437,11 @@ class StepContext {
   // their state's commit replays instead of rewriting fixed state.
   planner::Phase phase() const { return phase_; }
   void SetPhase(planner::Phase phase) { phase_ = phase; }
+  // A D-092 exact verify (StepShape::row_invariant): a fragment whose
+  // kernel follows the query rows (attention) computes each row as the
+  // one-row decode step at its position computes it, over the same cells.
+  bool row_invariant() const { return row_invariant_; }
+  void SetRowInvariant(bool invariant) { row_invariant_ = invariant; }
   // Real logical context, excluding padded/dummy compressed cells; zero
   // keeps the ordinary indexer. BuildStep validates this bounded option.
   void SetRoundedIndexerContext(std::uint32_t context) { rounded_indexer_context_ = context; }
@@ -540,6 +545,7 @@ class StepContext {
   std::uint32_t rounded_indexer_context_ = 0;
   bool windowed_spans_ = false;
   planner::Phase phase_ = planner::Phase::kPrefill;
+  bool row_invariant_ = false;
   std::uint16_t component_ = 0;
   ir::TensorId tokens_{}, positions_{}, output_rows_{}, features_{}, state_row_{}, embed_rows_{};
   std::map<std::size_t, ir::TensorId> embeds_, span_ends_;

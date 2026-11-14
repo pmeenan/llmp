@@ -1510,6 +1510,10 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .unit = " rows",
      .summary = "without a drafter, tokens a step proposes at most by copying what followed an "
                 "earlier occurrence in the request's own history (0: off)"},
+    {.key = "exact_verify",
+     .type = ModelKeyType::kBool,
+     .summary = "speculative verify rows compute exactly what one-row decode computes, bit for bit "
+                "(slower; D-092)"},
     {.key = "wave_form",
      .type = ModelKeyType::kChoice,
      .choices = kWaveForms,

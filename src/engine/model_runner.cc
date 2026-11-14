@@ -214,6 +214,13 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
                                 s.read_cells != LoneRead(shape.stage, s.past, s.rows))) {
       return Error(std::format("slot {}'s row-invariant reads follow its peers", s.slot));
     }
+    // And each verify row reads the cells its one-row decode step reads
+    // (attention runs per row over the segment's cells): the rows share one
+    // read class (the verify is shortened before it crosses one).
+    if (shape.row_invariant && shape.phase == planner::Phase::kVerify && s.rows > 1 &&
+        LoneRead(shape.stage, s.past, 1) != s.read_cells) {
+      return Error(std::format("slot {}'s row-invariant verify crosses a read class", s.slot));
+    }
   }
   if (any_origin && !any_primary) {
     const bool any_verify = std::ranges::any_of(shape.segments, [](const planner::Segment& s) {
