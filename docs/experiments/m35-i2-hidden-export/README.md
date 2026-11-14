@@ -133,6 +133,60 @@ GEMMs are not batch-invariant (cuBLAS BF16 algorithm and split-K, MMQ tiling
 and stream-k follow the total row count), which holds for plain batched
 prefill as much as for hidden steps.
 
+## v3: K2's 4-head tiles and the ill-conditioned row (2026-11-14)
+
+After K2 (`f78601bb`, D256 at 4 query heads a KV head moved from GGML's
+vector kernel, F32 Q and P, to the 4-head MMA tiles, F16 Q and P) the BF16
+case failed v2's solo worst-row bound: doc 3 row 160 at 0.1255 against 0.10
+(mean 0.00426, bound 0.025). Bisected with `tools/refbuild` on spark-b
+(jobs `hexp-r1`, `hexp-r2`; bf16 case only): `d055fa90`, `7cab14c5`,
+`a159ab51` (P1c's re-imported artifact), `6b517fec`, `cb410f9c` (G4) and
+`929d5682` give 0.0408 / 0.00362; `f78601bb`, `540f5b01` and `c048fecb`
+give 0.1255 / 0.00426. G4, F11-2a and VQ do not move it.
+
+[prereg-v3.json](prereg-v3.json) was written before the per-row A/B run it
+governs: the same tree with D256 group-4 attention on the MMA tiles
+(`hexp-rA`, main `034c906b`) and forced back to the vector kernel
+(`hexp-rB`, a temporary one-line change, not kept). Against float32 over the
+155 stored rows, with transformers BF16 (the golden's `hidden.bf16`) as the
+reference:
+
+| Solo vs float32 | mean | p99 | max (doc 3 row 160) | rows above 2x the other arm |
+| --- | --- | --- | --- | --- |
+| transformers BF16 (reference) | 0.01125 | 0.02285 | 0.0492 | |
+| native, vector kernel | 0.00362 | 0.00634 | 0.0408 | |
+| native, MMA tiles (K2) | 0.00426 | 0.00691 | 0.1255 | 2 (row 160; doc 3 row 768, 0.0113 against 0.0055, the reference 0.0229) |
+
+The median per-row MMA/vector ratio is 1.011 (84 of 155 rows worse, 71
+better). Every row but row 160 is closer to float32 than transformers BF16
+is. Row 160 is the most sensitive row in every reference: transformers'
+own BF16 is 0.0492 there solo and 0.3120 batched, and llama.cpp's
+flash-attention axis, the axis K2 changed, is 0.1160 there. v2's worst-row
+bound held the row to twice one BF16 realization of it, an agreement
+check, not quality (AGENTS.md rule 11). Q4_K_M moves likewise and passes
+(row 160 0.1605 MMA, 0.1396 vector; mean 0.0378 and 0.0379; bound 0.23).
+
+[bounds-v3.json](bounds-v3.json) carries prereg-v3's rule: solo mean at most
+the reference's (0.01125, tighter than v2's 0.025), p99 within twice the
+reference's (0.0457), every row within v2's 0.10 except doc 3 row 160,
+whose spread against float32 exceeds 0.05: it is held to the largest
+measured there, 0.312. Batched bounds and the GGUF case are unchanged from
+v2. The K2 tiles stay (0.074 of the vector kernel's time at 512 rows,
+[K2](../m35-k2-group4-attention/README.md)).
+
+Corrections after review, recorded rather than rewritten into the prereg:
+prereg-v3's row clause also names llama.cpp's flash-attention axis, which
+exceeds 0.05 on 32 of the 155 stored rows; that axis measures agreement
+between two arithmetics, not error against truth, so bounds-v3 qualifies
+only the row whose transformers-vs-float32 spread exceeds 0.05 (row 160),
+and holds it to 1x rather than the prereg's 2x (0.312, not 0.624). The p99
+is the test's and the variance script's `round(q (n - 1))` rank, the third
+largest of 155 rows. Batched rows moved too under MMA (batched-vs-solo max
+0.067 to 0.290, batched worst against float32 0.028 to 0.183), within
+transformers' own 0.266 and 0.312 at the same row; the v2 batched bounds,
+a distribution, pass. Under bounds-v3 the test passes on main `034c906b` plus this change, both cases, through ctest (job `hexp-final2`, spark-b; BF16 mean 0.00426, p99 0.00691, row 160 0.1255). K2's own re-gate (job `k2-check2`) did not run
+HiddenExportGpu, which is how this failure reached main.
+
 ## What this does not cover
 
 - The cross-stage weight read (the decision head's `GetRows` of the backbone's
@@ -144,7 +198,6 @@ prefill as much as for hidden steps.
 - No serving route: `Server::Make` registers no decision runner (I4); the
   runtime entry `Llm::Branch::BeginHiddenPrompt` is not exercised by a
   runtime-level test yet (the engine path it drives is the one above).
-- D256 attention at 4 query heads a KV head (this model's 16 over 4) runs
-  GGML's vector kernel, the only compiled kernel that takes that group; an
-  MMA instance of that group (llama.cpp's `ncols2 = 4`) is owed for prefill
-  speed. No speed was measured here.
+- D256 attention at 4 query heads a KV head (this model's 16 over 4) ran
+  GGML's vector kernel until K2 added the 4-head MMA tiles (v3 above).
+  No speed was measured here.

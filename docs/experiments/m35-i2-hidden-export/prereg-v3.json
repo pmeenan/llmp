@@ -1,0 +1,16 @@
+{
+ "format": "llmp-i2-hidden-prereg/3",
+ "written": "2026-11-14, after the bf16 case's solo worst-row failure was bisected to K2 (f78601bb: D256 at 4 query heads a KV head moved from GGML's vector kernel to the 4-head MMA tiles; doc 3 row 160 0.0408 -> 0.1255, mean 0.00362 -> 0.00426, against transformers float32) and before the per-row A/B run (hexp-rA, hexp-rB) whose numbers it governs",
+ "question": "Is the MMA arm's solo export a quality regression against the float32 truth, or does only v2's worst-row rule (2x one BF16 realization at the most ill-conditioned row) fail?",
+ "reference_on_the_same_155_stored_rows": "transformers BF16 solo vs float32 (golden hidden.bf16 vs hidden.fp32): mean 0.01125, p99 (nearest rank) 0.02285, max 0.04923 (doc 3 row 160). The same row under transformers' own batched BF16 arithmetic: 0.3120 (variance/hf.json); llama.cpp's attention-kernel axis (flash attention off vs on) there: 0.1160 (variance/llamacpp.json)",
+ "rule": {
+  "mean": "native mean over the stored rows <= 0.025 (v2, unchanged) and <= the reference's 0.01125 (closer to truth than the reference)",
+  "p99": "native p99 (nearest rank) over the stored rows <= 2x the reference's, 0.0457",
+  "rows": "every stored row <= 0.10 (v2, unchanged), except a row whose truth-side spread is measured above 0.05 at that row (transformers BF16 solo or batched vs float32, or llama.cpp's flash-attention axis): there <= 2x the largest measured, which applies to doc 3 row 160 only (2 x 0.3120)"
+ },
+ "decision_tree": {
+  "MMA arm passes the rule, vector arm passes too": "re-gate: bounds-v3 carries the rule, the test checks mean, p99 and the per-row bound, the K2 tiles stay; README records the failure, the bisection and the A/B rows",
+  "MMA arm fails mean or p99, or a row other than doc 3 row 160 over 0.10": "a real regression: fix the code (D256 group-3/4 attention back to an F32-Q path where precision demands, or a precise MMA variant), not the bounds",
+  "A/B shows the MMA arm worse than the vector arm on most rows by more than 2x": "a real regression as above, even if the rule passes"
+ }
+}

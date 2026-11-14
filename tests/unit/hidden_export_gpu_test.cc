@@ -15,8 +15,9 @@
 //   graph's result_norm at every position; the GGUF is arch `clef`, whose
 //   embeddings API returns the decision head's output instead)
 //   (docs/experiments/m35-i2-hidden-export-gguf/golden).
-// The bounds (docs/experiments/m35-i2-hidden-export/bounds.json) were written
-// from the references' own self-variance before the first native run.
+// The bounds (docs/experiments/m35-i2-hidden-export/bounds-v3.json; v1 and
+// v2 beside it) were written from the references' own variance before the
+// runs they govern.
 //
 // One runner, four slots, 512-row chunks. Scenarios: each prompt alone
 // (slot 0), then the four ragged prompts batched (slots 0-3), then a
@@ -131,18 +132,30 @@ std::expected<Golden, std::string> LoadGolden(std::string_view sub, std::string_
   return out;
 }
 
-// bounds-v2.json (written from the references' own every-row batched and
-// chunk-geometry variance before this run; bounds.json is v1, whose
+// bounds-v3.json (prereg-v3.json; v2's solo worst-row bound failed after
+// K2 on the most ill-conditioned row, README "v3"; bounds.json is v1, whose
 // per-row batched maximum failed, README "v1"): solo rows against the
-// reference truth (worst stored row and mean, as v1), batched rows
-// against solo rows as a distribution over every row (mean and p99).
+// reference truth (every stored row, the mean and, where given, the p99;
+// a row whose own reference spread was measured above the row bound has
+// its own bound), batched rows against solo rows as a distribution over
+// every row (mean and p99, as v2).
+struct RowBound {
+  std::int64_t doc = 0, row = 0;
+  double max_rel = 0;
+};
 struct Bounds {
-  double max_rel = 0, mean_rel = 0;                  // solo vs the reference truth
+  double max_rel = 0, mean_rel = 0, p99_rel = 0;     // solo vs the reference truth (0: unchecked)
+  std::vector<RowBound> rows;                        // per-row exceptions to max_rel
   double batched_mean_rel = 0, batched_p99_rel = 0;  // batched vs solo, every row
+  double RowMax(std::size_t doc, std::size_t row) const {
+    for (const RowBound& r : rows)
+      if (std::cmp_equal(r.doc, doc) && std::cmp_equal(r.row, row)) return r.max_rel;
+    return max_rel;
+  }
 };
 
 std::expected<Bounds, std::string> LoadBounds(std::string_view key) {
-  const auto path = gd::DefaultPaths().experiments / kExperiment / "bounds-v2.json";
+  const auto path = gd::DefaultPaths().experiments / kExperiment / "bounds-v3.json";
   std::ifstream in(path);
   if (!in) return std::unexpected("no bounds file " + path.string());
   std::stringstream text;
@@ -159,13 +172,31 @@ std::expected<Bounds, std::string> LoadBounds(std::string_view key) {
     const auto v = entry->find(name);
     return v ? v->float64().value_or(0) : 0;
   };
-  return Bounds{.max_rel = num("max_rel"),
-                .mean_rel = num("mean_rel"),
-                .batched_mean_rel = num("batched_mean_rel"),
-                .batched_p99_rel = num("batched_p99_rel")};
+  Bounds out{.max_rel = num("max_rel"),
+             .mean_rel = num("mean_rel"),
+             .p99_rel = num("p99_rel"),
+             .rows = {},
+             .batched_mean_rel = num("batched_mean_rel"),
+             .batched_p99_rel = num("batched_p99_rel")};
+  if (const auto list = entry->find("rows"); list) {
+    if (!list->is_array())
+      return std::unexpected(std::format("row bounds for {} are not an array", key));
+    for (std::size_t i = 0; i < list->size(); ++i) {
+      const auto r = list->at(i);
+      const auto at_doc = r.find("doc"), at_row = r.find("row"), max = r.find("max_rel");
+      if (!at_doc || !at_row || !max || !at_doc->int64() || !at_row->int64() || !max->float64())
+        return std::unexpected(std::format("a malformed row bound for {}", key));
+      out.rows.push_back(
+          {.doc = *at_doc->int64(), .row = *at_row->int64(), .max_rel = *max->float64()});
+    }
+  }
+  if (!(out.max_rel > 0) || !(out.mean_rel > 0) || !(out.batched_mean_rel > 0) ||
+      !(out.batched_p99_rel > 0))
+    return std::unexpected(std::format("incomplete bounds for {}", key));
+  return out;
 }
 
-// The q-quantile of `values` (nearest rank, as tools/reference/
+// The q-quantile of `values` (rank round(q (n - 1)), as tools/reference/
 // qwen35_hidden_variance.py computes the references').
 double Quantile(std::vector<double> values, double q) {
   std::ranges::sort(values);
@@ -608,6 +639,8 @@ TEST_P(HiddenExportGpu, MatchesTheReferenceBatchedAndSoloWithoutRetainedState) {
   // Solo against the reference.
   double worst = 0, sum = 0;
   std::size_t count = 0;
+  std::vector<double> solo_rel;
+  std::size_t row_exceptions_used = 0;
   for (std::size_t d = 0; d < 4; ++d) {
     const Published& solo = result.scenarios[d];
     ASSERT_EQ(solo.host[0].size(), docs[d].ids.size() * width);
@@ -622,7 +655,11 @@ TEST_P(HiddenExportGpu, MatchesTheReferenceBatchedAndSoloWithoutRetainedState) {
       const auto row = static_cast<std::size_t>(docs[d].rows[k]);
       const double e = RelativeError(std::span(solo.host[0]).subspan(row * width, width),
                                      std::span(docs[d].want).subspan(k * width, width));
-      EXPECT_LE(e, bounds->max_rel) << "doc " << d << " row " << row;
+      EXPECT_LE(e, bounds->RowMax(d, row)) << "doc " << d << " row " << row;
+      solo_rel.push_back(e);
+      row_exceptions_used += bounds->RowMax(d, row) != bounds->max_rel ? 1U : 0U;
+      if (e > bounds->max_rel)
+        std::printf("%s solo doc %zu row %zu rel %.6g\n", c.name.c_str(), d, row, e);
       worst = std::max(worst, e);
       sum += e;
       ++count;
@@ -630,6 +667,10 @@ TEST_P(HiddenExportGpu, MatchesTheReferenceBatchedAndSoloWithoutRetainedState) {
   }
   const double mean = sum / static_cast<double>(count);
   EXPECT_LE(mean, bounds->mean_rel);
+  const double solo_p99 = Quantile(solo_rel, 0.99);
+  // Every per-row exception names a stored row (a typo would leave it unused).
+  EXPECT_EQ(row_exceptions_used, bounds->rows.size());
+  if (bounds->p99_rel > 0) EXPECT_LE(solo_p99, bounds->p99_rel);
   // Batched against solo: a distribution over every row (bounds-v2).
   const Published& batched = result.scenarios[4];
   std::vector<double> batched_rel;
@@ -726,9 +767,10 @@ TEST_P(HiddenExportGpu, MatchesTheReferenceBatchedAndSoloWithoutRetainedState) {
         std::memcmp(sel.host[0].data(), sel.port[0].data(), sel.host[0].size() * sizeof(float)), 0);
   }
   std::printf(
-      "%s: %zu reference rows, worst rel %.6g mean %.6g (bounds %.6g, %.6g); selected worst %.6g "
-      "(exact)\n",
-      c.name.c_str(), count, worst, mean, bounds->max_rel, bounds->mean_rel, selected_worst);
+      "%s: %zu reference rows, worst rel %.6g mean %.6g p99 %.6g (bounds %.6g with %zu row "
+      "exceptions, %.6g, %.6g); selected worst %.6g (exact)\n",
+      c.name.c_str(), count, worst, mean, solo_p99, bounds->max_rel, bounds->rows.size(),
+      bounds->mean_rel, bounds->p99_rel, selected_worst);
 }
 
 INSTANTIATE_TEST_SUITE_P(

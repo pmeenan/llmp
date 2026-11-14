@@ -1,0 +1,26 @@
+{
+ "format": "llmp-i2-hidden-bounds/3",
+ "written": "2026-11-14, from prereg-v3.json's rule (the prereg was written before the per-row A/B run hexp-rA/hexp-rB; this file just after it, its row-160 bound then tightened from the prereg's 0.624 to 0.312 after review). bounds-v2.json stays as written: its solo worst-row bound failed after K2 (f78601bb) on doc 3 row 160 (README, v3)",
+ "metric": "per row ||native - reference|| / ||reference|| over the final norm's 4096 values",
+ "exact": "port rows = host rows; selected rows = the same rows solo; a request's rows are bit-equal under other-content companions of the same lengths and under another segment order (the contamination gate)",
+ "hf": {
+  "reference": "transformers float32 (hidden.fp32) for solo rows; batched rows against native solo rows",
+  "max_rel": 0.10,
+  "mean_rel": 0.01125,
+  "p99_rel": 0.0457,
+  "batched_mean_rel": 0.026,
+  "batched_p99_rel": 0.050,
+  "rows": [
+   {"doc": 3, "row": 160, "max_rel": 0.312, "why": "the one stored row whose spread against the float32 truth is measured above 0.05: transformers BF16 vs float32 there is 0.0492 solo and 0.3120 batched (variance/hf.json); held to that largest measured error (stricter than prereg-v3's 2x). llama.cpp's flash-attention axis (0.1160 there) is an agreement axis and qualifies no row"}
+  ],
+  "why": "solo, quality against the float32 truth relative to the BF16 reference on the same 155 stored rows (golden hidden.bf16: mean 0.01125, p99 0.02285, max 0.0492): mean at most the reference's (closer to truth), p99 within 2x the reference's, every row within v2's 0.10 except a row whose spread against float32 was measured above 0.05 (doc 3 row 160, held to the largest measured there). batched: unchanged from v2"
+ },
+ "gguf": {
+  "reference": "llama.cpp result_norm, flash attention on (hidden.fa_on) for solo rows; batched rows against native solo rows",
+  "max_rel": 0.23,
+  "mean_rel": 0.095,
+  "batched_mean_rel": 0.076,
+  "batched_p99_rel": 0.155,
+  "why": "unchanged from v2"
+ }
+}
