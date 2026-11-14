@@ -591,6 +591,13 @@ D1, D2 and T9 landed; details in the audit above):
       re-measure C2/C4 budgeted verify. The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
       has no mapping.
+- [ ] **CatFlake** (2026-11-13): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`
+      failed once in S1b's full `-LE 'models|timing'` run (`s1b-shared5`, spark-b):
+      `embedding.token/f32 (1 parameters, first segment past 0)` gap 1.76 against
+      0.02. It passed in that slice's earlier full run, in IC-3 and P1c's merged run,
+      and 20/20 alone (`catflake`). Suspect a race or uninitialized device memory under
+      concurrent GPU tests (`-j6`). Reproduce under parallel load and fix the cause
+      (test harness or kernel); never widen the tolerance.
 - [ ] **PScope follow-ups** (PScope landed 2026-11-13: shared prefixes are
       node-wide per model across API keys, D-055 owner note): (F7)
       `BeginScoringPrompt(resume=true)` passes `fresh=false` and may reach
