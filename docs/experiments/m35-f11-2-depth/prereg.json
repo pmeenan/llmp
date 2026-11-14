@@ -1,0 +1,28 @@
+{
+ "slice": "F11-2c (M3.5): native's position-growing error at depth",
+ "written": "2026-11-14, before any run of this slice",
+ "question": "F11-1 measured native's mean |dNLL| from an FP32 truth rising over the 9,216-ID depth prompt in every Llama 3.3 70B format (AWQ 0.0046 -> 0.0106 by ninths, GPTQ 0.0053 -> 0.0100, CT 0.0048 -> 0.0135) while vLLM stays flat (0.0027 -> 0.0030). A float64-angle truth is identical to the float32 truth to four decimals in every ninth. Those native dumps (2026-11-13 16:19) predate G4 (cb410f9c, F32 P.V flash-attention accumulators, RE-068). Is the drift still there on main, does it reach served models, and where does it come from?",
+ "metric": {
+  "ninths": "mean |dNLL| against the FP32 truth over each ninth of the scored positions, in position order (ninths.py)",
+  "excess": "last ninth's mean minus first ninth's mean"
+ },
+ "arms": {
+  "main": "spark-native build of this worktree at main ec9bce9b (includes G4)",
+  "pre_g4": "the refbuild of 6b517fec (main just before G4) on spark-b, for the served models only"
+ },
+ "models": {
+  "llama33_awq_gptq": "F11-1's artifacts, prompts, truth and vLLM dumps on spark-b (~/.local/share/llmp/m35-f11/qg); gate.sh native at chunk 512, F16 K/V",
+  "llama32_1b_q8_0, llama32_1b_q4_k_m": "bartowski/Llama-3.2-1B-Instruct-GGUF@067b946c, the same 9,216 Llama 3 IDs; truth: transformers FP32 over the GGUF's dequantized weights with llama3 rope scaling (transformers' GGUF reader drops it: truth_gguf.py applies transformers' own llama3 inv_freq and checks it against the GGUF's rope_freqs)",
+  "qwen25_fp16": "Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db fp16, the corpus's first 8,000 Qwen IDs (amended 2026-11-14 before any Qwen run: the qwen2 runner refuses context above 8,192); truth: transformers FP32 over the GGUF"
+ },
+ "rule": {
+  "flat_with_vllm": "Llama 3.3: excess <= max(vLLM excess over its three geometries) + 0.0010",
+  "flat_without_vllm": "served models: excess <= max(0.0010, 0.25 x first ninth's mean)",
+  "why": "pre-G4 native drifted +0.0060 (AWQ) and +0.0087 (CT) against vLLM's +0.0002/+0.0030 (CT g512..g2048); 0.0010 is a sixth of the smallest measured native drift and a third of vLLM's whole AWQ distance; the truth's own float32/float64 angle spread is below 0.00005 per ninth"
+ },
+ "decision_tree": [
+  "A. Llama 3.3 flat on main and every served model flat on main: the drift was G4's F16 P.V accumulation (confirmed if pre_g4 drifts on a served model). Record it, re-run F11's depth quality rule on main for AWQ and GPTQ, change no RoPE code, and go on to F11-2a.",
+  "B. Llama 3.3 still drifts on main, served models flat: the cause is on the affine path or 70B-specific shape. Locate it with targeted variants (prefill chunk, K/V encoding, a precise-RoPE build), fix where it belongs, gate it.",
+  "C. A served model drifts on main: build a variant with precise RoPE angles (double-precision angle and accurate sincos in the shared GGML rope kernel). If it removes the drift, land it as a GGML patch for every family it reaches, re-gate their moved pins (quality against their truths), and measure speed (<= 1.10x, speed_gate.py). If it does not, bisect the remaining suspects (attention, K/V, norms) as in B."
+ ]
+}

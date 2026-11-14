@@ -1,0 +1,247 @@
+{
+ "slice": "F11-2c",
+ "prereg": "prereg.json",
+ "jobs": [
+  "spark-b f112-c1 (steps 1-4: prompts, import, Llama 3.2 Q8_0 truth)",
+  "spark-b f112-c1b (the rest)",
+  "spark-b f112-f16pv-build (main with NVCC_APPEND_FLAGS=-DLLMP_FATTN_VKQ_F32=0, llmp-runtime 9e913c86...) and f112-c2 (the control and CT on main)"
+ ],
+ "runtimes": {
+  "main": "spark-native build of main ec9bce9b (worktree m35/f11-2), llmp-runtime f1e09670...",
+  "pre_g4": "refbuild of 6b517fec on spark-b, llmp-runtime 55cef18e...",
+  "main_f16_pv": "main ec9bce9b rebuilt with LLMP_FATTN_VKQ_F32=0 (G4's F16 P.V diagnostic), llmp-runtime 9e913c86..."
+ },
+ "truth_check": "Llama 3.2: transformers' llama3 inv_freq against the GGUF's rope_freqs, max relative 7.9e-08",
+ "ninths": {
+  "note": "mean |dNLL| against the FP32 truth per ninth of the scored positions; excess = last - first",
+  "llama33_awq": {
+   "main": [
+    0.0048,
+    0.0064,
+    0.0051,
+    0.0047,
+    0.005,
+    0.0049,
+    0.0051,
+    0.0049,
+    0.0048
+   ],
+   "f11_1_pre_g4": [
+    0.0046,
+    0.0056,
+    0.0055,
+    0.0056,
+    0.0062,
+    0.0072,
+    0.0086,
+    0.0091,
+    0.0106
+   ],
+   "vllm_excess_max": 0.0003,
+   "main_excess": 0.0,
+   "bound": 0.0013,
+   "flat": true,
+   "main_f16_pv": [
+    0.0046,
+    0.0056,
+    0.0055,
+    0.0056,
+    0.0062,
+    0.0072,
+    0.0086,
+    0.0091,
+    0.0106
+   ]
+  },
+  "llama33_gptq": {
+   "main": [
+    0.0053,
+    0.0057,
+    0.0055,
+    0.0059,
+    0.0062,
+    0.0063,
+    0.0064,
+    0.006,
+    0.0058
+   ],
+   "f11_1_pre_g4": [
+    0.0053,
+    0.0057,
+    0.0057,
+    0.0058,
+    0.0066,
+    0.0077,
+    0.0095,
+    0.0094,
+    0.01
+   ],
+   "vllm_excess_max": 0.0033,
+   "main_excess": 0.0005,
+   "bound": 0.0043,
+   "flat": true,
+   "main_f16_pv": [
+    0.0053,
+    0.0057,
+    0.0057,
+    0.0058,
+    0.0066,
+    0.0077,
+    0.0095,
+    0.0094,
+    0.01
+   ]
+  },
+  "llama32_q8_0": {
+   "main": [
+    0.025,
+    0.0234,
+    0.0224,
+    0.025,
+    0.0236,
+    0.0248,
+    0.0242,
+    0.0243,
+    0.0248
+   ],
+   "pre_g4": [
+    0.0257,
+    0.0232,
+    0.0236,
+    0.0236,
+    0.0228,
+    0.0238,
+    0.0255,
+    0.0246,
+    0.0242
+   ],
+   "main_excess": -0.0002,
+   "pre_g4_excess": -0.0015,
+   "bound": 0.0063,
+   "flat": true
+  },
+  "llama32_q4_k_m": {
+   "main": [
+    0.0263,
+    0.0239,
+    0.0244,
+    0.0234,
+    0.0241,
+    0.0242,
+    0.026,
+    0.0252,
+    0.0258
+   ],
+   "pre_g4": [
+    0.0249,
+    0.0233,
+    0.0241,
+    0.025,
+    0.0239,
+    0.025,
+    0.0264,
+    0.0261,
+    0.026
+   ],
+   "main_excess": -0.0005,
+   "pre_g4_excess": 0.0011,
+   "bound": 0.0066,
+   "flat": true
+  },
+  "qwen25_fp16": {
+   "main": [
+    0.0019,
+    0.0019,
+    0.0021,
+    0.0021,
+    0.002,
+    0.002,
+    0.002,
+    0.0022,
+    0.0024
+   ],
+   "pre_g4": [
+    0.0118,
+    0.0111,
+    0.0114,
+    0.0111,
+    0.0104,
+    0.012,
+    0.0113,
+    0.0122,
+    0.0119
+   ],
+   "main_excess": 0.0005,
+   "pre_g4_excess": 0.0001,
+   "bound": 0.001,
+   "flat": true
+  },
+  "llama33_ct": {
+   "main": [
+    0.0048,
+    0.0052,
+    0.0049,
+    0.0049,
+    0.005,
+    0.0045,
+    0.0057,
+    0.0053,
+    0.0056
+   ],
+   "f11_1_pre_g4": [
+    0.0048,
+    0.0052,
+    0.005,
+    0.0054,
+    0.0061,
+    0.0068,
+    0.0086,
+    0.0089,
+    0.0135
+   ],
+   "vllm_excess_max": 0.006,
+   "main_excess": 0.0008,
+   "bound": 0.007,
+   "flat": true
+  }
+ },
+ "llama33_quality_on_main": {
+  "awq": {
+   "short": {
+    "native": 0.0048,
+    "vllm_min": 0.0027,
+    "pass": false
+   },
+   "depth": {
+    "native": 0.0051,
+    "vllm_min": 0.003,
+    "pass": false
+   }
+  },
+  "gptq": {
+   "short": {
+    "native": 0.0053,
+    "vllm_min": 0.0213,
+    "pass": true
+   },
+   "depth": {
+    "native": 0.0059,
+    "vllm_min": 0.0234,
+    "pass": true
+   }
+  },
+  "ct": {
+   "short": {
+    "native": 0.0048,
+    "vllm_min": 0.0204,
+    "pass": true
+   },
+   "depth": {
+    "native": 0.0051,
+    "vllm_min": 0.0228,
+    "pass": true
+   }
+  }
+ },
+ "outcome": "A: no drift on main in any model. Isolated: main rebuilt with F16 P.V accumulators (G4's LLMP_FATTN_VKQ_F32=0) reproduces F11-1's Llama 3.3 AWQ and GPTQ ninths to four decimals, so the drift was the F16 P.V accumulation that G4 removed. No RoPE change."
+}

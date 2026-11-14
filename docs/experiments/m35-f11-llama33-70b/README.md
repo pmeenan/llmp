@@ -221,6 +221,19 @@ against the FP32 truth.
   the same distances to four decimals (native 0.0070 and vLLM 0.0030 at depth),
   so the growth is native's own and not the truth's angle rounding. It is
   unproven that GGML's RoPE is the cause.
+  - **Resolved by G4 (F11-2c, 2026-11-14,
+    [report](../m35-f11-2-depth/README.md)).** These dumps predate G4's F32
+    P·V accumulators.
+    - On main `ec9bce9b`, all three formats' ninths run flat: AWQ
+      0.0048 → 0.0048, GPTQ 0.0053 → 0.0058, compressed-tensors
+      0.0048 → 0.0056.
+    - Main rebuilt with F16 P·V (`LLMP_FATTN_VKQ_F32=0`) reproduces the
+      ninths above to four decimals.
+    - Llama 3.2 1B and Qwen2.5 0.5B are flat both before and after G4.
+    - No RoPE change was made.
+    - On main, GPTQ and compressed-tensors pass (depth 0.0059 and 0.0051,
+      against vLLM's 0.0234 and 0.0228). AWQ still fails (depth 0.0051
+      against 0.0030), from its BF16 tiles.
 
 ## 5. Speed
 
@@ -277,10 +290,8 @@ weights). The complete workload fits the GB10. Memory was not gated.
    to the product), BF16 otherwise. F16 tiles measured AWQ short at 0.0011
    against vLLM's 0.0027 (pass). Without them AWQ fails its quality gate. Any
    new prefill GEMM (item 1) should take the same rule.
-4. **Native's error at depth grows with position:** 0.001 → 0.009 over 9K
-   positions, against vLLM's flat 0.003, in every format. GGML's RoPE (`powf`
-   angles, fast-math `cosf`/`sinf`) is the suspect, not proven. It affects every
-   RoPE model.
+4. *(Done, F11-2c: resolved by G4; section 4.)* The error that grew with
+   depth was flash attention's F16 P·V accumulation, not RoPE.
 5. *(Done after the rebase: section 8.)*
 6. **Not run:** Llama 3.3's NVFP4 (`nvidia/Llama-3.3-70B-Instruct-NVFP4`,
    staged on spark) and FP8-dynamic checkpoints (rule 11); long context past

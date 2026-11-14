@@ -751,8 +751,11 @@ D1, D2 and T9 landed; details in the audit above):
       approved until its speed passes D-085 or the owner accepts the gap. Fixed on the way: compressed-tensors `weight_shape` publication,
       `tokenizer.json` truncation/padding refusal, F16 cuBLAS products in F32 (RE-073).
       Owed: an affine prefill GEMM; affine decode GEMV and multi-row decode; affine tile
-      arithmetic by the model's activation dtype (F16 for AWQ); the position-growing depth
-      error (RoPE suspected); NVFP4/FP8 Llama 3.3. The F16-cuBLAS change passed speed
+      arithmetic by the model's activation dtype (F16 for AWQ); NVFP4/FP8 Llama 3.3. The
+      position-growing depth error was flash attention's F16 P·V accumulation, removed by
+      G4, not RoPE: on main it is flat in all three Llama 3.3 formats, in Llama 3.2 1B and in
+      Qwen2.5, and main rebuilt with F16 P·V reproduces it (F11-2c,
+      [report](experiments/m35-f11-2-depth/README.md)). The F16-cuBLAS change passed speed
       (Qwen2.5 FP16 prefill 7% faster) and quality on the two families whose pins moved
       (Qwen2.5 FP16, DeepSeek V4 IQ2_XXS), which were re-recorded (report, section 8). Then Nemotron 3 Super (part 2).
 - [ ] **F11b-3** *Not needed for F11 (2026-11-13):* end to end, act-order costs 3.3% (GPTQ)
