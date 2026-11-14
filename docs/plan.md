@@ -588,7 +588,14 @@ D1, D2 and T9 landed; details in the audit above):
       per-request acceptance profile, two-graph draft/verify, verify graphs
       keyed by total rows, a typed host confidence span in place of
       `ExtractDraftConfidences`' size match (`runtime/llm_execution.cc`), and
-      re-measure C2/C4 budgeted verify. The antirez
+      re-measure C2/C4 budgeted verify. *S1b-1 done 2026-11-13
+      ([report](experiments/m35-s1b-acceptance-profile/README.md)): a per-request
+      draft schedule (`execution::DraftSchedule`) replaces AdaptiveDepth and travels
+      with conversation state; drafter confidences are read typed
+      (`execution::DraftConfidences`). Qwen3.8 MTP C1 decode +8.8%, every other cell
+      within 0.5%. Next: S1b-2 (verify graphs keyed by total rows), S1b-3 (two-graph
+      draft/verify, DSpark depths 3-5); DSpark's profile resets at the conversation
+      boundary (owed to S1b-2).* The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
       has no mapping.
 - [ ] **CatFlake** (2026-11-13): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`
