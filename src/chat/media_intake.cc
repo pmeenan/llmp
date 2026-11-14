@@ -147,7 +147,8 @@ std::expected<ParsedMediaSource, std::string> ParseMediaSource(std::string_view 
       if (!parsed_type.empty()) {
         media_type = parsed_type;
       }
-      const auto encoding = header.substr(semi + 1);
+      // Parameters (";charset=utf-8") may precede the ";base64" marker.
+      const auto encoding = header.substr(header.rfind(';') + 1);
       if (encoding != "base64") {
         return Refused(
             std::format("unsupported data URI encoding '{}': expected 'base64'", encoding));

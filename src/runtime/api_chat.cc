@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "chat/document_intake.h"
 #include "chat/media_intake.h"
 #include "runtime/api.h"
 
@@ -129,6 +130,68 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       }
       text.emplace_back(chat::ImagePart{
           .media_type = std::move(media_type), .source = std::string(url_sv), .detail = detail});
+    } else if (ptype == "file") {
+      // DocIn-1: OpenAI's file part with inline `file_data` (a data URI or
+      // base64) holding a plain-text document; `file_id` waits for the Files
+      // API, a PDF for DocIn-2 (rule 11: refused, not guessed at).
+      auto file = part.find("file");
+      if (!file || !file->is_object()) {
+        return Bad(where + ".file must be an object", where + ".file");
+      }
+      if (auto id = file->find("file_id"); id && !id->is_null()) {
+        return Bad(where + ".file.file_id is not supported yet: send the document as file_data",
+                   where + ".file.file_id", "unsupported_content_type");
+      }
+      auto data = file->find("file_data");
+      if (!data || !data->is_string() || data->string().empty()) {
+        return Bad(where + ".file.file_data must be a nonempty data URI or base64 string",
+                   where + ".file.file_data");
+      }
+      std::string_view filename;
+      if (auto f = file->find("filename"); f && !f->is_null()) {
+        if (!f->is_string()) return Bad(where + ".file.filename must be a string", where + ".file");
+        filename = f->string();
+      }
+      {
+        const std::string_view fd = data->string();
+        const bool is_uri =
+            fd.size() > 5 && (fd.substr(0, 5) == "data:" || fd.substr(0, 5) == "DATA:");
+        const auto comma = fd.find(',');
+        if (is_uri && (comma == std::string_view::npos ||
+                       fd.substr(0, comma).find(";base64") == std::string_view::npos)) {
+          return Bad(where + ".file.file_data must be base64 (a data URI with ;base64)",
+                     where + ".file.file_data");
+        }
+      }
+      const std::uint64_t bound = (data->string().size() * 3) / 4 + 64;
+      if (memory != nullptr && !charge.Add(*memory, bound + bound / 2)) {
+        return std::unexpected(MemoryRefusal(*memory, bound, "file content part"));
+      }
+      auto parsed = chat::ParseMediaSource(data->string(), "application/octet-stream",
+                                           256ULL * 1024 * 1024, false);
+      if (!parsed) {
+        return Bad(std::format("{}.file.file_data: {}", where, parsed.error()),
+                   where + ".file.file_data");
+      }
+      auto framed = chat::FrameTextDocument(
+          {.media_type = parsed->media_type, .filename = filename},
+          std::string_view(reinterpret_cast<const char*>(parsed->bytes.data()),
+                           parsed->bytes.size()));
+      if (!framed) {
+        return Bad(std::format("{}.file: {}", where, framed.error()), where + ".file",
+                   "unsupported_content_type");
+      }
+      parsed = std::expected<chat::ParsedMediaSource, std::string>();
+      if (memory != nullptr && !charge.Add(*memory, framed->size())) {
+        return std::unexpected(MemoryRefusal(*memory, framed->size(), "file text"));
+      }
+      for (std::size_t k = 0; k < part.size(); ++k) {
+        const std::string_view key = part.key(k);
+        if (key != "type" && key != "file" && key != "cache_control") {
+          ignored.Add("messages[].content[].", key);
+        }
+      }
+      text.emplace_back(chat::TextPart{std::move(*framed)});
     } else if (ptype == "input_audio") {
       auto aud = part.find("input_audio");
       std::string_view data_sv;
@@ -181,8 +244,8 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       if (memory != nullptr && !charge.Add(*memory, b64_bound)) {
         return std::unexpected(MemoryRefusal(*memory, b64_bound, "video content part"));
       }
-      auto parsed = chat::ParseMediaSource(url_sv, "video/mp4", chat::MediaIntakeBounds{}.max_video_bytes,
-                                           false);
+      auto parsed = chat::ParseMediaSource(url_sv, "video/mp4",
+                                           chat::MediaIntakeBounds{}.max_video_bytes, false);
       if (!parsed) {
         return Bad(std::format("{}.video_url: {}", where, parsed.error()), where + ".video_url");
       }

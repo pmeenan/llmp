@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
+#include "chat/document_intake.h"
 #include "chat/media_intake.h"
 #include "runtime/api.h"
 
@@ -50,6 +52,111 @@ bool IsStandaloneAttributionHeader(std::string_view text) {
     }
   }
   return true;
+}
+
+// An Anthropic `document` block (DocIn-1): its text, framed. Sources `text`,
+// `base64` and `content` (text blocks) carry plain text; `url` and `file`
+// sources, citations and every other type refuse (rule 11), as a PDF does
+// until DocIn-2.
+std::expected<std::string, Error> DocumentBlockText(const json::Value& block, const std::string& at,
+                                                    RequestMemory* memory, MemoryCharge& charge) {
+  constexpr std::uint64_t kMaxDocumentBytes = 256ULL * 1024 * 1024;
+  const auto string_field = [&](const json::Value& obj, const char* key,
+                                std::string_view& out) -> bool {
+    auto v = obj.find(key);
+    if (!v || v->is_null()) return true;
+    if (!v->is_string()) return false;
+    out = v->string();
+    return true;
+  };
+  std::string_view title;
+  std::string_view context;
+  if (!string_field(block, "title", title) || !string_field(block, "context", context)) {
+    return Bad(at + ".title and .context must be strings", "messages");
+  }
+  if (auto cit = block.find("citations"); cit && !cit->is_null()) {
+    auto en = cit->is_object() ? cit->find("enabled") : std::nullopt;
+    if (!en || !en->is_bool()) {
+      return Bad(at + ".citations must be an object with a boolean enabled", "messages");
+    }
+    if (en->boolean()) {
+      return Bad(at + ".citations are not supported yet: set enabled to false", "messages",
+                 "unsupported_content_type");
+    }
+  }
+  auto source = block.find("source");
+  if (!source || !source->is_object()) {
+    return Bad(at + ".source must be an object", "messages");
+  }
+  auto stype = source->find("type");
+  if (!stype || !stype->is_string()) {
+    return Bad(at + ".source.type must be a string", "messages");
+  }
+  chat::DocumentFields fields{.title = title, .context = context};
+  if (!string_field(*source, "media_type", fields.media_type)) {
+    return Bad(at + ".source.media_type must be a string", "messages");
+  }
+  const std::string_view kind = stype->string();
+  std::string text_storage;
+  std::string_view bytes;
+  std::vector<std::uint8_t> decoded;
+  if (kind == "text") {
+    auto data = source->find("data");
+    if (!data || !data->is_string()) {
+      return Bad(at + ".source.data must be a string", "messages");
+    }
+    if (fields.media_type.empty()) fields.media_type = "text/plain";
+    bytes = data->string();
+  } else if (kind == "content") {
+    auto content = source->find("content");
+    if (content && content->is_string()) {
+      bytes = content->string();
+    } else if (content && content->is_array()) {
+      for (std::size_t i = 0; i < content->size(); ++i) {
+        const json::Value item = content->at(i);
+        auto it = item.is_object() ? item.find("type") : std::nullopt;
+        auto tx = item.is_object() ? item.find("text") : std::nullopt;
+        if (!it || !it->is_string() || it->string() != "text" || !tx || !tx->is_string()) {
+          return Bad(std::format("{}.source.content[{}] must be a text block", at, i), "messages",
+                     "unsupported_content_type");
+        }
+        text_storage += tx->string();
+      }
+      bytes = text_storage;
+    } else {
+      return Bad(at + ".source.content must be a string or an array of text blocks", "messages");
+    }
+    fields.media_type = "text/plain";
+  } else if (kind == "base64") {
+    auto data = source->find("data");
+    if (!data || !data->is_string() || data->string().empty()) {
+      return Bad(at + ".source requires nonempty base64 data", "messages");
+    }
+    if (chat::IsPdfMediaType(fields.media_type)) {
+      return Bad(at + ": PDF documents are not supported yet (DocIn-2)", "messages",
+                 "unsupported_content_type");
+    }
+    const std::uint64_t bound = base::Base64DecodedByteBound(data->string());
+    if (memory != nullptr && !charge.Add(*memory, bound + bound / 2)) {
+      return std::unexpected(MemoryRefusal(*memory, bound, "document content block"));
+    }
+    auto bin = base::Base64Decode(data->string(), kMaxDocumentBytes);
+    if (!bin) return Bad(std::format("{}.source: {}", at, bin.error()), "messages");
+    decoded = std::move(*bin);
+    bytes = std::string_view(reinterpret_cast<const char*>(decoded.data()), decoded.size());
+  } else {
+    return Bad(std::format("{}.source.type '{}' is not supported: documents take 'text', 'base64' "
+                           "or 'content' sources",
+                           at, kind),
+               "messages", "unsupported_content_type");
+  }
+  auto framed = chat::FrameTextDocument(fields, bytes);
+  if (!framed)
+    return Bad(std::format("{}: {}", at, framed.error()), "messages", "unsupported_content_type");
+  if (memory != nullptr && !charge.Add(*memory, framed->size())) {
+    return std::unexpected(MemoryRefusal(*memory, framed->size(), "document text"));
+  }
+  return std::move(*framed);
 }
 
 std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
@@ -472,6 +579,12 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 parsed = std::expected<chat::ParsedMediaSource, std::string>();
                 user_text_parts.push_back(chat::ImagePart{.media_type = std::move(media_type),
                                                           .source = std::string(sdata->string())});
+              } else if (btype == "document") {
+                // DocIn-1: a plain-text document is framed text of this turn
+                // (chat/document_intake.h); PDF and the rest refuse.
+                auto framed = DocumentBlockText(block, bat, memory, charge);
+                if (!framed) return std::unexpected(std::move(framed.error()));
+                user_text_parts.push_back(chat::TextPart{.text = std::move(*framed)});
               } else if (btype == "tool_result") {
                 flush_user_texts();
                 auto tuid = block.find("tool_use_id");
@@ -494,8 +607,12 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                       if (rblock.is_object()) {
                         auto rtype = rblock.find("type");
                         auto rtext = rblock.find("text");
-                        if (rtype && rtype->is_string() && rtype->string() == "text" && rtext &&
-                            rtext->is_string()) {
+                        if (rtype && rtype->is_string() && rtype->string() == "document") {
+                          auto framed = DocumentBlockText(rblock, bat + ".content", memory, charge);
+                          if (!framed) return std::unexpected(std::move(framed.error()));
+                          res_text += *framed;
+                        } else if (rtype && rtype->is_string() && rtype->string() == "text" &&
+                                   rtext && rtext->is_string()) {
                           res_text += rtext->string();
                         }
                       }
@@ -519,7 +636,9 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
               for (std::size_t k2 = 0; k2 < block.size(); ++k2) {
                 const std::string_view bkey = block.key(k2);
                 if (bkey != "type" && bkey != "text" && bkey != "source" && bkey != "tool_use_id" &&
-                    bkey != "content" && bkey != "is_error" && bkey != "cache_control") {
+                    bkey != "content" && bkey != "is_error" && bkey != "cache_control" &&
+                    !(btype == "document" &&
+                      (bkey == "title" || bkey == "context" || bkey == "citations"))) {
                   ignored.Add("messages[].content[].", bkey);
                 }
               }

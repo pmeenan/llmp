@@ -3702,7 +3702,34 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         under 144 px wide; decode stays on the CPU. Next: P5's video intake
         on this layer (its decoders and demuxers are built), a 1080p NVDEC
         measurement, and the MP4 writer.
-      - **DocIn: document inputs** (owner, 2026-11-13). Today an Anthropic
+      - **DocIn: document inputs** (owner, 2026-11-13; *DocIn-1 landed:
+        step (1) on the Messages and Chat Completions routes; the Responses
+        route does not exist yet, so its `input_file` part waits for it*).
+        `src/chat/document_intake.{h,cc}` reads a plain-text document (text/*
+        except HTML, JSON, YAML, XML, source by extension; well-formed UTF-8,
+        no NUL, BOM dropped) and the two adapters
+        (`api_messages.cc`'s `document`: `text`, `base64`, `content` sources
+        with `title` and `context`; `api_chat.cc`'s `file`: inline
+        `file_data`) emit it as one framed `<document>` text part of the turn,
+        so every model reads it and the tokenizer counts it (the local
+        templates take no `documents` variable). PDF, HTML, `url`/`file`
+        sources, `file_id` and enabled citations refuse with `400`
+        (`unsupported_content_type`). Tests: `DocumentIntake.*`,
+        `MessagesRequest.ReadsTextDocumentBlocks`,
+        `ChatRequest.ReadsTextFileParts` in `api_test`. **Open, in order:**
+        **DocIn-2** PDF. PDFium's tree (checked 2026-11-14 at
+        `1f02bc7d`: BSD-3-Clause `LICENSE`) has no CMake build or source
+        archive: it builds with GN over a DEPS closure of abseil, freetype,
+        harfbuzz, icu, libjpeg_turbo, libpng, zlib, lcms, openjpeg, libtiff,
+        agg23, bigint, dragonbox, fast_float, fp16, highway, simdutf, brotli
+        and libyuv, each to be locked (category and license recorded) and
+        built by our own CMake as `media` was, behind an out-of-process
+        converter; then the text-per-page gate against pdftotext or
+        pypdfium2 in a pinned `tools/reference` container on generated
+        fixtures, page images through the image preprocessing for vision
+        models, and the fuzz run of the boundary. Also open: (3) the Files
+        API, (4) Office formats on demand, and the Responses `input_file`
+        part. Original entry: today an Anthropic
         `document` block or an OpenAI `file`/`input_file` part is refused
         with `400`. Hosted APIs never show the model PDF bytes: each page
         becomes its extracted text plus, for vision models, a rendered page

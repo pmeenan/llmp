@@ -54,6 +54,7 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "chat/document_intake.h"
 #include "chat/media_intake.h"
 #include "config/node_config.h"
 #include "model/image_pipeline.h"
@@ -1796,14 +1797,15 @@ TEST(SystemOneRequest, ReadsImagesAndRefusesRemoteAndVideos) {
   EXPECT_TRUE(parsed->ignored.empty());
   EXPECT_GE(api::RequestBytes(*parsed), first.size() + second.size());
   for (const std::string_view bad :
-       {R"("data:image/png;base64,AAAA")", R"(["https://example.com/a.png"])", R"([7])",
-        R"([""])", R"(["data:audio/wav;base64,AAAA"])", R"(["data:image/png;base64,***"])"}) {
+       {R"("data:image/png;base64,AAAA")", R"(["https://example.com/a.png"])", R"([7])", R"([""])",
+        R"(["data:audio/wav;base64,AAAA"])", R"(["data:image/png;base64,***"])"}) {
     auto refused = api::ParseSystemOneRequest(body(bad));
     ASSERT_FALSE(refused) << bad;
     EXPECT_EQ(refused.error().status, 400) << bad;
     EXPECT_EQ(refused.error().param, "images") << bad;
   }
-  auto video = api::ParseSystemOneRequest(body("[]", R"(,"videos":["data:video/mp4;base64,AAAA"])"));
+  auto video =
+      api::ParseSystemOneRequest(body("[]", R"(,"videos":["data:video/mp4;base64,AAAA"])"));
   ASSERT_FALSE(video);
   EXPECT_EQ(video.error().param, "videos");
   auto none = api::ParseSystemOneRequest(body("null"));
@@ -7867,4 +7869,165 @@ TEST(AudioTranscriptionRouteTest, RefusesStreamingAndTimestampsAndStatesNoLangua
   EXPECT_EQ(clip.bytes.get(), parsed->audio.get()) << "the clip is shared, not copied";
   EXPECT_TRUE(clip.source.empty());
   EXPECT_EQ(api::TranscriptText(" \n hello there \t\n"), "hello there");
+}
+
+// DocIn-1: plain-text documents become framed text of their turn; everything
+// else a document block or file part can hold refuses with a reason.
+namespace {
+
+template <typename Messages>
+std::string FirstUserText(const Messages& messages) {
+  const auto* parts = messages.at(0).content.parts();
+  if (parts == nullptr) return {};
+  std::string out;
+  for (const auto& p : *parts) {
+    if (const auto* t = std::get_if<llmp::chat::TextPart>(&p)) out += t->text;
+  }
+  return out;
+}
+
+constexpr const char* kHelloB64 = "SGVsbG8sIHdvcmxkIQ==";  // "Hello, world!"
+
+}  // namespace
+
+TEST(DocumentIntake, FramesTextAndRefusesTheRest) {
+  using llmp::chat::FrameTextDocument;
+  auto framed =
+      FrameTextDocument({.media_type = "text/plain; charset=utf-8", .title = "t", .context = "c"},
+                        "\xEF\xBB\xBF"
+                        "abc");
+  ASSERT_TRUE(framed.has_value());
+  EXPECT_EQ(*framed,
+            "<document>\n<source>t</source>\n<context>c</context>\n<document_content>\nabc\n"
+            "</document_content>\n</document>");
+  // The extension decides when the declared type is generic.
+  EXPECT_TRUE(
+      FrameTextDocument({.media_type = "application/octet-stream", .filename = "a.PY"}, "x=1\n"));
+  EXPECT_THAT(FrameTextDocument({.media_type = "application/pdf"}, "%PDF-1.7").error(),
+              HasSubstr("DocIn-2"));
+  EXPECT_THAT(FrameTextDocument({.media_type = "text/html"}, "<p>").error(),
+              HasSubstr("not supported"));
+  EXPECT_THAT(FrameTextDocument({.media_type = "image/png"}, "x").error(),
+              HasSubstr("not supported"));
+  EXPECT_THAT(FrameTextDocument({.media_type = "text/plain"},
+                                "a\xFF"
+                                "b")
+                  .error(),
+              HasSubstr("UTF-8"));
+  EXPECT_THAT(FrameTextDocument({.media_type = "text/plain"}, std::string_view("a\0b", 3)).error(),
+              HasSubstr("NUL"));
+}
+
+TEST(MessagesRequest, ReadsTextDocumentBlocks) {
+  const auto parse = [](std::string_view block) {
+    return api::ParseMessagesRequest(std::format(
+        R"({{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{},{{"type":"text","text":"Q"}}]}}]}})",
+        block));
+  };
+  auto text = parse(
+      R"({"type":"document","title":"T","source":{"type":"text","media_type":"text/plain","data":"Hello, world!"}})");
+  ASSERT_TRUE(text.has_value()) << text.error().message;
+  const std::string expected =
+      "<document>\n<source>T</source>\n<document_content>\nHello, "
+      "world!\n</document_content>\n</document>";
+  EXPECT_EQ(FirstUserText(text->messages), expected + "Q");
+  auto b64 = parse(std::format(
+      R"({{"type":"document","title":"T","source":{{"type":"base64","media_type":"text/plain","data":"{}"}}}})",
+      kHelloB64));
+  ASSERT_TRUE(b64.has_value()) << b64.error().message;
+  EXPECT_EQ(FirstUserText(b64->messages), expected + "Q");
+  auto content = parse(
+      R"({"type":"document","title":"T","source":{"type":"content","content":[{"type":"text","text":"Hello, "},{"type":"text","text":"world!"}]}})");
+  ASSERT_TRUE(content.has_value()) << content.error().message;
+  EXPECT_EQ(FirstUserText(content->messages), expected + "Q");
+  auto cit_off = parse(
+      R"({"type":"document","citations":{"enabled":false},"source":{"type":"text","media_type":"text/plain","data":"x"}})");
+  EXPECT_TRUE(cit_off.has_value());
+
+  const auto refusal = [&](std::string_view block) {
+    auto r = parse(block);
+    EXPECT_FALSE(r.has_value()) << block;
+    return r.has_value() ? std::string() : r.error().message;
+  };
+  EXPECT_THAT(
+      refusal(std::format(
+          R"({{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{}"}}}})",
+          kHelloB64)),
+      HasSubstr("PDF"));
+  EXPECT_THAT(refusal(R"({"type":"document","title":5,"source":{"type":"text","data":"x"}})"),
+              HasSubstr("strings"));
+  EXPECT_THAT(
+      refusal(R"({"type":"document","citations":true,"source":{"type":"text","data":"x"}})"),
+      HasSubstr("citations"));
+  EXPECT_THAT(
+      refusal(
+          R"({"type":"document","source":{"type":"text","media_type":"text/plain; charset=iso-8859-1","data":"x"}})"),
+      HasSubstr("charset"));
+  EXPECT_THAT(refusal(R"({"type":"document","source":{"type":"url","url":"https://x/a.pdf"}})"),
+              HasSubstr("not supported"));
+  EXPECT_THAT(refusal(R"({"type":"document","source":{"type":"file","file_id":"f"}})"),
+              HasSubstr("not supported"));
+  EXPECT_THAT(
+      refusal(
+          R"({"type":"document","citations":{"enabled":true},"source":{"type":"text","media_type":"text/plain","data":"x"}})"),
+      HasSubstr("citations"));
+  EXPECT_THAT(
+      refusal(
+          R"({"type":"document","source":{"type":"base64","media_type":"text/plain","data":"/w=="}})"),
+      HasSubstr("UTF-8"));
+}
+
+TEST(ChatRequest, ReadsTextFileParts) {
+  const auto parse = [](std::string_view file) {
+    return Parse(std::format(
+        R"({{"model":"m","messages":[{{"role":"user","content":[{{"type":"file","file":{}}},{{"type":"text","text":"Q"}}]}}]}})",
+        file));
+  };
+  auto ok = parse(
+      std::format(R"({{"filename":"a.txt","file_data":"data:text/plain;base64,{}"}})", kHelloB64));
+  ASSERT_TRUE(ok.has_value()) << ok.error().message;
+  EXPECT_EQ(FirstUserText(ok->messages),
+            "<document>\n<source>a.txt</source>\n<document_content>\nHello, world!\n"
+            "</document_content>\n</document>Q");
+  // Raw base64 with a code file's extension.
+  auto code = parse(std::format(R"({{"filename":"a.py","file_data":"{}"}})", kHelloB64));
+  EXPECT_TRUE(code.has_value());
+  const auto refused = [&](std::string file) {
+    auto r = parse(file);
+    EXPECT_FALSE(r.has_value()) << file;
+    return r.has_value() ? std::string() : r.error().message;
+  };
+  EXPECT_THAT(refused(R"({"file_id":"file-1"})"), HasSubstr("file_id"));
+  EXPECT_THAT(refused(R"({"filename":"a.txt","file_data":"data:text/plain,QUJD"})"),
+              HasSubstr("base64"));
+  EXPECT_TRUE(parse(
+      std::format(R"({{"filename":"a.txt","file_data":"data:text/plain;charset=utf-8;base64,{}"}})",
+                  kHelloB64)));
+  EXPECT_THAT(
+      refused(std::format(R"({{"filename":"a.pdf","file_data":"data:application/pdf;base64,{}"}})",
+                          kHelloB64)),
+      HasSubstr("PDF"));
+  EXPECT_THAT(refused(std::format(R"({{"file_data":"data:image/png;base64,{}"}})", kHelloB64)),
+              HasSubstr("not supported"));
+  EXPECT_THAT(refused(R"({"filename":"a.txt"})"), HasSubstr("file_data"));
+}
+
+TEST(MessagesRequest, ToolResultDocumentIsFramedNotDropped) {
+  auto req = api::ParseMessagesRequest(
+      R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"q"},
+      {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"f","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[
+        {"type":"document","source":{"type":"text","data":"DOC"}}]}]}]})");
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  bool found = false;
+  for (const auto& m : req->messages) {
+    if (const auto* parts = m.content.parts()) {
+      for (const auto& p : *parts) {
+        if (const auto* r = std::get_if<llmp::chat::ToolResultPart>(&p)) {
+          found = r->text.find("DOC") != std::string::npos;
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(found);
 }
