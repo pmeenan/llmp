@@ -3535,6 +3535,24 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         gated on every vision model's quality. ImageMagick is not used (its
         record on untrusted input). Encode time is dominated by the tower's
         attention, so encoder flash attention (VEncFA) comes first.
+      - **DocIn: document inputs** (owner, 2026-11-13). Today an Anthropic
+        `document` block or an OpenAI `file`/`input_file` part is refused
+        with `400`. Hosted APIs never show the model PDF bytes: each page
+        becomes its extracted text plus, for vision models, a rendered page
+        image. Build, in order: (1) plain-text documents (txt, md, csv, json,
+        code: UTF-8, the template's document framing, counted tokens) on the
+        Messages, Chat Completions and Responses routes; (2) PDF through
+        PDFium (BSD-3/Apache-2), out of process with page, byte and render
+        bounds from real resources (D-102): text per page for every model,
+        page images through the tower for vision models, and an honest
+        refusal for a text-layer-free PDF on a text-only model (rule 11);
+        (3) a Files API (`file_id`, upload/retrieve) under the retention
+        policy; (4) Office formats (DOCX, XLSX, PPTX) and HTML only on
+        measured demand (LibreOffice headless is MPL, pandoc GPL). Citations
+        may follow (1) and (2). Gate against the provider behaviour: page
+        text equal to PDFium's extraction, page images through the same
+        preprocessing as image inputs; fuzz the converter boundary. Media
+        stays with MediaIn.
       - **VEncFA: flash attention for encoder towers** (owner, 2026-11-13).
         The vision and audio towers' bidirectional attention materializes
         the full score matrix through `mul_mat`; route it to GGML's flash
