@@ -234,6 +234,12 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
 - **IC-6:** after F4a, F11-2a and MediaIn. *2026-11-14 on MediaIn's merged tree (spark, job `ic6`):
   4,827/4,827 shared, then FrozenDigests, GGML attention ops, Vision and Audio serving 96/96; one
   `DISABLED_` timing benchmark not run.*
+- **IC-7:** after VQ, xdav1d, P5, DocIn-1, CatFlake, J3, DocIn-2a and HDraft-b. *2026-11-14 on main
+  9a629eda (HDraft-b's merged tree): 4,849/4,850 shared (spark, job `ic7`; the one skip is the
+  core-profile `MediaDecode` case), then 46/46 Gemma 3/4, verify-equivalence, history-row, vision
+  and Qwen3.8 models tests (spark-b, job `ic7b-models`; the two video-prompt G4 cases skip by design
+  while P5 refuses video). One `DISABLED_` timing benchmark not run. HExp (dd7d8ca2) and DocIn-2b
+  (7c5f657f) landed after it with their own shared-set runs.*
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
