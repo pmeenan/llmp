@@ -1825,7 +1825,14 @@ class Llm : public Served {
   CalibrationRecord calibration_record_;
 
  private:
-  Status Clear(Branch& branch, const PromptSession* prompt = nullptr);
+  // Whether a cleared branch's next prompt starts a new conversation (its
+  // draft schedule restarts: ResetDecodingFor) or continues this one and is
+  // prefilled again from its start: a prompt that extends the branch's
+  // history (ReusePrompt's rule), or a spilled conversation or turn
+  // checkpoint that did not restore.
+  enum class Conversation : std::uint8_t { kNew, kContinues };
+  Status Clear(Branch& branch, const PromptSession* prompt = nullptr,
+               Conversation conversation = Conversation::kNew);
   Status ReleaseIdleState(Branch& branch);
   void Forget(Branch& branch, const PromptSession* prompt = nullptr);
   Status Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::vector<float>& last,

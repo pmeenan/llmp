@@ -87,3 +87,64 @@ which key verify graphs by total rows and split draft from verify.
     conversations on a slot. No DSpark decision reads it yet.
   - The reset belongs at the conversation boundary. That is owed in S1b's
     next slice.
+
+## S1b-2: the reset at the conversation boundary
+
+- **The rule.** A draft schedule is the conversation's, not the slot
+  state's. `Llm::ClearStateFor` no longer touches it. `Llm::Clear` resets
+  every drafter's (MTP's and DSpark's) only when the branch's next prompt
+  starts a new conversation (`Conversation::kNew`):
+  - an explicit clear;
+  - a prompt that extends neither the branch's history nor one of its
+    turn checkpoints (`Llm::ReusePrompt`).
+- **What keeps it** (`Conversation::kContinues`). A prompt that extends
+  the history continues the conversation even when none of its state is
+  reused and it is prefilled from its start. Examples: a prompt equal to
+  a spilled history, a spill or turn-checkpoint restore that failed, a
+  shared prefix or a peer's pages. Before, MTP's schedule restarted in
+  every such case, while a block drafter's never restarted.
+- **History already gone.** Releasing idle state, or forgetting a failed
+  turn, drops the history too. That conversation's next prompt therefore
+  counts as a new one.
+- **Tests.**
+  - `EngineLlmTest.ASpilledConversationComesBackExactly` now checks that
+    the restored conversation keeps learning from its profile.
+  - `EngineLlmTest.TheDrafterProfileRestartsOnlyAtTheConversationBoundary`
+    checks that a spilled conversation asked again in full keeps its
+    profile, and that another conversation on the slot starts from the
+    prior.
+  - `EngineLlmTest.DecodeObservationPreservesMappedTwoOwnerRunAndMarksOverflow`
+    checks that a re-prefilled conversation keeps its schedule.
+  - No test reaches the failed-restore branches. Spill files are
+    unnamed, so a test cannot damage them.
+- **Speed.** Not measured. No decision reads a block drafter's profile
+  yet, and MTP's schedule still restarts with each new conversation, as
+  in speed_gate's runs.
+
+**Verify graphs keyed by total rows: not built in S1b-2.** An inventory of
+the verify step shows that every stateful component emits its ops per
+segment, with the segment's rows fixed in the graph:
+
+- DSV4's `attention.mqa`: the window store, indexer, compressor and
+  attention.
+- Qwen3.8's `attention.qsa`, `attention.gdn` (SsmConv and GatedDeltaNet)
+  and `residual.ple`.
+- The shared `EmitSegmentQueries`, `EmitSegmentAttention`, `MaskBuild` and
+  `CommitSave` sites.
+
+DSV4's compressor block count is also a function of each segment's rows
+and past, and it reaches the key as a shape parameter (`mqa.cc`
+`CompressorBlocks`, `ShapeParameters`).
+
+Making per-segment rows and offsets device inputs takes two things: about
+six kernel kinds in segment-table (varlen) form (attention with sinks,
+MaskBuild, IndexScore/TopK, SsmConv, GatedDeltaNet and the compressor's
+pool gather), and joined-rows forms of those view and store sites. The
+work is split into:
+
+- **S1b-2a:** the segment table input, the verify key by total rows and
+  segment count, the packer, and masks, positions and saves from the
+  table.
+- **S1b-2b:** Qwen3.8's qsa, gdn and ple.
+- **S1b-2c:** DSV4's mqa, its indexer and its compressor.
+

@@ -1485,6 +1485,11 @@ TEST_F(EngineLlmTest, ASpilledConversationComesBackExactly) {
   EXPECT_TRUE(branch.spilled());
   EXPECT_GT(llm_->SpilledStateBytes(branch), 0U);
   EXPECT_EQ(llm_->ResidentStateBytes(branch), 0U);
+  const auto steps = [&] {
+    return llm_->acceptance_profile(0).Steps(llmp::execution::ProposalSource::kLearnedDrafter);
+  };
+  const std::uint64_t learnt = steps();
+  ASSERT_GT(learnt, 0U);
   const auto next = Continue(0, first.out, Prompt(20, 1));
   const Turned second = Turn(0, next, 15);
   EXPECT_EQ(second.reused, history);
@@ -1492,6 +1497,46 @@ TEST_F(EngineLlmTest, ASpilledConversationComesBackExactly) {
   EXPECT_FALSE(branch.spilled());
   EXPECT_EQ(llm_->spill_stats().spills, 1U);
   EXPECT_EQ(llm_->spill_stats().restores, 1U);
+  // The drafter's acceptance profile is the conversation's: the restored
+  // conversation goes on learning from what it had (S1b-2).
+  EXPECT_GT(steps(), learnt);
+}
+
+// The draft schedule (its acceptance profile) belongs to the conversation,
+// not to the slot's state (S1b-2): a block drafter's profile restarts when
+// another conversation takes the slot, and survives the same conversation
+// prefilled again from its start.
+TEST_F(EngineLlmTest, TheDrafterProfileRestartsOnlyAtTheConversationBoundary) {
+  Start(true, true);
+  const auto steps = [&] {
+    return llm_->acceptance_profile(0).Steps(llmp::execution::ProposalSource::kLearnedDrafter);
+  };
+  const auto prompt = Prompt(180, 9);
+  const Turned first = Turn(0, prompt, 12);
+  EXPECT_EQ(first.out.tokens, Chain(prompt, 12));
+  const std::uint64_t learnt = steps();
+  ASSERT_GT(learnt, 0U);
+
+  // Spilled, then the same conversation asked again: a prompt equal to its
+  // history reuses none of its state (prefilled from its start) but
+  // continues the conversation, keeping its profile.
+  rt::Llm::Branch& branch = BranchAt(0);
+  auto spilled = llm_->SpillIdle(branch);
+  ASSERT_TRUE(spilled) << Why(spilled);
+  const std::vector<std::int32_t> again = branch.history();
+  const Turned second = Turn(0, again, 6);
+  EXPECT_EQ(second.reused, 0U);
+  EXPECT_EQ(second.out.tokens, Chain(again, 6));
+  EXPECT_GT(steps(), learnt);
+
+  // Another conversation on the slot starts from the prior.
+  Open({&branch});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(branch.PreparePrompt(Prompt(40, 3), 0, head, reused));
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(steps(), 0U);
+  Close();
 }
 
 // A turn checkpoint at the renderer's boundary, restored when a later

@@ -594,8 +594,17 @@ D1, D2 and T9 landed; details in the audit above):
       with conversation state; drafter confidences are read typed
       (`execution::DraftConfidences`). Qwen3.8 MTP C1 decode +8.8%, every other cell
       within 0.5%. Next: S1b-2 (verify graphs keyed by total rows), S1b-3 (two-graph
-      draft/verify, DSpark depths 3-5); DSpark's profile resets at the conversation
-      boundary (owed to S1b-2).* The antirez
+      draft/verify, DSpark depths 3-5).* *S1b-2's reset done 2026-11-13: every
+      drafter's schedule (DSpark's included) restarts at the conversation boundary
+      (`Llm::Clear`'s `Conversation::kNew`), never with cleared state; a prompt that
+      extends the branch's history keeps its schedule even when prefilled from its start
+      ([report](experiments/m35-s1b-acceptance-profile/README.md#s1b-2-the-reset-at-the-conversation-boundary)).
+      Verify graphs keyed by total rows are not built yet: they need segment-table
+      (varlen) forms of about six kernel kinds and every per-segment view and store
+      site of mqa, qsa, gdn and ple, so they are split into S1b-2a (the segment
+      table, the total-rows key and packer, masks, positions, saves), S1b-2b
+      (Qwen3.8's qsa, gdn and ple) and S1b-2c (DSV4's mqa, its indexer and its
+      compressor, whose block counts follow each segment's rows and past).* The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
       has no mapping.
 - [ ] **CatFlake** (2026-11-13): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`

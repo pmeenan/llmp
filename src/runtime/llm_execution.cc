@@ -2400,10 +2400,8 @@ void Llm::ResetDecodingFor(Branch& branch) {
 
 Status Llm::ClearStateFor(Branch& branch) {
   if (auto built = Built(); !built) return built;
-  // MTP's schedule restarts with cleared state, as on main. Open (S1b): a
-  // block drafter's profile is not reset here, since a restore clears state
-  // too; the reset belongs at the conversation boundary.
-  if (branch_depth_) ResetDecodingFor(branch);
+  // The draft schedule is the conversation's, not the state's: Clear resets
+  // it at the conversation boundary (Conversation::kNew), never here.
   return runner_->slots().Clear(Slot(branch));
 }
 
@@ -2420,10 +2418,10 @@ bool Llm::StateRefusedFor(const Branch& branch) const {
 
 Status Llm::ReleaseIdleStateFor(Branch& branch) {
   if (auto built = Built(); !built) return built;
-  // An idle conversation's released state keeps its draft schedule, as a
-  // spilled one does: the schedule is the conversation's (its next turn
-  // re-prefills the same history and schedules as an uninterrupted one);
-  // only a new conversation (ClearStateFor) starts another.
+  // Releasing state leaves the draft schedule alone, as a spill does. The
+  // released conversation's history goes too (ReleaseIdleState), so no
+  // later prompt continues it: the next one is a new conversation, whose
+  // Clear (Conversation::kNew) restarts the schedule.
   return runner_->slots().ClearIdle(Slot(branch));
 }
 

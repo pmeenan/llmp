@@ -1644,13 +1644,17 @@ void Llm::Forget(Branch& branch, const PromptSession* prompt) {
   branch.needs_clear_ = true;
 }
 
-Status Llm::Clear(Branch& branch, const PromptSession* prompt) {
+Status Llm::Clear(Branch& branch, const PromptSession* prompt, Conversation conversation) {
   CheckIdleGeneration(branch, prompt);
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
   if (auto r = ClearStateFor(branch); !r) {
     return r;
   }
+  // The conversation boundary: a new conversation's schedule is its own,
+  // never the slot's last one's (every drafter's); a continuing one
+  // (Conversation::kContinues) keeps what it has learnt.
+  if (conversation == Conversation::kNew) ResetDecodingFor(branch);
   branch.score_rows_ = {};
   ReleaseTokens(branch.history_, branch.history_charge_);
   branch.needs_clear_ = false;
@@ -1867,6 +1871,14 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   bool live = false;
   std::optional<std::size_t> match;
   std::size_t common = 0;
+  // The conversation boundary (Clear's draft-schedule reset): a prompt that
+  // extends this branch's history continues its conversation, whether or not
+  // its state is reused; any other starts a new one.
+  const Conversation conversation =
+      !fresh && !branch.history_.empty() &&
+              CommonPrefix(branch.history_, tokens) == branch.history_.size()
+          ? Conversation::kContinues
+          : Conversation::kNew;
   if (branch_usable) {
     std::erase_if(branch.turn_checkpoints_, [&](const TurnCheckpoint& checkpoint) {
       return now - checkpoint.boundary.created >= retention_;
@@ -1900,7 +1912,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             std::format("{}: a spilled conversation of {} tokens was not restored ({}): the "
                         "prompt is prefilled from its start",
                         name(), branch.history_.size(), restored.error()));
-        return Clear(branch, prompt);
+        return Clear(branch, prompt, Conversation::kContinues);
       }
     }
     reused = static_cast<std::uint32_t>(common);
@@ -1919,7 +1931,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             std::format("{}: a spilled conversation of {} tokens was not restored ({}): the "
                         "prompt is prefilled from its start",
                         name(), branch.history_.size(), restored.error()));
-        return Clear(branch, prompt);
+        return Clear(branch, prompt, Conversation::kContinues);
       }
     }
     TurnCheckpoint& checkpoint = branch.turn_checkpoints_[*match];
@@ -1950,13 +1962,14 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(restored.error().detail);
       if (restored.error().cancelled) {
         stopped = true;
-        return restored.error().invalid_state ? Clear(branch, prompt) : Status{};
+        return restored.error().invalid_state ? Clear(branch, prompt, Conversation::kContinues)
+                                              : Status{};
       }
       Say(
           std::format("{}: the turn checkpoint at {} tokens was not restored ({}): the prompt is "
                       "prefilled from its start",
                       name(), position, restored.error().detail));
-      return Clear(branch, prompt);
+      return Clear(branch, prompt, Conversation::kContinues);
     }
     if (auto completed = CompletePositionRestoreFor(branch, position); !completed) {
       Forget(branch, prompt);
@@ -2005,7 +2018,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               if (cur != shared_prefix_checkpoints_.end() && cur->active_transfers > 0) {
                 --cur->active_transfers;
               }
-              return Clear(branch, prompt);
+              return Clear(branch, prompt, conversation);
             }
           }
           bool transfer_ok = false;
@@ -2045,7 +2058,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               shared_prefix_checkpoints_,
               [&](const SharedPrefixCheckpoint& x) { return x.handle == target_handle; });
           if (cur_it == shared_prefix_checkpoints_.end()) {
-            return Clear(branch, prompt);
+            return Clear(branch, prompt, conversation);
           }
           SharedPrefixCheckpoint& c = *cur_it;
 
@@ -2064,12 +2077,12 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             return {};
           }
 
-          if (auto r = Clear(branch, prompt); !r) {
+          if (auto r = Clear(branch, prompt, conversation); !r) {
             return r;
           }
 
           if (!ReserveTokens(branch, branch.history_, branch.history_charge_, position)) {
-            return Clear(branch, prompt);
+            return Clear(branch, prompt, conversation);
           }
 
           if (auto settled = SettleFor(branch); !settled) {
@@ -2219,10 +2232,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                   if (copy_ok && CompletePositionRestoreFor(branch, position)) {
                     shared_from_leader = true;
                   } else {
-                    std::ignore = Clear(branch, prompt);
+                    std::ignore = Clear(branch, prompt, conversation);
                     if (!ReserveTokens(branch, branch.history_, branch.history_charge_, position) ||
                         !SettleFor(branch)) {
-                      return Clear(branch, prompt);
+                      return Clear(branch, prompt, conversation);
                     }
                   }
                 }
@@ -2248,13 +2261,14 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 return Error(restored.error().detail);
               if (restored.error().cancelled) {
                 stopped = true;
-                return restored.error().invalid_state ? Clear(branch, prompt) : Status{};
+                return restored.error().invalid_state ? Clear(branch, prompt, conversation)
+                                                      : Status{};
               }
               Say(std::format(
                   "{}: the shared prefix checkpoint at {} tokens was not restored ({}): "
                   "the prompt is prefilled from its start",
                   name(), position, restored.error().detail));
-              return Clear(branch, prompt);
+              return Clear(branch, prompt, conversation);
             }
             if (auto completed = CompletePositionRestoreFor(branch, position); !completed) {
               Forget(branch, prompt);
@@ -2340,7 +2354,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       } peer_selection{runner_ ? &*runner_ : nullptr, branch_count_, *best_slot};
       if (peer_selection.ok && SettleFor(peer) && CursorFor(peer) == position &&
           peer.history_.size() == position) {
-        if (auto r = Clear(branch, prompt); !r) {
+        if (auto r = Clear(branch, prompt, conversation); !r) {
           return r;
         }
         if (ReserveTokens(branch, branch.history_, branch.history_charge_, position) &&
@@ -2422,8 +2436,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               }
               if (copy_ok && CompletePositionRestoreFor(branch, position)) {
                 branch.history_.assign(peer.history_.begin(), peer.history_.end());
-                // Draft depth stays at Clear's default, as for an uncached
-                // prefill (the peer's statistics are its own).
+                // The draft schedule stays the branch's (Clear's), as for an
+                // uncached prefill: the peer's statistics are its own.
                 if (restored_taps.stages != 0 && position == tokens.size())
                   std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
                 branch.turn_checkpoints_.clear();
@@ -2440,7 +2454,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     }
   }
 
-  return Clear(branch, prompt);
+  return Clear(branch, prompt, conversation);
 }
 
 Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool& stopped,
