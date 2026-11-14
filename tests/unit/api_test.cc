@@ -28,6 +28,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -56,6 +58,7 @@
 #include "base/media.h"
 #include "chat/document_intake.h"
 #include "chat/media_intake.h"
+#include "runtime/pdf_extract.h"
 #include "config/node_config.h"
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
@@ -7904,7 +7907,7 @@ TEST(DocumentIntake, FramesTextAndRefusesTheRest) {
   EXPECT_TRUE(
       FrameTextDocument({.media_type = "application/octet-stream", .filename = "a.PY"}, "x=1\n"));
   EXPECT_THAT(FrameTextDocument({.media_type = "application/pdf"}, "%PDF-1.7").error(),
-              HasSubstr("DocIn-2"));
+              HasSubstr("base64 source"));
   EXPECT_THAT(FrameTextDocument({.media_type = "text/html"}, "<p>").error(),
               HasSubstr("not supported"));
   EXPECT_THAT(FrameTextDocument({.media_type = "image/png"}, "x").error(),
@@ -8010,6 +8013,241 @@ TEST(ChatRequest, ReadsTextFileParts) {
   EXPECT_THAT(refused(std::format(R"({{"file_data":"data:image/png;base64,{}"}})", kHelloB64)),
               HasSubstr("not supported"));
   EXPECT_THAT(refused(R"({"filename":"a.txt"})"), HasSubstr("file_data"));
+}
+
+// DocIn-2b: PDF text inputs. A fake extractor stands for llmp-pdf; the real
+// one runs in the gate (tools/reference/pdf_golden.sh) and the fuzz.
+class FakePdfExtractor final : public llmp::chat::PdfExtractor {
+ public:
+  std::expected<llmp::chat::PdfPages, llmp::chat::PdfFailure> Extract(
+      std::span<const std::uint8_t> pdf, const llmp::chat::PdfLimits& limits) const override {
+    last_limits = limits;
+    last_size = pdf.size();
+    ++calls;
+    return result;
+  }
+  std::expected<llmp::chat::PdfPages, llmp::chat::PdfFailure> result =
+      llmp::chat::PdfPages{"First page.\n", "", "Third page"};
+  mutable llmp::chat::PdfLimits last_limits;
+  mutable std::size_t last_size = 0;
+  mutable int calls = 0;
+};
+
+class PdfExtractorScope {
+ public:
+  explicit PdfExtractorScope(std::shared_ptr<const llmp::chat::PdfExtractor> e) {
+    llmp::chat::RegisterPdfExtractor(std::move(e));
+  }
+  ~PdfExtractorScope() { llmp::chat::RegisterPdfExtractor(nullptr); }
+};
+
+TEST(PdfIntake, ParsesTheExtractorsProtocolStrictly) {
+  using llmp::chat::ParsePdfOutput;
+  auto ok = ParsePdfOutput("llmp-pdf 1\npage 1 3\nabc\npage 2 0\n\nend 2\n");
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+  EXPECT_EQ(*ok, (llmp::chat::PdfPages{"abc", ""}));
+  EXPECT_TRUE(ParsePdfOutput("llmp-pdf 1\nend 0\n").has_value());
+  EXPECT_FALSE(ParsePdfOutput("").has_value());
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 2\nend 0\n").has_value());
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 1 3\nabc\n").has_value());            // no end
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 1 3\nabc\nend 2\n").has_value());      // count
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 2 3\nabc\nend 1\n").has_value());      // order
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 1 9\nabc\nend 1\n").has_value());      // length
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 1 3\nabcX\nend 1\n").has_value());     // no newline
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\nend 0\ntrailing").has_value());
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 1 2\n\xFF\xFF\nend 1\n").has_value());  // UTF-8
+  EXPECT_FALSE(ParsePdfOutput(std::string("llmp-pdf 1\npage 1 1\n\0\nend 1\n", 27)).has_value());
+  EXPECT_FALSE(ParsePdfOutput("llmp-pdf 1\npage 99999999999999999999 1\nx\nend 1\n").has_value());
+}
+
+TEST(PdfIntake, MapsExitStatusesAndFramesPages) {
+  using Kind = llmp::chat::PdfFailure::Kind;
+  EXPECT_EQ(llmp::chat::PdfExitFailure(2, 0, "").kind, Kind::kBad);
+  EXPECT_EQ(llmp::chat::PdfExitFailure(3, 0, "too big\n").kind, Kind::kLimit);
+  EXPECT_EQ(llmp::chat::PdfExitFailure(4, 0, "").kind, Kind::kEncrypted);
+  EXPECT_EQ(llmp::chat::PdfExitFailure(-1, 6, "").kind, Kind::kLimit);  // a signal: the memory bound
+  EXPECT_EQ(llmp::chat::PdfExitFailure(-1, 11, "").kind, Kind::kFailed);  // a crash is not a limit
+  EXPECT_EQ(llmp::chat::PdfExitFailure(5, 0, "no landlock").kind, Kind::kFailed);
+  EXPECT_EQ(llmp::chat::PdfExitFailure(6, 0, "").kind, Kind::kFailed);
+  auto framed = llmp::chat::FramePdfDocument({.title = "T", .context = "c"}, {"One\n", "  ", "Two"});
+  ASSERT_TRUE(framed.has_value());
+  EXPECT_EQ(*framed,
+            "<document>\n<source>T, page 1 of 3</source>\n<context>c</context>\n<document_content>\n"
+            "One\n</document_content>\n</document>\n<document>\n<source>T, page 3 of 3</source>\n"
+            "<context>c</context>\n<document_content>\nTwo\n</document_content>\n</document>");
+  auto none = llmp::chat::FramePdfDocument({}, {"", " \n"});
+  ASSERT_FALSE(none.has_value());
+  EXPECT_EQ(none.error().kind, Kind::kNoText);
+  EXPECT_THAT(none.error().message, HasSubstr("no text layer"));
+  EXPECT_TRUE(llmp::chat::IsPdfDocument({.media_type = "application/octet-stream", .filename = "A.PDF"}));
+  EXPECT_FALSE(llmp::chat::IsPdfDocument({.media_type = "text/plain", .filename = "a.pdf"}));
+}
+
+TEST(MessagesRequest, ReadsPdfDocumentBlocks) {
+  const auto fake = std::make_shared<FakePdfExtractor>();
+  const PdfExtractorScope scope(fake);
+  const auto parse = [](std::string_view source) {
+    return api::ParseMessagesRequest(std::format(
+        R"({{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","title":"T","source":{}}},{{"type":"text","text":"Q"}}]}}]}})",
+        source));
+  };
+  const std::string pdf_source = std::format(
+      R"({{"type":"base64","media_type":"application/pdf","data":"{}"}})", kHelloB64);
+  auto ok = parse(pdf_source);
+  ASSERT_TRUE(ok.has_value()) << ok.error().message;
+  EXPECT_EQ(FirstUserText(ok->messages),
+            "<document>\n<source>T, page 1 of 3</source>\n<document_content>\nFirst page.\n"
+            "</document_content>\n</document>\n<document>\n<source>T, page 3 of 3</source>\n"
+            "<document_content>\nThird page\n</document_content>\n</document>Q");
+  EXPECT_EQ(fake->last_size, 13u);
+  EXPECT_GT(fake->last_limits.max_input, 0u);
+  EXPECT_GT(fake->last_limits.max_pages, 0u);
+  EXPECT_GT(fake->last_limits.max_output, 0u);
+  EXPECT_GT(fake->last_limits.max_memory, 0u);
+
+  using Kind = llmp::chat::PdfFailure::Kind;
+  const auto fails = [&](Kind kind, std::string message, int status, std::string_view code) {
+    fake->result = std::unexpected(llmp::chat::PdfFailure{kind, std::move(message)});
+    auto r = parse(pdf_source);
+    EXPECT_FALSE(r.has_value());
+    if (r.has_value()) return std::string();
+    EXPECT_EQ(r.error().status, status);
+    EXPECT_EQ(r.error().code, code);
+    return r.error().message;
+  };
+  EXPECT_THAT(fails(Kind::kEncrypted, "the PDF is encrypted", 400, "unsupported_content_type"),
+              HasSubstr("encrypted"));
+  EXPECT_THAT(fails(Kind::kBad, "the PDF cannot be read", 400, "unsupported_content_type"),
+              HasSubstr("cannot be read"));
+  EXPECT_THAT(fails(Kind::kLimit, "too large", 413, "request_too_large"), HasSubstr("too large"));
+  fails(Kind::kFailed, "broke", 500, "pdf_extractor_failed");
+  fake->result = llmp::chat::PdfPages{"", ""};
+  auto notext = parse(pdf_source);
+  ASSERT_FALSE(notext.has_value());
+  EXPECT_THAT(notext.error().message, HasSubstr("no text layer"));
+  EXPECT_THAT(notext.error().message, HasSubstr("OCR"));
+}
+
+TEST(MessagesRequest, RefusesPdfWithoutTheModule) {
+  llmp::chat::RegisterPdfExtractor(nullptr);
+  auto r = api::ParseMessagesRequest(std::format(
+      R"({{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{}"}}}}]}}]}})",
+      kHelloB64));
+  ASSERT_FALSE(r.has_value());
+  EXPECT_THAT(r.error().message, HasSubstr("llmp-pdf"));
+  EXPECT_THAT(r.error().message, HasSubstr("not available"));
+}
+
+TEST(ChatRequest, ReadsPdfFilePartsInUserMessagesOnly) {
+  const auto fake = std::make_shared<FakePdfExtractor>();
+  const PdfExtractorScope scope(fake);
+  const auto user_file = std::format(
+      R"({{"type":"file","file":{{"filename":"a.pdf","file_data":"data:application/pdf;base64,{}"}}}})",
+      kHelloB64);
+  auto ok = Parse(std::format(
+      R"({{"model":"m","messages":[{{"role":"user","content":[{},{{"type":"text","text":"Q"}}]}}]}})",
+      user_file));
+  ASSERT_TRUE(ok.has_value()) << ok.error().message;
+  EXPECT_THAT(FirstUserText(ok->messages), HasSubstr("<source>a.pdf, page 1 of 3</source>"));
+  EXPECT_EQ(fake->calls, 1);
+  // The generic type with a .pdf name is a PDF too.
+  EXPECT_TRUE(Parse(std::format(
+      R"({{"model":"m","messages":[{{"role":"user","content":[{{"type":"file","file":{{"filename":"a.pdf","file_data":"{}"}}}}]}}]}})",
+      kHelloB64)));
+  EXPECT_EQ(fake->calls, 2);
+  // A file part anywhere but a user's message is refused, before any extraction.
+  for (const char* role : {"assistant", "system", "developer"}) {
+    auto r = Parse(std::format(
+        R"({{"model":"m","messages":[{{"role":"{}","content":[{}]}},{{"role":"user","content":"Q"}}]}})",
+        role, user_file));
+    ASSERT_FALSE(r.has_value()) << role;
+    EXPECT_THAT(r.error().message, HasSubstr("only read in user messages"));
+  }
+  auto tool = Parse(std::format(
+      R"({{"model":"m","messages":[{{"role":"user","content":"Q"}},{{"role":"tool","tool_call_id":"c","content":[{}]}}]}})",
+      user_file));
+  EXPECT_FALSE(tool.has_value());
+  EXPECT_EQ(fake->calls, 2);
+}
+
+// The real llmp-pdf through the routes (LLMP_PDF_PROGRAM, set by CTest when
+// the pdf module is built): fixtures from tests/unit/data/pdf.
+class RealPdf : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const char* program = std::getenv("LLMP_PDF_PROGRAM");
+    const char* data = std::getenv("LLMP_TEST_DATA");
+    if (program == nullptr || data == nullptr) GTEST_SKIP() << "the pdf module is not built";
+    data_ = std::filesystem::path(data) / "pdf";
+    llmp::chat::RegisterPdfExtractor(llmp::runtime::MakeProcessPdfExtractor(program));
+  }
+  void TearDown() override { llmp::chat::RegisterPdfExtractor(nullptr); }
+  std::string Body(const char* name) const {
+    std::ifstream in(data_ / name, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto encoded = llmp::base::Base64Encode(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+    return std::format(
+        R"({{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","title":"d","source":{{"type":"base64","media_type":"application/pdf","data":"{}"}}}}]}}]}})",
+        encoded);
+  }
+  std::filesystem::path data_;
+};
+
+TEST_F(RealPdf, ReadsTextAndRefusesEncryptedImageOnlyAndDamagedFiles) {
+  (void)std::signal(SIGPIPE, SIG_IGN);
+  auto ok = api::ParseMessagesRequest(Body("multipage.pdf"));
+  ASSERT_TRUE(ok.has_value()) << ok.error().message;
+  EXPECT_THAT(FirstUserText(ok->messages), HasSubstr("<source>d, page 6 of 6</source>"));
+  auto lig = api::ParseMessagesRequest(Body("ligatures.pdf"));
+  ASSERT_TRUE(lig.has_value()) << lig.error().message;
+  const auto refused = [&](const char* name, std::string_view what) {
+    auto r = api::ParseMessagesRequest(Body(name));
+    EXPECT_FALSE(r.has_value()) << name;
+    if (r.has_value()) return;
+    EXPECT_EQ(r.error().status, 400) << name;
+    EXPECT_THAT(r.error().message, HasSubstr(what)) << name;
+  };
+  refused("encrypted.pdf", "encrypted");
+  refused("notext.pdf", "no text layer");
+  refused("corrupt.pdf", "cannot be read");
+}
+
+TEST_F(RealPdf, ACancelledRequestEndsTheExtractor) {
+  (void)std::signal(SIGPIPE, SIG_IGN);
+  const std::function<bool()> gone = [] { return true; };
+  const llmp::chat::PdfCancelScope scope(&gone);
+  auto r = api::ParseMessagesRequest(Body("multipage.pdf"));
+  // The extractor may finish before its first poll; if it was cancelled the
+  // refusal says so, and either way no child is left.
+  if (!r.has_value()) EXPECT_EQ(r.error().code, "request_cancelled");
+  EXPECT_EQ(::waitpid(-1, nullptr, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
+}
+
+TEST_F(RealPdf, ABoundPassedIsALimitNotAHang) {
+  const auto program = std::getenv("LLMP_PDF_PROGRAM");
+  const auto extractor = llmp::runtime::MakeProcessPdfExtractor(program);
+  std::ifstream in(data_ / "multipage.pdf", std::ios::binary);
+  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const std::span<const std::uint8_t> pdf(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                          bytes.size());
+  using Kind = llmp::chat::PdfFailure::Kind;
+  const auto limit = [&](llmp::chat::PdfLimits limits) {
+    auto r = extractor->Extract(pdf, limits);
+    EXPECT_FALSE(r.has_value());
+    return r.has_value() ? Kind::kFailed : r.error().kind;
+  };
+  EXPECT_EQ(limit({.max_input = 100, .max_pages = 100, .max_output = 1 << 20, .max_memory = 1 << 30}),
+            Kind::kLimit);
+  EXPECT_EQ(limit({.max_input = bytes.size(), .max_pages = 2, .max_output = 1 << 20, .max_memory = 1 << 30}),
+            Kind::kLimit);
+  EXPECT_EQ(limit({.max_input = bytes.size(), .max_pages = 100, .max_output = 100, .max_memory = 1 << 30}),
+            Kind::kLimit);
+  // An address space too small for PDFium to start ends the process by a signal or a failure.
+  const Kind starved =
+      limit({.max_input = bytes.size(), .max_pages = 100, .max_output = 1 << 20, .max_memory = 1 << 20});
+  EXPECT_TRUE(starved == Kind::kLimit || starved == Kind::kFailed);
 }
 
 TEST(MessagesRequest, ToolResultDocumentIsFramedNotDropped) {

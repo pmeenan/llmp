@@ -1,0 +1,6 @@
+Two Column Title Line
+Left column first paragraph alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.
+Left column second paragraph one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.
+Right column first paragraph apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine.
+Right column second paragraph red orange yellow green blue indigo violet black white grey brown pink purple silver gold bronze copper.
+Closing line spanning both columns.

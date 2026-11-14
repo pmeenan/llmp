@@ -78,8 +78,9 @@ std::expected<bool, std::string> LockIsFree(const std::filesystem::path& lock_fi
 std::expected<bool, std::string> JobEnded(const std::filesystem::path& cgroup,
                                           const std::filesystem::path& lock_file);
 
-// Reaps every child that has exited (waitpid, WNOHANG); returns how many.
-// One reaper only: before jobs start from a thread other than the one that
+// Reaps every child that has exited (waitpid, WNOHANG); returns how many,
+// except a child a RunCapturing call in progress owns (platform/process.h),
+// which its own caller reaps. One reaper only: before jobs start from a thread other than the one that
 // reaps, StartJob's own waits must go through it (or through pidfds).
 int ReapExited();
 

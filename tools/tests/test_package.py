@@ -3,6 +3,7 @@
 """The package's documents and inventory (tools/llmp_package.py, D-074)."""
 
 import io
+import json
 import os
 import pathlib
 import subprocess
@@ -137,6 +138,21 @@ class Binaries(unittest.TestCase):
         self.assertEqual(both["usr/lib/llmp/libavcodec.so.63"], 0o644)
         self.assertEqual(both["usr/lib/llmp/libcublasLt.so.13"], 0o644)
         self.assertEqual(set(package.private_libraries(True, True)), set(package.PRIVATE_LIBRARIES))
+
+    def test_pdf_packages_list_the_extractor(self):
+        self.assertEqual(package.expected_files(True, True), package.expected_files(True, True, False))
+        pdf = package.expected_files(False, False, True)
+        self.assertEqual(set(pdf) - set(package.expected_files(False)), {"usr/libexec/llmp/llmp-pdf"})
+        self.assertEqual(pdf["usr/libexec/llmp/llmp-pdf"], 0o755)
+        self.assertEqual(package.executables_for(["media"]), package.EXECUTABLES)
+        self.assertEqual(package.executables_for(["media", "pdf"])[-1], package.PDF_EXECUTABLE)
+        # Static but for glibc: no private libraries, no run path.
+        self.assertIsNone(package.binary_problem("usr/libexec/llmp/llmp-pdf", self.facts(["libc.so.6", "libm.so.6"])))
+        self.assertIn("run path", package.binary_problem(
+            "usr/libexec/llmp/llmp-pdf", self.facts(["libc.so.6"], ["$ORIGIN/../../lib/llmp"])))
+        self.assertIn("only the runtime", package.binary_problem(
+            "usr/libexec/llmp/llmp-pdf", self.facts(["libavcodec.so.63"], ["$ORIGIN/../../lib/llmp"])))
+        self.assertIn("The FreeType Project (https://freetype.org).  All rights reserved.", package.FREETYPE_CREDIT)
 
     def test_cuda_packages_list_cublas(self):
         self.assertNotIn("usr/lib/llmp/libcublas.so.13", package.expected_files(False))
@@ -276,6 +292,7 @@ class InTreeUnits(unittest.TestCase):
         root = self.tree({})
         build = root / "build"
         build.mkdir()
+        (build / "llmp-receipt.json").write_text(json.dumps({"modules": ["media", "pdf"]}))
         ninja = root / "ninja"
         ninja.write_text("#!/bin/sh\n[ \"$3 $4 $5 $6\" = \"-t inputs -0 -E\" ] || exit 2\n"
                          "printf '%s\\0' /abs/src/x.cc src/lib.a\n")

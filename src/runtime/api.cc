@@ -154,6 +154,27 @@ Error MemoryRefusal(const RequestMemory& memory, std::uint64_t bytes, std::strin
       .code = "request_memory_busy"};
 }
 
+std::unexpected<Error> PdfRefusal(const chat::PdfFailure& failure, const std::string& at,
+                                  std::string param) {
+  using Kind = chat::PdfFailure::Kind;
+  Error error{.status = 400,
+              .type = "invalid_request_error",
+              .message = std::format("{}: {}", at, failure.message),
+              .param = std::move(param),
+              .code = "unsupported_content_type"};
+  if (failure.kind == Kind::kLimit) {
+    error.status = 413;
+    error.code = "request_too_large";
+  } else if (failure.kind == Kind::kFailed) {
+    error.status = 500;
+    error.type = "server_error";
+    error.code = "pdf_extractor_failed";
+  } else if (failure.kind == Kind::kCancelled) {
+    error.code = "request_cancelled";
+  }
+  return std::unexpected(std::move(error));
+}
+
 std::uint64_t RequestBytes(const ChatRequest& request) {
   // ToolOptions owns its separate prepaid charge across all request copies.
   std::uint64_t bytes = sizeof(ChatRequest) + request.model.capacity();

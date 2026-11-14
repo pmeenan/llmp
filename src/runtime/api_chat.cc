@@ -20,6 +20,7 @@
 #include "chat/document_intake.h"
 #include "chat/media_intake.h"
 #include "runtime/api.h"
+#include "runtime/pdf_extract.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -45,7 +46,7 @@ bool NumberIs(const json::Value& v, double value) {
 // A message's content: a string, or owned ordered text/media parts.
 std::expected<chat::Content, Error> Content(const json::Value& content, const std::string& at,
                                             Ignored& ignored, RequestMemory* memory,
-                                            MemoryCharge& charge) {
+                                            MemoryCharge& charge, bool allow_files) {
   if (content.is_string()) {
     return chat::Content(std::string(content.string()));
   }
@@ -131,9 +132,14 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
       text.emplace_back(chat::ImagePart{
           .media_type = std::move(media_type), .source = std::string(url_sv), .detail = detail});
     } else if (ptype == "file") {
-      // DocIn-1: OpenAI's file part with inline `file_data` (a data URI or
-      // base64) holding a plain-text document; `file_id` waits for the Files
-      // API, a PDF for DocIn-2 (rule 11: refused, not guessed at).
+      // DocIn-1/2b: OpenAI's file part with inline `file_data` (a data URI or
+      // base64) holding a plain-text document or a PDF (read by llmp-pdf);
+      // `file_id` waits for the Files API (rule 11: refused, not guessed at).
+      // Only a user's message carries documents, as on the Messages route.
+      if (!allow_files) {
+        return Bad(where + ": file parts are only read in user messages", where + ".type",
+                   "unsupported_content_type");
+      }
       auto file = part.find("file");
       if (!file || !file->is_object()) {
         return Bad(where + ".file must be an object", where + ".file");
@@ -163,8 +169,10 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
                      where + ".file.file_data");
         }
       }
+      // The decoded bytes are charged once, the framed text as the string it
+      // is (below).
       const std::uint64_t bound = (data->string().size() * 3) / 4 + 64;
-      if (memory != nullptr && !charge.Add(*memory, bound + bound / 2)) {
+      if (memory != nullptr && !charge.Add(*memory, bound)) {
         return std::unexpected(MemoryRefusal(*memory, bound, "file content part"));
       }
       auto parsed = chat::ParseMediaSource(data->string(), "application/octet-stream",
@@ -173,10 +181,18 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
         return Bad(std::format("{}.file.file_data: {}", where, parsed.error()),
                    where + ".file.file_data");
       }
-      auto framed = chat::FrameTextDocument(
-          {.media_type = parsed->media_type, .filename = filename},
-          std::string_view(reinterpret_cast<const char*>(parsed->bytes.data()),
-                           parsed->bytes.size()));
+      const chat::DocumentFields doc{.media_type = parsed->media_type, .filename = filename};
+      std::expected<std::string, std::string> framed = std::unexpected(std::string());
+      if (chat::IsPdfDocument(doc)) {
+        auto pdf = chat::ReadPdfDocument(doc, parsed->bytes,
+                                         DerivePdfLimits(memory, parsed->bytes.size()));
+        if (!pdf) return PdfRefusal(pdf.error(), where + ".file", where + ".file");
+        framed = std::move(*pdf);
+      } else {
+        framed = chat::FrameTextDocument(
+            doc, std::string_view(reinterpret_cast<const char*>(parsed->bytes.data()),
+                                  parsed->bytes.size()));
+      }
       if (!framed) {
         return Bad(std::format("{}.file: {}", where, framed.error()), where + ".file",
                    "unsupported_content_type");
@@ -366,7 +382,7 @@ std::expected<Message, Error> ParseMessage(const json::Value& m, std::size_t ind
         has_content = true;
         continue;
       }
-      auto text = Content(v, at, ignored, memory, charge);
+      auto text = Content(v, at, ignored, memory, charge, out.role == Role::kUser);
       if (!text) return std::unexpected(text.error());
       out.content = std::move(*text);
       has_content = true;

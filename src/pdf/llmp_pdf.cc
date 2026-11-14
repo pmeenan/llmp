@@ -27,7 +27,8 @@
 // allocation failure), which the caller counts as exceeding a limit. The
 // output limit counts the framing as well as the text. --no-confine is for
 // tests; the runtime never passes it.
-// Text is what PDFium's text page reports: the page's characters in reading
+// Lines of right-to-left text are put in logical order (PDFium reports the
+// drawn order). Text is what PDFium's text page reports: the page's characters in reading
 // order, line ends as "\n", NUL and other control characters (but tab and
 // newline) removed.
 
@@ -42,9 +43,8 @@
 #include <string_view>
 #include <vector>
 
+#include "pdf/pdf_text.h"
 #include "platform/confine.h"
-#include "public/fpdf_text.h"
-#include "public/fpdfview.h"
 
 namespace {
 
@@ -76,42 +76,6 @@ bool ParseNumber(const char* text, std::uint64_t& out) {
   if (*end != '\0') return false;
   out = v;
   return true;
-}
-
-// Appends the UTF-8 of UTF-16 `units`, with unpaired surrogates as U+FFFD and
-// control characters other than tab and newline dropped ("\r\n" and "\r"
-// become "\n").
-void AppendUtf8(std::string& out, const unsigned short* units, std::size_t count) {
-  for (std::size_t i = 0; i < count; ++i) {
-    std::uint32_t c = units[i];
-    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < count && units[i + 1] >= 0xDC00 &&
-        units[i + 1] <= 0xDFFF) {
-      c = 0x10000 + ((c - 0xD800) << 10) + (units[i + 1] - 0xDC00);
-      ++i;
-    } else if (c >= 0xD800 && c <= 0xDFFF) {
-      c = 0xFFFD;
-    }
-    if (c == '\r') {
-      if (i + 1 < count && units[i + 1] == '\n') continue;
-      c = '\n';
-    }
-    if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7F || (c >= 0x80 && c < 0xA0)) continue;
-    if (c < 0x80) {
-      out += static_cast<char>(c);
-    } else if (c < 0x800) {
-      out += static_cast<char>(0xC0 | (c >> 6));
-      out += static_cast<char>(0x80 | (c & 0x3F));
-    } else if (c < 0x10000) {
-      out += static_cast<char>(0xE0 | (c >> 12));
-      out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-      out += static_cast<char>(0x80 | (c & 0x3F));
-    } else {
-      out += static_cast<char>(0xF0 | (c >> 18));
-      out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
-      out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
-      out += static_cast<char>(0x80 | (c & 0x3F));
-    }
-  }
 }
 
 std::vector<unsigned char> ReadInput(std::uint64_t cap) {
@@ -147,8 +111,9 @@ int main(int argc, char** argv) {
     } else if (target != nullptr && i + 1 < argc && ParseNumber(argv[i + 1], *target)) {
       ++i;
     } else {
-      Fail(kUsage, "usage: llmp-pdf [--max-input N] [--max-pages N] [--max-output N] "
-                   "[--max-memory N] [--no-confine] < in.pdf > out.txt");
+      Fail(kUsage,
+           "usage: llmp-pdf [--max-input N] [--max-pages N] [--max-output N] "
+           "[--max-memory N] [--no-confine] < in.pdf > out.txt");
     }
   }
   if (limits.memory != 0) {
@@ -161,46 +126,32 @@ int main(int argc, char** argv) {
     if (!confined) Fail(kConfine, "cannot confine: " + confined.error());
   }
 
-  FPDF_InitLibrary();
-  FPDF_DOCUMENT doc = FPDF_LoadMemDocument64(pdf.data(), pdf.size(), nullptr);
-  if (doc == nullptr) {
-    const unsigned long error = FPDF_GetLastError();
-    Fail(error == FPDF_ERR_PASSWORD ? kEncrypted : kBad,
-         error == FPDF_ERR_PASSWORD ? "the PDF is encrypted" : "the PDF cannot be read");
-  }
-  const int pages = FPDF_GetPageCount(doc);
-  if (limits.pages != 0 && static_cast<std::uint64_t>(pages) > limits.pages) {
-    Fail(kLimit, "the PDF has more pages than the page limit");
-  }
-
+  std::string reason;
   std::fputs("llmp-pdf 1\n", stdout);
-  std::uint64_t written = 0;
-  std::string text;
-  std::vector<unsigned short> units;
-  for (int p = 0; p < pages; ++p) {
-    FPDF_PAGE page = FPDF_LoadPage(doc, p);
-    if (page == nullptr) Fail(kBad, "page " + std::to_string(p + 1) + " cannot be read");
-    FPDF_TEXTPAGE text_page = FPDFText_LoadPage(page);
-    if (text_page == nullptr) Fail(kBad, "page " + std::to_string(p + 1) + " has no text layer");
-    text.clear();
-    if (const int chars = FPDFText_CountChars(text_page); chars > 0) {
-      units.assign(static_cast<std::size_t>(chars) + 1, 0);
-      const int got = FPDFText_GetText(text_page, 0, chars, units.data());
-      if (got > 1) AppendUtf8(text, units.data(), static_cast<std::size_t>(got - 1));
-    }
-    FPDFText_ClosePage(text_page);
-    FPDF_ClosePage(page);
-    written += text.size() + 32;  // the record's framing, bounded
-    if (limits.output != 0 && written > limits.output) {
-      Fail(kLimit, "the extracted text is larger than the output limit");
-    }
-    std::fprintf(stdout, "page %d %zu\n", p + 1, text.size());
-    std::fwrite(text.data(), 1, text.size(), stdout);
-    std::fputc('\n', stdout);
+  int pages_written = 0;
+  const auto status = llmp::pdf::ExtractText(
+      pdf, limits.pages, limits.output,
+      [&pages_written](int page, std::string_view text) {
+        if (page == 0) {
+          std::fprintf(stdout, "end %d\n", pages_written);
+          return;
+        }
+        pages_written = page;
+        std::fprintf(stdout, "page %d %zu\n", page, text.size());
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fputc('\n', stdout);
+      },
+      reason);
+  switch (status) {
+    case llmp::pdf::Status::kOk:
+      break;
+    case llmp::pdf::Status::kBad:
+      Fail(kBad, reason);
+    case llmp::pdf::Status::kLimit:
+      Fail(kLimit, reason);
+    case llmp::pdf::Status::kEncrypted:
+      Fail(kEncrypted, reason);
   }
-  std::fprintf(stdout, "end %d\n", pages);
   if (std::fflush(stdout) != 0) Fail(kUsage, "writing the text failed");
-  FPDF_CloseDocument(doc);
-  FPDF_DestroyLibrary();
   return 0;
 }

@@ -1,0 +1,68 @@
+{
+ "format": "llmp-pdf-fixtures/1",
+ "fixtures": [
+  {
+   "name": "single",
+   "pages": 1,
+   "expect": "text",
+   "truth": "truth/single.txt",
+   "note": "one line, hand-checkable: Hello PDF text layer."
+  },
+  {
+   "name": "multipage",
+   "pages": 6,
+   "expect": "text",
+   "truth": "truth/multipage.txt",
+   "note": "six pages, one distinct line each; truth pages are form-feed separated"
+  },
+  {
+   "name": "ligatures",
+   "pages": 1,
+   "expect": "text",
+   "truth": "truth/ligatures.txt",
+   "note": "Type 1 font whose glyph codes 1 and 2 are the fi and fl ligature glyphs; ToUnicode maps them to U+FB01 and U+FB02; the source spells them fi and fl; ff stays two f glyphs"
+  },
+  {
+   "name": "rtl",
+   "pages": 1,
+   "expect": "text",
+   "truth": "truth/rtl.txt",
+   "note": "a Hebrew line and an Arabic line shaped by Pango/cairo, glyphs in visual order with a ToUnicode CMap; the truth is logical order"
+  },
+  {
+   "name": "cjk",
+   "pages": 1,
+   "expect": "text",
+   "truth": "truth/cjk.txt",
+   "note": "Japanese, Chinese (simplified and traditional) and Korean lines in an embedded Noto Sans CJK subset (CID font, Identity-H, ToUnicode)"
+  },
+  {
+   "name": "twocolumn",
+   "pages": 1,
+   "expect": "text",
+   "truth": "truth/twocolumn.txt",
+   "note": "a title, a left column, a right column and a closing line across both; content stream order is the reading order"
+  },
+  {
+   "name": "notext",
+   "pages": 1,
+   "expect": "empty",
+   "truth": null,
+   "note": "single.pdf rasterized to an image page (gs pdfimage24, 100 dpi): no text layer, every page empty from both engines"
+  },
+  {
+   "name": "encrypted",
+   "pages": null,
+   "expect": "encrypted",
+   "truth": null,
+   "note": "single.pdf written with a user password (RC4-128 R3, user llmp-user, owner llmp-owner): no password is supplied, llmp-pdf exits 4 and pdftotext fails"
+  },
+  {
+   "name": "corrupt",
+   "pages": null,
+   "expect": "corrupt",
+   "truth": null,
+   "note": "the first 120 bytes of single.pdf: header and a partial first object, no trailer: llmp-pdf exits 2 and pdftotext fails"
+  }
+ ]
+}

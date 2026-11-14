@@ -1,0 +1,50 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "M3.5 DocIn-2b (c): the PDF text gate",
+ "written": "2026-11-14, before the first run of tools/reference/pdf_golden.sh. Only a workstation preview of the fixtures with the host's pdftotext was made before this file (to see that the fixtures extract at all); no llmp-pdf output had been seen.",
+ "engines": {
+  "subject": "llmp-pdf (PDFium 1f02bc7d), built spark-native on a Spark from the worktree under test, stdin PDF, default limits, confined (--no-confine only if the Spark's Landlock refuses, and then said in the report)",
+  "reference": "poppler pdftotext in llmp-pdf-reference:20261114 (images/pdf), `pdftotext -enc UTF-8 FILE -` (no -layout), --network none, read-only root; pages are the form-feed-separated pieces of its output"
+ },
+ "truth": "tests/unit/data/pdf/truth/NAME.txt: the text each fixture was generated from (pages separated by form feeds). It is independent of both engines.",
+ "normalization": {
+  "unicode_normalization": "none (no NFC/NFKC: ligature presentation forms and canonical-equivalent sequences count as different)",
+  "steps": [
+   "drop form feeds",
+   "drop Unicode bidirectional formatting characters U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069 (pdftotext brackets RTL runs with them; they carry no text)",
+   "collapse every whitespace run (str.split(), Unicode whitespace including U+00A0) to one space and trim"
+  ]
+ },
+ "measure": "sim(a, b) = 1 - Levenshtein(a, b) / max(len(a), len(b)) over code points of the normalized strings; two empty strings score 1.0. Computed per page.",
+ "checks": {
+  "agreement": "per page, sim(llmp-pdf, pdftotext) >= the fixture's bound, and the two engines report the same page count",
+  "exact_ligature": "on the ligatures fixture, the count of ligature presentation-form characters U+FB00-U+FB06 in llmp-pdf's output equals pdftotext's (both preserve them, or both expand them); the counts and the 'fi'/'fl' substring counts of both are reported. Ligatures are not otherwise folded in any measure; a folded truth similarity is reported for information only.",
+  "truth": "per page, sim(engine, truth page) for each engine, on the same normalization, no ligature folding"
+ },
+ "bounds": {
+  "single": 1.0,
+  "multipage": 0.98,
+  "ligatures": 0.98,
+  "rtl": 0.98,
+  "cjk": 0.98,
+  "twocolumn": 0.98
+ },
+ "bound_rationale": "single is one hand-checkable line, so any difference is a defect. The rest take the judgment default of 0.98 per page (at most 2% of characters differ), applied to every page, not an average.",
+ "non_text_fixtures": {
+  "notext": "both engines exit 0, report 1 page, and the page's normalized text is empty from both",
+  "encrypted": "llmp-pdf exits 4 (encrypted) with no page records trusted; pdftotext exits non-zero and writes no text",
+  "corrupt": "llmp-pdf exits 2 (not a PDF or damaged beyond reading); pdftotext exits non-zero and writes no text"
+ },
+ "decision_tree": {
+  "pass": "agreement and (for ligatures) the exact-ligature check hold: pass, nothing to record beyond the table.",
+  "on_a_miss": [
+   "Compute truth similarity per page for both engines. Let d = truth(llmp-pdf) - truth(pdftotext).",
+   "(a) d >= 0.01 and truth(llmp-pdf) >= the fixture's bound: llmp-pdf is closer to the independent truth. The fixture passes; the report records both engines' truth similarities and the differing excerpts as evidence. (Ligature expansion, RTL logical order and CJK mappings land here when pdftotext is the one that deviates from the source.) A page-count miss resolves the same way: llmp-pdf passes only if its count equals the truth's page count and pdftotext's does not.",
+   "(b) d <= -0.01 and truth(pdftotext) >= the bound: pdftotext is closer. That is a FINDING against llmp-pdf, reported with the fixture and excerpts; the fix is for the orchestrator (a change to src/pdf or to the runtime's use of PDFium text), and the bound is not loosened.",
+   "(c) |d| < 0.01, or neither engine is within the bound of truth: if both engines are within the bound of truth the miss is a layout or reading-order difference between two acceptable readings and the fixture passes with the evidence recorded; if either is below the bound of truth while the engines disagree, it is a FINDING reported honestly (no pass), with the measured values, for the orchestrator to judge (a defect in llmp-pdf, a defect of the reference, or a fixture whose truth is not the reading order)."
+  ],
+  "no_text_encrypted_corrupt": "any deviation from the non_text_fixtures expectations is a FINDING against llmp-pdf (exit codes) or the fixture; none is loosened."
+ },
+ "confinement": "llmp-pdf runs confined. Exit 5 on this host is itself a finding, re-run once with --no-confine to see the extraction, and reported.",
+ "reproduction": "tools/reference/pdf_golden.sh LLMP_PDF_BINARY OUT (a Spark, under spark-job --shared); writes OUT/report.json and OUT/README.md, which record this file's SHA-256."
+}

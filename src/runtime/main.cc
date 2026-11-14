@@ -13,6 +13,7 @@
 
 #include "platform/crash_policy.h"
 #include "runtime/commands.h"
+#include "runtime/pdf_extract.h"
 #include "runtime/runtime.h"
 
 namespace {
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
   // driver has no reason to keep a JIT cache in the service user's home,
   // the data directory. Nothing has started a thread yet.
   (void)::setenv("CUDA_CACHE_DISABLE", "1", 1);  // NOLINT(concurrency-mt-unsafe)
+  llmp::runtime::InstallPdfExtractor();
   const std::span<char*> all(argv, static_cast<std::size_t>(argc));
   const std::vector<std::string_view> args(all.begin() + (argc > 0 ? 1 : 0), all.end());
   return llmp::runtime::Run(args, stderr, &llmp::runtime::RunServing);

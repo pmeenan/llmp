@@ -13,8 +13,9 @@ tools/reference and the Dockerfile ``images/NAME/Dockerfile``, whose base is
 pinned by digest. The receipt, ``RECEIPT_DIR/NAME.json``, records the base
 digest, the Dockerfile's and every context file's SHA-256, the resulting image
 ID, and the image's resolved Python packages (``pip freeze``, read offline
-from the built image). Copy it to ``images/NAME/receipt.json`` and the digest
-into docs/reference-comparisons.md.
+from the built image) and, when the image has poppler, its ``dpkg-query``
+versions. Copy it to ``images/NAME/receipt.json`` and the digest into
+docs/reference-comparisons.md.
 """
 
 from __future__ import annotations
@@ -67,6 +68,10 @@ def main() -> int:
         [*DOCKER, "run", "--rm", "--network", "none", "--entrypoint", "sh", args.tag, "-c",
          "python3 -m pip freeze --all 2>/dev/null || true"],
         capture_output=True, text=True, check=True).stdout.split()
+    dpkg = subprocess.run(
+        [*DOCKER, "run", "--rm", "--network", "none", "--entrypoint", "sh", args.tag, "-c",
+         "dpkg-query -W poppler-utils 'libpoppler*' 2>/dev/null || true"],
+        capture_output=True, text=True, check=True).stdout.split()
     context_files = sorted(p for p in CONTEXT.rglob("*")
                            if p.is_file() and "__pycache__" not in p.parts)
     receipt = {
@@ -81,6 +86,7 @@ def main() -> int:
         "dockerfile_sha256": sha256(dockerfile),
         "context_sha256": {str(p.relative_to(CONTEXT)): sha256(p) for p in context_files},
         "packages": freeze,
+        **({"dpkg_packages": dpkg} if dpkg else {}),
         "built_on": socket.gethostname(),
         "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }

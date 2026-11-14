@@ -16,7 +16,7 @@
 # PSI) with the heap's free pages returned; and the owner-only files kept
 # across a restart (D-105).
 add_library(llmp_platform STATIC files.cc host_probe.cc paths.cc direct_io.cc crash_policy.cc
-                                   lock_file.cc sd_notify.cc job.cc confine.cc io_uring.cc
+                                   lock_file.cc sd_notify.cc job.cc process.cc confine.cc io_uring.cc
                                    interfaces.cc event_loop.cc sockets.cc memory_pressure.cc
                                    kept_files.cc)
 target_include_directories(llmp_platform PUBLIC "${PROJECT_SOURCE_DIR}/src")

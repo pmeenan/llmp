@@ -284,13 +284,4 @@ std::expected<bool, std::string> JobEnded(const fs::path& cgroup, const fs::path
   return LockIsFree(lock_file);
 }
 
-int ReapExited() {
-  int reaped = 0;
-  int status = 0;
-  while (::waitpid(-1, &status, WNOHANG) > 0) {
-    ++reaped;
-  }
-  return reaped;
-}
-
 }  // namespace llmp::platform

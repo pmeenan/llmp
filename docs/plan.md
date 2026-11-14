@@ -3767,19 +3767,27 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         input, pages, output and address space as arguments, Landlock and
         seccomp confinement before it parses, exit codes for bad, over-limit,
         encrypted and unconfinable input; smoke-checked against pdftotext on
-        two generated pages. **Still open for DocIn-2, in order:** (b) the
-        runtime side: spawn `llmp-pdf` (pipes, cancellable kill, limits from
-        real memory), the `<document>` framing per page, `document` and `file`
-        parts on both routes, an honest `400` for an encrypted or text-layer-free
-        PDF, the core profile's refusal, the intake memory charge as the real
-        peak (framed string plus decoded bytes), and `file` parts in non-user
-        messages refused on Chat Completions (matching the Messages side);
-        (c) the gate: text per page against poppler's `pdftotext` in a pinned
-        `tools/reference` container on generated fixtures, with a
-        pre-registered normalized-text measure and decision tree, then the
-        600 s ASan/UBSan fuzz of the boundary under hostlock, the package
-        (`llmp-pdf` into libexec, notices incl. FreeType's credit) and the
-        shared set; (d) **DocIn-2b**: page images through the image
+        two generated pages. *DocIn-2b landed (PDF text on both routes; the gate's RTL finding is fixed in llmp-pdf).*
+        The runtime starts `llmp-pdf` per PDF (`platform/process.{h,cc}`: pipes,
+        killed and reaped when the client leaves, the SIGCHLD reaper leaves its
+        child alone; `runtime/pdf_extract.{h,cc}`: located beside the runtime, never
+        `--no-confine`, bounds from the request memory's remaining room and half
+        the available memory, never 0, a signal exit counts as a passed limit);
+        `chat/document_intake` reads its protocol strictly and frames one
+        `<document>` per page with text (`<source>NAME, page N of M</source>`);
+        the Messages `base64` `application/pdf` source and Chat Completions `file`
+        part use it, an encrypted, damaged or text-layer-free PDF is a `400` that
+        says so (no OCR), a passed bound a `413`, the core profile's refusal names
+        `llmp-pdf`; the intake charge is decoded bytes plus the framed string;
+        `file` parts outside user messages refuse on Chat Completions. `llmp-pdf`
+        reorders right-to-left lines to logical order (PDFium reports the drawn
+        order; `src/pdf/pdf_text.cc`, a reduced UAX #9). The package installs
+        `llmp-pdf` in libexec with FreeType's credit line. Gate: [prereg, report and
+        fixtures](experiments/m35-docin2b/README.md) against poppler's `pdftotext`
+        in the pinned `llmp-pdf-reference` image; fuzz
+        `benchmarks/pdf_fuzz.cc`. Tests: `PdfIntake.*`, `MessagesRequest.ReadsPdf*`,
+        `ChatRequest.ReadsPdfFilePartsInUserMessagesOnly`, `RealPdf.*`,
+        `RunCapturing.*`. **Still open for DocIn-2:** (d) **DocIn-2c**: page images through the image
         preprocessing for vision models. Also open: (3) the Files API, (4)
         Office formats on demand, and the Responses `input_file` part.
         part. Original entry: today an Anthropic

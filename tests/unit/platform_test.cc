@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -38,6 +40,7 @@
 #include "platform/interfaces.h"
 #include "platform/memory_pressure.h"
 #include "platform/paths.h"
+#include "platform/process.h"
 #include "platform/sockets.h"
 
 namespace {
@@ -805,3 +808,64 @@ TEST(DirectIo, OpensFilesForDirectIo) {
 }
 
 }  // namespace
+
+// DocIn-2b: the helper process runner behind the PDF extractor.
+TEST(RunCapturing, CollectsOutputAndStatusesAndFeedsInput) {
+  (void)std::signal(SIGPIPE, SIG_IGN);  // as the runtime does
+  using llmp::platform::RunCapturing;
+  const auto never = std::function<bool()>([] { return false; });
+  const auto sh = [&](std::string script, std::string_view input, std::uint64_t max_output) {
+    const std::array<std::string, 2> args = {"-c", std::move(script)};
+    return RunCapturing("/bin/sh", args, input, max_output, never);
+  };
+  auto echo = sh("cat; echo err >&2; exit 3", std::string(1 << 20, 'x'), 4 << 20);
+  ASSERT_TRUE(echo.has_value()) << echo.error();
+  EXPECT_EQ(echo->exit_code, 3);
+  EXPECT_EQ(echo->out.size(), std::size_t{1} << 20);
+  EXPECT_EQ(echo->err, "err\n");
+  auto killed = sh("kill -9 $$", "", 1024);
+  ASSERT_TRUE(killed.has_value());
+  EXPECT_EQ(killed->signal, SIGKILL);
+  // A process that never reads its input does not hang the caller.
+  auto deaf = sh("exit 0", std::string(1 << 22, 'x'), 1024);
+  ASSERT_TRUE(deaf.has_value());
+  EXPECT_EQ(deaf->exit_code, 0);
+  // Output past the bound kills the process.
+  auto flood = sh("yes", "", 1 << 16);
+  ASSERT_TRUE(flood.has_value());
+  EXPECT_TRUE(flood->overflowed);
+  EXPECT_EQ(flood->out.size(), std::size_t{1} << 16);
+  EXPECT_FALSE(RunCapturing("/nonexistent/helper", {}, "", 1, never).has_value());
+  EXPECT_FALSE(RunCapturing("relative", {}, "", 1, never).has_value());
+}
+
+TEST(RunCapturing, CancelEndsAChildThatClosedItsPipesAndKeptRunning) {
+  (void)std::signal(SIGPIPE, SIG_IGN);
+  const std::array<std::string, 2> args = {"-c", "exec 0<&- 1>&- 2>&-; exec sleep 600"};
+  int polls = 0;
+  const auto cancelled = std::function<bool()>([&] { return ++polls > 5; });
+  const auto begin = std::chrono::steady_clock::now();
+  auto ran = llmp::platform::RunCapturing("/bin/sh", args, "", 1024, cancelled);
+  ASSERT_TRUE(ran.has_value()) << ran.error();
+  EXPECT_TRUE(ran->cancelled);
+  EXPECT_EQ(ran->signal, SIGKILL);
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(20));
+  EXPECT_EQ(::waitpid(-1, nullptr, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
+}
+
+TEST(RunCapturing, CancelKillsAndReapsTheProcess) {
+  (void)std::signal(SIGPIPE, SIG_IGN);
+  const std::array<std::string, 2> args = {"-c", "sleep 600 & wait"};
+  int polls = 0;
+  const auto cancelled = std::function<bool()>([&] { return ++polls > 3; });
+  const auto begin = std::chrono::steady_clock::now();
+  auto ran = llmp::platform::RunCapturing("/bin/sh", args, "", 1024, cancelled);
+  ASSERT_TRUE(ran.has_value()) << ran.error();
+  EXPECT_TRUE(ran->cancelled);
+  EXPECT_EQ(ran->signal, SIGKILL);
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(20));
+  // Nothing is left to reap: the child was waited for.
+  EXPECT_EQ(::waitpid(-1, nullptr, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
+}

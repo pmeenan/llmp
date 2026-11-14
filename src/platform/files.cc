@@ -169,6 +169,13 @@ std::optional<ExecutableStamp> RunningExecutableStamp() {
       .generation = generation};
 }
 
+std::optional<std::filesystem::path> RunningExecutablePath() {
+  std::error_code ec;
+  auto path = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (ec || path.empty()) return std::nullopt;
+  return path;
+}
+
 std::expected<void, std::error_code> RenameNoReplace(const std::filesystem::path& from,
                                                      const std::filesystem::path& to) {
   if (::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) != 0) {

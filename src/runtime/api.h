@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "chat/chat.h"
+#include "chat/document_intake.h"
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
 #include "runtime/intake_limits.h"
@@ -621,6 +622,14 @@ Error MemoryLimitError(
 // when it is more than the whole pool, a 503 (retry) otherwise; `what`
 // says what needed it.
 Error MemoryRefusal(const RequestMemory& memory, std::uint64_t bytes, std::string_view what);
+
+// The refusal for a PDF that could not be read (chat::PdfFailure) at `at`
+// (the field's path, which prefixes the message): a 400 that says why
+// (`unsupported_content_type`: encrypted, no text layer, damaged, no extractor
+// in this build), a 413 `request_too_large` for a bound passed, and a 500
+// `pdf_extractor_failed` when the extractor itself broke.
+std::unexpected<Error> PdfRefusal(const chat::PdfFailure& failure, const std::string& at,
+                                  std::string param);
 
 // Immutable prepared prompt IDs shared by active work and continuations.
 // Their charge follows the allocation until its last owner releases it.

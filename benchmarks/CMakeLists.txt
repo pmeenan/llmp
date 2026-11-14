@@ -81,6 +81,13 @@ target_link_libraries(llmp_media_fuzz PRIVATE llmp_chat llmp_base llmp_warnings)
 # One level under build/<preset>: FFmpeg's libraries in lib/llmp beside it.
 target_link_options(llmp_media_fuzz PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 
+# DocIn-2b's fuzz entry for the PDF text extraction (pdf_fuzz.cc).
+if(TARGET llmp_pdf_text)
+  add_executable(llmp_pdf_fuzz pdf_fuzz.cc)
+  target_link_libraries(llmp_pdf_fuzz PRIVATE llmp_pdf_text llmp_chat llmp_base llmp_warnings)
+  target_link_options(llmp_pdf_fuzz PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+endif()
+
 # The retained-backing comparison's deterministic replay of the swap trace
 # on the fake provider (docs/experiments/retained-backing/).
 add_subdirectory(retained_backing)

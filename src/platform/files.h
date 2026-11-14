@@ -93,6 +93,10 @@ struct ExecutableStamp {
 };
 std::optional<ExecutableStamp> RunningExecutableStamp();
 
+// The running executable's own path (Linux's /proc/self/exe, resolved), where
+// a helper installed beside it is looked for. None on failure.
+std::optional<std::filesystem::path> RunningExecutablePath();
+
 // Atomically renames `from` to `to` without replacing an existing destination
 // (Linux's renameat2(RENAME_NOREPLACE); macOS has renameatx_np(RENAME_EXCL)).
 // Fails with std::errc::file_exists if `to` already exists.

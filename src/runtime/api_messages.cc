@@ -20,6 +20,7 @@
 #include "chat/document_intake.h"
 #include "chat/media_intake.h"
 #include "runtime/api.h"
+#include "runtime/pdf_extract.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -56,8 +57,8 @@ bool IsStandaloneAttributionHeader(std::string_view text) {
 
 // An Anthropic `document` block (DocIn-1): its text, framed. Sources `text`,
 // `base64` and `content` (text blocks) carry plain text; `url` and `file`
-// sources, citations and every other type refuse (rule 11), as a PDF does
-// until DocIn-2.
+// sources, citations and every other type refuse (rule 11); a PDF (a `base64`
+// source of application/pdf) is read by llmp-pdf, page by page (DocIn-2b).
 std::expected<std::string, Error> DocumentBlockText(const json::Value& block, const std::string& at,
                                                     RequestMemory* memory, MemoryCharge& charge) {
   constexpr std::uint64_t kMaxDocumentBytes = 256ULL * 1024 * 1024;
@@ -132,18 +133,24 @@ std::expected<std::string, Error> DocumentBlockText(const json::Value& block, co
     if (!data || !data->is_string() || data->string().empty()) {
       return Bad(at + ".source requires nonempty base64 data", "messages");
     }
-    if (chat::IsPdfMediaType(fields.media_type)) {
-      return Bad(at + ": PDF documents are not supported yet (DocIn-2)", "messages",
-                 "unsupported_content_type");
-    }
+    // The decoded bytes are charged once; the framed text is charged below
+    // as the string it is (no multiple of either).
     const std::uint64_t bound = base::Base64DecodedByteBound(data->string());
-    if (memory != nullptr && !charge.Add(*memory, bound + bound / 2)) {
+    if (memory != nullptr && !charge.Add(*memory, bound)) {
       return std::unexpected(MemoryRefusal(*memory, bound, "document content block"));
     }
     auto bin = base::Base64Decode(data->string(), kMaxDocumentBytes);
     if (!bin) return Bad(std::format("{}.source: {}", at, bin.error()), "messages");
     decoded = std::move(*bin);
     bytes = std::string_view(reinterpret_cast<const char*>(decoded.data()), decoded.size());
+    if (chat::IsPdfDocument(fields)) {
+      auto framed = chat::ReadPdfDocument(fields, decoded, DerivePdfLimits(memory, decoded.size()));
+      if (!framed) return PdfRefusal(framed.error(), at + ".source", "messages");
+      if (memory != nullptr && !charge.Add(*memory, framed->size())) {
+        return std::unexpected(MemoryRefusal(*memory, framed->size(), "document text"));
+      }
+      return std::move(*framed);
+    }
   } else {
     return Bad(std::format("{}.source.type '{}' is not supported: documents take 'text', 'base64' "
                            "or 'content' sources",

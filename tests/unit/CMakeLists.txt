@@ -215,7 +215,16 @@ llmp_gtest(voice_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 # Host guard, and the server over real loopback sockets with a fake backend.
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc)
 target_link_libraries(api_test PRIVATE llmp_runtime llmp_spec llmp_json llmp_test_audio)
-llmp_gtest(api_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+# DocIn-2b: the PDF routes' end-to-end tests run the real llmp-pdf when the
+# pdf module is built (they skip otherwise: read a Skipped result, RE-053).
+set(api_test_environment "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+    "LLMP_TEST_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data")
+if(TARGET llmp-pdf)
+  list(APPEND api_test_environment "LLMP_PDF_PROGRAM=$<TARGET_FILE:llmp-pdf>")
+endif()
+# One property value: the list's semicolons escaped.
+string(REPLACE ";" "\\;" api_test_environment "${api_test_environment}")
+llmp_gtest(api_test TEST_PREFIX unit. PROPERTIES LABELS unit ENVIRONMENT "${api_test_environment}")
 
 # The concrete Llm loops and lifecycle use the real runner on the fake device.
 add_executable(llm_scores_test llm_scores_test.cc)

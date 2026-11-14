@@ -26,6 +26,9 @@
  "media": {"tag": "llmp-media-reference:20261114",
            "image_id": "sha256:4b16784e573375e787c5b1aa1cb5aa17e465ca23ed0a3eeb84fa9cda2a527102",
            "source_pin": "pillow==12.3.0 (libwebp 1.6.0, libavif 1.4.2, libtiff 4.7.1), pillow-heif==1.8.1 (libheif 1.23.6), soundfile==0.14.0 (libsndfile 1.2.2), av==19.0.2 (fixture encoder only), numpy==2.5.4"},
+ "pdf": {"tag": "llmp-pdf-reference:20261114",
+         "image_id": "sha256:3dc678097ccb4775415418a7f86abd44f8df16164d541b683b1239a30dbd68ef",
+         "source_pin": "poppler-utils 22.12.0-2+deb12u3 (libpoppler126, Debian bookworm), pdftotext 22.12.0"},
  "allowed_images": [
   {"image": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
    "reason": "NGC PyTorch 26.07 base of the hf image; the Clef decision-head generator runs it directly (tools/reference/clef_head_golden.sh)"},

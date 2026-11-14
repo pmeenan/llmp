@@ -434,12 +434,18 @@ struct Server::Parse {
   MemoryCharge request_charge;  // the parsed request's bytes
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)
+  // Whether the client left (a PDF's extractor process is killed then); unset
+  // for a parse that has no client to lose.
+  std::function<bool()> cancelled;
+  chat::PdfResultCache pdf_cache;  // PDFs read by earlier runs of this parse
 
   // Parses, charging the parse's working set as it goes, then the parsed
   // request; frees the body. False, the body kept, when the request memory
   // cannot take the charges now but its driver may grow it (`may_wait`):
   // the caller waits for it and runs the parse again.
   bool Run(RequestMemory& memory, bool may_wait) {
+    const chat::PdfCancelScope pdf_cancel(cancelled ? &cancelled : nullptr);
+    const chat::PdfCacheScope pdf_cache_scope(&pdf_cache);
     const auto& desc = server_detail::DescribeRoute(route);
     switch (route) {
       case Route::kVideoJob: {
@@ -571,6 +577,7 @@ struct Server::Parse {
       video_job.reset();
       return false;
     }
+    pdf_cache.framed.clear();  // not retried: its text is not charged to the request memory
     large = body.size() >= server_detail::kTrimAfterBytes;
     std::string().swap(body);
     body_charge.Reset();

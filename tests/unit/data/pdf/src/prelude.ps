@@ -1,0 +1,19 @@
+% SPDX-FileCopyrightText: 2026 llmpalooza contributors
+% SPDX-License-Identifier: Apache-2.0
+%
+% Shared prelude of the DocIn-2b fixtures (tools/reference/pdf_fixtures.sh):
+% Times-Roman re-encoded so that code 1 is the fi ligature glyph and code 2 the
+% fl ligature glyph. A fixture's text layer maps those glyphs to U+FB01 and
+% U+FB02 (ps2pdf's ToUnicode), its source text spells them "fi" and "fl".
+/Times-Roman findfont dup length dict begin
+  { 1 index /FID ne { def } { pop pop } ifelse } forall
+  /Encoding Encoding 256 array copy def
+  Encoding 1 /fi put  Encoding 2 /fl put
+  currentdict
+end /TimesLig exch definefont pop
+/body { /TimesLig findfont 12 scalefont setfont } def
+/y 720 def
+/x 72 def
+/top { /y 720 def } def
+% (text) ln : show a line at (x, y), then move down one line
+/ln { x y moveto show /y y 16 sub def } def

@@ -1,0 +1,316 @@
+{
+ "format": "llmp-pdf-gate/1",
+ "utc": "2026-11-14T19:53:02Z",
+ "host": "spark-c4e2",
+ "container": "llmp-pdf-reference:20261114@sha256:3dc678097ccb4775415418a7f86abd44f8df16164d541b683b1239a30dbd68ef",
+ "pdftotext_version": "pdftotext version 22.12.0",
+ "prereg_sha256": "e3992a9d989a81cc4c2d7beed117e3291e32261fffaebf647601fcbc95e7f6bb",
+ "llmp_pdf_sha256": "377d315ba41fd4fa8ee7536dcbf78139d59ea53c809eece3831c518e928a311e",
+ "fixtures": {
+  "single": {
+   "truth_pages": 1,
+   "llmp_pages": 1,
+   "ref_pages": 1,
+   "per_page": [
+    {
+     "page": 1,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    }
+   ],
+   "evidence": [
+    {
+     "page": 1,
+     "truth": "Hello PDF text layer.",
+     "llmp_pdf": "Hello PDF text layer.",
+     "pdftotext": "Hello PDF text layer."
+    }
+   ],
+   "min_agreement": 1.0,
+   "min_truth_llmp": 1.0,
+   "min_truth_ref": 1.0,
+   "page_counts_equal": true,
+   "bound": 1.0,
+   "status": "pass",
+   "why": "agreement holds on every page",
+   "llmp_rc": 0,
+   "pdftotext_rc": 0
+  },
+  "multipage": {
+   "truth_pages": 6,
+   "llmp_pages": 6,
+   "ref_pages": 6,
+   "per_page": [
+    {
+     "page": 1,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    },
+    {
+     "page": 2,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    },
+    {
+     "page": 3,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    },
+    {
+     "page": 4,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    },
+    {
+     "page": 5,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    },
+    {
+     "page": 6,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    }
+   ],
+   "evidence": [
+    {
+     "page": 1,
+     "truth": "Page 1 of six: the quick brown fox jumps over the lazy dog number 1.",
+     "llmp_pdf": "Page 1 of six: the quick brown fox jumps over the lazy dog number 1.",
+     "pdftotext": "Page 1 of six: the quick brown fox jumps over the lazy dog number 1."
+    },
+    {
+     "page": 2,
+     "truth": "Page 2 of six: the quick brown fox jumps over the lazy dog number 2.",
+     "llmp_pdf": "Page 2 of six: the quick brown fox jumps over the lazy dog number 2.",
+     "pdftotext": "Page 2 of six: the quick brown fox jumps over the lazy dog number 2."
+    },
+    {
+     "page": 3,
+     "truth": "Page 3 of six: the quick brown fox jumps over the lazy dog number 3.",
+     "llmp_pdf": "Page 3 of six: the quick brown fox jumps over the lazy dog number 3.",
+     "pdftotext": "Page 3 of six: the quick brown fox jumps over the lazy dog number 3."
+    },
+    {
+     "page": 4,
+     "truth": "Page 4 of six: the quick brown fox jumps over the lazy dog number 4.",
+     "llmp_pdf": "Page 4 of six: the quick brown fox jumps over the lazy dog number 4.",
+     "pdftotext": "Page 4 of six: the quick brown fox jumps over the lazy dog number 4."
+    },
+    {
+     "page": 5,
+     "truth": "Page 5 of six: the quick brown fox jumps over the lazy dog number 5.",
+     "llmp_pdf": "Page 5 of six: the quick brown fox jumps over the lazy dog number 5.",
+     "pdftotext": "Page 5 of six: the quick brown fox jumps over the lazy dog number 5."
+    },
+    {
+     "page": 6,
+     "truth": "Page 6 of six: the quick brown fox jumps over the lazy dog number 6.",
+     "llmp_pdf": "Page 6 of six: the quick brown fox jumps over the lazy dog number 6.",
+     "pdftotext": "Page 6 of six: the quick brown fox jumps over the lazy dog number 6."
+    }
+   ],
+   "min_agreement": 1.0,
+   "min_truth_llmp": 1.0,
+   "min_truth_ref": 1.0,
+   "page_counts_equal": true,
+   "bound": 0.98,
+   "status": "pass",
+   "why": "agreement holds on every page",
+   "llmp_rc": 0,
+   "pdftotext_rc": 0
+  },
+  "ligatures": {
+   "truth_pages": 1,
+   "llmp_pages": 1,
+   "ref_pages": 1,
+   "per_page": [
+    {
+     "page": 1,
+     "agreement": 0.8232558139534883,
+     "truth_llmp": 1.0,
+     "truth_ref": 0.8232558139534883,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    }
+   ],
+   "evidence": [
+    {
+     "page": 1,
+     "truth": "The office staff offered a fine, flat, efficient affluent flow of waffles, difficult fluffy souffle, and a final flight of fish. Second paragraph: fifty-five flags fluttered, fishing off the wharf, the first affair.",
+     "llmp_pdf": "The office staff offered a fine, flat, efficient affluent flow of waffles, difficult fluffy souffle, and a final flight of fish. Second paragraph: fifty-five flags fluttered, fishing off the wharf, the first affair.",
+     "pdftotext": "The ofﬁce staff offered a ﬁne, ﬂat, efﬁcient afﬂuent ﬂow of wafﬂes, difﬁcult ﬂuffy soufﬂe, and a ﬁnal ﬂight of ﬁsh. Second paragraph: ﬁfty-ﬁve ﬂags ﬂuttered, ﬁshing off the wharf, the ﬁrst affair."
+    }
+   ],
+   "min_agreement": 0.8232558139534883,
+   "min_truth_llmp": 1.0,
+   "min_truth_ref": 0.8232558139534883,
+   "page_counts_equal": true,
+   "exact_ligature": {
+    "llmp_presentation_forms": 0,
+    "pdftotext_presentation_forms": 19,
+    "llmp_fi_fl_substrings": 19,
+    "pdftotext_fi_fl_substrings": 0,
+    "truth_fi_fl_substrings": 19,
+    "equal": false
+   },
+   "bound": 0.98,
+   "d_truth": 0.17674418604651165,
+   "status": "pass_a",
+   "why": "llmp-pdf is closer to the source text",
+   "llmp_rc": 0,
+   "pdftotext_rc": 0
+  },
+  "rtl": {
+   "truth_pages": 1,
+   "llmp_pages": 1,
+   "ref_pages": 1,
+   "per_page": [
+    {
+     "page": 1,
+     "agreement": 0.9322033898305084,
+     "truth_llmp": 1.0,
+     "truth_ref": 0.9322033898305084,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 0.9322033898305084
+    }
+   ],
+   "evidence": [
+    {
+     "page": 1,
+     "truth": "שלום עולם, זהו מסמך בדיקה. مرحبا بالعالم، هذا مستند اختبار.",
+     "llmp_pdf": "שלום עולם, זהו מסמך בדיקה. مرحبا بالعالم، هذا مستند اختبار.",
+     "pdftotext": "שלום עולם ,זהו מסמך בדיקה. مرحبا بالعالم ،هذا مستند اختبار."
+    }
+   ],
+   "min_agreement": 0.9322033898305084,
+   "min_truth_llmp": 1.0,
+   "min_truth_ref": 0.9322033898305084,
+   "page_counts_equal": true,
+   "bound": 0.98,
+   "d_truth": 0.06779661016949157,
+   "status": "pass_a",
+   "why": "llmp-pdf is closer to the source text",
+   "llmp_rc": 0,
+   "pdftotext_rc": 0
+  },
+  "cjk": {
+   "truth_pages": 1,
+   "llmp_pages": 1,
+   "ref_pages": 1,
+   "per_page": [
+    {
+     "page": 1,
+     "agreement": 1.0,
+     "truth_llmp": 1.0,
+     "truth_ref": 1.0,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 1.0
+    }
+   ],
+   "evidence": [
+    {
+     "page": 1,
+     "truth": "日本語のテキスト層です。 中文文本层测试，简体与繁體。 한국어 텍스트 레이어입니다.",
+     "llmp_pdf": "日本語のテキスト層です。 中文文本层测试，简体与繁體。 한국어 텍스트 레이어입니다.",
+     "pdftotext": "日本語のテキスト層です。 中文文本层测试，简体与繁體。 한국어 텍스트 레이어입니다."
+    }
+   ],
+   "min_agreement": 1.0,
+   "min_truth_llmp": 1.0,
+   "min_truth_ref": 1.0,
+   "page_counts_equal": true,
+   "bound": 0.98,
+   "status": "pass",
+   "why": "agreement holds on every page",
+   "llmp_rc": 0,
+   "pdftotext_rc": 0
+  },
+  "twocolumn": {
+   "truth_pages": 1,
+   "llmp_pages": 1,
+   "ref_pages": 1,
+   "per_page": [
+    {
+     "page": 1,
+     "agreement": 0.8987341772151899,
+     "truth_llmp": 1.0,
+     "truth_ref": 0.8987341772151899,
+     "truth_llmp_folded": 1.0,
+     "truth_ref_folded": 0.8987341772151899
+    }
+   ],
+   "evidence": [
+    {
+     "page": 1,
+     "truth": "Two Column Title Line Left column first paragraph alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. Left column second paragraph one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty. Right column first para",
+     "llmp_pdf": "Two Column Title Line Left column first paragraph alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. Left column second paragraph one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty. Right column first para",
+     "pdftotext": "Two Column Title Line Left column first paragraph alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. Left column second paragraph one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty. Closing line spanning b"
+    }
+   ],
+   "min_agreement": 0.8987341772151899,
+   "min_truth_llmp": 1.0,
+   "min_truth_ref": 0.8987341772151899,
+   "page_counts_equal": true,
+   "bound": 0.98,
+   "d_truth": 0.10126582278481011,
+   "status": "pass_a",
+   "why": "llmp-pdf is closer to the source text",
+   "llmp_rc": 0,
+   "pdftotext_rc": 0
+  },
+  "notext": {
+   "llmp_rc": 0,
+   "pdftotext_rc": 0,
+   "pdftotext_stdout_bytes": 1,
+   "llmp_stderr": "",
+   "pdftotext_stderr": "",
+   "llmp_pages": 1,
+   "pdftotext_pages": 1,
+   "status": "pass",
+   "why": "both engines return one empty page"
+  },
+  "encrypted": {
+   "llmp_rc": 4,
+   "pdftotext_rc": 1,
+   "pdftotext_stdout_bytes": 0,
+   "llmp_stderr": "the PDF is encrypted",
+   "pdftotext_stderr": "Command Line Error: Incorrect password",
+   "status": "pass",
+   "why": "llmp-pdf exit 4, pdftotext refuses"
+  },
+  "corrupt": {
+   "llmp_rc": 2,
+   "pdftotext_rc": 1,
+   "pdftotext_stdout_bytes": 0,
+   "llmp_stderr": "the PDF cannot be read",
+   "pdftotext_stderr": "Syntax Error: Couldn't find trailer dictionary\nSyntax Error: Couldn't find trailer dictionary\nSyntax Error: Couldn't read xref table",
+   "status": "pass",
+   "why": "llmp-pdf exit 2, pdftotext refuses"
+  }
+ },
+ "confine_refused_fixtures": [],
+ "confined": true,
+ "ok": true
+}

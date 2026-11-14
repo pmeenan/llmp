@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -770,12 +771,27 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
+  parse->cancelled = [this, channel] {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    return lock.owns_lock() && channel->gone;
+  };
+  // A PDF's extraction runs a child process for as long as the document
+  // takes: off the I/O thread, whatever the body's size.
+  // (JSON escapes can spell "pdf" differently, so a body with any \u escape
+  // goes there too.) The rule is complete because IsPdfDocument decides from
+  // the media type, filename and title alone and never sniffs "%PDF-" in the
+  // decoded bytes, so every PDF part's text carries "pdf" or an escape.
+  const bool may_hold_pdf =
+      !std::ranges::search(parse->body, std::string_view("pdf"), [](char a, char b) {
+         return std::tolower(static_cast<unsigned char>(a)) == b;
+       }).empty() ||
+      parse->body.find("\\u") != std::string::npos;
   // A large body is parsed on the parse thread, so this thread goes on
   // serving every other connection (TakeParsed hands it back); so is one
   // the request memory cannot take now, which waits there for it.
   // Route::kCountTokens always runs on the parse thread so tokenization
   // never blocks the HTTP I/O event loop.
-  if (route != Route::kCountTokens && parse->body.size() < kParseOffThreadBytes &&
+  if (route != Route::kCountTokens && !may_hold_pdf && parse->body.size() < kParseOffThreadBytes &&
       parse->Run(*memory_, true)) {
     OnParsed(c, *parse);
     return;

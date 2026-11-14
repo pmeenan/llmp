@@ -52,6 +52,12 @@ HOMEPAGE = "https://github.com/pmeenan/llmp"
 # The executables the package installs: (build-tree path, installed path).
 EXECUTABLES = (("src/cli/llmp", "usr/bin/llmp"),
                ("src/runtime/llmp-runtime", "usr/libexec/llmp/llmp-runtime"))
+# The pdf module's extractor (DocIn-2): a separate executable, static but for glibc, with no private
+# libraries and no run path; installed beside the runtime only in builds with the module.
+PDF_EXECUTABLE = ("src/pdf/llmp-pdf", "usr/libexec/llmp/llmp-pdf")
+# FreeType's license (FTL) requires binaries' documentation to credit the project (the lock's obligation).
+FREETYPE_CREDIT = ("Portions of this software are copyright \u00a9 2026 The FreeType Project "
+                   "(https://freetype.org).  All rights reserved.")
 # NVIDIA's minimum driver for CUDA 13.x minor-version compatibility (CUDA
 # Toolkit release notes, table 3, ">= 580", checked 2026-09-24); the build
 # carries SASS only, so no PTX JIT needs a newer one.
@@ -212,10 +218,12 @@ def private_libraries(cuda: bool, media: bool) -> dict[str, str]:
     return {**(CUBLAS_LIBRARIES if cuda else {}), **(FFMPEG_LIBRARIES if media else {})}
 
 
-def expected_files(cuda: bool, media: bool = False) -> dict[str, int]:
-    """Every file the package installs, with its mode: EXPECTED_FILES, in CUDA builds cuBLAS (D-076) and with
-    the media module FFmpeg's libraries (D-080)."""
+def expected_files(cuda: bool, media: bool = False, pdf: bool = False) -> dict[str, int]:
+    """Every file the package installs, with its mode: EXPECTED_FILES, in CUDA builds cuBLAS (D-076), with
+    the media module FFmpeg's libraries (D-080) and with the pdf module its extractor."""
     files = dict(EXPECTED_FILES)
+    if pdf:
+        files[PDF_EXECUTABLE[1]] = 0o755
     files.update({name: 0o644 for name in private_libraries(cuda, media)})
     return files
 
@@ -259,10 +267,23 @@ def shipped_units(provenance: dict, cuda: bool) -> list[tuple[str, dict]]:
             if unit["ships"] and (cuda or name not in CUDA_UNITS)]
 
 
+def executables_for(modules) -> tuple[tuple[str, str], ...]:
+    """The executables a build with these modules installs: EXECUTABLES, and the pdf module's extractor."""
+    return EXECUTABLES + ((PDF_EXECUTABLE,) if "pdf" in modules else ())
+
+
+def build_executables(build: pathlib.Path) -> tuple[tuple[str, str], ...]:
+    """executables_for the modules in the build's receipt."""
+    try:
+        return executables_for(json.loads((build / "llmp-receipt.json").read_text())["modules"])
+    except (OSError, ValueError, KeyError) as e:
+        raise PackageError(f"cannot read {build / 'llmp-receipt.json'}: {e}; build first") from None
+
+
 def built_from(build: pathlib.Path, ninja: pathlib.Path) -> set[pathlib.Path]:
     """Every file the packaged executables are built from, recursively, as Ninja records their inputs, resolved."""
     build = build.resolve()
-    targets = [built for built, _ in EXECUTABLES]
+    targets = [built for built, _ in build_executables(build)]
     result = subprocess.run([ninja, "-C", build, "-t", "inputs", "-0", "-E", *targets], capture_output=True, text=True)
     if result.returncode:
         raise PackageError(f"ninja cannot list the inputs of {', '.join(targets)} in {build}: "
@@ -392,7 +413,7 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
     # Dependencies, from what the binaries import.
     glibc, needs_cuda, needs_cublas, needs_ffmpeg = (0,), False, False, False
     media = "media" in receipt["modules"]
-    for built, installed in EXECUTABLES:
+    for built, installed in executables_for(receipt["modules"]):
         facts = binary_facts(readelf, build / built)
         if problem := binary_problem(installed, facts):
             raise PackageError(problem)
@@ -451,6 +472,8 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
                   "with your own build of the same sonames. Their corresponding source is the archive named under",
                   "ffmpeg below (URL and SHA-256 in llmp.spdx.json) with the patches in third_party/patches/ffmpeg of",
                   "the llmpalooza source repository, which also holds the build files; the maintainers give it on request."]
+    if any(c["id"] == "freetype" for c in products):
+        parts += ["", FREETYPE_CREDIT]
     seen: set[str] = set()
     for component in products:
         entry = lock["components"][component["id"]]
@@ -471,7 +494,7 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
             record = provenance["notices"][notice]
             parts += ["", "-" * 78, f"{record['text']} ({name})", f"Applies: {record['when']}.", "",
                       extract(record["extract"], sdk.root)]
-    (out / "THIRD-PARTY-NOTICES").write_text("\n".join(parts).rstrip("\n") + "\n")
+    (out / "THIRD-PARTY-NOTICES").write_text("\n".join(parts).rstrip("\n") + "\n", encoding="utf-8")
 
     # copyright (https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/): everything is
     # Llmpalooza's, and the two executables also contain the components the notices cover.
@@ -488,7 +511,7 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
         contains.append(f" {name} (build toolchain, {unit['category']}): {unit['license']}")
         licenses.append(unit["license"])
     distinct = list(dict.fromkeys(licenses))
-    executables = " ".join(installed for _, installed in EXECUTABLES)
+    executables = " ".join(installed for _, installed in executables_for(receipt["modules"]))
     stanzas = [
         "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
         f"Upstream-Name: llmpalooza\nSource: {HOMEPAGE}",
@@ -660,7 +683,7 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
                    .decode().splitlines() if "  " in line)
 
     # The files.
-    expected = expected_files(bool(receipt["cuda"]), "media" in receipt["modules"])
+    expected = expected_files(bool(receipt["cuda"]), "media" in receipt["modules"], "pdf" in receipt["modules"])
     files = {name: entry for name, entry in data.items() if name and not entry[0].isdir()}
     for name in sorted(set(files) - set(expected)):
         problems.append(f"data: {name} is not part of the installed layout")
@@ -692,7 +715,7 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
 
     # The binaries: what they need, against the dependencies.
     with tempfile.TemporaryDirectory() as scratch:
-        for _, installed in EXECUTABLES:
+        for _, installed in executables_for(receipt["modules"]):
             entry = files.get(installed)
             if not entry or entry[1] is None:
                 continue
@@ -717,8 +740,11 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
     root = listed.get(PACKAGE, {})
     if root.get("versionInfo") != receipt["version"]["product"]:
         problems.append(f"SBOM: llmp is {root.get('versionInfo')!r}, not {receipt['version']['product']}")
-    notices = (doc / "THIRD-PARTY-NOTICES").read_text()
+    notices = (doc / "THIRD-PARTY-NOTICES").read_text(encoding="utf-8")
     lock = srclib.load_lock(srclib.LOCK, modules=receipt["modules"])
+    if any(c["id"] == "freetype" and c["use"] == "product" for c in receipt["components"]) \
+            and FREETYPE_CREDIT not in notices:
+        problems.append("notices: THIRD-PARTY-NOTICES lacks the FreeType credit line the FTL requires")
     for component in receipt["components"]:
         entry = listed.get(component["id"])
         if component["use"] != "product":
@@ -735,7 +761,7 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
     provenance = tomllib.loads(PROVENANCE.read_text())
     identities = {p["SPDXID"]: p for p in sbom["packages"]}
     copyright_text = (doc / "copyright").read_text()
-    executables = " ".join(installed for _, installed in EXECUTABLES)
+    executables = " ".join(installed for _, installed in executables_for(receipt["modules"]))
     license_line = re.search(rf"^Files: {re.escape(executables)}\n.*\nLicense: (.*)$", copyright_text, re.MULTILINE)
     for name, unit in in_tree_units(built_from(build, sdk.root / "bin" / "ninja")):
         entry = identities.get(f"SPDXRef-Data-{name}")
