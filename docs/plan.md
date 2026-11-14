@@ -631,8 +631,10 @@ D1, D2 and T9 landed; details in the audit above):
       draft ran; a unit test pins it), and the per-phase capture counters now attribute
       every recording. With the screen's budget table and every wave speculative,
       DSpark's verify capture is 2.39% (C2) and 2.20% (C4) of decode wall, and its C4
-      verify graphs hold 0.99 GiB (67 plans, 17 keys by total rows): S1b-2a/b/c's
-      build bar is met, so they are next. `draft_rows` 4 and 5 still do not pay
+      verify graphs hold 0.99 GiB (67 plans, 17 keys by total rows). That meets
+      S1b-2a/b/c's capture bar only in the budgeted mode, which is itself 37% slower
+      at C4 and stays off; in the default mode capture is under 1%. *Orchestrator,
+      2026-11-14:* S1b-2a/b/c stay deferred until a budgeted verify pays on its own. `draft_rows` 4 and 5 still do not pay
       (C1 decode −12.7% / −14.0% against main's 3; C2/C4 plain, unchanged); the
       default stays 3.* The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
