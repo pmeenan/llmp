@@ -3591,14 +3591,15 @@ TEST_F(GgmlExtOpsTest, GemmaLocalAttentionRefusesOverflowingTotalIterationsBefor
 // gpt-oss's prefill attention (D64, 64 query heads over 8 KV heads, F32
 // sinks, 256-padded cells, one mask plane) takes the common MMA kernel's
 // upstream GQA tile, 8 query heads of a KV head (ncols2 8) by 8 rows, at 64
-// rows; a ratio that is not a multiple of 8 or 4 rows or fewer keep the
-// group-one tile (F4, fattn_mma.cu PlanFlashAttnMmaCommon).
+// rows; a ratio of 4 takes K2's 4-head tile (ncols2 4) by 16 rows, and 4
+// rows or fewer keep the group-one tile (F4, K2; fattn_mma.cu
+// PlanFlashAttnMmaCommon).
 TEST_F(GgmlExtOpsTest, CommonMmaGroupsEightQueryHeadsForGptOssPrefill) {
   struct Case {
     std::int64_t rows, heads, kv_heads;
     int group, columns;
   };
-  for (const Case c : {Case{64, 64, 8, 8, 8}, Case{64, 64, 16, 1, 32}, Case{4, 64, 8, 1, 8}}) {
+  for (const Case c : {Case{64, 64, 8, 8, 8}, Case{64, 64, 16, 4, 16}, Case{4, 64, 8, 1, 8}}) {
     SCOPED_TRACE(std::format("rows {} heads {} kv {}", c.rows, c.heads, c.kv_heads));
     auto arena = TensorArena::Create(16).value();
     auto* context = arena.context();
