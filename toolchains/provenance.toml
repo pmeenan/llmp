@@ -206,6 +206,14 @@ ships = false
 enters = "Nothing: they build the GCC 16.2 runtimes from source, whose own compiler then compiles the runtime libraries. On a Spark, binutils' GNU ld links the spark-native preset (D-032)."
 notices = []
 
+[units.host-media-build-tools]
+packages = ["pkg-config"]
+category = "tool"
+license = "ISC"
+ships = false
+enters = "Nothing: FFmpeg's configure (the media module, D-136) asks it for dav1d's flags; GNU make, which runs FFmpeg's build, is in host-build-tools. Ubuntu's pkg-config package is pkgconf (ISC), checked only against its package description."
+notices = []
+
 [units.host-tool-libraries]
 packages = ["libcurl4t64", "libgcc-s1", "libstdc++6", "libedit2", "libffi8", "libxml2", "libzstd1", "zlib1g",
             "libmagic1t64"]

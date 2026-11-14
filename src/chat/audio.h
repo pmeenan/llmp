@@ -14,8 +14,9 @@
 //   either), every bound checked on the header before a sample is read;
 //   samples as soundfile reads them (integers over 2^(bits-1), 8-bit offset
 //   by 128; a non-finite float sample refused), channels downmixed by their mean
-//   (librosa.to_mono's, which transformers' audio pipelines apply). FLAC, MP3 and Ogg are refused
-//   until a permissive decoder is admitted.
+//   (librosa.to_mono's, which transformers' audio pipelines apply). FLAC,
+//   MP3, AAC, Opus and Vorbis decode through FFmpeg (media_decode.h), the
+//   same downmix applied.
 // - Resample: a Kaiser-windowed sinc polyphase resampler at the exact
 //   rational ratio, gated against soxr (VHQ) within soxr's own distance to
 //   another reference resampler (scipy's resample_poly).
@@ -34,6 +35,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -48,7 +50,7 @@ struct AudioHeader {
   std::uint16_t bits = 0;
   bool floating = false;
   std::uint64_t frames = 0;  // samples a channel
-  std::string container;     // "wav"
+  std::string container;     // "wav", or media::SniffAudio's name
 };
 struct DecodedAudio {
   AudioHeader header;
@@ -62,10 +64,19 @@ inline constexpr std::uint32_t kLeastAudioRate = 1000;
 inline constexpr std::uint32_t kMostAudioRate = 768000;
 
 // Reads only the header (no samples): its bounds are checked first.
-std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_t> bytes);
+// WAV by its header; MP3, AAC, FLAC, Opus, Vorbis (and what MP4 and
+// Matroska carry) through FFmpeg in the media module's builds (MediaIn,
+// media_decode.h), refused by name in the core profile. `max_seconds` bounds
+// a compressed clip's stated duration and its decoded count (0: none).
+// `max_frames` bounds the samples a channel counted (the memory that would
+// hold them; 0: none); `cancelled` is polled while a compressed clip is read.
+std::expected<AudioHeader, std::string> InspectAudio(
+    std::span<const std::uint8_t> bytes, double max_seconds = 0, std::uint64_t max_frames = 0,
+    const std::function<bool()>* cancelled = nullptr);
 // `max_frames` bounds the samples decoded (a caller's memory; 0: none).
-std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_t> bytes,
-                                                     std::uint64_t max_frames = 0);
+std::expected<DecodedAudio, std::string> DecodeAudio(
+    std::span<const std::uint8_t> bytes, std::uint64_t max_frames = 0,
+    const std::function<bool()>* cancelled = nullptr);
 
 // The resampler's identity (a media digest's version: a change of its
 // arithmetic changes this).

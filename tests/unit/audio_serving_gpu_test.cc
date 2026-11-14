@@ -542,7 +542,8 @@ TEST_F(AudioServingGpu, RefusesImagesAndAudioItCannotDecode) {
       exchange, *memory_);
   ASSERT_FALSE(image);
   EXPECT_EQ(image.error().status, 400);
-  // A FLAC header: refused honestly (no permissive FLAC decoder yet).
+  // A FLAC header with no frames: refused (by FFmpeg, which finds no samples,
+  // in the media module; by name in the copyleft-disabled build).
   std::string flac = "fLaC";
   flac += std::string("\x00\x00\x00\x22", 4);
   flac.append(34, '\x00');

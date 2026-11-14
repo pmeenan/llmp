@@ -1,0 +1,374 @@
+{
+ "format": "llmp-media-golden/1",
+ "container": "llmp-media-reference:20261114@sha256:4b16784e573375e787c5b1aa1cb5aa17e465ca23ed0a3eeb84fa9cda2a527102",
+ "command": "tools/reference/media_golden.sh golden OUT",
+ "versions": {
+  "pillow": "12.3.0",
+  "pillow_heif": "1.8.1",
+  "libheif": "1.23.6",
+  "soundfile": "0.14.0",
+  "libsndfile": "1.2.2",
+  "av": "19.0.2",
+  "numpy": "2.5.4",
+  "libwebp": "1.6.0",
+  "libavif": "1.4.2",
+  "libtiff": "4.7.1",
+  "openjpeg": "2.5.4",
+  "libjpeg": "6.2",
+  "zlib": "1.2.13",
+  "av_libraries": {
+   "libavutil": [
+    61,
+    1,
+    102
+   ],
+   "libavcodec": [
+    63,
+    1,
+    102
+   ],
+   "libavformat": [
+    63,
+    1,
+    102
+   ],
+   "libavdevice": [
+    63,
+    1,
+    102
+   ],
+   "libavfilter": [
+    12,
+    1,
+    102
+   ],
+   "libswscale": [
+    10,
+    1,
+    102
+   ],
+   "libswresample": [
+    7,
+    1,
+    102
+   ]
+  }
+ },
+ "files": [
+  {
+   "name": "anim.gif",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "0d8e9a7dae032288f2af0457e01dd5bc3bba51d982bb0ee3c3d433a451897b7f"
+  },
+  {
+   "name": "bmp24-odd.bmp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 77,
+   "height": 51,
+   "bytes": 11781,
+   "sha256": "b0ac9a768757a951ed746b69e644ff3a0a994e91eff0378a87a4caae546baa31"
+  },
+  {
+   "name": "bmp24.bmp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "bmp32.bmp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "heic-orient6.heic",
+   "kind": "image",
+   "decoder": "pillow-heif",
+   "width": 64,
+   "height": 96,
+   "bytes": 18432,
+   "sha256": "55ff97cb714653954f0c4a855cf66fb62cb2bf1c132767a6a61a4929d0883843"
+  },
+  {
+   "name": "photo-odd.avif",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 77,
+   "height": 51,
+   "bytes": 11781,
+   "sha256": "92623555a86488b23fae00f8be074f2807c023e9e9754a2da6352acef6116f68"
+  },
+  {
+   "name": "photo-odd.heic",
+   "kind": "image",
+   "decoder": "pillow-heif",
+   "width": 77,
+   "height": 51,
+   "bytes": 11781,
+   "sha256": "33c20615bc50217f26a261ea07c7b7c29fbb2d3560dab200169cf9d204c632b5"
+  },
+  {
+   "name": "photo-odd.jpg",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 77,
+   "height": 51,
+   "bytes": 11781,
+   "sha256": "8109565fa2aae790e28d58c09748920c063a8b00ccb68bff90cd3219902aeb0a"
+  },
+  {
+   "name": "photo.avif",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "0e4cdc06ea7d533e3d9153c95279d968272d01d20cb4f0ec6a3ea8c82c70aa41"
+  },
+  {
+   "name": "photo.heic",
+   "kind": "image",
+   "decoder": "pillow-heif",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "b5a4a36a1f5d07bd3bdac507171ddfdf839c9ada4cc7bdfc4bdc66c1d729b5f9"
+  },
+  {
+   "name": "photo.jpg",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "f5377d8325c7ef84a098a4e4fe9d83368daebc0f2189acc36e2a6b74c1380dd7"
+  },
+  {
+   "name": "source-odd.png",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 77,
+   "height": 51,
+   "bytes": 11781,
+   "sha256": "b0ac9a768757a951ed746b69e644ff3a0a994e91eff0378a87a4caae546baa31"
+  },
+  {
+   "name": "source.png",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "tiff-lzw.tiff",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "tiff-orient6.tiff",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 64,
+   "height": 96,
+   "bytes": 18432,
+   "sha256": "cf51f53cc50bcaaaa895079ab2f5e8e715ef5ca372589b50ef3d01d7b1771966"
+  },
+  {
+   "name": "tiff-packbits.tiff",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "tiff-raw.tiff",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "webp-exif6.webp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 64,
+   "height": 96,
+   "bytes": 18432,
+   "sha256": "78d5f04af5e038b9624b62d69ad497637a75e797431903894cf9266c96b16f65"
+  },
+  {
+   "name": "webp-lossless.webp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "fab6e2045b8bc6518266cbd70ef2df849e4faeccaba62a7c9e5e2e7437eefc73"
+  },
+  {
+   "name": "webp-lossy-odd.webp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 77,
+   "height": 51,
+   "bytes": 11781,
+   "sha256": "66c187021195c56d35841a80f757f6d69253e97a5c6e1ba3167b0494947eb8b9"
+  },
+  {
+   "name": "webp-lossy.webp",
+   "kind": "image",
+   "decoder": "Pillow",
+   "width": 96,
+   "height": 64,
+   "bytes": 18432,
+   "sha256": "b7042437a72a523b6e6f15d79ef75527750abca9704f0d00e82e26ca41dcc99b"
+  },
+  {
+   "name": "mono16k.aac",
+   "kind": "audio",
+   "decoder": "PyAV/FFmpeg (no independent decoder for this format)",
+   "samples": 33792,
+   "rate": 16000,
+   "bytes": 135168,
+   "sha256": "523018e2c8e8fd19c9273d33ab7c29600ae8b406fde8f88901db72279938ff07"
+  },
+  {
+   "name": "mono16k.flac",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 32000,
+   "rate": 16000,
+   "bytes": 128000,
+   "sha256": "b6c64472c9dae5ae45eb46ffe9054f0b9fbed1aa55c7b221ee748df72b3413a9"
+  },
+  {
+   "name": "mono16k.m4a",
+   "kind": "audio",
+   "decoder": "PyAV/FFmpeg (no independent decoder for this format)",
+   "samples": 33024,
+   "rate": 16000,
+   "bytes": 132096,
+   "sha256": "ed628f7d6fb9f4f6b199ffb04e4331d17585873c8f0c2629149d6d50f617c384"
+  },
+  {
+   "name": "mono16k.mp3",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 32000,
+   "rate": 16000,
+   "bytes": 128000,
+   "sha256": "bd2d665ba3861edf19dc76efab2ab3fb5018dd5f988695fc8ce52e52ce917af9"
+  },
+  {
+   "name": "mono16k.opus.ogg",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 96000,
+   "rate": 48000,
+   "bytes": 384000,
+   "sha256": "1e9b16241f72b5bb68a5c69bb5b2ad799512d788c96eed5440efe24b775a03e9"
+  },
+  {
+   "name": "mono16k.vorbis.ogg",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 32000,
+   "rate": 16000,
+   "bytes": 128000,
+   "sha256": "a7ad437d809c12fe772ce85959ba6ad7ceb263f5e83964cd5a09fa4b2cddfb08"
+  },
+  {
+   "name": "mono16k.wav",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 32000,
+   "rate": 16000,
+   "bytes": 128000,
+   "sha256": "e6d493750df70457bb8aee33899d33fd673358989b619235c5936024d506a73e"
+  },
+  {
+   "name": "stereo44k.aac",
+   "kind": "audio",
+   "decoder": "PyAV/FFmpeg (no independent decoder for this format)",
+   "samples": 67584,
+   "rate": 44100,
+   "bytes": 270336,
+   "sha256": "34172f0f0569052530303b0a331adfc467a228d36deb457aedb6553d68b57aba"
+  },
+  {
+   "name": "stereo44k.flac",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 66150,
+   "rate": 44100,
+   "bytes": 264600,
+   "sha256": "6892d240e67d42e4f7013f1ac8968da496c0ce43159c7f1a1c8cee211a26198c"
+  },
+  {
+   "name": "stereo44k.m4a",
+   "kind": "audio",
+   "decoder": "PyAV/FFmpeg (no independent decoder for this format)",
+   "samples": 67174,
+   "rate": 44100,
+   "bytes": 268696,
+   "sha256": "69e867f814ebdac9e0ea7f754242c0c2b348ea5c50d2035f1664b5a0b00fbfaa"
+  },
+  {
+   "name": "stereo44k.mp3",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 66150,
+   "rate": 44100,
+   "bytes": 264600,
+   "sha256": "fa2939c5ea1edf5f7cf199bff37bf7128f5b0fe122d03b385283c0427081d090"
+  },
+  {
+   "name": "stereo44k.opus.ogg",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 72000,
+   "rate": 48000,
+   "bytes": 288000,
+   "sha256": "22f0d738cbc26c6cc22b0d063147409c36b458ba5c349ba93d8ffecdd2cd31f8"
+  },
+  {
+   "name": "stereo44k.vorbis.ogg",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 66150,
+   "rate": 44100,
+   "bytes": 264600,
+   "sha256": "8f7506a97923562355e28422d8981aee3433b30a4108d1df58fd69982ecbc546"
+  },
+  {
+   "name": "stereo44k.wav",
+   "kind": "audio",
+   "decoder": "soundfile",
+   "samples": 66150,
+   "rate": 44100,
+   "bytes": 264600,
+   "sha256": "3901f1b2a8b2818d2e5708ee1b715cd9cece02cda0a1427c305fedd117ef322c"
+  }
+ ]
+}

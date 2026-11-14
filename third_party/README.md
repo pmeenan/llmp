@@ -9,7 +9,7 @@ they came from, how its license was classified and how it builds. Nothing
 else enters the build. [source-dependencies.md](../docs/source-dependencies.md)
 explains the mechanism and why it was chosen.
 
-It holds nine core components: GoogleTest, toml++, stb_image (chat image decoding),
+It holds nine core components and two optional ones (module `media`: FFmpeg and dav1d), eleven in all: GoogleTest, toml++, stb_image (chat image decoding),
 libjpeg-turbo (chat JPEG decoding through its libjpeg API, statically linked as `llmp_libjpeg`), GGML (D-077),
 ExLlamaV3's kernels for the native EXL3 linear, CUTLASS's headers for
 Qwen3.8's NVFP4 grouped GEMM, ds4's MIT D2R and token-tile HCA units, and
@@ -84,6 +84,29 @@ launch on Hopper and newer, those loads then cannot become invariant loads
 that the compiler schedules above griddepcontrol.wait. Before it, the first
 query column was read before the kernel that wrote the queries had finished
 (slice X3, docs/rough-edges.md RE-069). Copies and arithmetic are unchanged.
+FFmpeg 9.0.2 (LGPL-2.1-or-later) and dav1d 1.5.4 (BSD-2-Clause) form the
+optional module `media` (D-136), which is `"default": true`. Both are
+unmodified archives plus one patch each that adds `llmp/CMakeLists.txt`.
+dav1d is compiled by CMake from the sources of upstream's `libdav1d` target
+into static library `llmp_dav1d` (aarch64 GNU-syntax assembly; no assembly on
+x86-64, upstream's being NASM-only). FFmpeg builds with its own configure and
+GNU make, run out of tree by ExternalProject (the prepared tree is never
+written) with the SDK's compiler and flags (host programs too, `--host-cc`):
+shared libavformat, libavcodec, libswresample, libswscale and libavutil as
+interface target `llmp_ffmpeg`, with only LGPL parts (`--disable-gpl
+--disable-version3 --disable-nonfree --disable-autodetect`) and
+`--disable-everything` plus an allowlist of decoders, demuxers, parsers and
+bitstream filters. `libavutil/aarch64/crc.S`'s header states
+GPL-2.0-or-later, so `--disable-arm-crc --disable-pmull --disable-eor3` and
+the patch (which drops `crc.o` from that directory's Makefile) keep it out;
+x86-64 builds without NASM kernels. The patch also hardens
+`libavformat/mov.c`'s HEIF item parsing for untrusted input (counts checked
+against their boxes before allocation, `ipma` re-parsing bounded, the
+interrupt callback polled; [upstream/ffmpeg.md](../docs/upstream/ffmpeg.md)). The build needs GNU make and pkg-config on the host
+([toolchains/prerequisites/](../toolchains/prerequisites/)). The libraries
+are linked dynamically: `src/chat` links them into `build/<preset>/lib/llmp`
+and the runtime finds them through its `$ORIGIN/../../lib/llmp` run path, as
+in the package's `/usr/lib/llmp`.
 [licensing.md](../docs/licensing.md) records their audits.
 
 | Step | Where | Does |
@@ -109,21 +132,22 @@ package does not carry. See [tests/sources/](../tests/sources/).
 
 ## Profiles
 
-The **core** profile, the default, is the copyleft-disabled profile of D-002:
-the lock's `core` components only. The lock has no optional module yet;
-when a confirmed-copyleft one lands, D-080 puts it in the default, with the
-core profile as the opt-out. An optional module adds its components
-when named at both steps: `mise run prepare -- --modules <m>`, then configure
-with `-DLLMP_MODULES=<m>`. Neither step fetches, reads or builds another
+The **default** profile is the core components plus the modules the lock
+marks `"default": true` (D-080 ships optional modules by default; today
+`media`, D-136): `--modules` of `prepare` and `tools/build --locked`, and
+`-DLLMP_MODULES`, default to `default`. The **core** profile is the
+copyleft-disabled profile of D-002, the lock's `core` components only: name it
+with an empty value (`mise run prepare -- --modules ''`, `-DLLMP_MODULES=`);
+the reference-container build uses it. A comma list names modules exactly:
+`mise run prepare -- --modules <m>`, then configure with `-DLLMP_MODULES=<m>`. Neither step fetches, reads or builds another
 module's sources. A build directory that has built a module never builds a
 profile without it: configure refuses, because the module's payloads could
 be anywhere in that tree. It keeps that history in
 `llmp-modules-built.txt` and also refuses a directory that has component
 outputs but no such record. Build the other profile in a new directory. The
 record guards against mistakes, not a deliberate edit; a module's leftover
-that a later build uses still fails the inventory check. The lock has no
-optional modules yet. `tests/sources/` checks all of this on a
-synthetic one.
+that a later build uses still fails the inventory check. `tests/sources/`
+checks all of this on a synthetic module.
 
 Preparation keeps the CPU/CUDA superset of the selected license profile.
 Configure excludes a component marked `requires_cuda: true` when
@@ -132,8 +156,8 @@ condition or `false` selects it in either build. The receipt records the
 actual CUDA setting, selected components and the full source-lock digest;
 the receipt and compile/link inventory checks must both agree with that
 selection. Dependencies on excluded components fail. DS4 and Humming are CUDA-only:
-all nine core components are prepared, while CPU builds select seven and
-CUDA builds select nine. The components' pins and license tier are unchanged.
+all nine core components (and, by default, the two of `media`) are prepared,
+while CPU builds select seven core components and CUDA builds nine. The components' pins and license tier are unchanged.
 
 ## What the checks cannot see
 
@@ -157,7 +181,7 @@ saw.
 
 ## The lock (schema 1)
 
-`modules` names each optional module with a `description`. Each entry of
+`modules` names each optional module with a `description` and an optional boolean `default` (false if absent): the modules `default` selects. Each entry of
 `components` is keyed by a lowercase id and has:
 
 | Field | Meaning |

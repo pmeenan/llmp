@@ -39,6 +39,38 @@ one Spark and on two.
 
 ---
 
+## D-136: The media module: FFmpeg linked dynamically as the first default-shipped optional module  (2026-11-14, status: accepted, slice MediaIn; owner direction 2026-11-13 (plan.md "MediaIn"); first application of D-080's default shipping; amends D-064's "nothing builds a shared library" and D-060's static-everything stance for this module's third-party libraries only)
+
+**Decision.** Source-lock module `media` holds FFmpeg 9.0.2 (LGPL-2.1-or-later
+libavformat, libavcodec, libswresample, libswscale and libavutil, configured
+`--disable-gpl --disable-version3 --disable-nonfree --disable-everything` with
+an allowlist of decoders, demuxers and parsers) and dav1d 1.5.4 (BSD-2-Clause,
+static inside libavcodec, for AV1). The module is marked `"default": true`:
+llmpalooza's own builds ship it (D-080), and `LLMP_MODULES=default` (the CMake
+default; `prepare`'s `--modules` default and `tools/build --locked` too) names
+the lock's default modules, while an empty value is the copyleft-disabled core
+profile, which the reference-container build keeps. FFmpeg's libraries are
+built as shared libraries and linked dynamically, shipped unmodified in
+`/usr/lib/llmp` beside cuBLAS (D-076) and found through the runtime's run path:
+the LGPL's replaceable-library arrangement. Llmpalooza's own code and every
+other component stay static. PNG and JPEG keep stb_image and libjpeg-turbo in
+every profile, because their pixels define the image identity; the core
+profile refuses WebP, HEIF, AVIF, GIF, TIFF, BMP and compressed audio with a
+`400` that names the format.
+
+**Context.** Media intake needs many container and codec decoders that no
+permissive library covers; FFmpeg is the maintained implementation, and its
+LGPL libraries meet D-080's shipping rule when linked dynamically. A static
+link would put llmpalooza's binaries under LGPL section 6's relinking
+obligation; separate shared files satisfy it with the files and the source
+statement alone. The GPL-headed `libavutil/aarch64/crc.S` is excluded by
+patch and `--disable-arm-crc`; the audit is in licensing.md and the lock.
+
+**Consequences.** FFmpeg's configure and make need GNU make and pkg-config
+(host prerequisites). x86-64 builds have no NASM kernels. The package adds
+five libraries and their notices. Reopened if the LGPL arrangement is judged
+insufficient, or if a build needs a static FFmpeg.
+
 ## D-135: TF32 products as a measured, per-role numerical change (2026-11-13, status: proposed, slice G5; extends D-126; applies AGENTS.md rule 11)
 
 **Decision.** A float product may carry `ir::ProductArithmetic::kTf32F32`:
@@ -4740,7 +4772,7 @@ and not degrade loading), a driver exports device memory with page-backed
 mappings that direct I/O can pin, the kernel gains a dma-buf file-read
 path, or the copy measurably slows concurrent decode.
 
-## D-080: llmpalooza ships its optional copyleft modules by default, with a build-time opt-out; ExLlamaV3's GEMV is core-eligible, and its GEMM kernels and the direct CCCL include are cleared  (2026-09-27, status: accepted; amends D-079's distributed-build rule and GEMV's optional-module placement, how D-017's optional tier is applied, D-057's default-off optional modules, D-027's core-only default install and D-002's rule for ambiguous provenance)
+## D-080: llmpalooza ships its optional copyleft modules by default, with a build-time opt-out; ExLlamaV3's GEMV is core-eligible, and its GEMM kernels and the direct CCCL include are cleared  (2026-09-27, status: accepted; amends D-079's distributed-build rule and GEMV's optional-module placement, how D-017's optional tier is applied, D-057's default-off optional modules, D-027's core-only default install and D-002's rule for ambiguous provenance; its first default module (media) is D-136)
 
 **Decision.** The owner, on 2026-09-27:
 
@@ -6590,7 +6622,7 @@ maintained for arm64; DNS-PERSIST-01 ships and certbot supports it
 (removing the standing DNS Write token); or Tailscale starts renewing
 fetched certificates on its own.
 
-## D-064: Local management is anonymous on loopback behind browser guards; llmpalooza is a service, not a library  (2026-09-23, status: accepted; specializes D-014 and D-045; public surfaces as listed in D-062)
+## D-064: Local management is anonymous on loopback behind browser guards; llmpalooza is a service, not a library  (2026-09-23, status: accepted; specializes D-014 and D-045; public surfaces as listed in D-062; its "nothing builds a shared library" amended by D-136 for the media module)
 
 **Decision.** Owner's answers on 2026-09-23, before the architecture draft:
 
@@ -7072,7 +7104,7 @@ emulation (RE-014).
 need third-party-verifiable builds; or the tiers take too long to run for
 every change.
 
-## D-060: Link a source-built GCC 16.2 C++ runtime statically; keep LLVM 22.1.8  (2026-09-23, status: accepted; supersedes D-059's libstdc++ 14.2 pin; amends D-032; specializes D-017's platform-runtime family; the cross build's AArch64 runtime is cross-built per D-070; its list of embedded runtime code, including when Ryu links, corrected by D-071; its static-cuBLAS clause amended by D-076)
+## D-060: Link a source-built GCC 16.2 C++ runtime statically; keep LLVM 22.1.8  (2026-09-23, status: accepted; supersedes D-059's libstdc++ 14.2 pin; amends D-032; specializes D-017's platform-runtime family; the cross build's AArch64 runtime is cross-built per D-070; its list of embedded runtime code, including when Ryu links, corrected by D-071; its static-cuBLAS clause amended by D-076; its static-library stance amended by D-136 for the media module's third-party libraries)
 
 **Decision.** The owner asked on 2026-09-23 for GCC 16.2, static linking
 wherever possible, and the newest version of every component that is still

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+pillow==12.3.0
+pillow-heif==1.8.1
+numpy==2.5.4
+soundfile==0.14.0
+av==19.0.2

@@ -1,0 +1,305 @@
+Llmpalooza's build of FFmpeg's libraries (slice MediaIn; D-017, D-057, D-080):
+adds llmp/CMakeLists.txt, which the source lock adds as the component's
+project. It runs upstream's configure and make out of tree with the SDK's
+compiler, LGPL-2.1-or-later only (--disable-gpl, --disable-version3,
+--disable-nonfree, --disable-autodetect) and --disable-everything plus the
+media intake allowlist, and exposes the shared libavformat, libavcodec,
+libswresample, libswscale and libavutil as interface target llmp_ffmpeg.
+It also drops libavutil/aarch64/crc.o from libavutil/aarch64/Makefile:
+crc.S's header states GPL-2.0-or-later terms, so it is never compiled.
+And it hardens libavformat/mov.c's HEIF item parsing for untrusted input:
+'iloc' and 'iinf' counts must fit their boxes before their tables are
+allocated, the bytes 'ipma' associations re-parse are bounded by the
+'iprp' box's size, and box, item and tile loops poll the interrupt
+callback so a long parse stays cancellable (docs/upstream/ffmpeg.md).
+
+diff --git llmp/CMakeLists.txt llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,158 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of FFmpeg's libraries for media intake (slice MediaIn;
++# D-017, D-057, D-080). third_party/patches/ffmpeg/ adds this file to the
++# pinned release tree, and the source lock adds this directory.
++#
++# FFmpeg builds with its own configure script and GNU make, which this file
++# runs out of tree at build time (ExternalProject: the prepared tree is never
++# written) with the SDK's compiler, target flags and sysroot. The build is
++# LGPL-2.1-or-later only: --disable-gpl, --disable-version3, --disable-nonfree,
++# --disable-autodetect, and --disable-everything with an allowlist of the
++# demuxers, decoders and parsers media intake uses (below; no encoders,
++# muxers, protocols, network, devices, filters, hardware acceleration or
++# programs). AV1 decodes through libdav1d (the dav1d component, linked
++# statically into libavcodec). Shared libraries, linked dynamically by
++# llmpalooza (the LGPL's dynamic-link arrangement; docs/licensing.md):
++#
++#   llmp_ffmpeg  interface target over the installed libavformat, libavcodec,
++#                libswresample (the Opus decoder's), libswscale and libavutil
++#                shared libraries and their headers.
++#                Its properties: LLMP_FFMPEG_LIBDIR, the directory that holds
++#                the shared libraries, and LLMP_FFMPEG_SONAMES, their sonames.
++#
++# libavutil/aarch64/crc.S states GPL-2.0-or-later terms (its header, not
++# LICENSE.md's list), so it is never compiled: --disable-arm-crc, and the
++# patch drops it from libavutil/aarch64/Makefile; CRCs use the C tables
++# (--disable-pmull --disable-eor3: crc.h's PMULL path calls into crc.S too).
++# (--disable-unstable is not used: 9.0.2's libswscale then leaves
++# ff_sws_chroma_pos undefined.) Host programs (table generators) build with
++# the SDK's compiler, not the host's.
++# x86-64 builds without FFmpeg's NASM kernels (the SDK has no NASM); aarch64
++# uses its GNU-syntax Neon kernels, assembled by the C compiler.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_ffmpeg LANGUAGES C)
++include(ExternalProject)
++
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
++  message(FATAL_ERROR "llmp_ffmpeg builds for 64-bit Linux only")
++endif()
++if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
++  set(ff_arch aarch64)
++  set(asm_flags "")
++elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
++  set(ff_arch x86_64)
++  set(asm_flags --disable-x86asm)
++else()
++  message(FATAL_ERROR "llmp_ffmpeg: no build for ${CMAKE_SYSTEM_PROCESSOR}")
++endif()
++if(NOT TARGET llmp_dav1d)
++  message(FATAL_ERROR "llmp_ffmpeg needs the dav1d component added first")
++endif()
++
++cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH ff_src)
++set(ff_build "${CMAKE_CURRENT_BINARY_DIR}/build")
++set(ff_prefix "${CMAKE_CURRENT_BINARY_DIR}/install")
++set(ff_pc "${CMAKE_CURRENT_BINARY_DIR}/pkgconfig")
++find_program(LLMP_FFMPEG_MAKE NAMES gmake make REQUIRED)
++find_program(LLMP_FFMPEG_PKG_CONFIG NAMES pkg-config REQUIRED)
++
++# configure finds dav1d only through pkg-config: a .pc file naming the
++# component's static library, in a directory of its own (as -L/-l: configure
++# places a bare archive path before the objects, which GNU ld then skips).
++get_target_property(dav1d_inc llmp_dav1d INTERFACE_INCLUDE_DIRECTORIES)
++file(GENERATE OUTPUT "${ff_pc}/dav1d.pc" CONTENT
++"Name: libdav1d
++Description: dav1d, the llmp_dav1d component
++Version: 1.5.4
++Cflags: -I${dav1d_inc}
++Libs: -L$<TARGET_FILE_DIR:llmp_dav1d> -l$<TARGET_FILE_BASE_NAME:llmp_dav1d> -lpthread -ldl -lm
++")
++
++# The allowlist. Images: WebP (VP8 and VP8L), HEIF (HEVC) and AVIF (AV1)
++# through the ISO-BMFF demuxer, GIF, TIFF (with JPEG-compressed strips
++# through mjpeg), BMP; PNG and JPEG stay with stb_image and libjpeg-turbo
++# (their pixels define the image identity). Audio: WAV/PCM, MP3, AAC, FLAC,
++# Opus, Vorbis and ALAC in WAV, MP3, ADTS, FLAC, Ogg, MP4/M4A and
++# Matroska/WebM. Video (P5): H.264, HEVC, VP8, VP9 and AV1 in MP4/MOV and
++# Matroska/WebM.
++set(decoders webp vp8 hevc libdav1d gif tiff bmp mjpeg h264 vp9
++    pcm_u8 pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_s32be pcm_f32le pcm_f32be
++    pcm_f64le pcm_f64be pcm_alaw pcm_mulaw mp3float mp3 aac flac opus vorbis alac)
++set(demuxers mov matroska wav mp3 aac flac ogg)
++set(parsers hevc h264 vp8 vp9 av1 mpegaudio aac flac opus vorbis mjpeg)
++set(bsfs hevc_mp4toannexb h264_mp4toannexb)
++list(JOIN decoders "," decoders)
++list(JOIN demuxers "," demuxers)
++list(JOIN parsers "," parsers)
++list(JOIN bsfs "," bsfs)
++
++# The SDK's compiler, target and runtime flags, as the rest of the build
++# compiles. The cross profile names the target and sysroot explicitly.
++# The GCC install directory (a C++ runtime flag, shell-quoted by the SDK's
++# toolchain file) is dropped: configure splits flags on spaces.
++string(REGEX REPLACE "'--gcc-install-dir=[^']*'" "" cflags "${CMAKE_C_FLAGS}")
++set(ldflags "${CMAKE_SHARED_LINKER_FLAGS} -static-libgcc")
++if(CMAKE_C_COMPILER_TARGET)
++  string(APPEND cflags " --target=${CMAKE_C_COMPILER_TARGET}")
++  string(APPEND ldflags " --target=${CMAKE_C_COMPILER_TARGET}")
++endif()
++foreach(flag IN LISTS LLMP_LINK_FLAGS)
++  string(APPEND ldflags " ${flag}")
++endforeach()
++string(REPLACE "-static-libstdc++" "" ldflags "${ldflags}")
++set(sysroot_flags "")
++if(CMAKE_SYSROOT)
++  set(sysroot_flags "--sysroot=${CMAKE_SYSROOT}")
++endif()
++set(cross_flags "")
++if(CMAKE_CROSSCOMPILING)
++  set(cross_flags --enable-cross-compile)
++endif()
++
++cmake_host_system_information(RESULT jobs QUERY NUMBER_OF_LOGICAL_CORES)
++ExternalProject_Add(llmp_ffmpeg_build
++  SOURCE_DIR "${ff_src}"
++  BINARY_DIR "${ff_build}"
++  INSTALL_DIR "${ff_prefix}"
++  DOWNLOAD_COMMAND ""
++  UPDATE_COMMAND ""
++  DEPENDS llmp_dav1d
++  CONFIGURE_COMMAND
++    ${CMAKE_COMMAND} -E env "PKG_CONFIG_LIBDIR=${ff_pc}" "PKG_CONFIG_PATH="
++    "${ff_src}/configure" --prefix=<INSTALL_DIR> --libdir=<INSTALL_DIR>/lib
++    --cc=${CMAKE_C_COMPILER} --ar=${CMAKE_AR} --nm=${CMAKE_NM} --ranlib=${CMAKE_RANLIB}
++    --strip=${CMAKE_STRIP} --pkg-config=${LLMP_FFMPEG_PKG_CONFIG} --pkg-config-flags=--static
++    --arch=${ff_arch} --target-os=linux ${cross_flags} ${sysroot_flags}
++    "--extra-cflags=${cflags}" "--extra-ldflags=${ldflags}"
++    --enable-shared --disable-static --enable-pic --disable-stripping
++    --disable-gpl --disable-version3 --disable-nonfree
++    --disable-autodetect --enable-pthreads --disable-everything
++    --disable-programs --disable-doc --disable-network --disable-avdevice --disable-avfilter
++    --disable-hwaccels --disable-iconv --disable-arm-crc --disable-pmull --disable-eor3
++    --host-cc=${CMAKE_C_COMPILER}
++    --enable-avformat --enable-avcodec --enable-swresample --enable-swscale --enable-libdav1d
++    --enable-decoder=${decoders} --enable-demuxer=${demuxers} --enable-parser=${parsers}
++    --enable-bsf=${bsfs} ${asm_flags}
++  BUILD_COMMAND ${LLMP_FFMPEG_MAKE} -j${jobs}
++  INSTALL_COMMAND ${LLMP_FFMPEG_MAKE} install
++  BUILD_BYPRODUCTS
++    "${ff_prefix}/lib/libavformat.so" "${ff_prefix}/lib/libavcodec.so"
++    "${ff_prefix}/lib/libswresample.so" "${ff_prefix}/lib/libswscale.so"
++    "${ff_prefix}/lib/libavutil.so"
++  USES_TERMINAL_BUILD ON)
++
++file(MAKE_DIRECTORY "${ff_prefix}/include")
++add_library(llmp_ffmpeg INTERFACE)
++add_dependencies(llmp_ffmpeg llmp_ffmpeg_build)
++target_include_directories(llmp_ffmpeg SYSTEM INTERFACE "${ff_prefix}/include")
++target_link_libraries(llmp_ffmpeg INTERFACE
++  "${ff_prefix}/lib/libavformat.so" "${ff_prefix}/lib/libavcodec.so"
++  "${ff_prefix}/lib/libswresample.so" "${ff_prefix}/lib/libswscale.so"
++  "${ff_prefix}/lib/libavutil.so")
++# The shared libraries' sonames (FFmpeg 9.0's major versions), which the
++# runtime's NEEDED entries name and the package ships.
++set_target_properties(llmp_ffmpeg PROPERTIES
++  LLMP_FFMPEG_LIBDIR "${ff_prefix}/lib"
++  LLMP_FFMPEG_SONAMES "libavformat.so.63;libavcodec.so.63;libswresample.so.7;libswscale.so.10;libavutil.so.61")
+diff --git a/libavutil/aarch64/Makefile b/libavutil/aarch64/Makefile
+index 0000002..0000003 100644
+--- a/libavutil/aarch64/Makefile
++++ b/libavutil/aarch64/Makefile
+@@ -2,7 +2,6 @@ OBJS += aarch64/cpu.o                                                 \
+         aarch64/float_dsp_init.o                                      \
+         aarch64/tx_float_init.o                                       \
+ 
+-ARMV8-OBJS += aarch64/crc.o
+ 
+ NEON-OBJS += aarch64/float_dsp_neon.o                                 \
+              aarch64/tx_float_neon.o                                  \
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 0000004..0000005 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -60,6 +60,7 @@
+ #include "avformat.h"
+ #include "internal.h"
+ #include "avio_internal.h"
++#include "url.h" /* llmpalooza: ff_check_interrupt */
+ #include "demux.h"
+ #include "dvdclut.h"
+ #include "iamf_parse.h"
+@@ -9197,6 +9198,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         return AVERROR_PATCHWELCOME;
+     }
+     item_count = (version < 2) ? avio_rb16(pb) : avio_rb32(pb);
++    /* llmpalooza: each item takes at least 6 bytes of the box; refuse a
++     * count the box cannot hold before allocating for it. */
++    if (item_count < 0 || (int64_t)item_count * 6 > atom.size)
++        return AVERROR_INVALIDDATA;
+ 
+     heif_item = av_realloc_array(c->heif_item, FFMAX(item_count, c->nb_heif_item), sizeof(*c->heif_item));
+     if (!heif_item)
+@@ -9214,6 +9219,10 @@ static int mov_read_iloc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         int offset_type = (version > 0) ? avio_rb16(pb) & 0xf : 0;
+         int j;
+ 
++        /* llmpalooza: the item lookup below is quadratic; stay cancellable. */
++        if (ff_check_interrupt(&c->fc->interrupt_callback))
++            return AVERROR_EXIT;
++
+         if (avio_feof(pb))
+             return AVERROR_INVALIDDATA;
+         if (offset_type > 1) {
+@@ -9355,6 +9364,10 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     version = avio_r8(pb);
+     avio_rb24(pb);  // flags.
+     entry_count = version ? avio_rb32(pb) : avio_rb16(pb);
++    /* llmpalooza: each entry is an 'infe' box of at least 12 bytes; refuse a
++     * count the box cannot hold before allocating for it. */
++    if (entry_count < 0 || (int64_t)entry_count * 12 > atom.size)
++        return AVERROR_INVALIDDATA;
+ 
+     heif_item = av_realloc_array(c->heif_item, FFMAX(entry_count, c->nb_heif_item), sizeof(*c->heif_item));
+     if (!heif_item)
+@@ -9368,6 +9381,9 @@ static int mov_read_iinf(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     for (i = 0; i < entry_count; i++) {
+         MOVAtom infe;
+ 
++        if (ff_check_interrupt(&c->fc->interrupt_callback))
++            return AVERROR_EXIT;
++
+         infe.size = avio_rb32(pb) - 8;
+         infe.type = avio_rl32(pb);
+         if (avio_feof(pb)) {
+@@ -9648,6 +9664,7 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     int nb_atoms = 0;
+     int version, flags;
+     int ret;
++    int64_t reparsed = 0;
+ 
+     a.size = avio_rb32(pb);
+     a.type = avio_rl32(pb);
+@@ -9703,6 +9720,11 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         int item_id = version ? avio_rb32(pb) : avio_rb16(pb);
+         int assoc_count = avio_r8(pb);
+ 
++        if (ff_check_interrupt(&c->fc->interrupt_callback)) {
++            ret = AVERROR_EXIT;
++            goto fail;
++        }
++
+         if (avio_feof(pb)) {
+             ret = AVERROR_INVALIDDATA;
+             goto fail;
+@@ -9720,6 +9742,14 @@ static int mov_read_iprp(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+                 goto fail;
+             }
+             ref = &atoms[--index];
++            /* llmpalooza: every association re-parses its property; bound
++             * the bytes re-parsed by the box's own size, so a large
++             * property named many times is refused, not parsed for hours. */
++            reparsed += ref->size;
++            if (reparsed > 16 * atom.size + (1 << 20)) {
++                ret = AVERROR_INVALIDDATA;
++                goto fail;
++            }
+ 
+             av_log(c->fc, AV_LOG_TRACE, "ipma: property_index %d, item_id %d, item_type %s\n",
+                    index + 1, item_id, av_fourcc2str(ref->type));
+@@ -9893,6 +9923,12 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         atom.size = INT64_MAX;
+     while (total_size <= atom.size - 8) {
+         int (*parse)(MOVContext*, AVIOContext*, MOVAtom) = NULL;
++        /* llmpalooza: a box's children may be many (and parsed from memory,
++         * where no read polls the interrupt): stay cancellable. */
++        if (ff_check_interrupt(&c->fc->interrupt_callback)) {
++            c->atom_depth --;
++            return AVERROR_EXIT;
++        }
+         a.size = avio_rb32(pb);
+         a.type = avio_rl32(pb);
+         if (avio_feof(pb))
+@@ -10852,6 +10888,10 @@ static int mov_parse_tiles(AVFormatContext *s)
+             int tile_id = grid->tile_id_list[j];
+             int k;
+ 
++            /* llmpalooza: the item lookup is quadratic; stay cancellable. */
++            if (ff_check_interrupt(&s->interrupt_callback))
++                return AVERROR_EXIT;
++
+             for (k = 0; k < mov->nb_heif_item; k++) {
+                 HEIFItem *item = mov->heif_item[k];
+                 AVStream *st;

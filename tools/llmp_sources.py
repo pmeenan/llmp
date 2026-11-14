@@ -211,6 +211,8 @@ def validate_lock(lock: object, base: pathlib.Path, *, check_patch_files: bool =
             problems.append(f"module {name!r}: names are lowercase letters, digits and '-'")
         if not isinstance(module, dict) or not isinstance(module.get("description"), str):
             problems.append(f"module {name}: needs a description")
+        elif not isinstance(module.get("default", False), bool):
+            problems.append(f"module {name}: default is true or false")
     used_modules = set()
     for cid, comp in components.items():
         where = f"component {cid}"
@@ -373,6 +375,22 @@ def select(lock: dict, modules: list[str], *, cuda: bool | None = None) -> list[
                 raise SourceError(f"{cid} depends on {dep}, which this profile does not select "
                                   f"(module {components[dep].get('module')})")
     return dependency_order(components, chosen)
+
+
+DEFAULT_MODULES = "default"
+
+
+def resolve_modules(lock: dict, spec: str | None) -> list[str]:
+    """The modules a `--modules`/LLMP_MODULES value names.
+
+    `default` (or None) is every module the lock marks `"default": true`:
+    the optional modules llmpalooza's own builds ship (D-080). An empty value
+    is the copyleft-disabled core profile (D-002); otherwise a comma list.
+    """
+    if spec is None or spec == DEFAULT_MODULES:
+        return sorted(name for name, module in lock.get("modules", {}).items()
+                      if isinstance(module, dict) and module.get("default") is True)
+    return [m for m in spec.split(",") if m]
 
 
 def license_profile(modules: list[str]) -> str:

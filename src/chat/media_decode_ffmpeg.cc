@@ -1,0 +1,892 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// media_decode.h through FFmpeg (the media module; D-080). See the header for
+// what is decoded and how untrusted input is bounded.
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "base/media.h"
+#include "chat/media_decode.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavformat/avio.h>
+#include <libavutil/avutil.h>
+#include <libavutil/dict.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/log.h>
+#include <libavutil/mem.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/samplefmt.h>
+#include <libswscale/swscale.h>
+}
+
+namespace llmp::chat::media {
+namespace {
+
+std::unexpected<std::string> Refused(std::string why) { return std::unexpected(std::move(why)); }
+
+std::string AvError(int code) {
+  char text[AV_ERROR_MAX_STRING_SIZE] = {};
+  av_strerror(code, text, sizeof text);
+  return text;
+}
+
+// FFmpeg's log is process-global: off once, before any decode (it could
+// quote content, D-014).
+void Quiet() {
+  static std::once_flag once;
+  std::call_once(once, [] { av_log_set_level(AV_LOG_QUIET); });
+}
+
+// The fixed state a still decode holds beside its frames: the codec and
+// demuxer contexts, dav1d's and HEVC's tables, the packet (bounded by bytes,
+// counted by the caller) and swscale's filters.
+constexpr std::uint64_t kStillStateBytes = std::uint64_t{64} << 20;
+// The widest frame a decoder in the allowlist produces: 16-bit 4:4:4 with
+// alpha.
+constexpr std::uint64_t kMostFrameBytesAPixel = 8;
+
+// Items an image file may hold beyond its tiles (thumbnails, Exif, XMP,
+// depth and alpha planes).
+constexpr std::uint64_t kMostExtraItems = 1024;
+// The columns libavcodec's size check may add by aligning a width.
+constexpr std::uint64_t kStrideSlack = 64;
+// How far an image item's coded picture may exceed its stated size: one
+// coding tree unit, HEVC's and AV1's largest (64).
+constexpr std::uint32_t kCodedSlack = 64;
+
+struct CodecDeleter {
+  void operator()(AVCodecContext* c) const { avcodec_free_context(&c); }
+};
+struct FrameDeleter {
+  void operator()(AVFrame* f) const { av_frame_free(&f); }
+};
+struct PacketDeleter {
+  void operator()(AVPacket* p) const { av_packet_free(&p); }
+};
+struct SwsDeleter {
+  void operator()(SwsContext* s) const { sws_free_context(&s); }
+};
+using CodecPtr = std::unique_ptr<AVCodecContext, CodecDeleter>;
+using FramePtr = std::unique_ptr<AVFrame, FrameDeleter>;
+using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
+using SwsPtr = std::unique_ptr<SwsContext, SwsDeleter>;
+
+bool Stop(const std::function<bool()>* cancelled) { return cancelled != nullptr && (*cancelled)(); }
+
+// A decoder for `id`, single-threaded (a still's memory stays the plan's),
+// refusing any frame larger than `width` x `height` before allocating it, and refusing
+// on a bitstream error instead of concealing it.
+std::expected<CodecPtr, std::string> OpenDecoder(AVCodecID id, const AVCodecParameters* par,
+                                                 std::uint64_t width, std::uint64_t height) {
+  const AVCodec* codec = avcodec_find_decoder(id);
+  if (codec == nullptr) return Refused(std::format("no decoder for {}", avcodec_get_name(id)));
+  CodecPtr ctx(avcodec_alloc_context3(codec));
+  if (!ctx) return Refused("out of memory for a decoder");
+  if (par != nullptr && avcodec_parameters_to_context(ctx.get(), par) < 0)
+    return Refused("the stream's parameters do not open a decoder");
+  ctx->thread_count = 1;
+  ctx->apply_cropping = 0;  // a HEIF clean aperture is cropped as libheif does
+  // libavcodec checks a frame's size with its width aligned to the stride
+  // (decode.c, FFALIGN(width, STRIDE_ALIGN), at most 64): the header's rows
+  // of its width plus that alignment's columns. 0 x 0: audio, no bound.
+  if (width != 0 && height != 0) {
+    // libdav1d takes the bound as an unsigned frame_size_limit (libdav1d.c),
+    // where 0 is none: one at 2^32 or past it is refused, not wrapped.
+    const std::uint64_t most = (width + kStrideSlack) * height;
+    if (most >= std::uint64_t{1} << 32)
+      return Refused("the image is larger than the decoder takes");
+    ctx->max_pixels = static_cast<std::int64_t>(most);
+  }
+  // Bitstream errors refuse rather than conceal, except TIFF's: its decoder
+  // also "explodes" on any tag it does not know (Orientation, XMP, ...),
+  // which Pillow reads past; damaged strips still fail there.
+  if (id != AV_CODEC_ID_TIFF) ctx->err_recognition = AV_EF_EXPLODE;
+  if (int rc = avcodec_open2(ctx.get(), codec, nullptr); rc < 0)
+    return Refused(std::format("the {} decoder does not open: {}", codec->name, AvError(rc)));
+  return ctx;
+}
+
+// One frame from one packet (and a flush): what still decoders produce.
+std::expected<FramePtr, std::string> DecodeOne(AVCodecContext* ctx, const AVPacket* packet) {
+  FramePtr frame(av_frame_alloc());
+  if (!frame) return Refused("out of memory for a frame");
+  int rc = avcodec_send_packet(ctx, packet);
+  if (rc < 0) return Refused(std::format("the image does not decode: {}", AvError(rc)));
+  rc = avcodec_receive_frame(ctx, frame.get());
+  if (rc == AVERROR(EAGAIN)) {
+    if ((rc = avcodec_send_packet(ctx, nullptr)) < 0)
+      return Refused(std::format("the image does not decode: {}", AvError(rc)));
+    rc = avcodec_receive_frame(ctx, frame.get());
+  }
+  if (rc < 0) return Refused(std::format("the image does not decode: {}", AvError(rc)));
+  return frame;
+}
+
+constexpr unsigned kSwsFlags = SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT;
+
+// An enum field's stored value: FFmpeg copies container values (an 'nclx'
+// matrix, a VUI range) into its enum fields unchecked, so one may hold a
+// value the enum does not name; it is read as the integer it is.
+template <typename E>
+int Stored(const E& field) {
+  static_assert(sizeof(E) == sizeof(int));
+  int value;
+  std::memcpy(&value, &field, sizeof value);
+  return value;
+}
+
+// How subsampled chroma becomes a pixel's: each format's own reference
+// library's default, which the truth gate judged (docs/experiments/
+// m35-mediain): libwebp's and libavif's bilinear ("fancy") upsampling at the
+// frame's siting, libheif's nearest sample of the pixel's block.
+enum class Upsampling { kBilinear, kBlock };
+
+// Planar YUV (8 to 16 bits, 4:2:0, 4:2:2 or 4:4:4; alpha ignored) to RGB8,
+// written in place: chroma upsampled as `upsampling` says, then the frame's
+// matrix and range (swscale is not used for these: its chroma drifts on odd
+// sizes, scaled by ceil(w/2)/w). False when the format is not one of these.
+bool YuvToRgb(const AVFrame* src, RgbImage& out, std::uint32_t x0, std::uint32_t y0,
+              std::uint32_t sx, std::uint32_t sy, std::uint32_t w, std::uint32_t h,
+              Upsampling upsampling) {
+  const auto format = static_cast<AVPixelFormat>(src->format);
+  const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(format);
+  if (d == nullptr || (d->flags & AV_PIX_FMT_FLAG_RGB) || !(d->flags & AV_PIX_FMT_FLAG_PLANAR) ||
+      (d->flags & (AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_FLOAT |
+                   AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BAYER)) ||
+      d->nb_components < 3 || d->log2_chroma_w > 1 || d->log2_chroma_h > 1)
+    return false;
+  const int depth = d->comp[0].depth;
+  for (int c = 0; c < 3; ++c)
+    if (d->comp[c].depth != depth || d->comp[c].plane != c || d->comp[c].shift != 0 ||
+        d->comp[c].offset != 0 || d->comp[c].step != (depth > 8 ? 2 : 1))
+      return false;
+  if (depth < 8 || depth > 16) return false;
+  // The matrix (Kr, Kb) and the range.
+  double kr = 0.299, kb = 0.114;  // BT.601, the default of WebP, JPEG and HEIF
+  switch (Stored(src->colorspace)) {
+    case AVCOL_SPC_BT709:
+      kr = 0.2126;
+      kb = 0.0722;
+      break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+      kr = 0.2627;
+      kb = 0.0593;
+      break;
+    case AVCOL_SPC_FCC:
+      kr = 0.30;
+      kb = 0.11;
+      break;
+    case AVCOL_SPC_SMPTE240M:
+      kr = 0.212;
+      kb = 0.087;
+      break;
+    default:
+      break;
+  }
+  const bool full = Stored(src->color_range) == AVCOL_RANGE_JPEG || format == AV_PIX_FMT_YUVJ420P ||
+                    format == AV_PIX_FMT_YUVJ422P || format == AV_PIX_FMT_YUVJ444P;
+  const double top = double((1 << depth) - 1);
+  const double scale = double(1 << (depth - 8));
+  const double y_off = full ? 0 : 16 * scale, y_span = full ? top : 219 * scale;
+  const double c_mid = 128 * scale, c_span = full ? top : 224 * scale;
+  const double kg = 1 - kr - kb;
+  const double rv = 2 * (1 - kr), bu = 2 * (1 - kb);
+  const double gu = -bu * kb / kg, gv = -rv * kr / kg;
+  // Chroma sample i sits at luma position i * 2 + offset: centred (0.5) or,
+  // for left / top-left siting, on the first luma sample (0).
+  const bool sub_w = d->log2_chroma_w == 1, sub_h = d->log2_chroma_h == 1;
+  const int loc = Stored(src->chroma_location);
+  const double off_x =
+      !sub_w ? 0
+      : (loc == AVCHROMA_LOC_LEFT || loc == AVCHROMA_LOC_TOPLEFT || loc == AVCHROMA_LOC_BOTTOMLEFT)
+          ? 0.0
+          : 0.5;
+  const double off_y = !sub_h                                                           ? 0
+                       : (loc == AVCHROMA_LOC_TOPLEFT || loc == AVCHROMA_LOC_TOP)       ? 0.0
+                       : (loc == AVCHROMA_LOC_BOTTOMLEFT || loc == AVCHROMA_LOC_BOTTOM) ? 1.0
+                                                                                        : 0.5;
+  const int cw = AV_CEIL_RSHIFT(src->width, d->log2_chroma_w);
+  const int ch = AV_CEIL_RSHIFT(src->height, d->log2_chroma_h);
+  auto sample = [&](int plane, int sx, int sy) -> double {
+    const std::uint8_t* row = src->data[plane] + std::ptrdiff_t(sy) * src->linesize[plane];
+    if (depth == 8) return row[sx];
+    std::uint16_t v;
+    std::memcpy(&v, row + std::ptrdiff_t(sx) * 2, 2);
+    return v;
+  };
+  // Each axis' two chroma neighbours and the second one's weight.
+  struct Tap {
+    int a, b;
+    double t;
+  };
+  auto taps = [upsampling](int luma, bool sub, double offset, int count) {
+    if (!sub) return Tap{luma, luma, 0};
+    if (upsampling == Upsampling::kBlock) {
+      const int a = std::min(luma / 2, count - 1);
+      return Tap{a, a, 0};
+    }
+    double u = (luma - offset) / 2;
+    u = std::clamp(u, 0.0, double(count - 1));
+    const int a = int(u);
+    return Tap{a, std::min(a + 1, count - 1), u - a};
+  };
+  auto to8 = [](double v) {
+    return static_cast<std::uint8_t>(std::clamp(std::lround(v * 255.0), 0L, 255L));
+  };
+  std::vector<Tap> cols(w);
+  for (std::uint32_t i = 0; i < w; ++i) cols[i] = taps(int(i + sx), sub_w, off_x, cw);
+  for (std::uint32_t j = 0; j < h; ++j) {
+    const Tap r = taps(int(j + sy), sub_h, off_y, ch);
+    std::uint8_t* dst = out.rgb.data() + (std::size_t{y0 + j} * out.width + x0) * 3;
+    for (std::uint32_t i = 0; i < w; ++i) {
+      const Tap& c = cols[i];
+      auto chroma = [&](int plane) {
+        const double top_row = sample(plane, c.a, r.a) * (1 - c.t) + sample(plane, c.b, r.a) * c.t;
+        const double low_row = sample(plane, c.a, r.b) * (1 - c.t) + sample(plane, c.b, r.b) * c.t;
+        return (top_row * (1 - r.t) + low_row * r.t - c_mid) / c_span;
+      };
+      const double yy = (sample(0, int(i + sx), int(j + sy)) - y_off) / y_span;
+      const double u = chroma(1), v = chroma(2);
+      dst[i * 3 + 0] = to8(yy + rv * v);
+      dst[i * 3 + 1] = to8(yy + gu * u + gv * v);
+      dst[i * 3 + 2] = to8(yy + bu * u);
+    }
+  }
+  return true;
+}
+
+// Converts `src` into `out`'s RGB8 rows at (x, y), clipped to `out`: the
+// pixels land in place (no intermediate image). Alpha is dropped.
+// `sx`, `sy`: the source's first column and row shown (a crop).
+std::expected<void, std::string> ToRgb(const AVFrame* src, RgbImage& out, std::uint32_t x,
+                                       std::uint32_t y, Upsampling upsampling, std::uint32_t sx = 0,
+                                       std::uint32_t sy = 0, std::uint32_t most_w = UINT32_MAX,
+                                       std::uint32_t most_h = UINT32_MAX) {
+  if (src->width <= 0 || src->height <= 0) return Refused("the decoder produced an empty frame");
+  if (x >= out.width || y >= out.height) return {};
+  if (sx >= static_cast<std::uint32_t>(src->width) || sy >= static_cast<std::uint32_t>(src->height))
+    return Refused("the image's crop lies outside its coded picture");
+  // At most `most_w` x `most_h` of the source (a tile's stated size).
+  const auto w = std::min({static_cast<std::uint32_t>(src->width) - sx, out.width - x, most_w});
+  const auto h = std::min({static_cast<std::uint32_t>(src->height) - sy, out.height - y, most_h});
+  if (YuvToRgb(src, out, x, y, sx, sy, w, h, upsampling)) return {};
+  // Other formats (RGB, palette, grey, packed YUV) through swscale: the
+  // clipped part of the source: a cropped view of the same frame.
+  FramePtr view(av_frame_clone(src));
+  if (!view) return Refused("out of memory for a frame");
+  view->crop_left = sx;
+  view->crop_top = sy;
+  view->crop_right = static_cast<std::size_t>(src->width) - sx - w;
+  view->crop_bottom = static_cast<std::size_t>(src->height) - sy - h;
+  if (av_frame_apply_cropping(view.get(), AV_FRAME_CROP_UNALIGNED) < 0)
+    return Refused("the frame does not crop");
+  FramePtr dst(av_frame_alloc());
+  if (!dst) return Refused("out of memory for a frame");
+  dst->format = AV_PIX_FMT_RGB24;
+  dst->width = static_cast<int>(w);
+  dst->height = static_cast<int>(h);
+  dst->color_range = AVCOL_RANGE_JPEG;
+  dst->data[0] = out.rgb.data() + (std::size_t{y} * out.width + x) * 3;
+  dst->linesize[0] = static_cast<int>(out.width * 3);
+  SwsPtr sws(sws_alloc_context());
+  if (!sws) return Refused("out of memory for the conversion");
+  sws->flags = kSwsFlags;
+  sws->threads = 1;
+  if (int rc = sws_scale_frame(sws.get(), dst.get(), view.get()); rc < 0)
+    return Refused(std::format("the {} frame does not convert to RGB: {}",
+                               av_get_pix_fmt_name(static_cast<AVPixelFormat>(src->format)),
+                               AvError(rc)));
+  return {};
+}
+
+// An AVIOContext over the request's bytes: read and seek only, nothing
+// written, nothing else opened.
+struct Cursor {
+  std::span<const std::uint8_t> bytes;
+  std::size_t at = 0;
+  // Polled at every read and by the demuxer's interrupt callback: a parse
+  // that loops long over a box's entries stops at its next read.
+  const std::function<bool()>* cancelled = nullptr;
+};
+int CursorInterrupt(void* opaque) { return Stop(static_cast<Cursor*>(opaque)->cancelled) ? 1 : 0; }
+int CursorRead(void* opaque, std::uint8_t* buf, int size) {
+  auto* c = static_cast<Cursor*>(opaque);
+  if (Stop(c->cancelled)) return AVERROR_EXIT;
+  const std::size_t n =
+      std::min<std::size_t>(static_cast<std::size_t>(size), c->bytes.size() - c->at);
+  if (n == 0) return AVERROR_EOF;
+  std::memcpy(buf, c->bytes.data() + c->at, n);
+  c->at += n;
+  return static_cast<int>(n);
+}
+std::int64_t CursorSeek(void* opaque, std::int64_t offset, int whence) {
+  auto* c = static_cast<Cursor*>(opaque);
+  const auto size = static_cast<std::int64_t>(c->bytes.size());
+  std::int64_t to = 0;
+  switch (whence & ~AVSEEK_FORCE) {
+    case AVSEEK_SIZE:
+      return size;
+    case SEEK_SET:
+      to = offset;
+      break;
+    case SEEK_CUR:
+      to = static_cast<std::int64_t>(c->at) + offset;
+      break;
+    case SEEK_END:
+      to = size + offset;
+      break;
+    default:
+      return AVERROR(EINVAL);
+  }
+  if (to < 0 || to > size) return AVERROR(EINVAL);
+  c->at = static_cast<std::size_t>(to);
+  return to;
+}
+// Every other file a demuxer asks for (an external data reference, a
+// playlist entry) is refused.
+int RefuseOpen(AVFormatContext* /*s*/, AVIOContext** /*pb*/, const char* /*url*/, int /*flags*/,
+               AVDictionary** /*options*/) {
+  return AVERROR(EPERM);
+}
+
+// FFmpeg's ISO-BMFF demuxer allocates an item table from a box's stated
+// count before reading it ('iloc', 'iinf': mov_read_iloc, mov_read_iinf,
+// av_realloc_array of item_count entries) and looks items up quadratically.
+// Before it sees the bytes, every such box (at any depth of the containers
+// mov.c descends) must hold the entries it counts: each 'iloc' item takes at
+// least 6 bytes, each 'iinf' entry (an 'infe' box) at least 12, each 'ipma'
+// association at least 3 bytes. And no more than `most_items` items: the
+// demuxer's lookups are quadratic in them, so their count follows from the
+// image's pixel bound (a tile at least 64 x 64, with room for thumbnails and
+// metadata items), and audio carries none.
+std::expected<void, std::string> CheckIsobmffItems(std::span<const std::uint8_t> b,
+                                                   std::uint64_t most_items) {
+  auto be = [&](std::size_t at, int n) {
+    std::uint64_t v = 0;
+    for (int i = 0; i < n; ++i) v = v << 8 | b[at + static_cast<std::size_t>(i)];
+    return v;
+  };
+  auto four = [](const char* t) {
+    return std::uint32_t(std::uint8_t(t[0])) << 24 | std::uint32_t(std::uint8_t(t[1])) << 16 |
+           std::uint32_t(std::uint8_t(t[2])) << 8 | std::uint32_t(std::uint8_t(t[3]));
+  };
+  struct Range {
+    std::size_t begin, end;
+    int depth;
+  };
+  std::vector<Range> pending{{0, b.size(), 0}};
+  std::size_t boxes = 0;
+  while (!pending.empty()) {
+    const Range r = pending.back();
+    pending.pop_back();
+    std::size_t at = r.begin;
+    while (at + 8 <= r.end) {
+      if (++boxes > b.size()) return Refused("the file's boxes do not parse");
+      std::uint64_t size = be(at, 4);
+      const auto type = static_cast<std::uint32_t>(be(at + 4, 4));
+      std::size_t head = 8;
+      if (size == 1) {
+        if (at + 16 > r.end) return Refused("a truncated ISO-BMFF box");
+        size = be(at + 8, 8);
+        head = 16;
+      } else if (size == 0) {
+        size = r.end - at;
+      }
+      if (size < head || size > r.end - at) return Refused("an ISO-BMFF box overruns its parent");
+      const std::size_t body = at + head, end = at + static_cast<std::size_t>(size);
+      const std::size_t payload = end - body;
+      auto full = [&](std::size_t extra) { return payload >= 4 + extra; };
+      if (type == four("iloc")) {
+        if (!full(2)) return Refused("a truncated 'iloc' box");
+        const auto version = b[body];
+        const std::size_t count_at = body + 4 + 2;
+        const int count_bytes = version < 2 ? 2 : 4;
+        if (count_at + static_cast<std::size_t>(count_bytes) > end)
+          return Refused("a truncated 'iloc' box");
+        const std::uint64_t items = be(count_at, count_bytes);
+        if (items * 6 > end - count_at)
+          return Refused("an 'iloc' box counts more items than it holds");
+        if (items > most_items)
+          return Refused(std::format("the file holds {} items, more than {} its size admits", items,
+                                     most_items));
+      } else if (type == four("iinf")) {
+        if (!full(2)) return Refused("a truncated 'iinf' box");
+        const int count_bytes = b[body] == 0 ? 2 : 4;
+        if (body + 4 + static_cast<std::size_t>(count_bytes) > end)
+          return Refused("a truncated 'iinf' box");
+        const std::uint64_t entries = be(body + 4, count_bytes);
+        if (entries * 12 > payload)
+          return Refused("an 'iinf' box counts more entries than it holds");
+        if (entries > most_items)
+          return Refused(std::format("the file holds {} items, more than {} its size admits",
+                                     entries, most_items));
+      } else if (type == four("ipma")) {
+        if (!full(4)) return Refused("a truncated 'ipma' box");
+        if (be(body + 4, 4) * 3 > payload)
+          return Refused("an 'ipma' box counts more items than it holds");
+      }
+      // The containers mov.c parses children of (meta is a full box).
+      static constexpr const char* kContainers[] = {"moov", "trak", "mdia", "minf", "stbl", "udta",
+                                                    "dinf", "edts", "mvex", "moof", "traf", "iprp",
+                                                    "ipco", "meta", "iref", "sinf", "schi", "wave"};
+      if (r.depth < 32)
+        for (const char* c : kContainers)
+          if (type == four(c)) {
+            const std::size_t skip = type == four("meta") || type == four("iref") ? 4 : 0;
+            if (payload >= skip) pending.push_back({body + skip, end, r.depth + 1});
+          }
+      at = end;
+    }
+  }
+  return {};
+}
+
+// A demuxer named by our sniffing over `bytes`, headers read, nothing
+// decoded (no avformat_find_stream_info).
+class Demux {
+ public:
+  ~Demux() {
+    if (fmt_ != nullptr) avformat_close_input(&fmt_);
+    if (io_ != nullptr) {
+      av_freep(&io_->buffer);
+      avio_context_free(&io_);
+    }
+  }
+  std::expected<void, std::string> Open(std::span<const std::uint8_t> bytes, const char* name,
+                                        const std::function<bool()>* cancelled,
+                                        std::uint64_t most_items = 0) {
+    cursor_.bytes = bytes;
+    cursor_.cancelled = cancelled;
+    if (std::string_view(name) == "mov") {
+      if (auto items = CheckIsobmffItems(bytes, most_items); !items)
+        return std::unexpected(items.error());
+    }
+    const AVInputFormat* format = av_find_input_format(name);
+    if (format == nullptr) return Refused(std::format("no {} demuxer", name));
+    // Small reads, so a cancellation lands soon in a long parse.
+    constexpr int kIoBuffer = 1 << 12;
+    auto* buffer = static_cast<unsigned char*>(av_malloc(kIoBuffer));
+    if (buffer == nullptr) return Refused("out of memory for the demuxer");
+    io_ = avio_alloc_context(buffer, kIoBuffer, 0, &cursor_, &CursorRead, nullptr, &CursorSeek);
+    if (io_ == nullptr) {
+      av_free(buffer);
+      return Refused("out of memory for the demuxer");
+    }
+    fmt_ = avformat_alloc_context();
+    if (fmt_ == nullptr) return Refused("out of memory for the demuxer");
+    fmt_->pb = io_;
+    fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
+    fmt_->io_open = &RefuseOpen;
+    fmt_->interrupt_callback = {.callback = &CursorInterrupt, .opaque = &cursor_};
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "format_whitelist", name, 0);
+    av_dict_set(&options, "protocol_whitelist", "", 0);
+    int rc = avformat_open_input(&fmt_, nullptr, format, &options);
+    av_dict_free(&options);
+    if (rc < 0) {
+      fmt_ = nullptr;  // freed by avformat_open_input
+      if (Stop(cancelled)) return Refused("cancelled");
+      return Refused(std::format("the {} container does not open: {}", name, AvError(rc)));
+    }
+    return {};
+  }
+  AVFormatContext* get() const { return fmt_; }
+
+ private:
+  Cursor cursor_;
+  AVIOContext* io_ = nullptr;
+  AVFormatContext* fmt_ = nullptr;
+};
+
+// The first packet of every stream in `wanted` (indices), read in file order.
+std::expected<std::vector<PacketPtr>, std::string> FirstPackets(
+    AVFormatContext* fmt, const std::vector<int>& wanted, const std::function<bool()>* cancelled) {
+  std::vector<PacketPtr> packets(wanted.size());
+  std::size_t have = 0;
+  PacketPtr packet(av_packet_alloc());
+  if (!packet) return Refused("out of memory for a packet");
+  while (have < wanted.size()) {
+    if (Stop(cancelled)) return Refused("cancelled");
+    int rc = av_read_frame(fmt, packet.get());
+    if (rc < 0) return Refused(std::format("the image's items do not read: {}", AvError(rc)));
+    auto it = std::find(wanted.begin(), wanted.end(), packet->stream_index);
+    const auto slot = static_cast<std::size_t>(it - wanted.begin());
+    if (it != wanted.end() && !packets[slot]) {
+      packets[slot].reset(av_packet_clone(packet.get()));
+      if (!packets[slot]) return Refused("out of memory for a packet");
+      ++have;
+    }
+    av_packet_unref(packet.get());
+  }
+  return packets;
+}
+
+std::expected<RgbImage, std::string> DecodeIsobmff(std::span<const std::uint8_t> bytes,
+                                                   const StillRequest& request) {
+  Demux demux;
+  const std::uint64_t most_items =
+      std::uint64_t{request.width} * request.height / (64 * 64) + kMostExtraItems;
+  if (auto opened = demux.Open(bytes, "mov", request.cancelled, most_items); !opened)
+    return std::unexpected(opened.error());
+  AVFormatContext* fmt = demux.get();
+  const std::uint64_t pixels = std::uint64_t{request.width} * request.height;
+  RgbImage out{.width = request.width, .height = request.height};
+  out.rgb.assign(static_cast<std::size_t>(pixels) * 3, 0);
+
+  // A HEIF item's clean aperture, as libheif crops it (base::HeifCrop; the
+  // decoders' own cropping is off): the shown image within the coded one,
+  // the item's 'ispe' (coded_w x coded_h), which the plan's bounds count.
+  const auto crop = request.format == "heif" ? base::HeifCrop(bytes) : std::nullopt;
+  if (crop && (crop->width != request.width || crop->height != request.height))
+    return Refused("the image's clean aperture is not its header's size");
+  const std::int64_t crop_x = crop ? crop->left : 0, crop_y = crop ? crop->top : 0;
+  const std::uint64_t coded_w = crop ? crop->coded_width : request.width;
+  const std::uint64_t coded_h = crop ? crop->coded_height : request.height;
+  // The primary item: a grid (a stream group) or one coded item (a stream).
+  const AVStreamGroup* grid = nullptr;
+  for (unsigned i = 0; i < fmt->nb_stream_groups; ++i) {
+    const AVStreamGroup* g = fmt->stream_groups[i];
+    if (g->type == AV_STREAM_GROUP_PARAMS_TILE_GRID && (g->disposition & AV_DISPOSITION_DEFAULT))
+      grid = g;
+  }
+  std::vector<int> streams;
+  // Every tile's (or the one item's) stated size, and the most a decoded
+  // frame may exceed it by (whole coding units; the top-left is shown).
+  std::uint64_t tile_w = coded_w, tile_h = coded_h;
+  if (grid != nullptr) {
+    const AVStreamGroupTileGrid* tiles = grid->params.tile_grid;
+    if (tiles->width <= 0 || tiles->height <= 0 || std::uint64_t(tiles->width) != coded_w ||
+        std::uint64_t(tiles->height) != coded_h || tiles->horizontal_offset != 0 ||
+        tiles->vertical_offset != 0 || tiles->nb_tiles == 0)
+      return Refused("the image's grid is not its header's size");
+    for (unsigned t = 0; t < tiles->nb_tiles; ++t) {
+      if (tiles->offsets[t].idx >= grid->nb_streams) return Refused("a grid tile names no item");
+      const AVStream* st = grid->streams[tiles->offsets[t].idx];
+      // Tiles are of one size (ISO/IEC 23008-12, 6.6.2.3), no larger than
+      // the image a coding unit over, and the canvas they make covers the
+      // image by less than one tile: so a tile's frame is within the plan.
+      const auto w = std::uint64_t(std::max(st->codecpar->width, 0));
+      const auto h = std::uint64_t(std::max(st->codecpar->height, 0));
+      if (t == 0) {
+        tile_w = w;
+        tile_h = h;
+      }
+      if (w == 0 || h == 0 || w != tile_w || h != tile_h || w > coded_w + kCodedSlack ||
+          h > coded_h + kCodedSlack)
+        return Refused("the image's grid tiles are not of one size within the image");
+      streams.push_back(st->index);
+    }
+    if (std::uint64_t(tiles->coded_width) >= coded_w + tile_w ||
+        std::uint64_t(tiles->coded_height) >= coded_h + tile_h ||
+        std::uint64_t(tiles->coded_width) < coded_w || std::uint64_t(tiles->coded_height) < coded_h)
+      return Refused("the image's grid canvas does not fit its tiles");
+  } else {
+    for (unsigned i = 0; i < fmt->nb_streams; ++i)
+      if (fmt->streams[i]->disposition & AV_DISPOSITION_DEFAULT) {
+        streams.push_back(static_cast<int>(i));
+        break;
+      }
+    if (streams.empty()) return Refused("the image has no primary item the decoder reads");
+  }
+  // Each distinct tile stream once, in order.
+  std::vector<int> unique = streams;
+  std::sort(unique.begin(), unique.end());
+  unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+  auto packets = FirstPackets(fmt, unique, request.cancelled);
+  if (!packets) return std::unexpected(packets.error());
+
+  const AVCodecID want = request.format == "avif" ? AV_CODEC_ID_AV1 : AV_CODEC_ID_HEVC;
+  for (std::size_t t = 0; t < streams.size(); ++t) {
+    if (Stop(request.cancelled)) return Refused("cancelled");
+    const auto slot = static_cast<std::size_t>(
+        std::lower_bound(unique.begin(), unique.end(), streams[t]) - unique.begin());
+    const AVStream* st = fmt->streams[streams[t]];
+    if (st->codecpar->codec_id != want)
+      return Refused(std::format("the {} image's item is coded as {}", request.format,
+                                 avcodec_get_name(st->codecpar->codec_id)));
+    auto ctx = OpenDecoder(want, st->codecpar, tile_w + kCodedSlack, tile_h + kCodedSlack);
+    if (!ctx) return std::unexpected(ctx.error());
+    auto frame = DecodeOne(ctx->get(), (*packets)[slot].get());
+    if (!frame) return std::unexpected(frame.error());
+    const auto fw = static_cast<std::uint64_t>((*frame)->width);
+    const auto fh = static_cast<std::uint64_t>((*frame)->height);
+    if (fw < tile_w || fh < tile_h || fw > tile_w + kCodedSlack || fh > tile_h + kCodedSlack)
+      return Refused("the decoded image's size is not its header's");
+    // Where the tile's top-left lands in the shown image (negative: cut).
+    std::int64_t x = -crop_x, y = -crop_y;
+    if (grid != nullptr) {
+      x += std::int64_t{grid->params.tile_grid->offsets[t].horizontal};
+      y += std::int64_t{grid->params.tile_grid->offsets[t].vertical};
+    }
+    if (x <= -std::int64_t(tile_w) || y <= -std::int64_t(tile_h)) continue;  // wholly cut
+    const auto sx = static_cast<std::uint32_t>(std::max<std::int64_t>(-x, 0));
+    const auto sy = static_cast<std::uint32_t>(std::max<std::int64_t>(-y, 0));
+    if (auto put =
+            ToRgb(frame->get(), out, static_cast<std::uint32_t>(std::max<std::int64_t>(x, 0)),
+                  static_cast<std::uint32_t>(std::max<std::int64_t>(y, 0)),
+                  request.format == "heif" ? Upsampling::kBlock : Upsampling::kBilinear, sx, sy,
+                  static_cast<std::uint32_t>(tile_w) - sx, static_cast<std::uint32_t>(tile_h) - sy);
+        !put)
+      return std::unexpected(put.error());
+  }
+  return out;
+}
+
+std::expected<RgbImage, std::string> DecodeSinglePacket(std::span<const std::uint8_t> bytes,
+                                                        const StillRequest& request, AVCodecID id) {
+  if (bytes.size() >
+      static_cast<std::size_t>(std::numeric_limits<int>::max()) - AV_INPUT_BUFFER_PADDING_SIZE)
+    return Refused("the image is larger than the decoder takes");
+  const std::uint64_t pixels = std::uint64_t{request.width} * request.height;
+  auto ctx = OpenDecoder(id, nullptr, request.width, request.height);
+  if (!ctx) return std::unexpected(ctx.error());
+  // The decoders read past the data by up to the padding: the one copy of
+  // the encoded bytes the API needs.
+  PacketPtr packet(av_packet_alloc());
+  if (!packet || av_new_packet(packet.get(), static_cast<int>(bytes.size())) < 0)
+    return Refused("out of memory for the image's packet");
+  std::memcpy(packet->data, bytes.data(), bytes.size());
+  auto frame = DecodeOne(ctx->get(), packet.get());
+  if (!frame) return std::unexpected(frame.error());
+  packet.reset();
+  if (static_cast<std::uint32_t>((*frame)->width) != request.width ||
+      static_cast<std::uint32_t>((*frame)->height) != request.height)
+    return Refused("the decoded image's size is not its header's");
+  RgbImage out{.width = request.width, .height = request.height};
+  out.rgb.resize(static_cast<std::size_t>(pixels) * 3);
+  if (auto put = ToRgb(frame->get(), out, 0, 0, Upsampling::kBilinear); !put)
+    return std::unexpected(put.error());
+  return out;
+}
+
+// Samples of one frame, as audio.cc reads WAV: integers over 2^(bits-1) (8-bit
+// offset by 128), floats as they are; channels averaged.
+std::expected<void, std::string> AppendMono(const AVFrame* f, std::vector<float>* mono) {
+  const auto format = static_cast<AVSampleFormat>(f->format);
+  const int channels = f->ch_layout.nb_channels;
+  const bool planar = av_sample_fmt_is_planar(format) != 0;
+  const AVSampleFormat packed = av_get_packed_sample_fmt(format);
+  if (packed != AV_SAMPLE_FMT_U8 && packed != AV_SAMPLE_FMT_S16 && packed != AV_SAMPLE_FMT_S32 &&
+      packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
+    return Refused(std::format("the decoder produced {} samples, which are not read",
+                               av_get_sample_fmt_name(format)));
+  // A count keeps no samples (finiteness is the decode's check, at fit).
+  if (mono == nullptr) return {};
+  for (int i = 0; i < f->nb_samples; ++i) {
+    double sum = 0;
+    for (int c = 0; c < channels; ++c) {
+      const std::uint8_t* base = planar ? f->extended_data[c] : f->extended_data[0];
+      const std::size_t at =
+          planar ? static_cast<std::size_t>(i)
+                 : static_cast<std::size_t>(i) * static_cast<std::size_t>(channels) +
+                       static_cast<std::size_t>(c);
+      double v = 0;
+      switch (packed) {
+        case AV_SAMPLE_FMT_U8:
+          v = (double(base[at]) - 128.0) / 128.0;
+          break;
+        case AV_SAMPLE_FMT_S16: {
+          std::int16_t s;
+          std::memcpy(&s, base + at * 2, 2);
+          v = s / 32768.0;
+          break;
+        }
+        case AV_SAMPLE_FMT_S32: {
+          std::int32_t s;
+          std::memcpy(&s, base + at * 4, 4);
+          v = s / 2147483648.0;
+          break;
+        }
+        case AV_SAMPLE_FMT_FLT: {
+          float s;
+          std::memcpy(&s, base + at * 4, 4);
+          v = s;
+          break;
+        }
+        case AV_SAMPLE_FMT_DBL: {
+          double s;
+          std::memcpy(&s, base + at * 8, 8);
+          v = s;
+          break;
+        }
+        default:
+          return Refused(std::format("the decoder produced {} samples, which are not read",
+                                     av_get_sample_fmt_name(format)));
+      }
+      if (!std::isfinite(v)) return Refused("the audio holds a sample that is not a finite number");
+      sum += v;
+    }
+    if (mono != nullptr) mono->push_back(static_cast<float>(sum / channels));
+  }
+  return {};
+}
+
+}  // namespace
+
+bool Available() noexcept { return true; }
+
+std::string_view Identity() noexcept {
+  static const std::string identity = std::format(
+      "ffmpeg {} (lavc {}.{}.{}, lavf {}.{}.{}, sws {}.{}.{} bilinear accurate "
+      "full-chroma for RGB and palette frames), dav1d 1.5.4; llmp yuv-to-rgb/1 "
+      "(bilinear webp avif, block heif)",
+      av_version_info(), LIBAVCODEC_VERSION_MAJOR, LIBAVCODEC_VERSION_MINOR,
+      LIBAVCODEC_VERSION_MICRO, LIBAVFORMAT_VERSION_MAJOR, LIBAVFORMAT_VERSION_MINOR,
+      LIBAVFORMAT_VERSION_MICRO, LIBSWSCALE_VERSION_MAJOR, LIBSWSCALE_VERSION_MINOR,
+      LIBSWSCALE_VERSION_MICRO);
+  return identity;
+}
+
+bool DecodesStill(std::string_view format) noexcept {
+  return format == "webp" || format == "gif" || format == "tiff" || format == "bmp" ||
+         format == "heif" || format == "avif";
+}
+
+std::uint64_t StillPeakBytes(std::uint32_t width, std::uint32_t height) noexcept {
+  // The RGB output, one decoded frame (its coded size at most a coding unit
+  // past the image's, its rows aligned) and the state.
+  // (A grid's tile may exceed the image by a coding unit, and its frame
+  // the tile by another.)
+  const std::uint64_t coded = (std::uint64_t{width} + 2 * kCodedSlack + kStrideSlack) *
+                              (std::uint64_t{height} + 2 * kCodedSlack);
+  return std::uint64_t{width} * height * 3 + coded * kMostFrameBytesAPixel + kStillStateBytes;
+}
+
+std::expected<RgbImage, std::string> DecodeStill(std::span<const std::uint8_t> bytes,
+                                                 const StillRequest& request) {
+  Quiet();
+  if (request.width == 0 || request.height == 0)
+    return Refused("a still decode needs the header's size");
+  if (Stop(request.cancelled)) return Refused("cancelled");
+  if (request.format == "heif" || request.format == "avif") return DecodeIsobmff(bytes, request);
+  if (request.format == "webp") return DecodeSinglePacket(bytes, request, AV_CODEC_ID_WEBP);
+  if (request.format == "gif") return DecodeSinglePacket(bytes, request, AV_CODEC_ID_GIF);
+  if (request.format == "tiff") return DecodeSinglePacket(bytes, request, AV_CODEC_ID_TIFF);
+  if (request.format == "bmp") return DecodeSinglePacket(bytes, request, AV_CODEC_ID_BMP);
+  return Refused(std::format("{} images are not decoded", request.format));
+}
+
+std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_t> bytes,
+                                                     const AudioRequest& request) {
+  Quiet();
+  const std::string_view container = SniffAudio(bytes);
+  if (container.empty()) return Refused("the audio's container is not one this build reads");
+  static constexpr std::pair<std::string_view, const char*> kDemuxers[] = {
+      {"mp3", "mp3"}, {"aac", "aac"}, {"flac", "flac"},
+      {"ogg", "ogg"}, {"mp4", "mov"}, {"matroska", "matroska"}};
+  const char* demuxer = nullptr;
+  for (const auto& [name, demux] : kDemuxers)
+    if (name == container) demuxer = demux;
+  Demux demux;
+  if (auto opened = demux.Open(bytes, demuxer, request.cancelled); !opened)
+    return std::unexpected(opened.error());
+  AVFormatContext* fmt = demux.get();
+  int index = -1;
+  for (unsigned i = 0; i < fmt->nb_streams; ++i)
+    if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+      index = static_cast<int>(i);
+      break;
+    }
+  if (index < 0) return Refused(std::format("the {} file holds no audio", container));
+  const AVStream* st = fmt->streams[index];
+  const AVCodecParameters* par = st->codecpar;
+  static constexpr AVCodecID kCodecs[] = {
+      AV_CODEC_ID_MP3,       AV_CODEC_ID_AAC,       AV_CODEC_ID_FLAC,      AV_CODEC_ID_OPUS,
+      AV_CODEC_ID_VORBIS,    AV_CODEC_ID_ALAC,      AV_CODEC_ID_PCM_U8,    AV_CODEC_ID_PCM_S16LE,
+      AV_CODEC_ID_PCM_S16BE, AV_CODEC_ID_PCM_S24LE, AV_CODEC_ID_PCM_S24BE, AV_CODEC_ID_PCM_S32LE,
+      AV_CODEC_ID_PCM_S32BE, AV_CODEC_ID_PCM_F32LE, AV_CODEC_ID_PCM_F32BE, AV_CODEC_ID_PCM_F64LE,
+      AV_CODEC_ID_PCM_F64BE, AV_CODEC_ID_PCM_ALAW,  AV_CODEC_ID_PCM_MULAW};
+  if (std::find(std::begin(kCodecs), std::end(kCodecs), par->codec_id) == std::end(kCodecs))
+    return Refused(std::format("{} audio is not decoded", avcodec_get_name(par->codec_id)));
+  // The container's stated duration, before a sample is decoded.
+  const double stated = fmt->duration != AV_NOPTS_VALUE ? double(fmt->duration) / AV_TIME_BASE
+                        : st->duration != AV_NOPTS_VALUE
+                            ? double(st->duration) * av_q2d(st->time_base)
+                            : 0.0;
+  if (request.max_seconds > 0 && stated > request.max_seconds)
+    return Refused(std::format("the audio states {:.1f} s, more than its bound of {:.1f} s", stated,
+                               request.max_seconds));
+  // Set at the first frame: raw streams (MP3, ADTS, FLAC) state their rate
+  // and channels in the frames, not the container.
+  std::uint64_t most = request.max_frames;
+  auto ctx = OpenDecoder(par->codec_id, par, 0, 0);
+  if (!ctx) return std::unexpected(ctx.error());
+  (*ctx)->pkt_timebase = st->time_base;
+
+  DecodedAudio out;
+  out.header.container = std::string(container);
+  std::vector<float>* mono = request.count_only ? nullptr : &out.mono;
+  PacketPtr packet(av_packet_alloc());
+  FramePtr frame(av_frame_alloc());
+  if (!packet || !frame) return Refused("out of memory for the audio decode");
+  bool format_seen = false;
+  auto drain = [&]() -> std::expected<void, std::string> {
+    for (;;) {
+      int rc = avcodec_receive_frame(ctx->get(), frame.get());
+      if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return {};
+      if (rc < 0) return Refused(std::format("the audio does not decode: {}", AvError(rc)));
+      if (!format_seen) {
+        if (frame->sample_rate < static_cast<int>(kLeastAudioRate) ||
+            frame->sample_rate > static_cast<int>(kMostAudioRate) ||
+            frame->ch_layout.nb_channels <= 0 || frame->ch_layout.nb_channels > 255)
+          return Refused(std::format("the audio's {} Hz, {} channels are outside what is decoded",
+                                     frame->sample_rate, frame->ch_layout.nb_channels));
+        out.header.rate = static_cast<std::uint32_t>(frame->sample_rate);
+        out.header.channels = static_cast<std::uint16_t>(frame->ch_layout.nb_channels);
+        if (request.max_seconds > 0) {
+          const auto by_time =
+              static_cast<std::uint64_t>(std::ceil(request.max_seconds * frame->sample_rate));
+          most = most == 0 ? by_time : std::min(most, by_time);
+        }
+        const auto f = static_cast<AVSampleFormat>(frame->format);
+        out.header.bits = static_cast<std::uint16_t>(av_get_bytes_per_sample(f) * 8);
+        const AVSampleFormat p = av_get_packed_sample_fmt(f);
+        out.header.floating = p == AV_SAMPLE_FMT_FLT || p == AV_SAMPLE_FMT_DBL;
+        format_seen = true;
+      }
+      if (frame->sample_rate != static_cast<int>(out.header.rate) ||
+          frame->ch_layout.nb_channels != out.header.channels)
+        return Refused("the audio changes its rate or channels mid-stream");
+      out.header.frames += static_cast<std::uint64_t>(frame->nb_samples);
+      if (most != 0 && out.header.frames > most)
+        return Refused(std::format("the audio decodes to more than its bound of {} samples", most));
+      if (auto put = AppendMono(frame.get(), mono); !put) return put;
+      av_frame_unref(frame.get());
+    }
+  };
+  for (;;) {
+    if (Stop(request.cancelled)) return Refused("cancelled");
+    int rc = av_read_frame(fmt, packet.get());
+    if (rc == AVERROR_EOF) break;
+    if (rc < 0) return Refused(std::format("the audio does not read: {}", AvError(rc)));
+    if (packet->stream_index == index) {
+      rc = avcodec_send_packet(ctx->get(), packet.get());
+      av_packet_unref(packet.get());
+      if (rc < 0) return Refused(std::format("the audio does not decode: {}", AvError(rc)));
+      if (auto d = drain(); !d) return std::unexpected(d.error());
+    } else {
+      av_packet_unref(packet.get());
+    }
+  }
+  avcodec_send_packet(ctx->get(), nullptr);
+  if (auto d = drain(); !d) return std::unexpected(d.error());
+  if (out.header.frames == 0) return Refused("the audio holds no samples");
+  return out;
+}
+
+}  // namespace llmp::chat::media

@@ -8,8 +8,9 @@
 
 Reads third_party/sources.lock.json, validates it, and selects the closure
 of the requested profile before acquiring anything: the core components
-plus those of the named optional modules (default none, the
-copyleft-disabled core profile). Each selected archive is downloaded into the
+plus those of the named optional modules (default: the modules the lock
+marks default, which llmpalooza's builds ship under D-080; `--modules ''`
+is the copyleft-disabled core profile). Each selected archive is downloaded into the
 persistent cache (by SHA-256, re-verified on every use), checked and
 unpacked by one parser, Python's tarfile (D-078), keeping only the lock's
 `archive.keep` paths when it names any, patched as recorded, and checked
@@ -99,7 +100,9 @@ def dest_lock(dest: pathlib.Path):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--modules", default="", help="comma-separated optional modules to prepare as well")
+    parser.add_argument("--modules", default=srclib.DEFAULT_MODULES,
+                        help="comma-separated optional modules to prepare as well "
+                             "(default: the lock's default modules; '' for the core profile)")
     parser.add_argument("--check", action="store_true", help="validate the lock and exit")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--lock", type=pathlib.Path, default=srclib.LOCK, help=argparse.SUPPRESS)
@@ -111,7 +114,7 @@ def main() -> int:
         if value is not None and not value.is_absolute():
             setattr(args, name, value.resolve())
 
-    modules = [m for m in args.modules.split(",") if m]
+    modules = srclib.resolve_modules(srclib.load_lock(args.lock, modules=[]), args.modules)
     lock = srclib.load_lock(args.lock, modules=None if args.check else modules)
     if args.check:
         log(f"{args.lock}: valid, {len(lock['components'])} component(s), "

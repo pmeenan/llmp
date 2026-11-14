@@ -31,6 +31,24 @@ if(LLMP_CUDA)
                 "${PROJECT_BINARY_DIR}/lib/llmp/libcublasLt.so.13"
           DESTINATION lib/llmp PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 endif()
+get_property(ffmpeg_sonames GLOBAL PROPERTY LLMP_FFMPEG_SONAMES)
+if(ffmpeg_sonames AND TARGET llmp_ffmpeg)
+  # FFmpeg (D-080, the media module): LGPL-2.1-or-later, so its five shared
+  # libraries ship as separate files a user can replace, in the same private
+  # directory and unmodified like cuBLAS. The build's soname files are links
+  # to the versioned files; the package carries a regular file named by each
+  # soname (the resolved content), which install(FILES) would not promise.
+  get_target_property(ffmpeg_libdir llmp_ffmpeg LLMP_FFMPEG_LIBDIR)
+  install(CODE "
+    set(destination \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/llmp\")
+    file(MAKE_DIRECTORY \"\${destination}\")
+    foreach(soname IN ITEMS ${ffmpeg_sonames})
+      file(REAL_PATH \"${ffmpeg_libdir}/\${soname}\" real)
+      file(COPY_FILE \"\${real}\" \"\${destination}/\${soname}\" ONLY_IF_DIFFERENT)
+      file(CHMOD \"\${destination}/\${soname}\" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+    endforeach()
+  ")
+endif()
 
 set(CPACK_GENERATOR DEB)
 set(CPACK_PACKAGE_NAME llmp)

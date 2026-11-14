@@ -10,7 +10,7 @@ sys.dont_write_bytecode = True
 import argparse
 import pathlib
 
-from llmp_sources import SourceError, load_lock, select, tree_digest
+from llmp_sources import SourceError, load_lock, resolve_modules, select, tree_digest
 
 
 def main() -> int:
@@ -24,7 +24,7 @@ def main() -> int:
     if args.tree is not None:
         print(tree_digest(args.tree))
     else:
-        modules = [m for m in args.modules.split(",") if m]
+        modules = resolve_modules(load_lock(args.lock, modules=[]), args.modules)
         cuda = None if args.cuda is None else args.cuda == "on"
         select(load_lock(args.lock, modules=modules, cuda=cuda), modules, cuda=cuda)
     return 0

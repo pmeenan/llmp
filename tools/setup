@@ -5,9 +5,9 @@
 
 `mise run setup` runs this. The two steps stay separate programs:
 tools/setup-toolchain provisions the SDK and receives every argument, then
-tools/prepare-sources prepares the core profile's sources. `--dry-run`
+tools/prepare-sources prepares the default modules' sources (the lock's default modules, D-080). `--dry-run`
 previews both; `--print-root`, `--list` and `--prune` concern the SDK only.
-Optional modules are prepared with `mise run prepare -- --modules ...`.
+Other module sets are prepared with `mise run prepare -- --modules ...` (`''` is the core profile).
 """
 
 import sys

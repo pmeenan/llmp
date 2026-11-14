@@ -14,6 +14,8 @@
 #include <numeric>
 #include <optional>
 
+#include "chat/media_decode.h"
+
 namespace llmp::chat {
 namespace {
 
@@ -205,14 +207,30 @@ double MelToHz(double mel) { return 700.0 * (std::pow(10.0, mel / 2595.0) - 1.0)
 
 }  // namespace
 
-std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_t> bytes) {
+std::expected<AudioHeader, std::string> InspectAudio(std::span<const std::uint8_t> bytes,
+                                                     double max_seconds, std::uint64_t max_frames,
+                                                     const std::function<bool()>* cancelled) {
+  // MediaIn: compressed containers through FFmpeg, counted exactly by a
+  // decode that keeps no samples (a container's stated duration is checked
+  // first, and the count stops at the bound).
+  if (!media::SniffAudio(bytes).empty()) {
+    auto counted = media::DecodeAudio(bytes, {.max_seconds = max_seconds,
+                                              .max_frames = max_frames,
+                                              .count_only = true,
+                                              .cancelled = cancelled});
+    if (!counted) return std::unexpected(counted.error());
+    return counted->header;
+  }
   auto w = ParseWav(bytes);
   if (!w) return std::unexpected(w.error());
   return w->header;
 }
 
 std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_t> bytes,
-                                                     std::uint64_t max_frames) {
+                                                     std::uint64_t max_frames,
+                                                     const std::function<bool()>* cancelled) {
+  if (!media::SniffAudio(bytes).empty())
+    return media::DecodeAudio(bytes, {.max_frames = max_frames, .cancelled = cancelled});
   auto w = ParseWav(bytes);
   if (!w) return std::unexpected(w.error());
   const auto& h = w->header;

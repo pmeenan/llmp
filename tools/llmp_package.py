@@ -13,7 +13,8 @@ SDK, this writes the package's documentation and control facts:
 The dependencies follow the binaries: libc6 at the highest GLIBC_ symbol
 version they import, and in CUDA builds the driver's libcuda.so.1 at
 NVIDIA's minimum for the toolkit's major version (CUDA_DRIVER_FLOOR) and,
-for the cuBLAS the package ships in /usr/lib/llmp (D-076), libgcc-s1.
+for the cuBLAS the package ships in /usr/lib/llmp (D-076), libgcc-s1; with the
+media module the package also ships FFmpeg's five shared libraries there (D-080).
 Notices are included for every platform unit that ships and every product
 component, whether or not this build's code reaches the part a notice
 covers: an extra notice costs nothing, a missing one is a defect. Third-party
@@ -56,19 +57,29 @@ EXECUTABLES = (("src/cli/llmp", "usr/bin/llmp"),
 # carries SASS only, so no PTX JIT needs a newer one.
 CUDA_DRIVER_FLOOR = "580"
 # The shared libraries a packaged binary may need, and where they come from:
-# the package itself for cuBLAS (PRIVATE_LIBRARIES).
+# the package itself for cuBLAS and FFmpeg (PRIVATE_LIBRARIES).
+FFMPEG_SONAMES = ("libavformat.so.63", "libavcodec.so.63", "libswresample.so.7", "libswscale.so.10",
+                  "libavutil.so.61")
 ALLOWED_NEEDED = {"libc.so.6": "libc6", "libm.so.6": "libc6", "ld-linux-aarch64.so.1": "libc6",
                   "ld-linux-x86-64.so.2": "libc6", "libcuda.so.1": "libcuda.so.1",
-                  "libcublas.so.13": PACKAGE, "libcublasLt.so.13": PACKAGE}
+                  "libcublas.so.13": PACKAGE, "libcublasLt.so.13": PACKAGE,
+                  **{soname: PACKAGE for soname in FFMPEG_SONAMES}}
 # cuBLAS (D-076): the SDK's two shared libraries, which the package ships
 # unmodified and unstripped (the EULA's Attachment A and section 2.3) in a
 # private directory off the system linker's path; the one executable that
 # needs them, the runtime, finds them through its run path, the only run path
 # a packaged executable may have. libcublas.so.13 itself needs libgcc_s.so.1.
-PRIVATE_LIBRARIES = {"usr/lib/llmp/libcublas.so.13": "lib/llmp/libcublas.so.13",
-                     "usr/lib/llmp/libcublasLt.so.13": "lib/llmp/libcublasLt.so.13"}
+# FFmpeg's five shared libraries (the media module, D-080: LGPL-2.1-or-later,
+# so linked dynamically as separate replaceable files) ship the same way, as
+# the regular files named by their sonames; the build tree's lib/llmp links
+# them (src/chat/CMakeLists.txt).
+CUBLAS_LIBRARIES = {"usr/lib/llmp/libcublas.so.13": "lib/llmp/libcublas.so.13",
+                    "usr/lib/llmp/libcublasLt.so.13": "lib/llmp/libcublasLt.so.13"}
+FFMPEG_LIBRARIES = {f"usr/lib/llmp/{soname}": f"lib/llmp/{soname}" for soname in FFMPEG_SONAMES}
+PRIVATE_LIBRARIES = {**CUBLAS_LIBRARIES, **FFMPEG_LIBRARIES}
 PRIVATE_RUNPATH = {"usr/libexec/llmp/llmp-runtime": "$ORIGIN/../../lib/llmp"}
 CUBLAS_DEPENDS = "libgcc-s1"
+CUBLAS_NEEDED = ("libcublas.so.13", "libcublasLt.so.13")
 # What those libraries need beyond ALLOWED_NEEDED: glibc's (libc6) and libgcc_s (CUBLAS_DEPENDS).
 PRIVATE_LIBRARY_NEEDS = {"librt.so.1", "libpthread.so.0", "libdl.so.2", "libgcc_s.so.1"}
 DEBIAN_ARCH = {"aarch64-linux-gnu": "arm64", "x86_64-linux-gnu": "amd64"}
@@ -182,25 +193,30 @@ def binary_facts(readelf: pathlib.Path, binary: pathlib.Path) -> dict:
 def binary_problem(installed: str, facts: dict) -> str | None:
     """Why a packaged executable's needs or run path are not allowed, or None: every needed library has a
     source (ALLOWED_NEEDED), and the only run path is the runtime's, exactly PRIVATE_RUNPATH's, when it needs
-    cuBLAS (D-060, D-076)."""
+    the package's private libraries, cuBLAS or FFmpeg (D-060, D-076, D-080)."""
     unknown = sorted(set(facts["needed"]) - set(ALLOWED_NEEDED))
     if unknown:
         return f"{installed} needs {', '.join(unknown)}, which no dependency provides"
-    cublas = any(ALLOWED_NEEDED[n] == PACKAGE for n in facts["needed"])
-    if cublas and installed not in PRIVATE_RUNPATH:
-        return f"{installed} needs cuBLAS, which only the runtime's run path finds"
-    if facts["runpath"] and (not cublas or facts["runpath"] != [PRIVATE_RUNPATH[installed]]):
-        return f"{installed} has a run path ({', '.join(facts['runpath'])}) other than its private cuBLAS directory"
-    if cublas and not facts["runpath"]:
-        return f"{installed} needs cuBLAS but has no run path to find it"
+    private = any(ALLOWED_NEEDED[n] == PACKAGE for n in facts["needed"])
+    if private and installed not in PRIVATE_RUNPATH:
+        return f"{installed} needs private libraries (cuBLAS or FFmpeg), which only the runtime's run path finds"
+    if facts["runpath"] and (not private or facts["runpath"] != [PRIVATE_RUNPATH[installed]]):
+        return f"{installed} has a run path ({', '.join(facts['runpath'])}) other than its private library directory"
+    if private and not facts["runpath"]:
+        return f"{installed} needs private libraries but has no run path to find them"
     return None
 
 
-def expected_files(cuda: bool) -> dict[str, int]:
-    """Every file the package installs, with its mode: EXPECTED_FILES, and in CUDA builds cuBLAS (D-076)."""
+def private_libraries(cuda: bool, media: bool) -> dict[str, str]:
+    """The private libraries a build ships: cuBLAS in CUDA builds (D-076), FFmpeg's with the media module."""
+    return {**(CUBLAS_LIBRARIES if cuda else {}), **(FFMPEG_LIBRARIES if media else {})}
+
+
+def expected_files(cuda: bool, media: bool = False) -> dict[str, int]:
+    """Every file the package installs, with its mode: EXPECTED_FILES, in CUDA builds cuBLAS (D-076) and with
+    the media module FFmpeg's libraries (D-080)."""
     files = dict(EXPECTED_FILES)
-    if cuda:
-        files.update({name: 0o644 for name in PRIVATE_LIBRARIES})
+    files.update({name: 0o644 for name in private_libraries(cuda, media)})
     return files
 
 
@@ -318,8 +334,10 @@ def check_in_tree_units(root: pathlib.Path = REPO) -> None:
     # A core license admits a file; a record carries its notice. So beside Apache-2.0 an unlisted file may
     # declare only licenses that a source-lock component or a shipped platform unit declares too (a CUB-derived
     # file waits for provenance.toml's cccl unit to name BSD-3-Clause and BSL-1.0 and carry their notices).
+    # Only core components count: an optional module's notices ship in the default profile alone (D-136:
+    # FFmpeg's ISC, MIT and BSL-1.0 files), not in every profile that compiles the in-tree file.
     try:
-        recorded = {i for comp in srclib.load_lock(modules=[])["components"].values()
+        recorded = {i for comp in srclib.load_lock(modules=[])["components"].values() if comp["tier"] == "core"
                     for i in comp["license"]["expression"].split(" AND ")}
     except srclib.SourceError as e:
         raise PackageError(str(e)) from None
@@ -372,29 +390,34 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
     cuda = bool(receipt["cuda"])
 
     # Dependencies, from what the binaries import.
-    glibc, needs_cuda, needs_cublas = (0,), False, False
+    glibc, needs_cuda, needs_cublas, needs_ffmpeg = (0,), False, False, False
+    media = "media" in receipt["modules"]
     for built, installed in EXECUTABLES:
         facts = binary_facts(readelf, build / built)
         if problem := binary_problem(installed, facts):
             raise PackageError(problem)
         glibc = max(glibc, facts["glibc"] or (0,))
         needs_cuda = needs_cuda or "libcuda.so.1" in facts["needed"]
-        needs_cublas = needs_cublas or any(ALLOWED_NEEDED[n] == PACKAGE for n in facts["needed"])
+        needs_cublas = needs_cublas or any(n in CUBLAS_NEEDED for n in facts["needed"])
+        needs_ffmpeg = needs_ffmpeg or any(n in FFMPEG_SONAMES for n in facts["needed"])
     if needs_cublas != cuda:
         raise PackageError("the runtime needs cuBLAS exactly in CUDA builds, whose package ships it")
-    if needs_cublas:
-        # The libraries the package ships beside the runtime set the glibc floor too, and may need only
-        # glibc's libraries, libgcc_s (CUBLAS_DEPENDS) and each other.
-        for installed, built in PRIVATE_LIBRARIES.items():
-            facts = binary_facts(readelf, build / built)
-            glibc = max(glibc, facts["glibc"] or (0,))
-            unknown = sorted(set(facts["needed"]) - set(ALLOWED_NEEDED) - PRIVATE_LIBRARY_NEEDS)
-            if unknown:
-                raise PackageError(f"{installed} needs {', '.join(unknown)}, which no dependency provides")
+    if needs_ffmpeg != media:
+        raise PackageError("the runtime needs FFmpeg exactly in builds with the media module, whose package ships it")
+    needs_libgcc = False
+    # The libraries the package ships beside the runtime set the glibc floor too, and may need only
+    # glibc's libraries, libgcc_s (CUBLAS_DEPENDS) and each other.
+    for installed, built in private_libraries(cuda, media).items():
+        facts = binary_facts(readelf, build / built)
+        glibc = max(glibc, facts["glibc"] or (0,))
+        unknown = sorted(set(facts["needed"]) - set(ALLOWED_NEEDED) - PRIVATE_LIBRARY_NEEDS)
+        if unknown:
+            raise PackageError(f"{installed} needs {', '.join(unknown)}, which no dependency provides")
+        needs_libgcc = needs_libgcc or "libgcc_s.so.1" in facts["needed"]
     depends = [f"libc6 (>= {'.'.join(map(str, glibc))})"]
     if needs_cuda:
         depends.append(f"libcuda.so.1 (>= {CUDA_DRIVER_FLOOR})")
-    if needs_cublas:
+    if needs_cublas or needs_libgcc:
         depends.append(CUBLAS_DEPENDS)
     # systemd-sysusers and systemd-tmpfiles run from the maintainer scripts.
     depends.append("systemd")
@@ -421,6 +444,13 @@ def generate(build: pathlib.Path, sdk: sdklib.Sdk, out: pathlib.Path) -> dict:
                   "The NVIDIA CUDA runtime object code (libcudart_static) and the code NVCC generates in these",
                   "binaries are under the NVIDIA CUDA Toolkit End User License Agreement, reproduced below, not",
                   "under the Apache License. The NVIDIA driver (libcuda.so.1) is not part of this package."]
+    if any(c["id"] == "ffmpeg" for c in products):
+        parts += ["",
+                  "FFmpeg's libraries (libavformat, libavcodec, libswresample, libswscale, libavutil) are under the",
+                  "GNU LGPL 2.1 or later and ship as separate shared libraries in /usr/lib/llmp, which you may replace",
+                  "with your own build of the same sonames. Their corresponding source is the archive named under",
+                  "ffmpeg below (URL and SHA-256 in llmp.spdx.json) with the patches in third_party/patches/ffmpeg of",
+                  "the llmpalooza source repository, which also holds the build files; the maintainers give it on request."]
     seen: set[str] = set()
     for component in products:
         entry = lock["components"][component["id"]]
@@ -630,7 +660,7 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
                    .decode().splitlines() if "  " in line)
 
     # The files.
-    expected = expected_files(bool(receipt["cuda"]))
+    expected = expected_files(bool(receipt["cuda"]), "media" in receipt["modules"])
     files = {name: entry for name, entry in data.items() if name and not entry[0].isdir()}
     for name in sorted(set(files) - set(expected)):
         problems.append(f"data: {name} is not part of the installed layout")
@@ -647,10 +677,11 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
             problems.append(f"control: md5sums does not match {name}")
         if name in VERBATIM and content != (REPO / VERBATIM[name]).read_bytes():
             problems.append(f"data: {name} differs from {VERBATIM[name]}")
-        # cuBLAS as the SDK has it, unmodified and unstripped (D-076): the
-        # build tree's lib/llmp holds hard links to the SDK's files.
+        # cuBLAS as the SDK has it, unmodified and unstripped (D-076), and
+        # FFmpeg's libraries as built (D-080): the build tree's lib/llmp
+        # holds links to those files.
         if name in PRIVATE_LIBRARIES and content != (build / PRIVATE_LIBRARIES[name]).read_bytes():
-            problems.append(f"data: {name} is not the SDK's {pathlib.PurePosixPath(name).name}, unmodified")
+            problems.append(f"data: {name} is not the build's {pathlib.PurePosixPath(name).name}, unmodified")
     for name, (info, _) in data.items():
         if info.isdir() and (info.mode & 0o7777 != 0o755 or info.uid != 0):
             problems.append(f"data: directory {name or '.'} is not root's with mode 0755")
@@ -670,7 +701,7 @@ def check_package(deb: pathlib.Path, build: pathlib.Path, sdk: sdklib.Sdk) -> li
             facts = binary_facts(sdk.root / "bin" / "llvm-readelf", copy)
             if problem := binary_problem(installed, facts):
                 problems.append(problem)
-            if any(ALLOWED_NEEDED[n] == PACKAGE for n in facts["needed"] if n in ALLOWED_NEEDED) and \
+            if any(n in CUBLAS_NEEDED for n in facts["needed"]) and \
                     CUBLAS_DEPENDS not in control_facts["depends"]:
                 problems.append(f"{installed}: needs cuBLAS, but the package does not depend on {CUBLAS_DEPENDS}")
             floor = re.search(r"libc6 \(>= ([0-9.]+)\)", control_facts["depends"])

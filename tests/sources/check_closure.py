@@ -590,9 +590,10 @@ def main() -> int:
     # file in a component) is audited the same way, chosen by content, not
     # name: the linker reads any object or archive, whatever it is called.
     # The SDK's runtimes and the host's glibc are the declared platform
-    # (D-017, D-060). No build here makes a shared library (D-064), and the
-    # only ones linked are the CUDA driver, through its stub in the SDK
-    # (D-072), and the SDK's cuBLAS (D-076).
+    # (D-017, D-060). No llmpalooza target makes a shared library (D-064),
+    # and the only ones linked are the CUDA driver, through its stub in the
+    # SDK (D-072), the SDK's cuBLAS (D-076) and an optional module's own,
+    # from its component's build directory (D-136).
     for path in link_inputs:
         full = os.path.realpath(path if os.path.isabs(path) else os.path.join(build, path))
         if within(full, sdk):
@@ -612,7 +613,13 @@ def main() -> int:
         if kind == "object":
             objects.append(full)
         elif kind == "shared":
-            problems.append(f"a link uses the shared library {path}; llmpalooza links only static code (D-060, D-064)")
+            # An optional module's own libraries are linked dynamically from
+            # their component's build directory (D-136: FFmpeg, LGPL).
+            rel = os.path.relpath(full, build)
+            owner = next((cid for prefix, cid in outputs.items() if rel.startswith(prefix + "/")), None)
+            if owner is None or components[owner]["tier"] != "optional":
+                problems.append(f"a link uses the shared library {path}; llmpalooza links only static "
+                                "code, and optional modules' own libraries (D-060, D-064, D-136)")
         else:
             problems.append(f"a link uses {path}, which is {kind}, not an object file or archive")
     objects = sorted(set(objects))

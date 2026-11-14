@@ -1027,7 +1027,15 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
                 "invalid_model_type", "model"));
   if (request.audio == nullptr)
     return std::unexpected(Failure(400, "the audio file is missing", "invalid_media", "file"));
-  auto header = chat::InspectAudio(*request.audio);
+  // Counted within the memory free for its samples (mono and resampled
+  // floats; D-102): a compressed clip is counted by decoding it.
+  const std::uint64_t free_bytes =
+      memory_->capacity() > memory_->used() ? memory_->capacity() - memory_->used() : 0;
+  // Stops with the server (not exchange.Continue(), which admits and may
+  // ask a valid clip to yield before its turn).
+  const std::function<bool()> cancelled = [] { return !base::Pulse(); };
+  auto header = chat::InspectAudio(
+      *request.audio, 0, std::max<std::uint64_t>(free_bytes / (2 * sizeof(float)), 1), &cancelled);
   if (!header) return std::unexpected(Failure(400, header.error(), "invalid_media", "file"));
   // The serial route (a backend whose cohort cannot take it); the
   // dispatcher's cohort runs the same chat turn (api::TranscriptionChat).

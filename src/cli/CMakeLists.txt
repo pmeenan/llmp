@@ -9,3 +9,6 @@ target_link_libraries(llmp_cli PUBLIC llmp_build_info llmp_report llmp_json
 
 add_executable(llmp main.cc)
 target_link_libraries(llmp PRIVATE llmp_cli llmp_warnings)
+# The command decodes no media: FFmpeg's libraries, which the importer's
+# chat dependency names (MediaIn), are dropped unless a symbol is used.
+target_link_options(llmp PRIVATE "LINKER:--as-needed")

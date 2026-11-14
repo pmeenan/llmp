@@ -35,6 +35,19 @@ add_executable(mcp_media_test mcp_media_test.cc)
 target_link_libraries(mcp_media_test PRIVATE llmp_cli llmp_base llmp_json)
 llmp_gtest(mcp_media_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# Header inspection and orientation of the images FFmpeg decodes (MediaIn).
+add_executable(media_header_test media_header_test.cc)
+target_link_libraries(media_header_test PRIVATE llmp_base)
+llmp_gtest(media_header_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+# MediaIn: the FFmpeg decoders against the media reference's goldens, or the
+# core profile's refusals (one binary, either profile).
+add_executable(media_decode_test media_decode_test.cc)
+target_include_directories(media_decode_test PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+target_link_libraries(media_decode_test PRIVATE llmp_chat llmp_base)
+llmp_gtest(media_decode_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT_MODIFICATION "LLMP_TEST_DATA=set:${CMAKE_CURRENT_SOURCE_DIR}/data")
+
 add_executable(media_intake_test media_intake_test.cc)
 target_link_libraries(media_intake_test PRIVATE llmp_chat llmp_base llmp_test_safetensors)
 llmp_gtest(media_intake_test TEST_PREFIX unit. PROPERTIES LABELS unit
@@ -524,6 +537,9 @@ if(LLMP_CUDA)
   target_include_directories(vision_serving_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   target_link_libraries(vision_serving_gpu_test PRIVATE llmp_runtime_serving llmp_chat llmp_json
                                                         llmp_test_golden llmp_test_v1_frozen)
+  # MediaIn's WebP and HEIC inputs end to end (data/media).
+  target_compile_definitions(vision_serving_gpu_test PRIVATE
+      "LLMP_MEDIA_IMAGES=\"${CMAKE_CURRENT_SOURCE_DIR}/data/media/inputs/images\"")
   llmp_gpu_gtest(vision_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")

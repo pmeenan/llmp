@@ -10,7 +10,30 @@
 # The model layer (docs/architecture.md#layers-and-dependency-rules), after
 # the tokenizer.
 add_library(llmp_chat STATIC chat.cc deepseek_v4.cc gemma.cc jinja_eval.cc jinja_parse.cc
-                               audio.cc image_decode.cc image_preprocess.cc jinja_value.cc media_intake.cc pycase.cc pyjson.cc qwen.cc template.cc tool_calls.cc tool_sampling.cc)
+                               audio.cc image_decode.cc image_preprocess.cc jinja_value.cc media_intake.cc media_sniff.cc pycase.cc pyjson.cc qwen.cc template.cc tool_calls.cc tool_sampling.cc)
 target_include_directories(llmp_chat PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_chat PUBLIC llmp_json llmp_tokenizer PRIVATE llmp_base
                       llmp_stb_image llmp_libjpeg llmp_warnings)
+# MediaIn: FFmpeg's decoders when the media module is built (D-080, linked
+# dynamically: LGPL-2.1-or-later), else the core profile's refusals.
+if(TARGET llmp_ffmpeg)
+  target_sources(llmp_chat PRIVATE media_decode_ffmpeg.cc)
+  target_link_libraries(llmp_chat PRIVATE llmp_ffmpeg)
+  # Like cuBLAS (src/runtime/CMakeLists.txt), the libraries live in lib/llmp
+  # two levels above every executable that links them: /usr/lib/llmp when
+  # packaged (beside /usr/libexec/llmp/llmp-runtime), and here
+  # build/<preset>/lib/llmp, links to the component's installed libraries.
+  # The `llmp` command decodes no media (it links --as-needed, so it
+  # names none of them) and carries no run path.
+  target_link_options(llmp_chat INTERFACE
+      "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,llmp>>:LINKER:--enable-new-dtags,-rpath,$ORIGIN/../../lib/llmp>")
+  get_target_property(ffmpeg_libdir llmp_ffmpeg LLMP_FFMPEG_LIBDIR)
+  get_target_property(ffmpeg_sonames llmp_ffmpeg LLMP_FFMPEG_SONAMES)
+  file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/lib/llmp")
+  foreach(soname IN LISTS ffmpeg_sonames)
+    file(CREATE_LINK "${ffmpeg_libdir}/${soname}" "${PROJECT_BINARY_DIR}/lib/llmp/${soname}" SYMBOLIC)
+  endforeach()
+  set_property(GLOBAL PROPERTY LLMP_FFMPEG_SONAMES "${ffmpeg_sonames}")
+else()
+  target_sources(llmp_chat PRIVATE media_decode_none.cc)
+endif()

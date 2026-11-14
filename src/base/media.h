@@ -5,8 +5,9 @@
 // untrusted format):
 // - Base64 decoded-byte bound, decode (with pre-allocation max_bytes check),
 //   and encode.
-// - Pre-decode header inspection for PNG/JPEG/WebP images, RIFF/WAVE audio,
-//   and ISO-BMFF/MP4 video.
+// - Pre-decode header inspection for PNG/JPEG/WebP/GIF/BMP/TIFF/HEIF/AVIF
+//   images (with their display orientation), RIFF/WAVE audio, and
+//   ISO-BMFF/MP4 video.
 // - PNG 8-bit RGB/RGBA encoding and RGB8 decoding (stored deflate blocks).
 // - WAV PCM16/24/32 and IEEE Float32 mono decoding and 16-bit PCM WAV encoding.
 
@@ -52,12 +53,61 @@ struct ImageHeaderInfo {
 using PngHeaderInfo = ImageHeaderInfo;
 
 // Inspects image header metadata without decoding pixel payloads, supporting
-// PNG (IHDR), JPEG (SOF markers), and WebP (RIFF with VP8 /VP8L/VP8X chunks).
-// Refuses inputs exceeding `max_bytes` or `max_pixels`, zero dimensions, or
-// truncated/corrupt headers.
+// PNG (IHDR), JPEG (SOF markers), WebP (RIFF with VP8 /VP8L/VP8X chunks),
+// GIF (the logical screen, grown to the first image's extent as Pillow
+// grows it), BMP (BITMAPCOREHEADER and BITMAPINFOHEADER to V5, top-down too),
+// classic TIFF (IFD0's ImageWidth/ImageLength; BigTIFF refused) and
+// ISO-BMFF HEIF/AVIF (the primary item's 'ispe': an 'hvc1' or 'av01' item,
+// or a 'grid' of one of them; HEIF's size is after its 'clap' crop, see
+// HeifCrop). `format` is "png", "jpeg", "webp", "gif", "bmp", "tiff",
+// "heif" (HEVC-coded) or "avif" (AV1-coded); the size is the stored one,
+// before any orientation. Refuses inputs exceeding `max_bytes`
+// or `max_pixels`, zero dimensions, or truncated/corrupt headers.
 std::expected<ImageHeaderInfo, std::string> InspectImageHeader(std::span<const std::uint8_t> bytes,
                                                                std::uint64_t max_bytes = 0,
                                                                std::uint64_t max_pixels = 0);
+
+// The EXIF orientation (1..8) that Pillow 12.3.0's ImageOps.exif_transpose
+// applies to an image whose header InspectImageHeader read as `format`:
+// - "webp": the VP8X file's EXIF chunk (when VP8X flags it, as libwebp's
+//   demuxer requires), else its XMP chunk's tiff:Orientation;
+// - "tiff": IFD0's Orientation (274), else its XMP tag's (700);
+// - "heif" and "avif": the primary item's 'irot'/'imir' properties as the
+//   equivalent orientation (pillow-heif and Pillow's AVIF plugin apply them
+//   and drop EXIF's): HEIF's in their 'ipma' order, AVIF's rotation first
+//   (libavif's model);
+// - "gif", "bmp" and anything else (JPEG and PNG included: chat's
+//   InspectImage reads theirs), 1.
+// A malformed source reads as 1; nothing outside `bytes` is read.
+std::uint32_t ImageOrientation(std::span<const std::uint8_t> bytes, std::string_view format);
+
+// A rectangle within an image's stored pixels.
+struct ImageCrop {
+  std::uint32_t left = 0;
+  std::uint32_t top = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  // The coded 'ispe' image the rectangle lies in.
+  std::uint32_t coded_width = 0;
+  std::uint32_t coded_height = 0;
+};
+
+// A HEIF primary item's clean aperture ('clap') as the crop libheif 1.23
+// applies before rotating or mirroring: a rectangle within the coded
+// 'ispe' image (whose cropped size InspectImageHeader reports). Nullopt
+// when there is none, for AVIF (Pillow's AVIF plugin does not crop), and
+// for input InspectImageHeader refuses.
+std::optional<ImageCrop> HeifCrop(std::span<const std::uint8_t> bytes);
+
+// An EXIF block's Orientation (IFD0 tag 0x0112) as Pillow 12.3.0's
+// Image.Exif.load reads it: leading "Exif\0\0" headers dropped, a classic
+// TIFF header, IFD0's entries in order. Nullopt when it has none (then
+// Pillow reads XMP's). The same rules as chat's TiffOrientation.
+std::optional<std::uint32_t> ExifOrientation(std::span<const std::uint8_t> exif);
+
+// XMP's orientation as Pillow's getexif falls back to it: the first
+// `tiff:Orientation="d` or `tiff:Orientation>d` (one digit).
+std::optional<std::uint32_t> XmpOrientation(std::span<const std::uint8_t> xmp);
 
 // Encodes interleaved 8-bit RGB (`channels == 3`) or RGBA (`channels == 4`)
 // pixels into a valid PNG byte stream using RFC 1950/1951 stored deflate

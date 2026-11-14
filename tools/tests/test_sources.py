@@ -392,6 +392,14 @@ class Validation(unittest.TestCase):
         self.assertIn("only optional components belong to a module",
                       self.problems(lock({"x": component(module="m")}, {"m": {"description": "d"}})))
 
+    def test_a_module_default_is_a_bool(self):
+        comp = component(tier="optional", module="m", license=dict(component()["license"], expression="LGPL-2.1-or-later"))
+        for good in (True, False):
+            self.assertEqual(self.problems(lock({"x": comp}, {"m": {"description": "d", "default": good}})), "")
+        for bad in ("true", 1, None):
+            self.assertIn("default is true or false",
+                          self.problems(lock({"x": comp}, {"m": {"description": "d", "default": bad}})))
+
     def test_dependencies(self):
         modules = {"m": {"description": "d"}, "n": {"description": "d"}}
         self.assertIn("cannot depend on the optional", self.problems(lock(
@@ -533,6 +541,17 @@ class Selection(unittest.TestCase):
         self.assertEqual(srclib.select(data, ["m"]), ["a", "b", "o"])
         self.assertEqual(srclib.license_profile(["m"]), "core+m")
         self.assertEqual(srclib.license_profile([]), "core")
+
+    def test_resolve_modules_default_core_and_explicit(self):
+        data = lock({"a": component(), "o": component(tier="optional", module="m"),
+                     "p": component(tier="optional", module="n"), "q": component(tier="optional", module="k")},
+                    {"m": {"description": "d", "default": True}, "n": {"description": "d"},
+                     "k": {"description": "d", "default": True}})
+        for spec in (None, "default"):
+            self.assertEqual(srclib.resolve_modules(data, spec), ["k", "m"])
+        self.assertEqual(srclib.resolve_modules(data, ""), [])
+        self.assertEqual(srclib.resolve_modules(data, "n,m"), ["n", "m"])
+        self.assertEqual(srclib.resolve_modules(lock({"a": component()}), "default"), [])
 
     def test_unknown_modules_and_unselected_dependencies_are_refused(self):
         data = lock({"a": component()}, {})

@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The media decoders behind FFmpeg (slice MediaIn): llmpalooza's one
+// boundary into libavformat/libavcodec/libswscale, built when the `media`
+// module is (D-080; LGPL-2.1-or-later, linked dynamically). The core
+// (copyleft-disabled) profile builds media_decode_none.cc instead, whose
+// functions refuse every format they would decode, so a request with such an
+// input is refused with 400, never decoded by a surrogate (rule 11).
+//
+// Stills: WebP, GIF (the first frame), TIFF and BMP go to their decoders as
+// one packet; HEIF (HEVC items, grids composed here) and AVIF (AV1 through
+// dav1d) through the ISO-BMFF demuxer. PNG and JPEG never come here: stb_image
+// and libjpeg-turbo stay their decoders in every profile, because their pixels
+// define the image identity (image_decode.h). Audio: MP3, AAC (ADTS and
+// MP4/M4A), FLAC, Opus and Vorbis (Ogg), and the codecs those containers carry
+// in Matroska/WebM; WAV stays with audio.cc's own reader.
+//
+// Untrusted input: the caller checks bytes and the header's pixels (or
+// duration) before calling (D-102); here the demuxer is chosen by our own
+// sniffing, never probed, no protocol or external reference is opened (no
+// protocols are compiled, and io_open refuses), the decoders' max_pixels is
+// the header's size, every frame's size is checked against it, and an audio
+// decode stops and refuses at its frame bound. FFmpeg's logging is off (it
+// could quote content; D-014).
+
+#ifndef LLMP_CHAT_MEDIA_DECODE_H_
+#define LLMP_CHAT_MEDIA_DECODE_H_
+
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include "chat/audio.h"
+#include "chat/image_decode.h"
+
+namespace llmp::chat::media {
+
+// Whether this build decodes through FFmpeg (the media module).
+bool Available() noexcept;
+
+// The decoders' identity for a media digest: FFmpeg's and dav1d's versions
+// and the conversion's settings ("none" without the module).
+std::string_view Identity() noexcept;
+
+// Whether `format` (base::InspectImageHeader's name) is a still format this
+// layer decodes: webp, gif, tiff, bmp, heif, avif.
+bool DecodesStill(std::string_view format) noexcept;
+
+// The most bytes a still decode holds at its peak, for `width` x `height`
+// stored pixels: the RGB output, the decoder's frame (at most 8 bytes a
+// pixel: 16-bit 4:4:4 with alpha) and its fixed state.
+std::uint64_t StillPeakBytes(std::uint32_t width, std::uint32_t height) noexcept;
+
+struct StillRequest {
+  std::string_view format{};                         // as InspectImageHeader names it
+  std::uint32_t width = 0, height = 0;               // the header's, as stored (before orientation)
+  const std::function<bool()>* cancelled = nullptr;  // polled between packets and tiles
+};
+
+// The image's first frame as stored (orientation is the caller's), RGB8,
+// alpha dropped (Pillow's convert("RGB")).
+std::expected<RgbImage, std::string> DecodeStill(std::span<const std::uint8_t> bytes,
+                                                 const StillRequest& request);
+
+// The audio container `bytes` holds, by its leading bytes: "mp3", "aac"
+// (ADTS), "flac", "ogg", "mp4", "matroska"; empty if none of them (WAV
+// included: audio.cc reads it).
+std::string_view SniffAudio(std::span<const std::uint8_t> bytes) noexcept;
+
+struct AudioRequest {
+  // Refused before decoding when the container states a longer duration, and
+  // while decoding once the samples pass it (0: none).
+  double max_seconds = 0;
+  // Samples a channel decoded at most (0: none).
+  std::uint64_t max_frames = 0;
+  // Count only: `mono` stays empty and header.frames is the exact count.
+  bool count_only = false;
+  // Polled at every read and packet: true stops the decode, refused as
+  // cancelled. Null: never.
+  const std::function<bool()>* cancelled = nullptr;
+};
+
+// Decodes the first audio stream, channels averaged as audio.cc's WAV reader
+// does; header.frames is the exact count after the codecs' delay and padding
+// are trimmed.
+std::expected<DecodedAudio, std::string> DecodeAudio(std::span<const std::uint8_t> bytes,
+                                                     const AudioRequest& request);
+
+}  // namespace llmp::chat::media
+
+#endif  // LLMP_CHAT_MEDIA_DECODE_H_

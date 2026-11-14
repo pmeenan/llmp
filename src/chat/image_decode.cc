@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "base/media.h"
+#include "chat/media_decode.h"
 
 // libjpeg-turbo's libjpeg API (its own extern "C"), which decodes JPEGs:
 // its error, warning and progress hooks are what TurboJPEG's API hides.
@@ -675,6 +676,8 @@ std::expected<ImageShape, std::string> InspectImage(std::span<const std::uint8_t
     shape.orientation = JpegOrientation(bytes);
   } else if (header->format == "png") {
     if (auto facts = PngChunks(bytes)) shape.orientation = TiffOrientation(facts->exif).value_or(1);
+  } else {
+    shape.orientation = base::ImageOrientation(bytes, header->format);
   }
   if (shape.orientation >= 5 && shape.orientation <= 8) std::swap(shape.width, shape.height);
   return shape;
@@ -692,8 +695,35 @@ std::expected<ImageDecodePlan, std::string> PlanImageDecode(std::span<const std:
     return Refused("the image is larger than the decoder takes");
   auto header = base::InspectImageHeader(bytes, bounds.max_bytes, bounds.max_pixels);
   if (!header) return Refused(header.error());
-  if (header->format != "png" && header->format != "jpeg")
-    return Refused(std::format("{} images are not decoded (PNG and JPEG are)", header->format));
+  if (header->format != "png" && header->format != "jpeg") {
+    // MediaIn: FFmpeg's decoders, in the media module's builds only.
+    if (!media::DecodesStill(header->format))
+      return Refused(std::format("{} images are not decoded", header->format));
+    if (!media::Available())
+      return Refused(media::DecodeStill({}, {.format = header->format}).error());
+    const std::uint32_t turn = base::ImageOrientation(bytes, header->format);
+    const bool swapped = turn >= 5 && turn <= 8;
+    // The transposition's copy (Upright) beside the decode's peak.
+    const std::uint64_t copy =
+        turn >= 2 && turn <= 8 ? std::uint64_t{header->width} * header->height * 3 : 0;
+    // A HEIF clean aperture's decode holds the coded image it crops.
+    const auto crop = base::HeifCrop(bytes);
+    const std::uint64_t need = media::StillPeakBytes(crop ? crop->coded_width : header->width,
+                                                     crop ? crop->coded_height : header->height) +
+                               copy;
+    if (need > bounds.max_decode_bytes)
+      return Refused(std::format("decoding the image needs {} bytes, more than its bound of {}",
+                                 need, bounds.max_decode_bytes));
+    const std::uint32_t w = swapped ? header->height : header->width;
+    const std::uint32_t h = swapped ? header->width : header->height;
+    return ImageDecodePlan{.format = header->format,
+                           .width = w,
+                           .height = h,
+                           .peak_bytes = need,
+                           .orientation = turn,
+                           .decoded_width = w,
+                           .decoded_height = h};
+  }
   std::uint32_t orientation = 1;
   std::optional<std::uint64_t> peak;
   std::uint64_t raw = 0;
@@ -836,6 +866,15 @@ std::expected<RgbImage, std::string> DecodeImage(std::span<const std::uint8_t> b
                                                  const ImageDecodeOptions& options) {
   auto plan = PlanImageDecode(bytes, bounds, options);
   if (!plan) return std::unexpected(plan.error());
+  if (plan->format != "png" && plan->format != "jpeg") {
+    const bool swaps = plan->orientation >= 5 && plan->orientation <= 8;
+    auto decoded = media::DecodeStill(bytes, {.format = plan->format,
+                                              .width = swaps ? plan->height : plan->width,
+                                              .height = swaps ? plan->width : plan->height,
+                                              .cancelled = options.cancelled});
+    if (!decoded) return decoded;
+    return Upright(std::move(*decoded), plan->orientation);
+  }
   if (plan->format == "jpeg") {
     auto decoded = DecodeJpeg(bytes, *plan, options);
     if (!decoded) return decoded;

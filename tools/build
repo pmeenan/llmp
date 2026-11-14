@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configures, builds, tests and deploys llmpalooza with the pinned SDK (D-011, D-012, D-061).
 
-    tools/build build [PRESET...] [--fresh] [--locked]
-    tools/build test [PRESET...] [--host HOST | --gpu] [--fresh] [--locked] [-- CTEST_ARGS...]
-    tools/build deploy --host HOST [PRESET] [--fresh] [--locked]
+    tools/build build [PRESET...] [--fresh] [--locked] [--modules LIST]
+    tools/build test [PRESET...] [--host HOST | --gpu] [--fresh] [--locked] [--modules LIST] [-- CTEST_ARGS...]
+    tools/build deploy --host HOST [PRESET] [--fresh] [--locked] [--modules LIST]
     tools/build package [--fresh]
 
 `mise run build`, `mise run test` and `mise run deploy` run these. PRESET
@@ -32,8 +32,10 @@ file, third-party notices, SBOM and control facts into build/cross/package/doc,
 then CPack writes build/cross/package/llmp_<version>_arm64.deb.
 
 --locked configures as the check gate and release builds do (D-057, D-061):
-the core profile, with no optional module, and no source override. Without
-it, a source override set in the build directory's cache is honored.
+locked sources only, the lock's default modules (D-080: the media module) unless
+--modules says otherwise (`--modules ''` is the copyleft-disabled core
+profile, which the reference build uses), and no source override. Without it,
+a source override set in the build directory's cache is honored.
 """
 
 import sys
@@ -124,18 +126,19 @@ def configured_sdk(preset: str) -> str | None:
     return None
 
 
-def configure_args(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool) -> list[str]:
+def configure_args(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool,
+                   modules: str = "default") -> list[str]:
     args = ["--preset", preset, f"-DLLMP_SDK={sdk.root}"]
     # Explicit either way, so a checked build's setting does not stay in the cache.
     if locked:
-        args += ["-DLLMP_REQUIRE_LOCKED_SOURCES=ON", "-DLLMP_MODULES="]
+        args += ["-DLLMP_REQUIRE_LOCKED_SOURCES=ON", f"-DLLMP_MODULES={modules}"]
     else:
         args += ["-DLLMP_REQUIRE_LOCKED_SOURCES=OFF"]
     return args + (["--fresh"] if fresh else [])
 
 
 def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
-          targets: list[str] | None = None) -> None:
+          targets: list[str] | None = None, modules: str = "default") -> None:
     cmake = sdk.root / "bin" / "cmake"
     previous = configured_sdk(preset)
     if previous and os.path.normpath(previous) != os.path.normpath(sdk.root):
@@ -145,7 +148,7 @@ def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
     marker = build_dir(preset) / "toolchain" / "needs-fresh"
     marker.unlink(missing_ok=True)
     try:
-        run([cmake, *configure_args(sdk, preset, fresh, locked)], sdk_env(sdk))
+        run([cmake, *configure_args(sdk, preset, fresh, locked, modules)], sdk_env(sdk))
     except SystemExit:
         # CMake keeps a build directory's first CUDA host compiler; when the
         # toolchain's content-addressed one differs, CMakeLists.txt leaves
@@ -153,7 +156,7 @@ def build(sdk: sdklib.Sdk, preset: str, fresh: bool, locked: bool = False,
         if fresh or not marker.exists():
             raise
         log(f"build/{preset}'s CUDA host compiler changed; configuring it afresh")
-        run([cmake, *configure_args(sdk, preset, True, locked)], sdk_env(sdk))
+        run([cmake, *configure_args(sdk, preset, True, locked, modules)], sdk_env(sdk))
     build_cmd = [cmake, "--build", "--preset", preset]
     if targets:
         build_cmd += ["--target", *targets]
@@ -350,7 +353,10 @@ def main() -> int:
         sub = commands.add_parser(name, help=text)
         sub.add_argument("presets", nargs="*", metavar="PRESET")
         sub.add_argument("--fresh", action="store_true", help="configure from an empty cache")
-        sub.add_argument("--locked", action="store_true", help="the core profile from locked sources only")
+        sub.add_argument("--locked", action="store_true", help="locked sources only, no source override")
+        sub.add_argument("--modules", default="default", metavar="LIST",
+                         help="with --locked, the optional modules to build: `default` (the lock's "
+                              "default modules), a comma list, or '' for the core profile")
         sub.add_argument("--target", nargs="+", action="extend", metavar="TARGET",
                          help="build only these targets instead of the full preset")
         if name == "test":
@@ -362,7 +368,9 @@ def main() -> int:
     sub.add_argument("preset", nargs="?", default="cross", metavar="PRESET")
     sub.add_argument("--host", required=True, help="the SSH host to copy to")
     sub.add_argument("--fresh", action="store_true", help="configure from an empty cache")
-    sub.add_argument("--locked", action="store_true", help="the core profile from locked sources only")
+    sub.add_argument("--locked", action="store_true", help="locked sources only, no source override")
+    sub.add_argument("--modules", default="default", metavar="LIST",
+                     help="with --locked, the optional modules to build (see build)")
     sub = commands.add_parser("package", help="build the cross preset --locked and its arm64 Debian package")
     sub.add_argument("--fresh", action="store_true", help="configure from an empty cache")
     args = parser.parse_args(argv)
@@ -398,7 +406,7 @@ def main() -> int:
     control = ssh_control_path() if remote else None
     targets = getattr(args, "target", None)
     for preset in presets:
-        build(sdk, preset, args.fresh, args.locked, targets)
+        build(sdk, preset, args.fresh, args.locked, targets, args.modules)
         if args.command == "deploy":
             deploy(sdk, preset, args.host, control)
         elif args.command == "test":

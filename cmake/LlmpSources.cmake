@@ -17,7 +17,9 @@
 # build checks each tree again before compiling from it.
 #
 # Cache variables:
-#   LLMP_MODULES                    optional modules to enable (default none:
+#   LLMP_MODULES                    optional modules to enable (default
+#                                     `default`: the modules the lock marks
+#                                     default, shipped under D-080; empty is
 #                                     the copyleft-disabled core profile, D-002)
 #   LLMP_SOURCES_DIR                prepared trees (default build/sources)
 #   LLMP_SOURCE_OVERRIDE_<ID>       a local development tree for component
@@ -30,7 +32,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/sources/TreeDigest.cmake")
 
 set(_LLMP_SOURCES_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/sources")
 
-set(LLMP_MODULES "" CACHE STRING "Optional modules to build (D-002, D-017); empty is the core profile")
+set(LLMP_MODULES "default" CACHE STRING
+    "Optional modules to build (D-002, D-017, D-080): `default` is the lock's default modules; empty is the core profile")
 set(LLMP_SOURCES_DIR "${PROJECT_SOURCE_DIR}/build/sources" CACHE PATH
     "Prepared source trees (tools/prepare-sources, `mise run prepare`)")
 option(LLMP_REQUIRE_LOCKED_SOURCES "Reject LLMP_SOURCE_OVERRIDE_<ID> trees (check and release builds)" OFF)
@@ -261,7 +264,17 @@ function(llmp_sources_add)
   _llmp_lock_members(modules modules)
   _llmp_lock_members(components components)
 
-  set(enabled ${LLMP_MODULES})
+  if(LLMP_MODULES STREQUAL "default")
+    set(enabled "")
+    foreach(module IN LISTS modules)
+      string(JSON is_default ERROR_VARIABLE error GET "${_llmp_lock_json}" modules ${module} default)
+      if(error STREQUAL "NOTFOUND" AND is_default)
+        list(APPEND enabled ${module})
+      endif()
+    endforeach()
+  else()
+    set(enabled ${LLMP_MODULES})
+  endif()
   list(REMOVE_DUPLICATES enabled)
   list(SORT enabled)
   foreach(module IN LISTS enabled)

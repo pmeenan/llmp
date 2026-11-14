@@ -22,6 +22,11 @@ m4
 binutils
 binutils-aarch64-linux-gnu
 
+# FFmpeg's configure and make (the media module, D-080) run through
+# ExternalProject: GNU make (listed above), and pkg-config for its dependency
+# probes.
+pkg-config
+
 # Native x86-64 builds use the host's glibc headers and start files, at the
 # original Sparks' glibc floor (D-032); Ubuntu 26.04 supplies newer headers.
 libc6-dev >= 2.39

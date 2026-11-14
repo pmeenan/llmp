@@ -21,6 +21,10 @@ make
 m4
 binutils
 
+# FFmpeg's configure and make (the media module, D-080) also need GNU make,
+# listed above, and pkg-config for its dependency probes.
+pkg-config
+
 # glibc headers and start files for native builds.
 libc6-dev >= 2.39
 

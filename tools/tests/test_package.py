@@ -118,6 +118,26 @@ class Binaries(unittest.TestCase):
         self.assertIn("run path", package.binary_problem(
             self.RUNTIME, self.facts(["libc.so.6"], ["$ORIGIN/../../lib/llmp"])))
 
+    def test_ffmpeg_is_private_like_cublas(self):
+        ffmpeg = ["libc.so.6", "libm.so.6", *package.FFMPEG_SONAMES]
+        self.assertIsNone(package.binary_problem(self.RUNTIME, self.facts(ffmpeg, ["$ORIGIN/../../lib/llmp"])))
+        self.assertIn("no run path", package.binary_problem(self.RUNTIME, self.facts(ffmpeg)))
+        # The llmp command must not link them: it has no run path to find them.
+        self.assertIn("only the runtime", package.binary_problem(
+            "usr/bin/llmp", self.facts(ffmpeg, ["$ORIGIN/../../lib/llmp"])))
+        self.assertIn("only the runtime", package.binary_problem("usr/bin/llmp", self.facts(ffmpeg)))
+
+    def test_media_packages_list_ffmpeg(self):
+        self.assertEqual(package.expected_files(False), package.expected_files(False, False))
+        media = package.expected_files(False, True)
+        self.assertEqual(set(media) - set(package.expected_files(False)),
+                         {f"usr/lib/llmp/{s}" for s in package.FFMPEG_SONAMES})
+        self.assertNotIn("usr/lib/llmp/libcublas.so.13", media)
+        both = package.expected_files(True, True)
+        self.assertEqual(both["usr/lib/llmp/libavcodec.so.63"], 0o644)
+        self.assertEqual(both["usr/lib/llmp/libcublasLt.so.13"], 0o644)
+        self.assertEqual(set(package.private_libraries(True, True)), set(package.PRIVATE_LIBRARIES))
+
     def test_cuda_packages_list_cublas(self):
         self.assertNotIn("usr/lib/llmp/libcublas.so.13", package.expected_files(False))
         cuda = package.expected_files(True)

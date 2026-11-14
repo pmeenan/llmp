@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include "chat/media_decode.h"
 #include "runtime/vision_input.h"
 
 namespace llmp::runtime {
@@ -274,6 +275,8 @@ base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const s
   base::Sha256 key;
   key.Update("llmp-media-image-v3");
   key.Update(chat::kImagePixelsIdentity);
+  // FFmpeg's decoders (MediaIn) for every format but PNG and JPEG.
+  key.Update(chat::media::Identity());
   key.Update(std::as_bytes(std::span(contract.identity)));
   key.Update(std::as_bytes(std::span(content)));
   const std::uint8_t mask = bidirectional ? 1 : 0;
@@ -591,7 +594,8 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitAudio(
   // another clip is caught by the sample count below and by each window's
   // frame and value counts.
   const AudioPlan& plan = planned;
-  auto decoded = chat::DecodeAudio(bytes);
+  // No more samples than the plan counted (a plan of other bytes stops here).
+  auto decoded = chat::DecodeAudio(bytes, plan.header.frames, cancelled);
   if (!decoded) return Error(decoded.error());
   const auto& mel = contract_.audio_input.mel;
   if (cancelled != nullptr && (*cancelled)()) return Error("cancelled");

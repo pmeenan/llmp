@@ -285,10 +285,16 @@ class FailedCases(unittest.TestCase):
 class ConfigureArgs(unittest.TestCase):
     SDK = types.SimpleNamespace(root=pathlib.Path("/sdk"))
 
-    def test_locked_selects_the_core_profile_from_locked_sources(self):
+    def test_locked_selects_the_default_modules_from_locked_sources(self):
         self.assertEqual(build.configure_args(self.SDK, "cpu", False, True),
                          ["--preset", "cpu", "-DLLMP_SDK=/sdk", "-DLLMP_REQUIRE_LOCKED_SOURCES=ON",
+                          "-DLLMP_MODULES=default"])
+
+    def test_locked_modules_can_name_the_core_profile(self):
+        self.assertEqual(build.configure_args(self.SDK, "cpu", False, True, ""),
+                         ["--preset", "cpu", "-DLLMP_SDK=/sdk", "-DLLMP_REQUIRE_LOCKED_SOURCES=ON",
                           "-DLLMP_MODULES="])
+        self.assertEqual(build.configure_args(self.SDK, "cpu", False, True, "media")[-1], "-DLLMP_MODULES=media")
 
     def test_unlocked_clears_a_previous_checks_setting_and_keeps_modules(self):
         args = build.configure_args(self.SDK, "cpu", True, False)

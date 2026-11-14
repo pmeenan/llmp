@@ -3658,6 +3658,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         gated on every vision model's quality. ImageMagick is not used (its
         record on untrusted input). Encode time is dominated by the tower's
         attention, so encoder flash attention (VEncFA) comes first.
+        *Images and audio landed* ([report](experiments/m35-mediain/README.md),
+        D-136): FFmpeg 9.0.2 and dav1d 1.5.4 as the default-shipped module
+        `media`, linked dynamically; WebP, HEIF (grids, clean aperture),
+        AVIF, GIF, TIFF and BMP stills bit-equal to Pillow where lossless and
+        as close to the encoders' input where lossy, through llmpalooza's own
+        YUV conversion (swscale's failed the gate on odd sizes); MP3, AAC,
+        FLAC, Opus and Vorbis counted exactly and decoded within memory and
+        cancellation; PNG and JPEG unchanged (stb_image, libjpeg-turbo); the
+        core profile refuses the rest with `400`; the boundary fuzzed (600 s
+        ASan/UBSan, 2.25M inputs) and ISO-BMFF item tables checked before
+        FFmpeg reads them. NVDEC works on the GB10 (H.264, HEVC, VP9, AV1)
+        but lost to the CPU on the small clips measured and refuses stills
+        under 144 px wide; decode stays on the CPU. Next: P5's video intake
+        on this layer (its decoders and demuxers are built), a 1080p NVDEC
+        measurement, and the MP4 writer.
       - **DocIn: document inputs** (owner, 2026-11-13). Today an Anthropic
         `document` block or an OpenAI `file`/`input_file` part is refused
         with `400`. Hosted APIs never show the model PDF bytes: each page

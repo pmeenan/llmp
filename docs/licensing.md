@@ -1111,12 +1111,62 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
   incorporated.
 - **The decoders.** The host decoder (`src/chat/audio.cc`) reads RIFF WAVE
   only and was written for the slice, so no dependency is added. FLAC,
-  MP3 and Ogg are refused until a permissive decoder (for example the
-  public-domain/MIT-0 dr_flac and dr_mp3, or stb_vorbis) is admitted to
-  the source lock with its audit.
+  MP3 and Ogg were refused until a decoder was admitted to the source
+  lock with its audit: FFmpeg, below (module `media`; the copyleft-disabled
+  profile still refuses them).
 - **The resampler.** It is llmpalooza's own Kaiser-windowed sinc. soxr
   (LGPL-2.1) and scipy are reference implementations only, run in the
   reference image, never linked or copied.
+
+## FFmpeg and dav1d: the media module (MediaIn, D-136)
+
+Optional module `media` (`"default": true`, so llmpalooza's builds ship it,
+D-080; `--modules ''` is the core profile, which keeps stb_image and
+libjpeg-turbo for PNG and JPEG and refuses the other formats). Both
+components are `category: implementation`, `tier: optional`, `use: product`.
+The audits are in the source lock (`license.scope`, `evidence`,
+`obligations`); PNG and JPEG never go through them.
+
+- **dav1d 1.5.4: BSD-2-Clause.** `COPYING` is the 2-clause BSD text; all 128
+  files its build compiles carry it. Compiled by the lock's own CMake into a
+  static library inside libavcodec (aarch64 Neon, dotprod, i8mm and SVE
+  assembly; no assembly on x86-64, so `src/ext/x86/x86inc.asm` (ISC) is never
+  compiled). The package's notices carry `COPYING`; no source offer is owed.
+- **FFmpeg 9.0.2: LGPL-2.1-or-later.** Built from the unmodified release
+  archive (plus `third_party/patches/ffmpeg/`) as five shared libraries
+  (libavformat, libavcodec, libswresample, libswscale, libavutil), configured
+  `--disable-gpl --disable-version3 --disable-nonfree --disable-everything`
+  with an allowlist of decoders, demuxers and parsers, so no GPL or non-free
+  part is built. `libavutil/aarch64/crc.S` states GPL-2.0-or-later in its own
+  header (LICENSE.md's GPL list does not name it); patch 0001 drops it from the
+  Makefile and `--disable-arm-crc` keeps it out, so CRCs use the C tables. The
+  other GPL-headed aarch64 files (`ac3dsp`) are compiled only with the AC-3
+  DSP, which is off. The compiled set also holds files under other permissive
+  texts, each reproduced in the notices (line ranges in the lock): Zlib
+  (`libavutil/adler32.c`, `libavcodec/aarch64/fdctdsp_neon.S`), IJG
+  (`libavcodec/jfdctfst.c`, `jfdctint_template.c`, `jrevdct.c`), ISC
+  (`libavcodec/faandct.c`), MIT (`libavformat/oggdec.c`, `oggdec.h`,
+  `oggparseogm.c`, `oggparsespeex.c`, `oggparsetheora.c`, `oggparsevorbis.c`,
+  `libavutil/avsscanf.c`), BSD-3-Clause (`libavutil/fixed_dsp.c`, `fixed_dsp.h`,
+  `softfloat_tables.h`, `uuid.c`), BSD-2-Clause
+  (`libavcodec/aom_film_grain_template.c`) and BSL-1.0 (the Boost-derived
+  Bessel and erf functions in `libavutil/mathematics.c` and `libm.h`).
+- **LGPL obligations, met by dynamic linking.** The libraries ship unmodified
+  as separate files in `/usr/lib/llmp` (the runtime's private directory,
+  like cuBLAS) under their sonames, so a user can replace them with a build of
+  the same sonames; llmpalooza's code is not a derivative of them. The package
+  carries the LGPL text and LICENSE.md in its third-party notices, with a
+  statement that the libraries are LGPL and where the corresponding source is:
+  the pinned archive (URL and SHA-256 in the lock and SBOM), `third_party/
+  patches/ffmpeg/` and the lock's own CMake in the source repository, or a
+  written offer. Nothing in llmpalooza's terms forbids modification for the
+  user's own use or reverse engineering to debug such modifications. The
+  IJG files ask that binary documentation say the software is based in part
+  on the work of the Independent JPEG Group (already in NOTICE).
+- **Not claimed.** The FFmpeg project's patent notices (codecs such as H.264,
+  HEVC and AAC are patent-encumbered in some places) are not a copyright
+  obligation and are not assessed here; the owner decides where the package is
+  distributed.
 
 ## Pinned reference inventory
 

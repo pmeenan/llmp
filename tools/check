@@ -14,11 +14,11 @@ license headers, the portability boundaries (tools/llmp_boundaries.py) and
 that no reference values are pasted into tests (tools/llmp_literals.py),
 runs the tooling tests, builds and tests the native,
 CPU-only and cross presets (cross under qemu-user), then runs clang-tidy. `full` adds the sanitizer builds, the offline,
-copyleft-disabled build in the reference container, the arm64 package with
+copyleft-disabled (`--modules ''`, the core profile) build in the reference container, the arm64 package with
 its inventory and install test, and the confined-job proof. `spark` deploys the
 cross, cross-asan and cross-tsan builds to HOST and runs their tests there,
 GPU tests and leak detection included. Every build is --locked (tools/build),
-the core profile from locked sources only, and configured afresh, so nothing
+the default modules (D-080) from locked sources only, and configured afresh, so nothing
 set in a build directory's cache carries into it. The steps never see the
 caller's compiler, CMake, test or sanitizer settings (IGNORED_ENV).
 
@@ -342,11 +342,12 @@ class Reference:
             return (self.copy_worktree()
                     and run(self.docker(["python3", "tools/setup-toolchain"], sdk_writable=True,
                                         sdk_cache=True)) == 0
-                    and run(self.docker(["python3", "tools/prepare-sources", "--cache", CONTAINER_CACHE])) == 0
+                    and run(self.docker(["python3", "tools/prepare-sources", "--modules", "",
+                                        "--cache", CONTAINER_CACHE])) == 0
                     and run(self.docker(["python3", "tools/check", "--prepared", CONTAINER_CACHE],
                                         network=False)) == 0
                     and run(self.docker(["sh", "-c", f"{NO_NETWORK} && exec python3 tools/build test --locked "
-                                         "native cpu cross"], network=False)) == 0)
+                                         "--modules '' native cpu cross"], network=False)) == 0)
         finally:
             for name in self.containers:  # left running only by an interrupt
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True)

@@ -1,0 +1,339 @@
+{
+ "format": "llmp-media-inputs/1",
+ "seed": 20261114,
+ "versions": {
+  "pillow": "12.3.0",
+  "pillow_heif": "1.8.1",
+  "libheif": "1.23.6",
+  "soundfile": "0.14.0",
+  "libsndfile": "1.2.2",
+  "av": "19.0.2",
+  "numpy": "2.5.4",
+  "libwebp": "1.6.0",
+  "libavif": "1.4.2",
+  "libtiff": "4.7.1",
+  "openjpeg": "2.5.4",
+  "libjpeg": "6.2",
+  "zlib": "1.2.13",
+  "av_libraries": {
+   "libavutil": [
+    61,
+    1,
+    102
+   ],
+   "libavcodec": [
+    63,
+    1,
+    102
+   ],
+   "libavformat": [
+    63,
+    1,
+    102
+   ],
+   "libavdevice": [
+    63,
+    1,
+    102
+   ],
+   "libavfilter": [
+    12,
+    1,
+    102
+   ],
+   "libswscale": [
+    10,
+    1,
+    102
+   ],
+   "libswresample": [
+    7,
+    1,
+    102
+   ]
+  }
+ },
+ "files": [
+  {
+   "file": "audio/mono16k.aac",
+   "bytes": 16436,
+   "sha256": "51ae68e236a3cd1044dd9d0d2c7c523940d53018e49a9c0ed4bdeb95e537a05d",
+   "note": "AAC-LC ADTS"
+  },
+  {
+   "file": "audio/mono16k.flac",
+   "bytes": 43525,
+   "sha256": "d8f647102c290cb1f783a8ada66a57b3e1159839738ce24b92e3d204683fb80c",
+   "note": "16-bit FLAC (libsndfile)"
+  },
+  {
+   "file": "audio/mono16k.m4a",
+   "bytes": 17143,
+   "sha256": "3ccf5611a0b320a516061a294273f9e695160d9e51a2096962ed4b2e22364bf4",
+   "note": "AAC-LC in M4A (FFmpeg native aac, 64 kbit/s)"
+  },
+  {
+   "file": "audio/mono16k.mp3",
+   "bytes": 25532,
+   "sha256": "64ccb9114a3cd7ffbbe27033492e5e389c43d545bdbfc6a5cc94d9fed0372486",
+   "note": "MP3 (libmp3lame, 96 kbit/s)"
+  },
+  {
+   "file": "audio/mono16k.opus.ogg",
+   "bytes": 16130,
+   "sha256": "436950da4f99540fe2c70863ff5e23eb285ebac4e16351259eb3a4b3f249c3a4",
+   "note": "Opus in Ogg (libopus, input resampled to 48 kHz)"
+  },
+  {
+   "file": "audio/mono16k.vorbis.ogg",
+   "bytes": 11350,
+   "sha256": "6b8e977706f0f9e60d66f222ba1657845854376b731f196499ec4fbddbef60b8",
+   "note": "Vorbis in Ogg (libsndfile/libvorbis, default quality)"
+  },
+  {
+   "file": "audio/mono16k.wav",
+   "bytes": 128080,
+   "sha256": "1663ef05e3f7aaef4407e26e45c23bda68f977a28373f43ecd8ca6369350d365",
+   "note": "2.0s 16000 Hz 1ch float32 WAV (the truth)"
+  },
+  {
+   "file": "audio/stereo44k.aac",
+   "bytes": 12837,
+   "sha256": "a2b2b75a675b6893050e346043fd388127fed1ae86a4bbc07583498e3354f63c",
+   "note": "AAC-LC ADTS"
+  },
+  {
+   "file": "audio/stereo44k.flac",
+   "bytes": 167175,
+   "sha256": "e14ebfafe3bab7aae10a0fd7dcd03642a0c57a4fb5221a7705fa017eb3cf6ee1",
+   "note": "16-bit FLAC (libsndfile)"
+  },
+  {
+   "file": "audio/stereo44k.m4a",
+   "bytes": 13445,
+   "sha256": "90ffff8da2a52115f03eec3349ee889a0fe52842ee94046cb011da8ef6ce588b",
+   "note": "AAC-LC in M4A (FFmpeg native aac, 64 kbit/s)"
+  },
+  {
+   "file": "audio/stereo44k.mp3",
+   "bytes": 18852,
+   "sha256": "3810e8dd141b91e7b630549eb794ab59303546bb873ad9de0d3a345a6b1cb58f",
+   "note": "MP3 (libmp3lame, 96 kbit/s)"
+  },
+  {
+   "file": "audio/stereo44k.opus.ogg",
+   "bytes": 13413,
+   "sha256": "0059ced32b8d9ed3167aaff67e1696165d304a0ba79bc6f281d1ab3441ad611e",
+   "note": "Opus in Ogg (libopus, input resampled to 48 kHz)"
+  },
+  {
+   "file": "audio/stereo44k.vorbis.ogg",
+   "bytes": 27252,
+   "sha256": "731e3440a40e6de10b6e65d1a9e16c20ea67815d7c824fef95d4ac0335fe740d",
+   "note": "Vorbis in Ogg (libsndfile/libvorbis, default quality)"
+  },
+  {
+   "file": "audio/stereo44k.wav",
+   "bytes": 264644,
+   "sha256": "a0bda132dac291bd26585034b6461d51771f6082ba44723db13758e3ef5f5606",
+   "note": "1.5s 44100 Hz 2ch 16-bit PCM WAV (the truth)"
+  },
+  {
+   "file": "images/anim.gif",
+   "bytes": 6050,
+   "sha256": "71cc01d63382a19a978f81989dbfc6f5483eab72a13f20c67b49a0e8f7c342cf",
+   "note": "96x64 2-frame palette GIF (first frame is the truth)"
+  },
+  {
+   "file": "images/bmp24-odd.bmp",
+   "bytes": 11886,
+   "sha256": "677eb850c4f541d2b2e78cdcec5d9ae14572d4a17b43ce8ed5fce7646593499f",
+   "note": "77x51 24-bit BMP"
+  },
+  {
+   "file": "images/bmp24.bmp",
+   "bytes": 18486,
+   "sha256": "73449550b9664fcba8b8b1426469c58472d0bf92a4a60c11b7625c287c2c52fe",
+   "note": "96x64 24-bit BMP"
+  },
+  {
+   "file": "images/bmp32.bmp",
+   "bytes": 24630,
+   "sha256": "fe01cb79e023029aca98635682fbd5331eab53519aba0946c7c0425567a3cfcc",
+   "note": "96x64 32-bit BMP (opaque alpha)"
+  },
+  {
+   "file": "images/heic-orient6.heic",
+   "bytes": 4596,
+   "sha256": "8ce31bf1d45030f14f0b1d50deb7cf811159536ef31052cd2f2f2cf6826135e4",
+   "note": "96x64 HEIC saved with EXIF Orientation=6 (see inputs.json irot)"
+  },
+  {
+   "file": "images/photo-odd.avif",
+   "bytes": 1756,
+   "sha256": "2d2aadcf0047e6b86eb33fe033cd4c962166cea640cffe9c5884af0dbb7a6564",
+   "note": "77x51 AVIF (Pillow libavif) q=80"
+  },
+  {
+   "file": "images/photo-odd.heic",
+   "bytes": 3371,
+   "sha256": "cec8c12df6f66ca49e5223ae04e078b15e3746cf79547895cb7ceb5d512b5faa",
+   "note": "77x51 HEIC (pillow-heif) q=80"
+  },
+  {
+   "file": "images/photo-odd.jpg",
+   "bytes": 2277,
+   "sha256": "5819107fa15345a1b56222312f1901cc7a38ed320a3483f9a1ac454a7984d74f",
+   "note": "77x51 baseline JPEG q=90 4:2:0"
+  },
+  {
+   "file": "images/photo.avif",
+   "bytes": 2082,
+   "sha256": "31606079f051b0c549519a2afdea336a403f40c48616b06b0ac9827e3920d146",
+   "note": "96x64 AVIF (Pillow libavif) q=80"
+  },
+  {
+   "file": "images/photo.heic",
+   "bytes": 4485,
+   "sha256": "4952d81e1be6537493c12e04fbf5b4a18c9f11dc144309d8758dd26774649c15",
+   "note": "96x64 HEIC (pillow-heif) q=80"
+  },
+  {
+   "file": "images/photo.jpg",
+   "bytes": 2641,
+   "sha256": "cb8af734222ca1bd7439c37b84d12dce2abe3649c60ae769354caad0ed5ca20b",
+   "note": "96x64 baseline JPEG q=90 4:2:0"
+  },
+  {
+   "file": "images/refuse.ico",
+   "bytes": 4181,
+   "sha256": "f3ac789577504255307edf3bef194d0fc8a304a98f850cc3774bcd8119baafe2",
+   "note": "32x32 ICO (refusal)"
+  },
+  {
+   "file": "images/refuse.jp2",
+   "bytes": 12801,
+   "sha256": "399506096c04c868558e319d8812adc3af526565e14186fc2b8a125baeba29fc",
+   "note": "96x64 JPEG 2000 (refusal)"
+  },
+  {
+   "file": "images/refuse.ppm",
+   "bytes": 18445,
+   "sha256": "a55005a7673315876c65507a6e2b108959538a7e343b945b55bdef88bbafd0cb",
+   "note": "96x64 binary PPM P6 (refusal)"
+  },
+  {
+   "file": "images/source-odd.png",
+   "bytes": 8183,
+   "sha256": "5ed00c421e26917cdecabe7b3724b68e4c64fcd632db1bcff0e51db3a8f07860",
+   "note": "77x51 RGB8 truth (PNG, 8-bit)"
+  },
+  {
+   "file": "images/source.png",
+   "bytes": 12516,
+   "sha256": "1ec404e881631fde80dc97e86e70c0a1214dfc35733dcd86ce08e905ca08895e",
+   "note": "96x64 RGB8 truth (PNG, 8-bit)"
+  },
+  {
+   "file": "images/tiff-lzw.tiff",
+   "bytes": 24076,
+   "sha256": "efd5cdbaa7a6ebb49d269fe6d90d7fe04e60f2b4154bf73b987183b01b3ec8d6",
+   "note": "96x64 RGB8 TIFF, tiff_lzw"
+  },
+  {
+   "file": "images/tiff-orient6.tiff",
+   "bytes": 24088,
+   "sha256": "275bb4df9d550236bb037eea5b70385dd1ed2f7586ae68975779411b474caef3",
+   "note": "96x64 TIFF LZW with Orientation=6 (decodes 64x96)"
+  },
+  {
+   "file": "images/tiff-packbits.tiff",
+   "bytes": 18764,
+   "sha256": "eb31bfc1a08eb356fbc927f4a2da82dd6066db493e65441235d602e43f8b71df",
+   "note": "96x64 RGB8 TIFF, packbits"
+  },
+  {
+   "file": "images/tiff-raw.tiff",
+   "bytes": 18572,
+   "sha256": "9a273d8fbc255c7cc367b18fab0d8d45123ef5938c3558cb6592a4092f234cd9",
+   "note": "96x64 RGB8 TIFF, uncompressed"
+  },
+  {
+   "file": "images/webp-exif6.webp",
+   "bytes": 1298,
+   "sha256": "f5ac256ec49c15993bc11421b1bfc8bcfa1c1399faaefd6961f9fd139454c2bb",
+   "note": "96x64 lossy WebP with EXIF Orientation=6 (decodes 64x96)"
+  },
+  {
+   "file": "images/webp-lossless.webp",
+   "bytes": 12138,
+   "sha256": "ffa3ef3a282c736048e207af95048c16db7db723ea4dbf867afa1f8628eb7faf",
+   "note": "96x64 lossless WebP (must equal source.png)"
+  },
+  {
+   "file": "images/webp-lossy-odd.webp",
+   "bytes": 1064,
+   "sha256": "f0894cc549ce19a84d4424b2742249615e1a5401f16d8c20c14ea658950f65d0",
+   "note": "77x51 lossy WebP q=80"
+  },
+  {
+   "file": "images/webp-lossy.webp",
+   "bytes": 1246,
+   "sha256": "1a6ca459a78cb25ffd91f9c39985df3964a30b2dd344b85d76d32f07e42d9efd",
+   "note": "96x64 lossy WebP q=80"
+  },
+  {
+   "file": "video/av1-320x240.mkv",
+   "bytes": 25027,
+   "sha256": "8fea22103ee829ab2620cbb994a9645cb59fcf098ae7716bbb89e20d68daa1fb",
+   "note": "320x240 50 frames at 25 fps, libsvtav1 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/av1.mkv",
+   "bytes": 2767,
+   "sha256": "2d8d7f550eeee7d02f768e8764f07ba80cddc1a78da43bb30d3a43521b47ceba",
+   "note": "64x48 25 frames at 25 fps, libsvtav1 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/h264-320x240.mp4",
+   "bytes": 39169,
+   "sha256": "adc3405077e3e62064b829cf9ce6bacac17288e7a486cb75394d586ce9f7da4b",
+   "note": "320x240 50 frames at 25 fps, libx264 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/h264.mp4",
+   "bytes": 4181,
+   "sha256": "0802246a90159e87b3f7aba4b1c22cf462bb0484d6fb834a6d9c5204e51a2cac",
+   "note": "64x48 25 frames at 25 fps, libx264 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/hevc-320x240.mp4",
+   "bytes": 32950,
+   "sha256": "457878608fd5d49b15dfd8211271287bc8aa3df43e287a7630dc3b5876ec3a20",
+   "note": "320x240 50 frames at 25 fps, libx265 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/hevc.mp4",
+   "bytes": 5679,
+   "sha256": "270b73365fcfe9ea3faef6b98f690cccf67c569ff9a6aafbc9a11c6c31e3620a",
+   "note": "64x48 25 frames at 25 fps, libx265 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/vp9-320x240.webm",
+   "bytes": 37154,
+   "sha256": "a356ef7b824eb3b1a8959db5ad53549d8f7435bba02330c0a17a6fa2ac20a2dc",
+   "note": "320x240 50 frames at 25 fps, libvpx-vp9 (PyAV FFmpeg)"
+  },
+  {
+   "file": "video/vp9.webm",
+   "bytes": 3416,
+   "sha256": "65dd3dd611d67dcec70d4f931138bdfb09ae2b6ea1733d67a9078fc90fc702e4",
+   "note": "64x48 25 frames at 25 fps, libvpx-vp9 (PyAV FFmpeg)"
+  }
+ ],
+ "skipped": [
+  "video av1.mkv (libaom-av1): libaom-av1",
+  "video av1-320x240.mkv (libaom-av1): libaom-av1"
+ ],
+ "total_bytes": 1165789
+}

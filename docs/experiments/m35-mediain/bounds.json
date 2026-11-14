@@ -1,0 +1,27 @@
+{
+  "slice": "MediaIn",
+  "written": "2026-11-14, before any decode of the fixtures by llmpalooza's FFmpeg layer",
+  "truth": "tests/unit/data/media/inputs/images/source{,-odd}.png (the encoders' input; decoded by today's stb_image path), rotated by the stated orientation for *-orient6 / *-exif6; mono16k.wav for audio",
+  "reference": "Pillow 12.3.0 (libwebp 1.6.0, libavif 1.4.2, libtiff 4.7.1), pillow-heif 1.8.1 (libheif 1.23.6), soundfile 0.14.0 (libsndfile 1.2.2), in llmp-media-reference:20261114 (tests/unit/data/media/golden)",
+  "images": {
+    "png_jpeg": "DecodeImage output unchanged: PNG and JPEG never reach FFmpeg (stb_image and libjpeg-turbo stay their decoders); the existing image tests are the equality gate",
+    "lossless": {"files": ["webp-lossless.webp", "anim.gif", "tiff-raw.tiff", "tiff-lzw.tiff", "tiff-packbits.tiff", "tiff-orient6.tiff", "bmp24.bmp", "bmp24-odd.bmp", "bmp32.bmp"],
+                 "gate": "bit-equal to the Pillow golden (lossless codecs have one correct decode)"},
+    "lossy": {"files": ["webp-lossy.webp", "webp-lossy-odd.webp", "webp-exif6.webp", "photo.heic", "photo-odd.heic", "heic-orient6.heic", "photo.avif", "photo-odd.avif"],
+              "gate": "quality against truth: PSNR(ours, truth) >= PSNR(reference, truth) - 0.5 dB (the YUV planes are bit-exact by the codec specs; only the YUV-to-RGB conversion differs, which this measures)",
+              "gross_error_detector": "PSNR(ours, reference) >= 30 dB (not a quality gate: catches a wrong matrix, range or orientation); recorded"},
+    "dims": "every decode's size equals the reference's"
+  },
+  "audio": {
+    "flac": "mono16k.flac: sample count equal to soundfile's and every sample bit-equal (lossless)",
+    "mp3_vorbis": "count equal to soundfile's; SNR(ours, truth) >= SNR(soundfile, truth) - 0.5 dB, each at its best lag within +-2048 samples",
+    "aac": "no independent reference (soundfile cannot read AAC; the golden is PyAV's FFmpeg): SNR(ours, truth) >= 15 dB at its best lag within +-2048 samples (64 kbit/s AAC-LC on tones; a broken decode is far below)",
+    "opus": "48 kHz decode: count equal to soundfile's; SNR(ours, soundfile) >= 20 dB at best lag (gross-error detector)"
+  },
+  "decision_tree": {
+    "all pass": "the decoders land",
+    "lossless not bit-equal": "debug the conversion path (pixel format, palette, alpha); never loosen",
+    "lossy quality gate fails": "change the swscale conversion (chroma siting, filter) and re-run on all lossy files; if no LGPL path passes, report as a measured gap, not accepted",
+    "audio count differs": "check the codec delay/padding trim (skip_samples, LAME tag); report"
+  }
+}

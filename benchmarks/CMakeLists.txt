@@ -70,6 +70,12 @@ target_link_libraries(llmp_import_fuzz PRIVATE llmp_import llmp_planner llmp_com
                                                llmp_reference_kernels llmp_test_artifact_writer
                                                llmp_warnings)
 
+# MediaIn's fuzz entry for the media decoders' boundary (media_fuzz.cc).
+add_executable(llmp_media_fuzz media_fuzz.cc)
+target_link_libraries(llmp_media_fuzz PRIVATE llmp_chat llmp_base llmp_warnings)
+# One level under build/<preset>: FFmpeg's libraries in lib/llmp beside it.
+target_link_options(llmp_media_fuzz PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+
 # The retained-backing comparison's deterministic replay of the swap trace
 # on the fake provider (docs/experiments/retained-backing/).
 add_subdirectory(retained_backing)

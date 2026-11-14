@@ -62,6 +62,7 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "chat/media_decode.h"
 #include "runtime/api.h"
 #include "runtime/engine_vision.h"
 #include "runtime/intake_limits.h"
@@ -1166,6 +1167,49 @@ TEST_F(VisionServingGpu, CancelledImageRequestLeavesTheNextExact) {
 // screenshots at the model's default context (4,096) are taken: each image
 // costs the encoder's 256 rows (not a patch-grid estimate), its pixels
 // bounded by the memory its decode needs.
+// MediaIn: WebP and HEIC inputs end to end through FFmpeg (the media
+// module), refused with 400 by the copyleft-disabled build. The lossless
+// WebP holds source.png's pixels exactly (media_decode_test), so its greedy
+// answer must equal the PNG's: same pixels, same rows, same tokens.
+TEST_F(VisionServingGpu, WebpAndHeicInputsAreTakenEndToEnd) {
+  rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
+  auto media = [](std::string_view file, std::string_view type) {
+    const std::string bytes = ReadText(fs::path(LLMP_MEDIA_IMAGES) / file);
+    return chat::ImagePart{.media_type = std::string(type),
+                           .source = std::format("data:{};base64,{}", type, Base64(bytes)),
+                           .estimated_tokens = 0};
+  };
+  auto answer = [&](chat::ImagePart image) -> std::expected<std::string, rt::api::Error> {
+    const auto request =
+        Ask({chat::TextPart{"Describe this picture in one sentence.\n"}, std::move(image)}, 16);
+    TestExchange exchange;
+    auto done = backend.Complete(request, exchange);
+    if (!done) return std::unexpected(done.error());
+    return exchange.content;
+  };
+  if (!chat::media::Available()) {
+    for (const char* file : {"webp-lossless.webp", "photo.heic"}) {
+      auto refused = answer(media(file, "image/webp"));
+      ASSERT_FALSE(refused.has_value()) << file;
+      EXPECT_EQ(refused.error().status, 400) << refused.error().message;
+    }
+    return;
+  }
+  auto png = answer(media("source.png", "image/png"));
+  ASSERT_TRUE(png) << png.error().message;
+  auto webp = answer(media("webp-lossless.webp", "image/webp"));
+  ASSERT_TRUE(webp) << webp.error().message;
+  EXPECT_EQ(*webp, *png);
+  for (const char* file : {"webp-lossy.webp", "photo.heic", "heic-orient6.heic", "photo.avif"}) {
+    auto done = answer(media(file, file[0] == 'w' ? "image/webp" : "image/heic"));
+    ASSERT_TRUE(done) << file << ": " << done.error().message;
+    EXPECT_FALSE(done->empty()) << file;
+    std::printf("%s: %s\n", file, done->c_str());
+  }
+  std::printf("source.png: %s\n", png->c_str());
+  EXPECT_TRUE(backend.healthy()) << backend.failure();
+}
+
 TEST_F(VisionServingGpu, PhonePhotosAndScreenshotsAreTaken) {
   ASSERT_EQ(vision_->usable_context() >= 4096 - 64, true) << vision_->usable_context();
   rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());

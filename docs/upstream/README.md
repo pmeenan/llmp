@@ -19,6 +19,7 @@ and the repro, and does not rely on the rest of this file.
 | [vllm.md](vllm.md) | vLLM, as Mia's Qwen3.8 fork and recipe run it (an M3 baseline) |
 | [flashinfer.md](flashinfer.md) | FlashInfer's pinned CUTLASS NVFP4 consumer, inspected for Qwen component transfers |
 | [tensorfold.md](tensorfold.md) | TensorFold (an M3 baseline and a source of techniques) |
+| [ffmpeg.md](ffmpeg.md) | FFmpeg's libraries for media intake (the `media` module, D-136) |
 | [ds4.md](ds4.md) | Entrpi's ds4 fork (same-GGUF DeepSeek baseline and prefill techniques) |
 | [other.md](other.md) | Projects with a single finding: MLX's quantize documentation, Docker, SGLang, LLVM's CUDA parser, qemu-user with LeakSanitizer, Ubuntu's snapshot service |
 

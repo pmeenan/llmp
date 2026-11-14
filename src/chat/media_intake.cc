@@ -24,7 +24,9 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "base/sha256.h"
+#include "chat/audio.h"
 #include "chat/image_decode.h"
+#include "chat/media_decode.h"
 
 namespace llmp::chat {
 namespace {
@@ -427,12 +429,27 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (most_bytes != 0 && clip.size() > most_bytes) {
           return Refused("audio intake failed: the clip is larger than the memory that holds it");
         }
-        auto geom =
-            base::InspectAudioHeader(clip.span(), most_bytes, bounds.max_audio_duration_seconds);
-        if (!geom.has_value()) {
-          return Refused(std::format("audio header inspection failed: {}", geom.error()));
+        double duration = 0.0;
+        if (!media::SniffAudio(clip.span()).empty()) {
+          // MediaIn: a compressed clip, counted exactly through FFmpeg
+          // within the duration bound (refused by name in the core profile).
+          // Counted within the memory that would hold its samples (mono and
+          // resampled floats), D-102.
+          const std::uint64_t memory = most_bytes != 0 ? most_bytes : bounds.max_audio_bytes;
+          auto header = InspectAudio(clip.span(), bounds.max_audio_duration_seconds,
+                                     std::max<std::uint64_t>(memory / (2 * sizeof(float)), 1));
+          if (!header.has_value()) {
+            return Refused(std::format("audio header inspection failed: {}", header.error()));
+          }
+          duration = static_cast<double>(header->frames) / header->rate;
+        } else {
+          auto geom =
+              base::InspectAudioHeader(clip.span(), most_bytes, bounds.max_audio_duration_seconds);
+          if (!geom.has_value()) {
+            return Refused(std::format("audio header inspection failed: {}", geom.error()));
+          }
+          duration = geom->duration_seconds();
         }
-        const double duration = geom->duration_seconds();
         if (!std::isfinite(duration) || duration < 0.0) {
           return Refused("audio header inspection failed: invalid duration");
         }
