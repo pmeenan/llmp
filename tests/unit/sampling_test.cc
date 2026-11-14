@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +208,51 @@ TEST(TokenScores, ManyTopScoresKeepTheOrderAndRanks) {
     EXPECT_EQ(b.rank, a.logprob == b.logprob ? a.rank : static_cast<std::uint32_t>(j + 1)) << j;
   }
   EXPECT_DOUBLE_EQ(whole->logprob, many->logprob);
+}
+
+// The device sampler's row and record words (T6a): every field round
+// trips, and the host's record is Sample's token with its natural score.
+TEST(SampleRow, PacksItsWordsAndRecordsTheHostChoice) {
+  const ex::SamplingParams params{.temperature = 0.7F, .top_k = 40, .top_p = 0.95F, .min_p = 0.05F};
+  const ex::SamplingKey key{
+      .seed = 0x0123456789abcdefULL, .stream = 0xfedcba9876543210ULL, .position = (1ULL << 33) + 5};
+  const auto w = ex::PackSampleRow(params, key);
+  EXPECT_EQ(std::bit_cast<float>(w[0]), 0.7F);
+  EXPECT_EQ(static_cast<std::uint32_t>(w[1]), 40U);
+  EXPECT_EQ(std::bit_cast<float>(w[2]), 0.95F);
+  EXPECT_EQ(std::bit_cast<float>(w[3]), 0.05F);
+  const auto wide = [&](std::size_t i) {
+    return std::uint64_t{static_cast<std::uint32_t>(w[i])} |
+           (std::uint64_t{static_cast<std::uint32_t>(w[i + 1])} << 32U);
+  };
+  EXPECT_EQ(wide(4), key.seed);
+  EXPECT_EQ(wide(6), key.stream);
+  EXPECT_EQ(wide(8), key.position);
+  const ex::SampleRecord record{.token = 17, .status = 0, .logprob = -1.25F, .logsumexp = 3.5F};
+  const auto words = ex::PackSampleRecord(record);
+  const auto back = ex::UnpackSampleRecord(words);
+  EXPECT_EQ(back.token, 17);
+  EXPECT_EQ(back.logprob, -1.25F);
+  EXPECT_EQ(back.logsumexp, 3.5F);
+
+  const std::vector<float> logits = {0.5F, 2.0F, -1.0F, -std::numeric_limits<float>::infinity(),
+                                     1.5F};
+  std::vector<ex::SamplingCandidate> scratch;
+  const auto got = ex::SampleRow(logits, params, key, scratch);
+  ASSERT_EQ(got.status, 0);
+  EXPECT_EQ(got.token, *ex::Sample(logits, params, key, scratch));
+  const auto scored = ex::ScoreToken(logits, got.token, 0);
+  ASSERT_TRUE(scored);
+  EXPECT_NEAR(got.logprob, scored->logprob, 1e-6);
+  double sum = 0;
+  for (const float x : logits) sum += std::exp(static_cast<double>(x));
+  EXPECT_NEAR(got.logsumexp, std::log(sum), 1e-6);
+  EXPECT_EQ(ex::SampleRow(logits, {.temperature = -1}, key, scratch).status,
+            1 + static_cast<int>(ex::SamplingError::kInvalidParams));
+  const std::vector<float> nan = {0, std::numeric_limits<float>::quiet_NaN()};
+  EXPECT_EQ(ex::SampleRow(nan, params, key, scratch).status,
+            1 + static_cast<int>(ex::SamplingError::kInvalidLogits));
+  EXPECT_EQ(ex::SampleRow(nan, params, key, scratch).token, 0);
 }
 
 TEST(Sample, TemperatureZeroIsGreedy) {

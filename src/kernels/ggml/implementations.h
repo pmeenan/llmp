@@ -98,6 +98,8 @@
 //   llmp.mul_mat.mmvf_rows     {mul_mat}               ops_ext.h MulMatVecFRows
 // and DeepSeek's DSpark drafter chains its Markov head on
 //   llmp.argmax                {custom}                RunArgmax
+// and a device-sampled head (IR kSample, kRows) on
+//   llmp.sample                {custom}                RunSampleRows
 // Block-quantized KV caches (kv_quant.h; no model selects them yet), each
 // declaring its capability (D-108):
 //   ggml.flash_attn_ext.vec_q8_0, _q4_0 {flash_attn_ext}   FlashAttnVecQuant

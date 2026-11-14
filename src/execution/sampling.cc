@@ -399,6 +399,56 @@ std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
   return Draw(scratch, kept, UniformAt(key), -1);
 }
 
+std::array<std::int32_t, kSampleRowWords> PackSampleRow(const SamplingParams& params,
+                                                        const SamplingKey& key) {
+  const auto word = [](std::uint64_t v, bool high) {
+    return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(high ? v >> 32U : v));
+  };
+  return {std::bit_cast<std::int32_t>(params.temperature),
+          std::bit_cast<std::int32_t>(params.top_k),
+          std::bit_cast<std::int32_t>(params.top_p),
+          std::bit_cast<std::int32_t>(params.min_p),
+          word(key.seed, false),
+          word(key.seed, true),
+          word(key.stream, false),
+          word(key.stream, true),
+          word(key.position, false),
+          word(key.position, true)};
+}
+
+SampleRecord UnpackSampleRecord(std::span<const std::int32_t, kSampleRecordWords> words) {
+  return {.token = words[0],
+          .status = words[1],
+          .logprob = std::bit_cast<float>(words[2]),
+          .logsumexp = std::bit_cast<float>(words[3])};
+}
+
+std::array<std::int32_t, kSampleRecordWords> PackSampleRecord(const SampleRecord& record) {
+  return {record.token, record.status, std::bit_cast<std::int32_t>(record.logprob),
+          std::bit_cast<std::int32_t>(record.logsumexp)};
+}
+
+SampleRecord SampleRow(std::span<const float> logits, const SamplingParams& params,
+                       const SamplingKey& key, std::vector<SamplingCandidate>& scratch) {
+  const auto refused = [](SamplingError e) {
+    return SampleRecord{.token = 0, .status = 1 + static_cast<std::int32_t>(e)};
+  };
+  auto token = Sample(logits, params, key, scratch);
+  if (!token) return refused(token.error());
+  const auto scan = ScanLogits(logits);
+  if (!scan) return refused(scan.error());
+  double sum = 0;
+  for (const float x : logits) {
+    if (x > -kInfinity) sum += std::exp(static_cast<double>(x) - scan->max);
+  }
+  const double lse = static_cast<double>(scan->max) + std::log(sum);
+  return {.token = *token,
+          .status = 0,
+          .logprob = static_cast<float>(
+              static_cast<double>(logits[static_cast<std::size_t>(*token)]) - lse),
+          .logsumexp = static_cast<float>(lse)};
+}
+
 std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> draft_logits,
                                                        const SamplingParams& params,
                                                        const SamplingKey& key,

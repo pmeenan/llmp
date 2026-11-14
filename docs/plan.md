@@ -3129,6 +3129,41 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           target likelihoods over a 4K prompt; check logprobs against an F32
           log-softmax and the sampled distribution against the host
           sampler's on a fixed key.
+          - [x] **T6a-1 The device sampler** (2026-11-14;
+            [pre-registration](experiments/m35-t6a-device-sampling/prereg.json)):
+            IR `kSample`'s `kRows` kind (each row's parameters and key in,
+            I32 [10, rows]; a record a row out: token, status, natural
+            logprob, logsumexp, `execution/sampling.h` `SampleRecord`), the
+            reference executor's (`SampleRow`) and GGML's `llmp.sample`
+            (a block a row: radix selects for the top-k and top-p
+            boundaries, 2^-S fixed-point weights, one Philox draw in ID
+            order; ties to the lower ID; deterministic). Gated on the GB10
+            against an exact FP64 distribution (chi-square of 900-4,096
+            keyed draws in each of 19 cases, 1 to 17,000 logits, the host
+            sampler beside it under the same bound; the same token as the
+            host's for a key where both walk in ID order), exact greedy
+            tokens and host statuses, and logprobs within twice an F32
+            log-softmax's error. Kernel time in a captured graph against
+            the host sampler on the same rows (temperature 0.7, top-p
+            0.95): 0.34 ms against 0.59 ms at 129,280 logits for one row,
+            0.39 against 4.7 ms for eight; 0.69 against 1.13 and 0.76
+            against 9.1 ms at 248,320 (temperature alone 0.07-0.16 ms,
+            greedy 0.04-0.05 ms). One block a row leaves C1 single-SM bound
+            (about nine passes): a split row is T6a-2's to measure. No
+            route selects it yet.
+          - [ ] **T6a-2 Device-sampled decode:** a segment flag that puts
+            `llmp.sample` in the head in place of the argmax for sampled
+            owners (temperature, top-k, top-p, min-p; no tool mask, logit
+            bias, penalties or row consumer), the rows' parameters as a
+            step input, the record through the greedy token output, and
+            the runtime's choice from it; C1/C2/C4/C8 within D-085 of main
+            on Qwen3.8 and DeepSeek V4 Flash, two formats each, and their
+            models tests.
+          - [ ] **T6a-3 Gathered logprobs:** the record's top-k pairs, the
+            literal route's generated `logprobs` and `prompt_logprobs`
+            scored on the device (target logprob and top-k a row, no rows
+            × vocabulary on the host; the 4K prompt measurement), checked
+            against an F32 log-softmax.
       - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
         in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
         its mapping policy), with an unweighted embedding-row norm, the

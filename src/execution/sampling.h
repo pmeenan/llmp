@@ -167,6 +167,38 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
     std::vector<SamplingCandidate>& draft_scratch);
 
+// One row's choice as the device sampler (IR kSample, SampleKind::kRows;
+// GGML's llmp.sample) takes and gives it: a fixed record a row, so a step
+// copies back a few words instead of the row (T6a).
+//
+// A row's parameters, I32 [kSampleRowWords]: temperature, top-k, top-p and
+// min-p (floats by their bits), then the key's seed, stream and position,
+// each low word first. PackSampleRow writes them.
+inline constexpr std::size_t kSampleRowWords = 10;
+std::array<std::int32_t, kSampleRowWords> PackSampleRow(const SamplingParams& params,
+                                                        const SamplingKey& key);
+// A row's record, I32 [kSampleRecordWords]: the token (0 when refused), the
+// status (0, or 1 + the SamplingError), the token's natural log
+// probability and the row's natural logsumexp (floats by their bits; both
+// before temperature or truncation, as ScoreToken's; 0 when refused).
+inline constexpr std::size_t kSampleRecordWords = 4;
+struct SampleRecord {
+  std::int32_t token = 0;
+  std::int32_t status = 0;
+  float logprob = 0;
+  float logsumexp = 0;
+};
+SampleRecord UnpackSampleRecord(std::span<const std::int32_t, kSampleRecordWords> words);
+std::array<std::int32_t, kSampleRecordWords> PackSampleRecord(const SampleRecord& record);
+// The record the host gives a row: Sample's token (Greedy's at temperature 0
+// or top-k 1) with the natural logprob in double precision. The device's
+// token follows the same distribution, not the same token for a key: it
+// draws over the kept tokens in ID order with weights in 2^-S fixed point
+// (S = 63 - bit_width(row)), dropping weights below 2^-S of the most likely
+// token's (under row * 2^-S of the mass: 3e-8 at 262,144 logits).
+SampleRecord SampleRow(std::span<const float> logits, const SamplingParams& params,
+                       const SamplingKey& key, std::vector<SamplingCandidate>& scratch);
+
 // Philox4x32-10's block for a 128-bit counter and 64-bit key.
 std::array<std::uint32_t, 4> Philox4x32(std::array<std::uint32_t, 4> counter,
                                         std::array<std::uint32_t, 2> key);

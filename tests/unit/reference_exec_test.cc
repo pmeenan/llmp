@@ -2231,6 +2231,43 @@ TEST_F(ExecTest, SamplingIsTheHostSamplers) {
   }
 }
 
+// The rows kind (T6a): each row's own parameters and key into its record,
+// SampleRow's (a refused row's status, not a failed run).
+TEST_F(ExecTest, SampledRowsAreTheHostSamplersRecords) {
+  constexpr std::uint64_t kVocab = 50;
+  const TensorId logits = F({kVocab, 3});
+  const TensorId rows = In(Encoding::kI32, {10, 3});
+  const TensorId records = b.Sample(logits, rows, ir::SampleParams{.kind = ir::SampleKind::kRows});
+  b.Output(records);
+  ASSERT_TRUE(Finish());
+  std::vector<float> lv = Normal(101, N(kVocab * 3));
+  Set(logits, lv);
+  const std::array<execution::SamplingParams, 3> params = {{
+      {.temperature = 0},
+      {.temperature = 0.8f, .top_k = 20, .top_p = 0.9f, .min_p = 0.01f},
+      {.temperature = 1, .top_p = 0},  // refused
+  }};
+  std::vector<std::int64_t> words;
+  for (std::size_t r = 0; r < 3; ++r) {
+    const auto packed = execution::PackSampleRow(
+        params[r], {.seed = 0x9E3779B97F4A7C15ULL, .stream = r, .position = (1ULL << 40) + r});
+    words.insert(words.end(), packed.begin(), packed.end());
+  }
+  SetInts(rows, words);
+  ASSERT_TRUE(Run());
+  const std::vector<std::int64_t> got = GetInts(records);
+  ASSERT_EQ(got.size(), 12U);
+  std::vector<execution::SamplingCandidate> scratch;
+  for (std::size_t r = 0; r < 3; ++r) {
+    const std::span<const float> row(&lv[r * kVocab], N(kVocab));
+    const auto want = execution::PackSampleRecord(execution::SampleRow(
+        row, params[r], {.seed = 0x9E3779B97F4A7C15ULL, .stream = r, .position = (1ULL << 40) + r},
+        scratch));
+    for (std::size_t k = 0; k < 4; ++k) EXPECT_EQ(got[(r * 4) + k], want[k]) << r << " " << k;
+  }
+  EXPECT_EQ(got[9], 3) << "refused parameters: 1 + kInvalidParams";
+}
+
 // ---------------------------------------------------------------- decompositions
 
 // Runs `graph` and its full primitive expansion on the same leaves and

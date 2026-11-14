@@ -898,6 +898,13 @@ LLMP_GGML_RECIPE("llmp.argmax", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  1, ([](ConstNodes n) { return CheckArgmax(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunArgmax(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.sample", llmp::ir::Primitive(llmp::ir::Op::kSample),
+                 "SampleRowsKernel: a block a row; the logsumexp, then temperature, top-k, "
+                 "min-p and top-p by radix selects and a keyed draw in ID order, into a record "
+                 "a row (execution/sampling.h SampleRecord)",
+                 1, ([](ConstNodes n) { return CheckSampleRows(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSampleRows(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.mxfp8.quantize", llmp::ir::Primitive(llmp::ir::Op::kPrepare),
                  "Mxfp8QuantizeKernel<F32 or BF16>: a 32-value block a thread, E8M0 scale "
                  "2^ceil(log2(amax / 448)), E4M3 codes rounded to nearest, swizzled scales",

@@ -942,6 +942,33 @@ checks, rerun on `spark-b` after the change (256 seeds, 8 tokens, 4
 prompts; total variation, bound 0.1): DeepSeek 0.0034, 0.0186, 0.0381,
 0.0142; Qwen3.8 0.0312, 0.0146, 0.0220, 0.0337.
 
+### The device sampler (T6a)
+
+`llmp.sample` (IR `kSample`, kind `kRows`) gives each row of logits a
+fixed record, `execution::SampleRecord`: the token, a status (0, or 1 +
+the `SamplingError`), the token's natural logprob and the row's natural
+logsumexp. Each row carries its own parameters and key (`PackSampleRow`),
+so one launch mixes greedy and sampled rows. It follows `Sample`'s
+distribution, not its token for a key: one block a row finds the
+maximum, the logsumexp (float exponentials and lane sums, double across
+lanes), top-k's
+boundary by a radix select of the logits' ordered bits, min-p as a
+threshold, and top-p's by a radix select over the weights' bits by mass;
+the weights are 2^-S fixed point (S = 63 - bit_width(row), so integer
+sums are exact in any order and a record is a function of its inputs),
+and one `UniformAt` number picks the token by inverse CDF in ID order.
+Ties at either boundary go to the lower ID, as on the host. Weights below
+2^-S of the most likely token's carry no mass (under 3e-8 of it at
+262,144 logits). Temperature 0 or top-k 1 is the host's greedy token
+exactly. The GB10 test holds 900-4,096 keyed draws in each of 19 cases
+(1 to 17,000 logits) to an exact FP64 distribution by chi-square, beside
+the host sampler's own draws under the same bound. In a captured graph a
+row at temperature 0.7 and top-p 0.95 takes 0.34 ms at 129,280 logits
+and 0.69 ms at 248,320 (the host sampler 0.59 and 1.13 ms), eight rows
+0.39 and 0.76 ms (host 4.7 and 9.1 ms)
+([pre-registration](experiments/m35-t6a-device-sampling/prereg.json)).
+No route selects it yet (plan T6a-2 wires it into decode).
+
 ## Reference generation
 
 `docs/experiments/tokenizer-reference/` holds the generator and its pins;

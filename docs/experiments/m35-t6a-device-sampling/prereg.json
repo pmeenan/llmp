@@ -1,0 +1,34 @@
+{
+  "slice": "T6a-1 (M3.5): the device sampler llmp.sample, IR kSample kind kRows",
+  "written": "2026-11-14, before any run of the tests it governs",
+  "scope": "The kernel, its IR kind, the reference executor's kind and the GGML lowering. No serving path selects it in this sub-slice, so no model's sampling changes and no speed gate applies yet; the decode wiring (T6a-2) pre-registers its own D-085 speed check (C1/C2/C4 and C8 within 1.10x of main on two families and two formats) and its models tests.",
+  "truth": "An exact FP64 distribution by full sorts (temperature, top-k, min-p, top-p; ties to the lower ID) and an FP64 log-softmax, both written in the test independently of the kernel.",
+  "gates": {
+    "distribution": {
+      "test": "GgmlOpsTest.SampleRowsDrawsTheExactDistribution",
+      "draws_per_case": 4096,
+      "cases": 9,
+      "statistic": "chi-square against the exact distribution, categories of expected count below 5 pooled, as Wilson-Hilferty's normal deviate z",
+      "bound": "z <= 4.75 (one-sided p about 1e-6 a case) for the device's draws; the host sampler's draws on the same keys held to the same bound beside it, as the reference's own spread",
+      "support": "no draw of a token the exact distribution excludes (0 of 4096 in every case)"
+    },
+    "greedy": "temperature 0 and top-k 1 rows give exactly the host's Greedy token (ties to the lower ID)",
+    "statuses": "NaN, +infinity, all-padding rows and refused parameters give the host's status (1 + SamplingError) and token 0",
+    "scores": "the sampled token's natural logprob and the row's logsumexp within 2 x |F32 log-softmax - FP64| + 1e-6 of FP64, per row, at 248,320 logits through a padded view",
+    "reproducibility": "two launches over the same inputs give identical records",
+    "reference_executor": "the kRows kind's records equal SampleRow's word for word"
+  },
+  "decision_tree": {
+    "all pass": "hand the kernel back as T6a-1; T6a-2 wires it into the decode head",
+    "device z above bound, host within": "a kernel defect: debug the boundary walks (top-k ties, top-p mass), never widen the bound",
+    "both above bound": "the bound or the exact reference is wrong for that case: check the reference against Sample's documented order before touching any bound, and record it",
+    "a draw outside the support": "a defect in truncation; fix before anything else",
+    "scores outside": "check the logsumexp's exponentials (float) against the F32 reference's; a fix keeps the double sum"
+  },
+  "amendment_after_review": {
+    "written": "2026-11-14, after the first passing run and the adversarial review, before the runs of the cases it adds",
+    "why": "The review found that the 2,000-logit cases leave the walks' tie ranks across iterations and warps untested, a -0/+0 top-k ordering bug no case exercised, and no test of the Philox port's word order.",
+    "added_distribution_cases": "the same chi-square bound (z <= 4.75, no draw outside the support) on: 17,000 logits with ties and padding, 900 draws, top-k 50 + top-p 0.9 and top-p 0.5; temperature 1e-39 over three tied maxima; three tied maxima at temperature 1; min-p 1; top-k = finite - 1 and top-k = finite over padding; 20 logits; 1 logit; a +0/-0 tie at top-k's boundary",
+    "dense_token_equality": "where both samplers walk every token in ID order (top-k off or >= finite, top-p 1), the device's token equals the host's for at least 4,092 of 4,096 keys (a key falls on a weight boundary that float rounding moves with probability about 1e-6 a draw; 4 allows for it)"
+  }
+}

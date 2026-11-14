@@ -1431,6 +1431,19 @@ Out InferSample(const Ctx& c) {
   LLMP_TRY(Zero(c, 1, 3));
   const TensorDesc& logits = *c.src(0);
   const TensorDesc* keys = c.src(1);
+  if (p.kind == SampleKind::kRows) {
+    // Each row's parameters and key in, each row's record out (sampling.h).
+    const TensorDesc* rows = keys;
+    if (rows == nullptr) {
+      return Fail(GraphError::kArity, c, "the rows kind takes its rows' parameters");
+    }
+    LLMP_TRY(Want(logits.ne(2) == 1 && logits.ne(3) == 1, c, "logits are [vocabulary, rows]"));
+    if (rows->format.encoding != Encoding::kI32 || rows->format.layout != format::Layout::kDense) {
+      return Fail(GraphError::kFormat, c, "row parameters are I32");
+    }
+    LLMP_TRY(Want(rows->shape().ne == S(10, logits.ne(1)).ne, c, "row parameters are [10, rows]"));
+    return One(Fresh(S(4, logits.ne(1)), Encoding::kI32), false);
+  }
   if (static_cast<std::uint8_t>(p.kind) > 1 || !Finite(p.temperature) || p.temperature < 0.0f ||
       !(p.top_p > 0.0f && p.top_p <= 1.0f) || !(p.min_p >= 0.0f && p.min_p <= 1.0f)) {
     return Fail(GraphError::kParams, c, "sampling parameters out of range");

@@ -53,6 +53,7 @@
 #include "base/bytes.h"
 #include "execution/fusion_ranks.h"
 #include "execution/registry.h"
+#include "execution/sampling.h"
 #include "expected_error.h"
 #include "ggml.h"
 #include "ir/builder.h"
@@ -62,6 +63,7 @@
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/set_rows_group.h"
@@ -1843,6 +1845,412 @@ TEST_F(GgmlOpsTest, GemmaAdversarialF32AndBf16FusionPreserveBroadcastChannels) {
     Launched(kg::MulMatVecGeGlu(*launch, g, u, glu), "broadcast GeGLU fusion");
     EXPECT_EQ(Bits(Download(glu)), Bits(expected)) << ggml_type_name(type);
   }
+}
+
+// llmp.sample (T6a): the device sampler against an exact FP64 reference.
+// The draw's quality: a chi-square of many keyed draws against the exact
+// distribution (the host sampler's draws held to the same bound beside it)
+// and no draw outside the kept support; greedy rows exactly the host's
+// token; scores within twice an F32 log-softmax's error of FP64 truth.
+// Bounds: docs/experiments/m35-t6a-device-sampling/prereg.json.
+namespace sample_rows {
+
+using llmp::execution::SamplingKey;
+using llmp::execution::SamplingParams;
+constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+constexpr double kChiSquareZ = 4.75;  // one-sided p of about 1e-6
+
+// The exact distribution SampleRow defines, in double: temperature, top-k,
+// min-p and top-p by full sorts, ties to the lower ID.
+std::vector<double> ExactDistribution(std::span<const float> row, const SamplingParams& p) {
+  std::vector<double> prob(row.size(), 0.0);
+  double max = -std::numeric_limits<double>::infinity();
+  std::vector<std::int32_t> ids;
+  for (std::size_t i = 0; i < row.size(); ++i) {
+    if (row[i] > kNegInf) {
+      max = std::max(max, static_cast<double>(row[i]));
+      ids.push_back(static_cast<std::int32_t>(i));
+    }
+  }
+  const auto at = [&](std::int32_t id) {
+    return static_cast<double>(row[static_cast<std::size_t>(id)]);
+  };
+  std::ranges::stable_sort(ids, [&](std::int32_t a, std::int32_t b) { return at(a) > at(b); });
+  if (p.temperature == 0 || p.top_k == 1) {
+    prob[static_cast<std::size_t>(ids.front())] = 1;
+    return prob;
+  }
+  if (p.top_k != 0 && p.top_k < ids.size()) ids.resize(p.top_k);
+  std::vector<std::pair<double, std::int32_t>> kept;
+  for (const std::int32_t id : ids) {
+    const double w = std::exp((at(id) - max) / static_cast<double>(p.temperature));
+    if (w >= static_cast<double>(p.min_p)) kept.emplace_back(w, id);
+  }
+  std::ranges::stable_sort(kept, [](const auto& a, const auto& b) { return a.first > b.first; });
+  if (p.top_p < 1) {
+    double total = 0;
+    for (const auto& k : kept) total += k.first;
+    const double target = static_cast<double>(p.top_p) * total;
+    double cumulative = 0;
+    std::size_t n = 0;
+    while (n < kept.size()) {
+      cumulative += kept[n++].first;
+      if (cumulative >= target) break;
+    }
+    kept.resize(n);
+  }
+  double total = 0;
+  for (const auto& k : kept) total += k.first;
+  for (const auto& k : kept) prob[static_cast<std::size_t>(k.second)] = k.first / total;
+  return prob;
+}
+
+struct Fit {
+  double z = 0;             // Wilson-Hilferty's normal deviate of the chi-square
+  std::size_t outside = 0;  // draws of a token the distribution excludes
+};
+Fit ChiSquare(const std::vector<double>& prob, std::span<const std::int32_t> draws) {
+  std::vector<double> counts(prob.size(), 0.0);
+  Fit fit;
+  for (const std::int32_t d : draws) {
+    if (d < 0 || std::cmp_greater_equal(d, prob.size()) || prob[static_cast<std::size_t>(d)] == 0) {
+      ++fit.outside;
+      continue;
+    }
+    counts[static_cast<std::size_t>(d)] += 1;
+  }
+  const auto n = static_cast<double>(draws.size());
+  double x = 0;
+  double pooled_e = 0;
+  double pooled_o = 0;
+  std::size_t buckets = 0;
+  for (std::size_t i = 0; i < prob.size(); ++i) {
+    const double e = n * prob[i];
+    if (e >= 5) {
+      x += (counts[i] - e) * (counts[i] - e) / e;
+      ++buckets;
+    } else if (prob[i] > 0) {
+      pooled_e += e;
+      pooled_o += counts[i];
+    }
+  }
+  if (pooled_e > 0) {
+    x += (pooled_o - pooled_e) * (pooled_o - pooled_e) / pooled_e;
+    ++buckets;
+  }
+  if (buckets < 2) return fit;
+  const double df = static_cast<double>(buckets - 1);
+  const double v = 2.0 / (9.0 * df);
+  fit.z = (std::cbrt(x / df) - (1 - v)) / std::sqrt(v);
+  return fit;
+}
+
+// FP64 truth, and a plain F32 log-softmax's, of token `id`; the logsumexp.
+struct Scores {
+  double truth = 0;
+  double f32 = 0;
+  double lse = 0;
+  double lse_f32 = 0;
+};
+Scores ScoresOf(std::span<const float> row, std::int32_t id) {
+  double max = -std::numeric_limits<double>::infinity();
+  float fmax = kNegInf;
+  for (const float v : row) {
+    max = std::max(max, static_cast<double>(v));
+    fmax = std::max(fmax, v);
+  }
+  double sum = 0;
+  float fsum = 0;
+  for (const float v : row) {
+    if (v > kNegInf) {
+      sum += std::exp(static_cast<double>(v) - max);
+      fsum += std::exp(v - fmax);
+    }
+  }
+  const double lse = max + std::log(sum);
+  const float lse_f32 = fmax + std::log(fsum);
+  const float x = row[static_cast<std::size_t>(id)];
+  return {.truth = static_cast<double>(x) - lse,
+          .f32 = static_cast<double>(x - lse_f32),
+          .lse = lse,
+          .lse_f32 = static_cast<double>(lse_f32)};
+}
+
+// A row shaped like a language model's: spread logits with a few leading
+// tokens; `ties` rounds them to half units, so boundaries fall on ties.
+std::vector<float> Row(std::uint64_t seed, std::size_t n, bool ties, std::size_t padding = 0) {
+  std::vector<float> row = Values(seed, n, 6.0F);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i % 97 == 3) row[i] += 6.0F;
+    if (ties) row[i] = std::round(row[i] * 2.0F) / 2.0F;
+  }
+  for (std::size_t i = n - padding; i < n; ++i) row[i] = kNegInf;
+  return row;
+}
+
+}  // namespace sample_rows
+
+TEST_F(GgmlOpsTest, SampleRowsKeepsHostChoicesStatusesAndScores) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  constexpr std::int64_t kVocab = 248'320;
+  constexpr std::int64_t kHeadWidth = kVocab + 243;  // a padded head, read through a view
+  const std::vector<std::pair<SamplingParams, int>> cases = {
+      {{.temperature = 0}, 0},                                 // greedy
+      {{.temperature = 0.7F, .top_k = 1}, 0},                  // greedy by top-k 1
+      {{.temperature = 0.7F, .top_p = 0.95F}, 0},              // the plan's request
+      {{.temperature = 1, .top_k = 40, .min_p = 0.05F}, 0},    // top-k and min-p
+      {{.temperature = 1.3F, .top_k = 50, .top_p = 0.9F}, 1},  // on ties
+      {{.temperature = 1}, 2},                                 // a NaN
+      {{.temperature = 1}, 3},                                 // +infinity
+      {{.temperature = 1}, 4},                                 // every logit padding
+      {{.temperature = 1, .top_p = 0}, 0},                     // refused parameters
+      {{.temperature = 0}, 5},                                 // greedy over tied maxima
+  };
+  const auto rows = static_cast<std::int64_t>(cases.size());
+  std::vector<float> host(static_cast<std::size_t>(kHeadWidth * rows), 1e30F);
+  std::vector<std::vector<float>> logical;
+  std::vector<std::int32_t> words;
+  for (std::size_t r = 0; r < cases.size(); ++r) {
+    std::vector<float> row = Row(7 + r, kVocab, cases[r].second == 1, 5000);
+    if (cases[r].second == 2) row[1000] = std::numeric_limits<float>::quiet_NaN();
+    if (cases[r].second == 3) row[77] = std::numeric_limits<float>::infinity();
+    if (cases[r].second == 4) std::ranges::fill(row, kNegInf);
+    if (cases[r].second == 5) {
+      row[10] = 40;
+      row[20] = 40;
+    }
+    std::ranges::copy(row, host.begin() + static_cast<std::ptrdiff_t>(r * kHeadWidth));
+    logical.push_back(std::move(row));
+    const auto packed = llmp::execution::PackSampleRow(
+        cases[r].first, SamplingKey{.seed = 99, .stream = r, .position = 1000 + r});
+    words.insert(words.end(), packed.begin(), packed.end());
+  }
+  auto arena = TensorArena::Create(16).value();
+  auto* c = arena.context();
+  auto* full =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kHeadWidth, rows), host);
+  auto* view = ggml_view_2d(c, full, kVocab, rows, full->nb[1], 0);
+  auto* params = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_I32, 10, rows), words);
+  auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, view, params));
+  ASSERT_TRUE(llmp::kernels::ggml::CheckSampleRows(record).has_value());
+  Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
+  const auto first = Download<std::int32_t>(record);
+  Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample again");
+  EXPECT_EQ(Download<std::int32_t>(record), first) << "a row's record is a function of its inputs";
+  std::vector<llmp::execution::SamplingCandidate> scratch;
+  for (std::size_t r = 0; r < cases.size(); ++r) {
+    SCOPED_TRACE(r);
+    const auto got =
+        llmp::execution::UnpackSampleRecord(std::span(first).subspan(r * 4).first<4>());
+    const auto want = llmp::execution::SampleRow(
+        logical[r], cases[r].first, SamplingKey{.seed = 99, .stream = r, .position = 1000 + r},
+        scratch);
+    ASSERT_EQ(got.status, want.status);
+    if (want.status != 0) {
+      EXPECT_EQ(got.token, 0);
+      continue;
+    }
+    const auto exact = ExactDistribution(logical[r], cases[r].first);
+    EXPECT_GT(exact[static_cast<std::size_t>(got.token)], 0) << "a token outside the kept support";
+    if (cases[r].first.temperature == 0 || cases[r].first.top_k == 1) {
+      EXPECT_EQ(got.token, want.token);
+    }
+    const Scores scores = ScoresOf(logical[r], got.token);
+    EXPECT_LE(std::abs(got.logprob - scores.truth),
+              (2 * std::abs(scores.f32 - scores.truth)) + 1e-6)
+        << got.logprob << " against " << scores.truth << " (F32 " << scores.f32 << ")";
+    EXPECT_LE(std::abs(got.logsumexp - scores.lse),
+              (2 * std::abs(scores.lse_f32 - scores.lse)) + 1e-6)
+        << got.logsumexp << " against " << scores.lse << " (F32 " << scores.lse_f32 << ")";
+  }
+}
+
+TEST_F(GgmlOpsTest, SampleRowsDrawsTheExactDistribution) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  enum class Shape : std::uint8_t { kSpread, kTies, kTiedMaxima, kSignedZero };
+  struct Case {
+    SamplingParams params;
+    Shape shape = Shape::kSpread;
+    std::size_t padding = 0;
+    std::int64_t vocab = 2000;
+    std::int64_t draws = 4096;
+  };
+  const std::vector<Case> cases = {
+      {.params = {.temperature = 1}},
+      {.params = {.temperature = 0.7F, .top_p = 0.95F}},
+      {.params = {.temperature = 0.7F, .top_p = 0.95F}, .shape = Shape::kTies, .padding = 300},
+      {.params = {.temperature = 0.7F, .top_k = 40}},
+      {.params = {.temperature = 1, .top_k = 7}, .shape = Shape::kTies},
+      {.params = {.temperature = 1.3F, .top_k = 50, .top_p = 0.9F, .min_p = 0.05F}},
+      {.params = {.temperature = 0.5F, .min_p = 0.1F}, .padding = 300},
+      {.params = {.temperature = 1, .top_p = 0.5F}, .shape = Shape::kTies},
+      {.params = {.temperature = 2, .top_p = 0.3F}},
+      // Many walk iterations a warp and ties ranked across them and the
+      // warps (17,000 logits: 544 a warp).
+      {.params = {.temperature = 1, .top_k = 50, .top_p = 0.9F},
+       .shape = Shape::kTies,
+       .padding = 700,
+       .vocab = 17'000,
+       .draws = 900},
+      {.params = {.temperature = 1, .top_p = 0.5F},
+       .shape = Shape::kTies,
+       .padding = 700,
+       .vocab = 17'000,
+       .draws = 900},
+      {.params = {.temperature = 1e-39F}, .shape = Shape::kTiedMaxima},  // 1 / T is infinite
+      {.params = {.temperature = 1}, .shape = Shape::kTiedMaxima},
+      {.params = {.temperature = 1, .min_p = 1}},
+      {.params = {.temperature = 1, .top_k = 1699}, .padding = 300},  // finite - 1
+      {.params = {.temperature = 1, .top_k = 1700}, .padding = 300},  // finite: off
+      {.params = {.temperature = 1, .top_p = 0.8F}, .vocab = 20},
+      {.params = {.temperature = 1}, .vocab = 1},
+      {.params = {.temperature = 1, .top_k = 2}, .shape = Shape::kSignedZero, .vocab = 4},
+  };
+  std::vector<llmp::execution::SamplingCandidate> scratch;
+  for (std::size_t k = 0; k < cases.size(); ++k) {
+    SCOPED_TRACE(k);
+    const Case& cs = cases[k];
+    std::vector<float> row =
+        Row(31 + k, static_cast<std::size_t>(cs.vocab), cs.shape == Shape::kTies, cs.padding);
+    if (cs.shape == Shape::kTiedMaxima) {
+      row[5] = row[500] = row[900] = 30;
+    } else if (cs.shape == Shape::kSignedZero) {
+      row = {1.0F, -0.0F, 0.0F, -1.0F};
+    }
+    std::vector<float> host;
+    host.reserve(static_cast<std::size_t>(cs.vocab * cs.draws));
+    std::vector<std::int32_t> words;
+    std::vector<std::int32_t> host_draws;
+    for (std::int64_t d = 0; d < cs.draws; ++d) {
+      host.insert(host.end(), row.begin(), row.end());
+      const SamplingKey key{
+          .seed = 1234 + k, .stream = 0, .position = static_cast<std::uint64_t>(d)};
+      const auto packed = llmp::execution::PackSampleRow(cs.params, key);
+      words.insert(words.end(), packed.begin(), packed.end());
+      host_draws.push_back(llmp::execution::Sample(row, cs.params, key, scratch).value());
+    }
+    auto arena = TensorArena::Create(16).value();
+    auto* c = arena.context();
+    auto* x =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, cs.vocab, cs.draws), host);
+    auto* params =
+        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_I32, 10, cs.draws), words);
+    auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, x, params));
+    Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
+    const auto records = Download<std::int32_t>(record);
+    std::vector<std::int32_t> device_draws;
+    for (std::int64_t d = 0; d < cs.draws; ++d) {
+      EXPECT_EQ(records[static_cast<std::size_t>(d * 4) + 1], 0);
+      device_draws.push_back(records[static_cast<std::size_t>(d * 4)]);
+    }
+    const auto exact = ExactDistribution(row, cs.params);
+    const Fit device = ChiSquare(exact, device_draws);
+    const Fit reference = ChiSquare(exact, host_draws);
+    // Both walk every token in ID order without truncation: one key, one
+    // token, but for a boundary float rounding moves (the Philox port's
+    // word order shows here, never in a distribution).
+    const std::size_t finite =
+        static_cast<std::size_t>(std::ranges::count_if(row, [](float v) { return v > kNegInf; }));
+    const bool dense = (cs.params.top_k == 0 || cs.params.top_k >= finite) && cs.params.top_p == 1;
+    std::int64_t same = 0;
+    for (std::int64_t d = 0; d < cs.draws; ++d) {
+      same += static_cast<std::int64_t>(device_draws[static_cast<std::size_t>(d)] ==
+                                        host_draws[static_cast<std::size_t>(d)]);
+    }
+    std::cout << "llmp.sample case " << k << ": device z " << device.z << ", host z " << reference.z
+              << ", same token " << same << " of " << cs.draws << (dense ? " (dense)" : "") << "\n";
+    EXPECT_EQ(device.outside, 0U);
+    EXPECT_EQ(reference.outside, 0U);
+    EXPECT_LE(device.z, kChiSquareZ);
+    EXPECT_LE(reference.z, kChiSquareZ);
+    if (dense) EXPECT_GE(same, cs.draws - 4);
+  }
+}
+
+// Informational (no bound): the kernel's time a step at the plan's request
+// (temperature 0.7, top-p 0.95), and without top-p, with top-k and greedy,
+// beside the host sampler's on the same rows.
+TEST_F(GgmlOpsTest, SampleRowsReportsItsTime) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  std::vector<llmp::execution::SamplingCandidate> scratch;
+  const auto stream = static_cast<cudaStream_t>(
+      const_cast<void*>(execution_->Submission(stream_).value().handle));  // NOLINT
+  const std::array<SamplingParams, 4> requests = {{{.temperature = 0.7F, .top_p = 0.95F},
+                                                   {.temperature = 0.7F},
+                                                   {.temperature = 0.7F, .top_k = 40},
+                                                   {.temperature = 0}}};
+  for (const SamplingParams& request : requests)
+    for (const std::int64_t vocab : {129'280, 248'320}) {
+      for (const std::int64_t rows : {1, 8}) {
+        std::vector<float> host;
+        std::vector<std::int32_t> words;
+        for (std::int64_t r = 0; r < rows; ++r) {
+          const auto row =
+              Row(51 + static_cast<std::uint64_t>(r), static_cast<std::size_t>(vocab), false);
+          host.insert(host.end(), row.begin(), row.end());
+          const auto packed = llmp::execution::PackSampleRow(
+              request, {.seed = 5, .stream = static_cast<std::uint64_t>(r), .position = 9});
+          words.insert(words.end(), packed.begin(), packed.end());
+        }
+        auto arena = TensorArena::Create(16).value();
+        auto* c = arena.context();
+        auto* x =
+            Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, vocab, rows), host);
+        auto* params =
+            Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_I32, 10, rows), words);
+        auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, x, params));
+        Finish();
+        cudaEvent_t start = nullptr;
+        cudaEvent_t stop = nullptr;
+        ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+        ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+        constexpr int kRepeats = 50;
+        Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "warm");
+        Finish();
+        // Captured, as a step's graph runs it: the device's time, not the
+        // host's enqueueing.
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+        for (int i = 0; i < kRepeats; ++i) {
+          Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "timed");
+        }
+        ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+        ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+        float ms = 0;
+        ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        const auto begin = std::chrono::steady_clock::now();
+        for (int i = 0; i < kRepeats; ++i) {
+          for (std::int64_t r = 0; r < rows; ++r) {
+            const auto row = std::span(host).subspan(static_cast<std::size_t>(r * vocab),
+                                                     static_cast<std::size_t>(vocab));
+            EXPECT_TRUE(llmp::execution::Sample(row, request, {.seed = 5, .position = 9}, scratch));
+          }
+        }
+        const double host_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                .count();
+        std::cout << "llmp.sample T " << request.temperature << " top-k " << request.top_k
+                  << " top-p " << request.top_p << ", vocabulary " << vocab << ", rows " << rows
+                  << ": device " << ms / kRepeats << " ms a step, host " << host_ms / kRepeats
+                  << " ms\n";
+      }
+    }
 }
 
 }  // namespace

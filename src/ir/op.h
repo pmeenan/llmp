@@ -270,7 +270,11 @@
 // Sampling and collectives:
 //   kSample (logits [V, R], keys? I64 [3, R]): SampleParams: I32 [R],
 //       execution/sampling.h's Greedy, or Sample keyed by (seed, stream,
-//       position) per row.
+//       position) per row. The kRows kind takes each row's parameters and
+//       key instead (I32 [kSampleRowWords, R], sampling.h's PackSampleRow;
+//       the SampleParams' sampling fields unused) and gives each row's
+//       record (I32 [kSampleRecordWords, R], sampling.h's SampleRecord):
+//       one pass a row for the token, its logprob and the logsumexp (T6a).
 //   kAllReduce (x): the sum over the device group, in member order.
 //   kAllGather (x): the members' x concatenated along dim, in member order.
 //   kAllToAll (x): x split along dim into one part per member; member r
@@ -630,7 +634,7 @@ struct PoolParams {
   std::array<std::uint8_t, 3> reserved{};
 };
 
-enum class SampleKind : std::uint8_t { kGreedy, kSeeded };
+enum class SampleKind : std::uint8_t { kGreedy, kSeeded, kRows };
 struct SampleParams {
   SampleKind kind = SampleKind::kGreedy;
   std::array<std::uint8_t, 3> reserved{};

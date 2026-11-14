@@ -2291,6 +2291,38 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       LLMP_LOAD(logits, node.src[0]);
       const std::uint64_t vocab = ne(0)[0];
       const std::uint64_t rows = ne(0)[1];
+      if (p.kind == ir::SampleKind::kRows) {
+        // Each row's record from its own parameters and key (sampling.h).
+        static_assert(execution::kSampleRowWords == 10 && execution::kSampleRecordWords == 4);
+        auto words = LoadInts(node.src[1]);
+        if (!words) return std::unexpected(words.error());
+        Vec r(rows * execution::kSampleRecordWords);
+        std::vector<float> row(static_cast<std::size_t>(vocab));
+        std::vector<execution::SamplingCandidate> scratch;
+        for (std::uint64_t i = 0; i < rows; ++i) {
+          for (std::uint64_t j = 0; j < vocab; ++j) {
+            row[j] = static_cast<float>(logits[(i * vocab) + j]);
+          }
+          const auto w = [&](std::size_t k) {
+            return static_cast<std::uint32_t>(
+                static_cast<std::int32_t>((*words)[(i * execution::kSampleRowWords) + k]));
+          };
+          const auto wide = [&](std::size_t k) {
+            return std::uint64_t{w(k)} | (std::uint64_t{w(k + 1)} << 32U);
+          };
+          const execution::SamplingParams sp{.temperature = std::bit_cast<float>(w(0)),
+                                             .top_k = w(1),
+                                             .top_p = std::bit_cast<float>(w(2)),
+                                             .min_p = std::bit_cast<float>(w(3))};
+          const execution::SamplingKey key{.seed = wide(4), .stream = wide(6), .position = wide(8)};
+          const auto packed =
+              execution::PackSampleRecord(execution::SampleRow(row, sp, key, scratch));
+          for (std::size_t k = 0; k < packed.size(); ++k) {
+            r[(i * execution::kSampleRecordWords) + k] = packed[k];
+          }
+        }
+        return Store(out, r);
+      }
       Vec r(rows);
       std::vector<float> row(static_cast<std::size_t>(vocab));
       std::vector<execution::SamplingCandidate> scratch;

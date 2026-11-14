@@ -3350,6 +3350,45 @@ TEST(GgmlLowerTest, ArgmaxCapabilityTakesStridedRowsOfPackedFloatsOnly) {
   EXPECT_FALSE(accepts(std::nullopt, {kVocab, kRows, 2, 1}));  // not one matrix
 }
 
+// llmp.sample (T6a) takes the rows kind only, over rows as the argmax reads
+// them, with packed I32 parameters a row; the other kinds stay the
+// reference executor's.
+TEST(GgmlLowerTest, SampleCapabilityTakesTheRowsKindOnly) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kVocab = 1000, kPadded = 1024, kRows = 4;
+  const auto accepts = [&](ir::SampleKind kind, std::uint64_t padded, std::uint64_t params_nb1) {
+    const ir::SampleParams p{.kind = kind};
+    const std::array operands{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {kVocab, kRows, 1, 1},
+                          .memory = ex::OperandMemory{.nb = {4, padded * 4, padded * 4 * kRows,
+                                                             padded * 4 * kRows}}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kI32,
+                          .layout = Layout::kDense,
+                          .ne = {10, kRows, 1, 1},
+                          .memory = ex::OperandMemory{
+                              .nb = {4, params_nb1, params_nb1 * kRows, params_nb1 * kRows}}}};
+    const auto candidates = ex::Candidates(
+        registry, {.op = ir::Primitive(ir::Op::kSample),
+                   .operands = operands,
+                   .rows = kRows,
+                   .arch = 121,
+                   .params = std::as_bytes(std::span(&p, 1))});
+    return std::ranges::any_of(candidates,
+                               [&](auto at) { return registry.at(at).name == "llmp.sample"; });
+  };
+  EXPECT_TRUE(accepts(ir::SampleKind::kRows, kVocab, 40));
+  EXPECT_TRUE(accepts(ir::SampleKind::kRows, kPadded, 40));  // a padded head's rows, in place
+  EXPECT_FALSE(accepts(ir::SampleKind::kRows, kPadded, 48));  // parameters not packed
+  EXPECT_FALSE(accepts(ir::SampleKind::kSeeded, kVocab, 40));
+  EXPECT_FALSE(accepts(ir::SampleKind::kGreedy, kVocab, 40));
+}
+
 TEST(GgmlLowerTest, StatelessSharedQ8PreparationLowersUnderDefaultPolicy) {
   using llmp::format::Encoding;
   using llmp::format::Layout;

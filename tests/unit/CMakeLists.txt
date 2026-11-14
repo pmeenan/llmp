@@ -1041,7 +1041,7 @@ if(LLMP_CUDA)
   target_include_directories(ggml_ops_test SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(ggml_ops_test PRIVATE llmp_kernel_set llmp_ggml_kernels llmp_cuda_device_memory
-                                              llmp_launch_recorder llmp_plan_record_sample)
+                                              llmp_launch_recorder llmp_plan_record_sample llmp_sampling)
   llmp_gpu_gtest(ggml_ops_test)
 
   # The GGML operations the native EXL3 plan adds (casts, the BF16

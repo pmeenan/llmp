@@ -73,6 +73,7 @@ constinit std::array kTagMxfp8MulMatVec = std::to_array("llmp.mxfp8.mul_mat_vec"
 constinit std::array kTagNvfp4Rows = std::to_array("llmp.nvfp4.get_rows");
 constinit std::array kTagQRows = std::to_array("llmp.qrows.get_rows");
 constinit std::array kTagArgmax = std::to_array("llmp.argmax");
+constinit std::array kTagSample = std::to_array("llmp.sample");
 constinit std::array kTagHcCombine = std::to_array("llmp.hc.combine");
 constinit std::array kTagHcNorm = std::to_array("llmp.hc.norm");
 constinit std::array kTagHcMix = std::to_array("llmp.hc.mix");
@@ -235,6 +236,9 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
   if (params.userdata == kTagArgmax.data()) {
     return LlmpOp::kArgmax;
   }
+  if (params.userdata == kTagSample.data()) {
+    return LlmpOp::kSample;
+  }
   const auto fused = std::to_array<std::pair<const char*, LlmpOp>>({
       {kTagQsaPrepStreaming.data(), LlmpOp::kQsaPrep},
       {kTagQsaPoolStreaming.data(), LlmpOp::kQsaPool},
@@ -389,6 +393,37 @@ std::expected<void, KernelFailure> CheckArgmax(const ggml_tensor* node) {
   }
   if (!AllCurrent({node, x}) || !Disjoint(node, x, false)) {
     return Rejected("a stale view, or an output overlapping its operand");
+  }
+  return {};
+}
+
+ggml_tensor* SampleRows(ggml_context* context, ggml_tensor* logits, ggml_tensor* rows) {
+  return Custom(context, GGML_TYPE_I32, {4, logits->ne[1], 1, 1}, {logits, rows},
+                kTagSample.data());
+}
+
+std::expected<void, KernelFailure> CheckSampleRows(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSample, 2); !checked) {
+    return checked;
+  }
+  const ggml_tensor* x = node->src[0];
+  const ggml_tensor* rows = node->src[1];
+  if (!IsF32(x) || rows->type != GGML_TYPE_I32 || node->type != GGML_TYPE_I32 ||
+      AnyEmpty({x, rows, node}) || !AllSane({x, rows, node}) || !Matrix2d(x) || !Matrix2d(rows) ||
+      !Matrix2d(node) || rows->ne[0] != 10 || rows->ne[1] != x->ne[1] || node->ne[0] != 4 ||
+      node->ne[1] != x->ne[1]) {
+    return Rejected("F32 rows and I32 [10, rows] parameters into an I32 [4, rows] record");
+  }
+  // As the argmax's: the rows may be a strided view of a padded head's.
+  if (x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 ||
+      x->nb[1] < static_cast<std::size_t>(x->ne[0]) * sizeof(float) || !Packed(node) ||
+      !Packed(rows) || !Aligned(x, 4) || !Aligned(rows, 4) || !Aligned(node, 4) ||
+      // The kernel's 32-bit indices: at most 2^30 logits a row.
+      std::cmp_greater(x->ne[0], std::int64_t{1} << 30) || std::cmp_greater(x->ne[1], kInt32Max)) {
+    return Rejected("packed rows of floats (at most 2^30), packed parameters and record");
+  }
+  if (!AllCurrent({node, x, rows}) || !Disjoint(node, x, false) || !Disjoint(node, rows, false)) {
+    return Rejected("a stale view, or an output overlapping its operands");
   }
   return {};
 }

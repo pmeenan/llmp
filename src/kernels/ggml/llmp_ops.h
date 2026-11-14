@@ -167,6 +167,7 @@ enum class LlmpOp : std::uint8_t {
   kConv1dDirect,
   kConvTranspose1d,
   kLstm,
+  kSample,
 };
 
 class LaunchContext;
@@ -307,6 +308,11 @@ ggml_tensor* QRows(ggml_context* context, ggml_tensor* table, ggml_tensor* ids);
 enum class ArgmaxFlavor : std::int32_t { kNative = 0, kHostGreedy = 1 };
 ggml_tensor* Argmax(ggml_context* context, ggml_tensor* x, bool probability = false,
                     ArgmaxFlavor flavor = ArgmaxFlavor::kNative);
+// Each row's sampled token and scores (IR kSample's kRows kind, T6a):
+// `logits` F32 [vocabulary, rows] (packed rows, any whole-float row stride),
+// `rows` I32 [10, rows] (execution/sampling.h's PackSampleRow), into I32
+// [4, rows], each row's SampleRecord.
+ggml_tensor* SampleRows(ggml_context* context, ggml_tensor* logits, ggml_tensor* rows);
 
 // The fusions. `res` F32 [width, hc, t], `out` F32 [width, t], `inject` F32
 // [hc, t]: F32 [width, hc, t].
@@ -405,6 +411,9 @@ std::expected<void, KernelFailure> CheckQRows(const ggml_tensor* node);
 // Packed F32 rows of at most 2^31 - 1 values into a packed I32 row of one
 // index a row, at most 2^31 - 1 rows.
 std::expected<void, KernelFailure> CheckArgmax(const ggml_tensor* node);
+// As CheckArgmax's rows (at most 2^30 logits a row), with packed I32
+// parameters and a packed record a row.
+std::expected<void, KernelFailure> CheckSampleRows(const ggml_tensor* node);
 // The fusions' checks: every operand bound, typed and shaped as its
 // builder's, packed (the expert ids may have a longer row stride), 16-byte
 // aligned where a kernel loads four floats, within 32-bit grids, and the
@@ -630,6 +639,7 @@ std::expected<void, KernelFailure> RunMxfp8MulMatVec(
 std::expected<void, KernelFailure> RunNvfp4Rows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunQRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunSampleRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcCombine(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* node);

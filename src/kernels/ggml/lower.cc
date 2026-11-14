@@ -2037,6 +2037,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     }
     case Op::kTopK:
       return ggml_top_k(c_, s[0], static_cast<int>(n.Params<ir::TopKParams>().k));
+    case Op::kSample:
+      // Only the rows kind runs on the device (llmp.sample); the others are
+      // the reference executor's.
+      if (n.Params<ir::SampleParams>().kind == ir::SampleKind::kRows) {
+        return SampleRows(c_, s[0], s[1]);
+      }
+      break;
     default:
       break;
   }

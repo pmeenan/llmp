@@ -134,6 +134,10 @@ constexpr std::array<Rule, 3> kLstmRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kFloats, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+// llmp.sample: F32 logits and each row's I32 parameters.
+constexpr std::array<Rule, 2> kSampleRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kI32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kSpatialUpRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
@@ -1612,6 +1616,22 @@ bool AcceptsArgmax(const ex::CapabilityQuery& q) {
          m.nb[1] >= x->ne[0] * sizeof(float) && m.view_offset % sizeof(float) == 0 &&
          (m.root_alignment == 0 ||
           (m.root_alignment >= sizeof(float) && m.root_alignment % sizeof(float) == 0));
+}
+// llmp.sample (CheckSampleRows): the rows kind only, over rows as the
+// argmax takes them, with each row's parameters.
+bool AcceptsSample(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::SampleParams>(q);
+  const auto* rows = Operand(q, 1);
+  const auto* x = Operand(q, 0);
+  if (!p || p->kind != ir::SampleKind::kRows || rows == nullptr || x == nullptr ||
+      x->ne[0] > (std::uint64_t{1} << 30) || !AcceptsArgmax(q))
+    return false;
+  if (!rows->memory) return true;
+  const auto& m = *rows->memory;
+  return m.nb[0] == sizeof(std::int32_t) && m.nb[1] == rows->ne[0] * sizeof(std::int32_t) &&
+         m.view_offset % sizeof(std::int32_t) == 0 &&
+         (m.root_alignment == 0 || (m.root_alignment >= sizeof(std::int32_t) &&
+                                    m.root_alignment % sizeof(std::int32_t) == 0));
 }
 bool AcceptsTopK(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::TopKParams>(q);
@@ -4443,6 +4463,7 @@ const std::array kEntries = {
     Entry{kCausalMaskName, Cap(P(Op::kMaskBuild), kMaskPositions, &AcceptsMask, true),
           "; selectable for the build's SASS architectures: causal, window and ahead masks"},
     Entry{"llmp.argmax", Cap(P(Op::kArgmax), kF32In, &AcceptsArgmax, true), kBuilt},
+    Entry{"llmp.sample", Cap(P(Op::kSample), kSampleRules, &AcceptsSample, true), kBuilt},
     Entry{"llmp.mqa.lid_mask",
           Cap(F(FusedKind::kRoundedIndexMask), kDsv4LidMaskRules, &AcceptsDsv4LidMask, false, {}, 0,
               {}, 0, kDsv4LidMaskSteps),
