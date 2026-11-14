@@ -620,9 +620,30 @@ D1, D2 and T9 landed; details in the audit above):
       site of mqa, qsa, gdn and ple, so they are split into S1b-2a (the segment
       table, the total-rows key and packer, masks, positions, saves), S1b-2b
       (Qwen3.8's qsa, gdn and ple) and S1b-2c (DSV4's mqa, its indexer and its
-      compressor, whose block counts follow each segment's rows and past).* The antirez
+      compressor, whose block counts follow each segment's rows and past).* *S1b-2m measured
+      2026-11-13 ([report](experiments/m35-s1b2-verify-graph-cost/README.md)): with today's
+      shared wave depths, verify graphs cost at most 0.86% of decode wall and 101 MiB
+      (Qwen3.8 C4), with no reclaim or refusal, and keying by total rows would remove no
+      plan (they differ by read class and slot). S1b-2a/b/c wait on S1b-3's budgeted-wave
+      re-measure.* *S1b-3 done 2026-11-13
+      ([report](experiments/m35-s1b3-dspark-depth-budget/README.md)): draft and verify
+      were already two plans and two graphs (the admission cuts the verify after the
+      draft ran; a unit test pins it), and the per-phase capture counters now attribute
+      every recording. With the screen's budget table and every wave speculative,
+      DSpark's verify capture is 2.39% (C2) and 2.20% (C4) of decode wall, and its C4
+      verify graphs hold 0.99 GiB (67 plans, 17 keys by total rows): S1b-2a/b/c's
+      build bar is met, so they are next. `draft_rows` 4 and 5 still do not pay
+      (C1 decode −12.7% / −14.0% against main's 3; C2/C4 plain, unchanged); the
+      default stays 3.* The antirez
       `DeepSeek-V4-Flash-DSpark-support-0731` GGUF (arch `deepseek4-dspark`)
       has no mapping.
+- [ ] **PrefillCap** (2026-11-13, a lead from S1b-2m, not S1's): at Qwen3.8 MTP C4
+      the prompt's prefill graphs take 2.75 s to capture and hold 206 MiB, 5.4% of
+      its decode wall and 4.1% of its cell wall
+      ([report](experiments/m35-s1b2-verify-graph-cost/README.md)). Find which prefill
+      shapes are captured once and never replayed (chunk tails, joined compositions)
+      and whether running them eager, capturing ahead, or keying them coarser pays;
+      measure against main with the per-phase `capture` counters in `report_json`.
 - [ ] **CatFlake** (2026-11-13): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`
       failed once in S1b's full `-LE 'models|timing'` run (`s1b-shared5`, spark-b):
       `embedding.token/f32 (1 parameters, first segment past 0)` gap 1.76 against

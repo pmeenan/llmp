@@ -329,6 +329,7 @@ struct ModelRunner::RoutedFlight {
   catalog::Closure closure;
   std::uint64_t charge = 0;
   bool capture = false, started = false, unknown = false;
+  std::uint32_t phase = 0;  // its plan's ModelRunner::PhaseKey (the capture report's)
   StepQueued prefix, continuation;
   explicit RoutedFlight(kn::RoutedAccess token) : access(token) {}
 };
@@ -395,6 +396,7 @@ ModelRunner::PrepareBatchRouting(Plans::Entry& planned, const kn::ExecutionResou
   flight->program = route;
   flight->resources = resources;
   flight->cached = resources ? nullptr : &planned;
+  flight->phase = PhaseKey(planned.key.shape);
   flight->graph_identity = route->graph_identity();
   flight->routing_identity = route->routing_identity();
   flight->execution = resources ? execution : programs_.runs();
@@ -629,10 +631,12 @@ Status ModelRunner::ContinueRouted(RunPath& path, std::shared_ptr<StepTransactio
                 : flight->pinned.subspan(
                       static_cast<std::size_t>(flight->program->layout(segment).host_offset),
                       static_cast<std::size_t>(flight->program->layout(segment).host_bytes));
+      const GraphStats before = graph_stats_;
       flight->continuation = flight->execution.QueueRouted(
           *flight->runs, flight->access, *flight->program, {},
           final ? std::span<const RunCopy>(flight->outputs) : std::span<const RunCopy>{},
           next_staging, flight->capture, graph_stats_, native);
+      AttributeGraphs(before, flight->phase);
       if (!flight->continuation.result) {
         flight->unknown = flight->continuation.result.error().error == kn::StepError::kUnknown;
         return flight->unknown ? scheduler::JobResult::kUnknown : scheduler::JobResult::kFailed;

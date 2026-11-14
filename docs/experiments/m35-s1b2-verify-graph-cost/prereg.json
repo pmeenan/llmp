@@ -1,0 +1,24 @@
+{
+ "slice": "M3.5 S1b-2m (what per-width verify graphs cost today, before S1b-2a/b/c are built; rule 3)",
+ "written": "2026-11-13, before any run below",
+ "build": "main 13d714f6 plus a diagnostic only: ModelRunner::report_json gains capture totals and a per-(stage, phase) breakdown (plans and graphs held, distinct row compositions, distinct keys if segment rows and outputs were keyed by their totals, measured graph device bytes held, captures and capture+instantiate seconds by phase, attributed at the step, look-ahead and commit capture sites). spark-native on spark-b. No execution path changes.",
+ "host": "spark-b, one spark-job --gpu ticket",
+ "runs": "tools/speed_gate.py run --label new, each family's default configuration (deepseek: DSpark draft_rows 3; qwen38: NVFP4 with its MTP drafter), one run per cell (--cells 1, 2, 4 separately), so each runtime's final report ('serving final <model>: ...' in runtime.log, written at SIGTERM) covers one cell. Order: deepseek C4, C2, C1, then qwen38 C4, C2, C1 (largest first, fail fast). --stop-on-fail.",
+ "measures": {
+  "graphs": "verify-phase (Phase::kVerify = 2, stage 0) plans and graphs held, captures, and the compositions and total-row keys among them; draft (3) and commit (5) phases reported beside it",
+  "memory": "the verify graphs' measured device bytes held (free-memory drop across each capture) and the counted host bytes; the run's peak (speed_gate's peak_gib)",
+  "capture_time": "capture+instantiate seconds by phase (cumulative, recaptures included)",
+  "share": "verify-phase capture seconds over the run's wall time from the runtime's ready to its stop of the measured and warm-up passes (speed_gate's record: sum over passes of the last reply's end minus the first request's start)",
+  "pressure": "the report's reclaimed_plans, reclaimed_graphs, capture refusals and dropped graphs; any capacity refusal in the run's problems"
+ },
+ "decision_tree": {
+  "S1b-2a is worth building if any": [
+   "verify (plus draft and commit, if they also multiply by width) capture seconds exceed 2% of a cell's wall time, any family, any cell",
+   "verify graphs' measured device bytes held exceed 1 GiB at C4",
+   "any reclaimed plan or graph, dropped graph or capture refusal that a verify or draft plan accounts for"
+  ],
+  "else": "record the numbers here and in plan.md, and go to S1b-3 (two-graph draft/verify for confidence drafters; DSpark draft_rows 3, 4, 5 at C1/C2/C4 against draft_rows 3 on main's refbuild). S1b-2a/b/c are then conditioned on S1b-3's per-request widths: re-measure these counters with S1b-3's budgeted waves, where the DSpark confidence screen saw 160 plans and 66 graphs against 65 and 22 (3.6 GB)",
+  "a run fails or a counter is missing": "fix the diagnostic and rerun that cell; never infer a number"
+ },
+ "keep": "the per-phase counters stay in report_json only if they are needed again (S1b-3's re-measure); otherwise they are dropped before landing"
+}

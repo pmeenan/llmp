@@ -690,6 +690,51 @@ TEST_F(DecodingTest, TheWaveAdmissionVerifiesAPrefixOfEachUnitsProposals) {
   }
 }
 
+// Draft and verify are two plans, so two graphs (S1b-3): a confidence
+// budget that verifies a different prefix of each unit's block (here, a new
+// row composition every unit) plans new verifies, never a new draft. The
+// block drafter's step is keyed by its whole block (draft_before_limit,
+// DSpark's), whatever the wave's admission keeps.
+TEST_F(DecodingTest, AnAdmissionThatCutsTheVerifyNeverReplansTheDraft) {
+  std::vector<std::array<std::uint32_t, 3>> admitted = {{3, 1, 0}, {2, 3, 1}, {0, 2, 3}};
+  std::size_t unit = 0;
+  auto policy = Policy();
+  policy.admit = [&](std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep) {
+    for (std::size_t i = 0; i < keep.size(); ++i)
+      keep[i] = std::min(keep[i], admitted.at(unit).at(slots[i]));
+  };
+  en::DrafterSpec block = Block(3);
+  block.draft_before_limit = true;
+  auto o = Make({.kind = en::DecodingMode::Kind::kSpeculative,
+                 .drafters = {block},
+                 .combine = en::DecodingMode::Drafters::kCascade,
+                 .row_invariant = false},
+                std::move(policy));
+  const std::array<std::uint32_t, 3> prompts = {40, 41, 42};
+  Prefill(prompts, &o);
+  std::size_t from = source_->built().size();
+  for (unit = 0; unit < admitted.size(); ++unit) {
+    const auto report = Unit(o, {0, 1, 2});
+    for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+      const auto& out = report.outcomes[slot];
+      ASSERT_FALSE(out.refusal.has_value()) << out.refusal->what;
+      ASSERT_EQ(out.drafts.size(), 1U);
+      EXPECT_EQ(out.drafts[0].proposed, 3U);  // the whole block, whatever is verified
+      EXPECT_EQ(out.proposed.size(), admitted[unit][slot]);
+      EXPECT_EQ(verify_rows_[slot].size(), admitted[unit][slot] + 1);
+    }
+    // The draft's plan was built by the first unit only (with any prompt
+    // catch-up); every unit's new composition plans its verify.
+    if (unit == 0) {
+      EXPECT_GE(Built(pl::Phase::kDraft, kBlock, from), 1U);
+    } else {
+      EXPECT_EQ(Built(pl::Phase::kDraft, kBlock, from), 0U) << "unit " << unit;
+    }
+    EXPECT_GE(Built(pl::Phase::kVerify, 0, from), 1U) << "unit " << unit;
+    from = source_->built().size();
+  }
+}
+
 TEST_F(DecodingTest, AUnitTheWaveFormMakesPlainDecodesARowEachAndFeedsTheTaps) {
   auto policy = Policy();
   policy.speculate = [](std::uint32_t width) { return width < kSlots; };

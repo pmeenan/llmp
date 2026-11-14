@@ -9,6 +9,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -1262,8 +1263,10 @@ LiveState::Queued ModelRunner::QueueCommit(std::uint32_t slot, std::uint16_t sta
   commits.SetStaging(static_cast<std::byte*>(commit_staging_) + (at * commit_staging_stride_),
                      commit_staging_stride_);
   commits.SetLaunch(programs_.launch());
+  const GraphStats commit_before = graph_stats_;
   const StepQueued queued = commits.Queue(run, prepared.copies, {}, *entry.planned->program, {},
                                           prepared.capture, graph_stats_, stream);
+  AttributeGraphs(commit_before, PhaseKey(entry.key.shape));
   prepared.plan = nullptr;
   if (!queued.result) {
     return std::unexpected(LiveState::QueueFailure{
@@ -1839,6 +1842,86 @@ void ModelRunner::ReportPlans(const kernels::PlanRecordSink& sink) const {
   plans_.ForEach([&](const Plans::Entry& entry) { EmitPlanReport(entry, sink); });
 }
 
+std::uint32_t ModelRunner::PhaseKey(const pl::StepShape& shape) {
+  // A verify joined into a prefill-phase step (WaveComposer's mixed waves)
+  // keeps its own bucket, kJoinedVerify, apart from prompt prefills.
+  const bool joined_verify =
+      shape.phase == pl::Phase::kPrefill && std::ranges::any_of(shape.segments, [](const auto& s) {
+        return s.origin_phase == pl::Phase::kVerify;
+      });
+  return (std::uint32_t{shape.stage} << 8U) |
+         (joined_verify ? kJoinedVerify : static_cast<std::uint32_t>(shape.phase));
+}
+
+void ModelRunner::AttributeGraphs(const GraphStats& before, std::uint32_t phase) {
+  // Keyed on the recordings a capture site made (CaptureInto and a routed
+  // segment's count each), never on the run counter: Count moves
+  // graph_stats_.captured only after the site, at the step's report.
+  if (graph_stats_.recordings == before.recordings) return;
+  PhaseGraphs& p = phase_graphs_[phase];
+  p.captured += graph_stats_.recordings - before.recordings;
+  p.seconds += (graph_stats_.capture_seconds - before.capture_seconds) +
+               (graph_stats_.instantiate_seconds - before.instantiate_seconds);
+  p.memory_bytes += graph_stats_.memory_bytes - before.memory_bytes;
+}
+
+namespace {
+
+// Diagnostic (S1b-2m): each stage and phase's plans and graphs held, the
+// distinct row compositions among them, and how many distinct keys would
+// remain if segment rows and outputs were keyed by their totals only.
+struct PhaseHeld {
+  std::uint64_t plans = 0, graphs = 0, measured_bytes = 0;
+  double seconds = 0;
+  std::vector<std::vector<std::uint32_t>> compositions;
+  std::vector<pl::PlanKey> totals;
+};
+
+}  // namespace
+
+std::string ModelRunner::phase_report_json() const {
+  std::map<std::uint32_t, PhaseHeld> held;
+  plans_.ForEach([&](const Plans::Entry& e) {
+    const auto& shape = e.key.shape;
+    PhaseHeld& h = held[PhaseKey(shape)];
+    ++h.plans;
+    h.graphs += e.graph_count();
+    h.seconds += e.graph_seconds();
+    for (const auto& r : e.runs) h.measured_bytes += r.has_graph() ? r.measured_bytes : 0;
+    std::vector<std::uint32_t> rows;
+    for (const auto& seg : shape.segments) rows.push_back(seg.rows);
+    if (std::ranges::find(h.compositions, rows) == h.compositions.end())
+      h.compositions.push_back(rows);
+    pl::PlanKey total = e.key;
+    std::uint64_t total_rows = 0, total_outputs = 0;
+    for (auto& seg : total.shape.segments) {
+      total_rows += seg.rows;
+      total_outputs += seg.outputs;
+      seg.rows = 0;
+      seg.outputs = 0;
+    }
+    total.parameters.clear();  // position-dependent shape parameters follow rows
+    total.parameters.push_back(total_rows);
+    total.parameters.push_back(total_outputs);
+    if (std::ranges::find(h.totals, total) == h.totals.end()) h.totals.push_back(total);
+  });
+  std::string out = "[";
+  std::map<std::uint32_t, bool> keys;
+  for (const auto& [k, v] : held) keys[k] = true;
+  for (const auto& [k, v] : phase_graphs_) keys[k] = true;
+  for (const auto& [k, unused] : keys) {
+    const auto h = held.contains(k) ? held.at(k) : PhaseHeld{};
+    const auto c = phase_graphs_.contains(k) ? phase_graphs_.at(k) : PhaseGraphs{};
+    out += std::format(
+        R"({}{{"stage":{},"phase":{},"plans":{},"graphs":{},"compositions":{},"total_row_keys":{},)"
+        R"("held_measured_bytes":{},"held_capture_seconds":{:.6f},"captured":{},)"
+        R"("capture_seconds":{:.6f},"device_bytes":{}}})",
+        out.size() > 1 ? "," : "", k >> 8U, k & 0xffU, h.plans, h.graphs, h.compositions.size(),
+        h.totals.size(), h.measured_bytes, h.seconds, c.captured, c.seconds, c.memory_bytes);
+  }
+  return out + "]";
+}
+
 std::string ModelRunner::report_json() const {
   return std::format(
       R"({{"plans":{},"graphs":{},"plan_host_bytes":{},"graph_bytes":{},)"
@@ -1850,7 +1933,9 @@ std::string ModelRunner::report_json() const {
       R"("shared_plans":{{"on":{},"lowered":{},"shared":{},"refused":{},"rebinds":{},)"
       R"("lowered_seconds":{:.6f},"shared_seconds":{:.6f},"rebind_seconds":{:.6f}}},)"
       R"("activations":{},"pool":{},"lane_scratch":{},"lane_reserve":{},)"
-      R"("host_inputs":{},"plan_floor":{}}})",
+      R"("host_inputs":{},"plan_floor":{},)"
+      R"("capture":{{"seconds":{:.6f},"instantiate_seconds":{:.6f},"device_bytes":{},)"
+      R"("recordings":{},"dropped":{},"refused":{},"held_measured_bytes":{}}},"phases":{}}})",
       plans_.size(), plans_.graphs(), plans_.host_bytes(), plans_.graph_bytes(),
       plans_.reclaimed_plans(), plans_.reclaimed_graphs(), graph_stats_.eager,
       graph_stats_.captured, graph_stats_.replayed, graph_stats_.refused, coverage_.tensors,
@@ -1860,7 +1945,9 @@ std::string ModelRunner::report_json() const {
       share_stats_.lowered, share_stats_.shared, share_stats_.refused, share_stats_.rebinds,
       share_stats_.lowered_seconds, share_stats_.shared_seconds, share_stats_.rebind_seconds,
       activations_needed_, pool_needed_, lane_scratch_, launch_pool_reserve_, host_input_bytes_,
-      plan_floor_bytes_);
+      plan_floor_bytes_, graph_stats_.capture_seconds, graph_stats_.instantiate_seconds,
+      graph_stats_.memory_bytes, graph_stats_.recordings, graph_stats_.dropped,
+      graph_stats_.refused, plans_.graph_measured_bytes(), phase_report_json());
 }
 
 }  // namespace llmp::engine

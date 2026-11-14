@@ -1699,10 +1699,12 @@ void StepTransaction::Queue(Frame& frame) {
           }
           saves_queued = true;
         }
+        const GraphStats graphs_before = runner_.graph_stats_;
         const StepQueued q = program.routed()
                                  ? runner_.QueueRoutedPrefix(native)
                                  : frame.execution.Queue(runs, *copies, {}, program, *outputs,
                                                          capture, runner_.graph_stats_, native);
+        runner_.AttributeGraphs(graphs_before, ModelRunner::PhaseKey(entry.key.shape));
         // `before` includes input staging. A rejected program promises no
         // program work; copying its inputs cannot quarantine numeric state.
         copies_queued = copies_queued || (q.before && !copies->empty());
@@ -1731,9 +1733,11 @@ void StepTransaction::Queue(Frame& frame) {
           }
         submit_guard.reset();
         if (upcoming != nullptr) {
+          const GraphStats ahead_before = runner_.graph_stats_;
           auto captured = runner_.programs_.runs().CaptureAhead(
               upcoming->runs[0], upcoming_copies, *upcoming->planned->program, upcoming_outputs,
               runner_.graph_stats_, native);
+          runner_.AttributeGraphs(ahead_before, ModelRunner::PhaseKey(upcoming->key.shape));
           if (!captured) {
             // This run's work is queued; the capture's fault is the launch's.
             failure = captured.error().detail;

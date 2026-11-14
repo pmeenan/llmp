@@ -47,6 +47,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -612,6 +613,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   bool graphs() const { return programs_.runs().graphs(); }
   void set_graphs(bool on) { programs_.runs().set_graphs(on); }
   // Its counts, as one JSON object (the runtime's report).
+  std::string phase_report_json() const;
   std::string report_json() const;
   std::string plan_report() const;
   void ReportPlans(const kernels::PlanRecordSink& sink) const;
@@ -873,6 +875,21 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::vector<bool> commits_;  // by slot, then stage: a commit is set
 
   GraphStats graph_stats_;
+  // Diagnostic (S1b-2m): captures by stage and phase (stage << 8 | phase),
+  // the deltas of graph_stats_ across each attributed capture site.
+  struct PhaseGraphs {
+    std::uint64_t captured = 0;
+    double seconds = 0;  // capturing and instantiating
+    std::int64_t memory_bytes = 0;
+  };
+  std::map<std::uint32_t, PhaseGraphs> phase_graphs_;
+  // A stage and phase's key in phase_graphs_; attributes the recordings made
+  // since `before` to `phase` (a capture site: the step's, the look-ahead's,
+  // a commit's or a routed continuation's).
+  // A prefill-phase step joining a verify reports as phase 0x80.
+  static constexpr std::uint32_t kJoinedVerify = 0x80;
+  static std::uint32_t PhaseKey(const planner::StepShape& shape);
+  void AttributeGraphs(const GraphStats& before, std::uint32_t phase);
   Coverage coverage_;
   kernels::PlanCoverage setup_plan_coverage_{};
   std::uint64_t measured_plan_shapes_ = 0;

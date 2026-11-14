@@ -1,0 +1,36 @@
+{
+ "slice": "M3.5 S1b-3 (two-graph draft/verify for confidence drafters; budgeted-wave graph cost; DSpark draft_rows 3-5)",
+ "written": "2026-11-13, before any run below",
+ "finding_before_runs": "Draft and verify are already two plans and two graphs: DecodingOrchestrator::Speculate runs the drafter's step (stage 1, Phase::kDraft, rows = the whole block, draft_before_limit) and then one verify (stage 0, Phase::kVerify, rows = 1 + admitted drafts) as two RunWave calls, and WaveComposer::Kind never joins two stages. The wave's admission (the confidence budget) cuts the verify after the draft ran, so it never changes the draft's key. The slice adds a unit test that pins this (DecodingTest.AnAdmissionThatCutsTheVerifyNeverReplansTheDraft) and builds no new split.",
+ "builds": {
+  "new": "this tree (main 6b517fec plus S1b-2m's diagnostic, its attribution fix keyed on GraphStats::recordings, and tests), spark-native on spark-b",
+  "old": "main 6b517fec's refbuild on spark-b (tools/refbuild, spark-native, llmp-runtime)"
+ },
+ "host": "spark-b, one spark-job --gpu ticket per part, --stop-on-fail",
+ "part_a_budget_graph_cost": {
+  "runs": "new build only, tools/speed_gate.py run --family deepseek --label new, one cell per run so each runtime's 'serving final' report covers one cell, order C4, C2, C1 (largest first). Two arms: 'spec' = --config-template speculative.toml (every wave of two or more speculative, so C2/C4 verify at all; draft_rows 3); 'budget' = the same plus --runtime-env LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET=<the DSpark confidence screen's first-candidate table, costs_uniform_blocks in docs/experiments/m35-dspark-confidence-budget/results.json: 1:1=61.74,2=71.26,3=80.50;2:2=84.95,4=102.15,6=122.53;3:3=105.71,6=155.48,9=181.25;4:4=127.09,8=185.68,12=215.10>, the table under which that screen saw 160 plans / 66 graphs / 3.6 GB). Order: budget C4, C2, C1, then spec C4, C2, C1.",
+  "measures": "from report_json: verify-phase (stage 0, phase 2, and phase 0 for verifies joined as prefill) and draft-phase (stage 1, phase 3) plans, graphs, compositions, total-row keys, held measured device bytes, captures and capture seconds (now attributed by recordings), the capture totals, reclaimed plans/graphs, dropped graphs and capture refusals; speed_gate's peak_gib and decode wall (sum over passes of the last reply's end minus the first token)",
+  "decision_tree": {
+   "S1b-2a/b/c (verify graphs keyed by total rows) is worth building if any, in the budget arm": [
+    "verify (plus draft and commit, if they multiply by width) capture seconds exceed 2% of a cell's decode wall",
+    "verify graphs' measured device bytes held exceed 1 GiB at C4",
+    "any reclaimed plan or graph, dropped graph or capture refusal a verify or draft plan accounts for"
+   ],
+   "and then": "record it as met in plan.md and the report, and name S1b-2a/b/c as next (the orchestrator schedules it)",
+   "else": "record the numbers and leave S1b-2a/b/c deferred, with the condition that would reopen them",
+   "the draft phase's plans or graphs grow with the budget (budget arm over spec arm)": "a bug against this prereg's finding: find the key that moves and fix it before anything else",
+   "a run fails or a counter is missing": "fix the diagnostic and rerun that cell; never infer a number"
+  }
+ },
+ "part_b_draft_rows": {
+  "runs": "tools/speed_gate.py run --family deepseek --cells 1,2,4 (its default configuration: wave_form plain, so only C1 speculates; C2 and C4 decode plain and pay the depth only in lane memory), block 1: old, r3, r4, r5; block 2: r5, r4, r3, old. old = main's refbuild, default (draft_rows 3); r3 = new build, default; r4/r5 = new build with draft-rows-4.toml / draft-rows-5.toml. Labels: old for 'old', new for the rest, positions 0-3 in blocks 1 and 2 under --out out/s1b3-depth/<arm>.",
+  "metric": "decode_tok_s per cell, each arm's mean of its two runs; noise = the larger relative difference between an arm's two runs (old or r3) in any cell",
+  "decision_tree": {
+   "every arm, every cell": "D-085: decode within 1.10x of old (arm >= old / 1.10). An arm outside it is a regression: r3 outside it blocks the slice (the diagnostic must cost nothing); r4/r5 outside it are recorded (they are not defaults)",
+   "deeper drafts pay": "r4 or r5 C1 decode exceeds old by more than max(noise, 3%) with C2 and C4 within noise of old: record it, and name a plan.md follow-up to change DSpark's default draft_rows after a full gate (a default change is not this slice's)",
+   "else": "record that deeper drafts do not pay at C1 under today's DraftSchedule, beside S1's informational 35.4 / 30.8 / 30.2 tok/s"
+  }
+ },
+ "correctness": "greedy output unchanged: speed_gate's --check greedy is not run; the gate's own greedy replies are compared byte for byte between old and r3 (same draft depth, same commits) from the runs' reply digests where speed_gate records them, else the unit tests and the existing DSV4 serving tests on spark-native carry it",
+ "keep": "the per-phase counters stay in report_json (S1b-2a/b/c's re-measure reads them)"
+}

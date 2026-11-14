@@ -28,8 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <expected>
-#include <format>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -1484,6 +1484,54 @@ TEST_F(FirstCaptureTest, FirstVerifyWarmsOnceThenCapturesAndNextReplays) {
   ASSERT_TRUE(ordinary);
   EXPECT_EQ(ordinary->path, en::RunPath::kEager);  // another phase retains D-090
   ExpectPrompt(0, std::array<std::int32_t, 3>{40, 41, 42});
+}
+
+// The report's captures by stage and phase ("phases"): (stage << 8 | phase)
+// to its "captured". Every recording is attributed to one phase.
+std::vector<std::pair<std::uint32_t, std::int64_t>> PhaseCaptures(const en::ModelRunner& runner) {
+  std::vector<std::pair<std::uint32_t, std::int64_t>> out;
+  auto report = llmp::base::json::Parse(runner.report_json());
+  EXPECT_TRUE(report);
+  if (!report) return out;
+  const auto phases = report->root().find("phases");
+  EXPECT_TRUE(phases && phases->is_array());
+  if (!phases) return out;
+  std::int64_t sum = 0;
+  for (std::size_t i = 0; i < phases->size(); ++i) {
+    const auto p = phases->at(i);
+    const auto key =
+        static_cast<std::uint32_t>((*p.find("stage")->int64() << 8) | *p.find("phase")->int64());
+    const auto captured = *p.find("captured")->int64();
+    EXPECT_GE(*p.find("capture_seconds")->float64(), 0.0);
+    sum += captured;
+    if (captured != 0) out.emplace_back(key, captured);
+  }
+  EXPECT_EQ(sum, static_cast<std::int64_t>(runner.graph_stats().recordings));
+  return out;
+}
+
+TEST_F(FirstCaptureTest, EachCaptureIsAttributedToItsStageAndPhase) {
+  for (std::uint32_t past = 0; past < 2; ++past) {
+    auto ran = Verify(past);
+    ASSERT_TRUE(ran) << ran.error().what;
+    ASSERT_TRUE(runner_->slots().Accept(0, 1));
+  }
+  for (std::uint32_t i = 0; i < 3; ++i) {
+    auto ran = Run(Shape(pl::Phase::kDecode, {Seg(0, 2 + i, 1, 1)}),
+                   {{static_cast<std::int32_t>(42 + i)}});
+    ASSERT_TRUE(ran) << ran.error().what;
+    EXPECT_EQ(ran->path, i == 0   ? en::RunPath::kEager
+                         : i == 1 ? en::RunPath::kCaptured
+                                  : en::RunPath::kReplayed);
+  }
+  // One verify capture (beside its first run) and one decode capture (its
+  // second run), each attributed once, never on the run counter's timing.
+  EXPECT_EQ(runner_->graph_stats().recordings, 2U);
+  const auto captures = PhaseCaptures(*runner_);
+  const std::vector<std::pair<std::uint32_t, std::int64_t>> want = {
+      {static_cast<std::uint32_t>(pl::Phase::kDecode), 1},
+      {static_cast<std::uint32_t>(pl::Phase::kVerify), 1}};
+  EXPECT_EQ(captures, want);
 }
 
 TEST_F(FirstCaptureTest, CleanCaptureRefusalKeepsExactlyOneEagerExecution) {
@@ -3175,6 +3223,11 @@ TEST_F(PrefillTest, AFullNextChunkIsRecordedBesideTheCurrentRunAndReplays) {
   const auto& stats = runner_->lookahead_stats();
   EXPECT_GE(stats.captured_ahead, 1U);
   EXPECT_GE(runner_->graph_stats().replayed, 1U);
+  // The look-ahead's recording counts for the prefill phase it captured.
+  const auto captures = PhaseCaptures(*runner_);
+  ASSERT_EQ(captures.size(), 1U);
+  EXPECT_EQ(captures[0].first, static_cast<std::uint32_t>(pl::Phase::kPrefill));
+  EXPECT_GE(captures[0].second, static_cast<std::int64_t>(stats.captured_ahead));
 }
 
 TEST_F(PrefillTest, AShapeTheNextChunkRepeatsIsCapturedOnItsFirstRun) {

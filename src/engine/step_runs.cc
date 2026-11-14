@@ -197,6 +197,7 @@ StepQueued StepRuns::QueueRouted(StepPlanRuns& runs, const kn::RoutedAccess& acc
       stats.capture_seconds += (*captured)->capture_seconds();
       stats.instantiate_seconds += (*captured)->instantiate_seconds();
       stats.nodes += (*captured)->nodes();
+      ++stats.recordings;
       stats.memory_bytes +=
           static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
       runs.seconds += (*captured)->capture_seconds() + (*captured)->instantiate_seconds();
@@ -256,6 +257,7 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
     stats.capture_seconds += recorded.capture_seconds();
     stats.instantiate_seconds += recorded.instantiate_seconds();
     stats.nodes += recorded.nodes();
+    ++stats.recordings;
     stats.memory_bytes +=
         static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
     runs.seconds = recorded.capture_seconds() + recorded.instantiate_seconds();

@@ -31,6 +31,7 @@ struct GraphStats {
   double capture_seconds = 0;      // capturing
   double instantiate_seconds = 0;  // instantiating and uploading
   std::uint64_t nodes = 0;         // in every graph captured
+  std::uint64_t recordings = 0;    // graphs recorded, a routed program's segments each
   std::int64_t memory_bytes = 0;   // the drop in the device's free memory across captures
   std::string first_refusal;
 };
