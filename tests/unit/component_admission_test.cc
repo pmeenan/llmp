@@ -404,8 +404,11 @@ TEST(NumericalEvidenceTableTest, RecordsOverlapOnlyAtTheKnownBlockProductRows) {
       const auto& y = table[b];
       if (x.pipeline != y.pipeline || x.change != y.change || x.semantic != y.semantic ||
           x.device_class != y.device_class || x.device_model != y.device_model ||
-          x.arch != y.arch || x.multiprocessors != y.multiprocessors)
+          x.arch != y.arch || x.multiprocessors != y.multiprocessors ||
+          x.attention_head_dim != y.attention_head_dim)
         continue;
+      // Records of different attention head sizes never qualify one site
+      // (a record names its head size; VEncFA's tower records were not accepted).
       // Records grant only within their scopes (D3a-h): disjoint scopes
       // cannot both qualify one site.
       const bool shared_scope = std::ranges::any_of(x.scope, [&](const auto& entry) {
@@ -1081,6 +1084,75 @@ TEST(ComponentAdmissionImageTest, NumericalContractsRequireDeclaredSiteStageDevi
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);
   std::filesystem::remove_all(other_temp_dir, ec);
+}
+
+// VEncFA: the F16-operand attention grant failed its quality gates on the
+// GB10 (docs/experiments/m35-vencfa), so no tower record exists: the encoder
+// pipeline kind has none, and no image record grants F16 attention operands.
+TEST(ComponentAdmissionTypedTest, NoTowerRecordIsAccepted) {
+  for (const auto& record : rt::ComponentNumericalEvidenceTable()) {
+    EXPECT_NE(record.pipeline, rt::NumericalPipeline::kEncoder);
+    EXPECT_NE(record.change, pl::NumericalChange::kF16AttentionOperands);
+  }
+}
+
+// VEncFA: a typed encoder tower compiled alone is admitted through the same
+// join from its own source identity; with no accepted record it takes no
+// grant at any head size or device (the exact path).
+TEST(ComponentAdmissionTypedTest, TowerAttentionTakesNoGrantAtAnyHeadSize) {
+  namespace co = llmp::components;
+  auto owner = std::make_shared<NumericalOwner>();
+  const auto funder = NumericalFunder(owner);
+  const auto tower = [](std::int64_t heads) {
+    sp::Stage stage{.name = "vision", .role = sp::StageRole::kEncoder, .artifact = 0};
+    stage.stream.width = 3 * 72 * 16;
+    stage.layers.push_back(
+        {.components = {
+             {.kind = "attention.spatial", .version = 1, .params = {{"heads", heads}}}}});
+    return sp::ModelSpec{.pipeline = sp::PipelineKind::kImage, .stages = {stage}};
+  };
+  constexpr std::uint64_t kPixels = 100, kHeads = 16;
+  const auto make_graph = [](std::uint16_t component, std::uint64_t dim) {
+    llmp::ir::Builder b;
+    b.SetComponent(component);
+    const auto f32 = [&](std::uint64_t a, std::uint64_t c) {
+      return llmp::ir::Dense(fm::Encoding::kF32, llmp::ir::ShapeOf({a, c, kHeads}));
+    };
+    const auto q = b.Cont(b.Transpose(b.Input(f32(kPixels, dim))));
+    const auto k = b.Cont(b.Transpose(b.Input(f32(kPixels, dim))));
+    const auto v = b.Transpose(b.Input(f32(kPixels, dim)));
+    b.Output(b.Attention(q, k, v, {}, {}, {.scale = 0.125F}));
+    return std::move(b).Finish();
+  };
+  const auto source = llmp::base::Sha256{}.Update("llmp-vision-encoder").Update("tower").Finish();
+  for (const std::uint64_t dim : {72U, 64U, 384U}) {
+    SCOPED_TRACE(dim);
+    const auto spec = tower(static_cast<std::int64_t>(kHeads));
+    const auto instances = co::InstancesOf(spec, 0);
+    ASSERT_TRUE(instances) << instances.error();
+    ASSERT_EQ(instances->layers.size(), 1U);
+    ASSERT_EQ(instances->layers[0].size(), 1U);
+    const auto component = static_cast<std::uint16_t>(instances->layers[0][0].index);
+    const auto graph = make_graph(component, dim);
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const auto facts =
+        rt::AdmittedTypedNumerics(source, *graph, spec, 0, NumericalDevice(), funder);
+    ASSERT_TRUE(facts) << facts.error();
+    EXPECT_FALSE(*facts);
+    auto sm86 = NumericalDevice();
+    sm86.device_class = "sm_86";
+    sm86.device_model = "NVIDIA GeForce RTX 3080 Ti";
+    sm86.arch = 86;
+    sm86.multiprocessors = 80;
+    const auto discrete = rt::AdmittedTypedNumerics(source, *graph, spec, 0, sm86, funder);
+    ASSERT_TRUE(discrete);
+    EXPECT_FALSE(*discrete);
+  }
+  // No source identity, no grants.
+  const auto spec = tower(static_cast<std::int64_t>(kHeads));
+  const auto graph = make_graph(1, 72);
+  ASSERT_TRUE(graph);
+  EXPECT_FALSE(rt::AdmittedTypedNumerics({}, *graph, spec, 0, NumericalDevice(), funder));
 }
 
 TEST(ComponentAdmissionImageTest, SpatialProjectionAcceptsValidBlockLinearSource) {

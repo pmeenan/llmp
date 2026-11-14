@@ -86,6 +86,8 @@ struct TypedGeometryOwner {
   std::shared_ptr<const PipelineTypedSource> source;
   std::vector<std::shared_ptr<const components::SpatialGraph>> graphs;
   std::vector<std::map<ir::WeightRef, std::string>> names;
+  // Each graph's numerical qualifications (null: its exact arithmetic).
+  std::vector<std::shared_ptr<const planner::NumericalQualifications>> numerical;
   base::Sha256Digest layout{}, identity{};
 };
 
@@ -212,10 +214,19 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
       names.emplace(weight.ref, weight.parts[0].first);
     }
     held->graphs.push_back(std::make_shared<const components::SpatialGraph>(std::move(*graph)));
+    auto& numerical = held->numerical.emplace_back();
+    if (source->numerics) {
+      auto facts = source->numerics(t, stage, held->graphs.back()->graph());
+      if (!facts) return Error(std::format("typed stage {}'s numerics: {}", t, facts.error()));
+      numerical = std::move(*facts);
+    }
   }
   base::Sha256 identity;
   identity.Update(std::as_bytes(std::span(source->identity)));
   for (const auto& graph : held->graphs) identity.Update(base::ToHex(graph->graph().Digest()));
+  // A stage's qualifications change its plans: they key them too.
+  for (const auto& numerical : held->numerical)
+    if (numerical) identity.Update(std::as_bytes(std::span(numerical->digest())));
   held->identity = identity.Finish();
   return held;
 }
@@ -310,6 +321,7 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
   for (std::size_t t = 0; t < held->graphs.size(); ++t) {
     engine::StagedProgram program;
     program.graph = held->graphs[t];
+    program.numerical = held->numerical[t];
     program.weights = source.weights.empty() ? static_cast<std::uint16_t>(t) : source.weights[t];
     for (std::uint32_t k = base[t]; k < base[t + 1]; ++k) program.inputs.push_back(k);
     for (std::size_t i = 0; i < n; ++i)

@@ -112,6 +112,14 @@ VisionEncoderBuild ComponentVisionEncoderBuild(en::PagedNode& node, std::filesys
       return Error(declared.error());
     if (auto funded = held->backend->FundConstruction(source->charge, source->release); !funded)
       return Error(funded.error());
+    // Its arithmetic changes (D-126): the tower's sites joined with the
+    // device's accepted evidence, per geometry (VEncFA's F16 K/V attention).
+    source->numerics = [held, identity = source->identity](
+                           std::size_t t, const spec::ModelSpec& alone, const ir::Graph& graph) {
+      return AdmittedTypedNumerics(identity, graph, alone, static_cast<std::uint16_t>(t),
+                                   held->backend->device(),
+                                   held->backend->Backend().ConstructionFunding());
+    };
     BindPipelineTyped(source, typed);
 
     // The first geometry: one image (the executor grows to a batch's

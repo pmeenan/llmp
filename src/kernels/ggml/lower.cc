@@ -3721,7 +3721,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         selected_name != "ggml.flash_attn_ext.mma_common" &&
         selected_name != "ggml.flash_attn_ext.vec_common")
       return "ggml.flash_attn_ext.vec";
-    if (head == 64 || head == 80 || head == 96 || head == 112 || head == 128 || head == 192)
+    if (head == 64 || head == 72 || head == 80 || head == 96 || head == 112 || head == 128 ||
+        head == 192)
       return selected_name != "ggml.flash_attn_ext.mma_common" && node->src[0]->ne[1] == 1 &&
                      CheckFlashAttnVecCommon(node)
                  ? "ggml.flash_attn_ext.vec_common"

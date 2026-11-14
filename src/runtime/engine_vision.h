@@ -38,6 +38,7 @@
 #ifndef LLMP_RUNTIME_ENGINE_VISION_H_
 #define LLMP_RUNTIME_ENGINE_VISION_H_
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -293,6 +294,15 @@ class VisionLlm final : public Llm {
   // room, what it fell short; otherwise the encoder's weights and workspace.
   std::uint64_t encoder_bytes() const;
   std::uint64_t encoder_batches() const { return batches_; }
+  // Where an image's time goes (VEncFA): the host's decode (DecodeImage)
+  // and resize (FitImage and the planar unit) in Fit, and the tower's
+  // install, run and read-back in Encode, as nanoseconds summed over every
+  // image and the last image's alone.
+  struct MediaTimes {
+    std::uint64_t decode_ns = 0, resize_ns = 0, tower_ns = 0;
+  };
+  MediaTimes media_times() const;
+  MediaTimes last_media_times() const;
 
  private:
   Status InstallBatch(std::span<const PipelineOwner> owners);
@@ -331,6 +341,9 @@ class VisionLlm final : public Llm {
   mutable std::vector<std::pair<catalog::ExtentId, std::uint64_t>> merged_from_;
   mutable bool merged_stale_ = true;
   std::uint64_t images_ = 0, batches_ = 0, under_lease_ = 0, geometries_retired_ = 0;
+  // MediaTimes' counters: Fit is const and may run beside Encode.
+  mutable std::atomic<std::uint64_t> decode_ns_{0}, resize_ns_{0}, tower_ns_{0};
+  mutable std::atomic<std::uint64_t> last_decode_ns_{0}, last_resize_ns_{0}, last_tower_ns_{0};
   std::uint64_t refused_geometry_bytes_ = 0;
   bool capacity_refused_ = false;
   bool geometry_refused_ = false;

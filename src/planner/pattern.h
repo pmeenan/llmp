@@ -62,6 +62,9 @@
 //                      rotation inside the attention)
 //   bf16_branch        qualified: a product of a BF16 weight only a split
 //                      residual adds, into BF16
+//   f16_attention_operands qualified: a maskless F32 attention (the encoder
+//                      towers' attention.spatial) with K and V converted to
+//                      F16, for a flash kernel (VEncFA)
 //   rms_norm_mul_rope  fused.rms_norm_mul_rope: an RMS norm, its weight and
 //                      the rotation of the result (fuse_norm_rope; QK norms)
 //   rms_norm_mul_rope_sections fused.rms_norm_mul_rope_sections: an RMS

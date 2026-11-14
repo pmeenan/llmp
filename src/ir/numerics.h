@@ -23,6 +23,8 @@ enum class NumericalChange : std::uint8_t {
   kNvfp4ExpertIntermediates,
   kBlock32I16ProductInput,
   kTf32ProductInput,  // a float product's multiplicands rounded to TF32 (G5)
+  // F32 attention whose K and V are rounded to F16 for a flash kernel (VEncFA)
+  kF16AttentionOperands,
 };
 std::string_view NumericalChangeName(NumericalChange change);
 

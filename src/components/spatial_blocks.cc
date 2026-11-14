@@ -428,8 +428,18 @@ const ComponentDef& ResidualUpsample() {
   return def;
 }
 const ComponentDef& AttentionSpatial() {
+  // VEncFA: the bidirectional F32 attention may read K and V rounded to F16
+  // (a flash kernel's operands); activation-only, joined with evidence.
+  static constexpr std::array kF32Activations{format::Encoding::kF32};
+  static constexpr std::array kNumericalSites{
+      NumericalSite{.semantic = "attention.f16_operands",
+                    .change = ir::NumericalChange::kF16AttentionOperands,
+                    .anchors = numerics::kAttentionAnchors,
+                    .encodings = kF32Activations},
+  };
   static const ComponentDef def{.kind = "attention.spatial",
                                 .params = kAttentionParams,
+                                .numerical = kNumericalSites,
                                 .shapes = NoRoles,
                                 .spatial = &kAttention};
   return def;

@@ -27,6 +27,8 @@ std::string_view NumericalChangeName(NumericalChange change) {
       return "nvfp4_expert_intermediates";
     case NumericalChange::kTf32ProductInput:
       return "tf32_product_input";
+    case NumericalChange::kF16AttentionOperands:
+      return "f16_attention_operands";
   }
   return {};
 }

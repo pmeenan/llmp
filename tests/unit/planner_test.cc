@@ -390,6 +390,7 @@ constexpr MutationExempt kMutationExempt[] = {
     {"bf16_branch", kElidesNothing},
     {"block32_i16_product", kElidesNothing},
     {"tf32_product", kElidesNothing},
+    {"f16_attention_operands", kElidesNothing},
     {"shared_i16_inputs", kElidesNothing},
     {"bf16_glu", kElidesNothing},
     {"bf16_rows", kElidesNothing},
@@ -6263,6 +6264,85 @@ TEST(PlannerPatternCoverageTest, Tf32ProductRequiresAnF32ProductAndExplicitNumer
       EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
 }
 
+// VEncFA: f16_attention_operands converts a qualified maskless F32 attention's
+// K and V to F16 for an implementation of that attention (a flash kernel's),
+// only under numerical authority, with no mask, sinks or softcap, and only
+// where both conversions and the rewritten attention have an implementation.
+TEST(PlannerPatternCoverageTest, F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate) {
+  static constexpr std::array kF16 = {Encoding::kF16};
+  static constexpr std::array kFlashRules = {ex::OperandRule{.operand = 0, .encodings = kF32},
+                                             ex::OperandRule{.operand = 1, .encodings = kF16},
+                                             ex::OperandRule{.operand = 2, .encodings = kF16}};
+  static constexpr std::array kExactRules = {ex::OperandRule{.operand = 0, .encodings = kF32},
+                                             ex::OperandRule{.operand = 1, .encodings = kF32},
+                                             ex::OperandRule{.operand = 2, .encodings = kF32}};
+  ex::Capability flash{.op = ir::Primitive(Op::kAttention), .operands = kFlashRules};
+  flash.accepts = +[](const ex::CapabilityQuery& q) { return q.k == 72 || q.k == 64; };
+  const auto registry =
+      Registry({Fake("t.convert", Any(ir::Primitive(Op::kConvert))), Fake("t.flash", flash),
+                Fake("t.attention", ex::Capability{.op = ir::Primitive(Op::kAttention),
+                                                   .operands = kExactRules})});
+  // The towers' shape: Q, K [D, pixels, heads], V a transposed view.
+  const auto graph = [](std::uint64_t dim, bool mask = false, float softcap = 0) {
+    constexpr std::uint64_t kPixels = 64, kHeads = 4;
+    ir::Builder b;
+    b.SetComponent(1);
+    b.SetOwner(0);
+    const auto q = b.Input(F32({dim, kPixels, kHeads}));
+    const auto k = b.Input(F32({dim, kPixels, kHeads}));
+    const auto v = b.Transpose(b.Input(F32({kPixels, dim, kHeads})));
+    const auto m =
+        mask ? b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kPixels, kPixels}))) : TensorId{};
+    b.Output(b.Attention(q, k, v, m, {}, {.scale = 0.125F, .softcap = softcap}));
+    return Finish(b);
+  };
+  const auto positive = graph(72);
+  ASSERT_NO_FATAL_FAILURE(CheckMatcherRewrites("f16_attention_operands", positive, registry));
+  const auto planned =
+      NumericalPlanOf(CloneOf(positive), registry, {}, {NumericalChange::kF16AttentionOperands});
+  ASSERT_EQ(planned.applied.size(), 1U);
+  EXPECT_EQ(planned.applied[0].pattern, "f16_attention_operands");
+  EXPECT_FALSE(planned.applied[0].numerical_candidate);
+  EXPECT_EQ(Names(planned, registry),
+            (std::vector<std::string>{"t.convert", "t.convert", "t.flash"}));
+  // Unqualified: the exact attention stays.
+  const auto defaults = PlanOf(positive.Clone(), registry);
+  EXPECT_TRUE(defaults.applied.empty());
+  EXPECT_EQ(Names(defaults, registry), (std::vector<std::string>{"t.attention"}));
+  const auto pattern = FindPattern("f16_attention_operands");
+  ASSERT_NE(pattern, nullptr);
+  const auto refused = [&](const ir::Graph& bad, const ex::Registry& with) {
+    const auto policy =
+        FixtureNumericalPolicy(bad, {}, std::array{NumericalChange::kF16AttentionOperands});
+    const SelectionView view(with, kDevice, policy, false, false);
+    const MatchContext context(bad, view);
+    for (std::uint32_t i = 0; i < bad.nodes().size(); ++i)
+      if (bad.node(ir::NodeId{i}).key == ir::Primitive(Op::kAttention) &&
+          pattern->match(context, ir::NodeId{i}))
+        return false;
+    return true;
+  };
+  // A mask, a softcap, or a head size no flash implementation takes.
+  EXPECT_TRUE(refused(graph(72, true), registry));
+  EXPECT_TRUE(refused(graph(72, false, 30), registry));
+  EXPECT_TRUE(refused(graph(384), registry));
+  EXPECT_FALSE(refused(graph(64), registry));
+  // Without a conversion's implementation, nothing changes either.
+  const auto no_convert =
+      Registry({Fake("t.flash", flash),
+                Fake("t.attention", ex::Capability{.op = ir::Primitive(Op::kAttention),
+                                                   .operands = kExactRules})});
+  EXPECT_TRUE(refused(positive, no_convert));
+  // Qualified for another head size's graph: not this one's.
+  const auto other =
+      FixtureNumericalPolicy(graph(64), {}, std::array{NumericalChange::kF16AttentionOperands});
+  const SelectionView view(registry, kDevice, other, false, false);
+  const MatchContext context(positive, view);
+  for (std::uint32_t i = 0; i < positive.nodes().size(); ++i)
+    if (positive.node(ir::NodeId{i}).key == ir::Primitive(Op::kAttention))
+      EXPECT_FALSE(pattern->match(context, ir::NodeId{i}));
+}
+
 TEST(PlannerPatternCoverageTest, SharedI16RequiresMultipleUnwrittenIndividuallySealedProducts) {
   auto ordinary = Any(ir::Primitive(Op::kMatMul));
   auto sealed = ordinary;
@@ -6371,6 +6451,9 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"tf32_product",
        "PlannerPatternCoverageTest.Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority",
        "PlannerPatternCoverageTest.Tf32ProductRequiresAnF32ProductAndExplicitNumericalAuthority"},
+      {"f16_attention_operands",
+       "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate",
+       "PlannerPatternCoverageTest.F16AttentionOperandsRequireAMasklessQualifiedFlashCandidate"},
       {"rounded_index_mask",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain"},

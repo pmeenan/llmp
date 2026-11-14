@@ -102,6 +102,13 @@ namespace chat = llmp::chat;
 constexpr std::uint64_t kResultBytes = 64ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
 constexpr std::uint64_t kExecutionCap = 60ULL << 30U;
+// The tower fixtures' cap: the GB10's 60 GiB, or, for a run on a discrete
+// device's smaller memory (VEncFA's RTX 3080 Ti arm), LLMP_TEST_TOWER_CAP_GIB.
+std::uint64_t TowerExecutionCap() {
+  const char* gib = std::getenv("LLMP_TEST_TOWER_CAP_GIB");  // NOLINT(concurrency-mt-unsafe)
+  const auto value = gib == nullptr ? 0 : std::strtoull(gib, nullptr, 10);
+  return value == 0 ? kExecutionCap : value << 30U;
+}
 constexpr std::string_view kTower = "m35-p3b1-tower";
 constexpr std::string_view kMrope = "m35-p3b1-mrope";
 constexpr std::uint32_t kWidth = 5120;  // the merger's rows (the text model's width)
@@ -356,7 +363,7 @@ class QwenTowerGpu : public ::testing::Test {
     column_merge.composition =
         llmp::test::Publish(store_, llmp::test::Render(composition)).filename().string();
     config_.models = {entry, control, half_pixel, column_merge};
-    options_.diagnostic_budget_cap_bytes = kExecutionCap;
+    options_.diagnostic_budget_cap_bytes = TowerExecutionCap();
     options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_.reset(std::tmpfile());
     ASSERT_NE(log_, nullptr);

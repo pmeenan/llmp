@@ -265,6 +265,13 @@ constexpr std::array<Rule, 5> kCommonF16Attention = {
      kF16Attention[2],
      kF16Attention[3],
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+// The group-one MMA's: the mask optional (no mask: bidirectional over every
+// cell), checked as F16 by CommonAttention when present.
+constexpr std::array<Rule, 4> kCommonMaskOptionalAttention = {
+    {kF16Attention[0],
+     kF16Attention[1],
+     kF16Attention[2],
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 4> kQ8Attention = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = 1, .encodings = kQ8, .layouts = kGgml},
@@ -1133,14 +1140,18 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
   const auto* key = Operand(q, 1);
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
+  // No mask is full bidirectional attention over every cell (the encoder
+  // towers', VEncFA): the tensor-core kernel only, whose tail tile bounds
+  // the cells itself; the vector kernels read 256-padded cells and a mask.
   if (!Built(q) || q.arch < 75 ||
-      (q.k != 64 && q.k != 80 && q.k != 96 && q.k != 112 && q.k != 128 && q.k != 192) ||
+      (q.k != 64 && q.k != 72 && q.k != 80 && q.k != 96 && q.k != 112 && q.k != 128 &&
+       q.k != 192) ||
       (q.k == 192 && !vector ? (q.n != 128 && q.n != 192) : q.n != q.k) || !p || !query || !key ||
-      !value || !mask || !AttentionSinks(q, !vector) || p->sparse_any || p->n_kv_max != 0 ||
-      p->softcap != 0 || p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 ||
-      !std::isfinite(p->scale) || p->scale <= 0)
+      !value || (!mask && vector) || !AttentionSinks(q, !vector) || p->sparse_any ||
+      p->n_kv_max != 0 || p->softcap != 0 || p->max_bias != 0 ||
+      p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) || p->scale <= 0)
     return false;
-  if (key->ne[1] % 256 == 0 && query->ne[1] >= 1024) {
+  if (mask && key->ne[1] % 256 == 0 && query->ne[1] >= 1024) {
     // The upstream mask pre-pass reads whole query tiles. Vector uses two
     // rows; common MMA uses32 (D128 uses64 beyond Turing).
     const std::uint64_t columns = vector ? 2 : q.k == 128 && q.arch != 75 ? 64 : 32;
@@ -1150,8 +1161,9 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
          value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && value->ne[3] == key->ne[3] &&
          query->ne[1] > 0 && query->ne[2] > 0 && key->ne[2] > 0 && key->ne[1] > 0 &&
          query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 && key->ne[3] == 1 &&
-         mask->ne[0] >= key->ne[1] && mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 &&
-         mask->ne[3] == 1;
+         (!mask || (mask->encoding == Encoding::kF16 && mask->layout == Layout::kDense &&
+                    mask->ne[0] >= key->ne[1] && mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 &&
+                    mask->ne[3] == 1));
 }
 // Upstream's choice of the vector kernel over the tensor-core one at head
 // size 128 for F16 K/V on an Ada-or-later device (ggml_cuda_get_best_fattn_kernel,
@@ -4350,9 +4362,10 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: D64 F32 query, F16 K/V/mask, "
           "256-padded cells, no sinks, softcap or ALiBi and F32 precision"},
     Entry{"ggml.flash_attn_ext.mma_common",
-          Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsCommonAttention, false,
+          Cap(P(Op::kAttention), kCommonMaskOptionalAttention, &AcceptsCommonAttention, false,
               kAttentionGroup),
-          "; compiled D64/80/96/112/128/192 group-one MMA, F16 KV/mask, arbitrary GQA"},
+          "; compiled D64/72/80/96/112/128/192 group-one MMA, F16 KV, F16 mask or none, "
+          "arbitrary GQA"},
     Entry{"ggml.flash_attn_ext.mma_mla",
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup),
           "; compiled D576/512 absorbed-MLA MMA, V read from K, F16 KV/mask, any whole GQA ratio"},

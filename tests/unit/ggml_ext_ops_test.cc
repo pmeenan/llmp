@@ -3628,6 +3628,85 @@ TEST_F(GgmlExtOpsTest, CommonMmaGroupsEightQueryHeadsForGptOssPrefill) {
   }
 }
 
+// The encoder towers' bidirectional attention (VEncFA): no mask, every
+// query row over every cell, at the towers' head sizes (D72: Qwen3-VL and
+// SigLIP, 16 heads; D64: Gemma 4 E4B's 12), MHA, cells that are not a
+// multiple of any KV tile (the tail tile bounds itself), and query tiles of
+// 8, 16, 32 and 64 rows. Each is held to an FP64 reference over the F16 K
+// and V that sums exactly the real cells.
+TEST_F(GgmlExtOpsTest, MasklessTowerAttentionMatchesTheReference) {
+  struct Case {
+    std::int64_t head, heads, rows;
+    int columns;
+  };
+  const std::array<Case, 9> cases = {{
+      {72, 16, 5, 8},
+      {72, 16, 13, 16},
+      {72, 16, 29, 32},
+      {72, 16, 900, 64},
+      {72, 16, 1111, 64},
+      // 1,024 or more rows over cells that are a multiple of 256: where a
+      // masked call takes the mask pre-pass; the maskless one has none.
+      {72, 16, 1024, 64},
+      {64, 12, 37, 32},
+      {64, 12, 1111, 32},
+      {64, 12, 1280, 32},
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const Case& test : cases) {
+    SCOPED_TRACE(std::format("D{} heads {} rows {}", test.head, test.heads, test.rows));
+    const std::int64_t cells = test.rows;  // one image's patches attend each other
+    const std::int64_t d = test.head;
+    const std::vector<float> q = Normal(181, n(d * test.rows * test.heads));
+    const std::vector<ggml_fp16_t> k16 = Halves(Normal(182, n(d * cells * test.heads)));
+    const std::vector<ggml_fp16_t> v16 = Halves(Normal(183, n(d * cells * test.heads)));
+    ggml_tensor* tq = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, d, test.rows, test.heads, 1), q);
+    ggml_tensor* tk = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, test.heads, 1), k16);
+    ggml_tensor* tv = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, d, cells, test.heads, 1), v16);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, nullptr, scale, 0.0F, 0.0F);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    ASSERT_TRUE(kg::CheckFlashAttnMmaCommon(node).has_value());
+    const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    EXPECT_EQ(plan->group, 1);
+    EXPECT_EQ(plan->columns, test.columns);
+    EXPECT_FALSE(plan->mask_prepass);
+    launch().ResetScratchPeak();
+    Launched(kg::FlashAttnMmaCommon(launch(), node), "maskless tower attention");
+    EXPECT_LE(launch().scratch_peak().value(), plan->scratch);
+    const auto got = Download(node);
+    // The output is [D, heads, rows].
+    std::vector<double> want(n(d * test.heads * test.rows));
+    std::vector<double> logits(n(cells));
+    for (std::int64_t h = 0; h < test.heads; ++h) {
+      for (std::int64_t r = 0; r < test.rows; ++r) {
+        double max = -std::numeric_limits<double>::infinity();
+        for (std::int64_t cell = 0; cell < cells; ++cell) {
+          double dot = 0.0;
+          for (std::int64_t j = 0; j < d; ++j)
+            dot += static_cast<double>(q[n((((h * test.rows) + r) * d) + j)]) *
+                   ggml_fp16_to_fp32(k16[n((((h * cells) + cell) * d) + j)]);
+          logits[n(cell)] = dot * scale;
+          max = std::max(max, logits[n(cell)]);
+        }
+        double sum = 0.0;
+        std::vector<double> out(n(d));
+        for (std::int64_t cell = 0; cell < cells; ++cell) {
+          const double p = std::exp(logits[n(cell)] - max);
+          sum += p;
+          for (std::int64_t j = 0; j < d; ++j)
+            out[n(j)] += p * ggml_fp16_to_fp32(v16[n((((h * cells) + cell) * d) + j)]);
+        }
+        for (std::int64_t j = 0; j < d; ++j)
+          want[n((((r * test.heads) + h) * d) + j)] = out[n(j)] / sum;
+      }
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "maskless tower attention");
+  }
+}
+
 // Muse Glimmer's attention (D128, 32 query heads over 2 KV heads, one mask
 // plane, 256-padded cells) takes upstream's kernel choice
 // (ggml_cuda_get_best_fattn_kernel, fattn.cu:632-664, on a device of Ada or

@@ -1020,13 +1020,16 @@ AdmittedNumerics(const spec::ModelSpec& model, const spec::Source& source,
                           effective.device, backend.ConstructionFunding());
 }
 
+namespace {
+// One typed (kImage pipeline) stage's graph joined with the component sites
+// its generated stage spec declares and the accepted evidence, under the
+// given active source and semantic identities.
 std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>
-AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition& composition,
-                      const ir::Graph& graph, const spec::ModelSpec& stage_spec,
-                      std::uint16_t stage, const planner::DeviceFacts& device,
-                      std::shared_ptr<const kernels::ConstructionFunder> funder) {
-  if (!OriginsWellFormed(composition.sources()))
-    return Refused("image numerical evidence has no valid active source identity");
+TypedStageNumerics(NumericalPipeline pipeline, const base::Sha256Digest& identity,
+                   const base::Sha256Digest& semantic, const ir::Graph& graph,
+                   const spec::ModelSpec& stage_spec, std::uint16_t stage,
+                   const planner::DeviceFacts& device,
+                   const std::shared_ptr<const kernels::ConstructionFunder>& funder) {
   if (stage_spec.stages.size() != 1)
     return Refused("image numerical projection needs the generated stage spec");
   auto instances = components::InstancesOf(stage_spec, 0);
@@ -1043,8 +1046,6 @@ AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition
     for (const auto& instance : layer) retain(instance);
   if (instances->final_norm) retain(*instances->final_norm);
   if (instances->output) retain(*instances->output);
-  const auto identity = ImageCompositionIdentity(composition);
-  const auto semantic = family.Digest();
   return ProjectNumerics(
       identity, semantic, funder, [&](const auto& record) -> std::expected<void, std::string> {
         for (const auto& node : graph.nodes()) {
@@ -1073,7 +1074,7 @@ AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition
               if (!components::NumericalSiteApplies(site, instance, anchor, role, encoding))
                 continue;
               for (const auto& evidence : ComponentNumericalEvidenceTable()) {
-                if (!EvidenceJoinsSite(evidence, NumericalPipeline::kImage, site,
+                if (!EvidenceJoinsSite(evidence, pipeline, site,
                                        instance.def->kind, role, encoding, device))
                   continue;
                 auto digest = NumericalDigest(evidence.digest);
@@ -1111,6 +1112,31 @@ AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition
         }
         return {};
       });
+}
+}  // namespace
+
+std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>
+AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition& composition,
+                      const ir::Graph& graph, const spec::ModelSpec& stage_spec,
+                      std::uint16_t stage, const planner::DeviceFacts& device,
+                      std::shared_ptr<const kernels::ConstructionFunder> funder) {
+  if (!OriginsWellFormed(composition.sources()))
+    return Refused("image numerical evidence has no valid active source identity");
+  return TypedStageNumerics(NumericalPipeline::kImage, ImageCompositionIdentity(composition),
+                            family.Digest(), graph, stage_spec, stage, device, funder);
+}
+
+std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>
+AdmittedTypedNumerics(const base::Sha256Digest& source, const ir::Graph& graph,
+                      const spec::ModelSpec& stage_spec, std::uint16_t stage,
+                      const planner::DeviceFacts& device,
+                      std::shared_ptr<const kernels::ConstructionFunder> funder) {
+  if (source == base::Sha256Digest{})
+    return Refused("typed numerical evidence has no active source identity");
+  base::Sha256 hash;
+  hash.Update("llmp.numerical.typed-source.v1\n").Update(std::as_bytes(std::span(source)));
+  return TypedStageNumerics(NumericalPipeline::kEncoder, hash.Finish(), stage_spec.Digest(), graph,
+                            stage_spec, stage, device, funder);
 }
 
 std::expected<const spec::PolicyRule*, std::string> ApprovedRule(const Approval& approval,

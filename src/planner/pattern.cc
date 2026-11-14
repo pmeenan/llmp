@@ -1338,6 +1338,66 @@ void Tf32ProductRewrite(RewriteContext& c, const Match& m, std::size_t) {
   c.Set(p.out[0], c.builder().Emit(p.key, ir::ToBytes(params), src, out)[0]);
 }
 
+// VEncFA: a maskless F32 attention (the encoder towers' bidirectional
+// attention.spatial) reads its K and V rounded to F16, so a flash kernel
+// (F32 query, F16 K/V, F32 result) computes it instead of the quadratic
+// product/softmax decomposition, where its component, head size and device
+// are qualified (kF16AttentionOperands). Without a grant (or a candidate for
+// the rewritten attention and both conversions) the exact path stays.
+ir::TensorDesc F16Operand(const ir::TensorDesc& source) {
+  ir::TensorDesc rounded;
+  rounded.format = ir::Dense(format::Encoding::kF16, source.shape());
+  rounded.nb = ir::NaturalStrides(rounded.format);
+  return rounded;
+}
+std::optional<Match> F16AttentionOperandsMatch(const MatchContext& c, NodeId anchor) {
+  const auto& a = c.node(anchor);
+  if (a.key != Prim(Op::kAttention) || c.taken(anchor) || a.nsrc != 3 || a.source(3).valid() ||
+      a.source(4).valid())
+    return std::nullopt;
+  auto params = a.Params<ir::AttnParams>();
+  if (params.softcap != 0.0F || params.max_bias != 0.0F || params.window != 0 || params.sinks ||
+      params.sparse_any || params.n_kv_max != 0)
+    return std::nullopt;
+  if (!c.view().NumericallyQualified(NumericalChange::kF16AttentionOperands, c.graph(), a) &&
+      !std::ranges::contains(c.view().policy().numerical_candidates,
+                             NumericalChange::kF16AttentionOperands))
+    return std::nullopt;
+  const auto& q = c.tensor(a.src[0]);
+  const auto& k = c.tensor(a.src[1]);
+  const auto& v = c.tensor(a.src[2]);
+  const auto& y = c.tensor(a.out[0]);
+  const auto f32 = [](const ir::TensorDesc& t) {
+    return t.format.encoding == format::Encoding::kF32 && t.format.layout == format::Layout::kDense;
+  };
+  if (!f32(q) || !f32(k) || !f32(v) || !f32(y)) return std::nullopt;
+  const auto k16 = F16Operand(k), v16 = F16Operand(v);
+  for (const auto& [from, to] : {std::pair{&k, &k16}, std::pair{&v, &v16}}) {
+    const std::array<const ir::TensorDesc*, 1> src{from}, out{to};
+    if (!HasCandidateNoAllocation(c, Prim(Op::kConvert), src, out)) return std::nullopt;
+  }
+  // The flash kernels accumulate in F32; the primitive's default leaves the
+  // accumulation to its implementation, so F32 is the stricter contract.
+  params.accumulate = ir::Accumulate::kF32;
+  const std::array<const ir::TensorDesc*, 3> src{&q, &k16, &v16};
+  const std::array<const ir::TensorDesc*, 1> out{&y};
+  if (!HasCandidateNoAllocation(c, a.key, src, out, std::as_bytes(std::span(&params, 1))))
+    return std::nullopt;
+  Match match;
+  match.nodes.push_back(anchor);
+  return match;
+}
+void F16AttentionOperandsRewrite(RewriteContext& c, const Match& m, std::size_t) {
+  const auto& a = c.original().node(m.nodes.front());
+  ContextOf(c, a);
+  auto params = a.Params<ir::AttnParams>();
+  params.accumulate = ir::Accumulate::kF32;
+  auto& b = c.builder();
+  const auto k = b.Convert(c.Map(a.src[1]), format::Encoding::kF16);
+  const auto v = b.Convert(c.Map(a.src[2]), format::Encoding::kF16);
+  c.Set(a.out[0], b.Attention(c.Map(a.src[0]), k, v, TensorId{}, TensorId{}, params));
+}
+
 // Share only already explicit, individually authorized I16 products. Every
 // product remains at its original node/context; no weight readiness is moved.
 std::optional<Match> SharedI16Match(const MatchContext& c, NodeId anchor) {
@@ -2750,6 +2810,14 @@ constexpr std::array kPatterns = {
             .own_checks = true,
             .rewrite = &Tf32ProductRewrite,
             .numerical_change = NumericalChange::kTf32ProductInput,
+            .round = 1},
+    Pattern{.name = "f16_attention_operands",
+            .result = ir::Primitive(Op::kAttention),
+            .anchors = kAttentionAnchors,
+            .match = &F16AttentionOperandsMatch,
+            .own_checks = true,
+            .rewrite = &F16AttentionOperandsRewrite,
+            .numerical_change = NumericalChange::kF16AttentionOperands,
             .round = 1},
     Pattern{.name = "bf16_branch",
             .version = 2,

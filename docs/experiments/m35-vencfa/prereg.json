@@ -1,0 +1,33 @@
+{
+  "format": "llmp-vencfa-prereg/1",
+  "written": "2026-11-13, before any VEncFA quality or speed run; amended 2026-11-13 (orchestrator's image-limit ruling) before any run on the amended tree: the RTX 3080 Ti arm added, the D64 record dropped",
+  "change": "encoder towers' attention.spatial: K and V rounded to F16 (F32 Q, F32 accumulation) on GGML's group-one MMA flash attention, no mask (bidirectional over one image's patches), granted by D-126 evidence at head size 72 on the GB10 (sm_121) and on the RTX 3080 Ti (sm_86); no D64 record (Gemma 4 E4B's tower has no independent gate)",
+  "truth": {
+    "qwen_tower": "transformers fp32 tower, TF32 off, eager attention (P1c's tools/reference/qwen_tower_hf_golden.py, golden qwen_tower_hf.safetensors held on the Sparks under references/m35-p1c); the Clef tower's weights are qwen38-vision's (one inventory, 36143f70)",
+    "gemma3": "docs/experiments/m35-p3a-vision bounds-gemma3-v2.json (unchanged)",
+    "gemma4_26_31": "docs/experiments/m35-p3a3-* bounds-gemma4-{26,31}-v2.json (unchanged)",
+    "e4b_audio": "docs/experiments/m35-p4-audio bounds-p4.json and bounds-p4-resampled-v2.json (unchanged; attention.relative is not changed)"
+  },
+  "bounds": {
+    "qwen_tower_rule": "per image (wide, tall, square) and stage (block0, merged): rel_rms <= 2 x transformers' own BF16-vs-FP32 rel_rms, min_row_cosine >= 1 - 2 x (1 - BF16's); P1c's rule, factor 2",
+    "qwen_tower_bf16_spread": {
+      "copied_from": "P1c tower/golden/qwen_tower_hf.json (bf16_vs_fp32), read by the test from the held golden's JSON beside it",
+      "note": "values are read at run time, never edited"
+    },
+    "current_path_reference": "P1c job p1c-tower3, merged rel_rms 0.0197 (wide), 0.0088 (tall), 0.0072 (square): reported beside the new numbers; closer to truth, or within the rule above, passes",
+    "gemma_and_audio": "each existing gate's own committed bounds, unchanged",
+    "devices": "the Qwen tower rule is applied on each device that holds a record: spark-native on a GB10 and the native preset on the workstation's RTX 3080 Ti (gpu-discrete, under hostlock), against the same transformers fp32 golden"
+  },
+  "speed": {
+    "measure": "tower seconds per image (warm second run, VisionLlm tower counter or pipeline Run wall) for P1c's three images and squares of 1536 (2,304 cells), 1792 (3,136) and 2048 (4,096); old arm: the main-tip refbuild; comparator: llama.cpp mtmd encode on the same image where P3b-1b's mtmd build is available",
+    "rule": "D-085 coarse: new <= 1.10 x old at every size it can run; a size the old arm refuses is reported, not compared"
+  },
+  "decision_tree": [
+    "All Qwen stages within the rule on both devices and Gemma/E4B gates pass: keep both D72 records; set the record digest to the report's; raise max_pixels to the largest square of {4096, 3136, 2304} cells that encodes twice with finite rows on both devices.",
+    "A Qwen stage outside the rule on a device: inspect against the current path's numbers there; if the current path is also outside at that stage, record it (agreement is not the axis); otherwise drop that device's D72 record and report. Bounds are never widened.",
+    "max_pixels is device-independent (the spec): it rises above 2,304 cells only if every supported device (GB10, RTX 3080 Ti) keeps its D72 record and encodes the new size; otherwise it stays 2,304 and the per-device fit is reported as owed.",
+    "A Gemma D72 tower outside its bounds while Qwen passes: drop the D72 records (records are per component and head size, not per model) and report.",
+    "Speed slower than 1.10 x the old arm at a size: report; keep the grant only if quality passes and the regression is explained (e.g. a size the old arm cannot run).",
+    "Chat/decision gates (P3b-1b chat gate bounds-chat-v2, Gemma vision serving gates, P1c image arms) fail with their existing bounds: investigate; no bound change."
+  ]
+}

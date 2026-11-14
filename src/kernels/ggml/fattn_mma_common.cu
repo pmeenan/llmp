@@ -13,6 +13,12 @@ DECL_FATTN_MMA_F16_CASE(64, 64, 8, 1);
 // above 4: gpt-oss's 64 over 8), eight query rows a head group.
 DECL_FATTN_MMA_F16_CASE(64, 64, 8, 8);
 DECL_FATTN_MMA_F16_CASE(64, 64, 32, 1);
+// D72: the vision towers' heads (SigLIP and Qwen3-VL, 1152 over 16; VEncFA),
+// upstream's switch_ncols1 tiles of 8, 16, 32 and 64 query rows.
+DECL_FATTN_MMA_F16_CASE(72, 72, 8, 1);
+DECL_FATTN_MMA_F16_CASE(72, 72, 16, 1);
+DECL_FATTN_MMA_F16_CASE(72, 72, 32, 1);
+DECL_FATTN_MMA_F16_CASE(72, 72, 64, 1);
 DECL_FATTN_MMA_F16_CASE(80, 80, 8, 1);
 DECL_FATTN_MMA_F16_CASE(80, 80, 32, 1);
 DECL_FATTN_MMA_F16_CASE(96, 96, 8, 1);
@@ -36,6 +42,12 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int
     case 64:
       if (columns == 8) return MmaShape<64, 8, false, 1>(device);
       if (columns == 32) return MmaShape<64, 32, false, 1>(device);
+      break;
+    case 72:
+      if (columns == 8) return MmaShape<72, 8, false, 1>(device);
+      if (columns == 16) return MmaShape<72, 16, false, 1>(device);
+      if (columns == 32) return MmaShape<72, 32, false, 1>(device);
+      if (columns == 64) return MmaShape<72, 64, false, 1>(device);
       break;
     case 80:
       if (columns == 8) return MmaShape<80, 8, false, 1>(device);
@@ -71,6 +83,12 @@ MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group) {
     case 64:
       if (columns == 8) return &ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 8, 1>;
       if (columns == 32) return &ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 32, 1>;
+      break;
+    case 72:
+      if (columns == 8) return &ggml_cuda_flash_attn_ext_mma_f16_case<72, 72, 8, 1>;
+      if (columns == 16) return &ggml_cuda_flash_attn_ext_mma_f16_case<72, 72, 16, 1>;
+      if (columns == 32) return &ggml_cuda_flash_attn_ext_mma_f16_case<72, 72, 32, 1>;
+      if (columns == 64) return &ggml_cuda_flash_attn_ext_mma_f16_case<72, 72, 64, 1>;
       break;
     case 80:
       if (columns == 8) return &ggml_cuda_flash_attn_ext_mma_f16_case<80, 80, 8, 1>;

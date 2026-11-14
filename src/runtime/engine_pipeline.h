@@ -53,6 +53,7 @@
 #include "engine/prefill.h"
 #include "engine/staged_execution.h"
 #include "execution/sampling.h"
+#include "planner/policy.h"
 #include "runtime/api.h"
 #include "runtime/decision_record.h"
 #include "runtime/serving.h"
@@ -173,6 +174,13 @@ struct PipelineTypedSource {
   std::string lender{};
   std::vector<components::BoundTensor> lent{};
   std::function<std::uint64_t(std::string_view tensor)> lent_address{};
+  // A typed stage's numerical qualifications over its compiled graph (D-126:
+  // the declared sites of `alone`'s components, stages[stage], joined with
+  // accepted evidence on the device). Empty, or a null result: the stage
+  // plans its exact arithmetic.
+  std::function<std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>(
+      std::size_t stage, const spec::ModelSpec& alone, const ir::Graph& graph)>
+      numerics{};
 };
 // The WeightRef stage of a borrowed weight leaf in a typed graph (beyond
 // every typed stage's own index).

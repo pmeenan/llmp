@@ -393,7 +393,7 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   if (gqa_opt) {
     plan.group = 8;
     plan.columns = d128 ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : q->ne[1] <= 4 ? 4 : 8) : 8;
-  } else if (plan.head != 128) {
+  } else if (plan.head != 128 && plan.head != 72) {
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
   } else if (q->ne[1] <= 8) {
     plan.columns = 8;

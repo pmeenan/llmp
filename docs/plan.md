@@ -3600,15 +3600,30 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         text equal to PDFium's extraction, page images through the same
         preprocessing as image inputs; fuzz the converter boundary. Media
         stays with MediaIn.
-      - **VEncFA: flash attention for encoder towers** (owner, 2026-11-13).
-        The vision and audio towers' bidirectional attention materializes
-        the full score matrix through `mul_mat`; route it to GGML's flash
-        attention with a non-causal mask in the shared attention component.
-        This lifts the 2,304-cell image cap (P3b-1b, GGML's int32 stride on
-        the score matrix) toward mtmd's 4,096 and should cut Clef-Flash's
-        image encode (0.05-0.28 s against a 0.15-0.24 s token stage, P1c).
-        Add counters for host decode and resize, so the host's share is
-        measured, not assumed.
+      - **VEncFA: flash attention for encoder towers** (owner, 2026-11-13;
+        *measured, not adopted*: [report](experiments/m35-vencfa/README.md)).
+        The towers' bidirectional attention ran on GGML's maskless MMA flash
+        attention with F16 K/V: 2.3 to 3.3 times faster on the GB10 (0.47 s
+        against 1.09 s at 1,024 cells, 1.47 s against 4.79 s at 2,304, 3.86 s
+        at 4,096; RTX 3080 Ti 1.85 s at 4,096) and no longer bound by the
+        int32 score stride. It fails two quality gates against independent
+        truth on the GB10 (Gemma 4 31B tower min row cosine 0.9753 against
+        0.9851, main 0.9916; Clef BF16 image case 0 0.00121 against 0.001,
+        main 0.00076), because the kernel also rounds Q and P to F16. No
+        evidence record is accepted, so the default stays exact and the image
+        cap stays 2,304 cells. Landed and inert: `kEncoder` evidence,
+        grants for typed pipelines (a bug fix), the `f16_attention_operands`
+        pattern, D72 kernel instances, the maskless capability, and the
+        media decode/resize/tower counters.
+      - [ ] **VEncFA-2: encoder flash attention that keeps Q and P in F32.**
+        A flash path whose Q and softmax P stay F32, for example GGML's
+        fattn-tile kernel at F32 precision reading F16 K/V (D72 included),
+        re-gated on the same towers (Gemma 4 31B and 26B, Gemma 3, the Qwen
+        tower against transformers float32, Clef BF16) and on speed against
+        the exact path. It lifts the 2,304-cell cap to mtmd's 4,096 if it
+        passes. An option, not a requirement: an opt-in per-alias mode for
+        the measured F16 path (rule 11: quality-for-speed trades are per
+        alias, off by default).
 - [ ] **Decision models over the Jev API** (D-101, the owner,
       2026-10-02; *Clef-Flash and Clef served (slice P1): `EngineDecision`
       over the decision-head components (`src/components/decision_head.cc`,

@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +40,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/sha256.h"
 #include "components/state_encoding.h"
 #include "components/step.h"
 #include "engine/support.h"
@@ -3052,6 +3054,103 @@ TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoe
     EXPECT_EQ(has("ggml.flash_attn_ext.vec_common"), c.vec);
     EXPECT_EQ(has("ggml.flash_attn_ext.mma_common"), c.mma);
   }
+}
+
+// VEncFA: an encoder tower's maskless F32 attention (attention.spatial's Q,
+// K and transposed-view V) qualified for kF16AttentionOperands on a GB10
+// plans as two F16 conversions and the group-one tensor-core flash kernel;
+// unqualified, or at a head size no flash kernel compiles, it keeps its
+// exact decomposition.
+TEST(GgmlLowerTest, QualifiedTowerAttentionRunsTheMaskOptionalFlashKernel) {
+  const auto registry = PlanningRegistry();
+  constexpr std::uint64_t kPixels = 256, kHeads = 16;
+  const auto graph = [](std::uint64_t dim) {
+    ir::Builder b;
+    b.SetComponent(1);
+    b.SetOwner(0);
+    const auto f32 = [](std::uint64_t a, std::uint64_t c, std::uint64_t d) {
+      return ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({a, c, d}));
+    };
+    const auto q = b.Cont(b.Transpose(b.Input(f32(kPixels, dim, kHeads))));
+    const auto k = b.Cont(b.Transpose(b.Input(f32(kPixels, dim, kHeads))));
+    const auto v = b.Transpose(b.Input(f32(kPixels, dim, kHeads)));
+    b.Output(b.Attention(q, k, v, {}, {},
+                         {.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim)))}));
+    return std::move(b).Finish();
+  };
+  // The tower's grant, as typed admission projects it: the attention's
+  // component, anchor and exact query shape on the GB10.
+  const auto qualified = [](const ir::Graph& g) {
+    const auto source = llmp::base::Sha256{}.Update("vencfa tower source").Finish();
+    const auto semantic = llmp::base::Sha256{}.Update("vencfa tower spec").Finish();
+    const auto evidence = llmp::base::Sha256{}.Update("vencfa synthetic evidence").Finish();
+    std::vector<pl::NumericalQualification> entries;
+    for (const auto& node : g.nodes()) {
+      if (node.key != ir::Primitive(ir::Op::kAttention)) continue;
+      std::vector<const ir::TensorDesc*> sources, outputs;
+      for (const auto id : node.sources()) sources.push_back(id.valid() ? &g.tensor(id) : nullptr);
+      for (const auto id : node.outputs()) outputs.push_back(&g.tensor(id));
+      const auto shape = pl::ShapeOfNode(node.key, sources, outputs);
+      entries.push_back({.change = pl::NumericalChange::kF16AttentionOperands,
+                         .evidence = evidence,
+                         .source = source,
+                         .semantic = semantic,
+                         .stage = 0,
+                         .component = node.component,
+                         .anchor = node.key,
+                         .arch = kGb10,
+                         .min_rows = shape.rows,
+                         .max_rows = shape.rows,
+                         .max_k = shape.k,
+                         .max_n = shape.n,
+                         .exact_shape = true});
+    }
+    pl::Policy policy;
+    auto bound = pl::NumericalQualifications::Bind(entries, source, semantic);
+    EXPECT_TRUE(bound) << (bound ? "" : bound.error());
+    if (bound) policy.numerical = std::move(*bound);
+    policy.active_stage = 0;
+    return policy;
+  };
+  const auto names = [&](const pl::StepPlan& plan) {
+    std::vector<std::string> out;
+    for (const auto& step : plan.steps) out.push_back(registry.at(step.implementation).name);
+    return out;
+  };
+  const auto flash = [](const std::vector<std::string>& steps) {
+    return std::ranges::count_if(
+        steps, [](const std::string& name) { return name.starts_with("ggml.flash_attn_ext"); });
+  };
+  for (const std::uint64_t dim : {72U, 64U}) {
+    SCOPED_TRACE(dim);
+    auto tower = graph(dim);
+    ASSERT_TRUE(tower) << tower.error().detail;
+    auto plan = pl::Plan(tower->Clone(), registry, MeasuredGb10(), qualified(*tower));
+    ASSERT_TRUE(plan) << plan.error().detail;
+    const auto applied =
+        std::ranges::find(plan->applied, "f16_attention_operands", &pl::Applied::pattern);
+    ASSERT_NE(applied, plan->applied.end());
+    EXPECT_FALSE(applied->numerical_candidate);
+    const auto steps = names(*plan);
+    EXPECT_EQ(std::ranges::count(steps, "ggml.flash_attn_ext.mma_common"), 1);
+    EXPECT_EQ(flash(steps), 1);
+    EXPECT_EQ(std::ranges::count(steps, "ggml.convert"), 2);
+    // Unqualified: the exact decomposition, no conversion and no flash kernel.
+    auto exact = pl::Plan(tower->Clone(), registry, MeasuredGb10(), {});
+    ASSERT_TRUE(exact) << exact.error().detail;
+    EXPECT_TRUE(std::ranges::none_of(exact->applied, [](const pl::Applied& a) {
+      return a.pattern == "f16_attention_operands";
+    }));
+    EXPECT_EQ(flash(names(*exact)), 0);
+  }
+  // A head size with no compiled flash kernel stays exact even when qualified.
+  auto wide = graph(384);
+  ASSERT_TRUE(wide) << wide.error().detail;
+  auto plan = pl::Plan(wide->Clone(), registry, MeasuredGb10(), qualified(*wide));
+  ASSERT_TRUE(plan) << plan.error().detail;
+  EXPECT_TRUE(std::ranges::none_of(
+      plan->applied, [](const pl::Applied& a) { return a.pattern == "f16_attention_operands"; }));
+  EXPECT_EQ(flash(names(*plan)), 0);
 }
 
 TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) {

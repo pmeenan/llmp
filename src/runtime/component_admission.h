@@ -282,6 +282,15 @@ AdmittedImageNumerics(const spec::ModelSpec& family, const artifact::Composition
                       const ir::Graph& graph, const spec::ModelSpec& stage_spec,
                       std::uint16_t stage, const planner::DeviceFacts& device,
                       std::shared_ptr<const kernels::ConstructionFunder> funder);
+// The same join for a typed stage compiled alone from its own artifact (a
+// vision or audio encoder tower): `source` is that stage's source identity
+// (the typed build's plan key), `stage_spec` the stage alone as its kImage
+// spec, which is also the semantic identity.
+std::expected<std::shared_ptr<const planner::NumericalQualifications>, std::string>
+AdmittedTypedNumerics(const base::Sha256Digest& source, const ir::Graph& graph,
+                      const spec::ModelSpec& stage_spec, std::uint16_t stage,
+                      const planner::DeviceFacts& device,
+                      std::shared_ptr<const kernels::ConstructionFunder> funder);
 // The approval's planning policy rule for an envelope (its mapping's first
 // rule whose gate, by the approval's gates, and envelope hold; null: none).
 std::expected<const spec::PolicyRule*, std::string> ApprovedRule(const Approval& approval,

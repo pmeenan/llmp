@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <optional>
@@ -17,6 +19,11 @@ namespace llmp::runtime {
 namespace {
 
 std::unexpected<std::string> Error(std::string what) { return std::unexpected(std::move(what)); }
+
+std::uint64_t Nanoseconds(std::chrono::steady_clock::duration d) {
+  return static_cast<std::uint64_t>(
+      std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()));
+}
 
 // A typed candidate's ID: the staged executor's handle with this bit set
 // (the LLM's handles never carry it; one that would is not offered), as
@@ -511,13 +518,19 @@ Status VisionLlm::RecoverInPlace() {
   if (typed_) typed_->DropPlans();
   return {};
 }
+VisionLlm::MediaTimes VisionLlm::media_times() const {
+  return {.decode_ns = decode_ns_, .resize_ns = resize_ns_, .tower_ns = tower_ns_};
+}
+VisionLlm::MediaTimes VisionLlm::last_media_times() const {
+  return {.decode_ns = last_decode_ns_, .resize_ns = last_resize_ns_, .tower_ns = last_tower_ns_};
+}
 std::string VisionLlm::extra() const {
   auto llm = Llm::extra();
   // The LLM's object with the encoder's counts beside it.
   const auto typed = std::format(
-      R"("vision":{{"images":{},"invocations":{},"under_cohort_lease":{},"geometry_refused":{},"rows_per_image":{},"typed":{}}})",
-      images_, batches_, under_lease_, geometries_retired_, contract_.rows,
-      typed_ ? typed_->extra() : std::string("{}"));
+      R"("vision":{{"images":{},"invocations":{},"under_cohort_lease":{},"geometry_refused":{},"rows_per_image":{},"decode_ns":{},"resize_ns":{},"tower_ns":{},"typed":{}}})",
+      images_, batches_, under_lease_, geometries_retired_, contract_.rows, decode_ns_.load(),
+      resize_ns_.load(), tower_ns_.load(), typed_ ? typed_->extra() : std::string("{}"));
   if (llm.size() >= 2 && llm.back() == '}')
     return llm.substr(0, llm.size() - 1) + (llm.size() > 2 ? "," : "") + typed + "}";
   return "{" + typed + "}";
@@ -535,8 +548,10 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   const auto spec = chat::WithMostPixels(contract_.input, most);
   auto options = DecodeOptionsOf(contract_, plan->width, plan->height, most);
   options.cancelled = cancelled;
+  const auto decode_start = std::chrono::steady_clock::now();
   auto decoded = chat::DecodeImage(bytes, bounds, options);
   if (!decoded) return Error(decoded.error());
+  const auto resize_start = std::chrono::steady_clock::now();
   auto fitted = chat::FitSizeOf(plan->width, plan->height, spec);
   if (!fitted) return Error(fitted.error());
   auto rows = RowsOf(plan->width, plan->height, most);
@@ -546,6 +561,13 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
   auto image = chat::FitImage(*decoded, spec, plan->width, plan->height);
   if (!image) return Error(image.error());
   auto planes = chat::PlanarUnit(*image);
+  const auto resize_end = std::chrono::steady_clock::now();
+  const auto decode = Nanoseconds(resize_start - decode_start);
+  const auto resize = Nanoseconds(resize_end - resize_start);
+  decode_ns_ += decode;
+  resize_ns_ += resize;
+  last_decode_ns_ = decode;
+  last_resize_ns_ = resize;
   const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
   if (pixels > UINT32_MAX || planes.size() != pixels * 3)
     return Error("a fitted image differs from the encoder's input");
@@ -683,6 +705,7 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
         image->planes.size() != std::size_t{image->pixels} * image->channels ||
         std::uint64_t{image->width} * image->height != image->pixels)
       return Error("an image to encode is not fitted");
+    const auto tower_start = std::chrono::steady_clock::now();
     // A dynamic geometry's owner states its own planes' shape (an audio
     // window's every one).
     const std::array owners{PipelineOwner{
@@ -716,6 +739,9 @@ std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
       for (std::uint64_t c = 0; c < width; ++c)
         row_major[r * width + c] = output.values[r + rows * c];
     out.push_back(std::move(row_major));
+    const auto tower = Nanoseconds(std::chrono::steady_clock::now() - tower_start);
+    tower_ns_ += tower;
+    last_tower_ns_ = tower;
     ++batches_;
     ++images_;
     if (!keep.empty()) ++under_lease_;
