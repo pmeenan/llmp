@@ -231,6 +231,9 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   shared and 98/99 FrozenDigests, attention and model tests; the one failure was K2's stale
   `CommonMmaGroupsEightQueryHeadsForGptOssPrefill` expectation (ratio 4 now takes the 4-head tile),
   fixed, then GgmlExtOpsTest 94/94 (job `k2-fix`).*
+- **IC-6:** after F4a, F11-2a and MediaIn. *2026-11-14 on MediaIn's merged tree (spark, job `ic6`):
+  4,827/4,827 shared, then FrozenDigests, GGML attention ops, Vision and Audio serving 96/96; one
+  `DISABLED_` timing benchmark not run.*
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
