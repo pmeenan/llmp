@@ -164,6 +164,19 @@ class Inventory(unittest.TestCase):
         self.link_lines = "  LINK_LIBRARIES = -Wl,-lexternal\n"
         self.check(1, "not a declared platform library")
 
+    def test_optional_module_library_by_name_accepted(self):
+        lib = self.build / self.component_output / "install/lib"
+        lib.mkdir(parents=True)
+        (lib / "libexternal.so").write_text("")
+        self.receipt["components"][0]["tier"] = "optional"
+        self.link_lines = f"  LINK_LIBRARIES = -lexternal\n  LINK_PATH = -L{lib}\n"
+        self.check()
+        self.receipt["components"][0]["tier"] = "core"
+        self.check(1, "not a declared platform library")
+        self.receipt["components"][0]["tier"] = "optional"
+        self.link_lines = "  LINK_LIBRARIES = -lexternal\n"  # no -L from the module
+        self.check(1, "not a declared platform library")
+
     def test_split_library_flag_rejected(self):
         self.link_lines = "  LINK_LIBRARIES = -l external\n"
         self.check(1, "not a declared platform library")

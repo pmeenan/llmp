@@ -526,7 +526,18 @@ def main() -> int:
         # CMake's LINKER: options arrive as -Wl,... or -Xlinker. Inspect
         # their payload as well as direct driver flags (especially for CUDA,
         # whose link rules do not produce a linker dependency file).
-        arguments = iter(expand_linker_options(arguments))
+        arguments = expand_linker_options(arguments)
+        # -L directories of this link that belong to an optional module's
+        # component: its own libraries (D-136) are named with -l from there.
+        module_dirs = []
+        for a in arguments:
+            if a.startswith("-L") and len(a) > 2:
+                d = os.path.realpath(a[2:] if os.path.isabs(a[2:]) else os.path.join(build, a[2:]))
+                rel = os.path.relpath(d, build)
+                owner = next((cid for prefix, cid in outputs.items() if rel.startswith(prefix + "/")), None)
+                if owner is not None and components[owner]["tier"] == "optional":
+                    module_dirs.append(d)
+        arguments = iter(arguments)
         for arg in arguments:
             if arg in ("-rpath", "--rpath", "-rpath-link", "--rpath-link", "-soname", "--soname",
                        "-z", "-u", "--undefined", "-e", "--entry", "--defsym", "-Map", "--dependency-file"):
@@ -542,7 +553,11 @@ def main() -> int:
                 value = next(arguments, "")
                 arg = flag + value
             if arg.startswith("-l"):
-                if arg[2:] not in PLATFORM_LIBRARIES:
+                if arg[2:] in PLATFORM_LIBRARIES:
+                    pass
+                elif any(os.path.exists(os.path.join(d, f"lib{arg[2:]}.so")) for d in module_dirs):
+                    pass  # an optional module's own shared library (D-136)
+                else:
                     problems.append(f"{output} links {arg}, which is not a declared platform library")
             elif arg.startswith("-L"):
                 classify(arg[2:], output, count_used=False)
