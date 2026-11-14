@@ -279,7 +279,7 @@ void Llm::PromptSession::NextPhase() {
 Status Llm::PromptSession::Fail(std::string error) {
   branch_.needs_clear_ = branch_.needs_clear_ || !model_.StateUsableFor(branch_);
   if (branch_.needs_clear_) {
-    model_.ReleaseTokens(branch_.history_, branch_.history_charge_);
+    model_.ReleaseHistory(branch_);
   }
   last_.clear();
   chosen_.reset();
@@ -692,7 +692,7 @@ Status Llm::PromptSession::Finish() {
     if (scoring_ && ran_ && run_.chunks != 0) {
       if (auto settled = model_.SettleFor(branch_); !settled) {
         branch_.needs_clear_ = true;
-        model_.ReleaseTokens(branch_.history_, branch_.history_charge_);
+        model_.ReleaseHistory(branch_);
         last_.clear();
         ran_ = std::move(settled);
       }
@@ -779,7 +779,7 @@ Status Llm::Prefill(Branch& branch, std::span<const std::int32_t> tokens, std::v
   if (!ran) {
     branch.needs_clear_ = !StateUsableFor(branch);
     if (branch.needs_clear_) {
-      ReleaseTokens(branch.history_, branch.history_charge_);
+      ReleaseHistory(branch);
     } else {
       PublishTokens(branch, all, all_charge, completed);
     }

@@ -33,6 +33,9 @@ class EngineLlmTest : public LlmFixture {};
 // integration controls over the real slot copy/restore path on the fake node;
 // no test receives a writable pointer into the opaque snapshot.
 namespace {
+// Pads the partial prompt so its first verify starts 253 cells in: its three
+// real rows end at the 256-cell read class.
+constexpr std::int32_t kPadding = 230;
 // The head's cycle by position (StartHistoryOnly): n tokens after a prompt of `size`.
 std::vector<std::int32_t> CycleAfter(std::size_t size, std::size_t n) {
   std::vector<std::int32_t> out;
@@ -2899,6 +2902,52 @@ TEST_F(EngineLlmTest, DrafterlessHistoryCopyProposesFromGeneratedTokens) {
   EXPECT_GT(llm_->counts().accepted, 0U);
 }
 
+// The history index (HDraft-b) follows the conversation: built and charged to
+// the token pool while it generates, kept (and extended, not rebuilt) into a
+// continuing turn, and dropped with its charge at every conversation
+// boundary (Clear, Conversation::kNew) and wherever the history is released.
+TEST_F(EngineLlmTest, DrafterlessHistoryIndexFollowsTheConversation) {
+  StartHistoryOnly();
+  const auto prompt = std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  auto generate = [&](std::span<const std::int32_t> tokens) {
+    Open({&BranchAt(0)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+    rt::GenerateOptions options;
+    options.max_tokens = 24;
+    options.stop = false;
+    rt::Generation out;
+    ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+    Close();
+    EXPECT_EQ(out.tokens, CycleAfter(tokens.size(), 24));
+  };
+  generate(prompt);
+  const auto& index = rt::LlmTestAccess::HistoryIndex(BranchAt(0));
+  EXPECT_GT(index.size(), prompt.size());
+  EXPECT_EQ(index.rebuilds(), 1U);  // built once, then extended as rows commit
+  EXPECT_GE(rt::LlmTestAccess::HistoryIndexCharge(BranchAt(0)), index.bytes());
+  EXPECT_GT(llm_->token_history_bytes(), BranchAt(0).history().size() * sizeof(std::int32_t));
+
+  // A continuing turn: the prompt extends the history, so the index extends.
+  std::vector<std::int32_t> turn(BranchAt(0).history().begin(), BranchAt(0).history().end());
+  turn.insert(turn.end(), {1, 2, 3});
+  generate(turn);
+  EXPECT_EQ(index.rebuilds(), 1U);
+
+  // A new conversation drops it and its charge.
+  ASSERT_TRUE(BranchAt(0).Clear());
+  EXPECT_EQ(index.size(), 0U);
+  EXPECT_EQ(index.bytes(), 0U);
+  EXPECT_EQ(rt::LlmTestAccess::HistoryIndexCharge(BranchAt(0)), 0U);
+
+  generate(prompt);
+  EXPECT_GT(index.size(), 0U);
+  ASSERT_TRUE(BranchAt(0).ReleaseIdleState());
+  EXPECT_EQ(index.size(), 0U);
+  EXPECT_EQ(rt::LlmTestAccess::HistoryIndexCharge(BranchAt(0)), 0U);
+}
+
 // After the fake's first anchor (10), the suffix 7,8,9,10 has one earlier
 // match, followed by 1,6,5 instead of the head's next token (11). No longer
 // match exists, so consensus still proposes and rejection/rollback must run.
@@ -2964,6 +3013,214 @@ TEST_F(EngineLlmTest, DrafterlessWaveOfProposingAndNonProposingUnitsRunsOneVerif
            built.shape.segments.size() == 2;
   }));
   Close();
+}
+
+// A filled verify (DecodeWork::fill_verify, HDraft-b): in a wave of two greedy
+// drafterless units, a unit's verify is padded by repeating its last row (to
+// the verify rows within 8,192 past positions, as here), so the wave takes few
+// shapes however long the proposals are. The greedy verdict
+// judges filler rows like drafts, so the outputs are the plain chains; and
+// filler is never counted as a draft, so the wave drafts and accepts exactly
+// what each request does alone (a wave of one is never filled).
+TEST_F(EngineLlmTest, DrafterlessFilledVerifyKeepsTheGreedyChainAndCountsOnlyDrafts) {
+  native_outputs_ = true;  // a device-chosen verdict: only such a unit is filled
+  StartHistoryOnly();
+  std::vector<std::int32_t> matching;
+  for (std::int32_t q = 0; q < 12; ++q) matching.push_back(10 + (q + 1) % 4);
+  // After its first token (10, at position 20) the suffix 7 8 9 10 has two
+  // earlier occurrences, continuing 1 6 5 and 1 6 4: it proposes 1 6, three
+  // rows, filled to four (the head then refuses the 1).
+  const std::vector<std::int32_t> partial{7, 8,  9, 10, 1, 6, 5, 2, 7, 8,
+                                          9, 10, 1, 6,  4, 3, 0, 7, 8, 9};
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&matching, &partial};
+
+  std::uint64_t solo_drafted = 0;
+  std::uint64_t solo_accepted = 0;
+  for (const auto* prompt : prompts) {
+    ASSERT_TRUE(BranchAt(0).Clear());
+    const auto before = llm_->counts();
+    Open({&BranchAt(0)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(*prompt, 0, head, reused));
+    rt::GenerateOptions options;
+    options.max_tokens = 24;
+    options.stop = false;
+    rt::Generation out;
+    ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+    Close();
+    EXPECT_EQ(out.tokens, CycleAfter(prompt->size(), 24));
+    solo_drafted += llm_->counts().drafted - before.drafted;
+    solo_accepted += llm_->counts().accepted - before.accepted;
+  }
+  ASSERT_GT(solo_drafted, 0U);
+  ASSERT_TRUE(BranchAt(0).Clear());
+
+  const auto before = llm_->counts();
+  const std::size_t built_before = source_->built().size();
+  Open({&BranchAt(0), &BranchAt(1)});
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 24;
+    options[i].stop = false;
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->done());
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, CycleAfter(prompts[i]->size(), 24));
+  }
+  Close();
+  // The first wave: the second request's two drafts (three rows) were filled
+  // to four (unfilled, its segment has three rows).
+  const auto built = std::span(source_->built()).subspan(built_before);
+  const auto wave = [](const auto& b) {
+    return !b.measuring && b.shape.phase == pl::Phase::kVerify && b.shape.segments.size() == 2;
+  };
+  EXPECT_FALSE(std::ranges::any_of(
+      built, [&](const auto& b) { return wave(b) && b.shape.segments[1].rows == 3; }));
+  EXPECT_TRUE(std::ranges::any_of(
+      built, [&](const auto& b) { return wave(b) && b.shape.segments[1].rows == 4; }));
+  EXPECT_EQ(llm_->counts().drafted - before.drafted, solo_drafted);
+  EXPECT_EQ(llm_->counts().accepted - before.accepted, solo_accepted);
+}
+
+// Exact verify (D-092, mode.row_invariant) with a filled verify: the real rows
+// stop before a read class (256 cells) and the filler must not cross it either,
+// or the cells the real rows read would change. The second request sits where
+// its three real rows end on the class boundary and the full fill (four rows)
+// would pass it, so its segment keeps three rows.
+TEST_F(EngineLlmTest, ExactVerifyFillStopsAtTheReadClassTheRealRowsStopBefore) {
+  native_outputs_ = true;
+  row_invariant_mode_ = true;
+  StartHistoryOnly();
+  std::vector<std::int32_t> matching;
+  for (std::int32_t q = 0; q < 12; ++q) matching.push_back(10 + (q + 1) % 4);
+  std::vector<std::int32_t> partial;
+  for (std::int32_t q = 0; q < kPadding; ++q) partial.push_back(20 + q % 11);
+  for (const std::int32_t t : {7, 8, 9, 10, 1, 6, 5, 2, 7, 8, 9, 10, 1, 6, 4, 3, 0, 7, 8, 9})
+    partial.push_back(t);
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&matching, &partial};
+  Open({&BranchAt(0), &BranchAt(1)});
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  const std::size_t built_before = source_->built().size();
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 24;
+    options[i].stop = false;
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->done());
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, CycleAfter(prompts[i]->size(), 24));
+  }
+  Close();
+  const auto built = std::span(source_->built()).subspan(built_before);
+  // Exact verify composes each unit alone: one segment per verify.
+  const auto wave = [](const auto& b) {
+    return !b.measuring && b.shape.phase == pl::Phase::kVerify && b.shape.segments.size() == 1;
+  };
+  // The partial request's first verify has three real rows; none is filled to
+  // four across the class boundary.
+  EXPECT_TRUE(std::ranges::any_of(built, [&](const auto& b) {
+    return wave(b) && b.shape.segments[0].rows == 3 && b.shape.segments[0].past == kPadding + 23;
+  }));
+  EXPECT_FALSE(std::ranges::any_of(built, [&](const auto& b) {
+    return wave(b) && b.shape.segments[0].rows == 4 && b.shape.segments[0].past == kPadding + 23;
+  }));
+}
+
+// Kept filler (fill_verify): a head that repeats one token keeps a filled
+// verify's filler row, since it repeats the token the target chooses next.
+// The reply is still the plain greedy chain, and the kept filler is reply,
+// never an accepted draft, per request and in the model's counts.
+TEST_F(EngineLlmTest, DrafterlessKeptFillerIsReplyNotAcceptedDrafts) {
+  native_outputs_ = true;
+  StartHistoryOnly();
+  source_->options().transform_logits = [](pl::Phase, std::int32_t, std::int32_t,
+                                           std::span<float> row) {
+    std::ranges::fill(row, -100.0F);
+    row[10] = 20.0F;
+  };
+  source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t,
+                                                 std::int32_t) { return 10; };
+  // The first proposes three drafts from its first step; the second, after
+  // its first token (10), finds 5 6 7 10 continuing 10 10 1 and 10 10 2: it
+  // proposes 10 10 (three rows), filled to four with a 10 the head keeps.
+  const std::vector<std::int32_t> repeating{10, 10, 10, 10, 10, 10};
+  const std::vector<std::int32_t> partial{5, 6,  7,  10, 10, 10, 1, 5, 6,
+                                          7, 10, 10, 10, 2,  0,  5, 6, 7};
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&repeating, &partial};
+  const auto before = llm_->counts();
+  Open({&BranchAt(0), &BranchAt(1)});
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 24;
+    options[i].stop = false;
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  std::uint32_t partial_waves = 0;
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    partial_waves += sessions[1]->done() ? 0 : 1;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->done());
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, std::vector<std::int32_t>(24, 10));
+    EXPECT_LE(outputs[i].accepted, outputs[i].drafted);
+  }
+  Close();
+  // Its first token comes from its prompt's head, then each wave yields one
+  // token plus its accepted drafts: fewer waves than that mean kept filler.
+  ASSERT_LT(outputs[1].accepted, 23U);
+  EXPECT_LT(partial_waves, 23U - outputs[1].accepted)
+      << partial_waves << " waves, " << outputs[1].accepted << " accepted of "
+      << outputs[1].drafted;
+  const auto drafted = llm_->counts().drafted - before.drafted;
+  const auto accepted = llm_->counts().accepted - before.accepted;
+  EXPECT_EQ(drafted, outputs[0].drafted + outputs[1].drafted);
+  EXPECT_EQ(accepted, outputs[0].accepted + outputs[1].accepted);
+  EXPECT_LE(accepted, drafted);
 }
 
 // A sampled unit (top_k 1, so its chain is the head's) beside a proposing greedy unit:

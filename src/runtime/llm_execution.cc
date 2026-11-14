@@ -217,6 +217,8 @@ Status Llm::Setup() {
   plain_policy.admit = {};
   plain_policy.depth = {};
   plain_policy.observe = {};
+  plain_policy.history_probe = {};
+  plain_policy.kept_probe = {};
   auto plain = en::DecodingOrchestrator::Make(
       *runner_, *composer_, {.kind = en::DecodingMode::Kind::kPlain}, std::move(plain_policy));
   if (!plain) return Error(std::format("model {}: {}", name_, plain.error()));
@@ -346,13 +348,14 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
       architecture_, slots_, speculate_, verify_rows_, counts_.prefill_steps,
       counts_.prefill_chunks, counts_.prefill_rows, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
       counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
-      counts_.head_rows, head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
+      counts_.head_rows, counts_.history_calls, counts_.history_extends, counts_.history_rebuilds,
+      counts_.history_ns, head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
 }
 
 // ------------------------------------------------------------------ the LLM
@@ -510,16 +513,32 @@ std::expected<std::span<const float>, std::string> Llm::LogitsRow(
 
 // ------------------------------------------------------------- decoding
 
-// A drafterless model proposes the common continuation prefix across all earlier
-// matches of its longest matching suffix (up to eight, at least four tokens).
-// The latest match supplies tokens; disagreement truncates or refuses the draft.
-// History includes generated tokens through the anchor.
-std::vector<std::int32_t> Llm::HistoryProposals(std::span<const std::int32_t> history,
-                                                std::uint32_t want) const {
+// A drafterless model proposes the common continuation prefix across the
+// eight most recent earlier occurrences of its longest matching suffix (up to
+// eight tokens, at least four) anywhere in its context (HistoryIndex, HDraft-b).
+// The latest occurrence supplies tokens; disagreement truncates or refuses the
+// draft. History includes generated tokens through the anchor. The branch's
+// index follows the history lazily (extended as it grows, rebuilt when it
+// shrinks or diverges); an index the token pool cannot fund proposes nothing.
+std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
+                                                std::span<const std::int32_t> history,
+                                                std::uint32_t want) {
   std::vector<std::int32_t> tokens;
-  const std::size_t tail = std::min(history.size(), execution::kDefaultHistoryWindow + 16);
-  const auto copied = execution::ProposeHistoryCopyDrafts(
-      history.last(tail), want, execution::kDefaultHistoryWindow, 8, kHistoryMinNgram);
+  if (want == 0) return tokens;
+  if (!FundHistoryIndex(branch, history.size(), /*granted=*/true)) {
+    DropHistoryIndex(branch, /*settle=*/false);  // mid-unit: release only
+    return tokens;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  const auto synced = branch.history_index_.Sync(history);
+  const auto copied = branch.history_index_.Propose(history, want);
+  ++counts_.history_calls;
+  counts_.history_extends += synced == execution::HistoryIndex::Synced::kExtended ? 1 : 0;
+  counts_.history_rebuilds += synced == execution::HistoryIndex::Synced::kRebuilt ? 1 : 0;
+  counts_.history_ns +=
+      static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count());
   for (const auto& p : copied) {
     if (p.token < 0 || std::cmp_greater_equal(p.token, logit_width_)) break;
     tokens.push_back(p.token);
@@ -530,13 +549,20 @@ std::vector<std::int32_t> Llm::HistoryProposals(std::span<const std::int32_t> hi
 // Whether a unit with this history speculates: always with a drafter; without
 // one, when its history proposes something (greedy requests only, since a
 // proposal is a point mass the sampled verdict has no distribution for).
-bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, const Branch& branch) const {
+bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch) {
   if (!speculate_) return false;
   if (!history_only_) return true;
   // A forced span (a tool call's certain tokens) runs plain whatever its history
   // says, so it neither needs nor asks a wave to verify (the wave splits it off).
   if (branch.tool_sampling_ != nullptr && !branch.tool_sampling_->certain().empty()) return false;
-  return !sampling(branch) && !HistoryProposals(history, 1).empty();
+  if (sampling(branch)) return false;
+  // Funded here, where the token pool may grow its grant (a step's Prepare);
+  // a refusal costs only this step's proposals.
+  if (!FundHistoryIndex(branch, history.size(), /*granted=*/false)) {
+    DropHistoryIndex(branch);
+    return false;
+  }
+  return !HistoryProposals(branch, history, 1).empty();
 }
 
 en::DecodingPolicy Llm::Policy() {
@@ -546,7 +572,10 @@ en::DecodingPolicy Llm::Policy() {
                                     std::uint32_t want) -> std::vector<std::int32_t> {
       const auto branch = this->branch(slot);
       if (!branch || sampling(**branch) || anchor_only_[slot]) return {};
-      return HistoryProposals(history, want);
+      auto given = HistoryProposals(**branch, history, want);
+      history_given_.at(slot) =
+          static_cast<std::uint32_t>(std::min<std::size_t>(given.size(), want));
+      return given;
     };
   }
   // A drafter's proposal a row: its head's most likely token (or sampled draft
@@ -826,12 +855,14 @@ en::DecodingPolicy Llm::Policy() {
           return Error("a verify returned a token outside the target vocabulary");
       const auto& read = read_rows_.at(slot);
       auto verdict = DeviceVerdict(**branch, verified, tokens, read ? &*read : nullptr, nullptr);
-      if (verdict && !branch_depth_ && verified.size() > 1) {
-        const std::size_t accepted_drafts = verdict->keep > 0 ? verdict->keep - 1 : 0;
+      const std::size_t drafts = JudgedDrafts(slot, verified.size());
+      if (verdict && !branch_depth_ && drafts > 0) {
+        const std::size_t accepted_drafts =
+            std::min<std::size_t>(verdict->keep > 0 ? verdict->keep - 1 : 0, drafts);
         BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
-                                               static_cast<std::uint32_t>(verified.size() - 1),
+                                               static_cast<std::uint32_t>(drafts),
                                                static_cast<std::uint32_t>(accepted_drafts));
-        record_calibration(verified.size() - 1, accepted_drafts);
+        record_calibration(drafts, accepted_drafts);
       }
       return verdict;
     }
@@ -908,11 +939,13 @@ en::DecodingPolicy Llm::Policy() {
         break;
       }
     }
-    if (!branch_depth_ && verified.size() > 1) {
+    if (const std::size_t drafts = JudgedDrafts(slot, verified.size());
+        !branch_depth_ && drafts > 0) {
+      const auto accepted = std::min<std::size_t>(accepted_drafts, drafts);
       BranchDecoding(**branch).ObserveDrafts(execution::ProposalSource::kLearnedDrafter,
-                                             static_cast<std::uint32_t>(verified.size() - 1),
-                                             accepted_drafts);
-      record_calibration(verified.size() - 1, accepted_drafts);
+                                             static_cast<std::uint32_t>(drafts),
+                                             static_cast<std::uint32_t>(accepted));
+      record_calibration(drafts, accepted);
     }
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
@@ -961,6 +994,42 @@ en::DecodingPolicy Llm::Policy() {
     }
     ++counts_.head_rows;
   };
+  // HDraft-b's diagnostic, installed only when its log is set (the service
+  // sets it before Setup builds the policies), so a serving model never calls
+  // it: per judged unit, the history rule's proposal length at the anchor, the
+  // drafter's depth and its kept count.
+  if (history_probe_) {
+    policy.kept_probe = [this](std::uint32_t slot, std::size_t drafter, std::uint32_t depth,
+                               std::uint32_t kept, bool complete) {
+      if (slot < history_probes_.size())
+        std::fprintf(history_probe_.get(), "u %u %zu %u %u %d\n", history_probes_[slot].length,
+                     drafter, depth, kept, complete ? 1 : 0);
+    };
+    policy.history_probe = [this](std::uint32_t slot, std::span<const std::int32_t> history) {
+      if (slot >= history_probes_.size()) return;
+      auto& probe = history_probes_[slot];
+      // Resolve earlier proposals whose committed tokens are all known (or
+      // that a mismatch or a shorter history already settles).
+      std::erase_if(probe.pending, [&](const HistoryProbe::Pending& p) {
+        if (history.size() < p.at) return true;  // a new conversation
+        std::size_t right = 0;
+        while (right < p.tokens.size() && p.at + right < history.size() &&
+               history[p.at + right] == p.tokens[right])
+          ++right;
+        const bool settled = right == p.tokens.size() || p.at + right < history.size();
+        if (settled) std::fprintf(history_probe_.get(), "h %zu %zu\n", p.tokens.size(), right);
+        return settled;
+      });
+      probe.index.Sync(history);
+      const auto proposed = probe.index.Propose(history, 8);
+      probe.length = static_cast<std::uint32_t>(proposed.size());
+      if (!proposed.empty()) {
+        HistoryProbe::Pending p{.at = history.size(), .tokens = {}};
+        for (const auto& d : proposed) p.tokens.push_back(d.token);
+        probe.pending.push_back(std::move(p));
+      }
+    };
+  }
   if (branch_depth_ && !drafter_specs_.empty()) {
     policy.depth = [this](std::uint32_t slot, std::size_t) {
       const auto b = branch(slot);
@@ -973,7 +1042,7 @@ en::DecodingPolicy Llm::Policy() {
       }
       return BranchDecoding(**b).Choose();
     };
-    policy.observe = [this](std::uint32_t slot, std::size_t, std::uint32_t depth,
+    policy.observe = [this](std::uint32_t slot, std::size_t /*drafter*/, std::uint32_t depth,
                             std::uint32_t kept, bool complete) {
       const auto b = branch(slot);
       const std::uint32_t accepted = kept > 0 ? kept - 1 : 0;
@@ -1215,12 +1284,14 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
     anchor_only_[slot] = unit.anchor_only;
+    history_given_.at(slot) = 0;
     work.push_back({.slot = slot,
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
                     .greedy = owner_device,
                     .score = {},
-                    .rotary = unit.branch->rotary_});
+                    .rotary = unit.branch->rotary_,
+                    .fill_verify = FillsVerifyFor(*unit.branch) && !unit.step.need_logits});
   }
   SyncDrafters(work);
   const bool can_readback_draft_logits =
@@ -1268,7 +1339,9 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       ++complete;
       committed += out.kept;
     }
-    counts_.accepted += out.kept - 1;
+    // A filled verify's filler rows are not drafts (fill_verify).
+    counts_.accepted += std::min<std::size_t>(out.kept - 1, out.proposed.size());
+    unit.filler_kept = out.kept - 1 - std::min<std::size_t>(out.kept - 1, out.proposed.size());
     unit.kept = out.tokens;
     if (unit.step.need_logits) {
       unit.logits = std::move(verified_rows_.at(slot));
@@ -1903,6 +1976,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
           }
           unit.kept = {*token};
           unit.drafted = 0;
+          unit.filler_kept = 0;
           if (unit.step.need_logits) unit.logits.push_back(std::move(unit.row));
           ++counts_.speculative_units;
         }
@@ -1936,6 +2010,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();
       anchor_only_[slot] = unit.anchor_only;
+      history_given_.at(slot) = 0;
       spec_work.push_back({.slot = slot,
                            .history = unit.step.all,
                            .left = std::max<std::uint32_t>(unit.step.left, 1),
@@ -1943,7 +2018,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
                            .score = {},
                            .certain = {},
                            .certain_scores = false,
-                           .rotary = unit.branch->rotary_});
+                           .rotary = unit.branch->rotary_,
+                           .fill_verify = FillsVerifyFor(*unit.branch) && !unit.step.need_logits});
       spec_indices.push_back(i);
     }
   }
@@ -2174,7 +2250,11 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       ++complete;
       committed += out.kept;
     }
-    counts_.accepted += out.kept > 0 ? out.kept - 1 : 0;
+    {
+      const std::size_t kept_rows = out.kept > 0 ? out.kept - 1 : 0;
+      counts_.accepted += std::min<std::size_t>(kept_rows, out.proposed.size());
+      unit.filler_kept = kept_rows - std::min<std::size_t>(kept_rows, out.proposed.size());
+    }
     unit.kept = out.tokens;
     if (unit.step.need_logits) {
       unit.logits = std::move(verified_rows_.at(slot));
@@ -2392,6 +2472,9 @@ Status Llm::SettleFor(Branch& branch) {
 // A new conversation's draft schedule: its own acceptance profile, never the
 // slot's last conversation's (every drafter's, DSpark's included).
 void Llm::ResetDecodingFor(Branch& branch) {
+  // The history index is the conversation's too (Clear's ReleaseHistory
+  // has dropped it already; dropping it here keeps the boundary exact).
+  DropHistoryIndex(branch);
   const auto& now = BranchDecoding(branch);
   BranchDecoding(branch) = branch_depth_
                                ? execution::DraftSchedule(branch_depth_, depth_cost_ratio_)
@@ -2432,6 +2515,7 @@ Status Llm::SpillFor(Branch& branch) {
 
 Status Llm::RestoreFor(Branch& branch) {
   if (auto built = Built(); !built) return built;
+  DropHistoryIndex(branch);
   return runner_->slots().Restore(Slot(branch));
 }
 
@@ -2572,6 +2656,7 @@ Status Llm::CompletePositionRestoreFor(Branch& branch, std::uint32_t position) {
     return completed;
   }
   ResetDrafters(Slot(branch));
+  DropHistoryIndex(branch);
   return {};
 }
 

@@ -15,6 +15,8 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <random>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -1193,7 +1195,7 @@ TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
       10, 11, 12, 13,  // current suffix matches the 4-gram
   };
 
-  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 4);
+  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 4, 4096);
   ASSERT_EQ(proposals.size(), 4U);
   EXPECT_EQ(proposals[0].token, 20);
   EXPECT_EQ(proposals[1].token, 21);
@@ -1255,6 +1257,155 @@ TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
   EXPECT_GT(report_agent.total_accepted_tokens, 0U);
   EXPECT_GT(report_agent.mean_tokens_per_step, 2.0);
   EXPECT_GT(report_agent.profile.Steps(ex::ProposalSource::kHistoryCopy), 0U);
+}
+
+// HistoryIndex against ProposeHistoryCopyDrafts' scan over the whole history
+// (a window that covers it), with every occurrence's agreement (recent
+// unbounded), at every position of each sequence, synced incrementally.
+void ExpectIndexMatchesScan(const std::vector<std::int32_t>& sequence, std::size_t want) {
+  ex::HistoryIndex index;
+  const std::span<const std::int32_t> all(sequence);
+  for (std::size_t pos = 0; pos <= sequence.size(); ++pos) {
+    const auto history = all.first(pos);
+    index.Sync(history);
+    ASSERT_EQ(index.size(), pos);
+    const auto got = index.Propose(history, want, std::numeric_limits<std::size_t>::max());
+    const auto expected = ex::ProposeHistoryCopyDrafts(history, want, pos + 1);
+    ASSERT_EQ(got.size(), expected.size()) << "position " << pos;
+    for (std::size_t k = 0; k < got.size(); ++k) {
+      EXPECT_EQ(got[k].token, expected[k].token) << "position " << pos;
+      EXPECT_EQ(got[k].source, ex::ProposalSource::kHistoryCopy);
+    }
+  }
+}
+
+TEST(HistoryIndex, MatchesTheScanOnTheWindowCase) {
+  std::mt19937 rng(20261114);
+  for (const std::uint32_t alphabet : {2U, 3U, 5U, 40U}) {
+    for (int trial = 0; trial < 6; ++trial) {
+      // Random tokens with copied spans, as an agent re-emits earlier text.
+      std::vector<std::int32_t> sequence;
+      while (sequence.size() < 300) {
+        if (sequence.size() > 16 && rng() % 3 == 0) {
+          const std::size_t from = rng() % (sequence.size() - 8);
+          const std::size_t length = 4 + (rng() % 12);
+          for (std::size_t k = 0; k < length && from + k < sequence.size(); ++k)
+            sequence.push_back(sequence[from + k]);
+        } else {
+          sequence.push_back(static_cast<std::int32_t>(rng() % alphabet));
+        }
+      }
+      for (const std::size_t want : {std::size_t{1}, std::size_t{8}}) {
+        ExpectIndexMatchesScan(sequence, want);
+      }
+    }
+  }
+}
+
+TEST(HistoryIndex, KeepsTheScansCases) {
+  // ProposeHistoryCopyDrafts' own cases, under the index's default (recent 8).
+  const std::vector<std::vector<std::int32_t>> cases = {
+      {1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4},
+      {1, 2, 3, 4, 8, 9, 0, 1, 2, 3, 4, 8, 6, 0, 1, 2, 3, 4},
+      {1, 2, 3, 4, 8, 0, 1, 2, 3, 4, 7, 0, 2, 3, 4, 9, 0, 1, 2, 3, 4},
+      {5, 5, 5, 5, 5, 5},
+      {1, 2, 3},
+      {1, 2, 3, 4},
+  };
+  for (const auto& history : cases) {
+    ex::HistoryIndex index;
+    index.Sync(history);
+    for (const std::size_t want :
+         {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{7}}) {
+      const auto got = index.Propose(history, want);
+      const auto expected = ex::ProposeHistoryCopyDrafts(history, want, 4096);
+      ASSERT_EQ(got.size(), expected.size());
+      for (std::size_t k = 0; k < got.size(); ++k) EXPECT_EQ(got[k].token, expected[k].token);
+    }
+  }
+}
+
+TEST(HistoryIndex, AgreementIsAmongTheEightMostRecentOccurrences) {
+  // The oldest occurrence of (5 6 7 8 1 2 3 4) continues 7; the nine newer
+  // continue 8.
+  std::vector<std::int32_t> history = {5, 6, 7, 8, 1, 2, 3, 4, 7};
+  for (int k = 0; k < 9; ++k) history.insert(history.end(), {5, 6, 7, 8, 1, 2, 3, 4, 8});
+  history.insert(history.end(), {5, 6, 7, 8, 1, 2, 3, 4});
+  ex::HistoryIndex index;
+  index.Sync(history);
+  // Every occurrence: ambiguous. The eight most recent: unanimous.
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 2, history.size() + 1).empty());
+  EXPECT_TRUE(index.Propose(history, 2, std::numeric_limits<std::size_t>::max()).empty());
+  const auto recent = index.Propose(history, 2);
+  ASSERT_EQ(recent.size(), 2U);
+  EXPECT_EQ(recent[0].token, 8);
+  EXPECT_EQ(recent[1].token, 5);
+}
+
+TEST(HistoryIndex, ReachesTheWholeContext) {
+  // The only earlier occurrence lies beyond the retired 4,096-token window.
+  std::vector<std::int32_t> history = {11, 12, 13, 14, 15, 16, 17};
+  for (std::int32_t k = 0; k < 6000; ++k) history.push_back(1000 + k);
+  history.insert(history.end(), {11, 12, 13, 14});
+  EXPECT_TRUE(ex::ProposeHistoryCopyDrafts(history, 3, 4096).empty());
+  ex::HistoryIndex index;
+  index.Sync(history);
+  const auto got = index.Propose(history, 3);
+  ASSERT_EQ(got.size(), 3U);
+  EXPECT_EQ(got[0].token, 15);
+  EXPECT_EQ(got[2].token, 17);
+  EXPECT_EQ(index.bytes(), ex::HistoryIndex::BytesFor(history.size()));
+  EXPECT_EQ(index.bytes(), std::uint64_t{8192} * 2 * 5 * sizeof(std::uint32_t));
+}
+
+TEST(HistoryIndex, SyncExtendsAndRebuildsOnAShorterOrDivergingHistory) {
+  std::vector<std::int32_t> history;
+  for (int k = 0; k < 3; ++k) history.insert(history.end(), {1, 2, 3, 4, 5, 6, 9});
+  history.insert(history.end(), {1, 2, 3, 4});
+  ex::HistoryIndex index;
+  index.Sync(std::span(history).first(10));
+  EXPECT_EQ(index.rebuilds(), 1U);
+  index.Sync(history);  // extends
+  EXPECT_EQ(index.rebuilds(), 1U);
+  ASSERT_EQ(index.Propose(history, 2).size(), 2U);
+  EXPECT_EQ(index.Propose(history, 2)[0].token, 5);
+  // A history the index has not been synced to proposes nothing.
+  EXPECT_TRUE(index.Propose(std::span(history).first(20), 2).empty());
+
+  // Shorter: rebuilt, and proposes as a fresh index would.
+  const auto shorter = std::span<const std::int32_t>(history).first(18);
+  index.Sync(shorter);
+  EXPECT_EQ(index.rebuilds(), 2U);
+  ex::HistoryIndex fresh;
+  fresh.Sync(shorter);
+  EXPECT_EQ(index.Propose(shorter, 3).size(), fresh.Propose(shorter, 3).size());
+
+  // Diverging at the boundary token, same length or longer: rebuilt.
+  std::vector<std::int32_t> other = history;
+  other[17] = 77;
+  index.Sync(other);
+  EXPECT_EQ(index.rebuilds(), 3U);
+  other.back() = 78;
+  index.Sync(other);  // same length, last token differs
+  EXPECT_EQ(index.rebuilds(), 4U);
+  // Diverging first token: rebuilt.
+  std::vector<std::int32_t> head = other;
+  head.push_back(1);
+  head.front() = 55;
+  index.Sync(head);
+  EXPECT_EQ(index.rebuilds(), 5U);
+
+  // Growing past its capacity rebuilds at the next power of two.
+  std::vector<std::int32_t> longer = head;
+  while (longer.size() <= 1024) longer.push_back(static_cast<std::int32_t>(longer.size()));
+  index.Sync(longer);
+  EXPECT_EQ(index.rebuilds(), 6U);
+  EXPECT_EQ(index.bytes(), ex::HistoryIndex::BytesFor(2048));
+
+  index.Reset();
+  EXPECT_EQ(index.size(), 0U);
+  EXPECT_EQ(index.bytes(), 0U);
+  EXPECT_TRUE(index.Propose({}, 2).empty());
 }
 
 }  // namespace

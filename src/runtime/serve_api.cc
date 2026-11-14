@@ -202,6 +202,13 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       dir != nullptr && dir[0] != '\0') {
     serving.diagnostic_draft_calibration = dir;
   }
+  // HDraft-b's history probe (ServingOptions::diagnostic_history_probe; a
+  // diagnostic, never in configuration).
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+  if (const char* dir = std::getenv("LLMP_DIAGNOSTIC_HISTORY_PROBE");
+      dir != nullptr && dir[0] != '\0') {
+    serving.diagnostic_history_probe = dir;
+  }
   // The history-copy quality gate's measurement of an unqualified verify
   // (ServingOptions::diagnostic_unqualified_history_rows; never in configuration).
   // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts

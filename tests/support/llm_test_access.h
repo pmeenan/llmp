@@ -98,6 +98,13 @@ struct LlmTestAccess {
   // opened (its rows then take their cells as positions in every section,
   // the behaviour before rotary maps).
   static void DropRotary(Llm::Branch& branch) { branch.ReleaseRotary(); }
+  // HDraft-b: a branch's history index and its token-pool charge.
+  static const execution::HistoryIndex& HistoryIndex(const Llm::Branch& branch) {
+    return branch.history_index_;
+  }
+  static std::uint64_t HistoryIndexCharge(const Llm::Branch& branch) {
+    return branch.history_index_charge_.bytes();
+  }
   static void ObserveDepth(Llm& model, Llm::Branch& branch, std::uint32_t depth,
                            std::uint32_t kept) {
     model.BranchDecoding(branch).Observe(depth, kept);

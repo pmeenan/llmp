@@ -243,9 +243,16 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     }
   }
   const bool speculative = options_.teacher.empty() && model_.SpeculatesFrom(all_, branch_);
+  const bool need_logits =
+      options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty();
+  // A greedy drafterless step that proposes nothing may still verify its
+  // anchor in a wave, filled to the verify rows (DecodeWork::fill_verify):
+  // it reserves a verify's tokens and state as a proposing step does.
+  const bool verify_rows =
+      speculative || (certain_rows_ == 0 && !need_logits && model_.FillsVerifyFor(branch_));
   const auto step_tokens = certain_rows_ != 0 ? static_cast<std::uint32_t>(certain_rows_ + 1)
-                           : speculative ? model_.StepTokenBoundFor(branch_, left_, speculative)
-                                         : 1U;
+                           : verify_rows      ? model_.StepTokenBoundFor(branch_, left_, true)
+                                              : 1U;
   if (options_.prepare_output && !options_.prepare_output(step_tokens)) {
     out_.cancelled = true;
     return std::unexpected("generation output preparation cancelled");
@@ -260,7 +267,7 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     return std::unexpected(ran_.error());
   }
   if (auto prepared = model_.PrepareDecodeStateFor(
-          branch_, position_, left_, static_cast<std::uint32_t>(certain_rows_), speculative);
+          branch_, position_, left_, static_cast<std::uint32_t>(certain_rows_), verify_rows);
       !prepared) {
     if (defer_capacity && model_.StateRefusedFor(branch_) && model_.StateUsableFor(branch_)) {
       // Refused before dispatch: the session stays active and unprepared,
@@ -278,8 +285,7 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
               .position = position_,
               .left = left_,
               .speculative = speculative_,
-              .need_logits = options_.keep_logits || static_cast<bool>(options_.on_logits) ||
-                             !options_.teacher.empty(),
+              .need_logits = need_logits,
               .certain = certain_rows_ != 0 ? options_.tool_sampling->certain().first(certain_rows_)
                                             : std::span<const std::int32_t>{},
               .forced = options_.tool_sampling && !options_.tool_sampling->certain().empty()};
@@ -393,7 +399,7 @@ Status Llm::GenerationSession::ApplyCertain(std::vector<float> row,
 
 Status Llm::GenerationSession::ApplySpeculative(std::vector<std::int32_t> kept,
                                                 std::vector<std::vector<float>> logits,
-                                                std::uint64_t drafted) {
+                                                std::uint64_t drafted, std::uint64_t filler_kept) {
   base::Check(prepared_ && speculative_, "applying an unprepared speculative generation step");
   prepared_ = false;
   out_.drafted += drafted;
@@ -410,7 +416,8 @@ Status Llm::GenerationSession::ApplySpeculative(std::vector<std::int32_t> kept,
     }
     return ran_;
   }
-  out_.accepted += kept.size() - 1;
+  // A filled verify's kept filler is reply, not accepted drafts.
+  out_.accepted += kept.size() - 1 - std::min<std::uint64_t>(filler_kept, kept.size() - 1);
   return ApplyTokens(std::move(kept), std::move(logits));
 }
 
@@ -647,7 +654,7 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
                  ? unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits))
              : unit.step.speculative
                  ? unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
-                                                  unit.drafted)
+                                                  unit.drafted, unit.filler_kept)
              : unit.chosen ? unit.session->ApplyChosen(*unit.chosen)
                            : unit.session->ApplyPlain(std::move(unit.row)));
     }
@@ -697,7 +704,7 @@ Status Llm::GenerationSession::Finish() {
       }
     }
     branch_.needs_clear_ = true;
-    model_.ReleaseTokens(branch_.history_, branch_.history_charge_);
+    model_.ReleaseHistory(branch_);
     Close();
     return ran_;
   }
@@ -711,7 +718,7 @@ Status Llm::GenerationSession::Finish() {
   }
   if (auto settled = model_.SettleFor(branch_); !settled) {
     branch_.needs_clear_ = true;
-    model_.ReleaseTokens(branch_.history_, branch_.history_charge_);
+    model_.ReleaseHistory(branch_);
     ran_ = settled;
   }
   Close();

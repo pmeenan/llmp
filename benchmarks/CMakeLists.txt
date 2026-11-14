@@ -47,6 +47,11 @@ target_link_libraries(llmp_sampling_bench PRIVATE llmp_sampling llmp_warnings)
 add_executable(llmp_history_copy_replay history_copy_replay.cc)
 target_link_libraries(llmp_history_copy_replay PRIVATE llmp_sampling llmp_warnings)
 
+# The whole-context history index's rebuild and decode-step costs
+# (execution/history_drafts.h; docs/experiments/m35-hdraft-b/).
+add_executable(llmp_history_index_bench history_index_bench.cc)
+target_link_libraries(llmp_history_index_bench PRIVATE llmp_sampling llmp_warnings)
+
 # How far exact repeats reach on a recorded agent workload: offline, CPU-only
 # (docs/experiments/m35-hdraft/).
 add_executable(llmp_history_reach history_reach.cc)

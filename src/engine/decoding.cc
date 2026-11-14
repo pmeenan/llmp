@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <format>
@@ -676,6 +677,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
+  if (policy_.history_probe) {
+    for (std::size_t i = 0; i < work.size(); ++i)
+      if (units[i].live) policy_.history_probe(work[i].slot, work[i].history);
+  }
+
   // History proposals (no drafter, or beyond the drafters' rows): what the
   // unit's own history says follows it, within the verify's rows.
   if (mode_.history_depth != 0 && policy_.history_propose) {
@@ -908,6 +914,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
   }
 
   // One verify of every slot's anchor and proposals.
+  const auto live_units =
+      static_cast<std::size_t>(std::ranges::count_if(units, [](const Unit& u) { return u.live; }));
   std::vector<PendingWork> pending;
   std::vector<std::vector<std::int32_t>> verified;
   std::vector<std::span<const std::int32_t>> histories;
@@ -926,11 +934,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                     std::min(work[i].left, target_context - u.positions) - 1U);
     // D-092's exact verify reads, in every row, the cells its one-row
     // decode step reads: it ends before its rows would cross a read class.
+    const auto read_class = [&](std::uint64_t end) {
+      return execution::ReadCellsFor(end, slots.read_align(0), slots.read_buckets(),
+                                     target_context);
+    };
     if (mode_.row_invariant) {
-      const auto read_class = [&](std::uint64_t end) {
-        return execution::ReadCellsFor(end, slots.read_align(0), slots.read_buckets(),
-                                       target_context);
-      };
       while (count > 0 && read_class(std::uint64_t{u.positions} + 1 + count) !=
                               read_class(std::uint64_t{u.positions} + 1))
         --count;
@@ -940,6 +948,29 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                 u.proposed.begin() + static_cast<std::ptrdiff_t>(count));
     report.outcomes[i].proposed.assign(u.proposed.begin(),
                                        u.proposed.begin() + static_cast<std::ptrdiff_t>(count));
+    if (work[i].fill_verify && work[i].greedy && drafters == 0 && live_units > 1 &&
+        !target_history) {
+      // Up to 8,192 past positions, to the verify rows (one width, so one
+      // composition a wave); beyond, where a filler row's attention costs
+      // more, to the next power of two of its own rows (an anchor alone stays
+      // one row): a few widths, filler always fewer rows than its own. An
+      // interim rule (HDraft-b's measured threshold) until verify plans are
+      // keyed by total rows (S1b-2a).
+      constexpr std::uint64_t kFullFillPast = 8192;
+      const std::uint64_t width = u.positions <= kFullFillPast
+                                      ? std::uint64_t{mode_.verify_rows()}
+                                      : std::bit_ceil(std::uint64_t{rows.size()});
+      std::uint64_t fill = std::min<std::uint64_t>(
+          {width, work[i].left, target_context - u.positions, mode_.verify_rows()});
+      // Exact verify: filler rows must not take the composition across the
+      // read class its real rows stopped before (the real rows' cells would
+      // change), so the fill stops there too.
+      if (mode_.row_invariant)
+        while (fill > rows.size() && read_class(std::uint64_t{u.positions} + fill) !=
+                                         read_class(std::uint64_t{u.positions} + 1))
+          --fill;
+      while (rows.size() < fill) rows.push_back(rows.back());
+    }
     pending.push_back({.slot = work[i].slot,
                        .stage = 0,
                        .phase = pl::Phase::kVerify,
@@ -1031,6 +1062,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       const std::uint32_t own = judged ? std::min(accepted - u.first[d], run.proposed) : 0;
       const bool complete = u.full[d] && judged && !run.refusal && run.proposed == u.depth[d] &&
                             rows == u.proposed.size() + 1;
+      if (policy_.kept_probe) policy_.kept_probe(slot, d, u.depth[d], own + 1, complete);
       if (policy_.observe)
         policy_.observe(slot, d, u.depth[d], own + 1, complete);
       else if (mode_.drafters[d].adaptive)

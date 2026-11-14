@@ -177,6 +177,12 @@ struct ServingOptions {
   // Absent from configuration; the service sets it from
   // LLMP_DIAGNOSTIC_DRAFT_CALIBRATION.
   std::filesystem::path diagnostic_draft_calibration;
+  // HDraft-b's side measurement (Llm::set_history_probe_log): a directory,
+  // in which each model with a drafter appends <model>.history-probe.txt,
+  // per unit what the history-copy rule would propose at its anchor and the
+  // drafter's kept count (counts only, never tokens). Absent from
+  // configuration; the service sets it from LLMP_DIAGNOSTIC_HISTORY_PROBE.
+  std::filesystem::path diagnostic_history_probe;
   // Confidence-budgeted verification's matched screen
   // (Llm::set_confidence_budget_costs): each width's measured waves,
   // "W:R=cost,R=cost;W:..." (draft rows verified in all, a wave's cost in

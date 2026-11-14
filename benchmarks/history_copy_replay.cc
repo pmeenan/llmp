@@ -53,11 +53,20 @@ Tally Replay(const Transcript& t, std::size_t width, std::size_t min_ngram) {
   tally.generated = t.ids.size() - t.prompt;
   std::size_t pos = t.prompt;
   const std::span<const std::int32_t> all(t.ids);
+  ex::HistoryIndex index;
   while (pos < t.ids.size()) {
     ++tally.steps;
     // The history is every token before `pos`; the model's next token is ids[pos].
-    const auto proposals = ex::ProposeHistoryCopyDrafts(all.subspan(0, pos), width,
-                                                        ex::kDefaultHistoryWindow, 8, min_ngram);
+    // The serving rule (HistoryIndex) at its n-gram bounds; other minimums
+    // scan the whole context with every occurrence's agreement.
+    const auto history = all.subspan(0, pos);
+    std::vector<ex::DraftProposal> proposals;
+    if (min_ngram == ex::HistoryIndex::kMinNgram) {
+      index.Sync(history);
+      proposals = index.Propose(history, width);
+    } else {
+      proposals = ex::ProposeHistoryCopyDrafts(history, width, history.size(), 8, min_ngram);
+    }
     std::size_t ok = 0;
     for (std::size_t d = 0; d < proposals.size(); ++d) {
       if (pos + d < t.ids.size() && proposals[d].token == t.ids[pos + d]) {

@@ -196,6 +196,15 @@ struct DecodeWork {
   bool certain_scores = false;  // genuine scores for every known row when requested
   // The slot's rotary map (SegmentWork::rotary), its target steps' own.
   std::span<const RotaryGrid> rotary{};
+  // A drafterless (history_depth) unit whose verify verdict is greedy (on the
+  // device): in a wave of several live units, its verify is filled by
+  // repeating its last row: to the mode's verify rows within 8,192 past
+  // positions, beyond to the next power of two of its rows (an anchor alone
+  // is not filled there); within `left` and the context. So
+  // a wave takes few shapes while its proposals' lengths vary and reuses their
+  // plans instead of lowering one per composition (HDraft-b). A filler row is
+  // judged like a draft: the target's own greedy token decides it.
+  bool fill_verify = false;
 };
 
 // One slot's prompt rows just committed (a prefill chunk), for its
@@ -249,6 +258,14 @@ struct DecodingPolicy {
   std::function<std::vector<std::int32_t>(std::uint32_t slot, std::span<const std::int32_t> history,
                                           std::uint32_t want)>
       history_propose;
+  // A diagnostic (HDraft-b's side measurement): shown every live unit's
+  // history through its anchor before any proposal, whatever the mode.
+  std::function<void(std::uint32_t slot, std::span<const std::int32_t> history)> history_probe;
+  // The same diagnostic's count: called beside `observe` (or the adaptive
+  // observation) for each judged drafter with its depth and kept count.
+  std::function<void(std::uint32_t slot, std::size_t drafter, std::uint32_t depth,
+                     std::uint32_t kept, bool complete)>
+      kept_probe;
   // Alternatives: the drafter for this slot's unit (the alias policy);
   // none: the adaptive choice.
   std::function<std::optional<std::size_t>(std::uint32_t slot)> choose;

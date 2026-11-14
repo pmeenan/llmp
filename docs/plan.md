@@ -748,7 +748,21 @@ D1, D2 and T9 landed; details in the audit above):
       the window's drafterless tokens a step, and 33–39% of accepted history
       tokens lie beyond 4,096 tokens. (c) **builds** as a fallback where the
       own context has no occurrence: 1.12–1.14× over (b), drafterless only.
-      Next: HDraft-b, then HDraft-c, each gated end to end.
+      *HDraft-b (2026-11-14, [report](experiments/m35-hdraft-b/README.md)):*
+      the whole-context index is built (`execution::HistoryIndex`, rebuilt from
+      history after any replacement, 4 ms for 262K tokens). The first gate
+      failed three C4 cells: the longer, more varied proposals hit cold verify
+      plan compositions. Fix: in a greedy drafterless wave, verifies are padded
+      with filler rows (full verify rows where past is at most 8,192 positions,
+      else the next power of two of the unit's rows). **Speed gate passes**: all
+      transcript cells within 1.10x on decode and prefill (worst llama32 C4
+      wall 1.117x on different token totals, 0.978x in wall seconds); the
+      standard screen shows decode up to 84% faster and nothing worse than +4.1%.
+      Tokens per unit 1.21x llama32 and 1.18x gemma3, against HDraft-a's
+      1.18-1.21x. **(a) verdict**: DSpark's mean kept-1 where the history rule
+      proposes more than 3 tokens is 2.32 (62 units; all units 1.81), between
+      the 2.2 and 2.7 bands: (a) stays open. Padding is the interim answer;
+      S1b-2a's total-row plan keys would solve it generally. Next: HDraft-c.
 - [x] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
       slot's first shape on Qwen3.8-27B); make plans slot-independent (state
       addresses as inputs); re-measure joined prefill on K1's kernel and drop the

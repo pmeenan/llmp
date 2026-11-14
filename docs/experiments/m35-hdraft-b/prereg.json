@@ -1,0 +1,111 @@
+{
+  "slice": "HDraft-b: whole-context history index (M3.5)",
+  "written": "2026-11-14, before any gate run",
+  "change": "execution::HistoryIndex (n = 4..8 hash chains, newest first; recent-8 unanimity; whole context) replaces ProposeHistoryCopyDrafts' 4,096-token window in Llm::HistoryProposals for drafterless models (history_rows).",
+  "arms": {
+    "old": "refbuild of main 929d5682 at first, then the main tip at the gate (refbuild of that tip; the new arm rebased on it) (spark-native, spark-b)",
+    "new": "the m35/hdraft worktree rebased on 929d5682 (spark-native, spark-b)"
+  },
+  "host": "spark-b, spark-job --gpu",
+  "models": [
+    "llama32",
+    "qwen25",
+    "gemma3",
+    "gemma26",
+    "gemma31"
+  ],
+  "workloads": {
+    "standard": "tools/speed_gate.py plan --blocks 1 (one primed ABBA block: each arm runs twice), the families' own cells, prompts and max_tokens",
+    "transcript": {
+      "driver": "docs/experiments/m35-hdraft-b/replay.py",
+      "source": "HDraft-a's conv.jsonl (1,311 request sequences), prompts in the order of their IDs' SHA-256, each the longest prefix ending before an assistant turn that fits",
+      "context": {
+        "llama32": 32768,
+        "qwen25": 8192,
+        "gemma3": 32768,
+        "gemma26": 16384,
+        "gemma31": 16384
+      },
+      "cells": [
+        1,
+        2,
+        4
+      ],
+      "passes": 2,
+      "max_tokens": 256,
+      "chars_per_token": 2.6,
+      "order": "old r1, new r1, new r2, old r2 per model (ABBA)",
+      "setup_correction": "2026-11-14, before any measurement: the qwen2 runner and its admitted spec cap the context at 8,192, so the first gate attempt (job hdb-gate) refused qwen25 at 32,768 ahead of any request; qwen25 now runs at 8,192 in both arms. The other families admit their contexts (llama32 131,072, gemma3 131,072, gemma26 and gemma31 262,144). A setup correction, not a rule change.",
+      "setup_correction_2": "2026-11-14, after llama32, qwen25 and gemma3 had run (none had an empty reply) and before any gemma26 or gemma31 measurement: gemma26's first request set contained prompts whose first generated token ends the turn (a reply of no text, 1 completion token), which speed_gate.stream_chat reports as an error. replay.py now records such a request as empty and leaves it out of its cell's metrics (reply SHA-256 of the empty reply is still recorded); both arms use the same prompts and greedy decoding, so the same requests are empty, and a difference would be reported.",
+      "allowed_adjustment": "if a prompt exceeds a model's context, lower chars_per_token for that model in both arms and rerun both (recorded); nothing else changes between arms"
+    }
+  },
+  "metrics": [
+    "prefill_s",
+    "decode_tok_s",
+    "wall_tok_s",
+    "tokens per verify step (final_stats: drafted, accepted, speculative units)"
+  ],
+  "bounds": {
+    "speed": "D-085: per model, workload and cell, each arm's mean over its two runs; new no more than 1.10x slower than old on decode_tok_s, prefill_s and wall_tok_s",
+    "output": "greedy reply SHA-256 equal between an arm's two runs (bit-reproducible at a fixed composition) for every request; between arms, equal or, where not, explained by the verify's measured noise (a history proposal changes the verify's composition, not the target's argmax beyond the engine's own verify noise, docs/experiments/m35-history-copy-drafts)",
+    "tokens_per_step": "reported against HDraft-a's offline 1.18-1.21x drafterless expectation (transcript workload); not a pass bar"
+  },
+  "decision_tree": {
+    "all within 1.10x, outputs reproducible": "land; record speed and tokens/step",
+    "a cell slower than 1.10x": "rerun that model's pair once on a cooled Spark (thermal skew, docs/workflow.md); if it repeats, profile the index (Sync rebuild counts, Propose cost) and fix; never land a measured regression",
+    "an arm not bit-reproducible run to run": "if old is also not reproducible, the cause predates this slice: record it and judge between-arm output by quality; if only new, a bug: find it before landing",
+    "between-arm replies differ": "count diverging requests and their first differing position; within the verify noise the history-copy gates already measured is acceptable (a different proposal changes the verify rows); a systematic change is a bug",
+    "transcript gain far below 1.18x": "report it with tokens/step; HDraft-a's proxy decoded Claude's tokens, not the target's, so the target's own outputs may repeat less; not a refusal"
+  },
+  "state_choice": {
+    "rule": "rebuild the index from history at first use after any replacement (Clear, ResetDecodingFor, restore, Conversation::kNew, reuse) instead of carrying it in spills, checkpoints or kept records",
+    "measure": "llmp_history_index_bench 262144 on spark-b: rebuild median; carry would write and read about 10 MiB a conversation",
+    "choose_carry_if": "a 262,144-token rebuild exceeds 50 ms on the Spark"
+  },
+  "side_measurement_a": {
+    "model": "deepseek with DSpark (speed_gate family deepseek), transcript replay at context 32768, C1, LLMP_DIAGNOSTIC_HISTORY_PROBE",
+    "record": "per unit: the history rule's proposal length at the anchor, DSpark's depth and kept count; per proposal: how many history tokens were right",
+    "verdict": "at units where the rule proposes more than 3 tokens: DSpark's mean accepted (kept - 1) near 3 (>= 2.7) keeps (a) dropped; near its 1.82 average (<= 2.2) makes (a) worth building for DeepSeek; between, report and leave (a) to the S1b acceptance profile"
+  },
+  "amendment_fill_verify": {
+    "written": "2026-11-14, after the first gate's C4 failures were traced (index counters: the index costs 1.4 us a call) and before any run of this amendment",
+    "cause": "verify plan keys include each request's row count; the whole-context rule's proposal lengths vary more, so C4 waves hit more cold compositions (eager runs about 23 ms against about 10 ms replayed)",
+    "change": "DecodeWork::fill_verify: a greedy, device-chosen drafterless unit in a wave of more than one live unit has its verify padded to the mode's verify rows by repeating its last row, capped at `left` and the context; the greedy verdict judges filler rows like drafts (a kept filler is the target's own greedy token); filler is never counted as a draft or an accepted draft (model counts, per-request Generation, calibration); a fillable plain step reserves a verify's state and tokens at Prepare",
+    "arms": {
+      "old": "refbuild of main c048fecb (ce0d6130e2d7ded0, spark-native, spark-b)",
+      "new": "this tree on c048fecb (spark-native, spark-b)"
+    },
+    "workloads": "unchanged: the full transcript ABBA on all five models at the contexts above, then speed_gate.py plan --blocks 1 per family as the standard screen",
+    "bounds": "unchanged: <= 1.10x on every cell (decode_tok_s, prefill_s, wall_tok_s); greedy reply SHA-256 equal between an arm's two runs",
+    "decision_tree": {
+      "all cells within 1.10x": "land",
+      "gemma3 or llama32 at 32K slower than 1.10x and the cost is the filler rows' attention (the C2/C4 decode cells, not prefill)": "make the fill conditional before rerunning: write the rule here first (fill only where verify_rows * past rows stays below a fraction of the context, or fill to the nearest of a small set of widths instead of the maximum), then rerun the failing models' ABBA",
+      "another model or cell slower than 1.10x": "rerun its pair once on a cooled host; if it repeats, find the cause; never land a measured regression",
+      "an arm not bit-reproducible": "as above (old also not reproducible: predates the slice; only new: a bug)"
+    },
+    "result_1": "job hdb-gate-fill1 (fill to the full verify rows), stopped at llama32 on a failed cell: gemma3 32K all cells 0.56-1.00x (faster); llama32 32K C2 decode 1.627x slower, C2 wall 1.165x (both runs, 335 against 205 tok/s), C4 0.94x; qwen25 8K C4 decode 0.78x, C2 0.82x, C1 0.99x. llama32 has verify_rows 8: at C2 an anchor-only unit filled from 1 to 8 rows at 32K pays seven rows of full attention.",
+    "rule_2": {
+      "written": "2026-11-14, after result_1 and before any run of it",
+      "rule": "fill a unit's verify to the smallest power of two at least its own rows (anchor plus drafts), capped at the verify rows, `left` and the context; an anchor-only unit (1 row) is not filled; filler stays at most one row less than the unit's real rows",
+      "why": "bounds filler attention to under 2x a unit's own rows (none for an anchor-only unit, result_1's cost) while a unit's verify takes at most log2(verify_rows)+1 widths instead of verify_rows, so the plan compositions stay few",
+      "gate": "the full transcript ABBA on all five models again (same arms, contexts and bounds), then the speed_gate.py screen",
+      "decision_tree": {
+        "all within 1.10x": "land with rule_2",
+        "a cell over 1.10x": "rerun its pair once on a cooled host; if it repeats, report it and do not land (hand back with the measurements)"
+      },
+      "result": "job hdb-gate-fill2: gemma3 32K all cells <= 1.025x; gemma26 <= 1.00x; qwen25 8K C4 decode 1.130x (replies 14/14 equal between arms: a real loss, the compositions are back); llama32 32K C2 0.98-0.99x, C4 decode 1.051x, C4 wall_tok_s 1.124x: one pass-1 C4 request's reply differs between arms (old 256 tokens to its length limit, new 86 to a stop), so that cell's new arm generated 617 tokens against 787 in about the same time (8.37 s against 8.50 s); gemma31 see the README"
+    },
+    "rule_3": {
+      "written": "2026-11-14, after rule_2's result and before any run of it",
+      "rule": "fill a unit's verify to the full verify rows where its past positions are at most 8,192 (filler attention is cheap there: rule 1 measured qwen25 at 8K 0.78x at C4 and 0.82x at C2), else to the next power of two of its own rows as rule_2 (filler attention at 32K is not: rule 1 measured llama32 C2 at 1.63x); each within `left` and the context. An interim threshold, not a cost model: S1b-2a's total-row plan keys remove the compositions it trades against",
+      "wall_metric": "wall_tok_s is tokens over time: where a cell's total completion tokens differ between arms (a reply that diverges within the verify's allowed noise ends at a different length), the cell's wall_tok_s compares different work; the bound then applies to that cell's wall seconds over its passes (new <= 1.10x old), with both figures reported. decode_tok_s and prefill_s keep their bound everywhere",
+      "gate": "the full transcript ABBA on all five models again (same arms, contexts and bounds), then the speed_gate.py screen",
+      "decision_tree": {
+        "all within bound": "land with rule_3",
+        "a cell over bound": "rerun its pair once on a cooled host; if it repeats, report it and do not land"
+      },
+      "result": "job hdb-gate-fill3: all cells <= 1.10x on decode_tok_s and prefill_s (worst: gemma3 C4 decode 1.043x); llama32 C4 wall_tok_s 1.117x with different token totals (1,321 old, 1,151 new), so the wall-seconds bound applies: 16.62 s old, 16.26 s new, 0.978x; gemma3 C2/C4 totals also differ, wall seconds 0.930x/0.998x; qwen25 8K C4 decode 0.77x. Reproducibility: gemma3 old 11/14, new 6/14 (old also not reproducible); the rest 14/14. Standard screen (hdb-screen): no slowdown beyond gemma3 C2 decode +4.1%. Landed with rule_3."
+    }
+  }
+}

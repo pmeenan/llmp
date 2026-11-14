@@ -309,7 +309,7 @@ implemented. History-copy drafting beside a drafter measured 0.97 to 1.00 of Qwe
 decode and is not wired. Without a drafter, the model setting `history_rows`
 ([S3](experiments/m35-history-copy-drafts/README.md)) makes a model speculate from copies of its own
 history. It is **7 by default for GGUF `llama` and `qwen2` models of head size 64, Gemma 3 (head size 256)
-and Gemma 4 without its assistant (head sizes 256 and 512)** and refused on every other recipe or head size. Measured on exactly Llama 3.2 1B Q4_K_M (2.26 times plain, output within 0.17
+and Gemma 4 without its assistant (head sizes 256 and 512)** and refused on every other recipe or head size. Its search reaches the whole context (HDraft-b, [report](experiments/m35-hdraft-b/README.md); S3's measurements below used a 4,096-token window). Measured on exactly Llama 3.2 1B Q4_K_M (2.26 times plain, output within 0.17
 nats of plain's) and Qwen2.5 0.5B FP16 (2.10 times, 0.007 nats). Unmeasured and so off or refused: head
 size 128, Gemma 2, `mistral`, EXL3 and safetensors containers, recurrent-state and other MoE models. The
 Gemmas' output equals plain only up to the model's measured batch sensitivity, as llama.cpp's does

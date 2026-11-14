@@ -319,6 +319,16 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           Log(std::format("model {}: records drafter calibration to {} (a diagnostic)", entry.name,
                           path.string()));
         }
+        if (!options_.diagnostic_history_probe.empty() && entry.drafter) {
+          const auto path = options_.diagnostic_history_probe / (entry.name + ".history-probe.txt");
+          std::FILE* file = std::fopen(path.c_str(), "a");
+          if (file == nullptr) return Error(std::format("cannot open {}", path.string()));
+          // Line-buffered: the service ends without closing the log.
+          std::setvbuf(file, nullptr, _IOLBF, 0);
+          llm->set_history_probe_log(file);
+          Log(std::format("model {}: records history probes to {} (a diagnostic)", entry.name,
+                          path.string()));
+        }
         if (!options_.diagnostic_confidence_budget.empty() && entry.drafter) {
           auto costs = ParseBudgetCosts(options_.diagnostic_confidence_budget);
           if (!costs) return Error(std::format("model {}: {}", entry.name, costs.error()));

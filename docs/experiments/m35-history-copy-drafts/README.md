@@ -63,7 +63,7 @@ MoE models (Gemma 4 26B-A4B's MoE aside), Gemma 2.
 `ProposeHistoryCopyDrafts` over the captured tokens; under greedy a proposal is
 accepted exactly when it equals the model's token, so the replay is exact. It
 cross-checks itself against `EvaluateHistoryCopyTranscript`. 320 new tokens per
-transcript, suffix 4 to 8 tokens, window 4,096. "Tokens/step" is committed
+transcript, suffix 4 to 8 tokens, window 4,096 (since replaced by HDraft-b's whole-context index). "Tokens/step" is committed
 tokens per verify with proposals alone and ignores the verify's cost.
 
 | Model | Width | Overall coverage | Accept rate | Accepted per proposing step | Tokens/step | edit / port / explain tokens/step |
@@ -317,8 +317,10 @@ a unit test: both need a node and an artifact store.
   Mistral: unmeasured, hence refused. Other Gemma quantizations and
   containers (EXL3, NVFP4, safetensors) stay off by default (the default is
   GGUF only) though the recipe's verify is qualified.
-- The search window is the last 4,096 tokens (a speed knob, not a limit);
-  long agent contexts lose older matches.
+- The search window was the last 4,096 tokens (a speed knob, not a limit);
+  long agent contexts lost older matches. HDraft-b (2026-11-14) replaced it with
+  a whole-context index ([report](../m35-hdraft-b/README.md)); the measurements
+  above are of the 4,096 window.
 
 ## 10. The Gemmas, gated on quality (slice S3g, 2026-11-05)
 

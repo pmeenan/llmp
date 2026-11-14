@@ -4,8 +4,11 @@
 #include "execution/history_drafts.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -73,6 +76,149 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t
   return {};
 }
 
+namespace {
+
+std::uint64_t HashGram(const std::int32_t* last, std::size_t n) {
+  std::uint64_t h = 0x9E3779B97F4A7C15ULL * (n + 1);
+  for (std::size_t k = 0; k < n; ++k) {
+    h ^= static_cast<std::uint32_t>(*(last - k));
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31U;
+  }
+  return h;
+}
+
+std::size_t CapacityFor(std::size_t tokens) {
+  return std::bit_ceil(std::max<std::size_t>(tokens, 1024));
+}
+
+}  // namespace
+
+std::uint64_t HistoryIndex::BytesFor(std::size_t tokens) {
+  if (tokens == 0) return 0;
+  // Chains (one entry a position) and heads (one a bucket, as many buckets
+  // as positions), for each n.
+  return std::uint64_t{CapacityFor(tokens)} * 2U * kNs * sizeof(std::uint32_t);
+}
+
+void HistoryIndex::Reset() {
+  for (std::size_t n = 0; n < kNs; ++n) {
+    head_[n] = {};
+    prev_[n] = {};
+  }
+  capacity_ = 0;
+  size_ = 0;
+  mask_ = 0;
+}
+
+void HistoryIndex::Append(std::span<const std::int32_t> history, std::size_t end) {
+  const std::int32_t* last = history.data() + end;
+  for (std::size_t n = kMinNgram; n <= kMaxNgram && n <= end + 1; ++n) {
+    auto& head = head_[n - kMinNgram][HashGram(last, n) & mask_];
+    prev_[n - kMinNgram][end] = head;
+    head = static_cast<std::uint32_t>(end + 1);
+  }
+}
+
+void HistoryIndex::Rebuild(std::span<const std::int32_t> history) {
+  ++rebuilds_;
+  const std::size_t capacity = CapacityFor(history.size());
+  if (capacity != capacity_) {
+    Reset();
+    for (std::size_t n = 0; n < kNs; ++n) {
+      head_[n].assign(capacity, 0);
+      prev_[n].assign(capacity, 0);
+    }
+    capacity_ = capacity;
+    mask_ = capacity - 1;
+  } else {
+    for (std::size_t n = 0; n < kNs; ++n) std::ranges::fill(head_[n], 0U);
+  }
+  size_ = 0;
+  for (std::size_t end = 0; end < history.size(); ++end) Append(history, end);
+  size_ = history.size();
+  if (size_ != 0) {
+    first_ = history.front();
+    boundary_ = history.back();
+  }
+}
+
+HistoryIndex::Synced HistoryIndex::Sync(std::span<const std::int32_t> history) {
+  if (history.size() == size_ && size_ != 0 && history.front() == first_ &&
+      history.back() == boundary_) {
+    return Synced::kCurrent;
+  }
+  // Positions are 32-bit (end + 1); a context never approaches that.
+  if (history.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    Reset();
+    return Synced::kReset;
+  }
+  const bool extends = size_ != 0 && history.size() > size_ && history.front() == first_ &&
+                       history[size_ - 1] == boundary_;
+  if (!extends || history.size() > capacity_) {
+    if (history.empty()) {
+      Reset();
+      return Synced::kReset;
+    }
+    Rebuild(history);
+    return Synced::kRebuilt;
+  }
+  for (std::size_t end = size_; end < history.size(); ++end) Append(history, end);
+  size_ = history.size();
+  boundary_ = history.back();
+  return Synced::kExtended;
+}
+
+std::vector<DraftProposal> HistoryIndex::Propose(std::span<const std::int32_t> history,
+                                                 std::size_t max_drafts, std::size_t recent) const {
+  if (max_drafts == 0 || recent == 0 || history.size() != size_ || size_ <= kMinNgram) return {};
+  const std::size_t stop = history.size();
+  const std::int32_t* last = history.data() + stop - 1;
+  for (std::size_t n = std::min(kMaxNgram, stop); n >= kMinNgram; --n) {
+    std::uint32_t link = head_[n - kMinNgram][HashGram(last, n) & mask_];
+    std::size_t visited = 0;
+    std::optional<std::size_t> first;
+    std::size_t count = 0;
+    std::size_t agreeing = 0;
+    while (link != 0) {
+      const std::size_t end = link - 1;
+      link = prev_[n - kMinNgram][end];
+      if (++visited > kScanLimit) break;
+      // The suffix itself (and any n-gram ending at the last position) has no
+      // continuation; an n-gram needs n tokens.
+      if (end + 1 >= stop || end + 1 < n) continue;
+      if (!std::equal(last - (n - 1), last + 1, history.data() + end - (n - 1))) continue;
+      if (!first) {
+        // The most recent occurrence: its continuation, to the budget.
+        first = end;
+        count = std::min(max_drafts, stop - (end + 1));
+      } else {
+        // Older occurrences end earlier, so each has at least `count` tokens.
+        std::size_t common = 0;
+        while (common < count && history[end + 1 + common] == history[*first + 1 + common]) {
+          ++common;
+        }
+        count = common;
+        if (count == 0) return {};  // ambiguous longest n-gram: no shorter retry
+      }
+      if (++agreeing >= recent) break;
+    }
+    if (first) {
+      std::vector<DraftProposal> proposals;
+      proposals.reserve(count);
+      for (std::size_t k = 0; k < count; ++k) {
+        proposals.push_back(DraftProposal{
+            .token = history[*first + 1 + k],
+            .source = ProposalSource::kHistoryCopy,
+            .confidence = 1.0F,
+        });
+      }
+      return proposals;
+    }
+  }
+  return {};
+}
+
 std::vector<DraftProposal> MergeDraftProposals(std::span<const DraftProposal> learned,
                                                std::span<const DraftProposal> history_copy,
                                                std::size_t max_budget) {
@@ -95,18 +241,20 @@ std::vector<DraftProposal> MergeDraftProposals(std::span<const DraftProposal> le
 
 HistoryCopyReplayReport EvaluateHistoryCopyTranscript(std::span<const std::int32_t> transcript,
                                                       std::size_t prompt_prefix_len,
-                                                      std::size_t draft_width, std::size_t window) {
+                                                      std::size_t draft_width) {
   HistoryCopyReplayReport report;
   if (transcript.size() <= prompt_prefix_len) {
     return report;
   }
   report.total_positions = transcript.size() - prompt_prefix_len;
 
+  HistoryIndex index;
   std::size_t pos = prompt_prefix_len;
   while (pos < transcript.size()) {
     ++report.verification_steps;
-    const auto proposals =
-        ProposeHistoryCopyDrafts(transcript.subspan(0, pos), draft_width, window);
+    const auto history = transcript.subspan(0, pos);
+    index.Sync(history);
+    const auto proposals = index.Propose(history, draft_width);
     if (!proposals.empty()) {
       ++report.steps_with_proposals;
       report.total_proposed_tokens += proposals.size();

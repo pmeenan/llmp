@@ -4,6 +4,7 @@
 #ifndef LLMP_EXECUTION_HISTORY_DRAFTS_H_
 #define LLMP_EXECUTION_HISTORY_DRAFTS_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -19,19 +20,82 @@ struct DraftProposal {
   float confidence = 1.0F;
 };
 
-inline constexpr std::size_t kDefaultHistoryWindow = 4096;
-
 // Suffix-matches the current request history against earlier positions within
 // `window` tokens, trying n-grams from max_ngram down to min_ngram, and proposes
 // up to `max_drafts` tokens from the most recent match of the longest matching
 // n-gram, limited to the common continuation prefix of every earlier match of
 // that same n-gram within the window. A zero common prefix returns no proposals
 // without trying shorter n-grams; a unique match keeps its original continuation.
+// A direct scan (O(window) per n): the reference HistoryIndex is tested
+// against, and the rule for experiments that vary the n-gram bounds.
 std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t> history,
-                                                    std::size_t max_drafts,
-                                                    std::size_t window = kDefaultHistoryWindow,
+                                                    std::size_t max_drafts, std::size_t window,
                                                     std::size_t max_ngram = 8,
                                                     std::size_t min_ngram = 4);
+
+// ProposeHistoryCopyDrafts' rule over a whole context, as hash chains of
+// every n-gram (n = 4..8) ending at each position, newest first: the
+// longest suffix n-gram with an earlier occurrence proposes the most recent
+// occurrence's continuation, cut to the common prefix of the `recent` most
+// recent occurrences' (8 by default; HDraft-a,
+// docs/experiments/m35-hdraft/); an ambiguous longest n-gram proposes
+// nothing. The index holds positions only, never tokens: every comparison
+// and every proposed token is read from the history a call passes, so a
+// stale index can miss an occurrence but never propose a token that history
+// does not hold. Memory: 20 bytes a token of capacity (chains) plus as much
+// again in head tables, capacity a power of two >= the history (about
+// 10 MiB at 262,144 tokens).
+class HistoryIndex {
+ public:
+  static constexpr std::size_t kMinNgram = 4;
+  static constexpr std::size_t kMaxNgram = 8;
+  static constexpr std::size_t kRecent = 8;
+  // Chain entries one n's query may visit (a bound on adversarial bucket
+  // collisions; HDraft-a hit it about once in 4x10^6 cross-scope queries).
+  static constexpr std::size_t kScanLimit = std::size_t{1} << 16U;
+
+  HistoryIndex() = default;
+  HistoryIndex(const HistoryIndex&) = delete;
+  HistoryIndex& operator=(const HistoryIndex&) = delete;
+  HistoryIndex(HistoryIndex&&) noexcept = default;
+  HistoryIndex& operator=(HistoryIndex&&) noexcept = default;
+
+  // The bytes the index holds once synced to `tokens` tokens.
+  static std::uint64_t BytesFor(std::size_t tokens);
+  std::uint64_t bytes() const { return BytesFor(capacity_); }
+  // Indexed tokens.
+  std::size_t size() const { return size_; }
+  // Rebuilds performed (tests and diagnostics).
+  std::uint64_t rebuilds() const { return rebuilds_; }
+
+  // Brings the index up to `history`: extends it when `history` extends
+  // what it indexed (its length, first and boundary tokens agree), and
+  // rebuilds it otherwise (a shorter or diverging history), or when it
+  // outgrows its capacity. Callers that replace a history invalidate the
+  // index (Reset) rather than relying on these checks.
+  enum class Synced : std::uint8_t { kCurrent, kExtended, kRebuilt, kReset };
+  Synced Sync(std::span<const std::int32_t> history);
+  // Drops everything, memory included.
+  void Reset();
+  // Up to `max_drafts` proposed tokens for the position after `history`,
+  // which Sync must have indexed (size() == history.size(); otherwise none).
+  std::vector<DraftProposal> Propose(std::span<const std::int32_t> history, std::size_t max_drafts,
+                                     std::size_t recent = kRecent) const;
+
+ private:
+  static constexpr std::size_t kNs = kMaxNgram - kMinNgram + 1;
+  void Rebuild(std::span<const std::int32_t> history);
+  void Append(std::span<const std::int32_t> history, std::size_t end);
+
+  std::size_t capacity_ = 0;
+  std::size_t size_ = 0;
+  std::size_t mask_ = 0;
+  std::int32_t first_ = 0;
+  std::int32_t boundary_ = 0;
+  std::uint64_t rebuilds_ = 0;
+  std::array<std::vector<std::uint32_t>, kNs> head_;
+  std::array<std::vector<std::uint32_t>, kNs> prev_;
+};
 
 // Merges learned drafter proposals with history-copy proposals under a total
 // budget `max_budget`, prioritizing learned proposals and filling remaining
@@ -50,12 +114,11 @@ struct HistoryCopyReplayReport {
   AcceptanceProfile profile;
 };
 
-// Simulates speculative decoding with history-copy proposals over a known
-// transcript starting after `prompt_prefix_len`.
+// Simulates speculative decoding with history-copy proposals (HistoryIndex,
+// the serving rule) over a known transcript starting after `prompt_prefix_len`.
 HistoryCopyReplayReport EvaluateHistoryCopyTranscript(std::span<const std::int32_t> transcript,
                                                       std::size_t prompt_prefix_len,
-                                                      std::size_t draft_width = 4,
-                                                      std::size_t window = kDefaultHistoryWindow);
+                                                      std::size_t draft_width = 4);
 
 }  // namespace llmp::execution
 

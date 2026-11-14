@@ -105,7 +105,8 @@ std::uint64_t Llm::token_history_bytes() const {
   std::uint64_t bytes = 0;
   for (std::uint32_t slot = 0; slot < branch_count_; ++slot) {
     const Branch& b = slot == 0 ? default_branch_ : *extra_branches_[slot - 1];
-    bytes += b.history_charge_.bytes() + b.saved_history_charge_.bytes();
+    bytes += b.history_charge_.bytes() + b.saved_history_charge_.bytes() +
+             b.history_index_charge_.bytes();
   }
   for (const auto& c : shared_prefix_checkpoints_) {
     bytes += c.tokens_charge.bytes();
@@ -115,7 +116,8 @@ std::uint64_t Llm::token_history_bytes() const {
 
 std::uint64_t Llm::IdleHistoryBytes(const Branch& branch) const {
   CheckBranch(branch);
-  return branch.history_charge_.bytes();
+  // Its history index goes with it (ReleaseIdleState's ReleaseHistory).
+  return branch.history_charge_.bytes() + branch.history_index_charge_.bytes();
 }
 
 bool Llm::HistoryReclaimable(const Branch& branch) const {
@@ -144,12 +146,39 @@ void Llm::ReleaseTokens(std::vector<std::int32_t>& tokens, MemoryCharge& charge)
   token_memory_->Settle(0, std::chrono::milliseconds{0});
 }
 
+bool Llm::FundHistoryIndex(Branch& branch, std::size_t tokens, bool granted) {
+  if (!history_only_ || !speculate_) return false;
+  const std::uint64_t need = execution::HistoryIndex::BytesFor(tokens);
+  MemoryCharge& charge = branch.history_index_charge_;
+  if (need <= charge.bytes()) return true;
+  return charge.Add(*token_memory_, need - charge.bytes(), granted);
+}
+
+void Llm::DropHistoryIndex(Branch& branch, bool settle) {
+  branch.history_index_.Reset();
+  if (history_probe_) {
+    // The diagnostic probe's state is the conversation's too.
+    auto& probe = history_probes_[Slot(branch)];
+    probe.index.Reset();
+    probe.pending.clear();
+    probe.length = 0;
+  }
+  if (branch.history_index_charge_.bytes() == 0) return;
+  branch.history_index_charge_.Reset();
+  if (settle) token_memory_->Settle(0, std::chrono::milliseconds{0});
+}
+
+void Llm::ReleaseHistory(Branch& branch) {
+  DropHistoryIndex(branch, /*settle=*/false);  // ReleaseTokens settles
+  ReleaseTokens(branch.history_, branch.history_charge_);
+}
+
 void Llm::PublishTokens(Branch& branch, std::vector<std::int32_t>& tokens, MemoryCharge& charge,
                         std::size_t size) {
   base::Check(size <= tokens.size(), "publishing beyond the funded history");
   if (size == 0) {
     ReleaseTokens(tokens, charge);
-    ReleaseTokens(branch.history_, branch.history_charge_);
+    ReleaseHistory(branch);
     return;
   }
   tokens.resize(size);
@@ -1465,7 +1494,7 @@ Status Llm::Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_char
       !adopted) {
     return refused(adopted.error());
   }
-  ReleaseTokens(branch.history_, branch.history_charge_);
+  ReleaseHistory(branch);
   branch.history_ = std::move(record.tokens);
   branch.history_charge_ = std::move(token_charge);
   branch.needs_clear_ = false;
@@ -1640,7 +1669,7 @@ void Llm::Forget(Branch& branch, const PromptSession* prompt) {
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
-  ReleaseTokens(branch.history_, branch.history_charge_);
+  ReleaseHistory(branch);
   branch.needs_clear_ = true;
 }
 
@@ -1656,7 +1685,7 @@ Status Llm::Clear(Branch& branch, const PromptSession* prompt, Conversation conv
   // (Conversation::kContinues) keeps what it has learnt.
   if (conversation == Conversation::kNew) ResetDecodingFor(branch);
   branch.score_rows_ = {};
-  ReleaseTokens(branch.history_, branch.history_charge_);
+  ReleaseHistory(branch);
   branch.needs_clear_ = false;
   branch.history_used_ = Clock::now();
   return {};
@@ -1670,7 +1699,7 @@ Status Llm::ReleaseIdleState(Branch& branch) {
   Unkeep(branch);
   branch.turn_checkpoints_.clear();
   branch.score_rows_ = {};
-  ReleaseTokens(branch.history_, branch.history_charge_);
+  ReleaseHistory(branch);
   if (auto released = ReleaseIdleStateFor(branch); !released) {
     branch.needs_clear_ = true;  // its next use clears whatever is left
     return released;
@@ -1975,6 +2004,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       Forget(branch, prompt);
       return completed;
     }
+    DropHistoryIndex(branch);
     branch.history_.resize(position);
     RestoreTurnDecodingStateFor(branch, restored_decoding);
     if (restored_taps.stages != 0)
@@ -2277,6 +2307,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           }
           c.last_used = now;
           c.reuses = hit->reuses;
+          DropHistoryIndex(branch);
           branch.history_.assign(c.tokens.begin(), c.tokens.end());
           // The branch's adaptive draft depth stays as its Clear left it
           // (the default), as for an uncached prefill: another request's
@@ -2435,6 +2466,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 if (!copy_ok) break;
               }
               if (copy_ok && CompletePositionRestoreFor(branch, position)) {
+                DropHistoryIndex(branch);
                 branch.history_.assign(peer.history_.begin(), peer.history_.end());
                 // The draft schedule stays the branch's (Clear's), as for an
                 // uncached prefill: the peer's statistics are its own.
@@ -2749,9 +2781,10 @@ Status Llm::RestoreState(Branch& branch, void* host) {
       !r) {
     if (StateRefusedFor(branch) && StateUsableFor(branch)) return r;
     branch.needs_clear_ = true;
-    ReleaseTokens(branch.history_, branch.history_charge_);
+    ReleaseHistory(branch);
     return r;
   }
+  DropHistoryIndex(branch);
   branch.history_ = branch.saved_history_;
   branch.ReleaseRotary();  // the snapshot's conversation had none
   branch.score_rows_ = branch.saved_score_rows_;
@@ -2846,9 +2879,10 @@ Status Llm::RestoreState(Branch& branch, SnapshotStore& store, const StateSnapsh
     if (retirement == engine::LiveState::CopyRetirement::kUnproven)
       store.Unproven(runner_->stream());
     branch.needs_clear_ = true;
-    ReleaseTokens(branch.history_, branch.history_charge_);
+    ReleaseHistory(branch);
     return restored;
   }
+  DropHistoryIndex(branch);
   branch.history_.assign(captured->history.begin(), captured->history.end());
   branch.ReleaseRotary();  // the snapshot's conversation had none
   branch.score_rows_ = snapshot.score_rows_;

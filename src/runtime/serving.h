@@ -715,6 +715,13 @@ class Llm : public Served {
     const std::uint32_t slot_;
     MemoryCharge history_charge_;
     std::vector<std::int32_t> history_;
+    // A drafterless model's whole-context history-copy index over its
+    // conversation (HDraft-b): rebuilt from the history, never carried in a
+    // spill, checkpoint or kept record; dropped wherever the history is
+    // released or replaced (Llm::DropHistoryIndex), and charged to the token
+    // pool beside the history.
+    execution::HistoryIndex history_index_;
+    MemoryCharge history_index_charge_;
     // A possibly run failed step invalidates this branch until native clear.
     bool needs_clear_ = false;
     // What the last ReusePrompt kept (logged once per prompt): its live
@@ -1388,7 +1395,7 @@ class Llm : public Served {
     Status ApplyChosen(std::int32_t token);
     Status ApplyCertain(std::vector<float> row, std::vector<std::vector<float>> logits);
     Status ApplySpeculative(std::vector<std::int32_t> kept, std::vector<std::vector<float>> logits,
-                            std::uint64_t drafted);
+                            std::uint64_t drafted, std::uint64_t filler_kept = 0);
     // A failed submitted step: prefix_valid requires an independently proven
     // prefix at Step::position. False invalidates history; neither proves retirement.
     Status FailStep(std::string error, bool prefix_valid = false);
@@ -1488,6 +1495,10 @@ class Llm : public Served {
     std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
     std::uint64_t greedy_tokens = 0;
     std::uint64_t head_rows = 0;  // refused device choices' rows read back
+    // Drafterless history proposals (HistoryProposals): calls, the index's
+    // syncs that extended or rebuilt it, and the calls' time.
+    std::uint64_t history_calls = 0, history_extends = 0, history_rebuilds = 0;
+    std::uint64_t history_ns = 0;
   };
   const Counts& counts() const { return counts_; }
   // The acceptance profile of the request on `slot` (its schedule's,
@@ -1504,6 +1515,13 @@ class Llm : public Served {
   void set_draft_calibration_log(std::unique_ptr<execution::DraftCalibrationLog> log) noexcept {
     draft_calibration_ = std::move(log);
   }
+  // Diagnostic (HDraft-b's side measurement): per unit of a drafter model,
+  // the history-copy rule's proposal length at its anchor beside the
+  // drafter's depth and kept count (`u LEN DRAFTER DEPTH KEPT COMPLETE`), and, once
+  // the committed tokens resolve it, how many of that proposal were right
+  // (`h LEN ACCEPTED`). Takes ownership of `file`. Set before Setup: the
+  // policies install the probe only when the log is set.
+  void set_history_probe_log(std::FILE* file) noexcept { history_probe_.reset(file); }
   // Confidence-budgeted verification: by wave width, a speculative wave's
   // cost with r draft rows in all at [r] (execution::ChooseWaveConfidenceBudgets);
   // a width without costs verifies what min_draft_confidence admits.
@@ -1522,6 +1540,9 @@ class Llm : public Served {
     std::vector<std::int32_t> kept;
     std::vector<std::vector<float>> logits;
     std::uint64_t drafted = 0;
+    // Kept tokens a filled verify's filler rows produced (fill_verify): real
+    // tokens of the reply, but not accepted drafts.
+    std::uint64_t filler_kept = 0;
     Status result;
     // Only after independently restoring this step's starting prefix.
     bool failed_prefix_valid = false;
@@ -1938,10 +1959,30 @@ class Llm : public Served {
   // after anything that changes its state from outside a unit.
   void ResetDrafters(std::uint32_t slot);
   void SyncDrafters(std::span<const engine::DecodeWork> work);
-  static constexpr std::size_t kHistoryMinNgram = 4;
-  std::vector<std::int32_t> HistoryProposals(std::span<const std::int32_t> history,
-                                             std::uint32_t want) const;
-  bool SpeculatesFrom(std::span<const std::int32_t> history, const Branch& branch) const;
+  // A drafterless model's history-copy proposals for the position after
+  // `history`, from `branch`'s index (synced to `history` first).
+  std::vector<std::int32_t> HistoryProposals(Branch& branch, std::span<const std::int32_t> history,
+                                             std::uint32_t want);
+  bool SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch);
+  // Whether a greedy drafterless unit of `branch` may have its verify filled
+  // to the verify rows (DecodeWork::fill_verify) in a wave of several: its
+  // Prepare then reserves a verify's state and tokens even when it proposes
+  // nothing, since a wave may promote it to verify its anchor (filled).
+  bool FillsVerifyFor(const Branch& branch) const {
+    return speculate_ && history_only_ && slots_ > 1 && !sampling(branch);
+  }
+  // Funds `branch`'s history index for `tokens` tokens: `granted` within the
+  // token pool's grant only (mid-unit, where the driver must not reclaim).
+  // SpeculatesFrom funds it (at a generation step's Prepare, where the pool
+  // may grow its grant) for the history it then indexes, so the unit's own
+  // proposal finds it funded; only a greedy speculating branch is charged.
+  bool FundHistoryIndex(Branch& branch, std::size_t tokens, bool granted);
+  // Drops `branch`'s history index and its charge: every release or
+  // replacement of its history, and every conversation boundary. `settle`:
+  // settle the token pool after (never in the middle of a unit).
+  void DropHistoryIndex(Branch& branch, bool settle = true);
+  // Releases `branch`'s history and its index.
+  void ReleaseHistory(Branch& branch);
   std::uint32_t Slot(const Branch& branch) const { return BranchIndex(branch); }
   Status Built() const;
   engine::DecodingPolicy Policy();
@@ -2004,6 +2045,22 @@ class Llm : public Served {
   std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
   std::unique_ptr<execution::DraftCalibrationLog> draft_calibration_;
+  struct CloseFile {
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+  };
+  std::unique_ptr<std::FILE, CloseFile> history_probe_;
+  // The probe's own index a slot (uncharged: a diagnostic), its last
+  // proposal's length and the proposals awaiting their committed tokens.
+  struct HistoryProbe {
+    execution::HistoryIndex index;
+    std::uint32_t length = 0;
+    struct Pending {
+      std::size_t at = 0;
+      std::vector<std::int32_t> tokens;
+    };
+    std::vector<Pending> pending;
+  };
+  std::array<HistoryProbe, kMaxBranches> history_probes_;
   BudgetCosts budget_costs_{};
   std::uint32_t speculative_wave_width_ = 0;  // RunSpeculative's units, for the record
   std::uint64_t speculative_waves_ = 0;       // RunSpeculative's serial, for the record
@@ -2011,8 +2068,18 @@ class Llm : public Served {
   bool history_only_ = false;  // drafterless speculation from history copies
   // Per slot, for the wave in hand: its unit verifies its anchor alone (it was
   // promoted into a verify wave without a proposal), whatever its history says,
-  // so a proposal can never outgrow the one row its state reserved.
+  // so its rows are its anchor, filled to the verify rows when it is greedy
+  // (fill_verify; its Prepare reserved them, FillsVerifyFor), never drafts.
   std::array<bool, kMaxBranches> anchor_only_{};
+  // A drafterless unit's history proposals this verify (the rest of a
+  // filled verify's rows are filler, DecodeWork::fill_verify).
+  std::array<std::uint32_t, kMaxBranches> history_given_{};
+  // The draft rows a verify of `rows` rows judged: a drafterless model's
+  // proposals only, never its filler.
+  std::size_t JudgedDrafts(std::uint32_t slot, std::size_t rows) const {
+    if (rows < 2) return 0;
+    return history_only_ ? std::min<std::size_t>(history_given_.at(slot), rows - 1) : rows - 1;
+  }
   // The runner reads back refused device choices' head rows (Setup's
   // ModelRunner::retains_head_rows), and each slot's from its last step.
   bool head_rows_ = false;

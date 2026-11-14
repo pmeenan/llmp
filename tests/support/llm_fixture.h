@@ -422,12 +422,15 @@ class LlmFixture : public ::testing::Test {
       auto parts = Build(/*drafters=*/false)(settings);
       if (!parts) return parts;
       parts->config.max_verify_rows = depth + 1;
+      // native_outputs_: the device chooses greedy tokens (plain and verify).
+      parts->device_greedy = native_outputs_;
+      parts->device_verify = native_outputs_;
       parts->config.setup_shapes.push_back(
           Wide(0, pl::Phase::kVerify, depth + 1, 256, context_rows_, slot_count_));
       parts->mode = {.kind = en::DecodingMode::Kind::kSpeculative,
                      .drafters = {},
                      .combine = en::DecodingMode::Drafters::kCascade,
-                     .row_invariant = false,
+                     .row_invariant = row_invariant_mode_,
                      .history_depth = depth};
       return parts;
     };
@@ -641,6 +644,7 @@ class LlmFixture : public ::testing::Test {
       std::nullopt};
   std::optional<llmp::execution::AdaptiveWaveMode> wave_mode_;
   bool native_outputs_ = false, mixed_causal_ = false;
+  bool row_invariant_mode_ = false;  // StartHistoryOnly: D-092's exact verify
   bool device_greedy_ = true;
   // Greedy logits heads keep their rows for a readback (FakeSourceOptions::
   // retained), measured by greedy decode (and verify) setup shapes.
