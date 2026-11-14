@@ -70,12 +70,19 @@ def main():
              "--exclude=.git", f"{ROOT}/", f"{host}:{tree}/"])
     run(["ssh", host, f"mkdir -p {tree}/build/cross/cublas"])
     data = "build/cross/tests/unit/data"
+    # The media module's shared libraries (FFmpeg) sit beside the binaries' RUNPATH
+    # ($ORIGIN/../../lib/llmp) when the build made them.
     run(["rsync", "-rlpcR", "--delete", *binaries, data, f"{host}:{tree}/"], cwd=ROOT)
+    if (ROOT / "build/cross/lib/llmp").is_dir():
+        # The build's links point at its install tree: send the files themselves.
+        run(["rsync", "-rLpcR", "--delete", "build/cross/lib/llmp", f"{host}:{tree}/"], cwd=ROOT)
     run(["ssh", host, f"for l in libcublas.so.13 libcublasLt.so.13; do test -e {lib}/$l || "
          f"{{ echo 'the Spark lacks the SDK {sdk.group(1)}: run mise run setup there' >&2; exit 1; }}; "
          f"ln -sfn {lib}/$l {tree}/build/cross/cublas/$l; done"])
     # As ctest runs them: from the binary's directory, with its data and scratch.
-    exports = ["LLMP_TEST_DATA=\"$PWD/build/cross/tests/unit/data\"",
+    # The source tree's test data, as ctest sets it (tests/unit/CMakeLists.txt); the build's
+    # copy lacks the media inputs.
+    exports = ["LLMP_TEST_DATA=\"$PWD/tests/unit/data\"",
                "LLMP_TEST_SCRATCH=\"$PWD/build/cross/tests/unit/scratch\"",
                *(shlex.quote(e) for e in args.env)]
     script = "export " + " ".join(exports) + "; rc=0; " + " ".join(

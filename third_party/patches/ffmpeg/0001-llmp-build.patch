@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..0000001
 --- /dev/null
 +++ b/llmp/CMakeLists.txt
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,167 @@
 +# SPDX-FileCopyrightText: 2026 llmpalooza contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -112,9 +112,18 @@ index 0000000..0000001
 +# The SDK's compiler, target and runtime flags, as the rest of the build
 +# compiles. The cross profile names the target and sysroot explicitly.
 +# The GCC install directory (a C++ runtime flag, shell-quoted by the SDK's
-+# toolchain file) is dropped: configure splits flags on spaces.
++# toolchain file) is unquoted, because configure splits flags on spaces. A
++# cross build needs it for configure's link test and the final links: Clang
++# finds the sysroot's crtbeginS.o and libgcc only through it.
 +string(REGEX REPLACE "'--gcc-install-dir=[^']*'" "" cflags "${CMAKE_C_FLAGS}")
 +set(ldflags "${CMAKE_SHARED_LINKER_FLAGS} -static-libgcc")
++if(CMAKE_SYSROOT AND LLMP_GCC_INSTALL_DIR)
++  if(LLMP_GCC_INSTALL_DIR MATCHES " ")
++    message(FATAL_ERROR "FFmpeg's configure cannot take a GCC install directory with spaces: ${LLMP_GCC_INSTALL_DIR}")
++  endif()
++  string(APPEND cflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++  string(APPEND ldflags " --gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
++endif()
 +if(CMAKE_C_COMPILER_TARGET)
 +  string(APPEND cflags " --target=${CMAKE_C_COMPILER_TARGET}")
 +  string(APPEND ldflags " --target=${CMAKE_C_COMPILER_TARGET}")

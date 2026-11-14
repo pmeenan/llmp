@@ -28,6 +28,22 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-074: The cross build assembled dav1d's AArch64 .S files as x86-64, and FFmpeg's configure could not link  (2026-11-14, status: worked-around, slice xdav1d)
+
+Workstation `cross` preset after MediaIn. `cmake/toolchains/sdk.cmake` gave
+only the C and C++ languages the SDK's Clang, `--target` and `-march`. dav1d's
+project enables `ASM`, so CMake found the host `cc` for it: no target, so the
+`.S` files were assembled for x86-64 ("invalid instruction mnemonic 'clz'").
+The spark-native build was unaffected because the host is the target. With
+that fixed, FFmpeg's `configure` failed its link test ("cannot open
+crtbeginS.o", "unable to find -lgcc"): patch 0001 dropped the shell-quoted
+`--gcc-install-dir` from its flags, and a cross Clang finds the sysroot's GCC
+runtime only through it. Fix: the SDK toolchain file sets `CMAKE_ASM_COMPILER`,
+`CMAKE_ASM_COMPILER_TARGET` and `CMAKE_ASM_FLAGS_INIT` like C's, and the
+FFmpeg build passes the unquoted `--gcc-install-dir` to configure's cflags and
+ldflags in a cross build. Any new project that enables `ASM` gets the target
+from the toolchain file now.
+
 ## RE-073: GGML accumulates F16 cuBLAS products in F16 and rounds their output to F16  (2026-11-13, status: worked-around, slice F11)
 
 - **Where:** GB10 (`sm_121`). GGML's `ggml_cuda_mul_mat_cublas` and

@@ -978,10 +978,10 @@
       "patches": [
         {
           "path": "patches/ffmpeg/0001-llmp-build.patch",
-          "sha256": "19ac271fb5a2c98b0a65554d55f41947e426570ace32a07ef5cbe13f21ca31d1"
+          "sha256": "530f5354fdb59ff03d625acf1b925dee917ee9e7188ade2f3b5a830f27ae92b9"
         }
       ],
-      "tree_sha256": "d657428986ebb48dbaa522d46132108041df99dd9a3f72d05eee6dcb15741575",
+      "tree_sha256": "faf86ef182f59909ee3ab5b8fcbb2af0bc46d887246b780f9cbc1b0a54279c12",
       "depends": [
         "dav1d"
       ],

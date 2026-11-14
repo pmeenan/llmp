@@ -95,6 +95,10 @@ set(CMAKE_C_COMPILER "${LLMP_SDK}/bin/clang")
 set(CMAKE_CXX_COMPILER "${LLMP_SDK}/bin/clang++")
 set(CMAKE_C_COMPILER_TARGET "${LLMP_TARGET_TRIPLE}")
 set(CMAKE_CXX_COMPILER_TARGET "${LLMP_TARGET_TRIPLE}")
+# Assembly (.S) goes through the same Clang for the same target; without these
+# a cross build assembles dav1d's AArch64 sources as x86-64 (RE-074).
+set(CMAKE_ASM_COMPILER "${LLMP_SDK}/bin/clang")
+set(CMAKE_ASM_COMPILER_TARGET "${LLMP_TARGET_TRIPLE}")
 set(CMAKE_MAKE_PROGRAM "${LLMP_SDK}/bin/ninja" CACHE FILEPATH "The SDK's Ninja (D-059)" FORCE)
 foreach(_llmp_tool IN ITEMS AR RANLIB NM OBJCOPY OBJDUMP READELF STRIP)
   string(TOLOWER "${_llmp_tool}" _llmp_name)
@@ -131,6 +135,7 @@ _llmp_sh_quote(_llmp_gcc_flag "--gcc-install-dir=${LLMP_GCC_INSTALL_DIR}")
 set(_llmp_target_flags "-march=${LLMP_TARGET_MARCH} ${_llmp_gcc_flag}")
 set(CMAKE_C_FLAGS_INIT "${_llmp_target_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${_llmp_target_flags}")
+set(CMAKE_ASM_FLAGS_INIT "${_llmp_target_flags}")
 # The SDK's GCC runtime has only static archives, so every link, CMake's own
 # checks included, takes the runtime statically (D-060).
 list(APPEND LLMP_LINK_FLAGS -static-libstdc++ -static-libgcc)
