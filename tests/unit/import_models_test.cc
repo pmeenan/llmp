@@ -1377,6 +1377,106 @@ INSTANTIATE_TEST_SUITE_P(
         "Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6c14c6c9442ef83e8f05b5a3c39304f69",
         "TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa8066e3be900a0d148d0f5a2f4eb1cf6534"));
 
+// Qwen3-TTS's talker (slice P6a-2b; spec/mappings/qwen3_tts.cc): every
+// archived 12 Hz talker checkpoint, sizes and voice kinds together, is one
+// Qwen3 decoder whose rows are embedding.sum's, its codec head the output;
+// the code predictor's 15 tables stacked by `{expert}` (the importer
+// assembles them by index, contiguous from 0), the rest of the predictor
+// and any speaker encoder outside this stage.
+class ImportQwen3TtsTalkerTest : public testing::TestWithParam<const char*> {};
+TEST_P(ImportQwen3TtsTalkerTest, IsAQwen3DecoderOverSummedRows) {
+  const auto directory = std::filesystem::path("/mnt/llm/checkpoints/hf/Qwen") / GetParam();
+  if (!Exists(directory / "config.json"))
+    GTEST_FAIL() << "the archived checkpoint " << directory
+                 << " is absent (the NAS model archive, docs/model-archive.md)";
+  auto source = ReadCheckpoint(directory);
+  ASSERT_TRUE(source) << source.error().ToString();
+  auto plan = Normalize(std::move(*source), {4ULL << 30U, 1ULL << 48U});
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+  ASSERT_TRUE(valid) << valid.error();
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  const spec::Stage& stage = plan->spec().stages.front();
+  const std::uint64_t width = stage.stream.width;
+  const bool large = std::string_view(GetParam()).contains("1.7B");
+  EXPECT_EQ(width, large ? 2048U : 1024U);
+  EXPECT_EQ(stage.layers.size(), 28U);
+  const auto integer = [](const spec::ComponentRef& c, std::string_view name) {
+    const spec::Param* p = c.Find(name);
+    return p && std::holds_alternative<std::int64_t>(p->value) ? std::get<std::int64_t>(p->value)
+                                                               : -1;
+  };
+  ASSERT_TRUE(stage.embedding);
+  const spec::ComponentRef& embedding = *stage.embedding;
+  EXPECT_EQ(embedding.kind, "embedding.sum");
+  EXPECT_EQ(integer(embedding, "table_rows"), 3072);
+  EXPECT_EQ(integer(embedding, "stack"), 15);
+  EXPECT_EQ(integer(embedding, "stack_rows"), 2048);
+  EXPECT_EQ(integer(embedding, "text_rows"), 151936);
+  EXPECT_EQ(integer(embedding, "text_width"), 2048);
+  EXPECT_EQ(integer(embedding, "projection_hidden"), 2048);
+  for (const auto& layer : stage.layers) {
+    ASSERT_EQ(layer.components.size(), 2U);
+    const spec::ComponentRef& attention = layer.components[0];
+    EXPECT_EQ(attention.kind, "attention.dense");
+    const spec::Param* sections = attention.Find("rope_sections");
+    ASSERT_NE(sections, nullptr);
+    EXPECT_EQ(std::get<std::vector<std::int64_t>>(sections->value),
+              (std::vector<std::int64_t>{24, 20, 20, 0}));
+    const spec::Param* qk = attention.Find("qk_norm");
+    ASSERT_NE(qk, nullptr);
+    EXPECT_TRUE(std::get<bool>(qk->value));
+    EXPECT_EQ(integer(attention, "rope_dims"), 128);
+    EXPECT_EQ(integer(attention, "heads"), 16);
+    EXPECT_EQ(integer(attention, "kv_heads"), 8);
+    EXPECT_EQ(integer(attention, "key_dim"), 128);
+    const auto real = [&](std::string_view name) {
+      const spec::Param* p = attention.Find(name);
+      return p && std::holds_alternative<double>(p->value) ? std::get<double>(p->value) : -1.0;
+    };
+    EXPECT_DOUBLE_EQ(real("eps"), 1e-6);
+    EXPECT_DOUBLE_EQ(real("rope_base"), 1e6);
+    EXPECT_DOUBLE_EQ(real("scale"), 1.0 / std::sqrt(128.0));
+    EXPECT_EQ(layer.components[1].kind, "ffn.glu");
+  }
+  ASSERT_TRUE(stage.heads.output);
+  EXPECT_EQ(stage.heads.output->kind, "head.linear");
+  // The stack: [width, 2048, 15], one whole weight; the tables and head as
+  // their sources state them.
+  const auto shape = [&](std::string_view name) -> std::vector<std::uint64_t> {
+    for (const auto& t : plan->canonical().tensors)
+      if (t.name == name)
+        return {t.format.shape.ne.begin(), t.format.shape.ne.begin() + t.format.shape.rank};
+    return {};
+  };
+  EXPECT_EQ(shape("codec_embd_stack.weight"), (std::vector<std::uint64_t>{width, 2048, 15}));
+  EXPECT_EQ(shape("codec_embd.weight"), (std::vector<std::uint64_t>{width, 3072}));
+  EXPECT_EQ(shape("text_embd.weight"), (std::vector<std::uint64_t>{2048, 151936}));
+  EXPECT_EQ(shape("codec_output.weight"), (std::vector<std::uint64_t>{width, 3072}));
+  // The text projection [in, out]: 2048 -> 2048 -> width, its biases.
+  EXPECT_EQ(shape("text_proj.fc1.weight"), (std::vector<std::uint64_t>{2048, 2048}));
+  EXPECT_EQ(shape("text_proj.fc1.bias"), (std::vector<std::uint64_t>{2048}));
+  EXPECT_EQ(shape("text_proj.fc2.weight"), (std::vector<std::uint64_t>{2048, width}));
+  EXPECT_EQ(shape("text_proj.fc2.bias"), (std::vector<std::uint64_t>{width}));
+  // A prompt step builds: its rows read the caller's side ids.
+  const auto layout = components::StageLayout(plan->spec(), 0, 4096, 64);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  const components::Bindings bindings{.tensors = plan->canonical().tensors, .state = &*layout};
+  const planner::StepShape step_shape{
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 4, .past = 0, .read_cells = 64, .outputs = 1}}};
+  auto step = components::BuildStep(plan->spec(), 0, step_shape, bindings);
+  ASSERT_TRUE(step.has_value()) << step.error();
+  ReportNormalized(GetParam(), *plan);
+}
+INSTANTIATE_TEST_SUITE_P(
+    Archived, ImportQwen3TtsTalkerTest,
+    testing::Values("Qwen3-TTS-12Hz-0.6B-CustomVoice@85e237c12c027371202489a0ec509ded67b5e4b5",
+                    "Qwen3-TTS-12Hz-0.6B-Base@5d83992436eae1d760afd27aff78a71d676296fc",
+                    "Qwen3-TTS-12Hz-1.7B-CustomVoice@0c0e3051f131929182e2c023b9537f8b1c68adfe",
+                    "Qwen3-TTS-12Hz-1.7B-Base@fd4b254389122332181a7c3db7f27e918eec64e3",
+                    "Qwen3-TTS-12Hz-1.7B-VoiceDesign@5ecdb67327fd37bb2e042aab12ff7391903235d3"));
+
 TEST(ImportGenericModelsTest, NativeMathMetadataCannotDisappearIntoAuxiliaryNamespaces) {
   const auto directory = std::filesystem::path("/mnt/llm/checkpoints/hf/TensorFold/") /
                          "Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f";

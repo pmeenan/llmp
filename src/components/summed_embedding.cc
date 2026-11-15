@@ -96,7 +96,10 @@ constexpr std::array kSumParams{
 enum : std::uint16_t { kTable, kStack, kText, kFc1, kFc1Bias, kFc2, kFc2Bias };
 constexpr std::array kSumRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}},
-    WeightRole{.name = "stack", .import_transform = {.row_table = true}},
+    // A whole resident weight, not a row table: an artifact's row table is
+    // one matrix, and the stack is three-dimensional (read as one table of
+    // vocab · stack rows by a reshape).
+    WeightRole{.name = "stack"},
     WeightRole{.name = "text", .import_transform = {.row_table = true}},
     WeightRole{.name = "fc1"},
     WeightRole{.name = "fc1_bias", .encodings = kBiasEncodings, .small_parameter = true},

@@ -38,6 +38,7 @@
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
+#include "spec/mappings/qwen3_tts.h"
 #include "spec/mappings/qwen3_tts_codec.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
@@ -1614,7 +1615,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Mimo2Mapping(),         &mappings::Llama4Mapping(),
       &mappings::MuseGlimmerMapping(),   &mappings::Eagle3Mapping(),
       &mappings::Dflash2GgufMapping(),   &mappings::Dflash2HfMapping(),
-      &mappings::Qwen35MtpMapping(),     &mappings::Qwen3TtsCodecMapping()};
+      &mappings::Qwen35MtpMapping(),     &mappings::Qwen3TtsCodecMapping(),
+      &mappings::Qwen3TtsTalkerMapping()};
   return all;
 }
 

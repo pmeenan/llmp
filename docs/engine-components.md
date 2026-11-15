@@ -4053,7 +4053,29 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   supported for the stack yet. Prefix and continuation reuse of such a
   stage must key on its side rows too (owed with the talker: two requests
   with one codebook-0 history but other codes share no KV).
-- **The inner loop (owed, P6a-2b).** Per frame, upstream's code predictor
+- **The talker stage: `qwen3_tts`** (`spec/mappings/qwen3_tts.cc`, landed
+  in P6a-2b). The checkpoint's `talker.` tensors under its `talker_config`
+  keys are one Qwen3 decoder of the shared components: attention.dense
+  with per-head RMS QK norms and NEOX rotation, ffn.glu, norm.rms, and
+  head.linear over the codec head; its rows are `embedding.sum`'s (the
+  codec table, the code predictor's 15 tables gathered by `{expert}` into
+  one `[width, 2048, 15]` weight in index order, the text table through
+  the text projection), every size read from its tensor. The rotation is
+  transformers' interleaved M-RoPE (sections 24/20/20, which the stage
+  records); upstream gives the text-only talker one position on every
+  axis, so each frequency reads that position and the attention component
+  rotates the step as NEOX. The stack is a whole resident weight, not a
+  row table (an artifact's row table is one matrix; the writer publishes
+  a table group's rank-3 member without row access). The rest of the
+  predictor (layers, norm, heads, the 1.7B talkers' input projection) and
+  the Base checkpoints' speaker encoder are outside the stage (ignored
+  prefixes, the inner loop's and the cloning stage's). All five archived
+  12 Hz talkers (0.6B and 1.7B, CustomVoice, Base, VoiceDesign) normalize
+  to it (`import_models_test`, `ImportQwen3TtsTalkerTest`); the 0.6B
+  CustomVoice imports whole. No step of it has run against upstream yet:
+  the side ids' path from a serving branch, the inner loop and the gates
+  are owed.
+- **The inner loop (owed, P6a-2c).** Per frame, upstream's code predictor
   (5 layers, width 1024) runs 15 sub-steps with its own KV, empty each
   frame: sub-step 0 reads two rows (the talker's final-norm row and the
   talker codec table's row of code 0) and head 0; sub-step g reads table

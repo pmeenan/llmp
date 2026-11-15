@@ -4113,12 +4113,32 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             and the suppressed control range (codes 2048..3071 but EOS),
             sampling with upstream's repetition penalty (refused today),
             the 16-codebook edge and the route, then the gates.
-            Still open in P6a: the talker (its input component landed in
-            P6a-2a), the per-frame code-predictor loop, the 16-codebook `kTokens`
+          - *P6a-2b done (2026-11-14):* the talker's mapping,
+            `qwen3_tts` (`spec/mappings/qwen3_tts.cc`): a Qwen3 decoder of
+            the shared components (QK norms, NEOX rotation recording the
+            interleaved M-RoPE sections 24/20/20, which one position on
+            every axis reduces to NEOX), `embedding.sum` rows with the code
+            predictor's 15 tables gathered by `{expert}` into one resident
+            `[width, 2048, 15]` weight, the codec head as the output; all
+            five archived 12 Hz talkers normalize to it (0.6B/1.7B,
+            CustomVoice/Base/VoiceDesign; `ImportQwen3TtsTalkerTest`) and
+            the 0.6B CustomVoice imports whole on spark. The stack is no
+            longer a row table (the artifact's row tables are matrices).
+            No talker step has run against upstream. Owed in P6a-2c, in
+            order: the side ids from a serving branch to
+            `StepRequest::side_rows` and reuse keyed on them (or none for
+            such a stage); the code predictor's stage (its 5 layers, the
+            1.7B input projection, its 15 heads stacked by `{expert}` and a
+            head chosen by sub-step) and the unrolled inner-loop graph; the
+            upstream prompt, EOS and the suppressed control range; the
+            16-codebook edge, `ModelInfo.speech` and the route; then
+            prereg-talker.json's gates.
+            Still open in P6a: the talker's execution (its mapping landed in
+            P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook
             size), the speaker encoder and reference codec for Base
             cloning, route registration (`ModelInfo.speech`), TTFA and the
-            voice-cache wiring, and the 1.7B and VoiceDesign checkpoints;
+            voice-cache wiring, and serving the 1.7B and VoiceDesign checkpoints;
             inputs beyond 300 frames: upstream's decode() chunks at 300
             frames with 25 frames of left context; a T > 300 case
             (geometry growth, mask, rope) and the chunking choice are owed

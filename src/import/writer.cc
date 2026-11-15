@@ -41,6 +41,11 @@
 
 namespace llmp::import {
 namespace {
+// A table group's member read by rows: a matrix of addressable rows. A
+// stack of tables (embedding.sum's, three-dimensional) is one whole weight.
+bool RowTable(const format::TensorFormat& f, format::PartRole part) {
+  return f.shape.rank <= 2 && format::RowBytes(f, part).has_value();
+}
 namespace fs = std::filesystem;
 using FD = artifact::FileDescriptor;
 constexpr std::uint64_t kShardTarget = std::uint64_t{4} << 30U;
@@ -1167,8 +1172,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                                              {"part", Q(format::PartRoleName(tensor.part))},
                                              {"readable_bytes", N(m.readable)},
                                              {"roles", A({Q(tensor.name)})}};
-        if (g.kind == "table" && format::RowBytes(m.format, tensor.part))
-          r.emplace("access", Q("rows"));
+        if (g.kind == "table" && RowTable(m.format, tensor.part)) r.emplace("access", Q("rows"));
         resources.push_back(O(std::move(r)));
       } else if (*m.expert == 0) {
         arrays.push_back(O({{"count", N(layout->experts)},
@@ -1364,9 +1368,7 @@ std::expected<publication_detail::PlacementSummary, Error> publication_detail::I
     out.expert_groups += group.kind == "expert";
     if (group.kind == "table")
       for (const auto& member : group.members)
-        out.row_tables +=
-            format::RowBytes(member.format, plan.canonical().tensors[member.tensor].part)
-                .has_value();
+        out.row_tables += RowTable(member.format, plan.canonical().tensors[member.tensor].part);
   }
   return out;
 }
