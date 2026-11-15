@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -774,6 +775,105 @@ TEST(Exl3ValidateTest, RoutedPartsInterleavedAtOnePitchAreDisjoint) {
   separate.weights.svh = 97 * kMiB;
   const auto apart = exl3::CheckRoutedGemm(separate, plan, kCoresident, kLocks);
   EXPECT_TRUE(apart.has_value()) << Failed(apart).value_or(exl3::KernelFailure{}).detail;
+}
+
+// Gemma 4 26B-A4B's routed experts (W 2816, F 768, top-8 of 128 at 4 bits)
+// in one slab a expert: gate, up and down's trellis, suh and svh at one
+// pitch. The fused MoE's operands pass; a part run into its neighbour, an
+// expert span that overflows, and scratch or y over an operand are refused.
+TEST(Exl3ValidateTest, MoeCoopPartsSpansAndScratchAreChecked) {
+  constexpr std::uint64_t kW = 2816, kF = 768, kE = 128;
+  const std::uint64_t trellis = kW * kF / 2;  // 4 bits a weight
+  // gate: trellis, suh [W], svh [F]; up the same; down: trellis, suh [F], svh [W].
+  std::array<std::uint64_t, 9> offsets{};
+  std::array<std::uint64_t, 9> sizes{trellis, 2 * kW,  2 * kF, trellis, 2 * kW,
+                                     2 * kF,  trellis, 2 * kF, 2 * kW};
+  std::uint64_t at = 0;
+  for (std::size_t i = 0; i < offsets.size(); ++i) {
+    offsets[i] = at;
+    at += sizes[i];
+  }
+  const std::uint64_t pitch = (at + 255) / 256 * 256;
+  const std::uint64_t base = 1ULL << 32;
+  exl3::MoeCoopOperands o;
+  for (std::size_t j = 0; j < 3; ++j) {
+    o.trellis[j] = base + offsets[3 * j];
+    o.suh[j] = base + offsets[3 * j + 1];
+    o.svh[j] = base + offsets[3 * j + 2];
+    o.trellis_pitch[j] = o.suh_pitch[j] = o.svh_pitch[j] = pitch;
+  }
+  o.experts = static_cast<int>(kE);
+  o.codebook = llmp::format::Codebook::kMcg;
+  o.bits_gu = o.bits_d = 4;
+  o.width = static_cast<int>(kW);
+  o.hidden = static_cast<int>(kF);
+  o.used = 8;
+  o.tokens = 8;
+  o.x = 4 * kMiB;
+  o.x_is_f32 = true;
+  o.ids = 5 * kMiB;
+  o.ids_stride = 32;
+  o.weights = 6 * kMiB;
+  o.weights_stride = 32;
+  o.scale = 7 * kMiB;
+  o.y = 8 * kMiB;
+  std::uint64_t scratch = 16 * kMiB;
+  for (auto* piece : {&o.tables, &o.sel, &o.rw, &o.x_half, &o.had_g, &o.had_u, &o.gu_g, &o.gu_u,
+                      &o.act_out, &o.d_out, &o.ctr}) {
+    *piece = scratch;
+    scratch += 1 * kMiB;
+  }
+  o.ctr_bytes = 4096;
+  o.slots_max = 64;
+  const auto ok = exl3::CheckMoeCoop(o);
+  ASSERT_TRUE(ok.has_value()) << Failed(ok).value_or(exl3::KernelFailure{}).detail;
+  const auto refused = [](const exl3::MoeCoopOperands& bad, std::string_view what) {
+    const auto checked = exl3::CheckMoeCoop(bad);
+    ASSERT_FALSE(checked.has_value()) << "accepted: " << what;
+    const auto detail = Failed(checked).value_or(exl3::KernelFailure{}).detail;
+    EXPECT_NE(detail.find(what), std::string::npos) << detail;
+  };
+  // The up trellis 16 bytes back runs into the gate svh before it.
+  auto into = o;
+  into.trellis[1] -= 16;
+  refused(into, "overlaps");
+  // The down svh past the pitch's end runs into the next expert's gate trellis.
+  auto past = o;
+  past.svh[2] += pitch - offsets[8] - sizes[8] + 16;
+  refused(past, "overlaps");
+  // A pitch of 2^58 overflows the 128-expert span.
+  auto huge = o;
+  huge.trellis_pitch[0] = 1ULL << 58;
+  refused(huge, "overflows");
+  // A span just under 2^64 from a base of 2^32 wraps the address space.
+  auto wraps = o;
+  wraps.trellis_pitch[0] = ((~0ULL - (1ULL << 31) - trellis) / 127) & ~15ULL;
+  refused(wraps, "wraps");
+  // Scratch over the input, over an expert weight, and y over the weights.
+  auto over_x = o;
+  over_x.gu_u = o.x;
+  refused(over_x, "overlaps x");
+  auto over_weight = o;
+  over_weight.d_out = base + pitch * 3;
+  refused(over_weight, "overlaps the gate trellis");
+  auto y_over = o;
+  y_over.y = o.weights;
+  refused(y_over, "overlaps the routing weights");
+  // Two scratch pieces over one another.
+  auto shared = o;
+  shared.had_u = o.had_g + 64;
+  refused(shared, "had_g overlaps had_u");
+  // No counters.
+  auto no_counters = o;
+  no_counters.ctr_bytes = 0;
+  refused(no_counters, "counters");
+  // Upstream's launch refuses widths and expert widths not in 128-wide blocks.
+  auto narrow = o;
+  narrow.hidden = 704;
+  refused(narrow, "multiples of 128");
+  auto odd_width = o;
+  odd_width.width = 2816 + 64;
+  refused(odd_width, "multiples of 128");
 }
 
 // The routed pair bound is the int-indexed rows × k and rows × n of the

@@ -300,12 +300,15 @@ D1, D2 and T9 landed; details in the audit above):
       0.1855-0.1877 against the 0.194 bound at 4.10 bpw, 0.4785-0.4803 against 0.485 at 2.54 bpw);
       the matched check failed in all 16 cells and the orchestrator ruled it an agreement check
       ([ruling](experiments/m35-d2f2-moe-experts/README.md#orchestrator-ruling-2026-11-15)).
-      Speed exceptions: **D2f-2b**, **D2f-2c** (D2f-2 fuses the decode MoE).
+      Speed exceptions: **D2f-2b**, **D2f-2c**.
+- [x] **D2f-2** (2026-11-15) the decode MoE (1-8 rows) is one fused routed-experts node (ExLlamaV3's
+      `exl3_moe_coop`): decode 1.29-2.40x over per projection (C1/C2/C4, 512-8,192 deep), both
+      rates, ranges apart; same plan and bits at 64+ rows
+      ([results](experiments/m35-d2f2-moe-experts/README.md#speed-job-d2f2-speed4-spark-2026-11-15)).
 - [ ] **D2f-2b** EXL3 MoE prefill: 0.07-0.16x of ExLlamaV3 (native stays near 99 tokens/s at 512-8,192
       rows; the routed products run as one-row GEMVs per pair). Needs a grouped routed prefill path.
-- [ ] **D2f-2c** EXL3 MoE decode: per-projection decode (D2f-2a) is 0.59-0.66x of ExLlamaV3 at C1
-      (44.1 / 41.8 tokens/s against 74.2 / 68.4 at 2.54 bpw, 41.2 / 38.9 against 63.1 / 58.9 at 4.10 bpw);
-      D-085 wants 0.90x. D2f-2's fused routed node reaches 0.85-0.94x.
+- [ ] **D2f-2c** EXL3 MoE decode: 0.85-0.94x of ExLlamaV3 against D-085's 0.90x (fusion already
+      1.29-2.40x over per projection); close the remaining gap.
 - [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
 
 *Gemma 4 and attention:*

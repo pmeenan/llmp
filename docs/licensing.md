@@ -703,8 +703,8 @@ The gate asked, before any of these entered a core-eligible module, for a
 structural comparison with the cited file, its record, and the owner's
 D-017 disposition. The owner's judgment (D-080) settles the dense GEMV
 files; D-079's optional GEMV module is not created. The upstream MoE
-cooperative files lose the QTIP question they inherited but still need
-their own audit, and the MiaAI derivatives keep their mixed provenance
+cooperative files lose the QTIP question they inherited and had their
+own audit in slice D2f-2 (the fused decode MoE, below), and the MiaAI derivatives keep their mixed provenance
 ([below](#file-specific-declarations-and-mixed-provenance)).
 
 **Each selected kernel still needs its per-file audit.** None of them
@@ -792,12 +792,13 @@ records every added upstream file hash, the patch and prepared-tree digest (`7dc
   - the ATen host wrappers that remain whole (`exl3_gemm.cu`, which
     carries a QTIP comment, `exl3_kernel_map.cu`, `exl3_devctx.cu`,
     `exl3_gemv.cu`, `hgemm.cu`) and the headers declaring them, and
-    `bits_k.cuh` with its c10 include. Llmpalooza's launchers
+    `bits_k.cuh`'s c10 include (patch 0009 keeps the header without it). Llmpalooza's launchers
     (`src/kernels/exl3/`) replace them; the GEMV choice is a recorded
     copy (`upstream_gemv.cc`, MIT AND Apache-2.0);
   - other codebooks and rates, the half-integer GEMV instances and the
     int8 GEMV;
-  - the MoE kernels and their cooperative derivatives;
+  - the MoE kernels other than the fused decode MoE below, and the
+    MiaAI cooperative derivatives;
   - the quantizer and the calibration corpora.
 
 **Per-file record.** Paths are under `exllamav3/exllamav3_ext/` except
@@ -829,6 +830,11 @@ documentation.
 | `quant/reconstruct.cu` | `9dceb44b29d175fb` | The reconstruction kernels, rotated and with both Hadamard transforms (P3). **Patched** (0003): ATen wrappers and instance tables removed, two `register`s dropped |
 | `quant/hadamard.cu` | `4dfd3dde14d5fafc` | The 128-point Hadamard kernels (P3). **Patched** (0003): ATen wrappers removed |
 | `add.cu` | `7b9cf5572f6144ce` | Element-wise adds, `add_kernel_hhh` among them, and two MoE bias adds (P3). **Patched** (0003): ATen wrappers removed |
+| `quant/exl3_moe_coop_kernel.cuh` | `bdd49840d121bc9d` | The fused decode MoE's rotation, gate/up and down kernels (D2f-2). **Patched** (0009): `slot_info` reads an fp32 weight |
+| `quant/exl3_moe_coop.cuh` | `eb906f6e0fc45337` | `MoeCoopParams` and the counter-length helper (D2f-2). **Patched** (0009): ATen include and host declarations removed; int32/fp32 routing |
+| `quant/bits_k.cuh` | `14f8c19d5edf0724` | A rate's integer and half-bit parts (D2f-2). **Patched** (0009): c10 include and `TORCH_CHECK` removed |
+| `quant/comp_units/exl3_moe_coop_instances.cuh` | `945a795386fc75f0` | The fused MoE's instance macros (D2f-2) |
+| `quant/comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu` | `78185620f7c27b74`, `2fcda0a89a398241`, `d2c9fd62d6241e93`, `7143583a3cc25df4`, `5ce1f131b9582675`, `b921007dd1170557`, `15700f69c7203fc1`, `fbcbb51e858555c4`, `6d6300ffa1a9890f`, `47a2a20adf20ec09`, `1325b06405bd872d` | One instance macro each, for its rate (D2f-2) |
 
 **Patches** (`third_party/patches/exllamav3/`, MIT AND Apache-2.0 for
 0001 and 0003, which carry upstream context; Apache-2.0 for 0002 and 0004 to
@@ -858,6 +864,23 @@ extension, the 27 the P3 per-linear sweep launches among them
 functions common to both pins are compared with the previous build's in
 [m35-d2-exllamav3](experiments/m35-d2-exllamav3/README.md).
 `0008` (Apache-2.0) updates the build's comments for the seven-shape table.
+
+**The fused decode MoE (slice D2f-2, 2026-11-14).** Patch `0009`
+retains upstream's `quant/exl3_moe_coop_kernel.cuh`,
+`quant/exl3_moe_coop.cuh`, `quant/bits_k.cuh`,
+`quant/comp_units/exl3_moe_coop_instances.cuh` and the eleven unchanged
+instance units `comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu`, and
+adds `llmp/llmp_exl3_moe.cu` (`MIT AND Apache-2.0`, Turboderp's copyright:
+it ports `exl3_moe_coop_launch` from `quant/exl3_moe_coop.cu`, which stays
+dropped with the other ATen host wrappers). This is the per-file audit the
+gate above asked of the upstream cooperative files: none of the retained
+files carries a license, copyright or SPDX line of its own, none names
+another source (no QTIP or other third-party citation), and the kernel
+includes only already kept headers (`util.h`, `util.cuh`, `compat.cuh`,
+`exl3_gemv_kernel.cuh`, whose QTIP question D-080 closed, and
+`hadamard_inner.cuh`); the 66-token Hadamard butterfly it shares with
+`hadamard_inner.cuh` is the latter's (above). Root MIT applies, core
+(D-091). The MiaAI cooperative derivatives keep their mixed provenance.
 
 **v1.6.6 (slice D2, 2026-11-07).** The root `LICENSE` is byte-identical.
 The kept closure gains `arch.cuh` and `ptx_portable.cuh` (turboderp,

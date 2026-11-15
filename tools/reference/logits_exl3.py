@@ -12,7 +12,11 @@ The ``exl3`` driver of logits.py (llmp-logits/1), run inside
 Each document is one ``Model.forward(ids, {"attn_mode": "flash_attn_nc"})``,
 the call upstream's own ``eval/ppl.py`` scores with (no cache: attention over
 the whole document at once); the logits of every position are widened to
-float64 for the log-softmax over the whole vocabulary.
+float64 for the log-softmax over the whole vocabulary. ``--chunk N`` scores
+it instead in N-token forwards over a paged cache, as the generator's
+prefill calls it (``attn_mode`` ``flash_attn`` with a block table, the
+cache's length so far and a recurrent state where the model keeps one): another geometry of the same weights, whose small
+chunks run upstream's few-token kernels (GEMV, the fused decode MoE).
 """
 
 from __future__ import annotations
@@ -36,28 +40,51 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--rows", type=int, default=256, help="rows per float64 log-softmax")
+    parser.add_argument("--chunk", type=int, default=0,
+                        help="tokens a cached forward (0: one uncached forward a document)")
     args = parser.parse_args()
 
     import torch
-    from exllamav3 import Config, Model
+    from exllamav3 import Cache, Config, Model
+    from exllamav3.constants import PAGE_SIZE
     from exllamav3.version import __version__ as exl3_version
 
     torch.manual_seed(0)
+    prompts, prompts_sha = logits.load_prompts(args.prompts)
+    longest = max(len(doc["ids"]) for doc in prompts["documents"])
+    pages = (longest + PAGE_SIZE - 1) // PAGE_SIZE
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
+    cache = Cache(model, max_num_tokens=pages * PAGE_SIZE) if args.chunk > 0 else None
     model.load(device="cuda:0")
-    prompts, prompts_sha = logits.load_prompts(args.prompts)
+    mode = {"attn_mode": "flash_attn", "chunk": args.chunk} if args.chunk > 0 else {
+        "attn_mode": "flash_attn_nc"}
     writer = logits.DumpWriter(
         args.out, engine="exllamav3", engine_pin=f"exllamav3=={exl3_version}, "
         f"torch=={torch.__version__}", checkpoint=args.checkpoint, image=args.image,
         top_k=args.top_k, prompts_sha256=prompts_sha,
-        settings={"attn_mode": "flash_attn_nc", "log_softmax": "float64"},
+        settings={**mode, "log_softmax": "float64"},
         drivers=[__file__])
     try:
         with torch.inference_mode():
             for d, doc in enumerate(prompts["documents"]):
                 ids = torch.tensor([doc["ids"]], dtype=torch.long)
-                out = model.forward(ids, {"attn_mode": "flash_attn_nc"})[0]
+                if cache is None:
+                    out = model.forward(ids, {"attn_mode": "flash_attn_nc"})[0]
+                else:
+                    table = torch.arange(pages, dtype=torch.int32, device="cuda:0")[None]
+                    # A fresh recurrent state a document where the model keeps one (Gemma 4's
+                    # sliding-window rings), as the generator's new_recurrent_state().
+                    state = cache.get_new_state() if model.get_recurrent_layers() else None
+                    parts = []
+                    for s in range(0, ids.shape[1], args.chunk):
+                        params = {"attn_mode": "flash_attn", "block_table": table, "cache": cache,
+                                  "cache_seqlens": torch.tensor([s], dtype=torch.int32),
+                                  "recurrent_states": [state] if state is not None else None}
+                        parts.append(model.forward(ids[:, s:s + args.chunk], params)[0])
+                    if state is not None:
+                        state.free()
+                    out = torch.cat(parts, dim=0)
                 n = ids.shape[1]
                 targets_all = ids[0].to(out.device)
                 for start in range(0, n - 1, args.rows):

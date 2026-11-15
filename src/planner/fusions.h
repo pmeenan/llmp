@@ -55,6 +55,7 @@ std::optional<Match> BlockSparseAttentionMatch(const MatchContext& c, ir::NodeId
 std::optional<Match> PreparedHeadGateMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MoeRouterMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MoeExpertsMatch(const MatchContext& c, ir::NodeId anchor);
+std::optional<Match> RoutedExpertsMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MoeGluMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> MoeCombineMatch(const MatchContext& c, ir::NodeId anchor);
 std::optional<Match> VecQGluMatch(const MatchContext& c, ir::NodeId anchor);

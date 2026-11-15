@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
@@ -30,6 +31,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -3307,4 +3309,532 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
   launch->reset();
   EXPECT_TRUE((*execution)->DestroyStream(*stream));
 }
+// D2f-2: ExLlamaV3's fused decode MoE (exl3.device.moe.coop) for the whole
+// routed-experts node (ir::FusedKind::kRoutedExperts), against the
+// independent CPU trellis + Hadamard decoder and an FP64 forward: Gemma 4
+// 26B-A4B's geometry (W 2816, F 704 padded to 768, top-8 of 128 experts),
+// mcg and mul1 at K 2/3/4 and mul1 2.5, gate/up and down at different rates,
+// 1, 2, 4 and 8 tokens with experts repeated across tokens (expert runs), an
+// out-of-range id, the down scale and both GLUs the kernel has. The bound is
+// the routed product test's relative RMS (1.5e-3). Then the declaration: not
+// row-invariant, so a D-092 verify plan keeps the per-projection products,
+// and 9 tokens decompose.
+TEST(ComponentRunnerExl3Gpu, Exl3FusedMoeCoopMatchesReference) {
+  namespace ex = llmp::kernels::exl3;
+  namespace fmt = llmp::format;
+  namespace ir = llmp::ir;
+  using fmt::Encoding;
+
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto generic_source =
+      ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(generic_source.has_value()) << generic_source.error();
+
+  auto declarations = kg::Implementations();
+  std::vector<std::string> preferred;
+  bool declared = false;
+  for (auto& impl : (*generic_source)->Implementations()) {
+    if (impl.name == "exl3.device.moe.coop") {
+      declared = true;
+      ASSERT_TRUE(impl.capability.has_value());
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.max_rows, 8U);
+    }
+    preferred.push_back(impl.name);
+    declarations.push_back(std::move(impl));
+  }
+  ASSERT_TRUE(declared);
+  auto registry = llmp::execution::Registry::Create(std::move(declarations));
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(execution.has_value()) << execution.error().detail;
+  auto stream = (*execution)->CreateStream();
+  ASSERT_TRUE(stream.has_value()) << stream.error().detail;
+
+  auto free_cuda = [](void* ptr) {
+    if (ptr != nullptr) EXPECT_EQ(cudaFree(ptr), cudaSuccess);
+  };
+  using Allocation = std::unique_ptr<void, decltype(free_cuda)>;
+  std::vector<Allocation> persistent;
+  const auto allocate_in = [&](std::vector<Allocation>& owner, std::uint64_t bytes) {
+    void* ptr = nullptr;
+    EXPECT_EQ(cudaMalloc(&ptr, std::max<std::uint64_t>(bytes, 256U)), cudaSuccess);
+    owner.emplace_back(ptr, free_cuda);
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+  };
+  const auto persistent_bytes = (*generic_source)->persistent_bytes();
+  auto launch =
+      (*generic_source)
+          ->Launch(0, **execution, *stream,
+                   {.base = allocate_in(persistent, persistent_bytes), .bytes = persistent_bytes});
+  ASSERT_TRUE(launch.has_value()) << launch.error().detail;
+
+  constexpr std::uint32_t kW = 2816, kF = 768, kE = 128, kU = 8;
+  // The experts the routing picks from: few enough that tokens share
+  // experts (runs) and the reference decodes only these.
+  constexpr std::array<std::int32_t, 11> kPool{3, 17, 31, 42, 64, 77, 90, 101, 115, 126, 127};
+  struct Case {
+    fmt::Codebook codebook;
+    std::uint8_t gu_bits;
+    bool gu_half;
+    std::uint8_t d_bits;
+    bool d_half;
+    std::uint32_t tokens;
+    Encoding x;
+    bool scale;
+    bool invalid_id;
+    ir::GluKind glu;
+    bool pitched;  // expert arrays with padded per-expert pitches
+  };
+  const std::array<Case, 5> cases{{
+      {fmt::Codebook::kMcg, 3, false, 4, false, 1, Encoding::kF16, true, false,
+       ir::GluKind::kGeGluTanh, false},
+      {fmt::Codebook::kMcg, 2, false, 3, false, 2, Encoding::kF32, true, true, ir::GluKind::kSwiGlu,
+       true},
+      {fmt::Codebook::kMul1, 4, false, 2, false, 4, Encoding::kF32, false, false,
+       ir::GluKind::kGeGluTanh, false},
+      {fmt::Codebook::kMul1, 2, true, 3, false, 8, Encoding::kF16, true, false,
+       ir::GluKind::kGeGluTanh, true},
+      {fmt::Codebook::kMcg, 4, false, 4, false, 8, Encoding::kF32, true, false,
+       ir::GluKind::kSwiGlu, false},
+  }};
+
+  std::uint64_t rng = 0x243f6a8885a308d3ULL;
+  const auto next_u32 = [&]() -> std::uint32_t {
+    rng ^= rng >> 12U;
+    rng ^= rng << 25U;
+    rng ^= rng >> 27U;
+    return static_cast<std::uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32U);
+  };
+  struct Projection {
+    fmt::TensorFormat one;                                // one expert's [k, n]
+    fmt::TensorFormat all;                                // [k, n, E]
+    std::size_t codes = 0, suh = 0, svh = 0, marker = 0;  // one expert's bytes
+    std::array<std::size_t, 4> pitch{};                   // codes, suh, svh, marker
+    std::vector<std::byte> host_codes, host_suh, host_svh, host_marker;
+    std::map<std::int32_t, std::vector<float>> decoded;  // [n][k] per pool expert
+  };
+  const auto make_projection = [&](fmt::Codebook codebook, std::uint8_t bits, bool half,
+                                   std::uint32_t k, std::uint32_t n, bool pitched) {
+    Projection p;
+    p.all = {.encoding = Encoding::kExl3Trellis,
+             .params = {.k_bits = bits, .codebook = codebook, .half_bit = half},
+             .layout = fmt::Layout::kExl3Tiles,
+             .shape = *fmt::ShapeOf(std::array<std::uint64_t, 3>{k, n, kE})};
+    p.one = p.all;
+    p.one.shape = *fmt::ShapeOf(std::array<std::uint64_t, 2>{k, n});
+    p.codes = ex::TrellisBytes(ex::Weights{.k = static_cast<int>(k),
+                                           .n = static_cast<int>(n),
+                                           .bits = bits,
+                                           .codebook = codebook,
+                                           .half_bit = half});
+    p.suh = static_cast<std::size_t>(k) * sizeof(__half);
+    p.svh = static_cast<std::size_t>(n) * sizeof(__half);
+    p.marker = codebook == fmt::Codebook::k3Inst ? 0U : sizeof(std::uint32_t);
+    const auto pad = [&](std::size_t bytes, std::size_t to) {
+      return pitched ? (bytes + to - 1) / to * to + to / 2 : bytes;
+    };
+    p.pitch = {pad(p.codes, 512), pad(p.suh, 256), pad(p.svh, 256), p.marker};
+    const std::array<std::size_t, 4> one{p.codes, p.suh, p.svh, p.marker};
+    std::array<std::vector<std::byte>*, 4> hosts{&p.host_codes, &p.host_suh, &p.host_svh,
+                                                 &p.host_marker};
+    for (std::size_t part = 0; part < 4; ++part)
+      hosts[part]->assign(one[part] == 0 ? 0 : p.pitch[part] * (kE - 1) + one[part], std::byte{0});
+    const std::uint32_t marker = codebook == fmt::Codebook::kMcg ? 0x77c856d9U : 0x168937a9U;
+    for (std::uint32_t e = 0; e < kE; ++e) {
+      auto* codes = reinterpret_cast<std::uint16_t*>(p.host_codes.data() + e * p.pitch[0]);
+      for (std::size_t i = 0; i < p.codes / 2; ++i)
+        codes[i] = static_cast<std::uint16_t>(next_u32() & 0xFFFFU);
+      auto* suh = reinterpret_cast<__half*>(p.host_suh.data() + e * p.pitch[1]);
+      for (std::uint32_t i = 0; i < k; ++i)
+        suh[i] = __float2half_rn((next_u32() & 1U) != 0U ? 1.0f : -1.0f);
+      auto* svh = reinterpret_cast<__half*>(p.host_svh.data() + e * p.pitch[2]);
+      for (std::uint32_t i = 0; i < n; ++i)
+        svh[i] = __float2half_rn(
+            (static_cast<float>(static_cast<int>(next_u32() % 9U) - 4) * 0.25f + 0.5f) * 0.0625f);
+      if (p.marker != 0)
+        std::memcpy(p.host_marker.data() + e * p.pitch[3], &marker, sizeof(marker));
+    }
+    for (const std::int32_t e : kPool) {
+      auto& out = p.decoded[e];
+      out.resize(static_cast<std::size_t>(k) * n);
+      const auto at = static_cast<std::size_t>(e);
+      DecodeExl3ExpertRowsCpu(p.one, std::span(p.host_codes.data() + at * p.pitch[0], p.codes),
+                              std::span(p.host_suh.data() + at * p.pitch[1], p.suh),
+                              std::span(p.host_svh.data() + at * p.pitch[2], p.svh), out);
+    }
+    return p;
+  };
+  const auto glu = [](ir::GluKind kind, double g, double u) {
+    if (kind == ir::GluKind::kSwiGlu) return g / (1.0 + std::exp(-g)) * u;
+    const double c = std::sqrt(2.0 / std::numbers::pi);
+    return 0.5 * g * (1.0 + std::tanh(c * (g + 0.044715 * g * g * g))) * u;
+  };
+
+  // Plans `graph` with these options and returns its implementations' names.
+  const auto plan_step =
+      [&](co::StepGraph& step, std::uint32_t tokens, bool row_invariant,
+          const std::vector<ir::TensorId>& staged) -> std::expected<pl::StepPlan, pl::PlanFailure> {
+    pl::Policy policy;
+    policy.vector_rows = 16;
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.slot = 0, .rows = tokens, .past = 0, .read_cells = 256, .outputs = tokens}}};
+    pl::PlanOptions plan_opts;
+    plan_opts.staged = staged;
+    plan_opts.written = &kg::WrittenBytes;
+    plan_opts.within = &kg::WithinRoot;
+    plan_opts.shape = &shape;
+    plan_opts.row_invariant = row_invariant;
+    return pl::Plan(step.graph.Clone(), *registry,
+                    {.device_class = "sm_121",
+                     .arch = static_cast<std::uint32_t>(packed_cap->arch),
+                     .tuned = (*generic_source)->Tuning(packed_cap->arch),
+                     .preferred = preferred},
+                    policy, plan_opts);
+  };
+  struct Built {
+    std::optional<co::StepGraph> step;
+    std::array<ir::TensorId, 3> weights{};
+    ir::TensorId x{}, ids{}, routing{}, scale{}, y{}, logits{};
+  };
+  const auto build = [&](const std::array<const Projection*, 3>& projections, Encoding x_enc,
+                         std::uint32_t tokens, bool with_scale, ir::GluKind kind, bool pitched,
+                         bool route) {
+    Built built;
+    ir::Builder b;
+    std::array<ir::WeightRef, 3> refs{};
+    for (std::uint16_t j = 0; j < 3; ++j) {
+      refs[j] = {.stage = 0, .component = 0, .role = j, .layer = 0, .expert_array = pitched};
+      built.weights[j] = b.Weight(projections[j]->all, refs[j], std::format("w{}", j));
+    }
+    const std::uint32_t width = static_cast<std::uint32_t>(projections[0]->all.shape.ne[0]);
+    built.x =
+        b.Input(ir::Dense(x_enc, *fmt::ShapeOf(std::array<std::uint64_t, 2>{width, tokens})), "x");
+    if (route) {
+      // GGML's fused top-k route writes its ids at a pitch of `experts`
+      // (a pitched selected output), which the lowering hands the fused node.
+      built.logits = b.Input(
+          ir::Dense(Encoding::kF32, *fmt::ShapeOf(std::array<std::uint64_t, 2>{kE, tokens})),
+          "logits");
+      const auto routed =
+          b.Route(built.logits, {}, {}, {}, {.normalize = true, .experts = kE, .used = kU});
+      built.ids = routed[0];
+      built.routing = routed[1];
+    } else {
+      built.ids = b.Input(
+          ir::Dense(Encoding::kI32, *fmt::ShapeOf(std::array<std::uint64_t, 2>{kU, tokens})),
+          "ids");
+      built.routing = b.Input(
+          ir::Dense(Encoding::kF32, *fmt::ShapeOf(std::array<std::uint64_t, 2>{kU, tokens})), "rw");
+    }
+    std::vector<ir::TensorId> sources{built.weights[0], built.weights[1], built.weights[2],
+                                      built.x,          built.ids,        built.routing};
+    if (with_scale) {
+      built.scale = b.Input(
+          ir::Dense(Encoding::kF32, *fmt::ShapeOf(std::array<std::uint64_t, 1>{kE})), "scale");
+      sources.push_back(built.scale);
+    }
+    const ir::MoeExpertsParams params{
+        .glu = {.kind = kind},
+        .hidden = static_cast<std::uint32_t>(projections[0]->all.shape.ne[1])};
+    built.y = b.Fused(ir::FusedKind::kRoutedExperts, sources, params).ids[0];
+    b.Output(built.y);
+    auto graph = std::move(b).Finish();
+    EXPECT_TRUE(graph.has_value()) << graph.error().detail;
+    built.step.emplace(co::StepGraph{std::move(*graph), {}, {}, {}});
+    for (std::size_t j = 0; j < 3; ++j) {
+      const auto name = std::format("w{}", j);
+      std::vector<std::pair<std::string, fmt::PartRole>> parts{
+          {name + ".trellis", fmt::PartRole::kCodes},
+          {name + ".suh", fmt::PartRole::kInputSigns},
+          {name + ".svh", fmt::PartRole::kOutputSigns}};
+      if (projections[j]->marker != 0U)
+        parts.emplace_back(
+            name + (projections[j]->all.params.codebook == fmt::Codebook::kMcg ? ".mcg" : ".mul1"),
+            fmt::PartRole::kCodebookMarker);
+      built.step->weights.push_back({.tensor = built.weights[j], .ref = refs[j], .parts = parts});
+    }
+    for (const auto input : {built.x, built.ids, built.routing, built.scale, built.logits})
+      if (input.valid() && (!route || (input != built.ids && input != built.routing)))
+        built.step->inputs.push_back({.tensor = input, .kind = co::InputKind::kTokens});
+    built.step->logits = built.y;
+    return built;
+  };
+  const auto staged_of = [](const Built& built) {
+    std::vector<ir::TensorId> staged{built.x};
+    if (built.logits.valid()) {
+      staged.push_back(built.logits);
+    } else {
+      staged.push_back(built.ids);
+      staged.push_back(built.routing);
+    }
+    if (built.scale.valid()) staged.push_back(built.scale);
+    return staged;
+  };
+
+  for (std::size_t case_idx = 0; case_idx < cases.size(); ++case_idx) {
+    const auto& cfg = cases[case_idx];
+    SCOPED_TRACE(std::format("case={} cb={} gu={}{} d={}{} T={} x={} scale={}", case_idx,
+                             static_cast<int>(cfg.codebook), cfg.gu_bits, cfg.gu_half ? ".5" : "",
+                             cfg.d_bits, cfg.d_half ? ".5" : "", cfg.tokens,
+                             cfg.x == Encoding::kF32 ? "f32" : "f16", cfg.scale));
+    std::vector<Allocation> owned;
+    const auto allocate = [&](std::uint64_t bytes) { return allocate_in(owned, bytes); };
+    const std::array<Projection, 3> projections{
+        make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched),
+        make_projection(cfg.codebook, cfg.gu_bits, cfg.gu_half, kW, kF, cfg.pitched),
+        make_projection(cfg.codebook, cfg.d_bits, cfg.d_half, kF, kW, cfg.pitched)};
+    const std::size_t slots = static_cast<std::size_t>(kU) * cfg.tokens;
+    std::vector<__half> x_f16(static_cast<std::size_t>(kW) * cfg.tokens);
+    std::vector<float> x_f32(x_f16.size());
+    for (std::size_t i = 0; i < x_f16.size(); ++i) {
+      x_f16[i] =
+          __float2half_rn(static_cast<float>(static_cast<int>(next_u32() % 21U) - 10) * 0.03125f);
+      x_f32[i] = __half2float(x_f16[i]);
+    }
+    std::vector<std::int32_t> ids(slots);
+    std::vector<float> routing(slots);
+    for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
+      // Eight distinct pool experts a token, a rotating window: every token
+      // shares experts with its neighbours.
+      for (std::uint32_t u = 0; u < kU; ++u) {
+        ids[t * kU + u] = kPool[(t * 3U + u) % kPool.size()];
+        routing[t * kU + u] = 0.05f + static_cast<float>(next_u32() % 64U) / 256.0f;
+      }
+    }
+    if (cfg.invalid_id) ids[1 * kU + 3] = -1;
+    std::vector<float> scale(kE);
+    for (auto& s : scale) s = 0.5f + static_cast<float>(next_u32() % 64U) / 64.0f;
+
+    std::vector<double> expected(static_cast<std::size_t>(kW) * cfg.tokens, 0.0);
+    std::vector<double> act(kF);
+    for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
+      const float* xr = x_f32.data() + static_cast<std::size_t>(t) * kW;
+      for (std::uint32_t u = 0; u < kU; ++u) {
+        const std::int32_t e = ids[t * kU + u];
+        if (e < 0) continue;
+        const double weight = static_cast<double>(routing[t * kU + u]) *
+                              (cfg.scale ? scale[static_cast<std::size_t>(e)] : 1.0);
+        const auto& g = projections[0].decoded.at(e);
+        const auto& up = projections[1].decoded.at(e);
+        const auto& d = projections[2].decoded.at(e);
+        for (std::uint32_t j = 0; j < kF; ++j) {
+          double sg = 0.0, su = 0.0;
+          for (std::uint32_t i = 0; i < kW; ++i) {
+            sg += static_cast<double>(g[static_cast<std::size_t>(j) * kW + i]) * xr[i];
+            su += static_cast<double>(up[static_cast<std::size_t>(j) * kW + i]) * xr[i];
+          }
+          act[j] = glu(cfg.glu, sg, su);
+        }
+        for (std::uint32_t c = 0; c < kW; ++c) {
+          double s = 0.0;
+          for (std::uint32_t j = 0; j < kF; ++j)
+            s += static_cast<double>(d[static_cast<std::size_t>(c) * kF + j]) * act[j];
+          expected[static_cast<std::size_t>(t) * kW + c] += weight * s;
+        }
+      }
+    }
+
+    auto built = build({&projections[0], &projections[1], &projections[2]}, cfg.x, cfg.tokens,
+                       cfg.scale, cfg.glu, cfg.pitched, false);
+    auto plan = plan_step(*built.step, cfg.tokens, false, staged_of(built));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    std::array<std::array<std::uint64_t, 4>, 3> device{};
+    for (std::size_t j = 0; j < 3; ++j) {
+      const auto& p = projections[j];
+      const std::array<const std::vector<std::byte>*, 4> hosts{&p.host_codes, &p.host_suh,
+                                                               &p.host_svh, &p.host_marker};
+      for (std::size_t part = 0; part < 4; ++part) {
+        if (hosts[part]->empty()) continue;
+        device[j][part] = allocate(hosts[part]->size());
+        ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(device[j][part]), hosts[part]->data(),
+                             hosts[part]->size(), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      }
+    }
+    const auto part_index = [](fmt::PartRole role) -> std::size_t {
+      switch (role) {
+        case fmt::PartRole::kCodes:
+          return 0;
+        case fmt::PartRole::kInputSigns:
+          return 1;
+        case fmt::PartRole::kOutputSigns:
+          return 2;
+        default:
+          return 3;
+      }
+    };
+    kn::Addresses addresses;
+    addresses.weight = [&](const ir::WeightRef& ref, fmt::PartRole role) -> std::uint64_t {
+      return ref.role < 3 ? device[ref.role][part_index(role)] : 0;
+    };
+    if (cfg.pitched) {
+      addresses.expert_part = [&](std::uint32_t,
+                                  std::string_view name) -> std::optional<kn::ExpertPartBinding> {
+        constexpr std::array<std::pair<std::string_view, fmt::PartRole>, 5> kSuffixes{{
+            {".trellis", fmt::PartRole::kCodes},
+            {".suh", fmt::PartRole::kInputSigns},
+            {".svh", fmt::PartRole::kOutputSigns},
+            {".mcg", fmt::PartRole::kCodebookMarker},
+            {".mul1", fmt::PartRole::kCodebookMarker},
+        }};
+        if (name.size() < 3 || name[0] != 'w' || name[1] < '0' || name[1] > '2') return {};
+        const auto j = static_cast<std::size_t>(name[1] - '0');
+        for (const auto& [suffix, role] : kSuffixes) {
+          if (name.substr(2) != suffix) continue;
+          const auto part = part_index(role);
+          const std::array<const std::vector<std::byte>*, 4> hosts{
+              &projections[j].host_codes, &projections[j].host_suh, &projections[j].host_svh,
+              &projections[j].host_marker};
+          return kn::ExpertPartBinding{.address = device[j][part],
+                                       .bytes = hosts[part]->size(),
+                                       .pitch = projections[j].pitch[part],
+                                       .format = projections[j].one,
+                                       .role = role};
+        }
+        return {};
+      };
+    }
+    kg::DeviceChoices choices;
+    choices.mul_mat = [](const ggml_tensor*) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+      return kg::MulMatPath::kCublas;
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {
+            {.slot = 0, .rows = cfg.tokens, .past = 0, .read_cells = 256, .outputs = cfg.tokens}}};
+    const kn::LowerInput lower_in{*plan, *built.step, shape, addresses, 256};
+    auto lowered =
+        kg::LowerStep(lower_in, *registry, choices, {.selected_source = generic_source->get()});
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_EQ(lowered->selected.size(), 1U);
+    EXPECT_EQ(lowered->selected[0].implementation->name, "exl3.device.moe.coop");
+
+    const std::size_t x_bytes =
+        x_f16.size() * (cfg.x == Encoding::kF32 ? sizeof(float) : sizeof(__half));
+    const auto d_x = allocate(x_bytes);
+    const auto d_ids = allocate(slots * sizeof(std::int32_t));
+    const auto d_rw = allocate(slots * sizeof(float));
+    const auto d_scale = allocate(kE * sizeof(float));
+    const auto d_y = allocate(expected.size() * sizeof(float));
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_x),
+                         cfg.x == Encoding::kF32 ? static_cast<const void*>(x_f32.data())
+                                                 : static_cast<const void*>(x_f16.data()),
+                         x_bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(reinterpret_cast<void*>(d_ids), ids.data(), slots * 4U, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_rw), routing.data(), slots * 4U,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(reinterpret_cast<void*>(d_scale), scale.data(), kE * 4U, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_y), 0x7F, expected.size() * sizeof(float)),
+              cudaSuccess);
+    lowered->selected[0].tensor->data = reinterpret_cast<void*>(d_y);
+    for (const auto& leaf : lowered->leaves) {
+      if (leaf.part.has_value()) {
+        for (std::size_t j = 0; j < 3; ++j)
+          if (leaf.primitive == built.weights[j])
+            leaf.tensor->data = reinterpret_cast<void*>(device[j][part_index(*leaf.part)]);
+      } else if (leaf.primitive == built.x) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_x);
+      } else if (leaf.primitive == built.ids) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_ids);
+      } else if (leaf.primitive == built.routing) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_rw);
+      } else if (leaf.primitive == built.scale) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_scale);
+      }
+    }
+    const auto scratch_bytes = lowered->selected[0].call->scratch_bytes();
+    const auto d_scratch = allocate(scratch_bytes);
+    // Garbage counters: the call zeroes its own.
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_scratch), 0x5A, scratch_bytes), cudaSuccess);
+    auto bound = lowered->selected[0].call->Bind(*lowered->selected[0].implementation, **launch,
+                                                 {.base = d_scratch, .bytes = scratch_bytes});
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto native_stream = (*execution)->Submission(*stream);
+    ASSERT_TRUE(native_stream.has_value()) << native_stream.error().detail;
+    // Twice: the second run starts from the counters the first left.
+    for (int run = 0; run < 2; ++run) {
+      auto ran = (*bound)->Run(*native_stream);
+      ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    }
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream->handle)), cudaSuccess);
+    std::vector<float> got(expected.size());
+    ASSERT_EQ(cudaMemcpy(got.data(), reinterpret_cast<const void*>(d_y), got.size() * 4U,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    double diff_sq = 0.0, ref_sq = 0.0;
+    bool finite = true;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      finite = finite && std::isfinite(got[i]);
+      const double d = static_cast<double>(got[i]) - expected[i];
+      diff_sq += d * d;
+      ref_sq += expected[i] * expected[i];
+    }
+    const double rel_rms = std::sqrt(diff_sq / std::max(ref_sq, 1e-30));
+    std::printf("[ RESULT   ] coop case %zu rel_rms %.3e ref_rms %.3e\n", case_idx, rel_rms,
+                std::sqrt(ref_sq / static_cast<double>(got.size())));
+    EXPECT_TRUE(finite);
+    EXPECT_GT(ref_sq, 0.0);
+    EXPECT_LT(rel_rms, 1.5e-3);
+  }
+
+  // Not row-invariant: a D-092 verify plan keeps the per-projection products;
+  // past 8 tokens the node decomposes.
+  {
+    const auto small_gu = make_projection(fmt::Codebook::kMcg, 4, false, 256, 256, false);
+    const auto small_d = make_projection(fmt::Codebook::kMcg, 4, false, 256, 256, false);
+    for (const auto& [tokens, row_invariant] :
+         {std::pair{2U, true}, std::pair{9U, false}, std::pair{2U, false}}) {
+      SCOPED_TRACE(std::format("tokens={} row_invariant={}", tokens, row_invariant));
+      auto built = build({&small_gu, &small_gu, &small_d}, Encoding::kF16, tokens, true,
+                         ir::GluKind::kSwiGlu, false, false);
+      auto plan = plan_step(*built.step, tokens, row_invariant, staged_of(built));
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      bool coop = false;
+      for (const auto& selected : plan->steps)
+        coop = coop || registry->at(selected.implementation).name == "exl3.device.moe.coop";
+      EXPECT_EQ(coop, tokens <= 8 && !row_invariant);
+    }
+    // Fed by GGML's pitched top-k route at 2 tokens, the node lowers onto
+    // the route's pitched ids.
+    auto built = build({&small_gu, &small_gu, &small_d}, Encoding::kF16, 2, true,
+                       ir::GluKind::kSwiGlu, false, true);
+    auto plan = plan_step(*built.step, 2, false, staged_of(built));
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    kn::Addresses addresses;
+    addresses.weight = [](const ir::WeightRef&, fmt::PartRole) -> std::uint64_t {
+      return 1ULL << 32U;
+    };
+    kg::DeviceChoices choices;
+    choices.mul_mat = [](const ggml_tensor*) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+      return kg::MulMatPath::kCublas;
+    };
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.slot = 0, .rows = 2, .past = 0, .read_cells = 256, .outputs = 2}}};
+    const kn::LowerInput lower_in{*plan, *built.step, shape, addresses, 256};
+    auto lowered =
+        kg::LowerStep(lower_in, *registry, choices, {.selected_source = generic_source->get()});
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    bool coop = false;
+    for (const auto& selected : lowered->selected)
+      coop = coop || selected.implementation->name == "exl3.device.moe.coop";
+    EXPECT_TRUE(coop);
+  }
+}
+
 }  // namespace

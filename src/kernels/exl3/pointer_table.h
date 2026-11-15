@@ -18,6 +18,11 @@ std::expected<void, KernelFailure> LaunchWritePointerTable(
 std::expected<void, KernelFailure> LaunchPrepareRoutedLinear(
     void* stream, const RoutedLinearOperands& operands) noexcept;
 
+// The fused MoE's preparation (MoeCoopOperands), zeroing `counters` ints at ctr.
+std::expected<void, KernelFailure> LaunchPrepareMoeCoop(void* stream,
+                                                        const MoeCoopOperands& operands,
+                                                        std::uint32_t counters) noexcept;
+
 }  // namespace llmp::kernels::exl3
 
 #endif  // LLMP_KERNELS_EXL3_POINTER_TABLE_H_

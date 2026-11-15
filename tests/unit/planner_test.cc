@@ -5864,6 +5864,35 @@ TEST(PlannerPatternCoverageTest, MoeCombinePreservesReductionReadersAndAddOrder)
   }
 }
 
+// moe_combine's down scale, gathered as EmitExperts gathers it: from a weight
+// or a parameter derived from one (Gemma 4's BF16 per_expert_scale converted
+// by F32Parameters), never from an activation.
+TEST(PlannerPatternCoverageTest, MoeCombineTakesItsDownScaleFromAParameterOnly) {
+  const auto registry = Registry({Fake("test.combine", Any(ir::Fused(FusedKind::kMoeCombine)))});
+  for (unsigned mutation = 0; mutation != 3; ++mutation) {
+    SCOPED_TRACE(mutation);
+    ir::Builder b;
+    const auto expert = b.Input(F32({8, 2, 3}));
+    const auto weights = b.Input(F32({2, 3}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+    const auto shared = b.Input(F32({8, 3}));
+    const auto scale = mutation == 0 ? b.Weight(F32({4}), W(0))
+                       : mutation == 1
+                           ? b.Convert(b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({4})), W(0)),
+                                       Encoding::kF32)
+                           : b.Input(F32({4}));
+    const auto gathered =
+        b.GetRows(b.Repeat(b.Reshape(scale, ir::ShapeOf({1, 4, 1})), ir::ShapeOf({1, 4, 3})), ids);
+    const auto logit = b.Input(F32({1, 3}));
+    const auto reduce = b.ExpertReduce(expert, weights, ids, gathered);
+    // A scaled reduction combines with the gated shared expert (SharedSumAt).
+    b.Output(b.Add(reduce, b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid))));
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("moe_combine", graph, registry, mutation != 2);
+    if (mutation != 2) CheckMatcherRewrites("moe_combine", graph, registry);
+  }
+}
+
 TEST(PlannerPatternCoverageTest, MoeGluAndExpertsRequireTheirOwnRoutingScales) {
   for (const bool stacked : {false, true}) {
     const auto name = stacked ? "moe_experts" : "moe_glu";
@@ -5910,6 +5939,59 @@ TEST(PlannerPatternCoverageTest, MoeGluAndExpertsRequireTheirOwnRoutingScales) {
       CheckRegisteredRewrite(name, graph, registry, mutation == 0);
       if (mutation == 0) CheckMatcherRewrites(name, graph, registry);
     }
+  }
+}
+
+// routed_experts takes components/moe.cc EmitExperts' gated, separate,
+// unbiased form whose only scale is the reduce's (Gemma 4's EXL3 experts),
+// with or without that scale, and nothing else: a gate or up product scale,
+// an expert bias, a stacked gate_up, a reduce over other ids or an observed
+// intermediate keep their other forms.
+TEST(PlannerPatternCoverageTest, RoutedExpertsTakeOnlyTheUnbiasedSeparateForm) {
+  const auto registry = Registry({Fake("test.routed", Any(ir::Fused(FusedKind::kRoutedExperts)))});
+  for (unsigned mutation = 0; mutation != 8; ++mutation) {
+    SCOPED_TRACE(mutation);
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto x = b.Input(F32({8, 3}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+    const auto other_ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+    const auto weights = b.Input(F32({2, 3}));
+    // Mutation 7: a source-encoded scale, converted to F32 (F32Parameters).
+    const auto scale = mutation == 7
+                           ? b.Convert(b.Weight(ir::Dense(Encoding::kBF16, ir::ShapeOf({4})), W(0)),
+                                       Encoding::kF32)
+                           : b.Weight(F32({4}), W(0));
+    const auto gathered = [&](TensorId scales, TensorId selected) {
+      return b.GetRows(b.Repeat(b.Reshape(scales, ir::ShapeOf({1, 4, 1})), ir::ShapeOf({1, 4, 3})),
+                       selected);
+    };
+    const auto input = b.Reshape(x, ir::ShapeOf({8, 1, 3}));
+    TensorId gate, up;
+    if (mutation == 4) {
+      const auto pair = b.MatMulId(b.Weight(F32({8, 10, 4}), W(3)), input, ids);
+      const auto strides = b.tensor(pair).nb;
+      gate = b.View(pair, ir::ShapeOf({5, 2, 3}), strides, 0);
+      up = b.View(pair, ir::ShapeOf({5, 2, 3}), strides, 20);
+    } else {
+      gate = b.MatMulId(b.Weight(F32({8, 5, 4}), W(3)), input, ids);
+      up = b.MatMulId(b.Weight(F32({8, 5, 4}), W(4)), input, ids);
+    }
+    if (mutation == 2) gate = b.Mul(gate, gathered(b.Weight(F32({4}), W(1)), ids));
+    if (mutation == 3) {
+      const std::array<TensorId, 3> sources{up, b.Weight(F32({5, 4}), W(2)), ids};
+      up = b.Fused(FusedKind::kAddId, sources).ids[0];
+    }
+    const auto activated = b.Glu(gate, up, {.kind = ir::GluKind::kGeGluTanh});
+    const auto down = b.MatMulId(b.Weight(F32({5, 8, 4}), W(5)), activated, ids);
+    const auto reduce = b.ExpertReduce(down, weights, mutation == 5 ? other_ids : ids,
+                                       mutation == 1 ? TensorId{} : gathered(scale, ids));
+    b.Output(reduce);
+    if (mutation == 6) b.Output(activated);
+    auto graph = Finish(b);
+    const bool matches = mutation <= 1 || mutation == 7;
+    CheckRegisteredRewrite("routed_experts", graph, registry, matches);
+    if (matches) CheckMatcherRewrites("routed_experts", graph, registry);
   }
 }
 
@@ -6503,6 +6585,8 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
        "PlannerPatternCoverageTest.MoeRouterPreservesGateComponentAndReaders"},
       {"moe_experts", "PlannerPatternCoverageTest.MoeGluAndExpertsRequireTheirOwnRoutingScales",
        "PlannerPatternCoverageTest.MoeGluAndExpertsRequireTheirOwnRoutingScales"},
+      {"routed_experts", "PlannerPatternCoverageTest.RoutedExpertsTakeOnlyTheUnbiasedSeparateForm",
+       "PlannerPatternCoverageTest.RoutedExpertsTakeOnlyTheUnbiasedSeparateForm"},
       {"moe_glu", "PlannerPatternCoverageTest.MoeGluAndExpertsRequireTheirOwnRoutingScales",
        "PlannerPatternCoverageTest.MoeGluAndExpertsRequireTheirOwnRoutingScales"},
       {"moe_combine", "PlannerPatternCoverageTest.MoeCombinePreservesReductionReadersAndAddOrder",
@@ -6625,6 +6709,7 @@ TEST(PlannerPatternCoverageTest, EveryRegisteredMatcherHasPositiveAndRefusalCont
       {"rope_store", "PlannerPatternTest.ARotationStoredWhole"},
       {"rounded_index_mask",
        "PlannerPatternCoverageTest.RoundedMaskRequiresTheScoresVisibilityDomain"},
+      {"routed_experts", "PlannerPatternCoverageTest.RoutedExpertsTakeOnlyTheUnbiasedSeparateForm"},
       {"sinkhorn_hc_pre", "PlannerPatternTest.Dsv4HcPreChecksTheFullCarryAndPrimitiveArithmetic"},
       {"softmax_pool_compress",
        "PlannerPatternTest.Dsv4CompressorChecksTheEntireCanonicalAssemblyAndReadOrder"},

@@ -1477,6 +1477,25 @@ Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {
   return One(b.Glu(gate, up, p.glu));
 }
 
+Outputs DecomposeRoutedExperts(D& d, const ParamBytes& params) {
+  Builder& b = d.b();
+  if (!d.need(6, 7)) {
+    return {};
+  }
+  const auto p = Get<MoeExpertsParams>(params);
+  const TensorDesc xt = d.t(d.s(3));
+  const TensorId x = b.Reshape(d.Packed(d.s(3)), S(xt.ne(0), 1, xt.ne(1)));
+  const TensorId gate = b.MatMulId(d.s(0), x, d.s(4));
+  const TensorId up = b.MatMulId(d.s(1), x, d.s(4));
+  const TensorId down = b.MatMulId(d.s(2), b.Glu(gate, up, p.glu), d.s(4));
+  if (!b.ok() || !d.check(d.t(gate).ne(0) == p.hidden, GraphError::kShape,
+                          "gate and up of the hidden width")) {
+    return {};
+  }
+  const TensorId scale = d.s(6).valid() ? ScaleRows(d, d.s(6), d.s(4)) : TensorId{};
+  return One(b.ExpertReduce(down, d.s(5), d.s(4), scale));
+}
+
 Outputs DecomposeOwnerAttention(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   const auto p = Get<OwnerAttnParams>(params);

@@ -1,0 +1,463 @@
+Llmpalooza's build of ExLlamaV3's fused decode MoE (slice D2f-2): upstream's
+exl3_moe_coop kernels (quant/exl3_moe_coop_kernel.cuh, instantiated by the
+unchanged comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu) compiled into
+llmp_exl3_cuda, with llmp/llmp_exl3_moe.cu, a port of upstream's
+exl3_moe_coop_launch (quant/exl3_moe_coop.cu, not compiled) without ATen,
+getenv or the device context, declared in llmp/llmp_exl3_kernels.h without
+CUDA types.
+
+Changes to upstream's kept files:
+- quant/exl3_moe_coop.cuh: the ATen include and the ATen host declarations
+  (exl3_moe_coop_launch, _prepare, _run and the tensor front end) removed;
+  MoeCoopParams's routing is int32 expert ids and fp32 weights (two field
+  types), which llmpalooza's graph carries, instead of int64 and half.
+- quant/exl3_moe_coop_kernel.cuh: slot_info reads the fp32 weight directly
+  (one line); no other kernel text changes.
+- quant/bits_k.cuh: the c10 include and TORCH_CHECK removed; an unsupported
+  rate returns bits 0, which the launcher refuses.
+
+diff --git a/exllamav3/exllamav3_ext/quant/bits_k.cuh b/exllamav3/exllamav3_ext/quant/bits_k.cuh
+index 1ccbc14..f5ef3f4 100644
+--- a/exllamav3/exllamav3_ext/quant/bits_k.cuh
++++ b/exllamav3/exllamav3_ext/quant/bits_k.cuh
+@@ -1,5 +1,4 @@
+ #pragma once
+-#include <c10/util/Exception.h>
+ 
+ // Bitrate K of an EXL3 tensor: an integer 1..8, or a half-integer 1.5 / 2.5 / 3.5 (mul1 codebook only). Python
+ // passes LinearEXL3.K (int or float); the C++ boundary takes it as float and decomposes it once here into the
+@@ -14,8 +13,7 @@ inline BitsK bits_from_K(float K)
+ {
+     const int bits = (int) K;
+     const float f = K - (float) bits;
+-    TORCH_CHECK(bits >= 1 && bits <= 8 && (f == 0.0f || (f == 0.5f && bits <= 3)),
+-                "Unsupported EXL3 bitrate ", K, " (integer 1..8, or 1.5 / 2.5 / 3.5)");
++    if (!(bits >= 1 && bits <= 8 && (f == 0.0f || (f == 0.5f && bits <= 3)))) return { 0, false };  // unsupported (llmp patch 0009)
+     return { bits, f == 0.5f };
+ }
+ 
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+index 3bf3061..f733ab5 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+@@ -1,6 +1,5 @@
+ #pragma once
+ 
+-#include <ATen/Tensor.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ #include <cstdint>
+@@ -23,8 +22,8 @@ struct MoeCoopParams
+     // Inputs
+     const half* x;              // (bsz, H), row stride x_stride
+     int x_stride;
+-    const int64_t* sel;         // (bsz, topk) global expert indices
+-    const half* rw;             // (bsz, topk) routing weights
++    const int* sel;             // (bsz, topk) global expert indices (int32: llmp patch 0009)
++    const float* rw;            // (bsz, topk) routing weights (fp32: llmp patch 0009)
+     int bsz;
+     int topk;
+     int H;                      // x width (the experts' input width before padding)
+@@ -77,80 +76,6 @@ struct MoeCoopParams
+     const half* sh_gate_w;      // (H,) or null
+ };
+ 
+-// Launch with plain device pointers (called from BC_BlockSparseMLP). K: gate/up and down bit
+-// widths (gate and up always share one, the converter allocates them as one group); cb: 0 default,
+-// 1 mcg, 2 mul1 codebook, uniform across the three projections
+-void exl3_moe_coop_launch(const MoeCoopParams& p, float K_gu, float K_d, int cb, int device, cudaStream_t stream);
+-
+-// Static part of the parameter block, validated once from the module's tensors (BC construction);
+-// K_gu / K_d / cb come back through the out-params. Gate tables/scratch are ignored when
+-// gated == false but must still be valid tensors (pass the up ones)
+-MoeCoopParams exl3_moe_coop_prepare
+-(
+-    int Hi,
+-    const at::Tensor& g_trellis, const at::Tensor& g_suh, const at::Tensor& g_svh,
+-    const at::Tensor& u_trellis, const at::Tensor& u_suh, const at::Tensor& u_svh,
+-    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
+-    const c10::optional<at::Tensor>& g_bias,
+-    const c10::optional<at::Tensor>& u_bias,
+-    const c10::optional<at::Tensor>& d_bias,
+-    float Kg, float Ku, float Kd,
+-    bool mcg, bool mul1,
+-    int act,
+-    float act_limit,
+-    bool gated,
+-    at::Tensor& had_g,
+-    at::Tensor& had_u,
+-    at::Tensor& gu_g,
+-    at::Tensor& gu_u,
+-    at::Tensor& act_out,
+-    at::Tensor& d_out,
+-    at::Tensor& ctr,
+-    at::Tensor& out,
+-    const c10::optional<at::Tensor>& sh_gate_w,
+-    float& K_gu, float& K_d, int& cb
+-);
+-
+-// Per-call part: input rows, routing, optional shared-expert output (bsz rows, width H), launch
+-void exl3_moe_coop_run
+-(
+-    MoeCoopParams p, float K_gu, float K_d, int cb,
+-    const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw,
+-    const c10::optional<at::Tensor>& sh_out
+-);
+-
+-// Tensor front end (prepare + run; the test entry point)
+-void exl3_moe_coop
+-(
+-    const at::Tensor& x,
+-    const at::Tensor& sel,
+-    const at::Tensor& rw,
+-    int min_expert,
+-    int max_expert,
+-    int Hi,
+-    const at::Tensor& g_trellis, const at::Tensor& g_suh, const at::Tensor& g_svh,
+-    const at::Tensor& u_trellis, const at::Tensor& u_suh, const at::Tensor& u_svh,
+-    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
+-    const c10::optional<at::Tensor>& g_bias,
+-    const c10::optional<at::Tensor>& u_bias,
+-    const c10::optional<at::Tensor>& d_bias,
+-    float Kg, float Ku, float Kd,
+-    bool mcg, bool mul1,
+-    int act,
+-    float act_limit,
+-    bool gated,
+-    at::Tensor& had_g,
+-    at::Tensor& had_u,
+-    at::Tensor& gu_g,
+-    at::Tensor& gu_u,
+-    at::Tensor& act_out,
+-    at::Tensor& d_out,
+-    at::Tensor& ctr,
+-    at::Tensor& out,
+-    const c10::optional<at::Tensor>& sh_out,
+-    const c10::optional<at::Tensor>& sh_gate_w
+-);
+-
+ // Length of the int32 scratch for a module: completion counters + run table (slots_max =
+ // MAX_BSZN * top_k)
+ inline int64_t exl3_moe_coop_ctr_len(int64_t slots_max, int64_t bsz_max, int64_t I, int64_t Ho)
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index ce8a2f1..71ba27b 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -210,7 +210,7 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
+     SlotInfo si;
+     si.row = s / p.topk;
+     int64_t e = p.sel[s];
+-    si.w = __half2float(p.rw[s]);
++    si.w = p.rw[s];
+     bool ok = si.w != 0.0f;
+     if (p.min_expert >= 0)
+     {
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+index 370d932..f4f6e0d 100644
+--- a/llmp/CMakeLists.txt
++++ b/llmp/CMakeLists.txt
+@@ -26,7 +26,12 @@
+ #                     transforms), the input and output Hadamard kernels and
+ #                     the FP16 bias add, instantiated from the kept kernel
+ #                     sources, and lookups of every kernel
+-#                     (llmp_exl3_kernels.h). For sm_121 and the discrete
++#                     (llmp_exl3_kernels.h). And the fused decode MoE
++#                     (exl3_moe_coop_kernel.cuh's rotation, gate/up and
++#                     down kernels for every rate the GEMM units take,
++#                     from upstream's comp_units/exl3_moe_coop_inst_*.cu)
++#                     with llmp_exl3_moe.cu, the port of its launcher
++#                     (patch 0009). For sm_121 and the discrete
+ #                     GPUs llmpalooza's toolchain names (LLMP_CUDA_DISCRETE_SASS,
+ #                     D-082). CUDA profiles only; elsewhere an empty
+ #                     placeholder, so the lock's targets exist in every build.
+@@ -65,6 +70,12 @@ if(CMAKE_CUDA_COMPILER)
+     list(APPEND units "${ext}/quant/comp_units/exl3_comp_unit_h${bits}.cu")
+   endforeach()
+   list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_kernels.cu")
++  # The fused decode MoE (patch 0009): upstream's instance units of
++  # exl3_moe_coop_kernel.cuh, unchanged, and llmp_exl3_moe.cu, the launcher.
++  foreach(rate IN ITEMS k1 k2 k3 k4 k5 k6 k7 k8 h1 h2 h3)
++    list(APPEND units "${ext}/quant/comp_units/exl3_moe_coop_inst_${rate}.cu")
++  endforeach()
++  list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_moe.cu")
+   set(architectures 121-real ${LLMP_CUDA_DISCRETE_SASS})
+   add_library(llmp_exl3_cuda STATIC ${units})
+   target_link_libraries(llmp_exl3_cuda PUBLIC llmp_exl3_headers)
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+index eb63896..d033dae 100644
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -17,6 +17,8 @@
+ #ifndef LLMP_EXL3_KERNELS_H_
+ #define LLMP_EXL3_KERNELS_H_
+ 
++#include <cstdint>
++
+ namespace llmp_exl3 {
+ 
+ // exl3_gemm_kernel<bits, false, fp32, codebook, SHAPE_shape>, from the tables of
+@@ -49,6 +51,58 @@ int GemmSharedMemory();
+ // (quant/exl3_gemv_kernel.cuh).
+ int GemvMaxRows();
+ 
++// The fused decode MoE of upstream's exl3_moe_coop (quant/exl3_moe_coop_kernel.cuh,
++// instantiated by comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu): for 1 to 8 token rows,
++// every (token, expert) slot's gate/up, gated activation and down, rotated and reduced over
++// the slots in a fixed order, in two launches (three past one row). llmp_exl3_moe.cu ports
++// exl3_moe_coop_launch without ATen, getenv or the device context: the caller passes the
++// device's SM count and whether it is Blackwell (upstream's CC_BLACKWELL test). Device
++// pointers only; the routing (`sel`, `rw`) is int32 and fp32 (patch 0009), the input half,
++// the pointer tables int64 device arrays indexed by expert, as upstream's.
++struct MoeCoopArgs {
++  const void* x = nullptr;  // half (bsz, H), row stride x_stride
++  int x_stride = 0;
++  const int* sel = nullptr;  // (bsz, topk) expert indices
++  const float* rw = nullptr;  // (bsz, topk) routing weights; a zero weight skips its slot
++  int bsz = 0, topk = 0;
++  int H = 0, Hi = 0, I = 0, Ho = 0, H_out = 0;
++  const std::int64_t* g_trellis = nullptr;
++  const std::int64_t* g_suh = nullptr;
++  const std::int64_t* g_svh = nullptr;
++  const std::int64_t* u_trellis = nullptr;
++  const std::int64_t* u_suh = nullptr;
++  const std::int64_t* u_svh = nullptr;
++  const std::int64_t* d_trellis = nullptr;
++  const std::int64_t* d_suh = nullptr;
++  const std::int64_t* d_svh = nullptr;
++  int n_local = 0;  // entries in each table
++  int act = 0;      // 0 SiLU (MOE_COOP_ACT_SILU), 1 tanh GELU (MOE_COOP_ACT_GELU)
++  // Scratch, rows of slots_max (>= bsz * topk; the k-splits' partials take the rest).
++  void* had_g = nullptr;  // half (slots_max, Hi)
++  void* had_u = nullptr;  // half (slots_max, Hi)
++  float* gu_g = nullptr;  // fp32 (slots_max, I)
++  float* gu_u = nullptr;  // fp32 (slots_max, I)
++  void* act_out = nullptr;  // half (slots_max, I)
++  float* d_out = nullptr;   // fp32 (slots_max, Ho)
++  int* ctr = nullptr;  // MoeCoopCounterInts(slots_max, rows_max, I, Ho) ints, zero before the
++                       // first launch; each launch that completes leaves them reusable
++  int slots_max = 0;
++  int rows_max = 0;
++  float* out = nullptr;  // fp32 (bsz, H_out), row stride out_stride
++  int out_stride = 0;
++};
++inline long long MoeCoopCounterInts(long long slots_max, long long rows_max, long long I,
++                                    long long Ho) {
++  return slots_max * (I / 128) + rows_max * (Ho / 128) + 2 + (slots_max + 1) + slots_max;
++}
++// The dynamic shared memory opt-in of the four kernels a launch at these rates may take
++// (upstream's moe_coop_smem_optin), before any launch or stream capture. 0, or an error.
++int MoeCoopPrepare(float k_gu, float k_d, int codebook, int Hi);
++// exl3_moe_coop_launch on `stream` (a cudaStream_t). 0 when queued; 1 when the arguments or
++// rates are unsupported (nothing queued); 2 when a launch failed.
++int MoeCoopLaunch(const MoeCoopArgs& args, float k_gu, float k_d, int codebook, int sms,
++                  bool blackwell, void* stream);
++
+ }  // namespace llmp_exl3
+ 
+ #endif  // LLMP_EXL3_KERNELS_H_
+diff --git a/llmp/llmp_exl3_moe.cu b/llmp/llmp_exl3_moe.cu
+new file mode 100644
+index 0000000..add9904
+--- /dev/null
++++ b/llmp/llmp_exl3_moe.cu
+@@ -0,0 +1,200 @@
++// SPDX-FileCopyrightText: 2025 Turboderp
++// SPDX-FileCopyrightText: 2026 llmpalooza contributors
++// SPDX-License-Identifier: MIT AND Apache-2.0
++
++// Llmpalooza's launcher of ExLlamaV3's fused decode MoE kernels
++// (llmp_exl3_kernels.h, MoeCoopLaunch). A port of upstream's
++// exl3_moe_coop_launch (quant/exl3_moe_coop.cu, which llmpalooza does not
++// compile): the same kernel choice by rate, codebook and half bit, the same
++// wide/narrow tile and k-split picks and the same rotation, A and B launches,
++// without ATen, getenv or the device context. The caller passes the SM count
++// and whether the device is Blackwell; the testing overrides
++// (EXL3_MOE_COOP_KSPLIT, EXL3_MOE_COOP_WIDE, EXL3_MOE_COOP_DBG) are dropped,
++// and the shared-memory opt-in moves to MoeCoopPrepare, before any capture.
++// The kernels themselves are upstream's, unchanged but for patch 0009's
++// int32/fp32 routing, from the instance units (comp_units/exl3_moe_coop_inst_*.cu).
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++
++#include "../exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh"
++#include "../exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_instances.cuh"
++#include "../exllamav3/exllamav3_ext/quant/bits_k.cuh"
++#define EXL3_MOE_COOP_DEFINE_ROT
++#include "../exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh"
++#include "llmp_exl3_kernels.h"
++
++namespace {
++
++// moe_coop_kernel_a / moe_coop_kernel_b: { nullptr, 0 } for an unsupported rate.
++MoeCoopKernel KernelA(float k, int cb, int Hi, bool wide) {
++  const BitsK bk = bits_from_K(k);
++  if (bk.bits == 0 || cb < 0 || cb > 2) return {nullptr, 0};
++  if (bk.half) {
++    if (cb != 2) return {nullptr, 0};
++    switch (bk.bits) {
++      case 1: return exl3_moe_coop_kernel_a_h1(Hi, wide);
++      case 2: return exl3_moe_coop_kernel_a_h2(Hi, wide);
++      default: return exl3_moe_coop_kernel_a_h3(Hi, wide);
++    }
++  }
++  switch (bk.bits) {
++    case 1: return exl3_moe_coop_kernel_a_k1(cb, Hi, wide);
++    case 2: return exl3_moe_coop_kernel_a_k2(cb, Hi, wide);
++    case 3: return exl3_moe_coop_kernel_a_k3(cb, Hi, wide);
++    case 4: return exl3_moe_coop_kernel_a_k4(cb, Hi, wide);
++    case 5: return exl3_moe_coop_kernel_a_k5(cb, Hi, wide);
++    case 6: return exl3_moe_coop_kernel_a_k6(cb, Hi, wide);
++    case 7: return exl3_moe_coop_kernel_a_k7(cb, Hi, wide);
++    default: return exl3_moe_coop_kernel_a_k8(cb, Hi, wide);
++  }
++}
++
++MoeCoopKernel KernelB(float k, int cb, bool wide) {
++  const BitsK bk = bits_from_K(k);
++  if (bk.bits == 0 || cb < 0 || cb > 2) return {nullptr, 0};
++  if (bk.half) {
++    if (cb != 2) return {nullptr, 0};
++    switch (bk.bits) {
++      case 1: return exl3_moe_coop_kernel_b_h1(wide);
++      case 2: return exl3_moe_coop_kernel_b_h2(wide);
++      default: return exl3_moe_coop_kernel_b_h3(wide);
++    }
++  }
++  switch (bk.bits) {
++    case 1: return exl3_moe_coop_kernel_b_k1(cb, wide);
++    case 2: return exl3_moe_coop_kernel_b_k2(cb, wide);
++    case 3: return exl3_moe_coop_kernel_b_k3(cb, wide);
++    case 4: return exl3_moe_coop_kernel_b_k4(cb, wide);
++    case 5: return exl3_moe_coop_kernel_b_k5(cb, wide);
++    case 6: return exl3_moe_coop_kernel_b_k6(cb, wide);
++    case 7: return exl3_moe_coop_kernel_b_k7(cb, wide);
++    default: return exl3_moe_coop_kernel_b_k8(cb, wide);
++  }
++}
++
++// moe_coop_pick_ksplit without the forced factor: split k until there is a
++// block per SM, keeping at least 64 k-slices per split.
++int PickKsplit(int base, int kslices, int max_split, int sms) {
++  const int want = (sms + std::max(base, 1) - 1) / std::max(base, 1);
++  const int kcap = std::max(kslices / 64, 1);
++  return std::max(1, std::min(std::min(want, kcap), max_split));
++}
++
++// moe_coop_pick_wide without the forced mode.
++bool PickWide(int kslices, int slots, bool blackwell) {
++  if (!blackwell) return true;
++  return kslices >= 256 || (kslices >= 128 && slots >= 32);
++}
++
++int OptIn(const MoeCoopKernel& kernel) {
++  if (kernel.kernel == nullptr) return 1;
++  if (kernel.smem <= 48 * 1024) return 0;
++  return cudaFuncSetAttribute(kernel.kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                              kernel.smem) == cudaSuccess
++             ? 0
++             : 2;
++}
++
++}  // namespace
++
++namespace llmp_exl3 {
++
++int MoeCoopPrepare(float k_gu, float k_d, int codebook, int Hi) {
++  for (const bool wide : {false, true}) {
++    if (const int a = OptIn(KernelA(k_gu, codebook, Hi, wide)); a != 0) return a;
++    if (const int b = OptIn(KernelB(k_d, codebook, wide)); b != 0) return b;
++  }
++  return 0;
++}
++
++int MoeCoopLaunch(const MoeCoopArgs& a, float k_gu, float k_d, int codebook, int sms,
++                  bool blackwell, void* stream_handle) {
++  const int slots = a.bsz * a.topk;
++  // Upstream's per-call and prepare checks (exl3_moe_coop_prepare, _run), as refusals.
++  if (a.bsz < 1 || a.topk < 1 || slots > a.slots_max || a.slots_max > 256 ||
++      a.bsz > a.rows_max || a.Hi <= 0 || a.I <= 0 || a.Ho <= 0 || a.Hi % 128 != 0 ||
++      a.I % 128 != 0 || a.Ho % 128 != 0 || a.H_out > a.Ho || a.H % 4 != 0 || a.H > a.Hi ||
++      (a.act != MOE_COOP_ACT_SILU && a.act != MOE_COOP_ACT_GELU) || sms < 1 || !a.x ||
++      !a.sel || !a.rw || !a.ctr || !a.out)
++    return 1;
++  MoeCoopParams p = {};
++  p.x = static_cast<const half*>(a.x);
++  p.x_stride = a.x_stride;
++  p.sel = a.sel;
++  p.rw = a.rw;
++  p.bsz = a.bsz;
++  p.topk = a.topk;
++  p.H = a.H;
++  p.Hi = a.Hi;
++  p.I = a.I;
++  p.Ho = a.Ho;
++  p.H_out = a.H_out;
++  p.min_expert = -1;
++  p.max_expert = -1;
++  p.g_trellis = a.g_trellis;
++  p.g_suh = a.g_suh;
++  p.g_svh = a.g_svh;
++  p.u_trellis = a.u_trellis;
++  p.u_suh = a.u_suh;
++  p.u_svh = a.u_svh;
++  p.d_trellis = a.d_trellis;
++  p.d_suh = a.d_suh;
++  p.d_svh = a.d_svh;
++  p.act = a.act;
++  p.act_limit = 0.0f;
++  p.gated = true;
++  p.had_g = static_cast<half*>(a.had_g);
++  p.had_u = static_cast<half*>(a.had_u);
++  p.gu_g = a.gu_g;
++  p.gu_u = a.gu_u;
++  p.gu_f32 = true;
++  p.act_out = static_cast<half*>(a.act_out);
++  p.d_out = a.d_out;
++  p.slots_max = a.slots_max;
++  p.rows_max = a.rows_max;
++  p.ctr_a_len = a.slots_max * (a.I / 128);
++  p.ctr_b_len = a.rows_max * (a.Ho / 128);
++  p.ctr_a = a.ctr;
++  p.ctr_b = p.ctr_a + p.ctr_a_len;
++  p.runs = p.ctr_b + p.ctr_b_len;
++  p.n_local = a.n_local;
++  p.out = a.out;
++  p.out_stride = a.out_stride;
++
++  const auto stream = static_cast<cudaStream_t>(stream_handle);
++  const int nproj = 2;
++  p.a_global = p.bsz > 1;
++  const bool wide_a = PickWide(p.Hi / 16, slots, blackwell);
++  const bool wide_b = PickWide(p.I / 16, slots, blackwell);
++  const MoeCoopKernel ka = KernelA(k_gu, codebook, p.Hi, wide_a);
++  const MoeCoopKernel kb = KernelB(k_d, codebook, wide_b);
++  if (ka.kernel == nullptr || kb.kernel == nullptr) return 1;
++
++  const int base_a = slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS));
++  const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
++  const int max_split = std::max(1, p.slots_max / slots);
++  p.ksplit_a = PickKsplit(base_a, p.Hi / 16, max_split, sms);
++  p.ksplit_b = PickKsplit(base_b, p.I / 16, max_split, sms);
++  const int grid_a = base_a * p.ksplit_a;
++  const int grid_b = base_b * p.ksplit_b;
++
++  void* args[] = {static_cast<void*>(&p)};
++  if (p.a_global) {
++    const int rot_items = slots * (p.Hi / 128) * nproj;
++    const int rot_grid = (rot_items + MOE_COOP_THREADS / 32 - 1) / (MOE_COOP_THREADS / 32);
++    exl3_moe_coop_ns::exl3_moe_coop_rot_kernel<<<rot_grid, MOE_COOP_THREADS, 0, stream>>>(p);
++    if (cudaPeekAtLastError() != cudaSuccess) return 2;
++  }
++  if (cudaLaunchKernel(ka.kernel, dim3(grid_a), dim3(MOE_COOP_THREADS), args, ka.smem, stream) !=
++      cudaSuccess)
++    return 2;
++  if (cudaLaunchKernel(kb.kernel, dim3(grid_b), dim3(MOE_COOP_THREADS), args, kb.smem, stream) !=
++      cudaSuccess)
++    return 2;
++  return cudaPeekAtLastError() == cudaSuccess ? 0 : 2;
++}
++
++}  // namespace llmp_exl3

@@ -361,6 +361,8 @@ QueryShape ShapeOfNode(ir::OpKey key, std::span<const ir::TensorDesc* const> sou
       case FusedKind::kMatMulIdGlu:
       case FusedKind::kMoeExperts:
         return Product(s0, At(sources, 2));
+      case FusedKind::kRoutedExperts:
+        return Product(s0, At(sources, 3));
       case FusedKind::kPreparedI16Product:
       case FusedKind::kMatMulAdd:
         return Product(s0, At(sources, 1));

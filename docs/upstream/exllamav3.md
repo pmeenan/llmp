@@ -34,6 +34,16 @@
   and `exl3_comp_unit_{1,7}_cb1.cu`) and instantiating all 24 variants for GEMM,
   multi-GEMM, and reconstruction in `llmp_exl3_kernels.cu` (384 total instances).
   The pin and MIT/core terms are unchanged ([source closure](../experiments/m35-exl3-integer-complete/README.md)).
+  Patch `0009-llmp-moe-coop.patch` (slice D2f-2) compiles upstream's fused
+  decode MoE (`quant/exl3_moe_coop_kernel.cuh` through its unchanged
+  instance units `comp_units/exl3_moe_coop_inst_{k1..k8,h1..h3}.cu`) and
+  adds `llmp/llmp_exl3_moe.cu`, a port of `exl3_moe_coop_launch` without
+  ATen, getenv or the device context. It removes the ATen declarations from
+  `exl3_moe_coop.cuh` and the c10 check from `bits_k.cuh`, and makes
+  `MoeCoopParams`'s routing int32 ids and fp32 weights (two field types and
+  one line of `slot_info`). A candidate upstream option: accept int32/fp32
+  routing beside int64/half, so engines whose routers emit those need no
+  conversion.
 - **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
   (slice D2), by regenerating every patch on it and building the kept set.
 

@@ -776,4 +776,125 @@ std::expected<void, KernelFailure> CheckBiasApart(const LinearOperands& o, std::
                   {{"a_had", o.a_had, ScratchBytes(o)}, {"the lock area", locks, kLockBytes}});
 }
 
+std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& o) {
+  if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
+    return Rejected(
+        std::format("{} experts; the fused MoE takes 1 to {}", o.experts, kMaxRoutedExperts));
+  }
+  if (o.used < 1 || o.tokens < 1 || o.tokens > kMoeCoopMaxTokens ||
+      o.slots_max < o.used * o.tokens || o.slots_max > kMoeCoopMaxSlots) {
+    return Rejected(
+        std::format("{} x {} slots in {}: the fused MoE takes 1 to {} tokens and at "
+                    "most {} slots",
+                    o.used, o.tokens, o.slots_max, kMoeCoopMaxTokens, kMoeCoopMaxSlots));
+  }
+  if (o.act != 0 && o.act != 1) return Rejected("the fused MoE has SiLU and tanh GELU only");
+  // Upstream's launch refusals (exl3_moe_coop_launch): whole 128-wide blocks.
+  if (o.width < 128 || o.width % 128 != 0 || o.hidden < 128 || o.hidden % 128 != 0)
+    return Rejected(std::format("a {} x {} expert MLP: the fused MoE takes multiples of 128",
+                                o.width, o.hidden));
+  // gate and up [W, F], down [F, W], each per expert: trellis, suh, svh.
+  static constexpr std::array<std::array<std::string_view, 3>, 3> kPartNames{{
+      {"the gate trellis", "the gate suh", "the gate svh"},
+      {"the up trellis", "the up suh", "the up svh"},
+      {"the down trellis", "the down suh", "the down svh"},
+  }};
+  std::array<StridedRange, 9> parts{};
+  const auto extra = static_cast<std::uint64_t>(o.experts - 1);
+  for (std::size_t j = 0; j < 3; ++j) {
+    const bool down = j == 2;
+    const Weights w{.trellis = o.trellis[j],
+                    .suh = o.suh[j],
+                    .svh = o.svh[j],
+                    .k = down ? o.hidden : o.width,
+                    .n = down ? o.width : o.hidden,
+                    .bits = down ? o.bits_d : o.bits_gu,
+                    .codebook = o.codebook,
+                    .half_bit = down ? o.half_d : o.half_gu};
+    if (auto checked = CheckWeights(w); !checked) return checked;
+    const std::array<std::uint64_t, 3> bytes{TrellisBytes(w), Half(static_cast<std::uint64_t>(w.k)),
+                                             Half(static_cast<std::uint64_t>(w.n))};
+    const std::array<std::uint64_t, 3> bases{o.trellis[j], o.suh[j], o.svh[j]};
+    const std::array<std::uint64_t, 3> pitches{o.trellis_pitch[j], o.suh_pitch[j], o.svh_pitch[j]};
+    const std::array<std::uint64_t, 3> alignment{16, 8, 8};
+    for (std::size_t p = 0; p < 3; ++p) {
+      if (o.experts > 1 && (pitches[p] < bytes[p] || pitches[p] % alignment[p] != 0))
+        return Rejected(std::format("{}'s expert pitch {} is short or misaligned", kPartNames[j][p],
+                                    pitches[p]));
+      std::uint64_t span = 0;
+      if (__builtin_mul_overflow(extra, pitches[p], &span) ||
+          __builtin_add_overflow(span, bytes[p], &span))
+        return Rejected(std::format("{}'s expert span overflows", kPartNames[j][p]));
+      const Range all{kPartNames[j][p], bases[p], span};
+      if (auto checked = CheckRange(all, alignment[p]); !checked) return checked;
+      parts[3 * j + p] = {all, bytes[p], o.experts > 1 ? pitches[p] : bytes[p]};
+    }
+  }
+  for (std::size_t a = 0; a < parts.size(); ++a)
+    for (std::size_t b = a + 1; b < parts.size(); ++b)
+      if (StridedOverlap(parts[a], parts[b], o.experts))
+        return Rejected(std::format("{} overlaps {}", parts[a].span.name, parts[b].span.name));
+
+  const std::uint64_t ids_row = static_cast<std::uint64_t>(o.used) * 4U;
+  if (o.tokens > 1 && (o.ids_stride < ids_row || o.ids_stride % 4 != 0 ||
+                       o.weights_stride < ids_row || o.weights_stride % 4 != 0))
+    return Rejected("a fused MoE routing operand has an invalid row pitch");
+  std::uint64_t ids_bytes = 0, weights_bytes = 0;
+  const auto rows_before = static_cast<std::uint64_t>(o.tokens - 1);
+  if (__builtin_mul_overflow(rows_before, o.tokens > 1 ? o.ids_stride : 0U, &ids_bytes) ||
+      __builtin_add_overflow(ids_bytes, ids_row, &ids_bytes) ||
+      __builtin_mul_overflow(rows_before, o.tokens > 1 ? o.weights_stride : 0U, &weights_bytes) ||
+      __builtin_add_overflow(weights_bytes, ids_row, &weights_bytes))
+    return Rejected("a fused MoE routing operand's span overflows");
+  const auto w = static_cast<std::uint64_t>(o.width), f = static_cast<std::uint64_t>(o.hidden);
+  const auto t = static_cast<std::uint64_t>(o.tokens), e = static_cast<std::uint64_t>(o.experts);
+  const auto slots = static_cast<std::uint64_t>(o.used) * t;
+  const auto rows = static_cast<std::uint64_t>(o.slots_max);
+  const Range x{"x", o.x, w * t * (o.x_is_f32 ? 4U : 2U)};
+  const Range ids{"ids", o.ids, ids_bytes};
+  const Range weights{"the routing weights", o.weights, weights_bytes};
+  const Range scale{"the expert scale", o.scale, o.scale != 0 ? e * 4U : 0U};
+  const Range y{"y", o.y, w * t * 4U};
+  for (const auto& [range, alignment] :
+       {std::pair{x, 16U}, std::pair{ids, 4U}, std::pair{weights, 4U}, std::pair{y, 16U}})
+    if (auto checked = CheckRange(range, alignment); !checked) return checked;
+  if (o.scale != 0)
+    if (auto checked = CheckRange(scale, 4); !checked) return checked;
+  if (o.ctr_bytes == 0 || o.ctr_bytes % 4 != 0)
+    return Rejected("the fused MoE's counters have no bytes");
+  const std::array<Range, 11> scratch{{
+      {"the pointer tables", o.tables, 9U * e * 8U},
+      {"the compact ids", o.sel, slots * 4U},
+      {"the compact weights", o.rw, slots * 4U},
+      {"the F16 input", o.x_half, o.x_is_f32 ? w * t * 2U : 0U},
+      {"had_g", o.had_g, rows * w * 2U},
+      {"had_u", o.had_u, rows * w * 2U},
+      {"gu_g", o.gu_g, rows * f * 4U},
+      {"gu_u", o.gu_u, rows * f * 4U},
+      {"act_out", o.act_out, rows * f * 2U},
+      {"d_out", o.d_out, rows * w * 4U},
+      {"the counters", o.ctr, o.ctr_bytes},
+  }};
+  for (const auto& piece : scratch) {
+    if (piece.bytes == 0) continue;
+    if (auto checked = CheckRange(piece, 16); !checked)
+      return Rejected(std::format("fused MoE scratch: {}", checked.error().detail));
+  }
+  if (o.x_is_f32 && o.x_half == 0) return Rejected("the fused MoE's F32 input has no F16 scratch");
+  // Everything the call writes (y and its scratch) overlaps nothing else
+  // it reads or writes.
+  std::vector<Range> written(scratch.begin(), scratch.end());
+  written.push_back(y);
+  for (std::size_t a = 0; a < written.size(); ++a) {
+    for (std::size_t b = a + 1; b < written.size(); ++b)
+      if (Overlap(written[a], written[b]))
+        return Rejected(std::format("{} overlaps {}", written[a].name, written[b].name));
+    if (auto apart = Disjoint(written[a], {x, ids, weights, scale}); !apart) return apart;
+    for (const auto& part : parts)
+      if (Overlap(written[a], part.span))
+        return Rejected(std::format("{} overlaps {}", written[a].name, part.span.name));
+  }
+  return {};
+}
+
 }  // namespace llmp::kernels::exl3

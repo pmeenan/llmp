@@ -213,8 +213,8 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
     }
   }
   EXPECT_NE(find("exl3.device.linear.gemm.row_tiles.f32_input"), declarations.end());
-  // The routed declaration shares the multi-GEMM's canonical but launches no
-  // row tiles: it gets no companion (it would only drop row invariance).
+  // The routed declarations share the multi-GEMM's canonical but launch no
+  // row tiles: they get no companion (it would only drop row invariance).
   ASSERT_NE(find("exl3.device.moe.matmul_id"), declarations.end());
   ASSERT_NE(find("exl3.device.moe.matmul_id.f32_input"), declarations.end());
   for (const auto& impl : declarations)
@@ -1370,6 +1370,12 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       // below the pinned sources' reconstructions.
       EXPECT_EQ(impl.capability->priority, 3);
       EXPECT_FALSE(impl.capability->row_invariant);
+    } else if (native_name == "exl3.device.moe.coop") {
+      // The fused decode MoE (D2f-2): its k-split follows the slot count.
+      EXPECT_EQ(impl.capability->priority, 1);
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.max_rows, 8U);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }

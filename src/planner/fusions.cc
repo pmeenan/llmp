@@ -2583,6 +2583,105 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   return b.Finish({{add, 0}}, std::move(emit));
 }
 
+// routed_experts: separate gate and up products of the routed experts, their
+// GLU, the down product and the reduce (with the down scale, where there is
+// one): components/moe.cc EmitExperts' unbiased, unscaled-product form, as one
+// node for an implementation that runs the whole expert MLP (ExLlamaV3's fused
+// decode MoE). No product scale, bias, stacked gate_up or input-scaled
+// routing: those keep their other forms.
+std::optional<Match> RoutedExpertsMatch(const MatchContext& c, NodeId anchor) {
+  if (!Is(c, anchor, Op::kExpertReduce) || c.taken(anchor)) {
+    return std::nullopt;
+  }
+  const ir::Node& er = c.node(anchor);
+  const TensorId ids = er.src[2];
+  const NodeId md = Made(c, er.src[0]);
+  if (!Is(c, md, Op::kMatMulId) || c.taken(md) || c.node(md).src[2] != ids) {
+    return std::nullopt;
+  }
+  const NodeId gl = Made(c, c.node(md).src[1]);
+  if (!Is(c, gl, Op::kGlu) || c.taken(gl) || c.node(gl).nsrc != 2 || !c.node(gl).src[1].valid()) {
+    return std::nullopt;
+  }
+  const NodeId mg = Made(c, c.node(gl).src[0]);
+  const NodeId mu = Made(c, c.node(gl).src[1]);
+  if (!Is(c, mg, Op::kMatMulId) || !Is(c, mu, Op::kMatMulId) || mg == mu || c.taken(mg) ||
+      c.taken(mu) || c.node(mg).src[2] != ids || c.node(mu).src[2] != ids ||
+      c.node(mg).src[1] != c.node(mu).src[1]) {
+    return std::nullopt;
+  }
+  const auto default_product = [&](NodeId n) {
+    const auto params = c.node(n).Params<ir::ProductParams>();
+    return params.accumulate == ir::Accumulate::kDefault && params.hint == ir::ProductHint::kNone &&
+           params.arithmetic == ir::ProductArithmetic::kImplementation;
+  };
+  if (!default_product(mg) || !default_product(mu) || !default_product(md)) {
+    return std::nullopt;
+  }
+  const NodeId ri = Made(c, c.node(mg).src[1]);
+  if (!Is(c, ri, Op::kReshape) || c.taken(ri)) {
+    return std::nullopt;
+  }
+  const TensorId x = c.node(ri).src[0];
+  const ir::TensorDesc& xt = c.tensor(x);
+  const ir::TensorDesc& it = c.tensor(c.node(ri).out[0]);
+  if (xt.ne(2) != 1 || xt.ne(3) != 1 || it.ne(0) != xt.ne(0) || it.ne(1) != 1 ||
+      it.ne(2) != xt.ne(1)) {
+    return std::nullopt;
+  }
+  // The down scale, gathered as EmitExperts gathers it, from a parameter
+  // (components' F32Parameters convert a source-encoded scale, Gemma 4's
+  // BF16 per_expert_scale, to F32 first; the convert stays outside the match).
+  std::optional<Gathered> gd;
+  if (er.source(3).valid()) {
+    const NodeId gr = Made(c, er.src[3]);
+    if (!Is(c, gr, Op::kGetRows) || c.node(gr).src[1] != ids) return std::nullopt;
+    const NodeId rp = Made(c, c.node(gr).src[0]);
+    const NodeId rs = Is(c, rp, Op::kRepeat) ? Made(c, c.node(rp).src[0]) : NodeId{};
+    if (!Is(c, rs, Op::kReshape) || !Parameter(c, c.node(rs).src[0]) ||
+        Only(c, c.node(gr).src[0]) != gr || Only(c, c.node(rp).src[0]) != rp) {
+      return std::nullopt;
+    }
+    gd = Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = c.node(rs).src[0]};
+  }
+  Building b(c);
+  if (!b.Add({mg, mu, gl, md, anchor}) || (gd && !b.Add({gd->rs, gd->rp, gd->gr}))) {
+    return std::nullopt;
+  }
+  // The input's reshape, where only the two products read it.
+  const auto reshape_readers = c.readers(c.node(ri).out[0]);
+  if (std::ranges::all_of(reshape_readers, [&](NodeId r) { return r == mg || r == mu; }) &&
+      !b.Add(ri)) {
+    return std::nullopt;
+  }
+  const std::array<TensorId, 1> outs = {er.out[0]};
+  if (!b.Closed(outs)) {
+    return std::nullopt;
+  }
+  const ir::MoeExpertsParams params{
+      .glu = c.node(gl).Params<ir::GluParams>(),
+      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(mg).out[0]).ne(0))};
+  const std::array<TensorId, 7> all = {
+      c.node(mg).src[0], c.node(mu).src[0],          c.node(md).src[0], x, ids,
+      er.src[1],         gd ? gd->scale : TensorId{}};
+  const std::size_t count = gd ? 7 : 6;
+  const std::span<const TensorId> s(all.data(), count);
+  const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
+  if (!Has(c, ir::Fused(FusedKind::kRoutedExperts), Descs(c, s), o, ir::ToBytes(params))) {
+    return std::nullopt;
+  }
+  auto emit = [=](RewriteContext& r, int) {
+    const ir::Graph& g = r.original();
+    ContextOf(r, g.node(anchor));
+    std::array<TensorId, 7> src{};
+    for (std::size_t i = 0; i < count; ++i) src.at(i) = r.Map(all.at(i));
+    r.Set(g.node(anchor).out[0],
+          r.builder().Fused(FusedKind::kRoutedExperts, std::span<const TensorId>(src.data(), count),
+                            params)[0]);
+  };
+  return b.Finish({{anchor, 0}}, std::move(emit));
+}
+
 // moe_glu: the experts' products times their scales and the GLU (GGML's
 // expert layout: llmp.moe.glu).
 std::optional<Match> MoeGluMatch(const MatchContext& c, NodeId anchor) {
@@ -2667,12 +2766,20 @@ std::optional<Match> MoeCombineMatch(const MatchContext& c, NodeId anchor) {
     }
   }
   const TensorId ids = er.src[2];
+  // The down scale, gathered as EmitExperts gathers it, from a parameter
+  // (components' F32Parameters convert a source-encoded scale, Gemma 4's
+  // BF16 per_expert_scale, to F32 first; the convert stays outside the match).
   std::optional<Gathered> gd;
   if (er.source(3).valid()) {
-    gd = GatheredAt(c, er.src[3], ids);
-    if (!gd) {
+    const NodeId gr = Made(c, er.src[3]);
+    if (!Is(c, gr, Op::kGetRows) || c.node(gr).src[1] != ids) return std::nullopt;
+    const NodeId rp = Made(c, c.node(gr).src[0]);
+    const NodeId rs = Is(c, rp, Op::kRepeat) ? Made(c, c.node(rp).src[0]) : NodeId{};
+    if (!Is(c, rs, Op::kReshape) || !Parameter(c, c.node(rs).src[0]) ||
+        Only(c, c.node(gr).src[0]) != gr || Only(c, c.node(rp).src[0]) != rp) {
       return std::nullopt;
     }
+    gd = Gathered{.rs = rs, .rp = rp, .gr = gr, .scale = c.node(rs).src[0]};
   }
   if (!sum) {
     return std::nullopt;

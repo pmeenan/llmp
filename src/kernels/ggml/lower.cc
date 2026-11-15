@@ -2380,6 +2380,7 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
   const auto& implementation = registry_.at(impl_of_.at(id.v));
   std::vector<SelectedOperand> inputs;
   std::vector<ggml_tensor*> dependencies;
+  std::vector<const ggml_tensor*> leaf_parts;  // parts no node produces
   for (std::size_t i = 0; i < n.nsrc; ++i) {
     const auto tensor = n.src[i];
     ggml_tensor* made = made_.at(tensor.v);
@@ -2415,7 +2416,8 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
         continue;
       }
     }
-    if (n.key == ir::Primitive(Op::kMatMulId) && i == 2) {
+    if ((n.key == ir::Primitive(Op::kMatMulId) && i == 2) ||
+        (n.key == ir::Fused(FusedKind::kRoutedExperts) && i == 4)) {
       const auto producer = p_.producer(tensor);
       const auto& route = p_.node(producer);
       // Only our selected Route owns this layout change (its capability
@@ -2462,7 +2464,8 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
         }
       }
     }
-    if (n.key == ir::Primitive(Op::kMatMulId) && i == 0 &&
+    if (((n.key == ir::Primitive(Op::kMatMulId) && i == 0) ||
+         (n.key == ir::Fused(FusedKind::kRoutedExperts) && i < 3)) &&
         p_.node(p_.producer(tensor)).key == ir::Primitive(Op::kWeight) &&
         p_.root(tensor) == tensor) {
       const auto at = weights_.find(primitive_.at(tensor.v).v);
@@ -2474,12 +2477,22 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
       for (const auto& [role, part] : parts->second) {
         operand.parts.push_back({role, Ref(part)});
         dependencies.push_back(part);
+        if (part->op == GGML_OP_NONE && part->view_src == nullptr) leaf_parts.push_back(part);
       }
     } else {
       dependencies.push_back(made);
     }
     inputs.push_back(std::move(operand));
   }
+  // A node over several multi-part weights (fused.routed_experts: three
+  // routed weights of four parts each, D2f-2) can name more parts than a
+  // GGML node has sources. A part with no producer is a leaf the step never
+  // writes (a bound weight's), which orders nothing and has no lifetime in
+  // the graph: the call still reads it through its operand's parts, and it
+  // leaves the dependencies only when they would not fit.
+  if (dependencies.size() > GGML_MAX_SRC)
+    std::erase_if(dependencies,
+                  [&](const ggml_tensor* d) { return std::ranges::contains(leaf_parts, d); });
   const auto& desc = p_.tensor(n.out[0]);
   const auto type = TypeOf(desc.format.encoding);
   if (!type || desc.format.layout != format::Layout::kDense || !ir::IsContiguous(desc) ||

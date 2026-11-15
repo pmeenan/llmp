@@ -489,6 +489,96 @@ std::expected<void, KernelFailure> LaunchContext::RoutedGemm(const RoutedLinearO
       kGemmSharedMemory, static_cast<cudaStream_t>(*stream)))));
 }
 
+namespace {
+float CoopRate(int bits, bool half_bit) {
+  return static_cast<float>(bits) + (half_bit ? 0.5F : 0.0F);
+}
+std::uint32_t CoopCounters(const MoeCoopOperands& o) {
+  return static_cast<std::uint32_t>(
+      llmp_exl3::MoeCoopCounterInts(o.slots_max, o.tokens, o.hidden, o.width));
+}
+// CheckMoeCoop, plus the counters' size: the prepare kernel zeroes every
+// counter upstream's formula counts, whatever ctr_bytes says.
+std::expected<void, KernelFailure> CheckCoop(const MoeCoopOperands& o) {
+  if (auto checked = CheckMoeCoop(o); !checked) return checked;
+  if (o.ctr_bytes < static_cast<std::uint64_t>(CoopCounters(o)) * 4U)
+    return Rejected(std::format("the fused MoE's counters take {} bytes, not {}",
+                                static_cast<std::uint64_t>(CoopCounters(o)) * 4U, o.ctr_bytes));
+  return {};
+}
+llmp_exl3::MoeCoopArgs CoopArgs(const MoeCoopOperands& o) {
+  const auto table = [&](int index) {
+    return reinterpret_cast<const std::int64_t*>(o.tables) +
+           static_cast<std::ptrdiff_t>(index) * o.experts;
+  };
+  llmp_exl3::MoeCoopArgs a;
+  a.x = Pointer(o.x_is_f32 ? o.x_half : o.x);
+  a.x_stride = o.width;
+  a.sel = reinterpret_cast<const int*>(o.sel);
+  a.rw = reinterpret_cast<const float*>(o.rw);
+  a.bsz = o.tokens;
+  a.topk = o.used;
+  a.H = o.width;
+  a.Hi = o.width;
+  a.I = o.hidden;
+  a.Ho = o.width;
+  a.H_out = o.width;
+  a.g_trellis = table(0);
+  a.g_suh = table(1);
+  a.g_svh = table(2);
+  a.u_trellis = table(3);
+  a.u_suh = table(4);
+  a.u_svh = table(5);
+  a.d_trellis = table(6);
+  a.d_suh = table(7);
+  a.d_svh = table(8);
+  a.n_local = o.experts;
+  a.act = o.act;
+  a.had_g = Pointer(o.had_g);
+  a.had_u = Pointer(o.had_u);
+  a.gu_g = static_cast<float*>(Pointer(o.gu_g));
+  a.gu_u = static_cast<float*>(Pointer(o.gu_u));
+  a.act_out = Pointer(o.act_out);
+  a.d_out = static_cast<float*>(Pointer(o.d_out));
+  a.ctr = static_cast<int*>(Pointer(o.ctr));
+  a.slots_max = o.slots_max;
+  a.rows_max = o.tokens;
+  a.out = static_cast<float*>(Pointer(o.y));
+  a.out_stride = o.width;
+  return a;
+}
+}  // namespace
+
+std::expected<void, KernelFailure> LaunchContext::PrepareMoeCoop(const MoeCoopOperands& o) {
+  if (auto checked = CheckCoop(o); !checked) return checked;
+  const int status =
+      llmp_exl3::MoeCoopPrepare(CoopRate(o.bits_gu, o.half_gu), CoopRate(o.bits_d, o.half_d),
+                                UpstreamCodebook(o.codebook), o.width);
+  if (status != 0) {
+    (void)cudaGetLastError();
+    return Rejected("the fused MoE kernels are not compiled or refused their shared memory");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> LaunchContext::MoeCoop(const MoeCoopOperands& o) {
+  if (auto checked = CheckCoop(o); !checked) return checked;
+  {
+    auto stream = Begin();
+    if (!stream) return std::unexpected(stream.error());
+    if (auto prepared = End(LaunchPrepareMoeCoop(*stream, o, CoopCounters(o))); !prepared)
+      return prepared;
+  }
+  auto stream = Begin();
+  if (!stream) return AfterQueued(std::unexpected(stream.error()));
+  const int status = llmp_exl3::MoeCoopLaunch(
+      CoopArgs(o), CoopRate(o.bits_gu, o.half_gu), CoopRate(o.bits_d, o.half_d),
+      UpstreamCodebook(o.codebook), sm_count_, cc_class_ == CcClass::kBlackwell, *stream);
+  if (status == 1) return AfterQueued(Rejected("the fused MoE refused its launch arguments"));
+  return AfterQueued(End(status == 0 ? std::expected<void, KernelFailure>{}
+                                     : Fault("the fused MoE launch failed")));
+}
+
 std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructOperands& o) {
   if (auto checked = CheckReconstruct(o); !checked) {
     return checked;

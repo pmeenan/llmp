@@ -743,6 +743,7 @@ TEST(IrTest, FusedDescriptorValidatorsRunBeforeDecompositionReadsParameters) {
       {FusedKind::kMoeGlu, 1, true},
       {FusedKind::kMoeExperts, 1, true},
       {FusedKind::kMatMulIdGlu, 1, true},
+      {FusedKind::kRoutedExperts, 1, true},
       {FusedKind::kMoeRouter, 1, true},
       {FusedKind::kOwnerAttention, 18, true},
       {FusedKind::kBlockSparseAttention, 19, false},

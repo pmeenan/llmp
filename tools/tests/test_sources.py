@@ -108,15 +108,19 @@ class ExllamaV3Component(unittest.TestCase):
              for cb in (1, 0, 2) for bits in range(1, 9)]
     UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_comp_unit_h{bits}.cu" for bits in (1, 2, 3)]
     UNITS += ["llmp/llmp_exl3_kernels.cu"]
+    # The fused decode MoE (patch 0009): upstream's instance units and llmpalooza's launcher.
+    UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_moe_coop_inst_{rate}.cu"
+              for rate in ("k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "h1", "h2", "h3")]
+    UNITS += ["llmp/llmp_exl3_moe.cu"]
     # Kept sources the instance unit includes rather than compiles on their own.
     INCLUDED_SOURCES = [EXT + "add.cu", EXT + "quant/hadamard.cu", EXT + "quant/reconstruct.cu"]
     # Upstream files the core component does not keep: the ATen host wrappers (llmpalooza's launchers
-    # replace them, with recorded copies of what they decide), bits_k.cuh's c10 include, the int8
-    # GEMV and the MoE kernels.
+    # replace them, with recorded copies of what they decide; the fused MoE's exl3_moe_coop.cu among
+    # them) and the int8 GEMV.
     EXCLUDED = ["quant/exl3_gemv.cu", "quant/exl3_gemv.cuh", "quant/comp_units/exl3_gemv_half_inst.cu",
-                "quant/exl3_gemv_int8.cu", "quant/exl3_gemv_int8_kernel.cuh", "quant/exl3_moe_coop_kernel.cuh",
+                "quant/exl3_gemv_int8.cu", "quant/exl3_gemv_int8_kernel.cuh",
                 "quant/exl3_moe_coop.cu", "quant/exl3_gemm.cu", "quant/exl3_kernel_map.cu",
-                "quant/exl3_devctx.cu", "quant/bits_k.cuh", "quant/reconstruct.cuh", "quant/hadamard.cuh",
+                "quant/exl3_devctx.cu", "quant/reconstruct.cuh", "quant/hadamard.cuh",
                 "add.cuh", "hgemm.cu"]
 
     def setUp(self):
@@ -146,7 +150,8 @@ class ExllamaV3Component(unittest.TestCase):
     def test_keep_holds_the_gemv_kernel_but_no_host_wrapper(self):
         self.assertIn("LICENSE", self.keep)
         for path in self.keep:
-            self.assertNotIn("moe", path)
+            if "moe" in path:  # only the upstream fused decode MoE (patch 0009)
+                self.assertTrue("moe_coop" in path or path.endswith("bits_k.cuh"), path)
             self.assertNotIn("int8", path)
             if "gemv" in path:
                 self.assertEqual(path, self.EXT + "quant/exl3_gemv_kernel.cuh")
@@ -159,9 +164,10 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertEqual(sorted(units), sorted([u for u in self.UNITS if u.startswith(self.EXT)] +
                                                self.INCLUDED_SOURCES))
 
-    # The MoE cooperative kernels and their derivatives, which still need their own audit (D-080); no
-    # kept file may name one. The GEMV and the QTIP citation in its header are cleared (D-080).
-    GATED = re.compile(r"moe_coop|cooperative_moe", re.I)
+    # The MiaAI cooperative MoE derivatives, whose provenance stays mixed (docs/licensing.md); no kept
+    # file may name one. The GEMV and the QTIP citation in its header are cleared (D-080), and the
+    # upstream fused decode MoE (exl3_moe_coop) had its per-file audit in slice D2f-2.
+    GATED = re.compile(r"cooperative_moe", re.I)
     # Calls that end the process (D-066; a served process never exits from inside a kernel library):
     # host exits, aborts, asserts and fatal signals, and device traps, breakpoints and asserts
     # (compiler builtins and cooperative_groups' _CG_ABORT among them), as calls or as PTX.
@@ -251,11 +257,11 @@ class ExllamaV3Component(unittest.TestCase):
             self.assertEqual(problems, [])
             self.assertEqual(seen, {self.EXT + p for p in ("quant/unit.cu", "util.cuh", "quant/other.cuh",
                                                            "quant/deep.cuh")})
-            (tree / self.EXT / "quant/deep.cuh").write_text("#pragma once\n#include <quant/exl3_moe_coop_kernel.cuh>\n")
-            (tree / self.EXT / "quant/exl3_moe_coop_kernel.cuh").write_text("// cooperative_moe dispatch\n")
+            (tree / self.EXT / "quant/deep.cuh").write_text("#pragma once\n#include <quant/cooperative_moe_kernel.cuh>\n")
+            (tree / self.EXT / "quant/cooperative_moe_kernel.cuh").write_text("// cooperative_moe dispatch\n")
             seen, problems = self.include_closure(tree, [self.EXT + "quant/unit.cu"], [self.EXT.rstrip("/")])
-            self.assertIn(self.EXT + "quant/exl3_moe_coop_kernel.cuh", seen)
-            self.assertTrue(any("includes quant/exl3_moe_coop_kernel.cuh" in p for p in problems), problems)
+            self.assertIn(self.EXT + "quant/cooperative_moe_kernel.cuh", seen)
+            self.assertTrue(any("includes quant/cooperative_moe_kernel.cuh" in p for p in problems), problems)
             self.assertTrue(any("names a gated file or source (cooperative_moe)" in p for p in problems), problems)
 
     def test_keep_is_exactly_the_compiled_closure(self):
@@ -332,7 +338,7 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertTrue({"exl3_gemm_kernel", "exl3_mgemm_kernel", "exl3_gemv_kernel", "reconstruct_kernel",
                          "reconstruct_had_kernel", "had_hf_r_128_kernel", "had_ff_r_128_kernel",
                          "add_kernel_hhh"} <= kernels, kernels)
-        self.assertEqual(len(kernels), 24, sorted(kernels))
+        self.assertEqual(len(kernels), 27, sorted(kernels))
         contract = (REPO / self.CONTRACT).read_text()
         for kernel in kernels:
             self.assertRegex(contract, rf"\b{kernel}\b")

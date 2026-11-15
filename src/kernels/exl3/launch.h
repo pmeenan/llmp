@@ -103,6 +103,12 @@ class LaunchContext {
   // then launches exl3_mgemm_kernel across all `used * tokens` pairs.
   std::expected<void, KernelFailure> RoutedGemm(const RoutedLinearOperands& operands,
                                                 const MultiGemmPlan& plan);
+  // ExLlamaV3's fused decode MoE (exl3_moe_coop): the per-call preparation
+  // (pointer tables, routing, F16 input, zeroed counters) on this stream,
+  // then upstream's rotation, gate/up and down launches. `Prepare` opts its
+  // kernels into their shared memory, before any capture.
+  static std::expected<void, KernelFailure> PrepareMoeCoop(const MoeCoopOperands& operands);
+  std::expected<void, KernelFailure> MoeCoop(const MoeCoopOperands& operands);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.

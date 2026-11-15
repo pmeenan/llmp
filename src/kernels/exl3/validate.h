@@ -25,7 +25,6 @@
 #ifndef LLMP_KERNELS_EXL3_VALIDATE_H_
 #define LLMP_KERNELS_EXL3_VALIDATE_H_
 
-#include <array>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -264,6 +263,49 @@ struct RoutedLinearOperands {
 std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& operands,
                                                    const MultiGemmPlan& plan, int coresident,
                                                    std::uint64_t locks);
+
+// ExLlamaV3's fused decode MoE (llmp_exl3_kernels.h MoeCoopLaunch) over
+// three routed weights (gate and up [W, F, E], down [F, W, E]) read in place:
+// expert e's parts at `base + e * pitch`. A prepare kernel on the same stream
+// builds the nine per-expert pointer tables (`tables`: gate, up, down, each
+// trellis, suh, svh, `experts` 64-bit entries apiece), the compact int32 ids
+// and fp32 weights (`sel`, `rw`: each weight times scale[id] where there is a
+// scale, zero for an id outside [0, experts)), the F16 input where `x` is
+// F32 (`x_half`) and zeroes the counters (`ctr`) and y, then the coop launches
+// write y [W, tokens] F32. Every scratch address is the call's own.
+// CheckMoeCoop also checks each expert array's span for overflow and
+// wrapping, that one projection's parts and the three projections' parts are
+// disjoint expert by expert (StridedOverlap), and that every scratch piece
+// and y overlap nothing else the call reads or writes.
+struct MoeCoopOperands {
+  // Gate, up, down (C arrays: the prepare kernel reads them on device).
+  std::uint64_t trellis[3]{}, suh[3]{}, svh[3]{};
+  std::uint64_t trellis_pitch[3]{}, suh_pitch[3]{}, svh_pitch[3]{};
+  int experts = 0;
+  format::Codebook codebook = format::Codebook::kNone;
+  int bits_gu = 0, bits_d = 0;
+  bool half_gu = false, half_d = false;
+  int width = 0;   // W: the input and output width
+  int hidden = 0;  // F: the experts' intermediate width
+  int used = 0, tokens = 0;
+  int act = 0;  // 0 SiLU, 1 tanh GELU
+  std::uint64_t x = 0;
+  bool x_is_f32 = false;
+  std::uint64_t ids = 0, ids_stride = 0;
+  std::uint64_t weights = 0, weights_stride = 0;
+  std::uint64_t scale = 0;  // F32 [experts], or 0
+  std::uint64_t y = 0;
+  // Scratch.
+  std::uint64_t tables = 0, sel = 0, rw = 0, x_half = 0, had_g = 0, had_u = 0, gu_g = 0, gu_u = 0,
+                act_out = 0, d_out = 0, ctr = 0;
+  std::uint64_t ctr_bytes = 0;  // the counters' bytes (MoeCoopCounterInts * 4)
+  int slots_max = 0;
+};
+// Slots the coop scratch holds for `used` experts a token: upstream's
+// MAX_BSZN (8) times top-k, so its k-split has room at fewer tokens.
+inline constexpr int kMoeCoopMaxTokens = 8;
+inline constexpr int kMoeCoopMaxSlots = 256;
+std::expected<void, KernelFailure> CheckMoeCoop(const MoeCoopOperands& operands);
 
 // Columns [column, column + columns) of the linear's weights, reconstructed
 // into w (k × columns F16, row-major): in the rotated basis
