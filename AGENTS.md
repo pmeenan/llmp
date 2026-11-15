@@ -427,7 +427,9 @@ the commit gate.
       whose only purpose is speed (speculation, a fast path, a fusion) runs
       only in cells where it is at least 1.05x the better baseline (repeats,
       non-overlapping ranges); elsewhere its policy picks the baseline, and
-      running anywhere it is slower is a failed gate.
+      running anywhere it is slower is a failed gate. That policy is generic
+      engine logic driven by measured costs (shape, batch, acceptance,
+      calibration), never a per-model or per-family switch.
     - *Gates measure quality, not agreement (owner, 2026-11-05).* A gate
       compares against an independent truth (upstream code, an exact FP32
       or BF16 forward, a same-format reference) within that truth's own
