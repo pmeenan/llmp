@@ -203,6 +203,14 @@ target_link_libraries(llmp_test_main PUBLIC GTest::gmock PRIVATE llmp_platform l
 function(llmp_gtest target)
   target_link_libraries(${target} PRIVATE llmp_test_main llmp_test_expected llmp_warnings)
   llmp_test_executable(${target})
+  # Any test that links a kernel library reaches cuBLAS transitively; without a
+  # RUNPATH, test discovery fails on a host with no system cuBLAS (the
+  # workstation; found by the DGPU-catchup slice). The toolchain contract's
+  # binaries link nothing of ours and must carry no RUNPATH (check_binary.cmake),
+  # so tests/toolchain sets LLMP_GTEST_NO_CUBLAS_RUNPATH.
+  if(TARGET llmp_cublas AND NOT LLMP_GTEST_NO_CUBLAS_RUNPATH)
+    llmp_cublas_runpath(${target})
+  endif()
   # Listing a cross build's tests runs each under qemu-user, which loads
   # static cuBLAS-linked binaries slowly on a busy workstation: CMake's
   # five-second default timed out (CT-2).

@@ -169,6 +169,12 @@ builder are re-expressed against the shared engine when they resume. Their
 history and evidence stay valid as recorded. The transfer item is retired.
 Kernel-level work behind the per-operation contract may continue meanwhile.
 
+**DGPU-catchup (2026-11-15).** The workstation's RTX 3080 Ti (`sm_86`) ran the
+`gpu-discrete` suite for the first time since F11-2b, P6a-1, T6a, D2f-1, K2 and
+SampSpec-1: 234 passed, 25 skipped (all GB10/`sm_120+` guards), 0 failed after a
+test-link fix (plain `llmp_gtest` targets now get the cuBLAS RUNPATH). See
+[portability.md](portability.md).
+
 **M3.5 checkpoint (2026-11-07):** work paused for quota and has since resumed. The landed list,
 the parked items (D3a landed as 3b58f28c/5b7d012c; G6c is re-derived in D3b; the old U7
 worktrees are ancestors of main and are to be listed for the owner and deleted, rule 8) and

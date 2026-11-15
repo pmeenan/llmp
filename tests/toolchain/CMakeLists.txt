@@ -52,6 +52,7 @@ foreach(case CannotSatisfyDeath CannotSatisfySuccessfulExit)
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_main_failure.cmake)
   set_tests_properties(toolchain.main_failure.${case} PROPERTIES LABELS toolchain)
 endforeach()
+set(LLMP_GTEST_NO_CUBLAS_RUNPATH ON)  # the contract forbids a RUNPATH; it links no cuBLAS
 llmp_gtest(gtest_contract_test TEST_PREFIX toolchain.gtest. TEST_FILTER -NegativeControl.*
              PROPERTIES LABELS toolchain)
 add_test(NAME toolchain.gtest_contract_test.binary

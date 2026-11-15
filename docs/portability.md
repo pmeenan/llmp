@@ -11,10 +11,19 @@ code maximized. Nothing here is built for another platform yet; this is
 where the seams are, what checks them, and what a port would still have to
 do.
 
+**`sm_86` status (DGPU-catchup, 2026-11-15, RTX 3080 Ti):** `mise run test --
+native --gpu` runs 259 `gpu-discrete` tests: 234 pass, 25 skip, 0 fail. Every skip
+is a declared capability guard in `ggml_ext_ops_test.cc` (GB10-only owner and
+Gemma packed-prefill controls, the ds4 HCA arm, and MXFP8 activations, which need
+`sm_120+` block-scaled MMA); none is a silent fallback. The suite checks
+correctness only, so GB10-measured thresholds are not re-tuned here.
+
 The owner-root attention forms retain a GB10 qualification gate. Their
 owner-cohort partition, mask scan and resource geometry have been checked
 on `sm_121`; `sm_86` execution, occupancy and over-read controls are still
-owed. A compiled cubin alone does not establish those properties. Ordinary
+owed (the owner-root and Gemma packed-prefill tests skip off `sm_121`, so
+the `gpu-discrete` run does not exercise them). A compiled cubin alone does
+not establish those properties. Ordinary
 F16 attention has common-head vector/MMA forms at 64/80/96/112/128/192,
 with vector instances only at multiples of 64 as upstream requires. The
 locked Q/K192/V128 form is retained; equal-width 192 MMA adds a small local
