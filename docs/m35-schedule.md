@@ -3,7 +3,7 @@
 
 # M3.5 remaining-work schedule (2026-11-12)
 
-Sources: AGENTS.md (rules 9-13), docs/workflow.md ("Keeping the pipeline full",
+Sources: AGENTS.md (rules 9-13), docs/workflow-reference.md ("Keeping the pipeline full",
 check cadence, long runs), docs/plan.md M3.5 (lines 162-3535), docs/model-support.md,
 docs/m35-families.md, the NAS archive listing, `git worktree list`, and
 `spark-job busy` on both hosts (read 2026-11-12). Anything marked **(inf)** is

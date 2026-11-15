@@ -75,7 +75,7 @@ How to read the milestones below:
   [workflow.md](workflow.md)). No performance gate is met by giving up
   correctness.
 - **Clean up at close.** Closing a milestone includes deleting its work files
-  on every host used ([workflow.md](workflow.md), "Clean up when a milestone
+  on every host used ([workflow-reference.md](workflow-reference.md#ground-rules), "Clean up when a milestone
   closes").
 - **Heavy path.** Work in a [blast-radius area](workflow.md#blast-radius-changes-get-the-heavy-path-by-default)
   passes its adversarial challenge before the milestone exits.
@@ -169,33 +169,12 @@ builder are re-expressed against the shared engine when they resume. Their
 history and evidence stay valid as recorded. The transfer item is retired.
 Kernel-level work behind the per-operation contract may continue meanwhile.
 
-**M3.5 checkpoint (2026-11-07).** Work paused here for quota limits, not
-because a slice failed. Landed this session (`git log 115a190f~10..main`):
-G6a MXFP8 activations for MXFP4 weights, J2 Gemma 4 joined prefill, G7 pool
-refill slack, G6b expert MMQ column groups (+20% gpt-oss prefill), P4a Gemma 4
-E4B audio tower, J2 follow-up, F16e E4B/E2B text decoders, VQ follow-up, F16e
-speed recipe, X3 PDL-ordered vector-attention loads (E4B approved), the
-discrete-GPU test rule, the latest-dependencies rule (D-121), the DSv4
-FixedPrompt golden, P4b pre-registrations (p4b, p4b2, p4b3), T9 libjpeg-turbo
-3.2.1, D1 CUTLASS v4.8.1 / ds4 / Humming, P4b Gemma 4 E4B audio chat and
-transcription route, D2 ExLlamaV3 v1.6.6 with 32/48/64-row tiles, and the
-Spark `.env` sync rule. Parked work:
-
-- **D3a** (ggml v0.9.0, non-MMQ patches) has since landed as 3b58f28c with
-  the repair 5b7d012c (2026-11-09); its entry below is the status.
-- **G6c** (MMQ loop pipeline; the parked worktree's own patch numbered 0018 v6,
-  which must take a new number because D3a's
-  `0018-llmp-fattn-dense-kv-rows.patch` now holds 0018; never built or timed): worktree
-  `/home/pmeenan/src/llmp-wt/g6c` (branch `m35/g6c`) with `HANDBACK.md`; it is
-  re-derived in D3b, not landed before.
-- The old U7 worktrees (`/home/pmeenan/src/llmp-m35-u7*`, `llmp-u7a-*`,
-  `/tmp/llmp-u7a-hc-full`, `/tmp/llmp-gdn-history-baseline-20261030`) are
-  ancestors of main; list them for the owner and delete (rule 8).
-- The dependency audit is
-  [experiments/m35-dependency-refresh](experiments/m35-dependency-refresh/README.md).
-- Everything else below is unchecked and unstarted. The run's scratch backlog
-  is folded into the next block; the old blueprint's family and pipeline queue
-  is in "Queue", at its end.
+**M3.5 checkpoint (2026-11-07):** work paused for quota and has since resumed. The landed list,
+the parked items (D3a landed as 3b58f28c/5b7d012c; G6c is re-derived in D3b; the old U7
+worktrees are ancestors of main and are to be listed for the owner and deleted, rule 8) and
+the "everything else is unchecked" note are kept in
+[the record](m35-record.md#m35-checkpoint-prose-2026-11-07-moved-from-planmd). The dependency
+audit is [experiments/m35-dependency-refresh](experiments/m35-dependency-refresh/README.md).
 
 **Schedule (2026-11-12).** Lanes, per-item size and resources, conflict
 groups, the filler pool and hazard rules for the remaining work:
@@ -208,24 +187,7 @@ mark hand-ons that are not M3.5 work.
 *Dependency refresh* (D-121: dependencies track latest and gate on quality;
 D1, D2 and T9 landed; details in the audit above):
 
-- [x] **D3a** ggml v0.9.0: original-arithmetic shared I16 Q8 products,
-      qualified-product GLU preference and history consensus pass their current
-      targeted controls. The final [Gemma26 nine-block gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json)
-      passes on `7c98…` versus v0.6.0: C1/C4 decode −1.660%/−0.294%, all six
-      upper bounds below 1%. The [Gemma31 seven-block gate](experiments/m35-d3a-ggml-v090/gemma31-history-consensus-v060-speed.json)
-      passes on `4ad43…`, with reviewed guard-only transfer to `7c98…` (not timed).
-      [Native checks](experiments/m35-d3a-ggml-v090/final-main-native-checks.json)
-      pass 581 controls with 27 explicit architecture skips; six guard planner
-      controls pass on native and Spark. [Final truth/state](experiments/m35-d3a-ggml-v090/final-truth-state-controls.json)
-      has all 123 unique controls passing: initial 64, original 57 and additional
-      E4B 2. The 15 Gemma26 guard checks repeat earlier controls. Normal frozen 10
-      and the repaired shared checkpoint (4708 PASS, one explicit disabled) pass;
-      [GLM quality](experiments/m35-d3a-ggml-v090/glm-qualified-glu-final-quality.json)
-      passes both native phases and ten original independent comparisons.
-      [Qwen27 short/depth](experiments/m35-d3a-ggml-v090/qwen27-history-consensus-final-quality.json)
-      and added E4B k4/k8 independent gates pass. The earlier operator 766 FAIL
-      and useful-history C4 +1.358% inconclusive result remain historical.
-      Local integration and required qualification are complete.
+- [x] **D3a** ggml v0.9.0: original-arithmetic shared I16 Q8 products, qualified-product GLU preference and history consensus pass their current targeted controls. [Record](m35-record.md#plan-entry-d3a).
 - [ ] **D3a-f** (review follow-up of 3b58f28c/5b7d012c, 2026-11-11): docs, header
       check, `llmp_fused.cu`'s MIT tag, `tools/source_manifest.py` and cleanup done; E4B
       Q8_0 passes outside the I16 grant on sm_86 and at 512-row GB10 chunks. The speed
@@ -261,103 +223,9 @@ D1, D2 and T9 landed; details in the audit above):
       1.25%, round 2). Next: DeepSeek's remaining gap after D3a-h (below).
       D3a-h also fixed a race in this item's `DecodeGpuTest.I16SchedulesReturnDotOneBits`
       (RE-064: 2 of 50 repetitions failed before, 100 of 100 pass after).
-- [x] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the
-      attention roles D3a-g withdrew. First a schema change: evidence records gain a
-      component/role scope (`src/runtime/numerical_evidence.cc` and admission in
-      `src/runtime/component_admission.cc`), so a semantic's evidence cannot transfer
-      to a component or role it does not list; the existing I16 reports are scoped to
-      the roles they name. Then re-propose `product.block32_i16` for `attention.mqa`
-      (DeepSeek V4 and DSpark, including DSpark's `fc` and `attn_kv`, which still run
-      the exact-F32 vector kernel) and `attention.qsa` (Qwen3.8 Q8_0), each with a
-      decode-path quality measure against an independent truth (teacher-forced decode
-      NLL, or decode-row logits against llama.cpp or an exact FP32 forward), not only
-      the prefill-scored passage. Done when those grants are attributed to their own
-      registered evidence and pass, and DeepSeek's C2/C4 decode gap against v0.6.0 is
-      re-measured by the matched gate.
-      Partly landed; open because DeepSeek's C2/C4 decode gate fails and `fc` is unqualified
-      (2026-11-12, [record](experiments/m35-d3a-ggml-v090/README.md#d3a-h-role-scoped-evidence-and-i16-attention-2026-11-12)):
-      every evidence record carries a component/role scope (`EvidenceJoinsSite`;
-      D-126 amended); the schema alone changes no captured plan of eleven served
-      families (292,109 records identical). `attention.mqa` (target and DSpark) and
-      `attention.qsa` (q/k/v/output) take I16 from their own record, which passed
-      pre-registered decode-path measures against llama.cpp v0.6.0 (teacher-forced
-      NLL, 4,096 targets, chunks 1 and 4: DeepSeek V4 UD-Q2_K_XL and the IQ2_XXS target, whose
-      Q8_0 `q_a` the former lacks; Qwen3.8 UD-Q3_K_XL archived for it) and DSpark's
-      drafter acceptance (0.6550 against 0.6536). At the landed defaults the target's
-      replies change; on a widened 48-turn re-gate whose bound came from the measure's
-      own spread, all ten mqa roles fail (−1.27 pp, bound 1.0) and the set without the
-      compressor's `comp_kv`/`comp_gate` passes (+0.11 pp), so those two stay exact. FixedPrompt passes
-      with its unchanged bound at 1.4030 of 2.0 (main 1.4990; 1.9947 with the ten-role
-      scope); the DeepSeek
-      pins were re-recorded after those checks. The ten-role gate on spark
-      ([gate](experiments/m35-d3a-ggml-v090/d3ah-deepseek-speed.json)) was −0.29/+1.30/+1.24%
-      decode C1/C2/C4 (FAIL).
-      Remainder (2026-11-12, [record](experiments/m35-d3a-ggml-v090/README.md#d3a-h-remainder-injected-products-re-gates-and-the-c2-trace-2026-11-12)):
-      DSpark's injected products run in the target's step program, so the target's
-      programs now carry the drafter stage's own facts for them
-      (`planner::Policy::injected_numerical`); a tap-context bug that built `fc` under
-      the framework component is fixed. Injected `fc` (new scoped record) and `kv` take
-      I16 after a fixed-target-token acceptance measure (48 turns, replies identical in
-      every turn): 0.6193 against 0.6184, bound 1.0 pp from its 0.07 pp spread, PASS;
-      `dsv4_dspark` re-recorded. The exact vector kernel pipelines its loads from K 8,192
-      at one to four rows, as its own instantiation (same bits; review S1). DFlash2's
-      unmeasured `fc` takes no grant (the record covers DSpark's 12,288 × 4,096 only). Re-gates against v0.6.0 on spark-b: the landed tree
-      ([gate](experiments/m35-d3a-ggml-v090/d3ai-landed-deepseek-speed.json)) **FAIL** at
-      five blocks on C2 decode alone (+1.58%; C1/C4 decode −1.80/−2.74%, every prefill and
-      wall cell PASS); the final tree ([gate](experiments/m35-d3a-ggml-v090/d3ai-final-deepseek-speed.json))
-      **FAIL** at three on C2 decode (+1.65%). Traced (nsys pair, landed tree): of a C2
-      step's +1.33 ms, the routed-expert kernel on different reply content +0.64 ms (at
-      C4 it is 1.21 ms faster), the target's exact compressor `comp_kv`/`comp_gate`
-      +0.34 ms, I16 at two rows +0.24 ms, GGML rows +0.21 ms. A copy-instruction
-      diagnostic (not a gate) puts C2 at +1.0% and C1 decode 19% slower than v0.6.0 with
-      different replies; that C1 gap is main's (the landed and final trees agree). C2 decode
-      +1.6% is **accepted (orchestrator, 2026-11-12, D-085)**: the matched 1% gate binds only
-      M3.6's migration, as for D5, and the largest traced term is different routed experts
-      from different replies, not a code regression. Done; the C1 copy gap is D3a-i.
-      Follow-up (review S2, latent): injected activation-only nodes keep their drafter
-      component ordinal, which can equal a target ordinal, so a role-less target grant could
-      match one (not checked pair by pair for DSpark + DeepSeek; the grants also need equal
-      anchor and K), and `planner/partition.cc` `WorkOf` adds injected work to the target component
-      of the same ordinal. Fix by giving IR nodes a (stage, component) identity.
-- [x] **D3a-i** (2026-11-12): DeepSeek V4 C1 decode on a copy-instruction workload is about
-      19% slower than v0.6.0: 36.54–36.75 tok/s against 42.23–42.24 (`d3ai-copyc1`, spark-b;
-      the gate's ABBA copy diagnostic `d3ai-copy` gives 35.9 against 42.7), already on main
-      (the landed 31f11a14 and the D3a-h final tree agree, with the same reply), while the gate
-      workload's C1 decode is 1.3–1.8% *faster* than v0.6.0. The two arms' replies differ, so
-      the hypothesis is a speculation/acceptance difference on other text (DSpark drafts and
-      their acceptance along a different reply), not a product kernel. Done when it is traced
-      (drafted/accepted counts per arm on the copy workload, then the step costs) and fixed or
-      explained ([record](experiments/m35-d3a-ggml-v090/d3ai-deepseek-diagnostics.json)).
-      *Done (2026-11-13), explained, no defect* ([report](experiments/m35-d3a-ggml-v090/README.md#d3a-i-the-copy-workloads-c1-gap-2026-11-13),
-      [record](experiments/m35-d3a-ggml-v090/d3ai-i-copy-c1-decomposition.json)): on the measured
-      prompt main runs 44 verifies against 37 (2.89 against 3.43 tokens a verify) at a 2.9% cheaper
-      step. The replies are reasoning text, and acceptance on them is content variance. Over 24 copy
-      prompts main is 1.6% faster (tokens a verify +1.9%, interval −2.9 to +6.6%; step +0.3%). The two
-      earlier diagnostics had measured two of main's three worst prompts.
-- [x] **D3a-j** (2026-11-13): causal prefix invariant behind D3a-i's 0.31-nat observation.
-      *Done* ([report](experiments/m35-d3a-ggml-v090/README.md#d3a-j-the-causal-prefix-invariant-2026-11-13),
-      [record](experiments/m35-d3a-ggml-v090/d3aj-causal-prefix-invariant.json)): no causal leak. At identical
-      batch geometry, P's rows are bit-identical whatever follows, in main (with and without DSpark), v0.6.0
-      and llama.cpp. Geometry differences stay within the truth's own spread. The history dependence was the
-      scoring batch shrinking under idle branches' state (`Llm::RunPreparedPrefillWave`). Fixed (orchestrator's
-      option 2, as amended by two reviews): when a scoring chunk's batch is refused for capacity, it
-      asks for the measured shortfall, once at each batch size it tries, as the engine measured it at the refusal (what the batch still
-      had to allocate less what was free then). `Server::RelieveRoom` spills idle conversations for it, the least recently
-      used first (the reclaim order's priority within the kind). If they cannot cover it, nothing is
-      spilled and the chunk halves, the smaller size asking for its own; it stops at the first failed spill. On main `8b60d5d3` plus this
-      change, eight repeated DSpark scoring requests (four slots) are bit-identical at
-      4,096 + 560 rows: each relief was 54 MiB short and spilled one conversation (252.6 MiB). Main
-      shrank to 2,048 rows from request 3. One run was 57% slower: the spills' keep records (D-105)
-      hashed 1.78 GB in 97 s beside the requests, on a host near full memory. That hashing now
-      waits for an idle node (`StateKeeper::SetBusy`), and the repeated matched ABBA pair passes the
-      coarse rule (fix 23.16 s against main 23.49 s, 0.986; blocks 0.93/0.98/1.05). G5-s2 is this
-      mechanism and is fixed (below).
-      Residual: rows can still differ when active work holds the memory, the spill budget lacks
-      room, shared mode does not lend the budget back, under outside pressure, or after a failed
-      spill. Streaming the scoring head through a fixed staging buffer was not built: resumable
-      scoring keeps unpublished rows on the host after a stop
-      (`ScoringCallbackStopKeepsRetiredRowsThroughSpillAndResumedPublication`), which streamed rows
-      cannot, so that publication contract needs redesigning first (D3a-k).
+- [x] **D3a-h** (2026-11-11): role-scoped numerical evidence, then I16 for the attention roles D3a-g withdrew. [Record](m35-record.md#plan-entry-d3a-h).
+- [x] **D3a-i** (2026-11-12): DeepSeek V4 C1 decode on a copy-instruction workload is about 19% slower than v0.6.0: 36.54–36.75 tok/s against 42.23–42.24 (`d3ai-copyc1`, spark-b; the gate's ABBA copy diagnostic `d3ai-copy` gives 35.9 against 42.7), already on main (the landed 31f11a14 and the D3a-h final tree … [Record](m35-record.md#plan-entry-d3a-i).
+- [x] **D3a-j** (2026-11-13): causal prefix invariant behind D3a-i's 0.31-nat observation. *Done* (report, record): no causal leak. [Record](m35-record.md#plan-entry-d3a-j).
 - [ ] **D3a-k** (follow-up to D3a-j; build only if the residual matters in practice): scoring rows
       reproducible under more pressure.
       (a) Stream the scoring head's device-to-host copy and top-k publication through a fixed staging
@@ -393,25 +261,7 @@ D1, D2 and T9 landed; details in the audit above):
       was not timed. [Earlier gates](experiments/m35-d3a-ggml-v090/gemma31-final-production-speed.json)
       remain historical evidence. Gemma26's final gate also passes. Local implementation and validation are complete;
       manual upstream submission remains open (upstream policy requires human-authored PR text).
-- [x] **D3b** GGML MMQ re-derivation onto a base holding 69ee2ecc0 (upstream's
-      expert tile list): patches 0004, 0005, 0014, 0015, 0016 and the parked G6c
-      loop-pipeline patch, compared with upstream's tile layout (the fused gate/up
-      comparison moved to D3c).
-      Done when DeepSeek V4 Flash 2K/8K prefill, Qwen3.8, gpt-oss MXFP4 and the
-      dense/Gemma26 rows pass quality and the 10% speed check, and G6 is
-      re-measured on it. *Status (2026-11-12):* pinned at build **b12318**
-      (`7021f7e09`; a build tag GitHub marks prerelease, owner-approved since no
-      v0.x release holds 69ee2ecc0; a later v0.x release is an ordinary refresh)
-      ([report](experiments/m35-d3b-ggml-mmq/README.md)): 0004 dropped (upstream's
-      tile list), 0005 → 0021, 0016 re-derived on the list (gpt-oss prefill 26%,
-      DeepSeek 9% faster than upstream's order), 0020 the NVFP4 scale tail, G6c not
-      carried (does not apply; a rewrite). Quality passes against independent
-      truths at 2K/8K with 2,048- and 4,096-row chunks (DeepSeek and the Qwen3.8 GGUF
-      against llama.cpp, gpt-oss against the FP32 forward, dense Muse against
-      llama.cpp). The coarse speed check against main passes
-      (largest cost: Gemma26 C1 prefill +3.7%; DeepSeek prefill +1.4-1.8%, recorded,
-      not localized; gpt-oss prefill −6%). G6 re-measured: gpt-oss prefill with
-      FP4 activations is 8.8% faster than the Q8_1 default.
+- [x] **D3b** GGML MMQ re-derivation onto a base holding 69ee2ecc0 (upstream's expert tile list): patches 0004, 0005, 0014, 0015, 0016 and the parked G6c loop-pipeline patch, compared with upstream's tile layout (the fused gate/up comparison moved to D3c). [Record](m35-record.md#plan-entry-d3b).
 - [ ] **D3c** the master-only items with that release (b12318, D3b's pin, already
       contains 1fa7f1c48, 10d4846a5, 5d7d4aec1 and 5ce06fc71; bbb02c93e was in
       v0.9.0; D3b only passes `truncate = true` to the moved helper), plus upstream's
@@ -421,32 +271,8 @@ D1, D2 and T9 landed; details in the audit above):
       `op_params[3]` (drop `yarn_unrounded`, re-gate gpt-oss), topk-moe NaN
       guard, lightning-indexer bank fix, view-bounds audit (bbb02c93e),
       `GGML_OP` renumbering and re-frozen records.
-- [x] **D4** toml++ head after the 2026-11-07 perf overhaul settles; config and
-      packaging tests only. Done (tools2): `c828e4d` (2026-11-10, 86 commits
-      past v3.4.0; upstream still commits daily, so the newest head that
-      passes). It parses TOML 1.1.0 and caps nesting at 128 (D-073 amended);
-      lock, licence evidence and config tests updated.
-- [x] **D5** (owner, 2026-11-09) CUDA 13.5: NVIDIA's apt repository carries
-      13.5 (`cuda-toolkit-config-common` 13.5.37, seen on the Sparks
-      2026-11-09); the SDK pins Toolkit 13.4.2 (NVCC 13.4.92) and cuBLAS
-      13.8.0.4 (`toolchains/manifest.toml`, D-032, D-060, D-076). Evaluate
-      in M3.5 or right after it, under D-121: confirm the 580 driver floor
-      (`tools/llmp_package.py` `CUDA_DRIVER_FLOOR`; the Sparks run
-      580.178.04, the workstation 595.99.02) still holds, then advance the
-      toolkit, CCCL and the newest cuBLAS for 13.5 with provenance and a new
-      SDK identity. Done when `doctor --deep`, the toolchain contracts and the
-      `spark-native` shared and `-L 'models|timing'` sets pass on a Spark,
-      `native --gpu` passes on the workstation, D-085's coarse speed check
-      (no row more than 10% slower, ordinary counters, a few repeats; owner,
-      2026-11-12, replacing the matched 1% protocol) passes on the four Gemma
-      families plus one DeepSeek and one Qwen3.8 row (the new cuBLAS), and any changed frozen digests
-      are re-recorded only after their gates pass; otherwise record why the
-      pin stays.
-      Done (D-131, [report](experiments/m35-d5-cuda135/README.md)): Toolkit
-      13.5.0 (NVCC 13.5.37, CCCL 3.5.0) and cuBLAS 13.10.0.20; the 580 floor
-      holds. Every check above passes on spark and the workstation; the coarse
-      check's worst cell is +2.4% (Qwen3.8 C1 prefill). Re-recorded after their
-      gates: five ExLlamaV3 register counts and the Qwen2.5 EXL3 lifecycle pins.
+- [x] **D4** toml++ head after the 2026-11-07 perf overhaul settles; config and packaging tests only. [Record](m35-record.md#plan-entry-d4).
+- [x] **D5** (owner, 2026-11-09) CUDA 13.5: NVIDIA's apt repository carries 13.5 (`cuda-toolkit-config-common` 13.5.37, seen on the Sparks 2026-11-09); the SDK pins Toolkit 13.4.2 (NVCC 13.4.92) and cuBLAS 13.8.0.4 (`toolchains/manifest.toml`, D-032, D-060, D-076). [Record](m35-record.md#plan-entry-d5).
 - [ ] **D2 follow-up** native EXL3 runs at 0.18-0.39x of ExLlamaV3 v1.6.6
       against D-085's 0.90x ([report](experiments/m35-d2-exllamav3/README.md#against-the-reference-d-085)):
       find the gap (the reference reconstructs into cuBLAS at large rows) and
@@ -469,72 +295,15 @@ D1, D2 and T9 landed; details in the audit above):
 
 *Gemma 4 and attention:*
 
-- [x] **K2** grouped flash-attention tile for query-head group 4: done
-      2026-11-14 (with I2D256). Upstream's 4-head tiles (ncols2 4,
-      `fattn_mma_group4.cu`) take a group of 3 or 4 at D64/D128/D256/D512.
-      E4B against main: 32K prefill 2.35x, 32K decode 2.83x, C1-C4 unchanged,
-      now ahead of llama.cpp's recorded 32K numbers; Llama 3.2 1B prefill
-      -15%. Re-gated on model quality: E4B (llama.cpp, both phases), Llama,
-      Clef-Flash and the DFlash2 drafter pass. The pre-registered operator
-      rule failed on coherent data: the old vector and decomposed paths keep
-      Q and P in F32, and the MMA tiles sit at the 8-head tiles' level
-      ([K2 report](experiments/m35-k2-group4-attention/README.md)).
-- [x] **F16f** E2B Q8_0's PPL with flash attention on: resolved on main, in
-      both of G4's arms (2026-11-12, `native-short-g4f16` and `-g4f32`: all five
-      llama.cpp geometries pass, PPL -0.33% to +1.62% against 3.911%); the
-      cause of the earlier +4.0-5.8% is not established, and G4 did not fix it
-      ([G4 report](experiments/m35-g4-fa-accumulation/README.md#5-f16f)).
+- [x] **K2** grouped flash-attention tile for query-head group 4: done 2026-11-14 (with I2D256). [Record](m35-record.md#plan-entry-k2).
+- [x] **F16f** E2B Q8_0's PPL with flash attention on: resolved on main, in both of G4's arms (2026-11-12, `native-short-g4f16` and `-g4f32`: all five llama.cpp geometries pass, PPL -0.33% to +1.62% against 3.911%); the cause of the earlier +4.0-5.8% is not established, and G4 did not fix it (G4 report). [Record](m35-record.md#plan-entry-f16f).
 - [ ] **F16f-q** (filler) re-gate E2B Q8_0 on quality against transformers
       (the passing gate measured agreement with llama.cpp, whose flash attention
       accumulates P·V in F16), then approve E2B.
-- [x] **I2 D256**: folded into K2 (2026-11-14). D256 at 3 or 4 query heads
-      a KV head now runs the 4-head MMA tiles for prefill (16/4 attention at
-      512 rows: 0.074 of the vector kernel's time); one-row decode keeps the
-      vector kernel on Ada and later. Clef-Flash's record latencies were not
-      re-measured end to end
-      ([K2 report](experiments/m35-k2-group4-attention/README.md)).
-- [x] **VQ/Gemma verify**: D-092's exact verify is the opt-in
-      `exact_verify` setting, qualified on Gemma 3 4B and Gemma 4
-      26B-A4B/31B GGUF stores and refused elsewhere. Its plans are
-      row-invariant: row products of up to 8 columns, attention per verify
-      row (D256 takes vec), and a verify shortened at read classes. Verify
-      rows equal one-row decodes bit for bit on all three models. The
-      default verify and its speed are unchanged. DeepSeek V4 and Qwen3.8
-      verify-vs-decode parity was measured as a diagnostic
-      ([VQ](experiments/m35-vq-verify-equivalence/README.md#exact-verify-slice-vq-2026-11-14)).
-- [x] **J3** Gemma 4 26B-A4B and 31B join owners outside the bounded
-      envelope too (>8,192 context or >4 slots): the two unbounded rules of
-      `src/spec/mappings/gemma4.cc` no longer set `owners_alone`. Quality
-      passes against llama.cpp's own batch spread at context 32,768 with
-      2, 4 and 8 joined prompts (reads to 1,152), and on teacher-forced
-      decodes of 8 owners at reads to 20K; no row depends on a peer's
-      content. Speed against main's
-      owners-alone serving: see the
-      [J3 report](experiments/m35-j3-gemma4-wide/README.md). E2B/E4B (approved
-      only within 8,192/4) keep `owners_alone` outside it.
-      Open after J3 (follow-up): a long-read joined prompt-chunk quality
-      gate, a reference-checked 12-owner gate (replay only now), a
-      `ggml_lower` recipe above 4 owners, and speed above about 16K reads.
-      26B W C2 decode (0.823) is a speculation-content exception (plain
-      decode passes at 1.51x); the activation reservation grew 8-12x
-      (under 1.4 GiB), a pre-registered bound miss accepted by the
-      orchestrator.
-- [x] **G4** (with G4b) attention sums P·V in F32 (RE-068, D-134 proposed;
-      GGML patch 0022, `fattn_mma_q16.cuh`): F16 accumulation failed the F32
-      forward's own spread from 64K on (gpt-oss-120b, Gemma 4 E2B and 26B-A4B).
-      F32 is the default, with thin tiles at D256 and up, a DV split at D512
-      decode and an F32 combine. On main c451c2bd it is within 3.0% of F16 at
-      32K on eight families. The moved frozen pins pass llama.cpp/ExLlamaV3 and
-      are re-recorded, and `VerifyEquivalenceGpu` gemma31 `below_window` is in
-      quality form. Of two agreement checks against llama.cpp ruled after the
-      run, the largest-|dlogit| check is now a diagnostic. `DecisionServingGpu`'s
-      Clef Q4_K_M case 1 was traced: at operator level, Clef's attention is
-      closer to FP64 than main and batched equals solo. Against an F32-attention
-      llama.cpp truth on the same weights, it is still farther than main (worst
-      0.0220 against 0.0153). It is an exception accepted by the orchestrator,
-      not the owner, at 0.0150 from llama.cpp: the truth computes at about
-      F16-operand precision, and both engines swing about 0.01 across
-      compositions ([report](experiments/m35-g4-fa-accumulation/README.md#11-the-two-agreement-checks-ruled-and-traced-2026-11-13)).
+- [x] **I2 D256** folded into K2 (2026-11-14). D256 at 3 or 4 query heads a KV head now runs the 4-head MMA tiles for prefill (16/4 attention at 512 rows: 0.074 of the vector kernel's time); one-row decode keeps the vector kernel on Ada and later. Clef-Flash's record latencies were not re-measured end to end (K2 … [Record](m35-record.md#plan-entry-i2-d256).
+- [x] **VQ/Gemma verify** D-092's exact verify is the opt-in `exact_verify` setting, qualified on Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF stores and refused elsewhere. (2026-11-14) [Record](m35-record.md#plan-entry-vqgemma-verify).
+- [x] **J3** Gemma 4 26B-A4B and 31B join owners outside the bounded envelope too (>8,192 context or >4 slots): the two unbounded rules of `src/spec/mappings/gemma4.cc` no longer set `owners_alone`. [Record](m35-record.md#plan-entry-j3).
+- [x] **G4** (with G4b) attention sums P·V in F32 (RE-068, D-134 proposed; GGML patch 0022, `fattn_mma_q16.cuh`): F16 accumulation failed the F32 forward's own spread from 64K on (gpt-oss-120b, Gemma 4 E2B and 26B-A4B). (2026-11-13, c451c2bd) [Record](m35-record.md#plan-entry-g4).
 - [ ] **F16 S5** (N2-N4 done, fill2: `CheckReads` refuses a borrow of a
       target tensor that is `shared_in_stage`; `PleLandingBound` takes its
       `row_bytes` with no default and `MeasurePleRowReuse` passes the table's;
@@ -552,9 +321,7 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **N2** tighten the media-key match (`engine::MediaKey` is 31-bit; a
       collision can reuse a prefix mid-span). Done when reuse needs the full
       encoder-input identity and the backstop in `RunPrefill` is unreachable.
-- [x] **N3** plan each audio clip once per request (not per consumer); done when
-      a request with one clip plans its windows once, checked in a test.
-      (fill3: `ChatPrompt::audio_plans`; `AudioServingGpu.AClipIsPlannedOncePerRequest`.)
+- [x] **N3** plan each audio clip once per request (not per consumer); done when a request with one clip plans its windows once, checked in a test. (fill3: `ChatPrompt::audio_plans`; `AudioServingGpu.AClipIsPlannedOncePerRequest`.) [Record](m35-record.md#plan-entry-n3).
 - [ ] **Audio gates**: multi-sample precision spreads (several clips, repeated
       runs) for future audio gates in place of the single-clip spreads; also
       audio beside images in one model and the safetensors audio tower.
@@ -608,18 +375,7 @@ D1, D2 and T9 landed; details in the audit above):
       like the model's (IQ3_XXS, recurrent) sensitivity rather than a
       llmpalooza defect. Candidates: GDN chunk boundaries, F16 KV, attention
       splits. Not investigated in G5.
-- [x] **G5-s2** (orchestrator to triage, rule 11): on DeepSeek V4, earlier
-      prefills of a prefix of the same text in one process change a later
-      teacher-forced score of the whole text (NLL 2.498015 against a fresh
-      process's 2.498897) while 0 cached prompt tokens are reported; an
-      unrelated earlier prefill or a repeated score does not
-      ([G5 report](experiments/m35-g5-tf32/README.md)).
-      *Done (2026-11-13): explained and fixed by D3a-j*
-      ([report](experiments/m35-d3a-ggml-v090/README.md#d3a-j-the-causal-prefix-invariant-2026-11-13)).
-      Same sequence on main `8b60d5d3`: fresh NLL 2.4988971920 at chunks 2,048 × 6, 3,464, 7;
-      after the prefix prefills, chunks 1,972, 1,829 … (the head estimate's cap following the
-      free memory the prefills' retained state leaves) and NLL 2.4966881676. On the D3a-j tree:
-      the fresh chunking and NLL 2.4988971920 bit for bit. Not a cross-request leak.
+- [x] **G5-s2** (orchestrator to triage, rule 11): on DeepSeek V4, earlier prefills of a prefix of the same text in one process change a later teacher-forced score of the whole text (NLL 2.498015 against a fresh process's 2.498897) while 0 cached prompt tokens are reported; an unrelated earlier prefill or a … (2026-11-13, 8b60d5d3) [Record](m35-record.md#plan-entry-g5-s2).
 - [ ] **G6** (above) stays open for the Q8_1-activation gap, re-measured on D3b. On b12318, gpt-oss
       prefill with FP4 activations is 8.8% faster than the Q8_1 default.
 - [ ] **G6c** (reopened by D3b, 2026-11-12): the MMQ loop pipeline (parked
@@ -683,20 +439,7 @@ D1, D2 and T9 landed; details in the audit above):
       shapes are captured once and never replayed (chunk tails, joined compositions)
       and whether running them eager, capturing ahead, or keying them coarser pays;
       measure against main with the per-phase `capture` counters in `report_json`.
-- [x] **CatFlake** (2026-11-13; fixed 2026-11-14): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu`
-      failed intermittently under the full `-LE 'models|timing' -j6` set (S1b's
-      `embedding.token/f32` gap 1.76 against 0.02; HDraft-b's `ffn.glu q8_0` 0.84
-      against 0.25), never alone. Cause, in the test harness: the provider's work
-      stream is `CU_STREAM_NON_BLOCKING`, but the harness zeroed buffers with
-      `cudaMemset` and uploaded with pageable `cudaMemcpy` on the legacy default
-      stream, which is not ordered with it (the memset is asynchronous and a
-      pageable upload may return before its DMA lands), so under concurrent GPU
-      work kernels read zeroed inputs. The harness now queues its fills and copies
-      on the work stream; `glm_mla`, `media_ops`, `soft_max`, `gpt_oss`,
-      `decode_gpu` and `component_runner_qwen2_exl3` GPU tests, which had the same
-      latent pattern, synchronize before launching. On spark-b the test beside
-      looping GPU test binaries failed 157/200 runs before and passed 100/100
-      after (20/20 alone).
+- [x] **CatFlake** (2026-11-13; fixed 2026-11-14): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu` failed intermittently under the full `-LE 'models|timing' -j6` set (S1b's `embedding.token/f32` gap 1.76 against 0.02; HDraft-b's `ffn.glu q8_0` 0.84 against 0.25), never alone. [Record](m35-record.md#plan-entry-catflake).
 - [ ] **PScope follow-ups** (PScope landed 2026-11-13: shared prefixes are
       node-wide per model across API keys, D-055 owner note): (F7)
       `BeginScoringPrompt(resume=true)` passes `fresh=false` and may reach
@@ -770,29 +513,8 @@ D1, D2 and T9 landed; details in the audit above):
       proposes more than 3 tokens is 2.32 (62 units; all units 1.81), between
       the 2.2 and 2.7 bands: (a) stays open. Padding is the interim answer;
       S1b-2a's total-row plan keys would solve it generally. Next: HDraft-c.
-- [x] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each
-      slot's first shape on Qwen3.8-27B); make plans slot-independent (state
-      addresses as inputs); re-measure joined prefill on K1's kernel and drop the
-      2,048-row cap if unneeded. *Done 2026-11-13* ([report](experiments/m35-j1c2-slot-plans/README.md)):
-      a shape is lowered once and bound to each slot assignment
-      (`engine/plan_share.h`, `StepProgram::Rebind`; routed programs are not
-      shared), bit-identical to a fresh lowering; each slot's first lone
-      1,024-ID prompt no longer pays 0.103 s; Qwen3.8-27B chat and joined
-      prefill and DeepSeek V4 within D-085. The 2,048-row cap stays (K1's rule:
-      unbounded 1.011 and 1.034 of it).
-- [x] **PCache** (owner, 2026-11-15; done 2026-11-15,
-      [report](experiments/m35-pcache/README.md)): robustness to a filled Linux
-      page cache on unified-memory nodes (RE-057). The runtime logs and
-      reports MemFree, Cached and MemAvailable at its start and at every graph
-      recording, with the host's reclaim and compaction stalls across it, and
-      warns naming RE-057. Measured on spark-b (Qwen3.8 NVFP4, dedicated): a
-      cache filled after the start cannot grow past the 2-3 GiB the start
-      leaves free and changes nothing, so no startup preallocation was added;
-      the stalls are start conditions (cache, fragmentation, outside memory
-      use). *Owner direction (2026-11-15):* the root drop helper is for
-      spark-job testing only; the runtime and its package take no root action
-      and ship no sysctl or cgroup change (operator guidance only,
-      runtime-serving.md "The page cache"); any fix stays in-process.
+- [x] **J1c follow-up** plans are keyed per slot (~0.11 s lowering on each slot's first shape on Qwen3.8-27B); make plans slot-independent (state addresses as inputs); re-measure joined prefill on K1's kernel and drop the 2,048-row cap if unneeded. *Done 2026-11-13* (report): a shape is lowered once and bound to each slot … [Record](m35-record.md#plan-entry-j1c-follow-up).
+- [x] **PCache** (owner, 2026-11-15; done 2026-11-15, report): robustness to a filled Linux page cache on unified-memory nodes (RE-057). [Record](m35-record.md#plan-entry-pcache).
 - [ ] **T6** (exists above) and **T5**: a shared-prefix checkpoint is reused by
       cohort 1 but not cohorts 2-3 in VisionServingGpu's batch test
       (`ReusableSharedPrefix`, `llm.cc`); decide missed reuse or intended and make
@@ -919,91 +641,25 @@ D1, D2 and T9 landed; details in the audit above):
       under D-017 (owner, 2026-11-12: approved as a reference-only tool, never
       shipped or linked). Bounds-before-run is convention: the orchestrator must see
       bounds committed before a run.
-- [x] **Media API** (MediaAPI): `ParseAudioSpeechRequest` decodes
-      `reference_audio` once, into the request, charged before decoding as
-      exactly its decoded bytes, with no WAV-decode peak (the cloning encoders
-      charge their decode where it runs, P6a), and so do image edits' `image`
-      and `mask`, img2img's `init_images` and `mask` and a video job's
-      `image` (one `DecodeMediaField`; their PNG decode peaks are charged
-      where P7/P8 decode them); a transcription's clip is shared
-      by chat intake (`chat::MediaBytes`), not copied or charged a second time;
-      `ReadSafetensorsFileHeader` moved to `tests/support/safetensors_header.h`
-      and the unused `base::EstimateWavDecodePeakBytes` was removed. MP4 video
-      results spilling to disk moved to P8 (the video route).
-      (`ApiMediaRoutes.AudioSpeechReference*`, `ApiMediaRoutes.MediaField*`,
-      `MediaIntakeTest.ASharedClipIsHeldOnceAndNotBoundedAgain`.) Left for
-      P7's edits and P8: the image fields' header check still caps them at
-      32 MiB and 4096² pixels (`model::InspectImageHeader` at parse), bounds
-      not taken from real resources (D-102); the decode's own planned peak
-      belongs where it runs.
-- [x] **Clef rebuild seed**: the `SystemOneRequest` to `ClefQuestionSpec`
-      translation was deleted; recover from `service_backend.cc@9b8a29dc:536-906`
-      when Clef Omni/images land (P1b). Also consider the upstream copyright
-      line (Alibaba Cloud, Apache-2.0) on `tests/support/clef_head_oracle.*`
-      (rule 12). *Closed in P1c:* nothing to recover: P1's
-      `runtime/decision_record.cc` replaced that translation (its records equal
-      upstream's `encode_record` token for token) and P1c added the images; the
-      seed held text records only. The ports of `joint_schema_model.py`
-      (`tests/support/clef_head_oracle.{h,cc}`, `src/components/decision_head.cc`)
-      carry the release's copyright line beside ours (`2026 Alibaba Cloud`:
-      both releases' `LICENSE` ends "Copyright 2026 Alibaba Cloud", inherited
-      from the Qwen base; `joint_schema_model.py` has no header of its own;
-      Apache-2.0 on both sides, no NOTICE to carry).
+- [x] **Media API** (MediaAPI): `ParseAudioSpeechRequest` decodes `reference_audio` once, into the request, charged before decoding as exactly its decoded bytes, with no WAV-decode peak (the cloning encoders charge their decode where it runs, P6a), and so do image edits' `image` and `mask`, img2img's `init_images` and … [Record](m35-record.md#plan-entry-media-api).
+- [x] **Clef rebuild seed** the `SystemOneRequest` to `ClefQuestionSpec` translation was deleted; recover from `service_backend.cc@9b8a29dc:536-906` when Clef Omni/images land (P1b). [Record](m35-record.md#plan-entry-clef-rebuild-seed).
 - [ ] **Importer helper**: flattened-array parent classification is duplicated
       in `src/import/image_pipeline.cc` and `normalize.cc` `Classify`; share one.
       *fill1:* `FlattenedArrayParent` (`import/checkpoint.h`).
 
 *Tooling and tests (T-series):*
 
-- [x] **Lint** (`tools/llmp_boundaries.py`): suffixed literals (`16384u`) no
-      longer bypass `NUMBER_LITERAL_PATTERN`; the 51 bit-pattern findings have
-      per-file `FILE_CONSTANTS` entries with reasons (tools1), which also
-      allow comparing a named bit pattern, and `case N:` above 512 is a
-      finding (compute capabilities excepted). `x>=N && x<=N`,
-      `(x^N)==0`, zero-argument constexpr width functions compared with
-      `==`/`!=`, and `std::array` sizes compared through `.size()` are findings
-      too (fill2; the tree has none). The DSv4 `hc_norm`/`ops_ext` bodies
-      still hard-code 16384/4096 `[M9]` (capability generalization). Consider
-      requiring `golden.h` for `tests/unit/data/*golden*`.
+- [x] **Lint** (`tools/llmp_boundaries.py`): suffixed literals (`16384u`) no longer bypass `NUMBER_LITERAL_PATTERN`; the 51 bit-pattern findings have per-file `FILE_CONSTANTS` entries with reasons (tools1), which also allow comparing a named bit pattern, and `case N:` above 512 is a finding (compute capabilities … [Record](m35-record.md#plan-entry-lint).
 - [ ] **`mise run check` tiers**: format, headers, cross (workstation qemu lacks
       `/lib/ld-linux-aarch64.so.1`) and tidy (~11.4K hits) failed on main at
       P2a; re-verify and fix before closeout.
       Status (CT-1, 2026-11-12): format and headers pass (24 files
       reformatted with the SDK's clang-format; no header problems). Cross and
       tidy remain.
-- [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers
-      it started (an orphan from `j2fix-golden-short`); label containers with the
-      job name and kill them on timeout or kill. Done (tools1): a PATH shim
-      labels `docker run/create` (also via `sudo -n`) with
-      `llmp.spark-job=NAME`; timeout, step timeout, kill and supervisor error
-      remove them (workflow.md). Deploy by the install step.
-- [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0
-      (the model's policy chunk) for every family; check each recipe relying on
-      4096. Done (tools1): F1 and Ornith `job.sh`/`native.py` default to 0
-      (`prefill_chunk` omitted). Recipes that pass `--chunk` explicitly are
-      unchanged; gpt-oss and GLM `gate.sh` runs (no `F1_CHUNK`) now get the
-      policy chunk, so earlier 4096 numbers need `F1_CHUNK=4096` to repeat.
-- [x] **T10** discrete-GPU coverage: label GGML op tests
-      (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`;
-      `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact
-      is missing on the workstation.
-      Done (tools2): the labels were already in place (`ggml_ext_ops_test` is
-      `DISCRETE ALL` bar five tests that assert the GB10's schedule; the
-      two `GgmlMmq*` host-rule cases ride along); the two excepted cases that
-      also check FP64 (`WideTileProducts...`, `Gemma2Softcap...`) were tried on
-      the RTX 3080 Ti and fail on their GB10 selection asserts, so they stay
-      excepted. `Qwen38DecodeProofTest` now skips with the store or variable
-      it looked for instead of failing. Workstation `native --gpu`: 250 of 250
-      pass, 25 skipped with reasons (GB10-only owner paths, MXFP8 edge).
-- [x] **Reference containers write root-owned outputs**: cleanup needs sudo.
-      `tools/reference/*.sh` pass `--user`, but
-      `docs/experiments/m35-d2-exllamav3/run_reference.sh`,
-      `docs/experiments/m35-u3-quality/reference.py`, the vLLM and other
-      reference runs do not; make every reference container write as the
-      invoking user (and `chown` what an old run left). Done (tools1): a
-      grep of every `docker run` in `tools/` and `docs/experiments/` found
-      only those two without `--user`; both now pass it (u3 also `HOME=/tmp`).
-      Already-root-owned leftovers still need a one-off `sudo chown`.
+- [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
+- [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
+- [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).
+- [x] **Reference containers write root-owned outputs** cleanup needs sudo. `tools/reference/*.sh` pass `--user`, but `docs/experiments/m35-d2-exllamav3/run_reference.sh`, `docs/experiments/m35-u3-quality/reference.py`, the vLLM and other reference runs do not; make every reference container write as the invoking user (and `chown` what an old run left). [Record](m35-record.md#plan-entry-reference-containers-write-root-owned-outputs).
 
 *Queue (the old blueprint's slices, tracked by the plan items named):* LLM
 families F6 Kimi-Linear, F7 Llama 4 Scout (+NVFP4), F8 Mistral Small 4, F9/F9b
@@ -1056,197 +712,33 @@ branches, duplicated attention components and an unwired decode ladder,
 plus a set of correctness defects. The owner asked for all of it to be fixed
 before new families land; each item lands as one reviewed commit.
 
-- [x] R1 Runtime and engine correctness (`aba73a61`: HTTP intake, hang-ladder drain,
-      approvals envelopes as defaults, kept-state and calibration fixes,
-      spill-range growth, plan-cache index, the `Llm` interface, legacy code)
-- [x] R2 Kernel, decode and IR correctness (`40bf23e3`: validator gaps, CUTLASS and EXL3
-      error paths, alignment, per-device opt-ins, latent IR rewrite bugs,
-      dead kernel code)
-- [x] R3 Importer correctness and structural normalization (`f5ebd16a`, D-120: safetensors
-      metadata, composition roles, open-world keys, no encoding or shape pins,
-      kept tokenizer documents, reproducible artifact identity)
-- [x] R4 Mapping-driven admission and spec-derived bounds (`fe17e4ae`, D-121: no architecture
-      branches in the runtime or CLI, container variants, gates and folds as
-      mapping data, row and vocabulary bounds from the spec, admissible
-      formats from capabilities; native Gemma 2/3 HF mappings and tokenizer
-      assets, with 27B structural/tokenizer checks and full-weight qualification
-      still pending)
-- [x] R5 Kernel gates by real limits (`80ede618`: F16 GQA attention at head sizes
-      64–192, parametric norm and MoE fusions, EXL3 beyond one fixture)
-- [x] R6 The decode ladder in every backend (`43f2f50a`: dense NVFP4, MXFP8 grouped,
-      MXFP4; honest rungs, feature bits and measured ranks)
-- [x] R7 Planner (`d3374c67`: quality-preserving fusions on by default, plan and
-      coverage reports, family constants out of the planner, `Operation`
-      retired, activation memory reduced)
-- [x] R8 Tokenizer (`09ffb557`: GGUF and `tokenizer.json` pre-tokenizers from their
-      regexes, post-processors)
-- [x] R9 Components (`0d28a553`, D-122: one attention core with YaRN, sections, gate, sinks,
-      compression and selection, merged fused kinds, format-independent specs,
-      the image text encoder and denoiser from token components)
-- [x] R10 Serving (`e6c3617a`: one LLM route, every model batches by default, prefill
-      policy in the engine, build and step phases, the image staged executor
-      in the engine)
-- [x] R11 Generality canary (`b003c9a5`: a generic dense-decoder mapping and default
-      serving recipe; Llama 3.2 1B Instruct and Qwen2 served)
-- [x] R12 Test coverage (`aa92bd1f`: layer-level reference-against-GPU checks per family,
-      the Qwen2/EXL3 controls, `RESOURCE_LOCK llmp_gpu`, maintainable frozen expectations)
-- [x] R13 Docs: `engine.md` and `portability.md` describe the current code,
-      "how to add" checklists, `AGENTS.md` trimmed, the record's carried items
-      triaged, and closeout verification recorded
-      ([m35-r13-closeout](experiments/m35-r13-closeout/README.md))
-- [x] R14 Concrete correctness fixes across IR, planner, spec, components,
-      format, engine and gate tools (`575b04a4`: `Op::kRoute` contiguity in `Decompose`
-      and `CompactRouteReaders`; `Decompose` role/view/rounding invariants in
-      `Route`, `HcPost`, `Pool`, `kGatedResidualModulateSplit`; `Graph::Digest`
-      `kExl3Trellis` params; `Partitioner::LocalIds`/`ExpertMask` `int32_t`
-      constant bytes; `planner::KeyOf` full `PlanKey` initialization;
-      `attention.dense` `explicit_stateless` `output_gate`/`sinks` and
-      `Reference` `scale_scores`; `StepContext::Save`/`Hadamard` builder
-      segment preservation; `EmitKvCacheStore` `d.kv_encoding` and
-      `ApplyKvCacheEncoding`/`KvCacheEncodingBytes` `kF16`/`kQ4_0`;
-      `CheckApplied` fold tensor validation; `Exclusive`/`ValidateMapping`
-      disjoint `layer_types` and `FindMapping` collision; `kScaleAtoms`
-      stacked row atom alignment; `GrowMapped` host charge rollback;
-      `TearDown` multi-model detach; `PromptBatchInventory` per-shape fallback
-      flags; `StepRuns::QueueRouted` per-segment capture and `routed_outputs`
-      check; runner-scoped `PlanStep`; Python gate tool store fallback and SSE
-      error check)
-- [x] R15 Unpinning runtime admission, numerical qualifications, policies and
-      settings (`c0cdf812`, D-123: derive `NumericalQualifications` and changed-arithmetic
-      fusion eligibility from component roles, tensor formats/encodings and op
-      shapes rather than `approvals.cc` SHA-256 receipts, envelope bounds or
-      fixed `1024x1024` / 25-token image geometry; unify `AdmittedPolicy`,
-      `ProductPolicy` defaults, `ResolveSettings` default context and
-      `wide_context` slot clamping onto `spec::Mapping` and `ServingRecipe`
-      for pinned and unpinned checkpoints alike; admit supported encodings in
-      `ReadImageAdmission`; deduplicate staging helpers across
-      `component_build.cc` and `component_image_build.cc`; wire multi-drafter
-      configurations in `ComponentLlmBuild`)
-- [x] R16 Capability-driven kernel gates, on-chip decode ladder and EXL3
-      (`d1356730`, D-123: replace family-specific shape, head-count, GQA-ratio and
-      `sm_121` whitelists in `src/kernels/ggml/capabilities.cc`, `lower.cc`,
-      `validate_ext.cc` and `fattn_owner.cu` with true hardware/algorithmic
-      predicates; wildcard model and shape rules in `DeviceRank`; enable
-      `zero_point` and `AffineScale::kF32` in `src/kernels/decode/`;
-      generalize mixed-encoding `fused.mul_mat_glu` and paged `kGetRows`;
-      keep shape-generic `exl3.linear.gemv` and `exl3.bias_add` active in
-      `DeviceSelectedSource`, derive default `GemmPlan` concurrency from device
-      SMs, and remove pageable `cudaMemcpyAsync` in `Bound::Run`)
-- [x] R17 Component unification, hybrid layer mappings and spatial/token bridge
-      (`8936e175`: support `placement = "pre"` and `"sandwich"` on `attention.gdn`,
-      `attention.mqa` and `attention.qsa`; make `gdn.value_heads_tiled`
-      conditional and remove hardcoded DeepSeek V4 `idim`/`ih`/`ratio` checks
-      in `attention.mqa`; deduplicate `attention.borrowed` into
-      `attention.dense`; allow `{kF32, kBF16, kF16}` and `kNormZeroCentered`
-      across all norm roles in `ffn.moe`, `hc.mix` and `defs.h`; support
-      character-per-layer hybrid pattern strings and $>64$ layers in
-      `LayerTypes()` and declarative drafter stage synthesis in
-      `spec/mapping.cc`; remove the `f.b.segment() != kJoinedSegment`
-      side-channel in `conditioning_blocks.cc`/`image_blocks.cc`, and extend
-      `conv.spatial` to arbitrary kernel/stride/padding)
-- [x] R18 Mapping-driven importer, role-driven expert relayout and
-      tokenizer/chat generalization (`8b3eafdd`, D-123: lifted rule and key caps in
-      `SourceMapping` and `normalize.cc`, automatic `FoldDerivedParameters`
-      across `F32`/`F16`/`BF16` and role-driven `RelayoutExpertTables` over
-      `spec::Model` including `kMxfp8`/`kMxfp4`, unpinned semantic tensor
-      digests in `modelopt_qwen38.cc` and `mlx_qwen38.cc`, and `--component mtp`
-      drafter normalization on MLX; accept nested `rope_parameters` and
-      `layer_types` in HF `safetensors` import; broaden HF `tokenizer.json`
-      `ByteLevel`/`Digits`/`rstrip` and `sentencepiece.cc` trainer fields;
-      single-pass `kPrefixEnd`/`kMessageEnd`/`kGenerationPrompt` boundary
-      emission and multi-token stop discovery in `RenderInterpreted`)
-- [x] R19 Engine simplification, `BackingService` unification (`RE-059`),
-      workspace virtual capacity and closeout verification (`fa1d9073`: route
-      `CarryRegion` and `UndoCarry` 2 MiB handles through `BackingService`
-      `reserve_` and `creates_`; reserve 16 GiB default virtual capacity in
-      `MapWorkspace` so runtime workspace growth does not relocate base VAs;
-      skip redundant catalog closure RPCs in `ContinueRouted` for base-leased
-      expert pages; deduplicate runner boilerplate between `ModelRunner`,
-      `StagedExecution` and `SetupRowTables`; run Spark verification and update
-      the M3.6 record and docs)
-- [x] R20 Engine and runtime correctness fixes from the 2026-10-20 review
-      (hang recovery rung 2 acknowledges its stream fence so an unproven
-      step or route no longer disables the model, `PagedNode::FenceStream`
-      proving a lost direct step's end; a routed flight counts as started
-      only once queued; the cooperative cohort's drain and switch follow the
-      current queue head; idle state priced as spill or drop as its take
-      does, with deleted spills charged; restored conversations' retained
-      spill files counted against and released for `spill_budget_gib`; a
-      capacity-refused restore keeps its D-105 record; a partly failed spill
-      credited by measured catalog gain; departed clients' waiting parses
-      freed; one activation/hang helper; catalog reads in `PagedNode::Load`
-      on the scheduler thread)
+- [x] **R1 Runtime and engine correctness** (`aba73a61`: HTTP intake, hang-ladder drain, approvals envelopes as defaults, kept-state and calibration fixes, spill-range growth, plan-cache index, the `Llm` interface, legacy code) [Record](m35-record.md#plan-entry-r1-runtime-and-engine-correctness).
+- [x] **R2 Kernel, decode and IR correctness** (`40bf23e3`: validator gaps, CUTLASS and EXL3 error paths, alignment, per-device opt-ins, latent IR rewrite bugs, dead kernel code) [Record](m35-record.md#plan-entry-r2-kernel-decode-and-ir-correctness).
+- [x] **R3 Importer correctness and structural normalization** (`f5ebd16a`, D-120: safetensors metadata, composition roles, open-world keys, no encoding or shape pins, kept tokenizer documents, reproducible artifact identity) [Record](m35-record.md#plan-entry-r3-importer-correctness-and-structural-normalization).
+- [x] **R4 Mapping-driven admission and spec-derived bounds** (`fe17e4ae`, D-121: no architecture branches in the runtime or CLI, container variants, gates and folds as mapping data, row and vocabulary bounds from the spec, admissible formats from capabilities; native Gemma 2/3 HF mappings and tokenizer assets, with 27B structural/tokenizer checks and … [Record](m35-record.md#plan-entry-r4-mapping-driven-admission-and-spec-derived-bounds).
+- [x] **R5 Kernel gates by real limits** (`80ede618`: F16 GQA attention at head sizes 64–192, parametric norm and MoE fusions, EXL3 beyond one fixture) [Record](m35-record.md#plan-entry-r5-kernel-gates-by-real-limits).
+- [x] **R6 The decode ladder in every backend** (`43f2f50a`: dense NVFP4, MXFP8 grouped, MXFP4; honest rungs, feature bits and measured ranks) [Record](m35-record.md#plan-entry-r6-the-decode-ladder-in-every-backend).
+- [x] **R7 Planner** (`d3374c67`: quality-preserving fusions on by default, plan and coverage reports, family constants out of the planner, `Operation` retired, activation memory reduced) [Record](m35-record.md#plan-entry-r7-planner).
+- [x] **R8 Tokenizer** (`09ffb557`: GGUF and `tokenizer.json` pre-tokenizers from their regexes, post-processors) [Record](m35-record.md#plan-entry-r8-tokenizer).
+- [x] **R9 Components** (`0d28a553`, D-122: one attention core with YaRN, sections, gate, sinks, compression and selection, merged fused kinds, format-independent specs, the image text encoder and denoiser from token components) [Record](m35-record.md#plan-entry-r9-components).
+- [x] **R10 Serving** (`e6c3617a`: one LLM route, every model batches by default, prefill policy in the engine, build and step phases, the image staged executor in the engine) [Record](m35-record.md#plan-entry-r10-serving).
+- [x] **R11 Generality canary** (`b003c9a5`: a generic dense-decoder mapping and default serving recipe; Llama 3.2 1B Instruct and Qwen2 served) [Record](m35-record.md#plan-entry-r11-generality-canary).
+- [x] **R12 Test coverage** (`aa92bd1f`: layer-level reference-against-GPU checks per family, the Qwen2/EXL3 controls, `RESOURCE_LOCK llmp_gpu`, maintainable frozen expectations) [Record](m35-record.md#plan-entry-r12-test-coverage).
+- [x] **R13 Docs** `engine.md` and `portability.md` describe the current code, "how to add" checklists, `AGENTS.md` trimmed, the record's carried items triaged, and closeout verification recorded (m35-r13-closeout) [Record](m35-record.md#plan-entry-r13-docs).
+- [x] **R14 Concrete correctness fixes across IR,** planner, spec, components, format, engine and gate tools (`575b04a4`: `Op::kRoute` contiguity in `Decompose` and `CompactRouteReaders`; `Decompose` role/view/rounding invariants in `Route`, `HcPost`, `Pool`, `kGatedResidualModulateSplit`; `Graph::Digest` `kExl3Trellis` params … [Record](m35-record.md#plan-entry-r14-concrete-correctness-fixes-across-ir).
+- [x] **R15 Unpinning runtime admission, numerical** qualifications, policies and settings (`c0cdf812`, D-123: derive `NumericalQualifications` and changed-arithmetic fusion eligibility from component roles, tensor formats/encodings and op shapes rather than `approvals.cc` SHA-256 receipts, envelope bounds or fixed `1024x1024` / 25-token image … [Record](m35-record.md#plan-entry-r15-unpinning-runtime-admission-numerical).
+- [x] **R16 Capability-driven kernel gates, on-chip decode ladder and EXL3** (`d1356730`, D-123: replace family-specific shape, head-count, GQA-ratio and `sm_121` whitelists in `src/kernels/ggml/capabilities.cc`, `lower.cc`, `validate_ext.cc` and `fattn_owner.cu` with true hardware/algorithmic predicates; wildcard model and shape rules in `DeviceRank`; enable `zero_point` … [Record](m35-record.md#plan-entry-r16-capability-driven-kernel-gates-on-chip-decode-ladder-and-exl3).
+- [x] **R17 Component unification, hybrid layer mappings** and spatial/token bridge (`8936e175`: support `placement = "pre"` and `"sandwich"` on `attention.gdn`, `attention.mqa` and `attention.qsa`; make `gdn.value_heads_tiled` conditional and remove hardcoded DeepSeek V4 `idim`/`ih`/`ratio` checks in `attention.mqa`; deduplicate `attention.borrowed` into … [Record](m35-record.md#plan-entry-r17-component-unification-hybrid-layer-mappings).
+- [x] **R18 Mapping-driven importer, role-driven expert** relayout and tokenizer/chat generalization (`8b3eafdd`, D-123: lifted rule and key caps in `SourceMapping` and `normalize.cc`, automatic `FoldDerivedParameters` across `F32`/`F16`/`BF16` and role-driven `RelayoutExpertTables` over `spec::Model` including `kMxfp8`/`kMxfp4`, unpinned semantic tensor … [Record](m35-record.md#plan-entry-r18-mapping-driven-importer-role-driven-expert).
+- [x] **R19 Engine simplification, `BackingService` unification** (`RE-059`), workspace virtual capacity and closeout verification (`fa1d9073`: route `CarryRegion` and `UndoCarry` 2 MiB handles through `BackingService` `reserve_` and `creates_`; reserve 16 GiB default virtual capacity in `MapWorkspace` so runtime workspace growth does not relocate base VAs; skip … [Record](m35-record.md#plan-entry-r19-engine-simplification-backingservice-unification).
+- [x] **R20 Engine and runtime correctness fixes from the 2026-10-20 review** (hang recovery rung 2 acknowledges its stream fence so an unproven step or route no longer disables the model, `PagedNode::FenceStream` proving a lost direct step's end; a routed flight counts as started only once queued; the cooperative cohort's drain and switch follow the current queue head; idle … (2026-10-20) [Record](m35-record.md#plan-entry-r20-engine-and-runtime-correctness-fixes-from-the-2026-10-20-review).
 
-**Gemma31 gap closing, 2026-10-06:** [state reuse across Clear, capture beside
-eager execution and the fused decode FFN](experiments/gemma-gap-closing/README.md)
-take the bounded C1/C4 paid cycles from 3.15%/3.51% to 0.73%/1.36% slower than
-stock in fresh bookends. Third cycles match stock within 0.1%, and native
-tokens and histories match the frozen proof. C4's four-owner decode (+3.2%) is
-the remaining gap. State reuse and capture beside also apply to DeepSeek V4 and
-Qwen3.8. The [earlier handoff](experiments/gemma-performance-review/README.md)
-keeps its context. The follow-up removes C4 owner-attention copies (−1.5 ms a
-wave) and adopts a [bounded Gemma26 recipe](experiments/gemma26-production/README.md):
-1024-row prefill, norm chains, MoE route/reduce and joined owner attention take
-Gemma26 C1/C4 from 57%/41% slower to within 0.6% of stock, with stock's exact
-tokens and byte-identical corpus heads. The [decode hot path](experiments/decode-hot-path/README.md)
-then removes the host's share of each step (every model takes the path; Gemma
-measured): request steps run
-on the driver (D-106), the runners make no scheduler call per step, and greedy
-Gemma steps choose their token on the GPU. The round trip falls from
-85–188 µs to 6–11 µs, and Gemma26/31 C1 and Gemma31 C4 decode gain
-2.8%/0.6%/1.1% with identical tokens; Gemma31 and Gemma26 now run level with
-or ahead of stock's recorded cycles. Remaining milestone gates stay open.
-
-**Gemma bounded-recipe status (parked with M3.5).**
-The [bounded dense31 serving bridge](experiments/gemma31-serving-bridge/README.md)
-now selects the checked ordinary recipe only at resolved context<=8192/slots<=4,
-with current-pin C1/C4 quality, complete 1K corpus parity, HTTP controls and
-focused default-selection checks. The [bounded Gemma26 recipe](experiments/gemma26-production/README.md)
-reaches stock parity with stock's exact tokens under the same bounds; larger
-envelopes retain their prior recipe; sustained performance and broader
-qualification remain open.
-The historical SOURCE14 serving/default proposal (a 14-file runtime, settings
-and test change set whose receipt the
-[Gemma31 C2 first screen](experiments/gemma31-production-c2/results.json)
-records) was not adopted. Its original
-[Gemma31 C2 first screen](experiments/gemma31-production-c2/README.md) retains eight
-positive-margin strict differences; the [private local-MMA factor](experiments/gemma31-c2-local-mma/README.md)
-retains nine. The opt-in [actual two-owner factor](experiments/gemma-small-owner-attention/README.md)
-now passes strict zero-margin choices and separate 64-target conditional-loss
-bounds for both approved C2 profiles. All 64 paid 31B heads match retained stock;
-26B has 34/66 exact heads with zero choice differences. Whole2/3 primitive proof
-passes heads16/32. The 31B C3 short screen passes strict choices; the
-[equal-width partial adapter](experiments/gemma-partial-owner-attention/README.md)
-recovers the preserved C5 failure (eight strict differences and +3.8918% conditional
-loss) to zero differences, 160 paid exact heads and −0.20935% conditional loss.
-The [Gemma26 C5 transfer](experiments/gemma-partial-owner-transfer/README.md)
-retains two strict differences despite a passing 160-target loss gate; N7/N9
-operator controls pass. The [private prefix-only keep factor](experiments/gemma26-c5-prefix-keep/README.md)
-removes both paid differences and matches all 160 paid full heads, but retains one
-strict frontier difference; conditional loss passes at +0.08119%. This is diagnostic
-evidence, without a production layer policy or an observed routing selection over
-stock's 992-row prefix ([prefix-keep factor](experiments/gemma26-c5-prefix-keep/README.md)).
-C3 transfer, other partial model counts and unequal widths outside the
-[bounded C2 common-root recipe](experiments/gemma4-bounded-owner-roots/README.md)
-remain unqualified. That recipe restores all 68 stock heads on both short and
-physically wrapped controls, preserves initialized states and removes temporary
-KV copies. Same-binary paid latency falls 6.01% / 5.24% (26B / 31B), within 0.1%
-of current stock on short n=2 screens. Ordinary context<=4096/exactly-two-slot
-HTTP adoption passes; configured-four C2, wider/partial cohorts and compatible
-multirow prefill remain owed. Fresh
-31B timing is +1.47% with a stock spread larger than its mean gap; 26B is −1.064%
-in its short matched bookends. Core opt-in controls retain their historical scopes and do not adopt SOURCE14
-serving/default files. The separate current bridge above closes bounded dense31
-HTTP and corpus gates; broader depth/context/cohorts and sustained qualification
-remain open.
-
-The [C1 phase attribution](experiments/gemma-state-phase-attribution/README.md)
-measures paid Clear 57.45 ms, state growth 162.18 ms and required planning 0.286 ms
-with 160 plan hits/no misses, while complete outputs/state match the fixed own
-proof. It changes only optional runner diagnostics. The attribution result itself
-selects no serving policy; bounded dense31 adoption is established by the
-separate production bridge above; Gemma26 has its own bounded recipe since. Nested counters and stream wall do not establish a residual
-kernel cause or a new reference speed gate.
+**Gemma bounded recipes (parked with M3.5).** Bounded dense31 (context<=8192, slots<=4) and
+Gemma26 recipes reach stock parity with stock's exact tokens (Gemma31 C1/C4 0.73%/1.36% slower;
+Gemma26 within 0.6%); larger envelopes keep their prior recipe, and broader depth/context/cohorts,
+C2/C3/C5 transfer and sustained qualification remain open. The gap-closing history, evidence
+links and the diagnostic factors (SOURCE14 not adopted) are in
+[the record](m35-record.md#gemma31-gap-closing-and-bounded-recipe-status-2026-10-06-to-2026-10-20-moved-from-planmd).
 
 Goal (the owner, 2026-09-29): build out the core engine across the major
 open model families, MoE and dense, before the system is built around it
@@ -1261,38 +753,7 @@ family" guide, and its long-context scaling work.
 
 **Scope:**
 
-- [x] **Physical memory modes (owner, 2026-10-16/17): the first M3.5 work
-      item.** Implemented under D-124 (2026-10-21). The accepted M3.6 exception
-      for DeepSeek DSpark's C4 wall has this as its fix ([RE-059](rough-edges.md#re-059-gb10-kernel-speed-depends-on-where-the-kernels-free-memory-puts-a-device-allocation--2026-10-17-status-resolved-in-d-124):
-      the driver backs a resident workspace with scattered 64 KiB pieces on a
-      long-running host, which costs big prefill steps about 1.3% GPU time),
-      and the image's response to placement is not monotonic, so placement
-      must be made deterministic rather than worked around. Scope
-      ([features.md](features.md), "Physical-memory mode per node", now
-      `confirmed`):
-      - the **dedicated node pool**: physical handles allocated once at start
-        while memory is clean, up to the node budget, recycled on eviction, so
-        placement is deterministic and swaps never fragment host memory;
-      - the **shared-machine mode**: inference brought up on demand, the
-        working set idled out after a configurable time, and physical backing
-        released by manual, idle-timer and pressure-driven levers, re-acquired
-        on demand;
-      - configuration per node (`[memory] mode = "dedicated" | "shared"`, `budget_gib`),
-        platform-neutral behind the provider interfaces (D-110);
-      - heavy-path design and review (workflow.md: it touches the pager, VMM
-        mapping and the catalog; D-124);
-      - **re-gate** DeepSeek DSpark's C4 wall, the Qwen-Image generation and
-        Gemma 2's prefill with it, and retire M3.6's accepted DSpark exception
-        when the first passes ([record](m36-record.md#accepted-exceptions)):
-        passed on `spark` (2-block matched confirmation against `61f8426f`,
-        2026-10-21: `dspark` `C1/C2/C4 prefill_s` +0.12% / +0.97% / +0.47%,
-        `C4 wall_tok_s` −1.99% faster, `C2/C4 decode_tok_s` −10.27% / −17.57%
-        faster with the `PrefillOrchestrator::Predict` multi-slot speculative
-        continuation lookahead fix; `image` `generation_s` −0.01%; `gemma2`
-        `C1/C2 prefill_s` +0.32% / −1.18%, `decode_tok_s` −1.97% / −3.20%
-        faster), retiring M3.6's DSpark C4 wall exception.
-      Its first sub-slice was U1's engine seams (the M3.6 generality
-      follow-ups below).
+- [x] **Physical memory modes (owner, 2026-10-16/17): the first M3.5 work item.** Implemented under D-124 (2026-10-21). The accepted M3.6 exception for DeepSeek DSpark's C4 wall has this as its fix (RE-059: the driver backs a resident workspace with scattered 64 KiB pieces on a long-running host, which costs big prefill steps about 1.3% GPU time), and the image's response to … [Record](m35-record.md#plan-entry-physical-memory-modes-owner-2026-10-1617-the-first-m35-work-item).
 - [ ] **Drafter confidence calibration screen (owner, 2026-10-20): early
       M3.5, beside the memory modes** (independent of them, and light: a
       diagnostic, no default changes; *calibration screen done (S1, 2026-11-03): DSpark's
@@ -1389,28 +850,7 @@ family" guide, and its long-context scaling work.
       Verify and commit state are also tested with acceptance forced by a
       one-token constraint, which removes drafter noise
       ([Flare](flare-assessment.md#3-speculation-details-calibration-screen-sampled-speculation)).
-- [x] **History-copy drafts, measure first** (owner, 2026-10-20, from
-      [Flare](flare-assessment.md#7-history-copy-drafts); *measured in both
-      cases (S3, 2026-11-04); on by default for the qualified dense class*;
-      [evidence](experiments/m35-history-copy-drafts/README.md)): a proposal
-      source in the shared speculation scheduler that suffix-matches the
-      request's own history. Its q is a point mass, so it is exact under
-      today's verify rule and under sampled speculation. *With a drafter
-      (Qwen3.8-27B + MTP): measured 0.97 to 1.00 of MTP's C1/C2/C4 decode,
-      not adopted.* *Without one (`history_rows`, in the shared decode path):*
-      Llama 3.2 1B decodes 2.26 times and Qwen2.5 0.5B 2.10 times plain
-      (7 rows, geomean over C1/C2/C4) with output equal to plain within the
-      engine's own verify noise; the setting is allowed only on recipes that
-      mark their multi-row verify qualified (the dense `llama` and `qwen2`
-      mappings, head size 64) and refused elsewhere; it is on by default
-      (7 rows) for exactly that class on GGUF, after the re-measured
-      uncached-prefill rule passed (median of five runs, 1.048 at worst).
-      Gemma 3's multi-row verify equals plain only up to the model's measured
-      batch sensitivity, as llama.cpp's does (slice VQ); re-gated on quality
-      against llama.cpp (slice S3g, pre-registered), Gemma 3 4B QAT and
-      Gemma 4 26B-A4B and 31B pass and `history_rows = 7` is their GGUF
-      default too (2.29, 1.46 and 1.76 times plain). Head-128 dense models,
-      Gemma 2, other containers and recurrent models are follow-ups.
+- [x] **History-copy drafts, measure first** (owner, 2026-10-20, from Flare; *measured in both cases (S3, 2026-11-04); on by default for the qualified dense class*; evidence): a proposal source in the shared speculation scheduler that suffix-matches the request's own history. [Record](m35-record.md#plan-entry-history-copy-drafts-measure-first).
 **M3.6 generality follow-ups (owner, 2026-10-20).** The M3.6 review of
 2026-10-20 found the one-engine structure met but much family knowledge
 moved down a layer: kernel capabilities whitelist checkpoint shapes,
@@ -1440,266 +880,17 @@ D-113, D-120), U4 (numerical evidence as component data scoped by device
 class; amends D-123) and U8 (the image stage graph as spec data; amends
 D-122).
 
-- [x] **U1 Engine seams for the memory modes** (`61f8426f`). One budget owner held
-      live by the scheduler, one engine-side backend factory, one fence-proven
-      unproven-work object, `PagedNode` split along its contracts, a kernel-library
-      name boundary check. **Exit met** ([record](m35-record.md#memory-modes-and-u1u10)).
-- [x] **U2 Test-only paths and v0 removed** (`dae227dd`). `PlanGraph`, `Qwen38Commit`,
-      the v0 artifact reader and the repeat-pending ledger are deleted; the import
-      fuzz entry reaches synthesis, normalization, planning and the v1 readers with a
-      checked-in corpus. **Exit met**; the v0 stores were removed on 2026-10-23
-      ([record](m35-record.md#memory-modes-and-u1u10)).
-- [x] **U3 One generic import route** (completed 2026-10-23; D-125, D-127). U3a one
-      mapping per architecture, U3b quantized parts and experts, U3c Llama3 RoPE
-      scaling. **Exits met** at the recorded scope; no general Gemma NVFP4 quality,
-      assistant numerics, new device or encoding, batching, maximum-context or speed
-      claim ([closeout](experiments/m35-generic-import/canonical-mappings.md),
-      [record](m35-record.md#memory-modes-and-u1u10)).
-- [x] **U4 Numerics as component data, per device** (completed 2026-10-23; D-126).
-      Admission joins component roles, encodings and device evidence for pinned and
-      unpinned artifacts alike; a device without evidence runs the exact path and
-      says so; no `sm_86` grant. **Exit met**; recorded failures and limits stay in
-      [component-numerics](experiments/m35-component-numerics/README.md) and the
-      [record](m35-record.md#memory-modes-and-u1u10).
-- [x] **U5 Front-door and scheduling seams** (completed 2026-10-22). U5a route-owned
-      stream events, U5b structured message parts, U5c scheduler-owned cohort policy,
-      U5d named activation/reclamation phases, U5e one concrete `Llm`. Tool calls
-      (shipped, bounded qualification only) and Messages stay separate items.
-- [x] **U6 IR and planner structure** (completed 2026-10-25). One checked trait table
-      (`src/ir/op_traits.inc`) for every IR op's dispatch; all registered rewrites
-      have synthetic match and refusal controls. Revised by F6: exact-site comparison
-      left production and the U6 rank rows are retired
-      ([fusion-ranks](experiments/fusion-ranks/README.md)). **Exit met.**
-- [x] **U7 Fast paths by capability** (completed 2026-10-31; after the memory-mode re-gate and
-      U4/U6; five sub-slices, each moving its fusions' patterns to matching
-      against their decompositions, which three of the sixty use today):
-      - **U7a:** the [first shared GDN gate spike](experiments/gdn-gates/RESULTS.md)
-        removes the 48-head and 16-row whitelist with checked storage bounds,
-        non-reference-shape correctness and a passing registered 48×1 speed
-        screen. The [ordered reduction and sigmoid HC spike](experiments/hc-reduce/RESULTS.md)
-        removes the reduction width/slot/row whitelist and sigmoid fold's
-        eight-stream cap, and carries the original finite SiLU scale through
-        lowering. Non-reference shapes and checked bounds pass; the five
-        captured-kernel screen medians stay within about 1% of baseline.
-        The [MXFP8 GEMV schedule spike](experiments/mxfp8-schedule-capability/README.md)
-        replaces the K/N whitelist with named schedule implementations and
-        measured-rank-first preference by CTA/column class. Non-reference
-        shapes and all 13 bounded operator screens pass; no whole-model
-        speed qualification follows.
-        The [F32 HC norm/fold spike](experiments/hc-norm/RESULTS.md) removes
-        width and stream limits through checked generic reductions and
-        ordered stream chunks, preserving the qualified kernel bodies and
-        launches. Non-reference correctness and all 15 legacy operator
-        regression triplets pass; no new-shape throughput claim follows.
-        The [BF16 HC preparation spike](experiments/hc-preparation/RESULTS.md)
-        adds a scalar recipe for widths and stream counts beyond the packed
-        vector path. Inverse RMS storage is funded in the existing output
-        allocation; owner-protected corridors require compatible companion
-        products and otherwise retain primitive fallback. Non-reference
-        correctness and all 15 legacy regression triplets pass; no new-shape
-        throughput claim follows.
-        The [standalone Sinkhorn primitive spike](experiments/sinkhorn/RESULTS.md)
-        adds a generic output-backed matrix recipe for positive stream counts
-        and U32 iterations, preserving the qualified four-stream helper and
-        launch. Finite reference, portable nonfinite, owner/allocation and
-        replay controls pass; all nine legacy regression triplets pass.
-        The [full Sinkhorn HC preparation spike](experiments/hc-full-preparation/RESULTS.md)
-        generalizes mixing reductions, normalized output and funded carry
-        tails beyond the four-stream schedule, with positive U32 iterations.
-        All 19 focused controls and 27 legacy regression triplets pass; no
-        new-shape throughput or whole-model speed claim follows.
-        The [QSA indexer capability spike](experiments/qsa-indexer/RESULTS.md)
-        removes its scoring dimension/head whitelist with funded actual-shape
-        scratch. All 22 focused controls, nine legacy regression triplets
-        and independent whole-source review pass.
-        The [shared Q-head suffix-RoPE spike](experiments/qhead-capability/RESULTS.md)
-        admits checked packed F32 head geometry while preserving the qualified
-        body/F16 corridor. Native-equivalence, independent zero-position and
-        replay controls pass; six legacy regression cases pass (two after the
-        registered drift repeat). Two separately registered C1 operation comparisons
-        pass with bitwise native output and ratios 0.795472–0.823284; integrated
-        native/shared/affected-model checks pass. The original nonzero
-        ideal-scalar tolerance failure remains explicit; no general new-shape
-        throughput or whole-model speed claim follows.
-        The [shared selected-product row-layout slice](experiments/selected-product-rows/README.md)
-        accepts physical row permutations with checked spans and capability-owned
-        output-A encoding acceptance. Native build, 21 focused controls and
-        all six registered legacy triplets pass; whole-weight multipart
-        regrouping and generalized fused output-A remain open.
-        The [QSA preparation/pooling slice](experiments/qsa-preparation/RESULTS.md)
-        adds named streaming recipes for checked head widths, rotation spans
-        and pooling ratios. The pre-review candidate passed twelve focused
-        identities and all 18 legacy triplets. Review repairs for contiguous
-        pool weights and wide RMS accumulation pass a fresh native build and 13
-        focused identities; independent repair review and merged checks pass.
-        The [common-MMA owner-attention slice](experiments/owner-attention-capability/README.md)
-        admits additional compiled head sizes, actual KV-head geometry and finite
-        positive softcaps. Focused correctness, eight legacy case medians and
-        a separately registered Gemma2 C4 operation comparison pass; merged
-        checks pass.
-        The [GDN history slice](experiments/gdn-history/RESULTS.md) replaces the
-        eight-tap whitelist with shared checked geometry and authenticated wide
-        lowering. Nine focused CTests pass after the nested-ancestry review repair, including selected two-owner taps
-        9/14 and real U64-tail replay; four legacy screens pass (one drift repeat).
-        Independent repair review and merged gates pass.
-        The [weighted HC pre, post and post-norm slice](experiments/hc-post-norm/README.md)
-        removes the four-stream and 4,096-width whitelists from `ggml.dsv4_hc_pre`,
-        `ggml.dsv4_hc_post` and `llmp.dsv4.hc_post_norm_f16`, preserving the
-        qualified 16,384-column F16/F32 kernels and guarding expert-combine
-        co-emission with `Dsv4HcPostExpertsFits` and single-reader ownership.
-        All 194 focused tests across five suites, ten legacy A/B/A screens (one
-        drift repeat) and independent review/repair verification pass.
-        The GDN capability classification and sub-selection slice moves
-        `ggml.gated_delta_net.lanes`, `ggml.gated_delta_net.columns` and
-        `ggml.gated_delta_net` out of `lower.cc`'s group sub-selection into
-        separate capability entries, tightens `AcceptsGdnConv`,
-        `AcceptsSsmConv`, `AcceptsGdnStep`, `AcceptsNormGate` and
-        `AcceptsGatedDelta` against their validator bounds so unsupported shapes
-        and strides fall back cleanly to primitive decomposition, and passes all
-        168 focused tests across five suites and independent review/repair
-        verification.
-        The [QSA sparse attention head-size and GQA slice](experiments/qsa-attn-heads/README.md)
-        removes the `d == 256` and `heads / kv_heads <= 16` whitelists from
-        `llmp.qsa.topk_attn` and `llmp.qsa.attn`, preserving the qualified
-        `16x8x16` MMA path for `d == 256 && heads / kv_heads <= 16` and adding
-        a generic warp-per-item online softmax and multi-share combine path for
-        checked positive head widths (`d % 32 == 0` on `Q8_0` KV) and integral
-        GQA ratios. All 235 focused tests across four suites, four legacy A/B/A
-        screens (12 triplets) and independent review/repair verification pass;
-        U7a remains open.
-        The [whole-weight regrouping with physical-part authority slice](experiments/selected-product-regroup/README.md)
-        enables 2D row-addressable weights (`[K, N * G]` -> `[K, N, G2, G3]`, such as `attention.mqa`'s `out_a`)
-        to execute directly from their stored physical parts without fictional part views or grouped copies across
-        all row-addressable decoders in shared selected products (`vector`, `matrix`, `matrix_fma`, `vector_glu`),
-        matching the CPU reference executor. All 344 focused unit, planner, IR, decode and GPU tests pass;
-        U7a remains open.
-        The capability-selected MoE routing/combine/GLU and lowering shape-literal
-        cleanup slice dispatches `MakeRoute` (`kDsv4RouteName`, `kGemmaRouteName`)
-        by `Selected(id)` rather than re-inspecting `RouteKind` or bias shape,
-        aligns `AcceptsMoeRouter`, `AcceptsMoeGlu` and `AcceptsGatedCombine` with
-        their launch validators (`CheckMoeRouter`, `CheckMoeGlu`,
-        `CheckMoeCombine`), replaces inline `512/64/8192/448` shape literals in
-        `kRmsNormMulRope` lowering with `Dsv4QHeadLegacy`, and adds post-`Bind()`
-        validator enforcement for MoE router/GLU/combine and DSV4 route/combine.
-        All 409 focused CPU and GPU tests pass on `spark`; U7a remains open.
-        The [fused output-A shapes and encodings slice](experiments/dsv4-outa-capability/README.md)
-        (`dsv4_outa`) removes the hardcoded model-dimension literals from
-        `AcceptsDsv4OutA`, lowering, and written byte tracking, admits 9 weight
-        encodings (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
-        `IQ4_NL`), enables direct reshaping of 2D row-addressable multipart
-        weights in `DecomposeInverseRopeGroupedMatMul`, preserves the qualified
-        `ds4_product::OutA` launch for legacy DeepSeek shapes on GB10, and adds
-        a zero-scratch generic CUDA kernel. Spike 10 renames all 33
-        family-named kernel files, renames all 23 family-named implementation IDs
-        (`ggml.dsv4_*`, `ggml.gemma.*`, `llmp.dsv4.*` to neutral `ggml.hc_*`,
-        `ggml.topk_moe.*`, `llmp.moe.*`, `llmp.hc.*`, `llmp.mqa.*`), and removes
-        remaining model-dimension literals from `capabilities.cc`, `mul_mat_q.cu`,
-        `mul_mat_q2_d2r.cu`, `mul_mat_q_glu.cu`, and `validate_ext.cc`.
-        The [owner-attention dynamic carriers and runtime head sizes slice](experiments/owner-attention-capability/README.md#spike-9-u7a-dynamic-carriers-and-runtime-head-sizes-2026-10-31)
-        raises `kMaxOwnerCohort` to 255, preserves carrier offsets for multi-carrier cohorts
-        on `llmp.flash_attn.owner_roots.mma_common`, adds post-`Bind()` validation,
-        relaxes bounded root constraints for MMA compilation, and adds a warp-per-item
-        online-softmax runtime kernel for arbitrary head widths, softcaps, and unaligned cells,
-        closing U7a.
-      - **U7b:** complete: implemented `family` and `dimension` rules in
-        `tools/llmp_boundaries.py` with unit tests in `tools/tests/test_boundaries.py`,
-        enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist (a short list of hardware and algorithm constants; since slice 0a derived grid/shared-memory sizes are allowed only per file through `FILE_CONSTANTS` with a stated reason, and an unused entry is itself an error), rejecting
-        basenames and implementation IDs matching family names, rejecting
-        equality/inequality comparisons against literals `> 512` in `capabilities.cc`
-        and `lower.cc`, and adding ", a fast path gated on one model's dimensions"
-        to `docs/workflow.md` step 2 review criteria.
-      - **U7c (complete 2026-10-31):** the [schedule-products screen and capability enablement slice](experiments/m35-u7c-schedule-products/README.md)
-        screens `compact_experts`, `pair_experts`, `pair_glu`, `pair_glu_q8`,
-        `dense_pair`, `vector_floats` and `d2r_experts` across Qwen3.8 GGUF and
-        NVFP4, Gemma 4 26B-A4B GGUF, Gemma 2/3/31B dense projections, and
-        DeepSeek/DSpark (`ScheduleProductsCrossFamilyScreen`, 58 operator rows
-        with `ExpectSameBytes` bit-identity controls, plus 8K C1 `AB/BA/AB`
-        runtime checks on `spark-b`), enables bit-identical `compact_experts`,
-        `dense_pair`, `pair_experts`, `pair_glu` and `pair_glu_q8` by default in
-        `planner::ProductPolicy` with `no_product <choice>` opt-out syntax, sets
-        `compact_expert_min_rows 1024` on Gemma 4 26B-A4B's MoE policy rules
-        (Qwen3.8 GGUF 8K TTFT −12.14%, wall +11.83% tok/s; Gemma 4 26B-A4B 8K
-        TTFT −5.27%, wall +4.38% tok/s; 100% bit-identical greedy tokens), and
-        retains `d2r_experts` (non-bit-identical, rule 11) and `vector_floats`
-        (+3.1% to +16.8% slower on Qwen3.8's `2560x512` router) as explicit
-        per-mapping opt-ins on `deepseek4`/`dflash`.
-      - **U7d (complete 2026-10-31):** encoding coverage (rule 11): a dequantize-to-F16 plus
-        cuBLAS rung for any GGML type without a tile kernel. The
-        [packed IQ1_M/Q1_0 spike](experiments/m35-u7d-onebit/README.md)
-        adds shared on-chip decoder coverage (70 focused tests pass on Spark B);
-        the [prefill dequantize-to-F16 plus cuBLAS spike](experiments/m35-q1-dequant-cublas/README.md)
-        adds the `ggml.mul_mat.cublas_q` transient-workspace rung for contiguous
-        `Q1_0` and `IQ1_M` weights, ranked above `decode.matrix_fma.iq1_m` on
-        GB10 prefill (up to 4.88x faster at `M=512`) while preserving
-        `decode.matrix.q1_0`'s faster on-chip FP16 MMA kernel and D-108's
-        zero-expansion decode gate. The
-        [block-scaled FP8 E4M3 spike](experiments/m35-fp8-scaled/README.md)
-        adds shared on-chip `fp8_scaled.split` decode products (`vector`,
-        `vector_glu`, `matrix`, `matrix_fma`, `grouped`, `rows`) for the
-        DeepSeek and Qwen FP8 safetensors U3b imports (80 focused CPU/GPU
-        tests pass on Spark; no checkpoint quality or model-speed claim). The
-        [EXL3 MCG 2/3-bit spike](experiments/m35-exl3-lowbits/README.md)
-        is complete (2026-10-30): shared packed GEMM, multi-GEMM, GEMV and
-        reconstruction, with actual per-rate occupancy and unchanged frozen
-        higher-rate tuning. The [3inst K2/K3/K4 spike](experiments/m35-exl3-3inst/README.md)
-        adds packed GEMM, multi-GEMM and reconstruction with exact codebook
-        identity; K4 admits GEMV and K2/K3 retain real GEMM fallback. All 54
-        operator cases pass the declared output bound, with no MCG tuning
-        reuse across codebooks. The [mul1 integer spike](experiments/m35-exl3-mul1/README.md)
-        adds K1..8 packed/reconstruction instances and real K2/K3/K4 GEMV;
-        focused native correctness and all 126 screen cases pass; independent
-        review and merged native/shared/affected-model checks pass. The
-        [complete EXL3 integer spike](experiments/m35-exl3-integer-complete/README.md)
-        (2026-10-31, Spike 12) closes integer rate coverage across all 24
-        `(codebook, k_bits)` combinations (`3inst`, `MCG`, `mul1` at K1..8):
-        384 GEMM/MGEMM table instances, all 24 reconstruction instances,
-        all 216 operator screen cases pass on Spark (`--gpu`), closing U7d's
-        EXL3 rate coverage item; no new checkpoint or model-speed
-        qualification follows. The
-        [GGML block weight coverage and Format Coverage Matrix spike](experiments/m35-u7d-format-coverage/README.md)
-        (2026-10-31, Spike 13) adds on-chip decoders (`TQ1_0`, `TQ2_0`, `Q8_1`,
-        `Q8_K` in `src/kernels/decode/`) and prefill dequantize-to-F16/F32
-        cuBLAS support (`ggml.mul_mat.cublas_q`) for all remaining GGML block
-        weight encodings without an upstream MMQ/MMVQ tile kernel, and adds
-        `execution::FormatCoverage` / `execution::FormatCoverageText` verifying
-        eligible device decode and prefill paths across all 104 accepted
-        format rows (98 weight + 6 state), closing U7d and U7. The
-        [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
-        is complete (2026-10-30): native Q8_0/Q4_0 vector instances and
-        checked primitive fallback, including softcap and blocked state.
-        Q8 remains a default-off per-alias mode and Q4 kernel-only; operator
-        error/speed screens do not qualify model quality. The
-        [MXFP8 import-layout spike](experiments/m35-u7d-mxfp8-layout/whole-workload-results.md)
-        prepares whole scale atoms once at import (D-108, D-113). All six
-        C1/C2/C4 plain/MTP cells and twelve phase bounds pass the prospectively
-        registered product comparison; 312 target-prefill swizzles are removed.
-        Earlier operator failures remain recorded; no general speedup or
-        physical-peak reduction is claimed. Partial atoms, including N48 tails,
-        remain split and still pay their runtime swizzle.
-      - **U7e (complete 2026-10-30):** Qwen2 uses the shared dense policy;
-        FP16 and EXL3 4.0/4.5 execute actual C1/C2/C4 waves with distinct
-        ragged histories, solo greedy controls and exact spill/restore.
-        Four-owner approvals retain the existing context envelope; production
-        EXL3 digests were re-pinned after a passing held-out likelihood check.
-        Short C4 decode improves 2.3–3.2 times over the single-owner baseline;
-        same-format comparator measurements still show end-to-end gaps.
-        Gemma 4's wider single-owner fallbacks and their reasons remain
-        explicit ([results and scope](experiments/m35-u7e-qwen2/README.md)).
-      **Exit:** a capability test on a synthetic non-reference shape takes
-      each formerly whitelisted fast path; the lint passes; the M3.6 speed
-      rows hold; the format coverage report lists a device path for every
-      encoding the importer accepts; Qwen2's C1/C2/C4 is measured against
-      its comparator.
-- [x] **U8 Image pipeline as data** (completed 2026-10-23; D-122). Stage-graph recipes
-      are mapping-owned; the pinned BF16 image is identical and a second VAE/DiT
-      configuration imports without family wiring (bounded: no composed Ming
-      pipeline, serving or quality) ([evidence](experiments/m35-image-pipeline-data/RESULTS.md),
-      [record](m35-record.md#memory-modes-and-u1u10)).
+- [x] **U1 Engine seams for the memory modes** (`61f8426f`). One budget owner held live by the scheduler, one engine-side backend factory, one fence-proven unproven-work object, `PagedNode` split along its contracts, a kernel-library name boundary check. **Exit met** (record). [Record](m35-record.md#plan-entry-u1-engine-seams-for-the-memory-modes).
+- [x] **U2 Test-only paths and v0 removed** (`dae227dd`). `PlanGraph`, `Qwen38Commit`, the v0 artifact reader and the repeat-pending ledger are deleted; the import fuzz entry reaches synthesis, normalization, planning and the v1 readers with a checked-in corpus. **Exit met**; the v0 stores were removed on 2026-10-23 (record). [Record](m35-record.md#plan-entry-u2-test-only-paths-and-v0-removed).
+- [x] **U3 One generic import route** (completed 2026-10-23; D-125, D-127). U3a one mapping per architecture, U3b quantized parts and experts, U3c Llama3 RoPE scaling. **Exits met** at the recorded scope; no general Gemma NVFP4 quality, assistant numerics, new device or encoding, batching, maximum-context or speed claim (closeout … [Record](m35-record.md#plan-entry-u3-one-generic-import-route).
+- [x] **U4 Numerics as component data, per device** (completed 2026-10-23; D-126). Admission joins component roles, encodings and device evidence for pinned and unpinned artifacts alike; a device without evidence runs the exact path and says so; no `sm_86` grant. **Exit met**; recorded failures and limits stay in component-numerics and the record. [Record](m35-record.md#plan-entry-u4-numerics-as-component-data-per-device).
+- [x] **U5 Front-door and scheduling seams** (completed 2026-10-22). U5a route-owned stream events, U5b structured message parts, U5c scheduler-owned cohort policy, U5d named activation/reclamation phases, U5e one concrete `Llm`. Tool calls (shipped, bounded qualification only) and Messages stay separate items. [Record](m35-record.md#plan-entry-u5-front-door-and-scheduling-seams).
+- [x] **U6 IR and planner structure** (completed 2026-10-25). One checked trait table (`src/ir/op_traits.inc`) for every IR op's dispatch; all registered rewrites have synthetic match and refusal controls. Revised by F6: exact-site comparison left production and the U6 rank rows are retired (fusion-ranks). **Exit met.** [Record](m35-record.md#plan-entry-u6-ir-and-planner-structure).
+- [x] **U7 Fast paths by capability** (completed 2026-10-31; after the memory-mode re-gate and U4/U6; five sub-slices, each moving its fusions' patterns to matching against their decompositions, which three of the sixty use today): - **U7a:** the first shared GDN gate spike removes the 48-head and 16-row whitelist with checked storage … [Record](m35-record.md#plan-entry-u7-fast-paths-by-capability).
+- [x] **U8 Image pipeline as data** (completed 2026-10-23; D-122). Stage-graph recipes are mapping-owned; the pinned BF16 image is identical and a second VAE/DiT configuration imports without family wiring (bounded: no composed Ming pipeline, serving or quality) (evidence, record). [Record](m35-record.md#plan-entry-u8-image-pipeline-as-data).
 - [ ] **U9 Partitioning and per-model residency** (M4 entry; amends M4's
       "Concurrent models and the shared workspace" item).
-- [x] **U10 Review leftovers** (re-verified 2026-10-22). Pinned regular-file readers,
-      drafter carry across spill/restore, per-activation paid swap receipts, pinned
-      kept and lock files ([record](m35-record.md#memory-modes-and-u1u10)).
+- [x] **U10 Review leftovers** (re-verified 2026-10-22). Pinned regular-file readers, drafter carry across spill/restore, per-activation paid swap receipts, pinned kept and lock files (record). [Record](m35-record.md#plan-entry-u10-review-leftovers).
 
 **Foundation review follow-ups (owner, 2026-10-25).** A cross-verified review
 of `ca32156b..265c821a` found that broken image serving, the memory modes, the
@@ -1707,124 +898,27 @@ agent (tool-call) path and the exact-site comparison machinery in production kee
 the U-series from being a clean foundation; the owner asked for every finding
 and suggestion to be fixed. Each item lands as one reviewed commit.
 
-- [x] **F1 Image binding and RoPE scaling:** a closed request-scalar vocabulary
-      (every Qwen-Image request was refused at `265c821a`, and its text encoder
-      could not import), image generation in the default models set, dense RoPE
-      scaling types mapped or refused instead of run as YaRN, the IMROPE
-      capability aligned with its check, and the 256-block scale-atom cap removed.
-- [x] **F2 Memory policy:** a live pool target (dedicated pool charged within the
-      budget; pressure and release free backings first), the shared-mode shrink
-      formula and floor, `SetBudget` as a scheduler command, a device-aware
-      default mode and discrete sizing, the follow-up switch release tail; D-124
-      accepted.
-- [x] **F3a Tool-call correctness:** bounded JSON depth, growth-funded tool
-      output, one request-local refusal channel, one grammar shared by parser,
-      sampler and judge, Llama leading-JSON calls, self-opened reasoning, marked
-      forced spans, linear-time result association.
-- [x] **F3b Tool-call hot path:** device greedy and verify kept when the mask is
-      the identity, lazy and class-based masks, template-derived openers, every
-      declared tool rendered.
-- [x] **F4 Engine recovery:** one fence-proof unproven-work contract with
-      recover-then-serve tests per owner, MTP drafting after plain steps,
-      image fence acknowledgement and request layout, row-read settling,
-      checkpoint staging re-reserved after a fence, history copies (the
-      generated-input classification item was superseded by F6).
-- [x] **F5 Serving:** output delivery as host-only state, one cohort decision
-      function, kept-record commit by descriptor, clock-skew and lock-file
-      edges, a startup allowance that no longer sums sequential phases, a
-      shared-mode floor of the state requests hold (refused growth is lent
-      budget back), and a memory release that waits at most one turn.
-- [x] **F6 Comparison out of production:** exact-site recipe comparison moved to
-      `benchmarks/` (dense decoders could not finish a prefill plan at
-      `265c821a`); coarse, versioned rank rows in `src/`.
-- [x] **F7 Decode GEMV and planner cost:** measured rank rows instead of
-      capability vetoes (GGML's MMVQ at 2–8 columns where faster, fused GLUs
-      split where the decomposition is >5% faster; one-pass 8-column VecQ was
-      measured slower and dropped), upstream prefetch, a row-strided
-      `llmp.argmax`, stable op identity in digests, cheaper inference and
-      planning; geometric decode buckets built but off until attention skips
-      masked tiles ([vecq-columns](experiments/vecq-columns/README.md)).
-- [x] **F8 Boundaries and mapping language:** a vendor-free
-      selected-operation interface, no kernel-source include cycles and a
-      stricter boundary check; one mapping value language, one Qwen-Image VAE
-      mapping and a shared tensor-name dictionary.
-- [x] **F9 Import throughput and leftovers:** one parallel post-write hash
-      pass, reuse provenance, unknown-key policy, fuzzing of the newer
-      routes, component-declared import transforms.
-- [x] **F14 Test-suite audit:** obsolete, disabled and ignored tests deleted;
-      redundant unit tests (covered lines and assertions already held by
-      another test) merged or removed and input variants made table tests,
-      with per-file line and branch coverage of `src/` measured before and
-      after and not reduced.
-- [x] **F13 follow-ups:** padding head rows bounded on the device in the heads
-      component: every greedy argmax reads each row's first tokenizer-size
-      logits in place, so padded heads (Qwen3.8, Qwen2.5) keep device greedy
-      in joined waves (RE-050).
-- [x] **F10 Hygiene, docs and final checks:** raw experiment dumps and unused
-      scripts removed, one test-store resolver, `m35-record.md`, doc drift;
-      the cuBLAS RUNPATH and `-fno-sanitize=function` fixes confirmed in the
-      `native` and `cpu-asan` tiers with the importer mutation test under
-      ASan; optionally a `llmp doctor` warning for storage roles on btrfs
-      (RE-018) and pacing the dedicated pool's start-up fill (RE-049); then
-      the full Spark check set and a speed confirmation of every family.
-      Status (2026-10-29): hygiene, docs, the Spark check set, the IQ2_XXS
-      score and the swap table are done; the speed confirmation's failures are
-      F15's, now fixed (F16 carries its lowering-cost follow-up); the
-      workstation `native` tier passes 3,506/3,506 and `cpu-asan` 3,445/3,445
-      after fixing RE-051 and the nine findings it hid
-      ([record](m35-record.md#f10c-workstation-tiers-2026-10-29)).
-- [x] **F15 Regressions found by the final checks** (2026-10-29): the MTP
-      drafter's prompt rows written again, prefill lookahead bounded to the
-      plans a cohort will use, wide-output GLU rank rows, and a gate decode
-      rate that SSE coalescing cannot skew; every F10b speed failure passes
-      against `53c2610b`, and the prompt-score change is the scoring geometry
-      (RE-063) ([record](m35-record.md#f15-regressions-found-by-the-final-checks-2026-10-29)).
-      Follow-up: F16.
-- [x] **F16 Lowering placement cost** (follow-on to F15, before M3.5's other
-      work resumes; completed 2026-10-30): `d3374c67`'s physical placement
-      (`planner::PlaceActivations`' greedy fit) runs twice a plan, about 7 ms
-      of a Qwen3.8 prefill plan's 59 (46 ms at `53c2610b`). Its first result
-      lays out DeepSeek's HC carries, so it cannot simply be dropped: run the
-      fit once (or make the second pass incremental) with layouts unchanged,
-      and show plan time at or below `53c2610b`'s, with the lowering, prefill
-      and DeepSeek tests and a speed gate of the families whose plans changed.
-      Status: placement was 4.6 ms of the 61; graph digests (13 ms, SHA-256
-      fed a byte at a time, the source hashed twice) and two planner scans
-      (14 ms) cost more. All three are fixed with layouts and digests
-      unchanged: a Qwen3.8 native prefill plan builds in 39–41 ms, and every
-      family's gate passes against `e4e5d8e1`
-      ([record](m35-record.md#f16-lowering-placement-cost-2026-10-30)).
-- [x] **F17 Parser ownership and output continuation funding** (review of
-      `ca32156b..098fcf89`, 2026-10-30): publish parsed channel state only on
-      the I/O owner after validation; fund decoder and unread output capacity
-      as it grows instead of reserving `32 * max_tokens` for every request
-      ([record](m35-record.md#f17-parser-ownership-and-output-funding-2026-10-30)).
-- [x] **F18 Image import bounds and tensor indexes:** include complete source
-      metadata and parsing workspace before family synthesis or retained
-      checkpoint copies; index source and expanded tensors once while retaining
-      duplicate and provenance checks
-      ([record](m35-record.md#f18-image-import-funding-and-indexes-2026-10-30)).
-- [x] **F19 Owned-region backing transfers:** preserve warmed pool handles
-      while region growth is charged before physical allocation, with explicit
-      ownership through rollback and retirement and no speculative refill credit
-      ([record](m35-record.md#f19-owned-region-pool-transfers-2026-10-30)).
-- [x] **F20 Owned inference memoization:** replace the thread-local 512-entry
-      cache with paid compiler-owned storage, resource-based eviction and
-      observable bytes; retain the measured planning improvement
-      ([record](m35-record.md#f20-owned-inference-memoization-2026-10-30)).
-- [x] **F12 Known model-test failures and swap continuation:** every model
-      test that already failed at `265c821a` (stale frozen digests, a Gemma Q8
-      cache admission, Gemma 4 tool rendering, the gemma2 store artifact
-      refused at admission, the Qwen3.8 quantized-head tests) is fixed,
-      re-recorded with evidence or corrected, every env-gated skip runs by
-      default or is justified,
-      and the DeepSeek-to-Qwen3.8 8K continuation that differs (15 of 16
-      logits) is bisected and fixed.
-- [x] **F13 Known open defects:** RE-050 (head wider than the tokenizer),
-      RE-052 (start-up guard against page cache), RE-031 (reference top-k
-      ties), the M3.6 record's carried lifecycle, planner and test-infra
-      defects verified and fixed or scheduled, and the tool-path speed
-      follow-ups; no known, fixable defect left recorded as open.
+- [x] **F1 Image binding and RoPE scaling:** a closed request-scalar vocabulary (every Qwen-Image request was refused at `265c821a`, and its text encoder could not import), image generation in the default models set, dense RoPE scaling types mapped or refused instead of run as YaRN, the IMROPE capability aligned with its check, and the … [Record](m35-record.md#plan-entry-f1-image-binding-and-rope-scaling).
+- [x] **F2 Memory policy:** a live pool target (dedicated pool charged within the budget; pressure and release free backings first), the shared-mode shrink formula and floor, `SetBudget` as a scheduler command, a device-aware default mode and discrete sizing, the follow-up switch release tail; D-124 accepted. [Record](m35-record.md#plan-entry-f2-memory-policy).
+- [x] **F3a Tool-call correctness:** bounded JSON depth, growth-funded tool output, one request-local refusal channel, one grammar shared by parser, sampler and judge, Llama leading-JSON calls, self-opened reasoning, marked forced spans, linear-time result association. [Record](m35-record.md#plan-entry-f3a-tool-call-correctness).
+- [x] **F3b Tool-call hot path:** device greedy and verify kept when the mask is the identity, lazy and class-based masks, template-derived openers, every declared tool rendered. [Record](m35-record.md#plan-entry-f3b-tool-call-hot-path).
+- [x] **F4 Engine recovery:** one fence-proof unproven-work contract with recover-then-serve tests per owner, MTP drafting after plain steps, image fence acknowledgement and request layout, row-read settling, checkpoint staging re-reserved after a fence, history copies (the generated-input classification item was superseded by … [Record](m35-record.md#plan-entry-f4-engine-recovery).
+- [x] **F5 Serving:** output delivery as host-only state, one cohort decision function, kept-record commit by descriptor, clock-skew and lock-file edges, a startup allowance that no longer sums sequential phases, a shared-mode floor of the state requests hold (refused growth is lent budget back), and a memory release … [Record](m35-record.md#plan-entry-f5-serving).
+- [x] **F6 Comparison out of production:** exact-site recipe comparison moved to `benchmarks/` (dense decoders could not finish a prefill plan at `265c821a`); coarse, versioned rank rows in `src/`. [Record](m35-record.md#plan-entry-f6-comparison-out-of-production).
+- [x] **F7 Decode GEMV and planner cost:** measured rank rows instead of capability vetoes (GGML's MMVQ at 2–8 columns where faster, fused GLUs split where the decomposition is >5% faster; one-pass 8-column VecQ was measured slower and dropped), upstream prefetch, a row-strided `llmp.argmax`, stable op identity in digests, cheaper inference … [Record](m35-record.md#plan-entry-f7-decode-gemv-and-planner-cost).
+- [x] **F8 Boundaries and mapping language:** a vendor-free selected-operation interface, no kernel-source include cycles and a stricter boundary check; one mapping value language, one Qwen-Image VAE mapping and a shared tensor-name dictionary. [Record](m35-record.md#plan-entry-f8-boundaries-and-mapping-language).
+- [x] **F9 Import throughput and leftovers:** one parallel post-write hash pass, reuse provenance, unknown-key policy, fuzzing of the newer routes, component-declared import transforms. [Record](m35-record.md#plan-entry-f9-import-throughput-and-leftovers).
+- [x] **F14 Test-suite audit:** obsolete, disabled and ignored tests deleted; redundant unit tests (covered lines and assertions already held by another test) merged or removed and input variants made table tests, with per-file line and branch coverage of `src/` measured before and after and not reduced. [Record](m35-record.md#plan-entry-f14-test-suite-audit).
+- [x] **F13 follow-ups:** padding head rows bounded on the device in the heads component: every greedy argmax reads each row's first tokenizer-size logits in place, so padded heads (Qwen3.8, Qwen2.5) keep device greedy in joined waves (RE-050). [Record](m35-record.md#plan-entry-f13-follow-ups).
+- [x] **F10 Hygiene, docs and final checks:** raw experiment dumps and unused scripts removed, one test-store resolver, `m35-record.md`, doc drift; the cuBLAS RUNPATH and `-fno-sanitize=function` fixes confirmed in the `native` and `cpu-asan` tiers with the importer mutation test under ASan; optionally a `llmp doctor` warning for storage roles … (2026-10-29) [Record](m35-record.md#plan-entry-f10-hygiene-docs-and-final-checks).
+- [x] **F15 Regressions found by the final checks** (2026-10-29): the MTP drafter's prompt rows written again, prefill lookahead bounded to the plans a cohort will use, wide-output GLU rank rows, and a gate decode rate that SSE coalescing cannot skew; every F10b speed failure passes against `53c2610b`, and the prompt-score change is the scoring … [Record](m35-record.md#plan-entry-f15-regressions-found-by-the-final-checks).
+- [x] **F16 Lowering placement cost** (follow-on to F15, before M3.5's other work resumes; completed 2026-10-30): `d3374c67`'s physical placement (`planner::PlaceActivations`' greedy fit) runs twice a plan, about 7 ms of a Qwen3.8 prefill plan's 59 (46 ms at `53c2610b`). [Record](m35-record.md#plan-entry-f16-lowering-placement-cost).
+- [x] **F17 Parser ownership and output continuation funding** (review of `ca32156b..098fcf89`, 2026-10-30): publish parsed channel state only on the I/O owner after validation; fund decoder and unread output capacity as it grows instead of reserving `32 * max_tokens` for every request (record). [Record](m35-record.md#plan-entry-f17-parser-ownership-and-output-continuation-funding).
+- [x] **F18 Image import bounds and tensor indexes:** include complete source metadata and parsing workspace before family synthesis or retained checkpoint copies; index source and expanded tensors once while retaining duplicate and provenance checks (record). (2026-10-30) [Record](m35-record.md#plan-entry-f18-image-import-bounds-and-tensor-indexes).
+- [x] **F19 Owned-region backing transfers:** preserve warmed pool handles while region growth is charged before physical allocation, with explicit ownership through rollback and retirement and no speculative refill credit (record). (2026-10-30) [Record](m35-record.md#plan-entry-f19-owned-region-backing-transfers).
+- [x] **F20 Owned inference memoization:** replace the thread-local 512-entry cache with paid compiler-owned storage, resource-based eviction and observable bytes; retain the measured planning improvement (record). (2026-10-30) [Record](m35-record.md#plan-entry-f20-owned-inference-memoization).
+- [x] **F12 Known model-test failures and swap continuation:** every model test that already failed at `265c821a` (stale frozen digests, a Gemma Q8 cache admission, Gemma 4 tool rendering, the gemma2 store artifact refused at admission, the Qwen3.8 quantized-head tests) is fixed, re-recorded with evidence or corrected, every env-gated skip runs by default or … [Record](m35-record.md#plan-entry-f12-known-model-test-failures-and-swap-continuation).
+- [x] **F13 Known open defects:** RE-050 (head wider than the tokenizer), RE-052 (start-up guard against page cache), RE-031 (reference top-k ties), the M3.6 record's carried lifecycle, planner and test-infra defects verified and fixed or scheduled, and the tool-path speed follow-ups; no known, fixable defect left recorded as open. [Record](m35-record.md#plan-entry-f13-known-open-defects).
 
 **M3.5 closeout review follow-ups (owner, 2026-11-01).** Independent cross-verified
 reviews of the M3.5 closeout and its `fa0acbda` remediation found silent numerical
@@ -1834,104 +928,13 @@ that were not connected end-to-end in production. M3.5 remains open until `C8`
 joint-head artifact runners, plus multimodal encoder-embedding injection into the
 live LLM step graph) and the remaining open M3.5 items close:
 
-- [x] **C1 Shared-prefix snapshot contract, prefix transfer lifetime and checkpoint pipelining (P1-1, P2-4, P2-5):**
-      separate full-prefix snapshot capture/restore (`Llm::FullCheckpointRangesFor` /
-      full-footprint `SlotLifecycle::PrepareRestore` and `Llm::PreparePositionRestoreFor`
-      across all `[0, position)` pages after cross-branch `Clear`, plus
-      `Llm::CopyCheckpointStateFor` and `Llm::CompletePositionRestoreFor` for
-      follower state-sharing) from in-place same-branch rollback deltas
-      (`Llm::CheckpointRangesFor`); track active transfer coordination in
-      `SharedPrefixTransfers` (`Acquire`, `Complete`, `Join`, `ReleaseFollower`
-      in `src/runtime/prefix_key.{h,cc}`) and `Llm::SharedPrefixCheckpoint::active_transfers`
-      (`Llm::shared_prefix_transfers_active()`) so `Llm::ExpireSharedPrefixCheckpoints`
-      and `Llm::DropOldestSharedPrefixCheckpoint` never evict an entry
-      mid-transfer; remove the arbitrary 64-checkpoint eviction cap; and fix
-      `CheckpointFile::Restore` overlap / mutable-range and write-behind
-      integration. Verified with a 640-token prefix crossing a physical 2 MiB
-      page boundary (`SharedPrefixCrossBranchRestorePreservesEarlierImmutablePagesAcrossPageBoundary`
-      and `PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeaderPrefixState`).
-- [x] **C2 EXL3 half-bit (`format::EncodingParams::half_bit`) dispatch and binding (P1-2):**
-      carry `half_bit` through `Accepts`, `RateCompiled`,
-      `GemvRateCompiled`, `RankDataDigest`, and `SelectedSource::Lower` (`src/kernels/exl3/`),
-      refusing packed integer-only GEMV kernels on half-bit weights and
-      rejecting `codebook != Codebook::kMul1 || k_bits == 0 || k_bits > 3` when `half_bit == true` across
-      `validate.cc`, `encoding.cc`, `exl3.cc`, `implementations.cc`, and `selected_source.cc` (`E4`) so
-      fractional tiles (e.g., 80-byte 2.5-bit tiles in staged MiMo checkpoints)
-      never execute on 64-byte 2-bit integer kernels; `RateCompiled` compiles and
-      accepts the 3 `mul1` K=1..3 half-bit GEMM variants (`1.5, 2.5, 3.5` bpw)
-      as well as the CPU reference decoder (`kernels::reference::DecodeRows` /
-      `kernels::reference::DecodeLinearToF32` / `kernels::reference::exl3::Rows`).
-      Verified on GPU against independent CPU reference decode (`Exl3TrellisTest`).
-- [x] **C3 Mamba2 true SSD recurrence, contiguous group assignment, scan state dimensions, and channelwise decay (P1-3, re-review P1-2, P1-3, P1-4):**
-      replace `attention.mamba2`'s `GatedDeltaNet` delta-rule lowering
-      (`beta = sigmoid(dt)` and prediction subtraction) with the true Mamba2
-      SSD recurrence `state = exp(dt * A) * state + dt * B * x` (`FusedKind::kSsmScan`,
-      `"llmp.ssm.scan"`, with optional `[dt_min, dt_max]` clamping before softplus/scaling),
-      using contiguous head-to-group indexing `gh = h / (heads / groups)` across
-      CPU reference, `DecomposeSsmScan` and CUDA `ScanColumnsKernel`, supporting
-      channelwise decay `g` (`g_channels` in `{1, sk}`) and all scan state sizes
-      `1 <= sk <= 512` (including `32, 48, 64, 96, 128, 256, 512`) and rectangular
-      `state_size != head_dim` (`"llmp.gdn.rect"`). Verified on GPU against an
-      independent FP64 reference (`SsmScanAndGdnRectDimensionsGroupsAndChannelwiseDecayMatchIndependentFp64OnGpu`).
-- [x] **C4 Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety and `InferenceCache` accounting (P1-4, P1-5, P2-3, re-review P1-11):**
-      ensure standalone `Phase::kVerify` steps separated from mixed prompt waves
-      run with `.advance = false` in `RunWave` and `StepTransaction::PrepareBatch`;
-      validate `stride_tup->tuple_items.size() == size_tup->tuple_items.size()`,
-      guard ZIP64 central-directory 64-bit offsets against unsigned subtraction
-      underflow, and iteratively flatten dictionaries in `pytorch_zip.cc` (`Flatten`
-      with cycle detection and bounded nesting depth $\le 256$), returning ordinary
-      import `Error`s instead of aborting or overflowing the stack; and retain
-      `bucket_count_ * BucketBytes()` on `InferenceCache::Reset()` while guarding
-      `SetBudget`/`Infer` against unsigned underflow when shrinking budgets.
-- [x] **C5 MiMo checkpoint mapping, MoE bias gather before broadcast and MLA numerics/validation/cache strategy (P1-10, P2-1, P2-2, Design-1, Design-2, re-review P1-5):**
-      map real MiMo-V2-Flash `config.json` keys (`layernorm_epsilon`,
-      `v_head_dim`, `moe_layer_freq`, `hybrid_layer_pattern` / `layer_types`, and
-      dense layer 0 default) without manual test injection; gather selected expert
-      biases via 1D reshaped `GetRows` (`b.Cont(routed.ids)`) before reshaping to
-      `[dim, used, rows]` (`src/components/moe.cc`, eliminating the 1.51 GB
-      `[dim, experts, rows]` `Repeat`); set `.inverse_attn_scale = true` on
-      `MakeRopeParams` in `attention.mla` so `yarn_log_multiplier` (`mscale`) scales
-      attention scores by $m^2 / \sqrt{d_k}$ while leaving RoPE rotation unit-norm,
-      validate both `k` and `v` Q8 cell geometries in `Shapes()`, and decouple MLA
-      cache strategy (`auto` / `latent` / `expanded`) from `split_kv_b` weight layout.
-- [x] **C6 Funded media/decision HTTP parsing, video job lifecycle, and MCP media client fixes (P1-11, P2-6, re-review P1-8, P1-9, P1-10):**
-      route `/v1/systemone`, image, speech, transcription and video HTTP parser
-      branches through pre-allocation funded-parser admission (`PayParser` /
-      `RequestMemory` pre-charging peak PNG/WAV/MP4 decode and mono conversion
-      bytes before allocation), returning HTTP `503` (`request_memory_busy`) when
-      the node budget is temporarily contended versus `413` (`request_too_large`)
-      when exceeding per-request caps, and preserving parser error statuses/codes;
-      release `request.image` in `VideoJobStore` when jobs complete or fail while
-      retaining a `MemoryCharge` on `RequestMemory` for `mp4_bytes` until fetched,
-      deleted, or expired, support cancellation on `DELETE /v1/videos/{id}`
-      (`DeleteJob` setting `ch->gone = true` to abort background video execution),
-      and set `ended = false` while a background video job holds the cohort request;
-      set `mcp_media`'s default port to `8114`, make its generation timeout
-      configurable (`--timeout 0` for unlimited), and send video duration under `seconds`.
-- [x] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
-      remove fabricated modulo-sum PCM speaker embeddings and index-derived
-      dummy codec codes from the speech reference helper (`tests/support/`); include sample rate
-      and embedding dimension in the voice cache key; clear cached voices on
-      `SetEncoders` and default reference codec extraction to 16 codebooks; and
-      execute real model stages or explicitly refuse reference-audio cloning when
-      no speaker encoder / codec artifact is bound.
-      *Done (2026-11-12; [record](m35-record.md#c7-honest-voice-cloning-2026-11-12)):* the
-      fabricating helper went with slice 0g's deletion of `tests/support/speech_pipeline.*`,
-      and nothing on the speech paths synthesizes an embedding or codes. Voice cloning's
-      seam is `runtime/voice.h`: `SpeakerEncoder` and `ReferenceCodecEncoder` (16 codebooks
-      unless stated) bound on `EngineSpeech::voices()`, a `VoiceCache` keyed by SHA-256 over
-      both encoders' identities, sample rates, embedding width and codebooks, the resampler,
-      the reference's rate and samples and its transcript, cleared by `SetEncoders` (a
-      computation racing it is not cached), byte-accounted and LRU-trimmable without a count
-      cap. What a model's cloning takes is its binding's data (`CloningNeeds`: speaker
-      embedding, codes, required transcript; Qwen3-TTS's are the defaults, Breeze-TTS-2's
-      codes plus exact transcript fit without rework). `NodeBackend::SynthesizeSpeech` answers
-      a model that is no `EngineSpeech` with `invalid_model_type` first, then refuses
-      `reference_audio` (and `reference_text`, now parsed) with `400 / unsupported_parameter`
-      while the encoders the needs name are not bound. The parser and `llmp mcp-media` refuse
-      a non-string reference instead of dropping it (`null` is absent). In production the
-      route still answers `invalid_model_type` first, since no model lists `speech`. P6a binds
-      Qwen3-TTS's real encoders there (its plan item lists what it inherits).
+- [x] **C1 Shared-prefix snapshot contract, prefix transfer lifetime and checkpoint pipelining (P1-1, P2-4, P2-5):** separate full-prefix snapshot capture/restore (`Llm::FullCheckpointRangesFor` / full-footprint `SlotLifecycle::PrepareRestore` and `Llm::PreparePositionRestoreFor` across all `[0, position)` pages after cross-branch `Clear`, plus `Llm::CopyCheckpointStateFor` and `Llm::CompletePositionRestoreFor` … [Record](m35-record.md#plan-entry-c1-shared-prefix-snapshot-contract-prefix-transfer-lifetime-and-checkpoint).
+- [x] **C2 EXL3 half-bit (`format::EncodingParams::half_bit`) dispatch and binding (P1-2):** carry `half_bit` through `Accepts`, `RateCompiled`, `GemvRateCompiled`, `RankDataDigest`, and `SelectedSource::Lower` (`src/kernels/exl3/`), refusing packed integer-only GEMV kernels on half-bit weights and rejecting `codebook != Codebook::kMul1 || k_bits == 0 || k_bits > 3` when `half_bit == true` … [Record](m35-record.md#plan-entry-c2-exl3-half-bit-formatencodingparamshalf_bit-dispatch-and-binding).
+- [x] **C3 Mamba2 true SSD recurrence, contiguous group assignment, scan state dimensions, and channelwise decay (P1-3, re-review P1-2, P1-3, P1-4):** replace `attention.mamba2`'s `GatedDeltaNet` delta-rule lowering (`beta = sigmoid(dt)` and prediction subtraction) with the true Mamba2 SSD recurrence `state = exp(dt * A) * state + dt * B * x` (`FusedKind::kSsmScan`, `"llmp.ssm.scan"`, with optional `[dt_min, dt_max]` clamping before … [Record](m35-record.md#plan-entry-c3-mamba2-true-ssd-recurrence-contiguous-group-assignment-scan-state).
+- [x] **C4 Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety and `InferenceCache` accounting (P1-4, P1-5, P2-3, re-review P1-11):** ensure standalone `Phase::kVerify` steps separated from mixed prompt waves run with `.advance = false` in `RunWave` and `StepTransaction::PrepareBatch`; validate `stride_tup->tuple_items.size() == size_tup->tuple_items.size()`, guard ZIP64 central-directory 64-bit offsets against unsigned … [Record](m35-record.md#plan-entry-c4-mixed-speculative-wave-fallback-pytorch-zippickle-parser-safety-and).
+- [x] **C5 MiMo checkpoint mapping, MoE bias gather before broadcast and MLA numerics/validation/cache strategy (P1-10, P2-1, P2-2, Design-1, Design-2, re-review P1-5):** map real MiMo-V2-Flash `config.json` keys (`layernorm_epsilon`, `v_head_dim`, `moe_layer_freq`, `hybrid_layer_pattern` / `layer_types`, and dense layer 0 default) without manual test injection; gather selected expert biases via 1D reshaped `GetRows` (`b.Cont(routed.ids)`) before reshaping to … [Record](m35-record.md#plan-entry-c5-mimo-checkpoint-mapping-moe-bias-gather-before-broadcast-and-mla).
+- [x] **C6 Funded media/decision HTTP parsing, video job lifecycle, and MCP media client fixes (P1-11, P2-6, re-review P1-8, P1-9, P1-10):** route `/v1/systemone`, image, speech, transcription and video HTTP parser branches through pre-allocation funded-parser admission (`PayParser` / `RequestMemory` pre-charging peak PNG/WAV/MP4 decode and mono conversion bytes before allocation), returning HTTP `503` (`request_memory_busy`) when the … [Record](m35-record.md#plan-entry-c6-funded-mediadecision-http-parsing-video-job-lifecycle-and-mcp-media).
+- [x] **C7 Honest voice cloning and speech pipeline execution (P1-9):** remove fabricated modulo-sum PCM speaker embeddings and index-derived dummy codec codes from the speech reference helper (`tests/support/`); include sample rate and embedding dimension in the voice cache key; clear cached voices on `SetEncoders` and default reference codec extraction to 16 … (2026-11-12) [Record](m35-record.md#plan-entry-c7-honest-voice-cloning-and-speech-pipeline-execution-p1-9).
 - [ ] **C8 Production `NodeBackend` and `Server::Make` wiring for decision, media, multimodal chat and speculative/scheduler helpers (P1-6, P1-7, re-review P1-1, P1-6, P1-7, P1-12):**
       - *Completed so far:* aligned per-proposal `DraftProposalMeta` (`kPointMass` vs
         `kSampledDistribution`) across all drafters in a cascade with pre-reserved,
@@ -1983,97 +986,13 @@ live LLM step graph) and the remaining open M3.5 items close:
       families' Q-gate slices; an independent reference for the DSpark confidence head and its
       calibration (S1).
 
-- [x] **Family selection** (approved by the owner 2026-09-29: all 13
-      checkpoints of [m35-families.md](m35-families.md), with the answers
-      recorded there). The goal is
-      capability coverage, not particular models (the owner, 2026-09-29).
-      Survey each top-tier open family's current and older widely used
-      generations, list every architectural feature they use, and mark
-      which llmpalooza already supports in a capability matrix. Then choose
-      the smallest set of checkpoints that fit one Spark, each with a
-      same-format reference engine, that covers every feature still in
-      wide use. A feature only a too-large model uses is flagged. Record each pick's architecture
-      class:
-      - attention: dense, sliding window with dense global layers,
-        compressed and sparse, or linear and recurrent;
-      - MoE or dense;
-      - positional scheme, normalisation and activations;
-      - tokenizer and chat template;
-      - MTP or companion drafters;
-      - maximum context.
-
-      Named by the owner: Gemma (Gemma 4 26B-A4B, M7's daily driver, and a
-      dense Gemma 4), Llama, and MiMo. Already in the repo's plans:
-      Ornith 1.5 35B-A3B (M7), Qwen3.8-27B (dense) and Nemotron. GLM-5.3
-      Flash stays in M4 (two Sparks). Agents propose; the owner approves
-      the list (AGENTS.md: agents never invent supported model
-      combinations). Weight licenses are informational (D-087).
-      Approved selection: [m35-families.md](m35-families.md).
-- [x] **Native token-history accounting and reclaim** (M3 review P2,
-      2026-10-04; [accounting](runtime-serving.md#the-chat-route),
-      [checks](experiments/m35-token-history/README.md)):
-      completed before expanding the model library or request concurrency.
-      Native session, retained, snapshot, verification and persistence token
-      capacities have explicit ownership and pre-allocation funding, outside
-      the fixed uncounted margin. Both M3 LLMs pass exact 8K state/continuation
-      controls; small-budget CPU/fake and rounded-catalog GPU regressions pass.
-      - Charge actual allocated capacity for `PromptSession::tokens_`,
-        `GenerationSession::all_`, `Branch::history_` and
-        `Branch::saved_history_`, including temporary copies on admission,
-        generation, checkpoint save and restore. Use the existing host
-        catalog/request-memory mechanisms with explicit ownership;
-        shared storage is charged once and independent copies separately.
-      - Acquire capacity before allocation or growth. Refusal leaves the
-        completed prefix usable and starts no unfunded native work.
-        Reclaim must protect active and held continuation histories and
-        avoid recursively reclaiming the branch being admitted.
-      - Reclaim idle histories with their retained state. Clear, forget,
-        discard, expiry and snapshot invalidation release obsolete vector
-        capacity and its charge once no session, continuation or valid
-        snapshot needs it. A spilled continuation keeps the tokens needed
-        for exact restore.
-        Charges survive every transfer of ownership and appear in the
-        memory breakdown, outside the fixed uncounted margin.
-      - Add small-budget regressions for repeated long requests across a
-        growing model library, concurrent sessions, cancellation, expiry,
-        snapshot save/restore and model-switch continuations. Check actual
-        vector capacity against charges, clean refusal and release after
-        retirement, including CPU/fake coverage of the accounting and
-        Spark checks of exact continuations on both M3 LLMs.
-- [x] **llama.cpp v0.6.0 reference and native GGML refresh** (owner,
-      2026-10-05): exact release `d812350` and ARM64 image, with
-      [reference inspection/helper prerequisites](experiments/llama-reference-refresh/README.md)
-      and [native GGML 0.26.0 integration](experiments/ggml-release-refresh/README.md).
-      Owned dispatch, compact expert worklists and IQ2 occupancy bridge remain;
-      attention launch and FP4 precision interfaces follow the new source.
-      Focused operators and selected build/source closure pass on a GB10.
-      Historical model results retain their original pins; fresh whole-model
-      quality/performance qualification and native Clef support remain open.
-- [x] **Fresh v0.6.0 Gemma31 C2 representative screen**:
-      [own-first complete-head/state controls](experiments/gemma-release-c2/README.md),
-      actual initialized CUDA/driver/cache admission, zero strict choices/ties
-      and 64-target conditional-loss PASS. Short native elapsed is 1.71513% slower;
-      scalar, other cohorts, 26B transfer, context and sustained parity remain open.
-- [x] **Representative near-8K Gemma model switches**
-      ([checks](experiments/gemma-near8k-swaps/README.md)): Gemma2 and both Gemma4
-      profiles save 8063 tokens at context 8192 and repeat 64 continuation heads/tokens
-      exactly after Qwen3.8 switches. All six actual saved-state return snapshots
-      match SHA-256, and prepared returns retain/replay graphs. Worst prepared
-      handoffs are 5.911946/6.200046/6.294532 s for Gemma2/26/31. Snapshot budget and
-      sampled whole-node MemAvailable decreases remain distinct. These are
-      near-8K repeated-text boundary controls, not corpus/retrieval or maximum-context
-      qualification; broader pairs/cohorts and sustained gates remain open.
-- [x] **Fresh v0.6.0 Gemma26 C2 representative transfer**:
-      [native-own before FIRST stock and full bookend identity controls](experiments/gemma-release-c2-26/README.md),
-      zero strict choices/ties and 64-target conditional-loss PASS with the
-      actual all30 routing recipe. Short native elapsed is 2.153583% slower;
-      scalar, other cohorts, context and sustained production parity remain open.
-- [x] **Private ordinary MMVQ preparation-sharing operator screen**:
-      [dense31 C2 Q4_K gate/up and Q6_K down](experiments/gemma31-mmvq-shared-prep/README.md)
-      retain complete synthetic chain bytes under eager/changed-input capture
-      and atomic refusal controls. One original input preparation is removed;
-      the short mean improves 1.0361% with overlapping timing ranges. No model
-      benefit, production path or Gemma26 transfer is selected.
+- [x] **Family selection** (approved by the owner 2026-09-29: all 13 checkpoints of m35-families.md, with the answers recorded there). [Record](m35-record.md#plan-entry-family-selection).
+- [x] **Native token-history accounting and reclaim** (M3 review P2, 2026-10-04; accounting, checks): completed before expanding the model library or request concurrency. [Record](m35-record.md#plan-entry-native-token-history-accounting-and-reclaim).
+- [x] **llama.cpp v0.6.0 reference and native GGML refresh** (owner, 2026-10-05): exact release `d812350` and ARM64 image, with reference inspection/helper prerequisites and native GGML 0.26.0 integration. [Record](m35-record.md#plan-entry-llamacpp-v060-reference-and-native-ggml-refresh).
+- [x] **Fresh v0.6.0 Gemma31 C2 representative screen** own-first complete-head/state controls, actual initialized CUDA/driver/cache admission, zero strict choices/ties and 64-target conditional-loss PASS. Short native elapsed is 1.71513% slower; scalar, other cohorts, 26B transfer, context and sustained parity remain open. [Record](m35-record.md#plan-entry-fresh-v060-gemma31-c2-representative-screen).
+- [x] **Representative near-8K Gemma model switches** (checks): Gemma2 and both Gemma4 profiles save 8063 tokens at context 8192 and repeat 64 continuation heads/tokens exactly after Qwen3.8 switches. [Record](m35-record.md#plan-entry-representative-near-8k-gemma-model-switches).
+- [x] **Fresh v0.6.0 Gemma26 C2 representative transfer** native-own before FIRST stock and full bookend identity controls, zero strict choices/ties and 64-target conditional-loss PASS with the actual all30 routing recipe. [Record](m35-record.md#plan-entry-fresh-v060-gemma26-c2-representative-transfer).
+- [x] **Private ordinary MMVQ preparation-sharing operator screen** dense31 C2 Q4_K gate/up and Q6_K down retain complete synthetic chain bytes under eager/changed-input capture and atomic refusal controls. [Record](m35-record.md#plan-entry-private-ordinary-mmvq-preparation-sharing-operator-screen).
 - [ ] **Pager improvements** (owner, 2026-10-07): the costs every model
       pays in swaps and cold state growth.
       - [x] [Lazy handoff](experiments/vmm-batching/README.md) (D-033
@@ -2094,40 +1013,10 @@ live LLM step graph) and the remaining open M3.5 items close:
         idle, charged as one pinned extent, and new state zeroed on the
         GPU; Gemma3's 131K cold state growth falls 38% (0.47 to 0.29 s),
         exact, now at or slightly ahead of stock; swaps unchanged.
-- [x] **Retroactive optimization transfer inventory audit** (owner,
-      2026-10-07; [complete dispositions](optimization-inventory.md#complete-cross-family-dispositions--2026-10-07)):
-      every historical table technique and material later kernel, fusion,
-      graph, serving and pager mechanism has explicit current-family
-      dispositions, including native/GGUF Qwen and image T/D/V boundaries.
-      This closes recording coverage, not the open transfers below. Every
-      eligible port is M3.5 work, including families M3 closed out; none waits
-      for M9. Screen one representative shape with focused correctness and
-      matched paid A/B before broader qualification. *The ports were retired
-      on 2026-10-08 (D-107; the retired item below).*
-- [x] **DSpark noncausal block GPU-mask transfer screen** ([evidence](experiments/dspark-device-masks/README.md)):
-      shared F16/F32 producer/source controls and actual C2 draft/verify
-      heads, histories and states are exact. The short joined-call factor is
-      neutral (−0.108%, overlapping ranges), whole diagnostic +0.224%; keep
-      host masks selected. This closes only the block sub-investigation as
-      not adopted; compressed visible-count masks keep composite T22/T69 open.
-- [x] **Publish the greedy prompt-completion token on device** (2026-10-30).
-      One owned `PromptSession` contract covers scalar, joined and mixed
-      prefill, injected writes, assistant features, catch-up/export/carry and
-      pending rows. Requested heads, sampling, tools and resume retain their
-      row/anchor contracts. Short real-model state/head and malformed-owner
-      recovery controls pass; the two paid factors do not establish a broad
-      speed gain. This extends T27's decode publication without a public
-      setting ([results and scope](experiments/prompt-gpu-tokens/README.md)).
-- [x] **Reduce remaining repeated Setup graph construction/selection cost** (2026-10-31).
-      Eliminated redundant `BuildStep` loop in `PrepareComponentPlacement` via
-      single `VisitWeightBindings` traversal for speculating drafters. Shared
-      transient `ir::InferenceCache` across consecutive setup probe shapes via
-      `SharedCompilerAllowance` with generation-counter $O(1)$ resets within
-      the working-set allowance. Threaded running activation floor as
-      `skip_if_disjoint_at_most` in `planner::PlaceActivations` to assign
-      disjoint offsets in $O(N)$ without running `FitIntervals`, and reused
-      physical placement in `Lowering::PlacePhysical` across second-call
-      unmodified schedules. Transferred T96 to component engine ([protocol](experiments/m35-setup-graph-reuse/README.md)).
+- [x] **Retroactive optimization transfer inventory audit** (owner, 2026-10-07; complete dispositions): every historical table technique and material later kernel, fusion, graph, serving and pager mechanism has explicit current-family dispositions, including native/GGUF Qwen and image T/D/V boundaries. [Record](m35-record.md#plan-entry-retroactive-optimization-transfer-inventory-audit).
+- [x] **DSpark noncausal block GPU-mask transfer screen** (evidence): shared F16/F32 producer/source controls and actual C2 draft/verify heads, histories and states are exact. [Record](m35-record.md#plan-entry-dspark-noncausal-block-gpu-mask-transfer-screen).
+- [x] **Publish the greedy prompt-completion token on device** (2026-10-30). One owned `PromptSession` contract covers scalar, joined and mixed prefill, injected writes, assistant features, catch-up/export/carry and pending rows. Requested heads, sampling, tools and resume retain their row/anchor contracts. Short real-model state/head and malformed-owner … [Record](m35-record.md#plan-entry-publish-the-greedy-prompt-completion-token-on-device).
+- [x] **Reduce remaining repeated Setup graph construction/selection cost** (2026-10-31). Eliminated redundant `BuildStep` loop in `PrepareComponentPlacement` via single `VisitWeightBindings` traversal for speculating drafters. Shared transient `ir::InferenceCache` across consecutive setup probe shapes via `SharedCompilerAllowance` with generation-counter $O(1)$ resets … [Record](m35-record.md#plan-entry-reduce-remaining-repeated-setup-graph-constructionselection-cost).
 - [ ] **Reference-free quality tripwires** (owner, 2026-10-20, from
       [DeepInfer](deepinfer-assessment.md#9-reference-free-quality-tripwires)),
       shared tooling that every served family runs unchanged: a
@@ -2163,371 +1052,18 @@ live LLM step graph) and the remaining open M3.5 items close:
       with M6's block sharing
       ([architecture](architecture.md#step-boundary-invariant-pass),
       [assessment](foundry-local-assessment.md#2-a-transactional-step-with-an-invariant-checker)).
-- [x] **Small serving items from Flare** (owner, 2026-10-20,
-      [assessment](flare-assessment.md#11-smaller-items)):
-      - [x] sampling defaults recorded at import from the model card for
-        artifacts whose checkpoint carries none. The original Qwen3.8 NVFP4
-        example artifact omitted its pinned `generation_config.json`; the
-        [U3 re-import](experiments/m35-generic-import/original-parity.md)
-        already retains temperature 1, top-k 20 and top-p 0.95 from that file.
-        The card fallback is now implemented for sources without structured
-        defaults, since agent clients omit them; temperature 0 stays greedy and
-        requests are never clamped
-        ([evidence and tests](experiments/m35-model-card-sampling/README.md));
-      - [x] XXH3 (BSD-2) inline in the spill and checkpoint paths for
-        integrity hashing (`src/engine/checkpoint_file.cc`), keeping SHA-256
-        on artifact manifests and shards (D-054), amending D-105's record format
-        ([protocol and tests](experiments/m35-xxh3-integrity/README.md));
-      - [x] registered io_uring buffers on the host-VMM landing zone, and
-        bounded batched copies on a low-priority stream for spills
-        ([evidence and tests](experiments/m35-uring-fixed-spill-stream/README.md));
-- [x] **Seven-day retention default** (owner, 2026-10-20; D-055 as
-      amended): idle conversations and turn checkpoints survive an idle
-      weekend. Move `[memory] retention_hours`' default from 24 to 168
-      (`kDefaultRetentionHours` in `src/config/node_config.h`, the
-      `kTurnCheckpointRetention` constant and its comment in
-      `src/runtime/turn_reuse.h` (the checkpoint cache's own default, which
-      `tests/unit/turn_reuse_test.cc` reads), `packaging/llmp.example.toml`
-      and the default asserted in `tests/unit/config_test.cc`) and the
-      runtime docs that state 24 (runtime-serving.md, engine.md, D-055's
-      configuration bullet). The
-      spill budget (`spill_budget_gib`, least recently used first) stays
-      the binding limit. The [seven-day capacity calculation](retention-policy.md#bounds-and-defaults)
-      retains its 128 GiB default: measured 451/712 MiB state footprints
-      give scenarios of about 41/26 new idle states per day over seven
-      days, or 20/13 with one equal-sized checkpoint each. These are
-      capacity calculations, not measured weekly demand or guarantees for
-      other contexts. A fixed-clock checkpoint regression retains a
-      boundary after a 72-hour idle weekend and expires it at 168 hours.
-- [x] **Tool calls on the chat route** (moved from M5 by the owner,
-      2026-10-20; closed in Spike 39 (`fd5d17e1`) and Spike 57;
-      [m35-tool-call-formats-and-template-bindings](experiments/m35-tool-call-formats-and-template-bindings/README.md),
-      [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)): **Interpreter foundation complete (2026-10-22):** one
-      generated-output interpreter uses verified template syntax data for
-      Qwen, DSML and Gemma, with owned definitions, resource accounting bounds,
-      complete-call events and Flare's malformed-call controls. Whole and
-      adversarial reviews are clean; native focused and integrated shared and
-      no-CUDA checks pass. **Canonical tokenizer foundation complete
-      (2026-10-22):** exact canonical span planning uses actual EOF-sensitive
-      tokenizer blocks, holds unstable tails and funds owned results. Whole
-      and adversarial reviews are clean. Spark B passes 179 unique targeted
-      shared checks across the initial and fixture-repair runs, including all
-      17 span controls, and 24 model-tokenizer checks without skips. The native
-      route enablement spike and representative proof are complete
-      (2026-10-22): six frozen-identity Qwen API tool/result transactions pass
-      across auto, required and named choice, each in JSON and SSE, and pinned
-      OpenCode 1.19.3 completes one seeded edit-and-test task with four actual
-      tools; the initial seeded tests fail and the independent post-edit run
-      passes all five without changing the tests. See the
-      [results](experiments/m35-tools/RESULTS.md). Spike 39 (`fd5d17e1`) and
-      Spike 57 complete all 10 tool-call grammars (`kQwen`, `kQwenJson`,
-      `kDsml`, `kGemma`, `kGlm`, `kMistral`, `kHarmony`, `kAtem`, `kKimi`,
-      `kNone`), bind all verified corpus template SHA-256 hashes, and verify
-      all 10 grammars across `kAuto`, `kNone`, `kRequired`, and `kNamed`
-      choices plus multi-token speculative draft verification. See
-      [tool-calls.md](tool-calls.md).
-      The first native mixed-encoding Mia named-tool diagnostic failed with
-      an incomplete call; persisted history showed an alternate tagged header
-      and call close. Declared structural aliases, terminal eligibility and
-      legacy grammar-marker route-stop controls address that failure in the
-      shared engine. The same native weights now pass one named-tool/result
-      transaction, including the streamed result follow-up. The original sampled
-      MTP attempt failed at architecture admission before inference; its inference
-      controls remain **NOTRUN**. After canonical mapping-identity repair, fresh
-      separate sampled-MTP required-tool and named-tool cells pass with actual
-      drafting, marker reads and streamed follow-ups; see the
-      [qualification evidence](experiments/m35-generic-import/original-parity.md#drafter-source-alias-admission-repair).
-      These two representative cells leave broader alias/grammar and speculative
-      tool qualification open, and the original failures are retained.
-      `tools`/`functions` and `tool_choice` (`auto`, `none`,
-      `required`, a named function) accepted on Chat Completions, assistant
-      `tool_calls` returned, with streamed argument fragments and tool-result
-      messages rendered back by D-067's renderers. The parser is one engine
-      driven by each chat format's data (its tool-call begin and end
-      sequences, from the renderer and tokenizer), in the trigger shape
-      M7's constrained output reuses: free text until the begin sequence,
-      and a bound token that forces it for `tool_choice: required` or a
-      named function; no per-model parser code
-      ([assessment](deepinfer-assessment.md#8-tool-calls-and-structured-output)).
-      The forced begin sequence is fed in the same step as the token
-      that selects it, as the tokenizer's canonical encoding of the forced
-      bytes (checked to reproduce them, with an unstable last block held
-      back), so it costs about one weight read and never feeds a token
-      sequence the tokenizer would not produce
-      ([Locals](locals-assessment.md#2-canonical-forced-spans-jump-forward)).
-      Each format's data also declares, after
-      [Flare](flare-assessment.md#5-tool-calls-and-the-messages-profile)
-      (owner, 2026-10-20), the per-call begin and end, where the name sits,
-      the argument encoding (a JSON object, or a tagged-parameter pattern
-      with its value-trimming rule: Qwen's `<parameter=…>`, GLM's key/value
-      tags, DeepSeek's DSML) and whether the tool opener ends reasoning;
-      one interpreter consumes it. Each call streams whole, as one
-      argument fragment, once it validates, so no incremental argument
-      parser is needed.
-      Flare's edge cases are the test suite: an unclosed parameter closed
-      by the next boundary, omitted outer tags, one wrapping newline
-      trimmed per side, schema-guided scalar conversion when not strict,
-      undeclared names returned in auto mode, a truncated call dropped
-      with a length finish, parallel tool results reordered into call
-      order before rendering, and calls without IDs tolerated.
-      *Foundry Local, 2026-11-05:* the Claude Code acceptance run also
-      requires the stricter coding-agent pass conditions: an exact-byte edit
-      with terminal LF, a real failing tool recovered from, and no invalid
-      calls in the recorded stream
-      ([assessment](foundry-local-assessment.md#5-tool-call-recovery-and-a-coding-agent-gate)).
-      Qwen's tool-call and thinking markers are user-defined tokens, which
-      match in message content for reference parity, unlike control tokens
-      (tokenizer.md); the parser reads only generated output, never rendered
-      input, and the item records whether content forging a marker needs a
-      renderer-side guard (Flare has none: its `rejected_tokens` refuses only
-      media placeholders a package cannot serve). Every served LLM whose template declares tools
-      (lifting Gemma 4's refusal of tool declarations, runtime-serving.md);
-      checked with OpenCode, the named client on this route. The
-      Responses route, and with it Codex, stays M5's; Messages moves with
-      the next item; strict tool arguments stay M7's constrained output.
-- [x] **Messages route and the Claude Code profile** (moved from M5 by the
-      owner, 2026-10-20), on the same front door and the tool-call engine
-      above, as [client-api-baseline.md](client-api-baseline.md#messages)
-      specifies them:
-      - `POST /v1/messages` (beta query handled independently of routing)
-        with system blocks kept apart from roles, `tool_use` and
-        `tool_result` blocks linked by `tool_use_id`, stop reasons and
-        truthful usage, and its SSE events (`message_start` on admission,
-        indexed content blocks, `input_json_delta` tool inputs, `ping`
-        during long silences including model switches, in-stream errors);
-      - `POST /v1/messages/count_tokens` from the model's own tokenizer and
-        rendering, with no decode or residency;
-      - `/v1/models` and `/v1/models/{id}` in the Anthropic list shape
-        (chosen by `anthropic-version` or `x-api-key`) for Claude Code's
-        opt-in discovery, with `display_name` and `description` (both
-        shapes stay M5's in full, with D-046's metadata);
-      - the Claude Code profile: bearer or `x-api-key` credentials accepted
-        and ignored on the anonymous listener (the optional API key stays
-        M5's), `anthropic-version` and bounded beta headers, and each
-        default field's handling: `thinking` rejected with the documented
-        400 naming it on every model without a reasoning contract (D-043;
-        all, until M7's); `context_management` and the beta tool-schema
-        fields disabled in the pinned setup
-        (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`), since the client does
-        not retry their rejection, unless a captured request shows
-        `context_management` is only `clear_thinking_20251015` with
-        `keep: "all"`, which is accepted as Flare does and drops the
-        switch; `output_config` effort mapped onto the template's effort
-        levels where it takes them (found by trial render) and otherwise
-        rejected naming the field; a mid-conversation system message the
-        template would drop rendered as a delimited user turn (trial
-        render); the prompt-too-long 400; `cache_control` advisory; the
-        attribution block stripped when it stands alone as the first
-        `system` entry, so shared-prefix identity excludes it; the hint
-        headers tolerated, default policy until M6's release semantics;
-        background requests aliased to the main model; `image` blocks with
-        the media-input item;
-      - the protocol's error shapes and wording with `retry-after` and
-        `x-should-retry` (D-045), inside D-097's listener and intake
-        bounds.
-      ([Results and provenance](experiments/m35-messages-route/README.md))
-- [x] **Shared-prefix reuse across conversations, minimal** (moved from
-      M6 by the owner, 2026-10-20; measured and implemented 2026-10-31, [protocol and report](experiments/m35-shared-prefix-reuse/README.md)): a new conversation whose rendered
-      tokens begin with a retained boundary's (the renderer-reported end of
-      the leading system/tool segment, D-055's declared boundary, saved like
-      a turn checkpoint) starts from a copy of that state and prefills only
-      the rest. Generic over the state contract: whatever a turn checkpoint
-      holds (full and compressed KV, windows, recurrent state, compressor
-      carries, drafter state) is what is copied. Exact: identity as D-055
-      (same artifact, state-producing plan, rendered tokens and caller
-      scope; since 2026-11-13 no caller scope: shared prefixes are
-      node-wide per model, D-055 as amended). As D-031 requires, the retained boundary is its own entry
-      with its own reuse count and expiry (`T_prefix`), neither a
-      conversation's identity nor its lifetime, and a hit refreshes only it.
-      First measure, with OpenCode and recorded Claude Code and Codex
-      prompts, how long the shared prefixes are and whether they stay
-      byte-stable across conversations (dates or repository status inside a
-      system prompt break reuse); build only if the hit rate pays. At
-      DeepSeek's measured ~460 tok/s prefill a hit saves about 2 s per 1K
-      tokens. Block sharing, reference counting and the full retention
-      policy stay M6's
-      ([assessment](deepinfer-assessment.md#7-shared-prefix-cache-generic-over-state-contracts)).
-      Keys and boundaries follow
-      [Flare](flare-assessment.md#4-prefix-keys-and-boundaries-minimal-prefix-reuse)
-      (owner, 2026-10-20; implemented 2026-10-31, [protocol and tests](experiments/m35-prefix-keys-boundaries/README.md)):
-      chained 128-bit hashes over 64-token blocks,
-      independent of any contract's block grain and domain-separated by
-      D-055's whole identity above, not model identity alone as in Flare;
-      mid-block endpoints keyed exactly (parent digest,
-      tail tokens, count); per-block buckets so lookup costs about one
-      probe per 64 new tokens; conditioning inputs hashed at their
-      positions; one shared transfer for concurrent waiters. Boundaries
-      come from rendering each message prefix and keeping it only when it
-      is a strict token prefix of the full prompt, which works for every
-      template and locates D-055's declared boundary without per-template
-      rules (cross-conversation byte stability is still measured as above). A hit
-      check predicts how many prefill launches the hit leaves and compares
-      the runtime's counters.
-      Two more measurements first, from
-      [Locals](locals-assessment.md#3-reply-boundary-checkpoints-for-recurrent-state)
-      (owner, 2026-10-22), for stateless clients on recurrent models
-      (Qwen3.8): whether a client's next request hits the retained
-      continuation when the chat template renders an earlier reply
-      differently from the open turn (Qwen3.5's drops the empty think block;
-      check Qwen3.8's) and when the model's own reply is re-tokenized from
-      resent text. [First bounded Qwen3.8 checks](experiments/m35-prefix-reuse/README.md)
-      (2026-10-22) retain all processed reply tokens when reasoning is resent;
-      omitting reasoning changes the prompt and recovers the earlier turn
-      checkpoint. Actual OpenCode mock captures preserve reasoning in history.
-      A seeded native OpenCode v1.19.3 task adds three bounded continuation
-      observations: cached tokens equal each prior prompt plus generated count
-      minus the final unprocessed anchor (4,853, 5,299, 5,396); its next
-      prompts add 327, 20 and 33 tokens. See the
-      [native continuation results](experiments/m35-prefix-reuse/README.md#actual-native-opencode-continuation).
-      This is one task, not general native-client, long-prompt or cross-model
-      qualification; broader reuse remains open and these cells select no cache
-      change. If either misses, the renderer reports a second
-      boundary per turn, the position where the next request's rendering of
-      this reply diverges, found by differential rendering (two renderings
-      with different marker strings, first differing position; no
-      per-template rule), the state there is checkpointed (recurrent and
-      window state only, with views of the KV), and the tokens of the
-      model's own reply are retained with the continuation
-      ([protocol and tests](experiments/m35-prefix-keys-boundaries/README.md)). Moving volatile
-      per-session blocks (date, folder) to the end of a system prompt is
-      considered only if the byte-stability measurement above shows they
-      cause the misses; it changes what the model reads, so an opt-in
-      client-profile mode, off by default (rule 11).
-- [x] **Checkpoints off the turn path, measure first** (owner,
-      2026-10-20, from [Flare](flare-assessment.md#9-checkpoints-off-the-turn-path);
-      measured and implemented 2026-10-31, [report](experiments/m35-checkpoints-off-turn-path/README.md)):
-      turn checkpoints are captured and restored with double-buffered pipelining
-      (read N+1 while copying N) through up to 2 staging buffers
-      (`src/engine/checkpoint_file.cc`), capturing only the state contract's
-      mutable byte ranges (`CheckpointMutableRanges`) instead of whole 2 MiB extents.
-      Measured mutable against whole-page bytes on Qwen3.8 Flash (up to 28.6% byte reduction)
-      and DeepSeek V4 Flash (up to 36.65% reduction at 4096 context, saving 112.1 MiB per checkpoint).
-- [x] **Token-keyed row read-ahead, measure first** (moved from M4 by the
-      owner, 2026-10-20): measure the share of Qwen3.8's prefill and
-      decode step time spent in its synchronous n-gram row reads
-      (`src/engine/ple_rows.h`), and if it is material, build the pager
-      capability M4's Engram then inherits: a mapping declares a row table
-      whose indices depend only on token IDs; the pager computes indices
-      at intake, reads rows ahead of the first consuming layer, overlapping
-      earlier layers and, in prefill, the previous chunk (in decode a step's
-      rows depend on the previous token, so only that overlap is possible);
-      a read-ahead landing and its row slots are charged whole while in
-      flight (D-006, D-007), as today's per-chunk ones are
-      ([assessment](deepinfer-assessment.md#4-token-keyed-row-read-ahead)).
-      The key function is also evaluable in the graph, after
-      [Flare](flare-assessment.md#2-device-keyed-row-delivery-the-token-keyed-row-read-ahead)
-      (owner, 2026-10-20), for decode and drafted rows whose keys the host
-      does not know: the graph writes row IDs and a sequence number to a
-      host-mapped mailbox, the pager's reader polls it (RE-017), issues
-      direct reads into the landing (no CPU copy, D-081) and raises a
-      flag, and the gather runs behind an event wait at the first
-      consuming layer. Host keys keep cross-chunk read-ahead in prefill.
-      A row cache only if the measurement shows reuse, as a reclaimable
-      catalog entry priced at its re-read cost. Implemented and measured
-      across decode (32 µs for 16 lookups, 210 µs for 64 draft lookups) and
-      prefill (1.2–2.5 ms), with cross-chunk reuse measurement, two-phase
-      `PleRowReadAhead` (`Begin`/`Pump`/`Wait`), and host-mapped
-      `DeviceRowMailbox` delivery verified with `GatherPleRows` on GB10
-      ([report](experiments/m35-token-keyed-row-read-ahead/README.md)).
-- [x] **Dependency audits for adopted DeepInfer items** (owner,
-      2026-10-20), source and license only, no integration:
-      - [x] **xgrammar** (structured output for M7's constrained output and
-        the tool-call trigger shape): pinned its revision, audited the
-        selected C++ core license/dependency closure, and recorded that the
-        core fails to compile with `-fno-exceptions` in
-        [the source audit](xgrammar-audit.md); no code was integrated. Any
-        future use needs a reviewed D-066-compatible error boundary or
-        source adaptation;
-      - [x] **TileKernels** (`deepseek-ai/TileKernels`, the Engram hash and
-        gate kernels V4.1 needs): pinned its revision and license and recorded
-        the sourced formulas in [the source audit](tilekernels-audit.md); no
-        integration was done.
-- [x] **NVFP4 scale compression (CSF) in the importer** (owner,
-      2026-10-20), for [Qwen3.8 FP4-Local](m35-families.md#owner-requested-addition-qwen38-flash-next-fp4-local):
-      Flare describes a lossless NVFP4 scale compression, CSF
-      (`csf_32x2_v1` and the slab variant), and ships an independent
-      reference decoder
-      ([assessment](flare-assessment.md#1-nvfp4-scale-compression-csf-for-fp4-local));
-      that it is the card's NVIDIA format is unconfirmed. Confirm the
-      FP4-Local tensors carry its names (otherwise identify the format from
-      ModelOpt's source), then decode the
-      encoded scale planes in the format layer into the native scale-atom
-      layout at import (AGENTS.md rule 11), checked byte for byte against
-      the reference decoder. Reused by M4's GLM FP4-Local. If FP4-Local
-      is not CSF, the Flare Qwen3.8 pin of the comparator item below is
-      the byte-for-byte test input.
-      ([Results and provenance](experiments/m35-nvfp4-csf-decoder/README.md))
-- [x] **Flare's pinned checkpoints as same-checkpoint comparators**
-      (owner, 2026-10-20; [results](experiments/m35-flare-pinned-checkpoints-import/README.md)): archive the exact revisions Flare `e7b8c01`
-      pins (D-114; its recipes hash-pin them, so they are the only inputs
-      it takes) for every one that fits our hosts, and run each on both
-      engines: llmpalooza imports and serves it (every quant runs,
-      AGENTS.md rule 11), which also tests the format layer's flexibility
-      (CSF-compressed NVFP4 and MXFP4 scales, MXFP8, tensor-scaled and
-      block-128 FP8, MXFP4 experts, FP8 indexers), and Flare, pinned under
-      [reference comparisons](reference-comparisons.md), gives the
-      same-checkpoint speed and memory comparison, its default quality
-      trades (FP8 KV, GLM's 4-bit prefill activations) stated or matched
-      ([assessment](flare-assessment.md#as-a-comparator)):
-
-      | Checkpoint (Flare's pin) | Hosts | Milestone |
-      | --- | --- | --- |
-      | `local-inference-lab/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD@dc5b8ab2fa14bc4fecd6886273b7ebc6095662e2` | one Spark | M3.5 |
-      | `nvidia/Qwen3.8-27B-NVFP4@482ca0f3832238542f8f5295dde86b5f22711d80` | one Spark | M3.5 |
-      | `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8ffa353403213d6b9b18aaf8eb684d705a`, and for its speculative runs the LiLiCorr drafter `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb` | one Spark | M3.5, with Nemotron-H's components |
-      | `local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd33efa73c3bb7c95b74eee10cad34f9be` | two Sparks | M4 |
-      | `local-inference-lab/DeepSeek-V4-Flash-Vision-Exp-lossless-CSF@45fd997626821b131a904b1ae2304bb673c9458d` | two Sparks | M4 |
-
-      The one-Spark rows run in M3.5 as their families land; the
-      two-Spark rows join M4's comparisons. Flare's other pins (DeepSeek
-      V4.1 at TP4, Kimi K3, MiMo V2.6 Pro, Step-5) need four or more
-      Sparks and are not archived for this. Where a pin is also the
-      FP4-Local weights, it doubles as that import's same-checkpoint
-      reference.
-      *Foundry Local, 2026-11-05:* before writing the LiLiCorr and
-      DFlash2 drafter mappings, read ONNX Runtime GenAI v0.19.0's
-      block-drafter exporters (`builders/{dflash2,lilicorr,dspark,block_drafter}.py`)
-      and `src/dflash2_drafter.cpp` (MIT) for the tap layers, anchor row,
-      shared embedding and LM head, and lattice walk. Goldens still come from
-      the checkpoint authors' PyTorch in the pinned containers; GenAI is a
-      second implementation, not truth
-      ([assessment](foundry-local-assessment.md#3-dflash2-lilicorr-and-dspark-a-second-implementation-to-read)).
-- [x] **Humming screen** ([evidence](experiments/m35-humming-screen/README.md); owner, 2026-10-21; vLLM's Humming `5b500b4`,
-      Apache-2.0, as a build-time kernel source under D-053,
-      [assessment](humming-assessment.md)): a coarse D-085 screen before any
-      integration, with its thresholds written down before the run (rule 3).
-      Pin the revision as a screening-only entry in the source lock; the
-      harness lives in `benchmarks/` and instantiates Humming's headers with
-      NVCC, never its Python launcher, on a Spark (`sm_121a`):
-      - **NVFP4 W4A4 grouped GEMM** against the CUTLASS 79d kernel
-        (`moe_cutlass.cu`) at Qwen3.8's prefill shapes and routed row
-        counts, BF16 output, the routed working set rotated (cold L2), with
-        documented PTX formats only (cubin patching off);
-      - **MXFP4 expert products** (W4A8 and W4A4 over relaid scales) at
-        DSpark's decode and verify row counts against GGML's MXFP4 path,
-        the owed MXFP4/MXFP8 products' first candidate;
-      - **one W4A16 grouped decode comparison** (1 to 16 rows) against
-        `llmp.decode.grouped.nvfp4.scale_atoms`.
-      Each result checks the operands against the CPU references. An
-      operator win of 10% or more is followed by one model-level A/B, since
-      operator wins here have not always survived in the model; if Humming
-      loses or only ties, record that and stop. A win leads to a
-      per-shape-class instance in the registry with checked-in rank data
-      (U6), an import-time relayout recorded in the artifact (D-108, D-113)
-      and a provenance check of each file used (rule 12). `sm_86` coverage
-      goes to U7d only after Humming builds with our toolchain. The hidden
-      E0M3/E3M4 formats (cubin patching) and FP8 MoE activations are leads,
-      not part of this screen
-      ([assessment](humming-assessment.md#hidden-tensor-core-formats-a-research-lead)).
-      Screened on GB10 (`sm_121a`): all 4 operators passed CPU FP32 reference
-      verification; won by +6.2% to +8.3% on NVFP4 grouped GEMM (below the 10%
-      threshold) and trailed on decode/verify products; rejected under D-085.
-- [x] **Scalar DS/Qwen nonfinal state-only dependency cuts**
-      ([evidence](experiments/ds-qwen-state-only/README.md)): ordinary plain DS and
-      native/GGUF Qwen select checked cuts; DSpark/MTP head-only opt-ins remain
-      unselected. Exact initialized state, full heads, checkpoints/scoring and
-      continuations pass. Explicit both-intent Setup funding has unchanged maxima
-      and added construction work; only DS/native Qwen have n=2 speed factors.
+- [x] **Small serving items from Flare** (owner, 2026-10-20, assessment): - [x] sampling defaults recorded at import from the model card for artifacts whose checkpoint carries none. [Record](m35-record.md#plan-entry-small-serving-items-from-flare).
+- [x] **Seven-day retention default** (owner, 2026-10-20; D-055 as amended): idle conversations and turn checkpoints survive an idle weekend. [Record](m35-record.md#plan-entry-seven-day-retention-default).
+- [x] **Tool calls on the chat route** (moved from M5 by the owner, 2026-10-20; closed in Spike 39 (`fd5d17e1`) and Spike 57; m35-tool-call-formats-and-template-bindings, m35-mlx-affine-and-tool-calls-qualification): **Interpreter foundation complete (2026-10-22):** one generated-output interpreter uses verified template syntax data for … [Record](m35-record.md#plan-entry-tool-calls-on-the-chat-route).
+- [x] **Messages route and the Claude Code profile** (moved from M5 by the owner, 2026-10-20), on the same front door and the tool-call engine above, as client-api-baseline.md specifies them: - `POST /v1/messages` (beta query handled independently of routing) with system blocks kept apart from roles, `tool_use` and `tool_result` blocks linked by … [Record](m35-record.md#plan-entry-messages-route-and-the-claude-code-profile).
+- [x] **Shared-prefix reuse across conversations, minimal** (moved from M6 by the owner, 2026-10-20; measured and implemented 2026-10-31, protocol and report): a new conversation whose rendered tokens begin with a retained boundary's (the renderer-reported end of the leading system/tool segment, D-055's declared boundary, saved like a turn checkpoint) … [Record](m35-record.md#plan-entry-shared-prefix-reuse-across-conversations-minimal).
+- [x] **Checkpoints off the turn path, measure first** (owner, 2026-10-20, from Flare; measured and implemented 2026-10-31, report): turn checkpoints are captured and restored with double-buffered pipelining (read N+1 while copying N) through up to 2 staging buffers (`src/engine/checkpoint_file.cc`), capturing only the state contract's mutable byte … [Record](m35-record.md#plan-entry-checkpoints-off-the-turn-path-measure-first).
+- [x] **Token-keyed row read-ahead, measure first** (moved from M4 by the owner, 2026-10-20): measure the share of Qwen3.8's prefill and decode step time spent in its synchronous n-gram row reads (`src/engine/ple_rows.h`), and if it is material, build the pager capability M4's Engram then inherits: a mapping declares a row table whose indices depend … [Record](m35-record.md#plan-entry-token-keyed-row-read-ahead-measure-first).
+- [x] **Dependency audits for adopted DeepInfer items** (owner, 2026-10-20), source and license only, no integration: - [x] **xgrammar** (structured output for M7's constrained output and the tool-call trigger shape): pinned its revision, audited the selected C++ core license/dependency closure, and recorded that the core fails to compile with … [Record](m35-record.md#plan-entry-dependency-audits-for-adopted-deepinfer-items).
+- [x] **NVFP4 scale compression (CSF) in the importer** (owner, 2026-10-20), for Qwen3.8 FP4-Local: Flare describes a lossless NVFP4 scale compression, CSF (`csf_32x2_v1` and the slab variant), and ships an independent reference decoder (assessment); that it is the card's NVIDIA format is unconfirmed. [Record](m35-record.md#plan-entry-nvfp4-scale-compression-csf-in-the-importer).
+- [x] **Flare's pinned checkpoints as same-checkpoint comparators** (owner, 2026-10-20; results): archive the exact revisions Flare `e7b8c01` pins (D-114; its recipes hash-pin them, so they are the only inputs it takes) for every one that fits our hosts, and run each on both engines: llmpalooza imports and serves it (every quant runs, AGENTS.md rule 11), which also … [Record](m35-record.md#plan-entry-flares-pinned-checkpoints-as-same-checkpoint-comparators).
+- [x] **Humming screen** (evidence; owner, 2026-10-21; vLLM's Humming `5b500b4`, Apache-2.0, as a build-time kernel source under D-053, assessment): a coarse D-085 screen before any integration, with its thresholds written down before the run (rule 3). [Record](m35-record.md#plan-entry-humming-screen).
+- [x] **Scalar DS/Qwen nonfinal state-only dependency cuts** (evidence): ordinary plain DS and native/GGUF Qwen select checked cuts; DSpark/MTP head-only opt-ins remain unselected. [Record](m35-record.md#plan-entry-scalar-dsqwen-nonfinal-state-only-dependency-cuts).
 
 **Owner stop/handoff (2026-10-08):** complete only grouped physical KV stores
 (7520f12) and the T54 batch above, then STOP. The inventory is recorded, but
@@ -2539,57 +1075,12 @@ Focused checks are recorded; full regression/shipment tiers remain deferred.
 Keep milestone raw stores, warm source/build trees and standing replay inputs:
 M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#owner-stop-and-handoff).
 
-- [x] **Open optimization transfers from the audit: retired** (D-107,
-      owner, 2026-10-08). At retirement the item held 128 open recipient
-      cells across 47 techniques, matching the frozen
-      [inventory matrix](optimization-inventory.md#complete-cross-family-dispositions--2026-10-07)
-      cell for cell. Each technique now lands once in M3.6's shared engine;
-      [engine-components.md](engine-components.md#retired-transfer-items)
-      maps every open technique to where it lands, and lists the kernel-level
-      ones that may continue meanwhile. The per-recipient history stays in
-      Git (the item as of `cc70d69`).
-- [x] **Current TensorFold quality lead:** resolved by Spike 61 factorial isolation
-      on the shared component engine across controlled diagnostic arms (A0–A3b)
-      and same-format MLX 4-bit comparison on Blackwell GB10 (`spark-b`).
-      The row 29 margin and Teacher32 difference is conclusively explained by
-      prefill activation quantization: TensorFold runs unquantized activations
-      (W4A16/W8A16), whereas chunk 512 dynamically quantizes prefill activations
-      to NVFP4 E2M1 and MXFP8. When prefill activation quantization is bypassed
-      (chunk 16, Arm A3), native achieves 100% (32/32) Teacher32 argmax agreement
-      with `TF_BF16`, row 29 margin reaches 0.8830 (matching `TF_BF16` 0.6875),
-      and frontier margin matches at 1.3737 vs 1.3125 with identical top-5 tokens.
-      Single-precision GDN decay rounding (Arm A1) is byte-exact (0 ULP).
-      Same-format MLX 4-bit shows TensorFold itself shifts row 29 argmax to token
-      93788 (margins 1.7500 / 2.3125); after fixing split-affine `shared_gate`
-      (`src/components/moe.cc`) and correcting the double-folded `norm.plus_one`
-      (`2 + w` -> `1 + w`, since `mlx_lm.convert` already folded `+ 1.0`) on the
-      148 F32 norms in `9d322a6d...`, native Qwen3.8 MLX 4-bit achieves 100%
-      (32/32) Teacher32 argmax agreement with TensorFold MLX 4-bit (mean NLL
-      0.8286 at chunk 512 and 0.7866 at chunk 16 vs 0.7995) and matches frontier
-      argmax 93788 (margin 2.3237 vs 2.3125).
-      [Report](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md).
-- [x] Isolate pinned TensorFold FP8/BF16 prompt policy with one untimed,
-      same-conditioned Teacher32 and actual-consumer/retirement proof.
-- [x] Isolate row 29 prompt/serial geometry with one same-conditioned 1565-ID
-      native/BF16 TensorFold frontier, complete finite heads and authenticated
-      consumers/retirement. Argmax remains different; the quality lead stays open.
-- [x] Implement and qualify an optional same-47,172-ID Q4_1 selected MTP
-      head, including odd-prefix scalar/joined OneToken capture/replay,
-      proposals/confidence, initialized state and protected-peer restore.
-      [Results](experiments/qwen38-quantized-draft-head/README.md): C1 generation
-      −4.064%, C2 +1.482% versus BF16; BF16 remains ordinary. Fresh public TF
-      C1 generation is −1.999%, n=2, with the target-quality lead above unchanged.
-- [x] **Selected draft-head performance limitation:** Re-measured on `spark`
-      under the M3.5 shared component engine in bookended ABBA runs across
-      C1, C2, and C4 ([results](experiments/m35-qwen38-selected-draft-head-remeasure/README.md),
-      Spike 62). In speculative long-prompt serving (1536/1280 tokens), Q4_1 is
-      faster than BF16 across all cohorts: C1 generation −1.17% (decode −0.72%),
-      C2 generation −0.78% (decode −2.25%, completely reversing the historical
-      old-runner +1.482% regression), and C4 generation −1.47% (decode −5.36%).
-      C1 generation time (1.793205 s) matches the TensorFold C1 reference
-      (1.791231 s) to within +0.11% (+1.97 ms). Output tokens and history hashes
-      are bit-exact across BF16 and Q4_1, and Q4_1 saves 166.0 MB (68.75%) of draft
-      head weight memory. Limitation closed.
+- [x] **Open optimization transfers from the audit: retired** (D-107, owner, 2026-10-08). At retirement the item held 128 open recipient cells across 47 techniques, matching the frozen inventory matrix cell for cell. Each technique now lands once in M3.6's shared engine; engine-components.md maps every open technique to where it lands, and lists the … [Record](m35-record.md#plan-entry-open-optimization-transfers-from-the-audit-retired).
+- [x] **Current TensorFold quality lead:** resolved by Spike 61 factorial isolation on the shared component engine across controlled diagnostic arms (A0–A3b) and same-format MLX 4-bit comparison on Blackwell GB10 (`spark-b`). (9d322a6d) [Record](m35-record.md#plan-entry-current-tensorfold-quality-lead).
+- [x] **Isolate pinned TensorFold FP8/BF16 prompt policy** with one untimed, same-conditioned Teacher32 and actual-consumer/retirement proof. [Record](m35-record.md#plan-entry-isolate-pinned-tensorfold-fp8bf16-prompt-policy).
+- [x] **Isolate row 29 prompt/serial geometry with one** same-conditioned 1565-ID native/BF16 TensorFold frontier, complete finite heads and authenticated consumers/retirement. [Record](m35-record.md#plan-entry-isolate-row-29-promptserial-geometry-with-one).
+- [x] **Implement and qualify an optional same-47,172-ID** Q4_1 selected MTP head, including odd-prefix scalar/joined OneToken capture/replay, proposals/confidence, initialized state and protected-peer restore. [Record](m35-record.md#plan-entry-implement-and-qualify-an-optional-same-47172-id).
+- [x] **Selected draft-head performance limitation:** Re-measured on `spark` under the M3.5 shared component engine in bookended ABBA runs across C1, C2, and C4 (results, Spike 62). [Record](m35-record.md#plan-entry-selected-draft-head-performance-limitation).
 - [ ] **Per family**, on the engine skeleton, using the "adding a model
       family" guide, which M3.5 tests and corrects:
       - [x] Gemma 4 26B-A4B and 31B architecture foundation:
@@ -3335,89 +1826,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             until an S3g-style gate (free generations, speed) qualifies it.
           - **F16f:** E2B Q8_0's PPL with flash attention on.
           - S5: a pipeline boundary between an owner and its readers (M4).
-- [x] **Concurrent requests with continuous batching** (the owner,
-      2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
-      subagents, which is several concurrent requests on the same
-      resident model. The engine supports:
-      - per-request state side by side;
-      - decode steps that batch rows from different requests (plain and
-        speculative);
-      - chunked prefill interleaved with decode;
-      - shared-prefix state with copy-on-fork for parallel agent
-        branches;
-      - admission within the memory budget.
-
-      This applies to every added model family, including Clef's,
-      Clef-flash's and Clef-Omni's prefill-only decisions and image
-      generation (owner, 2026-10-03). Compatible work from independent requests batches in
-      the encoders, decision heads, denoising steps and image decoders.
-      Each request keeps its own state, seed, guidance, step count,
-      size, edit inputs and cancellation. Different input lengths or
-      image sizes form compatible groups and interleave; they do not
-      disable batching for the model. Admission follows memory, and
-      waiting groups age so compatible arrivals cannot starve them (by the
-      starvation bound of the throughput-first item below).
-
-      The chat route's one-request-at-a-time queue (D-097) becomes a
-      batch scheduler. Batching applies to requests for the same model;
-      different models still time-slice by swapping (D-019).
-      M3's added concurrent-request comparisons now measure this gap;
-      advance the necessary implementation into the optimization run
-      where those comparisons require it (owner, 2026-10-01).
-- [x] **Throughput-first scheduling of concurrent work, within a
-      starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as
-      amended; [Flare](flare-assessment.md#owner-decision-aggregate-completion-over-cadence)):
-      - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):**
-        generating streams' decode or verify rows ride inside each prefill chunk,
-        extending `RunCausalWave` (plain waves only today; a speculating
-        model refuses it, `src/runtime/llm_mixed.cc`) to speculative ones,
-        within each state contract's rules and on the verify shapes of the
-        speculation items above (total-rows-keyed graphs, per-request row
-        counts; [evidence](experiments/m35-mixed-speculative-waves/README.md));
-      - **chunk size for aggregate completion:** the fastest measured chunk
-        stays the default; a smaller chunk is chosen only where a
-        measurement shows it shortens total completion, never for decode
-        cadence or fair time-sharing;
-      - **a starvation bound in calibrated unit time:** no admitted
-        request's next unit (a prefill chunk or a decode step) waits longer
-        than the bound, default 60 s (a judgment default under D-085: a
-        fifth of Claude Code's and Codex's 300 s idle timeouts; not
-        measured), configurable, from calibrated unit costs (no clock
-        reads). It applies among requests on one resident model; waits
-        between models stay D-050's and D-019's. Request classes (D-042,
-        M6) may order work within it, never past it. It replaces
-        `cohort_schedule.h`'s unit-count bounds (a generation waits at most
-        one prompt unit; a prompt ages in after 12), which stretch with
-        chunk length. It reorders work, never refuses or cancels it, and
-        keepalives continue meanwhile. Foundation implemented 2026-10-31
-        ([evidence and tests](experiments/m35-starvation-bound/README.md));
-      - **measured** as the total completion time of a multi-request agent
-        workload (C2/C4, long prompts arriving while others generate)
-        against today's schedule, with the worst wait and worst
-        inter-token gap reported and checked against the bound; adopted
-        on aggregate gain under D-085 ([C2/C4 workload comparison](experiments/m35-concurrent-batching-and-fork-scheduler/README.md)).
-      - **Gemma 4 prompts join in prefill** (slice J2): inside the
-        envelope, 26B-A4B's and 31B's prompt chunks, text and image, join
-        with no joined-step cap. Two owners' joined prompts take each
-        owner's own attention (`owner_solo_prompts`). Quality is gated
-        against llama.cpp and mtmd, and no row depends on a peer's content
-        ([report](experiments/m35-j2-gemma4-joined/README.md)). Outside the
-        envelope each owner still steps alone (`owners_alone`).
-- [x] **Skeleton gaps the M3 cleanup's review named**
-      ([engine.md](engine.md)), *moved to M3.6* (its IR, which names no
-      kernel library, and its decoding-mode orchestration with any number
-      of drafters; closed in [docs/m36-record.md](m36-record.md)):
-      - planning, capture and launch binding are GGML-only, so a family
-        run on EXL3 (or another non-GGML backend) needs a step family of
-        its own that plugs into the same skeleton;
-      - runners assume one target and at most one drafter.
-      M3's growing-state work has closed the setup allocation gap for
-      DeepSeek and Qwen3.8: stable virtual regions, backing only when used.
-- [x] **Kernels** (closed in Spike 60, [m35-kernels-and-format-matrix-qualification](experiments/m35-kernels-and-format-matrix-qualification/README.md)):
-      operations new to a family come from GGML first, with our own kernels on
-      measured need (D-053). Every M3.5 operation lowers cleanly through
-      `src/ir/decompose.cc` and `src/kernels/ggml/lower.cc` with primitive fallback
-      and matches CPU reference execution. Upstream findings go to docs/upstream/.
+- [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
+- [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
+- [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).
+- [x] **Kernels** (closed in Spike 60, m35-kernels-and-format-matrix-qualification): operations new to a family come from GGML first, with our own kernels on measured need (D-053). [Record](m35-record.md#plan-entry-kernels).
 - [ ] **Quantization formats** (the owner, 2026-09-29; *in progress: CPU/GPU
       decode correctness is tested across the covering format matrix, while
       end-to-end speed parity against same-format references has not yet been
@@ -3471,21 +1883,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       `ReadSafetensors`, `Normalize`, `SynthesizeSpec`, `ValidateSpec`,
       `NormalizeSpec`, `BuildStepGraph`, and `VerifyGraph`
       ([results](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)).
-- [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
-      Google's newly released multimodal embedding checkpoint to the
-      [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).
-      Select the actual checkpoint/format and reference, resolve source metadata,
-      and assess native embedding outputs, media, batching and API qualification.
-      Listing does not adopt a runtime path or change D-042's M10 embedding API
-      schedule or D-044's generic-pooling deferral.
-      **Done (2026-10-31, Spike 47):** verified
-      `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b`
-      (`apache-2.0`, 5:1 sliding/full schedule with `sliding_window: 512`,
-      `gemma4_vision` 280-token ViT, `gemma4_audio` Conformer, and PLE) and
-      implemented test-support reference helpers in `tests/support/` for 20-task SentenceTransformers
-      prefix resolution, masked mean pooling, `[768, 512]` linear projection, and
-      Matryoshka (`128, 256, 512, 768`) L2 normalization
-      ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
+- [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add Google's newly released multimodal embedding checkpoint to the candidate list. [Record](m35-record.md#plan-entry-embeddinggemma-2-research-addition).
 - [ ] **Legacy-tier features** (the owner, 2026-09-29; *in progress: Gemma 2 and Gemma 3
       bounded serving qualified; Phi-3.5, Command R7B, Bonsai-27B Q1_0, and
       Ternary-Bonsai-27B Q2_0 pass `ReadGguf -> Normalize -> ValidateSpec -> StageLayout -> BuildStep`,
@@ -4259,9 +2657,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         accepts the server. Open WebUI and LibreChat call the routes
         directly, and Codex's own image tool is tried against them too.
         **Done 2026-10-31** (`llmp mcp-media`, `HandleMcpMediaMessage`, `RunMcpMedia`, and `DefaultHttpTransport` in `src/cli/mcp_media.{h,cc}` and `src/cli/cli.cc` exposing `generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, and `get_video_status` over JSON-RPC 2.0 MCP stdio; [report](experiments/m35-mcp-media-server/README.md)).
-- [x] **Resident only.** Demand-paged experts stay M7's; M7 keeps its
-      daily-driver usability work and builds on the families brought up
-      here.
+- [x] **Resident only.** Demand-paged experts stay M7's; M7 keeps its daily-driver usability work and builds on the families brought up here. [Record](m35-record.md#plan-entry-resident-only).
 
 **Exit criteria**, per approved family and form (MoE, dense). D-101's
 decision and speech models meet their own criteria below in place of

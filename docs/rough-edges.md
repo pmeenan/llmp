@@ -510,7 +510,7 @@ Bursts of `NVRM: ... NV_ERR_NO_MEMORY ... _memdescAllocInternal` in
 the reproduced one, 188 lines in a start that instantiated in 0.15 s); low
 MemFree beside a large `Cached` is. A slow `instantiate_seconds` is a
 reason to read `/proc/meminfo` before you suspect the graph.
-*Workaround, automated (2026-11-15):* `spark-job` drops the page cache at the start of every `--gpu` job (`--keep-cache` opts out; [workflow.md](workflow.md#long-runs-on-the-sparks)); start any timing run outside it the same way.
+*Workaround, automated (2026-11-15):* `spark-job` drops the page cache at the start of every `--gpu` job (`--keep-cache` opts out; [workflow.md](workflow-reference.md#long-runs-on-the-sparks)); start any timing run outside it the same way.
 *After a dedicated start, and what else stalls (2026-11-15, PCache,
 [report](experiments/m35-pcache/README.md)):* a cache filled from another
 process after a dedicated-mode start cannot grow: Qwen3.8 NVFP4's start and

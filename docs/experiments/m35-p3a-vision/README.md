@@ -14,7 +14,7 @@ from it before the first native run, and the native runs.
 > **Top-32 floor (2026-11-13).** The shared comparison
 > (`tools/reference/gemma3_mtmd_golden.py` `compare`) floors both sides'
 > log-probabilities at −20 nats in its top-32 statistic from 2026-11-13
-> (the orchestrator's protocol amendment, [workflow.md](../../workflow.md#ground-rules)).
+> (the orchestrator's protocol amendment, [workflow.md](../../workflow-reference.md#ground-rules)).
 > The top-32 numbers committed here were measured before it, unfloored.
 
 ## Inputs and pins

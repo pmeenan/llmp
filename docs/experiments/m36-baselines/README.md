@@ -76,7 +76,7 @@ and inputs unless an arm is given its own configuration (below).
 commit's reference build on the host that times it: `tools/refbuild`
 exports the commit, checks its source digest, builds it once with the
 commit's own `tools/setup` and `tools/build --locked`, and keeps it for
-later gates ([workflow.md](../../workflow.md#compiler-cache-and-reference-builds)).
+later gates ([workflow.md](../../workflow-reference.md#compiler-cache-and-reference-builds)).
 Pass `plan --old "$(tools/refbuild path REV)/src/runtime/llmp-runtime"`
 and record the commit and its digest with the comparison. The frozen
 installs above predate it and stay as they are.

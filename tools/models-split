@@ -26,7 +26,7 @@ functional`, a share whose families all have a measured peak below a whole
 host runs as `--gpu-functional --mem` the largest of them, beside builds
 that leave that memory free; any other share (one with dsv4, qwen38 or an
 unmeasured family, so plain `-L models`) still runs as `--gpu`
-(docs/workflow.md, "Long runs on the Sparks"). Exit status: 0 when
+(docs/workflow-reference.md, "Long runs on the Sparks"). Exit status: 0 when
 every host's job succeeded with no unexpected skip, 3 when they passed but
 skipped a case not in EXPECTED_SKIPS (every skip is named in the summary,
 from each run's LastTest.log), 1 when one failed or could not start (the

@@ -188,7 +188,7 @@ Under the statistic as first registered, the chat route was not qualified.
 ### Protocol amendment: the top-32 floor (orchestrator, 2026-11-13)
 
 The orchestrator amended the top-32 statistic for every top-32 gate
-([workflow.md](../../workflow.md#ground-rules)): both sides'
+([workflow.md](../../workflow-reference.md#ground-rules)): both sides'
 log-probabilities are clamped at −20 nats before differencing, since a
 token at −31.9 against −45.5 nats measures tail agreement, not quality.
 **It was made after seeing this result, so it is not blind here.**

@@ -5,7 +5,7 @@
 
 What the compiler cache and `tools/refbuild` save, measured once on
 `spark-b` (GB10, 20 cores) on 2026-11-12. The setup is described in
-[workflow.md](../../workflow.md#compiler-cache-and-reference-builds) and
+[workflow.md](../../workflow-reference.md#compiler-cache-and-reference-builds) and
 D-132.
 
 ## Setup

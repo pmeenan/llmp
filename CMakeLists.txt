@@ -25,7 +25,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LLMP_SDK_INPUT_
 message(STATUS "llmpalooza profile ${LLMP_PROFILE}, SDK ${LLMP_SDK_IDENTITY}, CUDA ${LLMP_CUDA}")
 include(cmake/LlmpVersion.cmake)
 
-# The compiler cache (cmake/toolchains/sdk.cmake; docs/workflow.md, "Compiler
+# The compiler cache (cmake/toolchains/sdk.cmake; docs/workflow-reference.md, "Compiler
 # cache"): every C, C++ and CUDA compile goes through its launcher. Debug
 # information names the compile's directory "." (ccache already passes paths
 # inside the tree relative to it), so an object holds no path of the tree it
@@ -311,11 +311,11 @@ endfunction()
 # schedule or launches rather than an independent reference).
 # TIMING names the tests (as DISCRETE does) that assert wall-clock or CPU
 # bounds, label `timing`: they run only in exclusive Spark jobs
-# (docs/workflow.md, "Long runs on the Sparks").
+# (docs/workflow-reference.md, "Long runs on the Sparks").
 # A MODELS target without DISCRETE or TIMING registers one CTest test per
 # GoogleTest suite instead (unit.<Suite>, running <Suite>.* in one
 # process), so a suite's cases can share a model they load once
-# (docs/workflow.md, "Model tests"). GROUPS "name=filter"... replaces the
+# (docs/workflow-reference.md, "Model tests"). GROUPS "name=filter"... replaces the
 # suites a filter names by a test of its own (unit.<name>): one process per
 # parameter of a parameterized suite whose parameters load different
 # models; unit.<Suite>.others runs whatever the groups leave of the suite

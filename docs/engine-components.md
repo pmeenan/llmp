@@ -4386,7 +4386,7 @@ Owner answers that shape the migration's work (2026-10-08, 2026-10-09):
   `src/kernels/ggml`; the IR is the source of truth. The engine core builds
   CPU-only with a fake device runtime (amends D-096).
 - Work lands as reviewed sub-task commits, main always building and passing
-  ([workflow](workflow.md#ground-rules)). The importer's admission gate uses
+  ([workflow](workflow-reference.md#ground-rules)). The importer's admission gate uses
   the MLX checkpoint `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80`.
 
 The fixed protocol, the frozen baseline binary and every family's
