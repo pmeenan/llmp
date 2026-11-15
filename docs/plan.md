@@ -780,6 +780,19 @@ D1, D2 and T9 landed; details in the audit above):
       1,024-ID prompt no longer pays 0.103 s; Qwen3.8-27B chat and joined
       prefill and DeepSeek V4 within D-085. The 2,048-row cap stays (K1's rule:
       unbounded 1.011 and 1.034 of it).
+- [x] **PCache** (owner, 2026-11-15; done 2026-11-15,
+      [report](experiments/m35-pcache/README.md)): robustness to a filled Linux
+      page cache on unified-memory nodes (RE-057). The runtime logs and
+      reports MemFree, Cached and MemAvailable at its start and at every graph
+      recording, with the host's reclaim and compaction stalls across it, and
+      warns naming RE-057. Measured on spark-b (Qwen3.8 NVFP4, dedicated): a
+      cache filled after the start cannot grow past the 2-3 GiB the start
+      leaves free and changes nothing, so no startup preallocation was added;
+      the stalls are start conditions (cache, fragmentation, outside memory
+      use). *Owner direction (2026-11-15):* the root drop helper is for
+      spark-job testing only; the runtime and its package take no root action
+      and ship no sysctl or cgroup change (operator guidance only,
+      runtime-serving.md "The page cache"); any fix stays in-process.
 - [ ] **T6** (exists above) and **T5**: a shared-prefix checkpoint is reused by
       cohort 1 but not cohorts 2-3 in VisionServingGpu's batch test
       (`ReusableSharedPrefix`, `llm.cc`); decide missed reuse or intended and make

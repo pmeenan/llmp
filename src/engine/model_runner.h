@@ -175,6 +175,8 @@ struct RunnerConfig {
   std::vector<planner::StepShape> setup_shapes;
   // Detailed debug observer of successful paid cache installation only.
   kernels::PlanRecordSink plan_report_sink{};
+  // Told of every graph recorded with the host's memory before it (RE-057).
+  RecordingObserver recording_observer{};
   // Graphs on (D-090). capture_phases permits recording in each phase
   // (bit 1 << Phase), including an explicit hint or first-use experiment.
   bool graphs = true;

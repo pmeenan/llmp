@@ -664,6 +664,32 @@ Status Server::Start(bool snapshot) {
   std::uint64_t host_inputs = 0;
   std::uint64_t plans = 0;
   for (const auto& m : models_) {
+    // Every graph's instantiation beside the host's memory and its stalls
+    // (RE-057): a start beside a filled page cache, or into fragmented or
+    // short memory, stalls instantiation and upload by seconds.
+    m->set_recording_observer(
+        [this, name = std::string(m->name())](const engine::RecordingNote& note) {
+          const std::string host =
+              note.host_known ? platform::DescribeHostMemory({.free = note.host_free,
+                                                              .cached = note.host_cached,
+                                                              .available = note.host_available})
+                              : std::string("host memory unknown");
+          const std::string stalls =
+              note.counters_known
+                  ? std::format("{} reclaim, {} compaction, {} pages swapped in",
+                                note.reclaim_stalls, note.compaction_stalls, note.swapped_in)
+                  : std::string("unknown");
+          Log(
+              std::format("model {}: graph recorded: {} device bytes, instantiated in {:.3f} s; "
+                          "before it {}; host stalls across it: {}",
+                          name, note.device_bytes, note.instantiate_seconds, host, stalls));
+          if (note.compaction_stalls + note.reclaim_stalls > 0)
+            Log(
+                std::format("model {}: warning: the host stalled in direct reclaim or compaction "
+                            "while this graph was recorded (RE-057; any process's stalls count): "
+                            "memory is short, fragmented or held by the page cache",
+                            name));
+        });
     if (options_.debug_plans)
       m->set_plan_report_sink(
           [this, model = m.get()](kernels::PlanReportEvent event, std::string_view record) {
@@ -972,9 +998,31 @@ Status Server::Start(bool snapshot) {
         .fill = true,
         .refill_gap = base::Bytes(engine::kPoolRefillGap)};
   }
+  // The host's memory beside its page cache, before the node takes its
+  // own and after (RE-057): a large Cached with MemFree below what the
+  // start allocates (the dedicated pool, else the largest model's load)
+  // makes the start, and the plans and graphs after it, wait on reclaim.
+  host_before_start_ = platform::ReadHostMemory();
+  if (host_before_start_) {
+    const std::uint64_t coming = node_pool ? node_pool->ceiling.value() : add_sat(fixed_, largest);
+    Log(std::format("memory: host before the start: {}",
+                    platform::DescribeHostMemory(*host_before_start_)));
+    if (platform::CacheBound(*host_before_start_, coming))
+      Log(std::format(
+          "memory: warning: MemFree is below the {} bytes the start allocates while the page "
+          "cache holds the rest (RE-057): the start, plan lowering and graph instantiation may "
+          "wait seconds on the kernel's reclaim{}",
+          coming,
+          node_pool ? "; drop the clean page cache before starting a dedicated node"
+                    : "; in shared mode the cache is reclaimed as the models load"));
+  }
   if (auto r = node_.Start(base::Bytes(budget_), node_pool); !r) {
     return r;
   }
+  host_after_start_ = platform::ReadHostMemory();
+  if (host_after_start_)
+    Log(std::format("memory: host after the start: {}",
+                    platform::DescribeHostMemory(*host_after_start_)));
   if (!node_.pool_shortfall().empty()) {
     Log(std::format("memory: the node pool started smaller: {}; loads past it create their own",
                     node_.pool_shortfall()));

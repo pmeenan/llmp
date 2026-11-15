@@ -10,6 +10,7 @@
 #include "base/work_pulse.h"
 #include "engine/plan_cache.h"
 #include "engine/support.h"
+#include "platform/memory_pressure.h"
 #include "providers/device_runtime.h"
 
 namespace llmp::engine {
@@ -185,6 +186,7 @@ StepQueued StepRuns::QueueRouted(StepPlanRuns& runs, const kn::RoutedAccess& acc
                                         ? runs.routed_uncapturable[index] != 0
                                         : runs.uncapturable;
   if (capture && !segment_uncapturable) {
+    RecordingNote note = Before();
     const auto free_before =
         providers::QueryDeviceMemory().value_or(providers::DeviceMemoryInfo{}).free;
     (void)base::Pulse();
@@ -200,6 +202,8 @@ StepQueued StepRuns::QueueRouted(StepPlanRuns& runs, const kn::RoutedAccess& acc
       ++stats.recordings;
       stats.memory_bytes +=
           static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
+      After(note, free_before > free_after ? free_before - free_after : 0,
+            (*captured)->instantiate_seconds(), stats);
       runs.seconds += (*captured)->capture_seconds() + (*captured)->instantiate_seconds();
       runs.measured_bytes += free_before > free_after ? free_before - free_after : 0;
       recording = std::move(*captured);
@@ -240,6 +244,7 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
     const std::function<bool(providers::NativeStream)>& between, const kn::StepProgram& program,
     std::span<const RunCopy> outputs, GraphStats& stats, providers::NativeStream native,
     bool warm) const {
+  RecordingNote note = Before();
   const std::size_t free_before =
       providers::QueryDeviceMemory().value_or(providers::DeviceMemoryInfo{}).free;
   // A capture runs on the CPU, seconds for a large plan, inside a device
@@ -260,6 +265,8 @@ std::expected<bool, kn::StepFailure> StepRuns::CaptureInto(
     ++stats.recordings;
     stats.memory_bytes +=
         static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
+    After(note, free_before > free_after ? free_before - free_after : 0,
+          recorded.instantiate_seconds(), stats);
     runs.seconds = recorded.capture_seconds() + recorded.instantiate_seconds();
     runs.measured_bytes = free_before > free_after ? free_before - free_after : 0;
     runs.graph = std::move(*captured);
@@ -354,6 +361,56 @@ StepQueued StepRuns::Queue(StepPlanRuns& runs, const Copies& inputs,
   q.before = true;
   q.result = Record(inputs, between, program, outputs, native, warm, &q.program_unknown);
   return q;
+}
+
+RecordingNote StepRuns::Before() const {
+  RecordingNote note;
+  if (const auto host = platform::ReadHostMemory(); host) {
+    note.host_known = true;
+    note.host_free = host->free;
+    note.host_cached = host->cached;
+    note.host_available = host->available;
+  }
+  if (const auto counters = platform::ReadReclaimCounters(); counters) {
+    // The counts before, kept in the note's fields until After.
+    note.counters_known = true;
+    note.reclaim_stalls = counters->reclaim_stalls;
+    note.compaction_stalls = counters->compaction_stalls;
+    note.swapped_in = counters->swapped_in;
+  }
+  return note;
+}
+
+void StepRuns::After(RecordingNote note, std::uint64_t device_bytes, double instantiate_seconds,
+                     GraphStats& stats) const {
+  note.device_bytes = device_bytes;
+  note.instantiate_seconds = instantiate_seconds;
+  if (note.counters_known) {
+    const auto counters = platform::ReadReclaimCounters();
+    const auto grown = [](std::uint64_t after, std::uint64_t before) {
+      return after > before ? after - before : 0;
+    };
+    note.counters_known = counters.has_value();
+    if (counters) {
+      note.reclaim_stalls = grown(counters->reclaim_stalls, note.reclaim_stalls);
+      note.compaction_stalls = grown(counters->compaction_stalls, note.compaction_stalls);
+      note.swapped_in = grown(counters->swapped_in, note.swapped_in);
+    }
+  }
+  if (!note.counters_known) {
+    note.reclaim_stalls = 0;
+    note.compaction_stalls = 0;
+    note.swapped_in = 0;
+  }
+  if (note.host_known && (stats.host_free_min == 0 || note.host_free < stats.host_free_min)) {
+    stats.host_free_min = note.host_free;
+    stats.host_cached_at_min = note.host_cached;
+  }
+  if (note.reclaim_stalls + note.compaction_stalls > 0) {
+    ++stats.host_stalled;
+    stats.host_stalled_instantiate_seconds += instantiate_seconds;
+  }
+  if (observer_ && *observer_) (*observer_)(note);
 }
 
 }  // namespace llmp::engine

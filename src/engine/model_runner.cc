@@ -90,6 +90,7 @@ ModelRunner::ModelRunner(PagedNode& node, RunnerConfig config, std::unique_ptr<S
       memory_(node, owner, stream),
       programs_(node, owner, config_.graphs),
       share_plans_(config_.share_plans) {
+  programs_.runs().SetRecordingObserver(config_.recording_observer);
   for (std::size_t stage = 0; stage < slots_.stages(); ++stage) {
     frozen_.push_back(stage != 0 && model::ReadsFrozen(slots_.layout(stage)));
   }
@@ -1270,6 +1271,7 @@ LiveState::Queued ModelRunner::QueueCommit(std::uint32_t slot, std::uint16_t sta
   Plans::Entry& entry = *prepared.plan;
   auto& run = entry.runs[0];
   StepRuns commits(programs_.runs().graphs());
+  commits.SetRecordingObserver(programs_.runs().recording_observer());
   const std::size_t at = (std::size_t{slot} * slots_.stages()) + stage;
   commits.SetStaging(static_cast<std::byte*>(commit_staging_) + (at * commit_staging_stride_),
                      commit_staging_stride_);
@@ -1946,7 +1948,9 @@ std::string ModelRunner::report_json() const {
       R"("activations":{},"pool":{},"lane_scratch":{},"lane_reserve":{},)"
       R"("host_inputs":{},"plan_floor":{},)"
       R"("capture":{{"seconds":{:.6f},"instantiate_seconds":{:.6f},"device_bytes":{},)"
-      R"("recordings":{},"dropped":{},"refused":{},"held_measured_bytes":{}}},"phases":{}}})",
+      R"("recordings":{},"dropped":{},"refused":{},"held_measured_bytes":{},)"
+      R"("host_free_min_bytes":{},"host_cached_at_min_bytes":{},"host_stalled":{},)"
+      R"("host_stalled_instantiate_seconds":{:.6f}}},"phases":{}}})",
       plans_.size(), plans_.graphs(), plans_.host_bytes(), plans_.graph_bytes(),
       plans_.reclaimed_plans(), plans_.reclaimed_graphs(), graph_stats_.eager,
       graph_stats_.captured, graph_stats_.replayed, graph_stats_.refused, coverage_.tensors,
@@ -1958,7 +1962,9 @@ std::string ModelRunner::report_json() const {
       activations_needed_, pool_needed_, lane_scratch_, launch_pool_reserve_, host_input_bytes_,
       plan_floor_bytes_, graph_stats_.capture_seconds, graph_stats_.instantiate_seconds,
       graph_stats_.memory_bytes, graph_stats_.recordings, graph_stats_.dropped,
-      graph_stats_.refused, plans_.graph_measured_bytes(), phase_report_json());
+      graph_stats_.refused, plans_.graph_measured_bytes(), graph_stats_.host_free_min,
+      graph_stats_.host_cached_at_min, graph_stats_.host_stalled,
+      graph_stats_.host_stalled_instantiate_seconds, phase_report_json());
 }
 
 }  // namespace llmp::engine

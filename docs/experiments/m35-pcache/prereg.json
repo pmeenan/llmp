@@ -1,0 +1,25 @@
+{
+  "experiment": "m35-pcache: does a page cache filled after a dedicated-mode start stall later allocations (RE-057)?",
+  "written": "2026-11-15, before any run",
+  "host": "spark-b, one --gpu spark-job, one spark-native build of the m35/pcache tree (its telemetry only)",
+  "model": "speed_gate family qwen38 (Qwen3.8 Flash Next NVFP4 + MTP drafter, v1 store), [memory] mode = \"dedicated\", default budget",
+  "runs": "four fresh runtime processes in the order clean, filled, filled, clean; each starts after POSIX_FADV_DONTNEED over the share directory and the source trees (no root drop exists), MemFree/Cached recorded before every start",
+  "sequence": [
+    "A: C1 (8K-class prompt, warm-up: first lowering and captures), then C1 again (measured)",
+    "fill (filled runs only): buffered sequential reads of artifacts the configuration does not use, until MemFree < 3 GiB or 110 GiB read; clean runs wait the same wall time idle",
+    "B: first use of C2 and of C4 (new compositions: lowering, captures, state growth), then C1 and C2 again (replays only)"
+  ],
+  "metrics": {
+    "inst_B": "sum of instantiate seconds over the 'graph recorded' log lines written during B",
+    "prefill_B_first": "prefill_s of B's first-use C2 and C4 (release to last first token: includes lowering, capture, state growth)",
+    "decode_B_replay": "decode_tok_s of B's replayed C1 and C2",
+    "also": "MemFree/Cached at every recording, pswpin/pswpout deltas, cache_bound counts"
+  },
+  "stall_rule": "a metric stalls when, in BOTH filled runs against the mean of the clean runs: inst_B > 2x clean + 0.5 s; or prefill_B_first > 1.10x clean; or decode_B_replay < 0.90x clean (D-085's coarse 10%)",
+  "decision_tree": {
+    "no metric stalls": "no fix: a cache filled after a dedicated start is harmless; RE-057 stays a start-condition finding; ship the telemetry and warning, document the operator guidance (drop before start)",
+    "inst_B or prefill_B_first stalls, decode_B_replay does not": "the first-use allocations wait on reclaim: cover them in the dedicated startup reservation (keep pool handles as headroom and give them back before a recording / lowering so the driver's allocation finds free memory), rebuild, rerun the same four runs; land if the stall rule then holds for no metric, else document the residual and the operator guidance (vm.watermark_scale_factor, documented only)",
+    "decode_B_replay stalls": "not an allocation stall (replays allocate nothing): read swap deltas; if swapping, document it (RE-057 first form) and the operator guidance; no startup-reservation change, since it cannot help",
+    "a run fails or the fill cannot reach MemFree < 3 GiB": "record it; rerun once with a larger fill source; if still unreachable, report the cache state reached and judge the metrics as measured"
+  }
+}

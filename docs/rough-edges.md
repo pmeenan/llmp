@@ -511,6 +511,31 @@ the reproduced one, 188 lines in a start that instantiated in 0.15 s); low
 MemFree beside a large `Cached` is. A slow `instantiate_seconds` is a
 reason to read `/proc/meminfo` before you suspect the graph.
 *Workaround, automated (2026-11-15):* `spark-job` drops the page cache at the start of every `--gpu` job (`--keep-cache` opts out; [workflow.md](workflow.md#long-runs-on-the-sparks)); start any timing run outside it the same way.
+*After a dedicated start, and what else stalls (2026-11-15, PCache,
+[report](experiments/m35-pcache/README.md)):* a cache filled from another
+process after a dedicated-mode start cannot grow: Qwen3.8 NVFP4's start and
+first turn leave MemFree at 2 to 3 GiB, so buffered reads add about 1 GiB of
+cache, and the later first uses (C2 and C4 lowering, captures, state growth)
+and replays ran the same as without the reads (graph instantiation 1.28 to
+1.29 s in each run's second phase; prefill and decode within 2%). The stall
+is a start condition, and not only cache: the first start in one job (0.14
+GB cached before the launch, about 3 GiB less available than later starts)
+swapped 782k pages in and 434k out and stalled 46,780 times in compaction,
+with 4.0 s of instantiation and decode at 7 to 55 tok/s instead of 56 to 70;
+a start right after a `--fresh` build (its cache dropped) was 30% slower in
+first-use prefill with no stall counted, and a start right after an
+incremental build (0.8 GB cached before the launch) swapped 56k pages in and
+stalled 1,738 times in compaction across its second phase (C2 replays 20
+against 70 tok/s), each time the first start of the job. The runtime now
+logs MemFree, Cached and MemAvailable before and after the node's start (and
+warns when the start's allocation must come out of the cache), and each
+graph's instantiation with the host's memory and the direct-reclaim and
+compaction stalls across it (`/proc/vmstat`), warning when there were any;
+the report's `capture` object and the swap table carry them. A slow
+`instantiate_seconds` beside stalls in that line is the host, not the graph.
+The runtime takes no root action: drop the clean cache (and avoid starting a
+dedicated node beside a build) before the start; the sysctls are operator
+guidance only (docs/runtime-serving.md, "The page cache").
 
 ## RE-056: Gemma 4 instruct checkpoints are not raw-text language models  (2026-10-15, status: worked-around)
 

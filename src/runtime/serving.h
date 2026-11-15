@@ -93,6 +93,7 @@
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
 #include "memory/reclaim.h"
+#include "platform/memory_pressure.h"
 #include "runtime/api.h"
 #include "runtime/calibration.h"
 #include "runtime/commands.h"
@@ -335,6 +336,9 @@ class Served {
   // Optional debug records, once per successfully installed paid cache entry.
   // A disabled sink emits nothing. Cached details remain available on demand.
   virtual void set_plan_report_sink(kernels::PlanRecordSink /*sink*/) {}
+  // Told of every graph its runner records, with the host's memory before
+  // it (RE-057); the serving log's.
+  virtual void set_recording_observer(engine::RecordingObserver /*observer*/) {}
   virtual void ReportPlans(const kernels::PlanRecordSink& /*sink*/) const {}
   // Why a model that batches concurrent requests serves this artifact one
   // at a time, for the start's log (empty: it batches as configured, or
@@ -792,6 +796,7 @@ class Llm : public Served {
   std::uint64_t plan_floor_bytes() const override;
   std::string plan_report() const override;
   void set_plan_report_sink(kernels::PlanRecordSink sink) override;
+  void set_recording_observer(engine::RecordingObserver observer) override;
   void ReportPlans(const kernels::PlanRecordSink& sink) const override;
   std::uint64_t startup_host_bytes() const override;
   std::string slots_report() const override;
@@ -2104,6 +2109,7 @@ class Llm : public Served {
   std::array<std::optional<HeadRow>, kMaxBranches> read_rows_{};
   Counts counts_;
   kernels::PlanRecordSink plan_report_sink_{};
+  engine::RecordingObserver recording_observer_{};
 };
 
 // Buffer input owns its payment and exact encoded bytes, independently of the
@@ -2470,6 +2476,12 @@ class Server {
   std::uint64_t dynamic_budget() const { return dynamic_budget_; }
   std::uint64_t fixed_bytes() const { return fixed_; }
   const MemoryPolicy& memory_policy() const { return policy_; }
+  // The host's memory before the node's start and after it (RE-057), as
+  // the swap table reports them; unknown where unread.
+  const std::optional<platform::HostMemory>& host_before_start() const {
+    return host_before_start_;
+  }
+  const std::optional<platform::HostMemory>& host_after_start() const { return host_after_start_; }
   // The most any model's chunk builds on the host (Served::host_input_bytes;
   // one model runs at a time), which the start's memory guard counts beside
   // its margin.
@@ -2633,6 +2645,8 @@ class Server {
   // whether the device's memory is the host's.
   MemoryPolicy policy_;
   bool unified_ = true;
+  std::optional<platform::HostMemory> host_before_start_;
+  std::optional<platform::HostMemory> host_after_start_;
   // The node pool kept from growing: by pressure from outside until it
   // ends, and by a release of the working set until the next activation.
   bool pool_pressed_ = false;

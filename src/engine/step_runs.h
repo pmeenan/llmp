@@ -33,6 +33,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 
 #include "engine/run_stats.h"
 #include "kernels/common/routed_program.h"
@@ -104,9 +105,40 @@ struct StepQueued {
   std::expected<void, kernels::StepFailure> result;
 };
 
+// One graph recorded, for the runtime's log (RE-057): the host's memory
+// before it (`host_known` false where unread), what it took of the device's
+// free memory and how long its instantiation and upload ran.
+struct RecordingNote {
+  bool host_known = false;
+  std::uint64_t host_free = 0;
+  std::uint64_t host_cached = 0;
+  std::uint64_t host_available = 0;
+  std::uint64_t device_bytes = 0;
+  double instantiate_seconds = 0;
+  // The host's allocation stalls (direct reclaim and compaction) and pages
+  // swapped in across the recording, every process's (RE-057);
+  // `counters_known` false where /proc/vmstat was unread.
+  bool counters_known = false;
+  std::uint64_t reclaim_stalls = 0;
+  std::uint64_t compaction_stalls = 0;
+  std::uint64_t swapped_in = 0;
+};
+using RecordingObserver = std::function<void(const RecordingNote&)>;
+
 class StepRuns {
  public:
   explicit StepRuns(bool graphs) : graphs_(graphs) {}
+
+  // Told of every graph recorded, on the recording's thread; none by default.
+  // Shared, so the copies routed and batch steps make of a StepRuns copy a
+  // pointer, not the closure.
+  void SetRecordingObserver(RecordingObserver observer) {
+    observer_ = observer ? std::make_shared<const RecordingObserver>(std::move(observer)) : nullptr;
+  }
+  const std::shared_ptr<const RecordingObserver>& recording_observer() const { return observer_; }
+  void SetRecordingObserver(std::shared_ptr<const RecordingObserver> observer) {
+    observer_ = std::move(observer);
+  }
 
   // The pinned staging (at setup) and the launch (at bind).
   void SetStaging(void* staging, std::uint64_t bytes) {
@@ -179,8 +211,14 @@ class StepRuns {
       const std::function<bool(providers::NativeStream)>& between,
       const kernels::StepProgram& program, std::span<const RunCopy> outputs, GraphStats& stats,
       providers::NativeStream native, bool warm = false) const;
+  // Reads the host's memory before a recording, and after it counts the
+  // recording in `stats` and tells the observer.
+  RecordingNote Before() const;
+  void After(RecordingNote note, std::uint64_t device_bytes, double instantiate_seconds,
+             GraphStats& stats) const;
 
   bool graphs_ = true;
+  std::shared_ptr<const RecordingObserver> observer_;
   std::byte* staging_ = nullptr;
   std::uint64_t staging_bytes_ = 0;
   kernels::StepLaunch* launch_ = nullptr;

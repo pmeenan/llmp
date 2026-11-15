@@ -26,6 +26,7 @@
 #include "base/report.h"
 #include "base/sha256.h"
 #include "base/work_pulse.h"
+#include "platform/memory_pressure.h"
 #include "runtime/commands.h"
 #include "runtime/intake_limits.h"
 #include "runtime/serving.h"
@@ -996,6 +997,14 @@ std::string Table::Json() const {
         c.last_failure_reserve ? "true" : "false",
         Quoted(providers::ToString(c.last_failure_error)), Quoted(c.last_failure_detail));
   }
+  // The host's memory beside its page cache before and after the node's
+  // start (RE-057): a large Cached beside a low MemFree explains slow starts,
+  // lowering and graph instantiation.
+  const auto host_json = [](const std::optional<platform::HostMemory>& h) {
+    return h ? std::format(R"({{"free":{},"cached":{},"available":{}}})", h->free, h->cached,
+                           h->available)
+             : std::string("null");
+  };
   return std::format(
       "{{\"command\":\"swap-table\",\"handoff\":{},\"context_tokens\":{},\"continue\":{},"
       "\"cycles\":{},\"context_sha256\":\"{}\",\"budget\":{},\"dynamic_budget\":{},\"fixed\":{},"
@@ -1003,6 +1012,7 @@ std::string Table::Json() const {
       "\"reserve_available\":{},\"reserve_target\":{},"
       "\"native_token_history_bytes\":{},\"native_token_catalog_bytes\":{},"
       "\"backing_creates\":{},\"shed_waits\":{},\"mem_available_start\":{},\"mem_available_low\":{}"
+      ",\"host_before_start\":{},\"host_after_start\":{}"
       ",\n "
       "\"models\":{{\n  {}}},\n"
       " \"problems\":[{}],\n \"positioning\":[\n  {}],\n \"rows\":[\n  {}]}}\n",
@@ -1012,8 +1022,9 @@ std::string Table::Json() const {
       server_.node().CreatedBackings(), server_.node().ReleasedBackings(),
       server_.node().LiveBackings(), server_.node().ReserveAvailable(),
       server_.node().ReserveTarget(), server_.token_history_bytes(), server_.token_catalog_bytes(),
-      creates, shed_waits, server_.memory().start(), server_.memory().all(), models, problems,
-      positioning, rows);
+      creates, shed_waits, server_.memory().start(), server_.memory().all(),
+      host_json(server_.host_before_start()), host_json(server_.host_after_start()), models,
+      problems, positioning, rows);
 }
 
 }  // namespace

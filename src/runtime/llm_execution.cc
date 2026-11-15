@@ -187,6 +187,7 @@ Status Llm::Setup() {
     return Error("the complete draft schedule does not fit the target context");
   verify_rows_ = speculate ? parts->mode.verify_rows() : 1;
   if (plan_report_sink_) parts->config.plan_report_sink = plan_report_sink_;
+  if (recording_observer_) parts->config.recording_observer = recording_observer_;
   auto runner =
       en::ModelRunner::Create(node_ref_, std::move(parts->config), std::move(parts->source), index_,
                               static_cast<std::uint32_t>(index_));
@@ -267,6 +268,9 @@ std::uint64_t Llm::plan_floor_bytes() const { return runner_ ? runner_->plan_flo
 std::string Llm::plan_report() const { return runner_ ? runner_->plan_report() : ""; }
 void Llm::set_plan_report_sink(kernels::PlanRecordSink sink) {
   plan_report_sink_ = std::move(sink);
+}
+void Llm::set_recording_observer(en::RecordingObserver observer) {
+  recording_observer_ = std::move(observer);
 }
 void Llm::ReportPlans(const kernels::PlanRecordSink& sink) const {
   if (runner_) runner_->ReportPlans(sink);

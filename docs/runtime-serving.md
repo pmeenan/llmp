@@ -1065,6 +1065,33 @@ pool's churn is logged at teardown: `pool churn:` gives the refills,
 releases and sheds, with the lane's time in them
 (`SchedulerStats::pool_churn`).
 
+**The page cache (RE-057).** Linux counts clean page cache as available,
+so a start beside a filled cache passes the guard, sizes its budget and
+fills the dedicated pool from memory the kernel must first reclaim, and in
+that state (or with fragmented or short memory) plan lowering, graph
+instantiation and the first cells' decode have taken seconds longer. The
+runtime logs `memory: host before the start:` and `after the start:`
+(MemFree, Cached, MemAvailable) and warns, naming RE-057, when Cached is at
+least 4 GiB and MemFree is below what the start allocates (the pool's
+ceiling in dedicated mode, the fixed memory and largest model in shared
+mode). Each graph recorded logs its device bytes, instantiation seconds,
+the host's memory before it and the direct-reclaim and compaction stalls
+(`/proc/vmstat`, every process's) and pages swapped in across it, with a
+warning when it stalled; the runner report's `capture` object carries
+`host_free_min_bytes`, `host_cached_at_min_bytes`, `host_stalled` and
+`host_stalled_instantiate_seconds`, and the swap table `host_before_start`
+and `host_after_start`. A cache filled after a dedicated start cannot grow
+past the few GiB the start leaves free and measured harmless
+([report](experiments/m35-pcache/README.md)), so nothing is preallocated
+for it. The runtime takes no privileged action and its package changes no
+system setting. Operators of a dedicated node may: drop the clean cache
+before starting it (`sync; echo 1 > /proc/sys/vm/drop_caches` as root, or
+`POSIX_FADV_DONTNEED` on the files a build or import read), and not start
+it beside a build; at their own judgment, raise `vm.watermark_scale_factor`
+(kswapd then keeps more memory free ahead of allocations) or set
+`vm.swappiness` low so reclaim takes cache before the runtime's pages. None
+of these has been measured here.
+
 Owned-region growth charges its loading extents before taking pool backing.
 A paid transfer token tracks only the resulting overlap: a pool take or
 successful creation consumes it, and a successful return during rollback or

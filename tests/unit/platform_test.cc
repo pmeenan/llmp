@@ -283,6 +283,71 @@ TEST(MemoryPressure, ParsesTheStallLines) {
   }
 }
 
+// RE-057: MemFree, Cached and MemAvailable read together, and an
+// allocation counted cache bound only when the cache is large and MemFree
+// falls short of it.
+TEST(MemoryPressure, HostMemoryAndCacheBound) {
+  using llmp::platform::CacheBound;
+  using llmp::platform::HostMemory;
+  using llmp::platform::kLargePageCache;
+  using llmp::platform::ParseHostMemory;
+  const auto read = ParseHostMemory(
+      "MemTotal:       127598704 kB\nMemFree:        18000000 kB\n"
+      "MemAvailable:   121610652 kB\nBuffers:            1024 kB\n"
+      "Cached:         104000000 kB\nSwapCached:         2048 kB\n");
+  ASSERT_TRUE(read.has_value());
+  const HostMemory m = read.value_or(HostMemory{});
+  EXPECT_EQ(m.free, std::uint64_t{18000000} * 1024);
+  EXPECT_EQ(m.cached, std::uint64_t{104000000} * 1024);  // not SwapCached
+  EXPECT_EQ(m.available, std::uint64_t{121610652} * 1024);
+  EXPECT_FALSE(ParseHostMemory("MemFree: 1 kB\nMemAvailable: 2 kB\n").has_value());
+  EXPECT_FALSE(
+      ParseHostMemory("MemFree: 1 kB\nSwapCached: 3 kB\nMemAvailable: 2 kB\n").has_value());
+  EXPECT_FALSE(ParseHostMemory("").has_value());
+  EXPECT_EQ(llmp::platform::DescribeHostMemory(HostMemory{.free = std::uint64_t{3} << 29U,
+                                                          .cached = std::uint64_t{104} << 30U,
+                                                          .available = std::uint64_t{120} << 30U}),
+            "MemFree 1.5 GiB, Cached 104.0 GiB, MemAvailable 120.0 GiB");
+
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+  const std::uint64_t coming = std::uint64_t{64} << 20U;
+  // A large cache: bound below the allocation, free at it.
+  EXPECT_TRUE(CacheBound({.free = coming - 1, .cached = kLargePageCache}, coming));
+  EXPECT_FALSE(CacheBound({.free = coming, .cached = kLargePageCache}, coming));
+  EXPECT_TRUE(CacheBound({.free = 0, .cached = 100 * kGiB}, 90 * kGiB));
+  EXPECT_FALSE(CacheBound({.free = 95 * kGiB, .cached = 100 * kGiB}, 90 * kGiB));
+  // A small cache never is: low MemFree there is memory in use, not cache.
+  EXPECT_FALSE(CacheBound({.free = 0, .cached = kLargePageCache - 1}, coming));
+  EXPECT_TRUE(CacheBound({.free = 0, .cached = kLargePageCache}, UINT64_MAX));
+  EXPECT_TRUE(ParseHostMemory("MemFree: 1 kB\nCached: 3 kB\nMemAvailable: 2 kB\n").has_value());
+  // This host's, where /proc/meminfo says.
+  if (const auto now = llmp::platform::ReadHostMemory(); now) {
+    EXPECT_GT(now->available, 0U);
+  }
+}
+
+// RE-057's stall counters: every allocstall_ zone summed, compaction stalls
+// and swap traffic; unknown without them.
+TEST(MemoryPressure, ReclaimCounters) {
+  using llmp::platform::ParseReclaimCounters;
+  const auto read = ParseReclaimCounters(
+      "nr_free_pages 123\npswpin 781747\npswpout 433854\nallocstall_dma 0\n"
+      "allocstall_normal 2728\nallocstall_movable 20811\ncompact_stall 46780\n"
+      "compact_fail 12\npgscan_direct 6674070\n");
+  ASSERT_TRUE(read.has_value());
+  const auto c = read.value_or(llmp::platform::ReclaimCounters{});
+  EXPECT_EQ(c.reclaim_stalls, 2728U + 20811U);
+  EXPECT_EQ(c.compaction_stalls, 46780U);
+  EXPECT_EQ(c.swapped_in, 781747U);
+  EXPECT_EQ(c.swapped_out, 433854U);
+  // Any one of them is enough (compact_stall needs CONFIG_COMPACTION).
+  const auto swap_only = ParseReclaimCounters("pswpin 1\npswpout 2\n");
+  ASSERT_TRUE(swap_only.has_value());
+  EXPECT_EQ(swap_only.value_or(llmp::platform::ReclaimCounters{}).compaction_stalls, 0U);
+  EXPECT_FALSE(ParseReclaimCounters("compact_stall x\nnr_free_pages 3\n").has_value());
+  EXPECT_FALSE(ParseReclaimCounters("").has_value());
+}
+
 // The per-CPU lists' free pages MemAvailable misses (RE-024, RE-052): every
 // pageset's count, summed; nothing else in /proc/zoneinfo is named so.
 TEST(Meminfo, PerCpuListPages) {
