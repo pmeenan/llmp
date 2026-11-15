@@ -655,6 +655,15 @@ constexpr std::array kRopeParams{
     ParamSpec{
         .name = "layout", .type = ParamType::kName, .required = false, .choices = kRopeLayouts},
     ParamSpec{.name = "qkv", .type = ParamType::kBool, .required = false, .fallback = 0},
+    // The sequence layout over `blocks` blocks of F rows (mask.causal's
+    // blocks: row f + F j of [1, F · blocks, C] or [F · blocks, 1, C] the
+    // j-th step of sequence f): each row rotated by its step j.
+    ParamSpec{.name = "blocks",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
+              .fallback = 0},
 };
 bool VisionLayout(const Instance& in) { return in.params.Name("layout") == "vision"; }
 bool SequenceLayout(const Instance& in) { return in.params.Name("layout") == "sequence"; }
@@ -672,7 +681,10 @@ std::expected<SpatialShape, std::string> RopeShape(const Instance& in, SpatialSh
       shape.channels % (heads * parts) != 0 || (shape.channels / heads / parts) % 4 != 0 ||
       shape.width > 65536 || shape.height > 65536 ||
       shape.width * shape.height > std::uint64_t{INT32_MAX} ||
-      (SequenceLayout(in) && shape.height != 1))
+      (SequenceLayout(in) && in.params.Int("blocks") == 0 && shape.height != 1) ||
+      (in.params.Int("blocks") != 0 &&
+       (!SequenceLayout(in) || (shape.width != 1 && shape.height != 1) ||
+        shape.width * shape.height % static_cast<std::uint64_t>(in.params.Int("blocks")) != 0)))
     return std::unexpected("an axial rotation's heads or grid do not fit its value");
   return shape;
 }
@@ -722,7 +734,10 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
   auto x = b.Cont(b.Permute(b.Reshape(b.Cont(rows), ir::ShapeOf({n, d, all_heads})), {2, 0, 1, 3}));
   const auto base = static_cast<float>(f.instance.params.Real("base"));
   if (SequenceLayout(f.instance)) {
-    x = b.Rope(x, px, {},
+    // Blocked: row t's step t / F, the row index of an F-wide grid.
+    const auto blocks = static_cast<std::uint64_t>(f.instance.params.Int("blocks"));
+    const auto steps = blocks == 0 ? px : GridPositions(b, iota, n / blocks, blocks, false);
+    x = b.Rope(x, steps, {},
                {.mode = ir::RopeMode::kNeox,
                 .dims = static_cast<std::uint32_t>(d),
                 .offset = 0,
@@ -770,9 +785,10 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
     // Pairs (i, i + d / 2) of the whole head at the frame's index.
     const std::uint64_t half = d / 2;
     const float step = std::pow(base, -2.0F / static_cast<float>(d));
+    const auto blocks = static_cast<std::uint64_t>(io.instance.params.Int("blocks"));
     for (std::uint64_t t = 0; t < n; ++t)
       for (std::uint64_t head = 0; head < heads; ++head) {
-        float theta = static_cast<float>(t);
+        float theta = static_cast<float>(blocks == 0 ? t : t / (n / blocks));
         for (std::uint64_t i = 0; i < half; ++i, theta *= step) {
           const double c = std::cos(static_cast<double>(theta));
           const double s = std::sin(static_cast<double>(theta));

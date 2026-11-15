@@ -484,7 +484,7 @@ HiddenExportRun EngineHiddenExport() {
       if (request.branch == nullptr)
         return FinishPrompts(prompts, Error("a request has no branch"));
       auto begun = request.branch->BeginHiddenPrompt(request.tokens, request.rows, request.port,
-                                                     request.media);
+                                                     request.media, request.side);
       if (!begun) return FinishPrompts(prompts, Error(begun.error()));
       prompts.push_back(std::move(*begun));
     }
@@ -908,7 +908,8 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
                          .rows = inputs[i].rows,
                          .port = std::move(*port),
                          .media = i < media.size() ? std::span<const Llm::PromptMedia>(media[i])
-                                                   : std::span<const Llm::PromptMedia>()});
+                                                   : std::span<const Llm::PromptMedia>(),
+                         .side = inputs[i].side});
     }
     return settle(hidden_(*token_, edge, exports, go_on));
   }

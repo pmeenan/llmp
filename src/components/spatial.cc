@@ -881,6 +881,29 @@ std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& s
   return out;
 }
 
+std::optional<SpatialCodesInput> SpatialStagePortCodes(const spec::ModelSpec& spec,
+                                                       std::uint16_t port) {
+  if (spec.stages.empty() || spec.stages.front().links.empty()) return std::nullopt;
+  const auto& stage = spec.stages.front();
+  auto instances = InstancesOf(spec, 0);
+  if (!instances) return std::nullopt;
+  std::optional<SpatialCodesInput> out;
+  std::size_t j = 0;
+  for (const auto& layer : instances->layers)
+    for (const auto& instance : layer) {
+      const auto link = j < stage.links.size() ? stage.links[j] : SpatialLink{};
+      ++j;
+      if (instance.def == nullptr || instance.def->kind != "lookup.codebook" ||
+          link.input_port != port)
+        continue;
+      const auto codebooks = static_cast<std::uint64_t>(instance.params.Int("codebooks"));
+      const auto entries = static_cast<std::uint64_t>(instance.params.Int("entries"));
+      if (out && out->codebooks != codebooks) return std::nullopt;
+      out = SpatialCodesInput{codebooks, out ? std::min(out->entries, entries) : entries};
+    }
+  return out;
+}
+
 std::expected<SpatialShape, std::string> InferSpatialStage(const spec::ModelSpec& spec,
                                                            SpatialShape input,
                                                            format::Encoding input_encoding) {

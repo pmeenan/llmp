@@ -254,8 +254,11 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginHiddenPrompt(
     std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
-    engine::HiddenPort port, std::span<const PromptMedia> media) & {
+    engine::HiddenPort port, std::span<const PromptMedia> media,
+    std::span<const std::int32_t> side) & {
   if (model_.drafted_) return Error("a hidden prompt runs on a target without drafters");
+  if (!side.empty() && !media.empty())
+    return Error("a hidden prompt takes media rows or side row IDs, not both");
   if (port.bytes == 0) return Error("a hidden prompt needs its device port");
   // Its chunk shapes were measured at setup (ComponentSetupShapes'
   // hidden_prompts), which sized the output staging for every row's
@@ -274,9 +277,9 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
                              port.bytes, engine::PublishedRows(work), need));
   // Media rows: the media prompt's own checks, rows and rotary map, from an
   // empty history (fresh), then this session publishes its hidden rows.
-  auto opened = media.empty()
-                    ? model_.BeginPrompt(*this, tokens, 0, /*fresh=*/true, false, false, {})
-                    : BeginMediaPrompt(tokens, media, 0, /*fresh=*/true);
+  auto opened = media.empty() ? model_.BeginPrompt(*this, tokens, 0, /*fresh=*/true, false, false,
+                                                   {}, 0, side)
+                              : BeginMediaPrompt(tokens, media, 0, /*fresh=*/true);
   if (!opened) return opened;
   auto& session = **opened;
   session.hidden_ = true;

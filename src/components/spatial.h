@@ -243,6 +243,11 @@ struct SpatialCodesInput {
   std::uint64_t entries = 0;
 };
 std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& spec);
+// The same for the codebook lookups reading typed port `port` (I32
+// [codebooks, rows]: the Qwen3-TTS code predictor's frame codes beside its
+// tap rows, P6a-2d); nullopt where none reads it or their codebooks differ.
+std::optional<SpatialCodesInput> SpatialStagePortCodes(const spec::ModelSpec& spec,
+                                                       std::uint16_t port);
 
 // One stateless image stage, up to the spec/value-ID component limit and 16 distinct owners.
 // Complete checked trajectories/roles are validated before graph emission; branch edges are

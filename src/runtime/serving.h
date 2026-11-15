@@ -674,9 +674,12 @@ class Llm : public Served {
     // With `media` (slice P1c: a decision record's images), its injected
     // rows as BeginMediaPrompt takes them, from an empty history; the model
     // must have been set up for both (hidden and injected prompt shapes).
+    // With `side`, its rows' side IDs as BeginSidePrompt takes them (a
+    // model whose token stage reads them; no media then).
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginHiddenPrompt(
         std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
-        engine::HiddenPort port, std::span<const PromptMedia> media = {}) &;
+        engine::HiddenPort port, std::span<const PromptMedia> media = {},
+        std::span<const std::int32_t> side = {}) &;
     // A prompt with injected media rows (PromptMedia, sorted and disjoint
     // within the tokens; the tokens at its rows are placeholders, any row of
     // the token table), otherwise as BeginPrompt: reuse of the history up to

@@ -4082,7 +4082,28 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   CustomVoice imports whole. No step of it has run against upstream yet:
   the side ids' path from a serving branch, the inner loop and the gates
   are owed.
-- **The inner loop (owed, P6a-2c).** Per frame, upstream's code predictor
+- **The code predictor: `qwen3_tts_predictor`** (`spec/mappings/
+  qwen3_tts_predictor.cc`, P6a-2d part 1): a typed stage imported from the
+  same checkpoint with `--component predictor`, reading the talker's
+  post-final-norm row of each frame (a tap edge; the talker's hidden prompt
+  takes its side IDs, `Branch::BeginHiddenPrompt`'s `side`) and the frame's
+  codes (host port 0, I32 `[16, F]`), returning the logits of codes 1..15
+  (F32 `[1, 15 F, 2048]`, block g every frame's code g + 1). Every frame of
+  a batch is one independent sequence of 16 steps, stored block-major as
+  `[1, 16 F, width]` (row f + F j is frame f's step j): `mask.causal`'s
+  `blocks` keeps attention inside a frame, `rope.spatial`'s sequence
+  `blocks` rotates each row by its step, `slice.spatial`'s `blocks` takes
+  a step's rows for its head, `lookup.codebook`'s `rows` gives a lookup the
+  tap's layout. No KV state exists: the stage is stateless, and a causal
+  row ignores the rows after it, so one forward scores teacher-forced codes
+  (gated against qwen-tts F32, [README](experiments/m35-p6a-qwen3-tts/README.md))
+  and a run per step can generate them. The 1.7B talkers' input projection
+  is a `RecipeIf` on unequal widths (not yet imported). Known costs: the mask
+  and scores are dense over all 16 F rows (O(F^2): frames on the images
+  axis or block-diagonal attention before long teacher forcing), and the
+  port's codes are not yet range-checked before the lookups (no route fills
+  the port yet; owed with generation).
+- **The inner loop (owed, P6a-2d part 2).** Per frame, upstream's code predictor
   (5 layers, width 1024) runs 15 sub-steps with its own KV, empty each
   frame: sub-step 0 reads two rows (the talker's final-norm row and the
   talker codec table's row of code 0) and head 0; sub-step g reads table

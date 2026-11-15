@@ -67,6 +67,10 @@ struct VisionImage;
 
 struct PipelineInput {
   std::vector<std::int32_t> tokens{};  // the token stage's prompt (none for video)
+  // The prompt's side row IDs, each row's together (a token stage whose
+  // rows read them, Llm::Branch::BeginSidePrompt: Qwen3-TTS's talker);
+  // empty for every other token stage. A tap edge's only.
+  std::vector<std::int32_t> side{};
   // A tap edge's exported rows (engine::RowSpan: [first, first + rows)
   // counting the prompt's tokens from 0, sorted, disjoint, nonempty);
   // empty: every row of the prompt.
@@ -202,6 +206,9 @@ struct HiddenExport {
   engine::HiddenPort port{};
   // Its prompt's injected media rows (an encoder's, PipelineInput::media).
   std::span<const Llm::PromptMedia> media{};
+  // Its prompt's side row IDs (PipelineInput::side: a token stage whose
+  // rows take them, Llm::Branch::BeginSidePrompt).
+  std::span<const std::int32_t> side{};
 };
 using HiddenExportRun = std::function<Status(Llm& token, const spec::PipelineEdge& edge,
                                              std::span<const HiddenExport> requests,

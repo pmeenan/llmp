@@ -300,6 +300,16 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
             components::DecisionPortShapes({.rows = 1, .questions = 1, .options = 1, .tokens = 1});
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
+      } else if (takes_ports) {
+        // A tap stage whose port 0 is frame codes (the Qwen3-TTS code
+        // predictor's, P6a-2d): one row's, code 0 of every codebook.
+        if (auto codes = components::SpatialStagePortCodes(source->stages.front(), 0)) {
+          ports = {components::SpatialInput{.owner = 0,
+                                            .slot = 0,
+                                            .shape = {codes->codebooks, *rows, 1, 1},
+                                            .encoding = format::Encoding::kI32}};
+          port_bytes.emplace_back(codes->codebooks * *rows * 4);
+        }
       }
       // A dynamic image input's first geometry is its planes (P3a-3).
       std::optional<components::SpatialShape> shape;

@@ -117,6 +117,10 @@ constexpr std::array kCodebookParams{
     Int("entries", 1, 1 << 24),
     Int("dim", 1, 65536),
     OptionalFlag("normalized"),
+    // The rows layout: the output is [1, frames, dim] (a token stage's rows,
+    // frames along the height) rather than the sequence [frames, 1, dim];
+    // the same storage either way.
+    OptionalFlag("rows"),
     ParamSpec{.name = "eps",
               .type = ParamType::kReal,
               .required = false,
@@ -141,6 +145,7 @@ std::expected<SpatialShape, std::string> CodebookShape(const Instance& in, Spati
       s.height > std::uint64_t{INT32_MAX} || s.channels != 1 || s.images != 1 ||
       U(in, "index") >= U(in, "codebooks") || !SpatialElements({s.height, 1, U(in, "dim"), 1}))
     return std::unexpected("a codebook lookup reads I32 codes [codebooks, frames]");
+  if (in.params.Flag("rows")) return SpatialShape{1, s.height, U(in, "dim"), 1};
   return SpatialShape{s.height, 1, U(in, "dim"), 1};
 }
 std::expected<SpatialValue, std::string> CodebookEmit(SpatialFragment& f) {
@@ -165,7 +170,8 @@ std::expected<SpatialValue, std::string> CodebookEmit(SpatialFragment& f) {
                                 std::numeric_limits<float>::max());
     rows = b.Div(rows, counts);
   }
-  return SpatialValue{b.Reshape(b.Cont(b.Transpose(rows)), ir::ShapeOf({t, 1, d, 1})), *out};
+  return SpatialValue{
+      b.Reshape(b.Cont(b.Transpose(rows)), ir::ShapeOf({out->width, out->height, d, 1})), *out};
 }
 std::expected<void, std::string> CodebookReference(SpatialRefIO& io) {
   auto out = CodebookShape(io.instance, io.shape, io.auxiliary_shape);
@@ -460,25 +466,35 @@ const SpatialOps kScale{ScaleShape, ScaleEmit, ScaleReference, 4};
 
 // ---------------------------------------------------------------- mask.causal
 
-constexpr std::array kMaskParams{OptionalInt("window", 0, 1 << 30, 0)};
+// `blocks` > 0: the value holds `blocks` blocks of F rows each, row f of
+// block j the j-th step of independent sequence f (row f + F j of
+// [1, F · blocks, C] or [F · blocks, 1, C]): a key is seen by a query of
+// the same sequence at the same or a later step, within `window` steps.
+constexpr std::array kMaskParams{OptionalInt("window", 0, 1 << 30, 0),
+                                 OptionalInt("blocks", 0, 1 << 16, 0)};
 constexpr float kHidden = -1.0e30F;
-std::expected<SpatialShape, std::string> MaskShape(const Instance&, SpatialShape s,
+std::uint64_t MaskRows(const Instance& in, SpatialShape s) {
+  return U(in, "blocks") == 0 ? s.width : s.width * s.height;
+}
+std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary) {
-  if (auxiliary || !Sequence(s, 0) || s.width > (1U << 24U) ||
-      !SpatialElements({2 * s.width, s.width, 1, 1}))
-    return std::unexpected("a causal mask reads a sequence [T, 1, C]");
-  return SpatialShape{s.width, s.width, 1, 1};
+  const std::uint64_t blocks = U(in, "blocks");
+  const bool fits = blocks == 0 ? Sequence(s, 0)
+                                : (s.width == 1 || s.height == 1) && s.images == 1 &&
+                                      SpatialElements(s) && s.width * s.height % blocks == 0;
+  const std::uint64_t t = MaskRows(in, s);
+  if (auxiliary || !fits || t == 0 || t > (1U << 24U) || !SpatialElements({2 * t, t, 1, 1}))
+    return std::unexpected(blocks == 0 ? "a causal mask reads a sequence [T, 1, C]"
+                                       : "a blocked causal mask reads whole blocks of rows");
+  return SpatialShape{t, t, 1, 1};
 }
 std::uint64_t Seen(const Instance& in, std::uint64_t t) {
   const auto window = U(in, "window");
   return window == 0 ? t : std::min(window, t);
 }
-std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
-  auto out = MaskShape(f.instance, f.shape, std::nullopt);
-  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
-    return std::unexpected("a causal mask's operands differ");
-  auto& b = f.builder;
-  const std::uint64_t t = f.shape.width, seen = Seen(f.instance, t);
+// Key c of query p of t rows: 0 where p - seen < c <= p, hidden elsewhere,
+// F32 [t (key), t (query)].
+ir::TensorId CausalRows(ir::Builder& b, std::uint64_t t, std::uint64_t seen) {
   // Key c of query p reads u[c - p + t - 1] of a row u of 2t values, 0 at
   // [t - seen, t) and hidden elsewhere, as a view of row stride 2t - 1 over
   // u repeated t times (attention.relative's mask, no positions needed).
@@ -486,24 +502,48 @@ std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
   if (t > seen) u = b.Concat(b.Fill(ir::ShapeOf({t - seen}), kHidden), u, 0);
   u = b.Concat(u, b.Fill(ir::ShapeOf({t}), kHidden), 0);
   const auto rows = b.Repeat(b.Reshape(u, ir::ShapeOf({2 * t, 1})), ir::ShapeOf({2 * t, t}));
-  const auto mask = b.Cont(b.View(rows, ir::ShapeOf({t, t}),
-                                  {4, (2 * t - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
-  return SpatialValue{b.Reshape(mask, ir::ShapeOf({t, t, 1, 1})), *out};
+  return b.Cont(b.View(rows, ir::ShapeOf({t, t}),
+                       {4, (2 * t - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
+}
+std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
+  auto out = MaskShape(f.instance, f.shape, std::nullopt);
+  if (!out || !f.weights.empty() || f.auxiliary || f.carry)
+    return std::unexpected("a causal mask's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t t = out->width, blocks = U(f.instance, "blocks");
+  if (blocks == 0)
+    return SpatialValue{b.Reshape(CausalRows(b, t, Seen(f.instance, t)), ir::ShapeOf({t, t, 1, 1})),
+                        *out};
+  // The steps' causal mask [blocks, blocks] plus the sequences' identity
+  // (a causal mask seeing one row) [F, F], each broadcast over the other's
+  // axes of [F (key's f), blocks (key's step), F, blocks].
+  const std::uint64_t n = t / blocks;
+  const auto steps = b.Reshape(CausalRows(b, blocks, Seen(f.instance, blocks)),
+                               ir::ShapeOf({1, blocks, 1, blocks}));
+  const auto same = b.Reshape(CausalRows(b, n, 1), ir::ShapeOf({n, 1, n, 1}));
+  const auto all = ir::ShapeOf({n, blocks, n, blocks});
+  // Clamped so hidden twice reads as hidden once (kHidden exactly).
+  const auto mask = b.Clamp(b.Add(b.Repeat(same, all), b.Repeat(steps, all)), kHidden, 0.0F);
+  return SpatialValue{b.Reshape(b.Cont(mask), ir::ShapeOf({t, t, 1, 1})), *out};
 }
 std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
   auto out = MaskShape(io.instance, io.shape, io.auxiliary_shape);
   if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a causal mask reference's operands differ");
-  const std::uint64_t t = io.shape.width, seen = Seen(io.instance, t);
+  const std::uint64_t t = out->width, blocks = U(io.instance, "blocks");
+  const std::uint64_t n = blocks == 0 ? 1 : t / blocks, steps = blocks == 0 ? t : blocks;
+  const std::uint64_t seen = Seen(io.instance, steps);
   io.output.assign(t * t, kHidden);
+  // Row r is step r / n of sequence r % n (one sequence without blocks).
   for (std::uint64_t p = 0; p < t; ++p)
-    for (std::uint64_t c = p + 1 >= seen ? p + 1 - seen : 0; c <= p; ++c)
-      io.output[c + t * p] = 0.0;
+    for (std::uint64_t c = 0; c < t; ++c)
+      if (c % n == p % n && c / n <= p / n && c / n + seen > p / n) io.output[c + t * p] = 0.0;
   return {};
 }
-// Three fills, two concats, reshape, repeat, view, cont, reshape.
-const SpatialOps kMask{MaskShape, MaskEmit, MaskReference, 12};
+// Each causal block: three fills, two concats, reshape, repeat, view, cont;
+// then reshapes, repeats, the sum and its cont.
+const SpatialOps kMask{MaskShape, MaskEmit, MaskReference, 32};
 
 }  // namespace
 

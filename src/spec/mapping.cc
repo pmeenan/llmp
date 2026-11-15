@@ -40,6 +40,7 @@
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen3_tts.h"
 #include "spec/mappings/qwen3_tts_codec.h"
+#include "spec/mappings/qwen3_tts_predictor.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
 #include "spec/mappings/vision_siglip.h"
@@ -1599,24 +1600,24 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 
 std::span<const Mapping* const> Mappings() {
   static const std::array all = {
-      &mappings::Gemma2Mapping(),        &mappings::Gemma3Mapping(),
-      &mappings::Gemma4Mapping(),        &mappings::Gemma4AssistantMapping(),
-      &mappings::Qwen38Mapping(),        &mappings::Qwen38MtpMapping(),
-      &mappings::Dsv4Mapping(),          &mappings::DsparkMapping(),
-      &mappings::Qwen2Mapping(),         &mappings::Qwen35Mapping(),
-      &mappings::Qwen35MoeGgufMapping(), &mappings::ClefBackboneMapping(),
-      &mappings::LlamaMapping(),         &mappings::MistralMapping(),
-      &mappings::Phi3Mapping(),          &mappings::CommandRMapping(),
-      &mappings::Cohere2Mapping(),       &mappings::KimiLinearMapping(),
-      &mappings::DeepSeek2Mapping(),     &mappings::Mistral4Mapping(),
-      &mappings::QwenImageVaeMapping(),  &mappings::MingTransformerMapping(),
-      &mappings::VisionClipMapping(),    &mappings::AudioClipMapping(),
-      &mappings::NemotronHMapping(),     &mappings::GptOssMapping(),
-      &mappings::Mimo2Mapping(),         &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping(),   &mappings::Eagle3Mapping(),
-      &mappings::Dflash2GgufMapping(),   &mappings::Dflash2HfMapping(),
-      &mappings::Qwen35MtpMapping(),     &mappings::Qwen3TtsCodecMapping(),
-      &mappings::Qwen3TtsTalkerMapping()};
+      &mappings::Gemma2Mapping(),         &mappings::Gemma3Mapping(),
+      &mappings::Gemma4Mapping(),         &mappings::Gemma4AssistantMapping(),
+      &mappings::Qwen38Mapping(),         &mappings::Qwen38MtpMapping(),
+      &mappings::Dsv4Mapping(),           &mappings::DsparkMapping(),
+      &mappings::Qwen2Mapping(),          &mappings::Qwen35Mapping(),
+      &mappings::Qwen35MoeGgufMapping(),  &mappings::ClefBackboneMapping(),
+      &mappings::LlamaMapping(),          &mappings::MistralMapping(),
+      &mappings::Phi3Mapping(),           &mappings::CommandRMapping(),
+      &mappings::Cohere2Mapping(),        &mappings::KimiLinearMapping(),
+      &mappings::DeepSeek2Mapping(),      &mappings::Mistral4Mapping(),
+      &mappings::QwenImageVaeMapping(),   &mappings::MingTransformerMapping(),
+      &mappings::VisionClipMapping(),     &mappings::AudioClipMapping(),
+      &mappings::NemotronHMapping(),      &mappings::GptOssMapping(),
+      &mappings::Mimo2Mapping(),          &mappings::Llama4Mapping(),
+      &mappings::MuseGlimmerMapping(),    &mappings::Eagle3Mapping(),
+      &mappings::Dflash2GgufMapping(),    &mappings::Dflash2HfMapping(),
+      &mappings::Qwen35MtpMapping(),      &mappings::Qwen3TtsCodecMapping(),
+      &mappings::Qwen3TtsTalkerMapping(), &mappings::Qwen3TtsPredictorMapping()};
   return all;
 }
 

@@ -8,6 +8,7 @@
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "components/defs.h"
@@ -199,15 +200,36 @@ constexpr std::array kSliceParams{
               .required = false,
               .least = 0,
               .most = 4294967295.0,
+              .fallback = 0},
+    // > 0: `start` and `rows` count blocks of the input's rows / `blocks`
+    // (mask.causal's blocks: a step of every sequence).
+    ParamSpec{.name = "blocks",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
               .fallback = 0}};
+// The slice's first row and rows of `in_rows`, nullopt where the blocks do
+// not divide them.
+std::optional<std::pair<std::uint64_t, std::uint64_t>> SliceRows(const Instance& in,
+                                                                 std::uint64_t in_rows) {
+  const auto start = static_cast<std::uint64_t>(in.params.Int("start"));
+  const auto rows = static_cast<std::uint64_t>(in.params.Int("rows"));
+  const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
+  if (blocks == 0) return std::pair{start, rows};
+  if (in_rows % blocks != 0) return std::nullopt;
+  const std::uint64_t per = in_rows / blocks;
+  return std::pair{start * per, rows * per};
+}
 std::expected<FragmentOut, std::string> SliceTokenEmit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = f.stream};
   if (!f.stream.valid()) return std::unexpected("spatial row slice operands");
   const bool spatial = f.spatial_layout || f.b.tensor(f.stream).shape().rank > 2;
   const auto& x = f.b.tensor(f.stream);
-  const auto start = static_cast<std::uint64_t>(f.instance.params.Int("start"));
-  const auto rows = static_cast<std::uint64_t>(f.instance.params.Int("rows"));
   const auto in_rows = x.ne(1);
+  const auto sliced = SliceRows(f.instance, in_rows);
+  if (!sliced) return std::unexpected("spatial row slice blocks do not divide its input");
+  const auto [start, rows] = *sliced;
   if (start >= in_rows || rows > in_rows - start ||
       (f.instance.params.Int("input_rows") != 0 &&
        static_cast<std::uint64_t>(f.instance.params.Int("input_rows")) != in_rows))
@@ -227,8 +249,9 @@ std::expected<FragmentOut, std::string> SliceTokenEmit(Fragment& f) {
 std::expected<void, std::string> SliceTokenReference(RefIO& io) {
   const auto& in = *io.instance;
   const auto in_rows = static_cast<std::uint64_t>(io.rows());
-  const auto start = static_cast<std::uint64_t>(in.params.Int("start"));
-  const auto rows = static_cast<std::uint64_t>(in.params.Int("rows"));
+  const auto sliced = SliceRows(in, in_rows);
+  if (!sliced) return std::unexpected("spatial row slice reference blocks");
+  const auto [start, rows] = *sliced;
   if (in_rows == 0 || io.stream.empty() || io.stream.size() % in_rows != 0 || !io.weights.empty() ||
       start >= in_rows || rows > in_rows - start ||
       (in.params.Int("input_rows") != 0 &&
@@ -405,8 +428,9 @@ std::expected<SpatialShape, std::string> SliceSpatialShape(const Instance& insta
                                                            std::optional<SpatialShape> auxiliary) {
   if (!SpatialElements(shape))
     return std::unexpected("spatial dimensions exceed representable storage");
-  const auto start = static_cast<std::uint64_t>(instance.params.Int("start"));
-  const auto rows = static_cast<std::uint64_t>(instance.params.Int("rows"));
+  const auto sliced = SliceRows(instance, shape.height);
+  if (!sliced) return std::unexpected("spatial row slice blocks do not divide its input");
+  const auto [start, rows] = *sliced;
   if (auxiliary || start >= shape.height || rows > shape.height - start ||
       (instance.params.Int("input_rows") != 0 &&
        static_cast<std::uint64_t>(instance.params.Int("input_rows")) != shape.height))

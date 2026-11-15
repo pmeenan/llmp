@@ -267,6 +267,51 @@ TEST(CodecBlocks, SequenceRopeRotatesWholeHeadsByTheFrame) {
            .owners = {{5, 1, 16, 1}, {2, 1, 16, 1}}});
 }
 
+// The predictor's blocked forms (slice P6a-2d): F independent sequences of
+// `blocks` steps as [1, F · blocks, C], row f + F j sequence f's step j.
+TEST(CodecBlocks, BlockedFormsTreatEveryFrameAsItsOwnSequence) {
+  RunCase({.name = "mask.causal blocks",
+           .component = {.kind = "mask.causal", .params = {{"blocks", std::int64_t{4}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{1, 12, 2, 1}, {1, 4, 1, 1}}});
+  RunCase({.name = "mask.causal blocks window",
+           .component = {.kind = "mask.causal",
+                         .params = {{"blocks", std::int64_t{4}}, {"window", std::int64_t{2}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{1, 8, 2, 1}, {8, 1, 1, 1}}});
+  RunCase({.name = "rope.spatial sequence blocks",
+           .component = {.kind = "rope.spatial",
+                         .params = {{"base", 100.0},
+                                    {"blocks", std::int64_t{3}},
+                                    {"heads", std::int64_t{2}},
+                                    {"layout", std::string("sequence")}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{1, 6, 16, 1}, {1, 3, 16, 1}}});
+  RunCase({.name = "slice.spatial blocks",
+           .component = {.kind = "slice.spatial",
+                         .params = {{"blocks", std::int64_t{4}},
+                                    {"rows", std::int64_t{2}},
+                                    {"start", std::int64_t{1}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{1, 8, 3, 1}, {1, 12, 3, 1}}});
+  RunCase({.name = "lookup.codebook rows",
+           .component = {.kind = "lookup.codebook",
+                         .params = {{"codebooks", std::int64_t{2}},
+                                    {"dim", std::int64_t{3}},
+                                    {"entries", std::int64_t{6}},
+                                    {"index", std::int64_t{1}},
+                                    {"rows", true}},
+                         .weights = {{.role = "table", .tensor = "e"}}},
+           .tensors = {F32("e", {3, 6})},
+           .values = {Values(18, 3)},
+           .owners = {{2, 4, 1, 1}, {2, 1, 1, 1}},
+           .codes = 6});
+}
+
 TEST(CodecBlocks, GeluErfActivation) {
   RunCase({.name = "activation.elementwise gelu_erf",
            .component = {.kind = "activation.elementwise",

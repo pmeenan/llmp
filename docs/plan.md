@@ -4212,6 +4212,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             today, not stored), generation feeding each frame's side rows, EOS and
             suppression, the `kTokens` edge, `ModelInfo.speech` and the route,
             then the remaining gates.
+          - *P6a-2d part 1 done (2026-11-15):* the code predictor as a typed
+            stage, `qwen3_tts_predictor` (`--component predictor`; engine-components.md
+            "Speech talkers"), reading the talker's post-final-norm tap (hidden prompts
+            take side IDs) and the frames' codes; teacher-forced codes 1..15 pass
+            prereg-talker.json's gate on all four clips against qwen-tts F32 (agreement
+            0.974 to 0.986 against BF16's 0.929 to 0.961, mean KL 1.2e-4 against
+            BF16's 2.2e-3 to 2.4e-3; `qwen3_tts_predictor_gpu_test`). Owed next, in
+            order: the port codes' range check, the per-frame generation loop (one
+            run of the stage a step, or the unrolled graph), frames on the images
+            axis (the mask is O(F^2)), the prompt from text with stored control IDs,
+            generation feeding side rows, EOS and suppression, the `kTokens` edge,
+            `ModelInfo.speech` and the route, then the remaining gates; the 1.7B
+            projection is mapped but not imported.
             Still open in P6a: the talker's execution (its mapping landed in
             P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook

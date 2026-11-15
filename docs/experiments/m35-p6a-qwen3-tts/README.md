@@ -142,3 +142,22 @@ state; and the model's tokenizer (its kept vocab.json and merges.txt read as
 Qwen2's fast layout) encodes each clip's assistant text to upstream's IDs.
 The code predictor's forced logits (`cp`, codes 1..15) are in the same truth
 for the inner loop's gate (BF16's agreement 0.93 to 0.96).
+
+## P6a-2d: the code predictor's teacher-forced codes 1..15
+
+The same gate (`teacher_forced_codes`, codebooks 1..15) and truth (`forced1`'s
+`<clip>.{float32,bfloat16}.cp.f32`: each upstream predictor fed its own talker's
+hidden rows and the frame's earlier codes). `tests/unit/qwen3_tts_predictor_gpu_test.cc`
+imports the talker and the predictor (`--component predictor`), composes them as a
+speech pipeline (the talker's post-final-norm tap into the predictor's typed stage,
+the frames' codes on its port) and scores every frame in one forward.
+
+| clip | frames | agreement ours | BF16 | mean KL ours | BF16 |
+| --- | --- | --- | --- | --- | --- |
+| tiny | 13 | 0.9744 | 0.9333 | 1.14e-4 | 2.21e-3 |
+| short | 27 | 0.9852 | 0.9605 | 1.20e-4 | 2.43e-3 |
+| medium | 56 | 0.9845 | 0.9286 | 1.19e-4 | 2.36e-3 |
+| long | 76 | 0.9860 | 0.9404 | 1.18e-4 | 2.40e-3 |
+
+Passes on every clip on both measures (spark, 2026-11-15, job `p6a2d-g3`,
+spark-native); the same request scores bit for bit again.
