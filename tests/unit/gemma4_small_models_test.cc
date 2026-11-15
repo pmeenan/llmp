@@ -7,7 +7,7 @@
 // components, its last shared_kv_layers layers reading their type's last
 // owning layer's K and V (transformers' store_full_length_kv, llama.cpp's
 // n_layer_kv_from_start), every layer reading its slice of the per-layer
-// inputs, and (where gated) the gated import's native inventory and spec
+// inputs, and (where gated: E4B's GGUFs and E2B Q8_0) the gated import's native inventory and spec
 // digest, which the format's approval pins (runtime/approvals.cc; gates re-run
 // after X3's GGML patch 0017, README).
 
@@ -41,6 +41,14 @@ namespace {
 
 constexpr std::string_view kArchive = "/mnt/llm/checkpoints/hf/";
 
+// The spec every gated E4B format executes.
+constexpr std::string_view kE4bSpecDigest =
+    "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f";
+
+// The spec E2B Q8_0 executes (F16f-a).
+constexpr std::string_view kE2bSpecDigest =
+    "1082872883a9c704fe972ba3067041ebdb911dce56c3b190b662ad5e591d128b";
+
 struct Case {
   std::string_view path;  // under the archive: a file, or a revision directory
   std::uint32_t layers, shared, width;
@@ -48,11 +56,8 @@ struct Case {
   // inventory: none pinned).
   std::size_t tensors = 0;
   std::string_view inventory{};
+  std::string_view spec = kE4bSpecDigest;
 };
-
-// The spec every gated E4B format executes.
-constexpr std::string_view kE4bSpec =
-    "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f";
 
 class Gemma4SmallModelsTest : public ::testing::TestWithParam<Case> {};
 
@@ -113,7 +118,7 @@ TEST_P(Gemma4SmallModelsTest, NormalizesWithKvSharedLayersAndPerLayerInputs) {
   const runtime::Approval gated{.tensors = c.tensors, .inventory = c.inventory};
   const auto inventory = runtime::internal::CheckInventory(plan->canonical(), gated);
   EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
-  EXPECT_EQ(base::ToHex(plan->spec().Digest()), kE4bSpec);
+  EXPECT_EQ(base::ToHex(plan->spec().Digest()), c.spec);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -144,7 +149,8 @@ INSTANTIATE_TEST_SUITE_P(
              2560},
         Case{"unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/"
              "gemma-4-E2B-it-Q8_0.gguf",
-             35, 20, 1536},
+             35, 20, 1536, 541, "f105ffcdec1c32f1f5c80751677e0899947e7fbeb374ee0cd6fd1eebb383e834",
+             kE2bSpecDigest},
         Case{"unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/"
              "gemma-4-E2B-it-Q4_K_M.gguf",
              35, 20, 1536},

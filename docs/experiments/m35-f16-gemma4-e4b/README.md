@@ -495,6 +495,72 @@ model's own turn, against transformers BF16
   approval (`runtime/approvals.cc`) needs an E2B source receipt, a measured
   envelope (no E2B concurrency or context run exists) and the shared set.
 
+## 10. F16f-a: E2B Q8_0 approved (2026-11-15)
+
+**Source receipt** (`unsloth/gemma-4-E2B-it-GGUF@0314792d`,
+`gemma-4-E2B-it-Q8_0.gguf`): SHA-256 `605d3c26...d32d053`, 5,048,352,864
+bytes, equal to the archive's `llmp-archive.json`. A fresh import with main
+`4a8eb4eb` gives **541 tensors**, artifact `300bca1b...` (the earlier
+`69a38355...` import predates later importer changes; F16f-q's gate ran on
+it). Native inventory `f105ffcd...`, spec `10828728...` (E2B's own: 35 layers,
+20 KV-shared, width 1,536), pinned by `Gemma4SmallModelsTest` and
+`gemma-4-e2b-it-q8_0` in `runtime/approvals.cc`.
+
+**Quality re-confirmed on `300bca1b...`** (job `f16fa-q`, `spark`, same
+prompts, truth and bounds as section 9): 1,024 targets, mean |dNLL| 0.09125,
+1 hard mismatch, PPL -1.87% against transformers BF16; bounds 0.100 / 5 /
+3.4475%: pass, the same numbers as on the earlier artifact.
+Contamination (F5, 4 slots, same job): order-independent, same-prompt rows
+identical, teacher-forced solo rows equal batched rows (mean and max |dNLL| 0).
+
+**Speed** (job `f16fa-speed`, `spark`, exclusive; this tree's spark-native
+runtime, main `4a8eb4eb` plus the approval; llama-server b11429 with its defaults; F1's `bench.py`,
+1,024-ID prompts, greedy; page cache dropped before every arm; arms alternated
+native, llama, llama, native, for `speed` and again for `batch`; native takes
+its policy's 512-row chunk; mean of the repeats):
+
+| | native | llama-server | native vs llama |
+| --- | ---: | ---: | ---: |
+| 8K prefill tok/s | 19,002 | 7,713 | +146% |
+| 8K decode tok/s | 76.7 | 57.4 | +34% |
+| 32K prefill tok/s | 16,345 | 6,206 | +163% |
+| 32K decode tok/s | 68.8 | 54.1 | +27% |
+| C1 / C2 / C4 aggregate decode tok/s | 79.2 / 103.2 / 150.3 | 59.7 / 85.9 / 126.7 | +33% / +20% / +19% |
+
+Per-arm values (2 arms x 2 repeats; C1/C2/C4): native C1 79.8 / 78.7, C2
+103.7 / 102.8, C4 145.1 / 155.5; llama C1 56.8 / 62.6, C2 80.7 / 91.1, C4
+122.8 / 130.6. Native's lowest C4 arm is still +14% over llama's highest. C8 and C12 (information): native 183 / 166 and 182 / 203;
+llama 150 / 134 and 151 / 161. D-085 (within 10% of llama-server): met in every cell.
+
+**Greedy rule at C1-C4** (`bench.py batch`, near-tie 0.5 nats):
+C1 and C2 equal their solo runs in both arms; at C4 request 2 parts from its
+solo run at its first token, in both native arms, at a solo top-1/top-2 margin of **0.509
+nats, 0.009 above the 0.5 rule**, so `greedy_ok` prints False there (llama.cpp's own C4 request 2
+parts at the first token at margins 0.100, in both its arms, and its C12 at 0.077-1.21). Native C8
+request 3 parts at a 0.200 margin (inside). Not a contamination: F5's
+teacher-forced check above is exact (0), so the solo and batched prefill rows are
+identical. The cause of the first-token part is not established (the solo
+request asks for top-2 `logprobs`; the batched one does not).
+Batching works: C1-C12 run, greedy, order-independent. The deviation is
+recorded and not loosened (the gate here is the exact invariants of
+rule 11, which hold, not agreement with a single solo run).
+
+**Envelope** (approved, measured only): context 8,192 and four owners (C1-C4),
+as E4B's. Speed at 32K above is measured with one slot at a 40,960 context
+(past the envelope; served unqualified with a warning, D-102). C8-C12
+and contexts above 8K are not claimed.
+
+**Checks:** `Gemma4SmallModelsTest` pins E2B Q8_0 (tensors, inventory, spec).
+Shared `-LE 'models|timing'` set on the final tree (`f16fa-shared3`, `spark`,
+spark-native): 4,904 of 4,904 passed, two timing tests disabled, one profile skip
+(`MediaDecode.CoreProfileRefusesByNameAndKeepsPngAndJpeg`). Gemma 4 `models`
+tests (`f16fa-models2`): 29 of 34 passed (the 18 Gemma4SmallModels cases, the specs,
+mapping, import and five serving suites, `VisionEncoderGpuGemma4`) before its
+60-minute step ended inside `VisionServingGpuGemma4` (as in F16e; vision, not
+touched here); `ComponentsGemma4ModelsGpu`, `ComponentRunnerGemma4Gpu` and
+`KvSharedVerifyEquivalenceGpu` then passed 3 of 3 (`f16fa-models3`). Not run:
+`VisionServingGpuGemma4` and its Drafter.
+
 ## Files
 
 In the repository (uncommitted, worktree `/home/pmeenan/src/llmp-wt/f16`):

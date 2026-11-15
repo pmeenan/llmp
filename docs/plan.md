@@ -321,9 +321,13 @@ D1, D2 and T9 landed; details in the audit above):
       llama.cpp's own spread (0.100 / 5 / 3.45%; llama.cpp 0.092-0.096, 1-3 hard; native is at or below it)
       ([section 9](experiments/m35-f16-gemma4-e4b/README.md#9-f16f-q-e2b-q8_0-re-gated-on-quality-2026-11-15)).
       Quality passes; the approval (`runtime/approvals.cc`) is **F16f-a**.
-- [ ] **F16f-a** approve E2B Q8_0 (after F16f-q): source receipt, a measured
-      envelope (C1-C4 at 8K against llama-server; none exists), `Gemma4SmallModelsTest`
-      inventory, the shared set.
+- [x] **F16f-a** approve E2B Q8_0 (2026-11-15): source receipt, 541-tensor
+      inventory and spec pinned in `Gemma4SmallModelsTest`, approval `gemma-4-e2b-it-q8_0`
+      (envelope C4 at 8K). Against llama-server on the same Spark: 8K/32K prefill
+      +146%/+163%, decode +34%/+27%, C1/C2/C4 +33%/+20%/+19%; quality re-confirmed on the
+      fresh import `300bca1b…`. C4 greedy rule: one request parts 0.009 nats over the 0.5 rule at
+      its first token (invariants exact)
+      ([section 10](experiments/m35-f16-gemma4-e4b/README.md#10-f16f-a-e2b-q8_0-approved-2026-11-15)).
 - [x] **I2 D256** folded into K2 (2026-11-14). D256 at 3 or 4 query heads a KV head now runs the 4-head MMA tiles for prefill (16/4 attention at 512 rows: 0.074 of the vector kernel's time); one-row decode keeps the vector kernel on Ada and later. Clef-Flash's record latencies were not re-measured end to end (K2 … [Record](m35-record.md#plan-entry-i2-d256).
 - [x] **VQ/Gemma verify** D-092's exact verify is the opt-in `exact_verify` setting, qualified on Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF stores and refused elsewhere. (2026-11-14) [Record](m35-record.md#plan-entry-vqgemma-verify).
 - [x] **J3** Gemma 4 26B-A4B and 31B join owners outside the bounded envelope too (>8,192 context or >4 slots): the two unbounded rules of `src/spec/mappings/gemma4.cc` no longer set `owners_alone`. [Record](m35-record.md#plan-entry-j3).
@@ -1854,7 +1858,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           - E4B w4a16 ct now imports (F11-1's `weight_shape` publication).
             Its gate against vLLM is owed, and its affine decode products
             wait on F11-2b's speed exception.
-          - E2B's other formats are ungated. Q8_0 passed its quality gate (F16f-q) and waits on F16f-a. Then the
+          - E2B's other formats are ungated (Q8_0 is approved, F16f-a). The
             E2B BF16, Q4_K_M, qat GGUFs, safetensors and w4a16 follow, by the
             same recipe as E4B's (`gate.sh`, `F16_QUANT`).
           - History speculation for per-layer-input and KV-shared targets,

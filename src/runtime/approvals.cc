@@ -93,6 +93,13 @@ constexpr std::array kGemma4E4bQatQ40Sources{
                   5154941280ULL},
 };
 
+// Gemma 4 E2B Q8_0 (F16f-a, docs/experiments/m35-f16-gemma4-e4b, section 10).
+constexpr std::array kGemma4E2bQ8Sources{
+    SourceReceipt{"gemma-4-E2B-it-Q8_0.gguf",
+                  "605d3c2647d7c58c1e4b5375ccb5702acf94c2611b4c8d4877812f8fdd32d053",
+                  5048352864ULL},
+};
+
 constexpr std::array kGemma26AssistantSources{
     SourceReceipt{"mtp-gemma-4-26B-A4B-it.gguf",
                   "6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b", 461766816ULL},
@@ -642,6 +649,20 @@ constexpr std::array kApprovals{
              .tensors = 666,
              .inventory = "682fcb2c77d22d940ea9fa0df4bb220d924107d2ab3b2a9923e09a48c5dd31c5",
              .spec = "e739c170c33afb31773ec3ea1012d26a834bb523c1c029fdf7ec1314712ac60f",
+             .tied_output = true,
+             .max_context = kGemma4E4bContext,
+             .max_slots = kGemma4E4bOwners,
+             .gates = kGemma4PerLayer},
+    // E2B Q8_0 (F16f-a): quality against transformers BF16 in its turn (F16f-q),
+    // envelope C4 at 8K as E4B's. Spec and inventory: gemma4_small_models_test.cc.
+    Approval{.name = "gemma-4-e2b-it-q8_0",
+             .label = "Gemma4 E2B",
+             .architecture = "gemma4",
+             .container = "gguf",
+             .sources = kGemma4E2bQ8Sources,
+             .tensors = 541,
+             .inventory = "f105ffcdec1c32f1f5c80751677e0899947e7fbeb374ee0cd6fd1eebb383e834",
+             .spec = "1082872883a9c704fe972ba3067041ebdb911dce56c3b190b662ad5e591d128b",
              .tied_output = true,
              .max_context = kGemma4E4bContext,
              .max_slots = kGemma4E4bOwners,

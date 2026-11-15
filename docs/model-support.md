@@ -217,7 +217,7 @@ new pin or source change.
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; joined owners beyond (J3) | not verified; bounded controls only (below) |
-| [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | E4B's five gated GGUFs approved (M3.5 slices F16e, X3): per-layer inputs and KV-shared layers, C4 at 8K; E2B Q8_0 passes its quality gate, not approved (F16f-a) | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
+| [Gemma 4 E4B and E2B](#gemma-4-e4b-and-e2b) text decoders (GGUF Q8_0, Q4_K_M, BF16, QAT; BF16 safetensors) | target | E4B's five gated GGUFs approved (M3.5 slices F16e, X3): per-layer inputs and KV-shared layers, C4 at 8K; E2B Q8_0 approved (F16f-a) | short (and Q8_0 depth) teacher-forced gates against llama.cpp and transformers; speed gaps at 32K open (K2) |
 | [Gemma 4 26B-A4B EXL3](#gemma-4-26b-a4b-and-31b) 2.54 and 4.10 bpw (`turboderp/gemma-4-26B-A4B-it-exl3`) | target | Served (M3.5 D2f-2a, on the shared engine; no drafter) | in Gemma 4's own turn, mean |dNLL| against transformers BF16 inside the truth-spread bounds on both rates (4.10 bpw 0.1855-0.1877 against 0.194; 2.54 bpw 0.4785-0.4803 against 0.485; ExLlamaV3 0.1866-0.1899 / 0.4783-0.4812); speed exceptions recorded: decode 0.85-0.94x of ExLlamaV3 (fused, D2f-2c open), prefill 0.07-0.16x (D2f-2b open) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
@@ -1648,7 +1648,7 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   | `unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4f` UD-Q4_K_XL | `248bf443…` | vs llama.cpp 0.125 |
   | `google/gemma-4-E4B-it-qat-q4_0-gguf@4b4a2c1d` | `683d6200…` | vs llama.cpp 0.079 |
   | `google/gemma-4-E4B-it@ee0ef602` BF16 safetensors | `79665e8b…` | vs transformers 0.094 (BF16) / 0.029 (F32), after F16's RoPE-fusion fix |
-  | `unsloth/gemma-4-E2B-it-GGUF@0314792d` Q8_0 | `69a38355…` (shared K/V not imported) | agreement gate failed its PPL bound (+4.0–5.8% against 3.911%) with F16-accumulating flash attention; re-gated on quality in the model's turn against transformers BF16 (F16f-q, 2026-11-15): 0.0913 / 1 hard / −1.87% inside bounds 0.100 / 5 / 3.45% from llama.cpp's own spread; **quality passes, not approved** (no E2B envelope measured) |
+  | `unsloth/gemma-4-E2B-it-GGUF@0314792d` Q8_0 | `69a38355…` (shared K/V not imported) | agreement gate failed its PPL bound (+4.0–5.8% against 3.911%) with F16-accumulating flash attention; re-gated on quality in the model's turn against transformers BF16 (F16f-q, 2026-11-15): 0.0913 / 1 hard / −1.87% inside bounds 0.100 / 5 / 3.45% from llama.cpp's own spread; **quality passes**; approved as `gemma-4-e2b-it-q8_0` (F16f-a, 2026-11-15; artifact `300bca1b…`, 541 tensors, same quality re-confirmed; envelope C4 at 8K; [section 10](experiments/m35-f16-gemma4-e4b/README.md#10-f16f-a-e2b-q8_0-approved-2026-11-15)) |
 - **qat UD-Q2_K_XL** (F16e-rest, 2026-11-14,
   [section 8](experiments/m35-f16-gemma4-e4b/README.md#8-f16e-rest-qat-ud-q2_k_xl-2026-11-14)):
   `unsloth/gemma-4-E4B-it-qat-GGUF@8c5a9e4f`, artifact `493ff8dd…`.
@@ -1662,7 +1662,7 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   safetensors as `78fff840…` (666 tensors; QAT UD-Q4_K_XL and google q4_0 were 666 already).
 - **Approvals (X3; qat UD-Q2_K_XL F16e-rest):** E4B Q8_0, Q4_K_M (on its quality gate), BF16, qat
   UD-Q4_K_XL, qat UD-Q2_K_XL and google qat q4_0 GGUFs, envelope C4 at 8K (`runtime/approvals.cc`; inventories
-  and spec pinned by `Gemma4SmallModelsTest`). Not E2B. The policy for
+  and spec pinned by `Gemma4SmallModelsTest`). E2B: Q8_0 only (F16f-a). The policy for
   per-layer-input targets takes 512-row prompt chunks.
 - **Q8_0 outside the GB10 I16 grant (D3a-f, 2026-11-11):** the prepared-I16
   Q8 products are granted only on the GB10 (sm_121) at 1–15 rows; elsewhere
@@ -1695,7 +1695,13 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
     numbers +60%/+67% prefill, +15% 32K decode, C4 −8.9%
     ([K2 report](experiments/m35-k2-group4-attention/README.md)); quality
     re-gated against llama.cpp (short and depth pass).
-  - No speed evidence for the other approved formats or for E2B.
+  - No speed evidence for the other approved formats.
+  - **E2B Q8_0** (F16f-a, against llama-server b11429, same Spark, arms alternated):
+    8K/32K prefill +146%/+163% (19.0K/16.3K tok/s), decode +34%/+27% (76.7/68.8
+    tok/s), C1/C2/C4 aggregate decode 79.2/103.2/150.3 against 59.7/85.9/126.7
+    (+33%/+20%/+19%). Greedy rule at C4: request 2 parts at its first token at a
+    0.509-nat solo margin (0.009 over the 0.5 rule; teacher-forced solo and
+    batched rows are exactly equal) (section 10).
 - **Not covered:** the E4B assistant, the image and audio towers (P4), and
   media prompts with per-layer inputs (refused).
 
