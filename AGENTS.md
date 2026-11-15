@@ -425,8 +425,9 @@ the commit gate.
     - *A speed-only feature must win where it runs (owner, 2026-11-15).*
       D-085's 1.10x band is for changes not meant to change speed. A feature
       whose only purpose is speed (speculation, a fast path, a fusion) runs
-      only in cells where it is at least 1.05x the better baseline (repeats,
-      non-overlapping ranges); elsewhere its policy picks the baseline, and
+      only in cells where it is at least 1.05x the better baseline (or a
+      smaller gain shown by at least 3 runs per arm with non-overlapping
+      ranges); elsewhere its policy picks the baseline, and
       running anywhere it is slower is a failed gate. That policy is generic
       engine logic driven by measured costs (shape, batch, acceptance,
       calibration), never a per-model or per-family switch.
