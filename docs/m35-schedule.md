@@ -240,6 +240,12 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   and Qwen3.8 models tests (spark-b, job `ic7b-models`; the two video-prompt G4 cases skip by design
   while P5 refuses video). One `DISABLED_` timing benchmark not run. HExp (dd7d8ca2) and DocIn-2b
   (7c5f657f) landed after it with their own shared-set runs.*
+- **IC-8:** after HExp, DocIn-2b, T6a-1, F16e, P6a-1, D2f-1, T6a-2, P6a-2a, P6a-2b and F11-2b.
+  *2026-11-15 on main 42739f1d: 4,893/4,894 shared (spark-b, job `ic8`; the one skip is the
+  core-profile `MediaDecode` case; two `DISABLED_` timing benchmarks not run), then 83/85 models
+  tests (spark, job `ic8-models`: Gemma 3/4, verify, history rows, vision, audio, Qwen3.8, DeepSeek,
+  dense decoders, EXL3, M35 real weights, hidden export, TTS; the two G4 video-prompt cases skip by
+  design). The spark-job page-cache drop (fc434ea4) and PCache (06746a9a) landed after it.*
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
