@@ -497,7 +497,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   };
   tokenizer::StreamDecoder decoder(llm.tokenizer(), {});
   GenerateOptions options{.max_tokens = max_tokens,
-                          .stop = true,
+                          .stop = !request.options.ignore_eos,
                           .keep_logits = false,
                           .sampling = std::nullopt,
                           .seed = 0,

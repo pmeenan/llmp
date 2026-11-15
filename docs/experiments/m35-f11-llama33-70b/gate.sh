@@ -26,6 +26,9 @@
 #   gate.sh vllm-bounds OUT FMT       vLLM's own spread over its geometries -> bounds-PHASE-FMT.json
 #                                     (prereg.json; refuses to overwrite)
 #   gate.sh native OUT FMT ARTIFACT   llmp-runtime, prefill chunk 512, F16 K/V, both phases
+#                                     (CHUNK=N: prefill chunk N; 16 runs every linear as a
+#                                     decode product, F11-2b; PHASES="short": one phase, also
+#                                     for quality)
 #                                     -> OUT/native-PHASE-FMT.jsonl
 #   gate.sh compare OUT FMT           native against every reference geometry, each phase (agreement)
 #   gate.sh truth OUT FMT             the truth arm: transformers' Llama modules in float32 over the
@@ -185,9 +188,9 @@ PY
     ;;
   native)
     fmt="${3:?FMT}" artifact="${4:?ARTIFACT}"
-    for p in short depth; do
+    for p in ${PHASES:-short depth}; do
       python3 "$f1/native.py" serve --runtime "$runtime" --store "$data/store" --artifact "$artifact" \
-        --out "$out/native-$p-$fmt-run" --slots 1 --context 10240 --chunk 512 --alias llama33 -- \
+        --out "$out/native-$p-$fmt-run" --slots 1 --context 10240 --chunk "${CHUNK:-512}" --alias llama33 -- \
         bash -c 'exec python3 -I -B "$0" openai --base "$LLMP_BASE" --model "$LLMP_MODEL" "$@"' \
         "$ref/logits.py" --prompts "$out/prompts-$p.json" --top-k 20 --engine llmpalooza \
         --engine-pin "llmp-runtime $(sha256sum "$runtime" | cut -c1-64)" \
@@ -211,13 +214,13 @@ PY
     sha256sum "$out/$name-short-$fmt.jsonl" "$out/$name-depth-$fmt.jsonl" ;;
   quality)
     fmt="${3:?FMT}" truth="${4:-truth}"
-    python3 -I -B - "$out" "$here" "$fmt" "$truth" << 'PY'
+    python3 -I -B - "$out" "$here" "$fmt" "$truth" "${PHASES:-short depth}" << 'PY'
 import json, pathlib, sys
 out, here, fmt, tname = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 sys.path.insert(0, str(here / "../../../tools/reference"))
 import logits
 status = 0
-for phase in ("short", "depth"):
+for phase in sys.argv[5].split():
     truth = logits.Dump(str(out / f"{tname}-{phase}-{fmt}.jsonl"))
     def against(path):
         r = logits.compare(logits.Dump(str(path)), truth, 0.5)

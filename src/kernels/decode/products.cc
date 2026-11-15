@@ -376,6 +376,7 @@ Status RunVector(const Product& p, Stream stream) {
   a.x_stride = x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
+  a.vector_path = p.vector_path;
   return LauncherFor(id, Template::kVector)(a, stream);
 }
 
@@ -575,12 +576,13 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   a.outputs = static_cast<std::uint32_t>(p.outputs);
   a.rows = static_cast<std::uint32_t>(p.rows);
   a.x = gx;
-  a.x2 = ux;
+  a.x2 = ux != gx ? ux : nullptr;  // one input: the kernels read x once
   a.x_stride = x_stride;
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.glu = static_cast<std::uint8_t>(p.glu.kind);
   a.limit = p.glu.limit;
+  a.vector_path = p.vector_path;
   return launch(a, stream);
 }
 

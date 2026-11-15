@@ -1,0 +1,60 @@
+{
+  "slice": "F11-2b (M3.5): affine decode products on tensor cores (vector and vector_glu, 1 to 16 rows)",
+  "written": "2026-11-14, before any measured run of this slice",
+  "change": "llmp.decode.{vector,vector_glu}.affine.split (and permuted_split, which runs split's kernel over its gathered input) for 4-bit affine weights with groups a multiple of 32: a warp per 16 output rows, mma.sync m16n8k16 with the codes minus the zero point (AWQ/GPTQ/CT) or minus 8 (MLX, bias folded to b + 8s) exact in the tile element (F16 for f16_activations, BF16 otherwise) and the F32 input split into a sum of two (F16) or three (BF16) elements of that type; each chunk of one group's values is scaled by its F32 scale (plus offset times the chunk's input sum) into F32 accumulators; split-K across a block's warps by output count and K only, reduced in a fixed order; rows 1-8 one n-tile, 9-16 two. Every row's arithmetic is independent of the other rows (row-invariant). Other bit widths, groups and devices below sm_80 keep the previous F32 vector kernel. No weight relayout.",
+  "kernel_bench": {
+    "harness": "llmp_decode_templates --case affine_decode (new), spark-b --gpu: Llama 3.3 70B q/v/o/down and gate+up (GLU) shapes and Qwen3.8 27B MLX shapes, AWQ (g128 zero points F16), GPTQ-style (g128 symmetric F16 scales, zero points 8) and MLX (g64 BF16 scales and biases) formats, rows 1, 2, 4, 8, 16; weights rotated over copies larger than L2; reports effective weight GB/s. Old arm: the same benchmark binary of the main refbuild (its vector template).",
+    "use": "informational: tuning split and launch shape; the gate is end to end"
+  },
+  "quality": {
+    "rule": "F11's gate.sh quality (../m35-f11-llama33-70b/prereg.json quality.truth_rule) with native at prefill chunk 16 (CHUNK=16) so every linear runs the decode products: per phase native passes when its mean |dNLL| from the FP32 truth <= vLLM's smallest, |PPL change| <= vLLM's largest and hard mismatches <= vLLM's largest. The same chunk-16 run of the main refbuild is recorded beside it (not a gate: the product's arithmetic changes, the truth decides).",
+    "formats": [
+      "awq",
+      "gptq",
+      "ct"
+    ],
+    "unit": "decode_gpu_test's existing bounds for the vector template (F32-level, (k + 4) 2^-24 of sum |w x|) and its bit-exact row invariance hold unchanged; no test bound is loosened",
+    "served": "Qwen3.8 Flash Next MLX 4-bit (served, artifact 9d322a6d...): its models tests pass, and its greedy decode at chunk 16 is compared with main's (token agreement reported; a divergence is judged against the TensorFold MLX reference's Teacher32 argmax as model-support.md records, not against main)"
+  },
+  "speed": {
+    "comparators": "vLLM (F11 section 5, same hosts): AWQ v0.33.0 C1 decode 5.54 tok/s (8K prompt), C1/C2/C4 aggregate 5.92/11.66/22.70 (1K prompts); GPTQ pre-#54809 5.58, 5.91/11.60/22.57. The main-tip refbuild on the same host, same artifacts.",
+    "cells": "gate.sh native-bench speed (8K prompt, 128 tokens, 3 repeats, medians) and batch (1,024-token prompts, 128 tokens, cells 1, 2, 4, slots 4) for AWQ and GPTQ, both arms on one host; Qwen3.8 Flash Next MLX (served) and TensorFold/Qwen3.8-27B-MLX-4bit decode C1 against main only (vLLM serves no MLX)",
+    "bound": "D-085: target native >= vLLM / 1.10 for C1 decode and for C2/C4 aggregate; report either way. No regression: every cell >= main / 1.10 (MLX models included), prefill unchanged within 1.10x",
+    "fail_fast": "probe: AWQ C4 batch cell first (the worst gap), then C1"
+  },
+  "decision_tree": [
+    "A. Quality passes for AWQ, GPTQ, CT; C1 and C4 within 1.10x of vLLM; no cell regresses beyond 1.10x of main: land, and F11's speed exception closes for decode.",
+    "B. Quality passes, every cell faster than main but C1 or C4 still more than 1.10x behind vLLM: land the faster kernel (strictly better), narrow F11's exception to the measured remaining gap with the kernel-level bandwidth figures, and name the next lever (weight relayout for wider loads, x staged in shared memory).",
+    "C. A format fails quality at chunk 16: check whether main fails it too at chunk 16 (then it is not the products'); if only the new kernel fails, move to the three-part input split for that element or fix the arithmetic; never loosen the rule.",
+    "D. A unit bound fails: fix the arithmetic (three-part split, codes centred), never the bound.",
+    "E. A cell or a served MLX model regresses beyond 1.10x of main: tune split/shape for that shape or keep the old kernel for it (eligibility by shape and format only, never by rows); do not land a regression.",
+    "F. Row invariance fails (bit-exact): the kernel must not depend on the other rows; fix before landing."
+  ],
+  "addendum_2026-11-14": {
+    "written": "2026-11-14, after the kernel and unit work and before the end-to-end quality, speed and MLX runs",
+    "shape_rule": "VectorPath::kAuto (production) takes the tensor-core form only when N*K/2 (twice for a GLU) >= 64 KiB x SMs (3 MiB on a GB10), from N, K, the format and the device, never the rows; below it the F32 VectorKernel runs at every row count. No tuning knobs. Chosen from the product-level table (qwen27.v_proj at 2.5 MiB lost at one row, llama v_proj at 4 MiB gained).",
+    "mlx_model": "Qwen3.8 Flash Next MLX 4-bit (artifact 9d322a6d...), served. Its linears at group 64 BF16 scales/biases use the MLX affine form of the same kernel above the shape rule.",
+    "mlx_quality_method": "The m35-qwen38-tensorfold-quality-and-mlx method: llmp_qwen38_quality_diag --teacher-only --mode mlx_norm_fix (the artifact's double-folded norms corrected on device, as that report) on 9d322a6d... at chunk 16 and 512, against TensorFold MLX Teacher32 heads regenerated with the pinned container. Pass (recorded for main in that report: 32/32 argmax agreement, 28/32 target match, mean NLL 0.7866 at chunk 16 against TensorFold's 0.7995): the new kernel keeps 32/32 argmax agreement with TensorFold and 28/32 target match, and its mean NLL is <= TensorFold's x 1.05 (0.8395). The main refbuild's run on the same inputs is recorded beside it; agreement with main is reported, not gated.",
+    "mlx_speed": "C1/C2/C4 decode aggregate and 8K-prompt C1, new vs main refbuild on one host; bound new >= main / 1.10.",
+    "quality_bounds": "Llama 3.3 70B AWQ, GPTQ, CT: gate.sh quality (vLLM's own spread, ../m35-f11-llama33-70b/prereg.json) at CHUNK=16; the main refbuild's chunk-16 run recorded as the control.",
+    "speed_bounds": "AWQ, GPTQ C1 (8K prompt), C2, C4 (1,024-token prompts) on spark-b, both arms same host, same artifacts: new decode >= main decode / 1.10 (0.909) and, as the slice's aim, reported against vLLM's 5.54 (C1) and 22.70/22.57 (C4) tok/s.",
+    "decision_tree": [
+      "Quality passes (<= vLLM's smallest mean dNLL, <= largest PPL change and hard): continue. A format fails: run main at chunk 16; if main fails too it is not the products', else report the failure with numbers (no kernel logic change by this builder).",
+      "Speed >= 0.909 of main in every cell: continue; a cell below: re-measure once (thermal, rule: spark-thermal-timing), then report with numbers.",
+      "MLX model: Teacher32 per the method above; speed vs main as above; failures reported with numbers.",
+      "Models tests (ActOrderDeviceDecodeMatchesGptqModelOnRealWeights, decode_gpu_test *Affine*) must pass; the shared -LE 'models|timing' set must pass with no skipped surprises (-V read)."
+    ],
+    "corrections": "The change text above says groups 'a multiple of 32' and 'rows 1-8 one n-tile, 9-16 two': the kernel takes groups of 32, 64 or a multiple of 128 (96 and 192 keep the F32 kernel) and uses 1, 2, 4 or 6 n-tiles (one per 8 / parts rows). The GPTQ-style kernel-bench format uses random zero-point bytes, not a fixed 8."
+  },
+  "addendum_2026-11-14b": {
+    "written": "2026-11-14, after the review fixes (F16 input prescale, one GLU input, one m-tile) and before the runs below",
+    "input_range": "Unit test AffineVectorTilesKeepTheF32InputRange: rows N(0,1); N(0,1) with outliers 65504, -65504, 65519, 65520, -70000, 1e6, 3e7; N(0,1) x 2^20; x 2^-40. Pass: every output within the existing F32 vector bound (Tolerance(id, false, K)), the scaled rows' outputs bit-equal to row 0's x 2^20 / x 2^-40, every row bit-equal to its one-row product; the GLU over the same rows within ExpectGlu's bound.",
+    "kernel_bench": "llmp_decode_templates --case affine_decode, rows 1, 8, 16, 3 passes, spark-b --gpu, against f112b-table's production-path times (same host) and the F32 kernel in the same run. Pass: no cell's ratio F32/production more than 5% below f112b-table's (run noise), GLU cells report the gain.",
+    "mlx_speed_fixed_length": "bench.py batch (cells 1,2,4, 1,024-token prompts, 128 tokens) and speed (8K prompt, 128 tokens, 3 repeats) over a counting-sequence ID file (Qwen3.8's tokenizer on '1, 2, ..., 4000', 22,891 IDs; each window's greedy continuation keeps counting, so every request generates its 128 tokens; a request with fewer tokens voids its cell). New vs main refbuild 2e437051 on spark-b, same artifact 9d322a6d.... Bound: new decode >= main / 1.10 every cell. Decision: pass -> record; a cell below -> re-measure once after cool-down, then report with numbers."
+  },
+  "addendum_2026-11-14c": {
+    "written": "2026-11-14, after f112b-inst1/inst2 traced f112b-mlxre's 12.1 s instantiate to the run's page-cache condition (main stalled 7.0 s the same way after a 51 GB cache fill) and before the re-measure below",
+    "mlx_speed_remeasure": "The mlx_speed_fixed_length cells, both arms rebuilt on main 3421e39f (main arm: 3421e39f plus only the ignore_eos runtime patch), spark-b --gpu. Before each arm's server start the clean page cache of ~/src, ~/.local/share/llmp, ~/.cache and /tmp is dropped (POSIX_FADV_DONTNEED, RE-057). Two jobs, arm order alternating (batch main new new main / new main main new; 8K speed one start an arm each job). Per job: each cell's new mean decode >= main mean / 1.10; each new start's capture instantiate_seconds within 0.5 s of the same job's main starts' largest.",
+    "decision_tree": "Both jobs pass -> record, land. A cell or an instantiate below in one job -> one more job in the same form; pass there -> record all three. Below in two jobs -> report the regression with numbers and do not hand back land-ready."
+  }
+}

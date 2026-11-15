@@ -122,6 +122,7 @@ struct Product {
   // An act-order weight's gathered input (PermutedProductScratch bytes).
   void* scratch = nullptr;
   std::uint64_t scratch_bytes = 0;
+  VectorPath vector_path = VectorPath::kAuto;  // launch.h
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -173,6 +174,7 @@ struct GluProduct {
   std::uint64_t y_stride = 0;
   void* scratch = nullptr;  // act-order gate and up: PermutedGluScratch bytes
   std::uint64_t scratch_bytes = 0;
+  VectorPath vector_path = VectorPath::kAuto;
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
 

@@ -742,7 +742,7 @@ TEST(LiteralRequest, RefusesMalformedIdsAndUnimplementedSemanticFields) {
   for (const std::string_view field :
        {R"("logprobs":true)", R"("logprobs":-1)", R"("prompt_logprobs":4194305)", R"("echo":1)",
         R"("stream":true)", R"("best_of":2)", R"("suffix":"x")", R"("truncate_prompt_tokens":1)",
-        R"("allowed_token_ids":[1])", R"("ignore_eos":true)", R"("use_beam_search":true)",
+        R"("allowed_token_ids":[1])", R"("ignore_eos":1)", R"("use_beam_search":true)",
         R"("min_tokens":1)", R"("skip_special_tokens":false)", R"("messages":[])",
         R"("max_tokens":-1)", R"("max_tokens":0,"max_completion_tokens":1)"}) {
     EXPECT_FALSE(
@@ -750,6 +750,12 @@ TEST(LiteralRequest, RefusesMalformedIdsAndUnimplementedSemanticFields) {
             .has_value())
         << field;
   }
+  // vLLM's ignore_eos: the reply runs to max_tokens past the model's stop tokens.
+  const auto ignoring =
+      api::ParseCompletionRequest(R"({"model":"m","prompt":"x","ignore_eos":true})");
+  ASSERT_TRUE(ignoring.has_value());
+  EXPECT_TRUE(ignoring->options.ignore_eos);
+  EXPECT_FALSE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x"})")->options.ignore_eos);
   EXPECT_FALSE(api::ParseCompletionRequest(R"({"model":"m"})").has_value());
   EXPECT_FALSE(
       api::ParseCompletionRequest(R"({"model":"m","prompt":"a","prompt":[1]})").has_value());

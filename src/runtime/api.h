@@ -189,6 +189,9 @@ struct ChatRequest {
   std::optional<std::uint64_t> seed;
   // Matched against the answer's text; shared, never copied (null: none).
   std::shared_ptr<const StopMatcher> stop;
+  // Literal Completions only (vLLM's `ignore_eos`): never end at the model's
+  // stop tokens, so the reply runs to max_tokens (stop strings still apply).
+  bool ignore_eos = false;
   bool stream = false;
   bool include_usage = false;
   std::optional<std::string> reasoning_effort;

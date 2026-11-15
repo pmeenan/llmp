@@ -181,7 +181,7 @@ struct HostWeight {
 HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint64_t matrices,
                       std::mt19937& rng, bool tensor_scale = true, std::uint8_t stacked = 2,
                       std::uint32_t block_rows = 128, std::uint32_t block_cols = 128,
-                      bool zero_point = false) {
+                      bool zero_point = false, std::uint16_t group = 32) {
   HostWeight w;
   TensorFormat& f = w.format;
   f.encoding = decode::DecoderEncoding(id);
@@ -192,7 +192,7 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
     f.stacked = stacked;
   } else if (f.encoding == Encoding::kAffine) {
     f.params.bits = 4;
-    f.params.group = 32;
+    f.params.group = group;
     f.params.scale = format::AffineScale::kBF16;
     f.params.zero_point = zero_point;
   } else if (f.encoding == Encoding::kFp8Scaled) {
@@ -435,7 +435,8 @@ double ExpectProduct(const std::vector<float>& y, std::uint64_t y_stride, const 
 }
 
 decode::Status RunProduct(decode::Template t, const DeviceWeight& w, const Inputs& x,
-                          const Buffer& y, std::uint64_t y_stride) {
+                          const Buffer& y, std::uint64_t y_stride,
+                          decode::VectorPath path = decode::VectorPath::kAuto) {
   const decode::Product p{.weight = w.weight(),
                           .first = kFirst,
                           .outputs = kOutputs,
@@ -445,7 +446,8 @@ decode::Status RunProduct(decode::Template t, const DeviceWeight& w, const Input
                           .y = y.as<float>(),
                           .y_stride = y_stride,
                           .scratch = w.scratch_ptr(),
-                          .scratch_bytes = w.scratch_bytes};
+                          .scratch_bytes = w.scratch_bytes,
+                          .vector_path = path};
   switch (t) {
     case decode::Template::kVector:
       return decode::RunVector(p, nullptr);
@@ -530,8 +532,9 @@ TEST_F(DecodeGpuTest, AffineZeroPointsOfEveryGroup) {
 }
 
 // A model that computes in F16 (f16_activations, F11-2a) gets F16 tiles:
-// the operand carries the flag beside the scales' element, the vector and
-// F32 tile products are unchanged, and the MMA tile product's error against
+// the operand carries the flag beside the scales' element, the F32 tile
+// product is unchanged, the vector product stays within its F32 bound in
+// both elements, and the MMA tile product's error against
 // the exact product is several times smaller than the same weight's with
 // BF16 tiles (F16 keeps 3 more mantissa bits of both operands).
 TEST_F(DecodeGpuTest, AffineF16ActivationsRoundTilesToF16) {
@@ -571,8 +574,82 @@ TEST_F(DecodeGpuTest, AffineF16ActivationsRoundTilesToF16) {
       SCOPED_TRACE(decode::TemplateName(t));
       if (t == decode::Template::kMatrix) {
         EXPECT_LT(worst[1] * 3, worst[0]) << "bf16 " << worst[0] << ", f16 " << worst[1];
-      } else {
+      } else if (t == decode::Template::kMatrixFma) {
         EXPECT_EQ(worst[1], worst[0]);  // the same arithmetic
+      }  // kVector splits the input into F16 or BF16 parts (F11-2b): both within its bound
+    }
+  }
+}
+
+// The affine vector products on tensor cores (F11-2b; VectorPath::kTiles,
+// as this weight is below the form's default size): every group size's
+// chunk (32, 64, 128 values), biases (MLX) and zero points (AWQ, GPTQ) in
+// BF16 and F16 (f16_activations) elements, K long enough to split over a
+// tile's warps, rows 1 to 16, within the F32 vector bound and each row's
+// outputs equal to its one-row product's, bit for bit. The default path
+// at this size is the F32 kernel's, bit for bit.
+TEST_F(DecodeGpuTest, AffineVectorOfEveryGroupAndSplit) {
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}, std::uint16_t{128}}) {
+      for (const std::uint64_t k : {std::uint64_t{384}, std::uint64_t{4096}}) {
+        for (const int form : {0, 1, 2}) {  // biases, zero points, zero points in F16
+          HostWeight host = MakeWeight(id, k, kN, 1, rng_, true, 2, 128, 128, form != 0, group);
+          if (form == 2) {
+            host.format.params.scale = format::AffineScale::kF16;
+            host.format.params.f16_activations = true;
+          }
+          const auto w = Upload(host);
+          double worst = 0;
+          for (const std::uint64_t rows : {1U, 2U, 3U, 8U, 9U, 16U}) {
+            const std::string what = std::format("{} group {} K {} form {} rows {}",
+                                                 decode::DecoderName(id), group, k, form, rows);
+            SCOPED_TRACE(what);
+            const Inputs x = MakeInputs(rows, k, rng_);
+            const std::uint64_t y_stride = kOutputs + 1;
+            const Buffer y(rows * y_stride * sizeof(float));
+            ASSERT_TRUE(RunProduct(decode::Template::kVector, *w, x, y, y_stride,
+                                   decode::VectorPath::kTiles)
+                            .has_value());
+            const std::vector<float> together = y.Get<float>();
+            {
+              const Buffer f32(rows * y_stride * sizeof(float));
+              const Buffer chosen(rows * y_stride * sizeof(float));
+              ASSERT_TRUE(RunProduct(decode::Template::kVector, *w, x, f32, y_stride,
+                                     decode::VectorPath::kF32)
+                              .has_value());
+              ASSERT_TRUE(
+                  RunProduct(decode::Template::kVector, *w, x, chosen, y_stride).has_value());
+              const std::vector<float> a = f32.Get<float>();
+              const std::vector<float> b = chosen.Get<float>();
+              for (std::uint64_t t = 0; t < rows; ++t)
+                for (std::uint64_t j = 0; j < kOutputs; ++j)
+                  ASSERT_EQ(std::bit_cast<std::uint32_t>(a[(t * y_stride) + j]),
+                            std::bit_cast<std::uint32_t>(b[(t * y_stride) + j]))
+                      << "default path, row " << t << " output " << j;
+            }
+            worst = std::max(
+                worst, ExpectProduct(together, y_stride, x, *w, 0, Tolerance(id, false, k), what));
+            const std::uint64_t r = rows - 1;
+            Inputs one;
+            one.rows = 1;
+            one.stride = x.stride;
+            one.host.assign(x.row(r), x.row(r) + x.stride);
+            one.device = std::make_unique<Buffer>(one.host);
+            const Buffer alone(y_stride * sizeof(float));
+            ASSERT_TRUE(RunProduct(decode::Template::kVector, *w, one, alone, y_stride,
+                                   decode::VectorPath::kTiles)
+                            .has_value());
+            const std::vector<float> got = alone.Get<float>();
+            for (std::uint64_t j = 0; j < kOutputs; ++j) {
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(got[j]),
+                        std::bit_cast<std::uint32_t>(together[(r * y_stride) + j]))
+                  << "output " << j;
+            }
+          }
+          std::printf("vector.%s group %u K %llu form %d: largest error %.3f of its bound\n",
+                      std::string(decode::DecoderName(id)).c_str(), group,
+                      static_cast<unsigned long long>(k), form, worst);
+        }
       }
     }
   }
@@ -1119,6 +1196,192 @@ TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
         ASSERT_TRUE(ran.has_value()) << ran.error();
         ExpectGlu(y.Get<float>(), y_stride, x, *gate, gate_first, c.gate, up, up_first, c.up,
                   outputs, glu, what);
+      }
+    }
+  }
+}
+
+// The affine vector_glu products on tensor cores (F11-2b; VectorPath::kTiles
+// at this size): separate gate and up weights (act-order ones each with its
+// own order), every group size and element, the GLU within its bound and
+// each row's outputs equal to its one-row product's, bit for bit.
+TEST_F(DecodeGpuTest, AffineVectorGluOnTensorCores) {
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}, std::uint16_t{128}}) {
+      for (const int form : {0, 1, 2}) {  // biases, zero points, zero points in F16
+        constexpr std::uint64_t kK = 2048;
+        const auto make = [&] {
+          HostWeight host = MakeWeight(id, kK, kN, 1, rng_, true, 2, 128, 128, form != 0, group);
+          if (form == 2) {
+            host.format.params.scale = format::AffineScale::kF16;
+            host.format.params.f16_activations = true;
+          }
+          return Upload(host);
+        };
+        const auto gate = make();
+        const auto up = make();
+        constexpr std::uint64_t kGateFirst = 4;
+        constexpr std::uint64_t kUpFirst = 10;
+        constexpr std::uint64_t kGluOutputs = 100;
+        const ir::GluParams glu{.kind = ir::GluKind::kSwiGlu};
+        const auto run = [&](const Inputs& x, const Buffer& y, std::uint64_t y_stride) {
+          const decode::GluProduct p{.gate = gate->weight(),
+                                     .gate_first = kGateFirst,
+                                     .up = up->weight(),
+                                     .up_first = kUpFirst,
+                                     .outputs = kGluOutputs,
+                                     .glu = glu,
+                                     .x = x.device->as<float>(),
+                                     .rows = x.rows,
+                                     .x_stride = x.stride,
+                                     .y = y.as<float>(),
+                                     .y_stride = y_stride,
+                                     .scratch = gate->scratch_ptr(),
+                                     .scratch_bytes = gate->scratch_bytes,
+                                     .vector_path = decode::VectorPath::kTiles};
+          return decode::RunVectorGlu(p, nullptr);
+        };
+        for (const std::uint64_t rows : {1U, 3U, 9U, 16U}) {
+          const std::string what = std::format("vector_glu.{} group {} form {} rows {}",
+                                               decode::DecoderName(id), group, form, rows);
+          SCOPED_TRACE(what);
+          const Inputs x = MakeInputs(rows, kK, rng_);
+          const std::uint64_t y_stride = kGluOutputs + 2;
+          const Buffer y(rows * y_stride * sizeof(float));
+          const auto ran = run(x, y, y_stride);
+          ASSERT_TRUE(ran.has_value()) << ran.error();
+          const std::vector<float> together = y.Get<float>();
+          ExpectGlu(together, y_stride, x, *gate, kGateFirst, id, *up, kUpFirst, id, kGluOutputs,
+                    glu, what);
+          const std::uint64_t r = rows - 1;
+          Inputs one;
+          one.rows = 1;
+          one.stride = x.stride;
+          one.host.assign(x.row(r), x.row(r) + x.stride);
+          one.device = std::make_unique<Buffer>(one.host);
+          const Buffer alone(y_stride * sizeof(float));
+          ASSERT_TRUE(run(one, alone, y_stride).has_value());
+          const std::vector<float> got = alone.Get<float>();
+          for (std::uint64_t j = 0; j < kGluOutputs; ++j) {
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(got[j]),
+                      std::bit_cast<std::uint32_t>(together[(r * y_stride) + j]))
+                << "output " << j;
+          }
+        }
+      }
+    }
+  }
+}
+
+// The tensor-core form over inputs of any F32 range (F11-2b): F16 tiles
+// scale each input row by a power of two, so values at and past F16's
+// largest (65504; 65520 rounds to inf) and far below its smallest normal
+// keep the F32 vector bound. Rows: N(0, 1); the same with outliers at and
+// past 65504; N(0, 1) times 2^20; times 2^-40; then N(0, 1) to 16 rows.
+// The scaled rows' outputs are row 0's times the same power of two, bit for
+// bit (their scaled inputs are row 0's), and every row's equal its one-row
+// product's. The GLU's up reads its own scaled input when act-order
+// gathers one.
+TEST_F(DecodeGpuTest, AffineVectorTilesKeepTheF32InputRange) {
+  constexpr std::uint64_t kK = 4096;
+  constexpr std::uint64_t kRangeRows = 16;
+  const auto make_inputs = [&] {
+    Inputs x = MakeInputs(kRangeRows, kK, rng_);
+    float* r1 = x.host.data() + x.stride;
+    const float outliers[] = {65504.0f, -65504.0f, 65519.0f, 65520.0f, -70000.0f, 1.0e6f, 3.0e7f};
+    for (std::size_t i = 0; i < std::size(outliers); ++i) r1[(i * 577) + 3] = outliers[i];
+    for (std::uint64_t i = 0; i < kK; ++i) {
+      x.host[(2 * x.stride) + i] = std::ldexp(x.host[i], 20);
+      x.host[(3 * x.stride) + i] = std::ldexp(x.host[i], -40);
+    }
+    x.device = std::make_unique<Buffer>(x.host);
+    return x;
+  };
+  const auto expect_scaled = [&](const std::vector<float>& y, std::uint64_t y_stride,
+                                 std::uint64_t outputs) {
+    for (std::uint64_t j = 0; j < outputs; ++j) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(y[(2 * y_stride) + j]),
+                std::bit_cast<std::uint32_t>(std::ldexp(y[j], 20)))
+          << "x 2^20, output " << j;
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(y[(3 * y_stride) + j]),
+                std::bit_cast<std::uint32_t>(std::ldexp(y[j], -40)))
+          << "x 2^-40, output " << j;
+    }
+  };
+  const auto one_row = [](const Inputs& x, std::uint64_t r) {
+    Inputs one;
+    one.rows = 1;
+    one.stride = x.stride;
+    one.host.assign(x.row(r), x.row(r) + x.stride);
+    one.device = std::make_unique<Buffer>(one.host);
+    return one;
+  };
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{128}}) {
+      for (const int form : {0, 1, 2}) {  // biases in F16, zero points in F16, biases in BF16
+        const auto make = [&] {
+          HostWeight host = MakeWeight(id, kK, kN, 1, rng_, true, 2, 128, 128, form == 1, group);
+          if (form != 2) {
+            host.format.params.scale = format::AffineScale::kF16;
+            host.format.params.f16_activations = true;
+          }
+          return Upload(host);
+        };
+        const std::string what =
+            std::format("{} group {} form {}", decode::DecoderName(id), group, form);
+        SCOPED_TRACE(what);
+        const Inputs x = make_inputs();
+        const auto w = make();
+        {
+          const std::uint64_t y_stride = kOutputs + 1;
+          const Buffer y(kRangeRows * y_stride * sizeof(float));
+          ASSERT_TRUE(
+              RunProduct(decode::Template::kVector, *w, x, y, y_stride, decode::VectorPath::kTiles)
+                  .has_value());
+          const std::vector<float> got = y.Get<float>();
+          const double worst =
+              ExpectProduct(got, y_stride, x, *w, 0, Tolerance(id, false, kK), what);
+          expect_scaled(got, y_stride, kOutputs);
+          for (std::uint64_t r = 0; r < kRangeRows; ++r) {
+            const Inputs one = one_row(x, r);
+            const Buffer alone(y_stride * sizeof(float));
+            ASSERT_TRUE(RunProduct(decode::Template::kVector, *w, one, alone, y_stride,
+                                   decode::VectorPath::kTiles)
+                            .has_value());
+            const std::vector<float> a = alone.Get<float>();
+            for (std::uint64_t j = 0; j < kOutputs; ++j)
+              ASSERT_EQ(std::bit_cast<std::uint32_t>(a[j]),
+                        std::bit_cast<std::uint32_t>(got[(r * y_stride) + j]))
+                  << "row " << r << " output " << j;
+          }
+          std::printf("vector range.%s group %u form %d: largest error %.3f of its bound\n",
+                      std::string(decode::DecoderName(id)).c_str(), group, form, worst);
+        }
+        // The GLU over the same rows, its outputs within the GLU bound.
+        const auto gate = make();
+        const auto up = make();
+        constexpr std::uint64_t kGluOutputs = 100;
+        const ir::GluParams glu{.kind = ir::GluKind::kSwiGlu};
+        const std::uint64_t y_stride = kGluOutputs + 2;
+        const Buffer y(kRangeRows * y_stride * sizeof(float));
+        const decode::GluProduct p{.gate = gate->weight(),
+                                   .gate_first = 4,
+                                   .up = up->weight(),
+                                   .up_first = 10,
+                                   .outputs = kGluOutputs,
+                                   .glu = glu,
+                                   .x = x.device->as<float>(),
+                                   .rows = x.rows,
+                                   .x_stride = x.stride,
+                                   .y = y.as<float>(),
+                                   .y_stride = y_stride,
+                                   .scratch = gate->scratch_ptr(),
+                                   .scratch_bytes = gate->scratch_bytes,
+                                   .vector_path = decode::VectorPath::kTiles};
+        const auto ran = decode::RunVectorGlu(p, nullptr);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        ExpectGlu(y.Get<float>(), y_stride, x, *gate, 4, id, *up, 10, id, kGluOutputs, glu,
+                  what + " glu");
       }
     }
   }

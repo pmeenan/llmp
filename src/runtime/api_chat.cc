@@ -800,7 +800,14 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
             name + " is not supported; no prompt truncation or distribution restriction is applied",
             name);
       }
-    } else if (literal != nullptr && (key == "ignore_eos" || key == "use_beam_search")) {
+    } else if (literal != nullptr && key == "ignore_eos") {
+      if (!v.is_null()) {
+        if (!v.is_bool()) {
+          return Bad(name + " must be a boolean", name);
+        }
+        request.ignore_eos = v.boolean();
+      }
+    } else if (literal != nullptr && key == "use_beam_search") {
       if (!v.is_null() && (!v.is_bool() || v.boolean())) {
         return Bad(name + " must be false", name);
       }

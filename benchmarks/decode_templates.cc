@@ -34,9 +34,15 @@
 //   affine      F11-2a: the affine prefill GEMM against the tile template,
 //               Llama 3.3 70B linears in AWQ's and MLX's formats, rows 32 to 4096
 //               (--case affine only).
+//   affine_decode F11-2b: the affine vector and vector_glu products, Llama 3.3
+//               70B's and Qwen3.8 27B's linears (and smaller ones) in AWQ's,
+//               GPTQ's and MLX's formats, rows 1 to 16: the F32 vector kernel
+//               against the tensor-core form (".tiles") and the shape's own
+//               choice (--case affine_decode only).
 //
-//   llmp_decode_templates [--case all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine]
-//   [--rows 1|16|512]
+//   llmp_decode_templates [--case
+//   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode]
+//   [--rows 1|16|512] [--only PREFIX (affine_decode: shapes or formats)]
 //                         [--reps 64] [--batches 7]
 
 #include <cublas_v2.h>
@@ -1354,12 +1360,151 @@ void Affine(Bench& b) {
   }
 }
 
+// F11-2b: the affine decode products (vector and vector_glu, 1 to 16 rows)
+// on Llama 3.3 70B's and Qwen3.8 27B's linears, in AWQ's format (4-bit,
+// group 128, F16 scales, zero points, F16 activations), GPTQ's (the same
+// with BF16 activations) and MLX's (group 64, BF16 scales and biases). Each
+// weight rotates over copies of at least 64 MiB together, so L2 holds none;
+// the vector arm's output is checked against matrix_fma's (F32). Each
+// line's "bytes" is the weight bytes a launch reads (codes, scales, zeros
+// or biases).
+void AffineDecode(Bench& b, std::string_view only) {
+  struct Shape {
+    std::string_view name;
+    std::int64_t k, n;
+    bool glu;
+  };
+  // small.*: below the tensor-core form's default size (README).
+  constexpr std::array<Shape, 16> kShapes = {{{"small.k512", 512, 1024, false},
+                                              {"small.k1024", 1024, 1024, false},
+                                              {"small.k2048", 2048, 1024, false},
+                                              {"small.k5120n512", 5120, 512, false},
+                                              {"llama.q_proj", 8192, 8192, false},
+                                              {"llama.v_proj", 8192, 1024, false},
+                                              {"llama.gate_up", 8192, 28672, true},
+                                              {"llama.down_proj", 28672, 8192, false},
+                                              {"qwen27.q_proj", 5120, 12288, false},
+                                              {"qwen27.v_proj", 5120, 1024, false},
+                                              {"qwen27.o_proj", 6144, 5120, false},
+                                              {"qwen27.gate_up", 5120, 17408, true},
+                                              {"qwen27.down_proj", 17408, 5120, false},
+                                              // Qwen3.8 Flash Next's dense linears above
+                                              // the size rule (MLX groups of 32).
+                                              {"q38.q_proj", 2560, 12288, false},
+                                              {"q38.in_proj_qkvz", 2560, 16384, false},
+                                              {"q38.o_proj", 6144, 2560, false}}};
+  struct Fmt {
+    std::string_view name;
+    format::EncodingParams params;
+  };
+  const std::array<Fmt, 4> formats = {
+      {{"awq",
+        {.bits = 4,
+         .group = 128,
+         .scale = format::AffineScale::kF16,
+         .zero_point = true,
+         .f16_activations = true}},
+       {"gptq", {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true}},
+       {"mlx", {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16}},
+       {"mlx32", {.bits = 4, .group = 32, .scale = format::AffineScale::kBF16}}}};
+  std::mt19937 rng(17);
+  for (const Fmt& fm : formats) {
+    for (const Shape& s : kShapes) {
+      if (!only.empty() && !s.name.starts_with(only) && !fm.name.starts_with(only)) continue;
+      const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
+      format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, s.k, s.n);
+      f.params = fm.params;
+      std::uint64_t bytes = 0;
+      for (const auto& e : format::PartsOf(f).value().parts()) bytes += e.bytes;
+      const std::size_t copies = std::max<std::size_t>(
+          2, static_cast<std::size_t>(((std::uint64_t{64} << 20U) + bytes - 1) / bytes));
+      const auto upload = [&] {
+        std::vector<std::vector<decode::DevicePart>> parts;
+        for (std::size_t c = 0; c < copies; ++c) {
+          auto& sp = parts.emplace_back();
+          for (const auto& e : format::PartsOf(f).value().parts()) {
+            std::vector<std::uint8_t> v(e.bytes);
+            if (e.role == PartRole::kBlockScales ||
+                (e.role == PartRole::kBiases && !fm.params.zero_point)) {
+              for (std::size_t j = 0; j + 1 < v.size(); j += 2) {
+                const bool bf16 = fm.params.scale == format::AffineScale::kBF16;
+                auto h = static_cast<std::uint16_t>((bf16 ? 0x3A00U : 0x2000U) + (rng() % 0x0100U));
+                if (e.role == PartRole::kBiases) h |= 0x8000U;  // negative biases
+                std::memcpy(v.data() + j, &h, 2);
+              }
+            } else {
+              for (auto& x : v) x = static_cast<std::uint8_t>(rng());
+            }
+            sp.push_back({.role = e.role, .address = b.Upload(v), .bytes = e.bytes});
+          }
+        }
+        return parts;
+      };
+      const auto gate = upload();
+      const auto up = s.glu ? upload() : gate;
+      for (const std::int64_t rows : {1, 2, 4, 8, 16}) {
+        if (!b.RowsEnabled(rows)) continue;
+        const auto r64 = static_cast<std::uint64_t>(rows);
+        float* x = b.Upload(Normal(k * r64, 5));
+        auto* y0 = Pointer<float>(b.Allocate(n * r64 * 4));
+        auto* y1 = Pointer<float>(b.Allocate(n * r64 * 4));
+        const auto product = [&](float* y, std::size_t r) {
+          return decode::Product{.weight = {.format = f, .parts = gate[r % copies]},
+                                 .outputs = n,
+                                 .x = x,
+                                 .rows = r64,
+                                 .x_stride = k,
+                                 .y = y,
+                                 .y_stride = n};
+        };
+        const std::string shape =
+            std::format("{} K{} N{} bytes {}", s.name, s.k, s.n, bytes * (s.glu ? 2U : 1U));
+        // The F32 vector kernel (the baseline), the tensor-core form at every
+        // shape, and the shape's own choice (production), each checked
+        // against the F32 kernel's outputs.
+        const auto run = [&](void* stream, float* y, std::size_t r,
+                             decode::VectorPath path) -> Status {
+          if (s.glu) {
+            const decode::GluProduct p{.gate = {.format = f, .parts = gate[r % copies]},
+                                       .up = {.format = f, .parts = up[r % copies]},
+                                       .outputs = n,
+                                       .glu = {.kind = llmp::ir::GluKind::kSwiGlu},
+                                       .x = x,
+                                       .rows = r64,
+                                       .x_stride = k,
+                                       .y = y,
+                                       .y_stride = n,
+                                       .vector_path = path};
+            return decode::RunVectorGlu(p, stream);
+          }
+          decode::Product p = product(y, r);
+          p.vector_path = path;
+          return decode::RunVector(p, stream);
+        };
+        const std::string name =
+            s.glu ? "llmp.decode.vector_glu.affine.split" : "llmp.decode.vector.affine.split";
+        for (const auto path : {decode::VectorPath::kTiles, decode::VectorPath::kAuto}) {
+          b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
+                   {name + ".f32", name + (path == decode::VectorPath::kTiles ? ".tiles" : "")},
+                   {b.Ours([&, y0](void* stream, std::size_t r) -> Status {
+                      return run(stream, y0, r, decode::VectorPath::kF32);
+                    }),
+                    b.Ours([&, y1, path](void* stream, std::size_t r) -> Status {
+                      return run(stream, y1, r, path);
+                    })},
+                   y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
+        }
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   const auto selected = Case(argc, argv);
   if (selected != "all" && selected != "mxfp8" && selected != "glu" && selected != "grouped" &&
       selected != "rows" && selected != "dense" && selected != "onebit" &&
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
-      selected != "actorder_probe" && selected != "affine")
+      selected != "actorder_probe" && selected != "affine" && selected != "affine_decode")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -1381,6 +1526,12 @@ int main(int argc, char** argv) {
   if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
   if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
   if (selected == "affine") Affine(b);
+  if (selected == "affine_decode") {
+    std::string_view only;  // --only PREFIX: shapes or formats starting with it
+    for (int i = 1; i + 1 < argc; ++i)
+      if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
+    AffineDecode(b, only);
+  }
   if (selected == "actorder" || selected == "actorder_probe")
     ActOrder(b, selected == "actorder_probe");
   std::_Exit(0);  // the process ends; its GPU resources go with it

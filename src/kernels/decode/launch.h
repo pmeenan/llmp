@@ -40,6 +40,13 @@ inline constexpr std::uint32_t kMaxVectorRows = 16;
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 
+// The decode products' kernel for a weight the tensor-core form takes
+// (4-bit affine, F11-2b): kAuto lets the weight's shape decide (N, K, the
+// format and the device, never the rows), kTiles takes the tensor-core form
+// at any shape and kF32 the F32 vector kernel (tests and benchmarks compare
+// them). Every other weight has one vector kernel and ignores it.
+enum class VectorPath : std::uint8_t { kAuto, kTiles, kF32 };
+
 // Everything a template kernel reads; each uses its own fields.
 struct Args {
   // The weight (a GLU's gate); kGrouped: only its k and rows, the format's,
@@ -75,6 +82,8 @@ struct Args {
   float limit = 0.0f;
   // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.
   const float* x2 = nullptr;
+  // kVector and kVectorGlu: the affine products' path.
+  VectorPath vector_path = VectorPath::kAuto;
 };
 
 // An act-order product's input (D-133): out[t, i] = x[t, order[i]] for i < k,

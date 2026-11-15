@@ -2865,8 +2865,10 @@ An empty text prompt needs an enabled BOS; otherwise it is a 400.
 the whole usable context when no output is requested. `stream: true`,
 multiple prompts in one request,
 suffix insertion, embeddings, truncation and restricted token-ID sets are
-refused; `n`/`best_of` must be 1, `min_tokens` 0, `ignore_eos` and beam
-search false, and `skip_special_tokens` true. Other known unsupported
+refused; `n`/`best_of` must be 1, `min_tokens` 0, beam search false, and
+`skip_special_tokens` true. `ignore_eos: true` (vLLM's) generates past the
+model's stop tokens to `max_tokens` (stop strings still end the reply;
+fixed-length speed runs use it). Other known unsupported
 controls follow chat's off-value rule; unknown names are counted as before.
 
 For supplied-token scores without generation or echo:

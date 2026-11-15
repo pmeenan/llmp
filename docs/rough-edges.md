@@ -494,6 +494,22 @@ the same binary and configuration after the drop gave 52.1, 53.2 and
 (7.6–9.8 tok/s) first looked like a depth bug; the depth makes no
 difference (51.0 and 53.1 tok/s after the drop, M3.6 51.2 and 53.1). Drop
 the cache before any timing probe, not just before gates.
+*It also stalls CUDA graph instantiation (2026-11-14, F11-2b):* Qwen3.8
+Flash Next MLX in dedicated mode (a 112 GiB budget), started straight after
+a `-j6` shared test set, spent 12.1 s in `cudaGraphInstantiate` plus
+`cudaGraphUpload` over its six captures (`instantiate_seconds` in the
+runtime's report, a sum; 0.10 s otherwise; an earlier start after a kernel
+benchmark recorded 7.4 s), its plan lowering took 4.4 s instead of 0.7 and
+its C1 and C2 decode cells ran at 0.80 and 0.40 of the rate. It looked like
+the new kernels' doing, because the slice's arm always ran first; reading
+a 51 GB artifact before the start (104 GB cached, MemFree 18.6 GB) gave
+main's own build a 7.0 s instantiation and 0.52 to 0.65 of its decode
+rate, and the next starts, with 70 GB free, were normal in both arms.
+Bursts of `NVRM: ... NV_ERR_NO_MEMORY ... _memdescAllocInternal` in
+`journalctl -k` came with some slow starts but are no indicator (none in
+the reproduced one, 188 lines in a start that instantiated in 0.15 s); low
+MemFree beside a large `Cached` is. A slow `instantiate_seconds` is a
+reason to read `/proc/meminfo` before you suspect the graph.
 
 ## RE-056: Gemma 4 instruct checkpoints are not raw-text language models  (2026-10-15, status: worked-around)
 

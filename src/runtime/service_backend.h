@@ -37,7 +37,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
                  this->rendered.output_charge),
           literal(std::move(literal)) {
       options.max_tokens = this->rendered.max_tokens;
-      options.stop = true;
+      options.stop = this->literal == nullptr || !request.ignore_eos;
       if (this->rendered.tools) options.tool_sampling = this->rendered.tools->sampling;
       if (this->literal == nullptr) options.extra_stops = model.ChatStops();
       options.sampling = SamplingOf(request, model);

@@ -113,6 +113,9 @@ def post(base: str, path: str, body: dict) -> dict:
         return json.loads(response.read())
 
 
+IGNORE_EOS = False  # --ignore-eos: every request generates its GEN tokens (llmp only)
+
+
 def complete(api: str, base: str, model: str, prompt: list[int], gen: int,
              probs: bool = False) -> dict:
     """One greedy completion: its wall time, generated IDs and (with probs) top-2 margins."""
@@ -120,6 +123,8 @@ def complete(api: str, base: str, model: str, prompt: list[int], gen: int,
     if api == "llmp":
         body = {"model": model, "prompt": prompt, "max_tokens": gen, "temperature": 0,
                 "return_tokens_as_token_ids": True}
+        if IGNORE_EOS:
+            body["ignore_eos"] = True
         if probs:
             body["logprobs"] = 2
         reply = post(base, "/v1/completions", body)
@@ -277,7 +282,11 @@ def main() -> int:
                         help="speed: also a GEN_LONG-token request; decode_slope_tok_s is the "
                              "rate between it and the GEN-token one")
     parser.add_argument("--length", type=int, default=262144 - 64)
+    parser.add_argument("--ignore-eos", action="store_true",
+                        help="llmp: generate GEN tokens past the model's stop tokens (F11-2b)")
     args = parser.parse_args()
+    global IGNORE_EOS
+    IGNORE_EOS = args.ignore_eos
     ids = read_ids(args.ids)
     memory = Memory()
     memory.start()
