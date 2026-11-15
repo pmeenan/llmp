@@ -63,7 +63,7 @@ case "$mode" in
     phase="${1:?PHASE}" tag="${2?TAG}" bounds="${3:?BOUNDS}" reference="${4:?REF}"
     name="$(basename "$reference" .jsonl)"
     python3 -I -B "$ref/logits.py" compare --candidate "$out/native-$phase$tag.jsonl" \
-      --reference "$reference" --bounds "$here/$bounds" \
+      --reference "$reference" --bounds "$here/$bounds" ${F16_SCORE_FROM:+--score-from "$F16_SCORE_FROM"} \
       --report "$out/compare-$phase$tag-vs-$name.json" --json > /dev/null && status=0 || status=$?
     python3 -c "import json,sys;d=json.load(open(sys.argv[1]));r=d['result'];print(sys.argv[2],'pass' if d['pass'] else 'FAIL',r['targets'],round(r['ppl_delta_pct'],4),round(r['mean_abs_nll_diff'],5),r['hard_mismatches'],r['near_tie_mismatches'])" "$out/compare-$phase$tag-vs-$name.json" "$name"
     exit $status ;;
@@ -213,7 +213,7 @@ PY
     q="${1:?QUANT}" name="${2:?NAME}" truth="${3:?TRUTH}" qd="$LLMP_QG_DATA/qg-$1"
     for g in "" -b8 -b64 -b2048 -faoff; do
       python3 -I -B "$ref/logits.py" compare --candidate "$qd/reference-short$g.jsonl" \
-        --reference "$truth" --bounds "$here/bounds-short-hf.json" \
+        --reference "$truth" --bounds "$here/bounds-short-hf.json" ${F16_SCORE_FROM:+--score-from "$F16_SCORE_FROM"} \
         --report "$qd/truth-reference-short${g:--512}.json" --json > /dev/null || true
     done
     python3 -I -B - "$qd" "$here" "$name" << 'PY'
@@ -224,13 +224,13 @@ if target.exists():
     raise SystemExit(f"{target} exists: bounds are never rewritten")
 rows = [json.loads((qd / f"truth-reference-short{g}.json").read_text())["result"]
         for g in ("-512", "-b8", "-b64", "-b2048", "-faoff")]
-assert all(r["targets"] == 1023 for r in rows)
+assert all(r["targets"] == int(__import__("os").environ.get("F16_TARGETS", "1023")) for r in rows)
 def bound(values):
     return max(values) + (max(values) - min(values))
 mean = bound([r["mean_abs_nll_diff"] for r in rows])
 hard = bound([r["hard_mismatches"] for r in rows])
 ppl = bound([abs(r["ppl_delta_pct"]) for r in rows])
-bounds = {"expected_targets": 1023, "near_tie": 0.5, "max_hard_mismatches": int(math.ceil(hard)),
+bounds = {"expected_targets": int(__import__("os").environ.get("F16_TARGETS", "1023")), "near_tie": 0.5, "max_hard_mismatches": int(math.ceil(hard)),
           "max_abs_ppl_delta_pct": round(ppl, 4),
           "max_mean_abs_nll_diff": math.ceil(mean * 1000) / 1000}
 note = (f"F16 {name} quality gate: llama.cpp's five geometries against the transformers truth, "

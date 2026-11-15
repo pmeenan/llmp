@@ -1,0 +1,15 @@
+{
+  "format": "llmp-f16-e2b-quality-prereg/1",
+  "name": "F16f-q: Gemma 4 E2B Q8_0 GGUF, native quality against the transformers BF16 truth, in the model's own turn (RE-056)",
+  "written": "2026-11-15, before any turn-format dump of any engine exists (the earlier E2B dumps are raw-text and only engine-parity checks) and before the governing native run",
+  "why": "The earlier E2B gate measured agreement with llama.cpp on raw text (RE-056: an instruct model scored outside its turn format) and its flash attention accumulates P.V in F16. Rule 11: gate on quality against an independent truth within that truth's own spread.",
+  "truth": "transformers BF16 (default attention) on google/gemma-4-E2B-it@3e22461f (the registry-pinned image llmp-hf-reference), same prompts; an FP32 dump is recorded for information only",
+  "prompts": "tools/k1_quality.py GEMMA4_TURN tokenized by the E2B tokenizer (BOS first) followed by the first 1,024 corpus IDs of prompts-short.json (E2B's earlier short phase); only the 1,024 corpus rows are scored (--score-from = prefix length, so 1,024 targets).",
+  "reference": "llama.cpp v0.6.0 (llmp-llamacpp-reference:20261103) on the E2B Q8_0 file at five geometries: 512-, 8-, 64- and 2,048-row batches with flash attention on, 512 with it off, each compared with the truth.",
+  "rule": "Same as prereg-q4km-quality.json: for each statistic s (mean |dNLL|, hard mismatches at near_tie 0.5, |PPL change| in percent) bound = max over the five geometries + (max - min). bounds-short-e2b-quality.json is written by gate.sh qualitybounds E2B_Q8_0 e2b-quality TRUTH from those five comparisons before the governing native run and never edited; the governing job prints its SHA-256 first. Native (llmp-runtime, 512-row chunks, F16 K/V, artifact 69a38355, main tip's runtime) passes if its own comparison with the truth is within every bound.",
+  "decision_tree": {
+    "pass": "E2B Q8_0 is qualified on quality: model-support.md says so; the approval question (runtime/approvals.cc) is reported to the orchestrator, not changed here (the item says 'then approve'; the approval list is code and needs the shared set).",
+    "fail_by_less_than_the_reference_spread_but_closer_to_truth_than_llama_cpp_on_any_statistic": "rule 11 (owner 2026-11-13): a result measured closer to the truth than the reference passes; record the numbers.",
+    "fail": "E2B Q8_0 stays unapproved; record the numbers and which statistic; no bound is changed; the F16f cause (F16 P.V) is then the lead."
+  }
+}

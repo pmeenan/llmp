@@ -297,9 +297,15 @@ D1, D2 and T9 landed; details in the audit above):
 
 - [x] **K2** grouped flash-attention tile for query-head group 4: done 2026-11-14 (with I2D256). [Record](m35-record.md#plan-entry-k2).
 - [x] **F16f** E2B Q8_0's PPL with flash attention on: resolved on main, in both of G4's arms (2026-11-12, `native-short-g4f16` and `-g4f32`: all five llama.cpp geometries pass, PPL -0.33% to +1.62% against 3.911%); the cause of the earlier +4.0-5.8% is not established, and G4 did not fix it (G4 report). [Record](m35-record.md#plan-entry-f16f).
-- [ ] **F16f-q** (filler) re-gate E2B Q8_0 on quality against transformers
-      (the passing gate measured agreement with llama.cpp, whose flash attention
-      accumulates P·V in F16), then approve E2B.
+- [x] **F16f-q** (filler) re-gate E2B Q8_0 on quality against transformers
+      (2026-11-15): in the model's own turn, native 0.0913 mean |ΔNLL| / 1 hard /
+      -1.87% PPL against transformers BF16, inside bounds pre-registered from
+      llama.cpp's own spread (0.100 / 5 / 3.45%; llama.cpp 0.092-0.096, 1-3 hard; native is at or below it)
+      ([section 9](experiments/m35-f16-gemma4-e4b/README.md#9-f16f-q-e2b-q8_0-re-gated-on-quality-2026-11-15)).
+      Quality passes; the approval (`runtime/approvals.cc`) is **F16f-a**.
+- [ ] **F16f-a** approve E2B Q8_0 (after F16f-q): source receipt, a measured
+      envelope (C1-C4 at 8K against llama-server; none exists), `Gemma4SmallModelsTest`
+      inventory, the shared set.
 - [x] **I2 D256** folded into K2 (2026-11-14). D256 at 3 or 4 query heads a KV head now runs the 4-head MMA tiles for prefill (16/4 attention at 512 rows: 0.074 of the vector kernel's time); one-row decode keeps the vector kernel on Ada and later. Clef-Flash's record latencies were not re-measured end to end (K2 … [Record](m35-record.md#plan-entry-i2-d256).
 - [x] **VQ/Gemma verify** D-092's exact verify is the opt-in `exact_verify` setting, qualified on Gemma 3 4B and Gemma 4 26B-A4B/31B GGUF stores and refused elsewhere. (2026-11-14) [Record](m35-record.md#plan-entry-vqgemma-verify).
 - [x] **J3** Gemma 4 26B-A4B and 31B join owners outside the bounded envelope too (>8,192 context or >4 slots): the two unbounded rules of `src/spec/mappings/gemma4.cc` no longer set `owners_alone`. [Record](m35-record.md#plan-entry-j3).
@@ -1810,7 +1816,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           - E4B w4a16 ct now imports (F11-1's `weight_shape` publication).
             Its gate against vLLM is owed, and its affine decode products
             wait on F11-2b's speed exception.
-          - E2B's other formats are ungated. Q8_0 waits on F16f-q. Then the
+          - E2B's other formats are ungated. Q8_0 passed its quality gate (F16f-q) and waits on F16f-a. Then the
             E2B BF16, Q4_K_M, qat GGUFs, safetensors and w4a16 follow, by the
             same recipe as E4B's (`gate.sh`, `F16_QUANT`).
           - History speculation for per-layer-input and KV-shared targets,

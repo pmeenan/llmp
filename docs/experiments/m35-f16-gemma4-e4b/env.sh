@@ -7,7 +7,7 @@
 # by default; Q4_K_M, BF16, QAT_Q4_K_XL, QAT_Q2_K_XL, GOOGLE_Q4_0, E2B_Q8_0),
 # F16_ARTIFACT its imported artifact.
 quant="${F16_QUANT:-Q8_0}"
-export LLMP_QG_DATA="$HOME/.local/share/llmp/m35-f16"
+export LLMP_QG_DATA="${LLMP_QG_DATA:-$HOME/.local/share/llmp/m35-f16}"
 repo=unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3
 export LLMP_QG_MODELS="$HOME/.local/share/llmp/models/unsloth/gemma-4-E4B-it-GGUF@bfc15c38"
 export LLMP_QG_MODEL_FILE="gemma-4-E4B-it-$quant.gguf"

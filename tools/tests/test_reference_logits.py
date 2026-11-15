@@ -104,6 +104,20 @@ class Dumps(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(report["result"]["hard_mismatches"], 1)
 
+    def test_score_from_counts_only_later_positions(self):
+        with tempfile.TemporaryDirectory() as d:
+            prompts = write_prompts(d, [("a", [0, 1, 2, 3])])
+            reference = [[[3.0, 1.0, 0.5, 0.0], [0.0, 2.0, 1.0, 0.5], [0.1, 0.2, 3.0, 0.0]]]
+            other = [[[0.0, 3.0, 0.5, 0.0], [0.0, 2.0, 1.0, 0.5], [0.1, 0.2, 3.0, 0.0]]]
+            r = dump(d, "r.jsonl", prompts, reference)
+            c = dump(d, "c.jsonl", prompts, other)
+            full = logits.compare(logits.Dump(c), logits.Dump(r), 0.5)
+            tail = logits.compare(logits.Dump(c), logits.Dump(r), 0.5, score_from=2)
+            self.assertEqual(full["targets"], 3)
+            self.assertGreater(full["mean_abs_nll_diff"], 0.0)
+            self.assertEqual(tail["targets"], 2)
+            self.assertEqual(tail["mean_abs_nll_diff"], 0.0)
+
     def test_different_targets_or_prompts_are_refused(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
             rows = [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]

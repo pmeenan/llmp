@@ -20,7 +20,7 @@ written before the run.
                        --engine-pin PIN --checkpoint REPO@REV/FILE --image IMAGE@DIGEST
                        --out DUMP.jsonl [-- DUMPER_ARGS...]
     logits.py compare --candidate DUMP --reference DUMP --bounds BOUNDS.json
-                      [--report OUT.json] [--json]
+                      [--report OUT.json] [--json] [--score-from N]
     logits.py ppl DUMP...
 
 A *prompts file* is ``{"format": "llmp-logit-prompts/1", "source": ...,
@@ -202,7 +202,7 @@ def aggregate(nlls: list[float]) -> tuple[float, float]:
     return mean, math.exp(mean)
 
 
-def compare(candidate: Dump, reference: Dump, near_tie: float | None) -> dict:
+def compare(candidate: Dump, reference: Dump, near_tie: float | None, score_from: int = 0) -> dict:
     if candidate.sha256 == reference.sha256:
         raise Refused("the candidate and the reference are the same dump")
     if str(reference.header.get("engine", "")).lower().startswith("llmp"):
@@ -214,7 +214,10 @@ def compare(candidate: Dump, reference: Dump, near_tie: float | None) -> dict:
         only_c = sorted(set(candidate.rows) - set(reference.rows))[:5]
         only_r = sorted(set(reference.rows) - set(candidate.rows))[:5]
         raise Refused(f"different positions: candidate only {only_c}, reference only {only_r}")
-    keys = sorted(candidate.rows)
+    # score_from: only positions at or after it count (a chat-turn prefix is fed, not scored).
+    keys = sorted(k for k in candidate.rows if k[1] >= score_from)
+    if not keys:
+        raise Refused(f"no scored position at or after {score_from}")
     c_nll, r_nll, diffs = [], [], []
     agree = near = hard = 0
     overlap_sum = 0.0
@@ -326,7 +329,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     try:
         bounds, bounds_sha = load_bounds(args.bounds)
         candidate, reference = Dump(args.candidate), Dump(args.reference)
-        result = compare(candidate, reference, bounds.get("near_tie"))
+        result = compare(candidate, reference, bounds.get("near_tie"), args.score_from)
     except (Refused, OSError, ValueError, KeyError, TypeError, IndexError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
@@ -509,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bounds", required=True)
     p.add_argument("--report")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--score-from", type=int, default=0,
+                   help="count only positions >= N (a fed, unscored prefix such as a chat turn)")
     p = sub.add_parser("ppl")
     p.add_argument("dumps", nargs="+")
     args = parser.parse_args(argv)

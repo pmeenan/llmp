@@ -467,6 +467,34 @@ The batch rerun gives C1/C2/C4 67.2 / 88.6 / 139.8, greedy rule held.
 then the other three, `ComponentRunnerGemma4Gpu`, `ComponentsGemma4ModelsGpu`
 and `KvSharedVerifyEquivalenceGpu` (`f16e-mod2`): 3 of 3, none skipped.
 
+## 9. F16f-q: E2B Q8_0 re-gated on quality (2026-11-15)
+
+The raw-text agreement gate (section 3's E2B row) compared with llama.cpp,
+whose flash attention accumulates P.V in F16, and scored an instruct model
+outside its turn (RE-056). F16f-q gates E2B Q8_0 on quality instead, in the
+model's own turn, against transformers BF16
+(`google/gemma-4-E2B-it@3e22461f`, the pinned `llmp-hf-reference` image).
+
+- **Prompts:** `tools/k1_quality.py`'s `GEMMA4_TURN` (22 tokens with BOS, from
+  `turn_prompts.py`) then the first 1,024 corpus IDs of E2B's earlier short
+  prompts (the combined file's SHA-256 `ac44b5aa...`; the raw short file is `5ffc3899...`); `logits.py compare --score-from 22` counts
+  only the 1,024 corpus rows (`F16_SCORE_FROM`, `F16_TARGETS` in `gate.sh`).
+- **Pre-registration:** [prereg-e2b-quality.json](prereg-e2b-quality.json)
+  (SHA-256 `409bf7d5...`), written before any turn-format dump existed. Its rule is
+  Q4_K_M's: bound = max + spread of llama.cpp's five geometries against the truth.
+- **Reference spread (llama.cpp v0.6.0, five geometries vs the BF16 truth):**
+  mean |dNLL| 0.0924-0.0958, hard 1-3, PPL change -0.68 to -2.06%. Bounds
+  ([bounds-short-e2b-quality.json](bounds-short-e2b-quality.json), SHA-256
+  `94a6c710...`, printed before the native run): 0.100 / 5 hard / 3.4475%.
+- **Native** (artifact `69a38355...`, 512-row chunks, F16 K/V, runtime `06e2382b...` =
+  main's `4d432b0f` refbuild; later commits change no Gemma mapping or kernel; shared prefill and serving paths did change):
+  mean |dNLL| 0.0913, 1 hard mismatch, PPL -1.87% against the BF16 truth.
+  **Pass on every bound**, at or below llama.cpp's own range on mean (0.092-0.096) and inside it on hard (1-3).
+  Against transformers FP32 (information only): 0.0806, 0 hard, -1.13%.
+- The log's native-vs-llama.cpp compares used the old 1,023-target bounds (they print FAIL on `expected_targets` only; informational). Jobs `f5-setup`, `f5-dumps`, `f5-native` (spark). Not decided here: the
+  approval (`runtime/approvals.cc`) needs an E2B source receipt, a measured
+  envelope (no E2B concurrency or context run exists) and the shared set.
+
 ## Files
 
 In the repository (uncommitted, worktree `/home/pmeenan/src/llmp-wt/f16`):
