@@ -82,6 +82,10 @@ struct SegmentPlan {
   CellTensor tap;                // a drafter's tap it reads
   CellTensor borrowed;           // a drafter's view of the target's tensor
   bool greedy = false;
+  // Sampled (planner::Segment::sampled): its outputs are SampleRecords,
+  // `sample_rows` its first output row's kSampleRows words.
+  bool sampled = false;
+  std::uint64_t sample_rows = 0;
   std::int64_t past = -1;    // Position's, for a positioned program (-1: the input's)
   std::uint32_t logits = 0;  // F32 logits a row (0: FakeRows)
   bool target = true;        // the target's stage: its logits mark lost state
@@ -307,6 +311,22 @@ class FakeProgram final : public kn::StepProgram {
                             .token = tokens[r] + kFakeFeatureStep};
         std::memcpy(At<void>(s.next + (o * s.feature_bytes)), &next, sizeof(next));
       }
+      if (s.sampled) {
+        for (std::uint32_t o = 0; o < s.outputs; ++o) {
+          const std::uint32_t r = s.rows - s.outputs + o;
+          const std::int32_t chosen = s.logits != 0 ? choice(r) : tokens[r] + 1000;
+          const auto* words = At<const std::int32_t>(
+              s.sample_rows + (std::uint64_t{o} * 4 * execution::kSampleRowWords));
+          const auto row = std::span<const std::int32_t>(words, execution::kSampleRowWords);
+          const execution::SampleRecord record =
+              options.sample ? options.sample(phase, s.slot, position_of(r), row, chosen)
+                             : execution::SampleRecord{.token = chosen};
+          const auto packed = execution::PackSampleRecord(record);
+          std::memcpy(At<void>(s.out + (std::uint64_t{o} * sizeof(packed))), packed.data(),
+                      sizeof(packed));
+        }
+        continue;
+      }
       // The original diagnostic-row fixture exposes only its last greedy
       // token. A logits head exposes every selected row's native token.
       if (s.greedy && s.logits == 0 && s.outputs != 0) {
@@ -492,6 +512,18 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
                       .segment = ir::kJoinedSegment,
                       .kind = kn::InputKind::kPositions});
   }
+  // The device sampler's rows' parameters and keys: one joined input.
+  std::uint64_t joined_samples = 0;
+  if (std::ranges::any_of(shape.segments, [](const pl::Segment& s) { return s.sampled; })) {
+    const std::uint64_t bytes = std::uint64_t{shape.outputs()} * 4 * execution::kSampleRowWords;
+    joined_samples = place(bytes);
+    inputs.push_back({.device_address = joined_samples,
+                      .bytes = bytes,
+                      .tensor = {},
+                      .segment = ir::kJoinedSegment,
+                      .kind = kn::InputKind::kSampleRows});
+  }
+  std::uint64_t first_output = 0;
   // A drafter's features: one joined input of a cell a row.
   const bool features = options_.features && shape.stage != 0 && tap != nullptr;
   const std::uint64_t feature_bytes = features ? tap->contract.cell_bytes : 0;
@@ -517,6 +549,9 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
     s.outputs = seg.outputs;
     s.read_cells = seg.read_cells;
     s.greedy = seg.greedy;
+    s.sampled = seg.sampled;
+    if (s.sampled) s.sample_rows = joined_samples + (first_output * 4 * execution::kSampleRowWords);
+    first_output += seg.outputs;
     s.logits = options_.logits;
     s.target = shape.stage == 0;
     const auto segment = static_cast<std::uint8_t>(i);
@@ -612,10 +647,12 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
       // Native logits heads select one token per output row; the original
       // diagnostic-row fixture retains its single last-token contract.
       const std::uint64_t bytes =
-          seg.greedy ? std::uint64_t{options_.logits != 0 ? seg.outputs : 1U} * sizeof(std::int32_t)
-                     : std::uint64_t{seg.outputs} *
-                           (options_.logits != 0 ? std::uint64_t{options_.logits} * sizeof(float)
-                                                 : sizeof(FakeRow));
+          seg.sampled ? std::uint64_t{seg.outputs} * 4 * execution::kSampleRecordWords
+          : seg.greedy
+              ? std::uint64_t{options_.logits != 0 ? seg.outputs : 1U} * sizeof(std::int32_t)
+              : std::uint64_t{seg.outputs} * (options_.logits != 0
+                                                  ? std::uint64_t{options_.logits} * sizeof(float)
+                                                  : sizeof(FakeRow));
       s.out = place(bytes);
       // A hidden segment's rows are its final-norm rows (I2): the same
       // fake rows, published as kHidden.

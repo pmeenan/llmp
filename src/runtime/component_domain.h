@@ -42,13 +42,15 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
 // takes, Branch::BeginMediaPrompt; slice I3) it also measures the prompt
 // chunks with injected rows and bidirectional spans, solo and joined, which
 // size their input staging (ModelRunner::embeds_row_bytes).
+// With `device_sampling` it also measures the plain decode steps whose head
+// draws sampled owners' tokens (planner::Segment::sampled), solo and joined.
 // This is measurement only, never numerical authority or a physical grant.
 std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes(
     std::span<const model::StateLayoutDerived> layouts, std::span<const model::Batching> batching,
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain = nullptr,
     std::span<const planner::StepShape> diagnostic_shapes = {}, bool device_tokens = true,
-    bool hidden_prompts = false, bool injected_prompts = false);
+    bool hidden_prompts = false, bool injected_prompts = false, bool device_sampling = false);
 
 }  // namespace llmp::runtime
 

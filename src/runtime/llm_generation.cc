@@ -344,6 +344,14 @@ bool Llm::DeviceGreedy(const PreparedGeneration& unit) const {
          !unit.step.forced && !unit.branch->sampling_.has_value() && DeviceChooses(*unit.branch);
 }
 
+bool Llm::DeviceSampled(const PreparedGeneration& unit) const {
+  // The mixed causal trial dispatches decode rows as prompt rows, which the
+  // device sampler does not take.
+  return device_sampling_ && !caps_.mixed_causal && unit.branch != nullptr &&
+         unit.session != nullptr && !unit.step.need_logits && !unit.step.forced &&
+         unit.branch->sampling_.has_value() && !PaddedHead() && ToolsUnrestricted(*unit.branch);
+}
+
 Status Llm::GenerationSession::ApplyChosen(std::int32_t token) {
   base::Check(prepared_ && !speculative_, "applying an unprepared ordinary generation step");
   prepared_ = false;

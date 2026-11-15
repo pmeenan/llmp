@@ -62,6 +62,9 @@ struct PendingWork {
   std::uint32_t outputs = 1;  // 0 with want_head false
   bool want_head = true;
   bool greedy = false;
+  // With greedy: its token drawn by the device sampler (planner::Segment::
+  // sampled), its parameters and key in its SegmentWork::sample.
+  bool sampled = false;
   bool row_invariant = false;
   bool alone = false;  // steps by itself (RunWave's fallback)
   // Its outputs are its final norm's rows (planner::Segment::hidden): it

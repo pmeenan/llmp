@@ -734,6 +734,14 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
       choices = b.View(logits, shape, ViewStrides(ld.nb[0], ld.nb[1], 0, shape), 0);
     }
     out.greedy = b.Argmax(choices, native ? ir::ArgmaxNan::kIgnore : ir::ArgmaxNan::kFirstColumn);
+    // A sampled step's draws over the same rows (T6a-2): a record a row
+    // from its own parameters and key, a greedy segment's at temperature
+    // 0, beside the argmax its greedy segments return.
+    if (f.step.sampled()) {
+      if (f.instance.params.Flag("selected"))
+        return std::unexpected("a selected head's rows are mapped IDs: it does not sample");
+      out.sampled = b.Sample(choices, f.step.SampleRows(), {.kind = ir::SampleKind::kRows});
+    }
     // A selected head's rows to their tokens.
     if (f.instance.params.Flag("selected")) {
       out.greedy =

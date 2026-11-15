@@ -44,6 +44,12 @@ struct Segment {
   std::uint8_t group = 0;        // the joined group it belongs to (WaveComposer)
   bool want_head = true;         // false: the head is skipped (state-only)
   bool greedy = false;           // tokens chosen on the device instead of logits returned
+  // With greedy: its token is drawn on the device by its own sampling
+  // parameters and key (the device sampler, ir kSample kRows; T6a-2): the
+  // step's head runs llmp.sample over every output row (a greedy segment's
+  // at temperature 0) and the segment's output is its rows' SampleRecords
+  // (execution/sampling.h) instead of argmax tokens. Plain decode only.
+  bool sampled = false;
   // The head publishes the final norm's output rows (F32 [width, outputs])
   // instead of logits: a prefill-only hidden program (a decision or
   // embedding backbone). Requires want_head and !greedy.
@@ -64,8 +70,8 @@ struct Segment {
   bool operator==(const Segment& other) const {
     return slot == other.slot && rows == other.rows && read_cells == other.read_cells &&
            outputs == other.outputs && group == other.group && want_head == other.want_head &&
-           greedy == other.greedy && hidden == other.hidden && embeds == other.embeds &&
-           spans == other.spans && origin_phase == other.origin_phase;
+           greedy == other.greedy && sampled == other.sampled && hidden == other.hidden &&
+           embeds == other.embeds && spans == other.spans && origin_phase == other.origin_phase;
   }
 };
 
@@ -160,6 +166,7 @@ inline std::size_t HashOf(const PlanKey& key) {
     mix((std::uint64_t{s.slot} << 56U) | (std::uint64_t{s.group} << 48U) |
         (std::uint64_t{s.want_head} << 40U) | (std::uint64_t{s.greedy} << 32U) | s.rows);
     mix((std::uint64_t{s.read_cells} << 32U) | s.outputs);
+    if (s.sampled) mix(0x1000U);
     if (s.hidden) mix(0x200U);
     if (s.embeds) mix(0x400U);
     if (s.spans) mix(0x800U);

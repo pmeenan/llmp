@@ -347,6 +347,10 @@ struct SegmentWork {
   // width positions). Empty: every section a row's cell. A one-section
   // positions input (masks, single-axis rotations) is always the cells.
   std::span<const RotaryGrid> rotary{};
+  // A sampled segment's (planner::Segment::sampled) sampling parameters and
+  // key, execution::PackSampleRow's words (kSampleRowWords) for each of its
+  // output rows: the step's kSampleRows input.
+  std::span<const std::int32_t> sample{};
 };
 
 class ModelRunner;
@@ -371,7 +375,8 @@ class StepAuthorization {
   std::uint16_t stage_ = 0;
   planner::Phase phase_ = planner::Phase::kPrefill;
   std::uint32_t past_ = 0, rows_ = 0, outputs_ = 0;
-  bool want_head_ = false, greedy_ = false, hidden_ = false, embeds_ = false, spans_ = false;
+  bool want_head_ = false, greedy_ = false, sampled_ = false, hidden_ = false, embeds_ = false,
+       spans_ = false;
   FeatureFrom feature_;
   Part part_ = Part::kNone;
   std::optional<StateBorrowPermit> borrowed_{};

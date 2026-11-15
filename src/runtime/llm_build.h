@@ -52,6 +52,9 @@ struct LlmBuildParts {
   std::uint32_t choice_vocabulary = 0;
   // A plain greedy step returns its tokens chosen on the device.
   bool device_greedy = false;
+  // With device_greedy, a plain sampled step draws its tokens on the device
+  // (the device sampler's records; T6a-2).
+  bool device_sampling = false;
   // A greedy verify may return one native I32 token per output row.
   bool device_verify = false;
   // The sole drafter's adaptive schedule lives with the conversation's

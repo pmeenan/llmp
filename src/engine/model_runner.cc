@@ -208,6 +208,10 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase || shape.stage != 0)) {
       return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
     }
+    if (s.sampled && (!s.greedy || s.outputs != 1 || s.rows != 1 || s.origin_phase ||
+                      shape.stage != 0 || shape.phase != pl::Phase::kDecode)) {
+      return Error(std::format("slot {}'s sampled row is a target's plain decode row", s.slot));
+    }
     // D-092: a row-invariant step (an exact verify) reads what each owner
     // reads alone, never its peers' alignment or cells.
     if (shape.row_invariant && (shape.read_align != slots_.read_align(shape.stage) ||
@@ -1706,8 +1710,8 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
       authorization->stage_ == stage && authorization->past_ == segment.past &&
       authorization->rows_ == segment.rows && authorization->outputs_ == segment.outputs &&
       authorization->want_head_ == segment.want_head && authorization->greedy_ == segment.greedy &&
-      authorization->hidden_ == segment.hidden && authorization->embeds_ == segment.embeds &&
-      authorization->spans_ == segment.spans;
+      authorization->sampled_ == segment.sampled && authorization->hidden_ == segment.hidden &&
+      authorization->embeds_ == segment.embeds && authorization->spans_ == segment.spans;
   if (segment.origin_phase) {
     const bool valid_decode = *segment.origin_phase == pl::Phase::kDecode && segment.rows == 1 &&
                               segment.want_head && segment.outputs == 1;

@@ -1494,7 +1494,8 @@ class Llm : public Served {
     std::uint64_t speculative_units = 0, drafted = 0, accepted = 0, discarded = 0;
     std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
     std::uint64_t greedy_tokens = 0;
-    std::uint64_t head_rows = 0;  // refused device choices' rows read back
+    std::uint64_t sampled_tokens = 0;  // drawn by the device sampler (T6a-2)
+    std::uint64_t head_rows = 0;       // refused device choices' rows read back
     // Drafterless history proposals (HistoryProposals): calls, the index's
     // syncs that extended or rebuilt it, and the calls' time.
     std::uint64_t history_calls = 0, history_extends = 0, history_rebuilds = 0;
@@ -1579,6 +1580,22 @@ class Llm : public Served {
   // GreedyWithoutRows with DeviceChooses for its constraint: a decode or
   // plain-form wave, whose head rows the policy reads back.
   bool DeviceGreedy(const PreparedGeneration& unit) const;
+  // Whether a plain sampled step's token is drawn on the device (T6a-2):
+  // a build with device sampling, a sampled branch whose constraint
+  // restricts nothing, no rows asked for (logprobs, kept logits, a teacher)
+  // and a head that chooses within the tokenizer's vocabulary. The host
+  // samples everything else (Choose).
+  bool DeviceSampled(const PreparedGeneration& unit) const;
+
+ public:
+  // Whether this build's plain decode draws a sampled owner's token on the
+  // device when nothing else asks for its row (DeviceSampled's model-wide
+  // conditions).
+  bool samples_on_device() const {
+    return device_sampling_ && !caps_.mixed_causal && !PaddedHead();
+  }
+
+ private:
   // A head row read back after a greedy step (engine::HeadRowReadback):
   // the output row whose device choice the constraint refused, and its
   // logits (or why they could not be read). Each slot's is reset before its
@@ -2014,6 +2031,7 @@ class Llm : public Served {
   // every row.
   std::uint32_t choice_vocabulary_ = 0;
   bool device_greedy_ = false;
+  bool device_sampling_ = false;  // LlmBuildParts::device_sampling
   bool device_verify_ = false;
   std::uint32_t branch_depth_ = 0;
   std::uint32_t context_margin_ = 0;

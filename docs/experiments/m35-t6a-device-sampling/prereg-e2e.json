@@ -1,0 +1,42 @@
+{
+  "slice": "T6a-2 (M3.5): device-sampled plain decode (llmp.sample in the head for plain sampled owners)",
+  "written": "2026-11-14, before any run of the checks it governs; the distribution gate amended after the adversarial review, still before any run",
+  "scope": "Plain decode steps of a target whose owners sample with temperature, top-k, top-p or min-p and ask for no rows (no logprobs, kept logits or teacher), whose tool constraint restricts nothing and whose head chooses within the tokenizer's vocabulary. The prompt's first token, speculative verification (VerifyDraft), joined prefill-and-decode waves, the mixed causal trial and every row consumer stay the host's.",
+  "arms": "old: the refbuild of main bbbfb010 (tools/refbuild, spark-native, llmp-runtime); new: this slice's spark-native llmp-runtime; both on spark-b, one model a run, configs/*.toml (no drafter, so sampled decode is plain; four slots, as tools/speed_gate.py configures; eight slots refuse to serve on both arms (MMQ expert maps)).",
+  "models": [
+    "qwen38-modelopt (NVFP4)",
+    "qwen38-gguf",
+    "deepseek (v1 native FP4/FP8)",
+    "deepseek-iq2xxs (GGUF)"
+  ],
+  "gates": {
+    "unit": "the fake-source tests (llm_scores_test: DeviceSampledPlainStepsTakeTheirRecordsByTheirOwnKeys, GreedyAndDeviceSampledOwnersShareAStep, DeviceSamplingLeavesRowConsumersToTheHostAndKeepsRefusals): each sampled owner's kSampleRows words are PackSampleRow(its parameters, {its seed, stream 0, the generated token's position}), its token is its record's, greedy and sampled owners share a step with the greedy owner's argmax kept, rows asked for stay on the host and a record's refusal is the host sampler's error",
+    "distribution": {
+      "how": "e2e.py run --checks dist on each arm (qwen38-modelopt and deepseek: the sampler sees the logits, not the weights' format), then e2e.py judge: four literal-completion cells (the completions route, no chat template or reasoning preamble; temperature 1, and temperature 1.2 + top-p 0.95 + top-k 40), seeds 0-255 (the old arm also 256-511), two tokens a request at C1: the first drawn on the host from the prompt's row in both arms, the second by the arm's plain decode (the device sampler in the new arm)",
+      "statistic": "two-sample chi-square homogeneity of the arms' reply distributions per cell (categories of pooled expected count below 5 merged), as Wilson-Hilferty's normal deviate z (T6a-1's statistic)",
+      "bound_z": 4.75,
+      "bound_source": "T6a-1's per-case bound (one-sided p about 1e-6); the host sampler's own spread is held to the same bound beside it (old seeds 0-255 against old seeds 256-511), as T6a-1 held the host's draws",
+      "device_path": "the new arm's final report counts device-sampled tokens (sampled_tokens > 0); without it the cell is vacuous and fails",
+      "min_categories": 3,
+      "min_informative_cells": 2,
+      "informative": "a cell is informative when it keeps at least 3 categories after merging; at least 2 of 4 must be, else the prompts are replaced (before any device-arm run is judged) and the check rerun"
+    },
+    "greedy_unchanged": "e2e.py --checks greedy on all four models: greedy replies (64 tokens) alone and beside a sampled peer equal main's byte for byte (old arm: both owners' rows on the host; new arm: the device's argmax beside a device-sampled peer)",
+    "reproducible_and_no_leak": "e2e.py --checks repro on all four models, new arm: two sampled owners released together give the same replies when repeated (fixed composition), and owner A's reply does not change when only its peer's seed does; documented limit: without the mixed-outputs trial a wave is homogeneous, so a sampled owner whose peer asks for rows (logprobs, kept logits) or a decode row joined into a prompt wave is drawn on the host, whose token for a key differs from the device's (same distribution)",
+    "models_tests": "the models-labelled tests whose sampling path changes: dsv4_engine_serving_gpu_test and qwen38_engine_serving_gpu_test (sampled peers), plus every test of tests/unit that names sampling with those models, on a spark-native build of this tree",
+    "speed": {
+      "how": "tools/speed_gate.py run --sample 1 --cells 1,2,4,8 --config-template configs/<model>.toml, one ABBA block (old, new, new, old) a model on spark-b, both arms the same template",
+      "metric": "decode_tok_s per cell (the mean of the block's two runs an arm); wall_tok_s reported",
+      "bound": "D-085: new at least main / 1.10 in every cell (a slowdown of at most 10%)"
+    },
+    "shared_set": "the -LE 'models|timing' set on the final tree (spark-native, --shared)"
+  },
+  "decision_tree": {
+    "all pass": "land-ready: hand back with the numbers",
+    "greedy differs from main": "a greedy row's tokens changed: find whether the sampled step's plan changed the logits (compare the head's logits rows) or the argmax output slot; fix before anything else",
+    "a fixed composition not reproducible, or A follows B's seed": "a cross-row leak or a staging defect in kSampleRows (segment order, output offsets): fix and rerun",
+    "speed slower than main / 1.10 in a cell": "measure the head's kernel time in that cell (nsys only then); at C1 try a row split across blocks (T6a-1's lead); if not fixable, restrict the device path to the cells where it is not slower and record the measurement",
+    "speed faster everywhere": "record it; no row split (it is needed only to beat the host at C1)",
+    "distribution z above 4.75 on a cell": "a defect in the wiring (parameters, key, record) or the kernel: compare the new arm's kSampleRows words with PackSampleRow on that cell's request and rerun the op-level chi-square on the logged row; if the host-vs-host z is also above it, the statistic or the cell is wrong (check category merging) before any bound; never widen the bound"
+  }
+}

@@ -61,10 +61,12 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "engine/model_runner.h"
+#include "execution/sampling.h"
 #include "ir/graph.h"
 #include "kernels/common/step_program.h"
 #include "model/state_contract.h"
@@ -176,6 +178,12 @@ struct FakeSourceOptions {
   // Tests use this to exercise per-owner judgement failures after real work.
   std::function<void(planner::Phase, std::int32_t, std::int32_t, std::span<float>)>
       transform_logits;
+  // A sampled segment's record (planner::Segment::sampled) by phase, slot,
+  // position, its staged kSampleRows words and the token a greedy segment
+  // there would return (unset: that token, status 0, scores 0).
+  std::function<execution::SampleRecord(planner::Phase, std::int32_t, std::int32_t,
+                                        std::span<const std::int32_t>, std::int32_t)>
+      sample;
   // A greedy logits head (`logits`) leaves each output row's logits (as a
   // row output's, after transform_logits) in the workspace for a readback
   // (StepProgram::retained); its device choice stays its own.

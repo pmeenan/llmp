@@ -59,6 +59,8 @@ class LlmServingPolicy {
   std::uint32_t read_buckets() const { return read_buckets_; }
   std::uint32_t lookahead() const { return lookahead_; }
   bool device_tokens() const { return device_tokens_; }
+  // Plain sampled decode draws its tokens on the device (T6a-2).
+  bool device_sampling() const { return device_sampling_; }
   bool indexed_masks() const { return indexed_masks_; }
   bool capture_ahead() const { return capture_ahead_; }
   bool prepare_ahead() const { return prepare_ahead_; }
@@ -68,7 +70,7 @@ class LlmServingPolicy {
   model::Batching batching_;
   kernels::LaneConfiguration lanes_;
   std::uint32_t owners_ = 0, read_align_ = 0, read_buckets_ = 0, lookahead_ = 0;
-  bool device_tokens_ = false, indexed_masks_ = false;
+  bool device_tokens_ = false, indexed_masks_ = false, device_sampling_ = false;
   bool capture_ahead_ = false, prepare_ahead_ = false, state_only_ = false;
 };
 

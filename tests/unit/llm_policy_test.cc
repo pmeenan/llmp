@@ -185,6 +185,39 @@ TEST(ComponentSetupTest, AutomaticMeasurementsFollowTheActualScheduleAndComponen
   }
 }
 
+// T6a-2: a build that samples on the device measures its sampled plain
+// decode steps (lone and joined) beside the greedy ones.
+TEST(ComponentSetupTest, DeviceSamplingMeasuresSampledDecodeLoneAndJoined) {
+  namespace md = llmp::model;
+  namespace pl = llmp::planner;
+  std::array<md::StateLayoutDerived, 1> layouts{};
+  layouts[0].context = 8192;
+  layouts[0].max_rows = 128;
+  std::array batching{Source().batching};
+  batching[0].max_step_rows = 32;
+  const auto plain = rt::ComponentSetupShapes(layouts, batching, 4, 256, {});
+  const auto sampled = rt::ComponentSetupShapes(layouts, batching, 4, 256, {}, nullptr, {}, true,
+                                                false, false, true);
+  ASSERT_TRUE(plain) << plain.error();
+  ASSERT_TRUE(sampled) << sampled.error();
+  EXPECT_EQ(sampled->size(), plain->size() + 2);
+  std::vector<std::size_t> widths;
+  for (const auto& shape : *sampled) {
+    const bool any = std::ranges::any_of(shape.segments, [](const auto& s) { return s.sampled; });
+    if (!any) continue;
+    EXPECT_EQ(shape.phase, pl::Phase::kDecode);
+    for (const auto& segment : shape.segments) {
+      EXPECT_TRUE(segment.sampled && segment.greedy);
+      EXPECT_EQ(segment.rows, 1U);
+    }
+    widths.push_back(shape.segments.size());
+  }
+  std::ranges::sort(widths);
+  EXPECT_EQ(widths, (std::vector<std::size_t>{1, 4}));
+  for (const auto& shape : *plain)
+    for (const auto& segment : shape.segments) EXPECT_FALSE(segment.sampled);
+}
+
 TEST(ComponentSetupTest, ExactDiagnosticShapesAreOwnedAndNeverManufactureWiderSupport) {
   namespace en = llmp::engine;
   namespace md = llmp::model;

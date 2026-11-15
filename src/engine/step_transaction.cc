@@ -21,6 +21,7 @@
 #include "engine/prefill_lookahead.h"
 #include "engine/step_inputs.h"
 #include "engine/support.h"
+#include "execution/sampling.h"
 #include "kernels/paging/paging.h"
 #include "model/state_contract.h"
 #include "providers/device_runtime.h"
@@ -169,9 +170,10 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
          permit->phase_ != segment.origin_phase.value_or(shape.phase) ||
          permit->past_ != segment.past || permit->rows_ != segment.rows ||
          permit->outputs_ != segment.outputs || permit->want_head_ != segment.want_head ||
-         permit->greedy_ != segment.greedy || permit->hidden_ != segment.hidden ||
-         permit->embeds_ != segment.embeds || permit->spans_ != segment.spans ||
-         permit->feature_.kind != feature.kind || permit->feature_.position != feature.position))
+         permit->greedy_ != segment.greedy || permit->sampled_ != segment.sampled ||
+         permit->hidden_ != segment.hidden || permit->embeds_ != segment.embeds ||
+         permit->spans_ != segment.spans || permit->feature_.kind != feature.kind ||
+         permit->feature_.position != feature.position))
       return Refused("step differs from its exact execution permit", true, segment.slot);
     // Injected rows and spans only where the shape takes them, as sorted
     // spans of the segment's rows (a value staged nowhere is never lost).
@@ -1008,6 +1010,27 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
           }
         }
         return WriteRows(out, ids);
+      }
+      case kn::InputKind::kSampleRows: {
+        // Each output row's parameters and key: a sampled segment's from its
+        // work, any other's at temperature 0 (its argmax is its output).
+        if (!joined) return Error("the sample rows are the step's");
+        static const auto greedy_row =
+            execution::PackSampleRow({.temperature = 0.0F}, execution::SamplingKey{});
+        for (std::size_t i = 0; i < shape.segments.size(); ++i) {
+          const pl::Segment& s = shape.segments[i];
+          const auto words = request.work[i].sample;
+          if (s.sampled ? words.size() != std::size_t{s.outputs} * execution::kSampleRowWords
+                        : !words.empty())
+            return Error("a sampled segment's parameters and keys, a row each, and no others");
+          if (s.sampled) {
+            for (const auto word : words) values.push_back(word);
+          } else {
+            for (std::uint32_t o = 0; o < s.outputs; ++o)
+              for (const auto word : greedy_row) values.push_back(word);
+          }
+        }
+        return values.Finish();
       }
       case kn::InputKind::kSegmentBytes: {
         if (joined) return Error("a segment's bytes name no segment");

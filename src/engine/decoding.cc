@@ -415,9 +415,14 @@ DecodeReport DecodingOrchestrator::Single(std::span<const DecodeWork> work, bool
                        .outputs = scored ? rows : 1U,
                        .want_head = true,
                        .greedy = greedy && w.greedy,
+                       .sampled = !scored && greedy && w.greedy && !w.sample.empty(),
                        .row_invariant = false,
                        .alone = false});
-    segments.push_back({.tokens = tokens, .bytes = {}, .rotary = w.rotary});
+    segments.push_back(
+        {.tokens = tokens,
+         .bytes = {},
+         .rotary = w.rotary,
+         .sample = pending.back().sampled ? w.sample : std::span<const std::int32_t>{}});
     of.push_back(i);
   }
   if (!scored) {

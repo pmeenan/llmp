@@ -1189,6 +1189,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
       case co::InputKind::kOutputRows:
         slot.kind = InputKind::kOutputRows;
         break;
+      case co::InputKind::kSampleRows:
+        slot.kind = InputKind::kSampleRows;
+        break;
       case co::InputKind::kStoreCells:
         slot.kind = InputKind::kStoreCells;
         slot.cells = {.capacity = input.cells.capacity,
@@ -4174,14 +4177,22 @@ std::expected<void, KernelFailure> Lowering::Slots() {
         if (n == 0) continue;
         // The common head produces logits and, when any owner requests them,
         // device choices. Each owner retains its own actual result encoding.
+        // A sampled owner's (T6a-2) is its rows' device-sampler records.
         const bool greedy = segment.greedy;
-        const TensorId result = greedy ? in_.token->step.greedy : in_.token->step.logits;
+        const bool sampled = greedy && segment.sampled;
+        const TensorId result = sampled  ? in_.token->step.sampled
+                                : greedy ? in_.token->step.greedy
+                                         : in_.token->step.logits;
         if (!result.valid()) return Refused("the owner's requested head result is absent");
         const TensorId planned = plan_.tensors.at(result.v);
         const ggml_tensor* t = planned.valid() ? made_.at(planned.v) : nullptr;
         if (t == nullptr || t->data == nullptr) return Refused("the step's result was not made");
-        const std::uint64_t row = greedy ? sizeof(std::int32_t) : t->nb[1];
-        if (static_cast<std::uint64_t>(greedy ? t->ne[0] : t->ne[1]) != shape.outputs())
+        if (sampled && (t->type != GGML_TYPE_I32 ||
+                        static_cast<std::uint64_t>(t->ne[0]) != ir::kSampleRecordWords ||
+                        t->nb[1] != ir::kSampleRecordWords * sizeof(std::int32_t)))
+          return Refused("the step's sample records are not a record a row");
+        const std::uint64_t row = sampled ? t->nb[1] : greedy ? sizeof(std::int32_t) : t->nb[1];
+        if (static_cast<std::uint64_t>(greedy && !sampled ? t->ne[0] : t->ne[1]) != shape.outputs())
           return Refused("the step's result does not hold its outputs");
         out_.outputs.push_back({.device_address = static_cast<std::uint64_t>(
                                                       reinterpret_cast<std::uintptr_t>(t->data)) +

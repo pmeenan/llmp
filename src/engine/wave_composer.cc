@@ -239,6 +239,7 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
                                    .group = 0,
                                    .want_head = p.want_head,
                                    .greedy = p.greedy,
+                                   .sampled = p.sampled,
                                    .hidden = p.hidden,
                                    .embeds = p.embeds,
                                    .spans = p.spans,
@@ -310,6 +311,7 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                               .group = 0,
                               .want_head = p.want_head,
                               .greedy = p.greedy,
+                              .sampled = p.sampled,
                               .hidden = p.hidden,
                               .embeds = p.embeds,
                               .spans = p.spans,
@@ -336,6 +338,7 @@ StepAuthorization WaveComposer::Authorize(const ModelRunner& runner, const Pendi
   permit.outputs_ = work.outputs;
   permit.want_head_ = work.want_head;
   permit.greedy_ = work.greedy;
+  permit.sampled_ = work.sampled;
   permit.hidden_ = work.hidden;
   permit.embeds_ = work.embeds;
   permit.spans_ = work.spans;

@@ -143,7 +143,8 @@ class StepBuilder {
                      .outputs = s.outputs,
                      .origin_phase = s.origin_phase,
                      .embeds = s.embeds,
-                     .spans = s.spans});
+                     .spans = s.spans,
+                     .sampled = s.sampled});
       first += s.rows;
     }
     return out;
@@ -246,7 +247,7 @@ class StepBuilder {
   }
 
   struct Heads {
-    ir::TensorId logits{}, greedy{}, features{}, confidence{}, hidden{};
+    ir::TensorId logits{}, greedy{}, sampled{}, features{}, confidence{}, hidden{};
   };
   std::expected<StepGraph, std::string> Finish(const Heads& heads) && {
     auto inputs = ctx_.TakeInputs();
@@ -265,6 +266,7 @@ class StepBuilder {
                    .state = std::move(state_),
                    .logits = heads.logits,
                    .greedy = heads.greedy,
+                   .sampled = heads.sampled,
                    .features = heads.features,
                    .confidence = heads.confidence,
                    .hidden = heads.hidden,
@@ -308,6 +310,10 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     if (s.greedy && s.outputs == 0) {
       return Refused("a greedy segment needs an output");
     }
+    // The device sampler draws a plain decode row's token (T6a-2).
+    if (s.sampled && (!s.greedy || !s.want_head || s.hidden || s.embeds || s.spans ||
+                      shape.stage != 0 || s.origin_phase || shape.phase != planner::Phase::kDecode))
+      return Refused("a sampled segment is a target's greedy decode row");
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase)) {
       return Refused("a hidden segment publishes its final norm's rows, never tokens");
     }
@@ -1127,6 +1133,7 @@ StepContext::StepContext(ir::Builder& b, std::vector<SegmentRows> segments, bool
   for (const SegmentRows& s : segments_) {
     rows_ += s.rows;
     outputs_ += s.outputs;
+    sampled_ = sampled_ || s.sampled;
   }
   segment_positions_.resize(segments_.size());
 }
@@ -1176,6 +1183,16 @@ ir::TensorId StepContext::OutputRows() {
               ir::Dense(format::Encoding::kI32, ir::ShapeOf({outputs_})), {}, 0, "out_ids");
   }
   return output_rows_;
+}
+
+ir::TensorId StepContext::SampleRows() {
+  if (!sample_rows_.valid()) {
+    sample_rows_ =
+        Input(InputKind::kSampleRows, ir::kJoinedSegment,
+              ir::Dense(format::Encoding::kI32, ir::ShapeOf({ir::kSampleRowWords, outputs_})), {},
+              0, "sample_rows");
+  }
+  return sample_rows_;
 }
 
 ir::TensorId StepContext::Features(std::uint64_t width) {
@@ -2348,7 +2365,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   carry_needed = instances->output && instances->output->def->kind == "head.linear" &&
                  instances->output->params.Flag("confidence");
   ir::TensorId logits{};
-  ir::TensorId greedy{};
+  ir::TensorId greedy{}, sampled{};
   ir::TensorId features{};
   ir::TensorId confidence{};
   ir::TensorId hidden_rows{};
@@ -2407,10 +2424,14 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       if (!out) return Refused(std::format("output: {}", out.error()));
       logits = out->logits;
       greedy = out->greedy;
+      sampled = out->sampled;
       if (out->features.valid()) features = out->features;
       confidence = out->confidence;
       sb.b().Output(logits);
       if (greedy.valid()) sb.b().Output(greedy);
+      if (sampled.valid()) sb.b().Output(sampled);
+      if (ctx.sampled() && !sampled.valid())
+        return Refused("a sampled step's head draws no records (only a plain head samples)");
       if (features.valid()) sb.b().Output(features);
       if (confidence.valid()) sb.b().Output(confidence);
     }
@@ -2526,6 +2547,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   }
   auto step = std::move(sb).Finish({.logits = logits,
                                     .greedy = greedy,
+                                    .sampled = sampled,
                                     .features = features,
                                     .confidence = confidence,
                                     .hidden = hidden_rows});
@@ -2788,6 +2810,8 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
       return Refused("injected rows and their spans are the caller's");
     case InputKind::kSideRows:
       return Refused("a side table's rows are the caller's (its source's lookup)");
+    case InputKind::kSampleRows:
+      return Refused("a device sampler's parameters and keys are the caller's");
     case InputKind::kCommitRows:
       return Refused("a verify's saved rows are the caller's");
     case InputKind::kVisibleCells: {

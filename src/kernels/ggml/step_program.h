@@ -94,7 +94,10 @@ struct GgmlBackendOptions {
 class GgmlBackend {
  public:
   static constexpr kernels::BackendCapabilities Capabilities() {
-    return {.owner_lanes = planner::kMaxLanes, .device_tokens = true, .indexed_masks = true};
+    return {.owner_lanes = planner::kMaxLanes,
+            .device_tokens = true,
+            .indexed_masks = true,
+            .device_sampling = true};
   }
   // On `stream` of `execution`'s device `device`, lending `cublas` (null:
   // none; a plan needing it is refused) to its launches, which must

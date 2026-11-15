@@ -108,6 +108,9 @@ struct LaneConfiguration {
 struct BackendCapabilities {
   std::uint32_t owner_lanes = 0;
   bool device_tokens = false, indexed_masks = false;
+  // A plain decode head may draw sampled owners' tokens on the device
+  // (ir kSample kRows; planner::Segment::sampled).
+  bool device_sampling = false;
 };
 
 struct StepBackend {

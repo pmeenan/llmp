@@ -577,6 +577,7 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   parts.caps = built.policy.batching();
   parts.logit_width = built.logit_width;
   parts.device_greedy = built.policy.device_tokens();
+  parts.device_sampling = built.policy.device_sampling();
   parts.device_verify = built.policy.device_tokens();
   parts.branch_depth = built.branch_depth;
   parts.prefill = {.chunk_rows = chunk,
@@ -1096,7 +1097,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto measured = ComponentSetupShapes(
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
-        options.injected_prompts);
+        options.injected_prompts, serving_policy->device_sampling());
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
     auto placed =

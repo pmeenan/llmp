@@ -3158,14 +3158,29 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             greedy 0.04-0.05 ms). One block a row leaves C1 single-SM bound
             (about nine passes): a split row is T6a-2's to measure. No
             route selects it yet.
-          - [ ] **T6a-2 Device-sampled decode:** a segment flag that puts
+          - [x] **T6a-2 Device-sampled decode** (2026-11-14, [results](experiments/m35-t6a-device-sampling/README.md);
+            [pre-registration](experiments/m35-t6a-device-sampling/prereg-e2e.json)):
+            `planner::Segment::sampled`, the `kSampleRows` step input, the
+            record through the owner's head output slot and
+            `Llm::DeviceSampled`/`RunPlain` choosing from it, greedy and
+            sampled owners in one step (tokenizer.md, "The device sampler"):
+            a segment flag that puts
             `llmp.sample` in the head in place of the argmax for sampled
             owners (temperature, top-k, top-p, min-p; no tool mask, logit
             bias, penalties or row consumer), the rows' parameters as a
             step input, the record through the greedy token output, and
             the runtime's choice from it; C1/C2/C4/C8 within D-085 of main
             on Qwen3.8 and DeepSeek V4 Flash, two formats each, and their
-            models tests.
+            models tests. Measured (spark-b, sampled decode, four slots):
+            decode tok/s against main bbbfb010 between 0.993 and 1.081
+            in every C1/C2/C4 cell of all four models (C8 has no decode
+            metric; its wall tok/s is 1.000 to 1.035); the sampled
+            distribution equals the host's (same token for the same key in
+            239-256 of 256 seeds a cell, z against the host-vs-host null
+            within 0.73); fixed compositions reproduce and peers' seeds are
+            not followed. One prereg gate missed on its letter (greedy beside a sampled peer on
+            qwen38-gguf, 1 of 4 prompts): main's own greedy differs from its solo the
+            same way there, see the README.
           - [ ] **T6a-3 Gathered logprobs:** the record's top-k pairs, the
             literal route's generated `logprobs` and `prompt_logprobs`
             scored on the device (target logprob and top-k a row, no rows

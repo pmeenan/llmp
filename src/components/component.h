@@ -344,6 +344,9 @@ struct FragmentOut {
   // head's mix: an MTP drafter's).
   ir::TensorId logits{};
   ir::TensorId greedy{};
+  // With the step sampled (StepContext::sampled): each output row's device
+  // sampler record, I32 [kSampleRecordWords, outputs] (StepGraph::sampled).
+  ir::TensorId sampled{};
   ir::TensorId features{};
   // A block drafter's per-row confidence in its proposals (F32 [1,
   // outputs], a Markov head's confidence projection): host output only.

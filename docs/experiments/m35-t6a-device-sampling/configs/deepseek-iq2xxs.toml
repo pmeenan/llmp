@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 2
+[storage]
+data_dir = "{data}"
+installed = "{share}/artifacts"
+[client]
+bind = ["loopback"]
+port = {port}
+[models.deepseek]
+artifact = "a4fb10ccdec2623b9e513dfaecfc3521540b112d91f84508c55511f8b97d62ee"
+wave_form = "plain"
+context = 32768
+prefill_chunk = 4096
+max_slots = 4

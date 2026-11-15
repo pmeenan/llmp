@@ -367,6 +367,11 @@ enum class InputKind : std::uint8_t {
   kEmbeds,
   kEmbedRows,
   kSpanEnds,
+  // I32 [kSampleRowWords, outputs] (execution/sampling.h PackSampleRow):
+  // each output row's sampling parameters and key for the device sampler,
+  // the caller's (planner::Segment::sampled; a greedy segment's rows at
+  // temperature 0).
+  kSampleRows,
 };
 struct StepInput {
   ir::TensorId tensor{};
@@ -395,8 +400,9 @@ struct SegmentRows {
   std::uint32_t read_cells = 0;
   std::uint32_t outputs = 0;
   std::optional<planner::Phase> origin_phase{};
-  bool embeds = false;  // planner::Segment::embeds
-  bool spans = false;   // planner::Segment::spans
+  bool embeds = false;   // planner::Segment::embeds
+  bool spans = false;    // planner::Segment::spans
+  bool sampled = false;  // planner::Segment::sampled
 };
 
 // A verify's save for its commit (components whose state rolls back by
@@ -433,6 +439,10 @@ class StepContext {
   std::uint32_t outputs() const { return outputs_; }
   // Whether the head picks each output row's token (every segment greedy).
   bool greedy() const { return greedy_; }
+  // Whether the head also draws each output row's token by the device
+  // sampler (some segment sampled, planner::Segment::sampled): its record
+  // a row (StepGraph::sampled) from each row's SampleRows() parameters.
+  bool sampled() const { return sampled_; }
   // What the step is for (planner::Phase): a verify's fragments save what
   // their state's commit replays instead of rewriting fixed state.
   planner::Phase phase() const { return phase_; }
@@ -464,6 +474,9 @@ class StepContext {
   // Segment s's view of the positions, I32 [its rows].
   ir::TensorId SegmentPositions(std::size_t segment);
   ir::TensorId OutputRows();
+  // Each output row's device-sampler parameters and key, I32
+  // [kSampleRowWords, outputs] (kSampleRows).
+  ir::TensorId SampleRows();
   // The cell a fixed tensor's one row is stored at: I64 [1], 0.
   ir::TensorId StateRow();
   // Segment s's read cells' positions for tensors of `cells` (the input
@@ -542,12 +555,14 @@ class StepContext {
   std::uint32_t rows_ = 0;
   std::uint32_t outputs_ = 0;
   bool greedy_ = false;
+  bool sampled_ = false;
   std::uint32_t rounded_indexer_context_ = 0;
   bool windowed_spans_ = false;
   planner::Phase phase_ = planner::Phase::kPrefill;
   bool row_invariant_ = false;
   std::uint16_t component_ = 0;
-  ir::TensorId tokens_{}, positions_{}, output_rows_{}, features_{}, state_row_{}, embed_rows_{};
+  ir::TensorId tokens_{}, positions_{}, output_rows_{}, sample_rows_{}, features_{}, state_row_{},
+      embed_rows_{};
   std::map<std::size_t, ir::TensorId> embeds_, span_ends_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint64_t>, ir::TensorId>
       visible_cells_;
@@ -614,8 +629,12 @@ struct StepGraph {
   std::vector<StepInput> inputs;
   std::vector<StepWeight> weights;
   std::vector<StepState> state;
-  ir::TensorId logits{};    // F32 [vocab, outputs], when the step has outputs
-  ir::TensorId greedy{};    // I32 [outputs], when every segment is greedy
+  ir::TensorId logits{};  // F32 [vocab, outputs], when the step has outputs
+  ir::TensorId greedy{};  // I32 [outputs], when every segment is greedy
+  // I32 [kSampleRecordWords, outputs] (execution/sampling.h SampleRecord):
+  // the device sampler's record a row, when some segment is sampled; a
+  // sampled segment's outputs are its rows' records.
+  ir::TensorId sampled{};
   ir::TensorId features{};  // F32 [feature width, outputs]: a drafter head's next feature
   // F32 [1, outputs]: a block drafter's per-row confidence (host only).
   ir::TensorId confidence{};

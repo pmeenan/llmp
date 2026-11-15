@@ -635,6 +635,10 @@ struct PoolParams {
 };
 
 enum class SampleKind : std::uint8_t { kGreedy, kSeeded, kRows };
+// The rows kind's words a row in and out (execution/sampling.h's
+// kSampleRowWords and kSampleRecordWords, which the lowering asserts).
+inline constexpr std::uint64_t kSampleRowWords = 10;
+inline constexpr std::uint64_t kSampleRecordWords = 4;
 struct SampleParams {
   SampleKind kind = SampleKind::kGreedy;
   std::array<std::uint8_t, 3> reserved{};

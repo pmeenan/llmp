@@ -33,7 +33,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain,
     std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
-    bool injected_prompts) {
+    bool injected_prompts, bool device_sampling) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -63,7 +63,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // diagnostic entries add exactly their separately prepaid vector capacity.
   std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
                          (injected_prompts ? 4U : 0U) +
-                         (hidden_prompts && injected_prompts ? 2U : 0U);
+                         (hidden_prompts && injected_prompts ? 2U : 0U) +
+                         (device_sampling ? 2U : 0U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -73,7 +74,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   shapes.reserve(capacity);
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
                        std::uint32_t rows, std::uint32_t outputs, bool greedy, bool hidden = false,
-                       bool injected = false) -> std::expected<void, std::string> {
+                       bool injected = false,
+                       bool sampled = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -104,6 +106,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
            .outputs = outputs,
            .want_head = outputs != 0,
            .greedy = greedy,
+           .sampled = sampled,
            .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant && rows > 1,
            .hidden = hidden,
            .embeds = injected,
@@ -151,6 +154,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
           return Error(result.error());
       if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy); !result)
         return Error(result.error());
+      // The device sampler's plain decode (T6a-2).
+      if (greedy && device_sampling)
+        if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, true, false, false, true);
+            !result)
+          return Error(result.error());
       if (verify != 0) {
         const auto rows = static_cast<std::uint32_t>(verify);
         if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy); !result)
@@ -192,7 +200,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
           segment.past > state.context || segment.rows > state.context - segment.past ||
           segment.read_cells > state.context || segment.read_cells < segment.past + segment.rows ||
           segment.outputs > segment.rows || segment.want_head != (segment.outputs != 0) ||
-          (segment.greedy && !device_tokens))
+          (segment.greedy && !device_tokens) || (segment.sampled && !device_sampling))
         return Error("diagnostic setup exceeds actual state, output or backend capacity");
     const auto group_limit = shape.row_invariant && caps.invariant_group_segments != 0
                                  ? caps.invariant_group_segments

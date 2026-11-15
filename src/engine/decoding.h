@@ -185,6 +185,12 @@ struct DecodeWork {
   // rows.
   std::uint32_t left = std::numeric_limits<std::uint32_t>::max();
   bool greedy = false;  // plain or verify: tokens chosen on the device
+  // A plain greedy unit's token drawn by the device sampler instead
+  // (planner::Segment::sampled): its sampling parameters and key as
+  // execution::PackSampleRow writes them (kSampleRowWords), which outlive
+  // the step; its outcome's outputs are then its SampleRecord's words.
+  // Empty: the argmax.
+  std::span<const std::int32_t> sample{};
   // Scored: the tokens whose every row's outputs return, from the slot's
   // positions.
   std::span<const std::int32_t> score{};

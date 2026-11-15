@@ -967,7 +967,26 @@ row at temperature 0.7 and top-p 0.95 takes 0.34 ms at 129,280 logits
 and 0.69 ms at 248,320 (the host sampler 0.59 and 1.13 ms), eight rows
 0.39 and 0.76 ms (host 4.7 and 9.1 ms)
 ([pre-registration](experiments/m35-t6a-device-sampling/prereg.json)).
-No route selects it yet (plan T6a-2 wires it into decode).
+Plain decode draws on it (T6a-2): a sampled owner (temperature, top-k,
+top-p, min-p) that asks for no rows (no logprobs, kept logits or teacher),
+whose tool constraint restricts nothing and whose head chooses within the
+tokenizer's vocabulary is a `sampled` segment (`planner::Segment`): the
+head runs `llmp.sample` over every output row beside the argmax, each row's
+parameters and key (its seed, stream 0, the generated token's position, as
+the host keys `Choose`) staged as the step's `kSampleRows` input, a greedy
+segment's at temperature 0; a sampled segment's output is its 16-byte
+record instead of a row of logits, and the runtime takes the token (a
+refusal is the host's `sampling:` error). Greedy and sampled owners now
+share one device step. The host still samples the prompt's first token,
+speculative verification (`VerifyDraft`), decode rows joined into a prompt
+wave, the mixed causal trial and every owner whose row is asked for. A wave
+is homogeneous without the mixed-outputs trial, so a sampled owner beside a
+peer that asks for rows is drawn on the host: the device and the host draw
+the same distribution (on the GB10, 239-256 of 256 seeds a cell gave the
+same token on both, the rest differing at a cumulative-probability or
+top-p boundary), so **a seed's tokens are fixed within a build at a fixed
+composition and peer options**, not guaranteed across them
+([end-to-end pre-registration](experiments/m35-t6a-device-sampling/prereg-e2e.json)).
 
 ## Reference generation
 

@@ -2293,7 +2293,8 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const std::uint64_t rows = ne(0)[1];
       if (p.kind == ir::SampleKind::kRows) {
         // Each row's record from its own parameters and key (sampling.h).
-        static_assert(execution::kSampleRowWords == 10 && execution::kSampleRecordWords == 4);
+        static_assert(execution::kSampleRowWords == ir::kSampleRowWords &&
+                      execution::kSampleRecordWords == ir::kSampleRecordWords);
         auto words = LoadInts(node.src[1]);
         if (!words) return std::unexpected(words.error());
         Vec r(rows * execution::kSampleRecordWords);

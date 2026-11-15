@@ -123,6 +123,7 @@ Status Llm::Setup() {
   caps_ = parts->caps;
   prefill_ = parts->prefill;
   device_greedy_ = parts->device_greedy;
+  device_sampling_ = parts->device_greedy && parts->device_sampling;
   device_verify_ = parts->device_verify;
   branch_depth_ = parts->branch_depth;
   if (branch_depth_) depth_cost_ratio_ = settings_.depth_cost_ratio.value;
@@ -348,14 +349,15 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
       architecture_, slots_, speculate_, verify_rows_, counts_.prefill_steps,
       counts_.prefill_chunks, counts_.prefill_rows, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
       counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
-      counts_.head_rows, counts_.history_calls, counts_.history_extends, counts_.history_rebuilds,
-      counts_.history_ns, head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
+      counts_.sampled_tokens, counts_.head_rows, counts_.history_calls, counts_.history_extends,
+      counts_.history_rebuilds, counts_.history_ns, head_rows_,
+      runner_ ? runner_->report_json() : std::string("{}"));
 }
 
 // ------------------------------------------------------------------ the LLM
@@ -1167,19 +1169,35 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   // slower for tool-call waves, docs/experiments/tool-sampling-speed). The
   // internal measured candidate preserves each owner's requested device-token
   // or row result.
-  const bool device =
-      device_greedy_ && std::ranges::all_of(units, [this](const PreparedGeneration& unit) {
-        return DeviceGreedy(unit);
-      });
-  for (PreparedGeneration& unit : units) {
+  // A sampled owner the device samples (DeviceSampled) returns its token as
+  // a greedy one does, so greedy and sampled owners share one step (T6a-2).
+  const auto on_device = [this](const PreparedGeneration& unit) {
+    return DeviceGreedy(unit) || DeviceSampled(unit);
+  };
+  const bool device = device_greedy_ && std::ranges::all_of(units, on_device);
+  // Each device-sampled owner's parameters and key, as Choose keys its
+  // draw (the seed, stream 0, the generated token's position).
+  std::vector<std::array<std::int32_t, execution::kSampleRowWords>> sample_rows(units.size());
+  std::vector<bool> sampled;
+  sampled.reserve(units.size());
+  for (std::size_t i = 0; i < units.size(); ++i) {
+    PreparedGeneration& unit = units[i];
     unit.chosen.reset();
     read_rows_.at(Slot(*unit.branch)).reset();
-    const bool owner_device = caps_.mixed_greedy ? device_greedy_ && DeviceGreedy(unit) : device;
+    const bool owner_device = caps_.mixed_greedy ? device_greedy_ && on_device(unit) : device;
+    const bool owner_sampled = owner_device && DeviceSampled(unit);
     greedy.push_back(owner_device);
+    sampled.push_back(owner_sampled);
+    if (owner_sampled)
+      sample_rows[i] = execution::PackSampleRow(
+          *unit.branch->sampling_,
+          {.seed = unit.branch->seed_, .stream = 0, .position = unit.step.position + 1});
     work.push_back({.slot = Slot(*unit.branch),
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
                     .greedy = owner_device,
+                    .sample = owner_sampled ? std::span<const std::int32_t>(sample_rows[i])
+                                            : std::span<const std::int32_t>{},
                     .score = {},
                     .certain = unit.step.certain,
                     .certain_scores = unit.step.need_logits,
@@ -1194,7 +1212,40 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
       unit.failed_prefix_valid = StateUsableFor(*unit.branch);
       continue;
     }
-    if (greedy[i]) {
+    if (sampled[i]) {
+      // The device sampler's record (execution::SampleRecord): its token,
+      // or the host sampler's refusal of the row or parameters.
+      std::array<std::int32_t, execution::kSampleRecordWords> words{};
+      if (out.outputs.size() != sizeof(words)) {
+        unit.result = Error(std::format("{}'s sampled step returned no record", name_));
+        unit.anchor_processed = true;
+        continue;
+      }
+      std::memcpy(words.data(), out.outputs.data(), sizeof(words));
+      const execution::SampleRecord record = execution::UnpackSampleRecord(words);
+      if (record.status != 0) {
+        const bool known =
+            record.status > 0 &&
+            record.status <= 1 + static_cast<int>(execution::SamplingError::kInvalidParams);
+        const auto error = known ? record.status - 1 : 0;
+        unit.result =
+            known
+                ? Error(std::format(
+                      "sampling: {}",
+                      execution::SamplingErrorName(static_cast<execution::SamplingError>(error))))
+                : Error(std::format("{}'s sampled step returned status {}", name_, record.status));
+        unit.anchor_processed = true;
+        continue;
+      }
+      if (record.token < 0 || std::cmp_greater_equal(record.token, logit_width_) ||
+          !execution::InVocabulary(record.token, tokenizer_ ? tokenizer_->size() : 0)) {
+        unit.result = Error(std::format("{}'s sampled step drew token {}", name_, record.token));
+        unit.anchor_processed = true;
+        continue;
+      }
+      unit.chosen = record.token;
+      ++counts_.sampled_tokens;
+    } else if (greedy[i]) {
       std::int32_t token = 0;
       if (out.outputs.size() != sizeof(token)) {
         unit.result = Error(std::format("{}'s greedy step returned no token", name_));

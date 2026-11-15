@@ -137,6 +137,11 @@ enum class InputKind : std::uint8_t {
   kEmbeds,
   kEmbedRows,
   kSpanEnds,
+  // I32 [kSampleRowWords, outputs], joined: each output row's device-sampler
+  // parameters and key (components/step.h kSampleRows), from a sampled
+  // segment's work (engine/model_runner.h SegmentWork::sample), a greedy
+  // segment's rows at temperature 0.
+  kSampleRows,
 };
 
 // A state tensor's cells as an input indexes them (components/step.h

@@ -76,6 +76,7 @@ std::expected<LlmServingPolicy, std::string> LlmServingPolicy::Resolve(
   if (request.wave_lanes && result.batching_.max_segments > 1)
     result.lanes_ = {.count = backend.owner_lanes};
   result.device_tokens_ = backend.device_tokens;
+  result.device_sampling_ = backend.device_tokens && backend.device_sampling;
   result.indexed_masks_ = source.indexed_masks && backend.indexed_masks;
   result.lookahead_ = request.lookahead;
   result.capture_ahead_ = request.capture_ahead;

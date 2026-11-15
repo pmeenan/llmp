@@ -241,6 +241,7 @@ class LlmFixture : public ::testing::Test {
       o.logits = score_width_;
       o.retained = retained_rows_;
       o.features = native_outputs_;
+      o.sample = sample_;
       if (score_workspace_) {
         o.extra_inputs = [](const pl::StepShape& shape) {
           if (shape.phase != pl::Phase::kScore) return std::vector<kn::InputSlot>{};
@@ -315,6 +316,13 @@ class LlmFixture : public ::testing::Test {
           return {};
         };
       }
+      if (device_sampling_) {
+        // The device sampler's plain decode, measured as the runtime's
+        // ComponentSetupShapes(..., device_sampling) measures it.
+        auto sampled = Wide(0, pl::Phase::kDecode, 1, 256, context_rows_, slot_count_);
+        for (auto& segment : sampled.segments) segment.greedy = segment.sampled = true;
+        parts.config.setup_shapes.push_back(std::move(sampled));
+      }
       if (retained_rows_) {
         const auto greedy = [](pl::StepShape shape) {
           for (auto& segment : shape.segments) segment.greedy = true;
@@ -375,6 +383,7 @@ class LlmFixture : public ::testing::Test {
       if (chat_assets_) parts.chat_assets = *chat_assets_;
       parts.choice_vocabulary = choice_vocabulary_;
       parts.device_greedy = device_greedy_;
+      parts.device_sampling = device_sampling_;
       parts.prefill = {.chunk_rows = chunk_rows_,
                        .lookahead = prefill_lookahead_,
                        .capture_ahead = prefill_lookahead_ != 0,
@@ -646,6 +655,12 @@ class LlmFixture : public ::testing::Test {
   bool native_outputs_ = false, mixed_causal_ = false;
   bool row_invariant_mode_ = false;  // StartHistoryOnly: D-092's exact verify
   bool device_greedy_ = true;
+  // Plain sampled decode on the device (LlmBuildParts::device_sampling),
+  // each sampled row's record from `sample_` (FakeSourceOptions::sample).
+  bool device_sampling_ = false;
+  std::function<llmp::execution::SampleRecord(pl::Phase, std::int32_t, std::int32_t,
+                                              std::span<const std::int32_t>, std::int32_t)>
+      sample_;
   // Greedy logits heads keep their rows for a readback (FakeSourceOptions::
   // retained), measured by greedy decode (and verify) setup shapes.
   bool retained_rows_ = false;

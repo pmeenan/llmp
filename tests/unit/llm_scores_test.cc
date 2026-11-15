@@ -337,6 +337,151 @@ TEST_F(LlmScores, RowFreeGreedyEligibilityAndRequestedScoresUseTheActualDispatch
   }
 }
 
+// T6a-2: a plain sampled step's token is drawn on the device. The step's
+// kSampleRows input carries each sampled owner's own parameters and key (its
+// seed, stream 0, the generated token's position, as Choose keys a host
+// draw), and the owner's token is its record's.
+TEST_F(LlmScores, DeviceSampledPlainStepsTakeTheirRecordsByTheirOwnKeys) {
+  device_sampling_ = true;
+  struct Seen {
+    std::int32_t slot = 0, position = 0;
+    std::vector<std::int32_t> words;
+  };
+  auto seen = std::make_shared<std::vector<Seen>>();
+  sample_ = [seen](pl::Phase phase, std::int32_t slot, std::int32_t position,
+                   std::span<const std::int32_t> words, std::int32_t) {
+    EXPECT_EQ(phase, pl::Phase::kDecode);
+    seen->push_back({slot, position, {words.begin(), words.end()}});
+    return llmp::execution::SampleRecord{.token = 3 + (position % 5)};
+  };
+  StartScores();
+  auto& branch = BranchAt(0);
+  const auto prompt = Prompt(1, 3);
+  std::vector<float> last;
+  ASSERT_TRUE(branch.Prefill(prompt, last));
+  const llmp::execution::SamplingParams params{.temperature = 0.7F, .top_k = 40, .top_p = 0.9F};
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  options.stop = false;
+  options.sampling = params;
+  options.seed = 0x1234'5678'9abcULL;
+  rt::Generation out;
+  auto session = branch.BeginGeneration(last, options, out);
+  ASSERT_TRUE(session);
+  while (!(*session)->done()) ASSERT_TRUE((*session)->RunScalarStep());
+  ASSERT_TRUE((*session)->Finish());
+  ASSERT_EQ(out.tokens.size(), 4U);
+  // The first token is the prefill row's (host); each later one a record's.
+  ASSERT_EQ(seen->size(), 3U);
+  EXPECT_EQ(llm_->counts().sampled_tokens, 3U);
+  EXPECT_EQ(llm_->counts().greedy_tokens, 0U);
+  for (std::size_t i = 0; i < seen->size(); ++i) {
+    const Seen& s = (*seen)[i];
+    const auto key = llmp::execution::SamplingKey{
+        .seed = options.seed, .stream = 0, .position = static_cast<std::uint64_t>(s.position) + 1};
+    const auto want = llmp::execution::PackSampleRow(params, key);
+    EXPECT_EQ(s.words, std::vector<std::int32_t>(want.begin(), want.end())) << i;
+    EXPECT_EQ(out.tokens[i + 1], 3 + (s.position % 5)) << i;
+  }
+  EXPECT_EQ(State(0), branch.history());
+}
+
+// Greedy and device-sampled owners share one plain step: the greedy one
+// keeps its argmax, the sampled one takes its record, each by its own key.
+TEST_F(LlmScores, GreedyAndDeviceSampledOwnersShareAStep) {
+  device_sampling_ = true;
+  auto keys = std::make_shared<std::vector<std::pair<std::int32_t, std::uint64_t>>>();
+  sample_ = [keys](pl::Phase, std::int32_t slot, std::int32_t, std::span<const std::int32_t> words,
+                   std::int32_t) {
+    std::uint64_t seed = 0;
+    std::memcpy(&seed, words.data() + 4, sizeof(seed));
+    keys->emplace_back(slot, seed);
+    return llmp::execution::SampleRecord{.token = 2};
+  };
+  auto mixed = std::make_shared<int>(0);
+  StartScores();
+  source_->options().on_build = [mixed](const pl::StepShape& shape, bool) {
+    if (shape.phase == pl::Phase::kDecode && shape.segments.size() == 2 &&
+        std::ranges::all_of(shape.segments, [](const pl::Segment& s) { return s.greedy; }) &&
+        shape.segments[0].sampled != shape.segments[1].sampled)
+      ++*mixed;
+  };
+  std::array<rt::Generation, 2> outs;
+  std::vector<std::unique_ptr<rt::Llm::GenerationSession>> sessions;
+  std::array<std::vector<std::int32_t>, 2> prompts{Prompt(1, 3), Prompt(20, 4)};
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> last;
+    ASSERT_TRUE(BranchAt(i).Prefill(prompts[i], last));
+    rt::GenerateOptions options;
+    options.max_tokens = 3;
+    options.stop = false;
+    if (i == 1) {
+      options.sampling = llmp::execution::SamplingParams{.temperature = 1.0F};
+      options.seed = 77;
+    }
+    auto session = BranchAt(i).BeginGeneration(last, options, outs[i]);
+    ASSERT_TRUE(session);
+    sessions.push_back(std::move(*session));
+  }
+  while (!sessions[0]->done() || !sessions[1]->done()) {
+    std::vector<rt::Llm::GenerationSession*> live;
+    for (auto& s : sessions)
+      if (!s->done()) live.push_back(s.get());
+    ASSERT_TRUE(llm_->RunGenerationWave(live));
+  }
+  for (auto& s : sessions) ASSERT_TRUE(s->Finish());
+  EXPECT_GE(*mixed, 1);
+  EXPECT_EQ(outs[0].tokens, Chain(prompts[0], 3));
+  ASSERT_EQ(outs[1].tokens.size(), 3U);
+  EXPECT_EQ(outs[1].tokens[1], 2);
+  EXPECT_EQ(outs[1].tokens[2], 2);
+  ASSERT_EQ(keys->size(), 2U);
+  for (const auto& [slot, seed] : *keys) {
+    EXPECT_EQ(slot, 1);
+    EXPECT_EQ(seed, 77U);
+  }
+  EXPECT_EQ(llm_->counts().sampled_tokens, 2U);
+  EXPECT_EQ(llm_->counts().greedy_tokens, 2U);
+}
+
+// What the device does not sample stays the host's: rows asked for (kept
+// logits), and a refusal in the record is the host sampler's error.
+TEST_F(LlmScores, DeviceSamplingLeavesRowConsumersToTheHostAndKeepsRefusals) {
+  device_sampling_ = true;
+  sample_ = [](pl::Phase, std::int32_t, std::int32_t, std::span<const std::int32_t>, std::int32_t) {
+    return llmp::execution::SampleRecord{
+        .token = 0,
+        .status = 1 + static_cast<std::int32_t>(llmp::execution::SamplingError::kInvalidLogits)};
+  };
+  StartScores();
+  auto& branch = BranchAt(0);
+  for (const bool keep : {true, false}) {
+    ASSERT_TRUE(branch.Clear());
+    std::vector<float> last;
+    ASSERT_TRUE(branch.Prefill(Prompt(1, 3), last));
+    rt::GenerateOptions options;
+    options.max_tokens = 3;
+    options.stop = false;
+    options.keep_logits = keep;
+    options.sampling = llmp::execution::SamplingParams{.temperature = 0.5F};
+    rt::Generation out;
+    auto session = branch.BeginGeneration(last, options, out);
+    ASSERT_TRUE(session);
+    auto ran = (*session)->RunScalarStep();
+    if (keep) {
+      ASSERT_TRUE(ran) << Why(ran);
+      EXPECT_EQ(llm_->counts().sampled_tokens, 0U);
+    } else {
+      ASSERT_FALSE(ran);
+      EXPECT_THAT(ran.error(), HasSubstr("sampling: invalid-logits"));
+    }
+    // The session ends at its completed boundary (cancelled when the step
+    // left it running; a failed step is already done).
+    if (!(*session)->done()) (*session)->Cancel();
+    (void)(*session)->Finish();
+  }
+}
+
 TEST_F(LlmScores, PlainWithoutDeviceOutputRetainsTheCompleteRowPath) {
   device_greedy_ = false;
   StartScores();

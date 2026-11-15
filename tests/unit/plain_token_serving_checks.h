@@ -319,8 +319,10 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
       }
     }
   }
-  // A joined request for scores, or a non-greedy sampler, keeps the whole
-  // homogeneous wave on its row path even when its peer could use tokens.
+  // A joined request for scores keeps the whole homogeneous wave on its row
+  // path even when its peer could use tokens. A sampler the device samples
+  // (T6a-2, Llm::samples_on_device) shares its greedy peer's device step
+  // instead: one device token each.
   for (const bool sampling : {false, true}) {
     std::array<std::vector<float>, 2> last;
     std::array<rt::GenerateOptions, 2> options;
@@ -348,6 +350,7 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
     else
       options[0].keep_logits = true;
     const auto before = token_count();
+    const auto sampled_before = model.counts().sampled_tokens;
     for (std::uint32_t id = 0; id < 2; ++id) {
       auto opened = branch(id).BeginGeneration(last[id], options[id], outputs[id]);
       if (!opened) return std::unexpected(opened.error());
@@ -355,7 +358,12 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
     }
     const std::array<rt::Llm::GenerationSession*, 2> active{sessions[0].get(), sessions[1].get()};
     if (auto r = model.RunGenerationWave(active); !r) return r;
-    if (token_count() != before) return std::unexpected("mixed row wave selected device tokens");
+    const auto sampled = model.counts().sampled_tokens - sampled_before;
+    const std::uint64_t device = sampling && model.samples_on_device() ? 1U : 0U;
+    if (sampled != device || token_count() - before != device)
+      return std::unexpected(
+          std::format("mixed wave selected {} greedy and {} sampled device tokens, not {} each",
+                      token_count() - before, sampled, device));
     for (auto& s : sessions) {
       if (!s->done()) return std::unexpected("mixed wave did not finish");
       if (auto r = s->Finish(); !r) return r;
