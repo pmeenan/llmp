@@ -328,7 +328,7 @@ the commit gate.
    timing, measurement and `models` work (any selection with DeepSeek or
    Qwen3.8, so plain `-L models`); `--gpu-functional --mem SIZE` only for
    functional GPU work measured below SIZE, beside builds while it fits;
-   `--shared`, at most two at a time, for builds and other tests; never a
+   `--shared`, at most two at a time, for builds and other tests (`--gpu` jobs drop the page cache first, `--keep-cache` opts out; owner, 2026-11-15); never a
    build beside timing work), or, if
    it needs the workstation, under `hostlock shared --label "llmp: <what>" --
    <cmd>` (the owner's lock tool, where installed), waiting for its turn

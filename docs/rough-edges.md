@@ -510,6 +510,7 @@ Bursts of `NVRM: ... NV_ERR_NO_MEMORY ... _memdescAllocInternal` in
 the reproduced one, 188 lines in a start that instantiated in 0.15 s); low
 MemFree beside a large `Cached` is. A slow `instantiate_seconds` is a
 reason to read `/proc/meminfo` before you suspect the graph.
+*Workaround, automated (2026-11-15):* `spark-job` drops the page cache at the start of every `--gpu` job (`--keep-cache` opts out; [workflow.md](workflow.md#long-runs-on-the-sparks)); start any timing run outside it the same way.
 
 ## RE-056: Gemma 4 instruct checkpoints are not raw-text language models  (2026-10-15, status: worked-around)
 

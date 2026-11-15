@@ -4,7 +4,7 @@
 """Runs long work detached on a Spark, under a supervisor that always records how it ended.
 
     spark-job start --name N [--timeout S] [--gpu | --shared [--mem SIZE] | --gpu-functional --mem SIZE]
-                    [--no-wait] [-C DIR] -- CMD [ARGS...]
+                    [--no-wait] [--keep-cache] [-C DIR] -- CMD [ARGS...]
     spark-job start --name N --steps FILE [--step-timeout S] [--stop-on-fail] ...
     spark-job status [NAME] [--json]      running, done, failed, timed-out, killed or lost
     spark-job wait NAME [--timeout S]     blocks until a final state; 0 only for success
@@ -173,6 +173,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import time
 
@@ -244,6 +245,77 @@ def meminfo() -> tuple[int, int]:
         if parts and parts[0].isdigit():
             fields[key] = int(parts[0]) * (1024 if parts[1:2] == ["kB"] else 1)
     return fields["MemTotal"], fields["MemAvailable"]
+
+
+def meminfo_fields(path: pathlib.Path | None = None) -> dict[str, int]:
+    """Every /proc/meminfo field in bytes (or $LLMP_JOBS_MEMINFO's)."""
+    fields = {}
+    path = path or pathlib.Path(os.environ.get("LLMP_JOBS_MEMINFO") or "/proc/meminfo")
+    for line in path.read_text().splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            fields[key] = int(parts[0]) * (1024 if parts[1:2] == ["kB"] else 1)
+    return fields
+
+
+def cache_state(path: pathlib.Path | None = None) -> str:
+    """`MemFree X Cached Y` for the job log, or `meminfo unreadable`."""
+    try:
+        f = meminfo_fields(path)
+        return f"MemFree {size_text(f['MemFree'])} Cached {size_text(f['Cached'])}"
+    except (OSError, KeyError, ValueError):
+        return "meminfo unreadable"
+
+
+DROP_HELPER = "/usr/local/sbin/llmp-drop-caches"  # tools/llmp-drop-caches, installed by the owner as root
+
+
+def drop_with_helper(helper: str | None = None) -> str | None:
+    """Run the root helper through `sudo -n`; None on success, else why it did not run.
+
+    Absolute paths and a plain environment: this runs in the supervisor, never through the job's
+    docker/sudo shim. $LLMP_DROP_HELPER names another helper, for tests."""
+    helper = helper or os.environ.get("LLMP_DROP_HELPER") or DROP_HELPER
+    if not os.access(helper, os.X_OK):
+        return f"{helper} is not installed"
+    try:
+        r = subprocess.run(["/usr/bin/sudo", "-n", helper], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=300, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"sudo -n failed: {e}"
+    if r.returncode != 0:
+        return f"sudo -n refused or failed (rc {r.returncode}): {(r.stderr or '').strip()[:200]}"
+    return None
+
+
+def drop_files(roots, limit: float | None = None) -> int:
+    """Unprivileged fallback: POSIX_FADV_DONTNEED on each regular file under `roots`; returns the count.
+
+    Never follows symlinks, never opens a FIFO, socket or device (an open could block), and ignores errors."""
+    n = 0
+    stop = None if limit is None else time.monotonic() + limit
+    for top in roots:
+        for dirpath, dirs, files in os.walk(top, followlinks=False):
+            for name in files:
+                if stop is not None and time.monotonic() > stop:
+                    return n
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(path)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+                except OSError:
+                    continue
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    n += 1
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+    return n
 
 
 def job_mem(info: dict) -> int:
@@ -1044,6 +1116,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         if value is not None and (not math.isfinite(value) or (value <= 0 if least is None else value < least)):
             sys.exit(f"spark-job start: {flag} {value} is not a finite number of seconds "
                      f"{'above 0' if least is None else 'of at least 0'}")
+    if args.keep_cache and not args.gpu:
+        sys.exit("spark-job start: --keep-cache applies to --gpu jobs only (only they drop the page cache)")
     if args.no_wait and not cls:
         sys.exit("spark-job start: --no-wait applies to --gpu, --shared and --gpu-functional jobs only")
     mem = None
@@ -1123,7 +1197,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                "mem": job_mem({"class": cls, "mem": mem}) if cls in ("shared", "functional") else None,
                "timeout": args.timeout, "step_timeout": args.step_timeout,
                "grace": args.grace, "stop_on_fail": args.stop_on_fail, "start": started,
-               "umask": caller_umask | 0o022,
+               "umask": caller_umask | 0o022, "keep_cache": args.keep_cache,
                "lock_fds": list(admission.fds()) if admission else None,
                "lock_slot": admission.slot if admission else None}
         if steps:
@@ -1329,12 +1403,29 @@ class Supervisor:
         outcome.update(rc=rc if rc >= 0 else None, signal=signal.Signals(-rc).name if rc < 0 else None)
         return outcome
 
+    def drop_cache(self) -> None:
+        """An exclusive job starts on a cold page cache (owner, 2026-11-15; RE-057): a filled cache stalls
+        plan lowering and CUDA graph instantiation. `--keep-cache` opts out for warm-cache measurements."""
+        if job_class(self.job) != "exclusive" or self.job.get("keep_cache"):
+            return
+        before = cache_state()
+        why = drop_with_helper()
+        if why is None:
+            method = "sudo -n llmp-drop-caches"
+        else:
+            cwd = pathlib.Path(self.job["cwd"])
+            roots = [cwd / "build", pathlib.Path.home() / ".local/share/llmp"]
+            n = drop_files([r for r in roots if r.is_dir()], limit=120)
+            method = f"fallback POSIX_FADV_DONTNEED on {n} files under {', '.join(map(str, roots))} ({why})"
+        self.note(f"page cache drop by {method}: before {before}; after {cache_state()}")
+
     def run(self) -> dict:
         if job_class(self.job):
             killed = self.admit()
             if killed:
                 self.note(f"end: {describe(killed)}")
                 return killed
+            self.drop_cache()
         self.start_clock()
         if self.job["command"]:
             self.note(f"start: {shlex.join(self.job['command'])}")
@@ -1663,6 +1754,10 @@ def main() -> int:
                    help="the job's peak memory (such as 90G; binary units): required with "
                         "--gpu-functional; a --shared job reserves $LLMP_JOBS_SHARED_MEM (default 16G) "
                         "without it")
+    p.add_argument("--keep-cache", action="store_true",
+                   help="with --gpu: do not drop the page cache before the job (a deliberately warm-cache "
+                        "measurement); otherwise an exclusive job starts after `sudo -n llmp-drop-caches`, "
+                        "or a per-file POSIX_FADV_DONTNEED of the build tree and ~/.local/share/llmp")
     p.add_argument("--no-wait", action="store_true",
                    help="with --gpu, --shared or --gpu-functional: refuse at once if the job cannot "
                         "start now (by arrival order or backfill), instead of waiting")

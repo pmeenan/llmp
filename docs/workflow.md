@@ -590,6 +590,25 @@ that path (`~/.local/bin/mise run test -- spark-native --locked -- -LE
 ([environment.md](environment.md#jumbo-frames-on-the-direct-link-2026-09-28)),
 not a second time from the internet.
 
+- **Dropping the page cache** (owner, 2026-11-15; RE-057). A filled page
+  cache on the GB10's unified memory stalls plan lowering and CUDA graph
+  instantiation by seconds and halves decode in a timing run's first cells,
+  so an admitted `--gpu` job drops it, in the supervisor, before its first
+  step (never for `--shared` or `--gpu-functional`, which may run beside
+  others). It runs `sudo -n /usr/local/sbin/llmp-drop-caches`
+  ([`tools/llmp-drop-caches`](../tools/llmp-drop-caches): `sync`, then
+  `1` to `/proc/sys/vm/drop_caches`, no arguments). Without that helper, or
+  if `sudo -n` refuses, it falls back to `POSIX_FADV_DONTNEED` on each
+  regular file under the job's `build/` and `~/.local/share/llmp` (never
+  opening FIFOs, sockets or devices). The job log's first lines say which
+  ran, with MemFree and Cached before and after. `start --gpu --keep-cache`
+  skips the drop for a deliberately warm-cache measurement. The owner
+  installs the helper once per Spark (the sudoers line is in the helper's
+  header):
+
+      sudo install -m 0755 -o root -g root tools/llmp-drop-caches /usr/local/sbin/llmp-drop-caches
+      echo "$USER ALL=(root) NOPASSWD: /usr/local/sbin/llmp-drop-caches" | sudo tee /etc/sudoers.d/llmp-drop-caches >/dev/null
+      sudo chmod 0440 /etc/sudoers.d/llmp-drop-caches && sudo visudo -cf /etc/sudoers.d/llmp-drop-caches
 - **Pick the job's class.** Performance tests never overlap builds, but
   functional tests may (owner, 2026-10-09); model tests need memory, not
   a quiet host (owner, 2026-11-12):

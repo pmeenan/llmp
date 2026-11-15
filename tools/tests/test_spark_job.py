@@ -63,6 +63,9 @@ class SparkJobTest(unittest.TestCase):
         (fake_bin / "systemd-run").chmod(0o755)
         self.env = dict(os.environ, LLMP_JOBS_DIR=str(self.tmp / "jobs"),
                         PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+        self.home = self.tmp / "home"
+        (self.home / ".local/share/llmp").mkdir(parents=True)
+        self.env.update(HOME=str(self.home), LLMP_DROP_HELPER=str(self.tmp / "no-such-helper"))
         self.env.pop("LLMP_JOBS_SHARED", None)
         self.env.pop("LLMP_JOB_OWNER", None)
         self.env.pop("FAKE_SCOPE_FAIL", None)
@@ -82,6 +85,7 @@ class SparkJobTest(unittest.TestCase):
         kib = 1 << 20
         write_text_atomic(self.meminfo, f"MemTotal:       {int(total_gib * kib)} kB\n"
                                         f"MemFree:        {int(available_gib * kib) // 2} kB\n"
+                                        f"Cached:         {int(available_gib * kib) // 4} kB\n"
                                         f"MemAvailable:   {int(available_gib * kib)} kB\n")
 
     def tearDown(self):
@@ -1547,6 +1551,72 @@ class SparkJobTest(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0, flags)
             self.assertIn("is not a finite number of seconds", refused.stderr)
         self.assertFalse((self.tmp / "jobs" / "odd").exists())
+
+    def drop_log(self, name) -> str:
+        return "".join(l for l in pathlib.Path(self.state(name)["log"]).read_text().splitlines(True)
+                       if "page cache drop" in l)
+
+    def fake_helper(self, rc=0) -> pathlib.Path:
+        helper = self.tmp / "helper"
+        helper.write_text(f"#!/bin/sh\necho dropped >> {self.tmp}/drops\nexit {rc}\n")
+        helper.chmod(0o755)
+        return helper
+
+    def test_the_helper_runs_through_absolute_sudo_n_and_a_refusal_is_reported(self):
+        helper = self.fake_helper()
+        run = runpy.run_path(str(TOOL))
+        with unittest.mock.patch.dict(os.environ, {"LLMP_DROP_HELPER": str(helper)}), \
+                unittest.mock.patch.object(run["subprocess"], "run") as sub:
+            sub.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertIsNone(run["drop_with_helper"]())
+            self.assertEqual(sub.call_args.args[0], ["/usr/bin/sudo", "-n", str(helper)])
+            sub.return_value = subprocess.CompletedProcess([], 1, "", "sudo: a password is required")
+            self.assertIn("refused", run["drop_with_helper"]())
+
+    def test_gpu_job_without_the_helper_falls_back_and_logs_it(self):
+        (self.tmp / "build").mkdir()
+        (self.tmp / "build/f").write_text("x")
+        self.start("cold", "--gpu", "--", "true")
+        self.assertEqual(self.wait("cold")[0].returncode, 0)
+        line = self.drop_log("cold")
+        self.assertIn("fallback POSIX_FADV_DONTNEED on 1 files", line)
+        self.assertIn("is not installed", line)
+        self.assertRegex(line, r"before MemFree .*Cached .*after MemFree")
+
+    def test_keep_cache_and_other_classes_do_not_drop(self):
+        for name, flags in (("warm", ["--gpu", "--keep-cache"]), ("sh", ["--shared"]),
+                            ("fn", ["--gpu-functional", "--mem", "8G"])):
+            self.start(name, *flags, "--", "true")
+            self.assertEqual(self.wait(name)[0].returncode, 0)
+            self.assertEqual(self.drop_log(name), "", name)
+        refused = self.run_tool("start", "--name", "bad", "--shared", "--keep-cache", "--", "true")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--keep-cache applies to --gpu", refused.stderr)
+
+    def test_meminfo_fields_and_cache_state(self):
+        run = runpy.run_path(str(TOOL))
+        (self.tmp / "mi").write_text("MemTotal: 2097152 kB\nMemFree: 1048576 kB\nCached: 524288 kB\nHugePages_Total: 0\n")
+        self.assertEqual(run["meminfo_fields"](self.tmp / "mi")["Cached"], 524288 * 1024)
+        self.assertEqual(run["cache_state"](self.tmp / "mi"), "MemFree 1.0G Cached 0.5G")
+        (self.tmp / "bad").write_text("MemTotal: 1 kB\n")
+        self.assertEqual(run["cache_state"](self.tmp / "bad"), "meminfo unreadable")
+        self.assertEqual(run["cache_state"](self.tmp / "absent"), "meminfo unreadable")
+
+    def test_drop_files_skips_fifos_symlinks_and_survives_errors(self):
+        root = self.tmp / "tree"
+        (root / "sub").mkdir(parents=True)
+        (root / "a").write_text("a")
+        (root / "sub/b").write_text("b")
+        os.mkfifo(root / "fifo")  # an open of this without O_NONBLOCK would block forever
+        (root / "link").symlink_to(root / "a")
+        (root / "dangling").symlink_to(root / "nowhere")
+        (root / "unreadable").write_text("u")
+        (root / "unreadable").chmod(0)
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(root / "sock"))
+        self.addCleanup(srv.close)
+        n = runpy.run_path(str(TOOL))["drop_files"]([root, self.tmp / "absent"], limit=30)
+        self.assertEqual(n, 2 + (1 if os.geteuid() == 0 else 0))
 
 
 class BackfillSimulationTest(unittest.TestCase):
