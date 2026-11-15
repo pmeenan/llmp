@@ -2642,9 +2642,11 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
       // The selected direct kernels (media_ops.cu); otherwise the planner
       // decomposed the node.
       const bool transposed = n.key.op == Op::kConvTranspose1d;
-      if (Selected(id) != (transposed ? kConvTranspose1dName : kConv1dDirectName) || n.nsrc < 2 ||
-          n.nout != 1)
-        return Refused("a 1-D convolution needs its selected direct kernel");
+      const std::string_view chosen = Selected(id);
+      const bool gemm = chosen == (transposed ? kConvTranspose1dGemmName : kConv1dGemmName);
+      if ((!gemm && chosen != (transposed ? kConvTranspose1dName : kConv1dDirectName)) ||
+          n.nsrc < 2 || n.nout != 1)
+        return Refused("a 1-D convolution needs its selected direct or GEMM kernel");
       auto* kernel = made_.at(n.src[0].v);
       auto* input = made_.at(n.src[1].v);
       auto* bias = n.nsrc > 2 && n.src[2].valid() ? made_.at(n.src[2].v) : nullptr;
@@ -2654,10 +2656,10 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
       if (transposed) {
         const auto p = n.Params<ir::ConvTranspose1dParams>();
         t = ConvTranspose1dDirect(c_, kernel, input, bias, p.stride, p.padding, p.output_padding,
-                                  p.dilation, p.groups);
+                                  p.dilation, p.groups, gemm);
       } else {
         const auto p = n.Params<ir::Conv1dParams>();
-        t = Conv1dDirect(c_, kernel, input, bias, p.stride, p.padding, p.dilation, p.groups);
+        t = Conv1dDirect(c_, kernel, input, bias, p.stride, p.padding, p.dilation, p.groups, gemm);
       }
       if (t == nullptr) return Refused("a 1-D convolution's geometry");
       if (auto valid = Matches(p_.tensor(n.out[0]), t, "1-D convolution"); !valid) return valid;

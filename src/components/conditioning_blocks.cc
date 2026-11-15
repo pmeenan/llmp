@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <vector>
 
@@ -15,9 +16,11 @@
 
 namespace llmp::components::defs {
 namespace {
-// hardtanh (Qwen-Image's VAE output), silu, and relu (Gemma 4's audio
-// subsampling, slice P4).
-constexpr std::array<std::string_view, 3> kElementwiseActivations{"hardtanh", "silu", "relu"};
+// hardtanh (Qwen-Image's VAE output, an audio codec's clamp to [-1, 1]),
+// silu, relu (Gemma 4's audio subsampling, slice P4) and gelu_erf (a codec's
+// ConvNeXt blocks, nn.GELU(), slice P6a-1).
+constexpr std::array<std::string_view, 4> kElementwiseActivations{"hardtanh", "silu", "relu",
+                                                                  "gelu_erf"};
 constexpr std::array kElementwiseActivationParams{
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kElementwiseActivations}};
 std::expected<SpatialShape, std::string> ActivationElementwiseShape(
@@ -33,9 +36,10 @@ std::expected<SpatialValue, std::string> ActivationElementwiseEmit(SpatialFragme
   if (!out || !f.weights.empty() || f.carry)
     return std::unexpected("elementwise activation operands differ");
   const auto activation = f.instance.params.Name("activation");
-  const auto value = activation == "hardtanh" ? f.builder.Clamp(f.input, -1.0F, 1.0F)
-                     : activation == "relu"   ? f.builder.Unary(f.input, ir::UnaryFn::kRelu)
-                                              : f.builder.Unary(f.input, ir::UnaryFn::kSilu);
+  const auto value = activation == "hardtanh"   ? f.builder.Clamp(f.input, -1.0F, 1.0F)
+                     : activation == "relu"     ? f.builder.Unary(f.input, ir::UnaryFn::kRelu)
+                     : activation == "gelu_erf" ? f.builder.Unary(f.input, ir::UnaryFn::kGeluErf)
+                                                : f.builder.Unary(f.input, ir::UnaryFn::kSilu);
   return SpatialValue{value, *out};
 }
 std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io) {
@@ -49,7 +53,9 @@ std::expected<void, std::string> ActivationElementwiseReference(SpatialRefIO& io
     const auto x = static_cast<float>(io.input[i]);
     io.output[i] = activation == "hardtanh" ? std::clamp(x, -1.0F, 1.0F)
                    : activation == "relu"   ? std::max(x, 0.0F)
-                                            : static_cast<float>(x / (1.0F + std::exp(-x)));
+                   : activation == "gelu_erf"
+                       ? static_cast<float>(0.5 * x * (1.0 + std::erf(x / std::numbers::sqrt2)))
+                       : static_cast<float>(x / (1.0F + std::exp(-x)));
   }
   return {};
 }

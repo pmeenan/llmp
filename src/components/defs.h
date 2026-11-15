@@ -102,6 +102,13 @@ const ComponentDef& FoldChannels();
 const ComponentDef& GluHalves();
 const ComponentDef& ConvDepthwise();
 const ComponentDef& AttentionRelative();
+// Audio codec decoders (codec_blocks.cc).
+const ComponentDef& LookupCodebook();
+const ComponentDef& ConvCausal();
+const ComponentDef& ConvTranspose();
+const ComponentDef& SnakeBeta();
+const ComponentDef& ScaleChannel();
+const ComponentDef& MaskCausal();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

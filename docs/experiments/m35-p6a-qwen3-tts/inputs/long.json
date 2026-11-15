@@ -1,0 +1,12 @@
+{
+ "name": "long",
+ "frames": 82,
+ "speaker": "aiden",
+ "language": "English",
+ "text": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest.",
+ "seed": 0,
+ "sample_rate": 24000,
+ "upstream_samples": 157440,
+ "code_min": 0,
+ "code_max": 2047
+}

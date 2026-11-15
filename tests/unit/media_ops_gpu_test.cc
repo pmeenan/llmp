@@ -288,8 +288,17 @@ TEST(MediaOpsGpuTest, GoldenCasesMatchUpstreamOnTheDevice) {
               : (c.text.at("mode") == "constant" && c.number.at("value") == 0.0 ? "ggml.pad"
                                                                                 : "ggml.concat")));
     } else if (c.op == "conv1d") {
-      // The direct kernel's domain: (IC / g) · K at most 224 (capabilities.cc).
-      if (c.inputs.at("kernel").ne[0] * c.inputs.at("kernel").ne[1] <= 224)
+      // The GEMM's domain: 16 inputs and 16 outputs a group; else the
+      // direct kernel's: (IC / g) · K at most 224 (capabilities.cc).
+      const auto& kernel = c.inputs.at("kernel").ne;
+      const std::uint64_t groups =
+          c.number.contains("groups") ? static_cast<std::uint64_t>(c.number.at("groups")) : 1;
+      const std::uint64_t ocg = kernel[2] / groups;
+      const std::uint64_t tiles = ((c.output.ne[0] + 127) / 128) * ((ocg + 63) / 64) *
+                                  (c.output.ne.size() > 2 ? c.output.ne[2] : 1) * groups;
+      if (kernel[1] >= 16 && ocg >= 16 && tiles >= 96)
+        EXPECT_TRUE(as_built->implementations.contains("llmp.conv1d.gemm"));
+      else if (kernel[0] * kernel[1] <= 224 || (ocg < 16 && kernel[0] * kernel[1] <= 896))
         EXPECT_TRUE(as_built->implementations.contains("llmp.conv1d.direct"));
     } else {
       EXPECT_TRUE(as_built->implementations.contains(direct.at(c.op)));
@@ -415,6 +424,156 @@ TEST(MediaOpsGpuTest, DirectKernelsReadStoredEncodingsAndWideStates) {
   }
 }
 
+// The implicit-GEMM convolutions (P6a-1): the shapes the planner gives them
+// (a group's 16 or more inputs and outputs; for Conv1d, 96 tiles) with partial tiles,
+// strides, dilations, groups, padding, sequences, a transposed phase no tap
+// reaches and F16/BF16 weights read in place; against the reference executor.
+TEST(MediaOpsGpuTest, GemmConvolutionsMatchTheReference) {
+  using format::Encoding;
+  std::mt19937 rng(20261114);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  struct Conv {
+    std::uint64_t t, ic, oc, k, n;
+    ir::Conv1dParams p;
+    Encoding weights;
+  };
+  struct Transposed {
+    std::uint64_t t, ic, oc, k, n;
+    ir::ConvTranspose1dParams p;
+    Encoding weights;
+  };
+  const std::array convs{
+      Conv{8000,
+           64,
+           40,
+           7,
+           2,
+           {.stride = 1, .padding = 9, .dilation = 3, .groups = 1},
+           Encoding::kF32},
+      Conv{6201,
+           96,
+           200,
+           5,
+           1,
+           {.stride = 2, .padding = 2, .dilation = 1, .groups = 2},
+           Encoding::kF16},
+      Conv{36500,
+           48,
+           33,
+           7,
+           1,
+           {.stride = 3, .padding = 0, .dilation = 2, .groups = 1},
+           Encoding::kBF16},
+  };
+  const std::array transposed{
+      Transposed{37,
+                 32,
+                 70,
+                 10,
+                 2,
+                 {.stride = 5, .padding = 2, .output_padding = 1, .dilation = 1, .groups = 1},
+                 Encoding::kF32},
+      Transposed{29,
+                 64,
+                 48,
+                 7,
+                 1,
+                 {.stride = 3, .padding = 1, .output_padding = 0, .dilation = 2, .groups = 2},
+                 Encoding::kF16},
+      Transposed{41,
+                 16,
+                 20,
+                 2,
+                 1,  // K < s: phase 2 has no tap (bias alone)
+                 {.stride = 3, .padding = 0, .output_padding = 0, .dilation = 1, .groups = 1},
+                 Encoding::kBF16},
+      Transposed{150,
+                 24,
+                 96,
+                 16,
+                 1,
+                 {.stride = 8, .padding = 0, .output_padding = 0, .dilation = 1, .groups = 1},
+                 Encoding::kF32},
+  };
+  const auto run = [&](ir::Builder& b, mc::Bindings& bind, const char* implementation,
+                       const std::string& name) {
+    SCOPED_TRACE(name);
+    auto g = std::move(b).Finish();
+    ASSERT_TRUE(g) << g.error().detail;
+    auto exec = kn::reference::Executor::Create(*g);
+    ASSERT_TRUE(exec) << exec.error().detail;
+    for (const auto& [id, values] : bind.values) ASSERT_TRUE(exec->BindValues(id, values));
+    ASSERT_TRUE(exec->Run());
+    const auto want_f = exec->Values(g->outputs()[0]);
+    ASSERT_TRUE(want_f);
+    const std::vector<double> want(want_f->begin(), want_f->end());
+    auto ran = RunOnGpu(*g, bind, {});
+    ASSERT_TRUE(ran) << ran.error();
+    std::string names;
+    for (const auto& n : ran->implementations) names += n + " ";
+    EXPECT_TRUE(ran->implementations.contains(implementation)) << names;
+    EXPECT_LE(Gap(ran->values, want), kBound);
+  };
+  const auto fill = [&](mc::Bindings& bind, ir::Builder& b, ir::TensorId id, float scale) {
+    std::vector<float> v(ir::Elements(b.tensor(id).shape()));
+    for (float& x : v) x = scale * u(rng);
+    bind.values.emplace_back(id, std::move(v));
+  };
+  int index = 0;
+  for (const Conv& c : convs) {
+    ir::Builder b;
+    b.SetOwner(0);
+    mc::Bindings bind;
+    const auto w = b.Input(ir::Dense(c.weights, ir::ShapeOf({c.k, c.ic / c.p.groups, c.oc})), "w");
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({c.t, c.ic, c.n})), "x");
+    const auto bias = b.Input(ir::Dense(c.weights, ir::ShapeOf({c.oc})), "bias");
+    fill(bind, b, w, 0.2F);
+    fill(bind, b, x, 1.0F);
+    fill(bind, b, bias, 0.25F);
+    b.Output(b.Conv1d(w, x, bias, c.p));
+    run(b, bind, "llmp.conv1d.gemm", std::format("conv1d gemm {}", index++));
+  }
+  for (const Transposed& c : transposed) {
+    ir::Builder b;
+    b.SetOwner(0);
+    mc::Bindings bind;
+    const auto w = b.Input(ir::Dense(c.weights, ir::ShapeOf({c.k, c.oc / c.p.groups, c.ic})), "w");
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({c.t, c.ic, c.n})), "x");
+    const auto bias = b.Input(ir::Dense(c.weights, ir::ShapeOf({c.oc})), "bias");
+    fill(bind, b, w, 0.2F);
+    fill(bind, b, x, 1.0F);
+    fill(bind, b, bias, 0.25F);
+    b.Output(b.ConvTranspose1d(w, x, bias, c.p));
+    run(b, bind, "llmp.conv_transpose_1d.gemm", std::format("conv_transpose1d gemm {}", index++));
+  }
+}
+
+// The GEMM launches' grid z (n * groups [* stride]) is capped at 65535: a
+// batch past it is refused by the check, not launched, while the direct kernel
+// (no such grid) still accepts it.
+TEST(MediaOpsGpuTest, GemmConvolutionsRefuseGridsPastTheLaunchLimit) {
+  Device mem;
+  auto arena = kg::TensorArena::Create(8);
+  ASSERT_TRUE(arena);
+  ggml_context* c = arena->context();
+  const auto place = [&](ggml_tensor* t) {
+    kg::TensorArena::Bind(t, mem.Allocate(ggml_nbytes(t)));
+    return t;
+  };
+  ggml_tensor* w = place(ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, 1));
+  ggml_tensor* x = place(ggml_new_tensor_3d(c, GGML_TYPE_F32, 4, 1, 65536));
+  ggml_tensor* conv = kg::Conv1dDirect(c, w, x, nullptr, 1, 0, 1, 1, true);
+  ASSERT_NE(conv, nullptr);
+  place(conv);
+  EXPECT_FALSE(kg::CheckConv1dGemm(conv));
+  ggml_tensor* direct = place(kg::Conv1dDirect(c, w, x, nullptr, 1, 0, 1, 1, false));
+  EXPECT_TRUE(kg::CheckConv1dDirect(direct));
+  ggml_tensor* up = kg::ConvTranspose1dDirect(c, w, x, nullptr, 1, 0, 0, 1, 1, true);
+  ASSERT_NE(up, nullptr);
+  place(up);
+  EXPECT_FALSE(kg::CheckConvTranspose1dGemm(up));
+}
+
 // The direct 1-D convolution's gate (docs/experiments/m35-media-ops/
 // README.md, pre-registered before this ran): llmp.conv1d.direct on a GGML
 // node outside the planner, so fields past the current gate are timed too,
@@ -439,6 +598,12 @@ TEST(MediaOpsGpuTest, DISABLED_TimingConv1dDirectAgainstDecomposition) {
       Shape{"kokoro resblock C256 K7", 2000, 256, 256, 7, 1, 3, 1},
       Shape{"kokoro text C512 K5", 200, 512, 512, 5, 1, 2, 1},
       Shape{"whisper conv2 C1280 K3 s2", 3000, 1280, 1280, 3, 2, 1, 1},
+      Shape{"qwen3-tts pre IC1024 OC1536 K7", 328, 1024, 1536, 7, 1, 3, 1},
+      Shape{"qwen3-tts res C768 K7", 2624, 768, 768, 7, 1, 3, 1},
+      Shape{"qwen3-tts res C96 K7", 157440, 96, 96, 7, 1, 3, 1},
+      Shape{"qwen3-tts res C192 K1", 52480, 192, 192, 1, 1, 0, 1},
+      Shape{"qwen3-tts res C96 K1", 157440, 96, 96, 1, 1, 0, 1},
+      Shape{"qwen3-tts final IC96 OC1 K7", 157440, 96, 1, 7, 1, 3, 1},
   };
   constexpr int kBatches = 3, kRuns = 20;
   auto& gpu = Gpu::Instance();
@@ -501,15 +666,109 @@ TEST(MediaOpsGpuTest, DISABLED_TimingConv1dDirectAgainstDecomposition) {
         [&] { gpu.Finish(); }, kBatches, kRuns);
     ASSERT_TRUE(direct) << direct.error();
     const auto direct_values = Read(node);
+    // The implicit GEMM, on its own node (llmp.conv1d.gemm).
+    ggml_tensor* gemm_node =
+        kg::Conv1dDirect(c, gw, gx, gb, sh.stride, sh.padding, 1, sh.groups, true);
+    ASSERT_NE(gemm_node, nullptr);
+    place(gemm_node, {});
+    ASSERT_TRUE(kg::RunConv1dGemm(gpu.launch(), gemm_node));
+    gpu.Finish();
+    auto gemm = MedianRun(
+        [&]() -> std::expected<void, std::string> {
+          if (auto ok = kg::RunConv1dGemm(gpu.launch(), gemm_node); !ok)
+            return std::unexpected(ok.error().detail);
+          return {};
+        },
+        [&] { gpu.Finish(); }, kBatches, kRuns);
+    ASSERT_TRUE(gemm) << gemm.error();
     const std::vector<double> want(decomposed->values.begin(), decomposed->values.end());
+    EXPECT_LE(Gap(Read(gemm_node), want), 1e-3);
     EXPECT_LE(Gap(direct_values, want), 1e-3)
         << direct_values.size() << " vs " << want.size() << ": " << direct_values[0] << " vs "
         << want[0] << ", " << direct_values.back() << " vs " << want.back();
     std::printf(
-        "conv1d timing | %-34s | field %5llu | direct %10.1f us | decomposed %10.1f us | "
-        "ratio %.2f\n",
-        sh.name, static_cast<unsigned long long>(icg * sh.k), *direct * 1e6,
-        decomposed->seconds * 1e6, *direct / decomposed->seconds);
+        "conv1d timing | %-34s | field %5llu | direct %10.1f us | gemm %10.1f us | "
+        "decomposed %10.1f us | direct/dec %.2f | gemm/dec %.2f\n",
+        sh.name, static_cast<unsigned long long>(icg * sh.k), *direct * 1e6, *gemm * 1e6,
+        decomposed->seconds * 1e6, *direct / decomposed->seconds, *gemm / decomposed->seconds);
+  }
+}
+
+// The polyphase GEMM against the gather (P6a-1): the codec's transposed
+// upsamplings (K = 2s) and a 2x one, each on its own GGML node; the two
+// results must agree.
+TEST(MediaOpsGpuTest, DISABLED_TimingConvTranspose1dGatherAgainstGemm) {
+  struct Shape {
+    const char* name;
+    std::uint64_t t, ic, oc, k;
+    std::uint32_t stride;
+  };
+  constexpr std::array kShapes{
+      Shape{"qwen3-tts up2 C1024 K2 s2", 164, 1024, 1024, 2, 2},
+      Shape{"qwen3-tts r8 1536->768 K16", 328, 1536, 768, 16, 8},
+      Shape{"qwen3-tts r5 768->384 K10", 2624, 768, 384, 10, 5},
+      Shape{"qwen3-tts r4 384->192 K8", 13120, 384, 192, 8, 4},
+      Shape{"qwen3-tts r3 192->96 K6", 52480, 192, 96, 6, 3},
+  };
+  constexpr int kBatches = 3, kRuns = 10;
+  auto& gpu = Gpu::Instance();
+  std::mt19937 rng(20261114);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  for (const Shape& sh : kShapes) {
+    SCOPED_TRACE(sh.name);
+    std::vector<float> w(sh.k * sh.oc * sh.ic), x(sh.t * sh.ic), bias(sh.oc);
+    for (float& v : w) v = u(rng) / static_cast<float>(sh.ic);
+    for (float& v : x) v = u(rng);
+    for (float& v : bias) v = u(rng);
+    Device mem;
+    auto arena = kg::TensorArena::Create(8);
+    ASSERT_TRUE(arena);
+    ggml_context* c = arena->context();
+    const auto place = [&](ggml_tensor* t, const std::vector<float>& v) {
+      const std::uint64_t at = mem.Allocate(ggml_nbytes(t));
+      kg::TensorArena::Bind(t, at);
+      if (!v.empty())
+        EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(at), v.data(), v.size() * sizeof(float),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // see Device::Allocate
+      return t;
+    };
+    const auto ne = [](std::uint64_t v) { return static_cast<std::int64_t>(v); };
+    ggml_tensor* gw =
+        place(ggml_new_tensor_3d(c, GGML_TYPE_F32, ne(sh.k), ne(sh.oc), ne(sh.ic)), w);
+    ggml_tensor* gx = place(ggml_new_tensor_3d(c, GGML_TYPE_F32, ne(sh.t), ne(sh.ic), 1), x);
+    ggml_tensor* gb = place(ggml_new_tensor_1d(c, GGML_TYPE_F32, ne(sh.oc)), bias);
+    double seconds[2] = {};
+    std::vector<float> gemm_values;
+    std::vector<double> gather_values;
+    for (int arm = 0; arm < 2; ++arm) {
+      const bool gemm = arm == 1;
+      ggml_tensor* node = kg::ConvTranspose1dDirect(c, gw, gx, gb, sh.stride, 0, 0, 1, 1, gemm);
+      ASSERT_NE(node, nullptr);
+      place(node, {});
+      const auto once = [&]() -> std::expected<void, std::string> {
+        auto ok = gemm ? kg::RunConvTranspose1dGemm(gpu.launch(), node)
+                       : kg::RunConvTranspose1d(gpu.launch(), node);
+        if (!ok) return std::unexpected(ok.error().detail);
+        return {};
+      };
+      ASSERT_TRUE(once());
+      gpu.Finish();
+      auto timed = MedianRun(once, [&] { gpu.Finish(); }, kBatches, kRuns);
+      ASSERT_TRUE(timed) << timed.error();
+      seconds[arm] = *timed;
+      const auto read = Read(node);
+      if (gemm) {
+        gemm_values = read;
+      } else {
+        gather_values.assign(read.begin(), read.end());
+      }
+    }
+    EXPECT_LE(Gap(gemm_values, gather_values), 1e-3);
+    std::printf(
+        "conv_transpose1d timing | %-30s | gather %10.1f us | gemm %10.1f us | ratio %.3f\n",
+        sh.name, seconds[0] * 1e6, seconds[1] * 1e6, seconds[1] / seconds[0]);
   }
 }
 

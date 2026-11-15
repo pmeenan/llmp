@@ -3629,8 +3629,10 @@ bool AcceptsConv1dDirect(const ex::CapabilityQuery& q) {
       !MediaWeight(w) || !MediaInt(x) || !MediaPacked(x) || !MediaInt(o) || !MediaPacked(o) ||
       (Has(q, 2) && !MediaWeight(Operand(q, 2))))
     return false;
-  return w->ne[1] * w->ne[0] <= kConv1dDirectField && x->ne[3] == 1 &&
-         o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
+  const std::uint64_t field = w->ne[1] * w->ne[0];
+  return (field <= kConv1dDirectField ||
+          (w->ne[2] / p->groups < 16 && field <= kConv1dDirectNarrowField)) &&
+         x->ne[3] == 1 && o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
          x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
 }
 // llmp.conv_transpose_1d: any group, int extents and index range.
@@ -3647,6 +3649,40 @@ bool AcceptsConvTranspose1d(const ex::CapabilityQuery& q) {
   return x->ne[3] == 1 && o->ne[0] + (2ULL * p->padding) <= static_cast<std::uint64_t>(INT32_MAX) &&
          o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
          x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+// llmp.conv1d.gemm: the implicit GEMM, preferred (priority 1) over the
+// direct kernel once a group has 16 inputs and 16 outputs (a quarter of its
+// 64-row tile), any field (P6a-1: 0.04 to 0.8 of the direct kernel's time on
+// those), with at least measured_ranks.h kConvGemmMinTiles output tiles
+// (below it the decomposition's cuBLAS GEMMs win); a grid's z within CUDA's.
+bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::Conv1dParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || p->groups == 0 || p->stride == 0 || p->dilation == 0 ||
+      p->stride > INT32_MAX || p->padding > INT32_MAX / 4 || p->dilation > INT32_MAX ||
+      !MediaWeight(w) || !MediaInt(x) || !MediaPacked(x) || !MediaInt(o) || !MediaPacked(o) ||
+      (Has(q, 2) && !MediaWeight(Operand(q, 2))))
+    return false;
+  const std::uint64_t ocg = w->ne[2] / p->groups;
+  const std::uint64_t tiles = ((o->ne[0] + 127) / 128) * ((ocg + 63) / 64) * x->ne[2] * p->groups;
+  return w->ne[1] >= 16 && ocg >= 16 && tiles >= kConvGemmMinTiles && x->ne[3] == 1 &&
+         x->ne[2] * p->groups <= 65535 &&
+         o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
+         x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+// llmp.conv_transpose_1d.gemm: the polyphase GEMM, preferred (priority 1)
+// over the gather once a group has 16 inputs and 16 outputs; K and the
+// stride within its tap table, the grid's z within CUDA's bound.
+bool AcceptsConvTranspose1dGemm(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ConvTranspose1dParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  if (!AcceptsConvTranspose1d(q) || !p || w == nullptr || x == nullptr) return false;
+  return w->ne[0] <= static_cast<std::uint64_t>(kConvGemmMaxTaps) &&
+         p->stride <= static_cast<std::uint64_t>(kConvGemmMaxTaps) && x->ne[1] / p->groups >= 16 &&
+         w->ne[1] >= 16 && x->ne[2] * p->groups * p->stride <= 65535;
 }
 // llmp.lstm: a block a sequence with the step's shared state, H <= 2,048.
 bool AcceptsLstm(const ex::CapabilityQuery& q) {
@@ -4224,6 +4260,11 @@ const std::array kEntries = {
           kBuilt},
     Entry{kConvTranspose1dName,
           Cap(P(Op::kConvTranspose1d), kMediaConvRules, &AcceptsConvTranspose1d, false), kBuilt},
+    Entry{kConv1dGemmName, Cap(P(Op::kConv1d), kMediaConvRules, &AcceptsConv1dGemm, false, {}, 1),
+          kBuilt},
+    Entry{kConvTranspose1dGemmName,
+          Cap(P(Op::kConvTranspose1d), kMediaConvRules, &AcceptsConvTranspose1dGemm, false, {}, 1),
+          kBuilt},
     Entry{kLstmName, Cap(F(FusedKind::kLstm), kLstmRules, &AcceptsLstm, false), kBuilt},
     Entry{"ggml.scale", Cap(P(Op::kScale), kF32In, &AcceptsAny, true), kBuilt},
     Entry{"ggml.add", Cap(P(Op::kAdd), kAddRules, &AcceptsAdd, true), kBuilt},

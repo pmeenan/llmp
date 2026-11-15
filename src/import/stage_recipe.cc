@@ -229,9 +229,12 @@ std::expected<std::uint64_t, std::string> SubstitutedBytes(std::string_view patt
         return Fail("recipe template byte bound overflows");
       return bytes;
     }
-    const auto index = indices.Find(pattern.substr(at + 1, end - at - 1));
+    const auto key = spec::ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    const auto index = key ? indices.Find(key->index) : std::nullopt;
     if (!index && !bound_only) return Fail("recipe template names an unbound index");
-    if (!AddBound(index ? static_cast<std::uint64_t>(std::to_string(*index).size()) : 20, bytes))
+    if (!AddBound(
+            index ? static_cast<std::uint64_t>(std::to_string(*index + key->offset).size()) : 20,
+            bytes))
       return Fail("recipe template byte bound overflows");
     at = end + 1;
   }
@@ -249,9 +252,10 @@ std::expected<std::string, std::string> Substitute(std::string_view pattern,
     }
     const auto end = pattern.find('}', at + 1);
     if (end == std::string_view::npos) return Fail("recipe template has an unclosed substitution");
-    const auto index = indices.Find(pattern.substr(at + 1, end - at - 1));
+    const auto key = spec::ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    const auto index = key ? indices.Find(key->index) : std::nullopt;
     if (!index) return Fail("recipe template names an unbound index");
-    out += std::to_string(*index);
+    out += std::to_string(*index + key->offset);
     at = end + 1;
   }
   return out;
@@ -267,8 +271,8 @@ std::expected<void, std::string> CheckTemplate(std::string_view pattern,
     }
     const auto end = pattern.find('}', at + 1);
     if (end == std::string_view::npos) return Fail("recipe template has an unclosed substitution");
-    const auto key = pattern.substr(at + 1, end - at - 1);
-    if (key.empty() || !std::ranges::contains(indices, key))
+    const auto key = spec::ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    if (!key || !std::ranges::contains(indices, key->index))
       return Fail("recipe template uses an index outside its lexical repeat");
     at = end + 1;
   }

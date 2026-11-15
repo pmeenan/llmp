@@ -324,8 +324,8 @@ and fully decomposed).
 | --- | --- | --- | --- |
 | `UnaryFn::kSin`, `kCos` | SnakeBeta `x + sin²(αx)/β` (codec, Kokoro; five primitive nodes: GGML's fused `snake.cu` exists only in its own graph fusion, which llmpalooza's dispatch does not run, so no `ggml.snake` implementation is wired yet), iSTFT phases, SineGen | none needed (primitive) | `ggml_sin`, `ggml_cos` in `ggml.unary` |
 | `kPad` (`kConstant` value, `kReflect`; per-axis sides) | reflection pads (Kokoro), causal left pads (codec, Gemma 4 audio's `pad_ext`) | per axis: concatenations of fills, or of one-wide views in reflected order | `ggml.pad` (zeros, any axes), `ggml.pad_reflect_1d` (axis 0, packed source); other forms decompose |
-| `kConv1d` (stride, padding, dilation, groups, bias) | the codec's dilated causal and depthwise convolutions, Kokoro's, Whisper's | the padded input's time rows per group, one product per tap over rows `stride` apart (GEMMs), summed | `llmp.conv1d.direct` (own kernel, weights read in place) where (IC/g)·K ≤ 224, the [measured crossover](experiments/m35-media-ops/README.md#the-direct-1-d-convolutions-gate-llmpconv1ddirect): the depthwise and small grouped ones; past it the decomposition's GEMMs |
-| `kConvTranspose1d` (stride, padding, output padding, dilation, groups, bias) | codec upsampling (K = 2s), Kokoro's (depthwise, output padding 1) | per tap: a product, its rows spread `stride` apart and shifted by k·d, summed, the padding cropped | `llmp.conv_transpose_1d` (own gather kernel, any group) |
+| `kConv1d` (stride, padding, dilation, groups, bias) | the codec's dilated causal and depthwise convolutions, Kokoro's, Whisper's | the padded input's time rows per group, one product per tap over rows `stride` apart (GEMMs), summed | `llmp.conv1d.gemm` (own implicit GEMM: 64-channel × 128-position tiles, the group's channels × taps gathered into shared memory, F32 FMA, weights read in place) once a group has 16 inputs and 16 outputs and the output has at least 96 tiles (`kConvGemmMinTiles`, [P6a-1's timing](experiments/m35-p6a-qwen3-tts/README.md#speed-d-085-prereg-speed)); `llmp.conv1d.direct` (a thread an output) where (IC/g)·K ≤ 224, the [measured crossover](experiments/m35-media-ops/README.md#the-direct-1-d-convolutions-gate-llmpconv1ddirect), or a group has under 16 outputs and F ≤ 896; otherwise (few tiles, wide channels) the decomposition's cuBLAS GEMMs |
+| `kConvTranspose1d` (stride, padding, output padding, dilation, groups, bias) | codec upsampling (K = 2s), Kokoro's (depthwise, output padding 1) | per tap: a product, its rows spread `stride` apart and shifted by k·d, summed, the padding cropped | `llmp.conv_transpose_1d.gemm` (polyphase: one implicit GEMM an output phase over only the taps that reach it, K and stride ≤ 64) once a group has 16 inputs and 16 outputs; else `llmp.conv_transpose_1d` (own gather kernel, any group: depthwise ones, the iSTFT's overlap-add) |
 | `FusedKind::kLstm` (one direction, optional h0 and c0) | Kokoro's bidirectional LSTMs | step by step: w_hh · h, the four gates, the cell, each h concatenated at its own t | `llmp.lstm` (own kernel: a block a sequence, a warp a gate row; H ≤ 2048) |
 
 Not new ops, by the same reading:
@@ -3967,6 +3967,55 @@ the topology; only `gemma4a` is mapped and any other is refused.
   its own (a mask built from one row and a strided view), softmax, the
   values. HF's blocks of 12 queries with 24 keys give each query the same
   keys and distances, so the result is the same.
+
+### Audio codec decoders
+
+A codec's decoder (codes to waveform) is a typed stage of shared components
+too (slice P6a-1; D-107): the Qwen3-TTS 12 Hz tokenizer's decoder
+(code2wav), imported from `Qwen/Qwen3-TTS-Tokenizer-12Hz` with `llmp import
+DIR --component codec` by the `qwen3_tts_codec` mapping
+(`spec/mappings/qwen3_tts_codec.cc`, written from qwen-tts 0.1.1's
+`Qwen3TTSTokenizerV2Decoder.forward`; the tokenizer's encoder half is
+another component and is left out). Weights stay F32, their source
+encoding. Every value is a sequence `[T, 1, channels, 1]`.
+
+- **The input is I32 codes `[codebooks, T]`** (a frame's codes contiguous:
+  what a multi-codebook token edge will hand the stage). A request edge's
+  typed input takes the encoding its first component declares
+  (`components::SpatialStageInputEncoding`). Codes are not range-checked in
+  the graph; the route or token edge that feeds the stage must refuse a code
+  at or past `codebook_size` (open with the rest of P6a).
+- **`lookup.codebook`** (`components/codec_blocks.cc`): one codebook's rows
+  of the frame's codes; with `normalized` the table is an EMA codebook's
+  `embedding_sum`, each gathered row divided by `max(cluster_usage, eps)`
+  (the quotient upstream takes over the whole table, taken in the graph
+  for the gathered rows only: the same F32 division, no import fold).
+- **`conv.causal`** (left padding (k - 1) · dilation, groups, bias) and
+  **`conv.transpose`** (the full output's last k - stride frames trimmed)
+  lower to IR `kConv1d` / `kConvTranspose1d`; **`snake.beta`** (x + sin²(e^α
+  x) / (e^β + 1e-9)), **`scale.channel`** (LayerScale, a ConvNeXt gamma) and
+  **`mask.causal`** (transformers' sliding-window causal mask, built once a
+  stage and read by every attention as its auxiliary).
+- Shared pieces extended for it: `rope.spatial`'s `sequence` layout (whole
+  heads rotated NEOX by the frame index: HF rotate-half RoPE),
+  `activation.elementwise`'s `gelu_erf`, and recipe templates'
+  `{index+N}` (a source numbering a repeat's items after other entries:
+  `decoder.decoder.{block+1}`).
+- **The Qwen3-TTS decoder:** codebook 0 through `rvq_first`'s 1x1
+  projection plus codebooks 1..15 summed through `rvq_rest`'s, a causal
+  3-tap `pre_conv`, the 8-layer pre-transformer (`norm.rms`, Q/K/V
+  projections, `rope.spatial` on Q and K, `concat.spatial`,
+  `attention.spatial` with the window-72 mask, the output projection,
+  `scale.channel`, the residual; the SiLU gated MLP as two projections and
+  `glu.spatial`), two upsampling stages (`conv.transpose` x2 and a ConvNeXt
+  block: depthwise `conv.causal`, `norm.layer`, projections with
+  `gelu_erf`, gamma, residual), then the waveform decoder (a 7-tap conv,
+  four blocks of `snake.beta`, `conv.transpose` at rates 8, 5, 4, 3 and
+  three residual units of dilations 1, 3, 9) and a final SnakeBeta, 7-tap
+  conv to one channel and `hardtanh`: 1920 samples a frame at 24 kHz.
+  Gated on the GPU against qwen-tts in
+  [m35-p6a-qwen3-tts](experiments/m35-p6a-qwen3-tts/README.md); not served
+  (`/v1/audio/speech` still refuses).
 
 ## Partitioning
 

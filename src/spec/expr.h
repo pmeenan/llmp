@@ -186,7 +186,33 @@ std::expected<void, std::string> CheckExpr(const Expr& expr);
 // Whether it reads the environment's values, indices, tensors or folds.
 bool ReadsEnvironment(const Expr& expr);
 
-// Substitutes each "{index}" of `pattern` with the environment's index.
+// A template substitution's key: "{index}" or "{index+N}", the index plus a
+// small offset N (1 to 99: a source that numbers a repeat's items after its
+// other entries, slice P6a-1's `decoder.decoder.{block+1}`). Absent for a
+// malformed key (empty name, an offset not 1 to 99).
+struct TemplateKey {
+  std::string_view index{};
+  std::uint64_t offset = 0;
+};
+constexpr std::optional<TemplateKey> ParseTemplateKey(std::string_view key) {
+  const auto plus = key.find('+');
+  if (plus == std::string_view::npos) {
+    if (key.empty()) return std::nullopt;
+    return TemplateKey{key, 0};
+  }
+  const auto digits = key.substr(plus + 1);
+  if (plus == 0 || digits.empty() || digits.size() > 2 || digits.front() == '0')
+    return std::nullopt;
+  std::uint64_t offset = 0;
+  for (const char c : digits) {
+    if (c < '0' || c > '9') return std::nullopt;
+    offset = offset * 10 + static_cast<std::uint64_t>(c - '0');
+  }
+  return TemplateKey{key.substr(0, plus), offset};
+}
+
+// Substitutes each "{index}" (or "{index+N}") of `pattern` with the
+// environment's index (plus N).
 std::expected<std::string, std::string> SubstituteIndices(std::string_view pattern, const Env& env);
 
 // The view of an owned value.

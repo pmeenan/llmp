@@ -166,6 +166,8 @@ enum class LlmpOp : std::uint8_t {
   kGatedDeltaNetRect,
   kConv1dDirect,
   kConvTranspose1d,
+  kConv1dGemm,
+  kConvTranspose1dGemm,
   kLstm,
   kSample,
 };
@@ -942,22 +944,35 @@ std::expected<void, KernelFailure> RunConv2dStrided(LaunchContext& launch, ggml_
 // (D-108), the bias optional and of the same encodings; results packed F32.
 inline constexpr const char* kConv1dDirectName = "llmp.conv1d.direct";
 inline constexpr const char* kConvTranspose1dName = "llmp.conv_transpose_1d";
+// The same operations as implicit GEMMs (media_ops.cu): a block a 64-channel
+// by 128-position output tile, the reduction over the group's channels times
+// the taps staged through shared memory, F32 FMA. The transposed one is
+// polyphase: one GEMM an output phase over only the taps that reach it.
+inline constexpr const char* kConv1dGemmName = "llmp.conv1d.gemm";
+inline constexpr const char* kConvTranspose1dGemmName = "llmp.conv_transpose_1d.gemm";
+// The polyphase GEMM's tap table bound: K and the stride at most this.
+inline constexpr std::int64_t kConvGemmMaxTaps = 64;
 inline constexpr const char* kLstmName = "llmp.lstm";
 // A direct 1-D convolution, one thread an output, the group's channels and
 // the taps summed in F32: `kernel` [K, IC / g, OC], `x` [T, IC, N].
+// `gemm` makes the implicit-GEMM node (kConv1dGemmName) instead.
 ggml_tensor* Conv1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
                           ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
-                          std::int64_t dilation, std::int64_t groups);
+                          std::int64_t dilation, std::int64_t groups, bool gemm = false);
 std::expected<void, KernelFailure> CheckConv1dDirect(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunConv1dDirect(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> CheckConv1dGemm(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunConv1dGemm(LaunchContext& launch, ggml_tensor* node);
 // A transposed 1-D convolution as a gather, one thread an output over the
 // taps that reach it: `kernel` [K, OC / g, IC], `x` [T, IC, N].
 ggml_tensor* ConvTranspose1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
                                    ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
                                    std::int64_t output_padding, std::int64_t dilation,
-                                   std::int64_t groups);
+                                   std::int64_t groups, bool gemm = false);
 std::expected<void, KernelFailure> CheckConvTranspose1d(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunConvTranspose1d(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> CheckConvTranspose1dGemm(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunConvTranspose1dGemm(LaunchContext& launch, ggml_tensor* node);
 // One LSTM direction (ir fused.lstm): `xp` F32 [4H, T, B] (any F32 strides),
 // `w_hh` [H, 4H], optional packed F32 `h0` and `c0` [H, B]; packed F32 [H,
 // T, B]. One block a sequence, the steps in order (reverse: from the last),

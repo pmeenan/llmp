@@ -3,8 +3,8 @@
 #include "runtime/engine_pipeline.h"
 
 #include <algorithm>
-#include <chrono>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -176,9 +176,30 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
           {static_cast<std::uint8_t>(i),
            t == 0 ? FirstShape(*source, owners[i]) : held->graphs[t - 1]->outputs()[i].shape});
     }
+    // A codec's codes (slice P6a-1): each owner's [codebooks, frames], every
+    // code within its codebooks, refused before the graph's row reads.
+    if (t == 0 && source->first.kind == spec::PipelineEdgeKind::kRequest)
+      if (const auto codes = components::SpatialStageCodesInput(stage))
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto& shape = shapes[i].shape;
+          if (shape.width != codes->codebooks || shape.channels != 1 || shape.images != 1 ||
+              owners[i].staged.size() != shape.width * shape.height * sizeof(std::int32_t))
+            return Error("a codec's input is I32 codes [codebooks, frames]");
+          for (std::size_t at = 0; at < owners[i].staged.size(); at += sizeof(std::int32_t)) {
+            std::int32_t code = 0;
+            std::memcpy(&code, owners[i].staged.data() + at, sizeof(code));
+            if (code < 0 || static_cast<std::uint64_t>(code) >= codes->entries)
+              return Error("a code is outside its codebook");
+          }
+        }
     const bool tap = t == 0 && source->first.kind == spec::PipelineEdgeKind::kTap;
-    const auto encoding = t == 0 && source->first.kind == spec::PipelineEdgeKind::kTokens
+    // A request edge's input takes its first component's encoding (a
+    // codec's I32 codes); a tokens edge's is its tokens.
+    const auto encoding = t != 0 ? format::Encoding::kF32
+                          : source->first.kind == spec::PipelineEdgeKind::kTokens
                               ? format::Encoding::kI32
+                          : source->first.kind == spec::PipelineEdgeKind::kRequest
+                              ? components::SpatialStageInputEncoding(stage)
                               : format::Encoding::kF32;
     const std::array<std::span<const components::BoundTensor>, 1> tables{source->tables[t]};
     auto graph = components::BuildSpatialStep(

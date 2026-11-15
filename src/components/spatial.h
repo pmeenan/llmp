@@ -228,6 +228,22 @@ std::expected<SpatialShape, std::string> InferSpatialStage(
     const spec::ModelSpec& spec, SpatialShape input,
     format::Encoding input_encoding = format::Encoding::kF32);
 
+// The encoding a stage's primary input takes: the declared input (or
+// auxiliary) encoding of the first component reading value zero (I32 for a
+// codec's codes, slice P6a-1), F32 when none declares another.
+format::Encoding SpatialStageInputEncoding(const spec::ModelSpec& spec);
+
+// A stage whose primary input is codes (lookup.codebook reading value zero):
+// I32 [codebooks, frames], every code below `entries` (the least of its
+// lookups'). Absent for any other stage. A request edge refuses codes
+// outside [0, entries) before they reach the graph (GetRows reads no
+// bounds).
+struct SpatialCodesInput {
+  std::uint64_t codebooks = 0;
+  std::uint64_t entries = 0;
+};
+std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& spec);
+
 // One stateless image stage, up to the spec/value-ID component limit and 16 distinct owners.
 // Complete checked trajectories/roles are validated before graph emission; branch edges are
 // owner-local backward value references. Typed graph ports are graph.inputs()/outputs();

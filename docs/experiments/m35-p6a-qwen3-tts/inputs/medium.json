@@ -1,0 +1,12 @@
+{
+ "name": "medium",
+ "frames": 61,
+ "speaker": "aiden",
+ "language": "English",
+ "text": "The quick brown fox jumps over the lazy dog near the quiet river bank.",
+ "seed": 0,
+ "sample_rate": 24000,
+ "upstream_samples": 117120,
+ "code_min": 1,
+ "code_max": 2047
+}

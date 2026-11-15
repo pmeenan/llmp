@@ -54,9 +54,10 @@ std::expected<std::string, std::string> SubstituteIndices(std::string_view patte
     const auto end = pattern.find('}', at + 1);
     if (end == std::string_view::npos)
       return std::unexpected("recipe template has an unclosed substitution");
-    const auto index = env.Index(pattern.substr(at + 1, end - at - 1));
+    const auto key = ParseTemplateKey(pattern.substr(at + 1, end - at - 1));
+    const auto index = key ? env.Index(key->index) : std::nullopt;
     if (!index) return std::unexpected("recipe template names an unbound index");
-    out += std::to_string(*index);
+    out += std::to_string(*index + key->offset);
     at = end + 1;
   }
   return out;

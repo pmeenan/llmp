@@ -1,0 +1,96 @@
+{
+ "format": "llmp-qwen3-tts-codec-spread/1",
+ "mel": {
+  "floor": 1e-05,
+  "hop": 256,
+  "log": "log10",
+  "n_fft": 1024,
+  "n_mels": 80,
+  "sr": 24000
+ },
+ "pairs": {
+  "f32cpu__bf16cuda": {
+   "long": {
+    "log_mel_distance": 0.018792744688892974,
+    "max_abs_diff": 0.03438413515686989,
+    "samples": 157440,
+    "snr_db": 37.33811234911618
+   },
+   "medium": {
+    "log_mel_distance": 0.01782273064974149,
+    "max_abs_diff": 0.02904830127954483,
+    "samples": 117120,
+    "snr_db": 35.91853038994293
+   },
+   "short": {
+    "log_mel_distance": 0.014923768477719803,
+    "max_abs_diff": 0.013545900583267212,
+    "samples": 53760,
+    "snr_db": 38.89193579701695
+   },
+   "tiny": {
+    "log_mel_distance": 0.009172361488143373,
+    "max_abs_diff": 0.010648109018802643,
+    "samples": 30720,
+    "snr_db": 38.26623898966417
+   }
+  },
+  "f32cuda__bf16cuda": {
+   "long": {
+    "log_mel_distance": 0.01879277408487695,
+    "max_abs_diff": 0.03438354283571243,
+    "samples": 157440,
+    "snr_db": 37.33810503665579
+   },
+   "medium": {
+    "log_mel_distance": 0.01782267622051623,
+    "max_abs_diff": 0.029047317802906036,
+    "samples": 117120,
+    "snr_db": 35.91855594167651
+   },
+   "short": {
+    "log_mel_distance": 0.014923829056394066,
+    "max_abs_diff": 0.013546131551265717,
+    "samples": 53760,
+    "snr_db": 38.891933480155146
+   },
+   "tiny": {
+    "log_mel_distance": 0.009172341164571733,
+    "max_abs_diff": 0.01064705103635788,
+    "samples": 30720,
+    "snr_db": 38.26611810746337
+   }
+  },
+  "f32cuda__f32cpu": {
+   "long": {
+    "log_mel_distance": 1.2382920357920996e-06,
+    "max_abs_diff": 3.4868717193603516e-06,
+    "samples": 157440,
+    "snr_db": 115.78322805837198
+   },
+   "medium": {
+    "log_mel_distance": 1.1904353422603412e-06,
+    "max_abs_diff": 3.427267074584961e-06,
+    "samples": 117120,
+    "snr_db": 115.3179203156707
+   },
+   "short": {
+    "log_mel_distance": 1.0265228990147744e-06,
+    "max_abs_diff": 4.287809133529663e-06,
+    "samples": 53760,
+    "snr_db": 118.01427124707314
+   },
+   "tiny": {
+    "log_mel_distance": 7.077292302285001e-07,
+    "max_abs_diff": 1.7508864402770996e-06,
+    "samples": 30720,
+    "snr_db": 114.9872244879079
+   }
+  }
+ },
+ "runs": [
+  "f32cuda",
+  "f32cpu",
+  "bf16cuda"
+ ]
+}

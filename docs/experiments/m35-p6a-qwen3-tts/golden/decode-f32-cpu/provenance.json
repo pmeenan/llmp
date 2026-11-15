@@ -1,0 +1,100 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167",
+     "size": 2336
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258",
+     "size": 682293092
+    },
+    {
+     "path": "preprocessor_config.json",
+     "sha256": "fcb3805e597e786d4067706e602f6688524640f8d3396790e2e09b5942fcbdfb",
+     "size": 234
+    }
+   ],
+   "repo": "Qwen/Qwen3-TTS-Tokenizer-12Hz",
+   "revision": "7dd38ad4e9bad454aae9cd937d0cd577604fe229"
+  }
+ ],
+ "clips": {
+  "long": {
+   "finite": true,
+   "frames": 82,
+   "max_abs_diff_vs_chunked_decode": 0.0,
+   "peak": 0.8442326188087463,
+   "samples": 157440
+  },
+  "medium": {
+   "finite": true,
+   "frames": 61,
+   "max_abs_diff_vs_chunked_decode": 0.0,
+   "peak": 0.7295356392860413,
+   "samples": 117120
+  },
+  "short": {
+   "finite": true,
+   "frames": 28,
+   "max_abs_diff_vs_chunked_decode": 0.0,
+   "peak": 0.5153180956840515,
+   "samples": 53760
+  },
+  "tiny": {
+   "finite": true,
+   "frames": 16,
+   "max_abs_diff_vs_chunked_decode": 0.0,
+   "peak": 0.3544047176837921,
+   "samples": 30720
+  }
+ },
+ "command": "tools/reference/qwen3_tts_codec_golden.sh decode OUT f32cpu codes1 cpu float32",
+ "date": "2026-11-14T20:46:35Z",
+ "device": "cpu",
+ "dtype": "float32",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen3_tts_codec_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-tts-reference:20261103@sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
+ "inputs": {
+  "long.codes.i32": "4ad8fabe847310fa2f9bfe2a2da8bd70978797f635835202c5d2287359dc169f",
+  "medium.codes.i32": "67cd53e5fe29216f8a1dd61bf60a97393b5189bc55d18eb69265baac7a205657",
+  "short.codes.i32": "db2f4ddb53ea22c1036583b72f2de913dcd35647548c4cdcbf28a1b36849a779",
+  "tiny.codes.i32": "79d242156e08043289c72d681e59ab96397388e5bd2c039c27f200b2077d1284"
+ },
+ "outputs": {
+  "long.wav.f32": {
+   "bytes": 629760,
+   "sha256": "cb6842789e2e2a0bdf0cf1ef7be2ba1f6e9b132dcfa259d5164e0c98ce0ba0ec"
+  },
+  "medium.wav.f32": {
+   "bytes": 468480,
+   "sha256": "1e645095cc17d7609af6c8b9330f832f23c5e03516ea99185568d335572ae002"
+  },
+  "short.wav.f32": {
+   "bytes": 215040,
+   "sha256": "a4b06a866c652d178354e23986159bf263d66560b704e8be63f173ffcb32dad0"
+  },
+  "tiny.wav.f32": {
+   "bytes": 122880,
+   "sha256": "273600b95400a622fe5672999b93df8f6ed4d6735398195a850b5f794cb2f3c9"
+  }
+ },
+ "source_pin": "qwen-tts==0.1.1 (llmp-tts-reference:20261103): Qwen3TTSTokenizerV2Decoder.forward",
+ "tf32": {
+  "cuda_matmul_allow_tf32": false,
+  "cudnn_allow_tf32": false,
+  "float32_matmul_precision": "highest"
+ },
+ "upstream_default_decode": "chunked_decode(chunk_size=300, left_context_size=25)",
+ "versions": {
+  "cuda": "13.3",
+  "qwen_tts": "0.1.1",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "4.57.3"
+ }
+}

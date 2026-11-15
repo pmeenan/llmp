@@ -1,0 +1,20 @@
+{
+ "c1": {
+  "long": 125.34194503678009,
+  "medium": 95.25408898480237,
+  "short": 44.13452197331935,
+  "tiny": 25.56535101030022
+ },
+ "format": "llmp-qwen3-tts-codec-time/1",
+ "sequence": 292.0472929836251,
+ "statistic": "median",
+ "timed": 5,
+ "unit": "ms",
+ "versions": {
+  "cuda": "13.3",
+  "qwen_tts": "0.1.1",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "4.57.3"
+ },
+ "warmups": 2
+}

@@ -2312,7 +2312,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
   - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `not implemented; C8 open`):
-    no speech component, mapping or runner exists. Slice 0g removed the residual-block graph (it
+    no speech pipeline or runner exists. Qwen3-TTS's codec decoder (code2wav of
+    `Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4`) exists as a component stage only (slice P6a-1:
+    `--component codec`, gated on the GPU against qwen-tts F32,
+    [m35-p6a-qwen3-tts](experiments/m35-p6a-qwen3-tts/README.md)); it is not served and no
+    talker exists yet. Slice 0g removed the residual-block graph (it
     skipped the ConvTranspose upsampling and approximated `sin`), the Kokoro rule-table G2P and the
     other test-support helpers, none of which had a reference generator. The `/v1/audio/speech` and
     `/v1/audio/transcriptions` HTTP routes parse and bound their inputs;

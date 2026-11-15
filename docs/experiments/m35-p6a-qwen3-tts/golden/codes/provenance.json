@@ -1,0 +1,117 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "81aca2b6fac304944d8acf345272d8a9a727d5fc2e2e66b222ab4729340c7455",
+     "size": 4908
+    },
+    {
+     "path": "generation_config.json",
+     "sha256": "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa",
+     "size": 245
+    },
+    {
+     "path": "merges.txt",
+     "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+     "size": 1671839
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb",
+     "size": 1811626576
+    },
+    {
+     "path": "preprocessor_config.json",
+     "sha256": "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119",
+     "size": 127
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670",
+     "size": 7344
+    },
+    {
+     "path": "vocab.json",
+     "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+     "size": 2776833
+    }
+   ],
+   "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+   "revision": "85e237c12c027371202489a0ec509ded67b5e4b5"
+  }
+ ],
+ "command": "tools/reference/qwen3_tts_codec_golden.sh codes OUT codes1",
+ "date": "2026-11-14T20:45:33Z",
+ "dtype": "bfloat16",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen3_tts_codec_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-tts-reference:20261103@sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
+ "outputs": {
+  "long.codes.i32": {
+   "bytes": 5248,
+   "sha256": "4ad8fabe847310fa2f9bfe2a2da8bd70978797f635835202c5d2287359dc169f"
+  },
+  "long.json": {
+   "bytes": 313,
+   "sha256": "31899c6a62859bc70734918202ef32519e258ddb4a7fa31fe4b9ab32af54ff7a"
+  },
+  "long.upstream.wav.f32": {
+   "bytes": 629760,
+   "sha256": "0a7938dce984d923eb19307bd7271d03dd61c0bb565168a2f060190fb3b491de"
+  },
+  "medium.codes.i32": {
+   "bytes": 3904,
+   "sha256": "67cd53e5fe29216f8a1dd61bf60a97393b5189bc55d18eb69265baac7a205657"
+  },
+  "medium.json": {
+   "bytes": 264,
+   "sha256": "810d5edd7e70697ab61ead89ab3a0d98e8f1f846187e0b95002b5613b07eb497"
+  },
+  "medium.upstream.wav.f32": {
+   "bytes": 468480,
+   "sha256": "b21c1ba2a9aff0406b0b383fed09adbff767c7a39c283d2c2751f3a4475e1823"
+  },
+  "short.codes.i32": {
+   "bytes": 1792,
+   "sha256": "db2f4ddb53ea22c1036583b72f2de913dcd35647548c4cdcbf28a1b36849a779"
+  },
+  "short.json": {
+   "bytes": 227,
+   "sha256": "6b8ce84587fa7f6eedde5bb607e0703982d1308f319f7c9e74909bfbf8f9a858"
+  },
+  "short.upstream.wav.f32": {
+   "bytes": 215040,
+   "sha256": "3292574ae4df99deccf99bafb0157c6c16369d2cd97a4ea9913b412f50448fb6"
+  },
+  "tiny.codes.i32": {
+   "bytes": 1024,
+   "sha256": "79d242156e08043289c72d681e59ab96397388e5bd2c039c27f200b2077d1284"
+  },
+  "tiny.json": {
+   "bytes": 204,
+   "sha256": "0d3ef8e14ee90b37e0370917dc71b0e3517941da5589102e7758a80efd66ca44"
+  },
+  "tiny.upstream.wav.f32": {
+   "bytes": 122880,
+   "sha256": "572167dbf990eb0cce627c97836971663b838047be2a5998970ba2fc6827dbf5"
+  }
+ },
+ "seed": 0,
+ "source_pin": "qwen-tts==0.1.1 (llmp-tts-reference:20261103): Qwen3TTSModel.generate_custom_voice",
+ "speaker": "aiden",
+ "texts": {
+  "long": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest.",
+  "medium": "The quick brown fox jumps over the lazy dog near the quiet river bank.",
+  "short": "How are you doing today, my friend?",
+  "tiny": "Hello there."
+ },
+ "versions": {
+  "cuda": "13.3",
+  "qwen_tts": "0.1.1",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "4.57.3"
+ }
+}

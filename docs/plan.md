@@ -4057,6 +4057,26 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           - client playback buffering and resampling stay the client's
             (the article's clicks and artifacts were playback, not
             synthesis) and are documented for client authors.
+          - *P6a-1 done (2026-11-14):* the codec decoder (code2wav) as a
+            typed stage of shared components (`lookup.codebook`,
+            `conv.causal`, `conv.transpose`, `snake.beta`, `scale.channel`,
+            `mask.causal`), imported natively with `--component codec`,
+            gated on the GPU against qwen-tts F32
+            ([m35-p6a-qwen3-tts](experiments/m35-p6a-qwen3-tts/README.md)),
+            within 1.10x of upstream's F32 CUDA forward on every clip and a
+            batch of four (0.95–1.02) through the new implicit-GEMM and
+            polyphase 1-D convolutions (`llmp.conv1d.gemm`,
+            `llmp.conv_transpose_1d.gemm`).
+            Still open in P6a: the talker with its multi-codebook input,
+            the per-frame code-predictor loop, the 16-codebook `kTokens`
+            edge into the codec (which must refuse codes past the codebook
+            size), the speaker encoder and reference codec for Base
+            cloning, route registration (`ModelInfo.speech`), TTFA and the
+            voice-cache wiring, and the 1.7B and VoiceDesign checkpoints;
+            inputs beyond 300 frames: upstream's decode() chunks at 300
+            frames with 25 frames of left context; a T > 300 case
+            (geometry growth, mask, rope) and the chunking choice are owed
+            before the route serves.
       - Stable Diffusion WebUI's `/sdapi/v1/txt2img`, `/img2img`,
         `/sd-models` and `/options` over the same pipeline, for Open
         WebUI, SillyTavern and LibreChat. *HTTP routes and `/sdapi/v1/txt2img` (`n = 1`),

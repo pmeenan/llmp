@@ -785,6 +785,14 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                   .links = {},
                   .tensors = {},
               },
+              CatalogSpatialCase{
+                  .label = "gelu_erf",
+                  .ref = MakeRef("activation.elementwise", 1, {P("activation", N("gelu_erf"))}),
+                  .owner = SpatialOwner{0, {3, 1, 2, 1}},
+                  .inputs = {},
+                  .links = {},
+                  .tensors = {},
+              },
           },
   });
 
@@ -824,6 +832,12 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
     general("lookup.add", {P("width", I(8))}, {"table"}, {8, 2, 1, 1},
             {port(0, {2, 1, 1, 1}, Encoding::kI32)}, {.input = 0, .auxiliary_port = 0}, {{2, 0}},
             3);
+    // A codec's codes (slice P6a-1): codebook 1 of two, its rows normalized.
+    general("lookup.codebook",
+            {P("codebooks", I(2)), P("index", I(1)), P("entries", I(5)), P("dim", I(3)),
+             P("normalized", B(true)), P("eps", R(0.5))},
+            {"table", "usage"}, {1, 1, 1, 1}, {port(0, {2, 3, 1, 1}, Encoding::kI32)},
+            {.input = 0, .input_port = 0}, {{0, 4, 1, 2, 3, 0}});
     general("decision.option_query", {P("hidden", I(8)), P("width", I(4))},
             {"context", "lexical", "question"}, {8, 6, 1, 1},
             {port(0, {8, 3, 1, 1}), port(1, {3, 1, 1, 1}, Encoding::kI32)},
@@ -939,6 +953,17 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                                    {P("heads", I(2)), P("base", R(10000.0)),
                                     P("layout", N("vision")), P("qkv", B(true))}),
                     .owner = SpatialOwner{0, {4, 3, 48, 1}},
+                    .inputs = {},
+                    .links = {},
+                    .tensors = {},
+                },
+                // A codec's frames (slice P6a-1): whole heads by the frame index.
+                CatalogSpatialCase{
+                    .label = "sequence",
+                    .ref = MakeRef(
+                        "rope.spatial", 1,
+                        {P("heads", I(2)), P("base", R(10000.0)), P("layout", N("sequence"))}),
+                    .owner = SpatialOwner{0, {5, 1, 16, 1}},
                     .inputs = {},
                     .links = {},
                     .tensors = {},
@@ -1083,6 +1108,40 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
                       {"rel", ir::Dense(Encoding::kF32, ir::ShapeOf({4, 4}))}},
       }},
   });
+  // The audio codec decoders' blocks (slice P6a-1, codec_blocks.cc).
+  const auto codec_case = [&](std::string_view kind, std::vector<Param> params,
+                              std::vector<spec::WeightBinding> weights, SpatialShape owner,
+                              std::vector<BoundTensor> tensors) {
+    recipes.push_back(
+        {.kind = kind,
+         .version = 1,
+         .cases = {CatalogSpatialCase{
+             .label = "f32",
+             .ref = MakeRef(std::string(kind), 1, std::move(params), std::move(weights)),
+             .owner = SpatialOwner{0, owner},
+             .inputs = {},
+             .links = {},
+             .tensors = std::move(tensors)}}});
+  };
+  const auto f32 = [](std::string name, std::initializer_list<std::uint64_t> ne) {
+    return BoundTensor{std::move(name), ir::Dense(Encoding::kF32, ir::ShapeOf(ne))};
+  };
+  codec_case("conv.causal",
+             {P("in_channels", I(4)), P("out_channels", I(2)), P("kernel", I(3)),
+              P("dilation", I(2)), P("groups", I(2)), P("bias", B(true))},
+             {{.role = "kernel", .tensor = "k"}, {.role = "bias", .tensor = "b"}}, {5, 1, 4, 1},
+             {f32("k", {3, 2, 2}), f32("b", {2})});
+  codec_case("conv.transpose",
+             {P("in_channels", I(2)), P("out_channels", I(3)), P("kernel", I(4)), P("stride", I(2)),
+              P("bias", B(true))},
+             {{.role = "kernel", .tensor = "k"}, {.role = "bias", .tensor = "b"}}, {3, 1, 2, 1},
+             {f32("k", {4, 3, 2}), f32("b", {3})});
+  codec_case("snake.beta", {P("channels", I(2))},
+             {{.role = "alpha", .tensor = "a"}, {.role = "beta", .tensor = "b"}}, {4, 1, 2, 1},
+             {f32("a", {2}), f32("b", {2})});
+  codec_case("scale.channel", {P("channels", I(2))}, {{.role = "scale", .tensor = "s"}},
+             {3, 1, 2, 1}, {f32("s", {2})});
+  codec_case("mask.causal", {P("window", I(2))}, {}, {4, 1, 2, 1}, {});
   recipes.push_back({
       .kind = "projection.spatial",
       .version = 1,

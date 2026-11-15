@@ -20,6 +20,18 @@ namespace llmp::kernels::ggml {
 // GEMMs (docs/experiments/m35-media-ops/README.md: 0.97 at F 224, 4.64 at
 // F 240; the rule pre-registered before the run).
 inline constexpr std::uint64_t kConv1dDirectField = 224;
+// Its second domain: a group's outputs below the GEMM's 16 (one thread an
+// output still beats the per-tap products there) up to F 896, the widest
+// timed (P6a-1, docs/experiments/m35-p6a-qwen3-tts: the codec's last 96 -> 1
+// K 7 convolution at 0.05 of the decomposition, Kokoro's conv_post 0.88).
+inline constexpr std::uint64_t kConv1dDirectNarrowField = 896;
+// llmp.conv1d.gemm's measured gate on the GB10 (capabilities.cc
+// AcceptsConv1dGemm; P6a-1's timing, media_ops_gpu_test): at least this many
+// 64 x 128 output tiles, two a streaming multiprocessor. Below it cuBLAS's
+// per-tap GEMMs won (Kokoro's text C512 K5 T 200: 16 tiles, 2.31 times the
+// decomposition; the codec's pre-convolution, 72 tiles, 1.12; run p6a1-gemm2);
+// from 240 tiles up every timed shape ran within 1.0 of it (0.17 to 0.99).
+inline constexpr std::uint64_t kConvGemmMinTiles = 96;
 
 // Measured sm_121 F32 qualification (image-tiled-conv quality/cost01):
 // group repeated operations by exact W,H,Cin,Cout with batch=1. These are

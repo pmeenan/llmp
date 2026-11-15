@@ -434,6 +434,20 @@ LLMP_GGML_RECIPE(kConvTranspose1dName, llmp::ir::Primitive(llmp::ir::Op::kConvTr
                  1, ([](ConstNodes n) { return CheckConvTranspose1d(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunConvTranspose1d(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kConv1dGemmName, llmp::ir::Primitive(llmp::ir::Op::kConv1d),
+                 "llmpalooza implicit-GEMM 1-D convolution: a block a 64-channel x 128-position "
+                 "tile, the group's channels times taps gathered into shared memory, F32 FMA",
+                 1, ([](ConstNodes n) { return CheckConv1dGemm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunConv1dGemm(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kConvTranspose1dGemmName, llmp::ir::Primitive(llmp::ir::Op::kConvTranspose1d),
+                 "llmpalooza polyphase transposed 1-D convolution: one implicit GEMM an output "
+                 "phase over the taps reaching it, 64 x 128 tiles, F32 FMA, weights read in place",
+                 1, ([](ConstNodes n) { return CheckConvTranspose1dGemm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunConvTranspose1dGemm(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE(kLstmName, llmp::ir::Fused(llmp::ir::FusedKind::kLstm),
                  "llmpalooza LSTM direction: a block a sequence, a warp a gate row's F32 "
                  "recurrent product and warp sum, PyTorch's i, f, g, o cell update in F32",

@@ -70,10 +70,10 @@ STYLE_BY_SUFFIX = {
 # and goldens, audio inputs). Checked after the styles above, so CMakeLists.txt
 # is still commentable.
 SIDECAR_NAMES = ("NOTICE", "mise.lock")
-SIDECAR_SUFFIXES = (".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt", ".wav")
+SIDECAR_SUFFIXES = (".i32", ".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt", ".wav")
 # Of those, binary formats: never read as text (their sidecar alone carries the
 # header; REUSE reads only the sidecar for them).
-BINARY_SUFFIXES = (".jpg", ".png", ".safetensors", ".wav")
+BINARY_SUFFIXES = (".i32", ".jpg", ".png", ".safetensors", ".wav")
 # Names REUSE skips as license texts (reuse 6.2.0, covered_files.py). Such a
 # file escapes lint, so only these suffixes may carry the name.
 LICENSE_TEXT_NAMES = re.compile(r"^(LICEN[CS]E([-.].*)?|COPYING([-.].*)?)$")

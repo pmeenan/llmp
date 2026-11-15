@@ -549,6 +549,14 @@ if(LLMP_CUDA)
                                                        llmp_test_v1_frozen llmp_test_artifact_writer)
   llmp_gpu_gtest(audio_encoder_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # The Qwen3-TTS 12 Hz codec decoder on the GPU against qwen-tts (P6a-1).
+  add_executable(qwen3_tts_codec_gpu_test qwen3_tts_codec_gpu_test.cc)
+  target_include_directories(qwen3_tts_codec_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(qwen3_tts_codec_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json
+                                                         llmp_test_golden llmp_test_v1_frozen
+                                                         llmp_test_artifact_writer)
+  llmp_gpu_gtest(qwen3_tts_codec_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
   target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
@@ -1639,6 +1647,11 @@ add_executable(audio_blocks_test audio_blocks_test.cc)
 target_link_libraries(audio_blocks_test PRIVATE llmp_components llmp_reference_kernels
                      llmp_test_expected)
 llmp_gtest(audio_blocks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(codec_blocks_test codec_blocks_test.cc)
+target_link_libraries(codec_blocks_test PRIVATE llmp_components llmp_reference_kernels
+                     llmp_test_expected)
+llmp_gtest(codec_blocks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(affine_scalar_test affine_scalar_test.cc)
 target_link_libraries(affine_scalar_test PRIVATE llmp_engine_core llmp_components

@@ -121,6 +121,56 @@ TEST(StageRecipe, TensorIndexWorkGrowsWithLookupDepth) {
   }
 }
 
+// "{index+N}" names a source that numbers a repeat's items after its other
+// entries (slice P6a-1: the Qwen3-TTS decoder's `decoder.decoder.{block+1}`);
+// a malformed offset is refused before expansion.
+TEST(StageRecipe, TemplateOffsetsNameLaterSourceEntries) {
+  static constexpr auto width = spec::ex::TensorDim("weight.{i+1}", 0);
+  static constexpr std::array params{spec::RecipeParam{.name = "in_channels", .value = width},
+                                     spec::RecipeParam{.name = "out_channels", .value = width}};
+  static constexpr std::array weights{
+      spec::RecipeWeight{.role = "weight", .tensor = "weight.{i+1}"}};
+  static constexpr spec::RecipeNode node{
+      .name = "step.{i}",
+      .component_kind = "projection.spatial",
+      .params = params,
+      .weights = weights,
+      .input = {.kind = spec::RecipeRefKind::kNamedValue, .name = "in.{i}"}};
+  static constexpr std::array body{
+      spec::RecipeStep{.kind = spec::RecipeStep::Kind::kNode, .node = &node}};
+  auto repeat = kRepeat;
+  repeat.body = body;
+  const std::array steps{
+      spec::RecipeStep{.kind = spec::RecipeStep::Kind::kRepeat, .repeat = &repeat}};
+  auto recipe = kRecipe;
+  recipe.steps = steps;
+  const std::vector<Tensor> source{{.name = "weight.1", .dims = {1, 1}},
+                                   {.name = "weight.2", .dims = {1, 1}}};
+  const auto cost = PreflightStageRecipe(recipe, {}, 1U << 20U, {}, source);
+  ASSERT_TRUE(cost) << cost.error();
+  const auto expanded = ExpandStageRecipe(recipe, {}, cost->metadata_bytes, {}, source);
+  ASSERT_TRUE(expanded) << expanded.error();
+  ASSERT_EQ(expanded->tensors.size(), 2U);
+  EXPECT_EQ(expanded->tensors[0].name, "weight.1");
+  EXPECT_EQ(expanded->tensors[1].name, "weight.2");
+  for (const std::string_view bad : {"weight.{i+0}", "weight.{i+}", "weight.{+1}", "weight.{i+100}",
+                                     "weight.{i+x}", "weight.{j+1}"}) {
+    SCOPED_TRACE(bad);
+    const std::array bad_weights{spec::RecipeWeight{.role = "weight", .tensor = bad}};
+    auto bad_node = node;
+    bad_node.weights = bad_weights;
+    const std::array bad_body{
+        spec::RecipeStep{.kind = spec::RecipeStep::Kind::kNode, .node = &bad_node}};
+    auto bad_repeat = repeat;
+    bad_repeat.body = bad_body;
+    const std::array bad_steps{
+        spec::RecipeStep{.kind = spec::RecipeStep::Kind::kRepeat, .repeat = &bad_repeat}};
+    auto bad_recipe = recipe;
+    bad_recipe.steps = bad_steps;
+    EXPECT_FALSE(PreflightStageRecipe(bad_recipe, {}, 1U << 20U, {}, source));
+  }
+}
+
 TEST(StageRecipe, WeightFreeScalarLookupsAndLazyBranchesAreFunded) {
   static constexpr auto zero = spec::ex::I(0);
   static constexpr auto one = spec::ex::I(1);

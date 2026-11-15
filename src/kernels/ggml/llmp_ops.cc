@@ -121,6 +121,8 @@ constinit std::array kTagConv1x1 = std::to_array("llmp.image.conv1x1");
 constinit std::array kTagConv2dStrided = std::to_array("llmp.image.conv2d.strided");
 constinit std::array kTagConv1dDirect = std::to_array("llmp.conv1d.direct");
 constinit std::array kTagConvTranspose1d = std::to_array("llmp.conv_transpose_1d");
+constinit std::array kTagConv1dGemm = std::to_array("llmp.conv1d.gemm");
+constinit std::array kTagConvTranspose1dGemm = std::to_array("llmp.conv_transpose_1d.gemm");
 constinit std::array kTagLstm = std::to_array("llmp.lstm");
 constinit std::array kTagDsv4Route = std::to_array("llmp.moe.sigmoid_route");
 constinit std::array kTagDsv4Combine = std::to_array("llmp.moe.ordered_combine");
@@ -247,6 +249,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagConv2dStrided.data(), LlmpOp::kConv2dStrided},
       {kTagConv1dDirect.data(), LlmpOp::kConv1dDirect},
       {kTagConvTranspose1d.data(), LlmpOp::kConvTranspose1d},
+      {kTagConv1dGemm.data(), LlmpOp::kConv1dGemm},
+      {kTagConvTranspose1dGemm.data(), LlmpOp::kConvTranspose1dGemm},
       {kTagLstm.data(), LlmpOp::kLstm},
       {kTagLayerNormModulateSplit.data(), LlmpOp::kLayerNormModulateSplit},
       {kTagGatedResidualSplit.data(), LlmpOp::kGatedResidualSplit},
@@ -1632,7 +1636,8 @@ std::expected<void, KernelFailure> CheckMediaConv(const ggml_tensor* node, int a
 
 ggml_tensor* Conv1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
                           ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
-                          std::int64_t dilation, std::int64_t groups) {
+                          std::int64_t dilation, std::int64_t groups, bool gemm) {
+  char* tag = gemm ? kTagConv1dGemm.data() : kTagConv1dDirect.data();
   if (kernel == nullptr || x == nullptr || stride <= 0 || padding < 0 || dilation <= 0 ||
       groups <= 0 || kernel->ne[0] <= 0)
     return nullptr;
@@ -1642,19 +1647,20 @@ ggml_tensor* Conv1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tenso
       __builtin_mul_overflow(padding, std::int64_t{2}, &padded) ||
       __builtin_add_overflow(padded, x->ne[0], &padded) || padded < span)
     return nullptr;
-  ggml_tensor* node = bias != nullptr
-                          ? Custom(context, GGML_TYPE_F32,
-                                   {((padded - span) / stride) + 1, kernel->ne[2], x->ne[2], 1},
-                                   {kernel, x, bias}, kTagConv1dDirect.data())
-                          : Custom(context, GGML_TYPE_F32,
-                                   {((padded - span) / stride) + 1, kernel->ne[2], x->ne[2], 1},
-                                   {kernel, x}, kTagConv1dDirect.data());
+  ggml_tensor* node =
+      bias != nullptr
+          ? Custom(context, GGML_TYPE_F32,
+                   {((padded - span) / stride) + 1, kernel->ne[2], x->ne[2], 1}, {kernel, x, bias},
+                   tag)
+          : Custom(context, GGML_TYPE_F32,
+                   {((padded - span) / stride) + 1, kernel->ne[2], x->ne[2], 1}, {kernel, x}, tag);
   return WithInts(node, {stride, padding, dilation, groups});
 }
 
-std::expected<void, KernelFailure> CheckConv1dDirect(const ggml_tensor* node) {
+namespace {
+std::expected<void, KernelFailure> CheckConv1dAs(const ggml_tensor* node, LlmpOp op) {
   const int arguments = node != nullptr && node->src[2] != nullptr ? 3 : 2;
-  if (auto checked = CheckCustom(node, LlmpOp::kConv1dDirect, arguments); !checked) return checked;
+  if (auto checked = CheckCustom(node, op, arguments); !checked) return checked;
   const ggml_tensor* w = node->src[0];
   const ggml_tensor* x = node->src[1];
   const std::int64_t stride = LlmpOpInt(node, 0), padding = LlmpOpInt(node, 1),
@@ -1673,11 +1679,26 @@ std::expected<void, KernelFailure> CheckConv1dDirect(const ggml_tensor* node) {
     return Rejected("a 1-D convolution's output length or index range differ");
   return {};
 }
+}  // namespace
+
+std::expected<void, KernelFailure> CheckConv1dDirect(const ggml_tensor* node) {
+  return CheckConv1dAs(node, LlmpOp::kConv1dDirect);
+}
+std::expected<void, KernelFailure> CheckConv1dGemm(const ggml_tensor* node) {
+  if (auto checked = CheckConv1dAs(node, LlmpOp::kConv1dGemm); !checked) return checked;
+  // The launch grid is (time tiles, ceil(ocg / 64), n * groups); y and z cap at 65535.
+  const std::int64_t groups = LlmpOpInt(node, 3);
+  if (node->src[1]->ne[2] > 65535 / groups || (node->src[0]->ne[2] / groups + 63) / 64 > 65535)
+    return Rejected(
+        "a GEMM 1-D convolution's batch times groups or output-channel tiles past the grid limit");
+  return {};
+}
 
 ggml_tensor* ConvTranspose1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
                                    ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
                                    std::int64_t output_padding, std::int64_t dilation,
-                                   std::int64_t groups) {
+                                   std::int64_t groups, bool gemm) {
+  char* tag = gemm ? kTagConvTranspose1dGemm.data() : kTagConvTranspose1d.data();
   if (kernel == nullptr || x == nullptr || stride <= 0 || padding < 0 || output_padding < 0 ||
       dilation <= 0 || groups <= 0 || kernel->ne[0] <= 0 || x->ne[0] <= 0)
     return nullptr;
@@ -1689,16 +1710,16 @@ ggml_tensor* ConvTranspose1dDirect(ggml_context* context, ggml_tensor* kernel, g
   const std::int64_t oc = kernel->ne[1] * groups;
   ggml_tensor* node = bias != nullptr
                           ? Custom(context, GGML_TYPE_F32, {full - (2 * padding), oc, x->ne[2], 1},
-                                   {kernel, x, bias}, kTagConvTranspose1d.data())
+                                   {kernel, x, bias}, tag)
                           : Custom(context, GGML_TYPE_F32, {full - (2 * padding), oc, x->ne[2], 1},
-                                   {kernel, x}, kTagConvTranspose1d.data());
+                                   {kernel, x}, tag);
   return WithInts(node, {stride, padding, output_padding, dilation, groups});
 }
 
-std::expected<void, KernelFailure> CheckConvTranspose1d(const ggml_tensor* node) {
+namespace {
+std::expected<void, KernelFailure> CheckConvTranspose1dAs(const ggml_tensor* node, LlmpOp op) {
   const int arguments = node != nullptr && node->src[2] != nullptr ? 3 : 2;
-  if (auto checked = CheckCustom(node, LlmpOp::kConvTranspose1d, arguments); !checked)
-    return checked;
+  if (auto checked = CheckCustom(node, op, arguments); !checked) return checked;
   const ggml_tensor* w = node->src[0];
   const ggml_tensor* x = node->src[1];
   const std::int64_t stride = LlmpOpInt(node, 0), padding = LlmpOpInt(node, 1),
@@ -1718,6 +1739,24 @@ std::expected<void, KernelFailure> CheckConvTranspose1d(const ggml_tensor* node)
       __builtin_add_overflow(full, taps + output_padding + 1, &full) ||
       full > static_cast<std::int64_t>(kInt32Max) || node->ne[0] != full - (2 * padding))
     return Rejected("a transposed 1-D convolution's output length differs");
+  return {};
+}
+}  // namespace
+
+std::expected<void, KernelFailure> CheckConvTranspose1d(const ggml_tensor* node) {
+  return CheckConvTranspose1dAs(node, LlmpOp::kConvTranspose1d);
+}
+std::expected<void, KernelFailure> CheckConvTranspose1dGemm(const ggml_tensor* node) {
+  if (auto checked = CheckConvTranspose1dAs(node, LlmpOp::kConvTranspose1dGemm); !checked)
+    return checked;
+  if (node->src[0]->ne[0] > kConvGemmMaxTaps || LlmpOpInt(node, 0) > kConvGemmMaxTaps)
+    return Rejected("a polyphase transposed 1-D convolution's taps or stride past its table");
+  // The launch grid is (time tiles, ceil(ocg / 64), n * groups * stride); y and z cap at 65535.
+  const std::int64_t groups = LlmpOpInt(node, 4), stride = LlmpOpInt(node, 0);
+  if (node->src[1]->ne[2] > 65535 / (groups * stride) || (node->src[0]->ne[1] + 63) / 64 > 65535)
+    return Rejected(
+        "a polyphase transposed 1-D convolution's batch times groups times stride or "
+        "output-channel tiles past the grid limit");
   return {};
 }
 

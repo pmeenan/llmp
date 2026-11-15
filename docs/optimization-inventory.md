@@ -1694,3 +1694,44 @@ paid startup tuple. Run 2 × L prompt waves (L at one and at several chunks) wit
 `mma_gqa2`. Where each owner's own attention wins, enable the option in that family's rule. Where
 the form wins, record it. Either way, the form's kernel (`fattn_owner_common.h`) at prompt widths
 is the thing to improve.
+
+### Implicit-GEMM and polyphase 1-D convolutions — 2026-11-14 (P6a-1)
+
+The Qwen3-TTS codec decoder ran 4.0–5.4x slower than upstream's cuDNN F32
+forward. Its kernel split (nsys `cuda_gpu_kern_sum`, one `DecodeTimes` run on
+spark): the gather transposed convolution (`llmp.conv_transpose_1d`, a thread
+an output) 56.5%, the direct convolution on the 1x1 residual convolutions
+(F ≤ 224, so `llmp.conv1d.direct`) 19.5%, the per-tap decomposition's adds and
+products (`k_bin_bcast`, cuBLAS/CUTLASS SGEMM) about 15%, SnakeBeta's
+elementwise chain the rest. Two implementations now coexist with those
+(`media_ops.cu`, `capabilities.cc`, rules in `measured_ranks.h`):
+
+- `llmp.conv1d.gemm`: an implicit GEMM, never forming im2col. A block a
+  64-channel × 128-position output tile; each 16-wide reduction slice (the
+  group's channels × taps) gathered into shared memory with the next one
+  prefetched into registers; a thread a 4 × 8 micro-tile read as float4s;
+  weights read in place in F32/F16/BF16; F32 FMA. Selected (priority 1)
+  over the direct kernel when a group has ≥ 16 inputs and outputs and the
+  output has ≥ 96 tiles (`kConvGemmMinTiles`, two an SM on the GB10's 48).
+  Timed against the decomposition (media_ops_gpu_test's timing case, run
+  `p6a1-gemm2` on spark): 0.17 (codec C96 K7, T 157,440), 0.19–0.53
+  (Whisper, Kokoro, small dense), 0.87 (Whisper conv2), 0.99 (codec C768
+  K7); with few tiles cuBLAS still wins (Kokoro text C512 K5 T 200, 16
+  tiles: 2.31; the codec's pre-convolution, 72 tiles: 1.12), so the
+  decomposition keeps those. Against the direct
+  kernel: 0.03–0.8 wherever both accept.
+- `llmp.conv_transpose_1d.gemm`: polyphase. Output t = q·s + f − p only
+  receives the taps with k·d ≡ f (mod s), each from input q − (k·d − f)/s,
+  so each phase f is one implicit GEMM over the group's inputs × that
+  phase's taps (K/s of them for K = 2s) instead of a gather over every tap.
+  The tap table rides in the kernel's parameters (K, s ≤ 64). Selected over
+  the gather when a group has ≥ 16 inputs and outputs (the iSTFT's
+  overlap-add, OC 1, and Kokoro's depthwise ones stay on the gather).
+
+The direct kernel also keeps a group with < 16 outputs up to F 896
+(`kConv1dDirectNarrowField`): the codec's final 96 → 1 K 7 convolution ran at
+0.05 of the decomposition's time. Further leads: a smaller-tile variant (or
+split-K) for few-tile shapes so cuBLAS's per-tap decomposition is no longer
+needed there; the GEMM's weight loads are strided for the transposed form
+([K, OC/g, IC] puts IC outermost), which an import relayout could fix; a
+fused SnakeBeta (five elementwise passes today).

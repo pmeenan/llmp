@@ -837,6 +837,50 @@ std::expected<BorrowedView, std::string> WithBorrowed(
   return out;
 }
 
+format::Encoding SpatialStageInputEncoding(const spec::ModelSpec& spec) {
+  if (spec.stages.empty()) return format::Encoding::kF32;
+  const auto& stage = spec.stages.front();
+  auto instances = InstancesOf(spec, 0);
+  if (!instances) return format::Encoding::kF32;
+  std::size_t j = 0;
+  for (const auto& layer : instances->layers)
+    for (const auto& instance : layer) {
+      const auto link = stage.links.empty()
+                            ? SpatialLink{static_cast<std::uint16_t>(j), {}}
+                            : (j < stage.links.size() ? stage.links[j] : SpatialLink{});
+      ++j;
+      if (instance.def == nullptr || instance.def->spatial == nullptr) continue;
+      if (!link.input_port && link.input == 0) return InputSpatialEncoding(*instance.def);
+      if (!link.auxiliary_port && link.auxiliary && *link.auxiliary == 0)
+        return AuxiliarySpatialEncoding(*instance.def);
+    }
+  return format::Encoding::kF32;
+}
+
+std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& spec) {
+  if (spec.stages.empty()) return std::nullopt;
+  const auto& stage = spec.stages.front();
+  auto instances = InstancesOf(spec, 0);
+  if (!instances) return std::nullopt;
+  std::optional<SpatialCodesInput> out;
+  std::size_t j = 0;
+  for (const auto& layer : instances->layers)
+    for (const auto& instance : layer) {
+      const auto link = stage.links.empty()
+                            ? SpatialLink{static_cast<std::uint16_t>(j), {}}
+                            : (j < stage.links.size() ? stage.links[j] : SpatialLink{});
+      ++j;
+      if (instance.def == nullptr || instance.def->kind != "lookup.codebook" || link.input_port ||
+          link.input != 0)
+        continue;
+      const auto codebooks = static_cast<std::uint64_t>(instance.params.Int("codebooks"));
+      const auto entries = static_cast<std::uint64_t>(instance.params.Int("entries"));
+      if (out && out->codebooks != codebooks) return std::nullopt;
+      out = SpatialCodesInput{codebooks, out ? std::min(out->entries, entries) : entries};
+    }
+  return out;
+}
+
 std::expected<SpatialShape, std::string> InferSpatialStage(const spec::ModelSpec& spec,
                                                            SpatialShape input,
                                                            format::Encoding input_encoding) {

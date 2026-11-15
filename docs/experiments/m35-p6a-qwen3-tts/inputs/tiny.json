@@ -1,0 +1,12 @@
+{
+ "name": "tiny",
+ "frames": 16,
+ "speaker": "aiden",
+ "language": "English",
+ "text": "Hello there.",
+ "seed": 0,
+ "sample_rate": 24000,
+ "upstream_samples": 30720,
+ "code_min": 22,
+ "code_max": 2046
+}

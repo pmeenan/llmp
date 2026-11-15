@@ -15,6 +15,7 @@
 #include "artifact/composition.h"
 #include "base/sha256.h"
 #include "components/decision_head.h"
+#include "components/spatial.h"
 #include "engine/device_backend.h"
 #include "engine/paged_weights.h"
 #include "runtime/audio_input.h"
@@ -45,12 +46,22 @@ struct TypedModel {
   std::unique_ptr<kernels::DeviceBackend> backend;
 };
 
+// A codec's first geometry in frames: upstream's decode chunk (Qwen3-TTS's
+// chunked_decode, 300 frames, 24 s); longer requests grow the workspace.
+constexpr std::uint64_t kCodecFrames = 300;
+
 // The rows of the initial geometry's one owner: one, but for a first
 // typed stage whose input is an image of a fixed size (image.input,
 // runtime/vision_input.h): its pixels.
 std::expected<std::uint32_t, std::string> InitialRows(const spec::PipelineEdge& edge,
                                                       const spec::ModelSpec& first) {
   if (edge.kind != spec::PipelineEdgeKind::kRequest) return 1U;
+  // A codec's first geometry: kCodecFrames frames of codes (P6a-1).
+  if (auto codes = components::SpatialStageCodesInput(first)) {
+    const std::uint64_t values = codes->codebooks * kCodecFrames;
+    if (values > UINT32_MAX) return Error("a codec's first geometry exceeds a typed owner's rows");
+    return static_cast<std::uint32_t>(values);
+  }
   // An audio input's first geometry: one whole window's features (P4).
   if (auto audio = AudioInputOf(first.stages.front())) {
     const std::uint64_t values = std::uint64_t{audio->mel.bins} * audio->max_frames;
@@ -301,6 +312,9 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         // (P4); every window of fewer frames is its own owner shape.
         if (auto audio = AudioInputOf(source->stages.front().stages.front()))
           shape = components::SpatialShape{audio->mel.bins, audio->max_frames, 1, 1};
+        // A codec's [codebooks, frames] (P6a-1).
+        if (auto codes = components::SpatialStageCodesInput(source->stages.front()))
+          shape = components::SpatialShape{codes->codebooks, kCodecFrames, 1, 1};
       }
       const std::array owners{PipelineOwner{.rows = *rows,
                                             .staged = initial,

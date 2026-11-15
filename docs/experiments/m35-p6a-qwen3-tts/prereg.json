@@ -1,0 +1,50 @@
+{
+ "format": "llmp-p6a-prereg/1",
+ "slice": "P6a-1: the Qwen3-TTS 12 Hz codec decoder (code2wav) as shared spatial components",
+ "written": "2026-11-14, before any native GPU run of the decoder",
+ "truth": {
+  "run": "golden/decode-f32-cuda",
+  "what": "qwen-tts 0.1.1 Qwen3TTSTokenizerV2Decoder.forward on Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4e9bad454aae9cd937d0cd577604fe229, F32 on CUDA with TF32 off (cuda.matmul and cudnn), image llmp-tts-reference:20261103",
+  "standing": "~/.local/share/llmp/references/m35-p6a/runs/f32cuda/<clip>.wav.f32 on spark, its provenance.json byte-equal to the committed one and each file's SHA-256 the provenance's"
+ },
+ "reference_spread": {
+  "file": "golden/spread/spread.json",
+  "own_run_to_run": "f32cuda vs f32cpu: SNR 115.8-118 dB, log-mel distance 7e-7..1.2e-6",
+  "own_reduced_precision": "f32cuda vs bf16cuda (the reference's own BF16 forward): the bounds below"
+ },
+ "measures": {
+  "snr_db": "10 log10(sum truth^2 / sum (ours - truth)^2) over the clip's samples",
+  "log_mel_distance": "the generator's spread mode (librosa melspectrogram sr 24000, n_fft 1024, hop 256, 80 mels, log10(mel + 1e-5), mean absolute difference) run on our waveforms beside the truth's",
+  "samples": "exactly frames x 1920 (decode_upsample_rate)"
+ },
+ "bounds": {
+  "rule": "quality against truth no worse than the reference's own reduced precision on the same clip (AGENTS.md rule 11: a gate measures quality, not agreement); an F32 path is expected far above and its actual SNR is reported",
+  "clips": {
+   "tiny":   {"frames": 16, "samples": 30720,  "min_snr_db": 38.266, "max_log_mel_distance": 0.009172},
+   "short":  {"frames": 28, "samples": 53760,  "min_snr_db": 38.891, "max_log_mel_distance": 0.014924},
+   "medium": {"frames": 61, "samples": 117120, "min_snr_db": 35.918, "max_log_mel_distance": 0.017823},
+   "long":   {"frames": 82, "samples": 157440, "min_snr_db": 37.338, "max_log_mel_distance": 0.018793}
+  },
+  "every_sample_finite_and_within": [-1.0, 1.0],
+  "batch": "the four clips decoded together as one typed batch (four owners): each clip held to the same bounds",
+  "exact_invariants": [
+   "a clip decoded twice alone gives the same bytes (bit-reproducible at a fixed composition)",
+   "a clip's bytes in a batch do not depend on its batch peer (no cross-request leak)"
+  ]
+ },
+ "speed": {
+  "rule": "D-085 coarse: our decode time within 1.10x of the comparator's",
+  "comparator": "upstream's F32 CUDA forward of the same clip in the same image (TF32 off, as the truth), Qwen3TTSTokenizerV2Decoder.forward with torch.cuda.synchronize, the generator's time mode",
+  "c1": "per clip: 2 warm-up decodes, then the median of 5",
+  "batch": "the four clips as one typed batch, median of 5 after 2 warm-ups, against upstream decoding the four in sequence (upstream's forward takes one length a batch)",
+  "host": "spark, an exclusive --gpu job for each arm"
+ },
+ "decision_tree": {
+  "all quality bounds pass": "record the per-clip SNR and mel distance; quality done",
+  "a clip below its min_snr_db or above its max_log_mel_distance": "a bug until shown otherwise: bisect by stage (codes, pre_conv, pre-transformer, upsample, each decoder block) against upstream's intermediate values in the reference image, fix the code; never move a bound",
+  "length or finiteness differs": "a bug: fix the code",
+  "an exact invariant fails": "a bug (non-determinism or a leak): fix before landing",
+  "speed within 1.10x": "record",
+  "speed beyond 1.10x": "find the slow components by ordinary per-component timing; take the faster kernel or decomposition the planner offers; if still beyond, record the measured gap and its cause for the P6a builder (the codec is not yet on a served route) rather than land a claim of parity"
+ }
+}

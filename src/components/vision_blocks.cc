@@ -165,8 +165,8 @@ constexpr std::array kInputParams{
               .least = 0,
               .most = 1 << 20,
               .fallback = 0},
-    ParamSpec{.name = "video_text", .type = ParamType::kName, .required = false,
-              .choices = kVideoText},
+    ParamSpec{
+        .name = "video_text", .type = ParamType::kName, .required = false, .choices = kVideoText},
 };
 constexpr std::array<std::string_view, 3> kMean{"mean_r", "mean_g", "mean_b"};
 constexpr std::array<std::string_view, 3> kStd{"std_r", "std_g", "std_b"};
@@ -644,9 +644,11 @@ const SpatialOps kMerge{MergeShape, MergeEmit, MergeReference, 33};
 // column, its second by its row) or vision (Qwen-VL's, GGML's VISION
 // rotation: pairs (i, i + d / 2), the first d / 4 by the patch's row, the
 // next d / 4 by its column, each section's frequencies from its own
-// start). `qkv`: the value is a fused Q, K, V projection's channels (each
+// start), or sequence (slice P6a-1: a sequence [T, 1, C]'s heads rotated
+// whole, NEOX pairs (i, i + d / 2), by the frame's index: HF's rotate_half
+// RoPE over positions 0, 1, ...). `qkv`: the value is a fused Q, K, V projection's channels (each
 // heads x d), of which Q's and K's rotate and V's pass.
-constexpr std::array<std::string_view, 2> kRopeLayouts{"halves", "vision"};
+constexpr std::array<std::string_view, 3> kRopeLayouts{"halves", "vision", "sequence"};
 constexpr std::array kRopeParams{
     ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 65536},
     ParamSpec{.name = "base", .type = ParamType::kReal, .least = 1.0e-3, .most = 1.0e9},
@@ -655,6 +657,7 @@ constexpr std::array kRopeParams{
     ParamSpec{.name = "qkv", .type = ParamType::kBool, .required = false, .fallback = 0},
 };
 bool VisionLayout(const Instance& in) { return in.params.Name("layout") == "vision"; }
+bool SequenceLayout(const Instance& in) { return in.params.Name("layout") == "sequence"; }
 // The rotated heads' channels (Q's, or Q's and K's of a fused product).
 std::uint64_t RotatedChannels(const Instance& in, std::uint64_t channels) {
   return in.params.Flag("qkv") ? channels / 3 * 2 : channels;
@@ -668,7 +671,8 @@ std::expected<SpatialShape, std::string> RopeShape(const Instance& in, SpatialSh
   if (auxiliary || !SpatialElements(shape) || shape.images != 1 ||
       shape.channels % (heads * parts) != 0 || (shape.channels / heads / parts) % 4 != 0 ||
       shape.width > 65536 || shape.height > 65536 ||
-      shape.width * shape.height > std::uint64_t{INT32_MAX})
+      shape.width * shape.height > std::uint64_t{INT32_MAX} ||
+      (SequenceLayout(in) && shape.height != 1))
     return std::unexpected("an axial rotation's heads or grid do not fit its value");
   return shape;
 }
@@ -717,7 +721,13 @@ std::expected<SpatialValue, std::string> RopeEmit(SpatialFragment& f) {
       b.View(input, ir::ShapeOf({n, rotated}), {4, n * 4, n * rotated * 4, n * rotated * 4}, 0);
   auto x = b.Cont(b.Permute(b.Reshape(b.Cont(rows), ir::ShapeOf({n, d, all_heads})), {2, 0, 1, 3}));
   const auto base = static_cast<float>(f.instance.params.Real("base"));
-  if (VisionLayout(f.instance)) {
+  if (SequenceLayout(f.instance)) {
+    x = b.Rope(x, px, {},
+               {.mode = ir::RopeMode::kNeox,
+                .dims = static_cast<std::uint32_t>(d),
+                .offset = 0,
+                .base = base});
+  } else if (VisionLayout(f.instance)) {
     // GGML's VISION over d / 2 pairs: positions (row, column, row, column).
     const auto quarter = static_cast<std::uint32_t>(d / 4);
     const auto positions = b.Concat(b.Concat(py, px, 0), b.Concat(py, px, 0), 0);
@@ -756,6 +766,25 @@ std::expected<void, std::string> RopeReference(SpatialRefIO& io) {
   const std::uint64_t d = rotated / heads, dims = d / 2, pairs = dims / 2;
   const auto base = static_cast<float>(io.instance.params.Real("base"));
   io.output.assign(io.input.begin(), io.input.end());
+  if (SequenceLayout(io.instance)) {
+    // Pairs (i, i + d / 2) of the whole head at the frame's index.
+    const std::uint64_t half = d / 2;
+    const float step = std::pow(base, -2.0F / static_cast<float>(d));
+    for (std::uint64_t t = 0; t < n; ++t)
+      for (std::uint64_t head = 0; head < heads; ++head) {
+        float theta = static_cast<float>(t);
+        for (std::uint64_t i = 0; i < half; ++i, theta *= step) {
+          const double c = std::cos(static_cast<double>(theta));
+          const double s = std::sin(static_cast<double>(theta));
+          const auto a = t + n * (head * d + i);
+          const auto bb = t + n * (head * d + i + half);
+          const double x0 = io.input[a], x1 = io.input[bb];
+          io.output[a] = x0 * c - x1 * s;
+          io.output[bb] = x0 * s + x1 * c;
+        }
+      }
+    return {};
+  }
   if (VisionLayout(io.instance)) {
     // Pairs (i, i + d / 2): the first d / 4 at the patch's row, the next
     // at its column, each section's angle from step^0 (GGML's VISION).

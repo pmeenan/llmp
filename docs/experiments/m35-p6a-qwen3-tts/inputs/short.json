@@ -1,0 +1,12 @@
+{
+ "name": "short",
+ "frames": 28,
+ "speaker": "aiden",
+ "language": "English",
+ "text": "How are you doing today, my friend?",
+ "seed": 0,
+ "sample_rate": 24000,
+ "upstream_samples": 53760,
+ "code_min": 6,
+ "code_max": 2046
+}

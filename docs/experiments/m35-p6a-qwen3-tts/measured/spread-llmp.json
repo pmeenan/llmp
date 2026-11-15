@@ -1,0 +1,175 @@
+{
+ "format": "llmp-qwen3-tts-codec-spread/1",
+ "mel": {
+  "floor": 1e-05,
+  "hop": 256,
+  "log": "log10",
+  "n_fft": 1024,
+  "n_mels": 80,
+  "sr": 24000
+ },
+ "pairs": {
+  "bf16cuda__llmp": {
+   "long": {
+    "log_mel_distance": 0.018792712757057767,
+    "max_abs_diff": 0.03438379801809788,
+    "samples": 157440,
+    "snr_db": 37.33343552309655
+   },
+   "medium": {
+    "log_mel_distance": 0.017822718187682166,
+    "max_abs_diff": 0.02904762327671051,
+    "samples": 117120,
+    "snr_db": 35.91045335606095
+   },
+   "short": {
+    "log_mel_distance": 0.014923824324347485,
+    "max_abs_diff": 0.013545244932174683,
+    "samples": 53760,
+    "snr_db": 38.87666328493834
+   },
+   "tiny": {
+    "log_mel_distance": 0.009172371157877338,
+    "max_abs_diff": 0.010648198425769806,
+    "samples": 30720,
+    "snr_db": 38.25250785071421
+   }
+  },
+  "bf16cuda__llmp-batch": {
+   "long": {
+    "log_mel_distance": 0.018792712757057767,
+    "max_abs_diff": 0.03438379801809788,
+    "samples": 157440,
+    "snr_db": 37.33343552309655
+   },
+   "medium": {
+    "log_mel_distance": 0.017822718187682166,
+    "max_abs_diff": 0.02904762327671051,
+    "samples": 117120,
+    "snr_db": 35.91045335606095
+   },
+   "short": {
+    "log_mel_distance": 0.014923824324347485,
+    "max_abs_diff": 0.013545244932174683,
+    "samples": 53760,
+    "snr_db": 38.87666328493834
+   },
+   "tiny": {
+    "log_mel_distance": 0.009172371157877338,
+    "max_abs_diff": 0.010648198425769806,
+    "samples": 30720,
+    "snr_db": 38.25250785071421
+   }
+  },
+  "f32cuda__bf16cuda": {
+   "long": {
+    "log_mel_distance": 0.01879277408487695,
+    "max_abs_diff": 0.03438354283571243,
+    "samples": 157440,
+    "snr_db": 37.33810503665579
+   },
+   "medium": {
+    "log_mel_distance": 0.01782267622051623,
+    "max_abs_diff": 0.029047317802906036,
+    "samples": 117120,
+    "snr_db": 35.91855594167651
+   },
+   "short": {
+    "log_mel_distance": 0.014923829056394066,
+    "max_abs_diff": 0.013546131551265717,
+    "samples": 53760,
+    "snr_db": 38.891933480155146
+   },
+   "tiny": {
+    "log_mel_distance": 0.009172341164571733,
+    "max_abs_diff": 0.01064705103635788,
+    "samples": 30720,
+    "snr_db": 38.26611810746337
+   }
+  },
+  "f32cuda__llmp": {
+   "long": {
+    "log_mel_distance": 1.5406374149188403e-06,
+    "max_abs_diff": 4.649162292480469e-06,
+    "samples": 157440,
+    "snr_db": 115.26022586503612
+   },
+   "medium": {
+    "log_mel_distance": 1.4602373013657155e-06,
+    "max_abs_diff": 3.11434268951416e-06,
+    "samples": 117120,
+    "snr_db": 115.14761092892607
+   },
+   "short": {
+    "log_mel_distance": 1.2857666950695745e-06,
+    "max_abs_diff": 1.9073486328125e-06,
+    "samples": 53760,
+    "snr_db": 116.77537270789446
+   },
+   "tiny": {
+    "log_mel_distance": 9.072904567602068e-07,
+    "max_abs_diff": 1.773238182067871e-06,
+    "samples": 30720,
+    "snr_db": 113.52522717208399
+   }
+  },
+  "f32cuda__llmp-batch": {
+   "long": {
+    "log_mel_distance": 1.5406374149188403e-06,
+    "max_abs_diff": 4.649162292480469e-06,
+    "samples": 157440,
+    "snr_db": 115.26022586503612
+   },
+   "medium": {
+    "log_mel_distance": 1.4602373013657155e-06,
+    "max_abs_diff": 3.11434268951416e-06,
+    "samples": 117120,
+    "snr_db": 115.14761092892607
+   },
+   "short": {
+    "log_mel_distance": 1.2857666950695745e-06,
+    "max_abs_diff": 1.9073486328125e-06,
+    "samples": 53760,
+    "snr_db": 116.77537270789446
+   },
+   "tiny": {
+    "log_mel_distance": 9.072904567602068e-07,
+    "max_abs_diff": 1.773238182067871e-06,
+    "samples": 30720,
+    "snr_db": 113.52522717208399
+   }
+  },
+  "llmp__llmp-batch": {
+   "long": {
+    "log_mel_distance": 0.0,
+    "max_abs_diff": 0.0,
+    "samples": 157440,
+    "snr_db": Infinity
+   },
+   "medium": {
+    "log_mel_distance": 0.0,
+    "max_abs_diff": 0.0,
+    "samples": 117120,
+    "snr_db": Infinity
+   },
+   "short": {
+    "log_mel_distance": 0.0,
+    "max_abs_diff": 0.0,
+    "samples": 53760,
+    "snr_db": Infinity
+   },
+   "tiny": {
+    "log_mel_distance": 0.0,
+    "max_abs_diff": 0.0,
+    "samples": 30720,
+    "snr_db": Infinity
+   }
+  }
+ },
+ "runs": [
+  "f32cuda",
+  "bf16cuda",
+  "llmp",
+  "llmp-batch"
+ ]
+}
