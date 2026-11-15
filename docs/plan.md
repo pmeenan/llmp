@@ -2667,6 +2667,30 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             generation feeding side rows, EOS and suppression, the `kTokens` edge,
             `ModelInfo.speech` and the route, then the remaining gates; the 1.7B
             projection is mapped but not imported.
+          - *P6a-2e part 1 done (2026-11-15):* the P6a-2d review's serving
+            fixes and the prompt from text. Every batch's port codes are
+            range-checked per codebook index before the graph (code 0 below the
+            codec table's 3072 rows, codes 1..14 below 2048), the installed
+            layout's path included (the codec's request check had been skipped
+            there); the predictor attends per frame (`attention.spatial`'s
+            `blocks`: scores `[16, 16]` a frame, the mask one frame's), so a
+            frame's cost no longer grows with the batch's frames; unequal
+            talker and predictor `num_code_groups` are refused at import. The
+            upstream streaming CustomVoice prompt is built from text
+            (`chat/speech_prompt.h`; its control IDs read and range-checked from
+            the checkpoint's `config.json`, which the talker artifact keeps), every prompt row of the
+            four clips equal to upstream's (`speech_prompt_models_test`). The
+            teacher-forced codes 1..15 gate still passes per frame (agreement
+            0.974 to 0.990 against BF16's 0.929 to 0.961, mean KL 1.1e-4 to
+            1.2e-4 against 2.2e-3 to 2.4e-3; a two-clip batch the same). New gates: causal independence from
+            later codes (bit for bit), a two-clip batch passing the gate with no
+            cross-request leak, codes past their codebook refused. Owed next
+            (P6a-2f), in order: the generation loop (talker decode steps carrying
+            side rows and exporting their final-norm row, the predictor's 15
+            sub-steps, EOS and suppression, a preempted side prompt resuming or
+            refused), the `kTokens` edge into the codec, `ModelInfo.speech` and
+            `/v1/audio/speech`, then the free-running, log-mel, WER, speed and
+            invariant gates of prereg-talker.json.
             Still open in P6a: the talker's execution (its mapping landed in
             P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook

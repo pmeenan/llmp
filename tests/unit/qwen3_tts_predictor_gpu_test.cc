@@ -381,6 +381,121 @@ TEST_F(Qwen3TtsPredictorGpu, TeacherForcedCodesAgreeWithF32AtLeastAsBf16Does) {
   }
 }
 
+// The per-clip gate of `mine` (frames x 15 x 2048) against the truth.
+void ExpectGate(const Clip& clip, const std::vector<float>& mine, std::string_view what) {
+  std::uint32_t agree_ours = 0, agree_bf16 = 0;
+  double kl_ours = 0, kl_bf16 = 0;
+  const std::size_t n = std::size_t{clip.count} * kPredicted;
+  for (std::size_t r = 0; r < n; ++r) {
+    const auto at = [&](const std::vector<float>& x) {
+      return std::span(x).subspan(r * kVocab, kVocab);
+    };
+    const auto truth = Argmax(at(clip.f32));
+    agree_ours += Argmax(at(mine)) == truth ? 1 : 0;
+    agree_bf16 += Argmax(at(clip.bf16)) == truth ? 1 : 0;
+    kl_ours += Kl(at(clip.f32), at(mine));
+    kl_bf16 += Kl(at(clip.f32), at(clip.bf16));
+  }
+  const double count = static_cast<double>(n);
+  std::printf(
+      "%s %.*s: %u frames, codes 1..15 agreement with F32 ours %.4f bf16 %.4f, mean KL ours "
+      "%.3e bf16 %.3e\n",
+      clip.name.c_str(), static_cast<int>(what.size()), what.data(), clip.count, agree_ours / count,
+      agree_bf16 / count, kl_ours / count, kl_bf16 / count);
+  EXPECT_TRUE(agree_ours >= agree_bf16 || kl_ours <= kl_bf16)
+      << clip.name << " " << what << ": agreement below BF16's and KL above it";
+}
+
+// A causal row ignores the rows after it: changing every frame's code k
+// leaves the logits of codes 1..k (heads 0..k-1, which read codes 0..k-1)
+// bit for bit, and changes a later head's.
+TEST_F(Qwen3TtsPredictorGpu, LaterCodesChangeNoEarlierLogits) {
+  const Clip& clip = clips_.at(1);
+  auto base = Score({&clip});
+  ASSERT_TRUE(base) << base.error();
+  for (const std::uint32_t k : {1U, 8U, 14U}) {
+    SCOPED_TRACE(k);
+    Clip changed = clip;
+    for (std::uint32_t f = 0; f < clip.count; ++f) {
+      auto& code = changed.frames[(std::size_t{f} * kGroups) + k];
+      code = (code + 1) % static_cast<std::int32_t>(kVocab);
+    }
+    auto ours = Score({&changed});
+    ASSERT_TRUE(ours) << ours.error();
+    bool later_differs = false;
+    for (std::uint32_t f = 0; f < clip.count; ++f)
+      for (std::uint32_t g = 0; g < kPredicted; ++g) {
+        const std::size_t at = (std::size_t{f} * kPredicted + g) * kVocab;
+        const bool same = std::memcmp(base->front().data() + at, ours->front().data() + at,
+                                      kVocab * sizeof(float)) == 0;
+        if (g < k) {
+          EXPECT_TRUE(same) << "frame " << f << " head " << g;
+        } else if (!same) {
+          later_differs = true;
+        }
+      }
+    EXPECT_TRUE(later_differs) << "no head at or past the changed code moved";
+  }
+}
+
+// Frames attend only within themselves: changing frame 0's codes changes
+// no other frame's logits, bit for bit.
+TEST_F(Qwen3TtsPredictorGpu, AFramesCodesChangeNoOtherFrame) {
+  const Clip& clip = clips_.at(1);
+  auto base = Score({&clip});
+  ASSERT_TRUE(base) << base.error();
+  Clip changed = clip;
+  for (std::uint32_t g = 0; g < kGroups; ++g)
+    changed.frames[g] = (changed.frames[g] + 5) % static_cast<std::int32_t>(kVocab);
+  auto ours = Score({&changed});
+  ASSERT_TRUE(ours) << ours.error();
+  const std::size_t frame = std::size_t{kPredicted} * kVocab;
+  EXPECT_NE(std::memcmp(base->front().data(), ours->front().data(), frame * sizeof(float)), 0);
+  EXPECT_EQ(std::memcmp(base->front().data() + frame, ours->front().data() + frame,
+                        (base->front().size() - frame) * sizeof(float)),
+            0);
+}
+
+// Two clips in one batch: each passes the gate, and a peer's codes change
+// none of a request's logits at that composition (no cross-request leak).
+TEST_F(Qwen3TtsPredictorGpu, ATwoClipBatchPassesAndLeaksNothing) {
+  const Clip& a = clips_.at(0);
+  const Clip& b = clips_.at(2);
+  auto batch = Score({&a, &b});
+  ASSERT_TRUE(batch) << batch.error();
+  ExpectGate(a, batch->at(0), "batched");
+  ExpectGate(b, batch->at(1), "batched");
+  Clip peer = b;
+  for (auto& code : peer.frames) code = (code + 7) % static_cast<std::int32_t>(kVocab);
+  auto again = Score({&a, &peer});
+  ASSERT_TRUE(again) << again.error();
+  EXPECT_EQ(
+      std::memcmp(batch->at(0).data(), again->at(0).data(), batch->at(0).size() * sizeof(float)),
+      0);
+}
+
+// A code past its codebook is refused before the graph: code 0 at the
+// talker's codec table (3072 rows), a later code at the predictor's (2048).
+TEST_F(Qwen3TtsPredictorGpu, CodesPastTheirCodebookAreRefused) {
+  const Clip& clip = clips_.front();
+  // The layout installed first, so each refusal below is the reused
+  // layout's path (batch_request), not a new geometry's compile.
+  ASSERT_TRUE(Score({&clip}));
+  for (const auto& [index, code] : std::array<std::pair<std::uint32_t, std::int32_t>, 4>{
+           {{0, 3072}, {3, 2048}, {14, -1}, {0, -1}}}) {
+    Clip bad = clip;
+    bad.frames[index] = code;
+    const auto ours = Score({&bad});
+    ASSERT_FALSE(ours) << index << " " << code;
+    EXPECT_TRUE(ours.error().contains("outside its")) << ours.error();
+  }
+  // In range: code 0 at a control code (3071), code 15 (no lookup reads it).
+  Clip fine = clip;
+  fine.frames[0] = 3071;
+  fine.frames[15] = 4095;
+  EXPECT_TRUE(Score({&fine}));
+}
+
 TEST_F(Qwen3TtsPredictorGpu, TheSameRequestScoresBitForBit) {
   const Clip& clip = clips_.front();
   auto first = Score({&clip});

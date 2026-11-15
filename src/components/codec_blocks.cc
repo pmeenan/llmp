@@ -468,21 +468,20 @@ const SpatialOps kScale{ScaleShape, ScaleEmit, ScaleReference, 4};
 
 // `blocks` > 0: the value holds `blocks` blocks of F rows each, row f of
 // block j the j-th step of independent sequence f (row f + F j of
-// [1, F · blocks, C] or [F · blocks, 1, C]): a key is seen by a query of
-// the same sequence at the same or a later step, within `window` steps.
+// [1, F · blocks, C] or [F · blocks, 1, C]), and the mask is one
+// sequence's, [blocks, blocks]: a key is seen by a query at the same or a
+// later step, within `window` steps. attention.spatial's `blocks` applies
+// it to every sequence alone, so neither grows with F (slice P6a-2e).
 constexpr std::array kMaskParams{OptionalInt("window", 0, 1 << 30, 0),
                                  OptionalInt("blocks", 0, 1 << 16, 0)};
 constexpr float kHidden = -1.0e30F;
-std::uint64_t MaskRows(const Instance& in, SpatialShape s) {
-  return U(in, "blocks") == 0 ? s.width : s.width * s.height;
-}
 std::expected<SpatialShape, std::string> MaskShape(const Instance& in, SpatialShape s,
                                                    std::optional<SpatialShape> auxiliary) {
   const std::uint64_t blocks = U(in, "blocks");
   const bool fits = blocks == 0 ? Sequence(s, 0)
                                 : (s.width == 1 || s.height == 1) && s.images == 1 &&
                                       SpatialElements(s) && s.width * s.height % blocks == 0;
-  const std::uint64_t t = MaskRows(in, s);
+  const std::uint64_t t = blocks == 0 ? s.width : blocks;
   if (auxiliary || !fits || t == 0 || t > (1U << 24U) || !SpatialElements({2 * t, t, 1, 1}))
     return std::unexpected(blocks == 0 ? "a causal mask reads a sequence [T, 1, C]"
                                        : "a blocked causal mask reads whole blocks of rows");
@@ -510,35 +509,20 @@ std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
   if (!out || !f.weights.empty() || f.auxiliary || f.carry)
     return std::unexpected("a causal mask's operands differ");
   auto& b = f.builder;
-  const std::uint64_t t = out->width, blocks = U(f.instance, "blocks");
-  if (blocks == 0)
-    return SpatialValue{b.Reshape(CausalRows(b, t, Seen(f.instance, t)), ir::ShapeOf({t, t, 1, 1})),
-                        *out};
-  // The steps' causal mask [blocks, blocks] plus the sequences' identity
-  // (a causal mask seeing one row) [F, F], each broadcast over the other's
-  // axes of [F (key's f), blocks (key's step), F, blocks].
-  const std::uint64_t n = t / blocks;
-  const auto steps = b.Reshape(CausalRows(b, blocks, Seen(f.instance, blocks)),
-                               ir::ShapeOf({1, blocks, 1, blocks}));
-  const auto same = b.Reshape(CausalRows(b, n, 1), ir::ShapeOf({n, 1, n, 1}));
-  const auto all = ir::ShapeOf({n, blocks, n, blocks});
-  // Clamped so hidden twice reads as hidden once (kHidden exactly).
-  const auto mask = b.Clamp(b.Add(b.Repeat(same, all), b.Repeat(steps, all)), kHidden, 0.0F);
-  return SpatialValue{b.Reshape(b.Cont(mask), ir::ShapeOf({t, t, 1, 1})), *out};
+  const std::uint64_t t = out->width;
+  return SpatialValue{b.Reshape(CausalRows(b, t, Seen(f.instance, t)), ir::ShapeOf({t, t, 1, 1})),
+                      *out};
 }
 std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
   auto out = MaskShape(io.instance, io.shape, io.auxiliary_shape);
   if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a causal mask reference's operands differ");
-  const std::uint64_t t = out->width, blocks = U(io.instance, "blocks");
-  const std::uint64_t n = blocks == 0 ? 1 : t / blocks, steps = blocks == 0 ? t : blocks;
-  const std::uint64_t seen = Seen(io.instance, steps);
+  const std::uint64_t t = out->width, seen = Seen(io.instance, t);
   io.output.assign(t * t, kHidden);
-  // Row r is step r / n of sequence r % n (one sequence without blocks).
   for (std::uint64_t p = 0; p < t; ++p)
-    for (std::uint64_t c = 0; c < t; ++c)
-      if (c % n == p % n && c / n <= p / n && c / n + seen > p / n) io.output[c + t * p] = 0.0;
+    for (std::uint64_t c = 0; c <= p && c < t; ++c)
+      if (c + seen > p) io.output[c + t * p] = 0.0;
   return {};
 }
 // Each causal block: three fills, two concats, reshape, repeat, view, cont;

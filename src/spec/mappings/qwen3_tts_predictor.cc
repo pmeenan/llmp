@@ -16,8 +16,9 @@
 // positions 0..15, with a KV cache emptied every frame; head g reads the
 // output at position g + 1. The stage runs every frame of a batch as one
 // sequence of independent ones: 16 blocks of F rows (block j holds every
-// frame's step j), the causal mask restricted to one frame (mask.causal's
-// `blocks`), each row rotated by its step (rope.spatial's `blocks`). A
+// frame's step j), attention within one frame (attention.spatial's
+// `blocks`, under one frame's causal mask: mask.causal's), each row rotated
+// by its step (rope.spatial's `blocks`); no cost grows with F but F's own. A
 // causal decoder's row depends only on the rows before it, so the rows
 // past a step a caller has not chosen yet (any code there) change none of
 // the earlier steps' logits: the same stage scores teacher-forced codes
@@ -117,10 +118,15 @@ constexpr auto kSilu = ex::Select(kIsSilu, kSiluName, kSiluName);
 // A sliding window is refused (sliding_window must be null, below): the
 // mask sees every step of a frame.
 constexpr auto kWindow = ex::Select(kUseSliding, kSlidingWindow, kZero);
-// A frame's sequence is one row per codebook: its steps.
-constexpr auto kFrameSteps = kGroups;
-constexpr auto kStackTables = E(K::kSubtract, kGroups, kTwo);
-constexpr auto kOutputHeads = E(K::kSubtract, kGroups, kOne);
+// A frame's sequence is one row per codebook: its steps. The talker's
+// codebooks a frame (its side rows' tables) must be the predictor's: any
+// other count leaves every step's parameter absent, refusing the import.
+constexpr auto kTalkerGroups = V("talker_config.num_code_groups");
+constexpr auto kAbsent = ex::Absent();
+constexpr auto kSameGroups = E(K::kEqual, kGroups, kTalkerGroups);
+constexpr auto kFrameSteps = ex::Select(kSameGroups, kGroups, kAbsent);
+constexpr auto kStackTables = E(K::kSubtract, kFrameSteps, kTwo);
+constexpr auto kOutputHeads = E(K::kSubtract, kFrameSteps, kOne);
 
 // ------------------------------------------------------------ the rows
 // Code 0's row of the talker's codec table (its codes and control codes).
@@ -234,7 +240,9 @@ const std::array kKRopeP{P("heads", kKvHeads), P("base", kRopeTheta), P("layout"
                          P("blocks", kFrameSteps)};
 const std::array kChannelConcatP{P("axis", kTwo)};
 // transformers' scaling: head_dim^-0.5 (attention.spatial's default).
-const std::array kAttendP{P("heads", kHeads), P("kv_heads", kKvHeads)};
+// Each frame attends only within its own steps (attention.spatial's
+// `blocks`): a frame's cost does not grow with the batch's frames.
+const std::array kAttendP{P("blocks", kFrameSteps), P("heads", kHeads), P("kv_heads", kKvHeads)};
 const std::array kUpP{P("in_channels", kHidden), P("out_channels", kIntermediate)};
 const std::array kDownP{P("in_channels", kIntermediate), P("out_channels", kHidden)};
 const std::array kGateW{W("weight", LLMP_L("mlp.gate_proj.weight"))};
@@ -418,9 +426,6 @@ constexpr std::array kAuxiliary{
     AuxiliaryNamespace{"talker_config.use_cache", kTalkerKeys},
     AuxiliaryNamespace{"talker_config.use_sliding_window", kTalkerKeys},
     AuxiliaryNamespace{"talker_config.vocab_size", kTalkerKeys},
-    AuxiliaryNamespace{
-        "talker_config.num_code_groups",
-        "the talker's codebooks a frame, the predictor's (read) as its tables state"},
     // The predictor's: transformers' generation defaults and bookkeeping
     // (the speech runner chooses its codes), all full-attention layers
     // (use_sliding_window, read), and training-only values.
@@ -512,7 +517,7 @@ constexpr std::array<std::string_view, 6> kIgnoredPrefixes{
     "talker.text_projection.", "talker.codec_head.", "speaker_encoder."};
 const Mapping kMapping{.architecture = "qwen3_tts_predictor",
                        .source_architectures = kSourceArchitectures,
-                       .version = 1,
+                       .version = 2,  // 2: per-frame attention (P6a-2e)
                        .pipeline = PipelineKind::kImage,
                        .role = StageRole::kEncoder,
                        .stage = "predictor",

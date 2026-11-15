@@ -875,8 +875,16 @@ std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& s
         continue;
       const auto codebooks = static_cast<std::uint64_t>(instance.params.Int("codebooks"));
       const auto entries = static_cast<std::uint64_t>(instance.params.Int("entries"));
-      if (out && out->codebooks != codebooks) return std::nullopt;
-      out = SpatialCodesInput{codebooks, out ? std::min(out->entries, entries) : entries};
+      // Lookups that disagree on the codebooks (or an index past them)
+      // give a stage no graph accepts (lookup.codebook's shape refuses it):
+      // every code is refused then, never passed unchecked.
+      const auto index = static_cast<std::uint64_t>(instance.params.Int("index"));
+      if ((out && out->codebooks != codebooks) || index >= codebooks)
+        return SpatialCodesInput{codebooks, 0, std::vector<std::uint64_t>(codebooks, 0)};
+      if (!out) out = SpatialCodesInput{codebooks, entries, std::vector<std::uint64_t>(codebooks)};
+      out->entries = std::min(out->entries, entries);
+      auto& bound = out->index_entries[index];
+      bound = bound == 0 ? entries : std::min(bound, entries);
     }
   return out;
 }
@@ -898,8 +906,16 @@ std::optional<SpatialCodesInput> SpatialStagePortCodes(const spec::ModelSpec& sp
         continue;
       const auto codebooks = static_cast<std::uint64_t>(instance.params.Int("codebooks"));
       const auto entries = static_cast<std::uint64_t>(instance.params.Int("entries"));
-      if (out && out->codebooks != codebooks) return std::nullopt;
-      out = SpatialCodesInput{codebooks, out ? std::min(out->entries, entries) : entries};
+      // Lookups that disagree on the codebooks (or an index past them)
+      // give a stage no graph accepts (lookup.codebook's shape refuses it):
+      // every code is refused then, never passed unchecked.
+      const auto index = static_cast<std::uint64_t>(instance.params.Int("index"));
+      if ((out && out->codebooks != codebooks) || index >= codebooks)
+        return SpatialCodesInput{codebooks, 0, std::vector<std::uint64_t>(codebooks, 0)};
+      if (!out) out = SpatialCodesInput{codebooks, entries, std::vector<std::uint64_t>(codebooks)};
+      out->entries = std::min(out->entries, entries);
+      auto& bound = out->index_entries[index];
+      bound = bound == 0 ? entries : std::min(bound, entries);
     }
   return out;
 }

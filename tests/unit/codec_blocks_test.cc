@@ -281,6 +281,17 @@ TEST(CodecBlocks, BlockedFormsTreatEveryFrameAsItsOwnSequence) {
            .tensors = {},
            .values = {},
            .owners = {{1, 8, 2, 1}, {8, 1, 1, 1}}});
+  // Attention within each sequence alone (slice P6a-2e: its scores
+  // [blocks, blocks] a sequence), here unmasked: two query heads over one
+  // KV head, then one each.
+  RunCase({.name = "attention.spatial blocks",
+           .component = {.kind = "attention.spatial",
+                         .params = {{"blocks", std::int64_t{4}},
+                                    {"heads", std::int64_t{2}},
+                                    {"kv_heads", std::int64_t{1}}}},
+           .tensors = {},
+           .values = {},
+           .owners = {{1, 12, 8, 1}, {8, 1, 8, 1}}});
   RunCase({.name = "rope.spatial sequence blocks",
            .component = {.kind = "rope.spatial",
                          .params = {{"base", 100.0},

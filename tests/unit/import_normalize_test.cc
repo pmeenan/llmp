@@ -827,9 +827,19 @@ TEST(ImportNormalizeTest, AliasesHaveOneDestinationAndTableLifetimeIsNotBorrowed
 TEST(ImportNormalizeTest, ImportSelectionBorrowsTheAuthoritativeRegistryForEachContainer) {
   for (const auto* mapping : spec::Mappings()) {
     for (const auto container : mapping->containers) {
-      const auto component =
+      auto component =
           mapping->role == spec::StageRole::kDrafter ? mapping->stage : std::string_view{};
-      EXPECT_EQ(FindImportMapping(container, mapping->architecture, component), mapping)
+      auto architecture = mapping->architecture;
+      // A configured stage of another checkpoint's (the Qwen3-TTS code
+      // predictor, `--component predictor`): selected by its source's
+      // architecture and its stage.
+      if (mapping->stage_recipe != nullptr && !mapping->stage.empty() &&
+          !mapping->source_architectures.empty() &&
+          FindImportMapping(container, architecture, component) == nullptr) {
+        architecture = mapping->source_architectures.front();
+        component = mapping->stage;
+      }
+      EXPECT_EQ(FindImportMapping(container, architecture, component), mapping)
           << mapping->architecture << " " << container << " " << component;
       EXPECT_TRUE(ValidateImportMapping(*mapping, container))
           << mapping->architecture << " " << container;

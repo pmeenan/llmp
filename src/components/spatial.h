@@ -241,6 +241,9 @@ format::Encoding SpatialStageInputEncoding(const spec::ModelSpec& spec);
 struct SpatialCodesInput {
   std::uint64_t codebooks = 0;
   std::uint64_t entries = 0;
+  // Each codebook index's bound (the least of its lookups' `entries`), 0
+  // where no lookup reads that index: a code there reaches no row read.
+  std::vector<std::uint64_t> index_entries{};
 };
 std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& spec);
 // The same for the codebook lookups reading typed port `port` (I32

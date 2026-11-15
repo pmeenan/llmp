@@ -4090,19 +4090,37 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   codes (host port 0, I32 `[16, F]`), returning the logits of codes 1..15
   (F32 `[1, 15 F, 2048]`, block g every frame's code g + 1). Every frame of
   a batch is one independent sequence of 16 steps, stored block-major as
-  `[1, 16 F, width]` (row f + F j is frame f's step j): `mask.causal`'s
-  `blocks` keeps attention inside a frame, `rope.spatial`'s sequence
+  `[1, 16 F, width]` (row f + F j is frame f's step j): `attention.spatial`'s
+  `blocks` attends inside each frame alone (its frames the batch axis of two
+  products and a softmax, scores `[16, 16]` a frame) under one frame's
+  causal mask (`mask.causal`'s `blocks`, `[16, 16]`), `rope.spatial`'s sequence
   `blocks` rotates each row by its step, `slice.spatial`'s `blocks` takes
   a step's rows for its head, `lookup.codebook`'s `rows` gives a lookup the
   tap's layout. No KV state exists: the stage is stateless, and a causal
   row ignores the rows after it, so one forward scores teacher-forced codes
   (gated against qwen-tts F32, [README](experiments/m35-p6a-qwen3-tts/README.md))
   and a run per step can generate them. The 1.7B talkers' input projection
-  is a `RecipeIf` on unequal widths (not yet imported). Known costs: the mask
-  and scores are dense over all 16 F rows (O(F^2): frames on the images
-  axis or block-diagonal attention before long teacher forcing), and the
-  port's codes are not yet range-checked before the lookups (no route fills
-  the port yet; owed with generation).
+  is a `RecipeIf` on unequal widths (not yet imported); a talker whose
+  `num_code_groups` differs from its predictor's is refused at import. Every
+  batch's port codes are checked before the graph, each codebook index
+  against its own lookups' rows (code 0 the talker's codec table, 3072;
+  codes 1..14 the predictor's, 2048; `components::SpatialStagePortCodes`'
+  `index_entries`), on the installed layout's path too, as a codec's request
+  input is (P6a-2e).
+- **The prompt from text** (`chat/speech_prompt.h`, P6a-2e): upstream's
+  streaming CustomVoice prompt (an instruction's rows, the role's, the
+  control codes with `tts_pad`/`tts_bos`, `codec_bos` with the first text
+  token) as side IDs, each row's codebook-0 history token, and the trailing
+  text a frame's row adds (`tts_eos`, then `tts_pad`). Its control IDs come
+  from the checkpoint's `config.json`, which the importer keeps in the
+  talker artifact (every `.json`; the runtime's read of it lands with the
+  route, P6a-2f) (`ReadQwen3TtsControls`: every ID checked against the table
+  it indexes, speakers' dialects resolved to their languages' codes; a
+  dialect is refused as a request language and an instruction on a 0.6B
+  checkpoint, as upstream drops it). The prompt's codebook-0 history tokens
+  are placeholders (`codec_pad` for text rows), not upstream inputs: a
+  repetition penalty sees generated codes only. Every prompt row
+  of the four P6a clips equals upstream's (`speech_prompt_models_test`).
 - **The inner loop (owed, P6a-2d part 2).** Per frame, upstream's code predictor
   (5 layers, width 1024) runs 15 sub-steps with its own KV, empty each
   frame: sub-step 0 reads two rows (the talker's final-norm row and the

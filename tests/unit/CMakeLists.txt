@@ -659,6 +659,19 @@ add_executable(tool_grammar_test tool_grammar_test.cc)
 target_link_libraries(tool_grammar_test PRIVATE llmp_chat llmp_json)
 llmp_gtest(tool_grammar_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# Qwen3-TTS's talker prompt (P6a-2e): its layout, and under the models label
+# every P6a clip's rows from the archived checkpoint's tokenizer against
+# upstream's (the standing forced truth on the Sparks).
+add_executable(speech_prompt_test speech_prompt_test.cc)
+target_link_libraries(speech_prompt_test PRIVATE llmp_chat llmp_json llmp_base)
+llmp_gtest(speech_prompt_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_executable(speech_prompt_models_test speech_prompt_test.cc)
+target_compile_definitions(speech_prompt_models_test PRIVATE LLMP_SPEECH_PROMPT_MODELS)
+target_include_directories(speech_prompt_models_test PRIVATE "${PROJECT_SOURCE_DIR}/tests"
+                                                             "${PROJECT_SOURCE_DIR}/tests/support")
+target_link_libraries(speech_prompt_models_test PRIVATE llmp_chat llmp_tokenizer llmp_json
+                                                        llmp_base llmp_test_golden llmp_test_v1_frozen)
+llmp_gtest(speech_prompt_models_test TEST_PREFIX unit. PROPERTIES LABELS models)
 add_executable(chat_test chat_test.cc)
 add_executable(turn_reuse_test turn_reuse_test.cc)
 target_link_libraries(turn_reuse_test PRIVATE llmp_runtime llmp_chat llmp_tokenizer llmp_base)

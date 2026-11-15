@@ -132,6 +132,61 @@ components::SpatialShape FirstShape(const PipelineTypedSource& source, const Pip
   }
 }
 
+// Every code a batch's owners hand a codebook lookup, refused outside its
+// codebook before any graph reads it (GetRows reads no bounds): a codec's
+// request input [codebooks, frames] (slice P6a-1) and a tap stage's I32
+// code ports [codebooks, rows] (the Qwen3-TTS code predictor's, P6a-2e),
+// each codebook index against its own lookups' entries. Run for every
+// batch, the installed layout's too.
+Status CheckCodeBounds(std::span<const std::byte> bytes, const components::SpatialCodesInput& codes,
+                       std::uint64_t width, std::string_view what) {
+  if (codes.entries == 0)
+    return Error(std::format("{}: the stage's codebook lookups disagree", what));
+  if (width != codes.codebooks || codes.index_entries.size() != codes.codebooks ||
+      bytes.size() % (codes.codebooks * sizeof(std::int32_t)) != 0)
+    return Error(std::format("{} is I32 codes [codebooks, frames]", what));
+  for (std::size_t at = 0, i = 0; at < bytes.size(); at += sizeof(std::int32_t), ++i) {
+    std::int32_t code = 0;
+    std::memcpy(&code, bytes.data() + at, sizeof(code));
+    const auto bound = codes.index_entries[i % codes.codebooks];
+    if (bound != 0 && (code < 0 || static_cast<std::uint64_t>(code) >= bound))
+      return Error(std::format("{}: code {} of codebook {} is outside its codebook ({} entries)",
+                               what, code, i % codes.codebooks, bound));
+  }
+  return {};
+}
+Status CheckOwnerCodes(const PipelineTypedSource& source, std::span<const PipelineOwner> owners) {
+  if (source.stages.empty()) return {};
+  const auto& stage = source.stages.front();
+  if (source.first.kind == spec::PipelineEdgeKind::kRequest)
+    if (const auto codes = components::SpatialStageCodesInput(stage))
+      for (const auto& owner : owners) {
+        const auto shape = FirstShape(source, owner);
+        if (shape.channels != 1 || shape.images != 1 || shape.width == 0 ||
+            owner.staged.size() % (shape.width * sizeof(std::int32_t)) != 0 ||
+            owner.staged.size() / (shape.width * sizeof(std::int32_t)) != shape.height)
+          return Error("a codec's input is I32 codes [codebooks, frames]");
+        if (auto ok = CheckCodeBounds(owner.staged, *codes, shape.width, "a codec's input"); !ok)
+          return ok;
+      }
+  if (source.first.kind == spec::PipelineEdgeKind::kTap)
+    for (const auto& owner : owners)
+      for (std::size_t k = 0; k < owner.ports.size() && k < owner.port_bytes.size(); ++k) {
+        const auto& port = owner.ports[k];
+        const auto codes = components::SpatialStagePortCodes(stage, port.slot);
+        if (!codes) continue;
+        if (port.encoding != format::Encoding::kI32 || port.shape.channels != 1 ||
+            port.shape.images != 1 || port.shape.width == 0 ||
+            owner.port_bytes[k].size() % (port.shape.width * 4) != 0 ||
+            owner.port_bytes[k].size() / (port.shape.width * 4) != port.shape.height)
+          return Error("a code port is I32 codes [codebooks, rows]");
+        if (auto ok = CheckCodeBounds(owner.port_bytes[k], *codes, port.shape.width, "a code port");
+            !ok)
+          return ok;
+      }
+  return {};
+}
+
 // Every typed stage compiled over the batch's owners.
 std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     const std::shared_ptr<const PipelineTypedSource>& source,
@@ -176,22 +231,6 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
           {static_cast<std::uint8_t>(i),
            t == 0 ? FirstShape(*source, owners[i]) : held->graphs[t - 1]->outputs()[i].shape});
     }
-    // A codec's codes (slice P6a-1): each owner's [codebooks, frames], every
-    // code within its codebooks, refused before the graph's row reads.
-    if (t == 0 && source->first.kind == spec::PipelineEdgeKind::kRequest)
-      if (const auto codes = components::SpatialStageCodesInput(stage))
-        for (std::size_t i = 0; i < n; ++i) {
-          const auto& shape = shapes[i].shape;
-          if (shape.width != codes->codebooks || shape.channels != 1 || shape.images != 1 ||
-              owners[i].staged.size() != shape.width * shape.height * sizeof(std::int32_t))
-            return Error("a codec's input is I32 codes [codebooks, frames]");
-          for (std::size_t at = 0; at < owners[i].staged.size(); at += sizeof(std::int32_t)) {
-            std::int32_t code = 0;
-            std::memcpy(&code, owners[i].staged.data() + at, sizeof(code));
-            if (code < 0 || static_cast<std::uint64_t>(code) >= codes->entries)
-              return Error("a code is outside its codebook");
-          }
-        }
     const bool tap = t == 0 && source->first.kind == spec::PipelineEdgeKind::kTap;
     // A request edge's input takes its first component's encoding (a
     // codec's I32 codes); a tokens edge's is its tokens.
@@ -384,6 +423,7 @@ void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
   out.batch_geometry = [source, last](std::span<const PipelineOwner> owners,
                                       EnginePipelineTyped::Results results)
       -> std::expected<engine::StagedGeometry, std::string> {
+    if (auto ok = CheckOwnerCodes(*source, owners); !ok) return Error(ok.error());
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
     auto geometry = TypedGeometry(*held, owners, std::move(results));
@@ -393,6 +433,7 @@ void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
   out.batch_request = [source, last](std::span<const PipelineOwner> owners,
                                      EnginePipelineTyped::Results results)
       -> std::expected<engine::StagedRequest, std::string> {
+    if (auto ok = CheckOwnerCodes(*source, owners); !ok) return Error(ok.error());
     if (last->held && last->held->layout == TypedLayout(owners, *source))
       return TypedRequest(last->held, owners, std::move(results));
     auto held = TypedGraphs(source, owners);

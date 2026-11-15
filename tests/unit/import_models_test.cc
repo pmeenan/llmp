@@ -1477,6 +1477,30 @@ INSTANTIATE_TEST_SUITE_P(
                     "Qwen3-TTS-12Hz-1.7B-Base@fd4b254389122332181a7c3db7f27e918eec64e3",
                     "Qwen3-TTS-12Hz-1.7B-VoiceDesign@5ecdb67327fd37bb2e042aab12ff7391903235d3"));
 
+// The code predictor (`--component predictor`, slice P6a-2d) imports from
+// the 0.6B CustomVoice talker; a talker whose codebooks a frame differ from
+// its predictor's is refused (slice P6a-2e: the side rows' tables and the
+// predictor's steps are one count).
+TEST(ImportQwen3TtsPredictorTest, ImportsAndRefusesUnequalCodebooks) {
+  const auto directory = std::filesystem::path("/mnt/llm/checkpoints/hf/Qwen") /
+                         "Qwen3-TTS-12Hz-0.6B-CustomVoice@85e237c12c027371202489a0ec509ded67b5e4b5";
+  if (!Exists(directory / "config.json"))
+    GTEST_FAIL() << "the archived checkpoint " << directory
+                 << " is absent (the NAS model archive, docs/model-archive.md)";
+  auto source = ReadCheckpoint(directory);
+  ASSERT_TRUE(source) << source.error().ToString();
+  auto plan = Normalize(*source, {4ULL << 30U, 1ULL << 48U}, nullptr, {.component = "predictor"});
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  auto changed = std::move(*source);
+  const auto key = std::ranges::find(changed.metadata, std::string("talker_config.num_code_groups"),
+                                     &MetaEntry::key);
+  ASSERT_NE(key, changed.metadata.end());
+  ASSERT_TRUE(std::holds_alternative<std::int64_t>(key->value));
+  key->value = std::int64_t{8};
+  EXPECT_FALSE(Normalize(std::move(changed), {4ULL << 30U, 1ULL << 48U}, nullptr,
+                         {.component = "predictor"}));
+}
+
 TEST(ImportGenericModelsTest, NativeMathMetadataCannotDisappearIntoAuxiliaryNamespaces) {
   const auto directory = std::filesystem::path("/mnt/llm/checkpoints/hf/TensorFold/") /
                          "Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f";

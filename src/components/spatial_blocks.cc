@@ -81,7 +81,20 @@ std::expected<void, std::string> DupReference(SpatialRefIO& io) {
   io.output = std::move(out);
   return {};
 }
-constexpr std::array kAttentionParams{ParamSpec{.name = "heads",
+// `blocks` > 0 (slice P6a-2e): the rows are independent sequences of
+// `blocks` steps each, stored block-major (row f + F j sequence f's step
+// j of F · blocks), each attending only within itself, its mask (when
+// given) one sequence's [blocks, blocks] (mask.causal's `blocks`): the
+// scores are [blocks, blocks] a sequence, never [F · blocks]^2. It runs as
+// plain F32 products and a softmax (no Attention op: the F16-operand site
+// applies to the unblocked form only).
+constexpr std::array kAttentionParams{ParamSpec{.name = "blocks",
+                                                .type = ParamType::kInt,
+                                                .required = false,
+                                                .least = 0,
+                                                .most = 1 << 16,
+                                                .fallback = 0},
+                                      ParamSpec{.name = "heads",
                                                 .type = ParamType::kInt,
                                                 .required = false,
                                                 .least = 1,
@@ -119,10 +132,13 @@ std::expected<SpatialShape, std::string> AttentionShape(const Instance& in, Spat
   const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
   const auto kv = KvHeads(in);
   const auto total_heads = heads + 2 * kv;
+  const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
+  const auto keys = blocks == 0 ? pixels : blocks;
   if (!Count(x) || x.images != 1 || heads % kv || x.channels % total_heads ||
-      !SpatialElements({pixels, pixels, heads, 1}) ||
-      (auxiliary && *auxiliary != SpatialShape{pixels, pixels, 1, 1}))
-    return std::unexpected("spatial attention QKV, heads or mask geometry differs");
+      (blocks != 0 && (pixels % blocks != 0 || (x.width != 1 && x.height != 1))) ||
+      !SpatialElements({keys, pixels, heads, 1}) ||
+      (auxiliary && *auxiliary != SpatialShape{keys, keys, 1, 1}))
+    return std::unexpected("spatial attention QKV, heads, blocks or mask geometry differs");
   x.channels = x.channels / total_heads * heads;
   return x;
 }
@@ -138,6 +154,29 @@ std::expected<SpatialValue, std::string> AttentionEmit(SpatialFragment& f) {
   const auto src = f.builder.Reshape(f.input, ir::ShapeOf({pixels, channels + 2 * kv_channels}));
   const std::array<std::uint64_t, 4> strides{4, pixels * 4, pixels * dim * 4,
                                              pixels * (channels + 2 * kv_channels) * 4};
+  if (const auto steps = static_cast<std::uint64_t>(f.instance.params.Int("blocks")); steps != 0) {
+    // F sequences of `steps` rows, row f + F j: each operand viewed
+    // [F, steps, dim, heads] and permuted to [dim, steps, heads, F] (its
+    // sequences the batch axis), scores [steps, steps, heads, F] through
+    // the mask, broadcast over heads and sequences.
+    auto& b = f.builder;
+    const auto frames = pixels / steps;
+    const std::array<std::uint64_t, 4> nb{4, frames * 4, pixels * 4, pixels * dim * 4};
+    const auto view = [&](std::uint64_t count, std::uint64_t offset) {
+      return b.View(src, ir::ShapeOf({frames, steps, dim, count}), nb, offset);
+    };
+    const auto q = b.Cont(b.Permute(view(heads, 0), {3, 1, 0, 2}));
+    const auto k = b.Cont(b.Permute(view(kv, pixels * channels * 4), {3, 1, 0, 2}));
+    const auto v = b.Cont(b.Permute(view(kv, pixels * (channels + kv_channels) * 4), {3, 0, 1, 2}));
+    const auto scores = b.MatMul(k, q);  // [keys, queries, heads, F]
+    const auto probabilities = b.SoftMax(scores, f.auxiliary ? f.auxiliary->tensor : ir::TensorId{},
+                                         {}, {.scale = AttentionScale(f.instance, dim)});
+    const auto attended = b.MatMul(v, probabilities);  // [dim, queries, heads, F]
+    // Back to [F, steps, dim, heads]: row f + F j, channel h · dim + d.
+    return SpatialValue{b.Cont(b.Permute(attended, {2, 1, 3, 0}),
+                               ir::ShapeOf({shape->width, shape->height, channels, 1})),
+                        *shape};
+  }
   const auto q_plane = ir::ShapeOf({pixels, dim, heads});
   const auto kv_plane = ir::ShapeOf({pixels, dim, kv});
   const auto q = f.builder.Cont(f.builder.Transpose(f.builder.View(src, q_plane, strides, 0)));
@@ -167,6 +206,11 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
              dim = channels / heads;
   const auto kv = KvHeads(io.instance), kv_channels = kv * dim;
   const double scale = AttentionScale(io.instance, dim);
+  // With `blocks`, a query sees only its own sequence's keys (key % F ==
+  // query % F), its mask entry [key step, query step].
+  const auto steps = static_cast<std::uint64_t>(io.instance.params.Int("blocks"));
+  const auto frames = steps == 0 ? 1 : pixels / steps;
+  constexpr double kUnseen = -std::numeric_limits<double>::infinity();
   std::vector<double> out(static_cast<std::size_t>(pixels * channels)),
       row(static_cast<std::size_t>(pixels));
   for (std::uint64_t head = 0; head < heads; ++head)
@@ -176,7 +220,11 @@ std::expected<void, std::string> AttentionReference(SpatialRefIO& io) {
         for (std::uint64_t channel = 0; channel < dim; ++channel)
           dot += io.input[query + pixels * (head * dim + channel)] *
                  io.input[key + pixels * (channels + (head / (heads / kv)) * dim + channel)];
-        row[key] = dot * scale + (io.auxiliary.empty() ? 0 : io.auxiliary[key + pixels * query]);
+        const auto mask_at =
+            steps == 0 ? key + pixels * query : key / frames + steps * (query / frames);
+        row[key] = steps != 0 && key % frames != query % frames
+                       ? kUnseen
+                       : dot * scale + (io.auxiliary.empty() ? 0 : io.auxiliary[mask_at]);
       }
       const double max = *std::max_element(row.begin(), row.end());
       if (!std::isfinite(max))
@@ -355,8 +403,14 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
 }
 const SpatialOps kDup{DupShape, DupEmit, DupReference, 24};
 std::uint64_t AttentionTemporaries(const Instance& in, SpatialShape shape) {
+  // The scores: [keys, pixels] a head, keys a sequence's (`blocks`) or all.
   const auto pixels = shape.width * shape.height;
-  return pixels * pixels * static_cast<std::uint64_t>(in.params.Int("heads"));
+  const auto blocks = static_cast<std::uint64_t>(in.params.Int("blocks"));
+  const auto keys = blocks == 0 ? pixels : blocks;
+  const auto heads = static_cast<std::uint64_t>(in.params.Int("heads"));
+  if (keys != 0 && pixels > std::numeric_limits<std::uint64_t>::max() / keys / heads)
+    return std::numeric_limits<std::uint64_t>::max();
+  return keys * pixels * heads;
 }
 const SpatialOps kAttention{AttentionShape, AttentionEmit, AttentionReference, 24,
                             AttentionTemporaries};
