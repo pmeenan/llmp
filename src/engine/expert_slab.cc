@@ -51,16 +51,24 @@ std::expected<LayerSlabs, std::string> ExpertSlabsOf(const artifact::Artifact& a
       // separate arrays of one expert group: each part's slice is placed at
       // the writer's member alignment and read by the format's decoders or
       // the block-scaled grouped GEMM, not as whole blocks; the slab keeps
-      // 16-byte expert bases.
-      const bool split =
-          array.format &&
-          (array.format->layout == format::Layout::kSplit ||
-           array.format->layout == format::Layout::kScaleAtoms ||
-           array.format->layout == format::Layout::kPermutedSplit) &&
-          (array.part == format::PartRole::kCodes || array.part == format::PartRole::kBlockScales ||
-           array.part == format::PartRole::kTensorScale ||
-           array.part == format::PartRole::kBiases || array.part == format::PartRole::kZeros ||
-           array.part == format::PartRole::kInputOrder);
+      // 16-byte expert bases. EXL3's trellis tiles are parts the same way
+      // (codes, the input and output sign vectors, a codebook marker),
+      // read by its matmuls through per-part pointers.
+      const bool exl3 =
+          array.format && array.format->layout == format::Layout::kExl3Tiles &&
+          (array.part == format::PartRole::kCodes || array.part == format::PartRole::kInputSigns ||
+           array.part == format::PartRole::kOutputSigns ||
+           array.part == format::PartRole::kCodebookMarker);
+      const bool split = exl3 || (array.format &&
+                                  (array.format->layout == format::Layout::kSplit ||
+                                   array.format->layout == format::Layout::kScaleAtoms ||
+                                   array.format->layout == format::Layout::kPermutedSplit) &&
+                                  (array.part == format::PartRole::kCodes ||
+                                   array.part == format::PartRole::kBlockScales ||
+                                   array.part == format::PartRole::kTensorScale ||
+                                   array.part == format::PartRole::kBiases ||
+                                   array.part == format::PartRole::kZeros ||
+                                   array.part == format::PartRole::kInputOrder));
       if (!array.format || !format::Validate(*array.format) || array.format->shape.rank != 2 ||
           (!split && (array.part != format::PartRole::kData ||
                       !format::IsSinglePartBlockOrDense(array.format->layout))))

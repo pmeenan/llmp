@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "D2f-2 matched-geometry check (prereg.json \"quality_matched\"): ExLlamaV3 v1.6.6's geometries against one another, largest pairwise distance; mean|dNLL|/hard/PPL change: exl3-g254-c0-turn-text.jsonl vs exl3-g254-c512-turn-text.jsonl 0.0479/6/+0.032%, exl3-g254-c0-turn-text.jsonl vs exl3-g254-c64-turn-text.jsonl 0.0462/0/+0.168%, exl3-g254-c0-turn-text.jsonl vs exl3-g254-c8-turn-text.jsonl 0.0455/1/-0.134%, exl3-g254-c512-turn-text.jsonl vs exl3-g254-c0-turn-text.jsonl 0.0479/6/-0.032%, exl3-g254-c512-turn-text.jsonl vs exl3-g254-c64-turn-text.jsonl 0.0442/5/+0.135%, exl3-g254-c512-turn-text.jsonl vs exl3-g254-c8-turn-text.jsonl 0.0474/6/-0.166%, exl3-g254-c64-turn-text.jsonl vs exl3-g254-c0-turn-text.jsonl 0.0462/0/-0.167%, exl3-g254-c64-turn-text.jsonl vs exl3-g254-c512-turn-text.jsonl 0.0442/5/-0.135%, exl3-g254-c64-turn-text.jsonl vs exl3-g254-c8-turn-text.jsonl 0.0445/1/-0.301%, exl3-g254-c8-turn-text.jsonl vs exl3-g254-c0-turn-text.jsonl 0.0455/1/+0.134%, exl3-g254-c8-turn-text.jsonl vs exl3-g254-c512-turn-text.jsonl 0.0474/6/+0.167%, exl3-g254-c8-turn-text.jsonl vs exl3-g254-c64-turn-text.jsonl 0.0445/1/+0.302%",
+ "bounds": {
+  "expected_targets": 5115,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 6,
+  "max_abs_ppl_delta_pct": 0.3021,
+  "max_mean_abs_nll_diff": 0.048
+ }
+}

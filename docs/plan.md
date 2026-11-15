@@ -293,6 +293,21 @@ D1, D2 and T9 landed; details in the audit above):
       `SelectedSource(k40G/k45G/...)` on the 803-token passage before the next
       re-pin of `qwen2_exl3.json`.
 
+- [x] **D2f-2a** (2026-11-15) Gemma 4 26B-A4B EXL3 (turboderp 2.54 and 4.10 bpw, mcg) serves: experts
+      read from multi-part expert slabs (`expert_slab.cc`), routed products per projection through
+      `kMatMulId`, the routed-pairs bound lifted from 4,096 to 16,777,215 (the int-indexed rows x k;
+      `exl3_validate_test`). Quality passes on the turn-format truth-spread check (every native arm
+      0.1855-0.1877 against the 0.194 bound at 4.10 bpw, 0.4785-0.4803 against 0.485 at 2.54 bpw);
+      the matched check failed in all 16 cells and the orchestrator ruled it an agreement check
+      ([ruling](experiments/m35-d2f2-moe-experts/README.md#orchestrator-ruling-2026-11-15)).
+      Speed exceptions: **D2f-2b**, **D2f-2c** (D2f-2 fuses the decode MoE).
+- [ ] **D2f-2b** EXL3 MoE prefill: 0.07-0.16x of ExLlamaV3 (native stays near 99 tokens/s at 512-8,192
+      rows; the routed products run as one-row GEMVs per pair). Needs a grouped routed prefill path.
+- [ ] **D2f-2c** EXL3 MoE decode: per-projection decode (D2f-2a) is 0.59-0.66x of ExLlamaV3 at C1
+      (44.1 / 41.8 tokens/s against 74.2 / 68.4 at 2.54 bpw, 41.2 / 38.9 against 63.1 / 58.9 at 4.10 bpw);
+      D-085 wants 0.90x. D2f-2's fused routed node reaches 0.85-0.94x.
+- [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
+
 *Gemma 4 and attention:*
 
 - [x] **K2** grouped flash-attention tile for query-head group 4: done 2026-11-14 (with I2D256). [Record](m35-record.md#plan-entry-k2).

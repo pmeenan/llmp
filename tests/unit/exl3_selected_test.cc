@@ -213,6 +213,13 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
     }
   }
   EXPECT_NE(find("exl3.device.linear.gemm.row_tiles.f32_input"), declarations.end());
+  // The routed declaration shares the multi-GEMM's canonical but launches no
+  // row tiles: it gets no companion (it would only drop row invariance).
+  ASSERT_NE(find("exl3.device.moe.matmul_id"), declarations.end());
+  ASSERT_NE(find("exl3.device.moe.matmul_id.f32_input"), declarations.end());
+  for (const auto& impl : declarations)
+    if (impl.name.starts_with("exl3.device.moe."))
+      EXPECT_EQ(impl.name.find(".row_tiles"), std::string::npos) << impl.name;
   // A frozen (pinned) profile has none.
   const auto pinned = ex::SelectedSource(ex::FrozenCache::k40G);
   ASSERT_TRUE(pinned);

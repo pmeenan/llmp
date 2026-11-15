@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -27,6 +28,7 @@ namespace {
 
 namespace exl3 = llmp::kernels::exl3;
 using exl3::Output;
+using llmp::test_support::Failed;
 using llmp::test_support::FailedCode;
 
 constexpr std::uint64_t kMiB = 1ULL << 20;
@@ -718,5 +720,107 @@ TEST(Exl3ValidateTest, HalfBitWeightsAreRejectedFromIntegerRatePackedKernels) {
   EXPECT_FALSE(exl3::CheckMultiGemm(o_multi, multi_plan, kCoresident, kLocks).has_value());
   o_multi.second.half_bit = true;
   EXPECT_TRUE(exl3::CheckMultiGemm(o_multi, multi_plan, kCoresident, kLocks).has_value());
+}
+
+// A routed weight read from an expert slab: each expert's trellis, suh and
+// svh side by side at one pitch (Gemma 4 26B-A4B's EXL3 experts). Their
+// spans interleave, but no two experts' parts overlap; a part moved into
+// its neighbour's range does.
+TEST(Exl3ValidateTest, RoutedPartsInterleavedAtOnePitchAreDisjoint) {
+  exl3::Weights w = Q();
+  w.k = w.n = 1024;                                        // every tile shape divides it
+  const std::uint64_t trellis = 1024ULL * 1024ULL / 2ULL;  // 4 bits a weight
+  const std::uint64_t pitch = trellis + (2ULL * 2048ULL);
+  const std::uint64_t base = 64 * kMiB;
+  w.trellis = base;
+  w.suh = base + trellis;
+  w.svh = base + trellis + 2048;
+  exl3::RoutedLinearOperands o{.weights = w,
+                               .trellis_pitch = pitch,
+                               .suh_pitch = pitch,
+                               .svh_pitch = pitch,
+                               .experts = 4,
+                               .ids = 4 * kMiB,
+                               .used = 2,
+                               .tokens = 1,
+                               .x = 5 * kMiB,
+                               .x_lanes = 1,
+                               .trellis_table = 8 * kMiB,
+                               .suh_table = 9 * kMiB,
+                               .svh_table = 10 * kMiB,
+                               .a_had = 6 * kMiB,
+                               .y = 7 * kMiB};
+  const exl3::MultiGemmPlan plan{.shape = 3, .blocks = 24, .concurrency = 2};
+  const auto ok = exl3::CheckRoutedGemm(o, plan, kCoresident, kLocks);
+  ASSERT_TRUE(ok.has_value()) << Failed(ok).value_or(exl3::KernelFailure{}).detail;
+  // suh shifted 16 bytes back runs into the trellis it follows.
+  auto into = o;
+  into.weights.suh -= 16;
+  const auto overlapped = exl3::CheckRoutedGemm(into, plan, kCoresident, kLocks);
+  const auto into_detail = Failed(overlapped).value_or(exl3::KernelFailure{}).detail;
+  EXPECT_NE(into_detail.find("overlaps"), std::string::npos) << into_detail;
+  // svh past the pitch's end runs into the next expert's trellis.
+  auto past = o;
+  past.weights.svh += 16;
+  const auto wrapped = exl3::CheckRoutedGemm(past, plan, kCoresident, kLocks);
+  const auto past_detail = Failed(wrapped).value_or(exl3::KernelFailure{}).detail;
+  EXPECT_NE(past_detail.find("overlaps"), std::string::npos) << past_detail;
+  // Separate arrays that share a pitch (suh and svh, both 2 KiB a expert,
+  // packed back to back in their own allocations) do not interleave: their
+  // spans decide, whatever their bases are modulo the pitch.
+  auto separate = o;
+  separate.suh_pitch = separate.svh_pitch = 2048;
+  separate.weights.suh = 96 * kMiB;
+  separate.weights.svh = 97 * kMiB;
+  const auto apart = exl3::CheckRoutedGemm(separate, plan, kCoresident, kLocks);
+  EXPECT_TRUE(apart.has_value()) << Failed(apart).value_or(exl3::KernelFailure{}).detail;
+}
+
+// The routed pair bound is the int-indexed rows × k and rows × n of the
+// products, not a count cap: 16,777,215 pairs of 128-wide linears fit, one
+// more pair, or a width that carries pairs × k or pairs × n past INT32_MAX,
+// is refused before anything is queued.
+TEST(Exl3ValidateTest, RoutedPairsAtTheBoundAreAcceptedAndPastItRefused) {
+  constexpr std::uint64_t kTiB = 1ULL << 40;
+  auto routed = [](int k, int n, int tokens) {
+    exl3::Weights w = Q();
+    w.k = k;
+    w.n = n;
+    w.trellis = 1 * kTiB;
+    w.suh = 2 * kTiB;
+    w.svh = 3 * kTiB;
+    return exl3::RoutedLinearOperands{.weights = w,
+                                      .experts = 1,
+                                      .ids = 4 * kTiB,
+                                      .ids_stride = sizeof(std::int32_t),
+                                      .used = 1,
+                                      .tokens = tokens,
+                                      .x = 5 * kTiB,
+                                      .x_lanes = 1,
+                                      .x_prepared = 11 * kTiB,
+                                      .trellis_table = 6 * kTiB,
+                                      .suh_table = 7 * kTiB,
+                                      .svh_table = 8 * kTiB,
+                                      .a_had = 9 * kTiB,
+                                      .y = 10 * kTiB};
+  };
+  const exl3::MultiGemmPlan plan{.shape = 1, .blocks = 8, .concurrency = 2};
+  ASSERT_EQ(exl3::kMaxRoutedPairs, 16777215);
+  const auto at =
+      exl3::CheckRoutedGemm(routed(128, 128, exl3::kMaxRoutedPairs), plan, kCoresident, kLocks);
+  EXPECT_TRUE(at.has_value()) << Failed(at).value_or(exl3::KernelFailure{}).detail;
+  const auto past =
+      exl3::CheckRoutedGemm(routed(128, 128, exl3::kMaxRoutedPairs + 1), plan, kCoresident, kLocks);
+  EXPECT_NE(Failed(past).value_or(exl3::KernelFailure{}).detail.find("at most"), std::string::npos);
+  // 8,388,608 pairs of 256: pairs × k is 2^31, past INT32_MAX.
+  const auto past_k = exl3::CheckRoutedGemm(routed(256, 128, 8388608), plan, kCoresident, kLocks);
+  EXPECT_NE(Failed(past_k).value_or(exl3::KernelFailure{}).detail.find("overflow"),
+            std::string::npos);
+  const auto past_n = exl3::CheckRoutedGemm(routed(128, 256, 8388608), plan, kCoresident, kLocks);
+  EXPECT_NE(Failed(past_n).value_or(exl3::KernelFailure{}).detail.find("overflow"),
+            std::string::npos);
+  // One pair fewer than 2^31 / 256 passes the same shape.
+  const auto under = exl3::CheckRoutedGemm(routed(256, 128, 8388607), plan, kCoresident, kLocks);
+  EXPECT_TRUE(under.has_value()) << Failed(under).value_or(exl3::KernelFailure{}).detail;
 }
 }  // namespace

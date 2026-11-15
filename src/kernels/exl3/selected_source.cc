@@ -926,8 +926,12 @@ class Source final : public kernels::SelectedSource {
     if (generic_ && defaults_) {
       const auto count = declarations_.size();
       for (std::size_t i = 0; i < count; ++i) {
-        if (canonical_[i].name != "exl3.linear.gemm" &&
-            canonical_[i].name != "exl3.multi_linear.mgemm")
+        // The routed declaration (matmul_id) shares the multi-GEMM's
+        // canonical, but its launch takes no row tiles: a companion there
+        // would run the same launch, declared row-dependent.
+        if ((canonical_[i].name != "exl3.linear.gemm" &&
+             canonical_[i].name != "exl3.multi_linear.mgemm") ||
+            declarations_[i].operation == ir::Primitive(ir::Op::kMatMulId))
           continue;
         auto companion = declarations_[i];
         companion.name += ".row_tiles";

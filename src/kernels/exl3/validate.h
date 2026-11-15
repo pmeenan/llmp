@@ -223,7 +223,11 @@ std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& ope
                                                   std::uint64_t locks);
 
 inline constexpr int kMaxRoutedExperts = 4096;
-inline constexpr int kMaxRoutedPairs = 4096;
+// A routed launch's pairs (used × tokens) are bounded by the int-indexed
+// rows × k of its products (each call also checks pairs × k and pairs × n
+// against INT32_MAX): INT32_MAX / kHadamardBlock at the smallest k, not a
+// count cap (a 4-slot Gemma 4 step of 1,024 rows routes 8,192 pairs).
+inline constexpr int kMaxRoutedPairs = 16777215;
 
 // Routed MoE expert linear (Op::kMatMulId): `experts` stacked linears of
 // shape k × n, with expert 0's addresses in `weights` and expert-to-expert

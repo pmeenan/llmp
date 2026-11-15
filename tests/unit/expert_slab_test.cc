@@ -180,4 +180,45 @@ TEST(NativeSplitExpertSlabTest, AffineAndScaleAtomPartsShareOneAlignedSlab) {
   }
   std::filesystem::remove_all(scratch);
 }
+// EXL3's trellis experts (codes, the input and output sign vectors and the
+// mcg codebook marker; Gemma 4 26B-A4B's EXL3 checkpoints) take the same
+// part-by-part slab.
+TEST(NativeSplitExpertSlabTest, Exl3TrellisPartsShareOneAlignedSlab) {
+  const char* root = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const auto scratch =
+      std::filesystem::path(root ? root : testing::TempDir()) / "native-exl3-expert-slab";
+  std::filesystem::remove_all(scratch);
+  std::filesystem::create_directories(scratch);
+  const fm::TensorFormat trellis{.encoding = fm::Encoding::kExl3Trellis,
+                                 .params = {.k_bits = 3, .codebook = fm::Codebook::kMcg},
+                                 .layout = fm::Layout::kExl3Tiles,
+                                 .shape = *fm::ShapeOf(std::array<std::uint64_t, 2>{256, 128})};
+  const std::array<std::pair<const char*, fm::PartRole>, 4> parts{
+      {{".weight", fm::PartRole::kCodes},
+       {".suh", fm::PartRole::kInputSigns},
+       {".svh", fm::PartRole::kOutputSigns},
+       {".mcg", fm::PartRole::kCodebookMarker}}};
+  std::vector<ts::V1Array> arrays;
+  for (const char* projection : {"blk.0.ffn_gate_exps", "blk.0.ffn_down_exps"})
+    for (const auto& [suffix, role] : parts)
+      arrays.push_back({.name = std::string(projection) + suffix, .format = trellis, .part = role});
+  ts::V1Plan plan{.expert_count = 3,
+                  .groups = {{.kind = ar::GroupKind::kExpert, .layer = 0, .arrays = arrays}}};
+  auto artifact = ar::Artifact::Open(ts::Publish(scratch / "parts", ts::Render(plan)));
+  ASSERT_TRUE(artifact) << (artifact ? "" : artifact.error().ToString());
+  const auto slabs = en::ExpertSlabsOf(*artifact, 256);
+  ASSERT_TRUE(slabs) << (slabs ? "" : slabs.error());
+  ASSERT_EQ(slabs->slabs.size(), 1U);
+  const auto& slab = slabs->slabs.front();
+  EXPECT_EQ(slab.count, 3U);
+  EXPECT_EQ(slab.stride % 256, 0U);
+  for (std::uint32_t i = 0; i < arrays.size(); ++i) {
+    const auto& a = artifact->expert_arrays()[i];
+    EXPECT_EQ(slabs->pitch[i], slab.stride);
+    EXPECT_LE(a.group_offset.value() + a.readable.value(), slab.stride);
+    for (std::uint32_t e = 0; e < slab.count; ++e)
+      EXPECT_EQ(slabs->places[a.first_group + e], en::GroupPlace::kNone);
+  }
+  std::filesystem::remove_all(scratch);
+}
 }  // namespace

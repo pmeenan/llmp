@@ -81,6 +81,32 @@ std::expected<void, KernelFailure> CheckExtent(int m, int width, int matrices) {
 
 std::uint64_t Half(std::uint64_t count) { return count * 2; }
 
+// One part of `count` experts: each expert's `bytes` at `pitch` apart,
+// `span` from the first expert's start to the last one's end.
+struct StridedRange {
+  Range span;
+  std::uint64_t bytes = 0;
+  std::uint64_t pitch = 0;
+};
+
+// Whether some expert's range of `a` overlaps some expert's range of `b`.
+// Disjoint spans never overlap (separate arrays). Spans that overlap at one
+// pitch P no smaller than either range repeat every P, so they are disjoint
+// exactly when, within one period, b starts at least a's bytes after a and
+// ends by a's next start (an expert slab's interleaved parts). Otherwise the
+// spans decide (conservatively).
+bool StridedOverlap(const StridedRange& a, const StridedRange& b, int count) {
+  if (count <= 1 || a.pitch != b.pitch || a.pitch == 0 || a.bytes > a.pitch || b.bytes > b.pitch) {
+    return Overlap(count <= 1 ? Range{a.span.name, a.span.base, a.bytes} : a.span,
+                   count <= 1 ? Range{b.span.name, b.span.base, b.bytes} : b.span);
+  }
+  if (a.bytes == 0 || b.bytes == 0 || !Overlap(a.span, b.span)) return false;
+  const std::uint64_t p = a.pitch;
+  const std::uint64_t d = b.span.base >= a.span.base ? (b.span.base - a.span.base) % p
+                                                     : (p - (a.span.base - b.span.base) % p) % p;
+  return !(a.bytes <= d && d + b.bytes <= p);
+}
+
 Range TrellisRange(const Weights& w) { return {"the trellis", w.trellis, TrellisBytes(w)}; }
 Range SuhRange(const Weights& w) { return {"suh", w.suh, Half(static_cast<std::uint64_t>(w.k))}; }
 Range SvhRange(const Weights& w) { return {"svh", w.svh, Half(static_cast<std::uint64_t>(w.n))}; }
@@ -447,8 +473,18 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
   if (auto checked = CheckRange(trellis_all, 16); !checked) return checked;
   if (auto checked = CheckRange(suh_all, 8); !checked) return checked;
   if (auto checked = CheckRange(svh_all, 8); !checked) return checked;
-  if (auto disjoint = Disjoint(trellis_all, {suh_all, svh_all}); !disjoint) return disjoint;
-  if (auto disjoint = Disjoint(suh_all, {svh_all}); !disjoint) return disjoint;
+  // Each expert's trellis, suh and svh are disjoint. Parts of one pitch
+  // (an expert slab's interleaved parts) are compared within one pitch,
+  // where their per-expert ranges sit at fixed offsets; others by span.
+  const StridedRange trellis_each{trellis_all, t_bytes, o.trellis_pitch};
+  const StridedRange suh_each{suh_all, suh_bytes, o.suh_pitch};
+  const StridedRange svh_each{svh_all, svh_bytes, o.svh_pitch};
+  for (const auto& [a, b] : {std::pair{trellis_each, suh_each}, std::pair{trellis_each, svh_each},
+                             std::pair{suh_each, svh_each}}) {
+    if (StridedOverlap(a, b, o.experts)) {
+      return Rejected(std::format("{} overlaps {}", a.span.name, b.span.name));
+    }
+  }
 
   const std::uint64_t ids_row_bytes = static_cast<std::uint64_t>(o.used) * sizeof(std::int32_t);
   if (o.tokens > 1 && (o.ids_stride < ids_row_bytes || o.ids_stride % sizeof(std::int32_t) != 0 ||

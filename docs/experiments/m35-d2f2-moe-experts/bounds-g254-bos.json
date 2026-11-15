@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "D2f-2 quality gate (prereg.json \"quality\"): ExLlamaV3 v1.6.6's geometries against the transformers BF16 truth, max + spread; name mean|dNLL|/hard/PPL change: exl3-g254-c0-bos.jsonl 1.2990/287/+21.222%, exl3-g254-c512-bos.jsonl 1.3041/287/+27.750%, exl3-g254-c64-bos.jsonl 1.3208/293/+22.585%, exl3-g254-c8-bos.jsonl 1.3138/286/+29.813%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 300,
+  "max_abs_ppl_delta_pct": 38.4041,
+  "max_mean_abs_nll_diff": 1.343
+ }
+}

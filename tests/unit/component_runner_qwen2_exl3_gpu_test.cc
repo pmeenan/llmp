@@ -2256,7 +2256,44 @@ void DecodeExl3ExpertRowsCpu(const llmp::format::TensorFormat& f, std::span<cons
 
 }  // namespace
 
-TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThroughput) {
+struct RoutedCase {
+  llmp::format::Codebook codebook;
+  std::uint8_t k_bits;
+  bool half_bit;
+  std::uint32_t k;
+  std::uint32_t n;
+  std::uint32_t experts;
+  std::uint32_t used;
+  std::uint32_t tokens;
+  std::uint32_t x_lanes;
+  llmp::format::Encoding x_encoding;
+  bool pitched_expert_array;
+  bool include_out_of_range_id;
+  // Each token picks `used` distinct experts at random (uneven per-expert
+  // counts, as a router's top-k gives) instead of (t * used + u) % experts.
+  bool random_ids = false;
+  // The plan's step rows; 0 means used * tokens.
+  std::uint32_t step_rows = 0;
+  // Only pairs whose expert is a multiple of this are compared (1: all), so a
+  // large case decodes a bounded subset of its experts on the CPU.
+  std::uint32_t checked_expert_stride = 1;
+};
+
+constexpr std::array<RoutedCase, 4> kSmallRoutedCases{{
+    {llmp::format::Codebook::kMcg, 4, false, 256, 256, 6, 2, 3, 1, llmp::format::Encoding::kF16,
+     false, true},
+    {llmp::format::Codebook::kMcg, 4, false, 256, 384, 4, 2, 2, 2, llmp::format::Encoding::kF32,
+     true, false},
+    {llmp::format::Codebook::k3Inst, 3, false, 256, 256, 4, 2, 2, 1, llmp::format::Encoding::kF32,
+     false, false},
+    {llmp::format::Codebook::kMul1, 2, true, 256, 256, 4, 2, 2, 2, llmp::format::Encoding::kF16,
+     true, false},
+}};
+
+// Routes x through one MatMulId of EXL3 expert weights by the planner and the
+// selected source, then compares every checked pair with the CPU trellis +
+// Hadamard reference (DecodeExl3ExpertRowsCpu).
+void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
   namespace ex = llmp::kernels::exl3;
   namespace fmt = llmp::format;
   namespace ir = llmp::ir;
@@ -2301,28 +2338,6 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
                              {.base = allocate(persistent_bytes), .bytes = persistent_bytes});
   ASSERT_TRUE(launch.has_value()) << launch.error().detail;
 
-  struct CaseConfig {
-    fmt::Codebook codebook;
-    std::uint8_t k_bits;
-    bool half_bit;
-    std::uint32_t k;
-    std::uint32_t n;
-    std::uint32_t experts;
-    std::uint32_t used;
-    std::uint32_t tokens;
-    std::uint32_t x_lanes;
-    Encoding x_encoding;
-    bool pitched_expert_array;
-    bool include_out_of_range_id;
-  };
-
-  const std::array<CaseConfig, 4> cases{{
-      {fmt::Codebook::kMcg, 4, false, 256, 256, 6, 2, 3, 1, Encoding::kF16, false, true},
-      {fmt::Codebook::kMcg, 4, false, 256, 384, 4, 2, 2, 2, Encoding::kF32, true, false},
-      {fmt::Codebook::k3Inst, 3, false, 256, 256, 4, 2, 2, 1, Encoding::kF32, false, false},
-      {fmt::Codebook::kMul1, 2, true, 256, 256, 4, 2, 2, 2, Encoding::kF16, true, false},
-  }};
-
   std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
   const auto next_u32 = [&]() -> std::uint32_t {
     rng ^= rng >> 12U;
@@ -2333,11 +2348,18 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
 
   for (std::size_t case_idx = 0; case_idx < cases.size(); ++case_idx) {
     const auto& cfg = cases[case_idx];
-    SCOPED_TRACE(std::format("case={} codebook={} bits={}{} k={} n={} E={} U={} T={} B1={} x={}",
-                             case_idx, static_cast<int>(cfg.codebook), cfg.k_bits,
-                             cfg.half_bit ? ".5" : "", cfg.k, cfg.n, cfg.experts, cfg.used,
-                             cfg.tokens, cfg.x_lanes,
-                             cfg.x_encoding == Encoding::kF32 ? "f32" : "f16"));
+    // Each case's device buffers go when it ends.
+    struct Release {
+      decltype(allocations)& owned;
+      std::size_t keep;
+      ~Release() { owned.erase(owned.begin() + static_cast<std::ptrdiff_t>(keep), owned.end()); }
+    } release{allocations, allocations.size()};
+    SCOPED_TRACE(
+        std::format("case={} codebook={} bits={}{} k={} n={} E={} U={} T={} B1={} x={} "
+                    "random_ids={}",
+                    case_idx, static_cast<int>(cfg.codebook), cfg.k_bits, cfg.half_bit ? ".5" : "",
+                    cfg.k, cfg.n, cfg.experts, cfg.used, cfg.tokens, cfg.x_lanes,
+                    cfg.x_encoding == Encoding::kF32 ? "f32" : "f16", cfg.random_ids));
 
     fmt::TensorFormat weights_fmt{
         .encoding = Encoding::kExl3Trellis,
@@ -2378,8 +2400,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     std::vector<std::byte> host_marker(
         single_marker_bytes == 0U ? 0U : marker_pitch * (cfg.experts - 1U) + single_marker_bytes);
 
-    std::vector<std::vector<float>> decoded_experts(
-        cfg.experts, std::vector<float>(static_cast<std::size_t>(cfg.k) * cfg.n));
+    // Decoded on first use by a checked pair.
+    std::vector<std::vector<float>> decoded_experts(cfg.experts);
 
     for (std::uint32_t e = 0; e < cfg.experts; ++e) {
       auto* codes_e = reinterpret_cast<std::uint16_t*>(host_codes.data() + e * codes_pitch);
@@ -2402,11 +2424,6 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
             cfg.codebook == fmt::Codebook::kMcg ? 0x77c856d9U : 0x168937a9U;
         std::memcpy(host_marker.data() + e * marker_pitch, &marker_val, sizeof(marker_val));
       }
-
-      DecodeExl3ExpertRowsCpu(
-          one_expert_fmt, std::span(host_codes.data() + e * codes_pitch, single_codes_bytes),
-          std::span(host_suh.data() + e * suh_pitch, single_suh_bytes),
-          std::span(host_svh.data() + e * svh_pitch, single_svh_bytes), decoded_experts[e]);
     }
 
     const std::size_t x_elements = static_cast<std::size_t>(cfg.k) * cfg.x_lanes * cfg.tokens;
@@ -2424,21 +2441,43 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
         host_ids[static_cast<std::size_t>(t) * cfg.used + u] =
             static_cast<std::int32_t>((t * cfg.used + u) % cfg.experts);
       }
+      if (!cfg.random_ids) continue;
+      // A partial Fisher-Yates draw: `used` distinct experts per token.
+      std::vector<std::int32_t> pool(cfg.experts);
+      for (std::uint32_t e = 0; e < cfg.experts; ++e) pool[e] = static_cast<std::int32_t>(e);
+      for (std::uint32_t u = 0; u < cfg.used; ++u) {
+        const auto pick = u + next_u32() % (cfg.experts - u);
+        std::swap(pool[u], pool[pick]);
+        host_ids[static_cast<std::size_t>(t) * cfg.used + u] = pool[u];
+      }
     }
     if (cfg.include_out_of_range_id && cfg.tokens > 1 && cfg.used > 1) {
       host_ids[1 * cfg.used + 1] = -1;
     }
 
     std::vector<float> expected_y(static_cast<std::size_t>(cfg.n) * cfg.used * cfg.tokens, 0.0f);
+    std::vector<bool> checked(static_cast<std::size_t>(cfg.used) * cfg.tokens, true);
     for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
       for (std::uint32_t u = 0; u < cfg.used; ++u) {
         const std::size_t pair = static_cast<std::size_t>(t) * cfg.used + u;
         const std::int32_t e = host_ids[pair];
         if (e < 0 || static_cast<std::uint32_t>(e) >= cfg.experts) continue;
+        if (static_cast<std::uint32_t>(e) % cfg.checked_expert_stride != 0) {
+          checked[pair] = false;
+          continue;
+        }
         const std::size_t x_lane = cfg.x_lanes == 1U ? 0U : u;
         const float* x_row =
             host_x_f32.data() + (static_cast<std::size_t>(t) * cfg.x_lanes + x_lane) * cfg.k;
-        const auto& w_e = decoded_experts[static_cast<std::size_t>(e)];
+        auto& w_e = decoded_experts[static_cast<std::size_t>(e)];
+        if (w_e.empty()) {
+          const auto ue = static_cast<std::size_t>(e);
+          w_e.resize(static_cast<std::size_t>(cfg.k) * cfg.n);
+          DecodeExl3ExpertRowsCpu(
+              one_expert_fmt, std::span(host_codes.data() + ue * codes_pitch, single_codes_bytes),
+              std::span(host_suh.data() + ue * suh_pitch, single_suh_bytes),
+              std::span(host_svh.data() + ue * svh_pitch, single_svh_bytes), w_e);
+        }
         float* y_row = expected_y.data() + pair * cfg.n;
         for (std::uint32_t col = 0; col < cfg.n; ++col) {
           double sum = 0.0;
@@ -2488,12 +2527,13 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
 
     pl::Policy policy;
     policy.vector_rows = 16;
-    const pl::StepShape shape{.phase = pl::Phase::kPrefill,
-                              .segments = {{.slot = 0,
-                                            .rows = cfg.used * cfg.tokens,
-                                            .past = 0,
-                                            .read_cells = 256,
-                                            .outputs = cfg.used * cfg.tokens}}};
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.slot = 0,
+                      .rows = cfg.step_rows != 0 ? cfg.step_rows : cfg.used * cfg.tokens,
+                      .past = 0,
+                      .read_cells = 256,
+                      .outputs = cfg.used * cfg.tokens}}};
     pl::PlanOptions plan_opts;
     plan_opts.staged = std::vector<ir::TensorId>{x_id, ids_id};
     plan_opts.written = &kg::WrittenBytes;
@@ -2643,8 +2683,34 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
 
     double diff_sq = 0.0;
     double ref_sq = 0.0;
+    // The small cases' absolute bound, scaled by sqrt(K / 256) for longer sums.
+    const float element_bound =
+        2.5e-2f * std::max(1.0f, std::sqrt(static_cast<float>(cfg.k) / 256.0f));
+    std::size_t reported = 0, wrong_pairs = 0;
+    for (std::size_t pair = 0; pair < checked.size(); ++pair) {
+      if (!checked[pair]) continue;
+      double pair_diff = 0.0, pair_ref = 0.0;
+      for (std::size_t c = 0; c < cfg.n; ++c) {
+        const std::size_t i = pair * cfg.n + c;
+        const double d = static_cast<double>(got_y[i]) - static_cast<double>(expected_y[i]);
+        pair_diff += d * d;
+        pair_ref += static_cast<double>(expected_y[i]) * static_cast<double>(expected_y[i]);
+      }
+      if (pair_diff > 1e-5 * std::max(pair_ref, 1e-12)) {
+        ++wrong_pairs;
+        if (reported++ < 8)
+          ADD_FAILURE() << "pair=" << pair << " (token " << pair / cfg.used << ", slot "
+                        << pair % cfg.used << ", expert " << host_ids[pair]
+                        << ") rel_rms=" << std::sqrt(pair_diff / std::max(pair_ref, 1e-12));
+      }
+    }
+    EXPECT_EQ(wrong_pairs, 0U);
     for (std::size_t i = 0; i < expected_y.size(); ++i) {
-      EXPECT_NEAR(got_y[i], expected_y[i], 2.5e-2f) << "index=" << i;
+      if (!checked[i / cfg.n]) continue;
+      if (reported < 8 && std::fabs(got_y[i] - expected_y[i]) > element_bound) {
+        ++reported;
+        ADD_FAILURE() << "index=" << i << " got " << got_y[i] << " want " << expected_y[i];
+      }
       const double d = static_cast<double>(got_y[i]) - static_cast<double>(expected_y[i]);
       diff_sq += d * d;
       ref_sq += static_cast<double>(expected_y[i]) * static_cast<double>(expected_y[i]);
@@ -2652,6 +2718,122 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     const double rel_rms = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
     EXPECT_LT(rel_rms, 1.5e-3);
   }
+}
+
+// Gemma 4 26B-A4B's routed experts (width 2816, expert hidden 704 padded to
+// 768, top-8 of 128) at every row count a prefill chunk or decode step
+// gives (1, 8, 64, 512), at each MCG rate its EXL3 checkpoints use (2, 3, 4)
+// and the half-bit MUL1 rates, as gate/up (one shared input row per token)
+// and as down (one input row per pair). Router-like ids give uneven
+// per-expert counts; only pairs on every fifth expert are decoded on the CPU.
+TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedGemmaShapesMatchReference) {
+  using llmp::format::Codebook;
+  using llmp::format::Encoding;
+  struct Rate {
+    Codebook codebook;
+    std::uint8_t bits;
+    bool half_bit;
+  };
+  constexpr std::array<Rate, 6> kRates{{{Codebook::kMcg, 2, false},
+                                        {Codebook::kMcg, 3, false},
+                                        {Codebook::kMcg, 4, false},
+                                        {Codebook::kMul1, 1, true},
+                                        {Codebook::kMul1, 2, true},
+                                        {Codebook::kMul1, 3, true}}};
+  std::vector<RoutedCase> cases;
+  for (const auto& rate : kRates) {
+    for (const std::uint32_t tokens : {1U, 8U, 64U, 512U}) {
+      for (const bool down : {false, true}) {
+        for (const auto x_encoding : {Encoding::kF32, Encoding::kF16})
+          cases.push_back({.codebook = rate.codebook,
+                           .k_bits = rate.bits,
+                           .half_bit = rate.half_bit,
+                           .k = down ? 768U : 2816U,
+                           .n = down ? 2816U : 768U,
+                           .experts = 128,
+                           .used = 8,
+                           .tokens = tokens,
+                           .x_lanes = down ? 8U : 1U,
+                           .x_encoding = x_encoding,
+                           .pitched_expert_array = true,
+                           .include_out_of_range_id = false,
+                           .random_ids = true,
+                           .step_rows = tokens,
+                           .checked_expert_stride = 5});
+      }
+    }
+  }
+  // A 4-slot step of 1,024 rows: 8,192 routed pairs, past the former
+  // 4,096-pair bound, at the MCG rates of Gemma 4's EXL3 checkpoints.
+  for (std::size_t r = 0; r < 3; ++r) {
+    for (const bool down : {false, true}) {
+      cases.push_back({.codebook = kRates[r].codebook,
+                       .k_bits = kRates[r].bits,
+                       .half_bit = kRates[r].half_bit,
+                       .k = down ? 768U : 2816U,
+                       .n = down ? 2816U : 768U,
+                       .experts = 128,
+                       .used = 8,
+                       .tokens = 1024,
+                       .x_lanes = down ? 8U : 1U,
+                       .x_encoding = Encoding::kF32,
+                       .pitched_expert_array = true,
+                       .include_out_of_range_id = false,
+                       .random_ids = true,
+                       .step_rows = 1024,
+                       .checked_expert_stride = 5});
+    }
+  }
+  RunRoutedMatMulIdCases(cases);
+}
+
+TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThroughput) {
+  namespace ex = llmp::kernels::exl3;
+  namespace fmt = llmp::format;
+  namespace ir = llmp::ir;
+  using fmt::Encoding;
+
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto generic_source =
+      ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(generic_source.has_value()) << generic_source.error();
+
+  auto declarations = kg::Implementations();
+  std::vector<std::string> preferred;
+  for (auto& impl : (*generic_source)->Implementations()) {
+    preferred.push_back(impl.name);
+    declarations.push_back(std::move(impl));
+  }
+  auto registry = llmp::execution::Registry::Create(std::move(declarations));
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(execution.has_value()) << execution.error().detail;
+  auto stream = (*execution)->CreateStream();
+  ASSERT_TRUE(stream.has_value()) << stream.error().detail;
+
+  auto free_cuda = [](void* ptr) {
+    if (ptr != nullptr) EXPECT_EQ(cudaFree(ptr), cudaSuccess);
+  };
+  std::vector<std::unique_ptr<void, decltype(free_cuda)>> allocations;
+  const auto allocate = [&](std::uint64_t bytes) -> std::uint64_t {
+    void* ptr = nullptr;
+    EXPECT_EQ(cudaMalloc(&ptr, std::max<std::uint64_t>(bytes, 256U)), cudaSuccess);
+    allocations.emplace_back(ptr, free_cuda);
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+  };
+
+  const auto persistent_bytes = (*generic_source)->persistent_bytes();
+  auto launch = (*generic_source)
+                    ->Launch(0, **execution, *stream,
+                             {.base = allocate(persistent_bytes), .bytes = persistent_bytes});
+  ASSERT_TRUE(launch.has_value()) << launch.error().detail;
+
+  RunRoutedMatMulIdCases(kSmallRoutedCases);
+  if (testing::Test::HasFatalFailure()) return;
 
   // Throughput benchmark on routed MoE kMatMulId (K=1024, N=1024, E=16, U=4, T=8).
   {

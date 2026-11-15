@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "D2f-2 matched-geometry check (prereg.json \"quality_matched\"): ExLlamaV3 v1.6.6's geometries against one another, largest pairwise distance; mean|dNLL|/hard/PPL change: exl3-g254-c0-bos.jsonl vs exl3-g254-c512-bos.jsonl 0.3634/63/-5.110%, exl3-g254-c0-bos.jsonl vs exl3-g254-c64-bos.jsonl 0.3761/62/-1.111%, exl3-g254-c0-bos.jsonl vs exl3-g254-c8-bos.jsonl 0.3318/58/-6.618%, exl3-g254-c512-bos.jsonl vs exl3-g254-c0-bos.jsonl 0.3634/63/+5.385%, exl3-g254-c512-bos.jsonl vs exl3-g254-c64-bos.jsonl 0.2947/44/+4.214%, exl3-g254-c512-bos.jsonl vs exl3-g254-c8-bos.jsonl 0.2521/32/-1.589%, exl3-g254-c64-bos.jsonl vs exl3-g254-c0-bos.jsonl 0.3761/62/+1.124%, exl3-g254-c64-bos.jsonl vs exl3-g254-c512-bos.jsonl 0.2947/44/-4.043%, exl3-g254-c64-bos.jsonl vs exl3-g254-c8-bos.jsonl 0.2793/40/-5.568%, exl3-g254-c8-bos.jsonl vs exl3-g254-c0-bos.jsonl 0.3318/58/+7.087%, exl3-g254-c8-bos.jsonl vs exl3-g254-c512-bos.jsonl 0.2521/32/+1.615%, exl3-g254-c8-bos.jsonl vs exl3-g254-c64-bos.jsonl 0.2793/40/+5.897%",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 63,
+  "max_abs_ppl_delta_pct": 7.0869,
+  "max_mean_abs_nll_diff": 0.377
+ }
+}
