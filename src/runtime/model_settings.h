@@ -331,6 +331,9 @@ struct ModelSettings {
   // none. Resolved when the tokenizer is read (ResolveReasoning).
   Setting<std::string> reasoning_start;
   Setting<std::string> reasoning_end;
+  // The default chat_template_kwargs, a JSON object as written ("": none); a
+  // request's own entries win name by name (CTK).
+  Setting<std::string> chat_template_kwargs;
   Setting<std::uint32_t> draft_rows;
   // Without a drafter: drafts copied from the request's own history (0: off).
   Setting<std::uint32_t> history_rows;

@@ -108,6 +108,10 @@ schema_version = 2
 # default "<think>" and "</think>" where it has both.
 # reasoning_start = "<think>"
 # reasoning_end = "</think>"
+# Defaults for a chat request's chat_template_kwargs: a JSON object of
+# variables the model's chat template reads, which a request's own entries
+# override by name (Muse Glimmer's reasoning_strength, enable_thinking).
+# chat_template_kwargs = '{"reasoning_strength": "medium"}'
 # Drafts a speculative step proposes (DeepSeek: at most its drafter's
 # block; Qwen3.8: 2 or 3).
 # draft_rows = 3

@@ -177,6 +177,29 @@ TEST(ChatRequest, ReadsTheHonoredFields) {
   EXPECT_EQ(one_stop->max_tokens, std::optional<std::uint32_t>(5));
 }
 
+// chat_template_kwargs (slice CTK): an object, its typed entries checked at
+// parse; whether the model's template reads a name is checked when the
+// request is prepared (service_request.cc).
+TEST(ChatRequest, ChatTemplateKwargsAreTypedAtParse) {
+  const auto ok = Parse(R"({"model":"m","messages":[{"role":"user","content":"x"}],
+      "chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":"low","anything":{"k":[1,"a"]}}})");
+  ASSERT_TRUE(ok);
+  ASSERT_NE(ok->template_kwargs, nullptr);
+  EXPECT_EQ(ok->template_kwargs->root().size(), 3U);
+  EXPECT_TRUE(ok->ignored.empty());
+  EXPECT_THAT(ErrorOf(WithField(R"("chat_template_kwargs":[])")), HasSubstr("[chat_template_kwargs]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("chat_template_kwargs":{"enable_thinking":"no"})")),
+              HasSubstr("chat_template_kwargs.enable_thinking must be a boolean"));
+  EXPECT_THAT(ErrorOf(WithField(R"("chat_template_kwargs":{"reasoning_effort":"huge"})")),
+              HasSubstr("reasoning_effort"));
+  EXPECT_THAT(ErrorOf(WithField(R"("chat_template_kwargs":{"messages":[]})")),
+              HasSubstr("set by the request itself"));
+  const auto none = Parse(R"({"model":"m","messages":[{"role":"user","content":"x"}],
+      "chat_template_kwargs":null})");
+  ASSERT_TRUE(none);
+  EXPECT_EQ(none->template_kwargs, nullptr);
+}
+
 TEST(ChatRequest, RefusesWhatItDoesNotHonor) {
   EXPECT_THAT(ErrorOf("{"), StartsWith("400 the body is not valid JSON"));
   EXPECT_THAT(ErrorOf("[]"), StartsWith("400 the body must be a JSON object"));

@@ -144,15 +144,25 @@ std::vector<std::pair<std::string, jinja::Input>> Variables(const Conversation& 
   if (tokens.eos) {
     v.emplace_back("eos_token", Input::String(*tokens.eos, true));
   }
+  // A kwarg set as sent (the two thinking names disagreeing) replaces the
+  // option's own spelling of that name.
+  const auto sent = [&](std::string_view name) {
+    return std::ranges::any_of(c.template_variables.values,
+                               [&](const auto& kv) { return kv.first == name; });
+  };
   if (c.enable_thinking) {
-    v.emplace_back("enable_thinking", Input::Bool(*c.enable_thinking));
-    v.emplace_back("thinking", Input::Bool(*c.enable_thinking));
+    if (!sent("enable_thinking"))
+      v.emplace_back("enable_thinking", Input::Bool(*c.enable_thinking));
+    if (!sent("thinking")) v.emplace_back("thinking", Input::Bool(*c.enable_thinking));
   }
   if (c.reasoning_effort) {
     v.emplace_back("reasoning_effort", Input::String(*c.reasoning_effort));
   }
   if (c.preserve_thinking) {
     v.emplace_back("preserve_thinking", Input::Bool(*c.preserve_thinking));
+  }
+  for (const auto& [name, value] : c.template_variables.values) {
+    v.emplace_back(name, Input::Json(value));
   }
   return v;
 }
@@ -697,6 +707,7 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
   if (program) {
     // Kept beside a native renderer too, for the cases it does not implement.
     t.program_ = std::make_unique<jinja::Template>(std::move(*program));
+    t.reads_ = t.program_->ReadVariables();
   }
   if (const Template* native = FindTemplate(t.sha256_)) {
     t.how_ = How::kNativeByHash;
@@ -732,6 +743,142 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
     t.stop_.push_back(std::move(*eot));
   }
   return t;
+}
+
+std::expected<std::shared_ptr<const base::json::Document>, std::string> ParseTemplateKwargs(
+    std::string_view text, std::size_t max_depth) {
+  auto parsed = base::json::Parse(text, {.max_depth = max_depth});
+  if (!parsed) return std::unexpected("chat_template_kwargs is not JSON: " + parsed.error().ToString());
+  auto doc = std::make_shared<const base::json::Document>(std::move(*parsed));
+  const base::json::Value root = doc->root();
+  if (!root.is_object()) return std::unexpected("chat_template_kwargs must be an object");
+  for (std::size_t i = 0; i < root.size(); ++i) {
+    const std::string_view name = root.key(i);
+    const base::json::Value value = root.member(i);
+    const auto at = [&](std::string_view what) {
+      return std::string("chat_template_kwargs.") + std::string(name) + " " + std::string(what);
+    };
+    if (name == "messages" || name == "tools" || name == "documents" ||
+        name == "add_generation_prompt" || name == "bos_token" || name == "eos_token") {
+      return std::unexpected(at("is set by the request itself, not by chat_template_kwargs"));
+    }
+    if (name == "thinking" || name == "enable_thinking" || name == "preserve_thinking") {
+      if (!value.is_bool()) return std::unexpected(at("must be a boolean"));
+    } else if (name == "reasoning_effort") {
+      if (!value.is_string() || !IsValidReasoningEffort(value.string())) {
+        return std::unexpected(
+            at("must be one of none, minimal, low, medium, high, xhigh, max"));
+      }
+    }
+  }
+  return doc;
+}
+
+std::expected<std::shared_ptr<const base::json::Document>, std::string> CopyTemplateKwargs(
+    base::json::Value object, std::size_t max_depth) {
+  if (!object.is_object()) return std::unexpected("chat_template_kwargs must be an object");
+  std::string text;
+  base::json::AppendValue(object, text);
+  return ParseTemplateKwargs(text, max_depth);
+}
+
+std::expected<void, TemplateKwargsError> ApplyTemplateKwargs(
+    const ChatTemplate& tmpl, std::string_view defaults,
+    const std::shared_ptr<const base::json::Document>& request,
+    const std::function<bool(std::string_view)>& effort_ok, std::size_t max_depth,
+    Conversation& conversation) {
+  std::shared_ptr<const base::json::Document> configured;
+  if (!defaults.empty()) {
+    auto parsed = ParseTemplateKwargs(defaults, max_depth);
+    if (!parsed) {  // checked when the model's settings were resolved
+      return std::unexpected(TemplateKwargsError{
+          "the model's chat_template_kwargs setting is invalid: " + parsed.error(), "", true});
+    }
+    configured = std::move(*parsed);
+  }
+  struct Entry {
+    std::string name;
+    base::json::Value value;
+    bool configured;  // from the model's own setting, not the request
+  };
+  std::vector<Entry> merged;
+  const auto add = [&](const std::shared_ptr<const base::json::Document>& doc, bool from_setting) {
+    if (!doc) return;
+    const base::json::Value root = doc->root();
+    for (std::size_t i = 0; i < root.size(); ++i) {
+      const std::string_view name = root.key(i);
+      const auto at = std::ranges::find_if(merged, [&](const Entry& m) { return m.name == name; });
+      if (at != merged.end()) {
+        at->value = root.member(i);
+        at->configured = from_setting;
+      } else {
+        merged.push_back({std::string(name), root.member(i), from_setting});
+      }
+    }
+  };
+  add(configured, true);
+  add(request, false);
+  bool from_setting = false;  // the entry being applied
+  const auto refuse = [&](std::string message, std::string_view name) {
+    // A default the model's own template cannot take is the model's fault.
+    if (from_setting) message = "the model's chat_template_kwargs setting: " + message;
+    return std::unexpected(TemplateKwargsError{std::move(message), std::string(name), from_setting});
+  };
+  std::optional<bool> thinking_seen;
+  bool disagree = false;  // `thinking` and `enable_thinking` set to different values
+  TemplateVariables variables;
+  for (const auto& [name, value, configured_entry] : merged) {
+    from_setting = configured_entry;
+    if (!tmpl.ReadsVariable(name)) {
+      return refuse(std::format("chat_template_kwargs.{} is not a variable this model's chat "
+                                "template reads",
+                                name),
+                    name);
+    }
+    if (name == "enable_thinking" || name == "thinking") {
+      if (thinking_seen && *thinking_seen != value.boolean()) {
+        disagree = true;
+      }
+      thinking_seen = value.boolean();
+      conversation.enable_thinking = value.boolean();
+      variables.values.emplace_back(name, value);
+    } else if (name == "preserve_thinking") {
+      conversation.preserve_thinking = value.boolean();
+    } else if (name == "reasoning_effort") {
+      if (!effort_ok(value.string())) {
+        return refuse(std::format("chat_template_kwargs.reasoning_effort '{}' is not supported by "
+                                  "this model's chat template",
+                                  value.string()),
+                      name);
+      }
+      conversation.reasoning_effort = std::string(value.string());
+    } else {
+      variables.values.emplace_back(name, value);
+    }
+  }
+  // The two options are one in the conversation's fields (a template reads
+  // either), so each given alone, or both agreeing, is set there. Given
+  // different values, a template that reads both (DeepSeek's: `thinking`
+  // wins) is handed each as sent, as transformers does.
+  if (!disagree) {
+    std::erase_if(variables.values, [](const auto& v) {
+      return v.first == "thinking" || v.first == "enable_thinking";
+    });
+  } else {
+    // The effective value for the runtime's own checks: `thinking` wins.
+    for (const auto& [name, value] : variables.values)
+      if (name == "thinking") conversation.enable_thinking = value.boolean();
+  }
+  if (!variables.values.empty()) {
+    if (configured) variables.documents.push_back(configured);
+    if (request) variables.documents.push_back(request);
+    conversation.template_variables = std::move(variables);
+  }
+  return {};
+}
+
+bool ChatTemplate::ReadsVariable(std::string_view name) const {
+  return std::ranges::binary_search(reads_, name, std::less<>());
 }
 
 ChatTemplate::ChatTemplate(ChatTemplate&&) noexcept = default;
@@ -858,7 +1005,13 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
     if (!rendered || conversation.media == nullptr) return rendered;
     return ExpandMedia(std::move(*rendered), *conversation.media);
   }
-  if (native_ != nullptr) {
+  if (native_ != nullptr && !conversation.template_variables.empty()) {
+    // Variables only the template reads (CTK): its own text renders them.
+    if (!program_) {
+      return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                   .reason = "chat_template_kwargs need the template's interpreter"});
+    }
+  } else if (native_ != nullptr) {
     auto rendered = native_->render(conversation);
     // A case the native renderer does not implement is the template's to
     // render (or refuse), unless it reached the output bound, which the

@@ -701,6 +701,21 @@ target_link_libraries(chat_corpus_test PRIVATE llmp_chat llmp_json llmp_base)
 llmp_gtest(chat_corpus_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
+# chat_template_kwargs: the variables a template reads, what the chat route
+# takes and refuses (slice CTK), and each pinned template's renderings under
+# each kwarg against transformers (docs/experiments/m35-ctk/golden/).
+add_executable(chat_kwargs_test chat_kwargs_test.cc)
+target_include_directories(chat_kwargs_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(chat_kwargs_test PRIVATE llmp_chat llmp_json llmp_base)
+llmp_gtest(chat_kwargs_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+add_executable(chat_kwargs_golden_test chat_kwargs_golden_test.cc)
+target_include_directories(chat_kwargs_golden_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(chat_kwargs_golden_test PRIVATE llmp_chat llmp_tokenizer llmp_json llmp_base
+                                                      llmp_test_golden)
+llmp_gtest(chat_kwargs_golden_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
+             ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+
 # gpt-oss's harmony template through the interpreter, and the GGUF
 # tokenizer, against transformers (docs/experiments/m35-gpt-oss-120b/golden/).
 add_executable(gpt_oss_chat_test gpt_oss_chat_test.cc)

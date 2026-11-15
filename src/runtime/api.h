@@ -196,6 +196,9 @@ struct ChatRequest {
   bool include_usage = false;
   std::optional<std::string> reasoning_effort;
   std::optional<bool> enable_thinking;
+  // `chat_template_kwargs` as sent (chat::ParseTemplateKwargs checked its
+  // types); null: none. Charged to the request's memory when parsed.
+  std::shared_ptr<const base::json::Document> template_kwargs;
   std::optional<std::uint32_t> thinking_budget_tokens;
   // The unknown fields' names, each once, at most kMaxIgnoredPerRequest:
   // "x" at the top, "messages[].x", "messages[].content[].x",

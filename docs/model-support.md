@@ -2109,8 +2109,11 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
 - **Chat templates:** the checkpoint's (`114f55eb…`) and the GGUF's
   (`cfc67e5f…`) both through the interpreter, each equal to transformers on 21
   cases; they differ from each other on a system prompt that already carries a
-  reasoning directive. Their `reasoning_strength` variable cannot be set (the chat
-  route has no `chat_template_kwargs`).
+  reasoning directive. Their `reasoning_strength` (default `high`),
+  `knowledge_cutoff`, `current_date` and `tool_namespace_descriptions` variables
+  are set by the chat route's `chat_template_kwargs` or the model's
+  `chat_template_kwargs` setting (slice CTK, equal to transformers' text and
+  token IDs on 80 cases each, [golden](experiments/m35-ctk/golden/)).
 - **Evidence ([report](experiments/m35-muse-glimmer-30b/README.md)):**
   teacher-forced scores against llama.cpp pass bounds pre-registered from its
   own five-geometry spread (short hard ≤ 9, mean ≤ 0.070; depth hard ≤ 18,

@@ -1093,7 +1093,7 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
     std::uint64_t reasoning = 1024;
     if (__builtin_add_overflow(reasoning, entry.name.size(), &reasoning))
       return Error("chat reasoning payment overflows");
-    for (const auto key : {"reasoning_start", "reasoning_end"}) {
+    for (const auto key : {"reasoning_start", "reasoning_end", "chat_template_kwargs"}) {
       const auto setting = entry.overrides.find(key);
       if (setting == entry.overrides.end()) continue;
       const auto* text = std::get_if<std::string>(&setting->second);

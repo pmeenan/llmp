@@ -27,6 +27,7 @@
 #include "artifact/gguf_metadata.h"
 #include "base/json.h"
 #include "base/report.h"
+#include "chat/chat.h"
 #include "components/state_encoding.h"
 #include "engine/request_cohort.h"
 #include "format/encoding.h"
@@ -986,6 +987,15 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.reasoning_start = {std::string(), SettingSource::kFallback,
                        "none until the vocabulary is read"};
   s.reasoning_end = s.reasoning_start;
+  s.chat_template_kwargs = {std::string(), SettingSource::kFallback,
+                            "none: the template's own defaults"};
+  if (const auto kwargs = entry.Text("chat_template_kwargs")) {
+    if (!kwargs->empty()) {
+      const auto parsed = chat::ParseTemplateKwargs(*kwargs, 64);
+      if (!parsed) return Error(std::format("chat_template_kwargs: {}", parsed.error()));
+    }
+    s.chat_template_kwargs = {*kwargs, SettingSource::kOverride, basis("chat_template_kwargs")};
+  }
 
   // Drafting.
   const std::optional<std::int64_t> draft_rows = entry.Integer("draft_rows");
@@ -1259,6 +1269,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, reasoning_start);
     } else if (k == "reasoning_end") {
       add(k, reasoning_end);
+    } else if (k == "chat_template_kwargs") {
+      add(k, chat_template_kwargs);
     } else if (k == "draft_rows") {
       add(k, draft_rows);
     } else if (k == "wave_form") {

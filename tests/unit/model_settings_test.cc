@@ -1607,6 +1607,23 @@ TEST(ModelSettings, ListsEffectiveValues) {
   EXPECT_THAT(s.shared_wave_depth.basis, HasSubstr("at most draft_rows"));
 }
 
+// The default chat_template_kwargs (slice CTK): a JSON object the template
+// reads from, typed as a request's are; invalid text refuses the model.
+TEST(ModelSettings, ChatTemplateKwargsDefaultIsCheckedWhenResolved) {
+  ModelEntry entry = Model("q");
+  EXPECT_EQ(Resolved(entry, Facts("qwen4exp")).chat_template_kwargs.value, "");
+  entry.overrides["chat_template_kwargs"] = std::string(R"({"reasoning_strength":"low"})");
+  const ModelSettings s = Resolved(entry, Facts("qwen4exp"));
+  EXPECT_EQ(s.chat_template_kwargs.value, R"({"reasoning_strength":"low"})");
+  EXPECT_EQ(s.chat_template_kwargs.source, SettingSource::kOverride);
+  for (const char* bad : {R"({"enable_thinking":"x"})", "[1]", "{", R"({"tools":[]})"}) {
+    entry.overrides["chat_template_kwargs"] = std::string(bad);
+    const auto refused = ResolveSettings(entry, Facts("qwen4exp"), nullptr, false);
+    ASSERT_FALSE(refused.has_value()) << bad;
+    EXPECT_THAT(refused.error(), HasSubstr("chat_template_kwargs"));
+  }
+}
+
 // The reasoning markers: an override that is a token, else the
 // vocabulary's <think> pair, else none.
 TEST(ModelSettings, ResolvesTheReasoningMarkers) {

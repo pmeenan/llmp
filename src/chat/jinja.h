@@ -206,6 +206,11 @@ class Template {
 
   const Limits& limits() const;
 
+  // The top-level variables the template may read, sorted: names it uses
+  // that no `set`, `for` or macro parameter bound before. Globals
+  // (raise_exception, strftime_now, namespace, range, dict) are not variables.
+  std::vector<std::string> ReadVariables() const;
+
  private:
   explicit Template(std::unique_ptr<Program> program);
   std::unique_ptr<Program> program_;

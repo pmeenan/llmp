@@ -753,7 +753,26 @@ OpenAI-shaped `tool_calls` with object arguments, as vLLM passes them),
 `tools` and `documents` (none when absent), `add_generation_prompt`,
 `bos_token` and `eos_token` (the tokenizer's), and the options a
 conversation sets (`enable_thinking`, also as `thinking`;
-`reasoning_effort`; `preserve_thinking`).
+`reasoning_effort`; `preserve_thinking`) and its `template_variables`.
+
+**chat_template_kwargs (CTK).** The chat route's `chat_template_kwargs` and a
+model's configured default of the same name are applied by
+`chat::ApplyTemplateKwargs`: a name must be a top-level variable the template
+reads (`jinja::Template::ReadVariables`, a scan of the syntax tree in rendering
+order that honors `set`, `for` and macro scopes and counts a name bound only
+inside a branch as still free), else it is refused; `thinking` and
+`enable_thinking` are one option (both given must agree), set with
+`reasoning_effort` and `preserve_thinking` on the conversation's own fields,
+which the native renderers read; any other name is passed to the interpreter as
+sent (a conversation with any renders through the interpreter, from the
+template's own text, whatever its native renderer). Rendering is gated against
+transformers' `apply_chat_template` with the same kwargs on all 12 supported
+Jinja templates (qwen3.8; deepseek-v4-0731 and chat-v2; gemma-4, -e and four
+dated variants; Ornith 1.5 GGUF; Muse Glimmer's checkpoint and GGUF) on eight
+corpus conversations, text and token IDs, 600 cases
+([golden](experiments/m35-ctk/golden/), [README](experiments/m35-ctk/README.md)).
+The values gpt-oss's and GLM's templates take through those same fields stay
+covered by their own goldens.
 
 | Part | The subset |
 | --- | --- |

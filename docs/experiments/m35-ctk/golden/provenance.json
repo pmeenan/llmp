@@ -1,0 +1,77 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "tokenizer.json",
+     "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+     "size": 12809320
+    }
+   ],
+   "repo": "Mia-AiLab/Qwen3.8-Flash-Next-NVFP4",
+   "revision": "925d7be6c14c6c9442ef83e8f05b5a3c39304f69"
+  },
+  {
+   "files": [
+    {
+     "path": "tokenizer.json",
+     "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+     "size": 6367257
+    }
+   ],
+   "repo": "Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw",
+   "revision": "64ba41b6c916a587db06eae2e19b7845f7be6e6b"
+  },
+  {
+   "files": [
+    {
+     "path": "tokenizer.json",
+     "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+     "size": 32169626
+    }
+   ],
+   "repo": "google/gemma-4-26B-A4B-it",
+   "revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+  },
+  {
+   "files": [
+    {
+     "path": "tokenizer.json",
+     "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+     "size": 12807982
+    }
+   ],
+   "repo": "ornith-ai/Ornith-1.5-35B-A3B",
+   "revision": "10fbf86fed7ecee4a061f8b499a618f46001cac1"
+  },
+  {
+   "files": [
+    {
+     "path": "tokenizer.json",
+     "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+     "size": 28129897
+    }
+   ],
+   "repo": "nvidia/Muse-Glimmer-30B-NVFP4",
+   "revision": "47818374517751c48c55cde2621594926b1888b6"
+  }
+ ],
+ "command": "tools/reference/chat_kwargs_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-15T14:30:46Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/chat_kwargs_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "conversations": "tests/unit/data/chat/corpus-conversations.json",
+  "conversations_sha256": "200bb531fe29b8d93b5fd307727fbdc5b69d70a91ac9ab37650dc7c84e85b36d",
+  "templates": "tests/unit/data/chat/templates/*.jinja"
+ },
+ "outputs": {
+  "chat_template_kwargs_golden.json": {
+   "bytes": 1199766,
+   "sha256": "00ba6eaa6f73e587a4589a37d8bafd60318e49f1bab640dc2c3245050c11d296"
+  }
+ },
+ "source_pin": "transformers 5.22.1 (apply_chat_template)"
+}

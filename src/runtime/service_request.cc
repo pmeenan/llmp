@@ -7,11 +7,17 @@
 #include <array>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 #include <unordered_map>
 
 #include "base/check.h"
+#include "base/json.h"
 #include "base/report.h"
 #include "base/sha256.h"
 #include "base/work_pulse.h"
@@ -193,6 +199,26 @@ bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
   return supported;
 }
 
+// chat_template_kwargs (CTK) on the conversation: chat::ApplyTemplateKwargs
+// with this model's template, configured defaults and effort probe.
+std::optional<api::Error> ApplyTemplateKwargsOf(const Llm& model, const api::ChatRequest& request,
+                                                chat::Conversation& conversation) {
+  const chat::ChatTemplate* tmpl = model.chat_template();
+  if (tmpl == nullptr) {
+    if (!request.template_kwargs) return std::nullopt;
+    return Failure(400, "this model has no chat template, so chat_template_kwargs set nothing",
+                   "unsupported_parameter", "chat_template_kwargs");
+  }
+  auto applied = chat::ApplyTemplateKwargs(
+      *tmpl, model.settings().chat_template_kwargs.value, request.template_kwargs,
+      [&](std::string_view effort) { return SupportsReasoningEffortCached(model, effort); },
+      api::kMaxJsonDepth, conversation);
+  if (applied) return std::nullopt;
+  const chat::TemplateKwargsError& e = applied.error();
+  if (e.internal) return Failure(500, e.message, "server_error", "chat_template_kwargs");
+  return Failure(400, e.message, "unsupported_parameter", "chat_template_kwargs." + e.name);
+}
+
 // Probes whether `model`'s chat template rejects or silently drops a
 // mid-conversation `Role::kSystem` message (e.g. templates that only inspect
 // `messages[0].role == 'system'` or raise an exception on a later system turn).
@@ -336,6 +362,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   }
   if (tools) conversation.tools = request.tools->request.TemplateTools();
   model.Defaults(conversation);
+  // Before the request's own fields: those (a Messages `thinking`,
+  // `output_config.effort`) beat the model's configured kwargs defaults.
+  if (auto refused = ApplyTemplateKwargsOf(model, request, conversation)) {
+    return std::unexpected(std::move(*refused));
+  }
   if (request.enable_thinking.has_value()) {
     conversation.enable_thinking = *request.enable_thinking;
   }

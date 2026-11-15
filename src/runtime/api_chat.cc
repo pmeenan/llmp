@@ -659,7 +659,7 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseTools(json::Value 
 }
 
 // The fields this route knows, whose null means their default.
-constexpr std::array<std::string_view, 31> kKnown = {"max_tokens",
+constexpr std::array<std::string_view, 32> kKnown = {"max_tokens",
                                                      "max_completion_tokens",
                                                      "temperature",
                                                      "top_p",
@@ -689,6 +689,7 @@ constexpr std::array<std::string_view, 31> kKnown = {"max_tokens",
                                                      "metadata",
                                                      "service_tier",
                                                      "parallel_tool_calls",
+                                                     "chat_template_kwargs",
                                                      "store"};
 
 std::expected<ChatRequest, Error> ParseRequest(std::string_view body, CompletionRequest* literal,
@@ -980,6 +981,27 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       if (!v.is_bool() || v.boolean()) {
         return Bad("store must be false: nothing is stored", name);
       }
+    } else if (key == "chat_template_kwargs") {
+      if (literal != nullptr) {
+        return Bad("chat_template_kwargs belong to the chat route: literal completions render no "
+                   "template",
+                   name);
+      }
+      if (!v.is_object()) {
+        return Bad("chat_template_kwargs must be an object", name);
+      }
+      std::string text;
+      json::AppendValue(v, text);
+      // The copy's parse tables and text, charged like the body's own parse.
+      const std::uint64_t held = std::uint64_t{json::ParseWorkingBytes(text)} + text.size();
+      if (memory != nullptr && !charge.Add(*memory, held)) {
+        return std::unexpected(MemoryRefusal(*memory, held, "chat_template_kwargs"));
+      }
+      auto kwargs = chat::ParseTemplateKwargs(text, kMaxJsonDepth);
+      if (!kwargs) {
+        return Bad(kwargs.error(), name);
+      }
+      request.template_kwargs = std::move(*kwargs);
     }
   }
   if (!has_model) {

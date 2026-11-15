@@ -1499,6 +1499,11 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .type = ModelKeyType::kText,
      .most = 256,
      .summary = "the token closing reasoning (empty: none)"},
+    {.key = "chat_template_kwargs",
+     .type = ModelKeyType::kText,
+     .most = 65536,
+     .summary = "a JSON object of chat template variables a request's chat_template_kwargs "
+                "overrides, each a variable the template reads (empty: none)"},
     {.key = "draft_rows",
      .least = 1,
      .most = std::int64_t{UINT32_MAX} - 1,

@@ -1106,6 +1106,8 @@ class Llm : public Served {
   std::uint32_t choice_vocabulary() const { return choice_vocabulary_; }
   std::span<const std::int32_t> ChatStops() const { return chat_stops_; }
   std::span<const std::int32_t> StopTokens() const { return stops_; }
+  // The chat template (null before Setup or without turns).
+  const chat::ChatTemplate* chat_template() const { return template_ ? &*template_ : nullptr; }
   const chat::ToolCallFormat* tool_format() const {
     return template_ ? template_->tool_calls() : nullptr;
   }

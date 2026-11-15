@@ -598,10 +598,16 @@ D1, D2 and T9 landed; details in the audit above):
       step across q/k/v and gate/up (option B: a planner key on the input tensor plus an
       order identity recorded at import); (c) tune the gather kernel only if the
       end-to-end comparison still shows a gap.
-- [ ] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
+- [x] **Chat template kwargs**: `chat_template_kwargs` on the chat route and in
       the template interpreter (Muse's `reasoning_strength`;
       docs/client-api-baseline.md); the GGUF-embedded Muse template is canonical
       (owner, 2026-11-12; each artifact uses its own source file's template).
+      *Slice CTK:* the route and a `[models]` `chat_template_kwargs` default
+      take any variable the template reads (`jinja::Template::ReadVariables`),
+      refuse others and wrong types with 400; 600 cases over 12 templates equal
+      transformers' text and token IDs
+      ([report](experiments/m35-ctk/README.md)). Gpt-oss/GLM templates ride the
+      same fields (their own goldens); the Messages route takes no kwargs.
 - [ ] **Norm fold per role**: make `components::FoldTensors` /
       `ValidateFoldReceipts` flag-aware so Muse folds only flagged norms and
       drops the per-step `1 + w` nodes.

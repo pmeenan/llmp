@@ -471,6 +471,7 @@ std::expected<std::vector<MessagePrefixBoundary>, std::string> DiscoverMessagePr
     prefix_conv.enable_thinking = conversation.enable_thinking;
     prefix_conv.reasoning_effort = conversation.reasoning_effort;
     prefix_conv.preserve_thinking = conversation.preserve_thinking;
+    prefix_conv.template_variables = conversation.template_variables;
     prefix_conv.max_render_bytes = conversation.max_render_bytes;
     prefix_conv.max_live_bytes = conversation.max_live_bytes;
     prefix_conv.max_projection_bytes = conversation.max_projection_bytes;

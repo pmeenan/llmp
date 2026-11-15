@@ -117,6 +117,19 @@ owns the contract; D-046 adds the `reasoning` request object and
 `cached_tokens`/`cache_write_tokens` usage reporting. OpenRouter's
 `transforms`, `plugins` and routing suffixes are rejected explicitly, never
 ignored (D-046).
+`chat_template_kwargs` (vLLM's extension, e.g. `{"enable_thinking": false}`) is
+accepted on this route: an object whose entries set the template's own
+variables. Every name must be a top-level variable the model's chat template
+reads, else the request is a 400 naming it, never silently ignored; the
+options the runtime types (`enable_thinking`, `thinking`, `preserve_thinking`
+booleans, `reasoning_effort` one of none, minimal, low, medium, high, xhigh,
+max that the template distinguishes) are type-checked at parse, and the names
+the request owns (`messages`, `tools`, `documents`, `add_generation_prompt`,
+`bos_token`, `eos_token`) are refused. Any other name (Muse's
+`reasoning_strength`, `knowledge_cutoff`, `current_date`,
+`tool_namespace_descriptions`) takes the JSON value as sent. A model's
+`[models.<name>] chat_template_kwargs` setting supplies defaults the request's
+entries override by name; the literal completions route refuses the field.
 See the [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
 
 ### Responses

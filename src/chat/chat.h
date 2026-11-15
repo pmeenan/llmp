@@ -274,6 +274,18 @@ struct ValidatedMediaItem {
 };
 using MediaItem = ValidatedMediaItem;
 
+// The variables a request's chat_template_kwargs set beyond the named options
+// below (CTK): each name a top-level variable of the template that reads it
+// (ChatTemplate::ReadsVariable), its value the client's JSON. The values live
+// in `documents`, shared by copies of the conversation. A conversation that
+// has any renders through the template's interpreter (a native renderer
+// implements none of them).
+struct TemplateVariables {
+  std::vector<std::shared_ptr<const base::json::Document>> documents;
+  std::vector<std::pair<std::string, base::json::Value>> values;
+  bool empty() const { return values.empty(); }
+};
+
 struct Conversation {
   std::vector<Message> messages;
   std::vector<base::json::Value> tools;  // each as the client sent it
@@ -282,6 +294,7 @@ struct Conversation {
   std::optional<bool> enable_thinking;
   std::optional<std::string> reasoning_effort;
   std::optional<bool> preserve_thinking;  // Qwen3.8 and Gemma 4 read it
+  TemplateVariables template_variables;   // any other kwarg the template reads
   // A rendering's most bytes (an interpreted one's at most its template's
   // jinja::Limits::max_output_bytes too), and an interpreted rendering's
   // values' (0: its template's): serving sets them from what the request is
@@ -447,6 +460,10 @@ class ChatTemplate {
   // Whether a rendering may run through the interpreter (an interpreted
   // template, or a native one's fallback).
   bool interprets() const { return program_ != nullptr; }
+  // Whether the template reads the top-level variable `name` (what a
+  // chat_template_kwargs entry may set); false when it has no interpreter
+  // program to say.
+  bool ReadsVariable(std::string_view name) const;
   // The interpreter's live-value bound (its Limits').
   std::size_t max_live_bytes() const { return max_live_bytes_; }
   // An interpreted rendering's output bound (its Limits'); a conversation's
@@ -471,11 +488,50 @@ class ChatTemplate {
   const Template* native_ = nullptr;
   const ToolCallFormat* tool_calls_ = nullptr;
   std::unique_ptr<jinja::Template> program_;
+  std::vector<std::string> reads_;  // program_'s ReadVariables
   TokenFacts tokens_;
   std::vector<std::string> stop_;
   std::size_t max_bytes_ = jinja::Limits{}.max_output_bytes;
   std::size_t max_live_bytes_ = jinja::Limits{}.max_live_bytes;
 };
+
+// A request's or a model's chat_template_kwargs (CTK): a JSON object, held
+// as its own document. The names the runtime types are checked here: `thinking`,
+// `enable_thinking` and `preserve_thinking` must be booleans, `reasoning_effort`
+// one of the efforts (IsValidReasoningEffort); the variables the runtime owns
+// (messages, tools, documents, add_generation_prompt, bos_token, eos_token) are
+// refused; any other name takes any JSON value. Whether a template reads a
+// name is the caller's check (ChatTemplate::ReadsVariable). The error is the
+// client's message, naming the entry; `text` is the object as written.
+std::expected<std::shared_ptr<const base::json::Document>, std::string> ParseTemplateKwargs(
+    std::string_view text, std::size_t max_depth);
+// The same for an object already parsed (copied into its own document).
+std::expected<std::shared_ptr<const base::json::Document>, std::string> CopyTemplateKwargs(
+    base::json::Value object, std::size_t max_depth);
+
+// Why a chat_template_kwargs entry was refused: the client's message, and the
+// entry's name; `internal`: the model's own configured default is invalid.
+struct TemplateKwargsError {
+  std::string message;
+  std::string name;
+  bool internal = false;
+};
+
+// Sets a conversation's template options from chat_template_kwargs: the
+// model's configured defaults (a JSON object's text, "": none) and the
+// request's entries (null: none) over them name by name. Each name must be a
+// variable `tmpl` reads (ChatTemplate::ReadsVariable), else the entry is
+// refused, never ignored. `thinking` and `enable_thinking` are one option (a
+// template reads either); given different values, both are passed as sent
+// (`thinking` wins in DeepSeek's). They, reasoning_effort
+// (also accepted by `effort_ok`) and preserve_thinking set the conversation's
+// fields, which the native renderers read; any other name is kept in
+// Conversation::template_variables, as sent.
+std::expected<void, TemplateKwargsError> ApplyTemplateKwargs(
+    const ChatTemplate& tmpl, std::string_view defaults,
+    const std::shared_ptr<const base::json::Document>& request,
+    const std::function<bool(std::string_view)>& effort_ok, std::size_t max_depth,
+    Conversation& conversation);
 
 // The interpreter's rendering of a conversation, with the specials its
 // template text placed and the generation prompt's boundary where the
