@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 2
+[storage]
+data_dir = "{data}"
+installed = "{share}/artifacts"
+[client]
+bind = ["loopback"]
+port = {port}
+[models.qwen25]
+artifact = "d772b542199ce99a73dd2162fa68de0103da329ff15e830136e00197dbb68e48"
+context = 8192
+prefill_chunk = 1024
+max_slots = 4

@@ -462,6 +462,15 @@ TEST(Exl3ValidateTest, ReconstructionGemmsWriteColumnsOfAWiderOutput) {
   EXPECT_FALSE(exl3::CheckReconGemm(o).has_value());
   o.ldc = 151936;
   EXPECT_TRUE(exl3::CheckReconGemm(o).has_value());
+  // A workspace needs its address and size, 256-byte alignment and no overlap.
+  o.workspace = 500 * kMiB;
+  EXPECT_FALSE(exl3::CheckReconGemm(o).has_value());
+  o.workspace_bytes = exl3::kReconWorkspaceBytes;
+  EXPECT_TRUE(exl3::CheckReconGemm(o).has_value());
+  o.workspace += 16;
+  EXPECT_FALSE(exl3::CheckReconGemm(o).has_value());
+  o.workspace = o.w + 256;
+  EXPECT_FALSE(exl3::CheckReconGemm(o).has_value());
 }
 
 TEST(Exl3ValidateTest, ReconstructionScratchOverlapsNothingItFeeds) {
@@ -502,6 +511,16 @@ TEST(Exl3ValidateTest, ReconstructionScratchOverlapsNothingItFeeds) {
   bad = o;
   bad.bias = 60 * kMiB;
   EXPECT_TRUE(exl3::CheckReconstructedScratch(bad, false).has_value());
+  // The cuBLASLt workspace (D2f-1) is scratch too: apart from all of them.
+  bad = o;
+  bad.workspace = 200 * kMiB;
+  EXPECT_TRUE(exl3::CheckReconstructedScratch(bad, false).has_value());
+  for (const std::uint64_t inside : {o.x, o.xh, o.w, o.y}) {
+    bad.workspace = inside + 256;
+    EXPECT_FALSE(exl3::CheckReconstructedScratch(bad, false).has_value()) << inside;
+  }
+  bad.workspace = o.w - exl3::kReconWorkspaceBytes + 256;  // its tail reaches into w
+  EXPECT_FALSE(exl3::CheckReconstructedScratch(bad, false).has_value());
 }
 
 TEST(Exl3ValidateTest, UpstreamPathsAndSlices) {

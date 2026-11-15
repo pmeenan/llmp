@@ -451,6 +451,13 @@ D1, D2 and T9 landed; details in the audit above):
       against D-085's 0.90x ([report](experiments/m35-d2-exllamav3/README.md#against-the-reference-d-085)):
       find the gap (the reference reconstructs into cuBLAS at large rows) and
       close it; this is the EXL3 optimization item's open core.
+      *D2f-1 landed (2026-11-14, [report](experiments/m35-d2f1-recon-prefill/README.md)):*
+      the generic EXL3 source reconstructs into cuBLAS above 144 rows (fused
+      from 1,024) with a 16 MiB cuBLASLt workspace; Muse 30B prefill is
+      1.05-1.39x of ExLlamaV3 at 512/2K/8K (was 0.4-0.5x) and Qwen2.5 0.5B
+      4.5 bpw at 512 rows 0.996x. **Open:** Qwen 2K/8K at 0.75x/0.62x, outside
+      the linears (T40 D64 masked-GQA attention and F32 elementwise work;
+      D2f-2/D2f-3), Muse decode -20%.
       Its 0.18-0.39x baseline was measured under CUDA 13.4 and cuBLAS 13.8.0.4,
       the cuBLAS under which `recon_gemm`'s cuBLASLt pins were chosen;
       re-measure it on the 13.5 build (D-131) first. Also owed (D5 review,
@@ -569,7 +576,7 @@ D1, D2 and T9 landed; details in the audit above):
       GGML's block layout (gpt-oss BF16 vs vLLM prefill -61% to -65%, decode
       -10%); BF16 norms and router bias widened at import if measured; NVFP4
       attention projections on `fp8_scaled.split` (Ornith/Muse prefill -36% to
-      -66% vs vLLM); EXL3 8K prefill -76%, decode -21% (Muse); a serving-level
+      -66% vs vLLM); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse); a serving-level
       ExLlamaV3 comparison (`exl3_speed.py` is a one-prompt harness).
 - [ ] **F4 follow-ups**: ~~sinks operand on `fused.owner_attention` and
       `ggml.flash_attn_ext.owners*` (+2.2 ms a C4 step)~~ *done (F4a,

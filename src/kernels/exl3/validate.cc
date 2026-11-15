@@ -657,6 +657,18 @@ std::expected<void, KernelFailure> CheckReconGemm(const ReconGemmOperands& o) {
       return checked;
     }
   }
+  if ((o.workspace == 0) != (o.workspace_bytes == 0)) {
+    return Rejected("a cuBLASLt workspace needs both its address and its size");
+  }
+  if (o.workspace_bytes != 0) {
+    const Range workspace{"workspace", o.workspace, o.workspace_bytes};
+    if (auto checked = CheckRange(workspace, 256); !checked) {
+      return checked;
+    }
+    if (auto disjoint = Disjoint(workspace, {w, x, y}); !disjoint) {
+      return disjoint;
+    }
+  }
   return Disjoint(y, {w, x});
 }
 
@@ -702,11 +714,15 @@ std::expected<void, KernelFailure> CheckReconstructedScratch(const Reconstructed
   if (auto disjoint = Disjoint(xh, {x, y}); !disjoint) {
     return disjoint;
   }
+  const Range workspace{"workspace", o.workspace, o.workspace == 0 ? 0 : kReconWorkspaceBytes};
+  if (auto disjoint = Disjoint(workspace, {x, xh, w, y}); !disjoint) {
+    return disjoint;
+  }
   // Nothing the path writes may hold a tensor it reads later: the weights
   // (read by every slice), and the bias (read last).
   const Range bias{"the bias", o.bias,
                    o.bias == 0 ? 0 : Half(static_cast<std::uint64_t>(o.weights.n))};
-  for (const Range& written : {xh, w, y}) {
+  for (const Range& written : {xh, w, y, workspace}) {
     if (auto disjoint = Disjoint(
             written, {TrellisRange(o.weights), SuhRange(o.weights), SvhRange(o.weights), bias});
         !disjoint) {

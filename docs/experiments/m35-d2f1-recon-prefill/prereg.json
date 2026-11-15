@@ -1,0 +1,39 @@
+{
+ "schema": 1,
+ "slice": "M3.5 D2f-1: EXL3 reconstruct-into-cuBLAS for prefill rows in the generic (device) source",
+ "registered": "2026-11-14, before any d2f1 measurement job",
+ "change": "the generic EXL3 source ranks exl3.device.linear.reconstruct (145-1023 rows) and .reconstruct_fused (>= 1024 rows) above the packed GEMM (priority 4 > 1), ExLlamaV3 v1.6.6's own crossover (exl3.py AUTO_RECONSTRUCT_THRESHOLD = 144, fused from 1,024 rows; validate.cc UpstreamPath). Decode (<= 144 rows) is unchanged.",
+ "checkpoints": {
+  "muse": "turboderp/Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc (muse_glimmer, dense, 4.0 bpw mul1)",
+  "qwen45": "blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.5bpw@030d3a41 (qwen2, mcg), artifact d772b542",
+  "qwen40": "blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.0bpw@7009334d (qwen2, mcg), artifact e931b03c (quality only)"
+ },
+ "speed": {
+  "host": "spark (spark-c4e2), spark-job --gpu",
+  "arms": ["d2f1 spark-native llmp-runtime", "main's refbuild llmp-runtime (same artifact)", "ExLlamaV3 v1.6.6 llmp-exl3-reference:20261103, its own Generator (m35-muse-glimmer-30b/exl3_speed.py)"],
+  "workload": "C1, exact token IDs, depths 512, 2048 and 8192, 1 warm-up then 3 repeats (reference) and 5 repeats (native, bench.py speed), each model's own prefill chunk",
+  "metric": "prefill tok/s (depth / time to first token) per depth; decode tok/s recorded",
+  "rules": {
+   "d085": "d2f1 prefill median >= 0.90 x ExLlamaV3's median at each depth and model",
+   "no_regression": "d2f1 median prefill and decode tok/s >= 0.90 x main's at each cell (D-085 coarse check)"
+  },
+  "decision_tree": {
+   "both_pass": "land; record the table",
+   "no_regression_fails": "diagnose (host overhead of per-run cuBLASLt heuristic, slicing, workspace) and fix before landing; never land a regression",
+   "d085_fails_only": "find the gap by ordinary counters (per-chunk time, launches); try a bounded cuBLASLt workspace (upstream's heuristic used 16 MiB) and caching the per-shape algorithm; if it still fails, land the improvement and record the remaining ratio as open (D2f-2/D2f-3)"
+  }
+ },
+ "quality": {
+  "muse": {
+   "truth": "ExLlamaV3 v1.6.6 teacher-forced logits on prompts-short.json (m35-muse-glimmer-30b gate2.sh exl3)",
+   "native": "d2f1 at prefill chunk 512 (reconstruct) and 1024 (reconstruct_fused); main at chunk 512",
+   "bounds": "bounds-short.json of m35-muse-glimmer-30b (sha256 as committed: max_hard_mismatches 9, |PPL change| <= 2.0%, mean |dNLL| <= 0.07), and paired mean |dNLL|(d2f1) <= 1.10 x mean |dNLL|(main) + 0.001 nats unless d2f1 is closer to the truth (rule 11)"
+  },
+  "qwen": {
+   "truth": "ExLlamaV3 v1.6.6 Model.forward over the 803 token IDs of passage 100004 (m35-d2-exllamav3 ref_score.py)",
+   "native": "d2f1 and main at prefill_chunk 512 (d2f1: all 803 rows reconstructed: chunks of 512 and 291) and 1024 (803 rows, one reconstruct chunk), both rates",
+   "bounds": "per rate: |mean NLL(d2f1) - mean NLL(ref)| <= 0.01 nats; paired mean |d2f1 - ref| <= 1.10 x paired mean |main - ref| + 0.001 nats, main measured in this slice at prefill_chunk 512 (its packed GEMM at those rows), unless d2f1 is closer to the truth (rule 11); max |d2f1 - ref| <= 0.5 nats"
+  },
+  "on_fail": "a fail is a fail: no bound is widened; investigate the reconstruction path's numerics against the reference"
+ }
+}

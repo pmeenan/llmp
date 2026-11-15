@@ -200,7 +200,11 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
       ASSERT_FALSE(candidates.empty()) << rows << " " << invariant;
       const std::string first = registry->at(candidates.front()).name;
       const bool tiles = !invariant && rows >= 17 && rows <= 144;
-      EXPECT_EQ(first, tiles ? "exl3.device.linear.gemm.row_tiles" : "exl3.device.linear.gemm")
+      // Past 144 rows a plain query takes the reconstruction (D2f-1).
+      const bool reconstruct = !invariant && rows > 144;
+      EXPECT_EQ(first, tiles         ? "exl3.device.linear.gemm.row_tiles"
+                       : reconstruct ? "exl3.device.linear.reconstruct"
+                                     : "exl3.device.linear.gemm")
           << rows << " " << invariant;
       for (const auto i : candidates)
         if (invariant || rows < 17 || rows > 144)
@@ -1353,6 +1357,12 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->priority, 2);
     } else if (native_name == "exl3.device.linear.gemm") {
       EXPECT_EQ(impl.capability->priority, 1);
+    } else if (native_name == "exl3.device.linear.reconstruct" ||
+               native_name == "exl3.device.linear.reconstruct_fused") {
+      // Upstream's crossover (D2f-1): above the packed GEMM past 144 rows,
+      // below the pinned sources' reconstructions.
+      EXPECT_EQ(impl.capability->priority, 3);
+      EXPECT_FALSE(impl.capability->row_invariant);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }
@@ -1402,8 +1412,39 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
                                        .arch = 121};
   const auto candidates_200 = execution::Candidates(*registry, query_200);
   ASSERT_GE(candidates_200.size(), 2U);
-  EXPECT_EQ(registry->at(candidates_200[0]).name, "exl3.device.linear.gemm");
-  EXPECT_EQ(registry->at(candidates_200[1]).name, "exl3.device.linear.reconstruct");
+  EXPECT_EQ(registry->at(candidates_200[0]).name, "exl3.device.linear.reconstruct");
+  EXPECT_EQ(registry->at(candidates_200[1]).name, "exl3.device.linear.gemm");
+
+  // From 1,024 rows the fused reconstruction leads; through 144 the packed paths stay.
+  for (const auto& [rows, first] : {std::pair{144, "exl3.device.linear.gemm.row_tiles"},
+                                    std::pair{145, "exl3.device.linear.reconstruct"},
+                                    std::pair{1023, "exl3.device.linear.reconstruct"},
+                                    std::pair{1024, "exl3.device.linear.reconstruct_fused"},
+                                    std::pair{4096, "exl3.device.linear.reconstruct_fused"}}) {
+    SCOPED_TRACE(rows);
+    auto local = kg::TensorArena::Create(16).value();
+    auto at = Make(local.context(), rows, 896, 896, Encoding::kF16, 4);
+    std::array at_operands{operand(0, at.inputs[0]), operand(1, at.inputs[1]),
+                           operand(execution::kOutputOperand, at.output)};
+    execution::CapabilityQuery at_query{.op = at.node.key,
+                                        .operands = at_operands,
+                                        .rows = static_cast<std::uint64_t>(rows),
+                                        .k = 896,
+                                        .n = 896,
+                                        .arch = 121};
+    const auto ranked = execution::Candidates(*registry, at_query);
+    ASSERT_FALSE(ranked.empty());
+    EXPECT_EQ(registry->at(ranked[0]).name, first);
+    // A D-092 verify plan keeps the row-invariant packed GEMM (to 128 rows).
+    at_query.row_invariant = true;
+    const auto invariant = execution::Candidates(*registry, at_query);
+    if (rows > 128) {
+      EXPECT_TRUE(invariant.empty());  // the packed GEMM's row-invariant limit (AcceptsLinear)
+    } else {
+      ASSERT_FALSE(invariant.empty());
+      EXPECT_EQ(registry->at(invariant[0]).name, "exl3.device.linear.gemm");
+    }
+  }
 
   const auto plan = ex::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 1, 2048, 6144,
                                              4, ex::Output::kF32);

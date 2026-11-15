@@ -327,7 +327,14 @@ struct ReconGemmOperands {
   int n = 0;
   int ldc = 0;
   Output output = Output::kF16;
+  // Unpinned GEMMs only: a cuBLASLt workspace (256-byte aligned, 0 for none),
+  // which lets the heuristic take algorithms that need one (slice D2f-1).
+  std::uint64_t workspace = 0;
+  std::uint64_t workspace_bytes = 0;
 };
+// The workspace one reconstruction linear's unpinned GEMMs share (upstream's
+// heuristic gives cuBLASLt 16 MiB).
+inline constexpr std::uint64_t kReconWorkspaceBytes = 16ULL << 20;
 std::expected<void, KernelFailure> CheckReconGemm(const ReconGemmOperands& operands);
 
 // The paths of one linear (linear.h).
@@ -356,6 +363,8 @@ struct ReconstructedOperands {
   Output output = Output::kF16;
   int m = 0;
   std::uint64_t bias = 0;
+  // kReconWorkspaceBytes after w, or 0 for none.
+  std::uint64_t workspace = 0;
 };
 // What the per-launch checks cannot see across launches: the scratch the
 // path writes (xh, then w for each slice) overlaps nothing it later reads

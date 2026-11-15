@@ -151,6 +151,13 @@ class Call final : public SelectedCall {
   Call(const kernels::SelectedSource* owner, Kind kind, const execution::Implementation* native,
        base::Sha256Digest identity)
       : SelectedCall(owner), kind(kind), native(native), identity(identity) {}
+  // Unpinned reconstruction GEMMs take cuBLASLt's heuristic within a
+  // workspace; pinned algorithms need none.
+  std::uint64_t WorkspaceBytes() const {
+    return !algorithms.empty() && algorithms.front().config == decltype(LtAlgorithm::config){}
+               ? kReconWorkspaceBytes
+               : 0U;
+  }
   std::uint64_t scratch_bytes() const override {
     if (kind == Kind::kBias) return 0;
     if (kind == Kind::kRouted) {
@@ -166,7 +173,7 @@ class Call final : public SelectedCall {
     if (kind == Kind::kGemm || kind == Kind::kGemv) return conversion + input;
     const auto slice = Align(static_cast<std::uint64_t>(k) *
                              static_cast<unsigned>(std::min(n, kReconstructSliceColumns)) * 2U);
-    return conversion + slice + (kind == Kind::kFused ? 0 : input);
+    return conversion + slice + WorkspaceBytes() + (kind == Kind::kFused ? 0 : input);
   }
   std::uint64_t host_bytes() const override {
     // At most 16 reconstruction slices. Cover both descriptors (2 KiB),
@@ -362,14 +369,18 @@ class Call final : public SelectedCall {
       const bool fused = kind == Kind::kFused;
       const auto input_bytes =
           fused ? 0 : Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
-      bound->recon = {.weights = weights,
-                      .x = product_input,
-                      .xh = fused ? 0 : scratch.base,
-                      .w = scratch.base + input_bytes,
-                      .y = Address(y),
-                      .output = output,
-                      .m = rows,
-                      .bias = 0};
+      bound->recon = {
+          .weights = weights,
+          .x = product_input,
+          .xh = fused ? 0 : scratch.base,
+          .w = scratch.base + input_bytes,
+          .y = Address(y),
+          .output = output,
+          .m = rows,
+          .bias = 0,
+          .workspace = WorkspaceBytes() == 0
+                           ? 0
+                           : scratch.base + input_bytes + Align(ReconstructScratchBytes(weights))};
       bound->algorithms = algorithms;
       auto checked = CheckReconstructedScratch(bound->recon, fused);
       if (!checked) return std::unexpected(Convert(checked.error()));
@@ -385,7 +396,9 @@ class Call final : public SelectedCall {
             .k = k,
             .n = algorithm.n,
             .ldc = n,
-            .output = output};
+            .output = output,
+            .workspace = bound->recon.workspace,
+            .workspace_bytes = WorkspaceBytes()};
         auto accepted = runtime.gemm->Check(product, algorithm, runtime.launch->sm_count());
         if (!accepted) return std::unexpected(Convert(accepted.error()));
         column += algorithm.n;
@@ -821,19 +834,27 @@ class Source final : public kernels::SelectedSource {
         declarations_.erase(declarations_.begin() + static_cast<std::ptrdiff_t>(i));
       }
       const std::uint32_t dev_arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 0U;
+      // Past upstream's AUTO_RECONSTRUCT_THRESHOLD (144 rows; exl3.py, v1.6.6) ExLlamaV3
+      // reconstructs the weights into F16 workspace and multiplies with cuBLAS, fused from
+      // 1,024 rows; the generic source follows the same crossover (UpstreamPath) and ranks
+      // those paths above the packed GEMM there (slice D2f-1,
+      // docs/experiments/m35-d2f1-recon-prefill/). Their ranges meet neither the GEMV's
+      // (8 rows) nor the row tiles' (144); at 3 they stay below the pinned sources' own
+      // reconstructions (4), which DeviceSelectedSource composes with this one. They are
+      // not row-invariant, so D-092 verify plans keep the packed GEMM at any row count.
       for (auto& declaration : declarations_) {
         if (declaration.name.ends_with(".linear.reconstruct")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = 145;
           declaration.capability->shape.max_rows = 1023;
           declaration.capability->needs_tuning = false;
-          declaration.capability->priority = 0;
+          declaration.capability->priority = 3;
         } else if (declaration.name.ends_with(".linear.reconstruct_fused")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = 1024;
           declaration.capability->shape.max_rows = kMaxRows;
           declaration.capability->needs_tuning = false;
-          declaration.capability->priority = 0;
+          declaration.capability->priority = 3;
         } else {
           declaration.capability->priority =
               declaration.name.ends_with(".linear.gemv")

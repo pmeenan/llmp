@@ -137,7 +137,9 @@ std::expected<void, KernelFailure> ReconstructedLinear(LaunchContext& launch, Re
                         .k = w.k,
                         .n = columns,
                         .ldc = w.n,
-                        .output = o.output});
+                        .output = o.output,
+                        .workspace = o.workspace,
+                        .workspace_bytes = o.workspace == 0 ? 0 : kReconWorkspaceBytes});
     if (auto checked = CheckReconstruct(reconstructs.back()); !checked) {
       return checked;
     }

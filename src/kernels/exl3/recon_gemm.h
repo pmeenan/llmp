@@ -18,6 +18,12 @@
 // alpha 1 and beta 0, the device's SM count targeted, no workspace (none of
 // the pinned algorithms uses one; cublasLtMatmulAlgoCheck must agree).
 //
+// An all-zero configuration (the generic source's unpinned shapes) takes
+// cuBLASLt's heuristic instead, within the operands' workspace (16 MiB in
+// the generic source); its choice is kept per GEMM (m, k, n, ldc, output,
+// SMs, operand alignment, workspace size), so the heuristic
+// runs once a shape, not at every check and launch (slice D2f-1).
+//
 // Create refuses unless the loaded cuBLASLt is the pinned one and none of
 // cuBLAS's own numerics switches is set in the environment, as
 // kernels/ggml/cublas.h does. One instance per device, used on the device
@@ -69,12 +75,15 @@ class ReconGemm {
 
  private:
   struct Prepared;
-  explicit ReconGemm(cublasLtContext* handle) : handle_(handle) {}
+  // Unpinned GEMMs' heuristic choices, one per distinct GEMM (recon_gemm.cc).
+  struct Heuristics;
+  ReconGemm(cublasLtContext* handle, std::unique_ptr<Heuristics> heuristics);
   std::expected<std::unique_ptr<Prepared>, KernelFailure> Prepare(const ReconGemmOperands& operands,
                                                                   const LtAlgorithm& algorithm,
                                                                   int sm_count) const;
 
   cublasLtContext* handle_;
+  std::unique_ptr<Heuristics> heuristics_;
 };
 
 }  // namespace llmp::kernels::exl3

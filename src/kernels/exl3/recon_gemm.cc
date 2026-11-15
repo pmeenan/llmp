@@ -8,14 +8,18 @@
 #include <cuda_runtime_api.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "kernels/exl3/launch.h"
@@ -90,6 +94,19 @@ std::string Status(cublasStatus_t status) { return cublasLtGetStatusString(statu
 
 }  // namespace
 
+// The heuristic's algorithm for each unpinned GEMM a plan has checked or run.
+// One entry per distinct (m, k, n, ldc, output, SMs, operand alignment):
+// bounded by the shapes the bound plans hold (m at most kMaxRows), about
+// 100 bytes each, with no count cap.
+struct ReconGemm::Heuristics {
+  using Key = std::tuple<int, int, int, int, int, int, std::uint32_t, std::uint64_t>;
+  std::mutex mutex;
+  std::map<Key, cublasLtMatmulAlgo_t> chosen;
+};
+
+ReconGemm::ReconGemm(cublasLtContext* handle, std::unique_ptr<Heuristics> heuristics)
+    : handle_(handle), heuristics_(std::move(heuristics)) {}
+
 std::expected<std::unique_ptr<ReconGemm>, KernelFailure> ReconGemm::Create() {
   if (const std::size_t loaded = cublasLtGetVersion(); loaded != kPinned) {
     return Rejected(std::format("cuBLASLt {} is loaded; this build needs {}", loaded, kPinned));
@@ -108,7 +125,7 @@ std::expected<std::unique_ptr<ReconGemm>, KernelFailure> ReconGemm::Create() {
   if (const cublasStatus_t status = cublasLtCreate(&handle); status != CUBLAS_STATUS_SUCCESS) {
     return Rejected("cublasLtCreate failed: " + Status(status));
   }
-  return std::unique_ptr<ReconGemm>(new ReconGemm(handle));
+  return std::unique_ptr<ReconGemm>(new ReconGemm(handle, std::make_unique<Heuristics>()));
 }
 
 ReconGemm::~ReconGemm() { (void)cublasLtDestroy(handle_); }
@@ -170,14 +187,38 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
   const bool is_unpinned = algorithm.config == decltype(algorithm.config){};
   cublasLtMatmulAlgo_t& algo = prepared->algo;
   if (is_unpinned) {
+    // cuBLASLt assumes 256-byte operands unless told otherwise and never sees
+    // the addresses; CheckReconGemm guarantees only 16, so the heuristic is
+    // told the operands' actual alignment (at most 256), which is in the key.
+    const std::uint64_t address_bits = o.w | o.x | o.y;
+    const auto alignment = static_cast<std::uint32_t>(
+        address_bits == 0 ? 256U
+                          : std::min<std::uint64_t>(256U, address_bits & (~address_bits + 1U)));
+    const Heuristics::Key key{
+        o.m, o.k, o.n, o.ldc, static_cast<int>(o.output), sm_count, alignment, o.workspace_bytes};
+    {
+      const std::lock_guard lock(heuristics_->mutex);
+      if (const auto found = heuristics_->chosen.find(key); found != heuristics_->chosen.end()) {
+        algo = found->second;
+        return prepared;
+      }
+    }
     cublasLtMatmulPreference_t pref = nullptr;
     status = cublasLtMatmulPreferenceCreate(&pref);
     if (status != CUBLAS_STATUS_SUCCESS) {
       return Rejected("cublasLtMatmulPreferenceCreate failed: " + Status(status));
     }
-    const std::uint64_t max_workspace = 0;
+    const std::uint64_t max_workspace = o.workspace_bytes;
     status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                   &max_workspace, sizeof(max_workspace));
+    for (const cublasLtMatmulPreferenceAttributes_t attribute :
+         {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+          CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status =
+            cublasLtMatmulPreferenceSetAttribute(pref, attribute, &alignment, sizeof alignment);
+      }
+    }
     cublasLtMatmulHeuristicResult_t heuristic{};
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {
@@ -187,10 +228,12 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
     }
     (void)cublasLtMatmulPreferenceDestroy(pref);
     if (status != CUBLAS_STATUS_SUCCESS || returned < 1 ||
-        heuristic.state != CUBLAS_STATUS_SUCCESS || heuristic.workspaceSize != 0) {
-      return Rejected("cuBLASLt found no zero-workspace heuristic algorithm for this GEMM");
+        heuristic.state != CUBLAS_STATUS_SUCCESS || heuristic.workspaceSize > o.workspace_bytes) {
+      return Rejected("cuBLASLt found no heuristic algorithm within the workspace for this GEMM");
     }
     algo = heuristic.algo;
+    const std::lock_guard lock(heuristics_->mutex);
+    heuristics_->chosen.emplace(key, algo);
     return prepared;
   }
   const std::uint64_t algo_id = algorithm.config[0];
@@ -251,11 +294,11 @@ std::expected<void, KernelFailure> ReconGemm::Run(LaunchContext& launch, const R
   const float beta = 0.0F;
   return launch.Run([&](void* stream) -> std::expected<void, KernelFailure> {
     // NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
-    const cublasStatus_t launched =
-        cublasLtMatmul(handle_, descriptors.operation, &alpha, reinterpret_cast<const void*>(o.w),
-                       descriptors.a, reinterpret_cast<const void*>(o.x), descriptors.b, &beta,
-                       reinterpret_cast<void*>(o.y), descriptors.d, reinterpret_cast<void*>(o.y),
-                       descriptors.d, &algo, nullptr, 0, static_cast<cudaStream_t>(stream));
+    const cublasStatus_t launched = cublasLtMatmul(
+        handle_, descriptors.operation, &alpha, reinterpret_cast<const void*>(o.w), descriptors.a,
+        reinterpret_cast<const void*>(o.x), descriptors.b, &beta, reinterpret_cast<void*>(o.y),
+        descriptors.d, reinterpret_cast<void*>(o.y), descriptors.d, &algo,
+        reinterpret_cast<void*>(o.workspace), o.workspace_bytes, static_cast<cudaStream_t>(stream));
     // NOLINTEND(performance-no-int-to-ptr)
     if (launched != CUBLAS_STATUS_SUCCESS) {
       return std::unexpected(KernelFailure{.error = KernelError::kUnknown,
