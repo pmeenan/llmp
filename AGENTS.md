@@ -324,10 +324,11 @@ the commit gate.
    measurements, so locally run only light commands (edits, version control,
    rsync/ssh, grep, short scripts, clang-format on a few files). Builds, test
    suites, linters over many files and anything that keeps cores busy run on a
-   Spark through the installed `~/.local/bin/spark-job` (`--gpu` exclusive for
-   timing, measurement and `models` work (any selection with DeepSeek or
-   Qwen3.8, so plain `-L models`); `--gpu-functional --mem SIZE` only for
-   functional GPU work measured below SIZE, beside builds while it fits;
+   Spark through the installed `~/.local/bin/spark-job` (`--gpu` exclusive only for
+   timing (speed gates, benchmarks, profiles) and for `models` selections that
+   load DeepSeek or Qwen3.8, so plain `-L models`; everything else on a GPU,
+   quality gates and dumps included, is `--gpu-functional --mem SIZE` at its
+   measured peak, beside builds while it fits;
    `--shared`, at most two at a time, for builds and other tests (`--gpu` jobs drop the page cache first, `--keep-cache` opts out; owner, 2026-11-15); never a
    build beside timing work), or, if
    it needs the workstation, under `hostlock shared --label "llmp: <what>" --
