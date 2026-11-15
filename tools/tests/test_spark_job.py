@@ -1480,7 +1480,131 @@ class SparkJobTest(unittest.TestCase):
         self.assertFalse(gate.try_admit())
         self.assertEqual([i["name"] for i in gate.ahead], ["early"])
         self.assertFalse(late.try_admit())
-        self.assertIn("early (shared, ticket 3), is not a ticketed exclusive job", late.no_backfill)
+        self.assertIn("an exclusive job waits ahead", late.no_backfill)
+
+    def big_and_head(self, make, big_mem=48, head_mem=90):
+        """A running 48G functional job (--timeout 3600) and a waiting 90G functional head that cannot fit beside it."""
+        big = make("functional", ticket=1, name="big", mem=big_mem << 30)
+        self.assertTrue(big.try_admit())
+        self.running_record("big", "functional", 1, time.time(), 3600, mem=big_mem << 30)
+        self.record("head", "functional", 2, timeout=600, mem=head_mem << 30)
+        head = make("functional", ticket=2, name="head", timeout=600, mem=head_mem << 30)
+        self.assertFalse(head.try_admit())
+        self.assertIsNotNone(head.memory)
+        return big, head
+
+    def test_a_job_is_backfilled_behind_a_head_waiting_for_memory(self):
+        # 2026-11-15: a 48G job ran, a 90G functional job waited for memory, and a shared build
+        # that fit beside the 48G job waited behind it for two hours.
+        make, root = self.admission()
+        big, head = self.big_and_head(make)
+        self.record("build", "shared", 3, timeout=600)
+        build = make("shared", ticket=3, name="build", timeout=600)
+        self.assertTrue(build.try_admit(), build.no_backfill)
+        self.assertEqual(build.backfill["ahead_of"], "head")
+        self.assertEqual(build.backfill["passed"], ["head"])
+        self.assertLess(build.backfill["ends_by"], build.backfill["head_starts_by"])
+        self.assertAlmostEqual(build.backfill["head_starts_by"], time.time() + 3610, delta=5)
+        build.close()
+        shutil.rmtree(root / "build")
+        # A job that would not delay it (its 16G leaves room for the head after the 48G job ends)
+        # may run longer than the head waits: it holds nothing the head needs then.
+        self.record("long", "shared", 4, timeout=7200)
+        long = make("shared", ticket=4, name="long", timeout=7200)
+        self.assertTrue(long.try_admit(), long.no_backfill)
+
+    def test_a_backfill_that_would_delay_the_head_is_refused(self):
+        make, _ = self.admission()
+        self.big_and_head(make)
+        # 50G fits beside the 48G job now, but held past its end it leaves the head 90G+8G short.
+        self.record("fat", "shared", 3, timeout=7200, mem=50 << 30)
+        fat = make("shared", ticket=3, name="fat", timeout=7200, mem=50 << 30)
+        self.assertFalse(fat.try_admit())
+        self.assertIn("it would delay head (functional, ticket 2)", fat.no_backfill)
+        self.assertIsNone(fat.slot_fd)
+        # The same 50G with a --timeout that ends before the 48G job does is fine, and no --timeout is not.
+        self.record("brief", "shared", 4, timeout=60, mem=50 << 30)
+        brief = make("shared", ticket=4, name="brief", timeout=60, mem=50 << 30)
+        self.assertTrue(brief.try_admit(), brief.no_backfill)
+        brief.close()
+        self.record("open", "shared", 5, mem=1 << 30)
+        unbounded = make("shared", ticket=5, name="open", mem=1 << 30)
+        self.assertFalse(unbounded.try_admit())
+        self.assertIn("no --timeout", unbounded.no_backfill)
+
+    def test_a_job_that_needs_no_slot_passes_a_head_waiting_for_a_slot(self):
+        make, _ = self.admission()
+        for t, timeout in ((1, 3600), (2, 600)):
+            holder = make("shared", ticket=t, name=f"run{t}")
+            self.assertTrue(holder.try_admit())
+            self.running_record(f"run{t}", "shared", t, time.time(), timeout)
+        self.record("head", "shared", 3, timeout=600)
+        self.assertFalse(make("shared", ticket=3, name="head", timeout=600).try_admit())
+        # A shared job has no slot left; a functional one, though it outlasts the slot, takes none.
+        self.record("build", "shared", 4, timeout=60)
+        self.assertFalse(make("shared", ticket=4, name="build", timeout=60).try_admit())
+        self.record("model", "functional", 5, timeout=7200, mem=8 << 30)
+        model = make("functional", ticket=5, name="model", timeout=7200, mem=8 << 30)
+        self.assertTrue(model.try_admit(), model.no_backfill)
+        self.assertEqual(model.backfill["ahead_of"], "head")
+        # With its memory the head no longer fits: a functional job that takes it is refused.
+        self.record("huge", "functional", 6, timeout=7200, mem=100 << 30)
+        huge = make("functional", ticket=6, name="huge", timeout=7200, mem=100 << 30)
+        self.assertFalse(huge.try_admit())
+
+    def test_nothing_is_backfilled_beside_or_ahead_of_an_exclusive_job(self):
+        make, root = self.admission()
+        big, head = self.big_and_head(make)
+        # An exclusive job waiting behind the head: nothing is admitted past it.
+        self.record("gate", "exclusive", 3)
+        self.assertFalse(make("exclusive", ticket=3, name="gate").try_admit())
+        self.record("build", "shared", 4, timeout=60)
+        build = make("shared", ticket=4, name="build", timeout=60)
+        self.assertFalse(build.try_admit())
+        self.assertIn("an exclusive job waits ahead", build.no_backfill)
+        self.assertIsNone(build.slot_fd)
+        # An exclusive job running: no backfill, and the class lock refuses it anyway.
+        big.close()
+        for gone in ("big", "gate"):
+            shutil.rmtree(root / gone)
+        run = make("exclusive", ticket=0, name="run")  # as if it ran before them all
+        self.assertTrue(run.try_admit())
+        self.running_record("run", "exclusive", 0, time.time(), 3600)
+        self.record("late", "shared", 6, timeout=60)
+        late = make("shared", ticket=6, name="late", timeout=60)
+        self.assertFalse(late.try_admit())
+        self.assertIn("run runs exclusive", late.no_backfill)
+
+    def test_nothing_is_backfilled_when_a_running_or_waiting_job_has_no_bound(self):
+        make, root = self.admission()
+        big, head = self.big_and_head(make)
+        self.running_record("big", "functional", 1, time.time(), None, mem=48 << 30)
+        self.record("build", "shared", 3, timeout=60)
+        build = make("shared", ticket=3, name="build", timeout=60)
+        self.assertFalse(build.try_admit())
+        self.assertIn("big runs without a --timeout", build.no_backfill)
+        self.running_record("big", "functional", 1, time.time(), 3600, mem=48 << 30)
+        self.record("head", "functional", 2, mem=90 << 30)  # the head has no --timeout
+        self.assertFalse(build.try_admit())
+        self.assertIn("a job ahead has no --timeout", build.no_backfill)
+
+    def test_a_backfilled_job_runs_beside_a_head_waiting_for_memory(self):
+        release = self.tmp / "release"
+        self.start("big", "--gpu-functional", "--mem", "60G", "--timeout", "600", "--", "bash", "-c",
+                   f"{self.mark('big-start')}; {self.until(release)}")
+        self.wait_for(lambda: self.marks() == ["big-start"])
+        self.ordered_job("head", "--gpu-functional", "--mem", "70G")  # 60 + 70 + 8 > 128
+        self.wait_for(lambda: self.state("head").get("gpu_waiting"))
+        self.start("build", "--shared", "--timeout", "60", "--", "bash", "-c", self.mark("build"))
+        self.assertEqual(self.wait("build")[0].returncode, 0)
+        self.assertEqual(self.marks(), ["big-start", "build"])  # before "head", which still waits
+        state = self.state("build")
+        self.assertEqual(state["backfill"]["ahead_of"], "head")
+        self.assertIn("backfilled ahead of head", self.run_tool("status", "build").stdout)
+        self.assertIn("backfilled", self.run_tool("busy").stdout + pathlib.Path(state["log"]).read_text())
+        release.touch()
+        self.assertEqual(self.wait("head")[0].returncode, 0)
+        self.assertEqual(self.marks()[-2:], ["head-start", "head-end"])
 
     def test_a_functional_job_is_backfilled_beside_shared_ones_while_memory_fits(self):
         make, _ = self.admission()
@@ -1696,6 +1820,42 @@ class BackfillSimulationTest(unittest.TestCase):
         self.assertGreater(len(backfilled), 5)
         release = 3600.0 + 10.0 + self.tool["teardown_bound"]({"grace": 10.0})
         self.assertLessEqual(start, release + 1)
+
+    def test_a_stream_of_backfills_never_delays_a_head_waiting_for_memory(self):
+        # A 48G blocker runs its full 3600 s --timeout; a 90G head waits for memory; 50G shared jobs
+        # (--timeout 300, real length 300 or an overrun) arrive every 60 s. The head starts when
+        # the blocker's supervisor lets go, never later, though many jobs were backfilled.
+        tool, decide, teardown = self.tool, self.tool["backfill_decision"], self.tool["teardown_bound"]
+        gib = 1 << 30
+        capacity = (128 * gib, 0, 8 * gib)
+        blocker = dict(self.job("blocker", "functional", 1, 3600.0, admitted=0.0), mem=48 * gib)
+        head = dict(self.job("head", "functional", 2, 600.0), mem=90 * gib)
+        release = 3610.0  # the blocker's end bound; it ends exactly there
+        for real in (300.0, float("inf")):
+            running = [(blocker, release)]
+            waiting, filled = [], 0
+            for step in range(4000):
+                at = float(step)
+                running = [(j, end) for j, end in running if end > at]
+                if step % 60 == 0:
+                    waiting.append(dict(self.job(f"s{step}", "shared", 10 + step, 300.0), mem=50 * gib))
+                for job in list(waiting):
+                    reserved = sum(j["mem"] for j, _ in running)
+                    ahead = [head] + [w for w in waiting if w["ticket"] < job["ticket"]]
+                    record, _ = decide(job, ahead, [j for j, _ in running] + [head] + waiting, at,
+                                       2, (capacity[0], reserved, capacity[2]))
+                    fits = reserved + job["mem"] + capacity[2] <= capacity[0] and len(running) < 2
+                    if record and fits:
+                        waiting.remove(job)
+                        job["admitted"] = at
+                        end = at + 300.0 if real == 300.0 else at + 300.0 + 10.0 + teardown(job)
+                        running.append((job, end))
+                        filled += 1
+                if at >= release and not any(end > at for _, end in running):
+                    break
+                if at == release:  # the head fits once the blocker is gone and the backfills ended
+                    self.assertTrue(all(end <= release for _, end in running), (real, running))
+            self.assertGreater(filled, 3)
 
     def test_odd_records_have_no_bound(self):
         end_bound = self.tool["end_bound"]

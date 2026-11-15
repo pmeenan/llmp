@@ -626,13 +626,32 @@ not a second time from the internet.
   `--timeout` or `--step-timeout` that is not a finite number above 0 and
   a `--grace` below 0 (unbounded or negative values made bounds lie). Nothing is
   backfilled while a running job has no bound (no `--timeout`, or a lost
-  supervisor's surviving group), while an exclusive job runs, or past a
-  head that is itself shared or functional (waiting for a slot or memory).
+  supervisor's surviving group) or while an exclusive job runs.
   Exclusive jobs are never backfilled: they keep their order among
   themselves and behind the jobs that arrived before them. Functional jobs
   take part on both sides: a running one bounds the head like a shared one,
   and a waiting one is backfilled under the same rule while its `--mem`
-  fits. `status` and `busy` mark a backfilled job and give its bound and
+  fits. **Resource backfill** (slice backfill, after a functional job
+  waiting for memory held a shared build and four more jobs for two hours
+  beside a free slot and idle memory, 2026-11-15): when the head is itself a
+  `--shared` or `--gpu-functional` job waiting for a slot or memory, the
+  waiting jobs ahead are scheduled in arrival order against the running jobs'
+  bounds (each starts when a slot and its memory are free, then holds them to
+  its own bound), once without the candidate and once with it holding its
+  slot and memory from now to its bound plus teardown and 5 s. A later
+  shared or functional job that fits the resources free now is admitted only
+  if no waiting job ahead starts later in that model with it, so it never
+  delays the head or any job between, and a job that needs nothing the head
+  needs before it ends (a functional job beside a head waiting for a slot, a
+  small build beside a head that fits anyway) may run longer than the head
+  waits. It is refused when in doubt: an exclusive job waits ahead (nothing
+  passes it), a running or waiting job has no bound or ticket, or a lost or
+  exclusive job runs. The starvation argument is the same: each admission
+  leaves every modelled start no later, later decisions count it as a
+  running holder, and starts only move earlier as jobs end. Real memory use
+  above the reservations (a `--shared` job without `--mem` reserves 16G
+  but is not capped) is the one thing the model does not see, so give
+  builds that use more a `--mem`. `status` and `busy` mark a backfilled job and give its bound and
   the head's; `busy` gives the head's latest start or why nothing is
   backfilled, and a waiting job's log and a `--no-wait` refusal say why
   it was not. (Until T1's tool is deployed on a host, its installed tool still

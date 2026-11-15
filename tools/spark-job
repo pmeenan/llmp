@@ -116,13 +116,24 @@ shared jobs keeps the head waiting past it. The bound is the declared
 the jobs before it end early, so the head may then wait for it, never past
 that moment. There is no backfill while a running job has no bound (no
 --timeout, or a lost supervisor's surviving process group), while an
-exclusive job runs, or past a functional or shared job at the head (a job
-waiting for memory or a slot). Exclusive jobs never backfill and keep
+exclusive job runs, or past an exclusive job that is not the head. Exclusive jobs never backfill and keep
 their order among themselves and against the jobs that arrived before
 them. `status` and `busy` show a backfilled job as such, with its bound
 and the head's; `busy` shows the head's latest start or why nothing is
 backfilled, and a waiting job's log and a --no-wait refusal say why it
 was not backfilled.
+
+Resource backfill (slice backfill, after a functional job waiting for memory
+held a shared build and four more jobs for two hours beside a free slot and
+idle memory, 2026-11-15). When the head is a shared or functional job
+waiting for a slot or memory, the waiting jobs ahead are scheduled in arrival
+order against the running jobs' bounds, and a later shared or functional job
+is admitted ahead of them, if it fits what is free now, only when holding its
+slot and memory until its own bound (plus teardown and 5s) makes none of them
+start later in that model than without it: so it never delays the head or any
+job between, and it ends by the head's modelled start at the latest.
+Nothing is backfilled when in doubt: an exclusive job waits ahead, a running
+or waiting job has no bound or ticket, or a lost or exclusive job runs.
 
 A waiting job holds no lock, except that the exclusive job at
 the head of the queue holds .gate.lock, which shared jobs pass through
@@ -510,7 +521,8 @@ def head_bound(infos: list[dict]) -> tuple[float | None, str]:
     return end, f"{stamp(end)}, when {name}'s --timeout and --grace run out"
 
 
-def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float) -> tuple[dict | None, str]:
+def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float, slots: int | None = None,
+                      capacity: tuple[int, int, int] | None = None) -> tuple[dict | None, str]:
     """Whether the waiting job `me` may be admitted now ahead of the waiting jobs `ahead`.
 
     `me` holds its name, class, ticket, timeout and grace; `ahead` is every
@@ -531,10 +543,16 @@ def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float)
     Admissions behind the head are only backfills, each ending within S, and
     S only shrinks as jobs end, so no stream of backfills ever pushes the
     head past the latest start it had when it reached the head.
+
+    When the head is a shared or functional job waiting for a slot or memory,
+    resource_backfill decides instead (`slots` and `capacity`, the host's
+    (total, used, headroom) bytes, default to this host's).
     """
     if job_class(me) not in ("shared", "functional"):
         return None, "only --shared and --gpu-functional jobs are backfilled"
     head = ahead[0]
+    if job_class(head) != "exclusive" and head.get("ticket") is not None and me.get("ticket") is not None:
+        return resource_backfill(me, ahead, infos, at, slots, capacity)
     if job_class(head) != "exclusive" or head.get("ticket") is None or me.get("ticket") is None:
         return None, f"the head of the queue, {waiter_text(head)}, is not a ticketed exclusive job"
     if any(i.get("ticket") is None for i in ahead):
@@ -558,6 +576,109 @@ def backfill_decision(me: dict, ahead: list[dict], infos: list[dict], at: float)
             "head_starts_by": round(bound, 3), "passed": [i["name"] for i in ahead],
             "reason": (f"ends by {stamp(mine)} at the latest, before {head['name']} "
                        f"(exclusive, ticket {head.get('ticket')}) could start ({why})")}, ""
+
+
+def running_holders(infos: list[dict]) -> tuple[list[tuple[float, bool, int]] | None, str]:
+    """The admitted shared and functional jobs as (bound, uses a slot, reserved bytes), or None and why
+    the future is unknown: an exclusive job runs, or a job has no bound or a lost supervisor's group survives."""
+    holders = []
+    for info in infos:
+        cls = job_class(info)
+        if not cls or not ((info["state"] == "running" and info.get("admitted") is not None)
+                           or (info["state"] == "lost" and info.get("orphans"))):
+            continue
+        if cls == "exclusive":
+            return None, f"{info['name']} runs exclusive"
+        if info["state"] == "lost":
+            return None, f"{info['name']}'s supervisor is lost, so nothing bounds its process group"
+        end = end_bound(info)
+        if end is None:
+            return None, f"{info['name']} runs without a --timeout"
+        holders.append((end, cls == "shared", job_mem(info)))
+    return holders, ""
+
+
+def fifo_starts(holders: list[tuple[float, bool, int]], jobs: list[dict], at: float, slots: int,
+                capacity: tuple[int, int, int]) -> list[float] | None:
+    """When each job would start, in order and none before the one ahead of it, as the holders end.
+
+    A job starts at the first moment (now or when a holder ends) with a free slot (shared jobs) and
+    memory (memory_room's rule: reservations, plus the host's actual use now, and its headroom; an
+    empty host admits any need), and then holds both until its own bound. Holders' bounds are the
+    earliest they may release, so a start is never later than the real one: both sides of a
+    comparison use the same model. None if a job has no bound.
+    """
+    total, used, headroom = capacity
+    holders, starts, prev = list(holders), [], at
+    for job in jobs:
+        length = end_bound(job, 0.0)
+        if length is None:
+            return None
+        slot, need = job_class(job) == "shared", job_mem(job)
+        for t in sorted({prev} | {end for end, _, _ in holders if end > prev}):
+            active = [h for h in holders if h[0] > t]
+            committed = max(sum(h[2] for h in active), used if t <= at else 0)
+            if (not slot or sum(h[1] for h in active) < slots) \
+                    and (not active or committed + need + headroom <= total):
+                starts.append(t)
+                holders.append((t + length, slot, need))
+                prev = t
+                break
+    return starts
+
+
+def resource_backfill(me: dict, ahead: list[dict], infos: list[dict], at: float, slots: int | None = None,
+                      capacity: tuple[int, int, int] | None = None) -> tuple[dict | None, str]:
+    """Backfill behind a head that waits for a slot or memory (EASY backfill, conservatively).
+
+    The waiting jobs ahead are scheduled in arrival order against the running jobs' bounds
+    (fifo_starts), once without this job and once with it holding its slot and memory from now
+    until its own bound plus teardown and BACKFILL_SLACK. It is admitted, if it fits the
+    resources free now (checked by the caller's admission), only when no job ahead starts later
+    with it than without it: so it takes only what none of them needs before it ends, and
+    it ends by the head's modelled start at the latest. Refused when in doubt: an exclusive job
+    waits ahead (it must come first and nothing may run past it), a job ahead or running has no
+    bound or ticket, or a lost or exclusive job runs. Starvation: each admission leaves every
+    job ahead's modelled start no later, that model counts earlier backfills as running holders,
+    and starts only move earlier as jobs end, so a stream of backfills never pushes the head past
+    the start it had when it reached the head. Real use beyond reservations is the one thing the
+    model does not see, as everywhere in admission.
+    """
+    if any(job_class(i) == "exclusive" for i in ahead):
+        return None, "an exclusive job waits ahead of it behind the head: nothing is admitted past it"
+    if any(i.get("ticket") is None for i in ahead):
+        return None, "a job ahead waits under the protocol from before tickets"
+    holders, why = running_holders(infos)
+    if holders is None:
+        return None, why
+    slots = shared_slots() if slots is None else slots
+    for job in ahead:  # jobs started with a different $LLMP_JOBS_SHARED: the smallest count is the safe one
+        try:
+            slots = min(slots, int(job.get("shared_slots") or slots))
+        except (TypeError, ValueError):
+            pass
+    if capacity is None:
+        total, available = meminfo()
+        capacity = (total, total - available, env_size("LLMP_JOBS_MEM_HEADROOM", HEADROOM_DEFAULT))
+    mine = end_bound(me, at)
+    if mine is None:
+        return None, "it has no --timeout"
+    mine += teardown_bound(me) + BACKFILL_SLACK
+    before = fifo_starts(holders, ahead, at, slots, capacity)
+    after = fifo_starts(holders + [(mine, job_class(me) == "shared", job_mem(me))], ahead, at, slots, capacity)
+    if before is None or after is None:
+        return None, "a job ahead has no --timeout"
+    for job, start0, start1 in zip(ahead, before, after):
+        if start1 > start0 + 1e-6:
+            return None, (f"it would delay {waiter_text(job)} from {stamp(start0)} to {stamp(start1)} "
+                          f"(it holds its slot and memory until {stamp(mine)})")
+    head = ahead[0]
+    return {"ahead_of": head["name"], "ahead_of_ticket": head.get("ticket"), "ends_by": round(mine, 3),
+            "head_starts_by": round(before[0], 3), "passed": [i["name"] for i in ahead],
+            "reason": (f"ends by {stamp(mine)} at the latest and delays none of "
+                       f"{', '.join(i['name'] for i in ahead)}: {head['name']} "
+                       f"({job_class(head)}, ticket {head.get('ticket')}) starts by {stamp(before[0])} "
+                       f"with or without it")}, ""
 
 
 def next_ticket(root: pathlib.Path) -> int:
@@ -611,7 +732,7 @@ class Admission:
         self.mem = job_mem({"class": cls, "mem": mem})  # a shared or functional job's reservation
         self.memory = None  # why memory refused it at the last try, if it did
         self.me = {"name": name or "", "ticket": ticket, "start": start or time.time(), "class": cls,
-                   "timeout": timeout, "grace": GRACE_DEFAULT if grace is None else grace}
+                   "timeout": timeout, "grace": GRACE_DEFAULT if grace is None else grace, "mem": mem}
         self.backfill = None  # the backfill record if the last try admitted the job by backfill
         self.no_backfill = None  # why the last try did not backfill it, if jobs waited ahead
         self.fill_fd = None  # .backfill.lock, held from a backfill's decision until it is recorded
@@ -663,7 +784,7 @@ class Admission:
         # Decided again under the lock, from a scan that sees every earlier backfill recorded.
         infos = [i for i in scan_jobs(self.root, unfinished=True) if i["name"] != self.me["name"]]
         self.ahead = in_queue_order(i for i in infos if is_waiting(i) and precedes(i, self.me))
-        backfill, self.no_backfill = (backfill_decision(self.me, self.ahead, infos, time.time())
+        backfill, self.no_backfill = (backfill_decision(self.me, self.ahead, infos, time.time(), self.slots)
                                       if self.ahead else (None, "nothing waits ahead any more"))
         admitted = backfill is not None and (
             self._shared(gate=False) if self.cls == "shared" else self._functional(gate=False))
@@ -1675,6 +1796,10 @@ def cmd_busy(args: argparse.Namespace) -> int:
         since = info.get("gpu_waiting", info["start"])
         ticket = info["ticket"] if info.get("ticket") is not None else "none (old protocol)"
         head = ""
+        if info.get("queue_position") == 1 and job_class(info) != "exclusive":
+            holders, why = running_holders([i for i in infos if i["state"] in ("running", "lost")])
+            head = ("; later jobs that delay no waiting job (by their --timeout bounds) may be backfilled" if holders is not None
+                    else f"; no backfill: {why}")
         if info.get("queue_position") == 1 and job_class(info) == "exclusive":
             bound, why = head_bound([i for i in infos if i["state"] in ("running", "lost")])
             head = (f"; starts by {why} at the latest; later shared and functional jobs whose --timeout "
@@ -1735,7 +1860,7 @@ def main() -> int:
     p.add_argument("--name", required=True)
     p.add_argument("--timeout", type=float,
                    help="the whole job's limit, seconds, counted from admission; also the bound by which a "
-                        "--shared or --gpu-functional job may be backfilled ahead of a waiting --gpu job")
+                        "--shared or --gpu-functional job may be backfilled ahead of a waiting job")
     p.add_argument("--gpu", action="store_true",
                    help="an exclusive job (measurements, gate runs, profiles, timing tests): it runs "
                         "alone, waiting for every other job here to end (see `busy`)")
@@ -1746,7 +1871,8 @@ def main() -> int:
                         "reserving its --mem (default 16G, enforced only when given); every class is "
                         "admitted in arrival order, except that a shared or functional job whose "
                         "--timeout ends before a waiting --gpu job could start anyway is backfilled "
-                        "ahead of it")
+                        "ahead of it, and so is one behind a shared or functional job waiting for a "
+                        "slot or memory when it delays no waiting job's modelled start")
     p.add_argument("--gpu-functional", action="store_true",
                    help="a functional GPU job (models tests): never beside a --gpu job; beside shared "
                         "and other functional jobs while its --mem fits the host's memory")
