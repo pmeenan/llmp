@@ -1353,7 +1353,10 @@ family" guide, and its long-context scaling work.
       model keeps main's path at every width: the device lost to host q at
       Qwen3.8 C1 and C4; main's own Qwen3.8 C4 path is 0.93x plain, handed to
       SpeedPolicy, which replaces this proxy). Llama 3.2 auto/plain 1.12/1.22/1.19
-      with disjoint ranges over four runs an arm. Distribution equal to plain sampled
+      with disjoint ranges over four runs an arm. DSv4 cell 3 (|z| 9.37) is an
+      ill-conditioned branching row: every path lies within llama.cpp's own
+      arithmetic spread there, so it passes on quality (README, 2026-11-15).
+      Distribution equal to plain sampled
       decode on Llama 3.2 1B and Qwen3.8 + MTP (chi-square z within 4.75
       beside a plain-against-plain null); DSv4 + DSpark fails one cell on
       both the device and main's host verdict (z 9.4 and 10.1: its verify

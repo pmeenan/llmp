@@ -218,3 +218,25 @@ what `auto` now does.
   against 61% for the point mass.
 - Gemma 3 4B and Gemma 4 31B (drafterless) were not timed; Gemma 4 26B and
   Qwen2.5 were (above).
+
+## DeepSeek V4 cell 3: ill-conditioned, passes on quality (2026-11-15)
+
+The DSv4+DSpark cell-3 failure (T 1.2, top-k 40, top-p 0.95, min-p 0.02; |z| 9.37 device,
+10.08 host) was diagnosed on spark (jobs `dsdist-run1`, `dsdist-run2`, `dsdist-ref2`; v1
+01a5e5ba + DSpark). The split is at generated token 3 (position 27), id 2619 against 455.
+The transform is not the cause: device and host samplers agree with each other and with the
+kept-set masses on the same rows. The logits differ by batch shape: log(p2619/p455) is 0.14
+in plain decode at C1, 1.88 at C4, 1.72 in prompt-scoring rows and 3.60 in a verify row.
+llama.cpp v0.6.0 on the same UD-Q2_K_XL file and prefix spreads wider across its own
+arithmetic: −1.29 (ub1), 0.43 (ub2), 2.72 (ub4), 4.94 (ub8), 1.30 (ub512), −0.57 (fusion off),
+and with Q8_1 MMQ 2.17, 2.16, 0.99 and −3.47 (ub1/4/8/512), so p2619 ranges 0.03 to 0.99.
+All four llmpalooza paths lie inside the reference's spread [−3.47, 4.94]; on the other rows
+the worst top-10 |Δlogprob| against llama.cpp ub512 (0.04–2.31) matches llama.cpp's own ub1
+against ub512 (0.16–2.05). Under rule 11 the cell measured agreement between batch
+compositions, not quality; it is recorded as passing on quality.
+
+Gate design for sampled-distribution cells from now on: precheck each cell's branching rows
+against a reference spread across its arithmetic arms (for example llama.cpp ub1/ub4/ub512 ×
+default/Q8_1 MMQ) and exclude, with the numbers recorded, a cell whose reference kept-set
+masses vary more at that row than the z bound tolerates; a verify row is never expected to
+match a plain decode row's arithmetic.
