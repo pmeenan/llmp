@@ -798,6 +798,16 @@ bool ComponentStepSource::SideRowsTakeMedia(std::uint16_t stage) const {
                              [](const components::Instance& s) { return s.def->side_media_rows; });
 }
 
+bool ComponentStepSource::SideRowsAreCallers(std::uint16_t stage) const {
+  return stage == o_.stage && std::ranges::any_of(side_, [](const components::Instance& s) {
+           return s.def->side_caller;
+         });
+}
+
+bool StagedStepSource::SideRowsAreCallers(std::uint16_t stage) const {
+  return stage < stages_.size() && stages_[stage]->SideRowsAreCallers(stage);
+}
+
 bool StagedStepSource::SideRowsTakeMedia(std::uint16_t stage) const {
   return stage < stages_.size() && stages_[stage]->SideRowsTakeMedia(stage);
 }

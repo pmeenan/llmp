@@ -484,6 +484,11 @@ struct ComponentDef {
   // a media key below -1): a media prompt may inject rows into its stage
   // (slice P4b; per-layer inputs read the pad token's row there).
   bool side_media_rows = false;
+  // Its side rows are the caller's alone (SegmentWork::side or StepRequest::
+  // side_rows): the token history does not determine them (embedding.sum's
+  // codes beyond the first codebook, its text rows), so a step without them
+  // is refused and a stage reading them reuses no prefix by its tokens.
+  bool side_caller = false;
   // It makes a stage's several streams from the embedding's output (a spec
   // ResidualStream's mixing, Site::kMixing): FragmentOut::residual.
   bool mixing = false;

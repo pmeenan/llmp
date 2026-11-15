@@ -15,7 +15,8 @@
 //
 // summed in that order. The ids are the step's side rows (InputKind::
 // kSideRows, I32 [1 + stack + projected, rows], a row's ids together, in
-// the order above), which the caller passes (StepRequest::side_rows: the
+// the order above), which the caller passes (engine SegmentWork::side or
+// StepRequest::side_rows: the
 // speech runner's frame codes and text ids); they are never derived from
 // the token history, so the step's tokens are not read. A negative id adds
 // nothing: a row without that term (a prompt's role rows carry text only,
@@ -269,7 +270,7 @@ std::expected<void, std::string> SumReference(RefIO& io) {
   return {};
 }
 
-// The ids are the caller's alone (StepRequest::side_rows): a step without
+// The ids are the caller's alone (SegmentWork::side): a step without
 // them is refused rather than read from a history that holds only the
 // first codebook.
 std::expected<void, std::string> SumRows(const Instance& /*in*/,
@@ -305,6 +306,7 @@ const ComponentDef& EmbeddingSum() {
       .kind = "embedding.sum",
       .version = 1,
       .row_local = true,
+      .side_caller = true,
       .params = kSumParams,
       .roles = kSumRoles,
       .shapes = SumShapes,

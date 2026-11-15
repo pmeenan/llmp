@@ -155,6 +155,7 @@ class ComponentStepSource final : public StepSource {
   StageExecutionFacts StageFacts(std::uint16_t stage) const override;
   bool UsesSideRows(std::uint16_t stage) const override;
   bool SideRowsTakeMedia(std::uint16_t stage) const override;
+  bool SideRowsAreCallers(std::uint16_t stage) const override;
   Status SideRows(std::uint16_t stage, std::uint16_t component,
                   std::span<const std::int32_t> history, std::uint32_t position,
                   std::span<std::int32_t> out) const override;
@@ -227,6 +228,7 @@ class StagedStepSource final : public StepSource {
   StageExecutionFacts StageFacts(std::uint16_t stage) const override;
   bool UsesSideRows(std::uint16_t stage) const override;
   bool SideRowsTakeMedia(std::uint16_t stage) const override;
+  bool SideRowsAreCallers(std::uint16_t stage) const override;
   Status SideRows(std::uint16_t stage, std::uint16_t component,
                   std::span<const std::int32_t> history, std::uint32_t position,
                   std::span<std::int32_t> out) const override;

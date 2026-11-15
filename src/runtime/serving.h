@@ -643,6 +643,18 @@ class Llm : public Served {
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginPrompt(
         std::span<const std::int32_t> tokens, std::uint32_t stable_boundary = 0, bool fresh = false,
         bool resume = false, std::uint32_t prefix_boundary = 0) &;
+    // A prompt whose rows read the caller's side row IDs (a model whose
+    // token stage takes them, engine::ModelRunner::SideRowsAreCallers:
+    // Qwen3-TTS's talker, embedding.sum): `side` holds each of the tokens'
+    // rows' IDs together, in row order (a whole multiple of the tokens,
+    // exactly the stage's heads a row, which the first step checks). The
+    // tokens are the history's (a talker's first codebook) and identify no
+    // prefix, so the prompt runs fresh from an empty history and reuses
+    // nothing; with `on_row` it scores as BeginScoringPrompt does (teacher
+    // forcing). Such a model refuses every other prompt.
+    std::expected<std::unique_ptr<PromptSession>, std::string> BeginSidePrompt(
+        std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
+        std::function<bool(std::int32_t, std::span<const float>)> on_row = {}) &;
     // Literal teacher forcing in resource-admitted batches, as ScorePrompt.
     // A new scorer clears history; a resumed scorer restores its completed
     // prefix and first publishes any undelivered retired rows. The first supplied token has
@@ -1317,6 +1329,10 @@ class Llm : public Served {
     std::vector<engine::RowSpan> media_spans_{};
     MemoryCharge step_tokens_charge_;
     std::vector<std::int32_t> step_tokens_{};
+    // A side prompt's IDs (Branch::BeginSidePrompt), side_heads_ a row.
+    MemoryCharge side_charge_;
+    std::vector<std::int32_t> side_{};
+    std::uint32_t side_heads_ = 0;
     std::vector<float> last_;
     std::optional<std::int32_t> chosen_;
     bool device_first_ = false;
@@ -1881,7 +1897,10 @@ class Llm : public Served {
   std::uint32_t context_ = config::kDefaultContext;
   bool speculate_ = false;
   bool drafted_ = false;  // speculating with drafters (history copies alone do not)
-  bool bos_ = false;      // EncodeText puts BOS first
+  // Its token stage takes the caller's side rows (a speech talker): no chat
+  // turns, so no chat template is required (Setup).
+  bool turnless_ = false;
+  bool bos_ = false;  // EncodeText puts BOS first
   StartupReaderLoan chat_reader_;
   // One reusable node-lifetime high-water pool, with a separate live asset
   // charge. Payload members below die before their charge returns to the pool.
@@ -1936,7 +1955,11 @@ class Llm : public Served {
       Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
       bool fresh, bool resume = false, bool scoring = false,
       std::function<bool(std::int32_t, std::span<const float>)> on_row = {},
-      std::uint32_t prefix_boundary = 0);
+      std::uint32_t prefix_boundary = 0, std::span<const std::int32_t> side = {});
+  // A prompt unit's side row IDs (PromptSession::side_, rows [past, past +
+  // rows)); empty without them.
+  static std::span<const std::int32_t> SideOf(const PromptSession* session, std::uint32_t past,
+                                              std::uint32_t rows);
   std::expected<std::unique_ptr<GenerationSession>, std::string> BeginGeneration(
       Branch& branch, const std::vector<float>& last, const GenerateOptions& options,
       Generation& out, bool resume = false, std::optional<std::int32_t> chosen = std::nullopt);

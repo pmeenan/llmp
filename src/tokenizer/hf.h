@@ -45,6 +45,17 @@ std::expected<TokenizerSpec, Error> ReadHfTokenizer(std::string_view text);
 // reader. Matching options that cannot be represented are refused.
 std::expected<void, Error> ApplyHfTokenizerConfig(std::string_view text, TokenizerSpec& spec);
 
+// A Transformers "slow" tokenizer kept as its vocab.json, merges.txt and
+// tokenizer_config.json (Qwen3-TTS's checkpoints keep no tokenizer.json),
+// read as the tokenizer.json its fast class converts it to and then
+// configured as ApplyHfTokenizerConfig does. Only the classes whose fast
+// layout is known are accepted: Qwen2Tokenizer (NFC, Qwen2's isolated split,
+// byte-level BPE; its added_tokens_decoder the added tokens); any other is
+// refused.
+std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_json,
+                                                        std::string_view merges_txt,
+                                                        std::string_view tokenizer_config);
+
 }  // namespace llmp::tokenizer
 
 #endif  // LLMP_TOKENIZER_HF_H_

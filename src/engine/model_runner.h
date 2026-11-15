@@ -130,6 +130,10 @@ class StepSource : public ShapeExecutionFacts {
   // Whether every side table of the stage maps a media row's key (an
   // injected row's, Llm::MediaKey) in its side rows (slice P4b).
   virtual bool SideRowsTakeMedia(std::uint16_t /*stage*/) const { return false; }
+  // Whether any side table of the stage takes the caller's rows alone
+  // (components ComponentDef::side_caller): its steps need SegmentWork::side
+  // (or StepRequest::side_rows), and its tokens identify no prefix.
+  virtual bool SideRowsAreCallers(std::uint16_t /*stage*/) const { return false; }
   // The intermediates a stage's verify stores for its commit, per owner.
   // Empty for a source without commit-based state. Queried once at setup.
   virtual std::expected<std::vector<CommitBuffer>, std::string> CommitBuffers(
@@ -332,6 +336,11 @@ struct SegmentWork {
   // tokens; an explicit StepRequest side_rows
   // remains authoritative and is never partially replaced from history.
   std::span<const std::int32_t> history{};
+  // The segment's own side row IDs (the step's one kSideRows input's heads
+  // for each of its rows, a row's together, in row order), the caller's: used in place
+  // of the history's lookup, and required by a stage whose side rows are the
+  // caller's (ModelRunner::SideRowsAreCallers). Empty: derived from history.
+  std::span<const std::int32_t> side{};
   // A hidden segment's device publication (docs: the I2 port contract):
   // its writes into the port, borrowed for the synchronous step. Empty:
   // host outputs only.
@@ -643,6 +652,9 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // Whether everything that reads the stage's history by token ID maps a
   // media row's key (its side rows; row tables are addressed through them).
   bool HistoryTakesMedia(std::uint16_t stage) const;
+  // Whether the stage's side rows are the caller's alone (StepSource::
+  // SideRowsAreCallers): every step of it carries SegmentWork::side.
+  bool SideRowsAreCallers(std::uint16_t stage) const { return source_->SideRowsAreCallers(stage); }
   // A step or routed flight whose end is unproven, retained until a fence of
   // the runner's stream (AcknowledgeFence, RetireAfterFence), or a row
   // table's stalled reads, until their completions are harvested.

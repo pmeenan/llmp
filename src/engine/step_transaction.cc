@@ -78,6 +78,7 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
   for (const auto& work : request.work) {
     bytes(std::as_bytes(work.tokens));
     bytes(work.bytes);
+    bytes(std::as_bytes(work.side));
     const auto history = std::uint64_t{work.history.size()};
     hash.Update(std::as_bytes(std::span(&history, 1)));
     const std::array<std::uint32_t, 2> feature{static_cast<std::uint32_t>(work.feature.kind),
@@ -393,6 +394,17 @@ std::expected<void, StepRefusal> StepTransaction::DeriveSideRows(
     if (input.segment != ir::kJoinedSegment && input.segment != i) continue;
     const auto& segment = shape.segments[i];
     const auto& work = request.work[i];
+    // The caller's own IDs for the segment (SegmentWork::side): exactly its
+    // rows' heads, in place of the history's lookup.
+    if (!work.side.empty()) {
+      if (work.side.size() != segment.rows * heads)
+        return Refused("a segment's side rows must hold each of its rows' heads");
+      std::ranges::copy(work.side, ids.begin() + static_cast<std::ptrdiff_t>(at));
+      at += work.side.size();
+      continue;
+    }
+    if (runner_.source_->SideRowsAreCallers(shape.stage))
+      return Refused("this stage's side rows are the caller's (SegmentWork::side)");
     const std::uint64_t token_first = std::uint64_t{segment.past};
     if (token_first > work.history.size() || segment.rows > work.history.size() - token_first ||
         work.tokens.size() != segment.rows ||
@@ -768,6 +780,11 @@ std::expected<void, StepRefusal> StepTransaction::PlanRows(Frame& frame) {
       return Refused("side-table components require one joined row input");
     components.push_back(input.component);
   }
+  // A segment's own IDs (SegmentWork::side) are one input's: a step reading
+  // several side tables takes none.
+  if (components.size() > 1 &&
+      std::ranges::any_of(request.work, [](const SegmentWork& w) { return !w.side.empty(); }))
+    return Refused("a segment's side rows name one side table; this step reads several");
   for (std::size_t index = 0; index < program.inputs().size(); ++index) {
     const auto& input = program.inputs()[index];
     if (input.kind != kn::InputKind::kSideRows) continue;

@@ -635,6 +635,15 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
          .hidden = prompt.hidden});
     units.back().work.port = prompt.port;
     units.back().work.writes = std::span(writes).subspan(first_write);
+    if (!prompt.side.empty()) {
+      if (prompt.tokens.empty() || prompt.side.size() % prompt.tokens.size() != 0) {
+        PrefillReport refused;
+        refused.refusal = StepRefusal{.what = "a prompt's side rows are not whole rows of heads"};
+        return refused;
+      }
+      units.back().work.side =
+          prompt.side.first(prompt.side.size() / prompt.tokens.size() * chunk.rows);
+    }
     // The chunk holds every bidirectional span it touches whole
     // (ChunkRows); one the context bound would cut is refused.
     if (std::ranges::any_of(prompt.spans, [&](const RowSpan& s) {

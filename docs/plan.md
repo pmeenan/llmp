@@ -4173,6 +4173,24 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             upstream prompt, EOS and the suppressed control range; the
             16-codebook edge, `ModelInfo.speech` and the route; then
             prereg-talker.json's gates.
+          - *P6a-2c part 1 done (2026-11-15):* side IDs from a serving branch
+            (`engine::SegmentWork::side`, sliced from `PromptWork::side` per chunk;
+            `Llm::Branch::BeginSidePrompt`, fresh and reusing no prefix, the only
+            prompt such a model takes; `embedding.sum` is `side_caller`, so a step
+            without them is refused); the talker served as a turnless `Llm` (its
+            kept vocab.json/merges.txt read as Qwen2's fast tokenizer,
+            `tokenizer::ReadHfSlowTokenizer`); prereg-talker.json's teacher-forced
+            first-code gate passes on the 0.6B CustomVoice against qwen-tts F32
+            (`qwen3_tts_talker_gpu_test`; the rows upstream sums rebuilt from the
+            side IDs to 1.2e-7; agreement 0.96 to 1.00, mean KL 1.3e-5 to 2.1e-5
+            against BF16's 2.7e-4 to 4.8e-4;
+            [README](experiments/m35-p6a-qwen3-tts/README.md)). Owed next, in
+            order: the code predictor's stage and per-frame inner loop (its
+            teacher-forced codes 1..15 against the same truth's `cp` logits), the
+            upstream prompt built from text (its control IDs are auxiliary keys
+            today, not stored), generation feeding each frame's side rows, EOS and
+            suppression, the `kTokens` edge, `ModelInfo.speech` and the route,
+            then the remaining gates.
             Still open in P6a: the talker's execution (its mapping landed in
             P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook

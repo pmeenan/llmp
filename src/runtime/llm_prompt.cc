@@ -161,10 +161,21 @@ Llm::PromptSession::~PromptSession() {
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt(
     Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t stable_boundary, bool fresh,
     bool resume, bool scoring, std::function<bool(std::int32_t, std::span<const float>)> on_row,
-    std::uint32_t prefix_boundary) {
+    std::uint32_t prefix_boundary, std::span<const std::int32_t> side) {
   CheckBranch(branch);
   if (tokens.empty() || tokens.size() > context_ || stable_boundary >= tokens.size()) {
     return Error("the prompt or its turn boundary is outside the context");
+  }
+  // A token stage reading the caller's side rows takes them on every
+  // prompt, from an empty history (Branch::BeginSidePrompt); no other does.
+  const bool side_callers = turnless_;
+  if (side_callers != !side.empty()) {
+    return Error(side_callers ? "this model's prompt rows need their side row IDs (BeginSidePrompt)"
+                              : "this model's prompt rows take no side row IDs");
+  }
+  if (!side.empty() && (!fresh || resume || side.size() % tokens.size() != 0 ||
+                        side.size() / tokens.size() > UINT32_MAX)) {
+    return Error("a side prompt runs fresh, with a whole number of IDs for each of its rows");
   }
   const std::uint32_t valid_prefix_boundary =
       prefix_boundary < tokens.size() ? prefix_boundary : 0U;
@@ -184,6 +195,15 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
     return Error("native prompt history exceeds the execution budget");
   }
   session->tokens_.assign(tokens.begin(), tokens.end());
+  if (!side.empty()) {
+    if (!ReserveTokens(branch, session->side_, session->side_charge_, side.size())) {
+      session->Cancel();
+      (void)session->Finish();
+      return Error("native prompt side rows exceed the execution budget");
+    }
+    session->side_.assign(side.begin(), side.end());
+    session->side_heads_ = static_cast<std::uint32_t>(side.size() / tokens.size());
+  }
   // A prompt without media rows has no grids: none of its rows, nor any
   // it reuses (media rows' keys are never a token's), is placed by one.
   // BeginMediaPrompt sets its own map after this.
@@ -200,6 +220,13 @@ void Llm::PromptSession::ScoreOnDevice(
   on_scores_ = std::move(on_scores);
   device_top_ = std::max(top, 1U);
   final_row_ = final_row;
+}
+
+std::span<const std::int32_t> Llm::SideOf(const PromptSession* session, std::uint32_t past,
+                                          std::uint32_t rows) {
+  if (session == nullptr || session->side_.empty()) return {};
+  const std::size_t heads = session->side_heads_;
+  return std::span(session->side_).subspan(std::size_t{past} * heads, std::size_t{rows} * heads);
 }
 
 void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
@@ -738,6 +765,7 @@ Status Llm::PromptSession::Finish() {
     chosen_.reset();
     model_.ReleaseTokens(tokens_, tokens_charge_);
     model_.ReleaseTokens(step_tokens_, step_tokens_charge_);
+    model_.ReleaseTokens(side_, side_charge_);
     branch_.prompt_session_ = nullptr;
     finished_ = true;
   }

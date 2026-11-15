@@ -785,10 +785,19 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   // Auxiliary documents travel with the prepared artifact; never follow a
   // kept-file link outside the checkpoint tree (HF cache blobs count).
   bool has_generation_config = false;
+  std::error_code fast_error;
+  const bool fast_tokenizer = std::filesystem::exists(*root / "tokenizer.json", fast_error);
+  if (fast_error) return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer.json");
   for (const auto name :
        {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
-        "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model"}) {
+        "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
+        // A slow tokenizer's files, kept only where the checkpoint has no
+        // tokenizer.json (runtime ReadChatAssets reads them then).
+        "vocab.json", "merges.txt"}) {
     const auto path = *root / name;
+    if ((std::string_view(name) == "vocab.json" || std::string_view(name) == "merges.txt") &&
+        fast_tokenizer)
+      continue;
     auto file = OpenCheckpointFileIfPresent(path, kNoItem);
     if (!file) return std::unexpected(file.error());
     if (!*file) continue;

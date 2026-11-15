@@ -93,7 +93,10 @@ Status Llm::Setup() {
   // Its tokenizer and chat template, from its artifact (D-067): as its build
   // read them, which then bounded its device's greedy choices at the
   // tokenizer's vocabulary (RE-050), else read here; a model without one
-  // (the tests') has no chat turns.
+  // (the tests') has no chat turns. Nor has a token stage whose rows take
+  // the caller's side IDs (a speech talker: its runner builds its prompts),
+  // which may keep a tokenizer without a chat template.
+  turnless_ = parts->source && parts->source->SideRowsAreCallers(0);
   if (parts->chat_assets) {
     auto used = AdoptChatAssets(std::move(*parts->chat_assets), entry_, parts->startup_cap);
     parts->chat_assets.reset();
@@ -1753,6 +1756,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                   .bytes = {},
                   .feature = {},
                   .history = unit.all,
+                  .side = SideOf(unit.session, unit.past, unit.rows),
                   .injected = std::span(injected).subspan(first_injected),
                   .spans = std::span(spans).subspan(first_span),
                   .rotary = unit.branch->rotary_,
@@ -2160,6 +2164,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
           .bytes = {},
           .feature = {},
           .history = p.all,
+          .side = SideOf(p.session, p.past, p.rows),
           .rotary = p.branch->rotary_,
       });
       combined_histories.push_back(p.all);

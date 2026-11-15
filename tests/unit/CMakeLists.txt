@@ -557,6 +557,13 @@ if(LLMP_CUDA)
                                                          llmp_test_artifact_writer)
   llmp_gpu_gtest(qwen3_tts_codec_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # The Qwen3-TTS talker's teacher-forced first codes against qwen-tts (P6a-2c).
+  add_executable(qwen3_tts_talker_gpu_test qwen3_tts_talker_gpu_test.cc)
+  target_include_directories(qwen3_tts_talker_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(qwen3_tts_talker_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json
+                                                          llmp_test_golden llmp_test_v1_frozen)
+  llmp_gpu_gtest(qwen3_tts_talker_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
   target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")

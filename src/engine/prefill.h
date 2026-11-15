@@ -79,6 +79,10 @@ struct PromptWork {
   // Full history through these prompt tokens, required by stages whose
   // steps read their owners' histories (side-row lookups).
   std::span<const std::int32_t> history{};
+  // The caller's side row IDs of `tokens` (SegmentWork::side: each row's
+  // heads together, in row order; a whole multiple of the tokens), sliced
+  // with each chunk; empty: derived from the history.
+  std::span<const std::int32_t> side{};
   // A hidden prompt (planner::Segment::hidden): its head publishes the
   // final norm's rows instead of logits, a prefill-only program. Without
   // `select`, every row with all_outputs, else the last; with it exactly

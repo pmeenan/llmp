@@ -965,7 +965,10 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
     const auto& input = source.files[f];
     const bool gguf = source.container == "gguf" && input.name.ends_with(".gguf");
     const bool keep = gguf || ((input.name.ends_with(".json") || input.name.ends_with(".jinja") ||
-                                input.name == "tokenizer.model" || input.name == "README.md") &&
+                                input.name == "tokenizer.model" || input.name == "README.md" ||
+                                // A slow tokenizer's merges (vocab.json is
+                                // kept as JSON): runtime ReadChatAssets.
+                                input.name == "merges.txt") &&
                                ResolvesInside(input.path.parent_path(), input.path));
     // Source metadata copies must stay within the checkpoint (cache blobs
     // count); ordinary parsed weight files retain their usual symlink rules.

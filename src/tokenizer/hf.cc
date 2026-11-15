@@ -737,4 +737,72 @@ std::expected<void, Error> ApplyHfTokenizerConfig(std::string_view text, Tokeniz
   return {};
 }
 
+std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_json,
+                                                        std::string_view merges_txt,
+                                                        std::string_view tokenizer_config) {
+  auto config = base::json::Parse(tokenizer_config);
+  if (!config) return Fail(Rule::kFormat, "tokenizer_config.json does not parse");
+  const auto cls = config->root().find("tokenizer_class");
+  if (!cls || !cls->is_string() || cls->string() != "Qwen2Tokenizer")
+    return Fail(Rule::kUnsupported, "a slow tokenizer of another class than Qwen2Tokenizer");
+  auto vocab = base::json::Parse(vocab_json);
+  if (!vocab || !vocab->root().is_object())
+    return Fail(Rule::kFormat, "vocab.json is not an object");
+  // Qwen2TokenizerFast's layout (transformers' Qwen2Converter).
+  std::string json = R"({"version":"1.0","truncation":null,"padding":null,"added_tokens":[)";
+  if (const auto added = config->root().find("added_tokens_decoder")) {
+    if (!added->is_object()) return Fail(Rule::kFormat, "added_tokens_decoder is not an object");
+    for (std::size_t i = 0; i < added->size(); ++i) {
+      if (i != 0) json += ',';
+      json += R"({"id":)";
+      const std::string_view id = added->key(i);
+      if (id.empty() || !std::ranges::all_of(id, [](char c) { return c >= '0' && c <= '9'; }))
+        return Fail(Rule::kFormat, "an added token's id is not a number");
+      json += id;
+      const auto token = added->member(i);
+      if (!token.is_object()) return Fail(Rule::kFormat, "an added token is not an object");
+      for (std::size_t k = 0; k < token.size(); ++k) {
+        json += ',';
+        base::json::AppendQuoted(token.key(k), json);
+        json += ':';
+        base::json::AppendValue(token.member(k), json);
+      }
+      json += '}';
+    }
+  }
+  json +=
+      R"(],"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[)"
+      R"({"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},)"
+      R"("behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,)"
+      R"("trim_offsets":false,"use_regex":false}]},)"
+      R"("post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},)"
+      R"("decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},)"
+      R"("model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"",)"
+      R"("end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":)";
+  base::json::AppendValue(vocab->root(), json);
+  json += R"(,"merges":[)";
+  bool first = true;
+  std::size_t at = 0;
+  while (at < merges_txt.size()) {
+    std::size_t end = merges_txt.find('\n', at);
+    if (end == std::string_view::npos) end = merges_txt.size();
+    std::string_view line = merges_txt.substr(at, end - at);
+    at = end + 1;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    // The header ("#version: ...") and blank lines are not merges.
+    if (line.empty() || line.starts_with("#version")) continue;
+    if (line.find(' ') == std::string_view::npos)
+      return Fail(Rule::kFormat, "a merges.txt line is not a pair");
+    if (!first) json += ',';
+    first = false;
+    base::json::AppendQuoted(line, json);
+  }
+  json += "]}}";
+  auto spec = ReadHfTokenizer(json);
+  if (!spec) return spec;
+  if (auto applied = ApplyHfTokenizerConfig(tokenizer_config, *spec); !applied)
+    return std::unexpected(applied.error());
+  return spec;
+}
+
 }  // namespace llmp::tokenizer

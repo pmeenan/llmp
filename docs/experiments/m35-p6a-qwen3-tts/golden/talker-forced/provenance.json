@@ -1,0 +1,174 @@
+{
+ "attention": "sdpa",
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "81aca2b6fac304944d8acf345272d8a9a727d5fc2e2e66b222ab4729340c7455",
+     "size": 4908
+    },
+    {
+     "path": "generation_config.json",
+     "sha256": "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa",
+     "size": 245
+    },
+    {
+     "path": "merges.txt",
+     "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+     "size": 1671839
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb",
+     "size": 1811626576
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670",
+     "size": 7344
+    },
+    {
+     "path": "vocab.json",
+     "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+     "size": 2776833
+    }
+   ],
+   "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+   "revision": "85e237c12c027371202489a0ec509ded67b5e4b5"
+  }
+ ],
+ "command": "tools/reference/qwen3_tts_talker_golden.sh forced OUT forced1",
+ "date": "2026-11-15T04:58:51Z",
+ "f32": "TF32 off, highest matmul precision",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen3_tts_talker_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-tts-reference:20261103@sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
+ "max_frames": 1024,
+ "outputs": {
+  "long.bfloat16.code0.f32": {
+   "bytes": 946176,
+   "sha256": "5016b50dbd35ccd06ac429e73d97802fd23be0f5f7e266a6a1544f06cf248283"
+  },
+  "long.bfloat16.cp.f32": {
+   "bytes": 9338880,
+   "sha256": "ae2651791faaf2972edb4ad899798c16e68b86fb2576ea31b03c8faae1ef0d55"
+  },
+  "long.float32.code0.f32": {
+   "bytes": 946176,
+   "sha256": "3b107894a0f91ac84ab5def3e8e3c82181c8f4235d72ec88c6b450616d6ea4e8"
+  },
+  "long.float32.cp.f32": {
+   "bytes": 9338880,
+   "sha256": "0122c65db1301c89d841f93bb1aca45ebfdfcbc1a73d89524803ee5abd788add"
+  },
+  "long.frames.i32": {
+   "bytes": 4864,
+   "sha256": "1b3d0e020d75e152d27e5ce3a7e4bb1e15ce265a4132a3fafec27ac93efe2a8c"
+  },
+  "long.rows.i32": {
+   "bytes": 5848,
+   "sha256": "22783573b4b1de185beedbbd3fe469b72ba782fe6baa8402af93943f105cd563"
+  },
+  "long.tokens.i32": {
+   "bytes": 344,
+   "sha256": "fd001aeb0f3f65117656122ec7977efd1a7e21fdfe8f00b40492571696c3bedf"
+  },
+  "medium.bfloat16.code0.f32": {
+   "bytes": 700416,
+   "sha256": "178a62211481186f8fc04a41f46146b01826f232938181ccf011bbe8278154db"
+  },
+  "medium.bfloat16.cp.f32": {
+   "bytes": 6881280,
+   "sha256": "9681cfa295599ea70749e52df4f3eecff8721bd38e1f6d6208995548597213b6"
+  },
+  "medium.float32.code0.f32": {
+   "bytes": 700416,
+   "sha256": "7f6627c2966bd2cdc22684bfc5a5002d1215d3f5813857444129860c5e77d1fe"
+  },
+  "medium.float32.cp.f32": {
+   "bytes": 6881280,
+   "sha256": "e7eed25e01005fdfce12aa4d54fb2b1ecb494e8a6a072ef96f32cd97b70757eb"
+  },
+  "medium.frames.i32": {
+   "bytes": 3584,
+   "sha256": "a1f6d4c71528f1e50a347c23d9a5dbd2dd2c4a74391a26cb17a846fbdc76999f"
+  },
+  "medium.rows.i32": {
+   "bytes": 4488,
+   "sha256": "9c91d0968c25965dbd660dcb7f2122b62a454e50034de3cfa387df5ac2998bf4"
+  },
+  "medium.tokens.i32": {
+   "bytes": 264,
+   "sha256": "703ed8b3aadccafe880fc53208402bc065ad87f4ecf6f6f01ca8a901219e9c2c"
+  },
+  "short.bfloat16.code0.f32": {
+   "bytes": 344064,
+   "sha256": "e10e9c0b339ebf015974c9edff94a7e34ba087c5f4a204858384ba0912484a95"
+  },
+  "short.bfloat16.cp.f32": {
+   "bytes": 3317760,
+   "sha256": "0c73837a38cddee0a32242116f1da5d3617d1d0c6223a62d9adfc16ecbd48413"
+  },
+  "short.float32.code0.f32": {
+   "bytes": 344064,
+   "sha256": "e2be8112b090f17efc3dc948712f11bcf1db13471e0b36b98f7ad13009e0eaa0"
+  },
+  "short.float32.cp.f32": {
+   "bytes": 3317760,
+   "sha256": "99fb6c8457a5a03e390334c7317e5a56b15930de24391ff5b8906b5d2a6b1e09"
+  },
+  "short.frames.i32": {
+   "bytes": 1728,
+   "sha256": "6cd6d2e491c86fec5d53110c88227278db14478c4d69bf53f74c7b1d347fef52"
+  },
+  "short.rows.i32": {
+   "bytes": 2516,
+   "sha256": "5325e45f76cddd2fe48128995e518619cd7acf57962f4c9b222be8c76126fd07"
+  },
+  "short.tokens.i32": {
+   "bytes": 148,
+   "sha256": "71516e0cdf23965380714dbf32cc7e8f98897b83e090a7aed3af9b7b7f47a98e"
+  },
+  "summary.json": {
+   "bytes": 1830,
+   "sha256": "f78fa4f8071e181102e94b006723b2b0c0a0c1ccc4c613985f69b662f8d6c55a"
+  },
+  "tiny.bfloat16.code0.f32": {
+   "bytes": 172032,
+   "sha256": "57e9a43ea7111be7b6de8801f14d995158ded5e6326cf97b79b86fc868d3b2dd"
+  },
+  "tiny.bfloat16.cp.f32": {
+   "bytes": 1597440,
+   "sha256": "4147e4b61c4fac5850d69e1dbe7617062cdb1e4139c080bfabbd9a59a01345aa"
+  },
+  "tiny.float32.code0.f32": {
+   "bytes": 172032,
+   "sha256": "0412c96db325ae39f449b1f622b73260ca6146ab0aedbba9b58332104e2b2e9b"
+  },
+  "tiny.float32.cp.f32": {
+   "bytes": 1597440,
+   "sha256": "f42e8f52d5622c79fd37013ebf184b23d4cf708cf9575df76db1464fbac55da8"
+  },
+  "tiny.frames.i32": {
+   "bytes": 832,
+   "sha256": "f1a2d241c8c403ca9be3fb633663c3c8dba77b75e5380b53439ee5bc39b500ab"
+  },
+  "tiny.rows.i32": {
+   "bytes": 1564,
+   "sha256": "31ce6f4eda8d1b15aa10f6f77003c4aa3a4455158f716e4eed841fcbe3b50095"
+  },
+  "tiny.tokens.i32": {
+   "bytes": 92,
+   "sha256": "82feffda9a999c1f9f13f02c090195c37c91083bcb7d8d9568eef381105a0966"
+  }
+ },
+ "source_pin": "qwen-tts==0.1.1 (llmp-tts-reference:20261103): Qwen3TTSModel.generate_custom_voice, then teacher-forced talker and code-predictor forwards",
+ "versions": {
+  "cuda": "13.3",
+  "qwen_tts": "0.1.1",
+  "torch": "2.13.0a0+9186a08b2c.nv26.07",
+  "transformers": "4.57.3"
+ }
+}

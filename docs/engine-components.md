@@ -4050,9 +4050,16 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   addressed as one table of `vocab · stack` rows: an encoding whose rows
   are independently addressable (F32, F16, BF16, GGML blocks); a
   block-scaled multi-part one (NVFP4's interleaved scales) is not
-  supported for the stack yet. Prefix and continuation reuse of such a
-  stage must key on its side rows too (owed with the talker: two requests
-  with one codebook-0 history but other codes share no KV).
+  supported for the stack yet. The caller's IDs reach a step per segment
+  (`engine::SegmentWork::side`, sliced from `PromptWork::side` with each
+  chunk, so joined waves of several requests carry each one's own); the
+  component is `side_caller`, so a step of its stage without them is
+  refused (`ModelRunner::SideRowsAreCallers`) and the history is never
+  read for them. Its stage reuses no prefix: an `Llm` over it takes only
+  `Branch::BeginSidePrompt` (fresh, from an empty history; scoring with
+  `on_row`, the teacher-forced gate's path) and refuses every other prompt,
+  so two requests sharing a codebook-0 history but not their other codes
+  or text never share KV (P6a-2c).
 - **The talker stage: `qwen3_tts`** (`spec/mappings/qwen3_tts.cc`, landed
   in P6a-2b). The checkpoint's `talker.` tensors under its `talker_config`
   keys are one Qwen3 decoder of the shared components: attention.dense

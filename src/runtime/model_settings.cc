@@ -615,23 +615,40 @@ std::expected<ChatAssets, std::string> ReadChatAssets(const ja::Artifact& target
     const std::string_view name = model ? "tokenizer.model" : "tokenizer.json";
     auto data = source(name, entry.tokenizer);
     if (!data) return std::unexpected(data.error());
-    if (!*data)
+    // A slow tokenizer's files alone (Qwen3-TTS's checkpoints): read as the
+    // fast layout its class converts to (tokenizer::ReadHfSlowTokenizer).
+    if (!*data && !entry.tokenizer && Keeps(target, "vocab.json") && Keeps(target, "merges.txt") &&
+        Keeps(target, "tokenizer_config.json")) {
+      std::array<std::string, 3> text;
+      for (std::size_t i = 0;
+           const auto file : {"vocab.json", "merges.txt", "tokenizer_config.json"}) {
+        auto meta = target.ReadMetadata(file);
+        if (!meta) return Error(std::format("{}: {}", file, meta.error().ToString()));
+        text.at(i++) = std::move(*meta);
+      }
+      auto spec = tokenizer::ReadHfSlowTokenizer(text[0], text[1], text[2]);
+      if (!spec) return Error("vocab.json and merges.txt: " + spec.error().ToString());
+      assets.spec = std::move(*spec);
+      assets.from = "vocab.json";
+    } else if (!*data) {
       return Error(
           std::format("the artifact keeps no GGUF metadata, tokenizer.json or "
                       "tokenizer.model and models.{}.tokenizer is not set",
                       entry.name));
-    auto spec =
-        model ? tokenizer::ReadSentencePieceTokenizer(**data) : tokenizer::ReadHfTokenizer(**data);
-    if (!spec) return Error(std::format("{}: {}", name, spec.error().ToString()));
-    if (auto config = source("tokenizer_config.json", std::nullopt); !config) {
-      return std::unexpected(config.error());
-    } else if (*config) {
-      auto applied = tokenizer::ApplyHfTokenizerConfig(**config, *spec);
-      if (!applied) return Error("tokenizer_config.json: " + applied.error().ToString());
+    } else {
+      auto spec = model ? tokenizer::ReadSentencePieceTokenizer(**data)
+                        : tokenizer::ReadHfTokenizer(**data);
+      if (!spec) return Error(std::format("{}: {}", name, spec.error().ToString()));
+      if (auto config = source("tokenizer_config.json", std::nullopt); !config) {
+        return std::unexpected(config.error());
+      } else if (*config) {
+        auto applied = tokenizer::ApplyHfTokenizerConfig(**config, *spec);
+        if (!applied) return Error("tokenizer_config.json: " + applied.error().ToString());
+      }
+      assets.spec = std::move(*spec);
+      assets.from =
+          Keeps(target, name) ? std::string(name) : entry.tokenizer.value_or(fs::path()).string();
     }
-    assets.spec = std::move(*spec);
-    assets.from =
-        Keeps(target, name) ? std::string(name) : entry.tokenizer.value_or(fs::path()).string();
   }
   auto text = source("chat_template.jinja", entry.chat_template);
   if (!text) {

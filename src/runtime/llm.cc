@@ -242,6 +242,16 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   return model_.BeginPrompt(*this, tokens, 0, !resume, resume, true, std::move(on_row));
 }
 
+std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginSidePrompt(
+    std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
+    std::function<bool(std::int32_t, std::span<const float>)> on_row) & {
+  if (side.empty()) return Error("a side prompt needs its side row IDs");
+  if (model_.drafted_) return Error("a side prompt runs on a target without drafters");
+  const bool scoring = static_cast<bool>(on_row);
+  return model_.BeginPrompt(*this, tokens, 0, /*fresh=*/true, false, scoring, std::move(on_row), 0,
+                            side);
+}
+
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginHiddenPrompt(
     std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
     engine::HiddenPort port, std::span<const PromptMedia> media) & {
@@ -1116,10 +1126,12 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
   candidate.think_start = find(candidate.reasoning.start.value);
   candidate.think_end = find(candidate.reasoning.end.value);
   if (!assets->chat_template) {
-    return Error(
-        std::format("{} keeps no chat template and models.{}.chat_template is not set, "
-                    "so it has no chat turns",
-                    assets->from, entry.name));
+    // A turnless model (a speech talker) keeps its tokenizer alone.
+    if (!turnless_)
+      return Error(
+          std::format("{} keeps no chat template and models.{}.chat_template is not set, "
+                      "so it has no chat turns",
+                      assets->from, entry.name));
   } else {
     auto chosen = MakeChatTemplate(*candidate.tokenizer, context_, *assets->chat_template);
     if (!chosen) return Error(chosen.error());

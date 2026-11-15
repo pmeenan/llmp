@@ -109,3 +109,36 @@ passes, the batch is identical to each clip alone.
 - Raw waveforms stay on spark under
   `~/.local/share/llmp/references/m35-p6a/runs/` (`f32cuda`, `bf16cuda`,
   `llmp`, `llmp-batch`, `spread-llmp`, `time1`).
+
+## P6a-2c: the talker's teacher-forced first codes
+
+Pre-registered in [prereg-talker.json](prereg-talker.json) (gate
+`teacher_forced_codes`, codebook 0) before any native talker run. The truth
+is `tools/reference/qwen3_tts_talker_golden.sh forced` in
+`llmp-tts-reference:20261103` ([golden/talker-forced](golden/talker-forced),
+spark run `forced1`): upstream F32's free-running greedy frames of the four
+clips (talker and subtalker greedy, repetition penalty 1.0, streaming
+prompt), every talker row's side IDs as upstream's `generate` sums them
+(the prompt rows rebuilt from those IDs match upstream's own to 1.2e-7),
+then those rows fed back to the F32 and BF16 talkers in one causal forward
+(F32's forced choices equal its free-running ones on every frame).
+`tests/unit/qwen3_tts_talker_gpu_test.cc` imports the checkpoint, serves it
+as a turnless `Llm`, scores the same rows through `Branch::BeginSidePrompt`
+and masks the suppressed control range as upstream does.
+
+| clip | frames | agreement ours | BF16 | mean KL ours | BF16 |
+| --- | --- | --- | --- | --- | --- |
+| tiny | 13 | 1.0000 | 1.0000 | 1.83e-5 | 4.85e-4 |
+| short | 27 | 0.9643 | 1.0000 | 2.14e-5 | 2.73e-4 |
+| medium | 56 | 1.0000 | 0.9298 | 1.28e-5 | 4.17e-4 |
+| long | 76 | 1.0000 | 0.9870 | 2.02e-5 | 4.79e-4 |
+
+Passes on every clip (spark, 2026-11-15, job `p6a2c-t4`, spark-native): on
+`short` one frame's choice differs where BF16's agree, and the prereg's
+fallback decides it, our KL 13x below BF16's. The same rows score bit for
+bit on either owner; a plain prompt and an ID past each table are refused;
+two requests sharing the first codebook but one predictor code share no
+state; and the model's tokenizer (its kept vocab.json and merges.txt read as
+Qwen2's fast layout) encodes each clip's assistant text to upstream's IDs.
+The code predictor's forced logits (`cp`, codes 1..15) are in the same truth
+for the inner loop's gate (BF16's agreement 0.93 to 0.96).
