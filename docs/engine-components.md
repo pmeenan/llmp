@@ -4017,6 +4017,62 @@ encoding. Every value is a sequence `[T, 1, channels, 1]`.
   [m35-p6a-qwen3-tts](experiments/m35-p6a-qwen3-tts/README.md); not served
   (`/v1/audio/speech` still refuses).
 
+### Speech talkers
+
+A multi-codebook talker (Qwen3-TTS's; Qwen3-Omni's has the same shape) is
+a token stage whose rows are not one token's embedding, followed per frame
+by an inner autoregressive loop, with frames of 16 codes into the codec
+(slice P6a-2; written from qwen-tts 0.1.1's
+`Qwen3TTSTalkerForConditionalGeneration.forward` and
+`Qwen3TTSForConditionalGeneration.generate`).
+
+- **Summed input rows: `embedding.sum`** (`components/summed_embedding.cc`,
+  landed in P6a-2a). A row is the sum of its `table` row (the talker's
+  codec table: codebook 0, the control codes, the CustomVoice speakers),
+  one row of each of `stack` equal tables stacked `[width, vocab, stack]`
+  (the code predictor's tables of codebooks 1..15, the importer's
+  `{expert}` stacking) and, with `text_width`, its `text` table row through
+  a two-layer MLP with biases (the talker's `text_projection`). The ids are
+  the step's side rows (`InputKind::kSideRows`, I32 `[1 + stack + 1,
+  rows]`), always the caller's (`StepRequest::side_rows`); the component's
+  history source refuses, since the history holds only codebook 0. A
+  negative id adds nothing, so one component serves every row upstream
+  builds: role rows (text only), the prompt's control rows (a code and
+  `tts_pad`/`tts_bos`/the first text token) and frame rows (all sixteen
+  codes plus the next trailing text token, or `tts_pad` once the text is
+  spent). Each table declares its rows (`table_rows`, `stack_rows`,
+  `text_rows`, pinned by the roles' shapes), and the engine checks every
+  step's ids against them before anything is staged (`ComponentDef::
+  side_check` through `StepSource::CheckSideRows`; other side sources keep
+  the default, no negative id): an id past a stacked table would read the
+  next table's row, so it is refused, never clamped. Ids pass through F32
+  in the graph, so tables of 2^24 rows or more are refused. The stack is
+  addressed as one table of `vocab · stack` rows: an encoding whose rows
+  are independently addressable (F32, F16, BF16, GGML blocks); a
+  block-scaled multi-part one (NVFP4's interleaved scales) is not
+  supported for the stack yet. Prefix and continuation reuse of such a
+  stage must key on its side rows too (owed with the talker: two requests
+  with one codebook-0 history but other codes share no KV).
+- **The inner loop (owed, P6a-2b).** Per frame, upstream's code predictor
+  (5 layers, width 1024) runs 15 sub-steps with its own KV, empty each
+  frame: sub-step 0 reads two rows (the talker's final-norm row and the
+  talker codec table's row of code 0) and head 0; sub-step g reads table
+  g - 1's row of code g and head g. Because the KV never outlives a frame
+  and holds at most 17 rows, the intended design is one captured graph per
+  batch size that unrolls the sub-steps, its K/V rows graph values rather
+  than cataloged state, each sub-step's code picked on the device
+  (`llmp.sample` rows, greedy or sampled) and read by the next sub-step's
+  lookup, the heads and tables stacked (`{expert}`) and chosen by the
+  sub-step's index; the loop's output is the frame's codes 1..15 (I32
+  `[15, rows]`), which also give the next talker step's side rows. A
+  generic "inner loop" piece of the shared runner (any stage whose state
+  is per unit, run after its parent's decode unit and before the next) is
+  the alternative if a second consumer needs a state longer than a frame.
+- **The token edge (owed).** `kTokens` carries `[16, frames]` I32 per
+  request into the codec's input (a frame's codes contiguous, the codec's
+  layout), each code range-checked against `codebook_size` before the
+  graph; the frame of `codec_eos` ends the request and is not decoded.
+
 ## Partitioning
 
 Tensor, pipeline and expert parallelism with any number of splits, mixed

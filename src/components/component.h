@@ -530,6 +530,11 @@ struct ComponentDef {
                                                 std::uint32_t position,
                                                 std::span<std::int32_t> out) = nullptr;
   std::uint64_t (*side_count)(const Instance& instance) = nullptr;
+  // A side source's own check of a step's side row IDs (the engine's, before
+  // anything is staged; engine StepSource::CheckSideRows); null: every ID
+  // must be nonnegative (a table row).
+  std::expected<void, std::string> (*side_check)(const Instance& instance,
+                                                 std::span<const std::int32_t> ids) = nullptr;
   // State that rolls back by commit (model::Rollback::kCommit): a verify
   // step's fragment saves its rows' values (StepContext::Save) instead of
   // writing that state, and this, given those saves of each owner's kept

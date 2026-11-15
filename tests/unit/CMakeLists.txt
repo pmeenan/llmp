@@ -1652,6 +1652,10 @@ add_executable(codec_blocks_test codec_blocks_test.cc)
 target_link_libraries(codec_blocks_test PRIVATE llmp_components llmp_reference_kernels
                      llmp_test_expected)
 llmp_gtest(codec_blocks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_executable(summed_embedding_test summed_embedding_test.cc)
+target_link_libraries(summed_embedding_test PRIVATE llmp_components llmp_reference_kernels
+                     llmp_test_expected)
+llmp_gtest(summed_embedding_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(affine_scalar_test affine_scalar_test.cc)
 target_link_libraries(affine_scalar_test PRIVATE llmp_engine_core llmp_components

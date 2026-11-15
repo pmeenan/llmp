@@ -48,6 +48,7 @@ std::span<const ComponentDef* const> Catalog() {
       &defs::EmbeddingMtp(),
       &defs::EmbeddingPosition(),
       &defs::EmbeddingProjected(),
+      &defs::EmbeddingSum(),
       &defs::EmbeddingToken(),
       &defs::FfnGlu(),
       &defs::FfnMoe(),

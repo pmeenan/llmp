@@ -529,6 +529,16 @@ Status ComponentStepSource::SideRows(std::uint16_t stage, std::uint16_t componen
   return found->def->side_rows(*found, history, position, out);
 }
 
+Status ComponentStepSource::CheckSideRows(std::uint16_t stage, std::uint16_t component,
+                                          std::span<const std::int32_t> ids) const {
+  if (stage != o_.stage) return std::unexpected("side rows name another stage");
+  const auto found = std::ranges::find(side_, component, &components::Instance::index);
+  if (found != side_.end() && found->def->side_check != nullptr) {
+    return found->def->side_check(*found, ids);
+  }
+  return StepSource::CheckSideRows(stage, component, ids);
+}
+
 std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::CommitBuffers(
     std::uint16_t stage, std::uint32_t rows) const {
   if (!planner::Disabled(policy_, "rounded_indexer"))
@@ -801,6 +811,12 @@ Status StagedStepSource::SideRows(std::uint16_t stage, std::uint16_t component,
                                   std::span<std::int32_t> out) const {
   if (stage >= stages_.size()) return std::unexpected("side rows name no stage");
   return stages_[stage]->SideRows(stage, component, history, position, out);
+}
+
+Status StagedStepSource::CheckSideRows(std::uint16_t stage, std::uint16_t component,
+                                       std::span<const std::int32_t> ids) const {
+  if (stage >= stages_.size()) return std::unexpected("side rows name no stage");
+  return stages_[stage]->CheckSideRows(stage, component, ids);
 }
 
 std::expected<std::vector<CommitBuffer>, std::string> StagedStepSource::CommitBuffers(

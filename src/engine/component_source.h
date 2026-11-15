@@ -158,6 +158,8 @@ class ComponentStepSource final : public StepSource {
   Status SideRows(std::uint16_t stage, std::uint16_t component,
                   std::span<const std::int32_t> history, std::uint32_t position,
                   std::span<std::int32_t> out) const override;
+  Status CheckSideRows(std::uint16_t stage, std::uint16_t component,
+                       std::span<const std::int32_t> ids) const override;
   std::expected<std::vector<CommitBuffer>, std::string> CommitBuffers(
       std::uint16_t stage, std::uint32_t rows) const override;
   const planner::Policy& policy() const { return policy_; }
@@ -228,6 +230,8 @@ class StagedStepSource final : public StepSource {
   Status SideRows(std::uint16_t stage, std::uint16_t component,
                   std::span<const std::int32_t> history, std::uint32_t position,
                   std::span<std::int32_t> out) const override;
+  Status CheckSideRows(std::uint16_t stage, std::uint16_t component,
+                       std::span<const std::int32_t> ids) const override;
   std::expected<std::vector<CommitBuffer>, std::string> CommitBuffers(
       std::uint16_t stage, std::uint32_t rows) const override;
   std::expected<std::unique_ptr<kernels::StepProgram>, std::string> Build(

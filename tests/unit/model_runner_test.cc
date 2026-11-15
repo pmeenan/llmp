@@ -2032,6 +2032,47 @@ TEST_F(SideHistoryTest, LookupsUseEachOwnersHistoryAndNeverReplacePartialExplici
   EXPECT_EQ(runner_->slots().positions(0), 2U);
 }
 
+TEST_F(SideHistoryTest, ASourcesOwnCheckDecidesTheCallersSideRows) {
+  // A component whose negative ids are absent terms (embedding.sum): the
+  // source's check admits them, and refuses others before any state.
+  std::uint32_t checks = 0;
+  source_->options().check_side_rows = [&](std::uint16_t stage, std::uint16_t component,
+                                           std::span<const std::int32_t> ids) -> en::Status {
+    ++checks;
+    if (stage != 0 || component != 17) return std::unexpected("wrong check coordinates");
+    for (const std::int32_t id : ids)
+      if (id < -1 || id >= 50) return std::unexpected("an id past its table");
+    return {};
+  };
+  const auto shape = Shape(pl::Phase::kPrefill, {Seg(0, 0, 2, 1)});
+  const std::array<std::int32_t, 2> a{31, 32};
+  const std::array work{en::SegmentWork{.tokens = a, .history = a}};
+  const auto run = [&](std::span<const std::int32_t> explicit_rows) {
+    return runner_->RunStep(
+        {.shape = shape, .work = work, .side_rows = explicit_rows, .ahead = {}});
+  };
+  const auto initialized = runner_->slots().used_bytes(0);
+  const std::array<std::int32_t, 4> past{1, 2, 50, -1};
+  auto refused = run(past);
+  ASSERT_FALSE(refused);
+  EXPECT_TRUE(refused.error().clean);
+  EXPECT_NE(refused.error().what.find("an id past its table"), std::string::npos);
+  EXPECT_EQ(runner_->slots().used_bytes(0), initialized);
+  const std::array<std::int32_t, 4> absent{-1, 7, 49, -1};
+  ASSERT_TRUE(run(absent));
+  EXPECT_EQ(checks, 2U);
+  auto bytes = source_->options().seen_inputs->at(0);
+  std::vector<std::int32_t> ids(bytes.size() / 4);
+  std::memcpy(ids.data(), bytes.data(), bytes.size());
+  EXPECT_EQ(ids, (std::vector<std::int32_t>{-1, 7, 49, -1}));
+  // Without its own check a source keeps the default: no negative id.
+  source_->options().check_side_rows = nullptr;
+  auto negative = run(absent);
+  ASSERT_FALSE(negative);
+  EXPECT_TRUE(negative.error().clean);
+  EXPECT_NE(negative.error().what.find("a side row is negative"), std::string::npos);
+}
+
 TEST_F(SideHistoryTest, DuplicateComponentSlotsRefuseBeforeLookupOrStateAdmission) {
   const auto joined = source_->options().extra_inputs;
   source_->options().extra_inputs = [](const pl::StepShape& shape) {

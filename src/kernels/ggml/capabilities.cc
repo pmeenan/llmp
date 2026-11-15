@@ -69,6 +69,9 @@ constexpr std::array kI64 = {Encoding::kI64};
 constexpr std::array kIds = {Encoding::kI32, Encoding::kI64};
 constexpr std::array kQ8_1 = {Encoding::kQ8_1};
 constexpr std::array kFloats = {Encoding::kF32, Encoding::kF16, Encoding::kBF16};
+// A cast's sources: the floats, and I32 widened to F32 (GGML's cpy_i32_f32:
+// an embedding.sum's ids, slice P6a-2).
+constexpr std::array kFloatsI32 = {Encoding::kF32, Encoding::kF16, Encoding::kBF16, Encoding::kI32};
 constexpr std::array kQ8 = {Encoding::kQ8_0};
 constexpr std::array kQ4 = {Encoding::kQ4_0};
 constexpr std::array kBlocks = {Encoding::kQ8_0, Encoding::kQ4_0};
@@ -375,7 +378,7 @@ constexpr std::array<Rule, 3> kBf16Product = {
 // Widening, narrowing to F16, and F32 to I32 (a graph's own integer
 // values: a spatial grid's positions, exact below 2^24; ggml_cpy truncates).
 constexpr std::array<Rule, 2> kFloatConvert = {
-    {{.operand = 0, .encodings = kFloats, .layouts = kDense},
+    {{.operand = 0, .encodings = kFloatsI32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32F16I32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kToBf16 = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
@@ -1560,10 +1563,11 @@ bool AcceptsConvert(const ex::CapabilityQuery& q) {
                      to->encoding == Encoding::kF32;
   const bool narrow = from->encoding == Encoding::kF32 && to->encoding == Encoding::kF16;
   const bool integer = from->encoding == Encoding::kF32 && to->encoding == Encoding::kI32;
-  if ((!widen && !narrow && !integer) || from->ne != to->ne || !from->memory || !to->memory ||
-      from->layout != Layout::kDense || to->layout != Layout::kDense)
+  const bool from_integer = from->encoding == Encoding::kI32 && to->encoding == Encoding::kF32;
+  if ((!widen && !narrow && !integer && !from_integer) || from->ne != to->ne || !from->memory ||
+      !to->memory || from->layout != Layout::kDense || to->layout != Layout::kDense)
     return false;
-  const std::uint64_t from_size = narrow || integer ? 4 : 2;
+  const std::uint64_t from_size = narrow || integer || from_integer ? 4 : 2;
   const std::uint64_t to_size = narrow ? 2 : 4;
   const auto& source = *from->memory;
   const auto& destination = *to->memory;
@@ -4564,8 +4568,10 @@ const std::array kEntries = {
     // image's) takes it.
     Entry{kGemmBf16LtName,
           Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16MatrixProduct, false, {}, 3), kBuilt},
-    Entry{"ggml.convert", Cap(P(Op::kConvert), kFloatConvert, &AcceptsConvert, true),
-          "; selectable for the build's SASS architectures: F16/F32 casts within I32 counts"},
+    Entry{
+        "ggml.convert", Cap(P(Op::kConvert), kFloatConvert, &AcceptsConvert, true),
+        "; selectable for the build's SASS architectures: F16/F32 casts and I32 to F32 within I32 "
+        "counts"},
     Entry{kBf16Name, Cap(P(Op::kConvert), kToBf16, &AcceptsAny, true), kBuilt},
     Entry{kNvfp4RowsName, Cap(P(Op::kGetRows), kNvfp4Table, &AcceptsNvfp4Rows, true, {}, 2),
           kBuilt},

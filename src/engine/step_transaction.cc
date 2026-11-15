@@ -779,8 +779,8 @@ std::expected<void, StepRefusal> StepTransaction::PlanRows(Frame& frame) {
     } else if (auto derived = DeriveSideRows(request, input, ids); !derived) {
       return derived;
     }
-    if (std::ranges::any_of(ids, [](const auto id) { return id < 0; }))
-      return Refused("a side row is negative");
+    if (auto checked = runner_.source_->CheckSideRows(shape.stage, input.component, ids); !checked)
+      return Refused(checked.error());
     for (auto& table : runner_.row_tables_) {
       if (table->config.weight.stage != shape.stage ||
           table->config.weight.component != input.component)

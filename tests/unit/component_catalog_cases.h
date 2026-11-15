@@ -448,6 +448,14 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {P("feature", I(64)), P("scale", R(8.0)), P("tap", N("features"))}, {}, {16},
       Seg(0, 3, 0, 256, 3), {4, 0, 9});
 
+  // 11b. embedding.sum v1 (P6a-2: a multi-codebook talker's input): a
+  // table, three stacked tables and a projected table, every id present
+  // (summed_embedding_test covers absent ones).
+  add("embedding.sum", 1, Site::kEmbedding, {.width = 64, .context = 4096},
+      {P("projection_hidden", I(24)), P("stack", I(3)), P("stack_rows", I(40)),
+       P("table_rows", I(40)), P("text_rows", I(40)), P("text_width", I(32))},
+      {}, {}, Seg(0, 3, 0, 256, 3), {}, {}, false, planner::Phase::kPrefill, 40);
+
   // 12. embedding.token v1
   add("embedding.token", 1, Site::kEmbedding, {.width = 64, .context = 4096}, {P("scale", R(8.0))},
       {}, {}, Seg(0, 3, 0, 256, 3), {4, 0, 9});

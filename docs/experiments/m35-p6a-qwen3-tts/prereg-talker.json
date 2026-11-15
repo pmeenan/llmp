@@ -1,0 +1,48 @@
+{
+ "format": "llmp-p6a-prereg/1",
+ "slice": "P6a-2: the Qwen3-TTS talker and code predictor (0.6B CustomVoice), end to end on /v1/audio/speech",
+ "written": "2026-11-14, before any native run of the talker or code predictor (P6a-2a lands only the summed-input component; no gate below has run)",
+ "checkpoint": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice@85e237c12c027371202489a0ec509ded67b5e4b5 (no speaker encoder: speakers are codec_embedding rows), with Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4e9bad454aae9cd937d0cd577604fe229's decoder (P6a-1)",
+ "truth": {
+  "what": "qwen-tts 0.1.1 Qwen3TTSForConditionalGeneration in the pinned image llmp-tts-reference:20261103, F32 on CUDA with TF32 off; the same image's BF16 run is the reference's own reduced precision",
+  "inputs": "the four P6a-1 clips (inputs/*.json: text, speaker, language, seed), streaming mode (non_streaming_mode false), as upstream's generate builds the prompt"
+ },
+ "gates": {
+  "teacher_forced_codes": {
+   "measure": "feed upstream F32's greedy frames (all 16 codebooks) as the history; at each frame compare our greedy argmax for codebook 0 (talker head) and, given the forced earlier codes of the frame, codebooks 1..15 (code predictor) with the F32 truth's argmax",
+   "bound": "per clip and per codebook group (0, 1..15), our agreement rate with F32 at least upstream BF16's agreement rate with F32 under the same forcing, minus nothing; where ours falls below, the logit distance (KL of softmax at temperature 1 against F32's) at most BF16's",
+   "note": "agreement with F32 is a proxy for quality only because F32 is the truth here; a rate above BF16's passes even where not equal to F32 (rule 11)"
+  },
+  "end_to_end_waveform": {
+   "measure": "free-running greedy (do_sample false for talker and subtalker, repetition_penalty 1.0) on both sides, our codes decoded by our codec, log-mel distance (P6a-1's measure) against upstream F32's waveform where the frame counts match; frame count and EOS frame reported",
+   "bound": "log-mel distance at most upstream BF16-vs-F32's free-running distance on the same clip; a frame-count mismatch is decided by the ASR gate, not by agreement"
+  },
+  "asr_round_trip": {
+   "measure": "Whisper (in the reference image if present, else recorded as not run) transcribes ours and upstream F32's waveform; word error rate against the input text after lowercasing and stripping punctuation",
+   "bound": "our WER at most upstream BF16's WER on the same clip plus one word"
+  },
+  "exact_invariants": [
+   "a request's codes and waveform are bit-reproducible at a fixed batch composition",
+   "a request's codes do not depend on a batch peer beyond the measured batch spread (no cross-request leak: a peer's text never changes another's frames)",
+   "a code at or past the codec's codebook size is refused before the codec graph",
+   "a talker side id past its table (codec 3072, each predictor table 2048, text 151936 rows) is refused before the step (embedding.sum's side_check)",
+   "two requests sharing a codebook-0 history but not their other codes or text never share prefix KV"
+  ]
+ },
+ "speed": {
+  "rule": "D-085 coarse: wall time per request (and real-time factor = wall / audio seconds) within 1.10x of the comparator",
+  "comparator": "upstream generate + decode in the same image, BF16 (its served precision), torch.cuda.synchronize, 2 warm-ups then median of 5",
+  "c1": "each clip alone",
+  "batched": "C2 and C4: the clips together through our batching against upstream's own batched generate (it takes a list) of the same texts; aggregate wall",
+  "ttfa": "time to first audio reported beside the RTF (not gated in P6a-2)",
+  "host": "spark, an exclusive --gpu job per arm"
+ },
+ "decision_tree": {
+  "teacher-forced agreement at or above BF16's": "record; quality of the talker and predictor done",
+  "teacher-forced agreement below BF16's": "a bug until shown otherwise: compare intermediate rows (prompt embeddings, layer outputs, the predictor's per-step logits) against upstream's in the reference image, fix the code; never move a bound",
+  "end-to-end mel or ASR beyond bound with teacher forcing passing": "suspect the loop (KV reset, per-step table/head choice, the text row added per frame, EOS handling) and fix; sampling is not involved under greedy",
+  "an exact invariant fails": "a bug: fix before landing",
+  "speed within 1.10x": "record",
+  "speed beyond 1.10x": "time talker step, predictor loop and codec separately by ordinary counters; fix the slow piece; record the measured gap if a fix is out of the slice's scope and do not claim parity"
+ }
+}

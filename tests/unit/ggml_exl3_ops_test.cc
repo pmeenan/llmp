@@ -237,6 +237,17 @@ TEST_F(GgmlExl3OpsTest, ConvertRoundsToNearestEvenAndWidensExactly) {
                                                                << 16)
         << i;
 
+  // I32 ids widened to F32 exactly, negatives included (embedding.sum's
+  // absent terms, slice P6a-2).
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(width * rows));
+  for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<std::int32_t>(i * 977U) - 4000;
+  ggml_tensor* i32 = Place(ggml_new_tensor_2d(c, GGML_TYPE_I32, width, rows), ids);
+  ggml_tensor* i32_back = Place<float>(ggml_new_tensor_2d(c, GGML_TYPE_F32, width, rows));
+  Launched(llmp::kernels::ggml::Convert(*launch, ggml_cpy(c, i32, i32_back)));
+  const auto ids_widened = Download<float>(i32_back);
+  for (std::size_t i = 0; i < ids.size(); ++i)
+    ASSERT_EQ(ids_widened[i], static_cast<float>(ids[i])) << i;
+
   // Refused: another shape of the same count (GGML's builder asserts the
   // count), the same type, F32 to BF16, overlapping operands.
   ggml_tensor* other = Place<std::uint16_t>(ggml_new_tensor_1d(c, GGML_TYPE_F16, width * rows));

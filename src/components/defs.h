@@ -46,6 +46,8 @@ const ComponentDef& ResidualSpatial();
 const ComponentDef& ResidualUpsample();
 const ComponentDef& AttentionSpatial();
 const ComponentDef& EmbeddingToken();
+// summed_embedding.cc: a multi-codebook talker's summed input rows (P6a-2).
+const ComponentDef& EmbeddingSum();
 const ComponentDef& EmbeddingProjected();
 const ComponentDef& NormAdaptive();
 const ComponentDef& NormChannel();

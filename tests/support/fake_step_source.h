@@ -134,6 +134,10 @@ struct FakeSourceOptions {
   std::function<engine::Status(std::uint16_t, std::uint16_t, std::span<const std::int32_t>,
                                std::uint32_t, std::span<std::int32_t>)>
       side_rows;
+  // The source's check of a step's side rows (StepSource::CheckSideRows);
+  // unset: the default (none negative).
+  std::function<engine::Status(std::uint16_t, std::uint16_t, std::span<const std::int32_t>)>
+      check_side_rows;
   bool refuse_record = false;
   std::optional<kernels::StepError> fail_record;
   bool refuse_bind = false;
@@ -230,6 +234,11 @@ class FakeStepSource final : public engine::StepSource {
                           std::span<std::int32_t> out) const override {
     if (!options_.side_rows) return std::unexpected("no fake side-row lookup");
     return options_.side_rows(stage, component, history, position, out);
+  }
+  engine::Status CheckSideRows(std::uint16_t stage, std::uint16_t component,
+                               std::span<const std::int32_t> ids) const override {
+    if (!options_.check_side_rows) return StepSource::CheckSideRows(stage, component, ids);
+    return options_.check_side_rows(stage, component, ids);
   }
   std::expected<std::vector<engine::CommitBuffer>, std::string> CommitBuffers(
       std::uint16_t stage, std::uint32_t rows) const override;

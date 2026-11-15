@@ -94,6 +94,19 @@ class ShapeExecutionFacts : public SpecializationQuery {
                                                     std::span<std::int32_t> /*out*/) const {
     return std::unexpected("the step source cannot derive side rows");
   }
+  // Whether a side-table component accepts a step's side row IDs (derived
+  // or the caller's, StepRequest::side_rows), before anything is staged: by
+  // default none is negative; a component with its own check
+  // (ComponentDef::side_check: embedding.sum's absent terms and per-slot
+  // table bounds) decides instead.
+  virtual std::expected<void, std::string> CheckSideRows(std::uint16_t /*stage*/,
+                                                         std::uint16_t /*component*/,
+                                                         std::span<const std::int32_t> ids) const {
+    for (const std::int32_t id : ids) {
+      if (id < 0) return std::unexpected("a side row is negative");
+    }
+    return {};
+  }
 };
 
 inline bool ValidSpecializationRequest(const SpecializationRequest& request) {

@@ -4089,8 +4089,32 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             batch of four (0.95–1.02) through the new implicit-GEMM and
             polyphase 1-D convolutions (`llmp.conv1d.gemm`,
             `llmp.conv_transpose_1d.gemm`).
-            Still open in P6a: the talker with its multi-codebook input,
-            the per-frame code-predictor loop, the 16-codebook `kTokens`
+          - *P6a-2a done (2026-11-14):* the talker's summed input rows as
+            a shared component, `embedding.sum` (a table's row, a stack of
+            equal tables' rows and a projected text row through a
+            two-layer MLP, summed; ids the caller's side rows, a negative
+            id adding nothing), tested against its scalar reference on the
+            reference executor and in the catalog cases; the inner-loop
+            design (an unrolled per-frame graph, its K/V graph values) and
+            the gates pre-registered
+            ([prereg-talker.json](experiments/m35-p6a-qwen3-tts/prereg-talker.json))
+            before any talker run (engine-components.md, "Speech talkers").
+            Owed in P6a-2b: the `qwen3_tts` talker mapping (a Qwen3 decoder
+            with QK-norm and interleaved MRoPE whose sections all read one
+            position; no Qwen3 dense mapping exists yet) and its native
+            import from the CustomVoice checkpoint (the code predictor's
+            tables and heads stacked by `{expert}`), the side-row ids
+            plumbed from `Branch` to `StepRequest::side_rows` (the engine
+            already checks them per component: absent terms and each
+            table's rows), prefix and continuation keys that hash the side
+            rows (or no reuse for such a stage), the inner
+            loop, the prompt as upstream builds it (role, control, speaker
+            and first-text rows; the trailing text rows one a frame), EOS
+            and the suppressed control range (codes 2048..3071 but EOS),
+            sampling with upstream's repetition penalty (refused today),
+            the 16-codebook edge and the route, then the gates.
+            Still open in P6a: the talker (its input component landed in
+            P6a-2a), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook
             size), the speaker encoder and reference codec for Base
             cloning, route registration (`ModelInfo.speech`), TTFA and the
