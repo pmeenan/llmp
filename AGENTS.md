@@ -422,6 +422,12 @@ the commit gate.
       default (D-108, D-085). No bit or format compatibility with v0
       artifacts or retired runners is owed: early development, no users
       (owner, 2026-10-15); judge by the speed gate and reference quality.
+    - *A speed-only feature must win where it runs (owner, 2026-11-15).*
+      D-085's 1.10x band is for changes not meant to change speed. A feature
+      whose only purpose is speed (speculation, a fast path, a fusion) runs
+      only in cells where it is at least 1.05x the better baseline (repeats,
+      non-overlapping ranges); elsewhere its policy picks the baseline, and
+      running anywhere it is slower is a failed gate.
     - *Gates measure quality, not agreement (owner, 2026-11-05).* A gate
       compares against an independent truth (upstream code, an exact FP32
       or BF16 forward, a same-format reference) within that truth's own
