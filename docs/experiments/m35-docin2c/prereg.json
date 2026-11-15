@@ -1,0 +1,48 @@
+{
+ "format": "llmp-prereg/1",
+ "slice": "M3.5 DocIn-2c: PDF page images (the pixel gate and the served check)",
+ "written": "2026-11-15, before the first run of tools/reference/pdf_render_golden.sh and of the served check (tests/unit/doc_pages_vision_gpu_test.cc). Only llmp-pdf's own output on rtl.pdf and figures.pdf had been looked at (to see that pages are drawn at all, by eye, no reference rendering seen); no comparison with poppler had been made, except one debugging run of the scoring functions on multipage.pdf page 1 with the workstation's poppler (F1 1.0 against both back ends), to see that the script runs.",
+ "part_a_pixels": {
+  "engines": {
+   "subject": "llmp-pdf --render-dpi 144 --max-image-pixels 4194304 (PDFium 1f02bc7d, AGG), the production arguments (chat::kPdfRenderDpi, kPdfPagePixels), built spark-native on a Spark from the worktree under test, confined (--no-confine only if the Spark's Landlock refuses, and then said in the report). PNG pages decoded by the gate script (zlib; the encoder writes filter 0).",
+   "reference_a": "poppler pdftoppm (Splash) in llmp-pdf-reference:20261114: `pdftoppm -r 144 -scale-to-x W -scale-to-y H -f N -l N`, PPM output, W and H the subject's page size; --network none, read-only root.",
+   "reference_b": "poppler pdftocairo (Cairo) in the same image, same arguments, `-png`. A second, independent poppler back end: it gives the spread between two accepted renderings of the same page, which sets the bound."
+  },
+  "fixtures": ["single", "multipage", "ligatures", "rtl", "cjk", "twocolumn", "notext", "figures"],
+  "fixtures_note": "tests/unit/data/pdf: the DocIn-2b fixtures that have pages, plus figures.pdf (three pages without a text layer: outlined words, coloured shapes, a bar chart; tools/reference/pdf_fixtures.sh). encrypted and corrupt have no pages to draw (llmp-pdf's exit codes are the 2b gate's). Every fixture embeds its fonts (Ghostscript-embedded or Pango/cairo subsets) or draws paths, so the renderers do not substitute system fonts; a PDF whose fonts are not embedded is drawn by PDFium from its built-in fonts (llmp-pdf is confined and reads no font file) and by poppler from system fonts, which this gate does not cover.",
+  "size_check": "per page, the subject's width and height are within 1 pixel of pdftoppm's natural size at 144 dpi (`pdftoppm -r 144`, no scaling): the page box, rotation and scale agree. A page more than 1 pixel off is a finding.",
+  "measure": "ink masks: a pixel is ink when its smallest channel is below 128 (RGB, so a coloured shape is ink, white and pale tints are not). With R(x) the reference mask and S(x) the subject's, and D(M) the mask M dilated by one pixel (3x3): recall = |R and D(S)| / |R|, precision = |S and D(R)| / |S|, F1 their harmonic mean (1.0 when both masks are empty). Antialiasing and hinting move an edge by a pixel between renderers, so the match tolerates one pixel and no more. Also reported, not gated: ink fraction of each, mean channel value of each, the share of RGB samples (each channel of each pixel) of the subject that differ from pdftoppm's by more than 32.",
+  "spread": "per page, F1(pdftoppm, pdftocairo): how far two accepted poppler renderings of that page differ by the same measure.",
+  "bound": "per page, min(F1(subject, pdftoppm), F1(subject, pdftocairo)) >= F1(pdftoppm, pdftocairo) - 0.05. The 0.05 is a judgment margin (the poppler pair share a font rasterizer and PDFium does not), written down here before any run; it is not changed after one. Also per page: the subject's ink fraction is between 0.85 and 1.18 times each reference's (nothing missing, nothing doubled); for a page whose references have no ink the subject's has none either.",
+  "decision_tree": {
+   "pass": "every page of every fixture meets the size check, the bound and the ink-fraction check: pass, the table is the record.",
+   "on_a_miss": [
+    "Write out the three renderings of the page as PPM/PNG into the report directory's scratch and look at them (and at the mask difference). Name the cause: (a) glyph rasterization or hinting at the stroke edge (the miss is spread along text strokes, no stroke is missing or moved by more than 1 pixel), (b) a real defect in llmp-pdf's drawing (a missing or misplaced object, wrong page box, rotation, colour, or an object drawn twice), (c) a fixture whose own content the renderers draw differently by design.",
+    "(b) is a FINDING against llmp-pdf: fix src/pdf or the render options and rerun with the bound unchanged. (a) is not an excuse: if the subject is below the bound, check whether the poppler pair's own spread was an unusually good page (the margin is absolute); if so the page is recorded as a miss with its numbers and the owner judges it. No bound is loosened to pass. (c) the fixture is replaced by one whose content the renderers draw alike, and the replacement is recorded."
+   ]
+  },
+  "evidence_limit": "Nine fixtures, one font technology each (Type 1 / TrueType / CFF subsets, paths); no /Rotate, no transparency groups, no JPX or JBIG2 images, no forms, no non-embedded fonts. The gate says the drawn pages match poppler within the poppler pair's spread on these pages, not that PDFium and poppler agree on every PDF.",
+  "reproduction": "tools/reference/pdf_render_golden.sh LLMP_PDF_BINARY OUT (a Spark, under spark-job --shared); writes OUT/render-report.json and OUT/render-README.md, which record this file's SHA-256."
+ },
+ "part_b_served": {
+  "what": "A vision model served by llmp reads a question that needs the page image. The same model answers each question twice, greedy (temperature 0), in its own turn: (ours) the PDF as a `file` part through the OpenAI chat route's own parser with the real llmp-pdf, so the pages reach the model as the images that intake builds; (reference) the pages drawn by pdftoppm at the same pixel size, given as image_url parts (data URLs, PNG) in the same order and the same text. Every fixture used has no text layer, so the two prompts have the same shape: the images, then the question.",
+  "model": "Gemma 3 4B QAT (gemma3-vision with gemma3), the vision model the v1 store serves with its tower (tests/unit/vision_serving_gpu_test.cc's pair). One model; Qwen-VL and Gemma 4's towers (26B and 31B) are not exercised here.",
+  "questions": [
+   {"fixture": "figures", "text": "What word and number are written on the first page? Answer with only the word and the number.", "answer_must_contain": ["orchid", "4821"]},
+   {"fixture": "figures", "text": "On the second page, what colour is the circle? Answer with one word.", "answer_must_contain": ["red"]},
+   {"fixture": "figures", "text": "On the second page, what colour is the square? Answer with one word.", "answer_must_contain": ["blue"]},
+   {"fixture": "figures", "text": "On the third page, which bar is the tallest: A, B or C? Answer with one letter.", "answer_must_contain": ["b"]},
+   {"fixture": "notext", "text": "What does the text on this page say? Answer with only the text.", "answer_must_contain": ["hello", "pdf"]}
+  ],
+  "scoring": "an answer is correct when its lower-cased text contains every string of answer_must_contain (as a word for the single letter), after removing punctuation. The truth is the fixture's source (src/figures.ps, truth/single.txt): independent of both renderings.",
+  "bound": "ours_correct >= reference_correct (the same model on the reference renderer's pages is the measured spread; at five questions a smaller margin cannot be told from noise), and ours_correct >= 4 of 5 so that the check also stands on its own against the truth.",
+  "decision_tree": {
+   "pass": "both hold: pass.",
+   "ours_below_reference": "a FINDING against llmp-pdf's drawing or the page-image path (a difference the model sees): compare the two images the model was given (same size, mask F1 from part A), fix, rerun. The bound is not loosened.",
+   "both_below_four": "the model cannot do the task on either rendering at this resolution: the check says nothing about the page images. Record both answers; use larger glyphs or another vision model, with a new prereg, never a looser bound.",
+   "ours_above_reference": "passes: closer to the truth than the reference (rule 11); recorded."
+  },
+  "gpu": "--gpu-functional with --mem the measured peak of the test (it holds one 4B model); never --gpu, it measures no time.",
+  "reproduction": "tests/unit/doc_pages_vision_gpu_test.cc (label models), run with LLMP_DOCPAGE_REFERENCE_DIR pointing at the reference pages the pixel gate wrote and LLMP_DOCPAGE_OUT for its JSON; the answers and the verdict are recorded in the README."
+ }
+}

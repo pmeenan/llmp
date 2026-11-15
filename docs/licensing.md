@@ -1212,6 +1212,15 @@ executable, the out-of-process extractor `llmp-pdf`, never into
   permissive needs no decision). The archive is the lukas-w/pdfium GitHub
   mirror of a googlesource commit (compared identical; googlesource's own
   `+archive` tarballs are not byte-stable and chromium/pdfium is archived).
+- **Page images (DocIn-2c) add no component and no license.** `llmp-pdf`
+  draws a page with PDFium's own renderer (`FPDF_RenderPageBitmap`: AGG 2.3
+  rasterizer and FreeType, both recorded above and already compiled for text
+  extraction; the fonts a PDF does not embed come from PDFium's built-in
+  Foxit base-14 data, which the same BSD-3-Clause notice covers). Its PNG is
+  encoded by independent llmpalooza code (`src/pdf/pdf_png.cc`, Apache-2.0
+  alone, rule 12) through the zlib already linked. The AGG reading above
+  (a `LicenseRef-` permissive text, for the owner to confirm) now covers drawn
+  output as well as the parser's tables, with nothing further owed.
 - **FreeType 2.15.0: FTL** of the FTL-or-GPL-2.0 choice; binaries credit the
   project (obligation in the lock; the package's notices carry it).
   `fthash.h` adds an MIT notice, the PostScript hinter files Adobe's patent

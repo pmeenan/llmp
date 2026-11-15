@@ -175,6 +175,29 @@ std::unexpected<Error> PdfRefusal(const chat::PdfFailure& failure, const std::st
   return std::unexpected(std::move(error));
 }
 
+std::expected<void, Error> AppendDocumentParts(std::vector<chat::DocumentPart> parts,
+                                               std::vector<chat::MessagePart>& out,
+                                               RequestMemory* memory, MemoryCharge& charge,
+                                               std::string_view what) {
+  for (chat::DocumentPart& part : parts) {
+    if (part.png.empty()) {
+      if (memory != nullptr && !charge.Add(*memory, part.text.size())) {
+        return std::unexpected(MemoryRefusal(*memory, part.text.size(), what));
+      }
+      out.emplace_back(chat::TextPart{std::move(part.text)});
+      continue;
+    }
+    const std::uint64_t encoded = (std::uint64_t{part.png.size()} + 2) / 3 * 4;
+    if (memory != nullptr && !charge.Add(*memory, encoded)) {
+      return std::unexpected(MemoryRefusal(*memory, encoded, "document page image"));
+    }
+    out.emplace_back(
+        chat::ImagePart{.media_type = "image/png", .source = base::Base64Encode(part.png)});
+    part.png = {};
+  }
+  return {};
+}
+
 std::uint64_t RequestBytes(const ChatRequest& request) {
   // ToolOptions owns its separate prepaid charge across all request copies.
   std::uint64_t bytes = sizeof(ChatRequest) + request.model.capacity();

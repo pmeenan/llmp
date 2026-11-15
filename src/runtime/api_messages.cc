@@ -59,8 +59,11 @@ bool IsStandaloneAttributionHeader(std::string_view text) {
 // `base64` and `content` (text blocks) carry plain text; `url` and `file`
 // sources, citations and every other type refuse (rule 11); a PDF (a `base64`
 // source of application/pdf) is read by llmp-pdf, page by page (DocIn-2b).
-std::expected<std::string, Error> DocumentBlockText(const json::Value& block, const std::string& at,
-                                                    RequestMemory* memory, MemoryCharge& charge) {
+std::expected<std::vector<chat::DocumentPart>, Error> DocumentBlockParts(const json::Value& block,
+                                                                         const std::string& at,
+                                                                         RequestMemory* memory,
+                                                                         MemoryCharge& charge,
+                                                                         bool page_images) {
   constexpr std::uint64_t kMaxDocumentBytes = 256ULL * 1024 * 1024;
   const auto string_field = [&](const json::Value& obj, const char* key,
                                 std::string_view& out) -> bool {
@@ -144,11 +147,10 @@ std::expected<std::string, Error> DocumentBlockText(const json::Value& block, co
     decoded = std::move(*bin);
     bytes = std::string_view(reinterpret_cast<const char*>(decoded.data()), decoded.size());
     if (chat::IsPdfDocument(fields)) {
-      auto framed = chat::ReadPdfDocument(fields, decoded, DerivePdfLimits(memory, decoded.size()));
+      auto framed = chat::ReadPdfDocument(
+          fields, decoded,
+          DerivePdfLimits(memory, decoded.size(), page_images && chat::PdfPageImagesWanted()));
       if (!framed) return PdfRefusal(framed.error(), at + ".source", "messages");
-      if (memory != nullptr && !charge.Add(*memory, framed->size())) {
-        return std::unexpected(MemoryRefusal(*memory, framed->size(), "document text"));
-      }
       return std::move(*framed);
     }
   } else {
@@ -160,10 +162,9 @@ std::expected<std::string, Error> DocumentBlockText(const json::Value& block, co
   auto framed = chat::FrameTextDocument(fields, bytes);
   if (!framed)
     return Bad(std::format("{}: {}", at, framed.error()), "messages", "unsupported_content_type");
-  if (memory != nullptr && !charge.Add(*memory, framed->size())) {
-    return std::unexpected(MemoryRefusal(*memory, framed->size(), "document text"));
-  }
-  return std::move(*framed);
+  std::vector<chat::DocumentPart> parts;
+  parts.push_back({.text = std::move(*framed), .png = {}});
+  return parts;
 }
 
 std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
@@ -336,6 +337,12 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
     return Bad("the body must be a JSON object");
   }
 
+  // Whether this request's model takes images decides if a PDF's pages are
+  // drawn (DocIn-2c); the model may come after the messages in the body.
+  std::optional<chat::PdfModelScope> pdf_model_scope;
+  if (const auto model_field = root.find("model"); model_field && model_field->is_string()) {
+    pdf_model_scope.emplace(model_field->string());
+  }
   ChatRequest request;
   Ignored ignored(request.ignored);
   bool has_model = false;
@@ -589,9 +596,15 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
               } else if (btype == "document") {
                 // DocIn-1: a plain-text document is framed text of this turn
                 // (chat/document_intake.h); PDF and the rest refuse.
-                auto framed = DocumentBlockText(block, bat, memory, charge);
-                if (!framed) return std::unexpected(std::move(framed.error()));
-                user_text_parts.push_back(chat::TextPart{.text = std::move(*framed)});
+                // A PDF's pages are also images for a model that takes them
+                // (DocIn-2c).
+                auto parts = DocumentBlockParts(block, bat, memory, charge, true);
+                if (!parts) return std::unexpected(std::move(parts.error()));
+                if (auto added = AppendDocumentParts(std::move(*parts), user_text_parts, memory,
+                                                     charge, "document text");
+                    !added) {
+                  return std::unexpected(std::move(added.error()));
+                }
               } else if (btype == "tool_result") {
                 flush_user_texts();
                 auto tuid = block.find("tool_use_id");
@@ -615,9 +628,16 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                         auto rtype = rblock.find("type");
                         auto rtext = rblock.find("text");
                         if (rtype && rtype->is_string() && rtype->string() == "document") {
-                          auto framed = DocumentBlockText(rblock, bat + ".content", memory, charge);
-                          if (!framed) return std::unexpected(std::move(framed.error()));
-                          res_text += *framed;
+                          auto parts =
+                              DocumentBlockParts(rblock, bat + ".content", memory, charge, false);
+                          if (!parts) return std::unexpected(std::move(parts.error()));
+                          for (const chat::DocumentPart& part : *parts) {
+                            if (memory != nullptr && !charge.Add(*memory, part.text.size())) {
+                              return std::unexpected(
+                                  MemoryRefusal(*memory, part.text.size(), "document text"));
+                            }
+                            res_text += part.text;
+                          }
                         } else if (rtype && rtype->is_string() && rtype->string() == "text" &&
                                    rtext && rtext->is_string()) {
                           res_text += rtext->string();

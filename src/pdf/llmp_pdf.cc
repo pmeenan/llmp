@@ -8,12 +8,18 @@
 // cancellation.
 //
 //   llmp-pdf [--max-input BYTES] [--max-pages N] [--max-output BYTES]
-//            [--max-memory BYTES] [--no-confine]
+//            [--max-memory BYTES] [--render-dpi DPI] [--max-image-pixels N]
+//            [--max-image-output BYTES] [--no-confine]
 //
 // Output, on success (exit 0), is the text of each page as UTF-8 in order:
-//   "llmp-pdf 1\n"
+//   "llmp-pdf 2\n"
 //   "page <index> <byte count>\n<bytes>\n"   for each page, index from 1
+//   "image <index> <byte count>\n<bytes>\n"  after each page, with --render-dpi:
+//                                            the page drawn, as a PNG
 //   "end <page count>\n"
+// --render-dpi draws each page's crop box at that many pixels per inch
+// (0: not drawn), shrunk to --max-image-pixels when it would pass it; the
+// PNGs together may not pass --max-image-output (exit 3).
 // A limit of 0 (the default) is no limit beyond the machine's. On failure
 // nothing but the reason goes to standard error and the exit status says why:
 //   2  not a PDF or damaged beyond reading
@@ -43,6 +49,7 @@
 #include <string_view>
 #include <vector>
 
+#include "pdf/pdf_png.h"
 #include "pdf/pdf_text.h"
 #include "platform/confine.h"
 
@@ -59,6 +66,9 @@ struct Limits {
   std::uint64_t pages = 0;
   std::uint64_t output = 0;
   std::uint64_t memory = 0;
+  std::uint64_t render_dpi = 0;
+  std::uint64_t image_pixels = 0;
+  std::uint64_t image_output = 0;
   bool confine = true;
 };
 
@@ -101,11 +111,14 @@ int main(int argc, char** argv) {
   Limits limits;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
-    std::uint64_t* target = arg == "--max-input"    ? &limits.input
-                            : arg == "--max-pages"  ? &limits.pages
-                            : arg == "--max-output" ? &limits.output
-                            : arg == "--max-memory" ? &limits.memory
-                                                    : nullptr;
+    std::uint64_t* target = arg == "--max-input"          ? &limits.input
+                            : arg == "--max-pages"        ? &limits.pages
+                            : arg == "--max-output"       ? &limits.output
+                            : arg == "--max-memory"       ? &limits.memory
+                            : arg == "--render-dpi"       ? &limits.render_dpi
+                            : arg == "--max-image-pixels" ? &limits.image_pixels
+                            : arg == "--max-image-output" ? &limits.image_output
+                                                          : nullptr;
     if (arg == "--no-confine") {
       limits.confine = false;
     } else if (target != nullptr && i + 1 < argc && ParseNumber(argv[i + 1], *target)) {
@@ -113,7 +126,8 @@ int main(int argc, char** argv) {
     } else {
       Fail(kUsage,
            "usage: llmp-pdf [--max-input N] [--max-pages N] [--max-output N] "
-           "[--max-memory N] [--no-confine] < in.pdf > out.txt");
+           "[--max-memory N] [--render-dpi N] [--max-image-pixels N] "
+           "[--max-image-output N] [--no-confine] < in.pdf > out.txt");
     }
   }
   if (limits.memory != 0) {
@@ -127,11 +141,12 @@ int main(int argc, char** argv) {
   }
 
   std::string reason;
-  std::fputs("llmp-pdf 1\n", stdout);
+  std::fputs("llmp-pdf 2\n", stdout);
   int pages_written = 0;
+  std::uint64_t image_bytes = 0;
   const auto status = llmp::pdf::ExtractText(
       pdf, limits.pages, limits.output,
-      [&pages_written](int page, std::string_view text) {
+      [&](int page, std::string_view text, const llmp::pdf::PageImage* image) {
         if (page == 0) {
           std::fprintf(stdout, "end %d\n", pages_written);
           return;
@@ -140,8 +155,20 @@ int main(int argc, char** argv) {
         std::fprintf(stdout, "page %d %zu\n", page, text.size());
         std::fwrite(text.data(), 1, text.size(), stdout);
         std::fputc('\n', stdout);
+        if (image == nullptr) return;
+        const auto png = llmp::pdf::EncodePagePng(*image);
+        if (!png) Fail(kUsage, png.error());
+        image_bytes += png->size();
+        if (limits.image_output != 0 && image_bytes > limits.image_output) {
+          Fail(kLimit, "the page images are larger than the image output limit");
+        }
+        std::fprintf(stdout, "image %d %zu\n", page, png->size());
+        std::fwrite(png->data(), 1, png->size(), stdout);
+        std::fputc('\n', stdout);
       },
-      reason);
+      reason,
+      llmp::pdf::RenderOptions{.dpi = static_cast<double>(limits.render_dpi),
+                               .max_pixels = limits.image_pixels});
   switch (status) {
     case llmp::pdf::Status::kOk:
       break;

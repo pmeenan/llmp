@@ -76,9 +76,9 @@ def run_pdftotext(args, name: str):
 
 def parse_llmp_pdf(data: bytes):
     """The strict framing of src/pdf/llmp_pdf.cc; None and a reason if it is malformed."""
-    if not data.startswith(b"llmp-pdf 1\n"):
+    if not data.startswith(b"llmp-pdf 2\n"):
         return None, "missing header"
-    pos, pages = len(b"llmp-pdf 1\n"), []
+    pos, pages = len(b"llmp-pdf 2\n"), []
     while True:
         eol = data.find(b"\n", pos)
         if eol < 0:

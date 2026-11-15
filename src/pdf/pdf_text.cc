@@ -4,6 +4,7 @@
 #include "pdf/pdf_text.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -242,10 +243,55 @@ void AppendPageText(FPDF_TEXTPAGE text_page, const std::vector<unsigned short>& 
   flush();
 }
 
+// Draws `page` (as a viewer shows it: annotations, no form fields) on a white
+// bitmap of the size `render` gives, into `rgb`. False when the bitmap cannot
+// be made.
+bool RenderPage(FPDF_PAGE page, const RenderOptions& render, std::vector<std::uint8_t>& rgb,
+                std::uint32_t& width, std::uint32_t& height) {
+  const double raw_w = FPDF_GetPageWidthF(page);
+  const double raw_h = FPDF_GetPageHeightF(page);
+  if (!std::isfinite(raw_w) || !std::isfinite(raw_h)) return false;
+  const double points_w = std::max(raw_w, 1.0);
+  const double points_h = std::max(raw_h, 1.0);
+  double scale = render.dpi / 72.0;
+  double w = points_w * scale;
+  double h = points_h * scale;
+  // The bitmap's own limits: PDFium's stride is a 32-bit int.
+  constexpr double kMostSide = 16384;
+  double shrink = 1.0;
+  if (render.max_pixels != 0 && w * h > static_cast<double>(render.max_pixels)) {
+    shrink = std::sqrt(static_cast<double>(render.max_pixels) / (w * h));
+  }
+  shrink = std::min({shrink, kMostSide / w, kMostSide / h});
+  scale *= shrink;
+  width = static_cast<std::uint32_t>(std::max(1.0, std::floor(points_w * scale)));
+  height = static_cast<std::uint32_t>(std::max(1.0, std::floor(points_h * scale)));
+  FPDF_BITMAP bitmap = FPDFBitmap_Create(static_cast<int>(width), static_cast<int>(height), 0);
+  if (bitmap == nullptr) return false;
+  FPDFBitmap_FillRect(bitmap, 0, 0, static_cast<int>(width), static_cast<int>(height), 0xFFFFFFFFU);
+  FPDF_RenderPageBitmap(bitmap, page, 0, 0, static_cast<int>(width), static_cast<int>(height), 0,
+                        FPDF_ANNOT);
+  const auto* bgra = static_cast<const std::uint8_t*>(FPDFBitmap_GetBuffer(bitmap));
+  const std::size_t stride = static_cast<std::size_t>(FPDFBitmap_GetStride(bitmap));
+  rgb.resize(static_cast<std::size_t>(width) * height * 3);
+  for (std::uint32_t y = 0; y < height; ++y) {
+    const std::uint8_t* in = bgra + y * stride;
+    std::uint8_t* out = rgb.data() + static_cast<std::size_t>(y) * width * 3;
+    for (std::uint32_t x = 0; x < width; ++x, in += 4, out += 3) {
+      out[0] = in[2];
+      out[1] = in[1];
+      out[2] = in[0];
+    }
+  }
+  FPDFBitmap_Destroy(bitmap);
+  return true;
+}
+
 }  // namespace
 
 Status ExtractText(std::span<const std::uint8_t> pdf, std::uint64_t max_pages,
-                   std::uint64_t max_output, const PageSink& sink, std::string& reason) {
+                   std::uint64_t max_output, const PageSink& sink, std::string& reason,
+                   const RenderOptions& render) {
   static const bool initialized = [] {
     FPDF_InitLibrary();
     return true;
@@ -266,6 +312,7 @@ Status ExtractText(std::span<const std::uint8_t> pdf, std::uint64_t max_pages,
   std::uint64_t written = 0;
   std::string text;
   std::vector<unsigned short> units;
+  std::vector<std::uint8_t> rgb;
   for (int p = 0; p < pages && status == Status::kOk; ++p) {
     FPDF_PAGE page = FPDF_LoadPage(doc, p);
     if (page == nullptr) {
@@ -287,6 +334,16 @@ Status ExtractText(std::span<const std::uint8_t> pdf, std::uint64_t max_pages,
       AppendPageText(text_page, units, got > 1 ? static_cast<std::size_t>(got - 1) : 0, text);
     }
     FPDFText_ClosePage(text_page);
+    PageImage image;
+    if (render.dpi > 0) {
+      if (!RenderPage(page, render, rgb, image.width, image.height)) {
+        reason = "page " + std::to_string(p + 1) + " cannot be drawn";
+        FPDF_ClosePage(page);
+        status = Status::kBad;
+        break;
+      }
+      image.rgb = rgb;
+    }
     FPDF_ClosePage(page);
     written += text.size() + 32;  // the record's framing, bounded
     if (max_output != 0 && written > max_output) {
@@ -294,10 +351,10 @@ Status ExtractText(std::span<const std::uint8_t> pdf, std::uint64_t max_pages,
       status = Status::kLimit;
       break;
     }
-    sink(p + 1, text);
+    sink(p + 1, text, render.dpi > 0 ? &image : nullptr);
   }
   FPDF_CloseDocument(doc);
-  if (status == Status::kOk) sink(0, {});  // the end
+  if (status == Status::kOk) sink(0, {}, nullptr);  // the end
   return status;
 }
 

@@ -9,7 +9,10 @@
 // this module cannot read as text (HTML and Office formats, binary data) is
 // refused with a reason; nothing is guessed. A PDF (DocIn-2b) is read by the
 // out-of-process extractor llmp-pdf (src/pdf; the optional `pdf` module): its
-// text, page by page, each page framed as one `<document>`. The extractor
+// text, page by page, each page framed as one `<document>`, and, for a model
+// that takes images (DocIn-2c), each page drawn as an image the way the hosted
+// APIs show a PDF page: the page's `<document>` text, then its image through
+// the same image intake as any other. The extractor
 // itself is a PdfExtractor the runtime registers; this module holds the
 // protocol's reader, the framing and the refusals.
 
@@ -86,10 +89,22 @@ struct PdfLimits {
   std::uint64_t max_pages = 0;
   std::uint64_t max_output = 0;  // the extractor's whole output, framing included
   std::uint64_t max_memory = 0;  // the extractor's address space
+  // Pages drawn as images (DocIn-2c); render_dpi 0 draws none.
+  std::uint64_t render_dpi = 0;
+  std::uint64_t max_image_pixels = 0;  // per page: the drawing is shrunk to fit
+  std::uint64_t max_image_output = 0;  // the PNGs together
 };
 
 // One PDF's text, a string per page (page i + 1), trimmed of nothing.
 using PdfPages = std::vector<std::string>;
+
+// What the extractor read: the text of each page and, when pages were drawn,
+// each page's PNG (the same count as `pages`, else empty).
+struct PdfRead {
+  PdfPages pages;
+  std::vector<std::vector<std::uint8_t>> images;
+  bool operator==(const PdfRead&) const = default;
+};
 
 // Runs the extractor on `pdf` under `limits`. Registered by the runtime
 // (RegisterPdfExtractor); implementations end the extraction promptly when
@@ -97,8 +112,8 @@ using PdfPages = std::vector<std::string>;
 class PdfExtractor {
  public:
   virtual ~PdfExtractor() = default;
-  virtual std::expected<PdfPages, PdfFailure> Extract(std::span<const std::uint8_t> pdf,
-                                                      const PdfLimits& limits) const = 0;
+  virtual std::expected<PdfRead, PdfFailure> Extract(std::span<const std::uint8_t> pdf,
+                                                     const PdfLimits& limits) const = 0;
 };
 
 // The extractor requests use: process-wide, null until registered (a core
@@ -120,11 +135,54 @@ class PdfCancelScope {
 };
 bool PdfCancelRequested();
 
+// Whether the request being parsed on this thread may be given page images
+// (DocIn-2c): its model takes images. The server's parse thread holds
+// `takes_images` (model name -> whether it takes images) in a PdfImageScope;
+// each request parser then opens a PdfModelScope with the request's model
+// before it reads content. Without both, no page is drawn.
+class PdfImageScope {
+ public:
+  explicit PdfImageScope(const std::function<bool(std::string_view)>* takes_images);
+  PdfImageScope(const PdfImageScope&) = delete;
+  PdfImageScope& operator=(const PdfImageScope&) = delete;
+  ~PdfImageScope();
+
+ private:
+  const std::function<bool(std::string_view)>* previous_;
+};
+class PdfModelScope {
+ public:
+  explicit PdfModelScope(std::string_view model);
+  PdfModelScope(const PdfModelScope&) = delete;
+  PdfModelScope& operator=(const PdfModelScope&) = delete;
+  ~PdfModelScope();
+
+ private:
+  bool previous_;
+};
+bool PdfPageImagesWanted();
+
+// The pixels one drawn page may hold, and the resolution it is drawn at
+// before that shrinks it: pages at 144 dpi (twice the 72 points to the inch,
+// as hosted APIs draw them, about 1,190 by 1,680 for A4) and no more than
+// kPdfPagePixels (the image intake's own bound on one image, 32 Mi pixels,
+// is far above both).
+inline constexpr std::uint64_t kPdfRenderDpi = 144;
+inline constexpr std::uint64_t kPdfPagePixels = 4ULL << 20;
+
+// One piece of a document's contribution to its turn: framed text, or a page
+// image (PNG), exactly one of them set.
+struct DocumentPart {
+  std::string text;
+  std::vector<std::uint8_t> png;
+};
+
 // Framed text of PDFs already read by one parse (the runtime keeps it across
 // the retries of a parse that waits for request memory, so the extractor is
 // not started again); ReadPdfDocument uses the calling thread's, if set.
 struct PdfResultCache {
-  std::map<std::string, std::string> framed;  // SHA-256 of the bytes and fields -> text
+  // SHA-256 of the bytes, fields and drawing -> the parts
+  std::map<std::string, std::shared_ptr<const std::vector<DocumentPart>>> framed;
 };
 class PdfCacheScope {
  public:
@@ -137,11 +195,12 @@ class PdfCacheScope {
   PdfResultCache* previous_;
 };
 
-// Reads llmp-pdf's standard output ("llmp-pdf 1", a "page N BYTES" record with
-// its bytes and a newline per page, then "end N"): the pages in order, every
-// one well-formed UTF-8. Anything else, including bytes after "end", is a
-// broken protocol.
-std::expected<PdfPages, std::string> ParsePdfOutput(std::string_view output);
+// Reads llmp-pdf's standard output ("llmp-pdf 2", a "page N BYTES" record with
+// its bytes and a newline per page, each followed, when pages are drawn, by an
+// "image N BYTES" record holding a PNG, then "end N"): the pages in order,
+// every one well-formed UTF-8, every image a PNG signature and all or none
+// drawn. Anything else, including bytes after "end", is a broken protocol.
+std::expected<PdfRead, std::string> ParsePdfOutput(std::string_view output);
 
 // Maps the extractor's exit status to its failure: `exit_code` (-1 when it
 // ended by a signal): SIGABRT (PDFium aborts when an allocation fails under
@@ -156,10 +215,18 @@ PdfFailure PdfExitFailure(int exit_code, int signal, std::string_view standard_e
 std::expected<std::string, PdfFailure> FramePdfDocument(const DocumentFields& fields,
                                                         const PdfPages& pages);
 
-// The whole intake: extraction under `limits`, then framing.
-std::expected<std::string, PdfFailure> ReadPdfDocument(const DocumentFields& fields,
-                                                       std::span<const std::uint8_t> pdf,
-                                                       const PdfLimits& limits);
+// What a PDF read contributes as ordered parts. Without drawn pages: the one
+// text FramePdfDocument gives (a PDF with no text layer is refused: no OCR).
+// With them (a model that takes images): per page its `<document>` text, if
+// it has any, then its image; a PDF without a text layer is then its images
+// alone, which the model reads itself.
+std::expected<std::vector<DocumentPart>, PdfFailure> FramePdfParts(const DocumentFields& fields,
+                                                                   const PdfRead& read);
+
+// The whole intake: extraction under `limits`, then framing. The parts'
+// pages are drawn when `limits.render_dpi` is set.
+std::expected<std::vector<DocumentPart>, PdfFailure> ReadPdfDocument(
+    const DocumentFields& fields, std::span<const std::uint8_t> pdf, const PdfLimits& limits);
 
 }  // namespace llmp::chat
 

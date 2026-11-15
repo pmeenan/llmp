@@ -2383,7 +2383,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         [licensing.md](licensing.md)); PDFium has no CMake build, so the lists
         are its GN targets evaluated for Linux with V8, XFA and Skia off.
         `src/pdf/llmp_pdf.cc` builds `llmp-pdf`: one PDF on stdin, the text of
-        each page on stdout (`llmp-pdf 1`, `page N BYTES`, `end N`), bounds on
+        each page on stdout (`llmp-pdf 1`, `page N BYTES`, `end N`; DocIn-2c made it `llmp-pdf 2`), bounds on
         input, pages, output and address space as arguments, Landlock and
         seccomp confinement before it parses, exit codes for bad, over-limit,
         encrypted and unconfinable input; smoke-checked against pdftotext on
@@ -2407,10 +2407,37 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         in the pinned `llmp-pdf-reference` image; fuzz
         `benchmarks/pdf_fuzz.cc`. Tests: `PdfIntake.*`, `MessagesRequest.ReadsPdf*`,
         `ChatRequest.ReadsPdfFilePartsInUserMessagesOnly`, `RealPdf.*`,
-        `RunCapturing.*`. **Still open for DocIn-2:** (d) **DocIn-2c**: page images through the image
-        preprocessing for vision models. Also open: (3) the Files API, (4)
+        `RunCapturing.*`. *DocIn-2c landed (page images for vision models; pixel gate passes on all 14 pages against poppler's two back ends, Gemma 3 4B answers 5 of 5 from our pages as from poppler's).*
+        `llmp-pdf` takes `--render-dpi`, `--max-image-pixels` and
+        `--max-image-output` and, for each page, writes an `image N BYTES`
+        record (protocol `llmp-pdf 2`) after its text: the page drawn on white by
+        PDFium's own renderer (AGG and FreeType, already linked and audited: no
+        new component or license, [licensing.md](licensing.md); the fonts a PDF
+        does not embed come from PDFium's built-in set, the confined process
+        reads no font file), its crop box with rotation, annotations included,
+        shrunk to the pixel bound, as a zlib-compressed RGB PNG
+        (`src/pdf/pdf_png.cc`; Apache-2.0, independent code). The runtime asks
+        for it at 144 dpi (twice the 72 points to the inch, the hosted APIs'
+        scale) and 4 Mi pixels a page when the request's model takes images
+        (`chat::PdfImageScope`/`PdfModelScope`: the parse thread's model table and
+        the request's `model`, read before its content), the PNGs' bytes bounded
+        by an eighth of the request memory's room. Each page then becomes its
+        `<document>` text (if it has any) followed by an image part holding the
+        PNG in base64, on both routes (Messages `document` blocks, Chat
+        Completions `file` parts), and goes through the same image intake, fit
+        and tower as any image of the request; a PDF with no text layer is its
+        images alone for a vision model (still the no-OCR `400` for any other),
+        and a `tool_result`'s document stays text. A model without images gets
+        exactly the DocIn-2b text. Tests: `PdfIntake.*`,
+        `MessagesRequest.GivesAVisionModelPdfPagesAsImages`,
+        `ChatRequest.GivesAVisionModelPdfFilePagesAsImages`,
+        `RealPdf.DrawsPagesForAModelThatTakesImages`, the fuzz's drawn pages
+        (`benchmarks/pdf_fuzz.cc`). Gate: [prereg, reports and fixtures](experiments/m35-docin2c/README.md)
+        (pixel match against poppler's `pdftoppm` and `pdftocairo`, and a served
+        vision model's answers from our pages against the reference renderer's).
+        **Still open for DocIn-2:** (3) the Files API, (4)
         Office formats on demand, and the Responses `input_file` part.
-        part. Original entry: today an Anthropic
+        Original entry: today an Anthropic
         `document` block or an OpenAI `file`/`input_file` part is refused
         with `400`. Hosted APIs never show the model PDF bytes: each page
         becomes its extracted text plus, for vision models, a rendered page

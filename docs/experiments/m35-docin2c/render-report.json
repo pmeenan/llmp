@@ -1,0 +1,598 @@
+{
+ "format": "llmp-pdf-render-gate/1",
+ "utc": "2026-11-15T23:06:58Z",
+ "host": "spark-c4e2",
+ "container": "llmp-pdf-reference:20261114@sha256:3dc678097ccb4775415418a7f86abd44f8df16164d541b683b1239a30dbd68ef",
+ "poppler_version": "pdftoppm version 22.12.0",
+ "prereg_sha256": "f5b9af0b5de3a9207fe9285525d229b1466232a762781ed871f630c7b4de56b0",
+ "llmp_pdf_sha256": "63a736bcd738114f3ee0b23051d695b5ab7821dd9ff5977054e6ffd68e2c3bcb",
+ "dpi": 144,
+ "max_pixels": 4194304,
+ "margin": 0.05,
+ "fixtures": {
+  "single": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.00043,
+      "pdftoppm": 0.00041,
+      "pdftocairo": 0.00041
+     },
+     "ink_ratio": [
+      1.051,
+      1.043
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.89,
+      "pdftoppm": 254.89,
+      "pdftocairo": 254.89
+     },
+     "differing_share_vs_pdftoppm": 0.00017,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "multipage": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 0.9998,
+     "bound": 0.9498,
+     "ink_fraction": {
+      "subject": 0.00128,
+      "pdftoppm": 0.00122,
+      "pdftocairo": 0.00122
+     },
+     "ink_ratio": [
+      1.045,
+      1.046
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.68,
+      "pdftoppm": 254.69,
+      "pdftocairo": 254.69
+     },
+     "differing_share_vs_pdftoppm": 0.00046,
+     "status": "pass"
+    },
+    {
+     "page": 2,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 0.9998,
+     "bound": 0.9498,
+     "ink_fraction": {
+      "subject": 0.00129,
+      "pdftoppm": 0.00124,
+      "pdftocairo": 0.00124
+     },
+     "ink_ratio": [
+      1.041,
+      1.039
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.67,
+      "pdftoppm": 254.69,
+      "pdftocairo": 254.69
+     },
+     "differing_share_vs_pdftoppm": 0.00046,
+     "status": "pass"
+    },
+    {
+     "page": 3,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 0.9998,
+     "bound": 0.9498,
+     "ink_fraction": {
+      "subject": 0.00128,
+      "pdftoppm": 0.00123,
+      "pdftocairo": 0.00123
+     },
+     "ink_ratio": [
+      1.042,
+      1.04
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.67,
+      "pdftoppm": 254.69,
+      "pdftocairo": 254.69
+     },
+     "differing_share_vs_pdftoppm": 0.00045,
+     "status": "pass"
+    },
+    {
+     "page": 4,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 0.9998,
+     "bound": 0.9498,
+     "ink_fraction": {
+      "subject": 0.00129,
+      "pdftoppm": 0.00124,
+      "pdftocairo": 0.00124
+     },
+     "ink_ratio": [
+      1.044,
+      1.037
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.67,
+      "pdftoppm": 254.69,
+      "pdftocairo": 254.69
+     },
+     "differing_share_vs_pdftoppm": 0.00047,
+     "status": "pass"
+    },
+    {
+     "page": 5,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 0.9998,
+     "bound": 0.9498,
+     "ink_fraction": {
+      "subject": 0.00129,
+      "pdftoppm": 0.00124,
+      "pdftocairo": 0.00124
+     },
+     "ink_ratio": [
+      1.042,
+      1.04
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.67,
+      "pdftoppm": 254.69,
+      "pdftocairo": 254.69
+     },
+     "differing_share_vs_pdftoppm": 0.00045,
+     "status": "pass"
+    },
+    {
+     "page": 6,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 0.9998,
+     "bound": 0.9498,
+     "ink_fraction": {
+      "subject": 0.00129,
+      "pdftoppm": 0.00125,
+      "pdftocairo": 0.00124
+     },
+     "ink_ratio": [
+      1.039,
+      1.041
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.67,
+      "pdftoppm": 254.68,
+      "pdftocairo": 254.68
+     },
+     "differing_share_vs_pdftoppm": 0.00047,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "ligatures": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.00378,
+      "pdftoppm": 0.00365,
+      "pdftocairo": 0.00362
+     },
+     "ink_ratio": [
+      1.037,
+      1.044
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.03,
+      "pdftoppm": 254.06,
+      "pdftocairo": 254.06
+     },
+     "differing_share_vs_pdftoppm": 0.00153,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "rtl": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      534,
+      180
+     ],
+     "natural_size": [
+      534,
+      180
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 0.9999,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 0.9998,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.06912,
+      "pdftoppm": 0.06743,
+      "pdftocairo": 0.06723
+     },
+     "ink_ratio": [
+      1.025,
+      1.028
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 237.36,
+      "pdftoppm": 237.66,
+      "pdftocairo": 237.67
+     },
+     "differing_share_vs_pdftoppm": 0.04061,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "cjk": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      600,
+      214
+     ],
+     "natural_size": [
+      600,
+      214
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.10692,
+      "pdftoppm": 0.10368,
+      "pdftocairo": 0.10368
+     },
+     "ink_ratio": [
+      1.031,
+      1.031
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 228.09,
+      "pdftoppm": 228.59,
+      "pdftocairo": 228.59
+     },
+     "differing_share_vs_pdftoppm": 0.00417,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "twocolumn": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      1190,
+      1684
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.014,
+      "pdftoppm": 0.01339,
+      "pdftocairo": 0.01336
+     },
+     "ink_ratio": [
+      1.045,
+      1.048
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 251.44,
+      "pdftoppm": 251.57,
+      "pdftocairo": 251.57
+     },
+     "differing_share_vs_pdftoppm": 0.00491,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "notext": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      1189,
+      1683
+     ],
+     "natural_size": [
+      1190,
+      1684
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.0004,
+      "pdftoppm": 0.00039,
+      "pdftocairo": 0.0004
+     },
+     "ink_ratio": [
+      1.013,
+      1.0
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 254.89,
+      "pdftoppm": 254.89,
+      "pdftocairo": 254.89
+     },
+     "differing_share_vs_pdftoppm": 0.0,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  },
+  "figures": {
+   "llmp_rc": 0,
+   "pages": [
+    {
+     "page": 1,
+     "subject_size": [
+      1224,
+      1584
+     ],
+     "natural_size": [
+      1224,
+      1584
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.0353,
+      "pdftoppm": 0.03533,
+      "pdftocairo": 0.0353
+     },
+     "ink_ratio": [
+      0.999,
+      1.0
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 245.98,
+      "pdftoppm": 245.94,
+      "pdftocairo": 245.99
+     },
+     "differing_share_vs_pdftoppm": 0.00054,
+     "status": "pass"
+    },
+    {
+     "page": 2,
+     "subject_size": [
+      1224,
+      1584
+     ],
+     "natural_size": [
+      1224,
+      1584
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.13978,
+      "pdftoppm": 0.13979,
+      "pdftocairo": 0.13977
+     },
+     "ink_ratio": [
+      1.0,
+      1.0
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 230.54,
+      "pdftoppm": 230.53,
+      "pdftocairo": 230.55
+     },
+     "differing_share_vs_pdftoppm": 8e-05,
+     "status": "pass"
+    },
+    {
+     "page": 3,
+     "subject_size": [
+      1224,
+      1584
+     ],
+     "natural_size": [
+      1224,
+      1584
+     ],
+     "size_ok": true,
+     "f1_subject_pdftoppm": 1.0,
+     "recall_subject_pdftoppm": 1.0,
+     "precision_subject_pdftoppm": 1.0,
+     "f1_subject_pdftocairo": 1.0,
+     "f1_poppler_pair": 1.0,
+     "bound": 0.95,
+     "ink_fraction": {
+      "subject": 0.23583,
+      "pdftoppm": 0.23583,
+      "pdftocairo": 0.23583
+     },
+     "ink_ratio": [
+      1.0,
+      1.0
+     ],
+     "ink_ok": true,
+     "mean_channel": {
+      "subject": 219.3,
+      "pdftoppm": 219.29,
+      "pdftocairo": 219.3
+     },
+     "differing_share_vs_pdftoppm": 0.00011,
+     "status": "pass"
+    }
+   ],
+   "status": "pass",
+   "why": "every page within the bound"
+  }
+ },
+ "confine_refused_fixtures": [],
+ "confined": true,
+ "ok": true
+}

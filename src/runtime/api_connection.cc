@@ -8,9 +8,9 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cctype>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -775,6 +775,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
     std::unique_lock lock(mutex_, std::try_to_lock);
     return lock.owns_lock() && channel->gone;
   };
+  parse->takes_images = [this](std::string_view name) {
+    const auto it = std::ranges::find(models_, name, &ModelInfo::name);
+    return it != models_.end() && it->vision;
+  };
   // A PDF's extraction runs a child process for as long as the document
   // takes: off the I/O thread, whatever the body's size.
   // (JSON escapes can spell "pdf" differently, so a body with any \u escape
@@ -782,9 +786,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // the media type, filename and title alone and never sniffs "%PDF-" in the
   // decoded bytes, so every PDF part's text carries "pdf" or an escape.
   const bool may_hold_pdf =
-      !std::ranges::search(parse->body, std::string_view("pdf"), [](char a, char b) {
-         return std::tolower(static_cast<unsigned char>(a)) == b;
-       }).empty() ||
+      !std::ranges::search(
+           parse->body, std::string_view("pdf"),
+           [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; })
+           .empty() ||
       parse->body.find("\\u") != std::string::npos;
   // A large body is parsed on the parse thread, so this thread goes on
   // serving every other connection (TakeParsed hands it back); so is one

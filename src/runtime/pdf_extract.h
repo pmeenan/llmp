@@ -34,8 +34,11 @@ void InstallPdfExtractor();
 
 // The bounds for a PDF of `input_bytes` while `memory` (null: a fixed
 // room) has its remaining capacity to hold the text and its framing, the
-// child's address space half the memory available now. Never 0.
-chat::PdfLimits DerivePdfLimits(const RequestMemory* memory, std::uint64_t input_bytes);
+// child's address space half the memory available now. Never 0. With
+// `page_images` the pages are drawn too (DocIn-2c) and the PNGs' bytes are
+// bounded by the room as well.
+chat::PdfLimits DerivePdfLimits(const RequestMemory* memory, std::uint64_t input_bytes,
+                                bool page_images = false);
 
 }  // namespace llmp::runtime
 

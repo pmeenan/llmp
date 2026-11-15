@@ -595,9 +595,17 @@ if(LLMP_CUDA)
   # MediaIn's WebP and HEIC inputs end to end (data/media).
   target_compile_definitions(vision_serving_gpu_test PRIVATE
       "LLMP_MEDIA_IMAGES=\"${CMAKE_CURRENT_SOURCE_DIR}/data/media/inputs/images\"")
+  # DocIn-2c: a PDF's pages reach the model as images (the PDF fixtures; the
+  # test is given llmp-pdf and the reference pages by its environment).
+  target_compile_definitions(vision_serving_gpu_test PRIVATE
+      "LLMP_DOCPAGE_PDFS=\"${CMAKE_CURRENT_SOURCE_DIR}/data/pdf\"")
+  set(vision_serving_environment "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                                 "LLMP_TEST_DATA=${tokenizer_data}")
+  if(TARGET llmp-pdf)
+    list(APPEND vision_serving_environment "LLMP_PDF_PROGRAM=$<TARGET_FILE:llmp-pdf>")
+  endif()
   llmp_gpu_gtest(vision_serving_gpu_test MODELS
-                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
-                               "LLMP_TEST_DATA=${tokenizer_data}")
+                   ENVIRONMENT ${vision_serving_environment})
   # Multi-section rotary positions (P3b-1a): Qwen3.8-27B with mtmd's encoder
   # rows injected at their grids, teacher-forced against mtmd.
   add_executable(mrope_gpu_test mrope_gpu_test.cc)

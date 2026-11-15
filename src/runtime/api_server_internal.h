@@ -438,6 +438,9 @@ struct Server::Parse {
   // for a parse that has no client to lose.
   std::function<bool()> cancelled;
   chat::PdfResultCache pdf_cache;  // PDFs read by earlier runs of this parse
+  // Whether the named model takes images: a PDF's pages are drawn for one that
+  // does (DocIn-2c). Unset: none are.
+  std::function<bool(std::string_view)> takes_images;
 
   // Parses, charging the parse's working set as it goes, then the parsed
   // request; frees the body. False, the body kept, when the request memory
@@ -446,6 +449,7 @@ struct Server::Parse {
   bool Run(RequestMemory& memory, bool may_wait) {
     const chat::PdfCancelScope pdf_cancel(cancelled ? &cancelled : nullptr);
     const chat::PdfCacheScope pdf_cache_scope(&pdf_cache);
+    const chat::PdfImageScope pdf_image_scope(takes_images ? &takes_images : nullptr);
     const auto& desc = server_detail::DescribeRoute(route);
     switch (route) {
       case Route::kVideoJob: {

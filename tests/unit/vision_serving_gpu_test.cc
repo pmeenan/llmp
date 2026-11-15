@@ -42,8 +42,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,10 +64,12 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "chat/document_intake.h"
 #include "chat/media_decode.h"
 #include "runtime/api.h"
 #include "runtime/engine_vision.h"
 #include "runtime/intake_limits.h"
+#include "runtime/pdf_extract.h"
 #include "runtime/service_backend.h"
 #include "runtime/service_request.h"
 #include "runtime/serving.h"
@@ -1410,6 +1414,136 @@ TEST_F(VisionServingGpu, AHungEncodingIsRecoveredOnBothPaths) {
   }
   server_->SetPatience(nullptr);
   EXPECT_NE(Log().find("rung 2"), std::string::npos) << Log();
+}
+
+// DocIn-2c: a PDF's pages reach a vision model as images. Each question needs
+// the page image (the fixtures have no text layer). The same model answers it
+// twice, greedy: from the PDF as an OpenAI `file` part through the route's own
+// parser and the real llmp-pdf (ours), and from the pages pdftoppm drew at the
+// same pixel size, given as image parts (the reference arm: the pages
+// tools/reference/pdf_render_golden.sh wrote to LLMP_DOCPAGE_REFERENCE_DIR).
+// Bounds and decision tree: docs/experiments/m35-docin2c/prereg.json.
+TEST_F(VisionServingGpu, PdfPagesReachTheModelAsImages) {
+#ifndef LLMP_DOCPAGE_PDFS
+  GTEST_FAIL() << "built without LLMP_DOCPAGE_PDFS";
+#else
+  const char* program = std::getenv("LLMP_PDF_PROGRAM");  // NOLINT(concurrency-mt-unsafe)
+  const char* reference =
+      std::getenv("LLMP_DOCPAGE_REFERENCE_DIR");           // NOLINT(concurrency-mt-unsafe)
+  const char* out_path = std::getenv("LLMP_DOCPAGE_OUT");  // NOLINT(concurrency-mt-unsafe)
+  if (program == nullptr || reference == nullptr) {
+    GTEST_FAIL() << "LLMP_PDF_PROGRAM and LLMP_DOCPAGE_REFERENCE_DIR are required (the pdf module "
+                    "and the pixel gate's reference pages)";
+  }
+  (void)std::signal(SIGPIPE, SIG_IGN);
+  chat::RegisterPdfExtractor(rt::MakeProcessPdfExtractor(program));
+  struct Unregister {
+    ~Unregister() { chat::RegisterPdfExtractor(nullptr); }
+  } unregister;
+  const std::function<bool(std::string_view)> takes = [](std::string_view m) {
+    return m == "gemma3v";
+  };
+  const chat::PdfImageScope image_scope(&takes);
+  rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
+
+  struct Question {
+    std::string fixture;
+    std::string text;
+    std::vector<std::string> must_contain;
+  };
+  const std::vector<Question> questions = {
+      {"figures",
+       "What word and number are written on the first page? Answer with only the word and the "
+       "number.",
+       {"orchid", "4821"}},
+      {"figures", "On the second page, what colour is the circle? Answer with one word.", {"red"}},
+      {"figures", "On the second page, what colour is the square? Answer with one word.", {"blue"}},
+      {"figures",
+       "On the third page, which bar is the tallest: A, B or C? Answer with one letter.",
+       {"b"}},
+      {"notext",
+       "What does the text on this page say? Answer with only the text.",
+       {"hello", "pdf"}},
+  };
+  const auto lowered = [](std::string text) {
+    for (char& c : text) {
+      c = std::isalnum(static_cast<unsigned char>(c)) != 0
+              ? static_cast<char>(std::tolower(static_cast<unsigned char>(c)))
+              : ' ';
+    }
+    return " " + text + " ";
+  };
+  const auto correct = [&](const std::string& answer, const Question& q) {
+    const std::string text = lowered(answer);
+    return std::ranges::all_of(q.must_contain, [&](const std::string& want) {
+      return want.size() == 1 ? text.find(" " + want + " ") != std::string::npos
+                              : text.find(want) != std::string::npos;
+    });
+  };
+  const auto ask = [&](rt::api::ChatRequest request) {
+    TestExchange exchange;
+    auto done = backend.Complete(request, exchange);
+    EXPECT_TRUE(done) << (done ? "" : done.error().message) << "\n" << Log();
+    return exchange.content;
+  };
+  int ours_correct = 0;
+  int reference_correct = 0;
+  std::string json_rows;
+  for (const Question& q : questions) {
+    const std::string pdf = ReadText(fs::path(LLMP_DOCPAGE_PDFS) / (q.fixture + ".pdf"));
+    // Ours: the route's own parser reads the PDF.
+    const std::string body = std::format(
+        R"({{"model":"gemma3v","temperature":0,"max_tokens":24,"messages":[{{"role":"user","content":[)"
+        R"({{"type":"file","file":{{"filename":"{}.pdf","file_data":"data:application/pdf;base64,{}"}}}},)"
+        R"({{"type":"text","text":"{}"}}]}}]}})",
+        q.fixture, Base64(pdf), q.text);
+    auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::size_t images = 0;
+    for (const auto& part : *parsed->messages.front().content.parts()) {
+      images += std::holds_alternative<chat::ImagePart>(part) ? 1 : 0;
+    }
+    ASSERT_GT(images, 0U) << q.fixture << ": the PDF's pages did not become images";
+    const std::string ours = ask(*parsed);
+    // Reference: the pages pdftoppm drew, as image parts in the same order.
+    std::vector<chat::MessagePart> parts;
+    for (std::size_t page = 1; page <= images; ++page) {
+      const std::string png =
+          ReadText(fs::path(reference) / std::format("{}-{}.png", q.fixture, page));
+      ASSERT_FALSE(png.empty()) << "no reference page " << q.fixture << "-" << page;
+      parts.emplace_back(
+          chat::ImagePart{.media_type = "image/png", .source = Base64(png), .estimated_tokens = 0});
+    }
+    parts.emplace_back(chat::TextPart{q.text});
+    const std::string theirs = ask(Ask(std::move(parts), 24));
+    const bool ours_ok = correct(ours, q);
+    const bool theirs_ok = correct(theirs, q);
+    ours_correct += ours_ok ? 1 : 0;
+    reference_correct += theirs_ok ? 1 : 0;
+    std::printf("[docpage] %s | %s\n  ours (%zu images): %s -> %s\n  reference: %s -> %s\n",
+                q.fixture.c_str(), q.text.c_str(), images, ours.c_str(),
+                ours_ok ? "correct" : "wrong", theirs.c_str(), theirs_ok ? "correct" : "wrong");
+    std::string ours_json;
+    std::string theirs_json;
+    json::AppendQuoted(ours, ours_json);
+    json::AppendQuoted(theirs, theirs_json);
+    json_rows += std::format(
+        R"({}{{"fixture":"{}","images":{},"ours":{},"ours_correct":{},"reference":{},"reference_correct":{}}})",
+        json_rows.empty() ? "" : ",", q.fixture, images, ours_json, ours_ok, theirs_json,
+        theirs_ok);
+  }
+  std::printf("[docpage] ours %d / %zu correct, reference %d / %zu\n", ours_correct,
+              questions.size(), reference_correct, questions.size());
+  if (out_path != nullptr) {
+    std::ofstream(out_path)
+        << std::format(R"({{"ours_correct":{},"reference_correct":{},"questions":{},"rows":[{}]}})",
+                       ours_correct, reference_correct, questions.size(), json_rows)
+        << "\n";
+  }
+  EXPECT_GE(ours_correct, reference_correct)
+      << "ours answered fewer than the reference renderer's pages";
+  EXPECT_GE(ours_correct, 4) << "ours is below 4 of 5 against the truth";
+#endif
 }
 
 }  // namespace

@@ -182,32 +182,34 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
                    where + ".file.file_data");
       }
       const chat::DocumentFields doc{.media_type = parsed->media_type, .filename = filename};
-      std::expected<std::string, std::string> framed = std::unexpected(std::string());
+      std::vector<chat::DocumentPart> doc_parts;
       if (chat::IsPdfDocument(doc)) {
-        auto pdf = chat::ReadPdfDocument(doc, parsed->bytes,
-                                         DerivePdfLimits(memory, parsed->bytes.size()));
+        auto pdf = chat::ReadPdfDocument(
+            doc, parsed->bytes,
+            DerivePdfLimits(memory, parsed->bytes.size(), chat::PdfPageImagesWanted()));
         if (!pdf) return PdfRefusal(pdf.error(), where + ".file", where + ".file");
-        framed = std::move(*pdf);
+        doc_parts = std::move(*pdf);
       } else {
-        framed = chat::FrameTextDocument(
+        auto framed = chat::FrameTextDocument(
             doc, std::string_view(reinterpret_cast<const char*>(parsed->bytes.data()),
                                   parsed->bytes.size()));
-      }
-      if (!framed) {
-        return Bad(std::format("{}.file: {}", where, framed.error()), where + ".file",
-                   "unsupported_content_type");
+        if (!framed) {
+          return Bad(std::format("{}.file: {}", where, framed.error()), where + ".file",
+                     "unsupported_content_type");
+        }
+        doc_parts.push_back({.text = std::move(*framed), .png = {}});
       }
       parsed = std::expected<chat::ParsedMediaSource, std::string>();
-      if (memory != nullptr && !charge.Add(*memory, framed->size())) {
-        return std::unexpected(MemoryRefusal(*memory, framed->size(), "file text"));
-      }
       for (std::size_t k = 0; k < part.size(); ++k) {
         const std::string_view key = part.key(k);
         if (key != "type" && key != "file" && key != "cache_control") {
           ignored.Add("messages[].content[].", key);
         }
       }
-      text.emplace_back(chat::TextPart{std::move(*framed)});
+      if (auto added = AppendDocumentParts(std::move(doc_parts), text, memory, charge, "file text");
+          !added) {
+        return std::unexpected(std::move(added.error()));
+      }
     } else if (ptype == "input_audio") {
       auto aud = part.find("input_audio");
       std::string_view data_sv;
@@ -715,6 +717,12 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
   if (!root.is_object()) {
     return Bad("the body must be a JSON object");
   }
+  // Whether this request's model takes images decides if a PDF's pages are
+  // drawn (DocIn-2c); the model may come after the messages in the body.
+  std::optional<chat::PdfModelScope> pdf_model_scope;
+  if (const auto model_field = root.find("model"); model_field && model_field->is_string()) {
+    pdf_model_scope.emplace(model_field->string());
+  }
   ChatRequest request;
   Ignored ignored(request.ignored);
   bool has_model = false;
@@ -983,9 +991,10 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
       }
     } else if (key == "chat_template_kwargs") {
       if (literal != nullptr) {
-        return Bad("chat_template_kwargs belong to the chat route: literal completions render no "
-                   "template",
-                   name);
+        return Bad(
+            "chat_template_kwargs belong to the chat route: literal completions render no "
+            "template",
+            name);
       }
       if (!v.is_object()) {
         return Bad("chat_template_kwargs must be an object", name);

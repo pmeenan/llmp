@@ -637,6 +637,15 @@ Error MemoryRefusal(const RequestMemory& memory, std::uint64_t bytes, std::strin
 std::unexpected<Error> PdfRefusal(const chat::PdfFailure& failure, const std::string& at,
                                   std::string param);
 
+// A document's parts (chat/document_intake.h) as the turn's message parts: its
+// text as text parts, each page image (PNG) as an image part holding it in
+// base64 (the image intake reads it like any image of the request). Charges
+// `memory` for them as it goes and frees each PNG after it is encoded.
+std::expected<void, Error> AppendDocumentParts(std::vector<chat::DocumentPart> parts,
+                                               std::vector<chat::MessagePart>& out,
+                                               RequestMemory* memory, MemoryCharge& charge,
+                                               std::string_view what);
+
 // Immutable prepared prompt IDs shared by active work and continuations.
 // Their charge follows the allocation until its last owner releases it.
 class PromptTokens {

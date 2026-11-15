@@ -1,0 +1,29 @@
+% SPDX-FileCopyrightText: 2026 llmpalooza contributors
+% SPDX-License-Identifier: Apache-2.0
+%
+% DocIn-2c's figures fixture (tools/reference/pdf_fixtures.sh): three pages
+% with no text layer at all, everything drawn as paths (the words too, as
+% outlines): a page of words, a page of coloured shapes, a bar chart.
+/Helvetica-Bold findfont 90 scalefont setfont
+% (text) y outline : the text outlined, centred on the page, in black
+/outline { /oy exch def dup stringwidth pop 306 exch 2 div sub oy moveto
+           true charpath 0 setgray fill } def
+% page 1: a word and a number
+(ORCHID) 460 outline
+(4821) 340 outline
+showpage
+% page 2: a red circle, a blue square, a green triangle
+1 0 0 setrgbcolor 150 400 90 0 360 arc fill
+0 0 1 setrgbcolor 262 310 180 180 rectfill
+0 0.6 0 setrgbcolor 462 310 moveto 572 310 lineto 517 490 lineto closepath fill
+showpage
+% page 3: a bar chart of three bars A, B, C; B is the tallest, A the shortest
+/Helvetica-Bold findfont 60 scalefont setfont
+1 0.5 0 setrgbcolor  80 150 120 150 rectfill
+0.5 0 0.7 setrgbcolor 246 150 120 480 rectfill
+0 0.6 0.6 setrgbcolor 412 150 120 300 rectfill
+0 setgray
+newpath 114 90 moveto (A) true charpath fill
+newpath 280 90 moveto (B) true charpath fill
+newpath 446 90 moveto (C) true charpath fill
+showpage

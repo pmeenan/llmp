@@ -161,6 +161,8 @@ std::shared_ptr<const PdfExtractor>
     g_extractor;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 thread_local const std::function<bool()>* t_cancel = nullptr;
 thread_local PdfResultCache* t_cache = nullptr;
+thread_local const std::function<bool(std::string_view)>* t_takes_images = nullptr;
+thread_local bool t_wants_images = false;
 
 bool ReadNumber(std::string_view& s, std::uint64_t& out) {
   const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
@@ -189,13 +191,50 @@ PdfCancelScope::~PdfCancelScope() { t_cancel = previous_; }
 PdfCacheScope::PdfCacheScope(PdfResultCache* cache) : previous_(t_cache) { t_cache = cache; }
 PdfCacheScope::~PdfCacheScope() { t_cache = previous_; }
 
+PdfImageScope::PdfImageScope(const std::function<bool(std::string_view)>* takes_images)
+    : previous_(t_takes_images) {
+  t_takes_images = takes_images;
+}
+PdfImageScope::~PdfImageScope() { t_takes_images = previous_; }
+
+PdfModelScope::PdfModelScope(std::string_view model) : previous_(t_wants_images) {
+  t_wants_images = t_takes_images != nullptr && *t_takes_images && (*t_takes_images)(model);
+}
+PdfModelScope::~PdfModelScope() { t_wants_images = previous_; }
+
+bool PdfPageImagesWanted() { return t_wants_images; }
+
 bool PdfCancelRequested() { return t_cancel != nullptr && *t_cancel && (*t_cancel)(); }
 
-std::expected<PdfPages, std::string> ParsePdfOutput(std::string_view out) {
-  constexpr std::string_view kHeader = "llmp-pdf 1\n";
+std::expected<PdfRead, std::string> ParsePdfOutput(std::string_view out) {
+  constexpr std::string_view kHeader = "llmp-pdf 2\n";
+  constexpr std::string_view kPngSignature = "\x89PNG\r\n\x1A\n";
   if (!out.starts_with(kHeader)) return std::unexpected("the extractor's output has no header");
   out.remove_prefix(kHeader.size());
-  PdfPages pages;
+  PdfRead read;
+  bool drawn = false;
+  // One record: "<word> <index> <bytes>\n<bytes>\n", its bytes.
+  const auto record = [&out](std::string_view word, std::uint64_t index,
+                             std::string_view& bytes) -> std::expected<void, std::string> {
+    out.remove_prefix(word.size() + 1);
+    std::uint64_t got = 0;
+    std::uint64_t size = 0;
+    if (!ReadNumber(out, got) || !out.starts_with(' ')) {
+      return std::unexpected("a page record is malformed");
+    }
+    out.remove_prefix(1);
+    if (!ReadNumber(out, size) || !out.starts_with('\n')) {
+      return std::unexpected("a page record is malformed");
+    }
+    out.remove_prefix(1);
+    if (got != index) return std::unexpected("the pages are out of order");
+    if (size > out.size() || out.size() - size < 1 || out[size] != '\n') {
+      return std::unexpected("a page's bytes run past the output");
+    }
+    bytes = out.substr(0, size);
+    out.remove_prefix(size + 1);
+    return {};
+  };
   for (;;) {
     if (out.starts_with("end ")) {
       out.remove_prefix(4);
@@ -203,33 +242,32 @@ std::expected<PdfPages, std::string> ParsePdfOutput(std::string_view out) {
       if (!ReadNumber(out, count) || out != "\n") {
         return std::unexpected("the extractor's end line is malformed");
       }
-      if (count != pages.size()) {
+      if (count != read.pages.size()) {
         return std::unexpected("the extractor's page count does not match its pages");
       }
-      return pages;
+      return read;
     }
     if (!out.starts_with("page ")) return std::unexpected("the extractor's output is cut short");
-    out.remove_prefix(5);
-    std::uint64_t index = 0;
-    std::uint64_t bytes = 0;
-    if (!ReadNumber(out, index) || !out.starts_with(' ')) {
-      return std::unexpected("a page record is malformed");
+    std::string_view text;
+    if (auto ok = record("page", read.pages.size() + 1, text); !ok) {
+      return std::unexpected(std::move(ok.error()));
     }
-    out.remove_prefix(1);
-    if (!ReadNumber(out, bytes) || !out.starts_with('\n')) {
-      return std::unexpected("a page record is malformed");
-    }
-    out.remove_prefix(1);
-    if (index != pages.size() + 1) return std::unexpected("the pages are out of order");
-    if (bytes > out.size() || out.size() - bytes < 1 || out[bytes] != '\n') {
-      return std::unexpected("a page's bytes run past the output");
-    }
-    const std::string_view text = out.substr(0, bytes);
     if (base::json::FirstInvalidUtf8(text) || text.find('\0') != std::string_view::npos) {
       return std::unexpected("a page's text is not well-formed UTF-8");
     }
-    pages.emplace_back(text);
-    out.remove_prefix(bytes + 1);
+    read.pages.emplace_back(text);
+    if (read.pages.size() == 1) drawn = out.starts_with("image ");
+    if (drawn) {
+      if (!out.starts_with("image ")) return std::unexpected("a page has no image");
+      std::string_view png;
+      if (auto ok = record("image", read.pages.size(), png); !ok) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      if (!png.starts_with(kPngSignature)) return std::unexpected("a page's image is not a PNG");
+      read.images.emplace_back(png.begin(), png.end());
+    } else if (out.starts_with("image ")) {
+      return std::unexpected("a page has an image the first had not");
+    }
   }
 }
 
@@ -259,42 +297,70 @@ PdfFailure PdfExitFailure(int exit_code, int signal, std::string_view standard_e
   }
 }
 
-std::expected<std::string, PdfFailure> FramePdfDocument(const DocumentFields& fields,
-                                                        const PdfPages& pages) {
+namespace {
+
+// One page's `<document>` frame, empty when the page has no text.
+std::string FramePage(const DocumentFields& fields, std::size_t index, std::size_t count,
+                      std::string_view text) {
   const std::string_view name = !fields.title.empty() ? fields.title : fields.filename;
-  std::string out;
-  std::size_t with_text = 0;
-  for (std::size_t i = 0; i < pages.size(); ++i) {
-    std::string_view text = pages[i];
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
-      text.remove_suffix(1);
-    std::size_t lead = 0;
-    while (lead < text.size() && std::isspace(static_cast<unsigned char>(text[lead]))) ++lead;
-    text.remove_prefix(lead);
-    if (text.empty()) continue;
-    ++with_text;
-    if (!out.empty()) out += '\n';
-    out += "<document>\n";
-    std::string label = name.empty() ? std::string() : std::string(name) + ", ";
-    label += std::format("page {} of {}", i + 1, pages.size());
-    AppendTag(out, "source", label);
-    if (!fields.context.empty()) AppendTag(out, "context", fields.context);
-    out += "<document_content>\n";
-    out += text;
-    out += "\n</document_content>\n</document>";
-  }
-  if (with_text == 0) {
-    return std::unexpected(PdfFailure{
-        PdfFailure::Kind::kNoText,
-        "the PDF has no text layer (its pages are images); text is read from a PDF's text layer "
-        "and there is no OCR"});
-  }
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+    text.remove_suffix(1);
+  std::size_t lead = 0;
+  while (lead < text.size() && std::isspace(static_cast<unsigned char>(text[lead]))) ++lead;
+  text.remove_prefix(lead);
+  if (text.empty()) return {};
+  std::string out = "<document>\n";
+  std::string label = name.empty() ? std::string() : std::string(name) + ", ";
+  label += std::format("page {} of {}", index + 1, count);
+  AppendTag(out, "source", label);
+  if (!fields.context.empty()) AppendTag(out, "context", fields.context);
+  out += "<document_content>\n";
+  out += text;
+  out += "\n</document_content>\n</document>";
   return out;
 }
 
-std::expected<std::string, PdfFailure> ReadPdfDocument(const DocumentFields& fields,
-                                                       std::span<const std::uint8_t> pdf,
-                                                       const PdfLimits& limits) {
+PdfFailure NoTextLayer() {
+  return PdfFailure{
+      PdfFailure::Kind::kNoText,
+      "the PDF has no text layer (its pages are images); text is read from a PDF's text layer "
+      "and there is no OCR (a model that takes images is given a PDF's pages as images, but not inside a tool result)"};
+}
+
+}  // namespace
+
+std::expected<std::string, PdfFailure> FramePdfDocument(const DocumentFields& fields,
+                                                        const PdfPages& pages) {
+  std::string out;
+  for (std::size_t i = 0; i < pages.size(); ++i) {
+    const std::string frame = FramePage(fields, i, pages.size(), pages[i]);
+    if (frame.empty()) continue;
+    if (!out.empty()) out += '\n';
+    out += frame;
+  }
+  if (out.empty()) return std::unexpected(NoTextLayer());
+  return out;
+}
+
+std::expected<std::vector<DocumentPart>, PdfFailure> FramePdfParts(const DocumentFields& fields,
+                                                                   const PdfRead& read) {
+  std::vector<DocumentPart> parts;
+  if (read.images.empty()) {
+    auto framed = FramePdfDocument(fields, read.pages);
+    if (!framed) return std::unexpected(std::move(framed.error()));
+    parts.push_back({.text = std::move(*framed), .png = {}});
+    return parts;
+  }
+  for (std::size_t i = 0; i < read.pages.size(); ++i) {
+    std::string frame = FramePage(fields, i, read.pages.size(), read.pages[i]);
+    if (!frame.empty()) parts.push_back({.text = std::move(frame), .png = {}});
+    parts.push_back({.text = {}, .png = read.images[i]});
+  }
+  return parts;
+}
+
+std::expected<std::vector<DocumentPart>, PdfFailure> ReadPdfDocument(
+    const DocumentFields& fields, std::span<const std::uint8_t> pdf, const PdfLimits& limits) {
   const auto extractor = RegisteredPdfExtractor();
   if (extractor == nullptr) {
     return std::unexpected(PdfFailure{
@@ -303,24 +369,29 @@ std::expected<std::string, PdfFailure> ReadPdfDocument(const DocumentFields& fie
         "optional pdf module), is not installed"});
   }
   // A parse retried while it waits for request memory reads the same bytes
-  // again: the framed text is kept, not extracted again.
-  // Keyed by a SHA-256 of the exact bytes and the framing fields (a weaker
-  // key could return another PDF's text), plus the size.
+  // again: the parts are kept, not extracted again.
+  // Keyed by a SHA-256 of the exact bytes, the framing fields and the
+  // drawing (a weaker key could return another PDF's text), plus the size.
   base::Sha256 hash;
   for (const std::string_view part : {fields.title, fields.filename, fields.context}) {
     const std::uint64_t n = part.size();
     hash.Update(std::string_view(reinterpret_cast<const char*>(&n), sizeof n)).Update(part);
   }
+  for (const std::uint64_t v : {limits.render_dpi, limits.max_image_pixels}) {
+    hash.Update(std::string_view(reinterpret_cast<const char*>(&v), sizeof v));
+  }
   hash.Update(std::as_bytes(pdf));
   const std::string key = std::format("{}:{}", pdf.size(), base::ToHex(hash.Finish()));
   if (t_cache != nullptr) {
-    if (const auto it = t_cache->framed.find(key); it != t_cache->framed.end()) return it->second;
+    if (const auto it = t_cache->framed.find(key); it != t_cache->framed.end()) return *it->second;
   }
-  auto pages = extractor->Extract(pdf, limits);
-  if (!pages) return std::unexpected(std::move(pages.error()));
-  auto framed = FramePdfDocument(fields, *pages);
-  if (framed && t_cache != nullptr) t_cache->framed[key] = *framed;
-  return framed;
+  auto read = extractor->Extract(pdf, limits);
+  if (!read) return std::unexpected(std::move(read.error()));
+  auto parts = FramePdfParts(fields, *read);
+  if (parts && t_cache != nullptr) {
+    t_cache->framed[key] = std::make_shared<const std::vector<DocumentPart>>(*parts);
+  }
+  return parts;
 }
 
 }  // namespace llmp::chat

@@ -10,7 +10,7 @@
 # cancelled. Built with the `pdf` module of the source lock (D-080).
 if(TARGET llmp_pdfium)
   # The extraction itself, also the fuzz entry's (benchmarks/pdf_fuzz.cc).
-  add_library(llmp_pdf_text STATIC pdf_text.cc)
+  add_library(llmp_pdf_text STATIC pdf_text.cc pdf_png.cc)
   target_include_directories(llmp_pdf_text PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_pdf_text PUBLIC llmp_pdfium PRIVATE llmp_warnings)
   add_executable(llmp-pdf llmp_pdf.cc)

@@ -28,6 +28,9 @@ for n in single multipage ligatures twocolumn; do
   cat "$data/src/prelude.ps" "$data/src/$n.ps" > "$tmp/$n.ps"
   ps2pdf -dEmbedAllFonts=true -dSubsetFonts=true "$tmp/$n.ps" "$data/$n.pdf"
 done
+# DocIn-2c: three pages with no text layer, everything drawn as paths.
+cat "$data/src/figures.ps" > "$tmp/figures.ps"
+ps2pdf -dEmbedAllFonts=true -dSubsetFonts=true "$tmp/figures.ps" "$data/figures.pdf"
 pango-view --no-display --output="$data/rtl.pdf" --font="Noto Sans Hebrew 20" \
   --text="$(cat "$data/truth/rtl.txt")"
 pango-view --no-display --output="$data/cjk.pdf" --font="Noto Sans CJK JP 20" \
@@ -36,7 +39,7 @@ gs -q -dBATCH -dNOPAUSE -sDEVICE=pdfimage24 -r100 -sOutputFile="$data/notext.pdf
 gs -q -dBATCH -dNOPAUSE -sDEVICE=pdfwrite -sUserPassword=llmp-user -sOwnerPassword=llmp-owner \
   -dEncryptionR=3 -dKeyLength=128 -sOutputFile="$data/encrypted.pdf" "$data/single.pdf"
 head -c 120 "$data/single.pdf" > "$data/corrupt.pdf"
-for n in single multipage ligatures rtl cjk twocolumn notext encrypted corrupt; do
+for n in single multipage ligatures rtl cjk twocolumn notext encrypted corrupt figures; do
   printf 'SPDX-FileCopyrightText: 2026 llmpalooza contributors\nSPDX-License-Identifier: Apache-2.0\n' \
     > "$data/$n.pdf.license"
 done
