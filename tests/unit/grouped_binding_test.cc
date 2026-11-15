@@ -269,10 +269,12 @@ TEST(GroupedBindingTest, AffineImplementationsRegistered) {
     if (impl.name.find("affine.split") != std::string_view::npos) {
       ASSERT_TRUE(impl.capability.has_value());
       EXPECT_EQ(impl.capability->rung, llmp::execution::Rung::kOnChipDecode);
-      // The prefill GEMM (F11-2a) is deliberately not row-invariant, so verify
-      // plans keep the tiles; every other affine product is.
+      // The prefill GEMM (F11-2a) and the by-rows tiles (DevThresh: the tile
+      // choice follows the row count) are deliberately not row-invariant, so
+      // verify plans keep the row-blind tiles; every other affine product is.
+      const bool by_rows = impl.name.ends_with(".rows");
       EXPECT_EQ(impl.capability->row_invariant,
-                impl.name.find("dequant_gemm") == std::string_view::npos)
+                impl.name.find("dequant_gemm") == std::string_view::npos && !by_rows)
           << impl.name;
       EXPECT_TRUE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.k_multiple, 16U);

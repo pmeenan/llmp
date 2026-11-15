@@ -183,6 +183,15 @@ std::expected<double, std::string> MedianRun(RunOnce&& run, FinishAll&& finish, 
   std::ranges::sort(times);
   return times[times.size() / 2];
 }
+// The device's SMs: the implicit GEMM's gate counts output tiles an SM
+// (measured_ranks.h ConvGemmGateFor); 0 if unknown.
+std::uint32_t Sms() {
+  int sms = 0;
+  return cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) == cudaSuccess && sms > 0
+             ? static_cast<std::uint32_t>(sms)
+             : 0U;
+}
+
 std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const mc::Bindings& bind,
                                          std::span<const ir::TensorId> map, int batches = 0,
                                          int runs = 0) {
@@ -198,8 +207,11 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const mc::Bindi
   for (const auto& [id, ints] : bind.ints)
     if (!exec->BindInts(at(id), ints)) return std::unexpected("bind ints");
   const std::vector<ir::TensorId> staged(graph.inputs().begin(), graph.inputs().end());
+  const std::uint32_t sms = Sms();
+  if (sms == 0) return std::unexpected("multiprocessor count");
   auto plan =
-      pl::Plan(graph.Clone(), gpu.registry(), {.device_class = "sm_121", .arch = 121}, pl::Policy{},
+      pl::Plan(graph.Clone(), gpu.registry(),
+               {.device_class = "sm_121", .arch = 121, .multiprocessors = sms}, pl::Policy{},
                {.staged = staged,
                 .written = kg::WrittenBytes,
                 .within = kg::WithinRoot,
@@ -296,7 +308,8 @@ TEST(MediaOpsGpuTest, GoldenCasesMatchUpstreamOnTheDevice) {
       const std::uint64_t ocg = kernel[2] / groups;
       const std::uint64_t tiles = ((c.output.ne[0] + 127) / 128) * ((ocg + 63) / 64) *
                                   (c.output.ne.size() > 2 ? c.output.ne[2] : 1) * groups;
-      if (kernel[1] >= 16 && ocg >= 16 && tiles >= 96)
+      // The GB10's gate (measured_ranks.h ConvGemmGateFor): two tiles an SM.
+      if (kernel[1] >= 16 && ocg >= 16 && tiles >= 2U * Sms())
         EXPECT_TRUE(as_built->implementations.contains("llmp.conv1d.gemm"));
       else if (kernel[0] * kernel[1] <= 224 || (ocg < 16 && kernel[0] * kernel[1] <= 896))
         EXPECT_TRUE(as_built->implementations.contains("llmp.conv1d.direct"));
@@ -425,7 +438,7 @@ TEST(MediaOpsGpuTest, DirectKernelsReadStoredEncodingsAndWideStates) {
 }
 
 // The implicit-GEMM convolutions (P6a-1): the shapes the planner gives them
-// (a group's 16 or more inputs and outputs; for Conv1d, 96 tiles) with partial tiles,
+// (a group's 16 or more inputs and outputs; for Conv1d, two tiles an SM) with partial tiles,
 // strides, dilations, groups, padding, sequences, a transposed phase no tap
 // reaches and F16/BF16 weights read in place; against the reference executor.
 TEST(MediaOpsGpuTest, GemmConvolutionsMatchTheReference) {
@@ -604,6 +617,18 @@ TEST(MediaOpsGpuTest, DISABLED_TimingConv1dDirectAgainstDecomposition) {
       Shape{"qwen3-tts res C192 K1", 52480, 192, 192, 1, 1, 0, 1},
       Shape{"qwen3-tts res C96 K1", 157440, 96, 96, 1, 1, 0, 1},
       Shape{"qwen3-tts final IC96 OC1 K7", 157440, 96, 1, 7, 1, 3, 1},
+      // The GEMM's tile gate's crossover zone on 48 to 80 SMs (DevThresh):
+      // 56 to 304 output tiles of 64 x 128.
+      Shape{"sweep C512 K5 T800", 800, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T1024", 1024, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T1600", 1600, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T2000", 2000, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T2400", 2400, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T2800", 2800, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T3200", 3200, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep C512 K5 T4800", 4800, 512, 512, 5, 1, 2, 1},
+      Shape{"sweep IC1024 OC1536 K7 T656", 656, 1024, 1536, 7, 1, 3, 1},
+      Shape{"sweep IC1024 OC1536 K7 T1312", 1312, 1024, 1536, 7, 1, 3, 1},
   };
   constexpr int kBatches = 3, kRuns = 20;
   auto& gpu = Gpu::Instance();
@@ -688,9 +713,12 @@ TEST(MediaOpsGpuTest, DISABLED_TimingConv1dDirectAgainstDecomposition) {
         << want[0] << ", " << direct_values.back() << " vs " << want.back();
     std::printf(
         "conv1d timing | %-34s | field %5llu | direct %10.1f us | gemm %10.1f us | "
-        "decomposed %10.1f us | direct/dec %.2f | gemm/dec %.2f\n",
+        "decomposed %10.1f us | direct/dec %.2f | gemm/dec %.2f | tiles %llu\n",
         sh.name, static_cast<unsigned long long>(icg * sh.k), *direct * 1e6, *gemm * 1e6,
-        decomposed->seconds * 1e6, *direct / decomposed->seconds, *gemm / decomposed->seconds);
+        decomposed->seconds * 1e6, *direct / decomposed->seconds, *gemm / decomposed->seconds,
+        static_cast<unsigned long long>(
+            (((sh.t + (2 * sh.padding) - sh.k) / sh.stride + 1 + 127) / 128) *
+            ((sh.oc / sh.groups + 63) / 64) * sh.groups));
   }
 }
 

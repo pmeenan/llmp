@@ -123,6 +123,7 @@ struct Product {
   void* scratch = nullptr;
   std::uint64_t scratch_bytes = 0;
   VectorPath vector_path = VectorPath::kAuto;  // launch.h
+  std::uint32_t vector_split = 0;              // launch.h
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -175,6 +176,7 @@ struct GluProduct {
   void* scratch = nullptr;  // act-order gate and up: PermutedGluScratch bytes
   std::uint64_t scratch_bytes = 0;
   VectorPath vector_path = VectorPath::kAuto;
+  std::uint32_t vector_split = 0;
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
 

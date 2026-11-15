@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 
+#include "kernels/decode/affine_tiles.h"
 #include "kernels/decode/decoders.cuh"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/templates.cuh"
@@ -61,12 +63,16 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
 // are its own whatever the n-tiles, so the product is row-invariant. Other
 // widths and groups, and devices without mma.sync, keep VectorKernel.
 //
-// Shape rule (VectorPath::kAuto, AffineTilesPay): the tensor-core form runs
-// only when the product's codes (N K / 2 bytes, twice for a GLU) reach 64 KiB
-// an SM (3 MiB on a GB10's 48 SMs); smaller products have too few warps for
-// the device and run VectorKernel at every row count. The rule reads N, K,
-// the format and the device, never the rows, so a weight's kernel is the same
-// at every batch. kTiles and kF32 force one form (tests, benchmark).
+// Shape rule (AffineTilesPay, affine_tiles.h): the tensor-core form runs
+// only when the product's codes (N K / 2 bytes, twice for a GLU) reach the
+// device's measured bytes an SM for the tiles' form and kind; smaller
+// products, and devices, forms or kinds without a measured win, run
+// VectorKernel. VectorPath::kAuto (the row-invariant declarations, which
+// D-092 verify plans take) reads N, K, the format and the device, never the
+// rows, so a weight's kernel is the same at every batch; kAutoRows (the
+// `.rows` declarations) also reads the rows, the tiles running only at the
+// row counts where they measured faster. kTiles and kF32 force one form
+// (tests, benchmark).
 inline constexpr int kAffineWarps = 4;
 
 template <class T>
@@ -768,23 +774,32 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
 // The current device's SMs and whether it has mma.sync (sm_80 on).
 struct AffineDevice {
   int sms = 0;
+  int arch = 0;  // major * 10 + minor
   bool mma = false;
 };
 AffineDevice AffineDeviceOf() {
-  static std::atomic<int> cache[16] = {};  // sms + 1, negated without mma; 0 unknown
+  // (arch << 16 | sms) + 1, negated without mma; 0 unknown
+  static std::atomic<int> cache[16] = {};
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0) return {};
   if (device < 16) {
     const int v = cache[device].load(std::memory_order_relaxed);
-    if (v != 0) return {.sms = v > 0 ? v - 1 : -v - 1, .mma = v > 0};
+    if (v != 0) {
+      const int packed = (v > 0 ? v : -v) - 1;
+      return {.sms = packed & 0xFFFF, .arch = packed >> 16, .mma = v > 0};
+    }
   }
   int sms = 0;
   int major = 0;
+  int minor = 0;
   if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess)
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+      sms < 0 || sms > 0xFFFF)
     return {};
-  const AffineDevice d{.sms = sms, .mma = major >= 8};
-  if (device < 16) cache[device].store(d.mma ? sms + 1 : -sms - 1, std::memory_order_relaxed);
+  const AffineDevice d{.sms = sms, .arch = (major * 10) + minor, .mma = major >= 8};
+  const int packed = ((d.arch << 16) | sms) + 1;
+  if (device < 16) cache[device].store(d.mma ? packed : -packed, std::memory_order_relaxed);
   return d;
 }
 
@@ -955,11 +970,25 @@ std::uint32_t AffineSplitOf(const Args& a, int sms) {
       static_cast<std::uint64_t>(std::max(sms, 1)) * static_cast<std::uint64_t>(resident);
   const std::uint32_t optin = AffinePrepare<T, 1, kP, kGlu, kOffset>();
   const std::uint64_t blocks1 = (tiles + (kAffineWarps / kWays) - 1U) / (kAffineWarps / kWays);
+  // One chunk's split inputs at the most rows (the split never depends on
+  // the rows) within the shared memory, and 4 chunks a warp.
+  const auto fits = [&](std::uint32_t split) {
+    const std::uint32_t most = AffineInputs(a) * split * kMaxVectorRows;
+    return (split == 1U || chunks >= split * 4U) &&
+           kAffineSharedBytes + (most * Element2<T>::kParts * 256U) + (kOffset ? most * 64U : 0U) +
+                   AffineScaleBytes<T>(AffineInputs(a), kMaxVectorRows) <=
+               optin;
+  };
+  if (a.vector_split != 0U)  // forced (benchmarks): only the hard limits
+    return a.vector_split <= kAffineWarps / kWays && std::has_single_bit(a.vector_split) &&
+                   fits(a.vector_split)
+               ? a.vector_split
+               : 0U;
   std::uint32_t best = 0;
   double best_use = -1.0;
   std::uint64_t last_blocks = 0;  // the previous split's
   for (std::uint32_t split = 1; split * kWays <= kAffineWarps; split *= 2U) {
-    if (split > 1U && chunks < split * 4U) break;
+    if (!fits(split)) break;
     if (split > 1U && last_blocks >= slots) break;
     // A shape below one block an SM at one warp a tile splits K only while
     // its blocks still find an SM each: past that a split doubles SMs up
@@ -967,13 +996,6 @@ std::uint32_t AffineSplitOf(const Args& a, int sms) {
     if (split > 1U && blocks1 < static_cast<std::uint64_t>(sms) &&
         ((tiles + (kAffineWarps / (split * kWays)) - 1U) / (kAffineWarps / (split * kWays))) >
             static_cast<std::uint64_t>(sms))
-      break;
-    // One chunk's split inputs at the most rows (the split never depends on
-    // the rows).
-    const std::uint32_t most = AffineInputs(a) * split * kMaxVectorRows;
-    if (kAffineSharedBytes + (most * Element2<T>::kParts * 256U) + (kOffset ? most * 64U : 0U) +
-            AffineScaleBytes<T>(AffineInputs(a), kMaxVectorRows) >
-        optin)
       break;
     const std::uint64_t per_block = kAffineWarps / (split * kWays);
     const std::uint64_t blocks = (tiles + per_block - 1U) / per_block;
@@ -1059,18 +1081,17 @@ bool AffineOffset(const Operand& p) {
   return (p.scale_type & kAffineZeroPoint) == 0 && p.biases != nullptr;
 }
 
-// Whether the weight's shape takes the tensor-core form by default:
-// F11-2b's measured rule (README, "Product level"), by N, K, the format and
-// the device only, never the rows.
-// The F32 kernel is as fast or faster at one row below about 64 KiB of
-// codes an SM (Qwen3.8 27B's v_proj, 2.5 MiB on a GB10's 48 SMs, ran at
-// 0.78 to 0.90 of it; Llama 3.3 70B's, 4 MiB, at 1.37 to 1.46): the
-// tensor-core form's warps are then too few for the device.
-inline constexpr std::uint64_t kAffineTilesBytesPerSm = std::uint64_t{64} << 10U;
+// Whether the weight's shape takes the tensor-core form by default: the
+// device's measured table (affine_tiles.h) by the product's codes, the
+// tiles' form and kind, and, for kAutoRows only, the rows.
 template <bool kGlu>
-bool AffineTilesPay(const Args& a, const AffineDevice& device) {
+bool AffineTilesPay(const Args& a, std::uint32_t groups, const AffineDevice& device) {
   const std::uint64_t codes = static_cast<std::uint64_t>(a.outputs) * a.w.k / 2U * (kGlu ? 2U : 1U);
-  return codes >= kAffineTilesBytesPerSm * static_cast<std::uint64_t>(std::max(device.sms, 1));
+  // An act-order GLU's two gathered inputs were not measured (F32).
+  if (kGlu && AffineInputs(a) != 1U) return false;
+  return AffineTilesRule(device.arch, device.sms, (a.w.scale_type & kAffineF16Tiles) != 0, groups,
+                         AffineOffset(a.w), kGlu, codes, a.rows,
+                         a.vector_path == VectorPath::kAutoRows);
 }
 
 template <bool kGlu>
@@ -1082,7 +1103,7 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
   };
   bool fast = a.vector_path != VectorPath::kF32 && groups != 0 && device.mma && a.rows >= 1 &&
               a.rows <= kMaxVectorRows && a.outputs != 0 && x_aligned(a.x) &&
-              (a.vector_path == VectorPath::kTiles || AffineTilesPay<kGlu>(a, device));
+              (a.vector_path == VectorPath::kTiles || AffineTilesPay<kGlu>(a, groups, device));
   if constexpr (kGlu) {
     fast = fast && AffineGroupsPerChunk(a.w2) == groups && a.w2.k == a.w.k && x_aligned(a.x2) &&
            AffineOffset(a.w2) == AffineOffset(a.w) &&

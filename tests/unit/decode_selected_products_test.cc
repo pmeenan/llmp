@@ -284,12 +284,16 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(de::DecoderId::kCount); ++i) {
     if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
   }
-  // + 2: the affine prefill GEMMs (split and act-order, F11-2a).
+  // + 2: the affine prefill GEMMs (split and act-order, F11-2a); + 4 their
+  // vector and vector_glu tiles by rows (DevThresh).
   ASSERT_EQ(implementations.size(),
-            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 - no_mma);
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 9 + 2 + 4 - no_mma);
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split.rows"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split.rows"));
+  EXPECT_FALSE((*source)->Owns("llmp.decode.vector.nvfp4.split.rows"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix_fma.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.dequant_gemm.affine.split"));
@@ -303,8 +307,9 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto affine_source = de::ProductsSelectedSource(fmt::Encoding::kAffine);
   ASSERT_TRUE(affine_source);
   // affine.split's five templates (with the prefill GEMM, F11-2a) and its mixed GLU, and
-  // affine.permuted_split's five (D-133).
-  EXPECT_EQ((*affine_source)->Implementations().size(), 11U);
+  // affine.permuted_split's five (D-133), and each one's vector and vector_glu tiles by rows
+  // (DevThresh).
+  EXPECT_EQ((*affine_source)->Implementations().size(), 15U);
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.permuted_split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.affine.permuted_split"));

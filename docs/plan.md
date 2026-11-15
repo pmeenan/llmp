@@ -316,6 +316,9 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **D2f-2c** EXL3 MoE decode: 0.85-0.94x of ExLlamaV3 against D-085's 0.90x (fusion already
       1.29-2.40x over per projection); close the remaining gap.
 - [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
+*Per-device kernel selection:*
+
+- [x] **DevThresh** per-device kernel thresholds: done 2026-11-15. [Record](m35-record.md#plan-entry-devthresh).
 
 *Gemma 4 and attention:*
 

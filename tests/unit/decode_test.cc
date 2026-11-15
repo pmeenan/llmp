@@ -26,6 +26,8 @@
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "kernels/decode/affine_tiles.h"
+#include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
 #include "kernels/reference/decode_exl3.h"
 
@@ -722,6 +724,63 @@ TEST(DecodeExl3Test, HalfBitLinearEvaluationAndCodesValidation) {
     EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_half.format, bad_half.matrix(),
                                                       std::span(x_f16.data(), kK), 1, y));
   }
+}
+
+// DevThresh's affine tiles rule (affine_tiles.h): row-blind for the
+// row-invariant declarations, by measured row counts for the `.rows` ones.
+TEST(DecodeAffineTilesTest, RowBlindRuleIgnoresRowsAndByRowsFollowsTheMeasuredCells) {
+  constexpr std::uint64_t kMiB = std::uint64_t{1} << 20U;
+  for (const auto& d : decode::kAffineTilesData) {
+    SCOPED_TRACE(std::format("sm_{} f16 {} groups {} offset {} glu {}", d.arch, d.f16, d.groups,
+                             d.offset, d.glu));
+    const int sms = d.arch == 121 ? 48 : 80;
+    for (const std::uint64_t codes : {kMiB, 4 * kMiB, 20 * kMiB, 32 * kMiB, 224 * kMiB}) {
+      const bool blind =
+          decode::AffineTilesRule(d.arch, sms, d.f16, d.groups, d.offset, d.glu, codes, 1, false);
+      for (std::uint32_t rows = 1; rows <= decode::kMaxVectorRows; ++rows) {
+        // A verify plan's choice is the same at every row count, and a
+        // one-row step's is the same under either rule.
+        EXPECT_EQ(decode::AffineTilesRule(d.arch, sms, d.f16, d.groups, d.offset, d.glu, codes,
+                                          rows, false),
+                  blind);
+        const bool by_rows = decode::AffineTilesRule(d.arch, sms, d.f16, d.groups, d.offset, d.glu,
+                                                     codes, rows, true);
+        if (rows == 1) EXPECT_EQ(by_rows, blind);
+        // The row-blind rule is the strictest: where it takes the tiles, so
+        // does every row count.
+        if (blind) EXPECT_TRUE(by_rows) << rows;
+      }
+      EXPECT_FALSE(
+          decode::AffineTilesRule(d.arch, sms, d.f16, d.groups, d.offset, d.glu, codes, 0, true));
+      EXPECT_FALSE(decode::AffineTilesRule(d.arch, sms, d.f16, d.groups, d.offset, d.glu, codes,
+                                           decode::kMaxVectorRows + 1, true));
+    }
+  }
+  // GB10 BF16 GLUs, groups of 128: F32 at one row at every size, the tiles
+  // from 2 rows at the smallest measured GLU (4 MiB), F32 below it.
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 1, false, true, 224 * kMiB, 1, true));
+  EXPECT_TRUE(decode::AffineTilesRule(121, 48, false, 1, false, true, 4 * kMiB, 2, true));
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 1, false, true, 3 * kMiB, 2, true));
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 1, false, true, 224 * kMiB, 2, false));
+  // Groups of 32: the tiles only from 8 rows; 5 to 7 rows take 4's and 8's
+  // thresholds, so F32.
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 4, true, true, 4 * kMiB, 7, true));
+  EXPECT_TRUE(decode::AffineTilesRule(121, 48, false, 4, true, true, 4 * kMiB, 9, true));
+  // A plain BF16 product of 4 MiB (85 KiB an SM): F32 at one row, the tiles
+  // from 2 rows; 3 rows takes the larger of 2's and 4's.
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 1, false, false, 4 * kMiB, 1, true));
+  EXPECT_TRUE(decode::AffineTilesRule(121, 48, false, 1, false, false, 4 * kMiB, 3, true));
+  // The row-blind rule keeps F11-2b's form at 32 MiB, F32 below it.
+  EXPECT_TRUE(decode::AffineTilesRule(121, 48, false, 1, false, false, 32 * kMiB, 1, false));
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 1, false, false, 30 * kMiB, 16, false));
+  // An unmeasured form keeps F32: GPTQ-style zero points at groups of 64,
+  // MLX's offset form at groups of 128.
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 2, false, false, 224 * kMiB, 16, true));
+  EXPECT_FALSE(decode::AffineTilesRule(121, 48, false, 1, true, false, 224 * kMiB, 16, true));
+  // A device without a table keeps F32 (sm_89, sm_120), and no SMs.
+  for (const int arch : {89, 120, 90})
+    EXPECT_FALSE(decode::AffineTilesRule(arch, 128, false, 1, false, false, 224 * kMiB, 16, true));
+  EXPECT_FALSE(decode::AffineTilesRule(121, 0, false, 1, false, false, 224 * kMiB, 16, true));
 }
 
 }  // namespace

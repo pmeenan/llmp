@@ -3657,8 +3657,10 @@ bool AcceptsConvTranspose1d(const ex::CapabilityQuery& q) {
 // llmp.conv1d.gemm: the implicit GEMM, preferred (priority 1) over the
 // direct kernel once a group has 16 inputs and 16 outputs (a quarter of its
 // 64-row tile), any field (P6a-1: 0.04 to 0.8 of the direct kernel's time on
-// those), with at least measured_ranks.h kConvGemmMinTiles output tiles
-// (below it the decomposition's cuBLAS GEMMs win); a grid's z within CUDA's.
+// those), within the device's measured gate (measured_ranks.h
+// ConvGemmGateFor: output tiles an SM, the receptive field and the channels
+// a group; elsewhere the decomposition's cuBLAS GEMMs or the direct kernel
+// win, and a device without a gate keeps them); a grid's z within CUDA's.
 bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::Conv1dParams>(q);
   const auto* w = Operand(q, 0);
@@ -3669,10 +3671,14 @@ bool AcceptsConv1dGemm(const ex::CapabilityQuery& q) {
       !MediaWeight(w) || !MediaInt(x) || !MediaPacked(x) || !MediaInt(o) || !MediaPacked(o) ||
       (Has(q, 2) && !MediaWeight(Operand(q, 2))))
     return false;
+  const ConvGemmGate* gate = ConvGemmGateFor(q.arch);
+  if (gate == nullptr || (gate->min_tiles_per_sm != 0 && q.multiprocessors == 0)) return false;
   const std::uint64_t ocg = w->ne[2] / p->groups;
   const std::uint64_t tiles = ((o->ne[0] + 127) / 128) * ((ocg + 63) / 64) * x->ne[2] * p->groups;
-  return w->ne[1] >= 16 && ocg >= 16 && tiles >= kConvGemmMinTiles && x->ne[3] == 1 &&
-         x->ne[2] * p->groups <= 65535 &&
+  return w->ne[1] >= std::max<std::uint64_t>(16, gate->min_group_inputs) && ocg >= 16 &&
+         ocg <= gate->max_group_outputs &&
+         tiles >= gate->min_tiles_per_sm * std::uint64_t{q.multiprocessors} &&
+         w->ne[1] * w->ne[0] <= gate->max_field && x->ne[3] == 1 && x->ne[2] * p->groups <= 65535 &&
          o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
          x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
 }

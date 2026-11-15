@@ -715,6 +715,70 @@ LinearPath UpstreamPath(int rows) {
   return rows > 144 ? LinearPath::kReconstruct : LinearPath::kPacked;
 }
 
+// The measured devices (DevThresh, docs/experiments/m35-devthresh/README.md):
+// the crossover moves with the weight's size, by class of k x n values, the
+// same on both. The fused reconstruction beat the unfused one wherever
+// either beat the packed GEMM, except on the GB10 at the smallest class from
+// 64 to 128 rows (unfused 20 us, fused 26 at 896 x 896 in all 4 passes; 144
+// rows bimodal, 145 to 191 untimed, fused faster from 192), its one unfused
+// range; sm_86 has none among the measured sizes. At 896 x 896 values (Qwen2.5 0.5B's) the fused
+// path ran at least 1.66 times the packed GEMM's speed from 64 rows, the smallest timed; to 4,864 x
+// 896 (896 x 4,864 and 4,864 x 896) from 192 (0.95 at 144 on the GB10, 0.88 on the 3080 Ti); above
+// (2,048 x 6,144 to 4,096 x 14,336) from 768 (0.94 to 1.03 at 512). Sizes outside the measured span
+// (below 896 x 896 values, such as Qwen2.5 0.5B's 896 x 128 k/v projections, and above 4,096 x
+// 14,336) and other devices keep upstream's (main's) choice.
+namespace {
+constexpr std::uint64_t kSmallestMeasured = std::uint64_t{896} * 896;
+constexpr std::uint64_t kMiddleMeasured = std::uint64_t{4864} * 896;
+constexpr std::uint64_t kLargestMeasured = std::uint64_t{4096} * 14336;
+bool MeasuredDevice(std::uint32_t arch) { return arch == 86 || arch == 121; }
+// Every crossover a device declares, one per size class (upstream's last).
+std::array<ReconstructCrossover, 4> DeviceCrossovers(std::uint32_t arch) {
+  return {DeviceCrossover(arch, kSmallestMeasured, 1), DeviceCrossover(arch, kMiddleMeasured, 1),
+          DeviceCrossover(arch, kLargestMeasured, 1), ReconstructCrossover{}};
+}
+}  // namespace
+
+ReconstructCrossover DeviceCrossover(std::uint32_t arch, std::uint64_t k, std::uint64_t n) {
+  if (!MeasuredDevice(arch)) return {};
+  const std::uint64_t values = k * n;
+  if (values < kSmallestMeasured || values > kLargestMeasured) return {};
+  // Each class ends at its largest measured size, so an unmeasured size
+  // within the span takes the next larger measured one's crossover.
+  const int rows = values <= kSmallestMeasured ? 64 : values <= kMiddleMeasured ? 192 : 768;
+  // The GB10's one unfused range: the smallest class to 128 rows.
+  if (arch == 121 && rows == 64) return {.reconstruct = 64, .fused = 129};
+  return {.reconstruct = rows, .fused = rows};
+}
+
+ReconstructCrossover DeviceCrossoverLeast(std::uint32_t arch) {
+  ReconstructCrossover least{.reconstruct = kMaxRows + 1, .fused = kMaxRows + 1};
+  for (const auto& at : DeviceCrossovers(arch)) {
+    least.reconstruct = std::min(least.reconstruct, at.reconstruct);
+    least.fused = std::min(least.fused, at.fused);
+  }
+  return least;
+}
+
+int DeviceCrossoverMost(std::uint32_t arch) {
+  int most = 0;
+  for (const auto& at : DeviceCrossovers(arch)) most = std::max(most, at.reconstruct);
+  return most;
+}
+
+int DeviceUnfusedEnd(std::uint32_t arch) {
+  int end = 0;
+  for (const auto& at : DeviceCrossovers(arch))
+    if (at.reconstruct < at.fused) end = std::max(end, at.fused);
+  return end;
+}
+
+LinearPath DevicePath(std::uint32_t arch, int rows, std::uint64_t k, std::uint64_t n) {
+  const ReconstructCrossover at = DeviceCrossover(arch, k, n);
+  if (rows >= at.fused) return LinearPath::kReconstructFused;
+  return rows >= at.reconstruct ? LinearPath::kReconstruct : LinearPath::kPacked;
+}
+
 std::vector<int> ReconstructSlices(int n) {
   std::vector<int> slices;
   for (int start = 0; start < n; start += kReconstructSliceColumns) {

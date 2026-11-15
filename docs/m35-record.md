@@ -3792,6 +3792,36 @@ kernel cause or a new reference speed gate.
       Q and P in F32, and the MMA tiles sit at the 8-head tiles' level
       ([K2 report](experiments/m35-k2-group4-attention/README.md)).
 
+### Plan entry DevThresh
+
+- [x] **DevThresh** per-device kernel thresholds: done 2026-11-15. The affine
+      tensor-core size rule, the implicit conv1d GEMM's gate, EXL3's
+      reconstruction crossover and GGML's MMVQ bands are per-architecture
+      tables measured on the GB10 and the RTX 3080 Ti under rule 11's
+      speed-only rule (a fast path only where it is >= 1.05x the established
+      path, or proven in 3 runs an arm); an architecture without a table keeps
+      the established path. The affine tiles choose by rows too (orchestrator
+      ruling (ii): `.rows` declarations, not row-invariant; D-092 verify plans
+      keep the row-blind threshold). EXL3 (orchestrator rulings 1-3): the
+      crossover is by K·N class within the measured span (896×896 to
+      4,096×14,336 values); the GB10's 896×896 class reconstructs unfused to
+      128 rows and fused from 129; sizes outside the span keep main's 144/1,024;
+      the pinned unfused reconstructions outrank the generic paths only where
+      that crossover keeps the unfused path. GB10 confirmation on the final
+      build: all 373 tiles cells win; Qwen3.8 MLX C1/C2/C4 decode +3.9% /
+      +2.4% / tie against main; Qwen2.5 EXL3 prefill at chunk 512 -7.8% /
+      -6.8% s (not proven), decode tie. Leads: a row-dependent affine split-K
+      on sm_86 at N 5,120; MMVQ for the IQ2/IQ3, Q2_K, Q3_K, MXFP4 and IQ4_XS
+      decompositions; measuring the affine forms that keep F32 (zero points
+      at groups of 64/32, MLX at 128, act-order GLUs), EXL3 weights outside
+      896×896 to 4,096×14,336 (896×128, the 896×151,936 head) and 145 to 191
+      rows at 896×896; on pinned (frozen) profiles, which keep the pinned
+      unfused reconstruction from 145 rows, the generic fused path ran faster
+      at 1,023 rows (35.9 against 50.7 us at 896×896, 221 against 400 at
+      896×4,864, 169 against 301 at 4,864×896); a larger GGUF model's decode on
+      the 3080 Ti for MMVQ's end-to-end gain
+      ([README](experiments/m35-devthresh/README.md)).
+
 ### Plan entry F16f
 
 - [x] **F16f** E2B Q8_0's PPL with flash attention on: resolved on main, in

@@ -1475,7 +1475,9 @@ if(LLMP_CUDA)
                             Exl3SelectedTest.ProfileIdentityAndGemvFactsAreExplicit
                             Exl3SelectedTest.UncapturedComponentSelectionIsExplicitAndKeyed
                             Exl3SelectedTest.AllProfilesCoverPackedPairsGemvAndReconstructionBoundaries
-                            Exl3SelectedTest.RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixteenRows)
+                            Exl3SelectedTest.RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixteenRows
+                            Exl3SelectedTest.TheGenericSourceTakesTheDevicesMeasuredCrossover
+                            Exl3SelectedTest.PinnedUnfusedReconstructionRanksOnlyWhereTheCrossoverKeepsIt)
 
   add_executable(exl3_kernels_test exl3_kernels_test.cc)
   target_link_libraries(exl3_kernels_test PRIVATE llmp_exl3_kernels)

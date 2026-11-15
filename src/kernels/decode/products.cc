@@ -377,6 +377,7 @@ Status RunVector(const Product& p, Stream stream) {
   a.y = p.y;
   a.y_stride = p.y_stride;
   a.vector_path = p.vector_path;
+  a.vector_split = p.vector_split;
   return LauncherFor(id, Template::kVector)(a, stream);
 }
 
@@ -583,6 +584,7 @@ Status RunVectorGlu(const GluProduct& p, Stream stream) {
   a.glu = static_cast<std::uint8_t>(p.glu.kind);
   a.limit = p.glu.limit;
   a.vector_path = p.vector_path;
+  a.vector_split = p.vector_split;
   return launch(a, stream);
 }
 

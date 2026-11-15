@@ -1003,6 +1003,104 @@ TEST_F(Exl3LinearTest, AReconstructionGemmRunsOnlyItsOwnPin) {
   EXPECT_FALSE(launch->faulted());
 }
 
+// The packed GEMM against the reconstruction paths by rows (DevThresh): the
+// generic source's row crossover (upstream's 144 and 1,024, validate.h
+// UpstreamPath) timed on this device. The packed arm takes DefaultGemmPlan
+// with the row tiles (the non-verify plans' companion); the reconstruction
+// arms take cuBLASLt's heuristic within the bounded workspace, as the
+// generic source does. Prints one line a shape and row count; run
+// explicitly on an idle GPU (--gtest_also_run_disabled_tests), never by
+// CTest.
+TEST_F(Exl3LinearTest, DISABLED_TimingPackedAgainstReconstruction) {
+  struct Shape {
+    const char* name;
+    int k, n;
+  };
+  constexpr std::array kShapes{Shape{"qwen2.5-0.5b.q", 896, 896},
+                               Shape{"qwen2.5-0.5b.up", 896, 4864},
+                               Shape{"qwen2.5-0.5b.down", 4864, 896},
+                               Shape{"d2048.gate", 2048, 6144},
+                               Shape{"d4096.q", 4096, 4096},
+                               Shape{"d4096.up", 4096, 14336}};
+  constexpr std::array kRows{64, 96, 128, 144, 192, 256, 384, 512, 768, 1023, 1024, 1536, 2048};
+  constexpr int kBatches = 3, kRuns = 10;
+  const auto capacity = exl3::QueryPackedCapacity(0);
+  ASSERT_TRUE(capacity) << (capacity ? "" : capacity.error());
+  auto launch = Context(Placement::kCudaMalloc);
+  ASSERT_TRUE(launch);
+  auto gemm = exl3::ReconGemm::Create();
+  ASSERT_TRUE(gemm);
+  const auto median = [&](const auto& once) -> double {
+    std::vector<double> seconds;
+    for (int b = 0; b < kBatches; ++b) {
+      Finish();
+      const auto start = std::chrono::steady_clock::now();
+      for (int r = 0; r < kRuns; ++r) {
+        if (!once()) return -1.0;
+      }
+      Finish();
+      seconds.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                            .count() /
+                        kRuns);
+    }
+    std::ranges::sort(seconds);
+    return seconds[seconds.size() / 2];
+  };
+  for (const Shape& sh : kShapes) {
+    SCOPED_TRACE(sh.name);
+    const auto weight = Linear(Placement::kCudaMalloc, 4242, sh.k, sh.n, kBits);
+    const int most = kRows.back();
+    const std::uint64_t x =
+        Upload(Placement::kCudaMalloc,
+               Halves(static_cast<std::size_t>(most) * static_cast<std::size_t>(sh.k), 9, .25F));
+    const std::uint64_t a_had = Allocate(Placement::kCudaMalloc, Bytes16(most, sh.k));
+    const std::uint64_t xh = Allocate(Placement::kCudaMalloc, Bytes16(most, sh.k));
+    const std::uint64_t scratch = exl3::ReconstructScratchBytes(weight);
+    const std::uint64_t aligned = (scratch + 255) & ~std::uint64_t{255};
+    const std::uint64_t w = Allocate(Placement::kCudaMalloc, aligned + exl3::kReconWorkspaceBytes);
+    const std::uint64_t y = Allocate(Placement::kCudaMalloc, 2 * Bytes16(most, sh.n));
+    for (const int rows : kRows) {
+      const auto plan = exl3::DefaultGemmPlan(llmp::format::Codebook::kMcg, *capacity, rows, sh.k,
+                                              sh.n, kBits, Output::kF32, false, false, true);
+      ASSERT_TRUE(plan) << (plan ? "" : plan.error());
+      const exl3::LinearOperands packed{.weights = weight,
+                                        .x = x,
+                                        .a_had = a_had,
+                                        .y = y,
+                                        .output = Output::kF32,
+                                        .m = rows};
+      const double t_packed = median(
+          [&] { return exl3::PackedGemmLinear(*launch, packed, *plan, 0).has_value(); });
+      double t_recon[2] = {};
+      for (int fused = 0; fused < 2; ++fused) {
+        const exl3::ReconstructedOperands o{.weights = weight,
+                                            .x = x,
+                                            .xh = fused != 0 ? 0 : xh,
+                                            .w = w,
+                                            .y = y,
+                                            .output = Output::kF32,
+                                            .m = rows,
+                                            .bias = 0,
+                                            .workspace = w + aligned};
+        std::vector<exl3::LtAlgorithm> algorithms;
+        for (const int columns : exl3::ReconstructSlices(sh.n))
+          algorithms.push_back(
+              {.config = {}, .m = rows, .k = sh.k, .n = columns, .ldc = sh.n,
+               .output = Output::kF32});
+        t_recon[fused] = median([&] {
+          return exl3::ReconstructedLinear(*launch, **gemm, o, fused != 0, algorithms).has_value();
+        });
+      }
+      ASSERT_FALSE(launch->faulted());
+      std::println(
+          "exl3 timing | {:<20} | K {:5} N {:5} | rows {:5} | packed {:9.1f} us | recon "
+          "{:9.1f} us | fused {:9.1f} us | recon/packed {:.3f} | fused/packed {:.3f}",
+          sh.name, sh.k, sh.n, rows, t_packed * 1e6, t_recon[0] * 1e6, t_recon[1] * 1e6,
+          t_recon[0] / t_packed, t_recon[1] / t_packed);
+    }
+  }
+}
+
 // Each identity records whether the build checks libstdc++'s preconditions
 // (D-083), as the GGML module's do.
 TEST(Exl3ImplementationsTest, IdentitiesRecordTheLibraryAssertions) {

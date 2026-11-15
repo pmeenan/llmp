@@ -1854,8 +1854,9 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
   const auto no_mma = static_cast<std::size_t>(
       std::ranges::count_if(kDecoders, [](DecoderId id) { return !decode::DecoderHasMma(id); }));
-  // One sealed Q8 I16 recipe; two affine prefill GEMMs (F11-2a).
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 - no_mma);
+  // One sealed Q8 I16 recipe; two affine prefill GEMMs (F11-2a); the affine
+  // vector and vector_glu tiles by rows, split and act-order (DevThresh).
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 10 + 2 + 4 - no_mma);
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -1867,6 +1868,14 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     EXPECT_EQ(impl.capability->expansion, bound->tmpl == decode::Template::kDequantGemm
                                               ? execution::Expansion::kTransientWorkspace
                                               : execution::Expansion::kNone);
+    // The tiles by rows (DevThresh): affine vector templates only, never
+    // in a D-092 verify plan.
+    if (bound->by_rows) {
+      EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
+      EXPECT_TRUE(bound->tmpl == decode::Template::kVector ||
+                  bound->tmpl == decode::Template::kVectorGlu);
+      EXPECT_FALSE(impl.capability->row_invariant);
+    }
     if (bound->tmpl == decode::Template::kDequantGemm) {
       EXPECT_EQ(decode::DecoderEncoding(bound->gate), format::Encoding::kAffine);
       EXPECT_EQ(impl.capability->shape.min_rows, decode::kDequantGemmMinRows);
@@ -1935,6 +1944,25 @@ TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
     EXPECT_EQ(names(execution::Candidates(*registry, a)),
               (std::vector<std::string>{"llmp.decode.matrix.affine.split",
                                         "llmp.decode.matrix_fma.affine.split"}));
+    // Decode rows (DevThresh): the `.rows` declaration (the tiles by rows)
+    // leads wherever a plan need not be row-invariant; a D-092 verify plan
+    // takes the row-blind declaration at every row count, so its kernel
+    // never changes with the rows.
+    for (std::uint32_t rows = 1; rows <= decode::kMaxVectorRows; ++rows) {
+      SCOPED_TRACE(rows);
+      a.rows = rows;
+      a.row_invariant = false;
+      const auto any = names(execution::Candidates(*registry, a));
+      ASSERT_GE(any.size(), 2U);
+      EXPECT_EQ(any[0], "llmp.decode.vector.affine.split.rows");
+      EXPECT_EQ(any[1], "llmp.decode.vector.affine.split");
+      a.row_invariant = true;
+      const auto exact = names(execution::Candidates(*registry, a));
+      ASSERT_FALSE(exact.empty());
+      EXPECT_EQ(exact[0], "llmp.decode.vector.affine.split");
+      EXPECT_FALSE(
+          std::ranges::any_of(exact, [](const std::string& n) { return n.ends_with(".rows"); }));
+    }
   }
   q.rows = 512;
   q.k = 2568;  // not whole blocks

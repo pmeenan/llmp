@@ -23,6 +23,7 @@
 #include "kernels/common/composite_source.h"
 #include "kernels/compose/kernel_set.h"
 #include "kernels/decode/selected_source.h"
+#include "kernels/exl3/implementations.h"
 #include "kernels/exl3/reconstruction_tuning.h"
 #include "kernels/exl3/selected_source.h"
 #include "kernels/ggml/implementations.h"
@@ -136,7 +137,8 @@ Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int
 
 // The production (device) source declares the 32/48/64-row tiles (ExLlamaV3
 // v1.6.6 shapes 5 to 7) as .row_tiles companions of the packed GEMM and
-// multi-GEMM for 17 to 144 rows, preferred there but not row-invariant: D-092
+// multi-GEMM from 17 rows to the device's largest crossover (767 on the
+// GB10, DevThresh), preferred there but not row-invariant: D-092
 // verify plans keep the plain declarations, whose plan ignores the row count.
 TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixteenRows) {
   ex::PackedCapacity packed{.arch = 121, .sms = 48};
@@ -161,14 +163,18 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
     EXPECT_TRUE(base->capability->row_invariant) << plain;
     EXPECT_FALSE(tiles->capability->row_invariant) << plain;
     EXPECT_EQ(tiles->capability->shape.min_rows, 17U) << plain;
-    EXPECT_EQ(tiles->capability->shape.max_rows, 144U) << plain;
+    // The packed GEMM's to the GB10's largest crossover less one, the
+    // multi-GEMM's to D2's measured 144.
+    EXPECT_EQ(tiles->capability->shape.max_rows, plain == "exl3.device.linear.gemm" ? 767U : 144U)
+        << plain;
     EXPECT_GT(tiles->capability->priority, base->capability->priority) << plain;
     EXPECT_EQ(tiles->capability->device.min_arch, base->capability->device.min_arch) << plain;
     EXPECT_EQ(tiles->capability->device.max_arch, base->capability->device.max_arch) << plain;
   }
   // What the planner selects (Candidates() ranks as the planner does): the
-  // companion first at 17 to 144 rows, never at 16 or 145, and never for a
-  // row-invariant (D-092) query.
+  // companion first at 17 rows to a 896 x 896 weight's crossover (64 rows on
+  // the GB10, DevThresh), never at 16, past 767 or for a row-invariant
+  // (D-092) query.
   auto registry = llmp::execution::Registry::Create(declarations);
   ASSERT_TRUE(registry.has_value());
   const std::array<llmp::execution::OperandFormat, 3> operands{
@@ -181,7 +187,8 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
       llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
                                      .encoding = Encoding::kF16,
                                      .layout = fmt::Layout::kDense}};
-  for (const std::uint64_t rows : {16ULL, 17ULL, 40ULL, 128ULL, 144ULL, 145ULL}) {
+  for (const std::uint64_t rows :
+       {16ULL, 17ULL, 40ULL, 63ULL, 64ULL, 128ULL, 144ULL, 145ULL, 767ULL, 768ULL}) {
     for (const bool invariant : {false, true}) {
       llmp::execution::CapabilityQuery q;
       q.op = ir::Primitive(ir::Op::kMatMul);
@@ -199,15 +206,17 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
       }
       ASSERT_FALSE(candidates.empty()) << rows << " " << invariant;
       const std::string first = registry->at(candidates.front()).name;
-      const bool tiles = !invariant && rows >= 17 && rows <= 144;
-      // Past 144 rows a plain query takes the reconstruction (D2f-1).
-      const bool reconstruct = !invariant && rows > 144;
+      const bool tiles = !invariant && rows >= 17 && rows < 64;
+      // From 64 rows a plain query takes the reconstruction (D2f-1, the
+      // GB10's measured crossover for the size), fused from 129 (DevThresh).
+      const bool reconstruct = !invariant && rows >= 64;
       EXPECT_EQ(first, tiles         ? "exl3.device.linear.gemm.row_tiles"
-                       : reconstruct ? "exl3.device.linear.reconstruct"
+                       : reconstruct ? (rows >= 129 ? "exl3.device.linear.reconstruct_fused"
+                                                    : "exl3.device.linear.reconstruct")
                                      : "exl3.device.linear.gemm")
           << rows << " " << invariant;
       for (const auto i : candidates)
-        if (invariant || rows < 17 || rows > 144)
+        if (invariant || rows < 17 || rows > 767)
           EXPECT_EQ(registry->at(i).name.find(".row_tiles"), std::string::npos)
               << rows << " " << invariant;
     }
@@ -230,6 +239,181 @@ TEST(Exl3SelectedTest, RowTileCompanionsAreNotRowInvariantAndCoverOnlyPastSixtee
   auto product = Make(arena.context(), 40, 384, 640, Encoding::kF32, 4);
   EXPECT_TRUE((*source)->Lower(*find("exl3.device.linear.gemm.row_tiles"), product.node,
                                product.inputs, product.output));
+}
+
+// On sm_86 and the GB10 the generic source takes the device's measured
+// crossover by weight size (validate.h DeviceCrossover, DevThresh): the
+// fused reconstruction from 64, 192 or 768 rows, the row-tile GEMM before
+// it; the GB10's 896 x 896 class reconstructs unfused from 64 to 128 rows
+// (measured faster there; fused faster from 192, 145 to 191 untimed).
+// Sizes outside the measured span keep upstream's (main's) 145 and 1,024.
+TEST(Exl3SelectedTest, TheGenericSourceTakesTheDevicesMeasuredCrossover) {
+  EXPECT_EQ(ex::DevicePath(121, 767, 4096, 4096), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(121, 768, 4096, 4096), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(89, 144, 896, 896), ex::LinearPath::kPacked);  // upstream's
+  EXPECT_EQ(ex::DevicePath(89, 145, 896, 896), ex::LinearPath::kReconstruct);
+  EXPECT_EQ(ex::DevicePath(89, 1024, 896, 896), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(86, 63, 896, 896), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(86, 64, 896, 896), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(86, 191, 896, 4864), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(86, 192, 4864, 896), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(86, 767, 4096, 4096), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(86, 768, 4096, 4096), ex::LinearPath::kReconstructFused);
+  // An unmeasured size takes the next larger measured size's crossover.
+  EXPECT_EQ(ex::DevicePath(121, 191, 1536, 1536), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(121, 192, 1536, 1536), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(121, 767, 2304, 2304), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(121, 63, 896, 896), ex::LinearPath::kPacked);
+  EXPECT_EQ(ex::DevicePath(121, 64, 896, 896), ex::LinearPath::kReconstruct);
+  EXPECT_EQ(ex::DevicePath(121, 128, 896, 896), ex::LinearPath::kReconstruct);
+  EXPECT_EQ(ex::DevicePath(121, 129, 896, 896), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(121, 144, 896, 896), ex::LinearPath::kReconstructFused);
+  EXPECT_EQ(ex::DevicePath(121, 192, 896, 896), ex::LinearPath::kReconstructFused);
+  // Unmeasured sizes outside the span (Qwen2.5 0.5B's 896 x 128 k/v
+  // projections, its 896 x 151,936 head) keep upstream's crossover.
+  for (const std::uint32_t arch : {86U, 121U}) {
+    for (const auto& [k, n] : {std::pair{896ULL, 128ULL}, std::pair{896ULL, 151936ULL}}) {
+      EXPECT_EQ(ex::DevicePath(arch, 64, k, n), ex::LinearPath::kPacked);
+      EXPECT_EQ(ex::DevicePath(arch, 144, k, n), ex::LinearPath::kPacked);
+      EXPECT_EQ(ex::DevicePath(arch, 145, k, n), ex::LinearPath::kReconstruct);
+      EXPECT_EQ(ex::DevicePath(arch, 1023, k, n), ex::LinearPath::kReconstruct);
+      EXPECT_EQ(ex::DevicePath(arch, 1024, k, n), ex::LinearPath::kReconstructFused);
+    }
+  }
+  for (const auto& [arch, sms] : {std::pair{86U, 80}, std::pair{121U, 48}}) {
+    SCOPED_TRACE(arch);
+    if (!ex::CompiledForDevice(arch)) continue;  // the build has no SASS for it
+    ex::PackedCapacity packed{.arch = arch, .sms = sms};
+    for (auto* table : {&packed.gemm, &packed.multi})
+      for (auto& output : *table)
+        for (auto& rate : output) rate.fill(sms);
+    ex::GemvCapacity gemv{.arch = arch, .sms = sms};
+    for (auto& rate : gemv.blocks)
+      for (auto& output : rate)
+        for (auto& rows : output) rows.fill(sms);
+    // Without the packed GEMM, rows between the GEMV's and a weight's
+    // crossover would have no candidate: such a source is refused.
+    EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, gemv, std::nullopt, true));
+    const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
+    ASSERT_TRUE(source) << source.error();
+    const auto declarations = (*source)->Implementations();
+    const auto find = [&](std::string_view name) {
+      return std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
+    };
+    // Both keep upstream's unfused range for unmeasured sizes; the GB10's
+    // 896 x 896 class adds 64 to 128 rows.
+    EXPECT_NE(find("exl3.device.linear.reconstruct"), declarations.end());
+    // Its tuning facts name only declared implementations (an empty name is
+    // an invalid tuning key, which refuses every model's plan).
+    for (const auto& fact : (*source)->Tuning(arch)) {
+      EXPECT_FALSE(fact.implementation.empty());
+      EXPECT_NE(find(fact.implementation), declarations.end()) << fact.implementation;
+    }
+    const auto fused = find("exl3.device.linear.reconstruct_fused");
+    ASSERT_NE(fused, declarations.end());
+    EXPECT_EQ(fused->capability->shape.min_rows, arch == 86U ? 64U : 129U);
+    EXPECT_EQ(fused->capability->device.min_arch, arch);
+    const auto tiles = find("exl3.device.linear.gemm.row_tiles");
+    ASSERT_NE(tiles, declarations.end());
+    EXPECT_EQ(tiles->capability->shape.max_rows, 767U);
+    auto registry = llmp::execution::Registry::Create(declarations);
+    ASSERT_TRUE(registry.has_value());
+    const std::array<llmp::execution::OperandFormat, 3> operands{
+        llmp::execution::OperandFormat{.operand = 0,
+                                       .encoding = Encoding::kExl3Trellis,
+                                       .layout = fmt::Layout::kExl3Tiles,
+                                       .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg}},
+        llmp::execution::OperandFormat{
+            .operand = 1, .encoding = Encoding::kF16, .layout = fmt::Layout::kDense},
+        llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                       .encoding = Encoding::kF16,
+                                       .layout = fmt::Layout::kDense}};
+    struct Case {
+      std::uint64_t k, n, from;
+    };
+    // The GB10's 896 x 896 class reconstructs unfused to 128 rows; an
+    // unmeasured size (896 x 128) to upstream's 1,023 on both.
+    const auto reconstruction = [&](const Case& c, std::uint64_t rows) -> std::string {
+      const bool unfused = c.k * c.n < 896 * 896
+                               ? rows < 1024
+                               : arch == 121U && c.k * c.n == 896 * 896 && rows < 129;
+      return unfused ? "exl3.device.linear.reconstruct" : "exl3.device.linear.reconstruct_fused";
+    };
+    for (const Case c :
+         {Case{896, 896, 64}, Case{896, 4864, 192}, Case{4096, 4096, 768}, Case{896, 128, 145}}) {
+      // Every row count has a candidate, and past the 16-row GEMM passes the
+      // row tiles hold until the weight's own crossover.
+      for (std::uint64_t rows = 1; rows <= 2048; ++rows) {
+        llmp::execution::CapabilityQuery q;
+        q.op = ir::Primitive(ir::Op::kMatMul);
+        q.operands = operands;
+        q.rows = rows;
+        q.k = c.k;
+        q.n = c.n;
+        q.arch = arch;
+        const auto candidates = llmp::execution::Candidates(*registry, q);
+        ASSERT_FALSE(candidates.empty()) << c.k << "x" << c.n << " " << rows;
+        if (rows >= c.from)
+          EXPECT_EQ(registry->at(candidates.front()).name, reconstruction(c, rows))
+              << c.k << "x" << c.n << " " << rows;
+        else
+          EXPECT_FALSE(
+              registry->at(candidates.front()).name.starts_with("exl3.device.linear.reconstruct"))
+              << c.k << "x" << c.n << " " << rows;
+      }
+      for (const std::uint64_t rows : {40ULL, 63ULL, 64ULL, 128ULL, 129ULL, 144ULL, 145ULL, 191ULL,
+                                       192ULL, 767ULL, 768ULL, 1023ULL, 1024ULL}) {
+        llmp::execution::CapabilityQuery q;
+        q.op = ir::Primitive(ir::Op::kMatMul);
+        q.operands = operands;
+        q.rows = rows;
+        q.k = c.k;
+        q.n = c.n;
+        q.arch = arch;
+        const auto candidates = llmp::execution::Candidates(*registry, q);
+        ASSERT_FALSE(candidates.empty()) << rows;
+        EXPECT_EQ(registry->at(candidates.front()).name,
+                  rows < c.from ? "exl3.device.linear.gemm.row_tiles" : reconstruction(c, rows))
+            << c.k << "x" << c.n << " " << rows;
+      }
+    }
+  }
+}
+
+// A pinned source's tuned unfused reconstruction outranks the generic paths
+// only where the device's crossover keeps the unfused path (DevThresh): at
+// 1,023 rows the generic fused path ran 35.9 us against its 50.7 at
+// 896 x 896, so it ranks below them there; at the unmeasured 896 x 128 it
+// keeps its rank. Its fused reconstruction keeps 5.
+TEST(Exl3SelectedTest, PinnedUnfusedReconstructionRanksOnlyWhereTheCrossoverKeepsIt) {
+  const auto pinned = ex::SelectedSource(ex::FrozenCache::k40G);
+  ASSERT_TRUE(pinned);
+  const auto declarations = (*pinned)->Implementations();
+  const auto unfused = std::ranges::find(declarations, "exl3.pinned.40g.linear.reconstruct",
+                                         &llmp::execution::Implementation::name);
+  const auto fused = std::ranges::find(declarations, "exl3.pinned.40g.linear.reconstruct_fused",
+                                       &llmp::execution::Implementation::name);
+  ASSERT_NE(unfused, declarations.end());
+  ASSERT_NE(fused, declarations.end());
+  EXPECT_EQ(fused->capability->priority, 5);
+  EXPECT_EQ(fused->capability->priority_for, nullptr);
+  ASSERT_NE(unfused->capability->priority_for, nullptr);
+  const auto rank = [&](std::uint64_t rows, std::uint64_t k, std::uint64_t n) {
+    llmp::execution::CapabilityQuery q;
+    q.op = ir::Primitive(ir::Op::kMatMul);
+    q.rows = rows;
+    q.k = k;
+    q.n = n;
+    q.arch = 121;
+    return unfused->capability->priority_for(q);
+  };
+  EXPECT_EQ(rank(1023, 896, 896), 0);
+  EXPECT_EQ(rank(145, 896, 896), 0);
+  EXPECT_EQ(rank(1023, 896, 4864), 0);
+  EXPECT_EQ(rank(1023, 4864, 896), 0);
+  EXPECT_EQ(rank(145, 896, 128), 5);
+  EXPECT_EQ(rank(1023, 896, 128), 5);
+  EXPECT_EQ(rank(128, 896, 896), 5);
 }
 
 TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
@@ -787,8 +971,12 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
                                         ordinary_backend.device, {});
     ASSERT_TRUE(default_typed) << default_typed.error().detail;
     ASSERT_EQ(default_typed->steps.size(), 1U);
+    // The multi-GEMM's row tiles to D2's measured 144 rows.
+    const std::string paired = rows >= 17 && rows <= 144
+                                   ? "exl3.device.multi_linear.mgemm.row_tiles"
+                                   : "exl3.device.multi_linear.mgemm";
     EXPECT_EQ(ordinary_backend.registry->at(default_typed->steps.front().implementation).name,
-              "exl3.device.multi_linear.mgemm");
+              paired);
     if (rows == 1) {
       EXPECT_EQ(names(*ordinary),
                 (std::vector<std::string>{"exl3.pinned.40g.multi_linear.mgemm", "ggml.swiglu"}));
@@ -803,7 +991,7 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
       ASSERT_TRUE(direct);
       const auto typed = pl::Plan(std::move(*direct), *registry, facts, {});
       ASSERT_TRUE(typed) << typed.error().detail;
-      EXPECT_EQ(names(*typed), std::vector<std::string>{"exl3.device.multi_linear.mgemm"});
+      EXPECT_EQ(names(*typed), std::vector<std::string>{paired});
       pl::Policy measured;
       measured.ranks = {{.device_class = "sm_121",
                          .implementation = "exl3.device.multi_linear.mgemm",
@@ -1348,6 +1536,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   EXPECT_TRUE(has("exl3.device.multi_linear.mgemm"));
   EXPECT_TRUE(has("exl3.device.linear.gemv"));
   EXPECT_TRUE(has("exl3.device.bias_add"));
+  // The GB10's unfused ranges (DevThresh: 896 x 896 weights from 64 to 128
+  // rows; unmeasured sizes upstream's 145 to 1,023).
   EXPECT_TRUE(has("exl3.device.linear.reconstruct"));
   EXPECT_TRUE(has("exl3.device.linear.reconstruct_fused"));
 
@@ -1366,8 +1556,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_EQ(impl.capability->priority, 1);
     } else if (native_name == "exl3.device.linear.reconstruct" ||
                native_name == "exl3.device.linear.reconstruct_fused") {
-      // Upstream's crossover (D2f-1): above the packed GEMM past 144 rows,
-      // below the pinned sources' reconstructions.
+      // Above the packed GEMM from the device's crossover (D2f-1,
+      // DevThresh), below the pinned sources' reconstructions.
       EXPECT_EQ(impl.capability->priority, 3);
       EXPECT_FALSE(impl.capability->row_invariant);
     } else if (native_name == "exl3.device.moe.coop") {
@@ -1425,13 +1615,17 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
                                        .arch = 121};
   const auto candidates_200 = execution::Candidates(*registry, query_200);
   ASSERT_GE(candidates_200.size(), 2U);
-  EXPECT_EQ(registry->at(candidates_200[0]).name, "exl3.device.linear.reconstruct");
-  EXPECT_EQ(registry->at(candidates_200[1]).name, "exl3.device.linear.gemm");
+  EXPECT_EQ(registry->at(candidates_200[0]).name, "exl3.device.linear.reconstruct_fused");
+  EXPECT_EQ(registry->at(candidates_200[1]).name, "exl3.device.linear.gemm.row_tiles");
 
-  // From 1,024 rows the fused reconstruction leads; through 144 the packed paths stay.
-  for (const auto& [rows, first] : {std::pair{144, "exl3.device.linear.gemm.row_tiles"},
-                                    std::pair{145, "exl3.device.linear.reconstruct"},
-                                    std::pair{1023, "exl3.device.linear.reconstruct"},
+  // From the GB10's crossover for a 896 x 896 weight (64 rows, DevThresh) the
+  // unfused reconstruction leads, the fused one from 129; below it the packed
+  // paths stay.
+  for (const auto& [rows, first] : {std::pair{63, "exl3.device.linear.gemm.row_tiles"},
+                                    std::pair{64, "exl3.device.linear.reconstruct"},
+                                    std::pair{128, "exl3.device.linear.reconstruct"},
+                                    std::pair{129, "exl3.device.linear.reconstruct_fused"},
+                                    std::pair{192, "exl3.device.linear.reconstruct_fused"},
                                     std::pair{1024, "exl3.device.linear.reconstruct_fused"},
                                     std::pair{4096, "exl3.device.linear.reconstruct_fused"}}) {
     SCOPED_TRACE(rows);

@@ -42,7 +42,8 @@
 //
 //   llmp_decode_templates [--case
 //   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode]
-//   [--rows 1|16|512] [--only PREFIX (affine_decode: shapes or formats)]
+//   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
+//   [--splits (affine_decode: each forced split-K against the device's)]
 //                         [--reps 64] [--batches 7]
 
 #include <cublas_v2.h>
@@ -1368,14 +1369,16 @@ void Affine(Bench& b) {
 // the vector arm's output is checked against matrix_fma's (F32). Each
 // line's "bytes" is the weight bytes a launch reads (codes, scales, zeros
 // or biases).
-void AffineDecode(Bench& b, std::string_view only) {
+void AffineDecode(Bench& b, std::string_view only, bool splits) {
   struct Shape {
     std::string_view name;
     std::int64_t k, n;
     bool glu;
   };
   // small.*: below the tensor-core form's default size (README).
-  constexpr std::array<Shape, 16> kShapes = {{{"small.k512", 512, 1024, false},
+  // sweep.*: the size rule's crossover zone on 48 to 80 SMs (DevThresh), codes
+  // from 1.5 to 8 MiB at N 1,024 and 2,048, and two GLUs.
+  constexpr std::array<Shape, 29> kShapes = {{{"small.k512", 512, 1024, false},
                                               {"small.k1024", 1024, 1024, false},
                                               {"small.k2048", 2048, 1024, false},
                                               {"small.k5120n512", 5120, 512, false},
@@ -1392,7 +1395,20 @@ void AffineDecode(Bench& b, std::string_view only) {
                                               // the size rule (MLX groups of 32).
                                               {"q38.q_proj", 2560, 12288, false},
                                               {"q38.in_proj_qkvz", 2560, 16384, false},
-                                              {"q38.o_proj", 6144, 2560, false}}};
+                                              {"q38.o_proj", 6144, 2560, false},
+                                              {"sweep.k3072n1024", 3072, 1024, false},
+                                              {"sweep.k4096n1024", 4096, 1024, false},
+                                              {"sweep.k6144n1024", 6144, 1024, false},
+                                              {"sweep.k10240n1024", 10240, 1024, false},
+                                              {"sweep.k12288n1024", 12288, 1024, false},
+                                              {"sweep.k16384n1024", 16384, 1024, false},
+                                              {"sweep.k2048n2048", 2048, 2048, false},
+                                              {"sweep.k3072n2048", 3072, 2048, false},
+                                              {"sweep.k4096n2048", 4096, 2048, false},
+                                              {"sweep.k5120n2048", 5120, 2048, false},
+                                              {"sweep.k6144n2048", 6144, 2048, false},
+                                              {"sweep.glu.k2048n2048", 2048, 2048, true},
+                                              {"sweep.glu.k2048n3072", 2048, 3072, true}}};
   struct Fmt {
     std::string_view name;
     format::EncodingParams params;
@@ -1410,7 +1426,7 @@ void AffineDecode(Bench& b, std::string_view only) {
   std::mt19937 rng(17);
   for (const Fmt& fm : formats) {
     for (const Shape& s : kShapes) {
-      if (!only.empty() && !s.name.starts_with(only) && !fm.name.starts_with(only)) continue;
+      if (!only.empty() && !s.name.starts_with(only) && fm.name != only) continue;
       const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
       format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, s.k, s.n);
       f.params = fm.params;
@@ -1462,8 +1478,8 @@ void AffineDecode(Bench& b, std::string_view only) {
         // The F32 vector kernel (the baseline), the tensor-core form at every
         // shape, and the shape's own choice (production), each checked
         // against the F32 kernel's outputs.
-        const auto run = [&](void* stream, float* y, std::size_t r,
-                             decode::VectorPath path) -> Status {
+        const auto run = [&](void* stream, float* y, std::size_t r, decode::VectorPath path,
+                             std::uint32_t split = 0) -> Status {
           if (s.glu) {
             const decode::GluProduct p{.gate = {.format = f, .parts = gate[r % copies]},
                                        .up = {.format = f, .parts = up[r % copies]},
@@ -1474,23 +1490,45 @@ void AffineDecode(Bench& b, std::string_view only) {
                                        .x_stride = k,
                                        .y = y,
                                        .y_stride = n,
-                                       .vector_path = path};
+                                       .vector_path = path,
+                                       .vector_split = split};
             return decode::RunVectorGlu(p, stream);
           }
           decode::Product p = product(y, r);
           p.vector_path = path;
+          p.vector_split = split;
           return decode::RunVector(p, stream);
         };
         const std::string name =
             s.glu ? "llmp.decode.vector_glu.affine.split" : "llmp.decode.vector.affine.split";
-        for (const auto path : {decode::VectorPath::kTiles, decode::VectorPath::kAuto}) {
+        // kAuto: the row-blind rule (verify plans); kAutoRows: by rows (the
+        // `.rows` declarations, DevThresh).
+        for (const auto path : {decode::VectorPath::kTiles, decode::VectorPath::kAuto,
+                                decode::VectorPath::kAutoRows}) {
           b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
-                   {name + ".f32", name + (path == decode::VectorPath::kTiles ? ".tiles" : "")},
+                   {name + ".f32", name + (path == decode::VectorPath::kTiles      ? ".tiles"
+                                           : path == decode::VectorPath::kAutoRows ? ".rows"
+                                                                                   : "")},
                    {b.Ours([&, y0](void* stream, std::size_t r) -> Status {
                       return run(stream, y0, r, decode::VectorPath::kF32);
                     }),
                     b.Ours([&, y1, path](void* stream, std::size_t r) -> Status {
                       return run(stream, y1, r, path);
+                    })},
+                   y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
+        }
+        // --splits: the tensor-core form at each forced split-K (DevThresh),
+        // against the device's own choice (a split the shape cannot take
+        // falls back to the F32 kernel, and reads as about 1).
+        for (const std::uint32_t split : {1U, 2U, 4U}) {
+          if (!splits || (s.glu && split == 4U)) continue;
+          b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
+                   {name + ".tiles", name + std::format(".tiles.s{}", split)},
+                   {b.Ours([&, y0](void* stream, std::size_t r) -> Status {
+                      return run(stream, y0, r, decode::VectorPath::kTiles);
+                    }),
+                    b.Ours([&, y1, split](void* stream, std::size_t r) -> Status {
+                      return run(stream, y1, r, decode::VectorPath::kTiles, split);
                     })},
                    y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
         }
@@ -1527,10 +1565,13 @@ int main(int argc, char** argv) {
   if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
   if (selected == "affine") Affine(b);
   if (selected == "affine_decode") {
-    std::string_view only;  // --only PREFIX: shapes or formats starting with it
+    std::string_view only;  // --only: shapes starting with it, or one format
     for (int i = 1; i + 1 < argc; ++i)
       if (std::string_view(argv[i]) == "--only") only = argv[i + 1];
-    AffineDecode(b, only);
+    bool splits = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::string_view(argv[i]) == "--splits") splits = true;
+    AffineDecode(b, only, splits);
   }
   if (selected == "actorder" || selected == "actorder_probe")
     ActOrder(b, selected == "actorder_probe");

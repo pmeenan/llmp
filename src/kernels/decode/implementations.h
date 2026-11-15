@@ -53,11 +53,15 @@ std::string_view ModuleSourcesDigest();
 std::string_view TemplateName(Template t);
 
 // What a declaration names: its template and decoders (`up` is `gate`
-// except for a GLU over two decoders).
+// except for a GLU over two decoders), and for an affine vector or
+// vector_glu, whether the tensor-core form is chosen by rows too
+// (VectorPath::kAutoRows: the `.rows` declaration, not row-invariant, which
+// every other plan prefers; D-092 verify plans keep the row-blind one).
 struct Bound {
   Template tmpl = Template::kVector;
   DecoderId gate = DecoderId::kBf16Dense;
   DecoderId up = DecoderId::kBf16Dense;
+  bool by_rows = false;
   bool operator==(const Bound&) const = default;
 };
 std::string ImplementationName(const Bound& bound);

@@ -389,6 +389,24 @@ enum class LinearPath : std::uint8_t { kPacked, kReconstruct, kReconstructFused 
 // Upstream's choice for `rows` rows (exl3.py): packed through 144 rows
 // (AUTO_RECONSTRUCT_THRESHOLD), reconstructed above, fused from 1,024 rows.
 LinearPath UpstreamPath(int rows);
+// The generic (device-selected) source's crossover on a device architecture
+// for a k x n weight: reconstructed from `reconstruct` rows, fused from
+// `fused` (reconstruct == fused: no unfused range). Upstream's 145 and 1,024
+// unless the device's measurements moved them for that size (DevThresh,
+// docs/experiments/m35-devthresh/README.md).
+struct ReconstructCrossover {
+  int reconstruct = 145;
+  int fused = 1024;
+};
+ReconstructCrossover DeviceCrossover(std::uint32_t arch, std::uint64_t k, std::uint64_t n);
+// The crossover's smallest reconstruct and fused rows, and its largest
+// reconstruct rows, over every weight size.
+ReconstructCrossover DeviceCrossoverLeast(std::uint32_t arch);
+int DeviceCrossoverMost(std::uint32_t arch);
+// One past the last row of any weight size's unfused range (0: none).
+int DeviceUnfusedEnd(std::uint32_t arch);
+// DeviceCrossover's path for `rows` rows on `arch`.
+LinearPath DevicePath(std::uint32_t arch, int rows, std::uint64_t k, std::uint64_t n);
 // Upstream's slices of an n-column reconstruction (exl3.py,
 // reconstruct_hgemm): one slice up to 32,768 columns, else slices of
 // 32,768 and a remainder, in order.

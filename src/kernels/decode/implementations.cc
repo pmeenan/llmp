@@ -395,6 +395,11 @@ Declared Declare(const Bound& b) {
         "; act-order (D-133): the input gathered by each weight's input order into the call's "
         "scratch (an entry past K reads 0), then affine.split's kernel over the same bytes";
   }
+  if (b.by_rows) {
+    d.variant +=
+        "; the tensor-core form by the device's measured table at this row count "
+        "(affine_tiles.h), so not row-invariant";
+  }
   if (b.tmpl == Template::kVector && b.gate == DecoderId::kQ8_0Blocks) {
     d.variant +=
         "; priority 16 for sm_121 true 2D weight/input, otherwise 3; F32 activation "
@@ -455,6 +460,12 @@ const std::vector<Declared>& Table() {
             id != DecoderId::kQ8_0Blocks)
           continue;
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
+        // An affine vector's tensor-core form by rows (DevThresh).
+        if (DecoderEncoding(id) == Encoding::kAffine &&
+            (static_cast<Template>(j) == Template::kVector ||
+             static_cast<Template>(j) == Template::kVectorGlu))
+          t.push_back(
+              Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id, .by_rows = true}));
       }
     }
     for (const auto& [gate, up] : kMixedGlu) {
@@ -556,6 +567,12 @@ Implementation Declaration(const Declared& d) {
     case Template::kCount:
       break;
   }
+  // Ahead of the row-blind declaration wherever a plan need not be
+  // row-invariant.
+  if (d.bound.by_rows) {
+    c.row_invariant = false;
+    c.priority = static_cast<std::uint16_t>(c.priority + 1U);
+  }
   if (d.bound.gate != d.bound.up) {
     if (d.bound.gate == DecoderId::kMxfp8Split && d.bound.up == DecoderId::kBf16Dense) {
       c.accepts = &AcceptsMixed<DecoderId::kMxfp8Split, DecoderId::kBf16Dense>;
@@ -624,6 +641,7 @@ std::string ImplementationName(const Bound& b) {
   if (b.up != b.gate) {
     name += std::format(".{}", DecoderName(b.up));
   }
+  if (b.by_rows) name += ".rows";
   return name;
 }
 

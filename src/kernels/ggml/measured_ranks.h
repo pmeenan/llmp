@@ -25,13 +25,50 @@ inline constexpr std::uint64_t kConv1dDirectField = 224;
 // timed (P6a-1, docs/experiments/m35-p6a-qwen3-tts: the codec's last 96 -> 1
 // K 7 convolution at 0.05 of the decomposition, Kokoro's conv_post 0.88).
 inline constexpr std::uint64_t kConv1dDirectNarrowField = 896;
-// llmp.conv1d.gemm's measured gate on the GB10 (capabilities.cc
-// AcceptsConv1dGemm; P6a-1's timing, media_ops_gpu_test): at least this many
-// 64 x 128 output tiles, two a streaming multiprocessor. Below it cuBLAS's
-// per-tap GEMMs won (Kokoro's text C512 K5 T 200: 16 tiles, 2.31 times the
-// decomposition; the codec's pre-convolution, 72 tiles, 1.12; run p6a1-gemm2);
-// from 240 tiles up every timed shape ran within 1.0 of it (0.17 to 0.99).
-inline constexpr std::uint64_t kConvGemmMinTiles = 96;
+// llmp.conv1d.gemm's measured gates (capabilities.cc AcceptsConv1dGemm), per
+// device architecture: at least min_tiles_per_sm 64 x 128 output tiles an SM,
+// a receptive field F = (IC/g) · K of at most max_field, at most
+// max_group_outputs output channels a group, and at least min_group_inputs
+// input channels a group. A device not listed runs the decomposition (and
+// llmp.conv1d.direct where it is admitted). DevThresh
+// (docs/experiments/m35-devthresh/README.md, medians of 3 passes of
+// media_ops_gpu_test's timing cases): the GEMM runs only where it ran at
+// least 1.05 times the speed of the path it replaces (the decomposition,
+// or the direct kernel where that is admitted) on every timed shape.
+//  - sm_121 (GB10, 48 SMs): any tile count, fields to 896. Every admitted
+//    shape to field 896 ran at 0.17 to 0.53 of the decomposition (and 0.82
+//    of the direct kernel or less), including the small dense ones below
+//    P6a-1's two tiles an SM; from field 1,792 no tile count separates
+//    wins from ties (Qwen3-TTS's C768 K7, 5.2 tiles an SM, 1.02; the 7,168
+//    field at 5.5, 1.06; Whisper's conv2, 5.0, 0.88), so they keep the
+//    decomposition.
+//  - sm_86 (RTX 3080 Ti, 80 SMs): any tile count, fields to 896, at most
+//    384 outputs and at least 32 inputs a group. cuBLAS's F32 GEMMs beat
+//    the implicit GEMM at every field from 1,792 whatever the tiles (1.18
+//    to 1.71 of the decomposition, 56 to 304 tiles), and tied it at
+//    Whisper's IC 128 OC 1,280 K 3 (0.98 to 1.02); every other field to 896
+//    ran at 0.11 to 0.60 of it. At 16 inputs a group (C16 K7) the direct
+//    kernel tied it (1.00).
+struct ConvGemmGate {
+  std::uint32_t arch;
+  std::uint64_t min_tiles_per_sm;
+  std::uint64_t max_field;
+  std::uint64_t max_group_outputs = UINT64_MAX;
+  std::uint64_t min_group_inputs = 16;
+};
+inline constexpr std::array kConvGemmGates{
+    ConvGemmGate{.arch = 121, .min_tiles_per_sm = 0, .max_field = 896},
+    ConvGemmGate{.arch = 86,
+                 .min_tiles_per_sm = 0,
+                 .max_field = 896,
+                 .max_group_outputs = 384,
+                 .min_group_inputs = 32},
+};
+constexpr const ConvGemmGate* ConvGemmGateFor(std::uint32_t arch) {
+  for (const auto& gate : kConvGemmGates)
+    if (gate.arch == arch) return &gate;
+  return nullptr;
+}
 
 // Measured sm_121 F32 qualification (image-tiled-conv quality/cost01):
 // group repeated operations by exact W,H,Cin,Cout with batch=1. These are
@@ -85,11 +122,12 @@ constexpr bool IsQualifiedSpatialTiledShape(std::uint64_t w, std::uint64_t h, st
 // over four such shapes (K x N 2048 x 8192, 2304 x 9216, 2560 x 10240 and
 // 5376 x 21504: "Wide outputs" in the report), and narrower GLUs (a shared
 // expert's) keep the rows after them.
-inline execution::FusionRank VecQGluRow(format::Encoding encoding, std::uint64_t rows_min,
-                                        std::uint64_t rows_max, std::uint64_t fused_ns,
-                                        std::uint64_t decomposition_ns,
-                                        std::uint64_t outputs_min = 0) {
-  return {.device_class = "sm_121",
+inline execution::FusionRank VecQGluRow(
+    format::Encoding encoding, std::uint64_t rows_min, std::uint64_t rows_max,
+    std::uint64_t fused_ns, std::uint64_t decomposition_ns, std::uint64_t outputs_min = 0,
+    std::string_view device_class = "sm_121",
+    std::string_view provenance = "docs/experiments/vecq-columns/README.md") {
+  return {.device_class = std::string(device_class),
           .op = ir::Fused(ir::FusedKind::kMatMulGlu),
           .implementation = "llmp.vecq.glu",
           .version = 2,
@@ -101,7 +139,21 @@ inline execution::FusionRank VecQGluRow(format::Encoding encoding, std::uint64_t
           .fused_ns = fused_ns,
           .decomposition_ns = decomposition_ns,
           .samples = 8,
-          .provenance = "docs/experiments/vecq-columns/README.md"};
+          .provenance = std::string(provenance)};
+}
+// The same rule on the RTX 3080 Ti (sm_86; DevThresh, docs/experiments/
+// m35-devthresh/README.md: llmp_vecq_bench --sweep at the same two shapes),
+// for the encodings whose decomposition takes GGML's MMVQ there
+// (MeasuredMmvqRanks' sm_86 rows): the decomposition was more than 5%
+// faster on both shapes at 2 to 8 columns for every one (fused / decomposed
+// 1.10 to 1.36 at the narrowest), so the fusion keeps one column only. The
+// times are the narrowest gap's; one sweep, not eight runs.
+inline execution::FusionRank VecQGluRowSm86(format::Encoding encoding, std::uint64_t fused_ns,
+                                            std::uint64_t decomposition_ns) {
+  auto row = VecQGluRow(encoding, 2, 8, fused_ns, decomposition_ns, 0, "sm_86",
+                        "docs/experiments/m35-devthresh/README.md");
+  row.samples = 1;
+  return row;
 }
 inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
   using format::Encoding;
@@ -121,6 +173,15 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
       VecQGluRow(Encoding::kIQ2_XXS, 7, 8, 306360, 289170),
       VecQGluRow(Encoding::kIQ3_XXS, 6, 8, 109840, 104140),
       VecQGluRow(Encoding::kIQ4_NL, 6, 8, 97640, 87860),
+      VecQGluRowSm86(Encoding::kQ4_0, 59570, 45290),
+      VecQGluRowSm86(Encoding::kQ4_1, 60700, 48720),
+      VecQGluRowSm86(Encoding::kQ5_0, 71900, 52910),
+      VecQGluRowSm86(Encoding::kQ5_1, 72110, 56430),
+      VecQGluRowSm86(Encoding::kQ8_0, 102560, 75150),
+      VecQGluRowSm86(Encoding::kQ4_K, 51600, 46890),
+      VecQGluRowSm86(Encoding::kQ5_K, 46190, 37380),
+      VecQGluRowSm86(Encoding::kQ6_K, 47230, 42220),
+      VecQGluRowSm86(Encoding::kIQ4_NL, 42420, 31650),
   };
 }
 
@@ -133,17 +194,29 @@ inline std::vector<execution::FusionRank> MeasuredFusionRanks() {
 // end to end: Gemma 4 31B's C1 decode; docs/experiments/vecq-columns.) Encodings llmp.mmvq.prepared
 // does not take (the IQ2/IQ3 types, Q2_K, Q3_K, IQ4_XS, MXFP4) keep llmp.vecq, whose shared
 // preparation they would otherwise lose.
+// A row names the measured device: the GB10 (sm_121, 48 SMs) by default, or
+// the RTX 3080 Ti (sm_86, 80 SMs), whose bands come from the same sweep and
+// rule (DevThresh, docs/experiments/m35-devthresh/README.md: MMVQ 0.67 to
+// 0.89 of llmp.vecq's time at two columns on both shapes, 0.37 to 0.57 at
+// eight). Another device keeps llmp.vecq.
+struct MmvqDevice {
+  std::string_view device_class, device_model;
+  std::uint32_t arch, multiprocessors;
+};
+inline constexpr MmvqDevice kMmvqGb10{"sm_121", "NVIDIA GB10", 121, 48};
+inline constexpr MmvqDevice kMmvqRtx3080Ti{"sm_86", "NVIDIA GeForce RTX 3080 Ti", 86, 80};
 inline void AddMmvqRows(std::vector<execution::DeviceMeasuredRank>& out, format::Encoding encoding,
-                        std::uint64_t rows_min, std::uint64_t rows_max) {
+                        std::uint64_t rows_min, std::uint64_t rows_max,
+                        const MmvqDevice& device = kMmvqGb10) {
   for (const std::string_view name : {"ggml.mul_mat.mmvq", "llmp.mmvq.prepared"}) {
     // Retire only the dense F32-input Q8_0 rank: v0.9.0 activation
     // requantization fails existing quality gates. Already-prepared Q8_1
     // products keep their measured rank; no new timing is inferred here.
     if (encoding == format::Encoding::kQ8_0 && name == "ggml.mul_mat.mmvq") continue;
-    out.push_back({.device_class = "sm_121",
-                   .device_model = "NVIDIA GB10",
-                   .arch = 121,
-                   .multiprocessors = 48,
+    out.push_back({.device_class = std::string(device.device_class),
+                   .device_model = std::string(device.device_model),
+                   .arch = device.arch,
+                   .multiprocessors = device.multiprocessors,
                    .op = ir::Primitive(ir::Op::kMatMul),
                    .encoding = encoding,
                    .layout = format::Layout::kGgmlBlocks,
@@ -165,6 +238,13 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
   AddMmvqRows(out, format::Encoding::kQ5_K, 4, 8);
   AddMmvqRows(out, format::Encoding::kQ6_K, 2, 8);
   AddMmvqRows(out, format::Encoding::kIQ4_NL, 4, 8);
+  // Q4_K's single column (MMVQ 0.80 of the time there too) stays with
+  // llmp.vecq, as on the GB10, where that column measured slower end to end.
+  for (const auto encoding :
+       {format::Encoding::kQ4_0, format::Encoding::kQ4_1, format::Encoding::kQ5_0,
+        format::Encoding::kQ5_1, format::Encoding::kQ8_0, format::Encoding::kQ4_K,
+        format::Encoding::kQ5_K, format::Encoding::kQ6_K, format::Encoding::kIQ4_NL})
+    AddMmvqRows(out, encoding, 2, 8, kMmvqRtx3080Ti);
   return out;
 }
 

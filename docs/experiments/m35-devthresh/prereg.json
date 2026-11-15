@@ -1,0 +1,36 @@
+{
+  "slice": "DevThresh",
+  "written": "2026-11-15, after the RTX 3080 Ti exploration pass (ws-t1) and before the GB10 run and every confirmation run",
+  "rule": "AGENTS.md rule 11, speed-only features: a fast path runs only where it wins; elsewhere the baseline; never a measured loser",
+  "measure": "medians of 3 passes; affine: llmp_decode_templates --case affine_decode --reps 16 --batches 3 (per format on the 3080 Ti, whose 12 GB cannot hold every format's copies); conv: media_ops_gpu_test DISABLED_Timing*; EXL3: exl3_linear_test DISABLED_TimingPackedAgainstReconstruction",
+  "noise": "0.96 to 1.04: F11-2b read identical kernels at 0.96-1.00",
+  "affine_tiles": {
+    "baseline": "the F32 vector kernel",
+    "rule_form": "rows-independent (row invariance): tiles when the codes per SM reach a per-device, per-tile-element (F16: AWQ/GPTQ; BF16: MLX) threshold",
+    "threshold": "just above the largest codes per SM of any measured shape with a cell (any of rows 1-16) below 0.96; a device without measurements runs the F32 kernel",
+    "split": "the device's split-K choice is within 1.05 of the best forced split (1, 2, 4) on every shape above the threshold, else the split rule is changed for that device and re-measured"
+  },
+  "conv1d_gemm": {
+    "baseline": "the per-tap decomposition (or llmp.conv1d.direct where it is admitted and faster)",
+    "rule": "per-device parameters (minimum output tiles per SM, maximum field) chosen so that no admitted measured shape has gemm/decomposition above 1.04, and no admitted shape is slower than the direct kernel where that is admitted; unmeasured devices: the decomposition",
+    "conv_transpose_gemm": "kept where gemm/gather <= 0.96 on every timed shape, else gated the same way"
+  },
+  "exl3_reconstruct": {
+    "baseline": "the packed GEMM",
+    "rule": "upstream's 144/1,024 rows stay where no measured shape loses (reconstruction / packed above 1.04 at rows above 144, or fused above unfused by 1.04 from 1,024); otherwise a per-device rule from the data (rows, or rows by weight size) chosen so no measured cell loses; unmeasured devices keep upstream's",
+    "decision": "if one rows threshold works on a device, use it; if the crossover moves with K x N, express it per device as rows times a weight-size class and record each class's measured crossover"
+  },
+  "decision_tree": {
+    "data_supports_rule": "set the per-device values, rerun the confirmation pass on the final build, check no selected loser",
+    "confirmation_finds_loser": "raise the threshold above that shape, rerun once",
+    "no_rule_without_loss": "the device keeps the baseline for that kernel and the gap is recorded as an open lead"
+  },
+  "addendum_rows": {
+    "written": "2026-11-15, after the orchestrator's ruling (ii) on DevThresh item 1 and before the GB10 confirmation run on the final build",
+    "ruling": "The affine tiles choice is a measured function of (device, form, size, rows) for plans that need not be row-invariant (the `.rows` declarations); D-092 verify plans keep the row-blind table (the largest threshold over rows), and a one-row step takes the same path under both (static_assert).",
+    "rule": "per (device, form, kind, measured row count 1/2/4/8/16): the smallest measured size above that row's largest failing size under rule (a) (>= 1.05 the F32 kernel's median, or faster in all of >= 3 runs per arm); unmeasured row counts take the larger threshold of the measured counts around them",
+    "kernel_confirmation": "GB10, final spark-native build: llmp_decode_templates --case affine_decode --reps 16 --batches 3, 3 passes, the .rows arm against .f32 per cell (confirm_rows.py): every cell where .rows takes the tiles must pass rule (a); every cell where it keeps F32 must read >= 0.95 (the same kernel). A failing tiles cell raises that row's threshold above its shape and the pass is rerun once; conv and EXL3: one confirmation pass each on the final build (their tables are unchanged since the 3-pass GB10 run), every selected cell a win or the established path",
+    "e2e": "GB10, both arms spark-native, main edbfc13a refbuild against this tree, page cache dropped before every start, arm order alternated: Qwen3.8 Flash Next MLX 4-bit literal completions, ignore_eos, 128 tokens, C1/C2/C4 aggregate decode tok/s, 2 starts per arm; Qwen2.5 0.5B EXL3 prefill at prefill_chunk 512 in both arms (rows past the new crossovers, where main reconstructs unfused), speed_gate.py family qwen25, 2 ABBA blocks; a conv model (Whisper or Qwen3-TTS) end to end. Pass: no cell with new below main with the arms' ranges apart, and every cell's new/main mean >= 0.97; a gain is reported only where the ranges are apart",
+    "e2e_decision": "pass: land; a proven loss in a cell: find the kernel cell responsible from the rows rule and raise its threshold (or keep F32 there), rerun that model once; a second loss: keep the row-blind rule for that form on that device and record the lead"
+  }
+}

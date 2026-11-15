@@ -938,6 +938,35 @@ GenericGemvDevices& GenericGemv() {
   static GenericGemvDevices devices;
   return devices;
 }
+// The generic fused reconstruction where the device's crossover depends on
+// the weight's size (validate.h DeviceCrossover): above the row tiles from
+// the weight's crossover, below every packed path before it.
+std::uint16_t FusedAtDeviceCrossover(const execution::CapabilityQuery& q) {
+  return q.rows >= static_cast<std::uint64_t>(DeviceCrossover(q.arch, q.k, q.n).fused) ? 4 : 0;
+}
+// The generic unfused reconstruction likewise, within the weight's own
+// unfused range only.
+std::uint16_t UnfusedAtDeviceCrossover(const execution::CapabilityQuery& q) {
+  const ReconstructCrossover at = DeviceCrossover(q.arch, q.k, q.n);
+  return q.rows >= static_cast<std::uint64_t>(at.reconstruct) &&
+                 q.rows < static_cast<std::uint64_t>(at.fused)
+             ? 4
+             : 0;
+}
+
+// A pinned source's tuned unfused reconstruction (GB10 only) ranks above the
+// generic paths (5) only where the device's measured crossover keeps the
+// unfused path for the weight's size (DevicePath): where DevThresh measured
+// the fused reconstruction or the row tiles faster (at 1,023 rows 35.9 us
+// fused against the pinned unfused 50.7 at 896 x 896, 221 against 400 at
+// 896 x 4,864 and 169 against 301 at 4,864 x 896), it ranks below them. A
+// pinned-only (frozen) profile has no generic paths, so it keeps the pinned
+// reconstruction there.
+std::uint16_t PinnedUnfusedPriority(const execution::CapabilityQuery& q) {
+  const int rows = static_cast<int>(std::min<std::uint64_t>(q.rows, kMaxRows));
+  return DevicePath(121, rows, q.k, q.n) == LinearPath::kReconstruct ? 5 : 0;
+}
+
 bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
   auto& devices = GenericGemv();
   const std::lock_guard lock(devices.mutex);
@@ -1037,9 +1066,15 @@ class Source final : public kernels::SelectedSource {
         capability.device.min_arch = 121;
         capability.device.max_arch = 121;
         capability.needs_tuning = true;
-        if (native_name.starts_with("exl3.linear.reconstruct"))
-          capability.priority = 4;
-        else
+        // Above the generic source's fused reconstruction past its device
+        // crossover (4, FusedAtDeviceCrossover) on the shapes the pinned
+        // caches tuned; the unfused one only where the device's crossover
+        // keeps the unfused path (PinnedUnfusedPriority).
+        if (native_name.starts_with("exl3.linear.reconstruct")) {
+          capability.priority = 5;
+          if (native_name == "exl3.linear.reconstruct")
+            capability.priority_for = &PinnedUnfusedPriority;
+        } else
           capability.shape.max_rows = native_name == "exl3.linear.gemv"          ? 8
                                       : native_name == "exl3.multi_linear.mgemm" ? 32
                                                                                  : 144;
@@ -1074,22 +1109,40 @@ class Source final : public kernels::SelectedSource {
       const std::uint32_t dev_arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 0U;
       // Past upstream's AUTO_RECONSTRUCT_THRESHOLD (144 rows; exl3.py, v1.6.6) ExLlamaV3
       // reconstructs the weights into F16 workspace and multiplies with cuBLAS, fused from
-      // 1,024 rows; the generic source follows the same crossover (UpstreamPath) and ranks
-      // those paths above the packed GEMM there (slice D2f-1,
-      // docs/experiments/m35-d2f1-recon-prefill/). Their ranges meet neither the GEMV's
-      // (8 rows) nor the row tiles' (144); at 3 they stay below the pinned sources' own
-      // reconstructions (4), which DeviceSelectedSource composes with this one. They are
+      // 1,024 rows; the generic source follows the device's crossover (DeviceCrossover,
+      // upstream's where unmeasured) and ranks those paths above the packed GEMM there
+      // (slice D2f-1, docs/experiments/m35-d2f1-recon-prefill/; DevThresh). Their ranges
+      // never meet the GEMV's (8 rows); by weight size they rank 4, above the row tiles
+      // (3), within the weight's own range, still below the pinned sources' own
+      // reconstructions (5; the unfused one only where the weight's crossover keeps
+      // the unfused path), which DeviceSelectedSource composes with this one. They are
       // not row-invariant, so D-092 verify plans keep the packed GEMM at any row count.
+      // The device's own crossover where it was measured (DeviceCrossover), else
+      // upstream's; a device where no weight size has an unfused range
+      // declares no unfused reconstruction.
+      const ReconstructCrossover at = DeviceCrossoverLeast(dev_arch);
+      const int unfused_end = DeviceUnfusedEnd(dev_arch);
+      const bool by_size = at.reconstruct != DeviceCrossoverMost(dev_arch);
+      for (std::size_t i = declarations_.size(); i-- > 0;) {
+        if (declarations_[i].name.ends_with(".linear.reconstruct") && unfused_end == 0) {
+          canonical_.erase(canonical_.begin() + static_cast<std::ptrdiff_t>(i));
+          declarations_.erase(declarations_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+      }
       for (auto& declaration : declarations_) {
         if (declaration.name.ends_with(".linear.reconstruct")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
-          declaration.capability->shape.min_rows = 145;
-          declaration.capability->shape.max_rows = 1023;
+          declaration.capability->shape.min_rows = static_cast<std::uint64_t>(at.reconstruct);
+          declaration.capability->shape.max_rows = static_cast<std::uint64_t>(unfused_end - 1);
           declaration.capability->needs_tuning = false;
           declaration.capability->priority = 3;
+          if (by_size) declaration.capability->priority_for = &UnfusedAtDeviceCrossover;
         } else if (declaration.name.ends_with(".linear.reconstruct_fused")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
-          declaration.capability->shape.min_rows = 1024;
+          declaration.capability->shape.min_rows = static_cast<std::uint64_t>(at.fused);
+          // A crossover by weight size: preferred above the row tiles (3) from
+          // the weight's own crossover only.
+          if (by_size) declaration.capability->priority_for = &FusedAtDeviceCrossover;
           declaration.capability->shape.max_rows = kMaxRows;
           declaration.capability->needs_tuning = false;
           declaration.capability->priority = 3;
@@ -1188,8 +1241,9 @@ class Source final : public kernels::SelectedSource {
     // rate (slice D2, docs/experiments/m35-d2-exllamav3/).
     // Their grid follows the row count, so a row's summation order does too:
     // they are not row-invariant, and D-092 verify plans keep the plain
-    // declarations, whose plan is the same for every row count. Up to 144
-    // rows, upstream's packed range; past it the existing paths stay.
+    // declarations, whose plan is the same for every row count. The packed
+    // GEMM's run to the device's largest crossover (below), the multi-GEMM's
+    // to 144 rows.
     if (generic_ && defaults_) {
       const auto count = declarations_.size();
       for (std::size_t i = 0; i < count; ++i) {
@@ -1206,7 +1260,13 @@ class Source final : public kernels::SelectedSource {
         companion.variant += "; 32/48/64-row tiles past 16 rows, grid by row count";
         companion.capability->row_invariant = false;
         companion.capability->shape.min_rows = 17;
-        companion.capability->shape.max_rows = 144;
+        // The packed GEMM's to the device's largest crossover, where DevThresh
+        // timed them against the reconstructions; the multi-GEMM's (no
+        // reconstruction alternative) to D2's measured 144.
+        companion.capability->shape.max_rows =
+            declarations_[i].name.ends_with(".multi_linear.mgemm")
+                ? 144U
+                : static_cast<std::uint64_t>(DeviceCrossoverMost(defaults_->arch) - 1);
         companion.capability->priority = 3;
         canonical_.push_back(canonical_[i]);
         declarations_.push_back(std::move(companion));
@@ -1256,6 +1316,10 @@ class Source final : public kernels::SelectedSource {
     const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
     auto result = pinned_device ? ReconstructionTuning(arch) : std::vector<execution::TunedShape>{};
     for (auto& fact : result) fact.implementation = Name(fact.implementation);
+    // A declaration this source dropped (the generic unfused reconstruction
+    // where the device's crossover has no unfused range) keeps no facts.
+    std::erase_if(result,
+                  [](const execution::TunedShape& fact) { return fact.implementation.empty(); });
     if (generic_ || arch != 121) return result;
     // Physical problems present in the authenticated caches, not model dispatch.
     constexpr std::array shapes{std::pair{896, 896}, std::pair{896, 128}, std::pair{896, 4864},
@@ -1423,7 +1487,14 @@ class Source final : public kernels::SelectedSource {
     } else {
       const auto expected =
           kind == Kind::kFused ? LinearPath::kReconstructFused : LinearPath::kReconstruct;
-      if (UpstreamPath(call->rows) != expected)
+      const std::uint32_t path_arch = defaults_   ? defaults_->arch
+                                      : capacity_ ? capacity_->arch
+                                                  : 0U;
+      // The generic source's path for the weight's own size (DeviceCrossover).
+      const LinearPath declared =
+          DevicePath(path_arch, call->rows, static_cast<std::uint64_t>(call->k),
+                     static_cast<std::uint64_t>(call->n));
+      if ((generic_ ? declared : UpstreamPath(call->rows)) != expected)
         return Reject(
             "EXL3 selected reconstruction path disagrees with the approved row threshold");
       if (!generic_) {
@@ -1767,8 +1838,11 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Selec
   if (ProfileName(cache).empty() || (!generic && (Optimized(cache) != capacity.has_value())))
     return std::unexpected(
         "the frozen O profile requires queried GEMV capacities; G requires none");
-  if (generic && !defaults && !capacity)
-    return std::unexpected("generic EXL3 source requires queried device capacities");
+  // The packed GEMM is the generic source's path past the GEMV and below
+  // every reconstruction crossover (validate.h DeviceCrossover); without it a
+  // row count between them would have no candidate, so it is required.
+  if (generic && !defaults)
+    return std::unexpected("generic EXL3 source requires queried packed capacities");
   if (capacity) {
     for (const auto& rate : capacity->blocks)
       for (const auto& output : rate)

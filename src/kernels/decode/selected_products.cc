@@ -320,8 +320,12 @@ class Runtime final : public SelectedLaunch {
 
 class BoundCall final : public BoundSelectedCall {
  public:
-  BoundCall(Runtime& runtime, ProductGeometry geometry, SelectedWorkspace workspace)
-      : runtime_(runtime), geometry_(std::move(geometry)), workspace_(workspace) {}
+  BoundCall(Runtime& runtime, ProductGeometry geometry, SelectedWorkspace workspace,
+            VectorPath vector_path)
+      : runtime_(runtime),
+        geometry_(std::move(geometry)),
+        workspace_(workspace),
+        vector_path_(vector_path) {}
 
   std::expected<void, Failure> Run(providers::NativeStream stream) const override {
     if (runtime_.failed || stream.handle != runtime_.stream().handle)
@@ -355,6 +359,7 @@ class BoundCall final : public BoundSelectedCall {
           };
           p.scratch = reinterpret_cast<void*>(workspace_.base);  // act-order gathers (D-133)
           p.scratch_bytes = workspace_.bytes;
+          p.vector_path = vector_path_;
           Status status;
           if (g.tmpl == Template::kVectorI16) {
             status = i16::Run(p, reinterpret_cast<void*>(workspace_.base), workspace_.bytes,
@@ -404,6 +409,7 @@ class BoundCall final : public BoundSelectedCall {
               .y_stride = g.outputs,
               .scratch = reinterpret_cast<void*>(workspace_.base),
               .scratch_bytes = workspace_.bytes,
+              .vector_path = vector_path_,
           };
           auto status = RunVectorGlu(p, stream.handle);
           if (!status) {
@@ -421,6 +427,7 @@ class BoundCall final : public BoundSelectedCall {
   Runtime& runtime_;
   ProductGeometry geometry_;
   const SelectedWorkspace workspace_;
+  const VectorPath vector_path_;
 };
 
 class Call final : public SelectedCall {
@@ -545,7 +552,9 @@ class Call final : public SelectedCall {
         }
       }
     }
-    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, workspace);
+    // The `.rows` declarations choose the affine tensor-core form by rows.
+    return std::make_unique<BoundCall>(static_cast<Runtime&>(launch), geometry_, workspace,
+                                       bound->by_rows ? VectorPath::kAutoRows : VectorPath::kAuto);
   }
 
  private:

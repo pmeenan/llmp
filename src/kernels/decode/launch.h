@@ -41,11 +41,13 @@ inline constexpr std::uint32_t kMaxVectorRows = 16;
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 
 // The decode products' kernel for a weight the tensor-core form takes
-// (4-bit affine, F11-2b): kAuto lets the weight's shape decide (N, K, the
-// format and the device, never the rows), kTiles takes the tensor-core form
-// at any shape and kF32 the F32 vector kernel (tests and benchmarks compare
-// them). Every other weight has one vector kernel and ignores it.
-enum class VectorPath : std::uint8_t { kAuto, kTiles, kF32 };
+// (4-bit affine, F11-2b; affine_tiles.h): kAuto lets the weight's shape
+// decide (N, K, the format and the device, never the rows: the
+// row-invariant declarations), kAutoRows the shape and the rows (the
+// `.rows` declarations, not row-invariant), kTiles takes the tensor-core
+// form at any shape and kF32 the F32 vector kernel (tests and benchmarks
+// compare them). Every other weight has one vector kernel and ignores it.
+enum class VectorPath : std::uint8_t { kAuto, kTiles, kF32, kAutoRows };
 
 // Everything a template kernel reads; each uses its own fields.
 struct Args {
@@ -82,8 +84,11 @@ struct Args {
   float limit = 0.0f;
   // kVectorGlu: the up weight's input rows (x_stride apart), or null for x.
   const float* x2 = nullptr;
-  // kVector and kVectorGlu: the affine products' path.
+  // kVector and kVectorGlu: the affine products' path, and a forced split-K
+  // of their tensor-core form (1, 2 or 4 warps a tile, where the device's
+  // shared memory and K take it; benchmarks only), 0 the device's choice.
   VectorPath vector_path = VectorPath::kAuto;
+  std::uint32_t vector_split = 0;
 };
 
 // An act-order product's input (D-133): out[t, i] = x[t, order[i]] for i < k,

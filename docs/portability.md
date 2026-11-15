@@ -264,7 +264,17 @@ registers, and the templates are shared, so a new encoding runs every
 product shape from its decoder alone. On the discrete `sm_86` target
 they already run every product shape of a Qwen3.8 layer, whose NVFP4 and
 MXFP8 that GPU has no matrix units for (the format layer's first proof,
-engine-components.md). The device-memory design
+engine-components.md). Kernel-selection thresholds that depend on the
+device are per-architecture tables: the affine tensor-core form's bytes
+per SM at each row count (`affine_tiles.h`; D-092 verify plans read the
+strictest row's), the implicit conv1d GEMM's gate, EXL3's reconstruction crossover
+and GGML's MMVQ column bands. Each is measured on `sm_121` and `sm_86`
+under rule 11's speed-only rule, and an architecture without a table keeps
+the established path (an architecture other than `sm_121` and `sm_86`,
+`sm_120` included, now runs the affine products on the F32 kernel; before
+DevThresh it took the tiles from 64 KiB an SM)
+([DevThresh](experiments/m35-devthresh/README.md)). A new device gets its
+own rows from the same benchmarks. The device-memory design
 assumes explicit virtual reservation and mapping (D-006); where a platform
 has no equivalent, the provider maps the rules D-033 needs onto what it has,
 which is that port's decision to make.
