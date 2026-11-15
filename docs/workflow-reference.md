@@ -253,7 +253,8 @@ Cycle time is dominated by builds, model tests and gates, so overlap them:
   tools/ tests it affects). The workstation tiers (`check`, `check:full`,
   `check:spark`) take 30–60 minutes each, so under D-085 they run only
   before a package ships, to chase a finding, or for a change that needs
-  the Linux host, and then only the needed target: x86-64 or CPU-only builds, qemu, the reference container,
+  the Linux host, and then only the needed target: x86-64 or CPU-only builds, qemu (`check`'s cross step only builds: workstation qemu cannot
+  host the cross tests, which run in `check spark`), the reference container,
   packaging, toolchain or source-lock changes, or sanitizer-only
   behaviour. *Owner direction, 2026-10-09:* the full set (every model
   test included) runs **once per slice, on its final state**, by whoever

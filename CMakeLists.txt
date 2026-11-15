@@ -203,7 +203,10 @@ target_link_libraries(llmp_test_main PUBLIC GTest::gmock PRIVATE llmp_platform l
 function(llmp_gtest target)
   target_link_libraries(${target} PRIVATE llmp_test_main llmp_test_expected llmp_warnings)
   llmp_test_executable(${target})
-  gtest_discover_tests(${target} DISCOVERY_MODE PRE_TEST ${ARGN})
+  # Listing a cross build's tests runs each under qemu-user, which loads
+  # static cuBLAS-linked binaries slowly on a busy workstation: CMake's
+  # five-second default timed out (CT-2).
+  gtest_discover_tests(${target} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120 ${ARGN})
 endfunction()
 
 # A CUDA profile's executable that links cuBLAS (D-076) finds the SDK's in

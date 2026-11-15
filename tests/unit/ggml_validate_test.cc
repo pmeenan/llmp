@@ -372,6 +372,20 @@ TEST_F(GgmlValidateTest, ShapesMustFollowFromTheOperands) {
   Rejected(CheckBinary(sum, GGML_OP_MUL));  // not the node's operation
 }
 
+// I1: the output needs F32 alignment, no more (odd rows pass), and no less.
+TEST_F(GgmlValidateTest, MulMatRefusesAnOutputThatIsNotFourByteAligned) {
+  ggml_tensor* x = F32(kWidth, 2);
+  ggml_tensor* m = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_F16, kWidth, 33));
+  ggml_tensor* product = Bound(ggml_mul_mat(context(), m, x));
+  ASSERT_EQ(product->nb[1] % 8, 4U);
+  EXPECT_TRUE(CheckMulMat(product).has_value());
+  // (A row stride off the F32 grid never reaches the alignment check: the
+  // element-stride rule refuses it first.)
+  ggml_tensor* skewed_base = ggml_mul_mat(context(), m, x);
+  TensorArena::Bind(skewed_base, reinterpret_cast<std::uintptr_t>(F32(1000)->data) + 2);
+  Rejected(CheckMulMat(skewed_base));
+}
+
 TEST_F(GgmlValidateTest, OutputsMayAliasAnInputOnlyExactlyInPlace) {
   ggml_tensor* x = F32(kWidth, 2);
   // One row into its input.

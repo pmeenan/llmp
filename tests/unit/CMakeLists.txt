@@ -1185,7 +1185,10 @@ if(LLMP_CUDA)
 
   add_executable(grouped_binding_test grouped_binding_test.cc)
   target_link_libraries(grouped_binding_test PRIVATE llmp_decode_kernels)
-  llmp_gtest(grouped_binding_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+  # CPU-only, but it links the decode kernels and so cuBLAS, which qemu-user
+  # (and a workstation without the SDK's cuBLAS on its loader path) cannot
+  # load: tests are read from its sources and run where GPU tests run.
+  llmp_gpu_gtest(grouped_binding_test)
 
   add_executable(decode_gpu_test decode_gpu_test.cc)
   target_include_directories(decode_gpu_test SYSTEM PRIVATE

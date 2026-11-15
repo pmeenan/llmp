@@ -639,9 +639,11 @@ D1, D2 and T9 landed; details in the audit above):
       layer-type key (`text_config.layer_types`; `source_mapping.cc`); Muse
       NVFP4/EXL3 C1-C12, swap, long context unrun. *fill1:* the dialect reads
       `layer_types`; runs open.
-- [ ] **I1 leftovers**: negative test that `CheckMulMat` refuses a
-      non-4-byte-aligned output and a GPU test of MMVF into a 4-not-8-byte stride;
-      GGML refuses fully decomposed iSTFT tap products (MMVF stride check on
+- [ ] **I1 leftovers**: *(fill4: the negative test
+      `GgmlValidateTest.MulMatRefusesAnOutputThatIsNotFourByteAligned` and the GPU
+      test `GgmlOpsTest.MulMatVecFWritesAFourNotEightByteOutputStride` (33x3
+      product, 132-byte stride, within 1e-3 of an FP64 reference; both passed on
+      the workstation's RTX 3080 Ti, 2026-11-15) are done.)* GGML refuses fully decomposed iSTFT tap products (MMVF stride check on
       size-1 axes); `kConv3d` (video slice); `conv1d.direct` (IC/g)*K<=256
       unmeasured; cumsum/interp for Kokoro SineGen; LSTM exports only `h_seq`.
 - [ ] **I2 batch invariance**: engine GEMMs are not batch-invariant (cuBLAS
@@ -670,9 +672,7 @@ D1, D2 and T9 landed; details in the audit above):
       bounds committed before a run.
 - [x] **Media API** (MediaAPI): `ParseAudioSpeechRequest` decodes `reference_audio` once, into the request, charged before decoding as exactly its decoded bytes, with no WAV-decode peak (the cloning encoders charge their decode where it runs, P6a), and so do image edits' `image` and `mask`, img2img's `init_images` and … [Record](m35-record.md#plan-entry-media-api).
 - [x] **Clef rebuild seed** the `SystemOneRequest` to `ClefQuestionSpec` translation was deleted; recover from `service_backend.cc@9b8a29dc:536-906` when Clef Omni/images land (P1b). [Record](m35-record.md#plan-entry-clef-rebuild-seed).
-- [ ] **Importer helper**: flattened-array parent classification is duplicated
-      in `src/import/image_pipeline.cc` and `normalize.cc` `Classify`; share one.
-      *fill1:* `FlattenedArrayParent` (`import/checkpoint.h`).
+- [x] **Importer helper**: both callers share `FlattenedArrayParent` (`import/checkpoint.h`, unit-tested; fill1, verified fill4 2026-11-15: no third copy).
 
 *Tooling and tests (T-series):*
 
@@ -683,6 +683,20 @@ D1, D2 and T9 landed; details in the audit above):
       Status (CT-1, 2026-11-12): format and headers pass (24 files
       reformatted with the SDK's clang-format; no header problems). Cross and
       tidy remain.
+      *CT-2 (fill4, 2026-11-15):* cross re-verified. The loader is not the
+      cause (`run-target` already falls back to `qemu-aarch64`). The cross
+      build links and passes discovery after two fixes (discovery timeout
+      120 s in `llmp_gtest`; `grouped_binding_test` links cuBLAS, so it is a
+      `llmp_gpu_gtest`, Sparks only), but 635 of 4298 tests fail under
+      workstation qemu (every paged-node test: `PagedNode::Open()` fails;
+      spawned helpers; PDF). So `check`'s cross step now only builds; the tests
+      run in `check spark` (not yet confirmed there). Tidy re-verified on the
+      native database only: 13,969 unique findings in 758 units
+      (readability-math-missing-parentheses 3.6K, bugprone-unchecked-optional-
+      access 2.1K, readability-isolate-declaration 1.4K,
+      readability-redundant-member-init 1.3K, then a long tail); needs a
+      decision on the check set. Open: tidy, cross tests on a Spark, and
+      `cross-asan` and the package install test in `check full`.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).

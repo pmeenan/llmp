@@ -12,8 +12,8 @@
 HOST` run these. `check` checks formatting, REUSE compliance, embedded
 license headers, the portability boundaries (tools/llmp_boundaries.py) and
 that no reference values are pasted into tests (tools/llmp_literals.py),
-runs the tooling tests, builds and tests the native,
-CPU-only and cross presets (cross under qemu-user), then runs clang-tidy. `full` adds the sanitizer builds, the offline,
+runs the tooling tests, builds and tests the native
+and CPU-only presets, builds the cross preset (its tests run in `spark`), then runs clang-tidy. `full` adds the sanitizer builds, the offline,
 copyleft-disabled (`--modules ''`, the core profile) build in the reference container, the arm64 package with
 its inventory and install test, and the confined-job proof. `spark` deploys the
 cross, cross-asan and cross-tsan builds to HOST and runs their tests there,
@@ -265,6 +265,13 @@ def build_and_test(preset: str, host: str | None = None) -> bool:
                 *(["--host", host] if host else [])]) == 0
 
 
+def build_only(preset: str) -> bool:
+    # qemu-user on the workstation cannot host the cross tests (CT-2,
+    # 2026-11-15: 635 of 4298 fail there, e.g. every test that opens a paged
+    # node), so this tier proves the build and `check spark` runs the tests.
+    return run([sys.executable, BUILD, "build", "--locked", "--fresh", preset]) == 0
+
+
 def prepared_problems(lock_path: pathlib.Path, cache: pathlib.Path, sources: pathlib.Path) -> list[str]:
     """What an empty-cache preparation fetched or unpacked beyond the core profile's closure (D-002, D-057)."""
     lock = srclib.load_lock(lock_path, modules=[])
@@ -422,7 +429,8 @@ def plan(tier: str, sdk: sdklib.Sdk | None, host: str | None = None) -> list[Ste
         Step("tools", "the tooling regression tests (tools/tests)", tools_tests),
         Step("native", "x86-64 build and tests, GPU tests skipped", lambda: build_and_test("native")),
         Step("cpu", "CPU-only build and tests, no CUDA toolkit (D-026)", lambda: build_and_test("cpu")),
-        Step("cross", "AArch64 cross build, its CPU tests under qemu-user", lambda: build_and_test("cross")),
+        Step("cross", "AArch64 cross build; its tests run on a Spark (`check spark`), qemu-user cannot host them",
+             lambda: build_only("cross")),
         Step("tidy", "clang-tidy on each C++ unit, for x86-64 and AArch64", lambda: check_tidy(sdk)),
     ]
     if tier == "full":

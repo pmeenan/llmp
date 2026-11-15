@@ -592,6 +592,40 @@ TEST_F(GgmlOpsTest, ContCopiesOverlappingRowsWithoutFaultingTheContext) {
   EXPECT_FALSE(launch->faulted());
 }
 
+// I1: the output of MMVF needs only F32 alignment. 33 rows of F32 make a
+// 132-byte column stride: 4 bytes, not 8, past a multiple of 8.
+TEST_F(GgmlOpsTest, MulMatVecFWritesAFourNotEightByteOutputStride) {
+  constexpr std::int64_t kRowsOut = 33;
+  constexpr std::int64_t kColumns = 3;
+  const auto weights = Halves(61, static_cast<std::size_t>(kWidth * kRowsOut), 0.1f);
+  const auto input = Values(62, static_cast<std::size_t>(kWidth * kColumns));
+  auto arena = TensorArena::Create(8).value();
+  auto* c = arena.context();
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  auto* w =
+      Place(Memory::kDeviceVmm, ggml_new_tensor_2d(c, GGML_TYPE_F16, kWidth, kRowsOut), weights);
+  auto* x =
+      Place(Memory::kDeviceVmm, ggml_new_tensor_2d(c, GGML_TYPE_F32, kWidth, kColumns), input);
+  auto* product = Place(Memory::kDeviceVmm, ggml_mul_mat(c, w, x));
+  ASSERT_EQ(product->nb[1] % 8, 4U);
+  Launched(llmp::kernels::ggml::MulMatVecF(*launch, product), "MMVF into a 4-not-8-byte stride");
+  std::vector<double> want;
+  for (std::int64_t col = 0; col < kColumns; ++col) {
+    for (std::int64_t row = 0; row < kRowsOut; ++row) {
+      double sum = 0.0;
+      for (std::int64_t k = 0; k < kWidth; ++k) {
+        sum += static_cast<double>(
+                   ggml_fp16_to_fp32(weights[static_cast<std::size_t>(row * kWidth + k)])) *
+               input[static_cast<std::size_t>(col * kWidth + k)];
+      }
+      want.push_back(sum);
+    }
+  }
+  ExpectClose(Download(product), want, 1e-3, "MMVF with a 132-byte output stride");
+  EXPECT_FALSE(launch->faulted());
+}
+
 TEST_F(GgmlOpsTest, GroupedStoresMatchPrimitiveFullBuffersAndChangedCapturedIndices) {
   namespace kg = llmp::kernels::ggml;
   auto arena = TensorArena::Create(256).value();
