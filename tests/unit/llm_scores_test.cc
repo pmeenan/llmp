@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -384,6 +385,156 @@ TEST_F(LlmScores, DeviceSampledPlainStepsTakeTheirRecordsByTheirOwnKeys) {
     EXPECT_EQ(out.tokens[i + 1], 3 + (s.position % 5)) << i;
   }
   EXPECT_EQ(State(0), branch.history());
+}
+
+// T6a-3: a generation that asks only for its rows' scores, at most
+// kSampleTopMost, takes them from the device's record (a greedy owner draws
+// at temperature 0); one asking for more keeps the host's rows.
+TEST_F(LlmScores, DeviceScoredLogprobsComeFromTheirRecords) {
+  device_sampling_ = true;
+  auto tops = std::make_shared<std::vector<std::int32_t>>();
+  sample_ = [tops](pl::Phase phase, std::int32_t, std::int32_t position,
+                   std::span<const std::int32_t> words, std::int32_t) {
+    EXPECT_EQ(phase, pl::Phase::kDecode);
+    EXPECT_EQ(std::bit_cast<float>(words[0]), 0.0F) << "a greedy owner draws at temperature 0";
+    EXPECT_EQ(words[10], -1);
+    tops->push_back(words[11]);
+    llmp::execution::SampleRecord record{.token = 3 + (position % 5), .rank = 2, .count = 1};
+    record.lse = 1.0;
+    record.logit = 0.5F;
+    record.top[0] = {.id = 1, .logit = 0.75F};
+    return record;
+  };
+  StartScores();
+  auto& branch = BranchAt(0);
+  const auto prompt = Prompt(1, 3);
+  for (const std::uint32_t top : {3U, 25U}) {
+    SCOPED_TRACE(top);
+    tops->clear();
+    std::vector<float> last;
+    ASSERT_TRUE(branch.Clear());
+    ASSERT_TRUE(branch.Prefill(prompt, last));
+    std::size_t rows = 0;
+    std::vector<llmp::execution::TokenScores> scores;
+    rt::GenerateOptions options;
+    options.max_tokens = 4;
+    options.stop = false;
+    options.on_logits = [&](std::int32_t, std::span<const float>) {
+      ++rows;
+      return true;
+    };
+    options.on_scores = [&](std::int32_t, const llmp::execution::TokenScores& s) {
+      scores.push_back(s);
+      return true;
+    };
+    options.score_top = top;
+    rt::Generation out;
+    auto session = branch.BeginGeneration(last, options, out);
+    ASSERT_TRUE(session);
+    while (!(*session)->done()) ASSERT_TRUE((*session)->RunScalarStep());
+    ASSERT_TRUE((*session)->Finish());
+    ASSERT_EQ(out.tokens.size(), 4U);
+    if (top > llmp::execution::kSampleTopMost) {
+      EXPECT_TRUE(tops->empty());
+      EXPECT_TRUE(scores.empty());
+      EXPECT_EQ(rows, 4U);
+      continue;
+    }
+    // The first token is the prefill row's (host); each later one a record's.
+    EXPECT_EQ(rows, 1U);
+    ASSERT_EQ(scores.size(), 3U);
+    EXPECT_EQ(*tops, std::vector<std::int32_t>(3, 3));
+    for (const auto& s : scores) {
+      EXPECT_DOUBLE_EQ(s.logprob, -0.5);
+      ASSERT_EQ(s.top.size(), 2U);  // the pair, then the token at its rank
+      EXPECT_EQ(s.top[0].id, 1);
+      EXPECT_DOUBLE_EQ(s.top[0].logprob, -0.25);
+      EXPECT_EQ(s.top[1].rank, 2U);
+    }
+  }
+  EXPECT_EQ(llm_->counts().scored_rows, 3U);
+  EXPECT_EQ(llm_->counts().sampled_tokens, 0U);
+}
+
+// T6a-3: a device-scored prompt's chunks force each next prompt token with
+// the asked top; its last row stays the host's when a continuation chooses
+// from it, and is a record past the prompt otherwise.
+TEST_F(LlmScores, DeviceScoredPromptRowsForceEachNextToken) {
+  device_sampling_ = true;
+  auto forced = std::make_shared<std::vector<std::int32_t>>();
+  sample_ = [forced](pl::Phase phase, std::int32_t, std::int32_t,
+                     std::span<const std::int32_t> words, std::int32_t) {
+    EXPECT_EQ(phase, pl::Phase::kScore);
+    EXPECT_EQ(words[11], 2);
+    forced->push_back(words[10]);
+    llmp::execution::SampleRecord record{.token = std::max(words[10], 0), .rank = 1, .count = 1};
+    record.top[0] = {.id = record.token, .logit = 0};
+    return record;
+  };
+  StartScores(false, 4, 64, 4);
+  auto& branch = BranchAt(0);
+  const auto prompt = Prompt(9, 1);
+  for (const bool final_row : {true, false}) {
+    SCOPED_TRACE(final_row);
+    forced->clear();
+    std::vector<std::int32_t> rows, scored;
+    auto session = branch.BeginScoringPrompt(prompt, [&](std::int32_t id, std::span<const float>) {
+      rows.push_back(id);
+      return true;
+    });
+    ASSERT_TRUE(session);
+    (*session)->ScoreOnDevice(
+        [&](std::int32_t id, const llmp::execution::TokenScores& s) {
+          EXPECT_DOUBLE_EQ(s.logprob, 0.0);
+          scored.push_back(id);
+          return true;
+        },
+        1 + 1, final_row);
+    while (!(*session)->done())
+      ASSERT_TRUE((*session)->Advance()) << (*session)->last_unit_result().error();
+    ASSERT_TRUE((*session)->Finish());
+    EXPECT_TRUE(rows.empty());
+    EXPECT_EQ(scored, std::vector<std::int32_t>(prompt.begin() + 1, prompt.end()));
+    std::vector<std::int32_t> want(prompt.begin() + 1, prompt.end());
+    if (!final_row) want.push_back(-1);  // the last row's record, past the prompt
+    EXPECT_EQ(*forced, want);
+    EXPECT_EQ(branch.history(), prompt);
+  }
+}
+
+// T6a-3: a record's refusal fails the scoring prompt, never published.
+TEST_F(LlmScores, DeviceScoredPromptRefusalsFailThePrompt) {
+  device_sampling_ = true;
+  sample_ = [](pl::Phase, std::int32_t, std::int32_t, std::span<const std::int32_t>, std::int32_t) {
+    return llmp::execution::SampleRecord{
+        .status = 1 + static_cast<std::int32_t>(llmp::execution::SamplingError::kInvalidLogits)};
+  };
+  StartScores(false, 4, 64, 4);
+  auto& branch = BranchAt(0);
+  const auto prompt = Prompt(9, 1);
+  std::size_t published = 0;
+  auto session = branch.BeginScoringPrompt(prompt, [&](std::int32_t, std::span<const float>) {
+    ++published;
+    return true;
+  });
+  ASSERT_TRUE(session);
+  (*session)->ScoreOnDevice(
+      [&](std::int32_t, const llmp::execution::TokenScores&) {
+        ++published;
+        return true;
+      },
+      5, false);
+  bool failed = false;
+  while (!(*session)->done()) {
+    if (!(*session)->Advance()) {
+      failed = true;
+      break;
+    }
+  }
+  const auto finished = (*session)->Finish();
+  EXPECT_TRUE(failed || !finished) << (*session)->run().end;
+  if (!finished) EXPECT_THAT(finished.error(), HasSubstr("device scoring"));
+  EXPECT_EQ(published, 0U);
 }
 
 // Greedy and device-sampled owners share one plain step: the greedy one

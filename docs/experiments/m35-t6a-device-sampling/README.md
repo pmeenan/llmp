@@ -55,3 +55,49 @@ rows.
 
 Ratios are new / old. Every cell is within the bound; none is slower than 0.7%
 at C1 and the device path is faster at C4.
+
+## T6a-3: device-scored logprobs
+
+[Pre-registration](prereg-scores.json) (amended after the first probe, before
+any judged run: the leak check's composition), harness [scores.py](scores.py),
+spark-b, new arm this slice's spark-native `llmp-runtime`, old arm the
+refbuild of main 65aaeab6, the T6a-2 configs (four slots).
+
+| Gate | Qwen3.8 GGUF | DeepSeek V4 Flash (v1) |
+| --- | --- | --- |
+| prompt_logprobs 5 (device) against 21 (host), 4,305 tokens | worst 1.6e-6 | worst 9.9e-7 |
+| greedy logprobs 5 against main (host) | texts equal, worst 1.6e-6 | texts equal, worst 4.6e-7 |
+| sampled: logprobs 5 against none, same seeds | tokens equal (4/4) | tokens equal (4/4) |
+| A beside B (seed 12/top 5, seed 13/top 3), 4 each | same reply set under both | same reply set under both |
+| scored_rows (device path used) | 5,049 | 5,038 |
+
+Bound 3e-5 (prereg). The probe found A's replies in two bit-identical
+classes that both peers produced: whether the two prompts' prefills join
+varies with arrival, not with the peer's seed or top.
+
+Speed (ABBA, old/new/new/old; prompt: 3 requests a run; decode: logprobs 5, temperature 0.7, top-p 0.95, 128 tokens, a
+request's tokens over its wall time since the route answers whole):
+
+| Cell | Qwen3.8 GGUF old -> new | DeepSeek old -> new |
+| --- | --- | --- |
+| prompt_logprobs 5, 4,305 tokens (s, range of 6) | 12.1-12.4 -> 3.65-4.0 | 10.8-16.0 -> 6.1-7.3 |
+| C1 tok/s | 30.6 -> 32.4 | 19.26 -> 19.11 (0.99x) |
+| C2 tok/s (mean a request) | 22.3 -> 24.9 | 14.37 -> 14.68 |
+| C4 tok/s (mean a request) | 14.5 -> 17.8 | 9.38 -> 9.94 |
+
+Every cell is within D-085 (new >= old / 1.10). Op tests (GB10):
+`SampleRowsScoresForcedTokensAndTopPairs` (forced, greedy and drawn rows,
+top 0/1/5/20, ties, short rows, refusals) and the T6a-1 tests pass with
+their bounds unchanged. `DenseDecoderServingGpu`'s device-against-host
+prompt check (12 rows, top 5, bound 3e-5) passes all 11 canaries (Llama 3.2
+1B Q8_0/Q4_K_M, Qwen2.5 0.5B FP16 and EXL3 4.0/4.5 bpw at C1/C2/C4). Its
+first version missed on EXL3 by up to 7.5e-5. A diagnostic found the
+device's top logits bit-equal to the host row's (host logit minus device
+logprob has zero spread across the top IDs), so both paths had the same
+plan. Only the logsumexp differed: the test's host reference summed the
+head's full 151,936 columns, but the route's host scores
+(`completion_tokens.cc`) and the device record read only the tokenizer's
+151,665 choices (RE-050). The EXL3 artifacts are the canaries that set
+`choices`. The reference now scores the choices, as the route does. This
+was a test defect, not a sampler or kernel difference, so no quality re-gate
+was needed.

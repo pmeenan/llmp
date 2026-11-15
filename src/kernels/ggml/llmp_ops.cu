@@ -820,6 +820,11 @@ struct SampleShared {
   float best[kSampleWarps];
   int best_index[kSampleWarps];
   unsigned long long select[2];
+  // The token, and the top pairs gathered (T6a-3).
+  int token;
+  unsigned pairs;
+  int pair_id[kSampleTopMost];
+  float pair_logit[kSampleTopMost];
 };
 
 __device__ __forceinline__ float NegativeInfinity() { return __int_as_float(0xff800000); }
@@ -873,8 +878,8 @@ __global__ void __launch_bounds__(kSampleThreads)
                      const std::int32_t* __restrict__ params, std::int32_t* __restrict__ out) {
   __shared__ SampleShared s;
   const float* row = x + static_cast<std::int64_t>(blockIdx.x) * row_stride;
-  const std::int32_t* p = params + static_cast<std::int64_t>(blockIdx.x) * 10;
-  std::int32_t* record = out + static_cast<std::int64_t>(blockIdx.x) * 4;
+  const std::int32_t* p = params + static_cast<std::int64_t>(blockIdx.x) * kSampleRowWords;
+  std::int32_t* record = out + static_cast<std::int64_t>(blockIdx.x) * kSampleRecordWords;
   const unsigned tid = threadIdx.x;
   const unsigned lane = tid & 31U;
   const unsigned warp = tid >> 5U;
@@ -941,17 +946,19 @@ __global__ void __launch_bounds__(kSampleThreads)
   const auto top_k = static_cast<std::uint32_t>(p[1]);
   const float top_p = __int_as_float(p[2]);
   const float min_p = __int_as_float(p[3]);
+  const int forced = p[10] < 0 ? -1 : p[10];
+  const auto top = static_cast<std::uint32_t>(p[11]);
   const bool valid = isfinite(temperature) && temperature >= 0.0F && !isnan(top_p) &&
                      top_p > 0.0F && top_p <= 1.0F && !isnan(min_p) && min_p >= 0.0F &&
-                     min_p <= 1.0F;
-  // 1 + execution::SamplingError: kNoLogits, kInvalidLogits, kInvalidParams.
-  const int status = !valid ? 3 : bad != 0 ? 2 : finite == 0 ? 1 : 0;
+                     min_p <= 1.0F && top <= static_cast<std::uint32_t>(kSampleTopMost) &&
+                     forced < n;
+  // 1 + execution::SamplingError: kNoLogits, kInvalidLogits, kInvalidParams;
+  // a forced token whose logit is not finite is kInvalidLogits (ScoreToken).
+  int status = !valid ? 3 : bad != 0 ? 2 : finite == 0 ? 1 : 0;
+  if (status == 0 && forced >= 0 && !(row[forced] > ninf)) status = 2;
   if (status != 0) {
-    if (tid == 0) {
-      record[0] = 0;
-      record[1] = status;
-      record[2] = 0;
-      record[3] = 0;
+    for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
+      record[i] = i == 1 ? status : 0;
     }
     return;
   }
@@ -964,16 +971,6 @@ __global__ void __launch_bounds__(kSampleThreads)
   });
   const double sum = SampleBlockSum(static_cast<double>(lane_sum), s.sums);
   const double lse = static_cast<double>(best) + log(sum);
-  const auto finish = [&](int token) {
-    record[0] = token;
-    record[1] = 0;
-    record[2] = __float_as_int(static_cast<float>(static_cast<double>(row[token]) - lse));
-    record[3] = __float_as_int(static_cast<float>(lse));
-  };
-  if (temperature == 0.0F || top_k == 1) {
-    if (tid == 0) finish(best_index);
-    return;
-  }
   // The warps' exclusive prefix of a per-warp count, in warp order.
   const auto warp_prefix = [&](unsigned long long count) {
     __syncthreads();
@@ -983,17 +980,18 @@ __global__ void __launch_bounds__(kSampleThreads)
     for (unsigned i = 0; i < warp; ++i) before += s.scan[i];
     return before;
   };
-
-  // 3. Top-k's boundary: the k-th highest logit's ordered bits `tau`, and
-  // how many equal to it are kept (the lowest IDs).
-  const bool topk = top_k != 0 && top_k < finite;
-  std::uint32_t tau = 0;
-  std::uint32_t need_eq = 0;
-  unsigned long long eq_before = 0;
-  if (topk) {
+  // The k-th highest finite logit's ordered bits (1 < k < finite) by a
+  // radix select, counts a digit: `tau`, how many equal to it are kept (the
+  // lowest IDs, `need`), and the equal ones in the warps before this one.
+  struct Boundary {
+    std::uint32_t tau = 0;
+    std::uint32_t need = 0;
+    unsigned long long before = 0;
+  };
+  const auto select = [&](std::uint32_t k) {
     std::uint32_t prefix = 0;
     std::uint32_t mask = 0;
-    std::uint32_t remaining = top_k;
+    std::uint32_t remaining = k;
     for (int shift = 24; shift >= 0; shift -= 8) {
       if (tid < 256) s.count[tid] = 0;
       __syncthreads();
@@ -1023,162 +1021,247 @@ __global__ void __launch_bounds__(kSampleThreads)
       mask |= 255U << static_cast<unsigned>(shift);
       __syncthreads();
     }
-    tau = prefix;
-    need_eq = remaining;
+    Boundary found{.tau = prefix, .need = remaining, .before = 0};
     unsigned long long equal = 0;
     walk([&](float v, int /*base*/) {
       equal += static_cast<unsigned long long>(
-          __popc(__ballot_sync(kFullMask, v > ninf && OrderedBits(v) == tau)));
+          __popc(__ballot_sync(kFullMask, v > ninf && OrderedBits(v) == found.tau)));
     });
-    eq_before = warp_prefix(equal);
-  }
-
-  // 4. Weights, kept by top-k and min-p, in fixed point.
-  const int scale_bits = 63 - (32 - __clz(n));
-  const float scale = ldexpf(1.0F, scale_bits);
-  const float inverse = 1.0F / temperature;
-  // This lane's logit's fixed-point weight if top-k and min-p keep it,
-  // else 0, for 32 logits of the warp at once; `seen` counts the warp's ties
-  // at top-k's boundary so far (warp-uniform).
-  const auto kept = [&](float v, unsigned long long& seen, float& weight) -> unsigned long long {
-    weight = 0;
-    bool keep = v > ninf;
-    if (topk) {
-      const std::uint32_t key = OrderedBits(v);
-      const bool tie = keep && key == tau;
-      const unsigned ties = __ballot_sync(kFullMask, tie);
-      const unsigned long long rank = seen + static_cast<unsigned>(__popc(ties & below));
-      seen += static_cast<unsigned>(__popc(ties));
-      keep = keep && (key > tau || (tie && rank < need_eq));
-    }
-    if (!keep) return 0;
-    const float d = v - best;
-    weight = d == 0.0F ? 1.0F : expf(d * inverse);
-    if (weight < min_p) return 0;
-    return __float2ull_rz(weight * scale);
+    found.before = warp_prefix(equal);
+    return found;
+  };
+  // Whether a boundary keeps this lane's logit, for 32 logits of the warp
+  // at once; `seen` counts the warp's ties at the boundary so far
+  // (warp-uniform).
+  const auto within = [&](const Boundary& b, float v, unsigned long long& seen) {
+    const std::uint32_t key = OrderedBits(v);
+    const bool tie = v > ninf && key == b.tau;
+    const unsigned ties = __ballot_sync(kFullMask, tie);
+    const unsigned long long rank = seen + static_cast<unsigned>(__popc(ties & below));
+    seen += static_cast<unsigned>(__popc(ties));
+    return v > ninf && (key > b.tau || (tie && rank < b.need));
   };
 
-  // 5. Top-p's boundary: the weight bits `omega` and how many equal to it
-  // are kept (the lowest IDs).
-  const bool nucleus = top_p < 1.0F;
-  std::uint32_t omega = 0;
-  unsigned long long need_eq2 = 0;
-  unsigned long long eq2_before = 0;
-  if (nucleus) {
-    unsigned long long own = 0;
-    {
-      unsigned long long seen = eq_before;
-      walk([&](float v, int /*base*/) {
-        float w = 0;
-        own += kept(v, seen, w);
-      });
-    }
-    const unsigned long long total = SampleBlockSum(own, s.scan);
-    const double target = static_cast<double>(top_p) * static_cast<double>(total);
-    unsigned long long remaining = static_cast<unsigned long long>(ceil(target));
-    remaining = remaining < 1 ? 1 : remaining > total ? total : remaining;
-    std::uint32_t prefix = 0;
-    std::uint32_t mask = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-      for (unsigned i = tid; i < kSampleMassCopies * 256; i += kSampleThreads) {
-        (&s.mass[0][0])[i] = 0;
+  // The token: forced, the most likely (temperature 0 or top-k 1), or drawn.
+  if (tid == 0) s.token = forced >= 0 ? forced : best_index;
+  if (forced < 0 && temperature != 0.0F && top_k != 1) {
+    // 3. Top-k's boundary.
+    const bool topk = top_k != 0 && top_k < finite;
+    Boundary kb{};
+    if (topk) kb = select(top_k);
+
+    // 4. Weights, kept by top-k and min-p, in fixed point.
+    const int scale_bits = 63 - (32 - __clz(n));
+    const float scale = ldexpf(1.0F, scale_bits);
+    const float inverse = 1.0F / temperature;
+    // This lane's logit's fixed-point weight if top-k and min-p keep it,
+    // else 0, for 32 logits of the warp at once.
+    const auto kept = [&](float v, unsigned long long& seen, float& weight) -> unsigned long long {
+      weight = 0;
+      bool keep = v > ninf;
+      if (topk) keep = within(kb, v, seen);
+      if (!keep) return 0;
+      const float d = v - best;
+      weight = d == 0.0F ? 1.0F : expf(d * inverse);
+      if (weight < min_p) return 0;
+      return __float2ull_rz(weight * scale);
+    };
+    // 5. Top-p's boundary: the weight bits `omega` and how many equal to it
+    // are kept (the lowest IDs).
+    const bool nucleus = top_p < 1.0F;
+    std::uint32_t omega = 0;
+    unsigned long long need_eq2 = 0;
+    unsigned long long eq2_before = 0;
+    if (nucleus) {
+      unsigned long long own = 0;
+      {
+        unsigned long long seen = kb.before;
+        walk([&](float v, int /*base*/) {
+          float w = 0;
+          own += kept(v, seen, w);
+        });
       }
-      __syncthreads();
-      unsigned long long seen = eq_before;
+      const unsigned long long total = SampleBlockSum(own, s.scan);
+      const double target = static_cast<double>(top_p) * static_cast<double>(total);
+      unsigned long long remaining = static_cast<unsigned long long>(ceil(target));
+      remaining = remaining < 1 ? 1 : remaining > total ? total : remaining;
+      std::uint32_t prefix = 0;
+      std::uint32_t mask = 0;
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned i = tid; i < kSampleMassCopies * 256; i += kSampleThreads) {
+          (&s.mass[0][0])[i] = 0;
+        }
+        __syncthreads();
+        unsigned long long seen = kb.before;
+        walk([&](float v, int /*base*/) {
+          float w = 0;
+          const unsigned long long f = kept(v, seen, w);
+          const std::uint32_t bits = __float_as_uint(w);
+          if (f != 0 && (bits & mask) == prefix) {
+            atomicAdd(
+                &s.mass[lane % kSampleMassCopies][(bits >> static_cast<unsigned>(shift)) & 255U],
+                f);
+          }
+        });
+        __syncthreads();
+        if (tid < 256) {
+          unsigned long long m = s.mass[0][tid];
+          for (int c = 1; c < kSampleMassCopies; ++c) m += s.mass[c][tid];
+          s.mass[0][tid] = m;
+        }
+        __syncthreads();
+        if (tid == 0) {
+          unsigned long long cumulative = 0;
+          int d = 255;
+          for (; d > 0; --d) {
+            if (cumulative + s.mass[0][d] >= remaining) break;
+            cumulative += s.mass[0][d];
+          }
+          s.select[0] = static_cast<unsigned long long>(d);
+          s.select[1] = cumulative;
+        }
+        __syncthreads();
+        remaining -= s.select[1];
+        prefix |= static_cast<std::uint32_t>(s.select[0]) << static_cast<unsigned>(shift);
+        mask |= 255U << static_cast<unsigned>(shift);
+        __syncthreads();
+      }
+      omega = prefix;
+      const unsigned long long each = __float2ull_rz(__uint_as_float(omega) * scale);
+      need_eq2 = each == 0 ? 0 : (remaining + each - 1) / each;
+      unsigned long long equal = 0;
+      unsigned long long seen = kb.before;
       walk([&](float v, int /*base*/) {
         float w = 0;
         const unsigned long long f = kept(v, seen, w);
-        const std::uint32_t bits = __float_as_uint(w);
-        if (f != 0 && (bits & mask) == prefix) {
-          atomicAdd(
-              &s.mass[lane % kSampleMassCopies][(bits >> static_cast<unsigned>(shift)) & 255U], f);
+        equal += static_cast<unsigned long long>(
+            __popc(__ballot_sync(kFullMask, f != 0 && __float_as_uint(w) == omega)));
+      });
+      eq2_before = warp_prefix(equal);
+    }
+
+    // 6. The draw: the kept mass in ID order, and the token one uniform
+    // number's share of it falls on.
+    const auto final_weight = [&](float v, unsigned long long& seen,
+                                  unsigned long long& seen2) -> unsigned long long {
+      float w = 0;
+      const unsigned long long f = kept(v, seen, w);
+      if (!nucleus) return f;
+      const std::uint32_t bits = __float_as_uint(w);
+      const bool tie = f != 0 && bits == omega;
+      const unsigned ties = __ballot_sync(kFullMask, tie);
+      const unsigned long long rank = seen2 + static_cast<unsigned>(__popc(ties & below));
+      seen2 += static_cast<unsigned>(__popc(ties));
+      return f != 0 && (bits > omega || (tie && rank < need_eq2)) ? f : 0;
+    };
+    unsigned long long own = 0;
+    {
+      unsigned long long seen = kb.before;
+      unsigned long long seen2 = eq2_before;
+      walk([&](float v, int /*base*/) { own += final_weight(v, seen, seen2); });
+    }
+    for (int o = 16; o > 0; o >>= 1) own += __shfl_xor_sync(kFullMask, own, o);
+    // The most likely token (s.token) until the draw's warp writes (the
+    // prefix's barriers order the two): a token is always chosen.
+    const unsigned long long before = warp_prefix(own);
+    unsigned long long total = 0;
+    for (int i = 0; i < kSampleWarps; ++i) total += s.scan[i];
+    const double u = SampleUniform(p);
+    unsigned long long target = static_cast<unsigned long long>(u * static_cast<double>(total));
+    if (target >= total) target = total - 1;  // total > 0: the most likely token is always kept
+    if (own != 0 && target >= before && target - before < own) {
+      unsigned long long cumulative = before;
+      unsigned long long seen = kb.before;
+      unsigned long long seen2 = eq2_before;
+      for (int base = wbegin; base < wend; base += 32) {
+        const unsigned long long f = final_weight(at(base), seen, seen2);
+        unsigned long long inclusive = f;
+        for (int o = 1; o < 32; o <<= 1) {
+          const unsigned long long m = __shfl_up_sync(kFullMask, inclusive, o);
+          if (lane >= static_cast<unsigned>(o)) inclusive += m;
+        }
+        const unsigned hit = __ballot_sync(kFullMask, f != 0 && target < cumulative + inclusive);
+        if (hit != 0) {
+          if (lane == static_cast<unsigned>(__ffs(hit) - 1))
+            s.token = base + static_cast<int>(lane);
+          break;
+        }
+        cumulative += __shfl_sync(kFullMask, inclusive, 31);
+      }
+    }
+  }
+  __syncthreads();
+  const int token = s.token;
+  const float logit = row[token];
+
+  // 7. The scores asked for (T6a-3): the token's rank and the `top` most
+  // likely finite logits, more likely first, ties to the lower ID.
+  unsigned rank = 0;
+  const unsigned count = top < finite ? top : finite;
+  if (top != 0) {
+    unsigned above = 0;
+    walk([&](float v, int /*base*/) { above += static_cast<unsigned>(v > logit); });
+    rank = 1 + SampleBlockSum(above, reinterpret_cast<unsigned*>(s.scan));
+    if (count == 1) {
+      if (tid == 0) {
+        s.pair_id[0] = best_index;
+        s.pair_logit[0] = best;
+      }
+    } else {
+      // Every finite logit when there are no more than asked for, else the
+      // count-th highest's boundary.
+      const bool bounded = count < finite;
+      Boundary tb{};
+      if (bounded) tb = select(count);
+      if (tid == 0) s.pairs = 0;
+      __syncthreads();
+      unsigned long long seen = tb.before;
+      walk([&](float v, int base) {
+        const bool keep = bounded ? within(tb, v, seen) : v > ninf;
+        if (keep) {
+          const unsigned at = atomicAdd(&s.pairs, 1U);
+          if (at < static_cast<unsigned>(kSampleTopMost)) {
+            s.pair_id[at] = base + static_cast<int>(lane);
+            s.pair_logit[at] = v;
+          }
         }
       });
       __syncthreads();
-      if (tid < 256) {
-        unsigned long long m = s.mass[0][tid];
-        for (int c = 1; c < kSampleMassCopies; ++c) m += s.mass[c][tid];
-        s.mass[0][tid] = m;
-      }
-      __syncthreads();
       if (tid == 0) {
-        unsigned long long cumulative = 0;
-        int d = 255;
-        for (; d > 0; --d) {
-          if (cumulative + s.mass[0][d] >= remaining) break;
-          cumulative += s.mass[0][d];
+        // At most kSampleTopMost: an insertion sort, more likely first.
+        for (unsigned i = 1; i < count; ++i) {
+          const int id = s.pair_id[i];
+          const float v = s.pair_logit[i];
+          unsigned j = i;
+          for (; j > 0 &&
+                 (s.pair_logit[j - 1] < v || (s.pair_logit[j - 1] == v && s.pair_id[j - 1] > id));
+               --j) {
+            s.pair_id[j] = s.pair_id[j - 1];
+            s.pair_logit[j] = s.pair_logit[j - 1];
+          }
+          s.pair_id[j] = id;
+          s.pair_logit[j] = v;
         }
-        s.select[0] = static_cast<unsigned long long>(d);
-        s.select[1] = cumulative;
       }
-      __syncthreads();
-      remaining -= s.select[1];
-      prefix |= static_cast<std::uint32_t>(s.select[0]) << static_cast<unsigned>(shift);
-      mask |= 255U << static_cast<unsigned>(shift);
-      __syncthreads();
     }
-    omega = prefix;
-    const unsigned long long each = __float2ull_rz(__uint_as_float(omega) * scale);
-    need_eq2 = each == 0 ? 0 : (remaining + each - 1) / each;
-    unsigned long long equal = 0;
-    unsigned long long seen = eq_before;
-    walk([&](float v, int /*base*/) {
-      float w = 0;
-      const unsigned long long f = kept(v, seen, w);
-      equal += static_cast<unsigned long long>(
-          __popc(__ballot_sync(kFullMask, f != 0 && __float_as_uint(w) == omega)));
-    });
-    eq2_before = warp_prefix(equal);
   }
-
-  // 6. The draw: the kept mass in ID order, and the token one uniform
-  // number's share of it falls on.
-  const auto final_weight = [&](float v, unsigned long long& seen,
-                                unsigned long long& seen2) -> unsigned long long {
-    float w = 0;
-    const unsigned long long f = kept(v, seen, w);
-    if (!nucleus) return f;
-    const std::uint32_t bits = __float_as_uint(w);
-    const bool tie = f != 0 && bits == omega;
-    const unsigned ties = __ballot_sync(kFullMask, tie);
-    const unsigned long long rank = seen2 + static_cast<unsigned>(__popc(ties & below));
-    seen2 += static_cast<unsigned>(__popc(ties));
-    return f != 0 && (bits > omega || (tie && rank < need_eq2)) ? f : 0;
-  };
-  unsigned long long own = 0;
-  {
-    unsigned long long seen = eq_before;
-    unsigned long long seen2 = eq2_before;
-    walk([&](float v, int /*base*/) { own += final_weight(v, seen, seen2); });
-  }
-  for (int o = 16; o > 0; o >>= 1) own += __shfl_xor_sync(kFullMask, own, o);
-  // The most likely token until the draw's warp writes (the prefix's
-  // barriers order the two): a record is never left unwritten.
-  if (tid == 0) finish(best_index);
-  const unsigned long long before = warp_prefix(own);
-  unsigned long long total = 0;
-  for (int i = 0; i < kSampleWarps; ++i) total += s.scan[i];
-  const double u = SampleUniform(p);
-  unsigned long long target = static_cast<unsigned long long>(u * static_cast<double>(total));
-  if (target >= total) target = total - 1;  // total > 0: the most likely token is always kept
-  if (own != 0 && target >= before && target - before < own) {
-    unsigned long long cumulative = before;
-    unsigned long long seen = eq_before;
-    unsigned long long seen2 = eq2_before;
-    for (int base = wbegin; base < wend; base += 32) {
-      const unsigned long long f = final_weight(at(base), seen, seen2);
-      unsigned long long inclusive = f;
-      for (int o = 1; o < 32; o <<= 1) {
-        const unsigned long long m = __shfl_up_sync(kFullMask, inclusive, o);
-        if (lane >= static_cast<unsigned>(o)) inclusive += m;
-      }
-      const unsigned hit = __ballot_sync(kFullMask, f != 0 && target < cumulative + inclusive);
-      if (hit != 0) {
-        if (lane == static_cast<unsigned>(__ffs(hit) - 1)) finish(base + static_cast<int>(lane));
-        break;
-      }
-      cumulative += __shfl_sync(kFullMask, inclusive, 31);
+  __syncthreads();
+  const auto bits = static_cast<unsigned long long>(__double_as_longlong(lse));
+  for (unsigned i = tid; i < static_cast<unsigned>(kSampleRecordWords); i += kSampleThreads) {
+    std::int32_t word = 0;
+    if (i == 0) word = token;
+    if (i == 2) word = __float_as_int(static_cast<float>(static_cast<double>(logit) - lse));
+    if (i == 3) word = __float_as_int(static_cast<float>(lse));
+    if (i == 4) word = __float_as_int(logit);
+    if (i == 5) word = static_cast<std::int32_t>(rank);
+    if (i == 6) word = static_cast<std::int32_t>(top != 0 ? count : 0U);
+    if (i == 8) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits));
+    if (i == 9) word = static_cast<std::int32_t>(static_cast<std::uint32_t>(bits >> 32U));
+    if (i >= 10 && top != 0 && (i - 10) / 2 < count) {
+      const unsigned j = (i - 10) / 2;
+      word = (i % 2 == 0) ? s.pair_id[j] : __float_as_int(s.pair_logit[j]);
     }
+    record[i] = word;
   }
 }
 

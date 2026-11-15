@@ -1103,13 +1103,24 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
     return begun;
   };
   if (frame.literal != nullptr && frame.literal->score_prompt() && !frame.resume) {
-    return budgeted(frame.branch.BeginScoringPrompt(
+    auto begun = frame.branch.BeginScoringPrompt(
         frame.rendered.tokens(),
         [&frame](std::int32_t id, std::span<const float> row) {
           return frame.literal->PromptRow(frame.prompt_session->run().published, id, row) &&
                  frame.exchange.Continue();
         },
-        frame.literal->prompt_started()));
+        frame.literal->prompt_started());
+    // Its rows scored on the device where the model can (T6a-3); a
+    // continuation chooses from the last row's logits.
+    if (begun)
+      (*begun)->ScoreOnDevice(
+          [&frame](std::int32_t id, const execution::TokenScores& scores) {
+            return frame.literal->PromptRow(frame.prompt_session->run().published, id, {}, false,
+                                            false, &scores) &&
+                   frame.exchange.Continue();
+          },
+          frame.literal->prompt_top(), frame.options.max_tokens != 0);
+    return budgeted(std::move(begun));
   }
   if (!frame.media.empty()) {
     // A vision LLM's prompt: its images' rows injected (their storage the

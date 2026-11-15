@@ -353,14 +353,14 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"scored_rows":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
       architecture_, slots_, speculate_, verify_rows_, counts_.prefill_steps,
       counts_.prefill_chunks, counts_.prefill_rows, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
       counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
-      counts_.sampled_tokens, counts_.head_rows, counts_.history_calls, counts_.history_extends,
-      counts_.history_rebuilds, counts_.history_ns, head_rows_,
+      counts_.sampled_tokens, counts_.scored_rows, counts_.head_rows, counts_.history_calls,
+      counts_.history_extends, counts_.history_rebuilds, counts_.history_ns, head_rows_,
       runner_ ? runner_->report_json() : std::string("{}"));
 }
 
@@ -1187,15 +1187,18 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   for (std::size_t i = 0; i < units.size(); ++i) {
     PreparedGeneration& unit = units[i];
     unit.chosen.reset();
+    unit.scores.reset();
     read_rows_.at(Slot(*unit.branch)).reset();
     const bool owner_device = caps_.mixed_greedy ? device_greedy_ && on_device(unit) : device;
     const bool owner_sampled = owner_device && DeviceSampled(unit);
     greedy.push_back(owner_device);
     sampled.push_back(owner_sampled);
+    // A greedy owner whose row is scored (T6a-3) draws at temperature 0.
     if (owner_sampled)
       sample_rows[i] = execution::PackSampleRow(
-          *unit.branch->sampling_,
-          {.seed = unit.branch->seed_, .stream = 0, .position = unit.step.position + 1});
+          unit.branch->sampling_.value_or(execution::SamplingParams{.temperature = 0.0F}),
+          {.seed = unit.branch->seed_, .stream = 0, .position = unit.step.position + 1}, -1,
+          unit.step.device_top);
     work.push_back({.slot = Slot(*unit.branch),
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
@@ -1248,7 +1251,15 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
         continue;
       }
       unit.chosen = record.token;
-      ++counts_.sampled_tokens;
+      if (unit.step.device_top != 0) {
+        unit.scores = execution::ScoresOf(record);
+        ++counts_.scored_rows;
+      }
+      if (unit.branch->sampling_.has_value()) {
+        ++counts_.sampled_tokens;
+      } else {
+        ++counts_.greedy_tokens;
+      }
     } else if (greedy[i]) {
       std::int32_t token = 0;
       if (out.outputs.size() != sizeof(token)) {
@@ -1640,6 +1651,22 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     const bool scoring = unit.session && unit.session->scoring();
     const bool hidden = unit.session && unit.session->hidden();
     const bool media = unit.session && unit.session->media();
+    // A scoring chunk the device scores (T6a-3): each output row's record of
+    // the prompt token after it (a temperature-0 draw past the prompt's end).
+    unit.device_scored = scoring && unit.want_head && !media && unit.chosen == nullptr &&
+                         unit.session->DeviceScores(unit.past, unit.rows);
+    unit.sample.clear();
+    if (unit.device_scored) {
+      const auto& tokens = unit.session->tokens_;
+      unit.sample.reserve(std::size_t{unit.rows} * execution::kSampleRowWords);
+      for (std::uint32_t r = 0; r < unit.rows; ++r) {
+        const std::size_t next_position = std::size_t{unit.past} + r + 1;
+        const auto words = execution::PackSampleRow(
+            {.temperature = 0.0F}, {}, next_position < tokens.size() ? tokens[next_position] : -1,
+            unit.session->device_top_);
+        unit.sample.insert(unit.sample.end(), words.begin(), words.end());
+      }
+    }
     if (unit.branch == nullptr || &unit.branch->model() != this || unit.rows == 0 ||
         unit.all.size() != std::size_t{unit.past} + unit.rows ||
         (media && unit.session->step_tokens_.size() < unit.all.size())) {
@@ -1713,7 +1740,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                      .outputs = scoring || hidden ? (unit.want_head ? unit.rows : 0U)
                                                   : (unit.want_head ? 1U : 0U),
                      .want_head = unit.want_head,
-                     .greedy = unit.chosen != nullptr,
+                     .greedy = unit.chosen != nullptr || unit.device_scored,
+                     .sampled = unit.device_scored,
                      .row_invariant = false,
                      .alone = false,
                      .hidden = hidden && unit.want_head,
@@ -1727,7 +1755,8 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                   .history = unit.all,
                   .injected = std::span(injected).subspan(first_injected),
                   .spans = std::span(spans).subspan(first_span),
-                  .rotary = unit.branch->rotary_},
+                  .rotary = unit.branch->rotary_,
+                  .sample = unit.sample},
          .next = next,
          .prompt_end = unit.session ? std::optional(unit.session->prompt_rows()) : std::nullopt,
          .remaining = unit.session ? unit.session->continuation_rows() : std::nullopt,
@@ -1887,6 +1916,21 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       *unit.chosen = token;
       if (unit.logits) unit.logits->clear();
       ++counts_.greedy_tokens;
+    } else if (unit.want_head && unit.device_scored) {
+      // Each row's record (T6a-3): published as the session's records.
+      if (outcome.outputs.size() !=
+          std::size_t{unit.rows} * execution::kSampleRecordWords * sizeof(std::int32_t)) {
+        unit.result = Error("a device-scored chunk returned no record a row");
+        unit.branch->needs_clear_ = true;
+        continue;
+      }
+      unit.scored = {.bytes = outcome.outputs,
+                     .first = unit.past,
+                     .rows = unit.rows,
+                     .width = static_cast<std::uint32_t>(execution::kSampleRecordWords),
+                     .records = true};
+      counts_.scored_rows += unit.rows;
+      if (unit.logits) unit.logits->clear();
     } else if (unit.want_head) {
       const bool scoring = unit.session && unit.session->scoring();
       const auto expected_rows = scoring ? unit.rows : 1U;
@@ -2373,9 +2417,15 @@ Status Llm::RunPreparedPrefillWave(std::span<PreparedPrefill> prepared) {
   // This only chooses a candidate; the exact selected target resources and
   // all results still go through complete-batch admission before progress.
   // A head row needs device output, pinned DMA and immutable host publication.
+  // A device-scored row (T6a-3) keeps its logits on the device only and
+  // publishes a record.
+  const bool device_scored = unit.session->device_top_ != 0;
   std::uint64_t row_cost = 0;
-  if (__builtin_mul_overflow(std::uint64_t{logit_width_}, std::uint64_t{3 * sizeof(float)},
-                             &row_cost) ||
+  if (__builtin_mul_overflow(std::uint64_t{logit_width_},
+                             std::uint64_t{(device_scored ? 1U : 3U) * sizeof(float)}, &row_cost) ||
+      __builtin_add_overflow(
+          row_cost, device_scored ? execution::kSampleRecordWords * sizeof(std::int32_t) : 0U,
+          &row_cost) ||
       row_cost == 0) {
     unit.result = Error("scoring head resource extent overflows");
     return unit.result;

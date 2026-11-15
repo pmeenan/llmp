@@ -22,6 +22,7 @@
 #include <string_view>
 #include <vector>
 
+#include "execution/sampling.h"
 #include "runtime/api.h"
 #include "tokenizer/tokenizer.h"
 
@@ -55,10 +56,19 @@ class LiteralRows {
   std::expected<TokenLogprob, Error> Add(std::int32_t id, std::span<const float> logits,
                                          std::uint32_t top, bool first = false,
                                          bool hidden = false);
+  // A row scored elsewhere (the device's record, T6a-3), as Add would have
+  // scored it.
+  std::expected<TokenLogprob, Error> AddScores(std::int32_t id,
+                                               const execution::TokenScores& scores,
+                                               bool hidden = false);
   void Finish();
   std::size_t offset() const { return offset_; }
 
  private:
+  bool Token(std::int32_t id) const;
+  static Error InvalidRow();
+  std::expected<TokenLogprob, Error> Publish(std::int32_t id, const execution::TokenScores* scored,
+                                             bool hidden);
   const tokenizer::Tokenizer& tokenizer_;
   tokenizer::StreamDecoder decoder_;
   bool as_id_;
@@ -88,10 +98,17 @@ class LiteralOutput final {
   void PromptStarted() { prompt_started_ = true; }
   // Position is the supplied token's index, not the preceding distribution's.
   // Rebuilding cleared state may revisit already reported prompt rows.
+  // With `scores`, the row was scored elsewhere (the device, T6a-3) and
+  // `row` is empty.
   bool PromptRow(std::size_t position, std::int32_t id, std::span<const float> row,
-                 bool first = false, bool hidden = false);
+                 bool first = false, bool hidden = false,
+                 const execution::TokenScores* scores = nullptr);
   void EndPrompt();
-  bool GeneratedRow(std::int32_t id, std::span<const float> row);
+  bool GeneratedRow(std::int32_t id, std::span<const float> row,
+                    const execution::TokenScores* scores = nullptr);
+  // The top counts its rows ask for: the prompt's and the generation's.
+  std::uint32_t prompt_top() const { return prompt_top_; }
+  std::optional<std::uint32_t> generated_top() const { return logprobs_; }
   bool Push(std::span<const std::int32_t> fresh, const Send& send);
   bool Finish(const Send& send);
   const std::optional<Error>& error() const { return error_; }

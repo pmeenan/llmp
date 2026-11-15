@@ -517,6 +517,19 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
       result.literal.logprobs.push_back(std::move(*scored));
       return exchange.Continue();
     };
+    if (*request.logprobs <= execution::kSampleTopMost) {
+      // A plain step may score its row on the device instead (T6a-3).
+      options.on_scores = [&](std::int32_t id, const execution::TokenScores& scores) {
+        auto scored = generated_rows.AddScores(id, scores);
+        if (!scored) {
+          output_problem = scored.error();
+          return false;
+        }
+        result.literal.logprobs.push_back(std::move(*scored));
+        return exchange.Continue();
+      };
+      options.score_top = *request.logprobs;
+    }
   }
   Generation generation;
   MemoryCharge token_charge;

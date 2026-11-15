@@ -1442,7 +1442,7 @@ Out InferSample(const Ctx& c) {
       return Fail(GraphError::kFormat, c, "row parameters are I32");
     }
     LLMP_TRY(Want(rows->shape().ne == S(kSampleRowWords, logits.ne(1)).ne, c,
-                  "row parameters are [10, rows]"));
+                  "row parameters are [12, rows]"));
     return One(Fresh(S(kSampleRecordWords, logits.ne(1)), Encoding::kI32), false);
   }
   if (static_cast<std::uint8_t>(p.kind) > 1 || !Finite(p.temperature) || p.temperature < 0.0f ||

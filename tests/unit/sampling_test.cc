@@ -210,6 +210,58 @@ TEST(TokenScores, ManyTopScoresKeepTheOrderAndRanks) {
   EXPECT_DOUBLE_EQ(whole->logprob, many->logprob);
 }
 
+// T6a-3: a record's scores (forced or drawn, with ties) are ScoreToken's
+// for the same token and top count, and every field round trips.
+TEST(SampleRow, RecordScoresAreScoreTokens) {
+  const ex::SamplingKey key{.seed = 5, .stream = 1, .position = 77};
+  std::vector<float> logits(3000);
+  std::mt19937 rng(9);
+  std::uniform_real_distribution<float> spread(-8.0F, 8.0F);
+  for (float& x : logits) x = std::round(spread(rng) * 4.0F) / 4.0F;  // ties
+  logits[17] = -std::numeric_limits<float>::infinity();
+  const auto w = ex::PackSampleRow({.temperature = 0}, key, 1234, 7);
+  EXPECT_EQ(w[10], 1234);
+  EXPECT_EQ(w[11], 7);
+  EXPECT_EQ(ex::PackSampleRow({.temperature = 0}, key)[10], -1);
+  std::vector<ex::SamplingCandidate> scratch;
+  for (const std::int32_t forced : {-1, 0, 5, 1234, 2999}) {
+    for (const std::uint32_t top : {1U, 2U, 5U, 20U}) {
+      SCOPED_TRACE(forced);
+      SCOPED_TRACE(top);
+      const auto record =
+          ex::SampleRow(logits, {.temperature = 0.8F, .top_p = 0.9F}, key, scratch, forced, top);
+      ASSERT_EQ(record.status, 0);
+      if (forced >= 0) EXPECT_EQ(record.token, forced);
+      const auto back = ex::UnpackSampleRecord(ex::PackSampleRecord(record));
+      EXPECT_EQ(back.token, record.token);
+      EXPECT_EQ(back.rank, record.rank);
+      EXPECT_EQ(back.count, record.count);
+      EXPECT_EQ(back.lse, record.lse);
+      EXPECT_EQ(back.logit, record.logit);
+      for (std::size_t j = 0; j < record.count; ++j) {
+        EXPECT_EQ(back.top[j].id, record.top[j].id);
+        EXPECT_EQ(back.top[j].logit, record.top[j].logit);
+      }
+      const auto scores = ex::ScoresOf(back);
+      const auto want = ex::ScoreToken(logits, record.token, top);
+      ASSERT_TRUE(want);
+      EXPECT_NEAR(scores.logprob, want->logprob, 1e-12);
+      ASSERT_EQ(scores.top.size(), want->top.size());
+      for (std::size_t j = 0; j < scores.top.size(); ++j) {
+        EXPECT_EQ(scores.top[j].id, want->top[j].id);
+        EXPECT_EQ(scores.top[j].rank, want->top[j].rank);
+        EXPECT_NEAR(scores.top[j].logprob, want->top[j].logprob, 1e-12);
+      }
+    }
+  }
+  EXPECT_EQ(ex::SampleRow(logits, {.temperature = 0}, key, scratch, 17, 1).status,
+            1 + static_cast<int>(ex::SamplingError::kInvalidLogits));
+  EXPECT_EQ(ex::SampleRow(logits, {.temperature = 0}, key, scratch, 3000, 1).status,
+            1 + static_cast<int>(ex::SamplingError::kInvalidParams));
+  EXPECT_EQ(ex::SampleRow(logits, {.temperature = 0}, key, scratch, -1, 21).status,
+            1 + static_cast<int>(ex::SamplingError::kInvalidParams));
+}
+
 // The device sampler's row and record words (T6a): every field round
 // trips, and the host's record is Sample's token with its natural score.
 TEST(SampleRow, PacksItsWordsAndRecordsTheHostChoice) {

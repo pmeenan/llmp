@@ -173,31 +173,67 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
 //
 // A row's parameters, I32 [kSampleRowWords]: temperature, top-k, top-p and
 // min-p (floats by their bits), then the key's seed, stream and position,
-// each low word first. PackSampleRow writes them.
-inline constexpr std::size_t kSampleRowWords = 10;
+// each low word first, then the forced token (negative: drawn) and how many
+// top scores the record carries (0 to kSampleTopMost). PackSampleRow
+// writes them.
+inline constexpr std::size_t kSampleRowWords = 12;
+// The most top (token, logit) pairs a record carries (T6a-3): OpenAI's and
+// vLLM's default most; a request for more is scored on the host.
+inline constexpr std::uint32_t kSampleTopMost = 20;
 std::array<std::int32_t, kSampleRowWords> PackSampleRow(const SamplingParams& params,
-                                                        const SamplingKey& key);
-// A row's record, I32 [kSampleRecordWords]: the token (0 when refused), the
-// status (0, or 1 + the SamplingError), the token's natural log
-// probability and the row's natural logsumexp (floats by their bits; both
-// before temperature or truncation, as ScoreToken's; 0 when refused).
-inline constexpr std::size_t kSampleRecordWords = 4;
+                                                        const SamplingKey& key,
+                                                        std::int32_t forced = -1,
+                                                        std::uint32_t top = 0);
+// A row's record, I32 [kSampleRecordWords] (floats by their bits; every
+// score natural, before temperature or truncation, as ScoreToken's; all 0
+// but the status when refused):
+//   0 the token (the forced one, or the draw; 0 when refused)
+//   1 the status (0, or 1 + the SamplingError)
+//   2 the token's logprob, F32
+//   3 the row's logsumexp, F32
+//   4 the token's logit
+//   5 its rank (1 + the finite logits above it; 0 when no top was asked)
+//   6 how many top pairs follow (min(top, finite logits))
+//   7 0
+//   8-9 the logsumexp in double, low word first
+//   10.. the top pairs (ID, logit), more likely first, ties to the lower ID
+inline constexpr std::size_t kSampleRecordWords = 10 + (2 * std::size_t{kSampleTopMost});
 struct SampleRecord {
+  struct Pair {
+    std::int32_t id = 0;
+    float logit = 0;
+  };
   std::int32_t token = 0;
   std::int32_t status = 0;
   float logprob = 0;
   float logsumexp = 0;
+  float logit = 0;
+  std::uint32_t rank = 0;
+  std::uint32_t count = 0;
+  double lse = 0;
+  std::array<Pair, kSampleTopMost> top{};
 };
 SampleRecord UnpackSampleRecord(std::span<const std::int32_t, kSampleRecordWords> words);
 std::array<std::int32_t, kSampleRecordWords> PackSampleRecord(const SampleRecord& record);
-// The record the host gives a row: Sample's token (Greedy's at temperature 0
-// or top-k 1) with the natural logprob in double precision. The device's
-// token follows the same distribution, not the same token for a key: it
+// The record the host gives a row: the forced token when `forced` is not
+// negative (refused when outside the row or not finite, as ScoreToken),
+// else Sample's token (Greedy's at temperature 0 or top-k 1), with its
+// natural logprob in double precision and, with `top` (at most
+// kSampleTopMost, else refused), its rank and the `top` most likely
+// finite logits (Ranked's order). The device's drawn token follows the same
+// distribution, not the same token for a key: it
 // draws over the kept tokens in ID order with weights in 2^-S fixed point
 // (S = 63 - bit_width(row)), dropping weights below 2^-S of the most likely
 // token's (under row * 2^-S of the mass: 3e-8 at 262,144 logits).
 SampleRecord SampleRow(std::span<const float> logits, const SamplingParams& params,
-                       const SamplingKey& key, std::vector<SamplingCandidate>& scratch);
+                       const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
+                       std::int32_t forced = -1, std::uint32_t top = 0);
+// A record's scores as ScoreToken gives them for its token and a top count
+// of `count` (at least 1): the token's logprob, the top pairs' with their
+// ranks (equal logits share the first one's), and the token's after them
+// when it is not among them. Logprobs are the logit less the double
+// logsumexp. A record asked for no top gives the token's alone.
+TokenScores ScoresOf(const SampleRecord& record);
 
 // Philox4x32-10's block for a 128-bit counter and 64-bit key.
 std::array<std::uint32_t, 4> Philox4x32(std::array<std::uint32_t, 4> counter,

@@ -464,6 +464,12 @@ struct GenerateOptions {
   // False cancels after this completed step. Rows are borrowed only during
   // the call and never accumulated unless keep_logits was also requested.
   std::function<bool(std::int32_t, std::span<const float>)> on_logits = nullptr;
+  // With on_logits: a generated token's scores as execution::ScoreToken
+  // gives them for `score_top` top scores (at most execution::kSampleTopMost),
+  // when its plain step scores the row on the device (T6a-3; the device
+  // sampler's record): on_logits gets the rows the host scores instead.
+  std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores = nullptr;
+  std::uint32_t score_top = 0;
   // A scoring diagnostic (teacher forcing): the generation's first tokens
   // are these, in order, in place of the model's choices, so a decode's
   // rows (keep_logits) score a known continuation; ordinary steps only (no
@@ -1230,6 +1236,19 @@ class Llm : public Served {
     }
     bool has_continuation() const { return continuation_sampling_.has_value(); }
     std::optional<bool> continuation_sampling() const { return continuation_sampling_; }
+    // A scoring prompt's rows scored on the device (T6a-3) where the model
+    // can (Llm::samples_on_device) and `top` is at most
+    // execution::kSampleTopMost: each supplied token's scores to
+    // `on_scores` (as ScoreToken's for `top`) in place of its row to
+    // on_row. With `final_row`, the prompt's last row stays logits (the
+    // continuation chooses from it) in a host-scored chunk of its own.
+    // Before any work.
+    void ScoreOnDevice(std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores,
+                       std::uint32_t top, bool final_row);
+    // Whether the chunk [at, at + rows) is scored on the device.
+    bool DeviceScores(std::uint32_t at, std::uint32_t rows) const {
+      return device_top_ != 0 && (std::size_t{at} + rows < tokens_.size() || !final_row_);
+    }
     std::uint32_t prompt_rows() const { return static_cast<std::uint32_t>(tokens_.size()); }
     std::optional<std::uint32_t> continuation_rows() const { return continuation_rows_; }
     // Keep the schedule's chunk anchor, but first settle one compatible
@@ -1280,6 +1299,9 @@ class Llm : public Served {
     const bool resume_;
     const bool scoring_;
     const std::function<bool(std::int32_t, std::span<const float>)> on_row_;
+    std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores_{};
+    std::uint32_t device_top_ = 0;  // ScoreOnDevice's top (at least 1), 0: host rows
+    bool final_row_ = true;
     // A hidden prompt's selection (prompt rows), port and published rows.
     bool hidden_ = false;
     std::vector<engine::RowSpan> select_{};
@@ -1369,6 +1391,9 @@ class Llm : public Served {
       bool need_logits = false;
       std::span<const std::int32_t> certain{};
       bool forced = false;
+      // With need_logits for on_logits alone: the top count its plain step
+      // may score on the device instead (GenerateOptions::on_scores; 0: none).
+      std::uint32_t device_top = 0;
     };
     // The prepared step verifies (its anchor alone, with no proposal): a
     // drafterless wave of both kinds runs as one verify wave (Llm).
@@ -1396,8 +1421,10 @@ class Llm : public Served {
     // Apply only after the named native step completed. A speculative result
     // already includes per-model selection/Accept; drafted is an increment.
     Status ApplyPlain(std::vector<float> row);
-    // A plain step's token chosen by the model on the device (greedy).
-    Status ApplyChosen(std::int32_t token);
+    // A plain step's token chosen by the model on the device (greedy or
+    // drawn), with its scores when the device scored its row (T6a-3).
+    Status ApplyChosen(std::int32_t token,
+                       std::optional<execution::TokenScores> scores = std::nullopt);
     Status ApplyCertain(std::vector<float> row, std::vector<std::vector<float>> logits);
     Status ApplySpeculative(std::vector<std::int32_t> kept, std::vector<std::vector<float>> logits,
                             std::uint64_t drafted, std::uint64_t filler_kept = 0);
@@ -1424,7 +1451,7 @@ class Llm : public Served {
     // Ends a deferred capacity refusal as an undeferred one would have.
     void EndRefused();
     Status ApplyTokens(std::vector<std::int32_t> kept, std::vector<std::vector<float>> logits,
-                       std::size_t known = 0);
+                       std::size_t known = 0, const execution::TokenScores* scores = nullptr);
     void Close();
 
     Llm& model_;
@@ -1500,6 +1527,7 @@ class Llm : public Served {
     std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
     std::uint64_t greedy_tokens = 0;
     std::uint64_t sampled_tokens = 0;  // drawn by the device sampler (T6a-2)
+    std::uint64_t scored_rows = 0;     // scored by the device sampler (T6a-3)
     std::uint64_t head_rows = 0;       // refused device choices' rows read back
     // Drafterless history proposals (HistoryProposals): calls, the index's
     // syncs that extended or rebuilt it, and the calls' time.
@@ -1559,6 +1587,8 @@ class Llm : public Served {
     // A greedy plain step whose token the model chose on the device: no row
     // was published.
     std::optional<std::int32_t> chosen;
+    // With chosen: its row's scores from the device's record (Step::device_top).
+    std::optional<execution::TokenScores> scores{};
   };
   // Greedy output with no caller of its rows, including a policy-selected
   // plain wave whose sessions still apply speculative results, whose tool
@@ -1673,6 +1703,10 @@ class Llm : public Served {
     GenerationSession* generation = nullptr;
     std::optional<std::int32_t>* chosen = nullptr;
     bool retired = false;
+    // A scoring chunk scored on the device (PromptSession::DeviceScores):
+    // each output row's sampler words, and its records in `scored`.
+    bool device_scored = false;
+    std::vector<std::int32_t> sample{};
   };
   Status RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
                                std::span<PreparedGeneration> generations);

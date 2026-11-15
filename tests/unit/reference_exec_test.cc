@@ -2236,7 +2236,7 @@ TEST_F(ExecTest, SamplingIsTheHostSamplers) {
 TEST_F(ExecTest, SampledRowsAreTheHostSamplersRecords) {
   constexpr std::uint64_t kVocab = 50;
   const TensorId logits = F({kVocab, 3});
-  const TensorId rows = In(Encoding::kI32, {10, 3});
+  const TensorId rows = In(Encoding::kI32, {ir::kSampleRowWords, 3});
   const TensorId records = b.Sample(logits, rows, ir::SampleParams{.kind = ir::SampleKind::kRows});
   b.Output(records);
   ASSERT_TRUE(Finish());
@@ -2247,25 +2247,33 @@ TEST_F(ExecTest, SampledRowsAreTheHostSamplersRecords) {
       {.temperature = 0.8f, .top_k = 20, .top_p = 0.9f, .min_p = 0.01f},
       {.temperature = 1, .top_p = 0},  // refused
   }};
+  // A forced row scored with three top pairs, a drawn one with five (T6a-3).
+  const std::array<std::int32_t, 3> forced = {7, -1, -1};
+  const std::array<std::uint32_t, 3> tops = {3, 5, 0};
   std::vector<std::int64_t> words;
   for (std::size_t r = 0; r < 3; ++r) {
     const auto packed = execution::PackSampleRow(
-        params[r], {.seed = 0x9E3779B97F4A7C15ULL, .stream = r, .position = (1ULL << 40) + r});
+        params[r], {.seed = 0x9E3779B97F4A7C15ULL, .stream = r, .position = (1ULL << 40) + r},
+        forced[r], tops[r]);
     words.insert(words.end(), packed.begin(), packed.end());
   }
   SetInts(rows, words);
   ASSERT_TRUE(Run());
   const std::vector<std::int64_t> got = GetInts(records);
-  ASSERT_EQ(got.size(), 12U);
+  constexpr std::size_t kWords = execution::kSampleRecordWords;
+  ASSERT_EQ(got.size(), 3 * kWords);
   std::vector<execution::SamplingCandidate> scratch;
   for (std::size_t r = 0; r < 3; ++r) {
     const std::span<const float> row(&lv[r * kVocab], N(kVocab));
     const auto want = execution::PackSampleRecord(execution::SampleRow(
         row, params[r], {.seed = 0x9E3779B97F4A7C15ULL, .stream = r, .position = (1ULL << 40) + r},
-        scratch));
-    for (std::size_t k = 0; k < 4; ++k) EXPECT_EQ(got[(r * 4) + k], want[k]) << r << " " << k;
+        scratch, forced[r], tops[r]));
+    for (std::size_t k = 0; k < kWords; ++k)
+      EXPECT_EQ(got[(r * kWords) + k], want[k]) << r << " " << k;
   }
-  EXPECT_EQ(got[9], 3) << "refused parameters: 1 + kInvalidParams";
+  EXPECT_EQ(got[0], 7) << "the forced token";
+  EXPECT_EQ(got[6], 3) << "three top pairs";
+  EXPECT_EQ(got[(2 * kWords) + 1], 3) << "refused parameters: 1 + kInvalidParams";
 }
 
 // ---------------------------------------------------------------- decompositions

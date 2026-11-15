@@ -4187,6 +4187,8 @@ std::expected<void, KernelFailure> Lowering::Slots() {
         const TensorId planned = plan_.tensors.at(result.v);
         const ggml_tensor* t = planned.valid() ? made_.at(planned.v) : nullptr;
         if (t == nullptr || t->data == nullptr) return Refused("the step's result was not made");
+        static_assert(ir::kSampleRecordWords == static_cast<std::uint64_t>(kSampleRecordWords) &&
+                      ir::kSampleRowWords == static_cast<std::uint64_t>(kSampleRowWords));
         if (sampled && (t->type != GGML_TYPE_I32 ||
                         static_cast<std::uint64_t>(t->ne[0]) != ir::kSampleRecordWords ||
                         t->nb[1] != ir::kSampleRecordWords * sizeof(std::int32_t)))

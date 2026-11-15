@@ -364,6 +364,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
     auto next = unit.current;
     next.phase = pl::Phase::kDecode;
     next.past = end;
+    next.sampled = false;
     next.rows = next.outputs = 1;
     next.want_head = true;
     next.greedy = unit.decode_greedy;

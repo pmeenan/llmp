@@ -1,0 +1,49 @@
+{
+  "slice": "T6a-3 (M3.5): gathered logprobs, the device sampler's record carries the token's rank and the top (token, logit) pairs; the literal Completions route's generated logprobs and prompt_logprobs scored on the device",
+  "written": "2026-11-14, before any run of the checks it governs",
+  "scope": "The record grows to 50 words (token, status, F32 logprob and logsumexp, the token's logit and rank, the pair count, the logsumexp in double, up to 20 (ID, logit) pairs) and the row parameters to 12 (a forced token and a top count). On the literal route, a plain decode step of an owner that asks for logprobs <= 20 (greedy or sampled, no kept logits or teacher, not speculative or tool-forced) is scored by its record (greedy owners draw at temperature 0, the host's greedy token); a scoring prompt with a top <= 20 (prompt_logprobs, or echo with logprobs) is scored a chunk at a time by records of the forced next prompt token (Phase kScore, every output row), its last row a host-scored chunk of its own when generation continues from it. Requests above 20 top scores, padded heads, the mixed causal trial and the serial NodeBackend::Complete prompt path stay host-scored. Chat-route logprobs (still refused) are T6a-4.",
+  "truth": "An FP64 log-softmax of the same logits (the op tests), and on real models the host path's double-precision ScoreToken over the same step's logits (the same server asked for 21 top scores, which stays on the host, is the within-arm reference).",
+  "gates": {
+    "op_scores": {
+      "test": "GgmlOpsTest.SampleRowsScoresForcedTokensAndTopPairs (GB10, 248,320 logits through a padded view; forced, greedy and drawn rows; top 0, 1, 5, 20; ties at the top-k boundary and at the forced token; a row with fewer finite logits than the top)",
+      "logprob_bound": "every reported logprob (the token's and each pair's, logit - double lse) within 2 x |F32 log-softmax - FP64| + 1e-6 of FP64 for its row (T6a-1's bound)",
+      "topk": "the pair IDs and logits equal an exact sort of the row (more likely first, ties to the lower ID) element for element; the token's rank equals 1 + the finite logits strictly above it; the pair count is min(top, finite)",
+      "statuses": "a forced token outside the row is kInvalidParams, one with a -inf logit kInvalidLogits, a top above 20 kInvalidParams; refused records are all zero but the status",
+      "host_record": "SampleRow's record (the reference executor's) has the same token, rank, count and pair IDs and logits as the device's, and logprobs within the same bound",
+      "unchanged": "SampleRowsKeepsHostChoicesStatusesAndScores and SampleRowsDrawsTheExactDistribution pass unchanged in their bounds (top 0: the T6a-1/T6a-2 behaviour)"
+    },
+    "scores_of": "unit test: ScoresOf(SampleRow(row, forced/drawn, top)) equals ScoreToken(row, token, top) in IDs, ranks (equal logits share the first's), the token appended when absent, and logprobs within 1e-12",
+    "wiring": "fake-source tests (llm_scores_test): a literal owner with logprobs <= 20 is a sampled segment whose kSampleRows words carry its top and whose scores come from its record; above 20 it returns rows; a device-scored prompt chunk's words force each next prompt token, its last row is a host chunk when the generation continues, and record refusals fail the request",
+    "e2e_scores": {
+      "how": "scores.py run on each arm and model: the literal route, one request at a time; prompt_logprobs 5 (device) and 21 (host) over the same 4,096-token prompt with max_tokens 0 on the new arm; logprobs 5 with 32 generated tokens greedy and sampled (temperature 0.7, top-p 0.95, seed s) on both arms",
+      "prompt_bound": "new arm, device against host (21) rows of the same prompt: the same supplied token at every position, every token logprob and every shared top logprob within 3e-5 absolute (twice the worst F32 lane-sum error of the kernel's 256-term lanes, 256 x 2^-24 ~ 1.5e-5, the double lse carrying no further rounding); top-5 IDs equal in order except where adjacent host logprobs are within 3e-5 of each other (an exact tie is ordered by ID on both)",
+      "generated_bound": "greedy: new and old arms' 32 tokens byte-equal (the record's temperature-0 token is the host's greedy token); each generated token's logprob within 3e-5 of the old arm's host score when the texts agree",
+      "sampled_unchanged": "new arm: a sampled request's tokens with logprobs 5 equal the same request's without logprobs (both drawn by the device sampler with the same key: asking for scores does not change the draw); and its logprobs within 3e-5 of the same request with logprobs 21 wherever the two arms' tokens agree (host-scored, host-drawn: tokens may differ at a draw, the distribution is T6a-2's gate)",
+      "device_path": "the new arm's report counts scored_rows > 0 for every device cell; a cell without it is vacuous and fails"
+    },
+    "no_leak": "new arm: two owners with logprobs 5 released together (A seed 11; B seed 12, then B seed 13 with logprobs 3): A's tokens and every logprob are bit-identical across the two compositions",
+    "models_tests": "every models-labelled test whose scoring path changes: qwen38_engine_serving_gpu_test, dsv4_engine_serving_gpu_test and any tests/unit test naming prompt_logprobs or logprobs on a served model, spark-native build of this tree",
+    "speed": {
+      "how": "scores.py speed on spark-b, ABBA (old, new, new, old) a model, both arms the same config: (a) prompt_logprobs 5, max_tokens 0, the 4,096-token prompt, wall seconds of 3 requests; (b) logprobs 5, temperature 0.7, top-p 0.95, 128 tokens, C1/C2/C4, decode tok/s a request",
+      "models": ["qwen38-gguf (GGUF)", "deepseek (v1 native FP4/FP8)"],
+      "arms": "old: tools/refbuild of main's tip at the gate (spark-native llmp-runtime); new: this slice's spark-native llmp-runtime",
+      "bound": "D-085: new at least old / 1.10 in every cell (a slowdown of at most 10%)"
+    },
+    "shared_set": "the -LE 'models|timing' set on the final tree (spark-native, --shared) on a fresh Spark copy"
+  },
+  "amendment_after_probe": {
+    "written": "2026-11-14, after the first new-arm probe on qwen38-gguf and the adversarial review, before any run judged",
+    "why": "The probe's leak check found A's tokens equal in all four releases but its logprobs bit-identical only in pairs (runs 1 and 4, runs 2 and 3), differing from the first position (its prompt's host-scored row): whether A's and B's prefills join varies with arrival, so the composition is not fixed between releases. Runs with B at seed 12/top 5 and seed 13/top 3 matched each other exactly within each class.",
+    "no_leak": "A released with B (seed 12, logprobs 5) and with B (seed 13, logprobs 3), alternating, four times each: the set of A's distinct (text, logprobs) replies under either peer is the same, exactly (the peer's seed and top do not reach A; the arrival-dependent prefill join may)"
+  },
+  "decision_tree": {
+    "all pass": "land-ready: hand back with the numbers",
+    "op logprob outside its bound": "check the double lse word order and the lane sums against the F32 reference; never widen the bound",
+    "op top-k differs from the exact sort": "a defect in the boundary select or the tie walk (ID order across warps); fix before any end-to-end run",
+    "e2e prompt scores outside 3e-5 but the op test within": "the two paths saw different logits: compare the host-path row (prompt_logprobs 21) against a device run with the record's logits (pairs' logits are raw): if the logits differ the scored step's plan changed the head (fix); if they agree, the bound's derivation is wrong for that row's spread and is recomputed from that row's F32 error, recorded, before any rerun",
+    "greedy differs from main": "the record's temperature-0 token or the output slot; fix before anything else",
+    "sampled tokens change when logprobs are asked": "the key or parameters differ between the two step kinds (PackSampleRow's words); fix",
+    "no-leak fails": "a staging or output-offset defect in kSampleRows or the records; fix and rerun",
+    "speed slower than old / 1.10 in a cell": "measure the head's kernel time there; for decode, skip the top walks the row does not need or split a row across blocks; for prompt scoring, the chunk's record readback and kernel versus the host's rows; if not fixable, keep the host path in that cell and record the measurement"
+  }
+}

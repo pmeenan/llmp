@@ -245,6 +245,12 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
   const bool speculative = options_.teacher.empty() && model_.SpeculatesFrom(all_, branch_);
   const bool need_logits =
       options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty();
+  // Rows asked for only to be scored may be scored on the device instead
+  // (T6a-3): a plain step's, with no kept rows or teacher.
+  // A tool constraint may plan another token than the drawn one: host rows.
+  const bool device_scores = options_.on_logits && options_.on_scores && !options_.keep_logits &&
+                             !options_.tool_sampling && options_.teacher.empty() && !speculative &&
+                             certain_rows_ == 0 && options_.score_top <= execution::kSampleTopMost;
   // A greedy drafterless step that proposes nothing may still verify its
   // anchor in a wave, filled to the verify rows (DecodeWork::fill_verify):
   // it reserves a verify's tokens and state as a proposing step does.
@@ -288,7 +294,8 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
               .need_logits = need_logits,
               .certain = certain_rows_ != 0 ? options_.tool_sampling->certain().first(certain_rows_)
                                             : std::span<const std::int32_t>{},
-              .forced = options_.tool_sampling && !options_.tool_sampling->certain().empty()};
+              .forced = options_.tool_sampling && !options_.tool_sampling->certain().empty(),
+              .device_top = device_scores ? std::max(options_.score_top, 1U) : 0U};
 }
 
 Status Llm::GenerationSession::FailStep(std::string error, bool prefix_valid) {
@@ -346,16 +353,19 @@ bool Llm::DeviceGreedy(const PreparedGeneration& unit) const {
 
 bool Llm::DeviceSampled(const PreparedGeneration& unit) const {
   // The mixed causal trial dispatches decode rows as prompt rows, which the
-  // device sampler does not take.
+  // device sampler does not take. A row asked for only to be scored is
+  // scored by the record (T6a-3), a greedy owner's at temperature 0.
   return device_sampling_ && !caps_.mixed_causal && unit.branch != nullptr &&
-         unit.session != nullptr && !unit.step.need_logits && !unit.step.forced &&
-         unit.branch->sampling_.has_value() && !PaddedHead() && ToolsUnrestricted(*unit.branch);
+         unit.session != nullptr && (!unit.step.need_logits || unit.step.device_top != 0) &&
+         !unit.step.forced && (unit.branch->sampling_.has_value() || unit.step.device_top != 0) &&
+         !PaddedHead() && ToolsUnrestricted(*unit.branch);
 }
 
-Status Llm::GenerationSession::ApplyChosen(std::int32_t token) {
+Status Llm::GenerationSession::ApplyChosen(std::int32_t token,
+                                           std::optional<execution::TokenScores> scores) {
   base::Check(prepared_ && !speculative_, "applying an unprepared ordinary generation step");
   prepared_ = false;
-  return ApplyTokens({token}, {});
+  return ApplyTokens({token}, {}, 0, scores ? &*scores : nullptr);
 }
 
 Status Llm::GenerationSession::ApplyPlain(std::vector<float> row) {
@@ -431,7 +441,8 @@ Status Llm::GenerationSession::ApplySpeculative(std::vector<std::int32_t> kept,
 
 Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
                                            std::vector<std::vector<float>> logits,
-                                           std::size_t known) {
+                                           std::size_t known,
+                                           const execution::TokenScores* scores) {
   // User callbacks may reenter the model. Its partially published token
   // batch is not an independently completed peer until this method returns.
   struct Publishing {
@@ -476,8 +487,17 @@ Status Llm::GenerationSession::ApplyTokens(std::vector<std::int32_t> kept,
     if (options_.keep_logits) {
       out_.logits.push_back(logits[i]);
     }
-    if (options_.on_logits && !options_.on_logits(token, logits[i])) {
-      out_.cancelled = true;
+    if (options_.on_logits) {
+      // The device's scores for a device-scored row (T6a-3), else its row.
+      if (scores != nullptr && kept.size() == 1 && options_.on_scores) {
+        if (!options_.on_scores(token, *scores)) out_.cancelled = true;
+      } else if (i < logits.size()) {
+        if (!options_.on_logits(token, logits[i])) out_.cancelled = true;
+      } else {
+        ran_ = Error("a scored token returned neither its row nor its scores");
+        out_.cancelled = true;
+        break;
+      }
     }
     if (IsStop(token)) {
       out_.stopped = true;
@@ -560,7 +580,8 @@ Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
       step->position, static_cast<double>(step->forced ? step->certain.size() + 1 : 1),
       Seconds(Clock::now() - started));
   if (unit.step.forced) return ApplyCertain(std::move(unit.row), std::move(unit.logits));
-  return unit.chosen ? ApplyChosen(*unit.chosen) : ApplyPlain(std::move(unit.row));
+  return unit.chosen ? ApplyChosen(*unit.chosen, std::move(unit.scores))
+                     : ApplyPlain(std::move(unit.row));
 }
 
 Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool defer_capacity) {
@@ -663,7 +684,7 @@ Status Llm::RunGenerationWave(std::span<GenerationSession* const> sessions, bool
              : unit.step.speculative
                  ? unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
                                                   unit.drafted, unit.filler_kept)
-             : unit.chosen ? unit.session->ApplyChosen(*unit.chosen)
+             : unit.chosen ? unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores))
                            : unit.session->ApplyPlain(std::move(unit.row)));
     }
     if (!GenerationCohortUsable()) {

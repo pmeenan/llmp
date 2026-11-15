@@ -310,10 +310,13 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     if (s.greedy && s.outputs == 0) {
       return Refused("a greedy segment needs an output");
     }
-    // The device sampler draws a plain decode row's token (T6a-2).
+    // The device sampler draws a plain decode row's token (T6a-2) or scores
+    // a teacher-forced prompt's rows, a record each (T6a-3).
     if (s.sampled && (!s.greedy || !s.want_head || s.hidden || s.embeds || s.spans ||
-                      shape.stage != 0 || s.origin_phase || shape.phase != planner::Phase::kDecode))
-      return Refused("a sampled segment is a target's greedy decode row");
+                      shape.stage != 0 || s.origin_phase ||
+                      (shape.phase != planner::Phase::kDecode &&
+                       (shape.phase != planner::Phase::kScore || s.outputs != s.rows))))
+      return Refused("a sampled segment is a target's greedy decode row or scored prompt rows");
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase)) {
       return Refused("a hidden segment publishes its final norm's rows, never tokens");
     }

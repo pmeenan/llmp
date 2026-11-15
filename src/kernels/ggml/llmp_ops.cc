@@ -402,7 +402,7 @@ std::expected<void, KernelFailure> CheckArgmax(const ggml_tensor* node) {
 }
 
 ggml_tensor* SampleRows(ggml_context* context, ggml_tensor* logits, ggml_tensor* rows) {
-  return Custom(context, GGML_TYPE_I32, {4, logits->ne[1], 1, 1}, {logits, rows},
+  return Custom(context, GGML_TYPE_I32, {kSampleRecordWords, logits->ne[1], 1, 1}, {logits, rows},
                 kTagSample.data());
 }
 
@@ -414,9 +414,9 @@ std::expected<void, KernelFailure> CheckSampleRows(const ggml_tensor* node) {
   const ggml_tensor* rows = node->src[1];
   if (!IsF32(x) || rows->type != GGML_TYPE_I32 || node->type != GGML_TYPE_I32 ||
       AnyEmpty({x, rows, node}) || !AllSane({x, rows, node}) || !Matrix2d(x) || !Matrix2d(rows) ||
-      !Matrix2d(node) || rows->ne[0] != 10 || rows->ne[1] != x->ne[1] || node->ne[0] != 4 ||
-      node->ne[1] != x->ne[1]) {
-    return Rejected("F32 rows and I32 [10, rows] parameters into an I32 [4, rows] record");
+      !Matrix2d(node) || rows->ne[0] != kSampleRowWords || rows->ne[1] != x->ne[1] ||
+      node->ne[0] != kSampleRecordWords || node->ne[1] != x->ne[1]) {
+    return Rejected("F32 rows and I32 [12, rows] parameters into an I32 [50, rows] record");
   }
   // As the argmax's: the rows may be a strided view of a padded head's.
   if (x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 ||

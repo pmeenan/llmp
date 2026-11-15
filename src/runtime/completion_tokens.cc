@@ -4,6 +4,7 @@
 #include "runtime/completion_tokens.h"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <limits>
 #include <utility>
@@ -173,32 +174,57 @@ LiteralRows::LiteralRows(const tokenizer::Tokenizer& tokenizer, bool as_id, bool
 
 std::expected<TokenLogprob, Error> LiteralRows::Add(std::int32_t id, std::span<const float> logits,
                                                     std::uint32_t top, bool first, bool hidden) {
-  if (id < 0 || std::cmp_greater_equal(id, tokenizer_.size()) ||
-      tokenizer_.Kind(id) == tokenizer::TokenKind::kUnused ||
-      std::cmp_greater(top, tokenizer_.size())) {
+  if (!Token(id) || std::cmp_greater(top, tokenizer_.size())) return std::unexpected(InvalidRow());
+  if (first) return Publish(id, nullptr, hidden);
+  // Scored over the tokenizer's tokens alone: a wider head's padding rows
+  // are never ranked and carry no probability (RE-050).
+  auto scored = execution::ScoreToken(execution::VocabularyRow(logits, tokenizer_.size()), id, top);
+  if (!scored) {
     return std::unexpected(Error{.status = 500,
                                  .type = "server_error",
-                                 .message = "a score row has an invalid token or top-score count",
+                                 .message = "a target row is not a finite scoreable distribution",
                                  .param = "logprobs",
-                                 .code = "invalid_model_token"});
+                                 .code = "invalid_model_logits"});
   }
+  return Publish(id, &*scored, hidden);
+}
+
+std::expected<TokenLogprob, Error> LiteralRows::AddScores(std::int32_t id,
+                                                          const execution::TokenScores& scores,
+                                                          bool hidden) {
+  if (!Token(id)) return std::unexpected(InvalidRow());
+  for (const auto& value : scores.top) {
+    if (value.id < 0 || std::cmp_greater_equal(value.id, tokenizer_.size()) ||
+        !std::isfinite(value.logprob))
+      return std::unexpected(InvalidRow());
+  }
+  if (!std::isfinite(scores.logprob)) return std::unexpected(InvalidRow());
+  return Publish(id, &scores, hidden);
+}
+
+bool LiteralRows::Token(std::int32_t id) const {
+  return id >= 0 && std::cmp_less(id, tokenizer_.size()) &&
+         tokenizer_.Kind(id) != tokenizer::TokenKind::kUnused;
+}
+
+Error LiteralRows::InvalidRow() {
+  return Error{.status = 500,
+               .type = "server_error",
+               .message = "a score row has an invalid token or top-score count",
+               .param = "logprobs",
+               .code = "invalid_model_token"};
+}
+
+std::expected<TokenLogprob, Error> LiteralRows::Publish(std::int32_t id,
+                                                        const execution::TokenScores* scored,
+                                                        bool hidden) {
+  if (!Token(id)) return std::unexpected(InvalidRow());
   TokenLogprob row{.id = id,
                    .token = TokenText(tokenizer_, id, as_id_),
                    .logprob = std::nullopt,
                    .top = {},
                    .text_offset = offset_};
-  if (!first) {
-    // Scored over the tokenizer's tokens alone: a wider head's padding rows
-    // are never ranked and carry no probability (RE-050).
-    auto scored =
-        execution::ScoreToken(execution::VocabularyRow(logits, tokenizer_.size()), id, top);
-    if (!scored) {
-      return std::unexpected(Error{.status = 500,
-                                   .type = "server_error",
-                                   .message = "a target row is not a finite scoreable distribution",
-                                   .param = "logprobs",
-                                   .code = "invalid_model_logits"});
-    }
+  if (scored != nullptr) {
     row.logprob = scored->logprob;
     for (const auto& value : scored->top) {
       row.top.push_back({.id = value.id,
@@ -287,7 +313,7 @@ std::expected<std::shared_ptr<LiteralOutput>, Error> LiteralOutput::Create(
 }
 
 bool LiteralOutput::PromptRow(std::size_t position, std::int32_t id, std::span<const float> row,
-                              bool first, bool hidden) {
+                              bool first, bool hidden, const execution::TokenScores* scores) {
   if (error_) {
     return false;
   }
@@ -302,7 +328,8 @@ bool LiteralOutput::PromptRow(std::size_t position, std::int32_t id, std::span<c
                    .code = "invalid_score_row"};
     return false;
   }
-  auto scored = prompt_rows_.Add(id, row, prompt_top_, first, hidden);
+  auto scored = scores != nullptr ? prompt_rows_.AddScores(id, *scores, hidden)
+                                  : prompt_rows_.Add(id, row, prompt_top_, first, hidden);
   if (!scored) {
     error_ = scored.error();
     return false;
@@ -324,14 +351,16 @@ void LiteralOutput::EndPrompt() {
   }
 }
 
-bool LiteralOutput::GeneratedRow(std::int32_t id, std::span<const float> row) {
+bool LiteralOutput::GeneratedRow(std::int32_t id, std::span<const float> row,
+                                 const execution::TokenScores* scores) {
   if (error_) {
     return false;
   }
   if (!logprobs_) {
     return true;
   }
-  auto scored = generated_rows_.Add(id, row, *logprobs_);
+  auto scored = scores != nullptr ? generated_rows_.AddScores(id, *scores)
+                                  : generated_rows_.Add(id, row, *logprobs_);
   if (!scored) {
     error_ = scored.error();
     return false;

@@ -187,7 +187,7 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
       (void)unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
                                            unit.drafted, unit.filler_kept);
     else if (unit.chosen)
-      (void)unit.session->ApplyChosen(*unit.chosen);
+      (void)unit.session->ApplyChosen(*unit.chosen, std::move(unit.scores));
     else
       (void)unit.session->ApplyPlain(std::move(unit.row));
     if (!GenerationCohortUsable()) {

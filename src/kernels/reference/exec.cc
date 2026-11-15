@@ -2316,8 +2316,8 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                                              .top_p = std::bit_cast<float>(w(2)),
                                              .min_p = std::bit_cast<float>(w(3))};
           const execution::SamplingKey key{.seed = wide(4), .stream = wide(6), .position = wide(8)};
-          const auto packed =
-              execution::PackSampleRecord(execution::SampleRow(row, sp, key, scratch));
+          const auto packed = execution::PackSampleRecord(
+              execution::SampleRow(row, sp, key, scratch, static_cast<std::int32_t>(w(10)), w(11)));
           for (std::size_t k = 0; k < packed.size(); ++k) {
             r[(i * execution::kSampleRecordWords) + k] = packed[k];
           }

@@ -945,10 +945,17 @@ prompts; total variation, bound 0.1): DeepSeek 0.0034, 0.0186, 0.0381,
 ### The device sampler (T6a)
 
 `llmp.sample` (IR `kSample`, kind `kRows`) gives each row of logits a
-fixed record, `execution::SampleRecord`: the token, a status (0, or 1 +
-the `SamplingError`), the token's natural logprob and the row's natural
-logsumexp. Each row carries its own parameters and key (`PackSampleRow`),
-so one launch mixes greedy and sampled rows. It follows `Sample`'s
+fixed record, `execution::SampleRecord` (50 words): the token, a status
+(0, or 1 + the `SamplingError`), the token's natural logprob and the row's
+natural logsumexp (F32), the token's logit and rank, the logsumexp in
+double and, when the row asks (T6a-3), up to `kSampleTopMost` (20) top
+(ID, logit) pairs, more likely first, ties to the lower ID. Each row
+carries its own parameters and key (`PackSampleRow`, 12 words: also a
+forced token, which is scored instead of drawn, and the top count), so
+one launch mixes greedy, sampled and scored rows. `ScoresOf` turns a
+record into `ScoreToken`'s answer for its token and top count (logprob =
+logit less the double logsumexp; equal logits share a rank; the token
+after the pairs when it is not among them). It follows `Sample`'s
 distribution, not its token for a key: one block a row finds the
 maximum, the logsumexp (float exponentials and lane sums, double across
 lanes), top-k's
@@ -987,6 +994,19 @@ same token on both, the rest differing at a cumulative-probability or
 top-p boundary), so **a seed's tokens are fixed within a build at a fixed
 composition and peer options**, not guaranteed across them
 ([end-to-end pre-registration](experiments/m35-t6a-device-sampling/prereg-e2e.json)).
+The literal route's scores come from the record too (T6a-3): a plain decode
+step of an owner asking for `logprobs` of at most 20 (no kept logits or
+teacher, not speculative or tool-forced) is a sampled segment whose record
+carries the top pairs (a greedy owner draws at temperature 0, exactly the
+host's greedy token), so asking for scores neither changes a device-drawn
+token nor forces the wave to host rows. A scoring prompt (`prompt_logprobs`,
+or `echo` with `logprobs`) of at most 20 is scored a chunk at a time
+(Phase `kScore`, every row a record forcing the next prompt token), so no
+rows × vocabulary reach the host; its last row stays a host chunk of its
+own when the generation continues from it. More than 20 top scores, a
+padded head, the mixed causal trial and the serial `NodeBackend::Complete`
+prompt path keep the host's `ScoreToken` over the rows
+([pre-registration](experiments/m35-t6a-device-sampling/prereg-scores.json)).
 
 ## Reference generation
 

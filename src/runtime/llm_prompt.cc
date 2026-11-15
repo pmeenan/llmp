@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <format>
@@ -190,6 +191,17 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   return session;
 }
 
+void Llm::PromptSession::ScoreOnDevice(
+    std::function<bool(std::int32_t, const execution::TokenScores&)> on_scores, std::uint32_t top,
+    bool final_row) {
+  base::Check(!started(), "the prompt output contract changes only before work");
+  if (!scoring_ || !on_scores || top > execution::kSampleTopMost || !model_.samples_on_device())
+    return;
+  on_scores_ = std::move(on_scores);
+  device_top_ = std::max(top, 1U);
+  final_row_ = final_row;
+}
+
 void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
   base::Check(!started(), "the prompt output contract changes only before work");
   device_first_ = !resume_ && !scoring_ && !hidden_ && model_.device_greedy_ &&
@@ -231,6 +243,11 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
     }
     base::Check(at < end, "a prompt chunk has no rows");
     unit.rows = PlanRows(at, end, scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
+    // A device-scored prompt's last row, whose logits the continuation
+    // chooses from, is a host-scored chunk of its own (ScoreOnDevice).
+    if (scoring_ && device_top_ != 0 && final_row_ && std::size_t{at} + 1 < tokens_.size() &&
+        std::size_t{at} + unit.rows == tokens_.size())
+      unit.rows = static_cast<std::uint32_t>(tokens_.size() - 1 - at);
     if (unit.rows == 0) return Error("the model has no admitted scoring row capacity");
     unit.want_head =
         hidden_ ? HiddenHead(select_, at, unit.rows) : scoring_ || at + unit.rows == tokens_.size();
@@ -422,17 +439,38 @@ Status Llm::PromptSession::PublishScores() {
   auto& scored = branch_.score_rows_;
   if (!scored.valid() || std::uint64_t{scored.first} + scored.rows > branch_.history_.size())
     return Fail("pending score publication has no retired history");
+  if (scored.records && (!on_scores_ || scored.width != execution::kSampleRecordWords))
+    return Fail("device score records have no device scorer");
   while (scored.next < scored.rows) {
     const auto row_index = scored.next++;
     const auto position = scored.first + row_index + 1;
     if (position >= tokens_.size()) continue;  // final head, no following prompt token
     run_.published = scored.published = position;
+    if (scored.records) {
+      // The device sampler's record of the supplied token (T6a-3).
+      std::array<std::int32_t, execution::kSampleRecordWords> words{};
+      const auto row = scored.row(row_index);
+      std::memcpy(words.data(), row.data(), sizeof(words));
+      const execution::SampleRecord record = execution::UnpackSampleRecord(words);
+      if (record.status != 0 || record.token != tokens_[position] || record.rank == 0)
+        return Fail(std::format(
+            "{}'s device scoring of the row at {} was refused (status {}, "
+            "token {} for {})",
+            model_.name_, position - 1, record.status, record.token, tokens_[position]));
+      if (!on_scores_(tokens_[position], execution::ScoresOf(record))) {
+        Stop();
+        return {};
+      }
+      continue;
+    }
     if (on_row_ && !on_row_(tokens_[position], scored.row(row_index))) {
       Stop();
       return {};
     }
   }
-  if (std::uint64_t{scored.first} + scored.rows == tokens_.size()) {
+  if (scored.records) {
+    last_.clear();  // a device-scored final row is no continuation's (final_row_ false)
+  } else if (std::uint64_t{scored.first} + scored.rows == tokens_.size()) {
     const auto final = scored.row(scored.rows - 1);
     last_.assign(final.begin(), final.end());
   }

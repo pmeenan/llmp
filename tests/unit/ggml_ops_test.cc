@@ -2032,7 +2032,9 @@ TEST_F(GgmlOpsTest, SampleRowsKeepsHostChoicesStatusesAndScores) {
   auto* full =
       Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kHeadWidth, rows), host);
   auto* view = ggml_view_2d(c, full, kVocab, rows, full->nb[1], 0);
-  auto* params = Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_I32, 10, rows), words);
+  auto* params = Place(
+      Memory::kCudaMalloc,
+      ggml_new_tensor_2d(c, GGML_TYPE_I32, llmp::kernels::ggml::kSampleRowWords, rows), words);
   auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, view, params));
   ASSERT_TRUE(llmp::kernels::ggml::CheckSampleRows(record).has_value());
   Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
@@ -2043,7 +2045,9 @@ TEST_F(GgmlOpsTest, SampleRowsKeepsHostChoicesStatusesAndScores) {
   for (std::size_t r = 0; r < cases.size(); ++r) {
     SCOPED_TRACE(r);
     const auto got =
-        llmp::execution::UnpackSampleRecord(std::span(first).subspan(r * 4).first<4>());
+        llmp::execution::UnpackSampleRecord(std::span(first)
+                                                .subspan(r * llmp::execution::kSampleRecordWords)
+                                                .first<llmp::execution::kSampleRecordWords>());
     const auto want = llmp::execution::SampleRow(
         logical[r], cases[r].first, SamplingKey{.seed = 99, .stream = r, .position = 1000 + r},
         scratch);
@@ -2064,6 +2068,142 @@ TEST_F(GgmlOpsTest, SampleRowsKeepsHostChoicesStatusesAndScores) {
     EXPECT_LE(std::abs(got.logsumexp - scores.lse),
               (2 * std::abs(scores.lse_f32 - scores.lse)) + 1e-6)
         << got.logsumexp << " against " << scores.lse << " (F32 " << scores.lse_f32 << ")";
+  }
+}
+
+// T6a-3: forced tokens, the token's rank and the top pairs
+// (prereg-scores.json's op_scores gate).
+TEST_F(GgmlOpsTest, SampleRowsScoresForcedTokensAndTopPairs) {
+  using namespace sample_rows;  // NOLINT(google-build-using-namespace)
+  using llmp::execution::kSampleRecordWords;
+  auto launch = Launcher();
+  ASSERT_TRUE(launch);
+  constexpr std::int64_t kVocab = 248'320;
+  constexpr std::int64_t kHeadWidth = kVocab + 243;
+  struct Case {
+    SamplingParams params;
+    std::int32_t forced = -1;
+    std::uint32_t top = 0;
+    int shape = 0;  // 0 spread, 1 ties, 2 a short finite row, 3 bad forced
+    int status = 0;
+  };
+  const std::vector<Case> cases = {
+      {.params = {.temperature = 0}, .forced = 1234, .top = 5},
+      {.params = {.temperature = 0}, .forced = 7, .top = 1},
+      {.params = {.temperature = 0}, .forced = 99, .top = 20},
+      {.params = {.temperature = 0}, .forced = 500, .top = 0},
+      {.params = {.temperature = 0}, .forced = 3, .top = 20, .shape = 1},
+      {.params = {.temperature = 0}, .top = 5},
+      {.params = {.temperature = 0.7F, .top_p = 0.95F}, .top = 5},
+      {.params = {.temperature = 1.3F, .top_k = 50, .top_p = 0.9F}, .top = 20, .shape = 1},
+      {.params = {.temperature = 1}, .top = 20, .shape = 2},
+      {.params = {.temperature = 0}, .forced = 12, .top = 5, .shape = 2},
+      {.params = {.temperature = 0}, .forced = 5, .top = 5, .shape = 3, .status = 2},
+      {.params = {.temperature = 0}, .forced = static_cast<std::int32_t>(kVocab), .status = 3},
+      {.params = {.temperature = 0}, .top = 21, .status = 3},
+  };
+  const auto rows = static_cast<std::int64_t>(cases.size());
+  std::vector<float> host(static_cast<std::size_t>(kHeadWidth * rows), 1e30F);
+  std::vector<std::vector<float>> logical;
+  std::vector<std::int32_t> words;
+  for (std::size_t r = 0; r < cases.size(); ++r) {
+    std::vector<float> row = Row(31 + r, kVocab, cases[r].shape == 1);
+    if (cases[r].shape == 1) {
+      row[3] = row[4] = row[5] = 9.5F;  // a tie at the forced token
+    }
+    if (cases[r].shape == 2) {
+      std::ranges::fill(row, kNegInf);
+      for (std::size_t i = 0; i < 9; ++i) row[(i * 3001) + 12] = static_cast<float>(i % 4);
+    }
+    if (cases[r].shape == 3) row[5] = kNegInf;
+    std::ranges::copy(row, host.begin() + static_cast<std::ptrdiff_t>(r * kHeadWidth));
+    logical.push_back(std::move(row));
+    const auto packed = llmp::execution::PackSampleRow(
+        cases[r].params, SamplingKey{.seed = 7, .stream = r, .position = 40 + r}, cases[r].forced,
+        cases[r].top);
+    words.insert(words.end(), packed.begin(), packed.end());
+  }
+  auto arena = TensorArena::Create(16).value();
+  auto* c = arena.context();
+  auto* full =
+      Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, kHeadWidth, rows), host);
+  auto* view = ggml_view_2d(c, full, kVocab, rows, full->nb[1], 0);
+  auto* params = Place(
+      Memory::kCudaMalloc,
+      ggml_new_tensor_2d(c, GGML_TYPE_I32, llmp::kernels::ggml::kSampleRowWords, rows), words);
+  auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, view, params));
+  Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
+  const auto all = Download<std::int32_t>(record);
+  std::vector<llmp::execution::SamplingCandidate> scratch;
+  for (std::size_t r = 0; r < cases.size(); ++r) {
+    SCOPED_TRACE(r);
+    const auto& cs = cases[r];
+    const auto span = std::span(all).subspan(r * kSampleRecordWords).first<kSampleRecordWords>();
+    const auto got = llmp::execution::UnpackSampleRecord(span);
+    const auto want = llmp::execution::SampleRow(
+        logical[r], cs.params, SamplingKey{.seed = 7, .stream = r, .position = 40 + r}, scratch,
+        cs.forced, cs.top);
+    ASSERT_EQ(got.status, cs.status);
+    ASSERT_EQ(want.status, cs.status);
+    if (cs.status != 0) {
+      for (std::size_t i = 0; i < kSampleRecordWords; ++i)
+        EXPECT_EQ(span[i], i == 1 ? cs.status : 0) << "word " << i;
+      continue;
+    }
+    const auto& row = logical[r];
+    if (cs.forced >= 0) {
+      EXPECT_EQ(got.token, cs.forced);
+    } else if (cs.params.temperature == 0) {
+      EXPECT_EQ(got.token, want.token);
+    }
+    // The exact order: finite logits, more likely first, ties to the lower ID.
+    std::vector<std::int32_t> order;
+    for (std::size_t i = 0; i < row.size(); ++i)
+      if (row[i] > kNegInf) order.push_back(static_cast<std::int32_t>(i));
+    std::ranges::stable_sort(order, [&](std::int32_t a, std::int32_t b) {
+      return row[static_cast<std::size_t>(a)] > row[static_cast<std::size_t>(b)];
+    });
+    const float logit = row[static_cast<std::size_t>(got.token)];
+    EXPECT_EQ(got.logit, logit);
+    const Scores truth = ScoresOf(row, got.token);
+    const double bound_lse = (2 * std::abs(truth.lse_f32 - truth.lse)) + 1e-6;
+    EXPECT_LE(std::abs(got.lse - truth.lse), bound_lse) << got.lse << " against " << truth.lse;
+    if (cs.top == 0) {
+      EXPECT_EQ(got.rank, 0U);
+      EXPECT_EQ(got.count, 0U);
+      continue;
+    }
+    std::uint32_t above = 0;
+    for (const float v : row) above += static_cast<std::uint32_t>(v > logit);
+    EXPECT_EQ(got.rank, above + 1);
+    // The host's record is its own draw's (the same token where forced or
+    // greedy); its pairs are the row's either way.
+    const bool same_token = got.token == want.token;
+    if (same_token) EXPECT_EQ(got.rank, want.rank);
+    const auto count = std::min<std::size_t>(cs.top, order.size());
+    ASSERT_EQ(got.count, count);
+    ASSERT_EQ(want.count, count);
+    for (std::size_t j = 0; j < count; ++j) {
+      EXPECT_EQ(got.top[j].id, order[j]) << "pair " << j;
+      EXPECT_EQ(got.top[j].logit, row[static_cast<std::size_t>(order[j])]) << "pair " << j;
+      EXPECT_EQ(got.top[j].id, want.top[j].id) << "pair " << j;
+    }
+    // Every reported logprob within T6a-1's bound of FP64.
+    const auto scores = llmp::execution::ScoresOf(got);
+    const auto host_scores = llmp::execution::ScoresOf(want);
+    if (same_token) ASSERT_EQ(scores.top.size(), host_scores.top.size());
+    const auto check = [&](std::int32_t id, double logprob) {
+      const Scores s = ScoresOf(row, id);
+      EXPECT_LE(std::abs(logprob - s.truth), (2 * std::abs(s.f32 - s.truth)) + 1e-6)
+          << "token " << id << ": " << logprob << " against " << s.truth;
+    };
+    check(got.token, scores.logprob);
+    for (std::size_t j = 0; j < scores.top.size(); ++j) {
+      check(scores.top[j].id, scores.top[j].logprob);
+      if (!same_token) continue;
+      EXPECT_EQ(scores.top[j].id, host_scores.top[j].id);
+      EXPECT_EQ(scores.top[j].rank, host_scores.top[j].rank);
+    }
   }
 }
 
@@ -2138,14 +2278,18 @@ TEST_F(GgmlOpsTest, SampleRowsDrawsTheExactDistribution) {
     auto* x =
         Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, cs.vocab, cs.draws), host);
     auto* params =
-        Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_I32, 10, cs.draws), words);
+        Place(Memory::kCudaMalloc,
+              ggml_new_tensor_2d(c, GGML_TYPE_I32, llmp::kernels::ggml::kSampleRowWords, cs.draws),
+              words);
     auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, x, params));
     Launched(llmp::kernels::ggml::RunSampleRows(*launch, record), "llmp.sample");
     const auto records = Download<std::int32_t>(record);
     std::vector<std::int32_t> device_draws;
     for (std::int64_t d = 0; d < cs.draws; ++d) {
-      EXPECT_EQ(records[static_cast<std::size_t>(d * 4) + 1], 0);
-      device_draws.push_back(records[static_cast<std::size_t>(d * 4)]);
+      EXPECT_EQ(records[(static_cast<std::size_t>(d) * llmp::execution::kSampleRecordWords) + 1],
+                0);
+      device_draws.push_back(
+          records[(static_cast<std::size_t>(d) * llmp::execution::kSampleRecordWords)]);
     }
     const auto exact = ExactDistribution(row, cs.params);
     const Fit device = ChiSquare(exact, device_draws);
@@ -2203,7 +2347,9 @@ TEST_F(GgmlOpsTest, SampleRowsReportsItsTime) {
         auto* x =
             Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_F32, vocab, rows), host);
         auto* params =
-            Place(Memory::kCudaMalloc, ggml_new_tensor_2d(c, GGML_TYPE_I32, 10, rows), words);
+            Place(Memory::kCudaMalloc,
+                  ggml_new_tensor_2d(c, GGML_TYPE_I32, llmp::kernels::ggml::kSampleRowWords, rows),
+                  words);
         auto* record = Place(Memory::kCudaMalloc, llmp::kernels::ggml::SampleRows(c, x, params));
         Finish();
         cudaEvent_t start = nullptr;

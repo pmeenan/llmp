@@ -19,6 +19,9 @@ struct ScoreRows {
   std::uint32_t first = 0, rows = 0, width = 0, next = 0;
   // Last supplied-token position whose score callback was invoked (0: none).
   std::uint32_t published = 0;
+  // Each row is the device sampler's record (execution::SampleRecord's
+  // words, width kSampleRecordWords), not logits (T6a-3).
+  bool records = false;
   bool valid() const {
     return rows != 0 && width != 0 && next <= rows && bytes.size() % sizeof(float) == 0 &&
            bytes.size() / sizeof(float) / rows == width && bytes.size() / sizeof(float) % rows == 0;

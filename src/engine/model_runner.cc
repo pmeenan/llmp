@@ -209,9 +209,11 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase || shape.stage != 0)) {
       return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
     }
-    if (s.sampled && (!s.greedy || s.outputs != 1 || s.rows != 1 || s.origin_phase ||
-                      shape.stage != 0 || shape.phase != pl::Phase::kDecode)) {
-      return Error(std::format("slot {}'s sampled row is a target's plain decode row", s.slot));
+    if (s.sampled && (!s.greedy || s.origin_phase || shape.stage != 0 ||
+                      !((shape.phase == pl::Phase::kDecode && s.outputs == 1 && s.rows == 1) ||
+                        (shape.phase == pl::Phase::kScore && s.outputs == s.rows)))) {
+      return Error(std::format(
+          "slot {}'s sampled rows are a target's plain decode row or scored prompt rows", s.slot));
     }
     // D-092: a row-invariant step (an exact verify) reads what each owner
     // reads alone, never its peers' alignment or cells.

@@ -3206,11 +3206,26 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             not followed. One prereg gate missed on its letter (greedy beside a sampled peer on
             qwen38-gguf, 1 of 4 prompts): main's own greedy differs from its solo the
             same way there, see the README.
-          - [ ] **T6a-3 Gathered logprobs:** the record's top-k pairs, the
+          - [x] **T6a-3 Gathered logprobs:** the record's top-k pairs, the
             literal route's generated `logprobs` and `prompt_logprobs`
             scored on the device (target logprob and top-k a row, no rows
             × vocabulary on the host; the 4K prompt measurement), checked
             against an F32 log-softmax.
+            **Done** ([pre-registration](experiments/m35-t6a-device-sampling/prereg-scores.json),
+            [results](experiments/m35-t6a-device-sampling/README.md#t6a-3-device-scored-logprobs)):
+            the record (50 words: token logit and rank, double logsumexp,
+            up to 20 (ID, logit) pairs) and row (12 words: forced token,
+            top count); literal decode steps asking for logprobs <= 20 and
+            scoring prompts (Phase `kScore` records forcing the next prompt
+            token) scored on the device. Measured on spark-b against main
+            65aaeab6: the 4,305-token prompt_logprobs request 12.2 -> 3.7 s
+            (Qwen3.8 GGUF) and 10.8-16.0 -> 6.1-7.3 s (DeepSeek V4 Flash); decode
+            with logprobs 5 at C1/C2/C4 0.99-1.23x main's tok/s; device
+            against host scores within 1.6e-6 on both models (bound 3e-5);
+            `DenseDecoderServingGpu`'s device-against-host prompt check passes
+            all 11 canaries (its EXL3 miss was the test's reference scoring the
+            full head instead of the tokenizer's choices). Chat-route logprobs
+            are T6a-4 (open).
       - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
         in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
         its mapping policy), with an unweighted embedding-row norm, the

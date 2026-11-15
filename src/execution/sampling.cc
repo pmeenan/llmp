@@ -400,7 +400,8 @@ std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
 }
 
 std::array<std::int32_t, kSampleRowWords> PackSampleRow(const SamplingParams& params,
-                                                        const SamplingKey& key) {
+                                                        const SamplingKey& key, std::int32_t forced,
+                                                        std::uint32_t top) {
   const auto word = [](std::uint64_t v, bool high) {
     return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(high ? v >> 32U : v));
   };
@@ -413,40 +414,109 @@ std::array<std::int32_t, kSampleRowWords> PackSampleRow(const SamplingParams& pa
           word(key.stream, false),
           word(key.stream, true),
           word(key.position, false),
-          word(key.position, true)};
+          word(key.position, true),
+          forced < 0 ? -1 : forced,
+          std::bit_cast<std::int32_t>(top)};
 }
 
 SampleRecord UnpackSampleRecord(std::span<const std::int32_t, kSampleRecordWords> words) {
-  return {.token = words[0],
-          .status = words[1],
-          .logprob = std::bit_cast<float>(words[2]),
-          .logsumexp = std::bit_cast<float>(words[3])};
+  const auto u = [&](std::size_t i) { return std::bit_cast<std::uint32_t>(words[i]); };
+  SampleRecord record{
+      .token = words[0],
+      .status = words[1],
+      .logprob = std::bit_cast<float>(words[2]),
+      .logsumexp = std::bit_cast<float>(words[3]),
+      .logit = std::bit_cast<float>(words[4]),
+      .rank = u(5),
+      .count = std::min(u(6), kSampleTopMost),
+      .lse = std::bit_cast<double>(std::uint64_t{u(8)} | (std::uint64_t{u(9)} << 32U)),
+      .top = {}};
+  for (std::size_t j = 0; j < kSampleTopMost; ++j)
+    record.top[j] = {.id = words[10 + (2 * j)], .logit = std::bit_cast<float>(words[11 + (2 * j)])};
+  return record;
 }
 
 std::array<std::int32_t, kSampleRecordWords> PackSampleRecord(const SampleRecord& record) {
-  return {record.token, record.status, std::bit_cast<std::int32_t>(record.logprob),
-          std::bit_cast<std::int32_t>(record.logsumexp)};
+  std::array<std::int32_t, kSampleRecordWords> words{};
+  const auto lse = std::bit_cast<std::uint64_t>(record.lse);
+  words[0] = record.token;
+  words[1] = record.status;
+  words[2] = std::bit_cast<std::int32_t>(record.logprob);
+  words[3] = std::bit_cast<std::int32_t>(record.logsumexp);
+  words[4] = std::bit_cast<std::int32_t>(record.logit);
+  words[5] = std::bit_cast<std::int32_t>(record.rank);
+  words[6] = std::bit_cast<std::int32_t>(record.count);
+  words[8] = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(lse));
+  words[9] = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(lse >> 32U));
+  for (std::size_t j = 0; j < kSampleTopMost; ++j) {
+    words[10 + (2 * j)] = record.top[j].id;
+    words[11 + (2 * j)] = std::bit_cast<std::int32_t>(record.top[j].logit);
+  }
+  return words;
 }
 
 SampleRecord SampleRow(std::span<const float> logits, const SamplingParams& params,
-                       const SamplingKey& key, std::vector<SamplingCandidate>& scratch) {
+                       const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
+                       std::int32_t forced, std::uint32_t top) {
   const auto refused = [](SamplingError e) {
     return SampleRecord{.token = 0, .status = 1 + static_cast<std::int32_t>(e)};
   };
-  auto token = Sample(logits, params, key, scratch);
-  if (!token) return refused(token.error());
+  // The device's order: parameters, then the row, then the forced token.
+  if (!ParamsValid(params) || top > kSampleTopMost ||
+      (forced >= 0 && std::cmp_greater_equal(forced, logits.size())))
+    return refused(SamplingError::kInvalidParams);
   const auto scan = ScanLogits(logits);
   if (!scan) return refused(scan.error());
+  std::int32_t token = forced;
+  if (forced < 0) {
+    auto drawn = Sample(logits, params, key, scratch);
+    if (!drawn) return refused(drawn.error());
+    token = *drawn;
+  } else if (!std::isfinite(logits[static_cast<std::size_t>(forced)])) {
+    return refused(SamplingError::kInvalidLogits);
+  }
   double sum = 0;
   for (const float x : logits) {
     if (x > -kInfinity) sum += std::exp(static_cast<double>(x) - scan->max);
   }
   const double lse = static_cast<double>(scan->max) + std::log(sum);
-  return {.token = *token,
-          .status = 0,
-          .logprob = static_cast<float>(
-              static_cast<double>(logits[static_cast<std::size_t>(*token)]) - lse),
-          .logsumexp = static_cast<float>(lse)};
+  const float logit = logits[static_cast<std::size_t>(token)];
+  SampleRecord record{.token = token,
+                      .status = 0,
+                      .logprob = static_cast<float>(static_cast<double>(logit) - lse),
+                      .logsumexp = static_cast<float>(lse),
+                      .logit = logit,
+                      .rank = 0,
+                      .count = 0,
+                      .lse = lse,
+                      .top = {}};
+  if (top != 0) {
+    record.rank = 1;
+    for (const float x : logits) record.rank += static_cast<std::uint32_t>(x > logit);
+    Ranked(logits, top, scratch);
+    record.count = static_cast<std::uint32_t>(scratch.size());
+    for (std::size_t j = 0; j < scratch.size(); ++j)
+      record.top[j] = {.id = scratch[j].id, .logit = static_cast<float>(scratch[j].value)};
+  }
+  return record;
+}
+
+TokenScores ScoresOf(const SampleRecord& record) {
+  const auto score = [&](float logit) { return static_cast<double>(logit) - record.lse; };
+  TokenScores out{.logprob = score(record.logit), .top = {}};
+  const std::uint32_t count = std::min(record.count, kSampleTopMost);
+  out.top.reserve(count + 1);
+  bool token_seen = false;
+  std::uint32_t rank = 1;
+  for (std::uint32_t j = 0; j < count; ++j) {
+    const auto& pair = record.top[j];
+    if (j > 0 && pair.logit != record.top[j - 1].logit) rank = j + 1;
+    out.top.push_back({.id = pair.id, .logprob = score(pair.logit), .rank = rank});
+    token_seen = token_seen || pair.id == record.token;
+  }
+  if (record.rank != 0 && !token_seen)
+    out.top.push_back({.id = record.token, .logprob = out.logprob, .rank = record.rank});
+  return out;
 }
 
 std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> draft_logits,

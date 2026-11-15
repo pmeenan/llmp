@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "base/check.h"
+#include "execution/sampling.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/engine_vision.h"
 #include "runtime/prefill.h"
@@ -66,6 +67,14 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
         options.on_logits = [this](std::int32_t id, std::span<const float> row) {
           return this->literal->GeneratedRow(id, row) && this->exchange.Continue();
         };
+        // A plain step may score its row on the device instead (T6a-3).
+        if (const auto top = this->literal->generated_top();
+            top && *top <= execution::kSampleTopMost) {
+          options.on_scores = [this](std::int32_t id, const execution::TokenScores& scores) {
+            return this->literal->GeneratedRow(id, {}, &scores) && this->exchange.Continue();
+          };
+          options.score_top = *top;
+        }
       }
     }
     ~ChatWork() override {

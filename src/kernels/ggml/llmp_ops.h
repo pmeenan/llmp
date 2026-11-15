@@ -310,10 +310,14 @@ ggml_tensor* QRows(ggml_context* context, ggml_tensor* table, ggml_tensor* ids);
 enum class ArgmaxFlavor : std::int32_t { kNative = 0, kHostGreedy = 1 };
 ggml_tensor* Argmax(ggml_context* context, ggml_tensor* x, bool probability = false,
                     ArgmaxFlavor flavor = ArgmaxFlavor::kNative);
-// Each row's sampled token and scores (IR kSample's kRows kind, T6a):
-// `logits` F32 [vocabulary, rows] (packed rows, any whole-float row stride),
-// `rows` I32 [10, rows] (execution/sampling.h's PackSampleRow), into I32
-// [4, rows], each row's SampleRecord.
+// Each row's sampled (or forced) token and scores (IR kSample's kRows kind,
+// T6a): `logits` F32 [vocabulary, rows] (packed rows, any whole-float row
+// stride), `rows` I32 [kSampleRowWords, rows] (execution/sampling.h's
+// PackSampleRow), into I32 [kSampleRecordWords, rows], each row's
+// SampleRecord with up to kSampleTopMost top pairs (T6a-3).
+inline constexpr std::int64_t kSampleRowWords = 12;
+inline constexpr std::int64_t kSampleTopMost = 20;
+inline constexpr std::int64_t kSampleRecordWords = 10 + (2 * kSampleTopMost);
 ggml_tensor* SampleRows(ggml_context* context, ggml_tensor* logits, ggml_tensor* rows);
 
 // The fusions. `res` F32 [width, hc, t], `out` F32 [width, t], `inject` F32

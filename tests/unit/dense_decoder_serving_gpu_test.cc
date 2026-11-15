@@ -351,10 +351,19 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     const auto prompt = Tokens(0, 12);
     std::vector<std::uint32_t> published_positions;
     std::vector<std::int32_t> scored_ids;
+    std::vector<llmp::execution::TokenScores> host_scores;
     auto begun = Branch(0).BeginScoringPrompt(
         prompt,
         [&](std::int32_t id, std::span<const float> row) {
           if (!Finite(row, profile().vocab)) return false;
+          // The route's host scores read the tokenizer's choices below a
+          // wider head (completion_tokens.cc, RE-050), as the device does.
+          auto scored = llmp::execution::ScoreToken(
+              llmp::execution::VocabularyRow(
+                  row, profile().choices != 0 ? profile().choices : profile().vocab),
+              id, kDeviceTop);
+          if (!scored) return false;
+          host_scores.push_back(std::move(*scored));
           published_positions.push_back(life->sessions[0]->run().published);
           scored_ids.push_back(id);
           return true;
@@ -376,8 +385,58 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     }
     if (!Finite(life->sessions[0]->last(), profile().vocab))
       return std::unexpected("multi-row scoring frontier logits are not finite");
-    return FinishSessions();
+    if (auto finished = FinishSessions(); !finished) return finished;
+    // Every canary's head is device-sampled (none is padded beyond its choices).
+    if (!Engine().samples_on_device()) return std::unexpected("the device sampler is off");
+    // T6a-3: the same rows scored on the device (prereg-scores.json's
+    // prompt bound: 3e-5 of the host's double ScoreToken, top IDs in order
+    // but where adjacent host scores are within it).
+    if (auto cleared = Branch(0).Clear(); !cleared) return cleared;
+    std::vector<llmp::execution::TokenScores> device_scores;
+    std::vector<std::int32_t> device_ids;
+    auto device = Branch(0).BeginScoringPrompt(
+        prompt, [](std::int32_t, std::span<const float>) { return false; }, false);
+    if (!device) return std::unexpected(device.error());
+    life->sessions[0] = std::move(*device);
+    life->sessions[0]->ScoreOnDevice(
+        [&](std::int32_t id, const llmp::execution::TokenScores& scores) {
+          device_ids.push_back(id);
+          device_scores.push_back(scores);
+          return true;
+        },
+        kDeviceTop, false);
+    while (!life->sessions[0]->done()) {
+      if (auto advanced = life->sessions[0]->Advance(); !advanced) {
+        uncertain = true;
+        return advanced;
+      }
+    }
+    if (auto finished = FinishSessions(); !finished) return finished;
+    if (device_ids != scored_ids || device_scores.size() != host_scores.size())
+      return std::unexpected("device scoring published other rows than the host's");
+    constexpr double kBound = 3e-5;
+    for (std::size_t i = 0; i < host_scores.size(); ++i) {
+      const auto& h = host_scores[i];
+      const auto& d = device_scores[i];
+      if (std::abs(h.logprob - d.logprob) > kBound || h.top.size() != d.top.size())
+        return std::unexpected(
+            std::format("device score row {}: {} against the host's {}", i, d.logprob, h.logprob));
+      for (std::size_t j = 0; j < h.top.size(); ++j) {
+        const bool near_tie =
+            (j > 0 && std::abs(h.top[j].logprob - h.top[j - 1].logprob) <= kBound) ||
+            (j + 1 < h.top.size() && std::abs(h.top[j].logprob - h.top[j + 1].logprob) <= kBound);
+        const auto same =
+            std::ranges::find_if(h.top, [&](const auto& entry) { return entry.id == d.top[j].id; });
+        if ((h.top[j].id != d.top[j].id && !near_tie) ||
+            (same != h.top.end() && std::abs(same->logprob - d.top[j].logprob) > kBound))
+          return std::unexpected(std::format("device top {} of row {}: {} ({}) against {} ({})", j,
+                                             i, d.top[j].id, d.top[j].logprob, h.top[j].id,
+                                             h.top[j].logprob));
+      }
+    }
+    return {};
   }
+  static constexpr std::uint32_t kDeviceTop = 5;
 
   rt::Status Prompts(Result& out) {
     const std::uint32_t slots = profile().slots;
