@@ -790,3 +790,288 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   families whose peak was measured below their declaration run as
   `--gpu-functional` (none yet; `models-split --class functional` applies
   this rule per host).
+
+
+## AGENTS.md detail (moved verbatim 2026-11-15)
+
+AGENTS.md keeps each rule in brief; this section holds the full text it was
+condensed from (rules 9, 10, 11 and 13, the repository layout and the doc map
+descriptions). Where the two differ in wording, AGENTS.md's rule governs and
+this is its elaboration.
+
+### Product behaviour detail (AGENTS.md rule 11, full text)
+Preserves every example and parenthetical the draft trimmed (modulo-indexed logits as decision
+scores; llama.cpp/HF/upstream decoder as references; "as the claim requires"; constants rewritten
+as arithmetic expressions; /mnt/llm/checkpoints; engine-components.md pointer; 168 h, "configurable",
+"to survive an idle weekend", "spilled, not cleared"; "calibrated", "aggregate utilization", "on a
+model's next unit"; "fusion, reduction order", "a bit-exact reference path may exist where cheap",
+"early development, no users", "judge by the speed gate and reference quality"; speed-policy cost
+list "(shape, batch, acceptance, calibration)"; the gate parentheticals; importer examples (trailing
+bytes, unscaled weights by dtype, per-tensor mixed encodings, sizes/extents/overlaps, path escapes,
+"filesystem access control is the user's job", "another owner"); block-scale atom order example; the
+small per-channel fold sentence). Begin with: "AGENTS.md rule 11 states each direction; this is its
+full text with examples."
+
+```
+11. **Product behaviour agents must not undo.** Each is an owner direction;
+    detail is in the cited place.
+    - *Correctness over expedience; never fabricate or substitute surrogate
+      behaviour (owner, 2026-11-02; proposed as D-128).* Make the code meet
+      the claims rather than downgrading the claims. A route, component,
+      mapping, or feature that cannot perform the real model computation must
+      refuse honestly (`400` / `Rule::kUnsupported`), never return synthetic or surrogate
+      output (e.g. `tanh` of language-model logits as PCM audio or MP4 `mdat`
+      bytes, modulo-indexed logits as decision scores, EOS tokens in place of
+      media encoder embeddings, or generic MLP stand-in components and
+      invented tensor names in place of real checkpoint architectures). Never
+      mark a plan item `[x]` or a `docs/model-support.md` entry served or
+      qualified without an executed comparison against an independent
+      reference (`llama.cpp`, HF, upstream decoder) on real weights, or a
+      recorded speed measurement against the named comparator, as the claim
+      requires; same-author FP64 formulas on synthetic one-layer fixtures do
+      not count. Never loosen test bounds or rewrite constants as arithmetic
+      expressions to evade `tools/llmp_boundaries.py` or a failing test; fix
+      the code or report the failure. Reviewers must verify claims directly
+      against the code, archived checkpoint headers/configs on
+      `/mnt/llm/checkpoints`, upstream sources, and actual Spark job logs,
+      never from a builder's summary.
+    - *Every quant of every supported model runs and is competitively fast;
+      there is no "served checkpoint".* A win on one format is generalized
+      across the formats and shapes the architecture uses and measured on
+      more than one checkpoint; coverage is reported by format (EXL3 and
+      NVFP4 matter as much as GGUF). docs/engine-components.md.
+    - *Every model batches concurrent requests;* a FIFO queue is not an
+      implementation. Build batching into the shared skeleton and measure
+      C1/C2/C4 against the comparator.
+    - *Memory pressure frees by measured restore cost per byte, cheapest
+      first.* Starting order: inactive read-only weights, then state that can
+      be persisted (spilled, not cleared), then what cannot be (graphs);
+      measured costs override the tiers. LRU within a kind; plan and graph
+      caches have no fixed count caps; spilled state is kept 7 days
+      (168 h, `[memory] retention_hours`, configurable; owner 2026-10-20,
+      to survive an idle weekend).
+      docs/runtime-serving.md ("The reclaim order"), D-055.
+    - *Limits come from real resources only* (RAM, disk, descriptors,
+      context, format bounds): no time caps or abuse-motivated count caps;
+      keep long work cancellable and recover a genuine hang; defaults are
+      permissive (D-102).
+    - *Throughput beats cancel latency and cadence:* size prefill chunks and
+      similar knobs for the fastest measured option within memory bounds,
+      and with several streams choose what finishes all the work soonest
+      (aggregate utilization), not fair time-sharing; cancellation only has
+      to land between chunks. A starvation bound (judgment default 60 s of
+      calibrated unit time, configurable) keeps every admitted request on a
+      model's next unit coming so no client times out; it reorders work, never
+      refuses or cancels it (owner, 2026-10-20; D-102).
+    - *Speed over bit-exactness, at the same quality.* Default paths may
+      change bits (fusion, reduction order) but keep output quality; a
+      bit-exact reference path may exist where cheap. Anything that trades
+      quality for speed (quantized KV or attention, approximate sampling,
+      lossy transcodes, FP8 image linears) is a per-alias mode, off by
+      default (D-108, D-085). No bit or format compatibility with v0
+      artifacts or retired runners is owed: early development, no users
+      (owner, 2026-10-15); judge by the speed gate and reference quality.
+    - *A speed-only feature must win where it runs (owner, 2026-11-15).*
+      D-085's 1.10x band is for changes not meant to change speed. A feature
+      whose only purpose is speed (speculation, a fast path, a fusion) runs
+      only in cells where it is at least 1.05x the better baseline (or a
+      smaller gain shown by at least 3 runs per arm with non-overlapping
+      ranges); elsewhere its policy picks the baseline, and
+      running anywhere it is slower is a failed gate. That policy is generic
+      engine logic driven by measured costs (shape, batch, acceptance,
+      calibration), never a per-model or per-family switch.
+    - *Gates measure quality, not agreement (owner, 2026-11-05).* A gate
+      compares against an independent truth (upstream code, an exact FP32
+      or BF16 forward, a same-format reference) within that truth's own
+      measured variance on the axis tested. It never demands equality to
+      llmpalooza's own solo or unbatched output, nor to one engine's
+      arithmetic (a precision mode, activation quantization or batch
+      behaviour another engine lacks). Where the reference cannot exercise
+      the axis (it does not batch, or batches differently), measure
+      quality against truth rather than borrowing an unrelated spread.
+      Exact checks are for invariants that must hold (no cross-request
+      leak, bit-reproducible at a fixed composition). A result measured
+      closer to the truth than the reference passes even where it falls
+      outside the reference's agreement spread: being more accurate than
+      another engine is not a failure (owner, 2026-11-13). Before refusing a
+      feature or leaving a quant unqualified on a failed gate, check
+      whether the gate measured agreement or quality, and re-gate on
+      quality if it was agreement.
+    - *The importer is permissive and trusts the environment.* Accept any
+      input whose tensors can be described correctly (trailing bytes, unscaled
+      weights described by dtype, per-tensor mixed encodings); refuse only
+      what is ambiguous, inconsistent (sizes, extents, overlaps), of unknown
+      encoding or unsafe (path escapes), and keep content bounds and fuzzing
+      (D-009, D-109). No ownership, permission, FUSE or inode trust walks:
+      filesystem access control is the user's job. Files the runtime creates
+      are private (0600/0700); another owner or looser modes are warned about,
+      not refused (D-073, D-105 as amended).
+    - *Platform-specific work happens at import* (owner, 2026-10-15): lossless
+      relayouts a fast kernel needs (e.g. block-scale atom order for stacked
+      NVFP4 experts) are done once by the importer, chosen by tensor role and
+      encoding (never architecture), recorded as layouts (D-108, D-113), and
+      decodable by the CPU references; never at load time. Small
+      per-channel parameters may be folded wider at import when it saves
+      run-time work; bulk weights never widen (D-108 as amended).
+```
+
+### Host limits (AGENTS.md rule 9, full text)
+Draft trimmed: "(the owner's lock tool, where installed)"; the backfill clause (already covered by
+the backfill paragraph in this section — keep the verbatim clause anyway); "measurement jobs"
+phrasing; "early stop only on a failed gate"; "staged on spark and copied to spark-b" (now in draft
+rule 14); "It runs latency-sensitive measurements".
+
+```
+9. **Hosts: the workstation stays quiet.** It runs latency-sensitive
+   measurements, so locally run only light commands (edits, version control,
+   rsync/ssh, grep, short scripts, clang-format on a few files). Builds, test
+   suites, linters over many files and anything that keeps cores busy run on a
+   Spark through the installed `~/.local/bin/spark-job` (`--gpu` exclusive only for
+   timing (speed gates, benchmarks, profiles) and for `models` selections that
+   load DeepSeek or Qwen3.8, so plain `-L models`; everything else on a GPU,
+   quality gates and dumps included, is `--gpu-functional --mem SIZE` at its
+   measured peak, beside builds while it fits;
+   `--shared`, at most two at a time, for builds and other tests (`--gpu` jobs drop the page cache first, `--keep-cache` opts out; owner, 2026-11-15); never a
+   build beside timing work), or, if
+   it needs the workstation, under `hostlock shared --label "llmp: <what>" --
+   <cmd>` (the owner's lock tool, where installed), waiting for its turn
+   rather than working around it; when both Sparks are timing-bound,
+   compile-only checks may run there too (owner, 2026-11-12), and builders
+   may compile the `cross` preset there under the hold and run its static
+   test binaries on a Spark through `tools/cross-run` (owner, 2026-11-13;
+   docs/workflow.md). Measurement
+   jobs fail fast: a probe first, last failures first, `--stop-on-fail`,
+   early stop only on a failed gate (docs/workflow.md). No `nohup`,
+   no log-marker or `pgrep` polling loops, an explicit timeout on every
+   job (600 s by default; longer whenever splitting would repeat work
+   such as a model load or a long prefill, or the work is indivisible:
+   owner, 2026-11-05; a `--shared` or `--gpu-functional` job whose timeout
+   ends before a waiting `--gpu` job could start anyway is backfilled ahead
+   of it), and never
+   copy a build directory between paths (CMake caches absolute paths; sync
+   sources with `rsync -rlpc --exclude=/build --exclude=/.env`: the token
+   never leaves the workstation). Job steps call
+   `~/.local/bin/mise`. Checkpoints come from the model archive (rule 14),
+   staged on `spark` and copied to `spark-b` over the direct link. Details: docs/workflow.md
+   ("Long runs on the Sparks"), docs/environment.md.
+```
+
+### Check cadence rule (AGENTS.md rule 10, full text)
+(Draft keeps all operative parts; this preserves the original phrasing and order.)
+
+```
+10. **Checks run once per slice, with narrow scope and dual-Spark parallelism**
+    (owner, 2026-10-21 and 2026-10-26). While iterating, build the touched
+    targets and run targeted tests, the shared `-LE 'models|timing'` set and
+    only the model tests of the areas touched; the full all-models sweep and
+    the `cpu` preset build wait for milestone closeout. Use `spark` and
+    `spark-b` in parallel and re-import only artifacts whose output changed.
+    A slice lands after its targeted tests and the `gpu`/`models` tests of
+    the touched areas pass on the merged tree; the full shared set runs at
+    integration checkpoints (every 3–5 slices or a wave's end) and at
+    milestone closeout (owner, 2026-11-04); CPU-only tests run as
+    `--shared` jobs. Never hand off broken, read any `Skipped`
+    result with `-V` (RE-053), and say which checks ran where.
+    docs/workflow.md ("Check cadence", "Focused optimization checks").
+```
+
+### Orchestration and token economy (AGENTS.md rule 13, full text)
+Draft trimmed the mechanical-work examples "(searches, inventories, log and test triage, harness
+runs, doc-only edits, rerun recipes)" and sonnet's slice list "(serving, API, config, importer
+mappings, tools, docs, reference scripts, gate runs)". Note: builder-rules.md also says the reviewer
+is opus only for heavy-path changes, otherwise sonnet at medium, and mechanical helpers sonnet or
+haiku at low effort; the orchestrator may want those lines here too.
+
+```
+13. **Orchestrating other agents.** Use a smaller, cheaper model for
+    mechanical work (searches, inventories, log and test triage, harness
+    runs, doc-only edits, rerun recipes) and the strongest for design,
+    heavy-path review and challenge, and debugging. Give every builder and
+    reviewer these rules and the same host limits, and keep merges and merge
+    checks with the main agent. Keep the pipeline full: several small
+    slices at once, review beside gates, fillers while waiting
+    (docs/workflow.md, "Keeping the pipeline full"). M3.6's specifics are in
+    docs/engine-components.md ("Migration and its gate").
+    *Token economy (owner, 2026-11-13):* the strongest model is reserved
+    for heavy-path builders (kernels, lowering, graphs, paging, numerics),
+    adversarial reviews and debugging; sonnet builds ordinary slices
+    (serving, API, config, importer mappings, tools, docs, reference
+    scripts, gate runs). Set effort explicitly on every agent: low for
+    mechanical work, medium for everything else, opus included; high only
+    where a task is expected to really need it (a problem a medium attempt
+    did not crack). Agents read logs, diffs and
+    transcripts by `tail`/`grep` or through a sonnet subagent that returns
+    only its conclusion, hand off at about 60% context with a state list,
+    decide quality questions under rule 11 instead of handing back, and
+    keep hand-backs under about 60 lines.
+```
+
+### Repository layout (full rows)
+The draft shortened every row; these are the full originals (tools/, tests/support, tests/unit, CMake
+presets with the host GNU linker on Spark and `project(VERSION)`/LlmpVersion.cmake, third_party patch
+list, LICENSE detail, packaging notices, benchmarks/retained_backing, src/ module list).
+
+```
+| Path | What lives there |
+| --- | --- |
+| `docs/` | Vision, plan, architecture, decisions, features, rough edges, workflow |
+| `docs/ideation.md` | The kickoff design brief (2026-09-20). Frozen origin document with source links; the living docs above supersede it where they differ |
+| `LICENSE`, `LICENSES/`, `NOTICE` | Apache-2.0, the license for all llmpalooza-authored code (D-003; dependency policy in D-017); the text of every license a file declares; the attribution notice. Every file carries SPDX tags in its header, or in a `.license` sidecar if it cannot hold a comment (D-029, D-071) |
+| `CHANGELOG.md` | Keep a Changelog; a change with user-visible effect adds its line (D-062) |
+| `mise.toml`, `mise.lock` | mise tasks (`setup`, `prepare`, `doctor`, `build`, `test`, `deploy`) and the pinned Python that runs `tools/` (D-070) |
+| `toolchains/` | The SDK manifest, artifact lock, host prerequisite lists and the provenance records of everything that builds llmpalooza ([README](toolchains/README.md); D-049, D-070, D-071) |
+| `third_party/` | The source lock: every third-party source component, prepared into `build/sources/` by `mise run prepare` ([README](third_party/README.md); D-017, D-057), and in `patches/` the reviewed changes to them (GGML's, ExLlamaV3's, CUTLASS's, ds4's, FFmpeg's and dav1d's, D-077) |
+| `CMakeLists.txt`, `CMakePresets.json`, `cmake/` | The build: presets `native` (CUDA for `sm_121` and the discrete `sm_86`, D-082; test preset `native-gpu` runs its `gpu-discrete` tests on the workstation's GPU), `cpu`, `cross` and `spark-native` (GB10 only) use the SDK (plus the host GNU linker on Spark) and the prepared sources (`LlmpSources.cmake`); `project(VERSION)` and the version derived from Git on every build (`LlmpVersion.cmake`, D-062); outputs and the build receipt go to the ignored `build/<preset>/` |
+| `src/` | llmpalooza's modules, one directory per module of the [layers](docs/architecture.md#layers-and-dependency-rules): `base/`, `platform/`, `providers/` (`fake/`, `cuda/`), `config/`, `catalog/`, `memory/`, `scheduler/`, `tokenizer/`, `chat/`, `pdf/`, `format/`, `ir/`, `spec/`, `components/`, `model/`, `execution/`, `artifact/`, `planner/`, `kernels/` (`common/`, `reference/`, `decode/`, `ggml/`, `exl3/`, `paging/`, `device/`, `compose/`), `engine/`, `runtime/`, `import/` and `cli/` |
+| `packaging/` | `llmp.service`, the sysusers and tmpfiles files, the maintainer scripts, the annotated example configuration, the notice texts the package needs and the arm64 install test; CPack settings (D-063, D-074) |
+| `.clang-format`, `.clang-tidy`, `.clangd` | Style and lint configuration (D-059); clangd reads `build/native` |
+| `tests/toolchain/` | The toolchain contract (C++23, GCC 16.2 runtime, no exceptions, libstdc++ assertions in the test presets (D-083), explicit targets, static runtimes, GoogleTest), tested in each profile's binaries |
+| `tests/jobs/` | The confined-job proof, which `tools/job-proof` runs in delegated cgroups (D-074) |
+| `benchmarks/` | Measurement harnesses, built but never run by CTest; their reports live under `docs/experiments/`. `retained_backing/` holds the retained-backing replay and its candidate designs, which unit tests cover |
+| `tests/unit/`, `tests/version/`, `tests/smoke/` | Module unit tests (GoogleTest; a `std::expected`'s error is read through `tests/support/expected_error.h`, D-083; `tests/unit/data/` holds the tokenizer corpus and reference fixtures, and the `models` label marks tests that need the model files on a Spark); the version rules on synthetic repositories, and `llmp --version` against the receipt; `llmp doctor` on each host, requiring a clean report on a GB10 (`gpu`) |
+| `tests/sources/` | The source mechanism: the receipt and the compile/link inventory against the lock, and D-057's gates on a synthetic lock |
+| `tests/support/` | Test and benchmark support, never linked into production binaries (configure checks): the safe reading of a `std::expected`'s error (D-083), the launch recorder and the executed-plan recording that `docs/experiments/backend-proof-p2/plan_compare.py` compares with the FP16 bridge's recorded plan; the harnesses' names for the engine's paged node and the scheduler's task programs (`paged_node.h`, `paged_programs.h`, D-096); a writer of small v1 artifacts and compositions for tests (`artifact_writer.h`, D-113); the families' profile values for specs synthesized from fixture tables (`families/`, `fixture_source.h`), and the frozen v1 digests and the published v1 store's IDs (`v1_frozen.h`) |
+| `tools/` | `setup` (SDK, then sources), `setup-toolchain` and `check-toolchain` (the SDK), `prepare-sources` and `inspect-sources` (the source lock), `build` (the build, test, deploy and package tasks; the package's documents and inventory in `llmp_package.py`), `job-proof` (the confined-job proof), `spark-job` (detached long runs on a Spark, supervised and waited on; required, docs/workflow.md), `models-split` (the `models` tests split by family across both Sparks, `mise run test:models`), `run-target` (runs cross-built tests under qemu-user or over SSH), `gen-unicode-tables` (the tokenizer's tables from pinned UCD files, D-088), `nsys_steps.py` (matched GPU-step comparison of two nsys traces, docs/optimization-inventory.md), `pdl_audit.py` (memory accesses a CUDA build schedules before a kernel's PDL wait, RE-069), `speed_gate.py`, `assistant_gate.py`, `quality_pair.py`, `swap_table.py` and `k1_quality.py` (M3.6's migration-gate tools: the matched 1% speed protocol, quality pairing, the swap table and the KV-encoding quality run; docs/experiments/m36-baselines), `reference/` (committed golden generators for independent-reference tests, run in pinned containers), `clients/` (third-party clients run against a server: the TypeSafe SDKs), `source_manifest.py` (a commit's or a synced copy's reproducible source digest, so a record's "built from commit Y" can be checked), `cross-run` (workstation-built `cross` test binaries run on a Spark under spark-job), `refbuild` (a commit's reference build, kept once per host, for a gate's old arm; docs/workflow.md), `archive-model`, `archive-catalog` and `stage-model` (the model archive's interim writers and readers, `llmp_archive*.py`, `llmp_hub.py`; docs/model-archive.md) and `check` (the `check`, `check:full` and `check:spark` tiers, D-061; its header check is `llmp_headers.py`, its portability boundary check `llmp_boundaries.py`) |
+| `.devcontainer/` | The digest-pinned reference container (D-012, D-061) |
+```
+
+### Doc map detail
+Each doc's own content already covers these; paste only if the orchestrator wants the long
+descriptions kept somewhere (e.g. optimization-inventory "consumers as of cc70d69" is kept in the
+draft; runtime-serving's "chat and swap-table commands", portability's "each model's minimum
+primitive set, the runners' shared skeleton", engine-components' "where each retired transfer
+lands" are trimmed).
+
+```
+| Doc | Read when the task needs |
+| --- | --- |
+| [docs/plan.md](docs/plan.md) | What to work on, milestone scope, exit criteria — what "done" means |
+| [docs/m0-record.md](docs/m0-record.md) | Where an M0 result came from: each planning task, spike and reference run with its evidence links and caveats. Frozen history |
+| [docs/m1-record.md](docs/m1-record.md) | Where an M1 result came from: each bootstrap item's outcome, verification hosts and hand-offs. Frozen history |
+| [docs/m2-record.md](docs/m2-record.md) | Where an M2 result came from: each resource-core and backend-proof item's outcome, commits, reports and caveats, and the gate. Frozen history |
+| [docs/m3-record.md](docs/m3-record.md) | Frozen M3 task history, accepted speed exceptions, final profile/quality and swap evidence, build/package checks and work handed on |
+| [docs/m35-record.md](docs/m35-record.md) | The in-progress M3.5 record: the memory modes, U1–U10 and the foundation review's F-series fixes with their commits, results and evidence links (frozen when M3.5 closes) |
+| [docs/m36-record.md](docs/m36-record.md) | Frozen M3.6 record: exit-criteria evidence, final speed table, owner decisions, accepted exceptions, the classified review follow-ups and work handed on to M3.5, M4 and M9 |
+| [docs/vision.md](docs/vision.md) | Why the project exists, who it's for, success criteria, non-goals |
+| [docs/features.md](docs/features.md) | The feature matrix: confirmed scope, proposed additions, open questions |
+| [docs/architecture.md](docs/architecture.md) | System map: processes, components and layers, request path, data model, memory and residency, providers, errors, pager invariants; links the detailed designs |
+| [docs/environment.md](docs/environment.md) | Workstation and Spark inventories, links, NAS and certificates, and the M0 platform measurements behind D-032–D-034 |
+| [docs/decisions.md](docs/decisions.md) | Settled choices (D-NNN). Scan headings; read only the entries your task touches |
+| [docs/rough-edges.md](docs/rough-edges.md) | Findings log (RE-NNN). Grep before adding a finding or debugging weirdness |
+| [docs/upstream/](docs/upstream/README.md) | Per upstream project, what to send upstream: fixes, limitations and llmpalooza's patches, each entry a standalone handoff |
+| [docs/async-model.md](docs/async-model.md) | The D-048 task/completion design: thread roles, submission/completion protocol, cancellation versus retirement, bounded queues; the internal contract M2 builds on |
+| [docs/runtime-serving.md](docs/runtime-serving.md) | How `llmp-runtime` serves models (D-096): the engine module, `[models]` in the configuration, registration, the full swap, turns, the `chat` and `swap-table` commands, and the chat route with its listeners, intake bounds and connections (D-097) |
+| [docs/engine-components.md](docs/engine-components.md) | M3.6's design: components, the graph IR, the format layer and its ladder, the native importer, execution, partitioning, the migration gate and where each retired transfer lands |
+| [docs/engine.md](docs/engine.md) | The engine's runner skeleton and how a new model family plugs in: what a runner holds, its life, and where the long-context work goes |
+| [docs/artifact-format.md](docs/artifact-format.md) | The experimental v0 prepared-artifact format (D-056): container, manifest/index schema, layout and page-in rules, worked examples |
+| [docs/model-archive.md](docs/model-archive.md) | The NAS model archive (D-114): downloader quickstart, layout, revision manifests, the catalog relating quantizations and versions, verification, staging, import from and install into it |
+| [docs/model-support.md](docs/model-support.md) | The model support matrix: each model and drafter llmpalooza runs, its pin, artifact, template hash, tokenizer, decoding modes, evidence, divergences and status |
+| [docs/portability.md](docs/portability.md) | Other GPU platforms and OSes: where vendor and Linux code may live (the boundary check), the device runtime and platform seams, the registry's primitive-fallback rule and each model's minimum primitive set, the runners' shared skeleton, distribution |
+| [docs/optimization-inventory.md](docs/optimization-inventory.md) | The catalog of optimization techniques with their measurements, consumers as of `cc70d69` (the per-family transfer record, frozen by D-107) and shape/format limits, including useful pieces of rejected kernels; read before proposing another kernel experiment |
+| [docs/tokenizer.md](docs/tokenizer.md) | The native tokenizer, chat renderers, stop tokens and sampling: pre-tokenizers, bounds, Unicode tables, agreement with the references, template hashes |
+| [docs/tool-calls.md](docs/tool-calls.md) | Tool-call interpretation: the protocol-neutral interpreter, the output grammar, forced spans, sampling masks, the Gemma history correction and what is qualified |
+| [docs/client-api-baseline.md](docs/client-api-baseline.md) | The M5 inference API contract: routes, client profiles, front-door, status and keepalive rules; links the Ollama, vLLM and OpenRouter assessments |
+| [docs/deepinfer-assessment.md](docs/deepinfer-assessment.md), [flare](docs/flare-assessment.md), [flashstates](docs/flashstates-assessment.md), [foundry-local](docs/foundry-local-assessment.md), [humming](docs/humming-assessment.md), [hyperkernel](docs/hyperkernel-assessment.md), [locals](docs/locals-assessment.md), [tensorfold](docs/tensorfold-assessment.md) | Assessments of other engines and kernel sources: what to take, what not to, and the plan items they produced |
+| [docs/xgrammar-audit.md](docs/xgrammar-audit.md), [tilekernels-audit.md](docs/tilekernels-audit.md) | License and source audits for XGrammar and TileKernels (no code copied; also summarized in docs/licensing.md) |
+| [docs/ideation.md](docs/ideation.md) | The full original reasoning and source links behind a constraint. Long; read the section you need, not the whole file |
+```
