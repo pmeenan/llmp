@@ -228,7 +228,9 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     // (attention runs per row over the segment's cells): the rows share one
     // read class (the verify is shortened before it crosses one).
     if (shape.row_invariant && shape.phase == planner::Phase::kVerify && s.rows > 1 &&
-        LoneRead(shape.stage, s.past, 1) != s.read_cells) {
+        (LoneRead(shape.stage, s.past, 1) != s.read_cells ||
+         model::ChunkReadClass(slots_.layout(shape.stage), s.past, 1, shape.read_align) !=
+             model::ChunkReadClass(slots_.layout(shape.stage), s.past, s.rows, shape.read_align))) {
       return Error(std::format("slot {}'s row-invariant verify crosses a read class", s.slot));
     }
   }

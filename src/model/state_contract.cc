@@ -57,7 +57,12 @@ std::optional<std::uint64_t> CellsOf(const StateTensorContract& t, std::uint32_t
     case CellRule::kPerPosition:
       return Pad(context, t.cell_pad);
     case CellRule::kRing:
-      return Pad(std::min<std::uint64_t>(context, std::uint64_t{t.window} + max_rows), t.cell_pad);
+      // A chunked ring holds two chunks (ChunkReadOf), and always a chunk's
+      // rows beside its window.
+      return Pad(std::min<std::uint64_t>(
+                     context, std::max<std::uint64_t>(t.chunked ? 2 * std::uint64_t{t.window} : 0,
+                                                      std::uint64_t{t.window} + max_rows)),
+                 t.cell_pad);
     case CellRule::kPerBlock:
       if (t.basis == BlockBasis::kPositions) {
         return Pad(std::max<std::uint64_t>(1, CeilDiv(context, t.block_ratio)), t.cell_pad);
@@ -116,6 +121,7 @@ std::optional<std::string> Invalid(const StateTensorContract& t) {
   if (t.fixed_cells != 0 && t.cells != CellRule::kFixed && t.cells != CellRule::kPositionRing) {
     return "only fixed state or a position ring declares fixed cells";
   }
+  if (t.chunked && t.cells != CellRule::kRing) return "only a ring is chunked";
   if (t.row_carry != 0 && t.cells != CellRule::kPerRow) {
     return "only per-row state declares a row carry";
   }
@@ -436,6 +442,35 @@ const StateLayoutDerived::Item* BorrowedItem(const StateLayoutDerived& target,
     }
   }
   return nullptr;
+}
+
+std::optional<ChunkRead> ChunkReadOf(std::uint64_t past, std::uint64_t rows, std::uint32_t window,
+                                     std::uint64_t capacity, std::uint32_t align) {
+  if (window == 0 || align == 0 || rows == 0 || capacity > 2 * std::uint64_t{window} ||
+      past > std::numeric_limits<std::uint64_t>::max() - rows)
+    return std::nullopt;
+  const std::uint64_t chunk = past / window;
+  if (chunk == 0 || (past + rows - 1) / window != chunk) return std::nullopt;
+  const std::uint64_t first = (chunk % 2) * std::uint64_t{window};
+  // Below two chunks of cells no position has wrapped (the ring is the
+  // context), so chunk 1 is the cells from `window` too.
+  if (first >= capacity) return std::nullopt;
+  const std::uint64_t live = past + rows - (chunk * window);
+  const std::uint64_t aligned = CeilDiv(live, align) * align;
+  return ChunkRead{.first = first, .count = std::min(aligned, capacity - first)};
+}
+
+std::uint64_t ChunkReadClass(const StateLayoutDerived& layout, std::uint64_t past,
+                             std::uint64_t rows, std::uint32_t align) {
+  std::uint64_t value = 0;
+  for (const Item& item : layout.items) {
+    if (!item.contract.chunked) continue;
+    const auto read = ChunkReadOf(past, rows, item.contract.window, item.cells, align);
+    // Every read distinct: a whole read, or its first cell and count.
+    const std::uint64_t code = read ? ((read->first << 32U) ^ (read->count << 1U)) : 1;
+    value = (value * 0x100000001b3ULL) ^ code;
+  }
+  return value;
 }
 
 bool ReadsFrozen(const StateLayoutDerived& layout) {
@@ -922,6 +957,7 @@ std::string KeptLayoutId(const base::Sha256Digest& spec,
           t.target_writes ? 1 : 0, item.cells, item.offset, item.bytes,
           t.borrowed_from_target ? 1 : 0));
       if (t.replayable) hash.Update("replayable\n");
+      if (t.chunked) hash.Update("chunked\n");
     }
     for (const auto& b : s.borrowed) {
       hash.Update(std::format("borrowed {} {} {}:{} {} {}\n", b.layer, b.tensor,

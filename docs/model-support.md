@@ -2170,6 +2170,17 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).
   Supports clamped SwiGLU (`swiglu_oai`), separate output gate (`attention.dense`), expert bias
   and router bias on `softmax_topk`, and unweighted QK-norm.
+- **Llama 4 Scout 17B-16E (F7a, 2026-11-15; text decoder, served from the `UD-Q4_K_XL` GGUF):** it
+  imports and runs on the existing mapping (chunked window-8,192 attention, NoPE layers with
+  temperature tuning, top-1 sigmoid routing, shared expert). Quality passes against llama.cpp v0.6.0 on
+  the same file: ten comparisons (short and past-the-chunk depth, five reference geometries) inside bounds
+  taken from llama.cpp's own spread, re-run on the final tree. Speed against llama.cpp on the same Spark
+  is better or within D-085 in every cell: 8K/32K prefill +40%/+27%, 8K/32K decode +14%/+11%, C1-C12
+  between +4% and -3%. Two fixes made that possible: the chunked layers read only their own chunk, and
+  the decode kernel rule was corrected for a GQA ratio of 5. One C4 request parts from its solo run at a
+  1.6-nat margin (batch-size arithmetic, I2; the contamination check passes). The NVFP4 checkpoint is refused at import (its stacked experts are
+  input-major with `_weight_scale` names: F7b). Vision tower: P3b-2.
+  [F7a report](experiments/m35-f7-llama4-scout/README.md).
 
 ## AWQ, GPTQ and compressed-tensors Models
 

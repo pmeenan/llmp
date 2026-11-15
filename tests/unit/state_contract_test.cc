@@ -1490,8 +1490,6 @@ TEST(StateContractTest, MeasureMutableVsWholePageCheckpointBytesOnQwen38AndDeepS
   }
 }
 
-}  // namespace
-
 // KV-shared layers (Gemma 4 E2B/E4B): a later layer's tensors name an
 // earlier layer's of the same name and geometry; they hold no bytes, the
 // layout keeps them beside the owner's item, and a layout with them has
@@ -1560,3 +1558,66 @@ TEST(StateContractTest, SharedTensorsNameAnEarlierOwnerAndHoldNoBytes) {
   EXPECT_TRUE(refused(both));
   EXPECT_FALSE(refused(shared("k", 512, 0)));
 }
+
+// A chunked ring (Llama 4's chunked layers) holds two chunks, so each
+// chunk's cells are contiguous from (chunk mod 2) * window, and a segment
+// within one chunk past the first reads only that chunk's positions through
+// its end, at the read alignment; chunk 0, rows crossing into the next
+// chunk, a ring of more than two chunks and a stage of no chunked ring read
+// the step's read cells.
+TEST(StateContractTest, AChunkedRingHoldsTwoChunksAndReadsOnlyItsSegmentsChunk) {
+  StateTensorContract k{.name = "k",
+                        .kind = StateKind::kRing,
+                        .cell_bytes = 2048,
+                        .cells = CellRule::kRing,
+                        .window = 8192,
+                        .chunked = true};
+  StateTensorContract plain = k;
+  plain.chunked = false;
+  const auto cells = [](const StateTensorContract& t, std::uint32_t context, std::uint32_t rows) {
+    const Layers layers = {{0, StateContract{.tensors = {t}}}};
+    auto layout = md::Layout(layers, context, rows);
+    EXPECT_TRUE(layout.has_value()) << layout.error();
+    return layout ? layout->items.at(0).cells : 0;
+  };
+  EXPECT_EQ(cells(k, 131072, 512), 16384U);
+  EXPECT_EQ(cells(plain, 131072, 512), 8704U);
+  EXPECT_EQ(cells(k, 12000, 512), 12032U);     // the context, padded: never wraps
+  EXPECT_EQ(cells(k, 131072, 10000), 18432U);  // a chunk's rows beside its window
+  StateTensorContract per_position{.name = "k", .cell_bytes = 2048, .chunked = true};
+  EXPECT_FALSE(md::Layout(Layers{{0, StateContract{.tensors = {per_position}}}}, 4096, 512));
+
+  using Read = md::ChunkRead;
+  EXPECT_FALSE(md::ChunkReadOf(8191, 1, 8192, 16384, 256));  // chunk 0: the step's read cells
+  EXPECT_EQ(md::ChunkReadOf(8192, 1, 8192, 16384, 256), (Read{.first = 8192, .count = 256}));
+  EXPECT_EQ(md::ChunkReadOf(8192 + 255, 1, 8192, 16384, 256), (Read{.first = 8192, .count = 256}));
+  EXPECT_EQ(md::ChunkReadOf(8192 + 256, 1, 8192, 16384, 256), (Read{.first = 8192, .count = 512}));
+  // Wrapped: chunk 2 in cells 0.., chunk 3 in cells 8192..
+  EXPECT_EQ(md::ChunkReadOf(16384 + 300, 4, 8192, 16384, 256), (Read{.first = 0, .count = 512}));
+  EXPECT_EQ(md::ChunkReadOf((3 * 8192) + 8000, 192, 8192, 16384, 1024),
+            (Read{.first = 8192, .count = 8192}));
+  // Below two chunks of context, chunk 1 follows chunk 0, capped at the cells.
+  EXPECT_EQ(md::ChunkReadOf(9000, 1, 8192, 12032, 256), (Read{.first = 8192, .count = 1024}));
+  EXPECT_EQ(md::ChunkReadOf(11990, 10, 8192, 12032, 4096), (Read{.first = 8192, .count = 3840}));
+  EXPECT_FALSE(md::ChunkReadOf(16000, 512, 8192, 16384, 256));  // crosses into chunk 2
+  EXPECT_FALSE(md::ChunkReadOf(8192, 1, 8192, 18432, 256));     // more than two chunks
+  EXPECT_FALSE(md::ChunkReadOf(0, 0, 8192, 16384, 256));        // no rows
+  EXPECT_FALSE(md::ChunkReadOf(100, 1, 0, 16384, 256));         // no window
+
+  // One class per chunk read: a verify of rows that stay in theirs keeps it.
+  StateTensorContract v = k;
+  v.name = "v";
+  const Layers layers = {{0, StateContract{.tensors = {k, v}}},
+                         {1, StateContract{.tensors = {plain}}}};
+  auto layout = md::Layout(layers, 131072, 512);
+  ASSERT_TRUE(layout.has_value()) << layout.error();
+  EXPECT_EQ(md::ChunkReadClass(*layout, 8192, 1, 256), md::ChunkReadClass(*layout, 8192, 200, 256));
+  EXPECT_NE(md::ChunkReadClass(*layout, 8192, 1, 256), md::ChunkReadClass(*layout, 8192, 300, 256));
+  EXPECT_NE(md::ChunkReadClass(*layout, 16382, 1, 256), md::ChunkReadClass(*layout, 16382, 4, 256));
+  EXPECT_NE(md::ChunkReadClass(*layout, 8192, 1, 256), md::ChunkReadClass(*layout, 0, 1, 256));
+  auto none = md::Layout(Layers{{0, StateContract{.tensors = {plain}}}}, 131072, 512);
+  ASSERT_TRUE(none.has_value());
+  EXPECT_EQ(md::ChunkReadClass(*none, 8192, 300, 256), 0U);
+}
+
+}  // namespace

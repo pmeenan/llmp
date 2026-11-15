@@ -658,7 +658,7 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
 }
 
 model::StateTensorContract Kv(std::string name, std::uint64_t width, std::uint32_t window,
-                              Encoding encoding) {
+                              Encoding encoding, bool chunked = false) {
   const bool ring = window != 0;
   // The format layer's cell size (model::CellBytes): a lossy encoding's
   // whole blocks once an alias opts in (D-108); F16's elements today.
@@ -670,6 +670,9 @@ model::StateTensorContract Kv(std::string name, std::uint64_t width, std::uint32
           .cell_bytes = *cell,
           .cells = ring ? model::CellRule::kRing : model::CellRule::kPerPosition,
           .window = window,
+          // Chunked attention (a chunk's positions see only their chunk's):
+          // a ring of two chunks, read a chunk at a time (ChunkReadOf).
+          .chunked = ring && chunked,
           // A verify's rejected rows are never read: past the kept prefix
           // (a cell a position), or in a ring, which holds a chunk's rows
           // beside its window (a verify's rows fit the chunk bound), so a
@@ -702,8 +705,9 @@ model::StateContract State(const Instance& in) {
     }
     return c;
   }
-  model::StateContract c{.tensors = {Kv("k", d.kv_heads * d.kd, d.window, d.kv_encoding),
-                                     Kv("v", d.kv_heads * d.vd, d.window, d.kv_encoding)}};
+  model::StateContract c{
+      .tensors = {Kv("k", d.kv_heads * d.kd, d.window, d.kv_encoding, d.chunked_attention),
+                  Kv("v", d.kv_heads * d.vd, d.window, d.kv_encoding, d.chunked_attention)}};
   if (d.borrowed) {
     // The target's tensors of these names in its layer: read, never written.
     for (auto& t : c.tensors) {
@@ -814,9 +818,11 @@ CellKey CellsOf(const Fragment& f, std::size_t tensor) {
             .recent = true,
             .whole = true};
   }
+  // As KeyOf keys the contract's (State): a chunked ring names its chunk.
   return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1),
           .ring = d.window != 0,
-          .frozen = d.borrowed};
+          .frozen = d.borrowed,
+          .chunk = d.window != 0 && d.chunked_attention ? d.window : 0U};
 }
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
@@ -1145,8 +1151,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     auto mask = f.step.Mask(s, cells, d.window, d.injected, false, d.chunked_attention);
     if (!mask) return std::unexpected(mask.error());
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read);
-    const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read);
+    // A chunked ring's segment reads its own chunk's cells (ReadFirst).
+    const std::uint64_t first = f.step.ReadFirst(s, cells);
+    const ir::TensorId keys =
+        EmitKvCacheView(b, f.State(s, 0), d.kd, d.kv_heads, read, false, first);
+    const ir::TensorId values =
+        EmitKvCacheView(b, f.State(s, 1), d.vd, d.kv_heads, read, false, first);
     if (f.step.row_invariant() && seg.rows > 1 && !d.explicit_scores) {
       // D-092's exact verify: the attention kernel's column tiles and KV
       // split follow the query rows, so each row attends alone, as its
@@ -1723,9 +1733,31 @@ const SpatialOps kAttentionDenseSpatial{
     .carry_shape = DenseSpatialCarry,
     .stateless_ref = DenseSpatialStateless};
 
+// A chunked ring's read of a segment (StepContext::ReadCells, ChunkReadOf):
+// 1 where it reads its cells whole (rows crossing into the next chunk),
+// else its chunk's parity and aligned cells, so steps whose chunk reads
+// differ never share a plan; the next past where that changes.
+model::ShapeParameterFact ChunkReadParameter(std::uint32_t rows, std::uint32_t past,
+                                             std::uint32_t window, std::uint32_t align) {
+  const std::uint64_t w = window;
+  if (rows == 0 || rows > w || align == 0) return {.value = 1};
+  const std::uint64_t chunk = past / w;
+  const std::uint64_t start = chunk * w;
+  const std::uint64_t end = std::uint64_t{past} + rows;
+  // Crossing until the rows start in the next chunk.
+  if (end > start + w) return {.value = 1, .next = start + w};
+  // Chunk 0 reads the step's read cells, as any ring does.
+  if (chunk == 0) return {.value = 0, .next = w - rows + 1};
+  const std::uint64_t aligned = (end - start + align - 1) / align * align;
+  return {.value = (aligned << 2U) | ((chunk % 2) << 1U),
+          .next = std::min(start + aligned - rows + 1, start + w - rows + 1)};
+}
+
 void ShapeParameters(const Instance& instance, std::uint32_t rows, std::uint32_t past,
-                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+                     std::uint32_t read_align, model::ShapeParameterSink& out) {
   const Dims d = DimsOf(instance);
+  if (d.chunked_attention && d.window != 0 && !d.stateless && !d.injected && !d.borrowed)
+    out.push_back(ChunkReadParameter(rows, past, d.window, read_align));
   if (d.longrope) {
     const bool use_long = (std::uint64_t{past} + rows > d.yarn.context);
     std::optional<std::uint64_t> next;

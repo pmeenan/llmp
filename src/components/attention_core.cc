@@ -106,17 +106,20 @@ ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId v
 }
 
 ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t dim,
-                             std::uint64_t kv_heads, std::uint64_t read_cells, bool direct_3d_f16) {
+                             std::uint64_t kv_heads, std::uint64_t read_cells, bool direct_3d_f16,
+                             std::uint64_t first_cell) {
+  // A cell is one row of the cache ([cell values, cells]).
+  const std::uint64_t offset = first_cell * b.tensor(cache).nb[1];
   if (direct_3d_f16 && b.tensor(cache).format.encoding != Encoding::kQ8_0) {
     const std::uint64_t el = 2;
     const std::uint64_t kv = dim * kv_heads;
     return b.View(cache, Shape({dim, read_cells, kv_heads}),
-                  {el, kv * el, dim * el, dim * el * kv_heads}, 0);
+                  {el, kv * el, dim * el, dim * el * kv_heads}, offset);
   }
   const format::Shape shape = Shape({dim, kv_heads, read_cells});
   auto format = b.tensor(cache).format;
   format.shape = shape;
-  return b.Permute(b.View(cache, shape, ir::NaturalStrides(format), 0), {0, 2, 1, 3});
+  return b.Permute(b.View(cache, shape, ir::NaturalStrides(format), offset), {0, 2, 1, 3});
 }
 
 ir::TensorId EmitSegmentQueries(ir::Builder& b, ir::TensorId q, std::uint64_t kd,

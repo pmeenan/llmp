@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -3718,6 +3719,80 @@ TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLay
         std::get<bool>(spec.stages[0].layers[0].components[0].Find("qk_norm_unweighted")->value));
     const auto valid = components::ValidateSpec(spec, plan->canonical().tensors);
     EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+
+    // F7a: the HF text config's training and provenance keys are
+    // auxiliary, hidden_act must be SiLU, and ModelOpt's activation and FP8
+    // KV-cache scales are ignored (unread: F16 K/V and the matrices' own
+    // encodings).
+    {
+      import::Checkpoint extra = cp;
+      for (const auto& [key, value] :
+           std::initializer_list<std::pair<std::string, import::MetaValue>>{
+               {"text_config.hidden_act", std::string{"silu"}},
+               {"text_config.attention_bias", false},
+               {"text_config.attention_dropout", 0.0},
+               {"text_config.initializer_range", 0.02},
+               {"text_config.use_cache", true},
+               {"text_config.torch_dtype", std::string{"bfloat16"}},
+               {"text_config.bos_token_id", std::int64_t{200000}},
+               {"text_config.pad_token_id", std::int64_t{200018}},
+               {"text_config.output_router_logits", false},
+               {"text_config.router_aux_loss_coef", 0.001},
+               {"text_config.router_jitter_noise", 0.0},
+               {"text_config.for_llm_compressor", false},
+               {"text_config._attn_implementation_autoset", true},
+               {"boi_token_index", std::int64_t{200080}},
+               {"eoi_token_index", std::int64_t{200081}},
+               {"image_token_index", std::int64_t{200092}}})
+        extra.metadata.push_back({.key = key, .value = value});
+      std::ranges::sort(extra.metadata, {}, &import::MetaEntry::key);
+      const auto scale = [&](std::string name) {
+        const std::uint64_t offset = (extra.files[0].bytes + 31) / 32 * 32;
+        extra.tensors.push_back({.name = std::move(name),
+                                 .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})),
+                                 .extent = {.file = 0, .offset = offset, .bytes = 4},
+                                 .dtype = "F32",
+                                 .dims = {1}});
+        extra.files[0].bytes = offset + 4;
+      };
+      for (const std::string layer : {"0", "1"}) {
+        const std::string p = "language_model.model.layers." + layer + ".";
+        for (const char* proj : {"q_proj", "k_proj", "v_proj", "o_proj"})
+          scale(p + "self_attn." + proj + ".input_scale");
+        scale(p + "self_attn.k_proj.k_scale");
+        scale(p + "self_attn.v_proj.v_scale");
+      }
+      const std::string moe = "language_model.model.layers.1.feed_forward.";
+      scale(moe + "experts.gate_up_proj_input_scale");
+      scale(moe + "experts.down_proj_input_scale");
+      for (const char* proj : {"gate_proj", "up_proj", "down_proj"})
+        scale(moe + "shared_expert." + proj + ".input_scale");
+      // The layers a checkpoint normalizes to, or its refusal.
+      const auto normalize =
+          [](const import::Checkpoint& c) -> std::expected<std::size_t, std::string> {
+        const auto b = import::NormalizationBound(c);
+        if (!b) return std::unexpected(b.error().ToString());
+        auto normalized = import::Normalize(
+            c, {.metadata_bytes = b->metadata_bytes, .work_units = b->work_units});
+        if (!normalized) return std::unexpected(normalized.error().ToString());
+        return normalized->spec().stages[0].layers.size();
+      };
+      const auto accepted = normalize(extra);
+      ASSERT_TRUE(accepted.has_value()) << accepted.error();
+      EXPECT_EQ(*accepted, 2U);
+      // A GELU text config is not this architecture's arithmetic.
+      for (auto& entry : extra.metadata)
+        if (entry.key == "text_config.hidden_act") entry.value = std::string{"gelu"};
+      EXPECT_FALSE(normalize(extra).has_value());
+      // An unknown training key still refuses (classification stays explicit).
+      import::Checkpoint unknown = cp;
+      unknown.metadata.push_back({.key = "text_config.not_a_key", .value = std::int64_t{1}});
+      std::ranges::sort(unknown.metadata, {}, &import::MetaEntry::key);
+      const auto refused = normalize(unknown);
+      ASSERT_FALSE(refused.has_value());
+      EXPECT_NE(refused.error().find("neither reads nor classifies"), std::string::npos)
+          << refused.error();
+    }
 
     // Also verify Maverick GGUF without explicit attention.use_qk_norm sets
     // qk_norm_unweighted=false

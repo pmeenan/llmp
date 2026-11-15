@@ -1616,7 +1616,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
   const bool spans = n.source(2).valid();
   if (spans && (frozen || ahead || cells.cells.block != 0))
     return Refused("bidirectional spans in a frozen, ahead or block mask");
-  if (!options_.device_masks || cells.cells.block != 0 || p.chunked || spans) {
+  if (!options_.device_masks || cells.cells.block != 0 || p.chunked || spans || cells.first != 0) {
     if (frozen && !options_.frozen_host_masks) {
       return Refused("a frozen read's host mask without a stager that builds it");
     }
@@ -1631,8 +1631,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
                                    .frozen = frozen,
                                    .block = cells.cells.block,
                                    .positions = cells.cells.positions,
-                                   .recent = cells.cells.recent},
+                                   .recent = cells.cells.recent,
+                                   .chunk = cells.cells.chunk},
                          .read = out.ne(0),
+                         .first = cells.first,
                          .window = window,
                          .mask_rows = static_cast<std::uint32_t>(out.ne(1)),
                          .ahead = ahead,

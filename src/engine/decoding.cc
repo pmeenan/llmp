@@ -944,14 +944,15 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                                     std::min(work[i].left, target_context - u.positions) - 1U);
     // D-092's exact verify reads, in every row, the cells its one-row
     // decode step reads: it ends before its rows would cross a read class.
-    const auto read_class = [&](std::uint64_t end) {
-      return execution::ReadCellsFor(end, slots.read_align(0), slots.read_buckets(),
-                                     target_context);
+    // A chunked ring's chunk read is a read class too (ChunkReadClass).
+    const auto read_class = [&](std::uint64_t rows) {
+      const std::uint64_t end = std::uint64_t{u.positions} + rows;
+      return std::pair{
+          execution::ReadCellsFor(end, slots.read_align(0), slots.read_buckets(), target_context),
+          model::ChunkReadClass(slots.layout(0), u.positions, rows, slots.read_align(0))};
     };
     if (mode_.row_invariant) {
-      while (count > 0 && read_class(std::uint64_t{u.positions} + 1 + count) !=
-                              read_class(std::uint64_t{u.positions} + 1))
-        --count;
+      while (count > 0 && read_class(1 + count) != read_class(1)) --count;
     }
     std::vector<std::int32_t> rows = {work[i].history.back()};
     rows.insert(rows.end(), u.proposed.begin(),
@@ -976,9 +977,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       // read class its real rows stopped before (the real rows' cells would
       // change), so the fill stops there too.
       if (mode_.row_invariant)
-        while (fill > rows.size() && read_class(std::uint64_t{u.positions} + fill) !=
-                                         read_class(std::uint64_t{u.positions} + 1))
-          --fill;
+        while (fill > rows.size() && read_class(fill) != read_class(1)) --fill;
       while (rows.size() < fill) rows.push_back(rows.back());
     }
     // A sampled verify (SampSpec): each row's draw keyed at the position it

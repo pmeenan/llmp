@@ -1194,8 +1194,12 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
 // vector kernel once per head). Every other row count takes the tensor-core
 // kernel. Upstream's sparse-decode branch is not modelled, and the grouped tile
 // here forms at ratios that are multiples of 8 where upstream's ncols2 reaches
-// ratios above 4, 2 and 1: the group-one tile covers the rest, which is
-// conservative, not upstream's grouping.
+// ratios above 4, 2 and 1: the group-one tile covers the rest. So the
+// vector kernel stays preferred past 8,192 cells where the grouped tile
+// cannot form (a ratio above 4 that is no multiple of 8: Llama 4 Scout's 5),
+// since the group-one tile reads each cell once per head too, at a query
+// row of a 16-wide tile: at 8,192 cells Scout's decode took 78.5 ms a token
+// over it against 54.0 ms at 6,144 over the vector kernel (F7a).
 bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
   const auto* query = Operand(q, 0);
   const auto* key = Operand(q, 1);
@@ -1203,7 +1207,7 @@ bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
       query->ne[2] % key->ne[2] != 0 || query->ne[1] != 1 || key->ne[1] % 256 != 0)
     return false;
   const std::uint64_t group = query->ne[2] / key->ne[2];
-  return !(group > 4 && key->ne[1] >= 8192);
+  return !(group > 4 && group % 8 == 0 && key->ne[1] >= 8192);
 }
 bool AcceptsCommonAttention(const ex::CapabilityQuery& q) {
   return CommonAttention(q, false) && !PrefersVectorDecode128(q);

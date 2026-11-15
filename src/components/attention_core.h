@@ -64,9 +64,11 @@ ir::TensorId EmitSigmoidOutputGate(ir::Builder& b, ir::TensorId attended, ir::Te
 ir::TensorId EmitKvCacheStore(ir::Builder& b, ir::TensorId state, ir::TensorId values,
                               ir::TensorId store_cells, format::Encoding kv_encoding);
 
+// The cache's `read_cells` cells from cell `first_cell` (a chunked ring's
+// chunk, StepContext::ReadFirst; 0 otherwise).
 ir::TensorId EmitKvCacheView(ir::Builder& b, ir::TensorId cache, std::uint64_t dim,
                              std::uint64_t kv_heads, std::uint64_t read_cells,
-                             bool direct_3d_f16 = false);
+                             bool direct_3d_f16 = false, std::uint64_t first_cell = 0);
 
 ir::TensorId EmitSegmentQueries(ir::Builder& b, ir::TensorId q, std::uint64_t kd,
                                 std::uint64_t heads, const SegmentRows& seg,

@@ -3002,7 +3002,8 @@ TEST(GgmlLowerTest, D64VectorSelectionKeepsItsPriorityWhileMmaReportsItsRealSupp
 // Head size 128's decode and prefill choice between the vector and the tensor-core kernels follows
 // upstream's (ggml_cuda_get_best_fattn_kernel): the vector kernel for one row over short cells (or
 // at a ratio of 1) on an Ada-or-later device, the grouped tensor-core kernel for a ratio above 4
-// once the cells reach 8,192 and for several rows (F3: Muse Glimmer's 32 heads over 2). The
+// once the cells reach 8,192 where its tile forms (a multiple of 8; otherwise the vector kernel
+// stays: F7a) and for several rows (F3: Muse Glimmer's 32 heads over 2). The
 // earlier-device rule (`arch < 89` takes the tensor-core kernel) is not built into the GB10-only
 // presets this runs on.
 TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoes) {
@@ -3018,7 +3019,10 @@ TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoe
   for (const Case c :
        {Case{1, 2304, 32, 2, 121, true, false}, Case{1, 8448, 32, 2, 121, false, true},
         Case{2, 2304, 32, 2, 121, false, true}, Case{1, 2304, 8, 8, 121, true, false},
-        Case{512, 2304, 32, 2, 121, false, true}, Case{1, 2304, 16, 4, 121, true, false}}) {
+        Case{512, 2304, 32, 2, 121, false, true}, Case{1, 2304, 16, 4, 121, true, false},
+        // Ratios of 5 (Llama 4 Scout) and 12 form no grouped tile: the vector kernel past 8,192
+        // cells.
+        Case{1, 8448, 40, 8, 121, true, false}, Case{1, 8448, 96, 8, 121, true, false}}) {
     SCOPED_TRACE(std::format("{} rows, {} cells, {} over {} heads, arch {}", c.rows, c.cells,
                              c.heads, c.kv, c.arch));
     const std::array operands{ex::OperandFormat{.operand = 0,

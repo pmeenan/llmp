@@ -129,6 +129,7 @@ class StepBuilder {
       : stage_(stage), ctx_(b_, Segments(shape), Greedy(shape)) {
     ctx_.SetPhase(shape.phase);
     ctx_.SetRowInvariant(shape.row_invariant && shape.phase == planner::Phase::kVerify);
+    ctx_.SetReadAlign(shape.read_align);
   }
 
   static std::vector<SegmentRows> Segments(const planner::StepShape& shape) {
@@ -1273,9 +1274,31 @@ ir::TensorId StepContext::BlockCells(std::size_t segment, const CellKey& cells,
   return id;
 }
 
+namespace {
+// A chunked ring's read of a segment (model::ChunkReadOf), within the
+// cells every other read of the step covers (min(capacity, read cells):
+// backed); nullopt where it reads those whole.
+std::optional<model::ChunkRead> ChunkCells(const SegmentRows& seg, const CellKey& cells,
+                                           std::uint32_t align) {
+  if (cells.chunk == 0 || !cells.ring || cells.frozen || cells.recent || cells.block != 0)
+    return std::nullopt;
+  auto read = model::ChunkReadOf(seg.past, seg.rows, cells.chunk, cells.capacity, align);
+  const std::uint64_t whole = std::min<std::uint64_t>(cells.capacity, seg.read_cells);
+  if (!read || read->first >= whole) return std::nullopt;
+  read->count = std::min(read->count, whole - read->first);
+  return read;
+}
+}  // namespace
+
+std::uint64_t StepContext::ReadFirst(std::size_t segment, const CellKey& cells) const {
+  const auto chunk = ChunkCells(segments_.at(segment), cells, read_align_);
+  return chunk ? chunk->first : 0;
+}
+
 std::uint64_t StepContext::ReadCells(std::size_t segment, const CellKey& cells) const {
   const SegmentRows& seg = segments_.at(segment);
   const std::uint64_t read = seg.read_cells;
+  if (const auto chunk = ChunkCells(seg, cells, read_align_)) return chunk->count;
   // A positions-basis block tensor's: the blocks its positions complete,
   // at the state contract's cell padding.
   if (cells.block != 0 && cells.positions) {
@@ -1320,14 +1343,17 @@ std::expected<ir::TensorId, std::string> StepContext::Mask(std::size_t segment,
 
 ir::TensorId StepContext::HeldPositions(std::size_t segment, const CellKey& cells) {
   const std::uint64_t read = ReadCells(segment, cells);
+  const std::uint64_t first = ReadFirst(segment, cells);
   const auto key = std::tuple{segment, cells, read};
   if (const auto at = cell_positions_.find(key); at != cell_positions_.end()) return at->second;
   const ir::TensorId held =
       Input(InputKind::kCellPositions, static_cast<std::uint8_t>(segment),
             ir::Dense(format::Encoding::kI32, ir::ShapeOf({read})), cells, read,
-            std::format("held.{}.{}{}{}{}", segment, cells.capacity, cells.ring ? ".ring" : "",
+            std::format("held.{}.{}{}{}{}{}", segment, cells.capacity, cells.ring ? ".ring" : "",
                         cells.frozen ? ".frozen" : "",
-                        cells.block != 0 ? std::format(".block{}", cells.block) : std::string()));
+                        cells.block != 0 ? std::format(".block{}", cells.block) : std::string(),
+                        first != 0 ? std::format(".from{}", first) : std::string()));
+  inputs_.back().first = first;
   cell_positions_.emplace(key, held);
   return held;
 }
@@ -1598,6 +1624,7 @@ CellKey KeyOf(const model::StateTensorContract& c, std::uint64_t cells) {
   switch (c.cells) {
     case model::CellRule::kRing:
       key.ring = true;
+      key.chunk = c.chunked ? c.window : 0;
       break;
     case model::CellRule::kPositionRing:
       key.ring = true;
@@ -2942,7 +2969,11 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
   }
   // A frozen read's cells hold the positions before the segment's.
   const std::uint64_t end = std::uint64_t{s.past} + (input.cells.frozen ? 0 : s.rows);
-  for (std::uint64_t c = 0; c < input.read; ++c) {
+  // A chunked ring's read starts at its chunk's first cell.
+  if (input.first != 0 &&
+      (input.cells.chunk == 0 || input.first > cap || input.read > cap - input.first))
+    return Refused("cells read past a chunked ring's");
+  for (std::uint64_t c = input.first; c < input.first + input.read; ++c) {
     if (input.cells.block != 0) {
       // A block's cell holds its last position once the block is complete.
       const std::uint64_t last = (c * input.cells.block) + input.cells.block - 1;

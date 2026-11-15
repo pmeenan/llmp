@@ -630,6 +630,7 @@ constexpr std::array kLlama4KeyAliases{
     keys::kExpertsUsed,
     keys::kExpertWidth,
     keys::kSharedExpertWidth,
+    keys::kHiddenAct,
     KeyAlias{"num_local_experts", "expert_count"},
     KeyAlias{"interleave_moe_layer_step", "interleave_moe_layer_step"},
     KeyAlias{"moe_layers", "moe_layers"},
@@ -737,6 +738,7 @@ constexpr std::array kLlama4Params = {
     FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
     Flag("moe", "stacked", false),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Require("hidden_act", "silu", true),
 };
 
 constexpr std::array kLlama4Lists{
@@ -749,12 +751,49 @@ constexpr std::array<std::string_view, 2> kLlama4NullSemantics{
 };
 
 constexpr auto kLlama4Auxiliary = Concat(
-    kNativeAuxiliary, std::array{
-                          AuxiliaryNamespace{"llama4.vocab_size", "matches token_embd.weight rows",
-                                             "token_embd.weight", 1},
-                          AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
-                          AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
-                      });
+    kNativeAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"llama4.vocab_size", "matches token_embd.weight rows",
+                           "token_embd.weight", 1},
+        AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
+        AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
+        // The text config's training, router-loss and provenance keys.
+        AuxiliaryNamespace{"text_config.attention_bias", "attention projection bias flag"},
+        AuxiliaryNamespace{"text_config.attention_dropout", "training dropout configuration"},
+        AuxiliaryNamespace{"text_config.initializer_range", "weight initializer scale"},
+        AuxiliaryNamespace{"text_config.use_cache", "transformers generation cache default"},
+        AuxiliaryNamespace{"text_config.torch_dtype", "checkpoint nominal dtype"},
+        AuxiliaryNamespace{"text_config.bos_token_id", "tokenizer bos token id"},
+        AuxiliaryNamespace{"text_config.pad_token_id", "tokenizer pad token id"},
+        AuxiliaryNamespace{"text_config.output_router_logits", "training router-loss output"},
+        AuxiliaryNamespace{"text_config.router_aux_loss_coef",
+                           "training router auxiliary loss weight"},
+        AuxiliaryNamespace{"text_config.router_jitter_noise",
+                           "training router jitter (zero at inference)"},
+        AuxiliaryNamespace{"text_config.for_llm_compressor", "LLM Compressor export flag"},
+        AuxiliaryNamespace{"text_config._attn_implementation_autoset",
+                           "transformers attention implementation record"},
+        AuxiliaryNamespace{"boi_token_index", "vision begin-of-image token"},
+        AuxiliaryNamespace{"eoi_token_index", "vision end-of-image token"},
+        AuxiliaryNamespace{"image_token_index", "vision image token"},
+    });
+
+// ModelOpt NVFP4's per-tensor activation scales (unread: the matrices' own encodings are
+// bound and activations stay in the model's precision) and its FP8 KV-cache scales (the KV
+// cache here is F16, which the FP8 scales would only coarsen).
+constexpr std::array<std::string_view, 11> kLlama4HfIgnored{
+    "language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
+    "language_model.model.layers.{layer}.feed_forward.experts.down_proj_input_scale",
+    "language_model.model.layers.{layer}.feed_forward.shared_expert.gate_proj.input_scale",
+    "language_model.model.layers.{layer}.feed_forward.shared_expert.up_proj.input_scale",
+    "language_model.model.layers.{layer}.feed_forward.shared_expert.down_proj.input_scale",
+    "language_model.model.layers.{layer}.self_attn.q_proj.input_scale",
+    "language_model.model.layers.{layer}.self_attn.k_proj.input_scale",
+    "language_model.model.layers.{layer}.self_attn.v_proj.input_scale",
+    "language_model.model.layers.{layer}.self_attn.o_proj.input_scale",
+    "language_model.model.layers.{layer}.self_attn.k_proj.k_scale",
+    "language_model.model.layers.{layer}.self_attn.v_proj.v_scale",
+};
 
 constexpr std::array<std::string_view, 4> kLlama4IgnoredPrefixes{
     "vision_model.", "multi_modal_projector.", "model.vision_tower.", "vision_tower."};
@@ -1209,6 +1248,7 @@ const Mapping& Llama4Mapping() {
       .auxiliary = kLlama4Auxiliary,
       .lists = kLlama4Lists,
       .extended_components = true,
+      .ignored_tensors = kLlama4HfIgnored,
       .null_semantics = kLlama4NullSemantics,
       .ignored_tensor_prefixes = kLlama4IgnoredPrefixes,
   };

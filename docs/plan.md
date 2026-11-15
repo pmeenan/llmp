@@ -1883,6 +1883,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             until an S3g-style gate (free generations, speed) qualifies it.
           - **F16f:** E2B Q8_0's PPL with flash attention on.
           - S5: a pipeline boundary between an owner and its readers (M4).
+      - [ ] **F7 Llama 4 Scout** (text decoder; F7a done 2026-11-15): the `UD-Q4_K_XL`
+        GGUF serves. Its logits match llama.cpp within the reference's own spread (ten
+        comparisons), and every speed cell is within D-085 of llama.cpp: 8K/32K decode
+        +14%/+11%. Two shared fixes got it there: chunked-attention layers read only their
+        chunk (`model::ChunkReadOf`), and the vector decode kernel stays in use past 8,192
+        cells where no grouped tile forms
+        ([report](experiments/m35-f7-llama4-scout/README.md)). Open: F7b (the NVFP4 import:
+        input-major stacked experts need a transposing route), the vLLM gate, an approval,
+        one C4 request that parts from solo at a 1.6-nat margin (I2), and the vision tower
+        (P3b-2).
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
 - [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
 - [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).

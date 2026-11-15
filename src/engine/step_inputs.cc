@@ -130,10 +130,12 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
                           .per_row = in.cells.per_row,
                           .first_row = in.cells.first_row,
                           .positions = in.cells.positions,
-                          .recent = in.cells.recent};
+                          .recent = in.cells.recent,
+                          .chunk = in.cells.chunk};
   co::StepInput input{.segment = in.segment,
                       .cells = cells,
                       .read = in.read,
+                      .first = in.first,
                       .ratio = in.ratio,
                       .overlap = in.overlap,
                       .ring = in.ring,

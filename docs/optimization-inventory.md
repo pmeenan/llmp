@@ -1739,3 +1739,25 @@ split-K) for few-tile shapes so cuBLAS's per-tap decomposition is no longer
 needed there; the GEMM's weight loads are strided for the transposed form
 ([K, OC/g, IC] puts IC outermost), which an import relayout could fix; a
 fused SnakeBeta (five elementwise passes today).
+
+### Chunk-aware attention reads and the GQA-5 decode kernel — 2026-11-15 (F7a)
+
+Llama 4 Scout's decode matched llama.cpp's through 6,144 positions, then fell to 12.7 tok/s at 8,192
+against 17.7. Ordinary counters found the cause: per-token time grew five times faster per cell past
+8,192. Two fixes landed in shared components.
+
+- **Chunked rings read one chunk.** In a chunked-attention layer a position sees only its chunk. The
+  ring (`StateTensorContract::chunked`) holds two chunks, so chunk c is contiguous from cell
+  (c mod 2) * W. A segment within one chunk past the first reads only that chunk's positions, from
+  its first cell at the step's read alignment (`model::ChunkReadOf`, `StepContext::ReadFirst`, an
+  `attention.dense` plan-key fact, `model::ChunkReadClass` for D-092's exact verify).
+  - Chunk 0 and rows that cross a chunk boundary read the step's cells as before.
+  - Cost: about 1.05 GiB more state per long Scout conversation (16,384 cells instead of 8,704).
+  - Consumers: every `chunked_attention` layer (Llama 4 today).
+  - Not applicable to sliding windows: their live window wraps the ring, so it is not contiguous.
+- **The vector decode kernel past 8,192 cells for GQA ratios that are not multiples of 8**
+  (`PrefersVectorDecode128`). Upstream switches to an 8-head grouped tensor-core tile. Ours forms
+  only at multiples of 8, so a ratio of 5 got the group-one tile, which reads every cell once per
+  head. An 8-head tile padded for ratios like 5, as upstream builds it, is an unmeasured lead.
+- **Result:** Scout 8K/32K decode is 20.0/18.0 tok/s against llama.cpp's 17.6/16.2. The two fixes
+  were measured together. [Report](experiments/m35-f7-llama4-scout/README.md#3b-decode-at-depth-chunk-aware-reads-and-the-vector-decode-rule).

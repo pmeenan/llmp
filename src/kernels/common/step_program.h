@@ -159,6 +159,7 @@ struct InputCells {
   std::uint32_t first_row = 0;
   bool positions = false;
   bool recent = false;
+  std::uint32_t chunk = 0;  // a chunked ring's chunk (components/step.h CellKey)
   bool operator==(const InputCells&) const = default;
 };
 
@@ -173,6 +174,7 @@ struct InputSlot {
   // kMask's: the cells it reads, its window (0: causal) and its rows
   // (the segment's, padded).
   std::uint64_t read = 0;
+  std::uint64_t first = 0;  // kMask's first cell (a chunked ring's odd chunk)
   std::uint32_t window = 0;
   std::uint32_t mask_rows = 0;
   // kStoreCells': 0, every row's cell; else the last `outputs` rows'.

@@ -256,6 +256,9 @@ struct CellKey {
   bool whole = false;
   // Positions-basis block reads follow their contract's padding in cells.
   std::uint32_t cell_pad = 256;
+  // A chunked ring's chunk (model::StateTensorContract::chunked: its
+  // window): a step reads its segment's chunk only (model::ChunkReadOf).
+  std::uint32_t chunk = 0;
   auto operator<=>(const CellKey&) const = default;
 };
 
@@ -378,7 +381,8 @@ struct StepInput {
   InputKind kind = InputKind::kTokens;
   std::uint8_t segment = ir::kJoinedSegment;
   CellKey cells{};
-  std::uint64_t read = 0;  // kCellPositions' cells, kBlockPositions' blocks
+  std::uint64_t read = 0;   // kCellPositions' cells, kBlockPositions' blocks
+  std::uint64_t first = 0;  // kCellPositions' first cell (StepContext::ReadFirst)
   // kPositions and kBlockPositions: copies of the positions, one after
   // another (a multi-section rotation's; 1: plain).
   std::uint8_t sections = 1;
@@ -524,8 +528,15 @@ class StepContext {
   ir::TensorId OutputCells(std::size_t segment, const CellKey& cells);
   // Segment s's cells read of a tensor of `cells`: min(capacity, its
   // read_cells); a positions-basis block tensor's, the blocks its
-  // positions complete at the read alignment (CellKey::positions).
+  // positions complete at the read alignment (CellKey::positions); a
+  // chunked ring's, its chunk's cells through the segment's end
+  // (CellKey::chunk), from ReadFirst.
   std::uint64_t ReadCells(std::size_t segment, const CellKey& cells) const;
+  // The first of those cells: 0 but for a chunked ring's odd chunks.
+  std::uint64_t ReadFirst(std::size_t segment, const CellKey& cells) const;
+  // The step's read alignment (planner::StepShape::read_align), which a
+  // chunked ring's reads follow.
+  void SetReadAlign(std::uint32_t align) { read_align_ = align; }
   // Segment s's mask over a tensor of `cells` with `window` (0: causal;
   // `ahead`: ir::MaskKind::kAhead), F16 [read cells, Pad(rows,
   // kMaskRowAlign)], or exactly rows with `exact`; made by Declare.
@@ -560,6 +571,7 @@ class StepContext {
   bool windowed_spans_ = false;
   planner::Phase phase_ = planner::Phase::kPrefill;
   bool row_invariant_ = false;
+  std::uint32_t read_align_ = 256;
   std::uint16_t component_ = 0;
   ir::TensorId tokens_{}, positions_{}, output_rows_{}, sample_rows_{}, features_{}, state_row_{},
       embed_rows_{};

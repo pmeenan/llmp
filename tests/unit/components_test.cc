@@ -990,6 +990,73 @@ TEST(ComponentsTest, AWideReadClassHidesTheCellsPastItsEnd) {
           {}, true);
 }
 
+// Chunked attention (Llama 4's chunked layers) over a ring of two chunks
+// of 512 positions: a segment within one chunk past the first reads its
+// chunk's cells only (from cell 0 or 512, through its end at the read
+// alignment), even once the ring has wrapped; chunk 0 and rows crossing
+// into the next chunk read the step's read cells.
+// Over a cache of random values everywhere, two owners at different depths
+// match the reference, which attends to the held positions of the chunk
+// alone; the step's plan-key fact changes exactly where the read does.
+TEST(ComponentsTest, ChunkedAttentionReadsOnlyItsChunk) {
+  ComponentRef r = Attention(512, 0.0, true, "normal", "pre");
+  r.params.push_back(P("chunked_attention", ParamValue(true)));
+  std::ranges::sort(r.params, {}, &Param::name);
+  auto in = MakeInstance(r, kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto formats = AttentionFormats(Encoding::kF32);
+  const std::array<std::uint64_t, 2> both{1024, 1024};
+  const std::vector<Step> steps = {
+      {.shape = {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 300, 512, 1)}}},
+      {.shape = {.phase = planner::Phase::kPrefill, .segments = {Seg(0, 4, 700, 1024, 4)}}},
+      {.shape = {.phase = planner::Phase::kDecode, .segments = {Seg(0, 1, 1100, 1024, 1)}}},
+      {.shape = {.phase = planner::Phase::kPrefill,
+                 .segments = {Seg(0, 1, 1700, 1024, 1), Seg(3, 8, 1530, 1024, 8)}}},
+      {.shape = {.phase = planner::Phase::kDecode, .segments = {Seg(3, 1, 2047, 1024, 1)}}},
+  };
+  Compare(*in, formats, both, steps, kOutputTolerance, kF16StateTolerance, {}, true);
+
+  // Each segment's read: its held positions' first cell and count.
+  const auto reads = [&](const planner::StepShape& shape) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+    auto built = BuildComponent(*in, shape, formats, both);
+    EXPECT_TRUE(built.has_value()) << built.error();
+    if (!built) return out;
+    for (const StepInput& input : built->step.inputs)
+      if (input.kind == InputKind::kCellPositions) out.emplace_back(input.first, input.read);
+    return out;
+  };
+  using Reads = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+  EXPECT_EQ(reads(steps[0].shape), (Reads{{0, 512}}));
+  EXPECT_EQ(reads(steps[1].shape), (Reads{{512, 256}}));
+  EXPECT_EQ(reads(steps[2].shape), (Reads{{0, 256}}));
+  EXPECT_EQ(reads(steps[3].shape), (Reads{{512, 256}, {0, 1024}}));
+  EXPECT_EQ(reads(steps[4].shape), (Reads{{512, 512}}));
+
+  ASSERT_NE(in->def->shape_parameters, nullptr);
+  const auto fact = [&](std::uint32_t rows, std::uint32_t past) {
+    std::array<std::uint64_t, 1> word{};
+    model::ShapeParameterSink fill(word);
+    in->def->shape_parameters(*in, rows, past, 256, fill);
+    EXPECT_TRUE(fill.Finish().has_value());
+    auto observe = model::ShapeParameterSink::Observe(past, 1U << 20U);
+    in->def->shape_parameters(*in, rows, past, 256, observe);
+    const auto next = observe.Next();
+    EXPECT_TRUE(next.has_value());
+    return std::pair{word[0], next ? next->next : std::nullopt};
+  };
+  for (const std::uint32_t rows : {1U, 4U, 300U}) {
+    for (std::uint32_t past = 0; past < 2600; ++past) {
+      const auto [value, next] = fact(rows, past);
+      ASSERT_TRUE(next.has_value()) << rows << " " << past;
+      // Constant up to its next, then different.
+      ASSERT_GT(*next, past);
+      if (*next - 1 > past) ASSERT_EQ(fact(rows, *next - 1).first, value) << rows << " " << past;
+      ASSERT_NE(fact(rows, *next).first, value) << rows << " " << past;
+    }
+  }
+}
+
 TEST(ComponentsTest, ProportionalRopeUsesFullHeadPairsAndFloorsTheActiveFraction) {
   // Independent analytic checks: HF's proportional definition uses the full
   // head denominator and halves, including when the active fraction is odd.

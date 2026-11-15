@@ -97,7 +97,8 @@ enum class Rollback : std::uint8_t {
 enum class CellRule : std::uint8_t {
   // pad(context) cells, position p in cell p; uses min(cells, align(n)).
   kPerPosition,
-  // A window ring: pad(min(context, window + max_rows)) cells, position p
+  // A window ring: pad(min(context, window + max_rows)) cells (a chunked
+  // one's: pad(min(context, max(2 * window, window + max_rows)))), position p
   // in cell p mod cells, so a chunk's rows and each row's window are always
   // in it. Uses min(cells, align(n)), or every cell if ring_reads_whole.
   kRing,
@@ -131,7 +132,11 @@ struct StateTensorContract {
   Encoding encoding = Encoding::kF16;
   std::uint64_t cell_bytes = 0;  // one cell (one position's row, one block's)
   CellRule cells = CellRule::kPerPosition;
-  std::uint32_t window = 0;       // kRing's window
+  std::uint32_t window = 0;  // kRing's window
+  // kRing: the window is attention chunks (a position sees only its own
+  // chunk's: Llama 4's chunked layers). The ring holds two chunks, so each
+  // chunk's cells are contiguous from its first (ChunkReadOf).
+  bool chunked = false;
   std::uint32_t block_ratio = 0;  // kPerBlock's positions per cell
   std::uint32_t fixed_cells = 0;  // kFixed's or kPositionRing's cells
   std::uint32_t row_carry = 0;    // kPerRow's leading carry cells
@@ -302,6 +307,30 @@ const StateLayoutDerived::Item* FeatureTap(const StateLayoutDerived& layout);
 std::expected<StateLayoutDerived, std::string> Layout(
     std::span<const std::pair<std::uint32_t, StateContract>> per_layer, std::uint32_t context,
     std::uint32_t max_rows, std::uint64_t tensor_align = 256);
+
+// A chunked ring's read (a kRing tensor with `chunked`): with `capacity`
+// at most two chunks (CellsOf: min(context, max(2 * window, window +
+// max_rows))) and position p in cell p mod capacity, chunk c's positions
+// are the contiguous cells from (c mod 2) * window, so a segment whose rows
+// stay in one chunk reads only its chunk's positions through its end, at
+// the read alignment (`count`, before the caller caps it at what the step
+// reads). Nullopt where the step's read cells are read as for any ring:
+// chunk 0 (its cells are the step's first, and its owners keep their
+// common read class), rows that cross into the next chunk, no rows, or a
+// ring of more than two chunks (rows past a chunk, padding).
+struct ChunkRead {
+  std::uint64_t first = 0;
+  std::uint64_t count = 0;
+  bool operator==(const ChunkRead&) const = default;
+};
+std::optional<ChunkRead> ChunkReadOf(std::uint64_t past, std::uint64_t rows, std::uint32_t window,
+                                     std::uint64_t capacity, std::uint32_t align);
+// The chunk reads a segment of `rows` after `past` makes of a stage's
+// chunked rings, as one value (0 for a stage with none): D-092's exact
+// verify keeps its rows within one, as within one read class, so each row
+// reads the cells its one-row decode step reads.
+std::uint64_t ChunkReadClass(const StateLayoutDerived& layout, std::uint64_t past,
+                             std::uint64_t rows, std::uint32_t align);
 
 // Whether a tensor's used cells grow with positions (per position, per
 // block, a ring read as written): only such a tensor's growth crosses
