@@ -246,6 +246,11 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   tests (spark, job `ic8-models`: Gemma 3/4, verify, history rows, vision, audio, Qwen3.8, DeepSeek,
   dense decoders, EXL3, M35 real weights, hidden export, TTS; the two G4 video-prompt cases skip by
   design). The spark-job page-cache drop (fc434ea4) and PCache (06746a9a) landed after it.*
+- **IC-9:** after PCache, T6a-3, P6a-2c, SampSpec-1, P6a-2d, F16f-q, CTK, D2f-2a, FILL4, P6a-2e,
+  P5b, D2f-2, F16f-a and DGPU. *2026-11-15 on main 8c31b5ad: 4,932/4,932 run in the shared set
+  (spark-b, job `ic9b`; the core-profile `MediaDecode` case skips at gtest level; two `DISABLED_`
+  timing benchmarks not run), then 91/91 models tests (spark, job `ic9-models3`, 2h03m; the two G4
+  video-prompt cases skip by design with `LLMP_VIDEO_G4` unset).*
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
