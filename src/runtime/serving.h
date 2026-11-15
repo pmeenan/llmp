@@ -1543,8 +1543,11 @@ class Llm : public Served {
     std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
     std::uint64_t greedy_tokens = 0;
     std::uint64_t sampled_tokens = 0;  // drawn by the device sampler (T6a-2)
-    std::uint64_t scored_rows = 0;     // scored by the device sampler (T6a-3)
-    std::uint64_t head_rows = 0;       // refused device choices' rows read back
+    // Verify rows drawn by the device sampler (SampSpec), the rows of
+    // rejected drafts too.
+    std::uint64_t sampled_verify_rows = 0;
+    std::uint64_t scored_rows = 0;  // scored by the device sampler (T6a-3)
+    std::uint64_t head_rows = 0;    // refused device choices' rows read back
     // Drafterless history proposals (HistoryProposals): calls, the index's
     // syncs that extended or rebuilt it, and the calls' time.
     std::uint64_t history_calls = 0, history_extends = 0, history_rebuilds = 0;
@@ -1637,6 +1640,15 @@ class Llm : public Served {
   // and a head that chooses within the tokenizer's vocabulary. The host
   // samples everything else (Choose).
   bool DeviceSampled(const PreparedGeneration& unit) const;
+  // Whether a sampled branch's verify is drawn on the device (SampSpec,
+  // SampledSpeculation::kDevice): a build that verifies and samples on the
+  // device, a constraint that restricts nothing and no rows asked for.
+  // `wave` is the verify's owners (0: not yet known, a drafterless unit's
+  // choice to speculate at all).
+  bool DeviceSampledVerify(const Branch& branch, bool need_logits, std::size_t wave = 0) const;
+  // A device sampler record's token (execution::SampleRecord), or its
+  // refusal as the host sampler's error.
+  std::expected<std::int32_t, std::string> RecordToken(std::span<const std::byte> record) const;
 
  public:
   // Whether this build's plain decode draws a sampled owner's token on the
@@ -1645,6 +1657,24 @@ class Llm : public Served {
   bool samples_on_device() const {
     return device_sampling_ && !caps_.mixed_causal && !PaddedHead();
   }
+  // How a sampled owner speculates (SampSpec; docs/experiments/
+  // m35-sampled-speculation): kDevice verifies point-mass drafts (a
+  // drafter's device argmax, a history copy) by the device sampler's draw at
+  // each verify row, keyed as plain decode keys that position, so a draft is
+  // kept exactly when the target's own draw is that token (speculative
+  // sampling with a point-mass q, exact in distribution); kHost draws a
+  // drafter's drafts from its distribution q on the host and verifies them
+  // by min(1, p/q) with residual resampling (VerifySampledDraft) from read
+  // back rows; kPlain decodes a sampled owner without speculation. kAuto,
+  // the default, is kDevice for a drafterless model and main's path (kHost
+  // at a wave of one, plain wider) for a drafter model: the device point
+  // mass lost to q's acceptance on Qwen3.8 + MTP at C1 and C4
+  // (docs/experiments/m35-sampled-speculation). SpeedPolicy replaces this
+  // proxy with a per-width measured-cost choice. A measurement diagnostic picks one
+  // (LLMP_DIAGNOSTIC_SAMPLED_SPECULATION).
+  enum class SampledSpeculation : std::uint8_t { kAuto, kDevice, kHost, kPlain };
+  void set_sampled_speculation(SampledSpeculation mode) noexcept { sampled_spec_ = mode; }
+  SampledSpeculation sampled_speculation() const noexcept { return sampled_spec_; }
 
  private:
   // A head row read back after a greedy step (engine::HeadRowReadback):
@@ -2042,7 +2072,8 @@ class Llm : public Served {
   // `history`, from `branch`'s index (synced to `history` first).
   std::vector<std::int32_t> HistoryProposals(Branch& branch, std::span<const std::int32_t> history,
                                              std::uint32_t want);
-  bool SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch);
+  bool SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch,
+                      bool need_logits = false);
   // Whether a greedy drafterless unit of `branch` may have its verify filled
   // to the verify rows (DecodeWork::fill_verify) in a wave of several: its
   // Prepare then reserves a verify's state and tokens even when it proposes
@@ -2054,7 +2085,7 @@ class Llm : public Served {
   // token pool's grant only (mid-unit, where the driver must not reclaim).
   // SpeculatesFrom funds it (at a generation step's Prepare, where the pool
   // may grow its grant) for the history it then indexes, so the unit's own
-  // proposal finds it funded; only a greedy speculating branch is charged.
+  // proposal finds it funded; only a speculating branch is charged.
   bool FundHistoryIndex(Branch& branch, std::size_t tokens, bool granted);
   // Drops `branch`'s history index and its charge: every release or
   // replacement of its history, and every conversation boundary. `settle`:
@@ -2121,6 +2152,9 @@ class Llm : public Served {
   std::array<bool, kMaxBranches> reset_{};
   std::array<bool, kMaxBranches> want_rows_{};
   std::array<bool, kMaxBranches> verify_tokens_{};
+  // A verify drawn by the device sampler, a record a row (SampSpec).
+  std::array<bool, kMaxBranches> verify_sampled_{};
+  SampledSpeculation sampled_spec_ = SampledSpeculation::kAuto;
   std::array<std::vector<std::vector<float>>, kMaxBranches> verified_rows_{};
   std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};

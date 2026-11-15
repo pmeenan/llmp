@@ -197,6 +197,10 @@ struct ServingOptions {
   // default. Absent from configuration; the service sets it from
   // LLMP_DIAGNOSTIC_UNQUALIFIED_HISTORY_ROWS=1.
   bool diagnostic_unqualified_history_rows = false;
+  // SampSpec's measurement arms (Llm::SampledSpeculation): "device", "host"
+  // or "plain" for every LLM's sampled owners. Absent from configuration;
+  // the service sets it from LLMP_DIAGNOSTIC_SAMPLED_SPECULATION.
+  std::string diagnostic_sampled_speculation;
 };
 
 struct ChatOptions {

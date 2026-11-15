@@ -322,6 +322,12 @@ class LlmFixture : public ::testing::Test {
         auto sampled = Wide(0, pl::Phase::kDecode, 1, 256, context_rows_, slot_count_);
         for (auto& segment : sampled.segments) segment.greedy = segment.sampled = true;
         parts.config.setup_shapes.push_back(std::move(sampled));
+        if (drafters) {
+          // A sampled verify's draws (SampSpec).
+          auto verify = Wide(0, pl::Phase::kVerify, kVerifyRows, 256, context_rows_, slot_count_);
+          for (auto& segment : verify.segments) segment.greedy = segment.sampled = true;
+          parts.config.setup_shapes.push_back(std::move(verify));
+        }
       }
       if (retained_rows_) {
         const auto greedy = [](pl::StepShape shape) {
@@ -436,6 +442,12 @@ class LlmFixture : public ::testing::Test {
       parts->device_verify = native_outputs_;
       parts->config.setup_shapes.push_back(
           Wide(0, pl::Phase::kVerify, depth + 1, 256, context_rows_, slot_count_));
+      if (device_sampling_) {
+        // A sampled verify's draws (SampSpec).
+        auto verify = Wide(0, pl::Phase::kVerify, depth + 1, 256, context_rows_, slot_count_);
+        for (auto& segment : verify.segments) segment.greedy = segment.sampled = true;
+        parts->config.setup_shapes.push_back(std::move(verify));
+      }
       parts->mode = {.kind = en::DecodingMode::Kind::kSpeculative,
                      .drafters = {},
                      .combine = en::DecodingMode::Drafters::kCascade,

@@ -13,6 +13,7 @@
 
 #include "engine/prompt_wave.h"
 #include "engine/support.h"
+#include "execution/sampling.h"
 #include "execution/step_shape.h"
 #include "model/state_contract.h"
 
@@ -923,9 +924,13 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
       static_cast<std::size_t>(std::ranges::count_if(units, [](const Unit& u) { return u.live; }));
   std::vector<PendingWork> pending;
   std::vector<std::vector<std::int32_t>> verified;
+  // A sampled verify's rows' parameters and keys (DecodeWork::sample),
+  // which outlive the wave.
+  std::vector<std::vector<std::int32_t>> sample_rows;
   std::vector<std::span<const std::int32_t>> histories;
   std::vector<std::size_t> of;
   verified.reserve(work.size());
+  sample_rows.reserve(work.size());
   const bool full_block_verify = drafters == 1 &&
                                  mode_.drafters[0].shape == DrafterSpec::Shape::kBlock &&
                                  mode_.drafters[0].draft_before_limit;
@@ -976,6 +981,30 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
           --fill;
       while (rows.size() < fill) rows.push_back(rows.back());
     }
+    // A sampled verify (SampSpec): each row's draw keyed at the position it
+    // generates, as plain decode keys that position's, so a point-mass draft
+    // is kept exactly when the target's own draw there is that token.
+    if (!work[i].sample.empty() &&
+        (!work[i].greedy || work[i].sample.size() != execution::kSampleRowWords)) {
+      report.outcomes[i].refusal =
+          Refusal("a sampled verify takes one row of sampling parameters", work[i].slot);
+      continue;
+    }
+    const bool sampled = !work[i].sample.empty();
+    sample_rows.emplace_back();
+    if (sampled) {
+      auto& words = sample_rows.back();
+      words.reserve(rows.size() * execution::kSampleRowWords);
+      for (std::size_t r = 0; r < rows.size(); ++r) {
+        const std::uint64_t position = std::uint64_t{u.positions} + 1 + r;
+        words.insert(words.end(), work[i].sample.begin(), work[i].sample.end());
+        const std::size_t at = words.size() - execution::kSampleRowWords;
+        words[at + execution::kSampleRowPositionWord] =
+            std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(position));
+        words[at + execution::kSampleRowPositionWord + 1] =
+            std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(position >> 32U));
+      }
+    }
     pending.push_back({.slot = work[i].slot,
                        .stage = 0,
                        .phase = pl::Phase::kVerify,
@@ -984,6 +1013,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                        .outputs = static_cast<std::uint32_t>(rows.size()),
                        .want_head = true,
                        .greedy = work[i].greedy,
+                       .sampled = sampled,
                        // A one-row verify is the decode step's own shape:
                        // its ordinary plan computes what decode computes.
                        .row_invariant = mode_.row_invariant && rows.size() > 1,
@@ -1001,7 +1031,8 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     segments.push_back({.tokens = verified[i],
                         .bytes = {},
                         .history = histories[i],
-                        .rotary = work[of[i]].rotary});
+                        .rotary = work[of[i]].rotary,
+                        .sample = sample_rows[i]});
   WaveReport wave = verify_runner ? verify_runner(pending, segments, Readback(pending))
                                   : RunWave(*runner_, *composer_, pending, segments,
                                             /*advance=*/false, {}, {}, {}, Readback(pending));

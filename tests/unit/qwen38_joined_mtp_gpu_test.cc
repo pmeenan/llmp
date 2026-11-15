@@ -53,11 +53,12 @@ using llmp::test_support::Failed;
 constexpr std::uint64_t kMiB = 1ULL << 20, kGiB = 1ULL << 30;
 constexpr std::uint64_t kDomain = 104 * kGiB;
 constexpr std::uint32_t kVocabulary = 248320, kDraftLimit = 32768;
-// Factory: at most twelve classes for each of lone/joined owners, including
-// both full-row and device-token prompt outputs. Actual
+// Factory: at most fourteen classes for each of lone/joined owners, including
+// both full-row and device-token prompt outputs and the device sampler's
+// decode (T6a-2) and verify (SampSpec). Actual
 // script: two lone prompts + two companion tails + three joined shapes.
 // Commit: three possible accepted widths for each of two real slots.
-constexpr std::size_t kFactoryClasses = 2 * (2 + 2 + 4 + 4);
+constexpr std::size_t kFactoryClasses = 2 * (2 + 2 + 4 + 4 + 2);
 constexpr std::size_t kClasses = kFactoryClasses + 2 * 2 + 5 + 2 * 3;
 constexpr std::uint64_t kProgram = 64 * kMiB;
 constexpr std::uint64_t kNodes = llmp::ir::Graph::kMaxNodes;
@@ -407,7 +408,8 @@ en::Status SetUp(Lifetime& life) {
   if (parts->logit_width != kVocabulary || parts->config.slots.stages.size() != 2 ||
       parts->config.setup_shapes.size() > kFactoryClasses || parts->caps.max_segments < 2 ||
       parts->mode.drafters.size() != 1)
-    return std::unexpected("factory left the paid target/MTP domain");
+    return std::unexpected(std::format("factory left the paid target/MTP domain ({} setup shapes)",
+                                       parts->config.setup_shapes.size()));
   const auto& ids = parts->mode.drafters[0].head_ids;
   auto width = en::DrafterHeadRows(parts->mode.drafters[0], kVocabulary);
   if (!width || *width != kDraftLimit || !ids || ids->size() != *width)

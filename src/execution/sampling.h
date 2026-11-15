@@ -177,6 +177,8 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
 // top scores the record carries (0 to kSampleTopMost). PackSampleRow
 // writes them.
 inline constexpr std::size_t kSampleRowWords = 12;
+// The key position's low word in a row (its high word follows).
+inline constexpr std::size_t kSampleRowPositionWord = 8;
 // The most top (token, logit) pairs a record carries (T6a-3): OpenAI's and
 // vLLM's default most; a request for more is scored on the host.
 inline constexpr std::uint32_t kSampleTopMost = 20;

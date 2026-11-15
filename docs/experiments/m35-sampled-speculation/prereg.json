@@ -1,0 +1,51 @@
+{
+  "slice": "SampSpec-1 (M3.5): sampled speculation with point-mass drafts verified by the device sampler",
+  "written": "2026-11-15, before any model run of the checks it governs",
+  "scope": "A sampled owner (temperature, top-k, top-p, min-p) that asks for no rows and whose constraint restricts nothing speculates with point-mass drafts (a drafter's device argmax; a drafterless model's history copies, newly enabled for sampled owners) and its verify is drawn by llmp.sample a record a row, each row keyed (seed, stream 0, the position it generates) exactly as plain decode keys that position. A draft is kept while it equals the target's draw: speculative sampling with q a point mass (accept with p(x) = min(1, p(x)/q(x)), the residual p restricted to the other tokens), exact in distribution. LLMP_DIAGNOSTIC_SAMPLED_SPECULATION selects device (this slice), host (main's path for drafters: q drawn from read-back drafter rows on the host, min(1, p/q) with residual resampling on read-back target rows; drafterless sampled owners decode plain) or plain (no speculation for sampled owners). Sampling drafts from the drafter's own q on the device (the residual kernel) is SampSpec-2, not this slice.",
+  "arms": "new: this slice's spark-native llmp-runtime, with the mode env; main: the refbuild of the main tip this slice rebases onto (tools/refbuild, llmp-runtime). One model a run, tools/speed_gate.py's family configuration (v1 artifacts, the drafter or history_rows default).",
+  "models": [
+    "deepseek (DSv4 Flash + DSpark, v1)",
+    "qwen38 (Qwen3.8 + MTP, v1 NVFP4)",
+    "llama32 (Llama 3.2 1B Q8 GGUF, history_rows 7 by default)"
+  ],
+  "gates": {
+    "unit": "engine_llm_test SampledHistoryCopiesVerifyOnTheDeviceByPlainDecodesKeys and SampledDrafterVerifyOnTheDeviceEqualsThePlainChain: every verify row's kSampleRows words are PackSampleRow(params, {seed, 0, row position + 1}), the speculative output equals the plain sampled chain under the same draws (with refused copies), kPlain and drafterless kHost do not speculate",
+    "distribution": {
+      "how": "spec_e2e.py run --checks dist: plain (mode plain) seeds 0-255 = A, plain seeds 256-511 = B (the null arm), device seeds 256-511 = C, and for drafter models host seeds 256-511 = D; then spec_e2e.py judge. Four literal-completion cells (two self-repeating prompts where drafts are mostly kept, two open ones), eight tokens a request, four in flight; the categories are each of the reply's first three words",
+      "statistic": "two-sample chi-square homogeneity per cell and word (categories of pooled expected count below 5 merged), as Wilson-Hilferty's normal deviate z (T6a-1's statistic, e2e.py chi_square_z): C against A, D against A, and the null B against A",
+      "bound_z": 4.75,
+      "bound_source": "T6a-1/T6a-2's per-case bound (one-sided p about 1e-6); the null arm (plain against plain at independent seeds) is held to the same bound beside it",
+      "min_categories": 3,
+      "min_informative_cells": 2,
+      "device_path": "C's final report counts speculative units and device-sampled tokens above zero; otherwise the run is vacuous and fails",
+      "paired": "C against B share the keys (seeds 256-511): the share of identical replies is reported; it is a diagnostic (verify rows and decode rows differ by batch numerics), not a gate"
+    },
+    "acceptance": "report drafted, accepted and accepted/drafted per arm from the final report (device against host for drafter models)",
+    "greedy_unchanged": "spec_e2e.py run --checks greedy on the new arm (device) and main: greedy replies (64 tokens) alone and beside a sampled peer equal main's byte for byte",
+    "reproducible_and_no_leak": "spec_e2e.py --checks repro on the new arm (device): a fixed pair repeated gives the same replies; A's reply does not change when only its peer's seed does",
+    "speed": {
+      "how": "tools/speed_gate.py plan/run --sample 1 --cells 1,2,4, one ABBA block a comparison and model on one Spark: (i) device (new) against plain (old: the same binary with mode plain); (ii) device (new) against main (old: refbuild, its default)",
+      "metric": "decode_tok_s per cell, the mean of the block's two runs an arm",
+      "bound": "D-085: device at least comparator / 1.10 in every cell of (i) and (ii)"
+    },
+    "models_tests": "the models-labelled tests of every speculating model (deepseek/DSpark, qwen38/MTP, history_rows dense models) on a spark-native build of this tree",
+    "shared_set": "the -LE 'models|timing' set on the final tree (spark-native, --shared)"
+  },
+  "decision_tree": {
+    "all pass": "device is the default for sampled owners; hand back with the numbers",
+    "z above 4.75 for C or D on a cell (null within)": "a defect: compare the verify rows' kSampleRows words with PackSampleRow at that position and the verdict's kept count against the draws; never widen the bound",
+    "null z above 4.75": "the statistic or cell is wrong (category merging, an uninformative cell): fix the harness and rerun every arm before judging",
+    "fewer than 2 informative cells": "replace the open prompts before judging any device arm, rerun all arms",
+    "greedy differs from main": "a greedy owner's tokens changed: compare the composition (a sampled peer now verifies on the device in the same wave) and the verify plan; fix before anything else",
+    "repro fails": "a cross-row leak or kSampleRows staging defect: fix and rerun",
+    "device slower than plain / 1.10 in a cell": "record it; make plain (no speculation) the policy for sampled owners where measured slower (by model kind and width), rerun that comparison",
+    "device slower than main / 1.10 in a cell where main speculated with host q": "acceptance from q beats the point-mass verify there: keep host for that model, record the acceptance rates; SampSpec-2 (device q and residual) is the fix",
+    "device faster everywhere": "record it"
+  },
+  "amendments": [
+    "2026-11-15, after the first review and before the arms it governs were rerun: judge enforces device_path by a dedicated counter (sampled_verify_rows) and checks each arm's mode, seeds and route; llama32 and qwen38 C arms rerun on the final binary.",
+    "2026-11-15, after DeepSeek's literal route was found not to speculate (wave_form plain speculates only in a wave of one): DeepSeek's arms use the chat route; C and D one request at a time.",
+    "2026-11-15, after DeepSeek's first C1/D1 judgement (cell 3: C z 4.60, D z 5.63) compared one-at-a-time speculative arms with plain arms run four in flight: the plain arms A and B are rerun at the speculative arms' concurrency (one), the matched comparison the gate intends; the bound is unchanged and the mismatched judgement is reported beside it."
+  ],
+  "auto_policy": "Decided under the decision tree after Qwen3.8's C1 device/main 0.906 (three blocks): auto = device except a drafter model's wave of one (host q)."
+}

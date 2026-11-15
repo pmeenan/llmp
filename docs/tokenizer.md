@@ -985,7 +985,7 @@ segment's at temperature 0; a sampled segment's output is its 16-byte
 record instead of a row of logits, and the runtime takes the token (a
 refusal is the host's `sampling:` error). Greedy and sampled owners now
 share one device step. The host still samples the prompt's first token,
-speculative verification (`VerifyDraft`), decode rows joined into a prompt
+speculative verification off the device (below), decode rows joined into a prompt
 wave, the mixed causal trial and every owner whose row is asked for. A wave
 is homogeneous without the mixed-outputs trial, so a sampled owner beside a
 peer that asks for rows is drawn on the host: the device and the host draw
@@ -1007,6 +1007,32 @@ own when the generation continues from it. More than 20 top scores, a
 padded head, the mixed causal trial and the serial `NodeBackend::Complete`
 prompt path keep the host's `ScoreToken` over the rows
 ([pre-registration](experiments/m35-t6a-device-sampling/prereg-scores.json)).
+
+Speculative verification draws on it too (SampSpec-1): a sampled owner
+that asks for no rows and whose constraint restricts nothing verifies its
+point-mass drafts (a drafter's device argmax, or a drafterless model's
+history copies, which sampled owners now take) by `llmp.sample` over every
+verify row, each row keyed (seed, stream 0, the position it generates)
+exactly as plain decode keys that position. The verdict keeps a draft while
+it equals the row's draw and emits the first draw that differs: speculative
+sampling with q a point mass (accepted with probability p(x) = min(1,
+p(x)/q(x)), the residual p without x), so it is exact in distribution, and
+at a fixed composition a seed gives plain decode's tokens up to the verify
+rows' batch numerics. Where the device does not verify (rows asked for, a
+restricting constraint, a peer that needs host rows without the
+mixed-outputs trial, a prompt wave's continuation), the host verdict stays:
+`VerifyDraft` for a point mass, `VerifySampledDraft` (min(1, p/q) and the
+residual) for a drafter's draft drawn from its own q off read-back rows;
+both exact in distribution, but a seed's tokens then depend on the path,
+so **a sampled owner's tokens are fixed at a fixed composition and peer
+options**, as plain decode's are. The default (`auto`) verifies on the
+device for drafterless models (history copies) and leaves a drafter model
+on main's path at every width (drafts from q at a wave of one, accepted
+more often: Qwen3.8 + MTP 72% from q against 61% as point masses; the
+device's C1 decode was 10.4% slower over three blocks and its C4 0.97 of
+plain; SpeedPolicy owns the generic choice). Drawing a drafter's drafts
+from q on the device, with the residual on the device, is SampSpec-2
+([evidence](experiments/m35-sampled-speculation/README.md)).
 
 ## Reference generation
 

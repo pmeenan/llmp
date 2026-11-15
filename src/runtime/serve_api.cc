@@ -188,6 +188,11 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
   // This thread is the driver: its long CPU work beats the ladder's pulse
   // and stops when rung 1 asks it to (base/work_pulse.h).
   base::SetThreadPulse(&ladder.pulse());
+  // SampSpec's measurement arms (ServingOptions::diagnostic_sampled_
+  // speculation; a diagnostic, never in configuration).
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+  if (const char* mode = std::getenv("LLMP_DIAGNOSTIC_SAMPLED_SPECULATION"); mode != nullptr)
+    serving.diagnostic_sampled_speculation = mode;
   // M3.6's speed gate's diagnostic (ServingOptions::diagnostic_skip_turn_
   // checkpoints; temporary, never in configuration).
   // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts

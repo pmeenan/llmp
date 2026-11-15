@@ -305,6 +305,18 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
         if (options_.diagnostic_capture_first_verify)
           Log(std::format("model {}: experimental Verify capture beside first eager run",
                           entry.name));
+        if (const auto& mode = options_.diagnostic_sampled_speculation; !mode.empty()) {
+          using Mode = Llm::SampledSpeculation;
+          if (mode != "auto" && mode != "device" && mode != "host" && mode != "plain")
+            return Error(
+                std::format("model {}: sampled speculation {} is not auto, device, host or plain",
+                            entry.name, mode));
+          llm->set_sampled_speculation(mode == "auto"     ? Mode::kAuto
+                                       : mode == "device" ? Mode::kDevice
+                                       : mode == "host"   ? Mode::kHost
+                                                          : Mode::kPlain);
+          Log(std::format("model {}: sampled speculation {} (a diagnostic)", entry.name, mode));
+        }
         if (options_.diagnostic_skip_turn_checkpoints) {
           llm->set_turn_checkpoints(false);
           Log(std::format("model {}: saves no turn checkpoint (a speed gate's diagnostic)",

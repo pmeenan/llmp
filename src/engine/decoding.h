@@ -189,7 +189,10 @@ struct DecodeWork {
   // (planner::Segment::sampled): its sampling parameters and key as
   // execution::PackSampleRow writes them (kSampleRowWords), which outlive
   // the step; its outcome's outputs are then its SampleRecord's words.
-  // Empty: the argmax.
+  // A greedy verify's (SampSpec): its parameters and seed, a row of them,
+  // which the verify repeats a row each, keyed at that row's generated
+  // position (positions + 1 + row) as the host's verdict keys it; its
+  // outcome's outputs are then a record a verified row. Empty: the argmax.
   std::span<const std::int32_t> sample{};
   // Scored: the tokens whose every row's outputs return, from the slot's
   // positions.

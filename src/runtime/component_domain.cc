@@ -64,7 +64,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
                          (injected_prompts ? 4U : 0U) +
                          (hidden_prompts && injected_prompts ? 2U : 0U) +
-                         (device_sampling ? 2U : 0U);
+                         (device_sampling ? 4U : 0U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -163,6 +163,12 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         const auto rows = static_cast<std::uint32_t>(verify);
         if (auto result = add(0, planner::Phase::kVerify, width, rows, rows, greedy); !result)
           return Error(result.error());
+        // A sampled verify's draws (SampSpec).
+        if (greedy && device_sampling)
+          if (auto result =
+                  add(0, planner::Phase::kVerify, width, rows, rows, true, false, false, true);
+              !result)
+            return Error(result.error());
       }
       for (const auto& draft : mode.drafters) {
         const bool block = draft.shape == engine::DrafterSpec::Shape::kBlock;

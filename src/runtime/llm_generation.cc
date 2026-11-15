@@ -242,9 +242,10 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
       }
     }
   }
-  const bool speculative = options_.teacher.empty() && model_.SpeculatesFrom(all_, branch_);
   const bool need_logits =
       options_.keep_logits || static_cast<bool>(options_.on_logits) || !options_.teacher.empty();
+  const bool speculative =
+      options_.teacher.empty() && model_.SpeculatesFrom(all_, branch_, need_logits);
   // Rows asked for only to be scored may be scored on the device instead
   // (T6a-3): a plain step's, with no kept rows or teacher.
   // A tool constraint may plan another token than the drawn one: host rows.
@@ -359,6 +360,19 @@ bool Llm::DeviceSampled(const PreparedGeneration& unit) const {
          unit.session != nullptr && (!unit.step.need_logits || unit.step.device_top != 0) &&
          !unit.step.forced && (unit.branch->sampling_.has_value() || unit.step.device_top != 0) &&
          !PaddedHead() && ToolsUnrestricted(*unit.branch);
+}
+
+bool Llm::DeviceSampledVerify(const Branch& branch, bool need_logits,
+                              [[maybe_unused]] std::size_t wave) const {
+  // As DeviceSampled, for a verify's rows: the record's token is the
+  // target's draw at each row, which a point-mass draft must equal.
+  // kAuto: drafterless models only; a drafter model keeps main's path at every
+  // width. SpeedPolicy replaces this proxy with a per-width measured-cost choice.
+  const bool mode = sampled_spec_ == SampledSpeculation::kDevice ||
+                    (sampled_spec_ == SampledSpeculation::kAuto && history_only_);
+  return mode && device_verify_ && device_sampling_ && !caps_.mixed_causal &&
+         branch.sampling_.has_value() && !need_logits && !PaddedHead() &&
+         ToolsUnrestricted(branch) && DeviceChooses(branch);
 }
 
 Status Llm::GenerationSession::ApplyChosen(std::int32_t token,

@@ -2902,6 +2902,129 @@ TEST_F(EngineLlmTest, DrafterlessHistoryCopyProposesFromGeneratedTokens) {
   EXPECT_GT(llm_->counts().accepted, 0U);
 }
 
+// SampSpec: a sampled owner speculates on history copies, its verify drawn
+// by the device sampler a record a row, each row keyed at the position it
+// generates as plain decode keys that position (the seed, stream 0). A copy
+// (a point mass) is kept exactly when the target's draw there is that token,
+// so the output is the plain sampled chain's for the same draws: here the
+// draws follow the head's cycle except every seventh position, where the
+// copied proposals must be refused and replaced by the draw.
+TEST_F(EngineLlmTest, SampledHistoryCopiesVerifyOnTheDeviceByPlainDecodesKeys) {
+  native_outputs_ = true;
+  device_sampling_ = true;
+  const auto draw = [](std::int32_t position) {
+    return position % 7 == 0 ? 5 : 10 + ((position + 1) % 4);
+  };
+  struct Seen {
+    pl::Phase phase{};
+    std::int32_t position = 0;
+    std::vector<std::int32_t> words;
+  };
+  auto seen = std::make_shared<std::vector<Seen>>();
+  sample_ = [seen, draw](pl::Phase phase, std::int32_t, std::int32_t position,
+                         std::span<const std::int32_t> words, std::int32_t) {
+    seen->push_back({phase, position, {words.begin(), words.end()}});
+    return llmp::execution::SampleRecord{.token = draw(position)};
+  };
+  StartHistoryOnly();
+  const auto prompt = std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const llmp::execution::SamplingParams params{.temperature = 0.8F, .top_k = 40, .top_p = 0.95F};
+  const auto generate = [&] {
+    Open({&BranchAt(0)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    EXPECT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+    rt::GenerateOptions options;
+    options.max_tokens = 32;
+    options.stop = false;
+    options.sampling = params;
+    options.seed = 0x5eedULL;
+    rt::Generation out;
+    EXPECT_TRUE(BranchAt(0).Generate(head, options, out));
+    Close();
+    EXPECT_TRUE(BranchAt(0).Clear());
+    return out.tokens;
+  };
+  const auto speculative = generate();
+  // The first token is the prompt row's (host); each later one the draw at
+  // the row before it.
+  ASSERT_EQ(speculative.size(), 32U);
+  for (std::size_t i = 1; i < speculative.size(); ++i)
+    EXPECT_EQ(speculative[i], draw(static_cast<std::int32_t>(prompt.size() + i - 1))) << i;
+  EXPECT_GT(llm_->counts().speculative_units, 0U);
+  EXPECT_GT(llm_->counts().accepted, 0U);
+  EXPECT_LT(llm_->counts().accepted, llm_->counts().drafted);  // refused copies
+  bool verified = false;
+  for (const Seen& s : *seen) {
+    verified = verified || s.phase == pl::Phase::kVerify;
+    const auto want = llmp::execution::PackSampleRow(
+        params,
+        {.seed = 0x5eedULL, .stream = 0, .position = static_cast<std::uint64_t>(s.position) + 1});
+    EXPECT_EQ(s.words, std::vector<std::int32_t>(want.begin(), want.end())) << s.position;
+  }
+  EXPECT_TRUE(verified);
+  // Plain sampled decode (SampledSpeculation::kPlain) draws the same chain.
+  const auto units = llm_->counts().speculative_units;
+  llm_->set_sampled_speculation(rt::Llm::SampledSpeculation::kPlain);
+  EXPECT_EQ(generate(), speculative);
+  EXPECT_EQ(llm_->counts().speculative_units, units);
+  // A host verdict reads back every row: a sampled owner then decodes plain
+  // on a drafterless model.
+  llm_->set_sampled_speculation(rt::Llm::SampledSpeculation::kHost);
+  EXPECT_EQ(generate(), speculative);
+  EXPECT_EQ(llm_->counts().speculative_units, units);
+}
+
+// SampSpec with a drafter: a sampled owner's drafts are the drafter's device
+// argmax (point masses) and its verify the device sampler's draws, so the
+// output equals plain sampled decode's under the same draws.
+TEST_F(EngineLlmTest, SampledDrafterVerifyOnTheDeviceEqualsThePlainChain) {
+  native_outputs_ = true;
+  device_sampling_ = true;
+  device_greedy_ = true;
+  const auto draw = [](std::int32_t position) { return 3 + ((position * 5) % 11); };
+  auto verified = std::make_shared<std::size_t>(0);
+  sample_ = [draw, verified](pl::Phase phase, std::int32_t, std::int32_t position,
+                             std::span<const std::int32_t>, std::int32_t) {
+    if (phase == pl::Phase::kVerify) ++*verified;
+    return llmp::execution::SampleRecord{.token = draw(position)};
+  };
+  Start(true, true);
+  // kAuto verifies a drafter model on main's path (host q at a wave of one), never on the device.
+  EXPECT_EQ(llm_->sampled_speculation(), rt::Llm::SampledSpeculation::kAuto);
+  llm_->set_sampled_speculation(rt::Llm::SampledSpeculation::kDevice);
+  const auto prompt = Prompt(17, 5);
+  const auto generate = [&] {
+    Open({&BranchAt(0)});
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    EXPECT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+    rt::GenerateOptions options;
+    options.max_tokens = 24;
+    options.stop = false;
+    options.sampling = llmp::execution::SamplingParams{.temperature = 1.0F};
+    options.seed = 7;
+    rt::Generation out;
+    EXPECT_TRUE(BranchAt(0).Generate(head, options, out));
+    Close();
+    EXPECT_TRUE(BranchAt(0).Clear());
+    return out.tokens;
+  };
+  const auto speculative = generate();
+  ASSERT_EQ(speculative.size(), 24U);
+  EXPECT_GT(*verified, 0U);
+  EXPECT_GT(llm_->counts().speculative_units, 0U);
+  const auto units = llm_->counts().speculative_units;
+  llm_->set_sampled_speculation(rt::Llm::SampledSpeculation::kPlain);
+  EXPECT_EQ(generate(), speculative);
+  EXPECT_EQ(llm_->counts().speculative_units, units);
+  const auto rows = *verified;
+  llm_->set_sampled_speculation(rt::Llm::SampledSpeculation::kAuto);
+  generate();
+  EXPECT_GT(llm_->counts().speculative_units, units);
+  EXPECT_EQ(*verified, rows);
+}
+
 // The history index (HDraft-b) follows the conversation: built and charged to
 // the token pool while it generates, kept (and extended, not rebuilt) into a
 // continuing turn, and dropped with its charge at every conversation

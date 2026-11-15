@@ -1345,18 +1345,39 @@ family" guide, and its long-context scaling work.
 - [ ] **Sampled speculation** (moved from M9 by the owner, 2026-10-20;
       with the calibration screen, which touches the same drafter outputs
       and verify path; *in progress: host-mediated readback (`VerifySampledDraft`)
-      and `DraftProposalMeta` wiring are implemented for correctness, while
-      device-native sampled verification without per-pass D2H readback and
-      measured C1/C2/C4 sampled decode runs on GB10 remain open*; [evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
+      and `DraftProposalMeta` wiring are implemented for correctness.
+      SampSpec-1 (2026-11-15) landed point-mass sampled verification on the
+      device: a sampled owner's verify rows are drawn by `llmp.sample` at plain
+      decode's keys, drafterless models speculate sampled owners on history
+      copies, and `auto` verifies on the device for drafterless models only (a drafter
+      model keeps main's path at every width: the device lost to host q at
+      Qwen3.8 C1 and C4; main's own Qwen3.8 C4 path is 0.93x plain, handed to
+      SpeedPolicy, which replaces this proxy). Llama 3.2 auto/plain 1.12/1.22/1.19
+      with disjoint ranges over four runs an arm. Distribution equal to plain sampled
+      decode on Llama 3.2 1B and Qwen3.8 + MTP (chi-square z within 4.75
+      beside a plain-against-plain null); DSv4 + DSpark fails one cell on
+      both the device and main's host verdict (z 9.4 and 10.1: its verify
+      rows and decode rows disagree, open, needs a reference); the device arm's sampled
+      decode against plain: Llama 3.2 1B 1.11/1.26/1.19x, Qwen3.8
+      1.26/1.20/0.97x and DSv4 1.40/1.00/1.00x at C1/C2/C4 (DSv4's wider
+      waves decode plain, `wave_form = "plain"`); at C1 `auto` keeps main's
+      host path, 1.10x and 1.08x the device arm; drafterless history copies also
+      timed on Gemma 4 26B-A4B (2.64/2.04/3.65x plain at C1/C2/C4) and Qwen2.5
+      (1.22/1.54/1.11x), Qwen2.5's distribution gate passing (max |z| 2.18). Still open (SampSpec-2): drafts drawn from the drafter's
+      q on the device with the residual resampled on the device, which Qwen3.8's
+      C1 needs (q's acceptance 72% against the point mass's 61%)*;
+      [SampSpec-1](experiments/m35-sampled-speculation/README.md),
+      [host path](experiments/m35-sampled-speculation-history-drafts/README.md)):
       in the shared verify path for every drafter
       (DSpark, Qwen3.8's MTP and later ones), drafts are sampled from the
       drafter's own distribution q at the request's settings and accepted
       by min(1, p/q) with residual resampling, on the device, replacing
       the greedy-drafter verdict (a greedy drafter stays the point-mass
-      case). Today temperature 1 costs speculative decode 26% on Qwen3.8
+      case; SampSpec-1 landed it, SampSpec-2 is the q case on the device).
+      Before SampSpec-1, temperature 1 cost speculative decode 26% on Qwen3.8
       (32.2 against greedy's 43.5 tok/s) and 9% on DeepSeek (27.1 against
-      29.8; tokenizer.md, "Sampling", which attributes the loss to sampled
-      drafts being accepted less often; acceptance itself is unmeasured). Exact in distribution, so no quality mode: M9's
+      29.8; tokenizer.md, "Sampling"); SampSpec-1 measured Qwen3.8's
+      acceptance at 72% from q and 61% as point masses. Exact in distribution, so no quality mode: M9's
       speculative-sampling criterion (exact acceptance and residual rule
       against a reference implementation under fixed seeds, sampled
       outputs within declared statistical bounds, the PIT/KS check) applies

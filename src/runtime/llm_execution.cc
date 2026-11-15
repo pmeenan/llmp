@@ -356,15 +356,15 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"scored_rows":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"sampled_verify_rows":{},"scored_rows":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
       architecture_, slots_, speculate_, verify_rows_, counts_.prefill_steps,
       counts_.prefill_chunks, counts_.prefill_rows, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
       counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
-      counts_.sampled_tokens, counts_.scored_rows, counts_.head_rows, counts_.history_calls,
-      counts_.history_extends, counts_.history_rebuilds, counts_.history_ns, head_rows_,
-      runner_ ? runner_->report_json() : std::string("{}"));
+      counts_.sampled_tokens, counts_.sampled_verify_rows, counts_.scored_rows, counts_.head_rows,
+      counts_.history_calls, counts_.history_extends, counts_.history_rebuilds, counts_.history_ns,
+      head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
 }
 
 // ------------------------------------------------------------------ the LLM
@@ -556,15 +556,18 @@ std::vector<std::int32_t> Llm::HistoryProposals(Branch& branch,
 }
 
 // Whether a unit with this history speculates: always with a drafter; without
-// one, when its history proposes something (greedy requests only, since a
-// proposal is a point mass the sampled verdict has no distribution for).
-bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch) {
+// one, when its history proposes something. A sampled owner speculates on
+// history copies (point masses, exact under the sampled verdict) only where
+// its verify is drawn on the device (SampSpec: a host verdict reads back
+// every row); SampledSpeculation::kPlain decodes every sampled owner plain.
+bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, Branch& branch, bool need_logits) {
   if (!speculate_) return false;
+  if (sampling(branch) && sampled_spec_ == SampledSpeculation::kPlain) return false;
   if (!history_only_) return true;
   // A forced span (a tool call's certain tokens) runs plain whatever its history
   // says, so it neither needs nor asks a wave to verify (the wave splits it off).
   if (branch.tool_sampling_ != nullptr && !branch.tool_sampling_->certain().empty()) return false;
-  if (sampling(branch)) return false;
+  if (sampling(branch) && !DeviceSampledVerify(branch, need_logits)) return false;
   // Funded here, where the token pool may grow its grant (a step's Prepare);
   // a refusal costs only this step's proposals.
   if (!FundHistoryIndex(branch, history.size(), /*granted=*/false)) {
@@ -580,7 +583,8 @@ en::DecodingPolicy Llm::Policy() {
     policy.history_propose = [this](std::uint32_t slot, std::span<const std::int32_t> history,
                                     std::uint32_t want) -> std::vector<std::int32_t> {
       const auto branch = this->branch(slot);
-      if (!branch || sampling(**branch) || anchor_only_[slot]) return {};
+      // A sampled owner's copies are point masses its verdict judges exactly.
+      if (!branch || anchor_only_[slot]) return {};
       auto given = HistoryProposals(**branch, history, want);
       history_given_.at(slot) =
           static_cast<std::uint32_t>(std::min<std::size_t>(given.size(), want));
@@ -614,8 +618,11 @@ en::DecodingPolicy Llm::Policy() {
       return identity || injective;
     }();
     std::vector<float> retained_draft_logits;
+    // A device-sampled verify judges point masses (the device argmax): a row
+    // read back for a peer is dropped.
+    const bool point_mass = verify_sampled_.at(slot);
     if (drafter_supports_sampled_readback && b && sampling(**b) && runner_ &&
-        en::TakeDraftLogitsReadback(*runner_, slot, retained_draft_logits)) {
+        en::TakeDraftLogitsReadback(*runner_, slot, retained_draft_logits) && !point_mass) {
       outputs = std::as_bytes(std::span<const float>(retained_draft_logits));
     } else if (drafter_specs_[drafter].device_tokens) {
       if (want == 0 || outputs.size() < std::size_t{want} * sizeof(std::int32_t))
@@ -712,7 +719,7 @@ en::DecodingPolicy Llm::Policy() {
       bool sampled_distribution = false;
       std::size_t sampled_offset = 0;
       std::size_t sampled_size = 0;
-      if (b && sampling(**b) && (identity || injective_shortlist)) {
+      if (b && sampling(**b) && !point_mass && (identity || injective_shortlist)) {
         auto& scratch_logits = (*b)->draft_logits_scratch_;
         sampled_offset = scratch_logits.size();
         if (identity) {
@@ -855,10 +862,25 @@ en::DecodingPolicy Llm::Policy() {
            .judged = static_cast<std::uint32_t>(rows)});
     };
     if (verify_tokens_.at(slot)) {
-      if (verified.empty() || outputs.size() != verified.size() * sizeof(std::int32_t))
-        return Error("a verify returned inconsistent native token counts");
       std::vector<std::int32_t> tokens(verified.size());
-      std::memcpy(tokens.data(), outputs.data(), outputs.size());
+      if (verify_sampled_.at(slot)) {
+        // The device sampler's draw at each row (SampSpec): a point-mass
+        // draft is kept while it equals the target's draw, and the first
+        // draw that differs replaces it, as VerifyDraft judges it.
+        constexpr std::size_t kRecordBytes = execution::kSampleRecordWords * sizeof(std::int32_t);
+        if (verified.empty() || outputs.size() != verified.size() * kRecordBytes)
+          return Error("a sampled verify returned inconsistent record counts");
+        for (std::size_t r = 0; r < verified.size(); ++r) {
+          auto token = RecordToken(outputs.subspan(r * kRecordBytes, kRecordBytes));
+          if (!token) return std::unexpected(token.error());
+          tokens[r] = *token;
+        }
+        counts_.sampled_verify_rows += verified.size();
+      } else {
+        if (verified.empty() || outputs.size() != verified.size() * sizeof(std::int32_t))
+          return Error("a verify returned inconsistent native token counts");
+        std::memcpy(tokens.data(), outputs.data(), outputs.size());
+      }
       for (const auto token : tokens)
         if (token < 0 || std::cmp_greater_equal(token, logit_width_))
           return Error("a verify returned a token outside the target vocabulary");
@@ -1333,21 +1355,59 @@ void Llm::RunPlain(std::span<PreparedGeneration> units) {
   }
 }
 
+std::expected<std::int32_t, std::string> Llm::RecordToken(std::span<const std::byte> bytes) const {
+  // The device sampler's record (execution::SampleRecord): its token, or the
+  // host sampler's refusal of the row or parameters.
+  std::array<std::int32_t, execution::kSampleRecordWords> words{};
+  if (bytes.size() != sizeof(words))
+    return Error(std::format("{}'s sampled step returned no record", name_));
+  std::memcpy(words.data(), bytes.data(), sizeof(words));
+  const execution::SampleRecord record = execution::UnpackSampleRecord(words);
+  if (record.status != 0) {
+    const bool known =
+        record.status > 0 &&
+        record.status <= 1 + static_cast<int>(execution::SamplingError::kInvalidParams);
+    if (!known)
+      return Error(std::format("{}'s sampled step returned status {}", name_, record.status));
+    return Error(std::format(
+        "sampling: {}",
+        execution::SamplingErrorName(static_cast<execution::SamplingError>(record.status - 1))));
+  }
+  if (record.token < 0 || std::cmp_greater_equal(record.token, logit_width_) ||
+      !execution::InVocabulary(record.token, tokenizer_ ? tokenizer_->size() : 0))
+    return Error(std::format("{}'s sampled step drew token {}", name_, record.token));
+  return record.token;
+}
+
 void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
   std::vector<en::DecodeWork> work;
   work.reserve(units.size());
   // The scalar SpecStepFor bridge has no session pointer. Its owned branch
   // still supplies sampling state, and need_logits supplies output intent.
-  const auto device_for = [this](const PreparedGeneration& unit) {
-    return device_verify_ && unit.branch != nullptr && &unit.branch->model() == this &&
-           !unit.step.need_logits && !sampling(*unit.branch) && DeviceChooses(*unit.branch);
+  // A sampled owner's verify is drawn on the device as well (SampSpec,
+  // DeviceSampledVerify), its drafts then point masses.
+  const auto device_for = [this, wave = units.size()](const PreparedGeneration& unit) {
+    if (!device_verify_ || unit.branch == nullptr || &unit.branch->model() != this ||
+        unit.step.need_logits)
+      return false;
+    return sampling(*unit.branch) ? DeviceSampledVerify(*unit.branch, unit.step.need_logits, wave)
+                                  : DeviceChooses(*unit.branch);
   };
   const bool device = std::ranges::all_of(units, device_for);
-  for (PreparedGeneration& unit : units) {
+  // Each device-sampled verify's parameters and seed (its rows' positions
+  // are the orchestrator's, DecodeWork::sample).
+  std::vector<std::array<std::int32_t, execution::kSampleRowWords>> sample_rows(units.size());
+  for (std::size_t u = 0; u < units.size(); ++u) {
+    PreparedGeneration& unit = units[u];
     const std::uint32_t slot = Slot(*unit.branch);
     read_rows_.at(slot).reset();
     const bool owner_device = caps_.mixed_greedy ? device_for(unit) : device;
+    const bool owner_sampled = owner_device && sampling(*unit.branch);
     verify_tokens_.at(slot) = owner_device;
+    verify_sampled_.at(slot) = owner_sampled;
+    if (owner_sampled)
+      sample_rows[u] = execution::PackSampleRow(*unit.branch->sampling_,
+                                                {.seed = unit.branch->seed_, .stream = 0});
     want_rows_.at(slot) = unit.step.need_logits;
     verified_rows_.at(slot).clear();
     draft_proposals_.at(slot).clear();
@@ -1358,6 +1418,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
                     .greedy = owner_device,
+                    .sample = owner_sampled ? std::span<const std::int32_t>(sample_rows[u])
+                                            : std::span<const std::int32_t>{},
                     .score = {},
                     .rotary = unit.branch->rotary_,
                     .fill_verify = FillsVerifyFor(*unit.branch) && !unit.step.need_logits});
@@ -1371,9 +1433,11 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
             !identity && d.head_ids->size() > 1 && (*d.head_ids)[0] != (*d.head_ids)[1];
         return identity || injective;
       });
+  // Drafter rows read back for a host-verified sampled owner's draws from q.
   const bool any_sampled =
-      can_readback_draft_logits &&
-      std::ranges::any_of(units, [this](const auto& unit) { return sampling(*unit.branch); });
+      can_readback_draft_logits && std::ranges::any_of(units, [this](const auto& unit) {
+        return sampling(*unit.branch) && !verify_sampled_.at(Slot(*unit.branch));
+      });
   if (any_sampled && runner_) en::SetDraftLogitsReadback(&*runner_, true);
   struct DraftReadbackGuard {
     en::ModelRunner* runner;
@@ -2108,6 +2172,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       const auto slot = Slot(*unit.branch);
       read_rows_.at(slot).reset();
       verify_tokens_.at(slot) = owner_device;
+      // A prompt wave's continuation verifies a sampled owner on the host.
+      verify_sampled_.at(slot) = false;
       want_rows_.at(slot) = unit.step.need_logits;
       verified_rows_.at(slot).clear();
       draft_proposals_.at(slot).clear();
