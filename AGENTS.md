@@ -320,8 +320,9 @@ review → commit loop, the heavy path, the ground rules in brief.
     adversarial reviews and debugging; sonnet for ordinary slices, cheaper
     models for mechanical work. Effort on every agent: low mechanical, medium
     otherwise (opus included), high only after medium failed. Read logs and
-    diffs by `tail`/`grep` or a sonnet subagent; hand off at ~60% context with
-    a state list; decide quality questions under rule 11; hand-backs under ~60
+    diffs by `tail`/`grep` or a sonnet subagent; from 60% context look for a
+    clean hand-back point, hand back by 70% at the latest (owner, 2026-11-15),
+    with a state list; decide quality questions under rule 11; hand-backs under ~60
     lines. Detail: docs/workflow-reference.md ("Keeping the pipeline full");
     M3.6's specifics: docs/engine-components.md ("Migration and its gate").
 14. **Models are downloaded once, into the NAS archive** (D-114,
