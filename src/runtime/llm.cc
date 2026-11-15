@@ -252,6 +252,47 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
                             side);
 }
 
+std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginSideStep(
+    std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
+    engine::HiddenPort port, bool start) & {
+  if (tokens.empty() || side.empty()) return Error("a side step needs its rows and their side IDs");
+  // A continuation needs the history its earlier steps built: an emptied
+  // one (cleared, forgotten, released) is refused, never restarted from
+  // these rows alone.
+  if (!start && history_.empty())
+    return Error(
+        "a side step's history is gone (its state was lost): the generation cannot "
+        "continue");
+  if (model_.drafted_) return Error("a side step runs on a target without drafters");
+  if (port.bytes == 0) return Error("a side step needs its device port");
+  // The side-step shapes were measured at setup (ComponentSetupShapes'
+  // side_steps), which sized the output staging for a row's logits and
+  // final norm.
+  const std::uint64_t row = model_.runner_ ? model_.runner_->hidden_row_bytes() : 0;
+  if (row == 0 || !model_.side_steps_)
+    return Error("this model was not set up for side steps (no side-step shape was measured)");
+  if (port.bytes < row)
+    return Error(
+        std::format("a side step's port holds {} bytes, its row needs {}", port.bytes, row));
+  if ((start ? 0 : history_.size()) + tokens.size() > model_.context_)
+    return Error("a side step passes the context");
+  // Its prompt: the branch's history, then its rows (only those carry IDs).
+  const auto kept = start ? 0U : static_cast<std::uint32_t>(history_.size());
+  std::vector<std::int32_t> all;
+  all.reserve(kept + tokens.size());
+  if (!start) all.assign(history_.begin(), history_.end());
+  all.insert(all.end(), tokens.begin(), tokens.end());
+  auto opened =
+      model_.BeginPrompt(*this, all, 0, /*fresh=*/kept == 0, false, false, {}, 0, side, kept);
+  if (!opened) return opened;
+  auto& session = **opened;
+  session.hidden_ = true;
+  session.hidden_logits_ = true;
+  session.port_ = port;
+  session.port_.bytes = row;
+  return opened;
+}
+
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginHiddenPrompt(
     std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
     engine::HiddenPort port, std::span<const PromptMedia> media,
@@ -1882,6 +1923,7 @@ std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_
       CommonPrefix(branch.history_, tokens) == tokens.size()) {
     return static_cast<std::uint32_t>(tokens.size());
   }
+  if (turnless_) return 0;  // its tokens identify no prefix (ReusePrompt)
   std::size_t best = ReusableSharedPrefix(tokens);
   if (tokens.size() > 1 && branch_count_ > 1) {
     const auto now = Clock::now();
@@ -2036,7 +2078,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   if (!shared_prefix_checkpoints_.empty()) {
     ExpireSharedPrefixCheckpoints(now);
   }
-  if (!fresh && !shared_prefix_checkpoints_.empty() && tokens.size() > 1) {
+  // A side-caller model's tokens (a talker's codebook 0) identify no prefix:
+  // its live history alone is reused (Branch::BeginSideStep), never a
+  // shared checkpoint or a peer's pages over the same tokens.
+  if (!fresh && !turnless_ && !shared_prefix_checkpoints_.empty() && tokens.size() > 1) {
     auto hit = prefix_index_.LookupLongest(PrefixDomainFor(), tokens, now, retention_);
     if (hit) {
       auto it = std::ranges::find_if(
@@ -2345,7 +2390,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   // Copy-on-fork: if an idle resident peer branch holds a prefix of this
   // request's prompt, copy its live KV and recurrent state pages into this
   // branch's slot so the forked turn skips re-prefilling the shared prefix.
-  if (!fresh && tokens.size() > 1 && branch_count_ > 1) {
+  if (!fresh && !turnless_ && tokens.size() > 1 && branch_count_ > 1) {
     const std::uint32_t my_slot = Slot(branch);
     std::optional<std::uint32_t> best_slot{};
     std::size_t best_len = 0;

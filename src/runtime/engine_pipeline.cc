@@ -1101,6 +1101,232 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
 }
 
 namespace {
+
+// A frame's code 0 from its step's logits (FrameRules): the first largest
+// (torch's argmax) after the repetition penalty over the request's
+// generated code 0s (`seen`), never a suppressed code nor EOS before
+// min_frames frames.
+std::expected<std::int32_t, std::string> ChooseCode0(std::span<const float> logits,
+                                                     const FrameRules& rules,
+                                                     const std::vector<bool>& seen,
+                                                     std::uint32_t frame) {
+  float best = -std::numeric_limits<float>::infinity();
+  std::int32_t chosen = -1;
+  const bool penalize = rules.repetition_penalty != 1.0F;
+  for (std::size_t c = 0; c < logits.size(); ++c) {
+    const auto code = static_cast<std::int32_t>(c);
+    if (code == rules.eos ? frame < rules.min_frames
+                          : code >= rules.suppress_first && code < rules.suppress_end)
+      continue;
+    float v = logits[c];
+    if (penalize && seen[c])
+      v = v > 0 ? v / rules.repetition_penalty : v * rules.repetition_penalty;
+    if (v > best) {
+      best = v;
+      chosen = code;
+    }
+  }
+  if (chosen < 0) return Error("a frame step's logits hold no finite allowed code");
+  return chosen;
+}
+
+// The first largest of a code predictor's block (codes 1..groups-1).
+std::int32_t Argmax(std::span<const float> values, std::size_t first, std::size_t stride,
+                    std::size_t count) {
+  float best = -std::numeric_limits<float>::infinity();
+  std::int32_t chosen = -1;
+  for (std::size_t c = 0; c < count; ++c)
+    if (const float v = values[first + (c * stride)]; v > best) {
+      best = v;
+      chosen = static_cast<std::int32_t>(c);
+    }
+  return chosen;
+}
+
+}  // namespace
+
+std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
+    std::span<const FrameInput> inputs, const FrameRules& rules,
+    const std::function<bool()>& go_on) {
+  if (!typed_ || stages_.edges.empty() || !token_) return Error("pipeline before setup");
+  const auto& edge = stages_.edges.front();
+  if (edge.kind != spec::PipelineEdgeKind::kTap)
+    return Error("a frame generation needs a token stage's tap edge");
+  if (inputs.empty()) return Error("a frame batch needs a request");
+  if (inputs.size() > batch_capacity())
+    return Error(std::format("a batch of {} requests: the typed graph and token slots hold {}",
+                             inputs.size(), batch_capacity()));
+  const auto stream = token_->paged().stream();
+  if (node_.InRequest(stream)) return Error("a frame batch opens its own request leases");
+  const std::uint32_t groups = rules.groups;
+  if (groups < 2 || !rules.row || rules.suppress_first > rules.suppress_end)
+    return Error("frame rules need two codebooks or more and a row builder");
+  for (const auto& input : inputs)
+    if (input.tokens.empty() || input.side.size() % input.tokens.size() != 0 ||
+        input.max_frames == 0 ||
+        std::uint64_t{input.tokens.size()} + input.max_frames > token_->context())
+      return Error("a frame request's prompt, side IDs or frame bound do not fit its context");
+  const std::size_t n = inputs.size();
+  // Each owner: the tap's one row and its frame's codes (port 0, I32
+  // [groups, 1]), restaged before every run.
+  std::vector<std::vector<std::int32_t>> codes(n, std::vector<std::int32_t>(groups, 0));
+  std::vector<std::vector<std::byte>> bytes(n,
+                                            std::vector<std::byte>(groups * sizeof(std::int32_t)));
+  const std::array<components::SpatialInput, 1> ports{components::SpatialInput{
+      .owner = 0, .slot = 0, .shape = {groups, 1, 1, 1}, .encoding = format::Encoding::kI32}};
+  std::vector<PipelineOwner> owners(n);
+  for (std::size_t i = 0; i < n; ++i)
+    owners[i] = {.rows = 1, .staged = {}, .ports = ports, .port_bytes = std::span(&bytes[i], 1)};
+  if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
+  std::vector<Llm::Branch*> branches;
+  std::vector<engine::HiddenPort> taps;
+  const std::uint64_t row = std::uint64_t{edge.width} * sizeof(float);
+  for (std::size_t i = 0; i < n; ++i) {
+    auto branch = token_->branch(i);
+    if (!branch) return Error(branch.error());
+    branches.push_back(*branch);
+    auto port = typed_->ExternalPort(static_cast<std::uint32_t>(i) * per_owner_);
+    if (!port) return Error(port.error());
+    if (port->bytes != row) return Error("a frame request's tap row differs from its typed port");
+    taps.push_back(*port);
+  }
+  if (auto selected = token_->SelectBranches(branches); !selected) return Error(selected.error());
+  // Every branch keeps nothing past the batch: cleared under a lease of
+  // the stream, then its state backing released outside it.
+  const auto settle = [&](Status result) -> Status {
+    if (!node_.InRequest(stream)) {
+      Status begun = RefreshClosures();
+      if (begun) begun = node_.BeginRequest(stream, request_closure_, "a frame batch's end");
+      if (!begun && result) result = begun;
+    }
+    for (auto* branch : branches)
+      if (auto cleared = branch->Clear(); !cleared && result) result = cleared;
+    if (node_.InRequest(stream))
+      if (auto ended = node_.EndRequest(stream); !ended && result) result = ended;
+    if (!node_.InRequest(stream))
+      for (auto* branch : branches)
+        if (auto released = branch->ReleaseIdleState(); !released && result) result = released;
+    return result;
+  };
+  const auto fail = [&](std::string what) { return Error(settle(Error(std::move(what))).error()); };
+  using FrameClock = std::chrono::steady_clock;
+  const auto seconds_since = [](FrameClock::time_point start) {
+    return std::chrono::duration<double>(FrameClock::now() - start).count();
+  };
+  std::vector<FrameOutput> out(n);
+  std::vector<std::vector<float>> logits(n);
+  std::vector<std::vector<bool>> seen(n, std::vector<bool>(token_->logit_width(), false));
+  std::vector<bool> active(n, true);
+  // One token-stage unit: each active request's side step (the prompt
+  // first), joined, under one lease; each one's last row's logits kept.
+  const auto step = [&](bool first) -> Status {
+    const auto start = FrameClock::now();
+    // The request's closure as the branches' state now stands (their live
+    // state grew inside the previous lease, which refreshed only that one).
+    if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
+    if (auto begun = node_.BeginRequest(stream, request_closure_, "a frame batch's token step");
+        !begun)
+      return begun;
+    std::vector<std::unique_ptr<Llm::PromptSession>> sessions;
+    std::vector<std::size_t> of;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!active[i]) continue;
+      std::vector<std::int32_t> side, token;
+      if (!first) {
+        side = rules.row(codes[i], inputs[i].trailing, out[i].frames - 1);
+        token = {codes[i][0]};
+      }
+      auto begun = first
+                       ? branches[i]->BeginSideStep(inputs[i].tokens, inputs[i].side, taps[i], true)
+                       : branches[i]->BeginSideStep(token, side, taps[i], false);
+      if (!begun) {
+        auto finished = FinishPrompts(sessions, Error(begun.error()));
+        (void)node_.EndRequest(stream);
+        return finished;
+      }
+      sessions.push_back(std::move(*begun));
+      of.push_back(i);
+    }
+    Status ran = RunPrompts(*token_, sessions, go_on);
+    // A cancel stops its sessions without an error (done, no logits).
+    if (go_on && !go_on()) ran = Error("cancelled");
+    if (ran)
+      for (std::size_t k = 0; k < sessions.size(); ++k) {
+        logits[of[k]] = sessions[k]->last();
+        if (logits[of[k]].size() != token_->logit_width())
+          ran = Error("a frame step returned no logits row");
+      }
+    ran = FinishPrompts(sessions, ran);
+    if (auto ended = node_.EndRequest(stream); !ended && ran) ran = ended;
+    ++frame_counters_.token_steps;
+    frame_counters_.token_seconds += seconds_since(start);
+    return ran;
+  };
+  // Each active request's code 0, or its end (EOS).
+  const auto choose = [&]() -> Status {
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!active[i]) continue;
+      auto code = ChooseCode0(logits[i], rules, seen[i], out[i].frames);
+      if (!code) return Error(code.error());
+      if (*code == rules.eos) {
+        out[i].ended = true;
+        active[i] = false;
+        continue;
+      }
+      seen[i][static_cast<std::size_t>(*code)] = true;
+      std::ranges::fill(codes[i], 0);
+      codes[i][0] = *code;
+    }
+    return {};
+  };
+  if (auto ran = step(true); !ran) return fail(ran.error());
+  if (auto chose = choose(); !chose) return fail(chose.error());
+  while (std::ranges::any_of(active, [](bool a) { return a; })) {
+    if (go_on && !go_on()) return fail("cancelled");
+    // The frame's codes 1..groups-1: one run of the typed stage a code,
+    // over every owner (an ended request's codes are its last frame's).
+    const auto start = FrameClock::now();
+    for (std::uint32_t g = 0; g + 1 < groups; ++g) {
+      for (std::size_t i = 0; i < n; ++i)
+        std::memcpy(bytes[i].data(), codes[i].data(), bytes[i].size());
+      if (auto installed = InstallBatch(owners); !installed) return fail(installed.error());
+      results_->assign(n, {});
+      std::string digest;
+      if (auto ran = typed_->Run(digest, go_on); !ran) return fail(ran.error());
+      ++frame_counters_.typed_runs;
+      if (results_->size() != n) return fail("the typed stage returned another batch");
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!active[i]) continue;
+        const auto& values = (*results_)[i].values;
+        if (values.empty() || values.size() % (groups - 1) != 0)
+          return fail("the typed stage returned no logits of a frame's codes");
+        // [1, groups - 1, vocab] WHCN: code g + 1's logit c at g + (groups - 1) c.
+        const std::size_t vocab = values.size() / (groups - 1);
+        codes[i][g + 1] = Argmax(values, g, groups - 1, vocab);
+        if (codes[i][g + 1] < 0) return fail("a frame's code logits hold no finite value");
+      }
+    }
+    results_->clear();
+    frame_counters_.typed_seconds += seconds_since(start);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!active[i]) continue;
+      out[i].codes.insert(out[i].codes.end(), codes[i].begin(), codes[i].end());
+      ++out[i].frames;
+      ++frame_counters_.frames;
+      if (out[i].frames == inputs[i].max_frames) active[i] = false;
+    }
+    if (!std::ranges::any_of(active, [](bool a) { return a; })) break;
+    if (auto ran = step(false); !ran) return fail(ran.error());
+    if (auto chose = choose(); !chose) return fail(chose.error());
+  }
+  if (auto settled = settle({}); !settled) return Error(settled.error());
+  ++batches_;
+  requests_ += n;
+  return out;
+}
+
+namespace {
+
 std::uint32_t RoundUp(std::uint32_t n, std::uint32_t unit) {
   return static_cast<std::uint32_t>((std::uint64_t{n} + unit - 1) / unit * unit);
 }

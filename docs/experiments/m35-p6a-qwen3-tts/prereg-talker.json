@@ -13,6 +13,12 @@
    "bound": "per clip and per codebook group (0, 1..15), our agreement rate with F32 at least upstream BF16's agreement rate with F32 under the same forcing, minus nothing; where ours falls below, the logit distance (KL of softmax at temperature 1 against F32's) at most BF16's",
    "note": "agreement with F32 is a proxy for quality only because F32 is the truth here; a rate above BF16's passes even where not equal to F32 (rule 11)"
   },
+  "free_running_codes": {
+   "added": "2026-11-15 (slice P6a-2f), before any native free-running run",
+   "measure": "free-running greedy frames (EnginePipeline::RunFrames: side steps of the talker, its code 0 chosen with codes 2048..3071 but EOS suppressed and EOS refused before frame 2, the predictor run once a code) against upstream F32's free-running greedy frames of the same clip; walk frames and codebooks in order to the first code that differs (or the frame count)",
+   "bound": "every code before the first difference equal to F32's; at the first difference (a code, or EOS against a code), the F32 truth's own logits on that same history put our choice within the reference's error: F32's best logit minus F32's logit of our choice at most max over allowed codes of |BF16 - F32| on that row (upstream BF16 teacher-forced on the same history), or BF16's argmax there is ours. No difference: equal frame count and EOS",
+   "note": "after the first difference the two trajectories condition on different histories, so later agreement measures nothing; quality past it is the end-to-end waveform and ASR gates' (rule 11: a choice the reference's own reduced precision makes is not an error)"
+  },
   "end_to_end_waveform": {
    "measure": "free-running greedy (do_sample false for talker and subtalker, repetition_penalty 1.0) on both sides, our codes decoded by our codec, log-mel distance (P6a-1's measure) against upstream F32's waveform where the frame counts match; frame count and EOS frame reported",
    "bound": "log-mel distance at most upstream BF16-vs-F32's free-running distance on the same clip; a frame-count mismatch is decided by the ASR gate, not by agreement"
@@ -43,6 +49,7 @@
   "end-to-end mel or ASR beyond bound with teacher forcing passing": "suspect the loop (KV reset, per-step table/head choice, the text row added per frame, EOS handling) and fix; sampling is not involved under greedy",
   "an exact invariant fails": "a bug: fix before landing",
   "speed within 1.10x": "record",
-  "speed beyond 1.10x": "time talker step, predictor loop and codec separately by ordinary counters; fix the slow piece; record the measured gap if a fix is out of the slice's scope and do not claim parity"
+  "speed beyond 1.10x": "time talker step, predictor loop and codec separately by ordinary counters; fix the slow piece; record the measured gap if a fix is out of the slice's scope and do not claim parity",
+  "free-running first difference beyond the reference's error": "a loop bug until shown otherwise (the side row of the frame, the trailing text index, the KV continuation, the predictor's sub-step codes, EOS or suppression): compare the step's logits with the teacher-forced scoring path's on the same history and fix; never move the bound"
  }
 }

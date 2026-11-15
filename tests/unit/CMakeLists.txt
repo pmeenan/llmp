@@ -572,7 +572,7 @@ if(LLMP_CUDA)
   # The Qwen3-TTS code predictor's teacher-forced codes 1..15 against qwen-tts (P6a-2d).
   add_executable(qwen3_tts_predictor_gpu_test qwen3_tts_predictor_gpu_test.cc)
   target_include_directories(qwen3_tts_predictor_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-  target_link_libraries(qwen3_tts_predictor_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json
+  target_link_libraries(qwen3_tts_predictor_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json llmp_chat
                                                              llmp_test_golden llmp_test_v1_frozen
                                                              llmp_test_artifact_writer)
   llmp_gpu_gtest(qwen3_tts_predictor_gpu_test MODELS

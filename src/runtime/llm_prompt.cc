@@ -114,6 +114,14 @@ bool HiddenHead(std::span<const engine::RowSpan> select, std::uint32_t at, std::
 }
 }  // namespace
 
+bool Llm::PromptSession::HeadAt(std::uint32_t at, std::uint32_t rows) const {
+  // A side step's head runs on its last chunk alone (its last row's logits
+  // and final-norm row); a hidden prompt's where it publishes.
+  if (hidden_logits_) return std::size_t{at} + rows == tokens_.size();
+  if (hidden_) return HiddenHead(select_, at, rows);
+  return scoring_ || std::size_t{at} + rows == tokens_.size();
+}
+
 std::uint32_t Llm::PromptSession::MediaSafePrefix(std::uint32_t rows) const {
   for (const engine::RowSpan& s : media_spans_)
     if (s.first < rows && std::uint64_t{s.first} + s.rows > rows) return s.first;
@@ -161,7 +169,7 @@ Llm::PromptSession::~PromptSession() {
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt(
     Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t stable_boundary, bool fresh,
     bool resume, bool scoring, std::function<bool(std::int32_t, std::span<const float>)> on_row,
-    std::uint32_t prefix_boundary, std::span<const std::int32_t> side) {
+    std::uint32_t prefix_boundary, std::span<const std::int32_t> side, std::uint32_t side_first) {
   CheckBranch(branch);
   if (tokens.empty() || tokens.size() > context_ || stable_boundary >= tokens.size()) {
     return Error("the prompt or its turn boundary is outside the context");
@@ -173,8 +181,11 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
     return Error(side_callers ? "this model's prompt rows need their side row IDs (BeginSidePrompt)"
                               : "this model's prompt rows take no side row IDs");
   }
-  if (!side.empty() && (!fresh || resume || side.size() % tokens.size() != 0 ||
-                        side.size() / tokens.size() > UINT32_MAX)) {
+  // A side step's (BeginSideStep) IDs cover its rows after side_first, the
+  // branch's history; any other side prompt runs fresh.
+  if (!side.empty() && (side_first >= tokens.size() || (side_first == 0) != fresh || resume ||
+                        side.size() % (tokens.size() - side_first) != 0 ||
+                        side.size() / (tokens.size() - side_first) > UINT32_MAX)) {
     return Error("a side prompt runs fresh, with a whole number of IDs for each of its rows");
   }
   const std::uint32_t valid_prefix_boundary =
@@ -202,7 +213,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
       return Error("native prompt side rows exceed the execution budget");
     }
     session->side_.assign(side.begin(), side.end());
-    session->side_heads_ = static_cast<std::uint32_t>(side.size() / tokens.size());
+    session->side_heads_ = static_cast<std::uint32_t>(side.size() / (tokens.size() - side_first));
+    session->side_first_ = side_first;
   }
   // A prompt without media rows has no grids: none of its rows, nor any
   // it reuses (media rows' keys are never a token's), is placed by one.
@@ -226,7 +238,11 @@ std::span<const std::int32_t> Llm::SideOf(const PromptSession* session, std::uin
                                           std::uint32_t rows) {
   if (session == nullptr || session->side_.empty()) return {};
   const std::size_t heads = session->side_heads_;
-  return std::span(session->side_).subspan(std::size_t{past} * heads, std::size_t{rows} * heads);
+  // Rows before side_first_ are a side step's kept history (never a chunk's:
+  // its reuse keeps them whole); none are returned for them.
+  if (past < session->side_first_) return {};
+  return std::span(session->side_)
+      .subspan(std::size_t{past - session->side_first_} * heads, std::size_t{rows} * heads);
 }
 
 void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
@@ -276,8 +292,7 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
         std::size_t{at} + unit.rows == tokens_.size())
       unit.rows = static_cast<std::uint32_t>(tokens_.size() - 1 - at);
     if (unit.rows == 0) return Error("the model has no admitted scoring row capacity");
-    unit.want_head =
-        hidden_ ? HiddenHead(select_, at, unit.rows) : scoring_ || at + unit.rows == tokens_.size();
+    unit.want_head = HeadAt(at, unit.rows);
   }
   return unit;
 }
@@ -334,7 +349,7 @@ Status Llm::PromptSession::Fail(std::string error) {
 
 bool Llm::PromptSession::CanJoin(const PromptSession& peer) const {
   if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.drafted_ ||
-      hidden_ != peer.hidden_)
+      hidden_ != peer.hidden_ || hidden_logits_ != peer.hidden_logits_)
     return false;
   const auto a = NextUnit(), b = peer.NextUnit();
   return a && b && a->phase == Phase::kChunk && b->phase == Phase::kChunk &&
@@ -355,7 +370,7 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     const auto* peer = sessions[i];
     if (peer == nullptr || peer == &anchor || &peer->model_ != &anchor.model_ || peer->scoring_ ||
-        peer->hidden_ != anchor.hidden_)
+        peer->hidden_ != anchor.hidden_ || peer->hidden_logits_ != anchor.hidden_logits_)
       continue;
     const auto next = peer->NextUnit();
     if (!next || (next->phase != Phase::kReuse && next->phase != Phase::kCheckpoint)) continue;
@@ -391,13 +406,11 @@ PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const
   if (scoring_) return hint;  // Paid scoring batches admit their next capacity on demand.
   if (current_end < boundary) {
     hint.rows = scoring_ ? 1U : PlanRows(current_end, boundary, model_.max_rows_);
-    hint.want_head = hidden_ ? HiddenHead(select_, current_end, hint.rows)
-                             : scoring_ || current_end + hint.rows == tokens_.size();
+    hint.want_head = HeadAt(current_end, hint.rows);
     MediaShape(current_end, hint.rows, hint.embeds, hint.spans);
     if (const auto after = current_end + hint.rows; after < boundary) {
       hint.after_rows = scoring_ ? 1U : PlanRows(after, boundary, model_.max_rows_);
-      hint.after_want_head = hidden_ ? HiddenHead(select_, after, hint.after_rows)
-                                     : scoring_ || after + hint.after_rows == tokens_.size();
+      hint.after_want_head = HeadAt(after, hint.after_rows);
       MediaShape(after, hint.after_rows, hint.after_embeds, hint.after_spans);
     }
   }
@@ -651,6 +664,14 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       }
       return Fail(reused.error());
     }
+    // A side step continues its live history whole (restored if spilled) or
+    // not at all: its kept rows' side IDs are not here to rebuild them.
+    if (hidden_logits_ && side_first_ != 0 &&
+        (reused_ != side_first_ || run_.stopped || branch_.last_reuse_ != "live history"))
+      return Fail(run_.stopped ? "a side step was cancelled before its rows"
+                               : std::format("{}: a side step's history of {} rows was not kept "
+                                             "(kept {}): its state is lost",
+                                             model_.name(), side_first_, reused_));
     run_.end = reused_;
     // Which reuse the prompt took, by position only (never its content).
     model_.Say(std::format("{}: branch {} keeps {} of {} prompt tokens ({})", model_.name(),
@@ -710,16 +731,15 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
     // Scalar sessions carry the same authoritative continuation facts as a
     // shared prompt wave, including scoring/speculative sessions that cannot
     // join the public RunPromptWave entry point.
-    PreparedPrefill unit{
-        .session = this,
-        .branch = &branch_,
-        .all = std::span(tokens_).first(end),
-        .past = at,
-        .rows = rows,
-        .want_head = hidden_ ? HiddenHead(select_, at, rows) : scoring_ || end == tokens_.size(),
-        .next = hint,
-        .logits = &last_,
-        .result = {}};
+    PreparedPrefill unit{.session = this,
+                         .branch = &branch_,
+                         .all = std::span(tokens_).first(end),
+                         .past = at,
+                         .rows = rows,
+                         .want_head = HeadAt(at, rows),
+                         .next = hint,
+                         .logits = &last_,
+                         .result = {}};
     auto dispatched = model_.RunPreparedPrefillWave(std::span(&unit, 1));
     auto chunk = !dispatched && unit.result ? std::move(dispatched) : std::move(unit.result);
     const double seconds = Seconds(Clock::now() - started);

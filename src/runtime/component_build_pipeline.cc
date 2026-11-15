@@ -149,6 +149,10 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       auto token_options = options.token;
       token_options.hidden_prompts =
           admission->stages.edges.front().kind == spec::PipelineEdgeKind::kTap;
+      // A speech talker's tap edge (P6a-2f): its generation's side steps
+      // (Branch::BeginSideStep) are measured at setup too.
+      token_options.side_steps =
+          token_options.hidden_prompts && admission->stages.kind == spec::PipelineKind::kSpeech;
       if (entry.encoder) {
         // A token stage with its vision encoder (slice P1c: a decision
         // record's images), served as D-129's vision LLM is: its prompts

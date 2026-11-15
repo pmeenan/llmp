@@ -255,6 +255,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       // every row (all_outputs), never tokens.
       next.greedy = next.want_head && unit.prompt_greedy && !unit.hidden;
       next.hidden = next.want_head && unit.hidden;
+      next.hidden_logits = next.hidden && unit.hidden_logits;
       // A media prompt's future chunk carries its hint's injected rows and
       // spans (a plain prompt's hint has none).
       next.embeds = stages[depth].embeds;

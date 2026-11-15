@@ -70,6 +70,7 @@ struct PendingWork {
   // Its outputs are its final norm's rows (planner::Segment::hidden): it
   // joins only other hidden work.
   bool hidden = false;
+  bool hidden_logits = false;  // with hidden: the head's logits too (Segment::hidden_logits)
   // Injected rows and bidirectional spans in its rows (planner::Segment::
   // embeds, ::spans): it joins plain prompt work like any prompt chunk.
   bool embeds = false;

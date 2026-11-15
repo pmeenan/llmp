@@ -33,7 +33,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain,
     std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
-    bool injected_prompts, bool device_sampling) {
+    bool injected_prompts, bool device_sampling, bool side_steps) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -64,7 +64,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
                          (injected_prompts ? 4U : 0U) +
                          (hidden_prompts && injected_prompts ? 2U : 0U) +
-                         (device_sampling ? 4U : 0U);
+                         (device_sampling ? 4U : 0U) + (side_steps ? 4U : 0U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -74,8 +74,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   shapes.reserve(capacity);
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
                        std::uint32_t rows, std::uint32_t outputs, bool greedy, bool hidden = false,
-                       bool injected = false,
-                       bool sampled = false) -> std::expected<void, std::string> {
+                       bool injected = false, bool sampled = false,
+                       bool hidden_logits = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -109,6 +109,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
            .sampled = sampled,
            .row_invariant = phase == planner::Phase::kVerify && mode.row_invariant && rows > 1,
            .hidden = hidden,
+           .hidden_logits = hidden_logits,
            .embeds = injected,
            .spans = injected});
     auto composed = composer->Compose(work);
@@ -145,6 +146,14 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         if (auto result = add(0, planner::Phase::kPrefill, width, chunk, chunk, false, true);
             !result)
           return Error(result.error());
+      // A side step's chunks (P6a-2f): a whole prompt chunk and a frame's
+      // one row, each returning its last row's logits and final norm.
+      if (side_steps && !greedy && (width == 1 || batching.front().join_prefill))
+        for (const std::uint32_t rows : {chunk, 1U})
+          if (auto result =
+                  add(0, planner::Phase::kPrefill, width, rows, 1, false, true, false, false, true);
+              !result)
+            return Error(result.error());
       // A hidden prompt with injected rows (a decision record's images,
       // P1c): both at once.
       if (hidden_prompts && injected_prompts && !greedy &&

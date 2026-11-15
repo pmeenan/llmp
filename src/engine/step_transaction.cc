@@ -172,9 +172,9 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
          permit->past_ != segment.past || permit->rows_ != segment.rows ||
          permit->outputs_ != segment.outputs || permit->want_head_ != segment.want_head ||
          permit->greedy_ != segment.greedy || permit->sampled_ != segment.sampled ||
-         permit->hidden_ != segment.hidden || permit->embeds_ != segment.embeds ||
-         permit->spans_ != segment.spans || permit->feature_.kind != feature.kind ||
-         permit->feature_.position != feature.position))
+         permit->hidden_ != segment.hidden || permit->hidden_logits_ != segment.hidden_logits ||
+         permit->embeds_ != segment.embeds || permit->spans_ != segment.spans ||
+         permit->feature_.kind != feature.kind || permit->feature_.position != feature.position))
       return Refused("step differs from its exact execution permit", true, segment.slot);
     // Injected rows and spans only where the shape takes them, as sorted
     // spans of the segment's rows (a value staged nowhere is never lost).

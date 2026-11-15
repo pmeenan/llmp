@@ -1097,7 +1097,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     auto measured = ComponentSetupShapes(
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
         options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts,
-        options.injected_prompts, serving_policy->device_sampling());
+        options.injected_prompts, serving_policy->device_sampling(), options.side_steps);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
     auto placed =
@@ -1187,6 +1187,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     parts->chat_reader = std::move(chat_reader);
     parts->chat_assets = std::move(chat_assets);
     parts->choice_vocabulary = choice_vocabulary;
+    parts->side_steps = options.side_steps;
     return parts;
   };
 }

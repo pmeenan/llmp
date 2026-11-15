@@ -4121,21 +4121,31 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   are placeholders (`codec_pad` for text rows), not upstream inputs: a
   repetition penalty sees generated codes only. Every prompt row
   of the four P6a clips equals upstream's (`speech_prompt_models_test`).
-- **The inner loop (owed, P6a-2d part 2).** Per frame, upstream's code predictor
-  (5 layers, width 1024) runs 15 sub-steps with its own KV, empty each
-  frame: sub-step 0 reads two rows (the talker's final-norm row and the
-  talker codec table's row of code 0) and head 0; sub-step g reads table
-  g - 1's row of code g and head g. Because the KV never outlives a frame
-  and holds at most 17 rows, the intended design is one captured graph per
-  batch size that unrolls the sub-steps, its K/V rows graph values rather
-  than cataloged state, each sub-step's code picked on the device
-  (`llmp.sample` rows, greedy or sampled) and read by the next sub-step's
-  lookup, the heads and tables stacked (`{expert}`) and chosen by the
-  sub-step's index; the loop's output is the frame's codes 1..15 (I32
-  `[15, rows]`), which also give the next talker step's side rows. A
-  generic "inner loop" piece of the shared runner (any stage whose state
-  is per unit, run after its parent's decode unit and before the next) is
-  the alternative if a second consumer needs a state longer than a frame.
+- **The frame loop** (`EnginePipeline::RunFrames`, P6a-2f). A batch of
+  requests generates frames together: each frame, every active request's
+  talker step (`Llm::Branch::BeginSideStep`: its rows appended to the
+  branch's live history, its side IDs only its own) joined in one prompt
+  wave, then the code predictor's typed stage run once a code over the
+  batch (codes 1..15), the frame's codes and the next trailing text ID
+  (`chat::Qwen3TtsFrameRow`) the next step's row. A side step's last chunk
+  is a `hidden_logits` segment (`planner::Segment`): its head runs and its
+  final norm's row is published too (host outputs the logits, then the
+  row; the port takes the row), so one talker step gives both the code-0
+  logits and the predictor's tap row; such steps are measured at setup for
+  a speech pipeline's tap edge (`ComponentSetupShapes`' `side_steps`) and
+  join only one another. Code 0 is chosen on the host from the step's
+  logits (`FrameRules`: codes 2048..3071 suppressed but EOS, EOS refused
+  before frame 2 as upstream's `min_new_tokens`, the repetition penalty
+  over generated code 0s only, never the prompt's placeholders); codes
+  1..15 by the predictor's argmax of block g, the run's later codes zero
+  placeholders a causal row never reads (the predictor is stateless, so
+  no KV of it outlives a run). A side step keeps its live history whole
+  or refuses: a spilled state is restored (a preempted step resumes), a
+  cleared or failed one is an error, never a prefill rebuilt from codebook
+  0 alone. Greedy only: sampling (upstream's default `do_sample`) is owed.
+  The per-code run of the stage was chosen over an unrolled inner-loop
+  graph by measured cost (P6a-2f's README); the unrolled graph stays the
+  alternative if the predictor's runs dominate a frame.
 - **The token edge (owed).** `kTokens` carries `[16, frames]` I32 per
   request into the codec's input (a frame's codes contiguous, the codec's
   layout), each code range-checked against `codebook_size` before the

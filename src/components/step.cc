@@ -325,6 +325,8 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase)) {
       return Refused("a hidden segment publishes its final norm's rows, never tokens");
     }
+    if (s.hidden_logits && !s.hidden)
+      return Refused("a segment's head logits beside its rows need a hidden segment");
     // Injected rows and bidirectional spans are a prompt's (an encoder's
     // rows in a prefill or a teacher-forced score): never a stage's draft,
     // verify or commit, whose rows are its own tokens.
@@ -346,10 +348,15 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
   }
   // One head a step: every owner's outputs are its final norm's rows, or
   // none of them are.
+  // (A hidden_logits step's owners all take both: P6a-2f.)
   const auto hidden = [](const planner::Segment& s) { return s.hidden && s.outputs != 0; };
   const auto heads = [](const planner::Segment& s) { return !s.hidden && s.outputs != 0; };
   if (std::ranges::any_of(shape.segments, hidden) && std::ranges::any_of(shape.segments, heads))
     return Refused("a step whose owners mix hidden rows and the vocabulary head");
+  const auto both = [](const planner::Segment& s) { return s.hidden_logits && s.outputs != 0; };
+  const auto one = [](const planner::Segment& s) { return !s.hidden_logits && s.outputs != 0; };
+  if (std::ranges::any_of(shape.segments, both) && std::ranges::any_of(shape.segments, one))
+    return Refused("a step whose owners mix hidden rows with and without the head's logits");
   return {};
 }
 
@@ -2094,9 +2101,14 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   const bool hidden = head && std::ranges::any_of(shape.segments, [](const planner::Segment& s) {
                         return s.hidden && s.outputs != 0;
                       });
+  // A hidden_logits step (P6a-2f) runs the output head as well.
+  const bool hidden_logits =
+      hidden && std::ranges::any_of(shape.segments, [](const planner::Segment& s) {
+        return s.hidden_logits && s.outputs != 0;
+      });
   if (hidden && !instances->final_norm)
     return Refused("hidden rows from a stage without a final norm");
-  if (head && !hidden && !instances->output)
+  if (head && (!hidden || hidden_logits) && !instances->output)
     return Refused("outputs from a stage without an output head");
   TensorTables tables{.own = bindings.tensors, .stages = {}};
   for (std::size_t i = 0; i < spec.stages.size(); ++i) {
@@ -2335,7 +2347,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // narrow_final), and what follows it, row-local, runs at their width;
   // unless the options keep every row (a policy without narrow_final).
   const std::optional<std::pair<std::size_t, std::size_t>> narrow_at =
-      head && options.narrow && !row_final_tap ? NarrowPoint(*instances, hidden) : std::nullopt;
+      head && options.narrow && !row_final_tap ? NarrowPoint(*instances, hidden && !hidden_logits)
+                                               : std::nullopt;
   bool narrowed = false;
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
     flow.carry = {};  // a layer's own
@@ -2448,10 +2461,12 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     };
     if (hidden) {
       // A hidden step publishes those rows (F32 [width, outputs]) and runs
-      // no vocabulary head.
+      // no vocabulary head, unless it is a hidden_logits step.
       hidden_rows = final_rows();
       if (sb.b().tensor(hidden_rows).format.encoding != format::Encoding::kF32)
         return Refused("a hidden step's final norm rows are not F32");
+    }
+    if (hidden && !hidden_logits) {
       sb.b().Output(hidden_rows);
     } else {
       auto out = emit(*instances->output, flow, {}, 0, true, false, narrowed);
@@ -2468,6 +2483,13 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
         return Refused("a sampled step's head draws no records (only a plain head samples)");
       if (features.valid()) sb.b().Output(features);
       if (confidence.valid()) sb.b().Output(confidence);
+      // A hidden_logits step's rows after its head's: the host outputs are
+      // the logits, then the rows (the lowering's slot order).
+      if (hidden_logits) {
+        if (features.valid() || confidence.valid() || greedy.valid() || sampled.valid())
+          return Refused("a hidden_logits step's head returns only its logits");
+        sb.b().Output(hidden_rows);
+      }
     }
     // The final norm's taps of output rows (per-row ones were written with
     // the early norm): its output rows, stored at their positions' cells

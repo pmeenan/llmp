@@ -2737,6 +2737,27 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             refused), the `kTokens` edge into the codec, `ModelInfo.speech` and
             `/v1/audio/speech`, then the free-running, log-mel, WER, speed and
             invariant gates of prereg-talker.json.
+          - *P6a-2f part 1 done (2026-11-15):* free-running greedy frames
+            (`EnginePipeline::RunFrames`; engine-components.md "Speech talkers",
+            the frame loop): talker side steps (`Llm::Branch::BeginSideStep`, its
+            live history continued whole or refused, restored if spilled; a
+            side-caller model reuses no shared prefix or peer pages) whose last
+            chunk is a `hidden_logits` segment (code-0 logits and the predictor's
+            tap row from one head), code 0 chosen on the host (2048..3071 but EOS
+            suppressed, EOS refused before frame 2, the repetition penalty over
+            generated codes only), the predictor run once a code; requests batch
+            (their steps joined, the predictor's runs over the batch).
+            prereg-talker.json's new free_running_codes gate passes on all four
+            clips (every first difference from upstream F32's frames a near-tie:
+            F32 gap 0.004 to 0.029 against BF16's 0.27 to 0.37 on that row on the GB10;
+            [README](experiments/m35-p6a-qwen3-tts/README.md)); a two-clip batch
+            passes and repeats bit for bit. Greedy only. Owed next (P6a-2g): the
+            `[16, frames]` `kTokens` edge into the codec (the frame loop's typed
+            stage and the codec in one pipeline), `ModelInfo.speech` and
+            `/v1/audio/speech` with the runtime reading config.json's controls,
+            sampling, >300 frames refused or chunked, then the end-to-end
+            log-mel, Whisper WER and D-085 speed gates (the predictor's per-code
+            runs are 84% of a frame's wall on the GB10: the unrolled graph is the lead).
             Still open in P6a: the talker's execution (its mapping landed in
             P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook

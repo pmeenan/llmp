@@ -206,7 +206,8 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     if (s.outputs > s.rows || (!s.want_head && s.outputs != 0)) {
       return Error(std::format("slot {}'s outputs exceed its rows", s.slot));
     }
-    if (s.hidden && (s.greedy || !s.want_head || s.origin_phase || shape.stage != 0)) {
+    if ((s.hidden && (s.greedy || !s.want_head || s.origin_phase || shape.stage != 0)) ||
+        (s.hidden_logits && !s.hidden)) {
       return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
     }
     if (s.sampled && (!s.greedy || s.origin_phase || shape.stage != 0 ||
@@ -1720,6 +1721,7 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
       authorization->rows_ == segment.rows && authorization->outputs_ == segment.outputs &&
       authorization->want_head_ == segment.want_head && authorization->greedy_ == segment.greedy &&
       authorization->sampled_ == segment.sampled && authorization->hidden_ == segment.hidden &&
+      authorization->hidden_logits_ == segment.hidden_logits &&
       authorization->embeds_ == segment.embeds && authorization->spans_ == segment.spans;
   if (segment.origin_phase) {
     const bool valid_decode = *segment.origin_phase == pl::Phase::kDecode && segment.rows == 1 &&

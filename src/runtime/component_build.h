@@ -108,6 +108,9 @@ struct ComponentBuildOptions {
   // hidden prompt chunks measured at setup (ComponentSetupShapes'
   // hidden_prompts), which Branch::BeginHiddenPrompt requires.
   bool hidden_prompts = false;
+  // With it, a speech talker's side steps (Branch::BeginSideStep, P6a-2f):
+  // a chunk whose last row returns its logits and its final norm's row.
+  bool side_steps = false;
   // A token stage that takes an encoder's rows (Branch::BeginMediaPrompt;
   // slice I3): its injected prompt chunks measured at setup
   // (ComponentSetupShapes' injected_prompts), which size their staging.

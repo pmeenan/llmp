@@ -161,3 +161,41 @@ the frames' codes on its port) and scores every frame in one forward.
 
 Passes on every clip on both measures (spark, 2026-11-15, job `p6a2d-g3`,
 spark-native); the same request scores bit for bit again.
+
+## P6a-2f: free-running greedy frames
+
+`EnginePipeline::RunFrames` generates the 0.6B CustomVoice's frames greedily
+(talker side steps, code 0 chosen on the host with codes 2048..3071 but EOS
+suppressed and EOS refused before frame 2, the code predictor run once a code)
+and `Qwen3TtsFramesGpu` (in `qwen3_tts_predictor_gpu_test`) holds them to
+prereg-talker.json's `free_running_codes` gate, added before the first run:
+every code before the first difference equals upstream F32's free-running
+frame, and at that difference F32's own logits put our choice within upstream
+BF16's error on the same row (both teacher-forced on that history, the
+`forced1` truth).
+
+On spark-b (GB10, spark-native build, 2026-11-15):
+
+| clip | ours / F32 frames (EOS) | first difference | F32 gap | BF16's error there |
+| --- | --- | --- | --- | --- |
+| tiny | 13 / 13 (both) | frame 2, codebook 14 | 0.0292 | 0.331 |
+| short | 27 / 27 (both) | frame 2, codebook 11 | 0.0141 | 0.303 |
+| medium | 56 / 56 (both) | frame 3, codebook 14 | 0.0276 | 0.272 |
+| long | 82 / 76 (both) | frame 2, codebook 12 | 0.0036 | 0.372 |
+
+The workstation's RTX 3080 Ti (sm_86) passes too, its first differences at
+other near-ties (gaps 0.005 to 0.016 against 0.18 to 0.49).
+
+Every first difference is a near-tie in the truth's own logits (gap 1% to 11%
+of BF16's error), so the loop follows F32 exactly to a choice the reference's
+reduced precision makes; past it the trajectories condition on different
+histories, and the waveform's quality is the end-to-end mel and ASR gates'
+(P6a-2g). A two-clip batch (tiny with short) passes the same gate and
+generates bit for bit again.
+
+Ordinary counters (GB10, alone): the long clip's 82 frames in 2.97 s, the
+talker's 83 steps 0.47 s, the predictor's 1,230 runs 2.50 s (2.0 ms a run, 84%
+of the wall): about 36 ms a frame against a frame's 83 ms of audio (RTF 0.43
+before the codec). The two-clip batch: 46 frames in 2.1 to 2.4 s. The
+predictor's per-code runs dominate, so the unrolled inner-loop graph is the
+lead for P6a-2g's D-085 speed gate if it does not pass.

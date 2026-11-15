@@ -32,7 +32,7 @@ pl::Phase DispatchPhase(const model::Batching& caps, const PendingWork& p) {
 auto Kind(const model::Batching& caps, const PendingWork& p) {
   return std::make_tuple(p.stage, static_cast<int>(DispatchPhase(caps, p)), p.row_invariant,
                          caps.mixed_greedy ? false : p.greedy, caps.mixed_heads || p.want_head,
-                         p.hidden);
+                         p.hidden, p.hidden_logits);
 }
 bool Join(const model::Batching& caps, const PendingWork& first, const PendingWork& next,
           std::size_t owners, std::uint32_t rows, std::uint32_t first_read,
@@ -241,6 +241,7 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
                                    .greedy = p.greedy,
                                    .sampled = p.sampled,
                                    .hidden = p.hidden,
+                                   .hidden_logits = p.hidden_logits,
                                    .embeds = p.embeds,
                                    .spans = p.spans,
                                    .origin_phase = DispatchPhase(caps_, p) != p.phase
@@ -313,6 +314,7 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                               .greedy = p.greedy,
                               .sampled = p.sampled,
                               .hidden = p.hidden,
+                              .hidden_logits = p.hidden_logits,
                               .embeds = p.embeds,
                               .spans = p.spans,
                               .origin_phase = DispatchPhase(caps_, p) != p.phase
@@ -340,6 +342,7 @@ StepAuthorization WaveComposer::Authorize(const ModelRunner& runner, const Pendi
   permit.greedy_ = work.greedy;
   permit.sampled_ = work.sampled;
   permit.hidden_ = work.hidden;
+  permit.hidden_logits_ = work.hidden_logits;
   permit.embeds_ = work.embeds;
   permit.spans_ = work.spans;
   permit.part_ = StepAuthorization::Part::kOrigin;

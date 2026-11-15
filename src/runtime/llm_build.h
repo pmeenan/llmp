@@ -40,6 +40,8 @@ struct LlmBuildParts {
   // recipe: every speculative session uses its declared drafter schedule.
   std::optional<execution::AdaptiveWaveMode> wave_mode{};
   std::uint32_t logit_width = 0;  // a head row's F32 logits
+  // Its side-step shapes were measured (ComponentBuildOptions::side_steps).
+  bool side_steps = false;
   // The model's tokenizer and chat template where the build read them (its
   // reader payment first: it outlives the assets it funds), for Llm::Setup
   // to adopt instead of reading them again; unset: Setup reads them itself.

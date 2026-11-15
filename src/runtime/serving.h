@@ -655,6 +655,22 @@ class Llm : public Served {
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginSidePrompt(
         std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
         std::function<bool(std::int32_t, std::span<const float>)> on_row = {}) &;
+    // A side step (slice P6a-2f: a speech talker's generation, one frame a
+    // step): `tokens` rows with their side IDs (`side`, as BeginSidePrompt
+    // takes them) appended to this branch's history, which only its own side
+    // prompts and steps built (such a model takes no other prompt); an empty
+    // history is refused; `start` begins a fresh one (the talker's prompt:
+    // the branch's history cleared). Its last chunk runs the
+    // head and the final norm alike: the session's last() is its last row's
+    // logits and `port` (the consumer's device memory) holds that row's
+    // final-norm row (F32 [width]) once it completed. Nothing else is
+    // reused: the live history alone, restored when it was spilled
+    // (a preempted step resumes); a history no longer usable (cleared,
+    // failed, expired) is refused, never rebuilt from its tokens, whose
+    // side IDs the branch does not keep. Joins other side steps only.
+    std::expected<std::unique_ptr<PromptSession>, std::string> BeginSideStep(
+        std::span<const std::int32_t> tokens, std::span<const std::int32_t> side,
+        engine::HiddenPort port, bool start) &;
     // Literal teacher forcing in resource-admitted batches, as ScorePrompt.
     // A new scorer clears history; a resumed scorer restores its completed
     // prefix and first publishes any undelivered retired rows. The first supplied token has
@@ -1240,6 +1256,9 @@ class Llm : public Served {
     // the rows its completed chunks published to its port so far.
     bool hidden() const { return hidden_; }
     std::uint64_t published_rows() const { return published_; }
+    // A side step's (Branch::BeginSideStep): its head's logits and its
+    // final-norm row both.
+    bool side_step() const { return hidden_logits_; }
     // A media prompt's (Branch::BeginMediaPrompt): whether it is one.
     bool media() const { return !injected_.empty(); }
     // Plain chunks only, with the same publication mode. Reuse, checkpoints
@@ -1334,10 +1353,18 @@ class Llm : public Served {
     std::vector<engine::RowSpan> media_spans_{};
     MemoryCharge step_tokens_charge_;
     std::vector<std::int32_t> step_tokens_{};
-    // A side prompt's IDs (Branch::BeginSidePrompt), side_heads_ a row.
+    // A side prompt's IDs (Branch::BeginSidePrompt), side_heads_ a row,
+    // from prompt row side_first_ (a side step's: the history before it
+    // has none here).
     MemoryCharge side_charge_;
     std::vector<std::int32_t> side_{};
     std::uint32_t side_heads_ = 0;
+    std::uint32_t side_first_ = 0;
+    // A side step's (BeginSideStep): the head and final norm on its last
+    // chunk, and the live history it must keep whole.
+    bool hidden_logits_ = false;
+    // Whether its head runs on chunk [at, at + rows).
+    bool HeadAt(std::uint32_t at, std::uint32_t rows) const;
     std::vector<float> last_;
     std::optional<std::int32_t> chosen_;
     bool device_first_ = false;
@@ -1935,7 +1962,8 @@ class Llm : public Served {
   // Its token stage takes the caller's side rows (a speech talker): no chat
   // turns, so no chat template is required (Setup).
   bool turnless_ = false;
-  bool bos_ = false;  // EncodeText puts BOS first
+  bool side_steps_ = false;  // its side steps measured (Branch::BeginSideStep)
+  bool bos_ = false;         // EncodeText puts BOS first
   StartupReaderLoan chat_reader_;
   // One reusable node-lifetime high-water pool, with a separate live asset
   // charge. Payload members below die before their charge returns to the pool.
@@ -1990,7 +2018,8 @@ class Llm : public Served {
       Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
       bool fresh, bool resume = false, bool scoring = false,
       std::function<bool(std::int32_t, std::span<const float>)> on_row = {},
-      std::uint32_t prefix_boundary = 0, std::span<const std::int32_t> side = {});
+      std::uint32_t prefix_boundary = 0, std::span<const std::int32_t> side = {},
+      std::uint32_t side_first = 0);
   // A prompt unit's side row IDs (PromptSession::side_, rows [past, past +
   // rows)); empty without them.
   static std::span<const std::int32_t> SideOf(const PromptSession* session, std::uint32_t past,

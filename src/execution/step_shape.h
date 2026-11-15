@@ -54,6 +54,11 @@ struct Segment {
   // instead of logits: a prefill-only hidden program (a decision or
   // embedding backbone). Requires want_head and !greedy.
   bool hidden = false;
+  // With hidden: the output head runs too (a speech talker's step, P6a-2f:
+  // its code-0 logits and the final-norm row its code predictor reads).
+  // Its host outputs are the head's then the final norm's rows; the port
+  // takes the rows. Requires want_head and !greedy, like hidden.
+  bool hidden_logits = false;
   // Injected rows (slice I3): some of the segment's rows take caller rows
   // (an encoder's, F32 [width] each) in place of their token embeddings,
   // and its masks see within the bidirectional spans the request names
@@ -71,7 +76,8 @@ struct Segment {
     return slot == other.slot && rows == other.rows && read_cells == other.read_cells &&
            outputs == other.outputs && group == other.group && want_head == other.want_head &&
            greedy == other.greedy && sampled == other.sampled && hidden == other.hidden &&
-           embeds == other.embeds && spans == other.spans && origin_phase == other.origin_phase;
+           hidden_logits == other.hidden_logits && embeds == other.embeds && spans == other.spans &&
+           origin_phase == other.origin_phase;
   }
 };
 
@@ -168,6 +174,7 @@ inline std::size_t HashOf(const PlanKey& key) {
     mix((std::uint64_t{s.read_cells} << 32U) | s.outputs);
     if (s.sampled) mix(0x1000U);
     if (s.hidden) mix(0x200U);
+    if (s.hidden_logits) mix(0x2000U);
     if (s.embeds) mix(0x400U);
     if (s.spans) mix(0x800U);
     if (s.origin_phase) mix(0x100U + static_cast<std::uint64_t>(*s.origin_phase));

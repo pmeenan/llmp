@@ -97,6 +97,7 @@ Status Llm::Setup() {
   // the caller's side IDs (a speech talker: its runner builds its prompts),
   // which may keep a tokenizer without a chat template.
   turnless_ = parts->source && parts->source->SideRowsAreCallers(0);
+  side_steps_ = turnless_ && parts->side_steps;
   if (parts->chat_assets) {
     auto used = AdoptChatAssets(std::move(*parts->chat_assets), entry_, parts->startup_cap);
     parts->chat_assets.reset();
@@ -1717,6 +1718,9 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     if (unit.branch) MarkCapacityRefused(*unit.branch, false);
     const bool scoring = unit.session && unit.session->scoring();
     const bool hidden = unit.session && unit.session->hidden();
+    // A side step's (Branch::BeginSideStep, P6a-2f): its last row's logits
+    // and final-norm row, both from one head.
+    const bool hidden_logits = hidden && unit.session->hidden_logits_;
     const bool media = unit.session && unit.session->media();
     // A scoring chunk the device scores (T6a-3): each output row's record of
     // the prompt token after it (a temperature-0 draw past the prompt's end).
@@ -1804,14 +1808,16 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                                                 : pl::Phase::kPrefill,
                      .past = unit.past,
                      .rows = unit.rows,
-                     .outputs = scoring || hidden ? (unit.want_head ? unit.rows : 0U)
-                                                  : (unit.want_head ? 1U : 0U),
+                     .outputs = (scoring || hidden) && !hidden_logits
+                                    ? (unit.want_head ? unit.rows : 0U)
+                                    : (unit.want_head ? 1U : 0U),
                      .want_head = unit.want_head,
                      .greedy = unit.chosen != nullptr || unit.device_scored,
                      .sampled = unit.device_scored,
                      .row_invariant = false,
                      .alone = false,
                      .hidden = hidden && unit.want_head,
+                     .hidden_logits = hidden_logits && unit.want_head,
                      .embeds = injected.size() != first_injected,
                      .spans = spans.size() != first_span},
          .work = {.tokens = media ? std::span<const std::int32_t>(unit.session->step_tokens_)
@@ -1835,16 +1841,18 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
          .verify_greedy = device_verify_ && unit.session &&
                           !unit.session->continuation_sampling().value_or(true) &&
                           DeviceChooses(*unit.branch),
-         .all_outputs = scoring || hidden,
+         .all_outputs = scoring || (hidden && !hidden_logits),
          .generation_expected = unit.session && unit.session->has_continuation(),
          .sampling = unit.session && unit.session->continuation_sampling().value_or(false),
-         .hidden = hidden});
+         .hidden = hidden,
+         .hidden_logits = hidden_logits});
     // A hidden chunk's rows to its port: its selected prompt rows, packed.
     published.push_back({});
     if (hidden) {
       const auto& session = *unit.session;
       const en::PromptWork prompt{.tokens = session.tokens_,
-                                  .all_outputs = true,
+                                  .want_head = true,
+                                  .all_outputs = !hidden_logits,
                                   .hidden = true,
                                   .select = session.select_,
                                   .port = session.port_};
@@ -1948,6 +1956,28 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       } else {
         ResetDrafters(slot);
       }
+    }
+    if (unit.session && unit.session->hidden_logits_) {
+      // A side step's last chunk: its head's row of logits, then its
+      // final-norm row (in its port too); earlier chunks are state only.
+      if (unit.want_head) {
+        const std::size_t logits = std::size_t{logit_width_} * sizeof(float);
+        const std::uint64_t row = runner_ ? runner_->hidden_row_bytes() : 0;
+        if (units[j].current.outputs != 1 || row == 0 || outcome.outputs.size() != logits + row) {
+          unit.result = Error("a side step returned no complete logits and final-norm row");
+          unit.branch->needs_clear_ = true;
+          continue;
+        }
+        unit.session->published_ += published[j].rows;
+        if (unit.logits) {
+          const auto* first = reinterpret_cast<const float*>(outcome.outputs.data());
+          unit.logits->assign(first, first + logit_width_);
+        }
+      } else if (unit.logits) {
+        unit.logits->clear();
+      }
+      unit.result = {};
+      continue;
     }
     if (unit.session && unit.session->hidden()) {
       // Its rows are in its port (and the host outputs); no head row.

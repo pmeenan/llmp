@@ -387,7 +387,7 @@ class StepAuthorization {
   planner::Phase phase_ = planner::Phase::kPrefill;
   std::uint32_t past_ = 0, rows_ = 0, outputs_ = 0;
   bool want_head_ = false, greedy_ = false, sampled_ = false, hidden_ = false, embeds_ = false,
-       spans_ = false;
+       spans_ = false, hidden_logits_ = false;
   FeatureFrom feature_;
   Part part_ = Part::kNone;
   std::optional<StateBorrowPermit> borrowed_{};

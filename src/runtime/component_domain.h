@@ -50,7 +50,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain = nullptr,
     std::span<const planner::StepShape> diagnostic_shapes = {}, bool device_tokens = true,
-    bool hidden_prompts = false, bool injected_prompts = false, bool device_sampling = false);
+    bool hidden_prompts = false, bool injected_prompts = false, bool device_sampling = false,
+    bool side_steps = false);
 
 }  // namespace llmp::runtime
 

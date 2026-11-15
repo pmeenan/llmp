@@ -128,6 +128,47 @@ struct PipelineOwner {
   std::span<const std::vector<std::byte>> port_bytes{};
 };
 
+// A multi-codebook frame generation (slice P6a-2f; docs/engine-components.md,
+// "Speech talkers"): a token stage whose rows take side IDs (a speech
+// talker) chooses each frame's code 0 from its step's logits, its tap edge's
+// typed stage (the code predictor) then the frame's codes 1..groups-1 one
+// run a code; the frame's codes and the request's next text ID are the next
+// step's side row (`row`). The rules are the model's (chat::Qwen3TtsControls).
+struct FrameRules {
+  std::uint32_t groups = 0;  // codes a frame
+  std::int32_t eos = -1;     // the code 0 that ends a generation (not a frame)
+  // Frames before EOS may be chosen (upstream's min_new_tokens).
+  std::uint32_t min_frames = 0;
+  // Code-0 choices never made: [suppress_first, suppress_end), EOS excepted.
+  std::int32_t suppress_first = 0, suppress_end = 0;
+  // Over each request's generated code 0s (HF's: a positive logit divided
+  // by it, a negative one multiplied), never the prompt's placeholders.
+  float repetition_penalty = 1.0F;
+  // The next step's side IDs after frame `frame`'s codes.
+  std::function<std::vector<std::int32_t>(std::span<const std::int32_t> codes,
+                                          std::span<const std::int32_t> trailing,
+                                          std::size_t frame)>
+      row{};
+};
+struct FrameInput {
+  std::vector<std::int32_t> tokens{};    // the prompt's rows' history tokens
+  std::vector<std::int32_t> side{};      // their side IDs, each row's together
+  std::vector<std::int32_t> trailing{};  // the text IDs a frame's row adds
+  // Frames at most (EOS earlier ends it): upstream's max_new_tokens less one
+  // (its last code 0 gets no codes).
+  std::uint32_t max_frames = 0;
+};
+struct FrameOutput {
+  std::vector<std::int32_t> codes{};  // [frames, groups], a frame's together
+  std::uint32_t frames = 0;
+  bool ended = false;  // EOS chosen (else max_frames reached)
+};
+// The frame loop's counters (ordinary counters for a speed check).
+struct FrameCounters {
+  std::uint64_t frames = 0, token_steps = 0, typed_runs = 0;
+  double token_seconds = 0, typed_seconds = 0;
+};
+
 // The typed half's build, made at Setup: its execution parts (the first
 // geometry among them, one owner of one row) and the geometries a batch
 // takes. Every geometry: one owner a request in batch order; the first
@@ -311,6 +352,20 @@ class EnginePipeline : public Served {
   // between leases). `go_on`, checked between units, cancels the batch.
   std::expected<std::vector<PipelineOutput>, std::string> Run(
       std::span<const PipelineInput> inputs, const std::function<bool()>& go_on = {});
+  // Every request of `inputs` generating frames as one batch (FrameRules):
+  // a tap edge's pipeline whose token stage takes side IDs and whose first
+  // typed stage returns the frame's codes 1..groups-1's logits (F32 [1,
+  // (groups-1) F, vocab], block g every frame's code g + 1) from the tap's
+  // row and the frame's codes (its port 0, I32 [groups, F]). Each frame: the
+  // token stage's side steps joined (Branch::BeginSideStep; the prompt's
+  // first), its code 0 chosen on the host, then groups-1 runs of the typed
+  // stage over the batch, one a code (greedy: the stage is stateless and
+  // causal, so a run's later codes are placeholders it never reads). Each
+  // request's branch is cleared when the batch ends. Greedy only.
+  std::expected<std::vector<FrameOutput>, std::string> RunFrames(
+      std::span<const FrameInput> inputs, const FrameRules& rules,
+      const std::function<bool()>& go_on = {});
+  const FrameCounters& frame_counters() const { return frame_counters_; }
 
  protected:
   std::function<void(std::string_view)> log_;
@@ -353,6 +408,7 @@ class EnginePipeline : public Served {
   std::uint64_t batches_ = 0, requests_ = 0, joined_typed_ = 0;
   std::uint32_t per_owner_ = 1;  // the installed first stage's ports an owner
   bool bound_ = false;
+  FrameCounters frame_counters_{};
 };
 
 // The thin per-kind adapters. Each only names its kind: the stage graph,

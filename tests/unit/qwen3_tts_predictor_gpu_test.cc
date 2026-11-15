@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -37,7 +38,9 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -47,6 +50,7 @@
 #include "artifact_writer.h"
 #include "base/json.h"
 #include "base/sha256.h"
+#include "chat/speech_prompt.h"
 #include "cli/import.h"
 #include "runtime/engine_pipeline.h"
 #include "runtime/serving.h"
@@ -64,14 +68,15 @@ namespace golden = llmp::test_support::golden;
 
 constexpr std::uint64_t kResultBytes = 64ULL << 20U;
 constexpr std::uint64_t kSpillCacheBytes = 4ULL << 30U;
-constexpr std::uint64_t kExecutionCap = 32ULL << 30U;
+constexpr std::uint64_t kExecutionCap = 8ULL << 30U;
 constexpr std::string_view kExperiment = "m35-p6a-qwen3-tts";
 constexpr std::string_view kTalker =
     "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice@85e237c12c027371202489a0ec509ded67b5e4b5";
 constexpr std::uint32_t kGroups = 16;
 constexpr std::uint32_t kHeads = kGroups + 1;  // side IDs a talker row
 constexpr std::uint32_t kPredicted = kGroups - 1;
-constexpr std::uint32_t kVocab = 2048;  // each predictor head
+constexpr std::uint32_t kVocab = 2048;      // each predictor head
+constexpr std::uint32_t kCodecRows = 3072;  // the talker's head
 const std::array<std::string, 4> kClips{"tiny", "short", "medium", "long"};
 
 struct CloseFile {
@@ -109,6 +114,9 @@ struct Clip {
   std::vector<std::int32_t> rows, tokens, frames;  // [rows, 17], [rows], [frames, 16]
   std::uint32_t count = 0, prompt_rows = 0;
   std::vector<float> f32, bf16;  // [frames, 15, 2048]
+  // The talker's code-0 logits on the same forcing, [frames + 1, 3072] (the
+  // last row the one that chose EOS).
+  std::vector<float> code0_f32, code0_bf16;
 };
 
 // The standing truth, checked against the committed provenance.
@@ -160,6 +168,14 @@ std::expected<std::vector<Clip>, std::string> LoadClips() {
       *into = ReadArray<float>(*path);
       if (into->size() != std::size_t{clip.count} * kPredicted * kVocab)
         return std::unexpected("the predictor logits of " + name);
+    }
+    for (const auto& [dtype, into] : std::array<std::pair<std::string, std::vector<float>*>, 2>{
+             {{"float32", &clip.code0_f32}, {"bfloat16", &clip.code0_bf16}}}) {
+      auto path = checked(std::format("{}.{}.code0.f32", name, dtype));
+      if (!path) return std::unexpected(path.error());
+      *into = ReadArray<float>(*path);
+      if (into->size() != std::size_t{clip.count + 1} * kCodecRows)
+        return std::unexpected("the talker logits of " + name);
     }
     out.push_back(std::move(clip));
   }
@@ -505,6 +521,175 @@ TEST_F(Qwen3TtsPredictorGpu, TheSameRequestScoresBitForBit) {
   EXPECT_EQ(std::memcmp(first->front().data(), again->front().data(),
                         first->front().size() * sizeof(float)),
             0);
+}
+
+// The free-running generation (slice P6a-2f; prereg-talker.json's
+// free_running_codes): EnginePipeline::RunFrames' greedy frames against
+// upstream F32's, equal to the first difference, and that one a choice the
+// reference's own precision makes on the same history.
+class Qwen3TtsFramesGpu : public Qwen3TtsPredictorGpu {
+ protected:
+  void SetUp() override {
+    Qwen3TtsPredictorGpu::SetUp();
+    if (HasFatalFailure()) return;
+    const fs::path config =
+        golden::DefaultPaths().archive / "hf" / std::string(kTalker) / "config.json";
+    auto controls = llmp::chat::ReadQwen3TtsControls(ReadBytes(config));
+    ASSERT_TRUE(controls) << controls.error();
+    controls_ = std::move(*controls);
+    rules_.groups = controls_.groups;
+    rules_.eos = controls_.codec_eos;
+    rules_.min_frames = 2;  // upstream's min_new_tokens
+    rules_.suppress_first = static_cast<std::int32_t>(controls_.codec_rows) - 1024;
+    rules_.suppress_end = static_cast<std::int32_t>(controls_.codec_rows);
+    rules_.row = [this](std::span<const std::int32_t> codes, std::span<const std::int32_t> trailing,
+                        std::size_t frame) {
+      return llmp::chat::Qwen3TtsFrameRow(controls_, codes, trailing, frame);
+    };
+  }
+  // The clip's prompt and its trailing text (its frame rows' text IDs
+  // through tts_eos, as upstream's rows hold them).
+  rt::FrameInput Input(const Clip& clip) const {
+    rt::FrameInput in;
+    in.tokens.assign(clip.tokens.begin(),
+                     clip.tokens.begin() + static_cast<std::ptrdiff_t>(clip.prompt_rows));
+    in.side.assign(
+        clip.rows.begin(),
+        clip.rows.begin() + static_cast<std::ptrdiff_t>(std::size_t{clip.prompt_rows} * kHeads));
+    for (std::uint32_t f = 0; f < clip.count; ++f) {
+      const std::int32_t text = clip.rows[((std::size_t{clip.prompt_rows} + f) * kHeads) + kGroups];
+      if (text == controls_.tts_pad) break;
+      in.trailing.push_back(text);
+      if (text == controls_.tts_eos) break;
+    }
+    in.max_frames = clip.count + 64;
+    return in;
+  }
+  // The allowed code-0 logits of truth row `frame` (EOS only from frame 2).
+  std::vector<float> Code0(const std::vector<float>& all, std::uint32_t frame) const {
+    std::vector<float> row(
+        all.begin() + static_cast<std::ptrdiff_t>(std::size_t{frame} * kCodecRows),
+        all.begin() + static_cast<std::ptrdiff_t>(std::size_t{frame + 1} * kCodecRows));
+    for (std::size_t c = 0; c < row.size(); ++c) {
+      const auto code = static_cast<std::int32_t>(c);
+      if (code == rules_.eos ? frame < rules_.min_frames
+                             : code >= rules_.suppress_first && code < rules_.suppress_end)
+        row[c] = -std::numeric_limits<float>::infinity();
+    }
+    return row;
+  }
+  // The gate on one clip's frames; a line of its numbers.
+  void ExpectFreeRunning(const Clip& clip, const rt::FrameOutput& ours, std::string_view what) {
+    const std::uint32_t common = std::min(ours.frames, clip.count);
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> diff;  // (frame, codebook)
+    for (std::uint32_t f = 0; f < common && !diff; ++f)
+      for (std::uint32_t g = 0; g < kGroups && !diff; ++g)
+        if (ours.codes[(std::size_t{f} * kGroups) + g] !=
+            clip.frames[(std::size_t{f} * kGroups) + g])
+          diff = std::pair(f, g);
+    if (!diff && ours.frames != clip.count) diff = std::pair(common, 0U);
+    if (!diff) {
+      EXPECT_TRUE(ours.ended) << clip.name << " " << what;
+      std::printf("%s %s: free-running frames equal F32's (%u frames, EOS)\n", clip.name.c_str(),
+                  std::string(what).c_str(), ours.frames);
+      return;
+    }
+    const auto [f, g] = *diff;
+    std::vector<float> truth, bf16;
+    std::size_t mine = 0;
+    if (g == 0) {
+      truth = Code0(clip.code0_f32, f);
+      bf16 = Code0(clip.code0_bf16, f);
+      mine = f < ours.frames ? static_cast<std::size_t>(ours.codes[std::size_t{f} * kGroups])
+                             : static_cast<std::size_t>(rules_.eos);
+    } else {
+      const auto at =
+          static_cast<std::ptrdiff_t>(((std::size_t{f} * kPredicted) + (g - 1)) * kVocab);
+      truth.assign(clip.f32.begin() + at, clip.f32.begin() + at + std::ptrdiff_t{kVocab});
+      bf16.assign(clip.bf16.begin() + at, clip.bf16.begin() + at + std::ptrdiff_t{kVocab});
+      mine = static_cast<std::size_t>(ours.codes[(std::size_t{f} * kGroups) + g]);
+    }
+    ASSERT_LT(mine, truth.size());
+    const float best = *std::ranges::max_element(truth);
+    const double gap = double{best} - truth[mine];
+    double spread = 0;
+    for (std::size_t c = 0; c < truth.size(); ++c)
+      if (std::isfinite(truth[c])) spread = std::max(spread, std::abs(double{bf16[c]} - truth[c]));
+    const bool bf16_ours = Argmax(bf16) == mine;
+    std::printf(
+        "%s %s: %u of F32's %u frames (EOS %d), first difference at frame %u codebook %u: F32 "
+        "gap %.4g, BF16's error %.4g on that row, BF16's choice ours %d\n",
+        clip.name.c_str(), std::string(what).c_str(), ours.frames, clip.count, ours.ended ? 1 : 0,
+        f, g, gap, spread, bf16_ours ? 1 : 0);
+    EXPECT_TRUE(gap <= spread || bf16_ours) << clip.name << " " << what;
+  }
+  std::expected<std::vector<rt::FrameOutput>, std::string> Generate(
+      const std::vector<const Clip*>& clips) {
+    std::vector<rt::FrameInput> in;
+    for (const Clip* clip : clips) in.push_back(Input(*clip));
+    const auto start = std::chrono::steady_clock::now();
+    const auto before = pipeline_->frame_counters();
+    auto ran = pipeline_->RunFrames(in, rules_);
+    if (!ran) return std::unexpected(ran.error() + "\n" + Read(log_.get()));
+    const double wall =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto& after = pipeline_->frame_counters();
+    std::printf(
+        "%zu requests: %llu frames in %.3f s (token steps %.3f s, %llu; typed runs %.3f s, "
+        "%llu)\n",
+        clips.size(), static_cast<unsigned long long>(after.frames - before.frames), wall,
+        after.token_seconds - before.token_seconds,
+        static_cast<unsigned long long>(after.token_steps - before.token_steps),
+        after.typed_seconds - before.typed_seconds,
+        static_cast<unsigned long long>(after.typed_runs - before.typed_runs));
+    return ran;
+  }
+  llmp::chat::Qwen3TtsControls controls_;
+  rt::FrameRules rules_;
+};
+
+TEST_F(Qwen3TtsFramesGpu, FreeRunningFramesFollowF32ToAReferenceChoice) {
+  for (const Clip& clip : clips_) {
+    auto ours = Generate({&clip});
+    ASSERT_TRUE(ours) << ours.error();
+    ExpectFreeRunning(clip, ours->front(), "alone");
+  }
+}
+
+// Exact invariants: the same batch generates bit for bit again, and a
+// request's frames in a batch pass the same gate (no peer leaks into them).
+TEST_F(Qwen3TtsFramesGpu, ABatchPassesAndRepeatsBitForBit) {
+  const Clip& a = clips_.at(0);
+  const Clip& b = clips_.at(1);
+  auto batch = Generate({&a, &b});
+  ASSERT_TRUE(batch) << batch.error();
+  ExpectFreeRunning(a, batch->at(0), "batched");
+  ExpectFreeRunning(b, batch->at(1), "batched");
+  auto again = Generate({&a, &b});
+  ASSERT_TRUE(again) << again.error();
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(batch->at(i).codes, again->at(i).codes) << i;
+    EXPECT_EQ(batch->at(i).ended, again->at(i).ended) << i;
+  }
+}
+
+// A side step continues only the history its own steps built: a
+// continuation of an emptied branch is refused, never restarted from its
+// one row (a lost talker state is an error, not a new prompt).
+TEST_F(Qwen3TtsFramesGpu, AContinuationOfALostHistoryIsRefused) {
+  auto* token = pipeline_->token();
+  ASSERT_NE(token, nullptr);
+  auto branch = token->branch(0);
+  ASSERT_TRUE(branch) << branch.error();
+  ASSERT_TRUE((*branch)->Clear());
+  ASSERT_TRUE((*branch)->history().empty());
+  auto port = pipeline_->external_port(0);
+  ASSERT_TRUE(port) << port.error();
+  const std::vector<std::int32_t> tokens{0};
+  const std::vector<std::int32_t> side(kHeads, 0);
+  auto begun = (*branch)->BeginSideStep(tokens, side, *port, false);
+  ASSERT_FALSE(begun);
+  EXPECT_TRUE(begun.error().contains("history is gone")) << begun.error();
 }
 
 }  // namespace
