@@ -485,13 +485,15 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (!parsed.has_value()) {
           return Refused(std::format("video intake failed: {}", parsed.error()));
         }
-        // The stream's header through the media module (slice P5), nothing
-        // decoded: its frame size within the pixels a decode may hold, its
+        // The stream's header through the media module (slice P5; its first
+        // frame decoded for its cropped size, P5b): its frame size within
+        // the pixels a decode may hold, its
         // frames at most one a byte (a packet holds at least one), counted
         // where the container states none. Which frames a model sees is
         // its own sampling's (chat/video_sample.h), made by serving.
         auto geom = media::InspectVideo(
             parsed->bytes, {.max_pixels = bounds.max_video_pixels,
+                            .hold = bounds.video_hold,
                             .max_frames = std::max<std::uint64_t>(parsed->bytes.size(), 1),
                             .cancelled = bounds.cancelled});
         if (!geom.has_value()) {
@@ -519,6 +521,9 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
             .estimated_tokens = est_tokens,
             .video_total_frames = geom->frames,
             .video_fps = geom->fps,
+            .video_fps_from_timestamps = geom->fps_from_timestamps,
+            .video_stated_width = geom->stated_width,
+            .video_stated_height = geom->stated_height,
         });
       }
     }

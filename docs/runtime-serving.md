@@ -320,7 +320,12 @@ its media key, so the conversation's state stays reusable (D-019, D-031)
 and the model sees the image it answered about. When the conversation no
 longer fits with those images as they are, the request overflows as any
 other prompt does (400 `context_length_exceeded`); old images are never
-shrunk again. An entry is a key and a limit, charged to the node's request
+shrunk again. A video (slice P5b) is kept the same way: its entry holds
+the frames it was sampled at, so a later turn samples it at those frames
+again (its rows, media keys and state reusable). New media give way to the
+context in one order: the new videos' frames first (fewer frames spread
+over the same stream, each at the processor's size), down to one frame
+each, and only then the new images' sizes. An entry is a key and a limit, charged to the node's request
 memory (`FitMemo::kEntryBytes`, 88 bytes) while it is held, so the
 memo counts in the host memory the reclaim order works within; it is not
 itself reclaimed. An entry unused for `[memory] retention_hours` (the
@@ -362,26 +367,48 @@ the P3a-3c review); no time, scan or count cap applies (D-102). A media
 prompt's chunk
 is raised to hold an image's rows whole; other chunks keep
 `prefill_chunk`. A follow-up turn reuses the turn that showed the image
-(the history keys an image's rows by its digest). **Video is refused
-(`400`, "video not yet qualified") for every model until its reply-score
-gate (G4) passes** (slice P5, P5b flips `kGemma4VideoQualified` in
-`src/runtime/engine_vision.cc`); the rest of this paragraph describes the
-path the guard fronts. Video parts
+(the history keys an image's rows by its digest). **Video is served on
+Gemma 4 26B-A4B only**, whose reply-score gate (G4) passes on P5b's
+frame-order and frame-count clips; every other model refuses it (`400`,
+"video not yet qualified": 31B's gate is blind on its count clip), by the
+LLM width its rows enter at (`kVideoQualifiedWidths` in
+`src/runtime/engine_vision.cc`). Video parts
 (`video_url`, inline `data:` URLs; slice P5) are taken by a vision model
 whose recipe states a video sampling (Gemma 4 26B-A4B and 31B: 32 frames,
-70 cells a frame, `MM:SS` text): the first video stream is demuxed and
-decoded by MediaIn's FFmpeg on the host (chroma as swscale's `rgb24`
-converts it), frames sampled uniformly as transformers'
-`Gemma4VideoProcessor` samples them, each fitted to the processor's size
-and run through the tower as an image of its own, keyed by the video's
-content digest and the frame's index. A decode's peak is charged to the
-request memory before it starts; containers whose sample tables count more
-samples than they have bytes, and streams stating no frame rate, are
-refused (`400`). When the frames leave the completion no room, every video
-in the conversation is sampled at the most frames that fit (fewer frames
-spread over the same stream; an earlier turn's video is resampled too, so
-its rows are prefilled again); the response's `llmp.media_fit` reports
-each video's frames and applied rate. Other vision models refuse video
+70 cells a frame, `MM:SS` text): the first video stream is demuxed by
+MediaIn's FFmpeg on the host, its frames' size the first decoded frame's
+as its bitstream crops it (H.264's SPS cropping, as PyAV's frames have it,
+whatever size the container states; a frame larger than the stated size
+is refused; the decoder's bound and its memory take per axis the larger of
+the frames' and the stated size, and the header's first-frame decode is
+charged to the request memory while it runs), its frames' count the container's or its packets counted, its
+rate the container's or, where it states none (a MediaRecorder WebM
+without `DefaultDuration`), its packets' mean interval over the whole
+stream when every interval is within 10% of it (`fps_from_timestamps` in
+`llmp.media_fit`; the rate PyAV's `avformat_find_stream_info` estimates);
+a variable-rate stream stating no rate is refused (`400`): PyAV states
+none for it either, and a mean would mislabel its frames' times
+([vfr.json](experiments/m35-p5-video/vfr.json)). Frames are decoded (chroma as swscale's `rgb24`
+converts it), sampled uniformly as transformers' `Gemma4VideoProcessor`
+samples them, each fitted to the processor's size and run through the tower
+as an image of its own, keyed by the video's content digest and the frame's
+index. On the cohort path the decode and fit run on the node's media worker
+(`runtime::MediaWorker`, slice P5b), one host thread beside the driver, so
+a long stream's decode (linear in its frames up to the last sampled one)
+does not hold the other members' units, their output or the next
+admission: the member waits in `kMedia` until its frames are fitted (the
+driver waits for it in 50 ms slices only when nothing else can run), its
+memory (the fitted frames, their rows and the decode's peak) charged on the
+driver before the job is queued, and a member that ends stops its decode at
+the next packet, Retire waiting for it; such a member is not paused for
+another model's turn. The serial path (`NodeBackend::Complete`) fits on the
+driver as before. Containers whose sample tables count more samples than
+they have bytes are refused (`400`); an MP4's item tables (a thumbnail or
+Exif item) are read as a still's extra items are, at most 1,024. When the
+media leave the completion no room, the new videos are sampled at the most
+frames that fit before any new image shrinks (above); the response's
+`llmp.media_fit` reports each video's frames, applied rate and whether its
+fit was kept. Other vision models refuse video
 (`400`). Audio parts are refused (`400`) on a vision model; a vision model with a `drafter`, or
 whose target reads its history by token ID, refuses to start. Served:
 Gemma 3 4B QAT with its SigLIP tower

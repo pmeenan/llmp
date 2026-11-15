@@ -91,6 +91,147 @@ CLIPS = [
 ]
 
 
+# Slice P5b's G4 clips (bounds-g4b.json): 32 frames at 4 fps, so the
+# processor samples every frame (indices 0..31), each event a single frame,
+# every event frame odd. The answer depends on which frames the model sees and
+# in what order: dropping every other frame (odd ones replaced by their even
+# neighbour) removes every event, and reversing the frames reverses the order.
+# (name, events: frame -> (shape, rgb)), drawn on a near-white field.
+EVENT_FRAMES = 32
+EVENT_RATE = Fraction(4)
+EVENT_SIZE = (640, 480)
+EVENT_CLIPS = {
+    "g4b-order.mp4": {3: ("square", (220, 30, 30)), 11: ("circle", (30, 60, 220)),
+                      19: ("triangle", (30, 170, 50)), 27: ("diamond", (240, 140, 0))},
+    "g4b-count.mp4": {f: ("circle", (20, 20, 20)) for f in (1, 7, 11, 17, 21, 29)},
+}
+EVENT_PROMPTS = {
+    "g4b-order.mp4": ("Coloured shapes appear briefly in this video, one at a time. List every shape "
+                      "with its colour in the order they appear, then say how many appeared in total."),
+    "g4b-count.mp4": ("A black dot flashes briefly in this video. How many times does it appear? Give "
+                      "the time of each appearance, then the total."),
+}
+
+
+def prompt_of(name: str) -> str:
+    return EVENT_PROMPTS.get(name, PROMPT)
+
+
+def event_frame(name: str, w: int, h: int, i: int) -> np.ndarray:
+    """An event clip's truth frame i: the field, and frame i's shape if it has one."""
+    img = np.full((h, w, 3), 245, np.uint8)
+    ev = EVENT_CLIPS[name].get(i)
+    if ev is None:
+        return img
+    shape, rgb = ev
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    cx, cy, r = w / 2, h / 2, h * 0.3
+    dx, dy = x - cx, y - cy
+    mask = {"square": (abs(dx) < r) & (abs(dy) < r),
+            "circle": dx * dx + dy * dy < r * r,
+            "triangle": (dy < r) & (dy > -r) & (abs(dx) < (dy + r) / 2),
+            "diamond": abs(dx) + abs(dy) < r * 1.2}[shape]
+    img[mask] = rgb
+    return img
+
+
+def truth_frame(name: str, w: int, h: int, i: int) -> np.ndarray:
+    return event_frame(name, w, h, i) if name in EVENT_CLIPS else moving(w, h, i)
+
+
+def cmd_events(a) -> None:
+    """The P5b G4 clips (H.264 CRF 12, yuv420p, MP4) into OUT/video, inputs.json beside."""
+    import av
+    out = Path(a.out_dir) / "video"
+    out.mkdir(parents=True, exist_ok=True)
+    entries = []
+    w, h = EVENT_SIZE
+    for name in EVENT_CLIPS:
+        p = out / name
+        with av.open(str(p), "w", format="mp4") as c:
+            s = c.add_stream("libx264", rate=EVENT_RATE)
+            s.width, s.height, s.pix_fmt = w, h, "yuv420p"
+            s.codec_context.options = {"crf": "12", "preset": "medium"}
+            for i in range(EVENT_FRAMES):
+                fr = av.VideoFrame.from_ndarray(event_frame(name, w, h, i), format="rgb24").reformat(
+                    format="yuv420p")
+                fr.pts = i
+                fr.time_base = 1 / EVENT_RATE
+                c.mux(s.encode(fr))
+            c.mux(s.encode(None))
+        data = p.read_bytes()
+        entries.append({"file": name, "bytes": len(data), "sha256": sha256(data),
+                        "note": f"{w}x{h} {EVENT_FRAMES} frames at {EVENT_RATE} fps, libx264 yuv420p in mp4; "
+                                f"events {sorted(EVENT_CLIPS[name])}", "prompt": prompt_of(name),
+                        "width": w, "height": h, "rate": f"{EVENT_RATE.numerator}/{EVENT_RATE.denominator}"})
+    meta = {"format": "llmp-video-inputs/1", "av": av.__version__,
+            "av_libraries": {k: list(v) for k, v in av.library_versions.items()}, "files": entries}
+    (Path(a.out_dir) / "inputs.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print(json.dumps(entries, indent=1))
+
+
+def cmd_vfr(a) -> None:
+    """Slice P5b: a variable-rate VP9 WebM without DefaultDuration (as MediaRecorder writes
+    them) and the rate PyAV reports for it (av.open runs avformat_find_stream_info, whose
+    estimate the processor's VideoMetadata takes as fps), into OUT/vfr."""
+    import av
+    out = Path(a.out_dir) / "vfr"
+    out.mkdir(parents=True, exist_ok=True)
+    name, w, h = "vp9-vfr.webm", 64, 48
+    # 20 frames 40 ms apart, then 20 frames 100 ms apart: the first frames' rate (what
+    # find_stream_info estimates) differs from the whole stream's mean.
+    pts, t = [], 0
+    for i in range(40):
+        pts.append(t)
+        t += 40 if i < 19 else 100
+    p = out / name
+    with av.open(str(p), "w", format="webm") as c:
+        s = c.add_stream("libvpx-vp9", rate=25)
+        s.width, s.height, s.pix_fmt = w, h, "yuv420p"
+        s.time_base = Fraction(1, 1000)
+        s.codec_context.time_base = Fraction(1, 1000)
+        s.codec_context.options = {"crf": "30", "b": "0", "deadline": "realtime", "cpu-used": "8"}
+        for i, ms in enumerate(pts):
+            fr = av.VideoFrame.from_ndarray(moving(w, h, i), format="rgb24").reformat(format="yuv420p")
+            fr.pts = ms
+            fr.time_base = Fraction(1, 1000)
+            for pk in s.encode(fr):
+                c.mux(pk)
+        for pk in s.encode(None):
+            c.mux(pk)
+    data = bytearray(p.read_bytes())
+    # DefaultDuration (EBML 0x23E383) overwritten by a Void element (0xEC) of its length.
+    at = data.find(b"\x23\xe3\x83")
+    if at >= 0:
+        size_byte = data[at + 3]
+        assert size_byte & 0x80, "a one-byte DefaultDuration size"
+        total = 4 + (size_byte & 0x7F)
+        data[at:at + total] = bytes([0xEC, 0x80 | (total - 2)]) + bytes(total - 2)
+    assert data.find(b"\x23\xe3\x83") < 0
+    p.write_bytes(bytes(data))
+    with av.open(str(p)) as c:
+        st = c.streams.video[0]
+        rate = st.average_rate
+        stated_frames = st.frames
+        guessed = st.guessed_rate
+        decoded = [f.pts for f in c.decode(st)]
+    span = (pts[-1] - pts[0]) / 1000
+    meta = {"format": "llmp-video-vfr/1", "av": av.__version__,
+            "av_libraries": {k: list(v) for k, v in av.library_versions.items()},
+            "file": name, "bytes": len(data), "sha256": sha256(bytes(data)), "width": w, "height": h,
+            "pts_ms": pts, "average_rate": [rate.numerator, rate.denominator] if rate else None,
+            "fps": float(rate) if rate else None,
+            "guessed_rate": [guessed.numerator, guessed.denominator] if guessed else None,
+            "stated_frames": stated_frames, "decoded_frames": len(decoded),
+            "whole_span_fps": (len(pts) - 1) / span,
+            "note": "PyAV's average_rate after av.open (avformat_find_stream_info): what "
+                    "transformers' VideoMetadata takes as fps for this stream (none here: the "
+                    "reference states no rate for it; llmpalooza takes the packets' mean, "
+                    "whole_span_fps)"}
+    (out / "vfr.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print(json.dumps({k: v for k, v in meta.items() if k != "pts_ms"}, indent=1))
+
+
 def cmd_inputs(a) -> None:
     import av
     out = Path(a.out_dir) / "video"
@@ -211,7 +352,7 @@ def cmd_golden(a) -> None:
         assert rows == (ph // k) * (pw // k), (rows, ph, pw)
         ref = unpatch(feats["pixel_values_videos"], feats["video_position_ids"], ph, pw, vp.patch_size)
         # Truth at the same indices, resized by the processor's resize (uint8 in, as the processor does).
-        truth = np.stack([moving(int(arr.shape[2]), int(arr.shape[1]), i) for i in idx])
+        truth = np.stack([truth_frame(name, int(arr.shape[2]), int(arr.shape[1]), i) for i in idx])
         tt = torch.from_numpy(truth).permute(0, 3, 1, 2).contiguous()
         tr = vp.aspect_ratio_preserving_resize(tt, patch_size=vp.patch_size, max_patches=vp.max_soft_tokens * k * k,
                                                pooling_kernel_size=k, resample=vp.resample)
@@ -221,7 +362,7 @@ def cmd_golden(a) -> None:
         truth_sha = stack_png(tr, out / f"{name}.truth.png")
         stamps = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in md.timestamps]
         # G3: one user turn, the video then the prompt; the processor's own rendering.
-        msgs = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": PROMPT}]}]
+        msgs = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": prompt_of(name)}]}]
         text = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         enc = proc(text=text, videos=[arr], video_metadata=[meta()], videos_kwargs={"num_frames": n},
                    return_tensors="pt")
@@ -232,10 +373,13 @@ def cmd_golden(a) -> None:
                         "total_frames": total, "rate": info["rate"], "fps": fps, "num_frames": n,
                         "indices": idx, "timestamps": stamps, "frame_width": fw, "frame_height": fh,
                         "rows": rows, "ref_png_sha256": ref_sha, "truth_png_sha256": truth_sha,
-                        "ids": len(ids), "ids_sha256": sha256(ids.tobytes()), "prompt_text": text})
+                        "ids": len(ids), "ids_sha256": sha256(ids.tobytes()), "prompt": prompt_of(name),
+                        "prompt_text": text})
         print(name, n, (fw, fh), rows, stamps[:2], stamps[-1:], len(ids))
     meta = {"format": "llmp-video-golden/1", "container": a.container, "command": a.command,
-            "model_dir": a.model_dir, "prompt": PROMPT,
+            "model_dir": a.model_dir,
+            # One prompt for every clip (P5's index), else each clip's own.
+            **({"prompt": PROMPT} if all(e["prompt"] == PROMPT for e in entries) else {}),
             "versions": {"transformers": transformers.__version__, "torch": torch.__version__,
                          "numpy": np.__version__},
             "processor": {k: getattr(vp, k) for k in ("num_frames", "max_soft_tokens", "patch_size",
@@ -285,8 +429,17 @@ def cmd_hf_score(a) -> None:
     out.mkdir(parents=True, exist_ok=True)
     proc = AutoProcessor.from_pretrained(a.model_dir)
     vp = proc.video_processor
-    model = Gemma4ForConditionalGeneration.from_pretrained(
-        a.model_dir, torch_dtype=kind, attn_implementation="eager", device_map={"": "cuda"}).eval()
+    if a.max_gpu_gib:
+        # A model past the device's memory (31B in F32): the layers that do
+        # not fit streamed from an offload folder on disk (the Spark's CPU
+        # memory is the same physical budget, so CPU offload would not help).
+        model = Gemma4ForConditionalGeneration.from_pretrained(
+            a.model_dir, torch_dtype=kind, attn_implementation="eager", device_map="auto",
+            max_memory={0: f"{a.max_gpu_gib}GiB", "cpu": "2GiB"}, offload_folder="/offload",
+            offload_state_dict=True).eval()
+    else:
+        model = Gemma4ForConditionalGeneration.from_pretrained(
+            a.model_dir, torch_dtype=kind, attn_implementation="eager", device_map={"": "cuda"}).eval()
     peak_load = torch.cuda.max_memory_allocated()
     video_id = int(model.config.video_token_id)
     for clip in a.clips:
@@ -296,7 +449,7 @@ def cmd_hf_score(a) -> None:
         n = min(int(vp.num_frames), total)
         md = VideoMetadata(total_num_frames=total, fps=fps, width=int(arr.shape[2]), height=int(arr.shape[1]),
                            duration=total / fps, video_backend="pyav")
-        msgs = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": PROMPT}]}]
+        msgs = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": prompt_of(clip)}]}]
         text = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         enc = proc(text=text, videos=[arr], video_metadata=[md], videos_kwargs={"num_frames": n},
                    return_tensors="pt")
@@ -310,7 +463,7 @@ def cmd_hf_score(a) -> None:
         reply_path = out / f"{clip}.reply.json"
         if a.dtype == "bfloat16":
             with torch.no_grad():
-                gen = model.generate(**enc, max_new_tokens=REPLY_TOKENS, do_sample=False)
+                gen = model.generate(**enc, max_new_tokens=a.reply_tokens, do_sample=False)
             reply = [int(t) for t in gen[0, prompt_len:]]
             reply_path.write_text(json.dumps({"reply": reply, "text": proc.decode(reply)}) + "\n")
         reply = json.loads(reply_path.read_text())["reply"]
@@ -356,7 +509,7 @@ def cmd_hf_score(a) -> None:
         record = {"format": "llmp-video-g4-scores/1", "clip": clip, "dtype": a.dtype,
                   "model_dir": a.model_dir, "container": a.container,
                   "versions": {"transformers": transformers.__version__, "torch": torch.__version__},
-                  "prompt_len": prompt_len, "ids": idl, "frames": spans, "reply": reply, "rows": rows,
+                  "prompt": prompt_of(clip), "prompt_len": prompt_len, "ids": idl, "frames": spans, "reply": reply, "rows": rows,
                   "peak_bytes": int(max(peak_load, torch.cuda.max_memory_allocated()))}
         if a.dtype == "bfloat16":
             np.save(out / f"{clip}.bf16.lp.npy", lp)
@@ -374,6 +527,10 @@ def main() -> int:
     s = sub.add_parser("inputs")
     s.add_argument("--out-dir", required=True)
     s.add_argument("--seed-dir")
+    s = sub.add_parser("events")
+    s.add_argument("--out-dir", required=True)
+    s = sub.add_parser("vfr")
+    s.add_argument("--out-dir", required=True)
     s = sub.add_parser("decode")
     s.add_argument("--inputs", required=True)
     s.add_argument("--out-dir", required=True)
@@ -388,10 +545,12 @@ def main() -> int:
     s.add_argument("--model-dir", required=True)
     s.add_argument("--out-dir", required=True)
     s.add_argument("--dtype", required=True, choices=["bfloat16", "float32"])
+    s.add_argument("--reply-tokens", type=int, default=REPLY_TOKENS)
+    s.add_argument("--max-gpu-gib", type=int, default=0)
     s.add_argument("--container", default="")
     s.add_argument("clips", nargs="+")
     a = ap.parse_args()
-    {"inputs": cmd_inputs, "decode": cmd_decode, "golden": cmd_golden, "hf-score": cmd_hf_score}[a.cmd](a)
+    {"inputs": cmd_inputs, "events": cmd_events, "vfr": cmd_vfr, "decode": cmd_decode, "golden": cmd_golden, "hf-score": cmd_hf_score}[a.cmd](a)
     return 0
 
 

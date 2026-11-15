@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,6 +41,9 @@ struct MediaIntakeBounds {
   // Polled while a video's header is read (a Matroska file's packets are
   // counted). Null: never.
   const std::function<bool()>* cancelled = nullptr;
+  // Charges a video's first-frame decode while its header is read
+  // (media::VideoInspect::hold). Null: nothing is charged.
+  const std::function<std::shared_ptr<void>(std::uint64_t bytes)>* video_hold = nullptr;
   std::uint32_t context_tokens = 32768;
   std::uint32_t used_prompt_tokens = 0;
   std::uint32_t image_patch_merge = 32;

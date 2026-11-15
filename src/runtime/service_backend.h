@@ -13,6 +13,7 @@
 #include "execution/sampling.h"
 #include "runtime/cohort_capacity.h"
 #include "runtime/engine_vision.h"
+#include "runtime/media_worker.h"
 #include "runtime/prefill.h"
 #include "runtime/service_request.h"
 #include "scheduler/cohort_schedule.h"
@@ -20,7 +21,9 @@ namespace llmp::runtime::service_detail {
 class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   class ChatWork final : public api::CooperativeBackend::Work {
    public:
-    enum class Stage { kPrompt, kGeneration, kOutput, kDone };
+    // kMedia: its video is decoded and fitted by the media worker (slice
+    // P5b); it has no prompt session until that is done (CollectFittedMedia).
+    enum class Stage { kMedia, kPrompt, kGeneration, kOutput, kDone };
     ChatWork(NodeBackend& owner, Llm& model, Llm::Branch& branch, std::size_t slot,
              const api::ChatRequest& request, api::Exchange& exchange, ChatPrompt rendered,
              Floors floors, std::uint64_t swap_bytes,
@@ -111,7 +114,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     // work that needs no residency, so it finishes in this cohort (or yields
     // its place to a slow reader, Yield) instead of carrying a continuation.
     bool YieldForSwitch() override {
-      if (terminal() || stage == Stage::kOutput ||
+      // A member whose video is still decoding (kMedia) finishes its fit in
+      // this cohort first: a pause would cancel the decode for its next turn
+      // to start over.
+      if (terminal() || stage == Stage::kOutput || stage == Stage::kMedia ||
           (generation_session != nullptr && generation_session->done())) {
         return false;
       }
@@ -189,6 +195,11 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     std::vector<Llm::PromptMedia> media;
     bool media_pending = false;
     MemoryCharge media_charge;
+    // Its fit on the media worker (Stage::kMedia), what that fit plans, and
+    // the largest decode's peak, charged until the job is done.
+    std::shared_ptr<MediaWorker::Job> media_job;
+    MediaFitPlan media_plan;
+    MemoryCharge media_decode;
   };
   static_assert(kCohortSlots == Llm::kMaxBranches);
 
@@ -262,6 +273,9 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   void Maintain() override;
   bool healthy() const override;
   std::string failure() const override;
+  // Whether `work`'s video is still on the media worker (its job not yet
+  // done), for tests and diagnostics; false for any other work.
+  bool DecodingMedia(const api::CooperativeBackend::Work& work) const;
   std::expected<api::ReleaseReport, std::string> ReleaseWorkingSet(
       std::string_view reason = "manual") override;
 
@@ -288,6 +302,14 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // an image) beneath the cohort's lease before its next device unit. A
   // failure fails those members alone (503 for room, after one relief).
   Status EncodePendingMedia();
+  // A member's fit on the media worker (slice P5b): planned and charged
+  // here, run there. The members whose fits are done begin their prompts
+  // (CollectFittedMedia, between units, on the driver).
+  std::optional<api::Error> SubmitMedia(ChatWork& frame, const VisionLlm& model);
+  void CollectFittedMedia();
+  // The rest of Start once a member's media are fitted: its prompt session
+  // (or its output alone, for a continuation with nothing left to generate).
+  std::optional<api::Error> BeginWork(ChatWork& frame);
 
   static Status BeginChatGeneration(ChatWork& frame);
 
@@ -397,6 +419,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // The queue's head found no memory for a request slot: it waits until a
   // member retires (Start, Retire).
   MemoryWait memory_wait_;
+  // Fits members' videos off the driver (slice P5b); made with the first.
+  std::unique_ptr<MediaWorker> media_worker_;
+  // This unit only waits for a member's media fit (nothing else can run).
+  bool selected_media_wait_ = false;
 };
 }  // namespace llmp::runtime::service_detail
 #endif  // LLMP_RUNTIME_SERVICE_BACKEND_H_

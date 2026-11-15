@@ -20,7 +20,7 @@ concrete).
 | Reference | transformers 5.22.1 `Gemma4Processor`/`Gemma4VideoProcessor` (`llmp-hf-reference:20261103`) on frames decoded by PyAV 19.0.2 (`llmp-media-reference:20261114`), the processor's config from `google/gemma-4-26B-A4B-it@4d7ae498` |
 | Fixtures | 18 clips: MediaIn's 8 committed clips (`tests/unit/data/media/inputs/video`) and 10 made by `video_gemma4_golden.py inputs` (H.264, HEVC, VP9 at 320×240, 321×241 4:4:4 and 4:2:0, 1920×1080, a 75 s clip, an NTSC-rate clip, 64 frames in Matroska). The image has no AV1 encoder, so AV1 is covered by the committed clips only ([inputs.json](golden/inputs.json)) |
 | Goldens | [golden/index.json](golden/index.json) (sampled indices, timestamps, frame size, rows, prompt ids' digests); the trimmed copy for the committed clips is `tests/unit/data/media/golden/video-gemma4.json`. The clips, the processor's fitted frames (`<clip>.ref.png`), the truth frames resized by the processor's own resize (`<clip>.truth.png`) and the prompt ids (`<clip>.ids.i32`) stay on both Sparks under `~/.local/share/llmp/references/m35-p5/` |
-| Tests | `unit.VideoReference.*` (G1 on the committed clips), `unit.VideoReferenceModels.*` (`models`: G1 and G2 on all 18), `VisionServingGpuGemma4.AVideoPromptRendersAsTheProcessors` (G3 and the frame cap), `VisionServingGpuGemma4.AVideoPromptScoresWithinTheBounds` (G4; runs only with `LLMP_VIDEO_G4=1`, fails on gemma26v), `unit.MediaDecode.Video*` |
+| Tests | `unit.VideoReference.*` (G1 on the committed clips), `unit.VideoReferenceModels.*` (`models`: G1 and G2 on all 18), `VisionServingGpuGemma4.AVideoPromptRendersAsTheProcessors` (G3 and the frame cap), `VisionServingGpuGemma4.AVideoPromptScoresWithinTheBounds` (G4; runs only with `LLMP_VIDEO_G4=1`; gated on P5b's clips, P5's printed), `VisionServingGpuGemma4.AVideoIsFittedOffTheDriver` (P5b's media worker), `unit.MediaDecode.Video*` |
 
 ## G1: sampling (invariant)
 
@@ -75,7 +75,7 @@ Matroska), on 26B-A4B and 31B. Frame cap: with 1,200 tokens of room the
 320×240 clip takes 16 of its 32 frames (1,171 tokens), and one more would
 not fit; with 20 tokens of room the request is refused.
 
-## G4: reply scores (quality) — not passed
+## G4: reply scores (quality) — not passed on P5's clips (see [P5b](#p5b))
 
 Truth: HF F32 26B-A4B (peak 104.4 GB on the GB10, device-resident) on the
 processor's video, teacher-forced on the HF BF16 greedy reply
@@ -106,6 +106,121 @@ difference, so that row is sensitive to the frame bits rather than to the
 video path. Per the decision tree the statistic must be strengthened (a
 clip and prompt whose answer depends on frame order and count; more rows)
 before any served claim; video is not claimed served.
+
+## P5b
+
+Slice P5b re-ran G4 on clips that can tell frames apart, moved the decode
+off the driver and closed P5's intake gaps.
+
+### G4 on frame-order and frame-count clips — passed on 26B-A4B
+
+Pre-registered in [bounds-g4b.json](bounds-g4b.json) before any clip was
+encoded or scored: two 640×480 H.264 clips of 32 frames at 4 fps
+([clips/](clips/), `video_gemma4_golden.py events`), every frame sampled,
+whose events sit on odd frames only: `g4b-order` (four coloured shapes on
+frames 3, 11, 19, 27; "list every shape with its colour in order, then the
+count") and `g4b-count` (a black disc on six frames; "how many times, when,
+the total"). Truth: HF F32 26B-A4B teacher-forced on the HF BF16 greedy
+reply (at most 128 tokens; [golden/g4-g4b-*](golden/)); spread: HF BF16
+against it; the gate, per statistic, ours − reference ≤ 2 × spread. The
+dropped-frames control replaces every odd frame by its even neighbour, so
+every event is gone. Run `p5b-g4-26` on `spark` (gemma26 UD-Q4_K_M +
+gemma26-vision, `LLMP_VIDEO_G4=1`):
+
+| clip (rows) | statistic | ours − reference | 2 × spread | |
+| --- | --- | --- | --- | --- |
+| order (38) | mean / p99 \|Δ target logprob\| | −0.004 / −0.116 | 0.021 / 0.308 | pass |
+| order (38) | mean / p99 worst top-32 | 0.047 / 0.073 | 1.640 / 4.232 | pass |
+| order (38) | hard mismatches | 0 vs 0 | +0 | pass |
+| count (59) | mean / p99 \|Δ target logprob\| | 0.000 / −0.114 | 0.014 / 0.241 | pass |
+| count (59) | mean / p99 worst top-32 | 0.119 / 0.706 | 2.040 / 4.518 | pass |
+| count (59) | hard mismatches | 1 vs 1 | +2 | pass |
+
+Controls, mean \|Δ target logprob\| minus the reference's, against the
+0.021 (order) and 0.014 (count) bound: grey 0.534 / 0.189, dropped 0.540 /
+0.199, reversed 0.589 (order, required) / 0.048 (count, reported): all
+outside, so the gate sees frame content, order and count on both clips.
+P5's two clips, rerun with the same test, are reported, not gated (their
+dropped control was inside). 26B-A4B's video is served
+(`kVideoQualifiedWidths` in `src/runtime/engine_vision.cc`, by the width
+its rows enter the LLM at).
+
+**31B: not qualified (a control inside).** Truth: HF F32 31B with the
+layers past the GB10's memory offloaded to disk (`p5b-hf31` on
+`spark-b`, [golden/g4-31b-*](golden/)); run `p5b-g4-31` on `spark`
+(gemma31 UD-Q4_K_XL + gemma31-vision):
+
+| clip (rows) | statistic | ours − reference | 2 × spread | |
+| --- | --- | --- | --- | --- |
+| order (39) | mean / p99 \|Δ target logprob\| | 0.002 / 0.049 | 0.008 / 0.104 | pass |
+| order (39) | mean / p99 worst top-32 | −0.006 / −0.306 | 0.643 / 1.045 | pass |
+| order (39) | hard mismatches | 0 vs 0 | +0 | pass |
+| count (64) | mean / p99 \|Δ target logprob\| | −0.000 / −0.001 | 0.160 / 0.025 | pass |
+| count (64) | mean / p99 worst top-32 | 0.071 / 0.429 | 1.406 / 3.917 | pass |
+| count (64) | hard mismatches | 1 vs 1 | +2 | pass |
+
+Controls (minus the reference's mean, against 2 × spread): order: grey
+0.676, dropped 0.559, reversed 0.694 against 0.008, outside; count: grey
+**0.085** and dropped **0.081** against **0.160**, inside. 31B's count
+spread has its mean (0.080) above its p99 (0.012): one row's BF16 forward
+differs from F32 by about 5 nats (its one hard mismatch), which sets the
+mean bound. By the pre-registered rule a control inside means the gate is
+blind on that clip, so 31B's video stays refused, no statistic changed
+after the run. Ours and the reference agree closely on both clips (count
+mean 0.092 each). The G4 test asserts that its verdict agrees with the
+served qualification (a qualified model passes every check, an
+unqualified one fails one).
+
+### Decode off the driver
+
+On the cohort path a video member waits in `kMedia` while the node's media
+worker (`runtime::MediaWorker`: one host thread, a bounded queue, jobs
+polled for cancellation at every packet) decodes, samples and fits it; its
+memory (fitted frames, rows, the decode's peak) is charged on the driver
+before the job is queued. `AVideoIsFittedOffTheDriver` checks that a
+video's Start returns before its fit, that a generating text peer runs
+units while the video decodes, that a member cancelled mid-decode retires
+in less than a fit's time, and that the answers equal the serial path's.
+A cancelled member whose job is still queued is dropped by its waiter at
+once (it never waits out the decode ahead of it); the worker's destructor
+cancels the running job too. Two limits remain: each queued video's decode
+peak is charged from its submission, though the worker decodes one at a
+time, so several queued videos can be refused (`503`) where serial
+decoding would fit; and the header's inspection (its first frame decoded,
+a Matroska file's packets counted) and the video's content digest still
+run on the driver at Start, bounded by the bytes. A decode stuck inside
+one libav call (it polls cancellation at every packet and read) is not
+recovered, as on the serial path. Measured on the final tree
+(`p5b-g4v-gemma26v`, 1080p clip, 32 frames): the fit takes 5.08 s alone
+and the cohort's Start 0.026 s; the text peer's reply grew by 44 bytes over 15 units
+while the video decoded; a member cancelled mid-decode retired in
+0.009 s. The tower's encoding of the 32 frames is still one driver unit
+(the longest unit beside the peer, 4.59 s).
+
+### Intake
+
+- Frame rate: a stream stating none takes its packets' mean interval over
+  the whole stream (`fps_from_timestamps`). Measured against PyAV
+  (`video_gemma4_golden.py vfr`, [vfr.json](vfr.json)): on a constant-rate
+  WebM with its `DefaultDuration` removed, PyAV's `average_rate` (after
+  `avformat_find_stream_info`) is 25/1, as ours; on a variable-rate WebM
+  (20 frames 40 ms apart, then 20 frames 100 ms apart) PyAV states no
+  average rate at all (0/0; guessed 50/1), so the reference has no rate to
+  sample by, while a mean (14.13 fps) would label frame 20, at 0.86 s, as
+  00:01. So a rate is taken from timestamps only when every packet
+  interval is within 10% of the mean (room for a millisecond time base's
+  rounding up to 60 fps), and a variable-rate stream stating no rate is
+  refused (`400`), as the reference has no rate for it.
+  `avformat_find_stream_info` is not adopted: it adds nothing PyAV's rate
+  would match.
+- Size: the frames' size is the first decoded frame's (the bitstream's
+  cropping); the container's stated size is carried beside it, and the
+  decoder's bound and the decode's charged peak take per axis the larger
+  of the two. The header's first-frame decode is charged to the request
+  memory while it runs (`VideoInspect::hold`).
+- An earlier turn's video keeps the frames it was given (the fit memo); new
+  videos drop frames before new images shrink; MP4 item tables in a video
+  are read as a still's extra items, at most 1,024.
 
 ## NVDEC
 

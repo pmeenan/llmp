@@ -1564,7 +1564,17 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   images); v1's mtmd-based bound failed by mtmd's GELU-quick activation
   (the checkpoint states GELU-tanh)
   ([report](experiments/m35-p3a-vision/README.md#p3a-3b-the-large-images-diagnosed-the-encoder-gate-on-quality-v2-the-cohort-re-gated)).
-  Video, and the drafter beside images (refused), are not served.
+  *Video (slices P5, P5b):* served on 26B-A4B with gemma26-vision (gated
+  on the UD-Q4_K_M LLM), whose
+  reply-score gate (G4) passes on two clips whose answers depend on frame
+  order and count, against its own HF F32 truth within twice the HF
+  BF16-vs-F32 spread, the dropped-frames, reversed-frames and grey
+  controls outside
+  ([report](experiments/m35-p5-video/README.md#p5b)). 31B's video is
+  refused (`400`): against its own HF F32 truth its real arm passes, but
+  on the count clip the grey and dropped-frames controls fall inside the
+  gate, so the gate is blind there. The drafter beside
+  images is refused.
   *Large images qualified on the serving decode path (P3a-3c):* serving
   decodes JPEGs with libjpeg-turbo as transformers' Pillow does and turns
   them upright by their EXIF orientation as its `load_image` does (on every

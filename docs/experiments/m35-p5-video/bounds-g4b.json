@@ -1,0 +1,33 @@
+{
+  "slice": "P5b video G4 on frame-order and frame-count clips",
+  "written": "2026-11-15, before any run on these clips (no clip encoded, no HF or native score taken)",
+  "why": "P5's G4 clips could not tell frames apart: the dropped-frames control was inside the gate (neighbouring sampled frames 1-2 source frames apart, a reply that did not depend on them) and the 320x240 reply was 12 tokens, so its p99 was its one worst row. bounds-g4.json's decision tree and plan.md P5b ask for a clip and prompt whose answer depends on frame order and count, with longer replies. The arms, statistics and gate are bounds-g4.json's; only the clips, the prompts, the reply length and the controls change.",
+  "clips": {
+    "g4b-order.mp4": "640x480, 32 frames at 4 fps (the processor samples all 32: indices 0..31), H.264 CRF 12 yuv420p; a near-white field with one shape on each of frames 3 (red square), 11 (blue circle), 19 (green triangle), 27 (orange diamond); prompt: list each shape and colour in order, then the count",
+    "g4b-count.mp4": "the same format; a black disc on frames 1, 7, 11, 17, 21, 29 (six); prompt: how many times it appears, the time of each, the total",
+    "generator": "tools/reference/video_gemma4_golden.py events (llmp-media-reference:20261114); the clips are committed under docs/experiments/m35-p5-video/clips/"
+  },
+  "arms": {
+    "truth": "HF Gemma4ForConditionalGeneration F32 of the model scored (26B-A4B: google/gemma-4-26B-A4B-it@4d7ae498; 31B: google/gemma-4-31B-it@842da379, layers past the device's memory streamed from a disk offload folder), the video through Gemma4Processor, teacher-forced on the HF BF16 greedy reply (at most 128 tokens), per reply position target_logprob and top 32",
+    "spread": "the same HF forward in BF16 against F32",
+    "reference": "our served LLM + its gemma4v tower fed the HF processor's fitted frames (ref.png), the same prompt ids",
+    "ours": "our served LLM + tower on the clip's bytes through the chat route (decode, SampleVideo, FitVideo)"
+  },
+  "statistics": "bounds-g4.json's (P3a-3's form) against the F32 truth: mean and p99 |delta target logprob|, mean and p99 of the worst |delta| over the truth's top 32, hard top-1 mismatches (near_tie 0.05)",
+  "gate": "per model and clip: for each statistic, ours - reference <= 2 x spread; hard mismatches ours <= reference + 2 x the spread's",
+  "controls": {
+    "dropped": "ours with every odd sampled frame replaced by its even neighbour (every event frame is odd, so every event is gone): must exceed the gate on mean |delta target logprob| (control - reference > 2 x spread) on both clips",
+    "reversed": "ours with the 32 frames in reverse order (timestamps text unchanged: the events move in time and their order reverses): must exceed the gate on mean |delta target logprob| on g4b-order; reported on g4b-count, whose answer the reversal keeps except for the times",
+    "grey": "every frame grey (128): must exceed the gate on mean |delta target logprob| on both clips",
+    "rule": "a control inside the gate means the gate is blind on that clip: video is not qualified on that model (no statistic is changed after a run)"
+  },
+  "p5_clips": "h264-320x240.mp4 and h264-1080p.mp4 (P5's G4) are rerun with the same test and reported, not gated: their controls showed the gate blind on them, which is why they were replaced",
+  "models": "26B-A4B (gemma26 + gemma26-vision) and 31B (gemma31 + gemma31-vision), each against its own HF truth; a model is qualified only where both clips pass with every required control outside",
+  "decision_tree": {
+    "pass on a model": "flip that model's video recipe to qualified (engine_vision.cc, per family by the LLM's architecture); model-support.md lists video served for it",
+    "real arm fails on a model, controls outside": "dump per-position deltas; compare ours and the reference per frame (G2 PSNR on these clips); report; that model's video stays refused",
+    "a required control inside": "the gate is blind on that clip; report; that model's video stays refused",
+    "31B F32 does not run (offload refused or out of memory)": "31B's video stays refused, the attempt and its memory recorded; 26B is decided alone",
+    "HF reply wrong (miscounts or misorders)": "reported only: the gate measures our path against HF's on the same frames, not the model's answer"
+  }
+}

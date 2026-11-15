@@ -249,9 +249,8 @@ bool YuvToRgb(const AVFrame* src, RgbImage& out, std::uint32_t x0, std::uint32_t
       const int a = std::min(luma / 2, count - 1);
       return Tap{a, a, 0};
     }
-    double u = upsampling == Upsampling::kScaled
-                   ? (luma + 0.5) * count / extent - 0.5
-                   : (luma - offset) / 2;
+    double u = upsampling == Upsampling::kScaled ? (luma + 0.5) * count / extent - 0.5
+                                                 : (luma - offset) / 2;
     u = std::clamp(u, 0.0, double(count - 1));
     const int a = int(u);
     return Tap{a, std::min(a + 1, count - 1), u - a};
@@ -469,7 +468,8 @@ std::expected<void, std::string> CheckIsobmffItems(std::span<const std::uint8_t>
         } else {
           if (!full(4)) return Refused("a truncated 'stts' box");
           const std::uint64_t entries = be(body + 4, 4);
-          if (entries * 8 > payload - 8) return Refused("an 'stts' box counts more entries than it holds");
+          if (entries * 8 > payload - 8)
+            return Refused("an 'stts' box counts more entries than it holds");
           std::uint64_t stated = 0;
           for (std::uint64_t e = 0; e < entries && stated <= b.size(); ++e)
             stated += be(body + 8 + static_cast<std::size_t>(e) * 8, 4);
@@ -482,8 +482,9 @@ std::expected<void, std::string> CheckIsobmffItems(std::span<const std::uint8_t>
         }
         samples += count;
         if (samples > b.size())
-          return Refused(std::format("the file's sample tables count more than {} samples in {} bytes",
-                                     samples, b.size()));
+          return Refused(
+              std::format("the file's sample tables count more than {} samples in {} bytes",
+                          samples, b.size()));
       }
       // The containers mov.c parses children of (meta is a full box).
       static constexpr const char* kContainers[] = {"moov", "trak", "mdia", "minf", "stbl", "udta",
@@ -781,7 +782,6 @@ std::expected<void, std::string> AppendMono(const AVFrame* f, std::vector<float>
   return {};
 }
 
-
 // ------------------------------------------------------------------ video
 
 constexpr AVCodecID kVideoCodecs[] = {AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_VP8,
@@ -996,52 +996,161 @@ std::expected<VideoHeader, std::string> InspectVideo(std::span<const std::uint8_
   if (demuxer == nullptr) return Refused("the video's container is not one this build reads");
   if (Stop(request.cancelled)) return Refused("cancelled");
   Demux demux;
-  // A video holds no image items (ISO-BMFF item tables are a still's).
-  if (auto opened = demux.Open(bytes, demuxer, request.cancelled); !opened)
+  // A video's item tables (an MP4 'meta' box with a thumbnail or Exif item)
+  // hold no tiles: at most the extra items a still may carry.
+  if (auto opened = demux.Open(bytes, demuxer, request.cancelled, kMostExtraItems); !opened)
     return std::unexpected(opened.error());
   AVFormatContext* fmt = demux.get();
   auto index = VideoStream(fmt, out.container);
   if (!index) return std::unexpected(index.error());
-  const AVStream* st = fmt->streams[*index];
+  AVStream* st = fmt->streams[*index];
   const AVCodecParameters* par = st->codecpar;
   out.codec = avcodec_get_name(par->codec_id);
   if (par->width <= 0 || par->height <= 0 || par->width > 65536 || par->height > 65536)
     return Refused(std::format("the video states a {} x {} picture", par->width, par->height));
-  out.width = static_cast<std::uint32_t>(par->width);
-  out.height = static_cast<std::uint32_t>(par->height);
-  if (request.max_pixels != 0 && std::uint64_t{out.width} * out.height > request.max_pixels)
-    return Refused(std::format("the video's {} x {} frames pass the bound of {} pixels",
-                               out.width, out.height, request.max_pixels));
-  if (st->nb_frames > 0) {
-    out.frames = static_cast<std::uint64_t>(st->nb_frames);
-  } else {
-    // Matroska states no count: its packets counted, nothing decoded
-    // (bounded by the bytes, each packet at least one; cancellable).
-    out.frames_counted = true;
-    PacketPtr packet(av_packet_alloc());
-    if (!packet) return Refused("out of memory for a packet");
-    for (;;) {
-      if (Stop(request.cancelled)) return Refused("cancelled");
-      const int rc = av_read_frame(fmt, packet.get());
-      if (rc == AVERROR_EOF) break;
-      if (rc < 0) return Refused(std::format("the video does not read: {}", AvError(rc)));
-      if (packet->stream_index == *index) ++out.frames;
-      av_packet_unref(packet.get());
-      if (request.max_frames != 0 && out.frames > request.max_frames) break;
-    }
+  if (request.max_pixels != 0 && std::uint64_t{static_cast<std::uint32_t>(par->width)} *
+                                         static_cast<std::uint32_t>(par->height) >
+                                     request.max_pixels)
+    return Refused(std::format("the video's {} x {} frames pass the bound of {} pixels", par->width,
+                               par->height, request.max_pixels));
+  out.stated_width = static_cast<std::uint32_t>(par->width);
+  out.stated_height = static_cast<std::uint32_t>(par->height);
+  for (unsigned i = 0; i < fmt->nb_streams; ++i)
+    if (static_cast<int>(i) != *index) fmt->streams[i]->discard = AVDISCARD_ALL;
+  // The first frame's decode is charged before the decoder opens (at a
+  // whole decode's peak of the stated size, its bound below), held until
+  // this returns.
+  std::shared_ptr<void> held;
+  if (request.hold != nullptr && *request.hold) {
+    held = (*request.hold)(VideoDecodePeakBytes(out.stated_width, out.stated_height));
+    if (held == nullptr)
+      return Refused("the memory for decoding the video's first frame is not free");
   }
+  // The frames' size is the first decoded frame's, cropped as the
+  // bitstream's own cropping states it (H.264's SPS frame cropping, HEVC's
+  // conformance window), as PyAV's frames have it: a container's stated
+  // size may be the coded one (1088 rows for 1080) or another. A frame
+  // larger than the stated size (plus a coding unit's alignment) is
+  // refused by the decoder's bound before it allocates.
+  auto ctx = OpenDecoder(par->codec_id, par, static_cast<std::uint64_t>(par->width) + kCodedSlack,
+                         static_cast<std::uint64_t>(par->height) + kCodedSlack, 1, /*crop=*/true);
+  if (!ctx) return std::unexpected(ctx.error());
+  (*ctx)->pkt_timebase = st->time_base;
+  FramePtr frame(av_frame_alloc());
+  PacketPtr packet(av_packet_alloc());
+  if (!packet || !frame) return Refused("out of memory for a packet");
+  bool sized = false;
+  const auto take_frame = [&]() -> std::expected<void, std::string> {
+    if (sized) return {};
+    const int rc = avcodec_receive_frame(ctx->get(), frame.get());
+    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return {};
+    if (rc < 0) return Refused(std::format("the video does not decode: {}", AvError(rc)));
+    if (frame->width <= 0 || frame->height <= 0)
+      return Refused("the video's first frame has no picture");
+    out.width = static_cast<std::uint32_t>(frame->width);
+    out.height = static_cast<std::uint32_t>(frame->height);
+    sized = true;
+    av_frame_unref(frame.get());
+    return {};
+  };
+  // The stream's rate as its container states it (PyAV's average_rate,
+  // without find_stream_info's estimate), or, where it states none (a
+  // MediaRecorder WebM without DefaultDuration), the packets' own
+  // timestamps: (packets - 1) frame intervals over the span from the first
+  // presentation time to the last (the frames' mean interval; the stated
+  // rate exactly for a constant-rate stream).
+  const AVRational rate = st->avg_frame_rate;
+  const bool rate_stated =
+      rate.num > 0 && rate.den > 0 && std::isfinite(av_q2d(rate)) && av_q2d(rate) > 0;
+  const bool count_stated = st->nb_frames > 0;
+  if (count_stated) out.frames = static_cast<std::uint64_t>(st->nb_frames);
+  out.frames_counted = !count_stated;
+  std::uint64_t packets = 0;
+  std::int64_t first_pts = AV_NOPTS_VALUE, last_pts = AV_NOPTS_VALUE;
+  // The packets' intervals in decode order (dts, else pts): a rate taken
+  // from timestamps needs them constant.
+  std::int64_t prev_ts = AV_NOPTS_VALUE, min_step = 0, max_step = 0;
+  bool steps_seen = false, steps_ordered = true;
+  for (;;) {
+    // Every packet is read only where the container states no count or no
+    // rate; otherwise only until the first frame decodes.
+    if (sized && count_stated && rate_stated) break;
+    if (Stop(request.cancelled)) return Refused("cancelled");
+    const int rc = av_read_frame(fmt, packet.get());
+    if (rc == AVERROR_EOF) break;
+    if (rc < 0) return Refused(std::format("the video does not read: {}", AvError(rc)));
+    if (packet->stream_index != *index) {
+      av_packet_unref(packet.get());
+      continue;
+    }
+    ++packets;
+    const std::int64_t pts = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+    if (pts != AV_NOPTS_VALUE) {
+      if (first_pts == AV_NOPTS_VALUE || pts < first_pts) first_pts = pts;
+      if (last_pts == AV_NOPTS_VALUE || pts > last_pts) last_pts = pts;
+    }
+    const std::int64_t ts = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+    if (ts != AV_NOPTS_VALUE) {
+      if (prev_ts != AV_NOPTS_VALUE) {
+        std::int64_t step = 0;
+        // A crafted container's timestamps may be far apart: an overflow is
+        // no constant rate.
+        if (__builtin_sub_overflow(ts, prev_ts, &step) || step <= 0) steps_ordered = false;
+        min_step = steps_seen ? std::min(min_step, step) : step;
+        max_step = steps_seen ? std::max(max_step, step) : step;
+        steps_seen = true;
+      }
+      prev_ts = ts;
+    }
+    if (!sized) {
+      const int sent = avcodec_send_packet(ctx->get(), packet.get());
+      if (sent < 0) {
+        av_packet_unref(packet.get());
+        return Refused(std::format("the video does not decode: {}", AvError(sent)));
+      }
+      if (auto got = take_frame(); !got) {
+        av_packet_unref(packet.get());
+        return std::unexpected(got.error());
+      }
+    }
+    av_packet_unref(packet.get());
+    if (!count_stated && request.max_frames != 0 && packets > request.max_frames) break;
+  }
+  if (!sized) {
+    avcodec_send_packet(ctx->get(), nullptr);
+    if (auto got = take_frame(); !got) return std::unexpected(got.error());
+  }
+  if (!sized) return Refused("the video holds no frames");
+  if (!count_stated) out.frames = packets;
   if (out.frames == 0) return Refused("the video holds no frames");
   if (request.max_frames != 0 && out.frames > request.max_frames)
-    return Refused(std::format("the video holds more than its bound of {} frames",
-                               request.max_frames));
-  const AVRational rate = st->avg_frame_rate;
-  if (rate.num > 0 && rate.den > 0 && std::isfinite(av_q2d(rate)) && av_q2d(rate) > 0) {
+    return Refused(
+        std::format("the video holds more than its bound of {} frames", request.max_frames));
+  if (rate_stated) {
     out.fps = av_q2d(rate);
   } else {
-    // No stated rate (a WebM without DefaultDuration): PyAV's
-    // average_rate is then find_stream_info's estimate, which this reader
-    // does not make; refused rather than a rate made up (AGENTS.md rule 11).
-    return Refused("the video states no frame rate");
+    const AVRational tb = st->time_base;
+    std::int64_t pts_span = 0;
+    if (packets < 2 || first_pts == AV_NOPTS_VALUE || last_pts <= first_pts || tb.num <= 0 ||
+        tb.den <= 0 || __builtin_sub_overflow(last_pts, first_pts, &pts_span))
+      return Refused("the video states no frame rate, and its timestamps give none");
+    const double span = static_cast<double>(pts_span) * av_q2d(tb);
+    out.fps = static_cast<double>(packets - 1) / span;
+    if (!std::isfinite(out.fps) || out.fps <= 0)
+      return Refused("the video states no frame rate, and its timestamps give none");
+    // Only a constant rate: every interval within 10% of the mean (room
+    // for a millisecond time base's rounding up to 60 fps, 16/17 ms). A
+    // variable-rate stream gets no rate from PyAV either (its average_rate
+    // is 0/0: docs/experiments/m35-p5-video/vfr.json), and a mean would
+    // label its frames' MM:SS away from their times: refused.
+    // (Matroska states no dts, so a B-frame stream's pts out of decode
+    // order is refused here too: fails closed.)
+    const double mean_step = static_cast<double>(pts_span) / static_cast<double>(packets - 1);
+    if (!steps_seen || !steps_ordered || static_cast<double>(min_step) < 0.9 * mean_step ||
+        static_cast<double>(max_step) > 1.1 * mean_step)
+      return Refused(
+          "the video states no frame rate, and its timestamps are not at a constant rate");
+    out.fps_from_timestamps = true;
   }
   out.duration_seconds = static_cast<double>(out.frames) / out.fps;
   return out;
@@ -1069,7 +1178,7 @@ std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
   const char* demuxer = VideoDemuxer(container);
   if (demuxer == nullptr) return Refused("the video's container is not one this build reads");
   Demux demux;
-  if (auto opened = demux.Open(bytes, demuxer, request.cancelled); !opened)
+  if (auto opened = demux.Open(bytes, demuxer, request.cancelled, kMostExtraItems); !opened)
     return std::unexpected(opened.error());
   AVFormatContext* fmt = demux.get();
   auto index = VideoStream(fmt, container);
@@ -1078,9 +1187,12 @@ std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
   // Every other stream's packets are discarded by the demuxer.
   for (unsigned i = 0; i < fmt->nb_streams; ++i)
     if (static_cast<int>(i) != *index) fmt->streams[i]->discard = AVDISCARD_ALL;
-  // The bound is the coded size: the stated size plus the codec's alignment.
-  auto ctx = OpenDecoder(st->codecpar->codec_id, st->codecpar, request.width + kCodedSlack,
-                         request.height + kCodedSlack, kVideoThreads, /*crop=*/true);
+  // The bound is the coded size: per axis the larger of the frames' and the
+  // stated size (InspectVideo's), plus the codec's alignment.
+  const std::uint64_t bound_w = std::max(request.width, request.stated_width);
+  const std::uint64_t bound_h = std::max(request.height, request.stated_height);
+  auto ctx = OpenDecoder(st->codecpar->codec_id, st->codecpar, bound_w + kCodedSlack,
+                         bound_h + kCodedSlack, kVideoThreads, /*crop=*/true);
   if (!ctx) return std::unexpected(ctx.error());
   (*ctx)->pkt_timebase = st->time_base;
   std::vector<RgbImage> out;
@@ -1107,9 +1219,8 @@ std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
         // replicated, or stretched for a subsampled odd size. On P5's clips
         // that is 1.5 to 5 dB closer to the source frames than sited
         // bilinear (docs/experiments/m35-p5-video, G2).
-        if (auto put = ToRgb(frame.get(), image, 0, 0, OddSubsampled(frame.get())
-                                                            ? Upsampling::kScaled
-                                                            : Upsampling::kBlock);
+        if (auto put = ToRgb(frame.get(), image, 0, 0,
+                             OddSubsampled(frame.get()) ? Upsampling::kScaled : Upsampling::kBlock);
             !put)
           return std::unexpected(put.error());
         if (request.sink != nullptr) {
@@ -1143,8 +1254,8 @@ std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
     if (auto d = drain(); !d) return std::unexpected(d.error());
   }
   if (next < request.indices.size())
-    return Refused(std::format("the video ends at frame {}, before its sampled frame {}", ordinal,
-                               last));
+    return Refused(
+        std::format("the video ends at frame {}, before its sampled frame {}", ordinal, last));
   return out;
 }
 

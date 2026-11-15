@@ -1,0 +1,63 @@
+{
+ "format": "llmp-video-inputs/1",
+ "av": "19.0.2",
+ "av_libraries": {
+  "libavutil": [
+   61,
+   1,
+   102
+  ],
+  "libavcodec": [
+   63,
+   1,
+   102
+  ],
+  "libavformat": [
+   63,
+   1,
+   102
+  ],
+  "libavdevice": [
+   63,
+   1,
+   102
+  ],
+  "libavfilter": [
+   12,
+   1,
+   102
+  ],
+  "libswscale": [
+   10,
+   1,
+   102
+  ],
+  "libswresample": [
+   7,
+   1,
+   102
+  ]
+ },
+ "files": [
+  {
+   "file": "g4b-order.mp4",
+   "bytes": 25889,
+   "sha256": "d1dd32d8f18dc8444a1abaa32571855f50bd6c78742093cf7d0693c0fee89b43",
+   "note": "640x480 32 frames at 4 fps, libx264 yuv420p in mp4; events [3, 11, 19, 27]",
+   "prompt": "Coloured shapes appear briefly in this video, one at a time. List every shape with its colour in the order they appear, then say how many appeared in total.",
+   "width": 640,
+   "height": 480,
+   "rate": "4/1"
+  },
+  {
+   "file": "g4b-count.mp4",
+   "bytes": 21334,
+   "sha256": "cb7c56f95788c8ebd9cf7c820d368859d881242f7580aa082e85edd933730ec0",
+   "note": "640x480 32 frames at 4 fps, libx264 yuv420p in mp4; events [1, 7, 11, 17, 21, 29]",
+   "prompt": "A black dot flashes briefly in this video. How many times does it appear? Give the time of each appearance, then the total.",
+   "width": 640,
+   "height": 480,
+   "rate": "4/1"
+  }
+ ]
+}

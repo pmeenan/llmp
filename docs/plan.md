@@ -2160,22 +2160,42 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           `kGemma4VideoQualified` (`src/runtime/engine_vision.cc`, false) and
           the G3 test enables it for itself and G4 runs with `LLMP_VIDEO_G4=1`;
           [report](experiments/m35-p5-video/README.md)). **Slice P5b**
-          (flip the guard once G4 passes), owed:
-          - G4 on a clip and prompt whose answer depends on frame order and
-            count, with longer replies, per
-            [bounds-g4.json](experiments/m35-p5-video/bounds-g4.json)'s
-            decision tree;
-          - video decode moved off the driver thread, or keyframe seeks:
-            today a long stream (about 25M frames in 256 MB) stalls the node;
-          - frame rate derived from timestamps where the stream states none,
-            instead of refusing (common MediaRecorder WebMs);
-          - a per-conversation fit memo, so earlier turns are not resampled,
-            and frames dropped before images shrink;
-          - container size checked against the SPS-cropped size;
-          - MP4 `iloc`;
-          - NVDEC, which needs nv-codec-headers in the lock and a
-            hardware-frame path;
-          - Qwen3-VL video.
+          (in review; [report](experiments/m35-p5-video/README.md#p5b)):
+          - G4 on two clips whose answers depend on frame order and count
+            (single-frame events on odd frames; order and count prompts;
+            replies up to 128 tokens), each model against its own HF F32
+            truth, the dropped-frames, reversed-frames and grey controls
+            required outside
+            ([bounds-g4b.json](experiments/m35-p5-video/bounds-g4b.json)):
+            **passes on 26B-A4B** (every statistic within its bound, every
+            control outside; 26B-A4B's video served, by its LLM width);
+            31B refused: against its own HF F32 truth (disk offload) its
+            real arm passes, but on the count clip the grey and dropped
+            controls fall inside (the gate is blind there);
+          - decode moved off the driver: the cohort's members fit their
+            videos on the node's media worker (`runtime::MediaWorker`, one
+            bounded, cancellable host thread; the member waits in `kMedia`;
+            its memory charged on the driver first), so a long stream no
+            longer stalls the node's other members or admissions (the
+            serial path still fits on the driver);
+          - frame rate from the packets' timestamps where the stream states
+            none (MediaRecorder WebMs), reported as `fps_from_timestamps`
+            when the intervals are constant within 10%; a variable-rate
+            stream stating none is refused (PyAV states no rate for it
+            either, vfr.json; `avformat_find_stream_info` not adopted);
+          - a per-conversation fit memo for videos (an earlier turn's video
+            keeps its frames), and new videos' frames dropped before new
+            images shrink;
+          - the frames' size from the first decoded frame (the bitstream's
+            cropping), a frame larger than the container states refused,
+            the decoder bounded and charged at the larger of the two, the
+            header's first-frame decode charged while it runs;
+          - MP4 item tables in a video (a thumbnail or Exif item) read as a
+            still's extra items, at most 1,024;
+          - still owed (later): NVDEC, which needs nv-codec-headers in the
+            lock and a hardware-frame path; Qwen3-VL video; the Matroska
+            packet count at intake (linear in packets, on the driver, before
+            any sampling) for a stream of millions of tiny packets.
       - **Qwen3-VL vision tower** (27 layers, patch 16, 2×2 merge,
         interleaved M-RoPE): Qwen3.8 Flash Next (from M3), Qwen3.8-27B,
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video

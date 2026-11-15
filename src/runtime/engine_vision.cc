@@ -29,10 +29,18 @@ std::uint64_t Nanoseconds(std::chrono::steady_clock::duration d) {
 // A typed candidate's ID: the staged executor's handle with this bit set
 // (the LLM's handles never carry it; one that would is not offered), as
 // the composite runner's (engine_pipeline.cc).
-// Gemma 4's video recipe (image.input video_*) is served only when its
-// reply-score gate (G4) has passed: it has not (slice P5; P5b flips this
-// once a clip whose answer depends on frame order and count passes).
-constexpr bool kGemma4VideoQualified = false;
+// A video recipe (image.input video_*) is served only for an LLM whose
+// reply-score gate (G4) has passed, known here by the width its rows enter
+// the LLM at: slice P5b's frame-order and frame-count clips pass on Gemma 4
+// 26B-A4B (hidden 2816) against its HF F32 truth, every control outside
+// (docs/experiments/m35-p5-video/README.md#p5b). 31B (5376) stays refused:
+// its real arm passes, but on the count clip the grey and dropped-frames
+// controls fall inside its gate (blind there); any other LLM until its gate
+// runs.
+constexpr std::array<std::uint32_t, 1> kVideoQualifiedWidths{2816};
+bool VideoQualified(std::uint32_t llm_width) {
+  return std::ranges::find(kVideoQualifiedWidths, llm_width) != kVideoQualifiedWidths.end();
+}
 
 constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
 
@@ -117,7 +125,7 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
                  .cells = static_cast<std::uint32_t>(*cells),
                  .align = out.input.align,
                  .text = chat::VideoText::kMmSs,
-                 .qualified = kGemma4VideoQualified};
+                 .qualified = VideoQualified(out.width)};
   }
   base::Sha256 identity;
   identity.Update("llmp-vision-encoder-v1");
@@ -336,8 +344,8 @@ std::expected<EncoderGrid, std::string> FrameGridOf(const VisionContract& contra
   if (!out) return Error(out.error());
   const std::uint64_t rows = out->width * out->height;
   if (out->images != 1 || rows == 0 || rows > contract.rows || out->channels != contract.width)
-    return Error(std::format("a {} x {} frame's encoder output is not one image's rows", width,
-                             height));
+    return Error(
+        std::format("a {} x {} frame's encoder output is not one image's rows", width, height));
   return EncoderGrid{.width = static_cast<std::uint32_t>(out->width),
                      .height = static_cast<std::uint32_t>(out->height)};
 }
@@ -641,7 +649,8 @@ std::expected<VisionImage, std::string> VisionLlm::Fit(
 
 std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
     std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
-    const chat::VideoSampling& sampling, const std::function<bool()>* cancelled) const {
+    std::uint32_t stated_width, std::uint32_t stated_height, const chat::VideoSampling& sampling,
+    const std::function<bool()>* cancelled) const {
   if (contract_.rows == 0) return Error("a vision LLM before its setup");
   if (contract_.video.frames == 0) return Error("this model takes no video");
   auto grid = FrameGridOf(contract_, sampling.frame.width, sampling.frame.height);
@@ -657,8 +666,8 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
   const std::function<std::expected<void, std::string>(std::size_t, chat::RgbImage&&)> sink =
       [&](std::size_t i, chat::RgbImage&& frame) -> std::expected<void, std::string> {
     const auto start = std::chrono::steady_clock::now();
-    auto resized =
-        chat::ResizeImage(frame, sampling.frame.width, sampling.frame.height, contract_.input.filter);
+    auto resized = chat::ResizeImage(frame, sampling.frame.width, sampling.frame.height,
+                                     contract_.input.filter);
     if (!resized) return std::unexpected(resized.error());
     frame = {};
     auto planes = chat::PlanarUnit(*resized);
@@ -681,6 +690,8 @@ std::expected<std::vector<VisionImage>, std::string> VisionLlm::FitVideo(
   auto decoded = chat::media::DecodeVideoFrames(bytes, {.indices = sampling.indices,
                                                         .width = width,
                                                         .height = height,
+                                                        .stated_width = stated_width,
+                                                        .stated_height = stated_height,
                                                         .cancelled = cancelled,
                                                         .sink = &sink});
   if (!decoded) return Error(decoded.error());

@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -107,20 +108,36 @@ std::string_view SniffVideo(std::span<const std::uint8_t> bytes) noexcept;
 struct VideoHeader {
   std::string container;  // SniffVideo's name
   std::string codec;      // FFmpeg's codec name ("h264", "hevc", "vp9", "av1", ...)
+  // The first decoded frame's size, cropped as its bitstream states (what
+  // PyAV's frames hold), which may differ from the container's.
   std::uint32_t width = 0, height = 0;
+  // The container's stated size (its codec parameters'), which may be the
+  // coded size (1088 rows for 1080) or larger than the frames by more than
+  // a coding unit: the decoder allocates up to the larger of the two, so a
+  // decode's bound and its memory take the larger per axis (DecodeWidth).
+  std::uint32_t stated_width = 0, stated_height = 0;
   // The stream's frames: its stated count, or, where the container states
   // none (Matroska), its packets counted (a packet per frame; nothing decoded).
   std::uint64_t frames = 0;
   bool frames_counted = false;
-  // The stream's average frame rate, as its container states it (a video
-  // stating none is refused: the reference estimates one by decoding).
+  // The stream's average frame rate, as its container states it, or where
+  // it states none, from its packets' timestamps (fps_from_timestamps):
+  // (packets - 1) over the span of their presentation times, only where
+  // every interval is within 10% of that mean (else refused: a
+  // variable-rate stream has no rate in the reference either).
   double fps = 0;
+  bool fps_from_timestamps = false;
   double duration_seconds = 0;  // frames / fps
 };
 
 struct VideoInspect {
   // Refused when the stream's coded size passes it (0: none).
   std::uint64_t max_pixels = 0;
+  // Charges the first frame's decode (VideoDecodePeakBytes of the stated
+  // size) before the decoder opens: the token it returns is held until the
+  // inspection returns, and null refuses it (the memory is not free). Null:
+  // nothing is charged.
+  const std::function<std::shared_ptr<void>(std::uint64_t bytes)>* hold = nullptr;
   // Refused when the stream states, or its packets count, more frames (0: none).
   std::uint64_t max_frames = 0;
   const std::function<bool()>* cancelled = nullptr;
@@ -135,6 +152,9 @@ struct VideoRequest {
   std::span<const std::uint64_t> indices{};
   // The header's size: every decoded frame must be it.
   std::uint32_t width = 0, height = 0;
+  // The header's stated size: the decoder's bound is the larger of it and
+  // the frames' per axis (0: the frames').
+  std::uint32_t stated_width = 0, stated_height = 0;
   // Polled at every read and packet: true stops the decode, refused as cancelled.
   const std::function<bool()>* cancelled = nullptr;
   // Each kept frame handed over as it decodes (its ordinal among the
@@ -143,15 +163,25 @@ struct VideoRequest {
   const std::function<std::expected<void, std::string>(std::size_t, RgbImage&&)>* sink = nullptr;
 };
 
-// The kept frames as RGB8, in `indices` order (none when `sink` takes them). A frame whose size differs
-// from the header's, a bitstream error, or a stream that ends before its
-// last index is refused.
+// The kept frames as RGB8, in `indices` order (none when `sink` takes them). A frame whose size
+// differs from the header's, a bitstream error, or a stream that ends before its last index is
+// refused.
 std::expected<std::vector<RgbImage>, std::string> DecodeVideoFrames(
     std::span<const std::uint8_t> bytes, const VideoRequest& request);
 
 // Peak bytes a decode of `width` x `height` holds beside its kept frames:
-// the decoder's reference and threaded frames and its state.
+// the decoder's reference and threaded frames and its state. A stream's
+// decode is charged at its DecodeWidth x DecodeHeight.
 std::uint64_t VideoDecodePeakBytes(std::uint32_t width, std::uint32_t height) noexcept;
+
+// The size a stream's decoder allocates at most: per axis the larger of its
+// frames' (cropped) and its container's stated size.
+constexpr std::uint32_t DecodeWidth(const VideoHeader& h) noexcept {
+  return h.width > h.stated_width ? h.width : h.stated_width;
+}
+constexpr std::uint32_t DecodeHeight(const VideoHeader& h) noexcept {
+  return h.height > h.stated_height ? h.height : h.stated_height;
+}
 
 }  // namespace llmp::chat::media
 

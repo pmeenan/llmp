@@ -271,6 +271,10 @@ struct ValidatedMediaItem {
   // rate, from which a model samples (`video_frames` then its sampled count).
   std::uint64_t video_total_frames = 0;
   double video_fps = 0;
+  bool video_fps_from_timestamps = false;  // the stream stated none (media::VideoHeader)
+  // Its container's stated size (media::VideoHeader): the decoder's bound and
+  // its decode's memory take per axis the larger of it and width x height.
+  std::uint32_t video_stated_width = 0, video_stated_height = 0;
 };
 using MediaItem = ValidatedMediaItem;
 

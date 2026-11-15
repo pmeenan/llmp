@@ -154,6 +154,11 @@ target_link_libraries(calibration_test PRIVATE llmp_runtime)
 llmp_gtest(calibration_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# The media worker (slice P5b): videos fitted off the driver.
+add_executable(media_worker_test media_worker_test.cc)
+target_link_libraries(media_worker_test PRIVATE llmp_runtime)
+llmp_gtest(media_worker_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # A chat cohort's state-capacity policy: who waits, fails, is preempted.
 add_executable(cohort_capacity_test cohort_capacity_test.cc)
 target_link_libraries(cohort_capacity_test PRIVATE llmp_runtime)

@@ -116,6 +116,34 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
                                         std::vector<Llm::PromptMedia>& media, MemoryCharge& charge,
                                         const std::function<bool()>& cancelled = {});
 
+// FitChatImages in two parts (slice P5b), so a video's decode can run off
+// the driver: the plan (each video's sampling, each image's decode plan,
+// what the fitted media hold and the largest decode's peak), made where the
+// charges are made; and the fit, which charges nothing (its caller holds
+// `held` and `peak`), decodes and fits, polling `cancelled`.
+struct MediaFitPlan {
+  struct Decode {
+    std::uint64_t peak = 0;    // the decode's own peak bytes
+    std::uint64_t pixels = 0;  // an image's decoded pixels (its plan's)
+  };
+  std::vector<const chat::ValidatedMediaItem*> items;  // the images and videos, in order
+  std::vector<chat::VideoSampling> samplings;          // a video's, by item
+  std::vector<Decode> decodes;                         // by item
+  std::size_t spans = 0;                               // each image one, each frame one
+  std::size_t videos = 0;
+  std::uint64_t held = 0;  // the fitted pixels and rows
+  std::uint64_t peak = 0;  // the largest decode's peak
+};
+std::expected<MediaFitPlan, api::Error> PlanChatImages(const VisionLlm& model,
+                                                       const ChatPrompt& rendered,
+                                                       RequestMemory& memory);
+std::optional<api::Error> FitPlannedImages(const VisionLlm& model, const ChatPrompt& rendered,
+                                           const MediaFitPlan& plan,
+                                           std::vector<VisionImage>& images,
+                                           std::vector<std::vector<float>>& rows,
+                                           std::vector<Llm::PromptMedia>& media,
+                                           const std::function<bool()>& cancelled = {});
+
 // `tokens` (a vision LLM's rendering, or its continuation) with each
 // image's rows as the history holds them (their media keys,
 // Llm::MediaKey): what a branch's history is compared with to choose the

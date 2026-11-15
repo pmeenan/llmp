@@ -271,10 +271,13 @@ class VisionLlm final : public Llm {
       const std::function<bool()>* cancelled = nullptr) const;
   // A video's sampled frames (slice P5): decoded (chat::media), each
   // resized to the sampling's frame size by the input's filter, one image a
-  // frame, keyed by VideoFrameDigest.
+  // frame, keyed by VideoFrameDigest. `width` x `height`: the header's
+  // frames; `stated_width` x `stated_height`: its container's size, which
+  // with them bounds the decoder (media::VideoRequest).
   std::expected<std::vector<VisionImage>, std::string> FitVideo(
       std::span<const std::uint8_t> bytes, std::uint32_t width, std::uint32_t height,
-      const chat::VideoSampling& sampling, const std::function<bool()>* cancelled = nullptr) const;
+      std::uint32_t stated_width, std::uint32_t stated_height, const chat::VideoSampling& sampling,
+      const std::function<bool()>* cancelled = nullptr) const;
   std::expected<VisionImage, std::string> Fit(
       std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
       std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;

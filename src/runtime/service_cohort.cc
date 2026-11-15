@@ -195,7 +195,7 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
     auto needed = PromptStateToCome(model, **branch, rendered->tokens().size());
     for (const ChatWork* peer : cohort_) {
       if (needed && peer != nullptr && !peer->terminal() &&
-          peer->stage == ChatWork::Stage::kPrompt) {
+          (peer->stage == ChatWork::Stage::kPrompt || peer->stage == ChatWork::Stage::kMedia)) {
         auto more = PromptStateToCome(model, peer->branch, peer->rendered.tokens().size());
         needed = more ? std::expected<std::uint64_t, std::string>(*needed + *more) : more;
       }
@@ -240,8 +240,11 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       return std::unexpected(*frame->error);
     }
   }
-  // A vision LLM's images: fitted on the host now (its rows' storage
-  // charged), encoded before its first prompt unit (EncodePendingMedia).
+  // A vision LLM's images: fitted on the host (its rows' storage charged),
+  // encoded before its first prompt unit (EncodePendingMedia). Images are
+  // fitted now; a video's frames by the media worker (slice P5b), the member
+  // waiting in kMedia meanwhile, since its decode is linear in the stream.
+  bool fitting = false;
   if (!frame->rendered.media_first.empty()) {
     const auto* vision = dynamic_cast<const VisionLlm*>(&model);
     if (vision == nullptr) {
@@ -249,35 +252,34 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       return std::unexpected(
           Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
     }
-    // Its decode stops when the request ends or the hang ladder stops CPU
-    // work (each poll beats the driver's pulse, D-102).
-    const std::function<bool()> cancelled = [&exchange] {
-      return !base::Pulse() || !exchange.Continue();
-    };
-    if (auto refused = FitMedia(*vision, frame->rendered, frame->media_images, frame->media_rows,
-                                frame->media, frame->media_charge, cancelled)) {
-      frame->retired = true;  // no session or native work borrowed it
-      return std::unexpected(std::move(*refused));
+    fitting = std::ranges::any_of(frame->rendered.validated_media, [](const auto& item) {
+      return item.kind == chat::MediaKind::kVideo;
+    });
+    if (fitting) {
+      if (auto refused = SubmitMedia(*frame, *vision)) {
+        frame->retired = true;  // nothing was queued; no session or native work borrowed it
+        return std::unexpected(std::move(*refused));
+      }
+      frame->stage = ChatWork::Stage::kMedia;
+    } else {
+      // Its decode stops when the request ends or the hang ladder stops CPU
+      // work (each poll beats the driver's pulse, D-102).
+      const std::function<bool()> cancelled = [&exchange] {
+        return !base::Pulse() || !exchange.Continue();
+      };
+      if (auto refused = FitMedia(*vision, frame->rendered, frame->media_images, frame->media_rows,
+                                  frame->media, frame->media_charge, cancelled)) {
+        frame->retired = true;  // no session or native work borrowed it
+        return std::unexpected(std::move(*refused));
+      }
+      frame->media_pending = true;
     }
-    frame->media_pending = true;
   }
-  const bool output_only =
-      frame->literal == nullptr &&
-      (frame->generation.stopped || frame->generation.tokens.size() >= frame->options.max_tokens);
-  if (output_only) {
-    frame->stage = ChatWork::Stage::kOutput;
-    frame->resume = false;
-  } else {
-    auto prompt = WorkPrompt(*frame);
-    if (!prompt) {
+  if (!fitting) {
+    if (auto failed = BeginWork(*frame)) {
       frame->retired = true;  // no session or native work retained a reference
-      return std::unexpected(
-          prompt.error() == kMediaMetadataRefusal
-              ? Failure(503, "the prompt could not be admitted: " + prompt.error(),
-                        "capacity_refused")
-              : Failure(500, "the prompt could not be admitted: " + prompt.error()));
+      return std::unexpected(std::move(*failed));
     }
-    frame->prompt_session = std::move(*prompt);
   }
   if (!exchange.Admit({.prompt_tokens = static_cast<std::uint32_t>(frame->rendered.tokens().size()),
                        .max_tokens = frame->rendered.max_tokens,
@@ -301,6 +303,9 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   selected_decode_.clear();
   selected_output_.clear();
   selected_swap_ = false;
+  selected_media_wait_ = false;
+  // Members whose video fits finished begin their prompts (slice P5b).
+  CollectFittedMedia();
   // The gate (cohort_schedule.h): draining accepted output is its own
   // host-only completed unit, first; a member that only needs its output
   // delivered never makes the cohort swap. Selection performs no callbacks;
@@ -335,6 +340,17 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
           .expected_seconds =
               static_cast<double>(SwapBytes(*cohort_model_)) / kSwapFloorBytesPerSecond};
     case scheduler::CohortGate::kPaused:
+      // A member whose video the media worker still fits: this unit waits
+      // for it (briefly, in Advance), so a member that only waits for its
+      // client to read is not taken for the whole cohort's pause.
+      if (std::ranges::any_of(work, [](const auto* base) {
+            const auto& frame = static_cast<const ChatWork&>(*base);
+            return frame.stage == ChatWork::Stage::kMedia && !frame.terminal();
+          })) {
+        selected_media_wait_ = true;
+        return api::CooperativeBackend::Unit{
+            .phase = Phase::kStarting, .expected_seconds = 0, .advances_request = false};
+      }
       // Every member only waits for its client to read its output: no
       // device work, so no residency either.
       return api::CooperativeBackend::Unit{.phase = Phase::kPaused, .expected_seconds = 0};
@@ -350,7 +366,8 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   bool paused = false;
   const bool restoring_generations = std::ranges::any_of(work, [](const auto* base) {
     const auto& frame = static_cast<const ChatWork&>(*base);
-    return frame.switch_restore && frame.resume && frame.stage == ChatWork::Stage::kPrompt &&
+    return frame.switch_restore && frame.resume &&
+           (frame.stage == ChatWork::Stage::kPrompt || frame.stage == ChatWork::Stage::kMedia) &&
            frame.wait == CapacityWait::kNone;
   });
   for (auto* base : work) {
@@ -444,6 +461,17 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     return api::CooperativeBackend::Unit{.phase = Phase::kDecode, .expected_seconds = expected};
   }
   if (prompt == nullptr || !cohort_model_->supports_causal_waves()) selected_decode_.clear();
+  if (prompt == nullptr && selected_decode_.empty() &&
+      std::ranges::any_of(work, [](const auto* base) {
+        const auto& frame = static_cast<const ChatWork&>(*base);
+        return frame.stage == ChatWork::Stage::kMedia && !frame.terminal();
+      })) {
+    // Nothing runs but a member's media fit (its peers wait for capacity
+    // or their readers): wait for the fit, which may let them go on.
+    selected_media_wait_ = true;
+    return api::CooperativeBackend::Unit{
+        .phase = Phase::kStarting, .expected_seconds = 0, .advances_request = false};
+  }
   if (prompt == nullptr && paused) {
     // Every runnable member waits for its client: the server waits for
     // one to read or leave.
@@ -547,6 +575,21 @@ std::expected<void, std::string> NodeBackend::Advance(
   // Whether this unit's waits were cancelled for a hang (rung 1), asked
   // after it.
   (void)server_.node().TakeHangCancelled();
+  if (selected_media_wait_) {
+    // Nothing but a media fit to wait for: until one finishes, or a short
+    // while, so new requests and readers are looked at between waits.
+    selected_media_wait_ = false;
+    constexpr std::chrono::milliseconds kMediaWait{50};
+    if (media_worker_ != nullptr) {
+      media_worker_->WaitAny(kMediaWait, [this] {
+        return std::ranges::any_of(cohort_, [](const ChatWork* f) {
+          return f != nullptr && f->media_job != nullptr && f->media_job->done();
+        });
+      });
+    }
+    (void)base::Pulse();
+    return {};
+  }
   if (selected_swap_) {
     selected_swap_ = false;
     bool needed = false;
@@ -769,6 +812,14 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       cohort_[frame.slot] != &frame || !frame.terminal()) {
     return {.result = std::unexpected(Failure(500, "retiring an invalid chat owner")),
             .references_retired = false};
+  }
+  if (frame.media_job != nullptr) {
+    // Its fit on the media worker writes the frame's storage until it
+    // stops: cancelled (polled at every packet), then waited for.
+    frame.media_job->Cancel();
+    if (media_worker_ != nullptr) media_worker_->Wait(*frame.media_job);
+    frame.media_job.reset();
+    frame.media_decode.Reset();
   }
   if (frame.prompt_session != nullptr) {
     if (!frame.prompt_session->done()) {
@@ -1373,6 +1424,86 @@ std::optional<api::Error> NodeBackend::FitMedia(const VisionLlm& model, const Ch
                                                 MemoryCharge& charge,
                                                 const std::function<bool()>& cancelled) {
   return FitChatImages(model, rendered, *memory_, images, rows, media, charge, cancelled);
+}
+
+std::optional<api::Error> NodeBackend::SubmitMedia(ChatWork& frame, const VisionLlm& model) {
+  // Planned and charged here, on the driver (a charge may grow the grant
+  // through the reclaim order): the fitted frames' pixels and rows for the
+  // request's life, the largest decode's peak until the fit is done.
+  auto plan = PlanChatImages(model, frame.rendered, *memory_);
+  if (!plan) return std::move(plan.error());
+  if (!frame.media_charge.Add(*memory_, plan->held))
+    return api::MemoryRefusal(*memory_, plan->held, "the request's images");
+  if (!frame.media_decode.Add(*memory_, plan->peak)) {
+    frame.media_charge.Reset();
+    return api::MemoryRefusal(*memory_, plan->peak, "decoding a video");
+  }
+  frame.media_plan = std::move(*plan);
+  if (media_worker_ == nullptr) media_worker_ = std::make_unique<MediaWorker>(kCohortSlots);
+  // The job reads the frame's rendering and plan and writes its media
+  // storage, none of which the driver touches until the job is done; the
+  // frame outlives it (Retire waits for it).
+  ChatWork* member = &frame;
+  auto job =
+      std::make_shared<MediaWorker::Job>([&model, member](const std::function<bool()>& cancelled) {
+        return FitPlannedImages(model, member->rendered, member->media_plan, member->media_images,
+                                member->media_rows, member->media, cancelled);
+      });
+  if (!media_worker_->Submit(job)) {
+    frame.media_charge.Reset();
+    frame.media_decode.Reset();
+    return Failure(503, "the media worker has no room for another video", "capacity_refused");
+  }
+  frame.media_job = std::move(job);
+  return std::nullopt;
+}
+
+bool NodeBackend::DecodingMedia(const api::CooperativeBackend::Work& work) const {
+  const auto* frame = dynamic_cast<const ChatWork*>(&work);
+  return frame != nullptr && frame->stage == ChatWork::Stage::kMedia &&
+         frame->media_job != nullptr && !frame->media_job->done();
+}
+
+void NodeBackend::CollectFittedMedia() {
+  for (ChatWork* frame : cohort_) {
+    if (frame == nullptr || frame->stage != ChatWork::Stage::kMedia || frame->media_job == nullptr)
+      continue;
+    if (!frame->media_job->done()) {
+      // A member that ended stops its decode at the next packet.
+      if (frame->terminal() || !frame->exchange.Continue()) frame->media_job->Cancel();
+      continue;
+    }
+    const auto job = std::move(frame->media_job);
+    frame->media_decode.Reset();
+    if (frame->terminal()) continue;  // retired as it ended
+    if (job->result()) {
+      frame->error = *job->result();
+      continue;
+    }
+    frame->media_pending = true;
+    if (auto failed = BeginWork(*frame)) frame->error = std::move(*failed);
+  }
+}
+
+std::optional<api::Error> NodeBackend::BeginWork(ChatWork& frame) {
+  const bool output_only =
+      frame.literal == nullptr &&
+      (frame.generation.stopped || frame.generation.tokens.size() >= frame.options.max_tokens);
+  if (output_only) {
+    frame.stage = ChatWork::Stage::kOutput;
+    frame.resume = false;
+    return std::nullopt;
+  }
+  auto prompt = WorkPrompt(frame);
+  if (!prompt) {
+    return prompt.error() == kMediaMetadataRefusal
+               ? Failure(503, "the prompt could not be admitted: " + prompt.error(),
+                         "capacity_refused")
+               : Failure(500, "the prompt could not be admitted: " + prompt.error());
+  }
+  frame.prompt_session = std::move(*prompt);
+  frame.stage = ChatWork::Stage::kPrompt;
+  return std::nullopt;
 }
 
 Status NodeBackend::EncodePendingMedia() {
