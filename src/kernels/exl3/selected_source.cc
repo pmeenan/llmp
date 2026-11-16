@@ -23,6 +23,7 @@
 #include "format/tensor_format.h"
 #include "ir/graph.h"
 #include "kernels/common/composite_source.h"
+#include "kernels/exl3/grouped_moe.h"
 #include "kernels/exl3/implementations.h"
 #include "kernels/exl3/input_conversion.h"
 #include "kernels/exl3/launch.h"
@@ -78,6 +79,7 @@ class Runtime final : public SelectedLaunch {
   }
   std::unique_ptr<LaunchContext> launch;
   std::unique_ptr<ReconGemm> gemm;
+  int grouped_blocks = -1;
 
  private:
   int device_;
@@ -95,7 +97,8 @@ enum class Kind : std::uint8_t {
   kFused,
   kBias,
   kRouted,
-  kCoop
+  kCoop,
+  kGrouped
 };
 
 class Bound final : public BoundSelectedCall {
@@ -129,6 +132,18 @@ class Bound final : public BoundSelectedCall {
       case Kind::kCoop:
         ran = runtime_.launch->MoeCoop(coop);
         break;
+      case Kind::kGrouped:
+        ran = runtime_.launch->Run([&](void* native) -> std::expected<void, KernelFailure> {
+          bool queued = false;
+          auto failed = grouped::Run(grouped_moe, runtime_.launch->sm_count(), grouped_blocks,
+                                     native, &queued);
+          if (!failed.empty())
+            return std::unexpected(
+                KernelFailure{.error = queued ? KernelError::kUnknown : KernelError::kRejected,
+                              .detail = std::move(failed)});
+          return {};
+        });
+        break;
       case Kind::kReconstruct:
       case Kind::kFused:
         ran = kernel_.Run(*runtime_.launch, *runtime_.gemm, recon, algorithms);
@@ -145,6 +160,8 @@ class Bound final : public BoundSelectedCall {
   MultiLinearOperands multi{};
   RoutedLinearOperands routed{};
   MoeCoopOperands coop{};
+  grouped::Operands grouped_moe{};
+  int grouped_blocks = 0;
   MultiGemmPlan multi_plan{};
   GemvPlan gemv{};
   LinearOperands linear{};
@@ -211,6 +228,10 @@ class Call final : public SelectedCall {
   std::uint64_t scratch_bytes() const override {
     if (kind == Kind::kBias) return 0;
     if (kind == Kind::kCoop) return CoopScratch(experts, used, tokens, k, n, convert_input).total;
+    if (kind == Kind::kGrouped)
+      return grouped::ScratchLayout(experts, used, tokens, k, n,
+                                    grouped::BatchExperts(experts, k, n))
+          .total;
     if (kind == Kind::kRouted) {
       const auto pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
       const auto table_stride = Align(pairs * sizeof(std::uint64_t));
@@ -227,12 +248,12 @@ class Call final : public SelectedCall {
     return conversion + slice + WorkspaceBytes() + (kind == Kind::kFused ? 0 : input);
   }
   std::uint64_t host_bytes() const override {
-    // At most 16 reconstruction slices. Cover both descriptors (2 KiB),
+    // At most 16 reconstruction slices. Cover both descriptors (2.5 KiB),
     // two pinned-algorithm copies (4 KiB), twice the maximum capacity of
     // both per-run slice vectors (8 KiB), slice indices and allocation
     // headers and the two format-part vectors (under 1 KiB). The checked
     // sum is below this 16 KiB owner.
-    static_assert(sizeof(Call) <= 1024 && sizeof(Bound) <= 1024);
+    static_assert(sizeof(Call) <= 1024 && sizeof(Bound) <= 1536);
     static_assert(sizeof(LtAlgorithm) <= 128 && sizeof(ReconstructOperands) <= 128 &&
                   sizeof(ReconGemmOperands) <= 128);
     static_assert(kMaxDimension <= 16 * kReconstructSliceColumns);
@@ -240,6 +261,12 @@ class Call final : public SelectedCall {
   }
   std::uint64_t launches() const override {
     if (kind == Kind::kCoop) return 5;  // lazy zero, prepare, rotation, gate/up, down
+    if (kind == Kind::kGrouped) {
+      // lazy zero, route, gather, then per batch reconstruct, arguments and the
+      // GEMM, then the scatter.
+      const int batch = grouped::BatchExperts(experts, k, n);
+      return 4U + (3U * static_cast<unsigned>((experts + batch - 1) / batch));
+    }
     if (kind == Kind::kMulti || kind == Kind::kRouted)
       return 3;  // lazy zero, table/input prep, cooperative product
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
@@ -355,7 +382,7 @@ class Call final : public SelectedCall {
         return std::unexpected(Convert(prepared.error()));
       return bound;
     }
-    if (kind == Kind::kRouted) {
+    if (kind == Kind::kRouted || kind == Kind::kGrouped) {
       const auto xf = x ? x.facts() : TensorFacts{};
       const auto idsf = ids ? ids.facts() : TensorFacts{};
       const auto yf = y ? y.facts() : TensorFacts{};
@@ -370,6 +397,48 @@ class Call final : public SelectedCall {
         return Reject("EXL3 routed operand descriptors changed before Bind");
       if (!disjoint(x) || !disjoint(ids) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
         return Reject("EXL3 routed scratch overlaps an actual operand");
+      if (kind == Kind::kGrouped) {
+        const auto apart = [](const TensorRef& a, const TensorRef& b) {
+          const auto af = a.facts(), bf = b.facts();
+          const auto ab = AddressOf(af), bb = AddressOf(bf);
+          return ab + af.bytes <= bb || bb + bf.bytes <= ab;
+        };
+        if (!apart(y, x) || !apart(y, ids))
+          return Reject("EXL3 grouped routed output overlaps one of its inputs");
+        const void* reconstruct =
+            llmp_exl3::ReconstructHadBatchKernel(UpstreamCodebook(codebook), bits, half_bit);
+        // The GEMM's shared-memory opt-in and occupancy, once a device runtime, before
+        // any capture.
+        if (runtime.grouped_blocks < 0) runtime.grouped_blocks = grouped::Prepare();
+        const int blocks = runtime.grouped_blocks;
+        auto& o = bound->grouped_moe;
+        o = {.trellis = Address(parts[0]),
+             .suh = Address(parts[1]),
+             .svh = Address(parts[2]),
+             .trellis_pitch = part_pitches[0],
+             .suh_pitch = part_pitches[1],
+             .svh_pitch = part_pitches[2],
+             .k = k,
+             .n = n,
+             .experts = experts,
+             .ids = Address(ids),
+             .ids_stride = ids_stride / sizeof(std::int32_t),
+             .used = used,
+             .tokens = tokens,
+             .x = Address(x),
+             .x_lanes = x_lanes,
+             .x_f32 = convert_input,
+             .y = Address(y),
+             .y_f32 = output == Output::kF32,
+             .batch = grouped::BatchExperts(experts, k, n),
+             .scratch = scratch.base,
+             .scratch_bytes = scratch.bytes,
+             .reconstruct = reconstruct};
+        bound->grouped_blocks = blocks;
+        if (blocks < 1) return Reject("the grouped EXL3 GEMM has no co-resident blocks");
+        if (auto failed = grouped::Check(o); !failed.empty()) return Reject(failed);
+        return bound;
+      }
       const auto pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
       const auto table_stride = Align(pairs * sizeof(std::uint64_t));
       const auto pair_input = Align(pairs * static_cast<unsigned>(k) * 2U);
@@ -701,6 +770,25 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
                  (16ULL * w->params.k_bits + (w->params.half_bit ? 8ULL : 0ULL)) <=
              kIntMax &&
          query.rows * query.k <= kIntMax && query.rows * query.n <= kIntMax;
+}
+// The grouped routed product: the per-pair product's operands, on the device
+// its crossover was measured on (the GB10, sm_121; CUTLASS's Sm80 tensor-op
+// GEMM runs on any sm_80 or later device, but elsewhere the per-pair product
+// stays until a measurement there), one expert's reconstructed weights within
+// int indexing, and GroupedRouted's pairs an expert. A query without operands
+// cannot tell the expert count: the grouped product is offered only with them.
+bool AcceptsGrouped(const execution::CapabilityQuery& query) {
+  if (query.arch != 121 || !AcceptsRouted(query)) return false;
+  const auto at = [&](std::uint8_t id) -> const execution::OperandFormat* {
+    const auto it = std::ranges::find(query.operands, id, &execution::OperandFormat::operand);
+    return it == query.operands.end() ? nullptr : &*it;
+  };
+  const auto* w = at(0);
+  const auto* ids = at(2);
+  if (!w || !ids || w->ne[0] == 0) return false;
+  return w->ne[0] * w->ne[1] <= static_cast<std::uint64_t>(INT32_MAX) &&
+         w->ne[2] <= static_cast<std::uint64_t>(grouped::kMaxExperts) &&
+         GroupedRouted(ids->ne[1], ids->ne[0], w->ne[2]);
 }
 // The fused decode MoE (exl3.device.moe.coop) over ir::FusedKind::kRoutedExperts:
 // gate [W, F, E], up [W, F, E], down [F, W, E] (one codebook; gate and up one
@@ -1227,8 +1315,29 @@ class Source final : public kernels::SelectedSource {
               .priority = 1,
               .needs_tuning = false,
               .accepts = &AcceptsCoop};
+          // The grouped prefill product (slice D2f-2b): the pairs grouped by expert,
+          // each expert reconstructed once to F16 and multiplied with all its rows by
+          // CUTLASS's grouped GEMM, where GroupedRouted (selected_source.h) puts it:
+          // from 4 routed pairs an expert, its measured crossover against the
+          // per-pair product (docs/experiments/m35-d2f2b-moe-prefill/). Its
+          // arithmetic is not the per-pair product's, so it is not row-invariant:
+          // D-092 verify plans and exact continuations keep the per-pair product at
+          // every row count.
+          execution::Implementation grouped_canonical = *mgemm;
+          execution::Implementation grouped_decl = routed_decl;
+          grouped_decl.name = "exl3.device.moe.matmul_id.grouped";
+          grouped_decl.variant += std::format(
+              "; grouped by expert on the device, reconstruct_had_batch_kernel to F16, CUTLASS "
+              "{} GemmGrouped 64x128x32x3 sm80 F16/F32, from {} tokens and {} pairs an expert",
+              LLMP_EXL3_CUTLASS_TREE, kGroupedMinRows, kGroupedPairsPerExpert);
+          grouped_decl.capability->shape.min_rows = kGroupedMinRows;
+          grouped_decl.capability->row_invariant = false;
+          grouped_decl.capability->priority = 2;
+          grouped_decl.capability->accepts = &AcceptsGrouped;
           canonical_.push_back(std::move(routed_canonical));
           declarations_.push_back(std::move(routed_decl));
+          canonical_.push_back(std::move(grouped_canonical));
+          declarations_.push_back(std::move(grouped_decl));
           canonical_.push_back(std::move(coop_canonical));
           declarations_.push_back(std::move(coop_decl));
         }
@@ -1280,7 +1389,8 @@ class Source final : public kernels::SelectedSource {
     canonical_.reserve(native_count * 2);
     declarations_.reserve(native_count * 2);
     for (std::size_t i = 0; i < native_count; ++i) {
-      const bool is_routed = declarations_[i].name.ends_with(".moe.matmul_id");
+      const bool is_routed = declarations_[i].name.ends_with(".moe.matmul_id") ||
+                             declarations_[i].name.ends_with(".moe.matmul_id.grouped");
       if (!canonical_[i].name.starts_with("exl3.linear.") && !is_routed) continue;
       auto companion = declarations_[i];
       companion.name += ".f32_input";
@@ -1392,8 +1502,9 @@ class Source final : public kernels::SelectedSource {
                                     execution::IdentityOf(implementation));
     };
     if (selected->operation == ir::Primitive(ir::Op::kMatMulId)) {
+      const bool grouped = implementation.name.find(".grouped") != std::string::npos;
       return Routed(node, inputs, outputs, implementation.name.ends_with(".f32_input"),
-                    make(Kind::kRouted));
+                    make(grouped ? Kind::kGrouped : Kind::kRouted));
     }
     if (selected->operation == ir::Fused(ir::FusedKind::kRoutedExperts)) {
       return Coop(node, inputs, outputs, make(Kind::kCoop));

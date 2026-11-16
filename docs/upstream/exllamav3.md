@@ -44,6 +44,11 @@
   one line of `slot_info`). A candidate upstream option: accept int32/fp32
   routing beside int64/half, so engines whose routers emit those need no
   conversion.
+  Patch `0010-llmp-moe-prefill.patch` (slice D2f-2b) instantiates upstream's
+  unchanged `reconstruct_had_batch_kernel` (`quant/reconstruct.cu`) at every
+  compiled rate in `llmp/llmp_exl3_kernels.cu` for the grouped MoE prefill
+  (llmpalooza's own routing and CUTLASS grouped GEMM around it,
+  `src/kernels/exl3/grouped_moe.cu`). Nothing to send upstream.
 - **Last upstream check:** 2026-11-07, release v1.6.6 = master `bd1f5191`
   (slice D2), by regenerating every patch on it and building the kept set.
 

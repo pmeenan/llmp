@@ -1,0 +1,44 @@
+Llmpalooza's grouped EXL3 MoE prefill (slice D2f-2b): llmp/llmp_exl3_kernels.cu
+instantiates upstream's reconstruct_had_batch_kernel (quant/reconstruct.cu,
+unchanged; already kept and reduced to its kernels by patch 0003) at every
+compiled rate, beside reconstruct_had_kernel, and llmp/llmp_exl3_kernels.h
+declares its lookup without CUDA types. No upstream file changes.
+
+diff --git a/llmp/llmp_exl3_kernels.h b/llmp/llmp_exl3_kernels.h
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -37,6 +37,10 @@
+ const void* ReconstructKernel(int codebook, int bits, bool half_bit = false);
+ // reconstruct_had_kernel<bits, codebook, false> (quant/reconstruct.cu).
+ const void* ReconstructHadKernel(int codebook, int bits, bool half_bit = false);
++// reconstruct_had_batch_kernel<bits, codebook, false> (quant/reconstruct.cu): the same
++// reconstruction of whole matrices, blockIdx.z selecting each from pointer tables, the
++// outputs consecutive [k, n] slabs (the grouped MoE prefill, slice D2f-2b).
++const void* ReconstructHadBatchKernel(int codebook, int bits, bool half_bit = false);
+ // had_hf_r_128_kernel (FP16) or had_ff_r_128_kernel (FP32) <pre_scale,
+ // post_scale> (quant/hadamard.cu), in the three variants the linear uses:
+ // <true, false> on its FP16 input, <false, true> on its FP16 or FP32
+diff --git a/llmp/llmp_exl3_kernels.cu b/llmp/llmp_exl3_kernels.cu
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -90,6 +90,8 @@
+ const void* const kReconstruct[] = {(const void*) reconstruct_kernel<1, 1>, (const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<7, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<1, 0>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>, (const void*) reconstruct_kernel<5, 0>, (const void*) reconstruct_kernel<6, 0>, (const void*) reconstruct_kernel<7, 0>, (const void*) reconstruct_kernel<8, 0>, (const void*) reconstruct_kernel<1, 2>, (const void*) reconstruct_kernel<2, 2>, (const void*) reconstruct_kernel<3, 2>, (const void*) reconstruct_kernel<4, 2>, (const void*) reconstruct_kernel<5, 2>, (const void*) reconstruct_kernel<6, 2>, (const void*) reconstruct_kernel<7, 2>, (const void*) reconstruct_kernel<8, 2>, (const void*) reconstruct_kernel<1, 2, true>, (const void*) reconstruct_kernel<2, 2, true>, (const void*) reconstruct_kernel<3, 2, true>};
+ const void* const kReconstructHad[] = {(const void*) reconstruct_had_kernel<1, 1>, (const void*) reconstruct_had_kernel<2, 1>, (const void*) reconstruct_had_kernel<3, 1>, (const void*) reconstruct_had_kernel<4, 1>, (const void*) reconstruct_had_kernel<5, 1>, (const void*) reconstruct_had_kernel<6, 1>, (const void*) reconstruct_had_kernel<7, 1>, (const void*) reconstruct_had_kernel<8, 1>, (const void*) reconstruct_had_kernel<1, 0>, (const void*) reconstruct_had_kernel<2, 0>, (const void*) reconstruct_had_kernel<3, 0>, (const void*) reconstruct_had_kernel<4, 0>, (const void*) reconstruct_had_kernel<5, 0>, (const void*) reconstruct_had_kernel<6, 0>, (const void*) reconstruct_had_kernel<7, 0>, (const void*) reconstruct_had_kernel<8, 0>, (const void*) reconstruct_had_kernel<1, 2>, (const void*) reconstruct_had_kernel<2, 2>, (const void*) reconstruct_had_kernel<3, 2>, (const void*) reconstruct_had_kernel<4, 2>, (const void*) reconstruct_had_kernel<5, 2>, (const void*) reconstruct_had_kernel<6, 2>, (const void*) reconstruct_had_kernel<7, 2>, (const void*) reconstruct_had_kernel<8, 2>, (const void*) reconstruct_had_kernel<1, 2, true>, (const void*) reconstruct_had_kernel<2, 2, true>, (const void*) reconstruct_had_kernel<3, 2, true>};
+ 
++const void* const kReconstructHadBatch[] = {(const void*) reconstruct_had_batch_kernel<1, 1>, (const void*) reconstruct_had_batch_kernel<2, 1>, (const void*) reconstruct_had_batch_kernel<3, 1>, (const void*) reconstruct_had_batch_kernel<4, 1>, (const void*) reconstruct_had_batch_kernel<5, 1>, (const void*) reconstruct_had_batch_kernel<6, 1>, (const void*) reconstruct_had_batch_kernel<7, 1>, (const void*) reconstruct_had_batch_kernel<8, 1>, (const void*) reconstruct_had_batch_kernel<1, 0>, (const void*) reconstruct_had_batch_kernel<2, 0>, (const void*) reconstruct_had_batch_kernel<3, 0>, (const void*) reconstruct_had_batch_kernel<4, 0>, (const void*) reconstruct_had_batch_kernel<5, 0>, (const void*) reconstruct_had_batch_kernel<6, 0>, (const void*) reconstruct_had_batch_kernel<7, 0>, (const void*) reconstruct_had_batch_kernel<8, 0>, (const void*) reconstruct_had_batch_kernel<1, 2>, (const void*) reconstruct_had_batch_kernel<2, 2>, (const void*) reconstruct_had_batch_kernel<3, 2>, (const void*) reconstruct_had_batch_kernel<4, 2>, (const void*) reconstruct_had_batch_kernel<5, 2>, (const void*) reconstruct_had_batch_kernel<6, 2>, (const void*) reconstruct_had_batch_kernel<7, 2>, (const void*) reconstruct_had_batch_kernel<8, 2>, (const void*) reconstruct_had_batch_kernel<1, 2, true>, (const void*) reconstruct_had_batch_kernel<2, 2, true>, (const void*) reconstruct_had_batch_kernel<3, 2, true>};
++
+ }  // namespace
+ 
+ const void* GemmKernel(int codebook, int bits, int shape, bool fp32, bool half_bit) {
+@@ -122,6 +124,11 @@
+     return rate < 0 ? nullptr : kReconstructHad[rate];
+ }
+ 
++const void* ReconstructHadBatchKernel(int codebook, int bits, bool half_bit) {
++    const int rate = RateIndex(codebook, bits, half_bit);
++    return rate < 0 ? nullptr : kReconstructHadBatch[rate];
++}
++
+ const void* HadamardKernel(bool fp32, bool pre_scale, bool post_scale) {
+     if (pre_scale && !post_scale) return fp32 ? nullptr : (const void*) had_hf_r_128_kernel<true, false>;
+     if (!pre_scale && post_scale)

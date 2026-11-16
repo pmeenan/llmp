@@ -42,6 +42,7 @@ if(LLMP_CUDA)
   # configure: never an identity without the tree.
   get_property(sources GLOBAL PROPERTY LLMP_SOURCES_ENTRIES)
   set(exl3_tree "")
+  set(cutlass_tree "")
   set(conversion_ggml_tree "")
   string(JSON count ERROR_VARIABLE error LENGTH "${sources}")
   if(NOT error AND count GREATER 0)
@@ -54,11 +55,18 @@ if(LLMP_CUDA)
       if(NOT error AND id STREQUAL "exllamav3")
         string(JSON exl3_tree ERROR_VARIABLE error GET "${sources}" ${i} source_tree)
       endif()
+      if(NOT error AND id STREQUAL "cutlass")
+        string(JSON cutlass_tree ERROR_VARIABLE error GET "${sources}" ${i} source_tree)
+      endif()
     endforeach()
   endif()
   string(LENGTH "${exl3_tree}" length)
   if(NOT length EQUAL 64 OR NOT exl3_tree MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "The source receipt has no ExLlamaV3 tree digest for the registry's identities")
+  endif()
+  string(LENGTH "${cutlass_tree}" cutlass_tree_length)
+  if(NOT cutlass_tree_length EQUAL 64 OR NOT cutlass_tree MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "The source receipt has no CUTLASS tree digest for the grouped MoE's identity")
   endif()
   string(LENGTH "${conversion_ggml_tree}" conversion_tree_length)
   if(NOT conversion_tree_length EQUAL 64 OR NOT conversion_ggml_tree MATCHES "^[0-9a-f]+$")
@@ -83,7 +91,7 @@ if(LLMP_CUDA)
   # the GGML module does. A file added here without being listed fails the
   # next configure.
   set(module_files CMakeLists.txt implementations.cc implementations.h launch.cc launch.h
-                   launch_contract.h linear.cc linear.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h
+                   launch_contract.h linear.cc linear.h input_conversion.cu input_conversion.h module_digest.cmake pointer_table.cu pointer_table.h grouped_moe.cu grouped_moe.h
                    recon_gemm.cc recon_gemm.h reconstruction_tuning.cc reconstruction_tuning.h upstream_gemv.cc upstream_gemv.h validate.cc
                    validate.h packed_tuning.cc packed_tuning.h selected_source.cc selected_source.h)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -107,9 +115,20 @@ if(LLMP_CUDA)
     VERBATIM)
   target_sources(llmp_exl3_kernels PRIVATE "${module_digest}")
 
+  # The grouped routed MoE product (grouped_moe.h, slice D2f-2b): CUTLASS's
+  # sm80 grouped GEMM, built for the kernels' architectures, in a unit of its
+  # own with the flags CUTLASS's headers need.
+  add_library(llmp_exl3_grouped STATIC grouped_moe.cu)
+  target_include_directories(llmp_exl3_grouped PUBLIC "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(llmp_exl3_grouped PRIVATE llmp_cutlass_headers)
+  set_target_properties(llmp_exl3_grouped PROPERTIES CUDA_ARCHITECTURES "${architectures}")
+  target_compile_options(llmp_exl3_grouped PRIVATE --expt-relaxed-constexpr)
+
   # Per-operation adapters to the shared component step engine; no model graph.
   add_library(llmp_exl3_selected STATIC selected_source.cc)
   target_link_libraries(llmp_exl3_selected PUBLIC llmp_exl3_kernels llmp_step_common
-                                                 PRIVATE llmp_warnings)
+                                                 PRIVATE llmp_exl3_grouped llmp_warnings)
+  target_compile_definitions(llmp_exl3_selected PRIVATE
+    "LLMP_EXL3_CUTLASS_TREE=\"${cutlass_tree}\"")
 
 endif()

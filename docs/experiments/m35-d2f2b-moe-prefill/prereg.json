@@ -1,0 +1,31 @@
+{
+  "slice": "D2f-2b",
+  "written": "2026-11-15, before any run of the new arm",
+  "change": "exl3.device.moe.matmul_id.grouped(.f32_input): Op::kMatMulId over EXL3 experts grouped by expert on the device, each expert reconstructed to F16 once (upstream reconstruct_had_batch_kernel) and multiplied with all its rows by CUTLASS 2.x GemmGrouped (sm80, F16 in, F32 accumulate/out); selected from kGroupedMinRows tokens, priority 2; not row-invariant (verify plans keep the per-pair product).",
+  "arms": {
+    "main": "refbuild of main (bda2ccea for the crossover; the speed gate rebases onto the main tip and uses its refbuild, per the builder rules)",
+    "new": "this tree, spark-native",
+    "exl3": "ExLlamaV3 v1.6.6 generator in the pinned reference image (tools/reference/images/images.json)"
+  },
+  "crossover": {
+    "purpose": "choose kGroupedMinRows by measured cost per row class (the speed-feature rule)",
+    "build": "the new arm built with kGroupedMinRows = 9 (just above the fused decode MoE's 8 rows)",
+    "cells": "g254 and g41, C1 prefill of a 2,048-token prompt at prefill chunks 16, 32, 64, 128, 256, 512 rows (CHUNK=N run.sh speed), 3 repeats after a warm-up, new and main in alternating order",
+    "rule": "kGroupedMinRows = the smallest chunk c such that, on both models, new >= 1.05x main (medians) with non-overlapping [min-max] ranges at c and at every larger measured chunk; if the 16-row cell already wins, the threshold is 9 (no smaller row class exists between the fused decode MoE and 16 that is measured, and rows 9-15 are recorded as owed). If no chunk wins, the grouped path is not adopted and the slice reports the cause.",
+    "decision": "the final build carries that constant; the speed gate below runs on it."
+  },
+  "quality": {
+    "check": "D2f-2's turn-format truth-spread check (docs/experiments/m35-d2f2-moe-experts/prereg.json addendum quality_turn_format; the orchestrator ruling in that README): native new against transformers BF16 sdpa on the five turn-format texts (5,115 text rows), bounds docs/experiments/m35-d2f2-moe-experts/bounds-{g41,g254}-truthspread-turn-text.json unchanged (g41 0.194 / 90 / 0.912%, g254 0.485 / 515 / 2.169%).",
+    "cells": "g41 and g254 at prefill chunks 512, 1024 and 4096 rows (Q_PHASE=-turn run.sh q-native new M CHUNK nCHUNK, then q-text, then Q_PHASE=-turn-text q-tcompare)",
+    "truth": "regenerated 2026-11-15 by the D2f-2 recipe (truth-sdpa-turn-text.jsonl, 5,115 rows; turn_rows.py checks its prompts digest against the regenerated turn prompts)",
+    "pass": "every cell within all three bounds",
+    "on_fail": "a failing cell is a defect in the grouped path until shown otherwise: debug against the per-pair path at the same chunk (main, same prompts) and the unit references; never loosen a bound. If main itself fails the same cell, record it and judge the new arm on its distance relative to main."
+  },
+  "speed": {
+    "cells": "g254 and g41: C1 prefill tok/s at 512, 2,048 and 8,192 tokens (run.sh speed, default chunk, 5 repeats after a warm-up); decode C1 @512 and @8,192 (same runs), C1/C2/C4 @1,024 (run.sh batch, 3 repeats)",
+    "protocol": "--gpu jobs; page cache dropped for the artifacts before each server start, MemFree/Cached read first; arms alternate order; no timed arm right after a -j6 test set",
+    "prefill_pass": "new >= 1.05x main per cell, ranges apart (a speed-only feature must win where it runs)",
+    "decode_pass": "decode plans (1-8 rows) are unchanged by construction; new/main median >= 0.97 or ranges overlapping in every decode cell (D-085's coarse check; a lower cell is a regression to explain)",
+    "against_exl3": "reported per cell (D-085's 0.90x); a prefill cell below 0.90x stays an open speed item in plan.md, it does not block adoption when prefill_pass holds"
+  }
+}

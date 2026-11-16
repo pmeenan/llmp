@@ -2279,6 +2279,17 @@ struct RoutedCase {
   // Only pairs whose expert is a multiple of this are compared (1: all), so a
   // large case decodes a bounded subset of its experts on the CPU.
   std::uint32_t checked_expert_stride = 1;
+  // The grouped product's edge cases (slice D2f-2b), applied after the IDs above:
+  // kOneExpert sends every token's first slot to expert 1 (its row count is the token
+  // count), kDuplicates repeats a token's first expert in its second slot (a tie the
+  // router could give), kDropped puts IDs outside [0, experts) in every seventh pair.
+  // kEvenExperts maps every ID to an even expert (half the experts get no rows).
+  enum class Pattern : std::uint8_t { kPlain, kOneExpert, kDuplicates, kDropped, kEvenExperts };
+  Pattern pattern = Pattern::kPlain;
+  // The plan must be row-invariant (D-092 verify plans): the per-pair product.
+  bool row_invariant = false;
+  // The case exists to test the grouped product: it must select it.
+  bool must_group = false;
 };
 
 constexpr std::array<RoutedCase, 4> kSmallRoutedCases{{
@@ -2311,10 +2322,15 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
 
   auto declarations = kg::Implementations();
   std::vector<std::string> preferred;
+  // Tokens from which the grouped product takes the routed product.
+  std::uint64_t grouped_min_rows = 0;
   for (auto& impl : (*generic_source)->Implementations()) {
+    if (impl.name == "exl3.device.moe.matmul_id.grouped")
+      grouped_min_rows = impl.capability->shape.min_rows;
     preferred.push_back(impl.name);
     declarations.push_back(std::move(impl));
   }
+  ASSERT_GT(grouped_min_rows, 8U);
   auto registry = llmp::execution::Registry::Create(std::move(declarations));
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
 
@@ -2456,6 +2472,32 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
     if (cfg.include_out_of_range_id && cfg.tokens > 1 && cfg.used > 1) {
       host_ids[1 * cfg.used + 1] = -1;
     }
+    for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
+      auto* row = host_ids.data() + static_cast<std::size_t>(t) * cfg.used;
+      switch (cfg.pattern) {
+        case RoutedCase::Pattern::kPlain:
+          break;
+        case RoutedCase::Pattern::kOneExpert:
+          for (std::uint32_t u = 1; u < cfg.used; ++u)
+            if (row[u] == 1) row[u] = row[0] == 1 ? 0 : row[0];
+          row[0] = 1;
+          break;
+        case RoutedCase::Pattern::kDuplicates:
+          if (cfg.used > 1) row[1] = row[0];
+          break;
+        case RoutedCase::Pattern::kEvenExperts:
+          for (std::uint32_t u = 0; u < cfg.used; ++u)
+            row[u] =
+                static_cast<std::int32_t>((static_cast<std::uint32_t>(row[u]) * 2U) % cfg.experts);
+          break;
+        case RoutedCase::Pattern::kDropped:
+          for (std::uint32_t u = 0; u < cfg.used; ++u)
+            if ((t * cfg.used + u) % 7U == 3U)
+              row[u] = (u % 2U) == 0U ? -1 - static_cast<std::int32_t>(t)
+                                      : static_cast<std::int32_t>(cfg.experts + t);
+          break;
+      }
+    }
 
     std::vector<float> expected_y(static_cast<std::size_t>(cfg.n) * cfg.used * cfg.tokens, 0.0f);
     std::vector<bool> checked(static_cast<std::size_t>(cfg.used) * cfg.tokens, true);
@@ -2529,6 +2571,7 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
 
     pl::Policy policy;
     policy.vector_rows = 16;
+    policy.row_invariant = cfg.row_invariant;
     const pl::StepShape shape{
         .phase = pl::Phase::kPrefill,
         .segments = {{.slot = 0,
@@ -2627,9 +2670,14 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
         kg::LowerStep(lower_in, *registry, choices, {.selected_source = generic_source->get()});
     ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
     ASSERT_EQ(lowered->selected.size(), 1U);
-    const std::string expected_impl = cfg.x_encoding == Encoding::kF32
-                                          ? "exl3.device.moe.matmul_id.f32_input"
-                                          : "exl3.device.moe.matmul_id";
+    const bool expect_grouped =
+        !cfg.row_invariant && ex::GroupedRouted(cfg.tokens, cfg.used, cfg.experts);
+    if (cfg.pattern != RoutedCase::Pattern::kPlain || cfg.must_group)
+      ASSERT_TRUE(expect_grouped) << "an edge case of the grouped product must select it";
+    const std::string routed_impl =
+        expect_grouped ? "exl3.device.moe.matmul_id.grouped" : "exl3.device.moe.matmul_id";
+    const std::string expected_impl =
+        cfg.x_encoding == Encoding::kF32 ? routed_impl + ".f32_input" : routed_impl;
     EXPECT_EQ(lowered->selected[0].implementation->name, expected_impl);
 
     const std::size_t x_bytes =
@@ -2688,6 +2736,21 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
     // The small cases' absolute bound, scaled by sqrt(K / 256) for longer sums.
     const float element_bound =
         2.5e-2f * std::max(1.0f, std::sqrt(static_cast<float>(cfg.k) / 256.0f));
+    // The grouped product multiplies weights reconstructed by upstream's
+    // reconstruct_had kernels, whose F16 butterflies bound a 128 x 128 block's
+    // relative L2 error by 2^-7 (exl3_trellis_test's CheckFused); an output
+    // is a sum over k of such weights, so its error is about 2^-7 of its
+    // pair's RMS, and four standard deviations of that is 2^-5. The pair and
+    // overall relative RMS bounds below are the per-pair product's, unchanged.
+    const bool grouped = routed_impl.ends_with(".grouped");
+    std::vector<float> pair_rms(checked.size(), 0.0f);
+    for (std::size_t pair = 0; grouped && pair < checked.size(); ++pair) {
+      double sq = 0.0;
+      for (std::size_t c = 0; c < cfg.n; ++c)
+        sq += static_cast<double>(expected_y[pair * cfg.n + c]) *
+              static_cast<double>(expected_y[pair * cfg.n + c]);
+      pair_rms[pair] = static_cast<float>(std::sqrt(sq / static_cast<double>(cfg.n)));
+    }
     std::size_t reported = 0, wrong_pairs = 0;
     for (std::size_t pair = 0; pair < checked.size(); ++pair) {
       if (!checked[pair]) continue;
@@ -2709,7 +2772,9 @@ void RunRoutedMatMulIdCases(std::span<const RoutedCase> cases) {
     EXPECT_EQ(wrong_pairs, 0U);
     for (std::size_t i = 0; i < expected_y.size(); ++i) {
       if (!checked[i / cfg.n]) continue;
-      if (reported < 8 && std::fabs(got_y[i] - expected_y[i]) > element_bound) {
+      const float bound =
+          grouped ? std::max(element_bound, 0x1p-5f * pair_rms[i / cfg.n]) : element_bound;
+      if (reported < 8 && std::fabs(got_y[i] - expected_y[i]) > bound) {
         ++reported;
         ADD_FAILURE() << "index=" << i << " got " << got_y[i] << " want " << expected_y[i];
       }
@@ -2785,6 +2850,120 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedGemmaShapesMatchReference) {
                        .step_rows = 1024,
                        .checked_expert_stride = 5});
     }
+  }
+  RunRoutedMatMulIdCases(cases);
+}
+
+// The grouped routed product's edge cases (slice D2f-2b), at and past the row
+// count from which it is selected: experts with no rows (128 experts, 2 a token),
+// every token on one expert, a token's expert repeated, IDs outside the expert
+// range (zero rows), row counts that are not tile multiples, both input lanes and
+// encodings, two rates, and expert counts that split into unequal reconstruction
+// batches (129 experts of Gemma's gate shape: 65 then 64).
+TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdGroupedEdgeCasesMatchReference) {
+  using llmp::format::Codebook;
+  using llmp::format::Encoding;
+  using Pattern = RoutedCase::Pattern;
+  std::vector<RoutedCase> cases;
+  struct Rate {
+    Codebook codebook;
+    std::uint8_t bits;
+    bool half_bit;
+  };
+  for (const Rate rate : {Rate{Codebook::kMcg, 4, false}, Rate{Codebook::kMul1, 2, true}}) {
+    for (const auto pattern :
+         {Pattern::kPlain, Pattern::kOneExpert, Pattern::kDuplicates, Pattern::kDropped}) {
+      for (const std::uint32_t tokens : {64U, 65U, 203U}) {
+        for (const bool per_pair : {false, true}) {
+          cases.push_back({.codebook = rate.codebook,
+                           .k_bits = rate.bits,
+                           .half_bit = rate.half_bit,
+                           .k = 256,
+                           .n = 384,
+                           .experts = 6,
+                           .used = 2,
+                           .tokens = tokens,
+                           .x_lanes = per_pair ? 2U : 1U,
+                           .x_encoding = per_pair ? Encoding::kF16 : Encoding::kF32,
+                           .pitched_expert_array = true,
+                           .include_out_of_range_id = false,
+                           .random_ids = true,
+                           .step_rows = tokens,
+                           .pattern = pattern});
+        }
+      }
+    }
+    // Half the experts empty.
+    cases.push_back({.codebook = rate.codebook,
+                     .k_bits = rate.bits,
+                     .half_bit = rate.half_bit,
+                     .k = 256,
+                     .n = 256,
+                     .experts = 128,
+                     .used = 8,
+                     .tokens = 512,
+                     .x_lanes = 1,
+                     .x_encoding = Encoding::kF32,
+                     .pitched_expert_array = true,
+                     .include_out_of_range_id = false,
+                     .random_ids = true,
+                     .step_rows = 512,
+                     .pattern = Pattern::kEvenExperts});
+  }
+  // Gemma's shapes with every token's first slot on one expert, all experts checked.
+  for (const bool down : {false, true}) {
+    cases.push_back({.codebook = Codebook::kMcg,
+                     .k_bits = 3,
+                     .half_bit = false,
+                     .k = down ? 768U : 2816U,
+                     .n = down ? 2816U : 768U,
+                     .experts = 16,
+                     .used = 8,
+                     .tokens = 512,
+                     .x_lanes = down ? 8U : 1U,
+                     .x_encoding = Encoding::kF32,
+                     .pitched_expert_array = true,
+                     .include_out_of_range_id = false,
+                     .random_ids = true,
+                     .step_rows = 512,
+                     .pattern = Pattern::kOneExpert});
+  }
+  // Two unequal reconstruction batches.
+  cases.push_back({.codebook = Codebook::kMcg,
+                   .k_bits = 2,
+                   .half_bit = false,
+                   .k = 2816,
+                   .n = 768,
+                   .experts = 129,
+                   .used = 8,
+                   .tokens = 256,
+                   .x_lanes = 1,
+                   .x_encoding = Encoding::kF32,
+                   .pitched_expert_array = true,
+                   .include_out_of_range_id = false,
+                   .random_ids = true,
+                   .step_rows = 256,
+                   .checked_expert_stride = 8});
+  for (auto& c : cases) c.must_group = true;
+  // D-092 verify plans keep the per-pair product at prefill rows: Gemma's shapes
+  // at 512 rows under a row-invariant policy.
+  for (const bool down : {false, true}) {
+    cases.push_back({.codebook = Codebook::kMcg,
+                     .k_bits = 4,
+                     .half_bit = false,
+                     .k = down ? 768U : 2816U,
+                     .n = down ? 2816U : 768U,
+                     .experts = 128,
+                     .used = 8,
+                     .tokens = 512,
+                     .x_lanes = down ? 8U : 1U,
+                     .x_encoding = Encoding::kF32,
+                     .pitched_expert_array = true,
+                     .include_out_of_range_id = false,
+                     .random_ids = true,
+                     .step_rows = 512,
+                     .checked_expert_stride = 5,
+                     .row_invariant = true});
   }
   RunRoutedMatMulIdCases(cases);
 }

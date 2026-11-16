@@ -1566,6 +1566,13 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_FALSE(impl.capability->row_invariant);
       EXPECT_TRUE(impl.capability->capturable);
       EXPECT_EQ(impl.capability->shape.max_rows, 8U);
+    } else if (native_name == "exl3.device.moe.matmul_id.grouped") {
+      // The grouped prefill product (D2f-2b): above the per-pair product where
+      // GroupedRouted puts it, not row-invariant, capturable.
+      EXPECT_EQ(impl.capability->priority, 2);
+      EXPECT_FALSE(impl.capability->row_invariant);
+      EXPECT_TRUE(impl.capability->capturable);
+      EXPECT_EQ(impl.capability->shape.min_rows, ex::kGroupedMinRows);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }

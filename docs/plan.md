@@ -306,13 +306,23 @@ D1, D2 and T9 landed; details in the audit above):
       0.1855-0.1877 against the 0.194 bound at 4.10 bpw, 0.4785-0.4803 against 0.485 at 2.54 bpw);
       the matched check failed in all 16 cells and the orchestrator ruled it an agreement check
       ([ruling](experiments/m35-d2f2-moe-experts/README.md#orchestrator-ruling-2026-11-15)).
-      Speed exceptions: **D2f-2b**, **D2f-2c**.
+      Speed exceptions: **D2f-2b** (done), **D2f-2c**.
 - [x] **D2f-2** (2026-11-15) the decode MoE (1-8 rows) is one fused routed-experts node (ExLlamaV3's
       `exl3_moe_coop`): decode 1.29-2.40x over per projection (C1/C2/C4, 512-8,192 deep), both
       rates, ranges apart; same plan and bits at 64+ rows
       ([results](experiments/m35-d2f2-moe-experts/README.md#speed-job-d2f2-speed4-spark-2026-11-15)).
-- [ ] **D2f-2b** EXL3 MoE prefill: 0.07-0.16x of ExLlamaV3 (native stays near 99 tokens/s at 512-8,192
-      rows; the routed products run as one-row GEMVs per pair). Needs a grouped routed prefill path.
+- [x] **D2f-2b** (2026-11-16) EXL3 MoE prefill groups the routed pairs by expert on the device,
+      reconstructs each expert once (upstream's batched reconstruction, patch 0010) and multiplies it
+      with all its rows by CUTLASS's grouped GEMM, from 4 routed pairs an expert (the measured
+      crossover) on the GB10; verify plans keep the per-pair product. Gemma 4 26B-A4B EXL3 prefill
+      2.84-2.98x over main at the default chunk, quality inside D2f-2's truth-spread bounds at
+      512/1,024/4,096-row chunks, decode unchanged
+      ([report](experiments/m35-d2f2b-moe-prefill/README.md)). Exception: **D2f-2d**.
+- [ ] **D2f-2d** Gemma 4 26B-A4B EXL3 prefill past its qualified envelope (context above 8,192)
+      takes the 128-row fallback chunk and stays near 290 tokens/s, 0.12-0.46x of ExLlamaV3; at
+      2,048-row chunks it is 1.32x (512 tokens), 0.79-0.84x (2,048) and 1.37x (8,192). Size the
+      chunk by measured throughput (rule 11) for this model or in the chunk policy; then the
+      2,048-token gap.
 - [ ] **D2f-2c** EXL3 MoE decode: 0.85-0.94x of ExLlamaV3 against D-085's 0.90x (fusion already
       1.29-2.40x over per projection); close the remaining gap.
 - [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
