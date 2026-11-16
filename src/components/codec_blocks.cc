@@ -172,7 +172,9 @@ std::expected<SpatialValue, std::string> CodebookEmit(SpatialFragment& f) {
       f.weights[1].valid() != normalized || f.auxiliary || f.carry)
     return std::unexpected("a codebook lookup's operands differ");
   auto& b = f.builder;
-  const std::uint64_t k = f.shape.width, t = f.shape.height, d = out->channels;
+  const std::uint64_t k = f.shape.width;
+  const std::uint64_t t = f.shape.height;
+  const std::uint64_t d = out->channels;
   const std::uint64_t q = U(f.instance, "index");
   // Codebook q's codes, one a frame: [T] at stride `codebooks`.
   const auto codes = b.Cont(f.input);
@@ -193,12 +195,15 @@ std::expected<SpatialValue, std::string> CodebookEmit(SpatialFragment& f) {
 std::expected<void, std::string> CodebookReference(SpatialRefIO& io) {
   auto out = CodebookShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
-  if (!out || !w || w->size() != 2 || io.input.size() != *SpatialElements(io.shape) ||
+  if (!out || !w || w->size() != 2 || SpatialElements(io.shape) != io.input.size() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a codebook lookup reference's operands differ");
   const bool normalized = io.instance.params.Flag("normalized");
-  const std::uint64_t k = io.shape.width, t = io.shape.height, d = out->channels;
-  const std::uint64_t n = U(io.instance, "entries"), q = U(io.instance, "index");
+  const std::uint64_t k = io.shape.width;
+  const std::uint64_t t = io.shape.height;
+  const std::uint64_t d = out->channels;
+  const std::uint64_t n = U(io.instance, "entries");
+  const std::uint64_t q = U(io.instance, "index");
   const auto& table = (*w)[0];
   const auto& usage = (*w)[1];
   if (table.size() != d * n || usage.size() != (normalized ? n : 0))
@@ -206,12 +211,12 @@ std::expected<void, std::string> CodebookReference(SpatialRefIO& io) {
   const double eps = static_cast<float>(io.instance.params.Real("eps"));
   io.output.assign(t * d, 0.0);
   for (std::uint64_t p = 0; p < t; ++p) {
-    const double code = io.input[q + k * p];
+    const double code = io.input[q + (k * p)];
     if (!(code >= 0) || code >= static_cast<double>(n) || code != std::floor(code))
       return std::unexpected("a codebook lookup reference's code is outside its codebook");
     const auto row = static_cast<std::uint64_t>(code);
     const double count = normalized ? std::max<double>(usage[row], eps) : 1.0;
-    for (std::uint64_t c = 0; c < d; ++c) io.output[p + t * c] = table[c + d * row] / count;
+    for (std::uint64_t c = 0; c < d; ++c) io.output[p + (t * c)] = table[c + (d * row)] / count;
   }
   return {};
 }
@@ -231,7 +236,8 @@ constexpr std::array kSampleParams{
 };
 std::expected<SpatialShape, std::string> SampleShape(const Instance& in, SpatialShape s,
                                                      std::optional<SpatialShape> rows) {
-  const std::uint64_t r = s.height, blocks = U(in, "blocks");
+  const std::uint64_t r = s.height;
+  const std::uint64_t blocks = U(in, "blocks");
   if (!SpatialElements(s) || s.width != 1 || s.images != 1 || r == 0 || s.channels == 0 ||
       s.channels > (std::uint64_t{1} << 24) || r > std::uint64_t{INT32_MAX} / blocks ||
       U(in, "block") >= blocks || !rows ||
@@ -246,7 +252,8 @@ std::expected<SpatialValue, std::string> SampleEmit(SpatialFragment& f) {
   if (!out || f.carry || !f.weights.empty())
     return std::unexpected("a row sample's operands differ");
   auto& b = f.builder;
-  const std::uint64_t r = f.shape.height, v = f.shape.channels;
+  const std::uint64_t r = f.shape.height;
+  const std::uint64_t v = f.shape.channels;
   constexpr std::uint64_t kWords = ir::kSampleRowWords;
   constexpr std::uint64_t kRecord = ir::kSampleRecordWords;
   const auto in = b.Cont(f.input);
@@ -267,10 +274,11 @@ std::expected<SpatialValue, std::string> SampleEmit(SpatialFragment& f) {
 std::expected<void, std::string> SampleReference(SpatialRefIO& io) {
   if (!io.auxiliary_shape) return std::unexpected("a row sample reads its rows' parameters");
   auto out = SampleShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(io.shape) ||
-      io.auxiliary.size() != *SpatialElements(*io.auxiliary_shape) || !io.carry.empty())
+  if (!out || SpatialElements(io.shape) != io.input.size() ||
+      SpatialElements(*io.auxiliary_shape) != io.auxiliary.size() || !io.carry.empty())
     return std::unexpected("a row sample reference's operands differ");
-  const std::uint64_t r = io.shape.height, v = io.shape.channels;
+  const std::uint64_t r = io.shape.height;
+  const std::uint64_t v = io.shape.channels;
   const std::uint64_t first = U(io.instance, "block") * r;
   constexpr std::uint64_t kWords = ir::kSampleRowWords;
   io.output.assign(r * (v + 2), 0.0);
@@ -279,7 +287,7 @@ std::expected<void, std::string> SampleReference(SpatialRefIO& io) {
   for (std::uint64_t p = 0; p < r; ++p) {
     std::array<std::uint32_t, kWords> w{};
     for (std::uint64_t k = 0; k < kWords; ++k) {
-      const double word = io.auxiliary[k + kWords * (first + p)];
+      const double word = io.auxiliary[k + (kWords * (first + p))];
       if (word != std::floor(word) || word < INT32_MIN || word > INT32_MAX)
         return std::unexpected("a row sample reference's parameters are not I32");
       w[k] = static_cast<std::uint32_t>(static_cast<std::int32_t>(word));
@@ -290,13 +298,13 @@ std::expected<void, std::string> SampleReference(SpatialRefIO& io) {
         .temperature = real(0), .top_k = w[1], .top_p = real(2), .min_p = real(3)};
     const execution::SamplingKey key{.seed = wide(4), .stream = wide(6), .position = wide(8)};
     for (std::uint64_t c = 0; c < v; ++c) {
-      row[c] = static_cast<float>(io.input[p + r * c]);
-      io.output[p + r * c] = io.input[p + r * c];
+      row[c] = static_cast<float>(io.input[p + (r * c)]);
+      io.output[p + (r * c)] = io.input[p + (r * c)];
     }
     const auto record =
         execution::SampleRow(row, params, key, scratch, static_cast<std::int32_t>(w[10]));
-    io.output[p + r * v] = record.token;
-    io.output[p + r * (v + 1)] = record.status;
+    io.output[p + (r * v)] = record.token;
+    io.output[p + (r * (v + 1))] = record.status;
   }
   return {};
 }
@@ -346,19 +354,21 @@ std::expected<SpatialValue, std::string> ChosenEmit(SpatialFragment& f) {
 std::expected<void, std::string> ChosenReference(SpatialRefIO& io) {
   auto out = ChosenShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
-  if (!out || !w || w->empty() || io.input.size() != *SpatialElements(io.shape) ||
+  if (!out || !w || w->empty() || SpatialElements(io.shape) != io.input.size() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a chosen row's lookup reference's operands differ");
-  const std::uint64_t t = io.shape.height, d = out->channels, n = U(io.instance, "entries");
+  const std::uint64_t t = io.shape.height;
+  const std::uint64_t d = out->channels;
+  const std::uint64_t n = U(io.instance, "entries");
   const auto& table = (*w)[0];
   if (table.size() != d * n) return std::unexpected("a chosen row's lookup table differs");
   io.output.assign(t * d, 0.0);
   for (std::uint64_t p = 0; p < t; ++p) {
-    const double code = io.input[p + t * U(io.instance, "channel")];
+    const double code = io.input[p + (t * U(io.instance, "channel"))];
     if (!(code >= 0) || code >= static_cast<double>(n) || code != std::floor(code))
       return std::unexpected("a chosen row's token is outside its table");
     const auto row = static_cast<std::uint64_t>(code);
-    for (std::uint64_t c = 0; c < d; ++c) io.output[p + t * c] = table[c + d * row];
+    for (std::uint64_t c = 0; c < d; ++c) io.output[p + (t * c)] = table[c + (d * row)];
   }
   return {};
 }
@@ -424,12 +434,17 @@ std::expected<void, std::string> CausalReference(SpatialRefIO& io) {
   auto out = CausalShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
   const bool has_bias = io.instance.params.Flag("bias");
-  if (!out || !w || w->size() != 2 || io.input.size() != *SpatialElements(io.shape) ||
+  if (!out || !w || w->size() != 2 || SpatialElements(io.shape) != io.input.size() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a causal convolution reference's operands differ");
-  const std::uint64_t t = io.shape.width, k = U(io.instance, "kernel");
-  const std::uint64_t d = U(io.instance, "dilation"), g = U(io.instance, "groups");
-  const std::uint64_t ic = io.shape.channels, oc = out->channels, icg = ic / g, ocg = oc / g;
+  const std::uint64_t t = io.shape.width;
+  const std::uint64_t k = U(io.instance, "kernel");
+  const std::uint64_t d = U(io.instance, "dilation");
+  const std::uint64_t g = U(io.instance, "groups");
+  const std::uint64_t ic = io.shape.channels;
+  const std::uint64_t oc = out->channels;
+  const std::uint64_t icg = ic / g;
+  const std::uint64_t ocg = oc / g;
   const auto& kernel = (*w)[0];
   const auto& bias = (*w)[1];
   if (kernel.size() != k * icg * oc || bias.size() != (has_bias ? oc : 0))
@@ -442,12 +457,12 @@ std::expected<void, std::string> CausalReference(SpatialRefIO& io) {
       for (std::uint64_t c = 0; c < icg; ++c)
         for (std::uint64_t j = 0; j < k; ++j) {
           const auto at =
-              static_cast<std::int64_t>(p + j * d) - static_cast<std::int64_t>((k - 1) * d);
+              static_cast<std::int64_t>(p + (j * d)) - static_cast<std::int64_t>((k - 1) * d);
           if (at >= 0)
-            sum += io.input[static_cast<std::uint64_t>(at) + t * (first + c)] *
-                   kernel[j + k * (c + icg * o)];
+            sum += io.input[static_cast<std::uint64_t>(at) + (t * (first + c))] *
+                   kernel[j + (k * (c + (icg * o)))];
         }
-      io.output[p + t * o] = sum;
+      io.output[p + (t * o)] = sum;
     }
   }
   return {};
@@ -471,10 +486,11 @@ std::expected<std::vector<RoleShape>, std::string> TransposeRoles(const Instance
 }
 std::expected<SpatialShape, std::string> TransposeShape(const Instance& in, SpatialShape s,
                                                         std::optional<SpatialShape> auxiliary) {
-  const auto k = U(in, "kernel"), stride = U(in, "stride");
+  const auto k = U(in, "kernel");
+  const auto stride = U(in, "stride");
   if (auxiliary || !Sequence(s, U(in, "in_channels")) || k < stride ||
       s.width > (std::uint64_t{INT32_MAX} - k) / stride ||
-      !SpatialElements({s.width * stride + k, 1, U(in, "out_channels"), 1}))
+      !SpatialElements({(s.width * stride) + k, 1, U(in, "out_channels"), 1}))
     return std::unexpected("a causal transposed convolution reads a sequence [T, 1, in_channels]");
   return SpatialShape{s.width * stride, 1, U(in, "out_channels"), 1};
 }
@@ -485,9 +501,11 @@ std::expected<SpatialValue, std::string> TransposeEmit(SpatialFragment& f) {
       f.auxiliary || f.carry)
     return std::unexpected("a causal transposed convolution's operands differ");
   auto& b = f.builder;
-  const std::uint64_t t = f.shape.width, k = U(f.instance, "kernel");
-  const std::uint64_t stride = U(f.instance, "stride"), oc = out->channels;
-  const std::uint64_t full = (t - 1) * stride + k;
+  const std::uint64_t t = f.shape.width;
+  const std::uint64_t k = U(f.instance, "kernel");
+  const std::uint64_t stride = U(f.instance, "stride");
+  const std::uint64_t oc = out->channels;
+  const std::uint64_t full = ((t - 1) * stride) + k;
   const auto x = b.Reshape(b.Cont(f.input), ir::ShapeOf({t, f.shape.channels, 1}));
   auto y = b.ConvTranspose1d(f.weights[0], x, bias ? F32(b, f.weights[1]) : ir::TensorId{},
                              {.stride = static_cast<std::uint32_t>(stride)});  // [full, OC, 1]
@@ -500,25 +518,29 @@ std::expected<void, std::string> TransposeReference(SpatialRefIO& io) {
   auto out = TransposeShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
   const bool has_bias = io.instance.params.Flag("bias");
-  if (!out || !w || w->size() != 2 || io.input.size() != *SpatialElements(io.shape) ||
+  if (!out || !w || w->size() != 2 || SpatialElements(io.shape) != io.input.size() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a causal transposed convolution reference's operands differ");
-  const std::uint64_t t = io.shape.width, k = U(io.instance, "kernel");
-  const std::uint64_t stride = U(io.instance, "stride"), ic = io.shape.channels;
-  const std::uint64_t oc = out->channels, length = out->width;
+  const std::uint64_t t = io.shape.width;
+  const std::uint64_t k = U(io.instance, "kernel");
+  const std::uint64_t stride = U(io.instance, "stride");
+  const std::uint64_t ic = io.shape.channels;
+  const std::uint64_t oc = out->channels;
+  const std::uint64_t length = out->width;
   const auto& kernel = (*w)[0];
   const auto& bias = (*w)[1];
   if (kernel.size() != k * oc * ic || bias.size() != (has_bias ? oc : 0))
     return std::unexpected("a causal transposed convolution reference's weights differ");
   io.output.assign(length * oc, 0.0);
   for (std::uint64_t o = 0; o < oc; ++o) {
-    for (std::uint64_t p = 0; p < length; ++p) io.output[p + length * o] = has_bias ? bias[o] : 0;
+    for (std::uint64_t p = 0; p < length; ++p) io.output[p + (length * o)] = has_bias ? bias[o] : 0;
     for (std::uint64_t i = 0; i < ic; ++i)
       for (std::uint64_t j = 0; j < t; ++j)
         for (std::uint64_t tap = 0; tap < k; ++tap) {
-          const auto p = j * stride + tap;
+          const auto p = (j * stride) + tap;
           if (p < length)
-            io.output[p + length * o] += io.input[j + t * i] * kernel[tap + k * (o + oc * i)];
+            io.output[p + (length * o)] +=
+                io.input[j + (t * i)] * kernel[tap + (k * (o + (oc * i)))];
         }
   }
   return {};
@@ -563,10 +585,11 @@ std::expected<SpatialValue, std::string> SnakeEmit(SpatialFragment& f) {
 std::expected<void, std::string> SnakeReference(SpatialRefIO& io) {
   auto out = SnakeShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
-  if (!out || !w || w->size() != 2 || io.input.size() != *SpatialElements(io.shape) ||
+  if (!out || !w || w->size() != 2 || SpatialElements(io.shape) != io.input.size() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a snake activation reference's operands differ");
-  const std::uint64_t c = out->channels, plane = io.shape.width * io.shape.height;
+  const std::uint64_t c = out->channels;
+  const std::uint64_t plane = io.shape.width * io.shape.height;
   const auto& alpha = (*w)[0];
   const auto& beta = (*w)[1];
   if (alpha.size() != c || beta.size() != c)
@@ -577,9 +600,9 @@ std::expected<void, std::string> SnakeReference(SpatialRefIO& io) {
       const double a = std::exp(static_cast<double>(alpha[ch]));
       const double inv = 1.0 / (std::exp(static_cast<double>(beta[ch])) + kSnakeFloor);
       for (std::uint64_t i = 0; i < plane; ++i) {
-        const auto at = i + plane * (ch + c * n);
+        const auto at = i + (plane * (ch + (c * n)));
         const double s = std::sin(io.input[at] * a);
-        io.output[at] = io.input[at] + inv * s * s;
+        io.output[at] = io.input[at] + (inv * s * s);
       }
     }
   return {};
@@ -612,10 +635,11 @@ std::expected<SpatialValue, std::string> ScaleEmit(SpatialFragment& f) {
 std::expected<void, std::string> ScaleReference(SpatialRefIO& io) {
   auto out = ScaleShape(io.instance, io.shape, io.auxiliary_shape);
   auto w = RoleWeights(io);
-  if (!out || !w || w->size() != 1 || io.input.size() != *SpatialElements(io.shape) ||
+  if (!out || !w || w->size() != 1 || SpatialElements(io.shape) != io.input.size() ||
       (*w)[0].size() != out->channels || !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a channel scale reference's operands differ");
-  const std::uint64_t c = out->channels, plane = io.shape.width * io.shape.height;
+  const std::uint64_t c = out->channels;
+  const std::uint64_t plane = io.shape.width * io.shape.height;
   io.output.resize(io.input.size());
   for (std::size_t i = 0; i < io.input.size(); ++i)
     io.output[i] = io.input[i] * (*w)[0][(i / plane) % c];
@@ -662,7 +686,7 @@ ir::TensorId CausalRows(ir::Builder& b, std::uint64_t t, std::uint64_t seen) {
   u = b.Concat(u, b.Fill(ir::ShapeOf({t}), kHidden), 0);
   const auto rows = b.Repeat(b.Reshape(u, ir::ShapeOf({2 * t, 1})), ir::ShapeOf({2 * t, t}));
   return b.Cont(b.View(rows, ir::ShapeOf({t, t}),
-                       {4, (2 * t - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
+                       {4, ((2 * t) - 1) * 4, 2 * t * t * 4, 2 * t * t * 4}, (t - 1) * 4));
 }
 std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
   auto out = MaskShape(f.instance, f.shape, std::nullopt);
@@ -675,14 +699,15 @@ std::expected<SpatialValue, std::string> MaskEmit(SpatialFragment& f) {
 }
 std::expected<void, std::string> MaskReference(SpatialRefIO& io) {
   auto out = MaskShape(io.instance, io.shape, io.auxiliary_shape);
-  if (!out || io.input.size() != *SpatialElements(io.shape) || !io.kernel.empty() ||
+  if (!out || SpatialElements(io.shape) != io.input.size() || !io.kernel.empty() ||
       !io.auxiliary.empty() || !io.carry.empty())
     return std::unexpected("a causal mask reference's operands differ");
-  const std::uint64_t t = out->width, seen = Seen(io.instance, t);
+  const std::uint64_t t = out->width;
+  const std::uint64_t seen = Seen(io.instance, t);
   io.output.assign(t * t, kHidden);
   for (std::uint64_t p = 0; p < t; ++p)
     for (std::uint64_t c = 0; c <= p && c < t; ++c)
-      if (c + seen > p) io.output[c + t * p] = 0.0;
+      if (c + seen > p) io.output[c + (t * p)] = 0.0;
   return {};
 }
 // Each causal block: three fills, two concats, reshape, repeat, view, cont;

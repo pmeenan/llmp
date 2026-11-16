@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstring>
+#include <string_view>
 
 namespace llmp::pdf {
 namespace {
@@ -15,11 +16,11 @@ void PutU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
   for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(v >> shift));
 }
 
-void PutChunk(std::vector<std::uint8_t>& out, const char (&type)[5], const std::uint8_t* data,
+void PutChunk(std::vector<std::uint8_t>& out, std::string_view type, const std::uint8_t* data,
               std::size_t size) {
   PutU32(out, static_cast<std::uint32_t>(size));
   const std::size_t start = out.size();
-  out.insert(out.end(), type, type + 4);
+  out.insert(out.end(), type.begin(), type.begin() + 4);
   if (size != 0) out.insert(out.end(), data, data + size);
   const uLong crc = crc32(0, out.data() + start, static_cast<uInt>(out.size() - start));
   PutU32(out, static_cast<std::uint32_t>(crc));
@@ -36,7 +37,7 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodePagePng(const PageIm
   std::vector<std::uint8_t> raw((row + 1) * image.height);
   for (std::uint32_t y = 0; y < image.height; ++y) {
     raw[y * (row + 1)] = 0;
-    std::memcpy(raw.data() + y * (row + 1) + 1, image.rgb.data() + y * row, row);
+    std::memcpy(raw.data() + (y * (row + 1)) + 1, image.rgb.data() + (y * row), row);
   }
   uLongf packed_size = compressBound(static_cast<uLong>(raw.size()));
   std::vector<std::uint8_t> packed(packed_size);

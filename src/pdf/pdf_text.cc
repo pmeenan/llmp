@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "public/fpdf_text.h"
@@ -28,7 +29,7 @@ namespace {
 // wants logical order, as pdftotext gives.
 
 bool IsRtlLetter(std::uint32_t c) {
-  return (c >= 0x0590 && c <= 0x08FF && c != 0x0600 && !(c >= 0x0660 && c <= 0x0669)) ||
+  return (c >= 0x0590 && c <= 0x08FF && c != 0x0600 && (c < 0x0660 || c > 0x0669)) ||
          (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF) ||
          (c >= 0x10800 && c <= 0x10FFF) || (c >= 0x1E800 && c <= 0x1EFFF);
 }
@@ -40,9 +41,8 @@ bool IsLtrLetter(std::uint32_t c) {
   if (IsRtlLetter(c)) return false;
   // Letters outside ASCII: everything but the common punctuation, symbol and
   // space blocks.
-  return !((c >= 0x80 && c <= 0xBF) || (c >= 0x2000 && c <= 0x2BFF) ||
-           (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFF0F) ||
-           (c >= 0xFE30 && c <= 0xFE6F));
+  return (c < 0x80 || c > 0xBF) && (c < 0x2000 || c > 0x2BFF) && (c < 0x3000 || c > 0x303F) &&
+         (c < 0xFF00 || c > 0xFF0F) && (c < 0xFE30 || c > 0xFE6F);
 }
 
 void AppendCodePoint(std::string& out, std::uint32_t c) {
@@ -79,7 +79,13 @@ std::u32string ReorderRtlLine(const std::u32string& line) {
   // 0 L, 1 R, 2 digit, 3 neutral
   std::vector<int> kind(n);
   for (std::size_t i = 0; i < n; ++i) {
-    kind[i] = IsRtlLetter(line[i]) ? 1 : IsDigit(line[i]) ? 2 : IsLtrLetter(line[i]) ? 0 : 3;
+    if (IsRtlLetter(line[i])) {
+      kind[i] = 1;
+    } else if (IsDigit(line[i])) {
+      kind[i] = 2;
+    } else {
+      kind[i] = IsLtrLetter(line[i]) ? 0 : 3;
+    }
   }
   std::vector<int> level(n, base);
   for (std::size_t i = 0; i < n; ++i) {
@@ -101,7 +107,7 @@ std::u32string ReorderRtlLine(const std::u32string& line) {
     std::size_t j = i;
     while (j < n && kind[j] == 3) ++j;
     const auto dir_of = [&](std::ptrdiff_t at) {
-      if (at < 0 || at >= static_cast<std::ptrdiff_t>(n)) return base;
+      if (at < 0 || std::cmp_greater_equal(at, n)) return base;
       return kind[static_cast<std::size_t>(at)] == 0 ? 0 : 1;
     };
     const int before = dir_of(static_cast<std::ptrdiff_t>(i) - 1);
@@ -272,11 +278,11 @@ bool RenderPage(FPDF_PAGE page, const RenderOptions& render, std::vector<std::ui
   FPDF_RenderPageBitmap(bitmap, page, 0, 0, static_cast<int>(width), static_cast<int>(height), 0,
                         FPDF_ANNOT);
   const auto* bgra = static_cast<const std::uint8_t*>(FPDFBitmap_GetBuffer(bitmap));
-  const std::size_t stride = static_cast<std::size_t>(FPDFBitmap_GetStride(bitmap));
+  const auto stride = static_cast<std::size_t>(FPDFBitmap_GetStride(bitmap));
   rgb.resize(static_cast<std::size_t>(width) * height * 3);
   for (std::uint32_t y = 0; y < height; ++y) {
-    const std::uint8_t* in = bgra + y * stride;
-    std::uint8_t* out = rgb.data() + static_cast<std::size_t>(y) * width * 3;
+    const std::uint8_t* in = bgra + (y * stride);
+    std::uint8_t* out = rgb.data() + (static_cast<std::size_t>(y) * width * 3);
     for (std::uint32_t x = 0; x < width; ++x, in += 4, out += 3) {
       out[0] = in[2];
       out[1] = in[1];
@@ -305,7 +311,7 @@ Status ExtractText(std::span<const std::uint8_t> pdf, std::uint64_t max_pages,
   }
   const int pages = FPDF_GetPageCount(doc);
   Status status = Status::kOk;
-  if (max_pages != 0 && static_cast<std::uint64_t>(pages) > max_pages) {
+  if (max_pages != 0 && std::cmp_greater(pages, max_pages)) {
     reason = "the PDF has more pages than the page limit";
     status = Status::kLimit;
   }

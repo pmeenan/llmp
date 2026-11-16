@@ -87,7 +87,8 @@ std::expected<GenerationDefaults, std::string> ReadGeneration(std::string_view t
     const auto v = root.find(key);
     if (!v) return true;
     const auto x = v->int64();
-    if (!x || *x < (positive ? 1 : 0) || *x > std::numeric_limits<std::uint32_t>::max())
+    if (!x || *x < (positive ? 1 : 0) ||
+        std::cmp_greater(*x, std::numeric_limits<std::uint32_t>::max()))
       return false;
     into = static_cast<std::uint32_t>(*x);
     return true;
@@ -222,8 +223,10 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
     out.assign(ids.begin(), ids.end());
     return {};
   };
-  constexpr std::string_view kStart = "<|im_start|>", kEnd = "<|im_end|>";
-  std::vector<std::int32_t> assistant, instruct;
+  constexpr std::string_view kStart = "<|im_start|>";
+  constexpr std::string_view kEnd = "<|im_end|>";
+  std::vector<std::int32_t> assistant;
+  std::vector<std::int32_t> instruct;
   {
     const std::string_view head = "<|im_start|>assistant\n";
     const std::string_view tail = "<|im_end|>\n<|im_start|>assistant\n";
@@ -249,9 +252,12 @@ std::expected<FrameInput, api::Error> EngineSpeech::Prepare(
       c, {.assistant = assistant, .instruct = instruct, .speaker = speaker, .language = language});
   if (!prompt) {
     const auto& why = prompt.error();
-    const std::string param = why.contains("instruct")                              ? "instructions"
-                              : why.contains("language") || why.contains("dialect") ? "language"
-                                                                                    : "input";
+    std::string param = "input";
+    if (why.contains("instruct")) {
+      param = "instructions";
+    } else if (why.contains("language") || why.contains("dialect")) {
+      param = "language";
+    }
     return std::unexpected(Refusal(why, param));
   }
   FrameInput in;

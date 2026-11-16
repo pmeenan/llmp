@@ -40,13 +40,16 @@
 
 #include <sys/resource.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "pdf/pdf_png.h"
@@ -73,11 +76,14 @@ struct Limits {
 };
 
 [[noreturn]] void Fail(int status, std::string_view reason) {
-  std::fwrite(reason.data(), 1, reason.size(), stderr);
-  std::fputc('\n', stderr);
-  std::fflush(stderr);
+  (void)std::fwrite(reason.data(), 1, reason.size(), stderr);
+  (void)std::fputc('\n', stderr);
+  (void)std::fflush(stderr);
   std::_Exit(status);
 }
+
+// Output errors surface at the final fflush, as before.
+void Emit(std::string_view bytes) { (void)std::fwrite(bytes.data(), 1, bytes.size(), stdout); }
 
 bool ParseNumber(const char* text, std::uint64_t& out) {
   if (text == nullptr || *text < '0' || *text > '9') return false;
@@ -111,14 +117,18 @@ int main(int argc, char** argv) {
   Limits limits;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
-    std::uint64_t* target = arg == "--max-input"          ? &limits.input
-                            : arg == "--max-pages"        ? &limits.pages
-                            : arg == "--max-output"       ? &limits.output
-                            : arg == "--max-memory"       ? &limits.memory
-                            : arg == "--render-dpi"       ? &limits.render_dpi
-                            : arg == "--max-image-pixels" ? &limits.image_pixels
-                            : arg == "--max-image-output" ? &limits.image_output
-                                                          : nullptr;
+    std::uint64_t* target = nullptr;
+    const std::array<std::pair<std::string_view, std::uint64_t*>, 7> flags{
+        {{"--max-input", &limits.input},
+         {"--max-pages", &limits.pages},
+         {"--max-output", &limits.output},
+         {"--max-memory", &limits.memory},
+         {"--render-dpi", &limits.render_dpi},
+         {"--max-image-pixels", &limits.image_pixels},
+         {"--max-image-output", &limits.image_output}}};
+    for (const auto& [name, field] : flags) {
+      if (arg == name) target = field;
+    }
     if (arg == "--no-confine") {
       limits.confine = false;
     } else if (target != nullptr && i + 1 < argc && ParseNumber(argv[i + 1], *target)) {
@@ -141,20 +151,20 @@ int main(int argc, char** argv) {
   }
 
   std::string reason;
-  std::fputs("llmp-pdf 2\n", stdout);
+  (void)std::fputs("llmp-pdf 2\n", stdout);
   int pages_written = 0;
   std::uint64_t image_bytes = 0;
   const auto status = llmp::pdf::ExtractText(
       pdf, limits.pages, limits.output,
       [&](int page, std::string_view text, const llmp::pdf::PageImage* image) {
         if (page == 0) {
-          std::fprintf(stdout, "end %d\n", pages_written);
+          Emit(std::format("end {}\n", pages_written));
           return;
         }
         pages_written = page;
-        std::fprintf(stdout, "page %d %zu\n", page, text.size());
-        std::fwrite(text.data(), 1, text.size(), stdout);
-        std::fputc('\n', stdout);
+        Emit(std::format("page {} {}\n", page, text.size()));
+        Emit(text);
+        Emit("\n");
         if (image == nullptr) return;
         const auto png = llmp::pdf::EncodePagePng(*image);
         if (!png) Fail(kUsage, png.error());
@@ -162,9 +172,9 @@ int main(int argc, char** argv) {
         if (limits.image_output != 0 && image_bytes > limits.image_output) {
           Fail(kLimit, "the page images are larger than the image output limit");
         }
-        std::fprintf(stdout, "image %d %zu\n", page, png->size());
-        std::fwrite(png->data(), 1, png->size(), stdout);
-        std::fputc('\n', stdout);
+        Emit(std::format("image {} {}\n", page, png->size()));
+        Emit(std::string_view(reinterpret_cast<const char*>(png->data()), png->size()));
+        Emit("\n");
       },
       reason,
       llmp::pdf::RenderOptions{.dpi = static_cast<double>(limits.render_dpi),

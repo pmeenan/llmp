@@ -741,6 +741,13 @@ D1, D2 and T9 landed; details in the audit above):
       `base/ids.h` they include) are tidy-clean on the cpu database (22 findings fixed,
       no behaviour change; config/catalog/format tests pass). Open: tidy elsewhere, cross tests on a Spark, and
       `cross-asan` and the package install test in `check full`.
+      *CT-4 (fill6, 2026-11-16):* `src/pdf/*.cc`, `runtime/engine_speech.cc`,
+      `components/codec_blocks.cc` (plus `runtime/pdf_extract.cc` and
+      `spec/mappings/qwen3_tts_predictor.cc`, already clean) are tidy-clean on the cpu
+      database with headers excluded; no behaviour change (one unchecked
+      `*SpatialElements()` became a nullopt-refusing comparison). Header findings
+      remain (mostly `readability-redundant-member-init`, `special-member-functions`
+      in chat/, components/, engine/, runtime/, spec/ headers).
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).
