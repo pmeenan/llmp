@@ -539,7 +539,9 @@ The models tests and the gate tools (`tools/speed_gate.py`,
 artifacts from one place: `LLMP_TEST_V1_STORE` if set, else
 `~/.local/share/llmp/artifacts` (`LLMP_TEST_MODELS` moves the base directory
 for the tests). On both Sparks `artifacts` is a link to the store the
-M3.5 work installed into (`u2-v1-artifacts`). The older `m36-v1-artifacts`,
+M3.5 work installed into: `selfart-v1-artifacts` since 2026-11-16 (SelfArt's
+self-contained Qwen3.8 re-imports; every other artifact is a hard link to the
+earlier `u2-v1-artifacts`, which stays until nothing reads it). The older `m36-v1-artifacts`,
 which only the M3.6 old arm (`53c2610b` built from Git) read in M3.5's final
 speed checks, was deleted on both Sparks with the owner's approval once F15's
 gates passed (2026-10-29), with the old arm's build trees; a later comparison
