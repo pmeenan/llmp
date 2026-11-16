@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -41,6 +42,8 @@
 #include "artifact/gguf_metadata.h"
 #include "components/step.h"
 #include "families/qwen.h"
+#include "format/encoding.h"
+#include "format/layout.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "model/state_contract.h"
@@ -190,38 +193,40 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
     if (name == "qwen38-modelopt") {
       // The unit tests' native fixture is this artifact's tensors.
       const auto fixture = fx::NativeModelOpt();
+      // The published target (SelfArt's re-import) is the fixture's native
+      // spec plus what a current import records beside it: its checkpoint's
+      // sampling defaults (generation_config.json), the PLE residual's input
+      // width and the n-gram side input's declared width.
       auto published_fixture = fixture.model;
-      // The native source dialect represents the three expert-scale tensors
-      // individually. This older published artifact uses the equivalent
-      // converted representation: one projection_scales flag. The component
-      // contract accepts either form (projection OR per-projection flags).
-      std::size_t moe_components = 0;
-      for (auto& stage : published_fixture.stages)
-        for (auto& layer : stage.layers)
-          for (auto& component : layer.components) {
-            if (component.kind != "ffn.moe") continue;
-            ++moe_components;
-            const auto projection =
-                std::ranges::find(component.params, "projection_scales", &sp::Param::name);
-            ASSERT_NE(projection, component.params.end());
-            ASSERT_TRUE(std::holds_alternative<bool>(projection->value));
-            EXPECT_FALSE(std::get<bool>(projection->value));
-            projection->value = true;
-            for (const std::string_view scale_name : {"down_scale", "gate_scale", "up_scale"}) {
-              const auto scale = std::ranges::find(component.params, scale_name, &sp::Param::name);
-              ASSERT_NE(scale, component.params.end()) << scale_name;
-              ASSERT_TRUE(std::holds_alternative<bool>(scale->value)) << scale_name;
-              EXPECT_TRUE(std::get<bool>(scale->value)) << scale_name;
-              component.params.erase(scale);
-            }
+      auto& stage = published_fixture.stages.front();
+      stage.sampling = {.temperature = 1.0, .top_p = 0.95, .top_k = 20};
+      const auto add = [](std::vector<sp::Param>& params, std::string name, std::int64_t value) {
+        params.push_back({.name = std::move(name), .value = value});
+        std::ranges::sort(params, {}, &sp::Param::name);
+      };
+      std::size_t ple = 0;
+      for (auto& layer : stage.layers)
+        for (auto& component : layer.components)
+          if (component.kind == "residual.ple") {
+            add(component.params, "input_width", 2560);
+            ++ple;
           }
-      ASSERT_EQ(moe_components, 48U);
+      ASSERT_EQ(ple, 1U);
+      ASSERT_EQ(stage.side.size(), 1U);
+      add(stage.side.front().source.params, "declared_width", 2560);
       EXPECT_EQ(sp::ToJson(t->spec), sp::ToJson(published_fixture));
       ASSERT_EQ(tensors.size(), fixture.source.tensors.size());
       for (const sp::SourceTensor& s : tensors) {
         const auto at = std::ranges::find(fixture.source.tensors, s.name, &sp::SourceTensor::name);
         ASSERT_NE(at, fixture.source.tensors.end()) << s.name;
-        EXPECT_EQ(at->format, s.format) << s.name;
+        // Its dense MXFP8 linears' block scales are in U7d's import-time
+        // scale atoms; the fixture keeps the source's split layout.
+        auto want = at->format;
+        if (want.encoding == llmp::format::Encoding::kMxfp8 &&
+            want.layout == llmp::format::Layout::kSplit &&
+            s.format.layout == llmp::format::Layout::kScaleAtoms)
+          want.layout = llmp::format::Layout::kScaleAtoms;
+        EXPECT_EQ(want, s.format) << s.name;
         EXPECT_EQ(at->part, s.part) << s.name;
       }
     } else {

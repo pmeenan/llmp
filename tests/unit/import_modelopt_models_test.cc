@@ -154,7 +154,7 @@ TEST(ImportModelOptModelsTest, ClosedNativeTargetOwnsEverySourceAndPreservesForm
   auto source = ReadCheckpoint(configured);
   ASSERT_TRUE(source) << source.error().ToString();
   ASSERT_EQ(source->tensors.size(), 301730U);
-  ASSERT_EQ(source->files.size(), 42U);
+  ASSERT_EQ(source->files.size(), 44U);
   auto bound = NormalizationBound(*source);
   ASSERT_TRUE(bound) << bound.error().ToString();
   // The diagnostic's 8 GiB hard domain includes reader, retained Checkpoint,
@@ -303,7 +303,7 @@ struct PublicationPin {
   std::string_view name, sha256;
   std::uint64_t bytes;
 };
-constexpr std::array<PublicationPin, 4> kExtraPins{{
+constexpr std::array<PublicationPin, 6> kExtraPins{{
     {"tokenizer.json", "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
      12809320ULL},
     {"tokenizer_config.json", "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
@@ -312,6 +312,12 @@ constexpr std::array<PublicationPin, 4> kExtraPins{{
      2097ULL},
     {"chat_template.jinja", "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
      8952ULL},
+    // Processor configurations travel by role (self-contained artifacts,
+    // owner 2026-11-16).
+    {"preprocessor_config.json",
+     "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    {"video_preprocessor_config.json",
+     "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
 }};
 constexpr std::size_t kPublicationFiles =
     test_support::qwen38::kModelOptPins.size() + kExtraPins.size();
@@ -461,7 +467,7 @@ TEST(ImportModelOptModelsTest, PublishesPinnedNativeTargetWithCompleteSourceAuth
     ASSERT_EQ(file.bytes, pin->bytes);
     authenticated_source_bytes += file.bytes;
   }
-  ASSERT_EQ(authenticated_source_bytes, 105885660088ULL);
+  ASSERT_EQ(authenticated_source_bytes, 105885660863ULL);
   auto bound = NormalizationBound(*source);
   ASSERT_TRUE(bound) << bound.error().ToString();
   ASSERT_LT(bound->metadata_bytes, kNormalizationBudget);

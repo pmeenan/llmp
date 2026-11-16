@@ -11,10 +11,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "artifact/artifact.h"
 #include "base/bytes.h"
@@ -99,6 +103,29 @@ TEST(Approvals, LookupNeedsTheWholeSourceIdentity) {
   sources[0].bytes = llmp::base::Bytes(source.bytes.value() + 1);
   EXPECT_EQ(rt::FindApproval("gemma2", sources), nullptr);
   EXPECT_EQ(rt::FindApproval("gemma2", std::span<const llmp::artifact::Source>{}), nullptr);
+}
+
+// A native import records its checkpoint's own model type; a source dialect
+// of the approval's mapping names its canonical architecture, after the
+// receipts match exactly.
+TEST(Approvals, LookupAcceptsTheMappingsSourceDialects) {
+  const rt::Approval* mlx = rt::FindApprovalNamed("qwen3.8-flash-next-mlx");
+  ASSERT_NE(mlx, nullptr);
+  std::vector<llmp::artifact::Source> sources;
+  for (const rt::SourceReceipt& r : mlx->sources) {
+    llmp::artifact::Source source{.name = std::string(r.name), .bytes = llmp::base::Bytes(r.bytes)};
+    for (std::size_t i = 0; i < source.sha256.size(); ++i)
+      source.sha256[i] = static_cast<std::uint8_t>(
+          std::stoul(std::string(r.sha256.substr(2 * i, 2)), nullptr, 16));
+    sources.push_back(std::move(source));
+  }
+  EXPECT_EQ(rt::FindApproval("qwen4exp", sources), mlx);
+  EXPECT_EQ(rt::FindApproval("qwen4_exp", sources), mlx);
+  EXPECT_EQ(rt::FindApproval("qwen3_8_flash_next", sources), mlx);
+  EXPECT_EQ(rt::FindApproval("qwen35", sources), nullptr);
+  EXPECT_EQ(rt::FindApproval("qwen4exp-mtp", sources), nullptr);
+  sources.pop_back();
+  EXPECT_EQ(rt::FindApproval("qwen4_exp", sources), nullptr);
 }
 
 TEST(Approvals, EveryServedArchitectureHasARecipeAndEveryDrafterADraftingOne) {

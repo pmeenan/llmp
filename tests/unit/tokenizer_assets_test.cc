@@ -4,10 +4,12 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "artifact/artifact.h"
@@ -116,6 +118,78 @@ TEST_F(TokenizerAssets, AKeptMalformedJsonDoesNotFallBackToTheModel) {
   const auto assets = llmp::runtime::ReadChatAssets(*artifact, {});
   ASSERT_FALSE(assets);
   EXPECT_NE(assets.error().find("tokenizer.json:"), std::string::npos);
+}
+
+// One BF16 weight and the given kept files.
+std::filesystem::path PublishWith(const std::filesystem::path& path,
+                                  std::vector<std::pair<std::string, std::string>> meta) {
+  llmp::test::V1Plan plan;
+  plan.container = "safetensors";
+  plan.groups = {{.kind = llmp::artifact::GroupKind::kGlobal,
+                  .resources = {{.name = "weight",
+                                 .format = {.encoding = llmp::format::Encoding::kBF16,
+                                            .layout = llmp::format::Layout::kDense,
+                                            .shape = {.ne = {1, 1, 1, 1}, .rank = 1}}}}}};
+  plan.meta = std::move(meta);
+  return llmp::test::Publish(path, llmp::test::Render(plan));
+}
+
+// Self-contained artifacts (owner, 2026-11-16): an artifact that keeps no
+// tokenizer is refused, naming the re-import, even when its source
+// checkpoint's tokenizer sits beside it; nothing reads a source directory.
+TEST_F(TokenizerAssets, AnArtifactKeepingNoTokenizerIsRefusedNotCompletedFromItsSource) {
+  const auto source = path_ / "checkpoint";
+  std::filesystem::create_directories(source);
+  {
+    std::FILE* out = std::fopen((source / "tokenizer.model").c_str(), "wb");
+    ASSERT_NE(out, nullptr);
+    const std::string model = Model();
+    ASSERT_EQ(std::fwrite(model.data(), 1, model.size(), out), model.size());
+    std::fclose(out);
+  }
+  const auto artifact = llmp::artifact::Artifact::Open(
+      PublishWith(path_ / "store", {{"config.json", R"({"architectures":["X"]})"}}));
+  ASSERT_TRUE(artifact)
+      << llmp::test_support::Failed(artifact, &llmp::artifact::Error::ToString).value_or("");
+  llmp::config::ModelEntry entry;
+  entry.name = "m";
+  const auto assets = llmp::runtime::ReadChatAssets(*artifact, entry);
+  ASSERT_FALSE(assets);
+  EXPECT_NE(assets.error().find("keeps no tokenizer"), std::string::npos) << assets.error();
+  EXPECT_NE(assets.error().find("re-import"), std::string::npos) << assets.error();
+}
+
+// The configuration's paths override what the artifact keeps (a patched
+// template, a tokenizer experiment); unset, the kept files serve.
+TEST_F(TokenizerAssets, ConfiguredPathsOverrideTheKeptFiles) {
+  const auto artifact = llmp::artifact::Artifact::Open(PublishWith(
+      path_ / "store",
+      {{"tokenizer.json", "{ malformed"}, {"chat_template.jinja", "kept {{ messages }}"}}));
+  ASSERT_TRUE(artifact)
+      << llmp::test_support::Failed(artifact, &llmp::artifact::Error::ToString).value_or("");
+  llmp::config::ModelEntry entry;
+  entry.name = "m";
+  // Unset: the kept (malformed) tokenizer.json is read and refused.
+  ASSERT_FALSE(llmp::runtime::ReadChatAssets(*artifact, entry));
+  const auto write = [&](const std::filesystem::path& file, const std::string& text) {
+    std::FILE* out = std::fopen(file.c_str(), "wb");
+    ASSERT_NE(out, nullptr);
+    ASSERT_EQ(std::fwrite(text.data(), 1, text.size(), out), text.size());
+    std::fclose(out);
+  };
+  write(path_ / "override.model", Model());
+  write(path_ / "override.jinja", "override {{ messages }}");
+  entry.tokenizer = path_ / "override.model";
+  auto assets = llmp::runtime::ReadChatAssets(*artifact, entry);
+  ASSERT_TRUE(assets) << llmp::test_support::Failed(assets).value_or("");
+  EXPECT_EQ(assets->from, (path_ / "override.model").string());
+  ASSERT_TRUE(assets->chat_template);
+  EXPECT_EQ(*assets->chat_template, "kept {{ messages }}");
+  entry.chat_template = path_ / "override.jinja";
+  assets = llmp::runtime::ReadChatAssets(*artifact, entry);
+  ASSERT_TRUE(assets) << llmp::test_support::Failed(assets).value_or("");
+  ASSERT_TRUE(assets->chat_template);
+  EXPECT_EQ(*assets->chat_template, "override {{ messages }}");
 }
 
 }  // namespace

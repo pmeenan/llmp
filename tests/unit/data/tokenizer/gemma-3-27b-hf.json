@@ -1,6 +1,6 @@
 {
   "config": "gemma-3-27b-hf",
-  "source": {"path": "models/google/gemma-3-27b-it@005ad340/tokenizer.json", "sha256": "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795", "config_path": "models/google/gemma-3-27b-it@005ad340/tokenizer_config.json", "config_sha256": "bfe25c2735e395407beb78456ea9a6984a1f00d8c16fa04a8b75f2a614cf53e1", "reference_tokenizer_sha256": "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"},
+  "source": {"path": "tokenizer-reference/google/gemma-3-27b-it@005ad340/tokenizer.json", "sha256": "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795", "config_path": "tokenizer-reference/google/gemma-3-27b-it@005ad340/tokenizer_config.json", "config_sha256": "bfe25c2735e395407beb78456ea9a6984a1f00d8c16fa04a8b75f2a614cf53e1", "reference_tokenizer_sha256": "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"},
   "reference": "Hugging Face tokenizers 0.22.2",
   "corpus_sha256": "206453ef4086e899079d027c80a32b444b046e5878879ecb75da3e6b3128ce88",
   "items": [

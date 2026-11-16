@@ -87,8 +87,9 @@ schema_version = 2
 # only when its prompt's state fits beside the others' (docs/runtime-
 # serving.md, "Request slots").
 # max_slots = 4
-# For an artifact whose metadata keeps no tokenizer or chat template: the
-# checkpoint's (regular files, read through links).
+# Optional overrides of the artifact's own kept tokenizer and chat template
+# (a patched template, a tokenizer experiment); regular files, read through
+# links. An artifact keeping no tokenizer is refused: re-import it.
 # tokenizer = "/path/to/tokenizer.json"
 # chat_template = "/path/to/chat_template.jinja"
 #

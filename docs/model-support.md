@@ -1013,8 +1013,11 @@ controls, not a held-out PPL, all-context or HTTP parity qualification.
   routed experts top-10 plus a shared expert.
 - **Checkpoint:** `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (ModelOpt
   NVFP4 experts, MXFP8 linears; [pins.json](experiments/fast-swap/pins.json)).
-- **Artifact:** v1 `02354af1…` (`llmp import`; its routed experts relaid
-  out into scale atoms, its norms and A folded, approved with its drafter
+- **Artifact:** v1 `64c47e5e…` (SelfArt re-import, 2026-11-16: keeps the
+  checkpoint's tokenizer, template, generation and processor configs, and
+  its dense MXFP8 linears take U7d's import-time scale atoms; every other
+  tensor byte-identical to the earlier `02354af1…`). `02354af1…` was `llmp
+  import`'s; its routed experts relaid out into scale atoms, its norms and A folded, approved with its drafter
   `2cb4cdb8…`: bit for bit as the v0 pair, the speed gate passed against the
   frozen baseline, [qwen-modelopt-v1](experiments/m36-numerical-audit/qwen-modelopt-v1.md)),
   re-imported from v0 `c4fb47a9…`, routed experts in the CUTLASS layout
@@ -1190,7 +1193,7 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   `8600a998…`'s byte for byte. Its experts take the W4A4 grouped GEMM
   although the checkpoint quantized them W4A16: verification bounds a
   drafter's quality, and W4A4 measured faster at equal acceptance. With the
-  native target `02354af1…` the v1 pair serves bit for bit as the v0 pair,
+  native target `02354af1…` (now `64c47e5e…`) the v1 pair served bit for bit as the v0 pair,
   scores its NLL exactly and passes the speed gate against the frozen
   baseline (1.7 to 4.6% faster decode)
   ([qwen-modelopt-v1](experiments/m36-numerical-audit/qwen-modelopt-v1.md)).
@@ -1873,7 +1876,9 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   hybrid cross-attention, gated delta net linear recurrence, and SwiGLU MoE).
 - **Checkpoints:**
   - Target: `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` (v1 artifact ID
-    `9d322a6d0479bceb8152a3b4005f46c5bd59f469d6cf52eda24f67dad5887049`).
+    `a1cfd64e148e3c0b3a29e50f47ee47eeeaf086759f54f94b362d3b98ad3ef08b`, SelfArt's
+    re-import that keeps the tokenizer, template and processor configs; its
+    payload is byte-identical to the earlier `9d322a6d…`).
   - Drafter: Optional 47,172-ID `Q4_1` selected MTP drafter artifact
     `6d3985eea2efb9436169ccb6eb206fb2905e39cb138aaf3998b012a872ba3b52`.
 - **Target Verification (`spark-b`, GB10 `sm_121a`):**
@@ -2377,5 +2382,5 @@ Comparators only, for speed and swap time
 ([baselines](experiments/fast-swap/baselines.md)): llama.cpp's
 Qwen3.8 UD-IQ3_XXS GGUF (cross-quantization).
 `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` was formerly an external
-comparator, but was admitted, imported to v1 `9d322a6d…`, and verified on
+comparator, but was admitted, imported to v1 `9d322a6d…` (re-imported self-contained as `a1cfd64e…`), and verified on
 `spark-b` against TensorFold in M3.5 ([quality](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md)).

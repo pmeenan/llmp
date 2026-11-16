@@ -1421,11 +1421,11 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
     {.key = "tokenizer",
      .type = ModelKeyType::kPath,
      .setting = false,
-     .summary = "tokenizer.json, for an artifact that keeps none"},
+     .summary = "a tokenizer.json or tokenizer.model overriding the artifact's own"},
     {.key = "chat_template",
      .type = ModelKeyType::kPath,
      .setting = false,
-     .summary = "the chat template, for an artifact that keeps none"},
+     .summary = "a chat template overriding the artifact's own"},
     // Also a composite pipeline's: its token stage's (a decision model's
     // backbone), as its LLM artifact's would be.
     {.key = "context",

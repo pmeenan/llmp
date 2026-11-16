@@ -39,6 +39,42 @@ one Spark and on two.
 
 ---
 
+## D-137: Artifacts are self-contained; configured tokenizer and template paths are overrides (2026-11-16, status: owner direction 2026-11-16 (AGENTS.md rule 14), slice SelfArt; extends D-009, D-056 and D-118)
+
+**Decision.** An import keeps every input serving reads, so a source
+checkpoint lives only on the NAS archive (or nowhere) once its artifacts are
+published. The safetensors-family reader (safetensors, MLX, EXL3) keeps, by
+role and never by model, the tokenizer files and maps (`tokenizer.json`,
+`tokenizer.model`, `tokenizer_config.json`, `special_tokens_map.json`,
+`added_tokens.json`, and `vocab.json`/`merges.txt` without a
+`tokenizer.json`), `generation_config.json`, the chat templates
+(`chat_template.jinja`, `chat_template.json`) and the processor and media
+configurations (`preprocessor_config.json`, `processor_config.json`,
+`video_preprocessor_config.json`); GGUF keeps its `meta/<stem>.kv.gguf` and a
+composition its `meta/<role>/<name>` as before. They are ordinary kept files
+(`source-metadata`, verbatim, size and digest in the manifest, covered by the
+source identity), so neither the format nor its version changes; a new import
+of a checkpoint carrying the added files gets a new ID. The runtime reads its
+tokenizer and chat template only from the artifact and refuses an artifact
+that keeps no tokenizer, naming the re-import; the `[models.<name>]` keys
+`tokenizer` and `chat_template` are optional overrides that win over the kept
+files, no longer a fallback into a staged checkpoint. Reference engines and
+the importer still read sources: they stage on demand from the NAS, each copy
+its own `spark-job --shared` job queued before the GPU job, never a step of a
+`--gpu` job (owner, 2026-11-16; `tools/require-staged`).
+
+**Why.** The library outgrows the Sparks' disks; a staged copy that serving
+silently depends on can never be deleted, and a fallback hides an incomplete
+import until the day the source is gone. Keeping a few kilobytes of processor
+configuration now costs nothing and lets later work read processor values as
+data without a re-import from the archive.
+
+**Consequences.** Artifacts imported before this (the Qwen3.8 ModelOpt target
+`02354af1…` and MLX target `9d322a6d…`, which kept no tokenizer) were
+re-imported as `64c47e5e…` and `a1cfd64e…` (slice SelfArt; v1-ids.json; they record the checkpoint's own model type, which approval lookup resolves through the mapping's source dialects and `/status` reports); a configuration naming a checkpoint's tokenizer for an artifact
+that keeps its own now overrides it, so gate tools stopped writing those
+paths. Reviewed by the slice's adversarial review.
+
 ## D-136: The media module: FFmpeg linked dynamically as the first default-shipped optional module  (2026-11-14, status: accepted, slice MediaIn; owner direction 2026-11-13 (plan.md "MediaIn"); first application of D-080's default shipping; amends D-064's "nothing builds a shared library" and D-060's static-everything stance for this module's third-party libraries only)
 
 **Decision.** Source-lock module `media` holds FFmpeg 9.0.2 (LGPL-2.1-or-later

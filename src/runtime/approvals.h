@@ -134,7 +134,9 @@ bool SourcesMatch(std::span<const SourceReceipt> receipts,
                   std::span<const artifact::Source> sources);
 
 // The entry whose architecture and source receipts (every file, each once)
-// are `architecture` and `sources`; null when none is.
+// are `architecture` and `sources`; null when none is. An architecture that
+// is a source dialect of the entry's mapping (a native import records its
+// checkpoint's own model type) names the entry's canonical architecture.
 const Approval* FindApproval(std::string_view architecture,
                              std::span<const artifact::Source> sources);
 // By name; null when none.

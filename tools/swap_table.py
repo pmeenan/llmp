@@ -99,12 +99,10 @@ IMAGE_PIN = json.loads((pathlib.Path(__file__).resolve().parent.parent /
                         "tests/unit/data/v1_frozen/qwen_image.json").read_text())[
     "digests"]["pixels.1024x1024.40"]
 
-QWEN_FILES = {"tokenizer": f"{{share}}/{sg.QWEN_TOKENIZER}/tokenizer.json",
-              "chat_template": f"{{share}}/{sg.QWEN_TOKENIZER}/chat_template.jinja"}
 # The v1 imports serving uses (D-118).
 DEFAULT_IDS = {
     "deepseek": {"artifact": sg.DSV4_V1, "drafter": sg.DSPARK_V1},
-    "qwen3.8": {"artifact": sg.QWEN_V1, "drafter": sg.QWEN_MTP_V1, **QWEN_FILES},
+    "qwen3.8": {"artifact": sg.QWEN_V1, "drafter": sg.QWEN_MTP_V1},
     "image": {"composition": sg.IMAGE_V1},
     "gemma2": {"artifact": sg.GEMMA2_V1},
     "gemma3": {"artifact": sg.GEMMA3_V1},

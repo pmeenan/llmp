@@ -517,6 +517,12 @@ that path (`~/.local/bin/mise run test -- spark-native --locked -- -LE
 ([environment.md](environment.md#jumbo-frames-on-the-direct-link-2026-09-28)),
 not a second time from the internet.
 
+- **Staging sources** (owner, 2026-11-16). A reference-engine run or import
+  that needs a checkpoint stages it from the NAS as its own `spark-job
+  --shared` job queued before the GPU job, never a step inside a `--gpu`
+  job (a big copy must not hold the GPU lock); harnesses check with
+  `tools/require-staged`, which prints the staged directory or the command
+  to stage it ([model-archive.md](model-archive.md#sources-stay-on-the-nas)).
 - **Dropping the page cache** (owner, 2026-11-15; RE-057). A filled page
   cache on the GB10's unified memory stalls plan lowering and CUDA graph
   instantiation by seconds and halves decode in a timing run's first cells,

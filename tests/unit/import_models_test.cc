@@ -597,8 +597,9 @@ TEST_F(ImportSafetensorsModelsTest, Qwen38ModelOptPairsEveryWeight) {
   EXPECT_EQ(checkpoint->quantization, "modelopt MIXED_PRECISION");
   ExpectWellFormed(*checkpoint);
   // The shards the index names (34 and the input scales'), then
-  // config.json, hf_quant_config.json, the index and four kept tokenizer documents.
-  EXPECT_EQ(checkpoint->files.size(), 35U + 3U + 4U);
+  // config.json, hf_quant_config.json, the index, four kept tokenizer documents and
+  // the image and video preprocessor configurations.
+  EXPECT_EQ(checkpoint->files.size(), 35U + 3U + 4U + 2U);
   std::map<std::pair<format::Encoding, format::PartRole>, std::size_t> parts;
   std::size_t tensor_scaled = 0;
   for (const Tensor& t : checkpoint->tensors) {
@@ -871,11 +872,13 @@ TEST_P(ImportExl3ModelsTest, FixturesAreTheirV1Imports) {
     const auto s = std::ranges::find(a->sources(), f.name, &artifact::Source::name);
     if (s == a->sources().end()) {
       // Old v1 imports predate preservation of optional tokenizer documents.
-      constexpr std::array<std::string_view, 8> documents{
+      constexpr std::array<std::string_view, 12> documents{
           "tokenizer.json",          "tokenizer_config.json",
           "special_tokens_map.json", "generation_config.json",
           "chat_template.jinja",     "chat_template.json",
-          "tokenizer.model",         "README.md"};
+          "tokenizer.model",         "README.md",
+          "added_tokens.json",       "preprocessor_config.json",
+          "processor_config.json",   "video_preprocessor_config.json"};
       EXPECT_TRUE(std::ranges::contains(documents, f.name)) << f.name;
       EXPECT_EQ(f.parsed.bytes, f.bytes) << f.name;
       continue;

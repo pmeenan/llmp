@@ -3,13 +3,13 @@
 
 // Single-slot screens through the real Server and Llm on the published v1
 // Qwen3.8 artifacts (tests/support/v1_frozen.h V1Store: the native ModelOpt
-// target 02354af1 with its MTP drafter bb49b7da, and the GGUF import
+// target 64c47e5e with its MTP drafter bb49b7da, and the GGUF import
 // b31c469e). Two arms of one binary draft and judge their own outputs and
 // must agree bit for bit; the GGUF publication arm is asserted against its
 // frozen digests (tests/unit/data/v1_frozen/qwen38_gguf.json). No
 // graph/source wrapper or teacher-forced proposals. This small screen is
-// not the 1% migration gate. Each screen fails when its artifacts or the
-// tokenizer assets are absent.
+// not the 1% migration gate. Each screen fails when its artifacts are absent;
+// the artifacts keep their tokenizer and template (no staged checkpoint).
 //
 // Also (label `models`, the ordinary Server with its default options and
 // no diagnostic tuple): the native target and MTP drafter's two kept
@@ -206,13 +206,13 @@ struct FixtureFile {
 };
 constexpr std::array kFixtureFiles{
     FixtureFile{kModelOpt,
-                "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9/index.json",
-                8236769ULL, "2b29dc0f905bd670522abda9d8ef5e17f0db328c1d4fcd9f8dae63e9079dc5dd"},
+                "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/index.json",
+                8240513ULL, "eadb02ab211bc8e7126717ac21c1d6f3e819eadba0948c0164941b5f8a8f0807"},
     FixtureFile{kModelOpt,
-                "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9/manifest.json",
-                48492ULL, kModelOpt},
+                "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/manifest.json",
+                69229ULL, "b5e817e6b4bd1dcc1e6df8f513dd6be528c8882a81326e8a218d23b917a4a829"},
     FixtureFile{kModelOpt,
-                "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9/meta/config.json",
+                "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
     FixtureFile{kGguf,
                 "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/index.json",
@@ -240,17 +240,22 @@ constexpr std::array kFixtureFiles{
     FixtureFile{kMtp,
                 "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
-    FixtureFile{"", "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/tokenizer.json",
-                12809320ULL, "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
-    FixtureFile{"", "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/chat_template.jinja",
-                8952ULL, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"},
+    // The target keeps its checkpoint's tokenizer and template (self-contained
+    // artifacts, owner 2026-11-16); nothing reads the staged checkpoint.
+    FixtureFile{
+        kModelOpt,
+        "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/meta/tokenizer.json",
+        12809320ULL, "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
+    FixtureFile{
+        kModelOpt,
+        "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/meta/chat_template.jinja",
+        8952ULL, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"},
 };
 
 rt::Status CheckFixture(std::string_view id, bool mtp) {
   for (const auto& file : kFixtureFiles) {
-    if (!file.artifact.empty() && file.artifact != id && !(mtp && file.artifact == kMtp)) continue;
-    const auto path =
-        (file.artifact.empty() ? fs::path(llmp::test_support::ModelsDir()) : Store()) / file.path;
+    if (file.artifact != id && !(mtp && file.artifact == kMtp)) continue;
+    const auto path = Store() / file.path;
     std::FILE* input = std::fopen(path.c_str(), "rb");
     if (input == nullptr) return std::unexpected("opening fixed serving metadata");
     struct stat st{};
@@ -380,10 +385,6 @@ std::expected<std::unique_ptr<Lifetime>, std::string> Run(
   cfg::ModelEntry entry;
   entry.name = "qwen";
   entry.artifact = id;
-  const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
-                          "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
-  entry.tokenizer = checkpoint / "tokenizer.json";
-  entry.chat_template = checkpoint / "chat_template.jinja";
   if (mtp) entry.drafter = std::string(drafter);
   entry.overrides["context"] = std::int64_t{512};
   entry.overrides["prefill_chunk"] = std::int64_t{16};
@@ -551,12 +552,8 @@ void Compare(const Result& got, const Result& want, bool rows) {
 
 void Screen(std::string_view id, bool mtp, bool rows, std::uint32_t depth) {
   const auto store = Store();
-  const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
-                          "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
-  if (!fs::exists(store / id) || (mtp && !fs::exists(store / kMtp)) ||
-      !fs::exists(checkpoint / "tokenizer.json") || !fs::exists(checkpoint / "chat_template.jinja"))
-    GTEST_FAIL() << "the published Qwen3.8 v1 artifacts or the tokenizer assets are absent ("
-                 << store << ")";
+  if (!fs::exists(store / id) || (mtp && !fs::exists(store / kMtp)))
+    GTEST_FAIL() << "the published Qwen3.8 v1 artifacts are absent (" << store << ")";
   auto fixed = CheckFixture(id, mtp);
   ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
   auto first = Run(id, mtp, true, rows, depth);
@@ -589,13 +586,9 @@ TEST(Qwen38EngineServingGpu, PublishedGgufMatchesFrozenHeadsStateAndSpill) {
   ASSERT_TRUE(std::ranges::all_of(std::string_view(id), [](char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
   }));
-  const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
-                          "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
   std::error_code error;
-  if (!fs::exists(store / id, error) || !fs::exists(checkpoint / "tokenizer.json", error) ||
-      !fs::exists(checkpoint / "chat_template.jinja", error))
-    GTEST_FAIL() << "no Qwen3.8 GGUF v1 artifact " << id << " in " << store
-                 << " or no tokenizer assets";
+  if (!fs::exists(store / id, error))
+    GTEST_FAIL() << "no Qwen3.8 GGUF v1 artifact " << id << " in " << store;
   if (id == kGguf && root == nullptr) {
     auto fixed = CheckFixture(kGguf, false);
     ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
@@ -790,14 +783,9 @@ void ExpectSameTokens(const Result& was, const Result& now, std::string_view arm
 // as a device without FP4): the default arm's tokens, accepting at most 2
 // fewer drafts.
 TEST(Qwen38EngineServingGpu, NativeMtpLadderDrafterKeepsTokens) {
-  const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
-                          "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
   std::error_code error;
-  if (!fs::exists(Store() / kModelOpt, error) || !fs::exists(Store() / kMtp, error) ||
-      !fs::exists(checkpoint / "tokenizer.json", error) ||
-      !fs::exists(checkpoint / "chat_template.jinja", error))
-    GTEST_FAIL() << "the published Qwen3.8 v1 pair or the tokenizer assets are absent (" << Store()
-                 << ")";
+  if (!fs::exists(Store() / kModelOpt, error) || !fs::exists(Store() / kMtp, error))
+    GTEST_FAIL() << "the published Qwen3.8 v1 pair is absent (" << Store() << ")";
   auto fixed = CheckFixture(kModelOpt, true);
   ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
   auto default_arm = ::Run(kModelOpt, true, true, true, 3, nullptr, {}, true);
@@ -969,10 +957,6 @@ rt::Status Setup(Owner& owner, const fs::path& root, bool reopen, Owned* previou
   entry.name = "qwen-server-c2";
   entry.artifact = kModelOpt;
   entry.drafter = kMtp;
-  const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
-                          "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
-  entry.tokenizer = checkpoint / "tokenizer.json";
-  entry.chat_template = checkpoint / "chat_template.jinja";
   entry.overrides["context"] = std::int64_t{512};
   entry.overrides["prefill_chunk"] = std::int64_t{16};
   entry.overrides["max_slots"] = std::int64_t{2};
@@ -1135,15 +1119,10 @@ class Qwen38GgufKeptGpu : public testing::Test {
   bool mtp = false;  // the native target with its MTP drafter (a per-row tap)
 
   void SetUp() override {
-    const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
-                            "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
     const std::string_view id = mtp || native ? kModelOpt : kGguf;
     std::error_code error;
     if (!fs::exists(Store() / id, error))
       GTEST_FAIL() << "no Qwen3.8 artifact " << id << " in " << Store();
-    if (!fs::exists(checkpoint / "tokenizer.json", error) ||
-        !fs::exists(checkpoint / "chat_template.jinja", error))
-      GTEST_FAIL() << "no Qwen3.8 tokenizer assets in " << checkpoint;
     const auto fixed = CheckFixture(id, mtp);
     ASSERT_TRUE(fixed) << (fixed ? "" : fixed.error());
     // Spill files need direct I/O: scratch in the build tree.
@@ -1164,8 +1143,6 @@ class Qwen38GgufKeptGpu : public testing::Test {
     entry.name = "qwen";
     entry.artifact = id;
     if (mtp) entry.drafter = kMtp;
-    entry.tokenizer = checkpoint / "tokenizer.json";
-    entry.chat_template = checkpoint / "chat_template.jinja";
     entry.overrides["context"] = std::int64_t{2048};
     entry.overrides["max_slots"] = std::int64_t{2};
     life->config.models.push_back(std::move(entry));

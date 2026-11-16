@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 2
+[storage]
+data_dir = "{data}"
+installed = "{share}/artifacts"
+[client]
+bind = ["loopback"]
+port = {port}
+[models."qwen3.8"]
+artifact = "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9"
+drafter = "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263"
+speculation = true
+draft_vocab = 65536
+depth_cost_ratio = 1.16
+context = 33792
+prefill_chunk = 4096
+max_slots = 4
+tokenizer = "{share}/models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/tokenizer.json"
+chat_template = "{share}/models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/chat_template.jinja"

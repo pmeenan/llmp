@@ -1,6 +1,6 @@
 {
   "config": "qwen-image-2.1",
-  "source": {"path": "models/Qwen/Qwen-Image-2.1@790c9263/processor/tokenizer.json", "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"},
+  "source": {"path": "artifact:qwen-image/processor/tokenizer.json", "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"},
   "reference": "Hugging Face tokenizers 0.22.2",
   "corpus_sha256": "206453ef4086e899079d027c80a32b444b046e5878879ecb75da3e6b3128ce88",
   "items": [

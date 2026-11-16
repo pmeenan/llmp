@@ -179,10 +179,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (store_dir.empty() || artifact_id.empty() || assets_dir.empty() || scratch_dir.empty() ||
+  if (store_dir.empty() || artifact_id.empty() || scratch_dir.empty() ||
       out_dir.empty()) {
     std::println(stderr,
-                 "usage: {} --store <dir> --artifact <id> --assets <dir> --scratch <dir> "
+                 "usage: {} --store <dir> --artifact <id> [--assets <dir>] --scratch <dir> "
                  "--out <dir> [--inputs <dir>] [--frontier-prompt <path>] [--chunk <int>] "
                  "[--mode <default|a_expf|no_mxfp8_cutlass|q8_kv>] [--policy <str>]",
                  argv[0]);
@@ -262,8 +262,11 @@ int main(int argc, char** argv) {
   llmp::config::ModelEntry entry;
   entry.name = "target";
   entry.artifact = artifact_id;
-  entry.tokenizer = std::filesystem::path(assets_dir) / "tokenizer.json";
-  entry.chat_template = std::filesystem::path(assets_dir) / "chat_template.jinja";
+  // Without --assets, the artifact's own tokenizer and template (D-137).
+  if (!assets_dir.empty()) {
+    entry.tokenizer = std::filesystem::path(assets_dir) / "tokenizer.json";
+    entry.chat_template = std::filesystem::path(assets_dir) / "chat_template.jinja";
+  }
   entry.overrides["context"] = std::int64_t{kContext};
   entry.overrides["prefill_chunk"] = std::int64_t{prefill_chunk};
   entry.overrides["max_slots"] = std::int64_t{1};

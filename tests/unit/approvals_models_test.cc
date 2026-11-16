@@ -32,8 +32,10 @@
 #include "base/sha256.h"
 #include "components/step.h"
 #include "config/node_config.h"
+#include "format/layout.h"
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
+#include "runtime/component_admission_internal.h"
 #include "runtime/model_settings.h"
 #include "spec/mapping.h"
 #include "spec/stored.h"
@@ -126,6 +128,21 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
     }
     EXPECT_EQ(admitted->approval, approval);
     EXPECT_EQ(llmp::base::ToHex(admitted->model.Digest()), approval->spec);
+    // Its pinned inventory and transform records are the artifact's.
+    auto inventory = rt::internal::CheckInventory(admitted->source, *approval);
+    EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+    const auto relayouts = artifact->relayouts();
+    EXPECT_EQ(relayouts.size(), approval->relayouts.size());
+    for (std::size_t i = 0; i < std::min(relayouts.size(), approval->relayouts.size()); ++i) {
+      std::vector<std::string_view> sorted(relayouts[i].tensors.begin(),
+                                           relayouts[i].tensors.end());
+      std::ranges::sort(sorted);
+      llmp::base::Sha256 hash;
+      for (const std::string_view t : sorted) hash.Update(t).Update("\n");
+      EXPECT_EQ(llmp::format::Info(relayouts[i].from).name, approval->relayouts[i].name);
+      EXPECT_EQ(sorted.size(), approval->relayouts[i].tensors);
+      EXPECT_EQ(llmp::base::ToHex(hash.Finish()), approval->relayouts[i].digest);
+    }
     ++targets;
     // Its default configuration starts within its approval.
     if (rt::RecipeOf(approval->architecture) != nullptr) {
@@ -221,7 +238,7 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
       }
       // Qwen's converted and native targets have the same semantic geometry.
       // They exercise the actual stored target + existing native MTP artifact.
-      if (other->model().architecture == "qwen4exp") {
+      if (a->architecture == "qwen4exp") {
         ASSERT_TRUE(composed) << composed.error();
         const std::array<std::span<const sp::SourceTensor>, 2> tables{other_source->tensors,
                                                                       source->tensors};

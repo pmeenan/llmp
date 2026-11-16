@@ -1,6 +1,6 @@
 {
   "config": "gemma-2-27b-spm",
-  "source": {"path": "models/google/gemma-2-27b-it@aaf20e6b/tokenizer.model", "sha256": "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2", "config_path": "models/google/gemma-2-27b-it@aaf20e6b/tokenizer_config.json", "config_sha256": "cb32b7929c62608d46572e813112b3ad8a841fb98fdd6a4da8559e368a951c89", "reference_tokenizer_sha256": "3f289bc05132635a8bc7aca7aa21255efd5e18f3710f43e3cdb96bcd41be4922"},
+  "source": {"path": "tokenizer-reference/google/gemma-2-27b-it@aaf20e6b/tokenizer.model", "sha256": "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2", "config_path": "tokenizer-reference/google/gemma-2-27b-it@aaf20e6b/tokenizer_config.json", "config_sha256": "cb32b7929c62608d46572e813112b3ad8a841fb98fdd6a4da8559e368a951c89", "reference_tokenizer_sha256": "3f289bc05132635a8bc7aca7aa21255efd5e18f3710f43e3cdb96bcd41be4922"},
   "reference": "Hugging Face tokenizers 0.22.2; independent HF tokenizer.json oracle for the same ModelProto vocabulary",
   "corpus_sha256": "206453ef4086e899079d027c80a32b444b046e5878879ecb75da3e6b3128ce88",
   "items": [

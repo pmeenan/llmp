@@ -1,0 +1,19 @@
+{
+ "format": "llmp-selfart-speed-prereg/1",
+ "name": "SelfArt: the re-imported Qwen3.8 ModelOpt target 64c47e5e (self-contained; generation_config sampling defaults; <|im_end|> stop; U7d MXFP8 scale atoms) against the published 02354af1 on main",
+ "written": "2026-11-16, before any timed run of this comparison",
+ "family": "qwen38 (tools/speed_gate.py), its MTP drafter bb49b7da in both arms",
+ "old_arm": "refbuild of main d24ad481 (spark-native, llmp-runtime), qwen38-old.toml: artifact 02354af1 with the staged checkpoint's tokenizer.json and chat_template.jinja (what main's speed_gate wrote)",
+ "new_arm": "SelfArt's spark-native llmp-runtime, speed_gate's default qwen38 template: artifact 64c47e5e, its kept tokenizer, template and generation_config",
+ "store": "LLMP_TEST_V1_STORE=~/.local/share/llmp/selfart-v1-artifacts in both arms (it holds 02354af1 hard-linked from u2-v1-artifacts and 64c47e5e)",
+ "runs": [
+  {"label": "sampled", "options": "--sample 1", "blocks": 2},
+  {"label": "greedy", "options": "", "blocks": 2}
+ ],
+ "bounds": "D-085 coarse check for a change not meant to change speed: every cell's metric (prefill_s, decode_tok_s, wall_tok_s at C1/C2/C4) within 1.10x of the old arm, judged by speed_gate.py verdict with its own statistic over the run blocks; host spark, spark-job --gpu, page cache dropped by spark-job",
+ "decision_tree": {
+  "both runs pass": "record; the new defaults ship",
+  "sampled fails, greedy passes": "the sampling defaults (top_k 20, top_p 0.95 from the checkpoint's generation_config, instead of unset) or the <|im_end|> stop change what each sampled request generates; compare completion tokens per cell and the drafter acceptance rate between arms and record them; the defaults are the checkpoint's own (rule 11: quality over agreement), so a sampled-cell difference explained by different generated work is recorded, not reverted; a slowdown at equal generated work is a regression handed back",
+  "greedy fails": "the payload difference is U7d's MXFP8 scale atoms (lossless relayout, already qualified under U7d's own D-085 tradeoff); record the cell numbers and hand back as a measured regression"
+ }
+}

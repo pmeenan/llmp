@@ -5,7 +5,7 @@
 // one warm round and three samples, C1/C2/C4, default device prompt tokens.
 // Control mode: separate untimed full-head/device publication and state oracle.
 // See docs/experiments/m35-u7d-mxfp8-layout/whole-workload-protocol.md.
-// Usage: STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS OWNERS paid|control
+// Usage: STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS|- OWNERS paid|control
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
   if (argc != 8 || (width != 1 && width != 2 && width != 4) ||
       (std::string_view(argv[7]) != "paid" && std::string_view(argv[7]) != "control")) {
     std::println(stderr,
-                 "usage: {} STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS C[1|2|4] paid|control",
+                 "usage: {} STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS|- C[1|2|4] paid|control",
                  argv[0]);
     return 2;
   }
@@ -403,8 +403,12 @@ int main(int argc, char** argv) {
   llmp::config::ModelEntry entry;
   entry.name = "factor";
   entry.artifact = argv[2];
-  entry.tokenizer = std::filesystem::path(argv[5]) / "tokenizer.json";
-  entry.chat_template = std::filesystem::path(argv[5]) / "chat_template.jinja";
+  // ASSETS "-": the artifact's own tokenizer and template (self-contained
+  // artifacts, D-137); a directory overrides them.
+  if (std::string_view(argv[5]) != "-") {
+    entry.tokenizer = std::filesystem::path(argv[5]) / "tokenizer.json";
+    entry.chat_template = std::filesystem::path(argv[5]) / "chat_template.jinja";
+  }
   if (speculative) entry.drafter = argv[3];
   entry.overrides["context"] = std::int64_t{kContext};
   entry.overrides["prefill_chunk"] = std::int64_t{kRows};

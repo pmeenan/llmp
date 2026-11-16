@@ -180,10 +180,10 @@ drafter = "6b1b9dca…"    # optional: its speculative drafter (DSpark, MTP)
 #     derived from the artifact, calibrated, or its measured fallback
 
 [models."qwen3.8"]
-artifact = "02354af1…"   # a v1 import's ID (D-118)
+artifact = "64c47e5e…"   # a v1 import's ID (D-118)
 drafter = "2cb4cdb8…"
-tokenizer = "/path/to/tokenizer.json"          # when the artifact keeps none
-chat_template = "/path/to/chat_template.jinja"  # likewise
+tokenizer = "/path/to/tokenizer.json"          # optional: overrides the artifact's own
+chat_template = "/path/to/chat_template.jinja"  # likewise (a patched template)
 
 [models.image]
 composition = "62497918…"  # a pipeline (D-089)
@@ -218,9 +218,13 @@ library may exceed memory (D-102). The runner follows the artifact's architectur
 refused at registration. Every
 artifact is opened and checked as the artifact reader checks it, and the
 tokenizer and template files the configuration names are read as regular
-files. For native HF checkpoints, kept `tokenizer.json` or standalone
-`tokenizer.model` and `tokenizer_config.json` supply the tokenizer without
-an override; a present malformed JSON file is refused. Who may change
+files. The tokenizer and chat template come from the artifact's kept
+metadata (artifacts are self-contained, owner, 2026-11-16); the `tokenizer`
+and `chat_template` keys are optional overrides that win when set (a patched
+template, a tokenizer experiment). An artifact keeping no tokenizer is
+refused at startup, naming the re-import, never completed from a source
+checkpoint. For native HF checkpoints, kept `tokenizer.json` or standalone
+`tokenizer.model` and `tokenizer_config.json` supply the tokenizer; a present malformed JSON file is refused. Who may change
 these files is the filesystem's business (D-073 as
 amended on 2026-10-09). A chat
 template renders natively when a native renderer has its hash or reproduces
@@ -609,7 +613,7 @@ artifacts (no process lock, no device), so it runs beside the service.
 | `prefill_floor_tok_s` | LLM | tokens a second, 1 to 1,000,000 | calibrated: a third of the measured prefill speed at short context; else fallback 100 (progress and deadlines, below) |
 | `decode_floor_tok_s` | LLM | tokens a second, 1 to 100,000 | calibrated: a third of the measured decode speed a request at short context (its steps', or its waves' with the peers sharing them); else fallback 5 |
 | `recompute_ms_per_token` | LLM | milliseconds, above 0 to 10^6 | calibrated: the slowest of three whole prefills of 8,192 tokens or more, a token; else fallback 1.4, DeepSeek's prefill (16,384 tokens in 22.9 s). The reclaim order's cost of dropping an idle conversation is its tokens at this cost |
-| `temperature`, `top_p`, `top_k`, `min_p` | LLM | as a request's | derived: the checkpoint's `generation_config.json` (`do_sample: false`: temperature 0) or GGUF `general.sampling.*`: DeepSeek V4 Flash's GGUFs temperature 1 and top_p 1, Qwen3.8's GGUF quantizations top_k 20 and top_p 0.95 (the UD-IQ3_XXS); else fallback: OpenAI's (1, 1, off, off). The original Qwen3.8 NVFP4 example artifact `02354af1…` keeps none; its [U3 re-import](experiments/m35-generic-import/original-parity.md) keeps temperature 1, top_k 20 and top_p 0.95. A request's own field always wins |
+| `temperature`, `top_p`, `top_k`, `min_p` | LLM | as a request's | derived: the checkpoint's `generation_config.json` (`do_sample: false`: temperature 0) or GGUF `general.sampling.*`: DeepSeek V4 Flash's GGUFs temperature 1 and top_p 1, Qwen3.8's GGUF quantizations top_k 20 and top_p 0.95 (the UD-IQ3_XXS); else fallback: OpenAI's (1, 1, off, off). The Qwen3.8 NVFP4 target `64c47e5e…` (SelfArt re-import) keeps temperature 1, top_k 20 and top_p 0.95, as its [U3 re-import](experiments/m35-generic-import/original-parity.md) did; the earlier `02354af1…` kept none. A request's own field always wins |
 | `reasoning_start`, `reasoning_end` | LLM | a token's text, at most 256 bytes; `""`: none | derived: `<think>` and `</think>` where the vocabulary has both; else none. An override must be a token of the vocabulary |
 | `chat_template_kwargs` | LLM | a JSON object as text, at most 65,536 bytes; `""`: none | fallback: none. The chat route's `chat_template_kwargs` defaults (Muse's `reasoning_strength`, `enable_thinking`, ...): a request's entries override them by name; each name must be a variable the model's chat template reads, else a request is refused with a 400 (never ignored), and the types of `enable_thinking`, `thinking`, `preserve_thinking` (booleans) and `reasoning_effort` are checked when the model's settings resolve (an invalid default refuses the model; one the template does not read refuses the request, as a 500, because the model's own configuration is at fault) |
 | `draft_rows` | LLM with a stored drafter | positive, below `UINT32_MAX` | measured default 3 for the known anchored/block/MTP policies; block defaults clamp to stored `drafting.max_proposals`, and larger overrides refuse. Anchored and MTP depths use actual verify/state row capacity; MTP adaptive depth supports at most 7 and larger valid requests use fixed depth. The anchor must remain representable. |

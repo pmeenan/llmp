@@ -348,7 +348,8 @@ TEST(ImportMlxNormalizeModelsTest,
   EXPECT_EQ(checkpoint->container, "mlx");
   EXPECT_EQ(checkpoint->architecture, "qwen4_exp");
   EXPECT_EQ(checkpoint->quantization, "mlx affine");
-  EXPECT_EQ(checkpoint->files.size(), 28U);  // 22 shards, config/index and four tokenizer documents
+  // 22 shards, config/index, four tokenizer documents and preprocessor_config.json.
+  EXPECT_EQ(checkpoint->files.size(), 29U);
 
   auto bound = NormalizationBound(*checkpoint);
   ASSERT_TRUE(bound) << bound.error().ToString();

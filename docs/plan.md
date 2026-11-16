@@ -194,6 +194,18 @@ mark hand-ons that are not M3.5 work.
 D1, D2 and T9 landed; details in the audit above):
 
 - [x] **D3a** ggml v0.9.0: original-arithmetic shared I16 Q8 products, qualified-product GLU preference and history consensus pass their current targeted controls. [Record](m35-record.md#plan-entry-d3a).
+- [ ] **SelfArt** (owner, 2026-11-16): self-contained artifacts. The importer keeps
+      processor configs and `added_tokens.json`; config `tokenizer`/`chat_template`
+      paths are overrides; the Qwen3.8 ModelOpt and MLX targets are re-imported;
+      tools and tests read artifacts' kept metadata; reference harnesses stage
+      on demand as their own shared job (`tools/require-staged`).
+- [ ] **SelfArt-2** (follow-up of SelfArt, 2026-11-16): many `models` tests still
+      import from staged sources at test time (Gemma 2/3 GGUF, Qwen2.5 GGUF,
+      gpt-oss GGUF and HF, GLM-4.7, the Llama 3.3 quants, Muse, Scout GGUF,
+      Gemma 4, Qwen3.8 27B, DFlash2, DeepSeek, Qwen-Image, Ornith;
+      `gpt_oss_chat_test` reads a 64 MiB GGUF prefix). Done means they read
+      published artifacts, or stage on demand through `tools/require-staged`
+      as their own shared job, so the staged copies can leave the Sparks.
 - [ ] **D3a-f** (review follow-up of 3b58f28c/5b7d012c, 2026-11-11): docs, header
       check, `llmp_fused.cu`'s MIT tag, `tools/source_manifest.py` and cleanup done; E4B
       Q8_0 passes outside the I16 grant on sm_86 and at 512-row GB10 chunks. The speed

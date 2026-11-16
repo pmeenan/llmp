@@ -347,7 +347,9 @@ class Configuration(unittest.TestCase):
         q = cfg["models"]["qwen3.8"]
         self.assertEqual((q["artifact"], q["drafter"], q["context"], q["draft_vocab"],
                           q["prefill_chunk"]), (st.sg.QWEN_V1, st.sg.QWEN_MTP_V1, 33792, 65536, 4096))
-        self.assertTrue(q["tokenizer"].startswith("/share/models/"))
+        # Self-contained artifacts (owner, 2026-11-16): no staged checkpoint paths.
+        self.assertNotIn("tokenizer", q)
+        self.assertNotIn("chat_template", q)
         self.assertEqual(cfg["models"]["image"], {"composition": st.sg.IMAGE_V1})
 
     def test_the_image_pin_is_the_published_compositions_frozen_pixels(self):

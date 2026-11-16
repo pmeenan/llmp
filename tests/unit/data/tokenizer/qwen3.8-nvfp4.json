@@ -1,6 +1,6 @@
 {
   "config": "qwen3.8-nvfp4",
-  "source": {"path": "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6/tokenizer.json", "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
+  "source": {"path": "artifact:qwen38-modelopt/tokenizer.json", "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
   "reference": "Hugging Face tokenizers 0.22.2",
   "corpus_sha256": "206453ef4086e899079d027c80a32b444b046e5878879ecb75da3e6b3128ce88",
   "items": [

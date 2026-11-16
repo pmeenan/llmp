@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // One owned target/MTP composition, two owners with different pending spans:
-// the published v1 ModelOpt target (02354af1) and its MTP drafter (bb49b7da)
+// the published v1 ModelOpt target (64c47e5e) and its MTP drafter (bb49b7da)
 // from the v1 store (failing without them). This is same-implementation
 // state/capture evidence, not a quality comparison.
 #include <gtest/gtest.h>
@@ -84,7 +84,7 @@ static_assert(sizeof(pl::Selected) <= 128);
 static_assert(sizeof(llmp::kernels::ggml::PlanStep) <= 64);
 static_assert(sizeof(std::string) <= 32 && sizeof(en::SlotLifecycle::Range) <= 24);
 constexpr std::string_view kTarget =
-    "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9";
+    "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff";
 constexpr std::string_view kDrafter =
     "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263";
 
@@ -304,9 +304,11 @@ en::Status SetUp(Lifetime& life) {
   const auto store = fs::path(ts::V1Store());
   for (const auto& [id, index_bytes, index_hash, manifest_bytes, manifest_hash] : std::array{
            std::tuple{
-               kTarget, 8236769ULL,
-               std::string_view{"2b29dc0f905bd670522abda9d8ef5e17f0db328c1d4fcd9f8dae63e9079dc5dd"},
-               48492ULL, kTarget},
+               kTarget, 8240513ULL,
+               std::string_view{"eadb02ab211bc8e7126717ac21c1d6f3e819eadba0948c0164941b5f8a8f0807"},
+               69229ULL,
+               std::string_view{
+                   "b5e817e6b4bd1dcc1e6df8f513dd6be528c8882a81326e8a218d23b917a4a829"}},
            std::tuple{
                kDrafter, 159859ULL,
                std::string_view{"c20f71e3c79ad0505f24a5f822a8a644d53a3cdfc4e962e4e34533a508cee316"},

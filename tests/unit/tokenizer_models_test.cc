@@ -95,14 +95,39 @@ struct Loaded {
   std::string skip;           // why not loaded, when the file is absent
 };
 
+// A fixture path: plain (relative to the models directory) or
+// `artifact:<v1-name>/<meta-relative-path>`, the published artifact's kept
+// metadata (<store>/<id>/meta/<path>). Empty, after a failure, when the name
+// is not in the pinned v1 ids.
+std::string FixturePath(std::string_view path) {
+  constexpr std::string_view kArtifact = "artifact:";
+  if (!path.starts_with(kArtifact)) {
+    return ModelsDir() + "/" + std::string(path);
+  }
+  path.remove_prefix(kArtifact.size());
+  const auto slash = path.find('/');
+  const std::string name(path.substr(0, slash));
+  const auto id = llmp::test_support::V1IdNamed(name);
+  if (slash == std::string_view::npos || !id) {
+    ADD_FAILURE() << "fixture path artifact:" << path << ": no v1 artifact named " << name;
+    return "";
+  }
+  return llmp::test_support::V1Store() + "/" + *id + "/meta/" + std::string(path.substr(slash + 1));
+}
+
 // Loads a tokenizer configuration's model file, as the fixture names it.
 Loaded Load(std::string_view config, std::string_view kind) {
   const json::Document fixture = LoadJson("tokenizer/" + std::string(config) + ".json");
   const json::Value source = Get(fixture.root(), "source");
   Loaded out;
-  out.path = ModelsDir() + "/" + std::string(Get(source, "path").string());
+  out.path = FixturePath(Get(source, "path").string());
+  if (out.path.empty()) {
+    out.skip = "unresolved fixture path";
+    return out;
+  }
   const auto bytes = ReadFile(out.path, std::size_t{512} << 20U);
   if (!bytes) {
+    ADD_FAILURE() << "missing " << out.path;
     out.skip = "no " + out.path;
     return out;
   }
@@ -127,9 +152,10 @@ Loaded Load(std::string_view config, std::string_view kind) {
     return out;
   }
   if (const auto config_path = source.find("config_path")) {
-    const auto path = ModelsDir() + "/" + std::string(config_path->string());
-    const auto config_bytes = ReadFile(path, std::size_t{64} << 20U);
+    const auto path = FixturePath(config_path->string());
+    const auto config_bytes = path.empty() ? std::nullopt : ReadFile(path, std::size_t{64} << 20U);
     if (!config_bytes) {
+      ADD_FAILURE() << "missing config " << path;
       out.skip = "no " + path;
       return out;
     }

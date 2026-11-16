@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Print a staged revision's directory, or say how to stage it and fail.
+
+    require-staged ORG/REPO@COMMIT [--file PATH]... [--dest DIR]
+
+For reference-engine harnesses and imports (docs/model-archive.md, "Sources
+stay on the NAS"): our engine serves from self-contained artifacts and never
+reads a staged checkpoint, while llama.cpp, vLLM, ExLlamaV3, transformers and
+the importer read sources. Those stage on demand from the NAS archive, and the
+copy is its own `spark-job --shared` job queued before the GPU job, never a step
+inside a `--gpu` job (owner, 2026-11-16: a large copy must not hold the GPU).
+This check is cheap (stat only): a revision counts as staged when stage-model's
+manifest (written last) is present and every named file is there with the
+manifest's size. Exit 0 prints the directory; exit 2 prints the stage command.
+"""
+
+import argparse
+import json
+import pathlib
+import shlex
+import sys
+
+MANIFEST = "llmp-archive.json"  # tools/llmp_archive.py MANIFEST
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("revision", help="ORG/REPO@COMMIT (the commit's first 8 or more)")
+    parser.add_argument("--file", action="append", default=[], metavar="PATH",
+                        help="a file the run reads, relative to the revision")
+    parser.add_argument("--dest", default=str(pathlib.Path.home() / ".local/share/llmp/models"))
+    args = parser.parse_args(argv)
+    repo, sep, commit = args.revision.partition("@")
+    if not sep or repo.count("/") != 1 or len(commit) < 8:
+        parser.error("the revision is ORG/REPO@COMMIT")
+    directory = pathlib.Path(args.dest) / f"{repo}@{commit[:8]}"
+    name = shlex.quote(f"stage-{repo.split('/')[1][:24]}")
+    stage = (f"~/.local/bin/spark-job start --shared --timeout 7200 --name {name} -- "
+             f"~/.local/bin/mise run stage -- {shlex.quote(args.revision)}   # in the checkout")
+    problem = None
+    try:
+        manifest = json.loads((directory / MANIFEST).read_text())
+        sizes = {e["path"]: e.get("size") for e in manifest.get("files", [])}
+        for file in args.file:
+            path = directory / file
+            if not path.is_file():
+                problem = f"{file} is not staged"
+                break
+            if sizes.get(file) is not None and path.stat().st_size != sizes[file]:
+                problem = f"{file} is incomplete ({path.stat().st_size} of {sizes[file]} bytes)"
+                break
+    except FileNotFoundError:
+        problem = "the revision is not staged on this host"
+    except (OSError, ValueError, KeyError) as error:
+        problem = f"its stage manifest is unreadable ({error})"
+    if problem:
+        print(f"require-staged: {args.revision}: {problem} ({directory}).\n"
+              f"Stage it as its own shared job, queued before the GPU job "
+              f"(never inside a --gpu job):\n  {stage}", file=sys.stderr)
+        return 2
+    print(directory)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

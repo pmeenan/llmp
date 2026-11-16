@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Bounded target-only shared scoring of the fixed authenticated Qwen52 corpus
-// on the published v1 ModelOpt target (02354af1, from the v1 store).
+// on the published v1 ModelOpt target (64c47e5e, from the v1 store).
 // Source weights and histories match the independent quantized reference.
 #include <gtest/gtest.h>
 
@@ -141,7 +141,7 @@ static_assert(kShapes * (4096 * (32 + 129) + 64 * 1024) + 2 * 8 * kMiB +
               kObservationEnvelope);
 
 constexpr std::string_view kArtifact =
-    "02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9";
+    "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff";
 
 bool AllowedShape(const pl::StepShape& shape) {
   if (shape.stage || shape.row_invariant || shape.read_align != 256 ||
@@ -600,10 +600,12 @@ en::Status SetUp(Lifetime& life) {
   if (!paid) return std::unexpected("startup catalog payment refused");
   const fs::path artifact = fs::path(ts::V1Store()) / kArtifact;
   for (const auto& file : std::array{
-           std::tuple{"manifest.json", std::uint64_t{48492}, kArtifact},
-           std::tuple{"index.json", std::uint64_t{8236769},
+           std::tuple{"manifest.json", std::uint64_t{69229},
                       std::string_view{
-                          "2b29dc0f905bd670522abda9d8ef5e17f0db328c1d4fcd9f8dae63e9079dc5dd"}},
+                          "b5e817e6b4bd1dcc1e6df8f513dd6be528c8882a81326e8a218d23b917a4a829"}},
+           std::tuple{"index.json", std::uint64_t{8240513},
+                      std::string_view{
+                          "eadb02ab211bc8e7126717ac21c1d6f3e819eadba0948c0164941b5f8a8f0807"}},
            std::tuple{"meta/config.json", std::uint64_t{109897},
                       std::string_view{
                           "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"}}}) {

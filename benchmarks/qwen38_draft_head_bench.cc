@@ -4,7 +4,7 @@
 // Dedicated long-prompt Qwen3.8 selected draft head speculative generation
 // benchmark, manual, never CTest. Evaluates C1 (1536 prompt), C2 (1536/1280),
 // and C4 (1536/1280/1280/1280) prompts across BF16 and Q4_1 draft heads.
-// Usage: STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS OWNERS PROMPT_FILE paid|control
+// Usage: STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS|- OWNERS PROMPT_FILE paid|control
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -376,7 +376,7 @@ int main(int argc, char** argv) {
       (std::string_view(argv[8]) != "paid" && std::string_view(argv[8]) != "control")) {
     std::println(
         stderr,
-        "usage: {} STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS C[1|2|4] PROMPT_FILE paid|control",
+        "usage: {} STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS|- C[1|2|4] PROMPT_FILE paid|control",
         argv[0]);
     return 2;
   }
@@ -422,8 +422,12 @@ int main(int argc, char** argv) {
   llmp::config::ModelEntry entry;
   entry.name = "factor";
   entry.artifact = argv[2];
-  entry.tokenizer = std::filesystem::path(argv[5]) / "tokenizer.json";
-  entry.chat_template = std::filesystem::path(argv[5]) / "chat_template.jinja";
+  // ASSETS "-": the artifact's own tokenizer and template (self-contained
+  // artifacts, D-137); a directory overrides them.
+  if (std::string_view(argv[5]) != "-") {
+    entry.tokenizer = std::filesystem::path(argv[5]) / "tokenizer.json";
+    entry.chat_template = std::filesystem::path(argv[5]) / "chat_template.jinja";
+  }
   if (speculative) entry.drafter = argv[3];
   entry.overrides["context"] = std::int64_t{kContext};
   entry.overrides["prefill_chunk"] = std::int64_t{kChunk};

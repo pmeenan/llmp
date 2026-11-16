@@ -171,7 +171,6 @@ IMAGE_PROMPT = "A red ceramic teapot on a plain wooden table, soft daylight, no 
 IMAGE_NOISE = "references/qwen-image-2.1/native/ref1/latents_init.bf16"
 IMAGE_NOISE_SHA256 = "eb7333893ca0409a100955e5305482bb9de8225ee3c21d33fd01fd6c16c042bd"
 IMAGE_PIXELS_SHA256 = "3b7770ca720e3ae4bb0633dad36ace14e3c65beed0440dec06bde21c10e29fb7"
-QWEN_TOKENIZER = "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6"
 INSTRUCTION = "Rewrite the following text in full, keeping every detail and its order:"
 QUALITY_PROMPTS = (
     "Explain, step by step, how a hash table handles collisions.",
@@ -270,11 +269,6 @@ def v1_store(share: pathlib.Path) -> str:
     return os.environ.get("LLMP_TEST_V1_STORE") or str(share / V1_STORE)
 
 
-def _qwen_files() -> str:
-    return (f'tokenizer = "{{share}}/{QWEN_TOKENIZER}/tokenizer.json"\n'
-            f'chat_template = "{{share}}/{QWEN_TOKENIZER}/chat_template.jinja"\n')
-
-
 def _gemma(name: str, artifact: str, context: int, chunk: int, slots: int) -> str:
     return (f'[models.{name}]\nartifact = "{artifact}"\ncontext = {context}\n'
             f"prefill_chunk = {chunk}\nmax_slots = {slots}\n")
@@ -283,12 +277,12 @@ def _gemma(name: str, artifact: str, context: int, chunk: int, slots: int) -> st
 def _qwen(artifact: str, drafter: str) -> str:
     return (f'[models."qwen3.8"]\nartifact = "{artifact}"\ndrafter = "{drafter}"\n'
             "speculation = true\ndraft_vocab = 65536\ndepth_cost_ratio = 1.16\n"
-            "context = 33792\nprefill_chunk = 4096\nmax_slots = 4\n" + _qwen_files())
+            "context = 33792\nprefill_chunk = 4096\nmax_slots = 4\n")
 
 
 def _qwen_gguf(artifact: str) -> str:
     return (f'[models."qwen3.8-gguf"]\nartifact = "{artifact}"\ncontext = 33792\n'
-            "prefill_chunk = 4096\nmax_slots = 4\n" + _qwen_files())
+            "prefill_chunk = 4096\nmax_slots = 4\n")
 
 
 def _dense(name: str, artifact: str) -> str:

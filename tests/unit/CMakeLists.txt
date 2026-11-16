@@ -777,7 +777,7 @@ llmp_gtest(gpt_oss_chat_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
 add_executable(glm_chat_test glm_chat_test.cc)
 target_include_directories(glm_chat_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(glm_chat_test PRIVATE llmp_chat llmp_tokenizer llmp_json llmp_base
-                                            llmp_test_golden)
+                                            llmp_test_golden llmp_test_v1_frozen)
 llmp_gtest(glm_chat_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 

@@ -226,6 +226,17 @@ groups start at 4 KiB, so no file space pays for 2 MiB padding (D-056).
   meta/...                              source metadata: tokenizer, config, template
 ```
 
+An artifact is self-contained (owner, 2026-11-16): import carries everything
+serving needs, so the source checkpoint may stay only on the NAS archive or be
+deleted. Kept by role, whatever the model: tokenizer files and maps
+(`tokenizer.json`, `tokenizer_config.json`, `tokenizer.model`,
+`special_tokens_map.json`, `added_tokens.json`; `vocab.json` and `merges.txt`
+when there is no `tokenizer.json`), generation defaults, chat templates and
+processor or media configs (`preprocessor_config.json`,
+`processor_config.json`, `video_preprocessor_config.json`). GGUF keeps
+`meta/<stem>.kv.gguf` (tokenizer and template inside); a composition keeps
+`meta/<role>/<name>` per role (v2).
+
 - Import writes into a private `.staging/job-<digest>` directory under the
   store, holding an exclusive `flock` on `job-<digest>.lock` throughout.
   Source identity covers every input file: checkpoint files, the

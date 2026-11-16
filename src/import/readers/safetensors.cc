@@ -782,15 +782,20 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     return std::unexpected(config.error());
   }
   std::vector<SkippedFile> skipped_files;
-  // Auxiliary documents travel with the prepared artifact; never follow a
-  // kept-file link outside the checkpoint tree (HF cache blobs count).
+  // Auxiliary documents travel with the prepared artifact, so it serves
+  // without its source (owner, 2026-11-16: self-contained artifacts): the
+  // tokenizer and its maps, generation defaults, chat templates, and the
+  // processor configurations of multimodal and media checkpoints, kept by
+  // role whatever the model. Never follow a kept-file link outside the
+  // checkpoint tree (HF cache blobs count).
   bool has_generation_config = false;
   std::error_code fast_error;
   const bool fast_tokenizer = std::filesystem::exists(*root / "tokenizer.json", fast_error);
   if (fast_error) return Fail(Rule::kIo, "cannot stat the checkpoint's tokenizer.json");
   for (const auto name :
-       {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+       {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
         "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model",
+        "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
         // A slow tokenizer's files, kept only where the checkpoint has no
         // tokenizer.json (runtime ReadChatAssets reads them then).
         "vocab.json", "merges.txt"}) {

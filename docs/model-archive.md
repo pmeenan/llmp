@@ -501,7 +501,24 @@ overlaps a timing run. A staged copy lives in the owner's store at
 `~/.local/share/llmp/models/<org>/<repo>@<first 8 of the commit>/`, the
 names the model tests already use; its manifest records the full commit.
 `--adopt DIR` verifies an existing local copy against the archived
-manifest and writes the manifest into it (the M3 checkpoints, below).
+manifest and writes the manifest into it (the M3 checkpoints, below). Staged sources follow
+[Sources stay on the NAS](#sources-stay-on-the-nas).
+
+## Sources stay on the NAS
+
+An artifact is self-contained (owner, 2026-11-16): import carries everything
+serving needs, so a source checkpoint may live only in the archive
+(`/mnt/llm/checkpoints`) or be deleted. A staged copy under
+`~/.local/share/llmp/models/` exists only while an import or a
+reference-engine run (llama.cpp, vLLM, ExLlamaV3, transformers) needs it.
+Stage on demand with `mise run stage` as its own `spark-job --shared` job
+queued before the GPU job, never a step inside a `--gpu` (exclusive) job: a
+big copy must not hold the GPU lock. `tools/require-staged ORG/REPO@COMMIT
+[--file PATH]... [--dest DIR]` prints a staged revision's directory (the
+manifest present, the named files present at the manifest's size), or exits 2
+printing the command that stages it. Light reads of the archive itself
+(`/mnt/llm/checkpoints/hf`, as many golden scripts do) stay allowed. Delete
+staged copies once no import or reference run needs them (rule 8's cleanup).
 
 ## The native importer and `llmp install`
 

@@ -91,6 +91,7 @@ plan routes to the owner although rule 3 would not.
 | --- | --- | --- | --- | --- | --- | --- |
 | F11b | GPTQ `desc_act` and compressed-tensors `actorder=group` (act-order permutation, every quant); then C9's GPTQ decode vs its library | M | C, F | IMP (heavy path); unblocks F11 GPTQ and C9 | no | opus |
 | DL-types | Archive checkpoints carrying EXL3 3inst and GGML Q5_0/Q8_1/Q8_K/IQ1_S/IQ1_M/TQ1_0/NVFP4/Q2_0 tensors; real-tensor decode tests (C9 owed) | S + S | D, then C/F | none | no | sonnet |
+| SelfArt | Self-contained artifacts: import keeps every serving input; config tokenizer/template paths are overrides; tools/tests read artifacts; reference runs stage on demand | M | C, F | IMP (safetensors reader; F7c rebase), PINS (Qwen3.8 ModelOpt/MLX re-import, store link) | no | opus |
 | CTK | `chat_template_kwargs` on the chat route and template interpreter (Muse `reasoning_strength`) | M | C, F | public API = heavy path; **plan says owner** for the canonical Muse template (checkpoint vs GGUF); rule 3 would let the agent choose and record. Ask once, don't block: implement both, choose default after | plan says owner | opus |
 | NormFold | `FoldTensors`/`ValidateFoldReceipts` flag-aware; Muse folds only flagged norms | S-M | C, F (Muse model test) | IMP, PINS (Muse artifact digest changes → re-import) | no | opus |
 | GLM-F5 | q8_0 KV refusal at planning; `trailing_layers_key` without NextN; router-id export; archive a GLM-4.7-Flash K-quant and MXFP4_MOE | M (3×S) + D | C, F, D | IMP for trailing key | no | sonnet (download), opus (fixes) |

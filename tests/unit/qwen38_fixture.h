@@ -611,9 +611,13 @@ inline NativeMlxFixture NativeMlx() {
   return result;
 }
 
-inline std::array<artifact::Source, 24> MlxOrigins() {
-  constexpr std::array<std::tuple<std::string_view, std::uint64_t, std::string_view>, 24> kPins{
-      {{"config.json", 5361ULL, "4efd5f41c47e8de9f55c678df4a237cbbc78e4d517dad42a906889f7d94f79a2"},
+inline std::array<artifact::Source, 29> MlxOrigins() {
+  constexpr std::array<std::tuple<std::string_view, std::uint64_t, std::string_view>, 29> kPins{
+      {{"chat_template.jinja", 8952ULL,
+        "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"},
+       {"config.json", 5361ULL, "4efd5f41c47e8de9f55c678df4a237cbbc78e4d517dad42a906889f7d94f79a2"},
+       {"generation_config.json", 202ULL,
+        "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e"},
        {"model-00001-of-00022.safetensors", 5283195887ULL,
         "308f20b7e35a3e525f36eca0df286f6d1043cfeb621e7bbcf372a834c99cd66d"},
        {"model-00002-of-00022.safetensors", 5250035137ULL,
@@ -659,9 +663,15 @@ inline std::array<artifact::Source, 24> MlxOrigins() {
        {"model-00022-of-00022.safetensors", 3715570974ULL,
         "30a3c82b573d813a1d2349f1c05c308c0d415f3ca1bb67caa0bfaad8a6afa7a3"},
        {"model.safetensors.index.json", 420813ULL,
-        "8848503860c7da8619fdc8d5e65201868f8f1d21d69d2e21166c95522379ff77"}}};
-  std::array<artifact::Source, 24> out;
-  for (std::size_t i = 0; i < 24; ++i) {
+        "8848503860c7da8619fdc8d5e65201868f8f1d21d69d2e21166c95522379ff77"},
+       {"preprocessor_config.json", 390ULL,
+        "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"},
+       {"tokenizer.json", 12809320ULL,
+        "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
+       {"tokenizer_config.json", 17928ULL,
+        "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27"}}};
+  std::array<artifact::Source, 29> out;
+  for (std::size_t i = 0; i < 29; ++i) {
     const auto& [name, bytes, hex] = kPins[i];
     base::Sha256Digest digest{};
     for (std::size_t b = 0; b < digest.size(); ++b) {

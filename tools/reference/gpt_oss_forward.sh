@@ -11,7 +11,8 @@
 #
 # Usage: tools/reference/gpt_oss_forward.sh PROMPTS.json OUT_DIR STATE_DIR LAYERS VARIANTS NAME
 #   writes OUT_DIR/NAME-VARIANT.jsonl (llmp-logits/1) after the last layer.
-#   MODEL_DIR overrides the staged revision (default ~/.local/share/llmp/models/openai/gpt-oss-120b@b5c939de);
+#   MODEL_DIR overrides the staged revision (default: the staged copy, which tools/require-staged
+#   checks; stage it first as its own shared job);
 #   GGUF_FILE (a diagnostic) takes the Q8_0 attention, embedding and head from that GGUF.
 
 set -euo pipefail
@@ -24,8 +25,9 @@ prompts="$(realpath "${1:?usage: gpt_oss_forward.sh PROMPTS OUT_DIR STATE_DIR LA
 mkdir -p "${2:?OUT_DIR}" "${3:?STATE_DIR}"
 out_dir="$(realpath "$2")" state_dir="$(realpath "$3")"
 layers="${4:?LAYERS}" variants="${5:?VARIANTS}" name="${6:?NAME}"
-model="${MODEL_DIR:-$HOME/.local/share/llmp/models/openai/gpt-oss-120b@b5c939de}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Staged on demand, by its own shared job before this one (tools/require-staged).
+model="${MODEL_DIR:-$("$here/../require-staged" "$REVISION" --file config.json)}"
 
 id="$(sudo -n docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
 if [[ "$id" != "$IMAGE_ID" ]]; then

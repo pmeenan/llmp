@@ -814,6 +814,12 @@ TEST_F(ImportWriterTest, HfPublicationKeepsTokenizerDocumentsAndUsesTheirChatTem
   Write(source / "tokenizer.model", "preserved model bytes");
   Write(source / "chat_template.json", R"({"chat_template":"JSON template"})");
   Write(source / "chat_template.jinja", "Jinja template");
+  // Processor and media configurations travel by role too (self-contained
+  // artifacts, owner 2026-11-16), whatever the model.
+  Write(source / "added_tokens.json", R"({"<extra>":1})");
+  Write(source / "preprocessor_config.json", R"({"patch_size":16})");
+  Write(source / "processor_config.json", R"({"processor_class":"P"})");
+  Write(source / "video_preprocessor_config.json", R"({"fps":2})");
   for (const auto expected : {"Jinja template", "JSON template", "config template"}) {
     auto checkpoint = ReadSafetensors(source);
     ASSERT_TRUE(checkpoint) << test_support::Failed(checkpoint, &Error::ToString).value_or("");
@@ -826,6 +832,10 @@ TEST_F(ImportWriterTest, HfPublicationKeepsTokenizerDocumentsAndUsesTheirChatTem
     EXPECT_EQ(artifact->ReadMetadata("tokenizer.json"), tokenizer);
     EXPECT_EQ(artifact->ReadMetadata("tokenizer.model"), "preserved model bytes");
     EXPECT_EQ(artifact->ReadMetadata("generation_config.json"), R"({"eos_token_id":2})");
+    EXPECT_EQ(artifact->ReadMetadata("added_tokens.json"), R"({"<extra>":1})");
+    EXPECT_EQ(artifact->ReadMetadata("preprocessor_config.json"), R"({"patch_size":16})");
+    EXPECT_EQ(artifact->ReadMetadata("processor_config.json"), R"({"processor_class":"P"})");
+    EXPECT_EQ(artifact->ReadMetadata("video_preprocessor_config.json"), R"({"fps":2})");
     auto assets = runtime::ReadChatAssets(*artifact, {});
     ASSERT_TRUE(assets) << test_support::Failed(assets).value_or("");
     EXPECT_EQ(assets->from, "tokenizer.json");

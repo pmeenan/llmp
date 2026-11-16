@@ -136,7 +136,8 @@ struct ArtifactFacts {
   const Approval* drafter_approval = nullptr;
   // The pipeline its spec says (a stored spec's, else its mapping's).
   spec::PipelineKind pipeline = spec::PipelineKind::kLlm;
-  // The artifact's architecture ("deepseek4", "qwen4exp"); a composition's
+  // The artifact's architecture as its manifest records it ("deepseek4", or a
+  // native import's checkpoint model type such as "qwen3_8_flash_next"); a composition's
   // models are pipelines (composition is true, architecture empty).
   std::string architecture;
   std::string source_architecture;
@@ -252,10 +253,12 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(
     std::optional<std::uint32_t> draft_vocab = std::nullopt,
     OpenedModelArtifacts* opened_out = nullptr);
 
-// A model's tokenizer and chat template: kept in its artifact's metadata
-// (a GGUF's, the first shard's; or tokenizer.json and chat_template.jinja),
-// or the checkpoint's files the configuration names (M3's Qwen3.8 import
-// kept config.json only).
+// A model's tokenizer and chat template, from its artifact's kept metadata
+// (a GGUF's, the first shard's; or tokenizer.json and chat_template.jinja):
+// an artifact is self-contained (owner, 2026-11-16), and one that keeps no
+// tokenizer is refused, never completed from a source checkpoint. The
+// configuration's `tokenizer` and `chat_template` paths, when set, override
+// what the artifact keeps (a patched template, a tokenizer experiment).
 inline constexpr std::size_t kMaxTokenizerBytes = std::size_t{64} << 20U;
 struct ChatAssets {
   tokenizer::TokenizerSpec spec;

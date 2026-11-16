@@ -866,7 +866,9 @@ class Inputs(unittest.TestCase):
         self.assertIn('installed = "/s/artifacts"', text)
         self.assertIn('bind = ["loopback"]', text)
         self.assertIn("port = 18114", text)
-        self.assertIn('tokenizer = "/s/models/', text)
+        # Self-contained artifacts (owner, 2026-11-16): no staged checkpoint paths.
+        self.assertNotIn("tokenizer =", text)
+        self.assertNotIn("/models/", text)
         self.assertNotIn("{share}", text)
 
 

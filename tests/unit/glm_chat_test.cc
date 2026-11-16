@@ -29,6 +29,7 @@
 #include "tokenizer/gguf.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer_fixtures.h"
+#include "v1_frozen.h"
 
 namespace {
 
@@ -38,7 +39,6 @@ namespace tok = llmp::tokenizer;
 using llmp::test_support::ConversationFrom;
 using llmp::test_support::Get;
 using llmp::test_support::LoadJson;
-using llmp::test_support::ModelsDir;
 
 constexpr std::string_view kTemplateSha =
     "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375";
@@ -69,10 +69,13 @@ std::vector<std::byte> GgufPrefix(const std::filesystem::path& path) {
 TEST(GlmChat, TemplateRendersAsTransformersDoesThroughTheInterpreter) {
   auto golden = llmp::test_support::golden::LoadJson("m35-glm-4-7-flash", "glm_chat_golden.json");
   ASSERT_TRUE(golden) << golden.error();
-  const auto gguf_path = std::filesystem::path(ModelsDir()) /
-                         "models/unsloth/GLM-4.7-Flash-GGUF@0d32489e/GLM-4.7-Flash-Q8_0.gguf";
+  // The published artifact's kept GGUF metadata prefix (GLM-4.7-Flash-Q8_0.kv.gguf).
+  const auto id = llmp::test_support::V1IdNamed("glm-4.7-flash-q8_0");
+  ASSERT_TRUE(id.has_value()) << "no v1 artifact named glm-4.7-flash-q8_0";
+  const auto gguf_path = std::filesystem::path(llmp::test_support::V1Store()) / *id / "meta" /
+                         "GLM-4.7-Flash-Q8_0.kv.gguf";
   const std::vector<std::byte> prefix = GgufPrefix(gguf_path);
-  ASSERT_FALSE(prefix.empty()) << "no staged " << gguf_path;
+  ASSERT_FALSE(prefix.empty()) << "missing " << gguf_path;
   auto gguf = tok::ReadGgufTokenizer(prefix);
   ASSERT_TRUE(gguf.has_value()) << gguf.error().ToString();
   // The GGUF's template is the checkpoint's chat_template.jinja, byte for byte

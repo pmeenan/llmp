@@ -53,14 +53,6 @@ GEMMA26 = speed_gate.GEMMA26_V1
 GEMMA26_ASSISTANT = speed_gate.GEMMA26_ASSISTANT_V1
 GEMMA31 = speed_gate.GEMMA31_V1
 GEMMA31_ASSISTANT = speed_gate.GEMMA31_ASSISTANT_V1
-QWEN_TOKENIZER = "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6"
-
-
-def _qwen_files() -> str:
-    return (
-        f'tokenizer = "{{share}}/{QWEN_TOKENIZER}/tokenizer.json"\n'
-        f'chat_template = "{{share}}/{QWEN_TOKENIZER}/chat_template.jinja"\n'
-    )
 
 
 # Gemma 4's instruction-tuned checkpoints are not raw-text language models:
@@ -147,7 +139,7 @@ FAMILIES: dict[str, Family] = {
             V1_STORE,
             f'[models."qwen3.8"]\nartifact = "{QWEN}"\ndrafter = "{QWEN_MTP}"\nspeculation = true\n'
             "draft_vocab = 65536\ndepth_cost_ratio = 1.16\ncontext = 33792\nprefill_chunk = 4096\n"
-            "max_slots = 4\n" + _qwen_files(),
+            "max_slots = 4\n",
             target_tokens=16000,
         ),
         Family(
@@ -155,7 +147,7 @@ FAMILIES: dict[str, Family] = {
             "qwen3.8-gguf",
             V1_STORE,
             f'[models."qwen3.8-gguf"]\nartifact = "{QWEN_GGUF}"\ncontext = 33792\n'
-            "prefill_chunk = 4096\nmax_slots = 4\n" + _qwen_files(),
+            "prefill_chunk = 4096\nmax_slots = 4\n",
             target_tokens=16000,
         ),
         Family(

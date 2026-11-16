@@ -28,6 +28,7 @@
 #include <string_view>
 
 #include "base/sha256.h"
+#include "spec/mapping.h"
 #include "spec/mappings/drafters.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
@@ -228,8 +229,12 @@ constexpr std::array kQwen38GgufSources{
 };
 
 constexpr std::array kQwen38ModelOptSources{
+    SourceReceipt{"chat_template.jinja",
+                  "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", 8952ULL},
     SourceReceipt{"config.json", "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e",
                   109897ULL},
+    SourceReceipt{"generation_config.json",
+                  "735ec63e625c2086fbec18327233a03a7b060fddabfd7915af4e6fdcec3187a2", 2097ULL},
     SourceReceipt{"hf_quant_config.json",
                   "d60c54caa65317fd8f1338bdeb81b9014512ac8f21ec18da22541cb88c6784b7", 99088ULL},
     SourceReceipt{"model-00001-of-00034.safetensors",
@@ -338,6 +343,14 @@ constexpr std::array kQwen38ModelOptSources{
                   "49c7d04606ff7c8f103b4d1fc9742b44649a2937b25ecc896a5450ab1020f308", 9669936ULL},
     SourceReceipt{"model.safetensors.index.json",
                   "435eef76fc10fc6e932a208a1f85a86bc9c7ffc389b27b34ba83bb6a5d0371e9", 33074286ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"tokenizer.json",
+                  "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3", 12809320ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27", 17928ULL},
+    SourceReceipt{"video_preprocessor_config.json",
+                  "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13", 385ULL},
 };
 
 // The native importer's MTP drafter of the same checkpoint with Mia's
@@ -369,8 +382,12 @@ constexpr std::array kQwen38MtpSources{
 };
 
 constexpr std::array kQwen38MlxSources{
+    SourceReceipt{"chat_template.jinja",
+                  "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", 8952ULL},
     SourceReceipt{"config.json", "4efd5f41c47e8de9f55c678df4a237cbbc78e4d517dad42a906889f7d94f79a2",
                   5361ULL},
+    SourceReceipt{"generation_config.json",
+                  "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e", 202ULL},
     SourceReceipt{"model-00001-of-00022.safetensors",
                   "308f20b7e35a3e525f36eca0df286f6d1043cfeb621e7bbcf372a834c99cd66d",
                   5283195887ULL},
@@ -439,6 +456,12 @@ constexpr std::array kQwen38MlxSources{
                   3715570974ULL},
     SourceReceipt{"model.safetensors.index.json",
                   "8848503860c7da8619fdc8d5e65201868f8f1d21d69d2e21166c95522379ff77", 420813ULL},
+    SourceReceipt{"preprocessor_config.json",
+                  "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516", 390ULL},
+    SourceReceipt{"tokenizer.json",
+                  "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3", 12809320ULL},
+    SourceReceipt{"tokenizer_config.json",
+                  "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27", 17928ULL},
 };
 
 constexpr std::array kDsv4Sources{
@@ -490,8 +513,8 @@ constexpr std::array kMlxFoldTensors{
                       "81543b80122b4297547cbdbc21c1415d59b3a3dcd3bddebc9a4632ba77f02c79"},
 };
 constexpr std::array kModelOptRelayouts{
-    ApprovedTransform{"split", 194,
-                      "b32a3c70ebb8e0674db510fe8031faeefb16c1271e5170992221fe24edbce802"},
+    ApprovedTransform{"split", 818,
+                      "250aa4d1f4c6a0de08e4139dc36f7f5de636a0a9afa7f992b0bd42b33675003d"},
 };
 // Its routed experts' input scales: the W4A4 grouped GEMM's policy rule.
 constexpr std::array<std::string_view, 1> kModelOptGates{"llmp.qwen4exp.expert_activation_scales"};
@@ -872,6 +895,10 @@ constexpr std::array kApprovals{
     // bit as the v0 pair (docs/experiments/m36-numerical-audit/
     // qwen-modelopt-v1.md). The W4A4 grouped GEMM where its experts' input
     // scales say the checkpoint quantized their activations.
+    // Re-imported self-contained (SelfArt, 2026-11-16): it keeps its
+    // tokenizer, template, generation and processor configs, records the
+    // checkpoint's own model type (`qwen3_8_flash_next`, a dialect of this
+    // mapping), and its dense MXFP8 linears take U7d's import-time scale atoms.
     Approval{.name = "qwen3.8-flash-next-modelopt",
              .label = "Qwen3.8 ModelOpt",
              .architecture = "qwen4exp",
@@ -882,8 +909,8 @@ constexpr std::array kApprovals{
              .relayouts = kModelOptRelayouts,
              .tensors = 1789,
              .arrays = 192,
-             .inventory = "857e32b418f0f073e0315015fce98d69e2e0019ea93fa7cb89656f0bf8832a8c",
-             .spec = "c2e2822e48502a42783ab9f1c4d8ecf3649f02e6331ea2c0ea133e2542983a0f",
+             .inventory = "25706a4f3b60ac2a7b99e9adf96d619c15d9a6dc55822bd38f34c977b553e630",
+             .spec = "02d130bce7462794251cc29e5554565a0ad83a398ce2776fd8078ef4b683618a",
              .max_context = 262144,
              .max_slots = kAnyOwners,
              .gates = kModelOptGates,
@@ -902,12 +929,15 @@ constexpr std::array kApprovals{
              .tensors = 38,
              .arrays = 4,
              .inventory = "41743b0b88b63e1c6b48fdee328f06cb20f8442d86840369526287f6a98f1bfc",
-             .spec = "196d10be50adf4afbb8b0864672d09b76c63b66388255ddb4b5254525719159d",
+             .spec = "0c9c8d335b089672189092d6ce3e336b058c23cb96a7c1be01e0852d965add04",
              .max_context = 262144,
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-flash-next-modelopt",
              .mapping = &spec::mappings::Qwen38MtpMapping},
+    // Re-imported self-contained (SelfArt, 2026-11-16), its model type the
+    // checkpoint's own (`qwen4_exp`, a dialect of this mapping); its payload
+    // byte for byte the earlier import's.
     Approval{.name = "qwen3.8-flash-next-mlx",
              .label = "Qwen3.8 MLX",
              .architecture = "qwen4exp",
@@ -918,7 +948,7 @@ constexpr std::array kApprovals{
              .tensors = 2954,
              .arrays = 432,
              .inventory = "8b049b07d06ba1da85d7ee7d3a7818a3d98c5ea546226e514355b75073d03974",
-             .spec = "90e6fbbbbcad4297fc6d56e900674c2ec865aa29e96b9d3c5098a07c557eff0a",
+             .spec = "f184c790c9dd92cdee3b849805a5221b53e00ac12c746444768c34a3950ced87",
              .max_context = 262144,
              .max_slots = kAnyOwners,
              .policy = ApprovedPolicy::kNone,
@@ -1250,8 +1280,14 @@ bool SourcesMatch(std::span<const SourceReceipt> receipts,
 
 const Approval* FindApproval(std::string_view architecture,
                              std::span<const artifact::Source> sources) {
-  for (const Approval& a : kApprovals)
-    if (a.architecture == architecture && SourcesMatch(a.sources, sources)) return &a;
+  for (const Approval& a : kApprovals) {
+    if (!SourcesMatch(a.sources, sources)) continue;
+    if (a.architecture == architecture) return &a;
+    // A native import records its checkpoint's own model type, a source
+    // dialect of the approval's mapping: the same canonical architecture.
+    if (a.mapping != nullptr && spec::FindMapping(architecture, a.container) == &a.mapping())
+      return &a;
+  }
   return nullptr;
 }
 
