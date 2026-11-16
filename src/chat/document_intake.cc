@@ -135,7 +135,7 @@ std::expected<std::string, std::string> FrameTextDocument(const DocumentFields& 
     return std::unexpected(
         std::format("the document is not valid UTF-8 (first bad byte at offset {})", *bad));
   }
-  if (bytes.find('\0') != std::string_view::npos) {
+  if (bytes.contains('\0')) {
     return std::unexpected("the document holds NUL bytes, so it is not plain text");
   }
   std::string out;
@@ -252,7 +252,7 @@ std::expected<PdfRead, std::string> ParsePdfOutput(std::string_view out) {
     if (auto ok = record("page", read.pages.size() + 1, text); !ok) {
       return std::unexpected(std::move(ok.error()));
     }
-    if (base::json::FirstInvalidUtf8(text) || text.find('\0') != std::string_view::npos) {
+    if (base::json::FirstInvalidUtf8(text) || text.contains('\0')) {
       return std::unexpected("a page's text is not well-formed UTF-8");
     }
     read.pages.emplace_back(text);
@@ -324,7 +324,8 @@ PdfFailure NoTextLayer() {
   return PdfFailure{
       PdfFailure::Kind::kNoText,
       "the PDF has no text layer (its pages are images); text is read from a PDF's text layer "
-      "and there is no OCR (a model that takes images is given a PDF's pages as images, but not inside a tool result)"};
+      "and there is no OCR (a model that takes images is given a PDF's pages as images, but not "
+      "inside a tool result)"};
 }
 
 }  // namespace

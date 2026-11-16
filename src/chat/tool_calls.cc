@@ -78,14 +78,14 @@ enum TypeBit : unsigned {
   kNull = 64,
 };
 unsigned TypeBits(std::string_view type) {
-  return type == "string"    ? kString
-         : type == "integer" ? kInteger
-         : type == "number"  ? kNumber
-         : type == "boolean" ? kBoolean
-         : type == "object"  ? kObject
-         : type == "array"   ? kArray
-         : type == "null"    ? kNull
-                             : 0U;
+  if (type == "string") return kString;
+  if (type == "integer") return kInteger;
+  if (type == "number") return kNumber;
+  if (type == "boolean") return kBoolean;
+  if (type == "object") return kObject;
+  if (type == "array") return kArray;
+  if (type == "null") return kNull;
+  return 0U;
 }
 unsigned TypeField(std::optional<j::Value> type) {
   if (!type) return 0;
@@ -288,7 +288,7 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
       const auto encoded = text.substr(scan.value_start, scan.trim_end - scan.value_start);
       // A name string still open (its last quote escaped) is incomplete.
       if (!scan.quoted && encoded.size() >= 2 && encoded.front() == '"' && encoded.back() == '"' &&
-          encoded.size() <= 6 * request.NameBytes() + 2) {
+          encoded.size() <= (6 * request.NameBytes()) + 2) {
         const auto bytes = static_cast<std::string>(encoded);
         auto parsed = j::Parse(bytes, SmallLimits(bytes.size()));
         if (parsed && parsed->root().is_string()) {
@@ -351,7 +351,7 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
         if (!scan.escaped && ch == '"') {
           scan.name_key = scan.arguments_key = false;
           if (scan.at - scan.key_start <=
-              6 * std::max(format.name_key.size(), format.arguments_key.size()) + 2) {
+              (6 * std::max(format.name_key.size(), format.arguments_key.size())) + 2) {
             const auto bytes =
                 static_cast<std::string>(text.substr(scan.key_start, scan.at - scan.key_start));
             auto parsed = j::Parse(bytes, SmallLimits(bytes.size()));
@@ -457,8 +457,7 @@ std::optional<std::string> JsonStringPrefix(std::string_view raw) {
       if (!single) {
         // A high surrogate whose low half has not arrived yet.
         const auto hex = raw.substr(i + 1, 4);
-        if ((hex[0] == 'd' || hex[0] == 'D') &&
-            std::string_view("89abAB").find(hex[1]) != std::string_view::npos)
+        if ((hex[0] == 'd' || hex[0] == 'D') && std::string_view("89abAB").contains(hex[1]))
           return out;
         return std::nullopt;
       }
@@ -513,11 +512,10 @@ ParameterHeader Header(Text rest, const ToolCallFormat& format) {
 template <class Text>
 bool PartialTaggedBoundary(Text rest, const ToolCallFormat& format) {
   if (PrefixOf(rest, format.call_end) || PrefixOf(rest, format.parameter_begin)) return true;
-  for (const auto& alias : format.call_end_aliases)
-    if (PrefixOf(rest, alias)) return true;
-  for (const auto& alias : format.parameter_aliases)
-    if (PrefixOf(rest, alias.begin)) return true;
-  return false;
+  return std::ranges::any_of(format.call_end_aliases,
+                             [&](const auto& alias) { return PrefixOf(rest, alias); }) ||
+         std::ranges::any_of(format.parameter_aliases,
+                             [&](const auto& alias) { return PrefixOf(rest, alias.begin); });
 }
 // Phases: 0 the call name, 1 between parameters, 3 a value's start, 2 inside
 // a value. Text between parameters that cannot begin a boundary is outside
@@ -638,23 +636,31 @@ TaggedFound TaggedEnd(Text body, const ToolCallFormat& format, const ToolRequest
 constexpr std::uint8_t kNumberDead = 9;
 std::uint8_t NumberStep(std::uint8_t state, char ch) {
   const bool digit = ch >= '0' && ch <= '9';
+  const bool exponent = ch == 'e' || ch == 'E';
   switch (state) {
     case 0:  // start
-      return ch == '-' ? 1 : ch == '0' ? 2 : digit ? 3 : kNumberDead;
+      if (ch == '-') return 1;
+      if (ch == '0') return 2;
+      return digit ? 3 : kNumberDead;
     case 1:  // after '-'
-      return ch == '0' ? 2 : digit ? 3 : kNumberDead;
+      if (ch == '0') return 2;
+      return digit ? 3 : kNumberDead;
     case 2:  // a leading zero
-      return ch == '.' ? 4 : (ch == 'e' || ch == 'E') ? 6 : kNumberDead;
+      if (ch == '.') return 4;
+      return exponent ? 6 : kNumberDead;
     case 3:  // integer digits
-      return digit ? 3 : ch == '.' ? 4 : (ch == 'e' || ch == 'E') ? 6 : kNumberDead;
+      if (digit) return 3;
+      if (ch == '.') return 4;
+      return exponent ? 6 : kNumberDead;
     case 4:  // after '.'
       return digit ? 5 : kNumberDead;
     case 5:  // fraction digits
-      return digit ? 5 : (ch == 'e' || ch == 'E') ? 6 : kNumberDead;
+      if (digit) return 5;
+      return exponent ? 6 : kNumberDead;
     case 6:  // after 'e'
-      return (ch == '+' || ch == '-') ? 7 : digit ? 8 : kNumberDead;
-    case 7:  // after the exponent sign
+      if (ch == '+' || ch == '-') return 7;
       return digit ? 8 : kNumberDead;
+    case 7:  // after the exponent sign
     case 8:  // exponent digits
       return digit ? 8 : kNumberDead;
     default:
@@ -866,7 +872,7 @@ class ObjectGrammar {
     // plus this byte that can still begin the delimiter.
     std::array<char, 256> held{};
     const std::size_t size = std::min<std::size_t>(c.matched, held.size() - 1);
-    std::copy_n(q.data(), size, held.data());
+    std::copy_n(q.begin(), size, held.begin());
     held[size] = ch;
     const std::string_view bytes(held.data(), size + 1);
     std::size_t keep = 0;
@@ -887,8 +893,7 @@ class ObjectGrammar {
         c.hex = 0;
         return true;
       }
-      if (std::string_view("\"\\/bfnrt").find(ch) == std::string_view::npos || c.high_surrogate)
-        return false;
+      if (!std::string_view("\"\\/bfnrt").contains(ch) || c.high_surrogate) return false;
       c.escape = 0;
       return true;
     }
@@ -964,7 +969,8 @@ std::expected<std::string, std::string> ObjectArguments(std::string_view text,
   ObjectGrammar::Keys keys;
   const ObjectGrammar grammar(format, limits.max_depth, &keys);
   ToolObjectCursor cursor;
-  std::string out, scratch;
+  std::string out;
+  std::string scratch;
   for (const char ch : text)
     if (!grammar.Step(cursor, ch, &out, scratch)) return Bad("invalid tool object notation");
   if (cursor.state != ToolObjectCursor::State::kDone) return Bad("invalid tool object notation");
@@ -1012,8 +1018,8 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
     const auto envelope = format.bare_envelope ? "{" + std::string(body) + "}" : std::string(body);
     auto doc = j::Parse(envelope, limits);
     if (!doc || !doc->root().is_object()) return Bad("tool call must contain a JSON object");
-    const auto name = doc->root().find(format.name_key),
-               args = doc->root().find(format.arguments_key);
+    const auto name = doc->root().find(format.name_key);
+    const auto args = doc->root().find(format.arguments_key);
     if (!name || !name->is_string() || !args)
       return Bad("tool call needs a name and argument object");
     call.name = name->string();
@@ -1155,11 +1161,13 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
 // sampler's own Accept) then refuses the request at once.
 struct ProbeOut {
   using Result = std::expected<bool, std::string>;  // true: paused
-  Result Text(JoinedText) { return false; }
-  Result Call(ParsedCall&&) { return false; }
-  Result ReasoningEnd() { return false; }
-  Result ReasoningBegin() { return false; }
-  Result Closed(std::string) { return true; }  // allowed: the parser's verdict
+  static Result Text(JoinedText /*unused*/) { return false; }
+  static Result Call(ParsedCall&& /*unused*/) { return false; }
+  static Result ReasoningEnd() { return false; }
+  static Result ReasoningBegin() { return false; }
+  static Result Closed(const std::string& /*unused*/) {
+    return true;
+  }  // allowed: the parser's verdict
 };
 struct EmitOut {
   using Result = std::expected<bool, std::string>;
@@ -1181,7 +1189,7 @@ struct EmitOut {
   }
   Result ReasoningEnd() { return Emit(ToolReasoningEnd{}); }
   Result ReasoningBegin() { return Emit(ToolReasoningBegin{}); }
-  Result Closed(std::string error) {
+  static Result Closed(const std::string& error) {
     return Bad(std::string(ToolInterpreter::kClosedToolCall) + error);
   }
 };
@@ -1195,10 +1203,14 @@ std::expected<std::size_t, std::string> TextBytes(JoinedText text, bool final) {
   if (!invalid) return view.size();
   const auto tail = view.substr(*invalid);
   const auto lead = static_cast<unsigned char>(tail.front());
-  const std::size_t need = lead >= 0xC2 && lead <= 0xDF   ? 2U
-                           : lead >= 0xE0 && lead <= 0xEF ? 3U
-                           : lead >= 0xF0 && lead <= 0xF4 ? 4U
-                                                          : 0U;
+  std::size_t need = 0;
+  if (lead >= 0xC2 && lead <= 0xDF) {
+    need = 2;
+  } else if (lead >= 0xE0 && lead <= 0xEF) {
+    need = 3;
+  } else if (lead >= 0xF0 && lead <= 0xF4) {
+    need = 4;
+  }
   if (!final && need != 0 && tail.size() < need) return *invalid;
   return Bad("generated text is not UTF-8");
 }
@@ -1288,13 +1300,10 @@ class Grammar {
             return !boundary.empty() && (rest.starts_with(boundary) || PrefixOf(rest, boundary));
           };
           if (matches(format_.parameter_begin) || matches(format_.call_end)) return true;
-          for (const auto& a : format_.parameter_aliases) {
-            if (matches(a.begin)) return true;
-          }
-          for (const auto& a : format_.call_end_aliases) {
-            if (matches(a)) return true;
-          }
-          return false;
+          return std::ranges::any_of(format_.parameter_aliases,
+                                     [&](const auto& a) { return matches(a.begin); }) ||
+                 std::ranges::any_of(format_.call_end_aliases,
+                                     [&](const auto& a) { return matches(a); });
         };
         const bool ok = request_.choice().kind == ToolChoiceKind::kNamed
                             ? allowed(request_.choice().name)
@@ -1424,7 +1433,7 @@ class Grammar {
     if (whole.phase != ToolEnvelopeCursor::Phase::kValue || !whole.name_key ||
         whole.value_start >= body.size() || body[whole.value_start] != '"')
       return true;
-    const std::size_t most = 6 * request_.NameBytes() + 6;
+    const std::size_t most = (6 * request_.NameBytes()) + 6;
     std::size_t close = std::string::npos;
     bool escaped = false;
     for (std::size_t at = whole.value_start + 1; at < whole.at; ++at) {
@@ -1522,7 +1531,9 @@ class Grammar {
         allow_openers && s.in_block ? std::string_view(format_.block_end) : std::string_view{},
         s.reasoning_active ? std::string_view(format_.reasoning_end) : std::string_view{},
         opens_reasoning ? std::string_view(format_.reasoning_begin) : std::string_view{}};
-    std::size_t found = std::string::npos, marker = 0, found_len = 0;
+    std::size_t found = std::string::npos;
+    std::size_t marker = 0;
+    std::size_t found_len = 0;
     for (std::size_t i = 0; i < markers.size(); ++i) {
       if (markers[i].empty()) continue;
       std::size_t at = std::string::npos;
@@ -1680,7 +1691,10 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
   // arguments and serialization temporaries (JSON quoting expands a byte to
   // at most six) and one JSON parse of at most the call's bytes.
   const auto escaped = OutputJsonBytes(open_bytes);
-  std::size_t buffers = 0, strings = 0, total = 0, input = 0;
+  std::size_t buffers = 0;
+  std::size_t strings = 0;
+  std::size_t total = 0;
+  std::size_t input = 0;
   if (!escaped || __builtin_mul_overflow(open_bytes, std::size_t{8}, &buffers) ||
       __builtin_mul_overflow(*escaped, std::size_t{4}, &strings) ||
       __builtin_add_overflow(open_bytes, std::size_t{2}, &input))
@@ -1689,7 +1703,7 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
   if (!parsed || __builtin_add_overflow(buffers, strings, &total) ||
       __builtin_add_overflow(total, *parsed, &total) ||
       __builtin_add_overflow(
-          total, 4 * sizeof(ToolInterpreter) + sizeof(ParsedCall) + 2 * sizeof(j::Document),
+          total, (4 * sizeof(ToolInterpreter)) + sizeof(ParsedCall) + (2 * sizeof(j::Document)),
           &total))
     return {};
   for (const auto* field :
@@ -1737,7 +1751,8 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
   return total;
 }
 std::optional<std::size_t> ToolRequestBytes(std::span<const ToolDefinition> definitions) {
-  std::size_t total = sizeof(ToolRequest) + sizeof(ToolRequest::Data) + 2 * sizeof(void*), peak = 0;
+  std::size_t total = sizeof(ToolRequest) + sizeof(ToolRequest::Data) + (2 * sizeof(void*));
+  std::size_t peak = 0;
   for (const auto& d : definitions) {
     const auto escaped = DefinitionJsonBytes(d);
     if (!escaped) return {};
@@ -1745,11 +1760,11 @@ std::optional<std::size_t> ToolRequestBytes(std::span<const ToolDefinition> defi
     const auto parsed = j::ParseWorkingBytesBound(*escaped);
     const auto transient = ToolOutputBytes(ToolCallFormat{}, *escaped);
     // The name index: a node with its view and index per definition.
-    constexpr std::size_t kIndexEntry = 4 * sizeof(void*) + sizeof(std::string_view);
+    constexpr std::size_t kIndexEntry = (4 * sizeof(void*)) + sizeof(std::string_view);
     if (!parsed || !transient ||
-        __builtin_add_overflow(*parsed, 2 * sizeof(ToolDefinition) + sizeof(j::Document),
+        __builtin_add_overflow(*parsed, (2 * sizeof(ToolDefinition)) + sizeof(j::Document),
                                &retained) ||
-        __builtin_add_overflow(retained, 2 * d.name.size() + kIndexEntry, &retained) ||
+        __builtin_add_overflow(retained, (2 * d.name.size()) + kIndexEntry, &retained) ||
         __builtin_add_overflow(total, retained, &total))
       return {};
     peak = std::max(peak, *transient);
@@ -1783,7 +1798,7 @@ std::expected<ToolRequest, std::string> ToolRequest::Create(
     auto parameters = j::Parse(definition.parameters_json, limits);
     if (!parameters || !parameters->root().is_object())
       return Bad("tool parameters must be a schema object");
-    std::string text = "{\"type\":\"function\",\"function\":";
+    std::string text = R"({"type":"function","function":)";
     if (!definition.function_json.empty()) {
       // The client's own function object: exactly the fields it sent.
       auto function = j::Parse(definition.function_json, limits);
@@ -2442,6 +2457,10 @@ ToolStatus ToolInterpreter::Push(std::string_view generated, const Sink& sink) {
   struct Active {
     bool& busy;
     explicit Active(bool& b) : busy(b) { busy = true; }
+    Active(const Active&) = delete;
+    Active& operator=(const Active&) = delete;
+    Active(Active&&) = delete;
+    Active& operator=(Active&&) = delete;
     ~Active() { busy = false; }
   } active(busy_);
   if (error_) return std::unexpected(*error_);
@@ -2481,6 +2500,10 @@ ToolStatus ToolInterpreter::Finish(ToolFinish reason, const Sink& sink) {
   struct Active {
     bool& busy;
     explicit Active(bool& b) : busy(b) { busy = true; }
+    Active(const Active&) = delete;
+    Active& operator=(const Active&) = delete;
+    Active(Active&&) = delete;
+    Active& operator=(Active&&) = delete;
     ~Active() { busy = false; }
   } active(busy_);
   if (error_) return std::unexpected(*error_);

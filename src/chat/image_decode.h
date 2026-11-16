@@ -68,7 +68,8 @@ namespace llmp::chat {
 // Interleaved 8-bit RGB, row-major from the top-left pixel.
 struct RgbImage {
   std::uint32_t width = 0, height = 0;
-  std::vector<std::uint8_t> rgb{};  // width * height * 3
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::uint8_t> rgb = {};  // width * height * 3
 };
 
 // The decoder and fit a request's pixels come from, by version: part of a
@@ -116,7 +117,8 @@ struct ImageDecodeOptions {
 // as no orientation (1), where Pillow may raise instead. Not read: a PNG's
 // XMP or text-chunk EXIF (Pillow reads both; rare in practice).
 struct ImageShape {
-  std::string_view format{};            // "png", "jpeg", "webp", ...
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view format = {};         // "png", "jpeg", "webp", ...
   std::uint32_t width = 0, height = 0;  // as shown: its orientation applied
   std::uint32_t orientation = 1;        // 5 to 8 swap the stored sides
 };
@@ -128,7 +130,8 @@ std::expected<ImageShape, std::string> InspectImage(std::span<const std::uint8_t
 
 // What a decode is, from its header alone.
 struct ImageDecodePlan {
-  std::string_view format{};            // "png" or "jpeg"
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view format = {};         // "png" or "jpeg"
   std::uint32_t width = 0, height = 0;  // the source's, as shown (upright)
   std::uint64_t peak_bytes = 0;         // PeakBytes, the transposition's copy included
   std::uint32_t orientation = 1;        // ImageShape's

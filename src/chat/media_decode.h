@@ -59,7 +59,8 @@ bool DecodesStill(std::string_view format) noexcept;
 std::uint64_t StillPeakBytes(std::uint32_t width, std::uint32_t height) noexcept;
 
 struct StillRequest {
-  std::string_view format{};                         // as InspectImageHeader names it
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view format = {};                      // as InspectImageHeader names it
   std::uint32_t width = 0, height = 0;               // the header's, as stored (before orientation)
   const std::function<bool()>* cancelled = nullptr;  // polled between packets and tiles
 };
@@ -149,7 +150,8 @@ std::expected<VideoHeader, std::string> InspectVideo(std::span<const std::uint8_
 struct VideoRequest {
   // The frames kept, by their presentation ordinal (0-based), ascending:
   // the processor's sampled indices. Decoding stops after the last.
-  std::span<const std::uint64_t> indices{};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::span<const std::uint64_t> indices = {};
   // The header's size: every decoded frame must be it.
   std::uint32_t width = 0, height = 0;
   // The header's stated size: the decoder's bound is the larger of it and

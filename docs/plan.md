@@ -758,6 +758,15 @@ D1, D2 and T9 landed; details in the audit above):
       `*SpatialElements()` became a nullopt-refusing comparison). Header findings
       remain (mostly `readability-redundant-member-init`, `special-member-functions`
       in chat/, components/, engine/, runtime/, spec/ headers).
+      *CT-5 (fill7, 2026-11-16):* all of `src/chat/` (every `.cc` and its headers) is
+      tidy-clean on the cpu database under the D-059 pins; the only residue is the
+      third-party `stb_image.h` analyzer note reached through `image_decode.cc`.
+      No logic change: auto-fixes (isolated declarations, parentheses, ranges,
+      sign comparisons, `static_cast`s), `std::array`, deleted copy and move on the
+      RAII scopes, internal linkage, static `ProbeOut` methods. Kept with
+      `NOLINT`: libjpeg's `setjmp`/`longjmp`, Pillow's truncating `+ 0.5`, and
+      `= {}` on class-type members (clang's designated-initializer warning needs
+      them; scheduler.h's precedent). Header findings remain only outside `chat/`.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).

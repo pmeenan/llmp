@@ -33,10 +33,14 @@ namespace llmp::chat {
 
 // What the request said about one document.
 struct DocumentFields {
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string_view media_type = {};  // as declared (parameters allowed), may be empty
-  std::string_view filename = {};    // OpenAI's `filename`, may be empty
-  std::string_view title = {};       // Anthropic's `title`, may be empty
-  std::string_view context = {};     // Anthropic's `context`, may be empty
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view filename = {};  // OpenAI's `filename`, may be empty
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view title = {};  // Anthropic's `title`, may be empty
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view context = {};  // Anthropic's `context`, may be empty
 };
 
 // The media type a document's bytes are read as: the declared one without
@@ -111,6 +115,11 @@ struct PdfRead {
 // PdfCancelRequested() says so.
 class PdfExtractor {
  public:
+  PdfExtractor() = default;
+  PdfExtractor(const PdfExtractor&) = delete;
+  PdfExtractor& operator=(const PdfExtractor&) = delete;
+  PdfExtractor(PdfExtractor&&) = delete;
+  PdfExtractor& operator=(PdfExtractor&&) = delete;
   virtual ~PdfExtractor() = default;
   virtual std::expected<PdfRead, PdfFailure> Extract(std::span<const std::uint8_t> pdf,
                                                      const PdfLimits& limits) const = 0;
@@ -128,6 +137,8 @@ class PdfCancelScope {
   explicit PdfCancelScope(const std::function<bool()>* cancelled);
   PdfCancelScope(const PdfCancelScope&) = delete;
   PdfCancelScope& operator=(const PdfCancelScope&) = delete;
+  PdfCancelScope(PdfCancelScope&&) = delete;
+  PdfCancelScope& operator=(PdfCancelScope&&) = delete;
   ~PdfCancelScope();
 
  private:
@@ -145,6 +156,8 @@ class PdfImageScope {
   explicit PdfImageScope(const std::function<bool(std::string_view)>* takes_images);
   PdfImageScope(const PdfImageScope&) = delete;
   PdfImageScope& operator=(const PdfImageScope&) = delete;
+  PdfImageScope(PdfImageScope&&) = delete;
+  PdfImageScope& operator=(PdfImageScope&&) = delete;
   ~PdfImageScope();
 
  private:
@@ -155,6 +168,8 @@ class PdfModelScope {
   explicit PdfModelScope(std::string_view model);
   PdfModelScope(const PdfModelScope&) = delete;
   PdfModelScope& operator=(const PdfModelScope&) = delete;
+  PdfModelScope(PdfModelScope&&) = delete;
+  PdfModelScope& operator=(PdfModelScope&&) = delete;
   ~PdfModelScope();
 
  private:
@@ -189,6 +204,8 @@ class PdfCacheScope {
   explicit PdfCacheScope(PdfResultCache* cache);
   PdfCacheScope(const PdfCacheScope&) = delete;
   PdfCacheScope& operator=(const PdfCacheScope&) = delete;
+  PdfCacheScope(PdfCacheScope&&) = delete;
+  PdfCacheScope& operator=(PdfCacheScope&&) = delete;
   ~PdfCacheScope();
 
  private:

@@ -65,8 +65,9 @@ std::vector<std::pair<std::string, jinja::Input>> Variables(const Conversation& 
     if (!m.tool_calls.empty()) {
       group = mi;
       calls_owner = &m;
-    } else if (m.role != Role::kTool)
+    } else if (m.role != Role::kTool) {
       calls_owner = nullptr;
+    }
     // Every key in a qualified renderer's local view is rewritten together,
     // so client-supplied IDs cannot collide with these transient name keys.
     const auto key = [&](std::string_view name) {
@@ -748,7 +749,8 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
 std::expected<std::shared_ptr<const base::json::Document>, std::string> ParseTemplateKwargs(
     std::string_view text, std::size_t max_depth) {
   auto parsed = base::json::Parse(text, {.max_depth = max_depth});
-  if (!parsed) return std::unexpected("chat_template_kwargs is not JSON: " + parsed.error().ToString());
+  if (!parsed)
+    return std::unexpected("chat_template_kwargs is not JSON: " + parsed.error().ToString());
   auto doc = std::make_shared<const base::json::Document>(std::move(*parsed));
   const base::json::Value root = doc->root();
   if (!root.is_object()) return std::unexpected("chat_template_kwargs must be an object");
@@ -766,8 +768,7 @@ std::expected<std::shared_ptr<const base::json::Document>, std::string> ParseTem
       if (!value.is_bool()) return std::unexpected(at("must be a boolean"));
     } else if (name == "reasoning_effort") {
       if (!value.is_string() || !IsValidReasoningEffort(value.string())) {
-        return std::unexpected(
-            at("must be one of none, minimal, low, medium, high, xhigh, max"));
+        return std::unexpected(at("must be one of none, minimal, low, medium, high, xhigh, max"));
       }
     }
   }
@@ -822,7 +823,8 @@ std::expected<void, TemplateKwargsError> ApplyTemplateKwargs(
   const auto refuse = [&](std::string message, std::string_view name) {
     // A default the model's own template cannot take is the model's fault.
     if (from_setting) message = "the model's chat_template_kwargs setting: " + message;
-    return std::unexpected(TemplateKwargsError{std::move(message), std::string(name), from_setting});
+    return std::unexpected(
+        TemplateKwargsError{std::move(message), std::string(name), from_setting});
   };
   std::optional<bool> thinking_seen;
   bool disagree = false;  // `thinking` and `enable_thinking` set to different values
@@ -935,13 +937,14 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
     const std::uint64_t rows = media.rows[m];
     if (rows == 0) return refuse("a media span takes no rows");
     const std::size_t before = media.span_text.empty() ? 0 : media.span_text[m].size();
-    if (__builtin_add_overflow(added, (rows + 1) * media.begin.size() + media.end.size() + before,
+    if (__builtin_add_overflow(added, ((rows + 1) * media.begin.size()) + media.end.size() + before,
                                &added))
       return refuse("the images' rows overflow the rendering");
   }
   out.text.reserve(in.text.size() + added);
   out.specials.reserve(in.specials.size() + added);
-  std::size_t from = 0, next_special = 0;
+  std::size_t from = 0;
+  std::size_t next_special = 0;
   // The template's specials before `end` (of the input), moved to the
   // output's offsets.
   const auto copy_specials = [&](std::size_t end) {
@@ -974,11 +977,12 @@ std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::Medi
   }
   copy_specials(in.text.size() + 1);
   moved.emplace_back(from, out.text.size());
-  out.text.append(in.text, from, std::string::npos);
+  out.text.append(std::string_view{in.text}.substr(from));
   // A boundary at input offset o is at o plus what the images before it
   // added (none falls inside a marker: a marker is a message's own text).
   for (auto& boundary : out.boundaries) {
-    std::size_t shift_from = 0, shift_to = 0;
+    std::size_t shift_from = 0;
+    std::size_t shift_to = 0;
     for (const auto& [input, output] : moved)
       if (input <= boundary.offset) {
         shift_from = input;
@@ -1008,8 +1012,9 @@ std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversa
   if (native_ != nullptr && !conversation.template_variables.empty()) {
     // Variables only the template reads (CTK): its own text renders them.
     if (!program_) {
-      return std::unexpected(Error{.rule = Rule::kUnsupported,
-                                   .reason = "chat_template_kwargs need the template's interpreter"});
+      return std::unexpected(
+          Error{.rule = Rule::kUnsupported,
+                .reason = "chat_template_kwargs need the template's interpreter"});
     }
   } else if (native_ != nullptr) {
     auto rendered = native_->render(conversation);

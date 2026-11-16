@@ -54,8 +54,10 @@ struct Qwen3TtsControls {
   bool instruct = true;
   // Request languages: "auto" and the config's, but its dialects (which a
   // dialect speaker selects, as upstream's _validate_languages allows).
-  std::vector<Named> languages{};  // sorted by name
-  std::vector<Named> speakers{};   // sorted by name
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<Named> languages = {};  // sorted by name
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<Named> speakers = {};  // sorted by name
 };
 // From a checkpoint's config.json (which the talker artifact keeps); refused when a
 // key is absent, of another type, or its ID outside its table.
@@ -65,16 +67,22 @@ struct SpeechPromptRequest {
   // The tokens of `<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>
   // assistant\n` (upstream's _build_assistant_text), at least one text
   // token: its first three are the role, its last five the closing turn.
-  std::span<const std::int32_t> assistant{};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::span<const std::int32_t> assistant = {};
   // Of `<|im_start|>user\n{instruct}<|im_end|>\n`, or none.
-  std::span<const std::int32_t> instruct{};
-  std::string_view speaker{};          // a CustomVoice speaker, or empty
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::span<const std::int32_t> instruct = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string_view speaker = {};       // a CustomVoice speaker, or empty
   std::string_view language = "auto";  // a config language, or "auto"
 };
 struct SpeechPrompt {
-  std::vector<std::int32_t> side{};      // [rows, groups + 1], each row's together
-  std::vector<std::int32_t> tokens{};    // [rows]: each row's codebook-0 history token
-  std::vector<std::int32_t> trailing{};  // the frames' text IDs, tts_eos last
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::int32_t> side = {};  // [rows, groups + 1], each row's together
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::int32_t> tokens = {};  // [rows]: each row's codebook-0 history token
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::int32_t> trailing = {};  // the frames' text IDs, tts_eos last
 };
 std::expected<SpeechPrompt, std::string> BuildQwen3TtsPrompt(const Qwen3TtsControls& controls,
                                                              const SpeechPromptRequest& request);

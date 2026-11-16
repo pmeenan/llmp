@@ -295,7 +295,7 @@ constexpr std::string_view kImageSystem = "Comprehend and analyze the provided p
 constexpr std::string_view kImageSystemRole = "system\n";
 constexpr std::string_view kImageUserRole = "user\n";
 constexpr std::string_view kImageAssistantRole = "assistant\n";
-constexpr std::size_t kImageFraming = 3 * kImStart.size() + 2 * kImEnd.size() +
+constexpr std::size_t kImageFraming = (3 * kImStart.size()) + (2 * kImEnd.size()) +
                                       kImageSystemRole.size() + kImageUserRole.size() +
                                       kImageAssistantRole.size() + kImageSystem.size() + 2;
 }  // namespace

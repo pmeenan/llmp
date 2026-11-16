@@ -87,8 +87,9 @@ ImageInputSpec WithMostPixels(const ImageInputSpec& spec, std::uint64_t most);
 // geometry (one size: it cannot shrink).
 struct ContextFit {
   double scale = 1.0;
-  std::vector<std::uint64_t> most{};  // each image's limit at `scale`
-  std::uint64_t rows = 0;             // their rows at it
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::vector<std::uint64_t> most = {};  // each image's limit at `scale`
+  std::uint64_t rows = 0;                // their rows at it
 };
 using ImageRowsAt = std::function<std::expected<std::uint32_t, std::string>(
     std::uint32_t width, std::uint32_t height, std::uint64_t most)>;

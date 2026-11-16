@@ -320,7 +320,7 @@ void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedM
       field('t', *text);
     }
     if (!reply) {
-      if (message.reasoning_content) field('R', *message.reasoning_content);
+      if (const auto& reasoning = message.reasoning_content; reasoning) field('R', *reasoning);
       for (const ToolCall& call : message.tool_calls) {
         field('c', call.name);
         field('C', call.id);

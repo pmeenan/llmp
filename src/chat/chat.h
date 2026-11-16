@@ -109,14 +109,17 @@ struct TextPart {
   std::string text;
 };
 struct ToolUsePart {
-  std::string id;
-  std::string name;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string id = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string name = {};
   std::string input_json;
 };
 struct ToolResultPart {
   std::string tool_use_id;
   std::string text;
   bool is_error = false;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string name = {};  // legacy function-result evidence, not a synthetic ID
 };
 // OpenAI's image_url.detail (P3a-3c): the fit an image asks for. A
@@ -135,6 +138,7 @@ struct ImagePart {
 struct AudioPart {
   std::string media_type;
   std::string source;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string format = {};
   std::uint32_t estimated_tokens = 0;
   // The clip's bytes as the request already holds them (a transcription's
@@ -153,7 +157,7 @@ using MessagePart =
 class Content {
  public:
   Content() = default;
-  Content(std::nullopt_t) {}
+  Content(std::nullopt_t /*unused*/) {}
   Content(std::string text) : value_(std::optional<std::string>(std::move(text))) {}
   Content(const char* text) : Content(std::string(text)) {}
   Content(std::optional<std::string> text) : value_(std::move(text)) {}
@@ -176,11 +180,14 @@ class Content {
 };
 
 struct ToolCall {
-  std::string name;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string name = {};
   // The arguments as a JSON object, parsed from the client's string: what
   // vLLM and llama.cpp hand the template.
   base::json::Value arguments;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string id = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::shared_ptr<const base::json::Document> owner = {};
 };
 
@@ -188,18 +195,24 @@ struct ToolCall {
 struct Message {
   Role role = Role::kUser;
   Content content;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::optional<std::string> reasoning_content = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<ToolCall> tool_calls = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string tool_call_id = {};
   // Local association into the immediately preceding assistant's calls. Never
   // serialized as an invented persistent ID. Missing associations remain explicit.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::optional<std::size_t> resolved_tool_call = {};
   // The only name the preceding assistant's unclaimed calls share (calls no
   // result of this group resolves to), by the index of a call that bears it;
   // absent when they have several names or none. It names a function, never
   // an occurrence: renderers that need a result's name and have neither its
   // call nor tool_result_name read it. Set on each result by ProjectContent.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::optional<std::size_t> implied_name_call = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string tool_result_name = {};
   bool tool_result_is_error = false;
   bool tool_result_normalized = false;
@@ -308,6 +321,7 @@ struct Conversation {
   // ProjectContent's most storage (ProjectionStorageBytes; 0: unchecked):
   // serving sets it to the projection it charged.
   std::size_t max_projection_bytes = 0;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<ValidatedMediaItem> validated_media = {};
   // A vision model's rendering of its image parts (D-129), when set: each
   // image renders as `begin`, its rows (each the placeholder `begin` again)
@@ -323,7 +337,8 @@ struct Conversation {
     bool audio = false;
     // The spans each media part takes, in order (a clip's windows); empty:
     // one a part.
-    std::vector<std::uint32_t> spans{};
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::vector<std::uint32_t> spans = {};
     // A part's spans in one begin/end around them all (llama.cpp mtmd's
     // clip), not each in its own.
     bool wrap_clip = false;
@@ -332,7 +347,8 @@ struct Conversation {
     bool video = false;
     // Text before each span's `begin` (a video frame's timestamp), as
     // ordinary text, one entry a span; empty: none.
-    std::vector<std::string> span_text{};
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::vector<std::string> span_text = {};
   };
   const MediaRender* media = nullptr;
 };
@@ -517,7 +533,8 @@ std::expected<std::shared_ptr<const base::json::Document>, std::string> CopyTemp
 // entry's name; `internal`: the model's own configured default is invalid.
 struct TemplateKwargsError {
   std::string message;
-  std::string name;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string name = {};
   bool internal = false;
 };
 
@@ -580,7 +597,7 @@ bool GemmaToolCallsHaveTypedResponses(const Conversation& conversation);
 
 // Orders reasoning_effort values ("none" < "minimal" < "low" < "medium" <
 // "high" < "xhigh" < "max"). Returns std::nullopt for unrecognized strings.
-inline constexpr std::optional<int> ReasoningEffortRank(std::string_view effort) noexcept {
+constexpr std::optional<int> ReasoningEffortRank(std::string_view effort) noexcept {
   if (effort == "none") return 0;
   if (effort == "minimal") return 1;
   if (effort == "low") return 2;
@@ -591,7 +608,7 @@ inline constexpr std::optional<int> ReasoningEffortRank(std::string_view effort)
   return std::nullopt;
 }
 
-inline constexpr bool IsValidReasoningEffort(std::string_view effort) noexcept {
+constexpr bool IsValidReasoningEffort(std::string_view effort) noexcept {
   return ReasoningEffortRank(effort).has_value();
 }
 
@@ -606,7 +623,7 @@ struct ImagePrompt {
 // The native image renderer's exact output bytes (empty becomes one space).
 // No escaping is performed. Saturates on overflow; fund output, tokenization
 // and span-token indexes before rendering. Every registered renderer honors it.
-std::uint64_t ImagePromptBytesBound(std::size_t input_bytes);
+std::uint64_t ImagePromptBytesBound(std::size_t n);
 std::expected<ImagePrompt, Error> RenderQwenImagePrompt(std::string_view prompt);
 
 using ImagePromptRenderer = std::expected<ImagePrompt, Error> (*)(std::string_view prompt);

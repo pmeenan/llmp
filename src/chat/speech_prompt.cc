@@ -160,12 +160,13 @@ std::expected<SpeechPrompt, std::string> BuildQwen3TtsPrompt(const Qwen3TtsContr
   if (!request.instruct.empty() && !controls.instruct)
     return Error("this checkpoint takes no instruction (upstream's 0.6B models ignore one)");
   for (const auto id : request.instruct)
-    if (id < 0 || static_cast<std::uint32_t>(id) >= controls.text_rows)
+    if (id < 0 || std::cmp_greater_equal(id, controls.text_rows))
       return Error("an instruction token is outside the text table");
   for (const auto id : ids)
-    if (id < 0 || static_cast<std::uint32_t>(id) >= controls.text_rows)
+    if (id < 0 || std::cmp_greater_equal(id, controls.text_rows))
       return Error("a text token is outside the text table");
-  const std::string language = Lower(request.language), speaker_name = Lower(request.speaker);
+  const std::string language = Lower(request.language);
+  const std::string speaker_name = Lower(request.speaker);
   std::optional<std::int32_t> language_code;
   if (language != "auto") {
     const auto* found = Find(controls.languages, language);

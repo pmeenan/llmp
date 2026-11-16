@@ -98,14 +98,14 @@ std::uint64_t ProjectionStorageBytes(const Conversation& conversation) {
         bytes, AddBytes(message.tool_call_id.capacity(), message.tool_result_name.capacity()));
     // Group normalization's index tables and result copies; a resolved name is
     // borrowed by index, not copied once per result.
-    bytes = AddBytes(bytes, sizeof(ToolResultPart) * 3 + sizeof(std::size_t) * 4);
+    bytes = AddBytes(bytes, (sizeof(ToolResultPart) * 3) + (sizeof(std::size_t) * 4));
     if (message.role == Role::kTool)
       bytes = AddBytes(bytes, MultiplyBytes(3, message.content.PayloadBytes()));
     // Each call's copy, its identity for ordering, and its entries in the
     // group's ID and name indexes.
     bytes = AddBytes(bytes, MultiplyBytes(message.tool_calls.capacity(),
                                           sizeof(ToolCall) + sizeof(ToolUsePart) +
-                                              sizeof(std::size_t) * 2 + kIndexEntryBytes * 2));
+                                              (sizeof(std::size_t) * 2) + (kIndexEntryBytes * 2)));
     for (const ToolCall& call : message.tool_calls) {
       bytes = AddBytes(bytes, AddBytes(call.name.capacity(), MultiplyBytes(3, call.id.capacity())));
       // Legacy JSON values remain views and their owners remain shared. Only
@@ -144,18 +144,20 @@ std::uint64_t Content::ProjectionBytes() const {
   }
   auto bytes =
       AddBytes(AddBytes(MultiplyBytes(3, StorageBytes()), MultiplyBytes(4, PayloadBytes())),
-               MultiplyBytes(p->size(), sizeof(ToolCall) + sizeof(ToolResultPart) * 3 +
-                                            sizeof(std::size_t) * 4 + 32));
+               MultiplyBytes(p->size(), sizeof(ToolCall) + (sizeof(ToolResultPart) * 3) +
+                                            (sizeof(std::size_t) * 4) + 32));
   for (const auto& part : *p) {
     if (const auto* use = std::get_if<ToolUsePart>(&part)) {
       // Its parsed arguments, and its entries in the message's distinct-ID
       // set and the group's ID and name indexes.
       bytes = AddBytes(bytes, AddBytes(base::json::ParseWorkingBytes(use->input_json),
-                                       sizeof(base::json::Document) + kIndexEntryBytes * 3));
+                                       sizeof(base::json::Document) + (kIndexEntryBytes * 3)));
     }
   }
   return bytes;
 }
+
+namespace {
 
 struct ExtractedNativeGemmaCalls {
   std::string remaining_text;
@@ -196,6 +198,8 @@ std::optional<ExtractedNativeGemmaCalls> ExtractNativeGemmaToolCalls(const Messa
 bool HasNativeGemmaToolCallText(const Message& m) {
   return ExtractNativeGemmaToolCalls(m).has_value();
 }
+
+}  // namespace
 
 bool HasStructuredContent(const Conversation& conversation) {
   return std::ranges::any_of(conversation.messages, [](const Message& m) {

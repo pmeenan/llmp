@@ -97,20 +97,18 @@ bool ToolSampling::Preserves(const ToolCallFormat& f, const tokenizer::Tokenizer
   for (const auto* marker :
        {&f.call_begin, &f.call_end, &f.block_begin, &f.block_end, &f.name_end, &f.reasoning_end,
         &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end})
-    if (!text.empty() && marker->find(text) != std::string::npos) return true;
+    if (!text.empty() && marker->contains(text)) return true;
   for (const auto& marker : f.call_begin_aliases)
-    if (!text.empty() && marker.find(text) != std::string::npos) return true;
+    if (!text.empty() && marker.contains(text)) return true;
   for (const auto& marker : f.name_end_aliases)
-    if (!text.empty() && marker.find(text) != std::string::npos) return true;
+    if (!text.empty() && marker.contains(text)) return true;
   for (const auto& marker : f.call_end_aliases)
-    if (!text.empty() && marker.find(text) != std::string::npos) return true;
+    if (!text.empty() && marker.contains(text)) return true;
   for (const auto& marker : f.silent_headers)
-    if (!text.empty() && marker.find(text) != std::string::npos) return true;
-  for (const auto& header : f.parameter_aliases)
-    if (!text.empty() && (header.begin.find(text) != std::string::npos ||
-                          header.name_end.find(text) != std::string::npos))
-      return true;
-  return false;
+    if (!text.empty() && marker.contains(text)) return true;
+  return std::ranges::any_of(f.parameter_aliases, [&](const auto& header) {
+    return !text.empty() && (header.begin.contains(text) || header.name_end.contains(text));
+  });
 }
 bool ToolSampling::ReasoningBoundary(std::int32_t token) const {
   return (lexical_.reasoning() || last_reasoning_boundary_) && token >= 0 &&
@@ -405,7 +403,9 @@ ToolStatus ToolSampling::Accept(std::int32_t token) {
       return std::unexpected("accepted token is outside the vocabulary");
     }
     const bool reasoning = lexical_.reasoning();
-    (void)lexical_.Push(bytes, [](ToolEvent) { return true; });
+    // The output parser reports a reply outside the grammar.
+    // NOLINTNEXTLINE(bugprone-unused-return-value)
+    (void)lexical_.Push(bytes, [](const ToolEvent&) { return true; });
     last_reasoning_boundary_ = reasoning && !lexical_.reasoning();
   } else {
     auto decoder = decoder_;
@@ -420,7 +420,7 @@ ToolStatus ToolSampling::Accept(std::int32_t token) {
     }
     decoder_ = std::move(decoder);
     const bool reasoning = lexical_.reasoning();
-    if (auto pushed = lexical_.Push(bytes, [](ToolEvent) { return true; }); !pushed) {
+    if (auto pushed = lexical_.Push(bytes, [](const ToolEvent&) { return true; }); !pushed) {
       Refuse();
       return pushed;
     }

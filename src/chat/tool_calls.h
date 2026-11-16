@@ -44,6 +44,7 @@ struct ToolDefinition {
   // The client's function object as JSON text, when the route has one. The
   // template then receives exactly the fields the client sent; otherwise the
   // fields above are normalized into one.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string function_json = {};
 };
 // Conservative peak bytes to prepay before constructing the owned request.
@@ -115,10 +116,13 @@ struct ToolParameterHeader {
   std::string begin, name_end;
 };
 struct ToolCallFormat {
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string block_begin = {}, block_end = {};  // optional wrappers; inner calls stand alone
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string call_begin = {}, call_end = {};
   // Name immediately after call_begin, terminated by name_end. For an object
   // envelope, name_key/arguments_key select fields instead.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string name_end = {};
   std::string name_key = "name", arguments_key = "arguments";
   ToolArguments arguments = ToolArguments::kJsonEnvelope;
@@ -127,14 +131,18 @@ struct ToolCallFormat {
   // call is a candidate (as vLLM and llama.cpp); a candidate that is not a
   // call is ordinary answer text in auto mode.
   bool bare_envelope = false;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string parameter_begin = {}, parameter_name_end = {}, parameter_end = {};
   // An optional parameter-header suffix says string or JSON explicitly.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string string_suffix = {}, json_suffix = {};
   bool trim_wrapping_newline = false;
   bool opener_ends_reasoning = false;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string reasoning_end = {};
   // The rendered reasoning opener. Output that starts with it opens
   // reasoning the template did not prefill (the model's own choice).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string reasoning_begin = {};
   // Object notation: strings use this delimiter; keys may be bare. null_word
   // accepts a template's spelling in addition to JSON null.
@@ -142,18 +150,24 @@ struct ToolCallFormat {
   // Alternate tagged spellings are recognized only between parameters, with
   // one exception: a call that ends with an unclosed parameter is closed by
   // the first call-end alias in that value. They never change the rendered form.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> call_end_aliases = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<ToolParameterHeader> parameter_aliases = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> call_begin_aliases = {};
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> name_end_aliases = {};
   // Exact route-only stop spellings consumed by this tool protocol. Actual
   // model/EOS stops still end generation; arbitrary substrings do not qualify.
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> continued_route_stops = {};
   bool strip_call_index = false;
   // Role and channel headers the output parser consumes as structure, never
   // answer text, wherever they occur outside a call (harmony's
   // `<|start|>assistant` before each message and `<|channel|>final<|message|>`
   // before the answer).
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::string> silent_headers = {};
   // Reasoning is a channel the chat route splits even without tools
   // (harmony's analysis channel): a request with no tools still runs this
@@ -199,10 +213,14 @@ ToolTrigger ToolTriggerFor(const ToolCallFormat& format, const ToolRequest& requ
 // call); a field the rendering does not show as whitespace stays empty, and
 // empty fields force the markers alone.
 struct ToolOpenerSpelling {
-  std::string lead = {};             // before the opener at the reply's start
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string lead = {};  // before the opener at the reply's start
+  // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string after_reasoning = {};  // before the opener right after the reasoning's end
-  std::string inner = {};            // between a block opener and its first call
-  std::string after_name = {};       // after a call's name end
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string inner = {};  // between a block opener and its first call
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string after_name = {};  // after a call's name end
 };
 ToolOpenerSpelling ToolSpellingFor(const ChatTemplate& chat_template, const ToolCallFormat& format);
 

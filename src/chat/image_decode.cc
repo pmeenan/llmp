@@ -73,7 +73,7 @@ struct PngFacts {
   std::uint32_t channels = 0, depth = 0;  // samples a pixel as coded (a palette's: 1)
   bool interlaced = false;
   std::uint64_t idat = 0;
-  std::span<const std::uint8_t> exif{};  // its last eXIf chunk's data (Pillow's)
+  std::span<const std::uint8_t> exif;  // its last eXIf chunk's data (Pillow's)
 };
 
 // The exact bytes a PNG's zlib stream inflates to: each row's filter byte
@@ -81,11 +81,13 @@ struct PngFacts {
 std::uint64_t RawBytes(const PngFacts& f) {
   const auto rows = [&](std::uint64_t w, std::uint64_t h) -> std::uint64_t {
     if (w == 0 || h == 0) return 0;
-    return h * (1 + ((w * f.channels * f.depth) + 7) / 8);
+    return h * (1 + (((w * f.channels * f.depth) + 7) / 8));
   };
   if (!f.interlaced) return rows(f.width, f.height);
-  constexpr std::array<std::uint32_t, 7> x0{0, 4, 0, 2, 0, 1, 0}, y0{0, 0, 4, 0, 2, 0, 1},
-      dx{8, 8, 4, 4, 2, 2, 1}, dy{8, 8, 8, 4, 4, 2, 2};
+  constexpr std::array<std::uint32_t, 7> x0{0, 4, 0, 2, 0, 1, 0};
+  constexpr std::array<std::uint32_t, 7> y0{0, 0, 4, 0, 2, 0, 1};
+  constexpr std::array<std::uint32_t, 7> dx{8, 8, 4, 4, 2, 2, 1};
+  constexpr std::array<std::uint32_t, 7> dy{8, 8, 8, 4, 4, 2, 2};
   std::uint64_t total = 0;
   for (std::size_t p = 0; p < 7; ++p) {
     const std::uint64_t w = f.width > x0[p] ? (f.width - x0[p] + dx[p] - 1) / dx[p] : 0;
@@ -114,7 +116,21 @@ std::expected<PngFacts, std::string> PngChunks(std::span<const std::uint8_t> b,
       f.depth = data[8];
       f.interlaced = data[12] != 0;
       const std::uint8_t color = data[9];
-      f.channels = color == 0 ? 1 : color == 2 ? 3 : color == 3 ? 1 : color == 4 ? 2 : 4;
+      switch (color) {  // grayscale, RGB, palette, gray+alpha, else RGBA
+        case 0:
+        case 3:
+          f.channels = 1;
+          break;
+        case 2:
+          f.channels = 3;
+          break;
+        case 4:
+          f.channels = 2;
+          break;
+        default:
+          f.channels = 4;
+          break;
+      }
       if ((color != 0 && color != 2 && color != 3 && color != 4 && color != 6) ||
           (f.depth != 1 && f.depth != 2 && f.depth != 4 && f.depth != 8 && f.depth != 16))
         return Refused("a PNG's color type or bit depth is invalid");
@@ -138,7 +154,7 @@ struct JpegFacts {
   std::uint32_t precision = 8;  // bits a sample
   std::uint32_t width = 0, height = 0;
   // Each component's sampling, and the frame's largest.
-  std::vector<std::pair<std::uint8_t, std::uint8_t>> sampling{};
+  std::vector<std::pair<std::uint8_t, std::uint8_t>> sampling;
   std::uint32_t hmax = 1, vmax = 1;
   // libjpeg buffers the whole image's coefficients (jdinput.c's
   // has_multiple_scans): a progressive frame, or a first scan that does not
@@ -185,7 +201,8 @@ bool Parameterless(std::uint8_t marker) {
 std::expected<JpegFacts, std::string> JpegScans(std::span<const std::uint8_t> b) {
   JpegFacts facts;
   std::vector<std::uint8_t> ids;
-  std::uint32_t hmax = 1, vmax = 1;
+  std::uint32_t hmax = 1;
+  std::uint32_t vmax = 1;
   bool have_frame = false;
   for (auto next = NextMarker(b, 2); next; next = NextMarker(b, next->second)) {
     const auto [marker, after] = *next;
@@ -253,8 +270,8 @@ std::optional<std::uint64_t> PngPeakBytes(std::uint64_t width, std::uint64_t hei
   if (width != 0 && pixels / width != height) return std::nullopt;
   if (pixels > (UINT64_MAX / 64) || encoded > (UINT64_MAX / 8) || raw > (UINT64_MAX / 8))
     return std::nullopt;
-  return std::max(encoded + raw, 2 * encoded + 2 * raw) + pixels * channels * 2 +
-         (turned ? 3 : 2) * pixels * 3;
+  return std::max(encoded + raw, (2 * encoded) + (2 * raw)) + (pixels * channels * 2) +
+         ((turned ? 3 : 2) * pixels * 3);
 }
 
 // A JPEG decode's peak bytes (libjpeg's buffers and the output), an upper
@@ -274,7 +291,8 @@ std::optional<std::uint64_t> PngPeakBytes(std::uint64_t width, std::uint64_t hei
 //     and pool headers and the coefficient rows' pointers).
 std::uint64_t JpegPeakBytes(const JpegFacts& facts, std::uint64_t output_pixels,
                             std::uint64_t output_channels, bool turned) {
-  const std::uint64_t width = facts.width, height = facts.height;
+  const std::uint64_t width = facts.width;
+  const std::uint64_t height = facts.height;
   const std::uint64_t channels = std::max<std::uint64_t>(facts.components, 1);
   std::uint64_t coefficients = 0;
   if (facts.buffered) {
@@ -428,8 +446,8 @@ std::optional<std::uint32_t> TiffOrientation(std::span<const std::uint8_t> exif)
       whole = bits == 64 ? static_cast<std::int64_t>(raw)
                          : static_cast<std::int64_t>(raw << (64U - bits)) >> (64U - bits);
     } else if (type == 5 || type == 10) {
-      std::int64_t num = static_cast<std::int64_t>(read(at, 4));
-      std::int64_t den = static_cast<std::int64_t>(read(at + 4, 4));
+      auto num = static_cast<std::int64_t>(read(at, 4));
+      auto den = static_cast<std::int64_t>(read(at + 4, 4));
       if (type == 10) {
         num = static_cast<std::int32_t>(static_cast<std::uint32_t>(num));
         den = static_cast<std::int32_t>(static_cast<std::uint32_t>(den));
@@ -509,15 +527,18 @@ std::uint32_t JpegOrientation(std::span<const std::uint8_t> b) {
 // quarter counter-clockwise; anything else is upright already.
 RgbImage Upright(RgbImage image, std::uint32_t orientation) {
   if (orientation < 2 || orientation > 8) return image;
-  const std::size_t w = image.width, h = image.height;
+  const std::size_t w = image.width;
+  const std::size_t h = image.height;
   const bool swaps = orientation >= 5;
   RgbImage out{.width = static_cast<std::uint32_t>(swaps ? h : w),
                .height = static_cast<std::uint32_t>(swaps ? w : h)};
   out.rgb.resize(image.rgb.size());
-  const std::size_t ow = out.width, oh = out.height;
+  const std::size_t ow = out.width;
+  const std::size_t oh = out.height;
   for (std::size_t y = 0; y < oh; ++y) {
     for (std::size_t x = 0; x < ow; ++x) {
-      std::size_t sx = x, sy = y;
+      std::size_t sx = x;
+      std::size_t sy = y;
       switch (orientation) {
         case 2:
           sx = w - 1 - x;
@@ -579,7 +600,7 @@ struct JpegRun {
   jpeg_decompress_struct info{};
   JpegErrors errors{};
   JpegProgress progress{};
-  std::span<const std::uint8_t> bytes{};
+  std::span<const std::uint8_t> bytes;
   bool header_only = false;
   std::uint64_t max_memory = 0;  // libjpeg's own limit, bytes
   std::uint32_t denominator = 1;
@@ -592,6 +613,7 @@ struct JpegRun {
 [[noreturn]] void JpegError(j_common_ptr info) {
   auto* errors = reinterpret_cast<JpegErrors*>(info->err);
   (*info->err->format_message)(info, errors->why.data());
+  // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp): libjpeg's error protocol
   std::longjmp(errors->jump, 1);
 }
 
@@ -602,6 +624,7 @@ void JpegMessage(j_common_ptr info, int level) {
   if (info->err->msg_code == JWRN_JPEG_EOF) {
     errors->truncated = true;
     (*info->err->format_message)(info, errors->why.data());
+    // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp): libjpeg's error protocol
     std::longjmp(errors->jump, 1);
   }
 }
@@ -613,7 +636,8 @@ void JpegPoll(j_common_ptr info) {
   if (progress->cancelled == nullptr || !(*progress->cancelled)()) return;
   progress->stopped = true;
   auto* errors = reinterpret_cast<JpegErrors*>(info->err);
-  std::snprintf(errors->why.data(), errors->why.size(), "the decode was cancelled");
+  (void)std::snprintf(errors->why.data(), errors->why.size(), "the decode was cancelled");
+  // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp): libjpeg's error protocol
   std::longjmp(errors->jump, 1);
 }
 
@@ -627,6 +651,7 @@ bool RunJpeg(JpegRun& run) {
   run.errors.pub.error_exit = JpegError;
   run.errors.pub.emit_message = JpegMessage;
   run.errors.pub.output_message = JpegSilent;
+  // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp): libjpeg's error protocol
   if (setjmp(run.errors.jump) != 0) {
     jpeg_destroy_decompress(&run.info);
     return false;
@@ -649,9 +674,9 @@ bool RunJpeg(JpegRun& run) {
   jpeg_start_decompress(&run.info);
   if (run.info.output_width != run.width || run.info.output_height != run.height ||
       run.info.output_components != (run.cmyk ? 4 : 3)) {
-    std::snprintf(run.errors.why.data(), run.errors.why.size(),
-                  "it decodes to %u x %u, not the planned %u x %u", run.info.output_width,
-                  run.info.output_height, run.width, run.height);
+    (void)std::snprintf(run.errors.why.data(), run.errors.why.size(),
+                        "it decodes to %u x %u, not the planned %u x %u", run.info.output_width,
+                        run.info.output_height, run.width, run.height);
     jpeg_destroy_decompress(&run.info);
     return false;
   }
@@ -729,14 +754,17 @@ std::expected<ImageDecodePlan, std::string> PlanImageDecode(std::span<const std:
   std::uint64_t raw = 0;
   std::optional<PngFacts> png;
   std::uint32_t denom = 1;
-  std::uint32_t width = header->width, height = header->height;  // decoded, as stored
+  std::uint32_t width = header->width;
+  std::uint32_t height = header->height;  // decoded, as stored
   if (header->format == "png") {
     // stb_image's own header parse, which decides what it would allocate,
     // must agree with the format's.
-    int w = 0, h = 0, n = 0;
+    int w = 0;
+    int h = 0;
+    int n = 0;
     if (stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &n) == 0 ||
-        w <= 0 || h <= 0 || static_cast<std::uint32_t>(w) != header->width ||
-        static_cast<std::uint32_t>(h) != header->height)
+        w <= 0 || h <= 0 || std::cmp_not_equal(w, header->width) ||
+        std::cmp_not_equal(h, header->height))
       return Refused("the image's header does not parse as one image of its stated size");
     auto facts = PngChunks(bytes);
     if (!facts) return Refused(facts.error());
@@ -769,9 +797,9 @@ std::expected<ImageDecodePlan, std::string> PlanImageDecode(std::span<const std:
       return Refused(std::format("the JPEG's header does not parse: {}", run->errors.why.data()));
     if (run->info.image_width != header->width || run->info.image_height != header->height ||
         jpeg->width != header->width || jpeg->height != header->height ||
-        run->info.data_precision != static_cast<int>(jpeg->precision) ||
+        std::cmp_not_equal(run->info.data_precision, jpeg->precision) ||
         (run->info.progressive_mode != 0) != jpeg->progressive ||
-        run->info.num_components != static_cast<int>(jpeg->components))
+        std::cmp_not_equal(run->info.num_components, jpeg->components))
       return Refused("the JPEG's header does not parse as the frame its scans code");
     orientation = JpegOrientation(bytes);
     // The options' least size is upright; the scale applies to the stored
@@ -800,7 +828,7 @@ std::expected<ImageDecodePlan, std::string> PlanImageDecode(std::span<const std:
     const int inflated = stbi_zlib_decode_buffer(
         reinterpret_cast<char*>(rows.data()), static_cast<int>(rows.size()),
         reinterpret_cast<const char*>(joined.data()), static_cast<int>(joined.size()));
-    if (inflated < 0 || static_cast<std::uint64_t>(inflated) != raw)
+    if (inflated < 0 || std::cmp_not_equal(inflated, raw))
       return Refused(std::format("the PNG's data does not inflate to its {} raw bytes", raw));
   }
   const bool swaps = orientation >= 5 && orientation <= 8;
@@ -880,7 +908,9 @@ std::expected<RgbImage, std::string> DecodeImage(std::span<const std::uint8_t> b
     if (!decoded) return decoded;
     return Upright(std::move(*decoded), plan->orientation);
   }
-  int w = 0, h = 0, n = 0;
+  int w = 0;
+  int h = 0;
+  int n = 0;
   std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
       stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &n, 3),
       &stbi_image_free);
@@ -894,7 +924,7 @@ std::expected<RgbImage, std::string> DecodeImage(std::span<const std::uint8_t> b
   const bool swaps = plan->orientation >= 5 && plan->orientation <= 8;
   const std::uint32_t stored_w = swaps ? plan->height : plan->width;
   const std::uint32_t stored_h = swaps ? plan->width : plan->height;
-  if (static_cast<std::uint32_t>(w) != stored_w || static_cast<std::uint32_t>(h) != stored_h)
+  if (std::cmp_not_equal(w, stored_w) || std::cmp_not_equal(h, stored_h))
     return Refused("the decoded image's size is not its header's");
   RgbImage out{.width = stored_w, .height = stored_h};
   const std::size_t size = std::size_t{out.width} * out.height * 3;

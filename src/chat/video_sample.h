@@ -68,8 +68,8 @@ std::string MmSs(std::uint64_t index, double fps);
 struct VideoSampling {
   std::vector<std::uint64_t> indices;
   FittedSize frame{};
-  std::uint32_t rows = 0;            // a frame's rows (cells)
-  std::vector<std::string> prefix;   // before each frame's wrap
+  std::uint32_t rows = 0;           // a frame's rows (cells)
+  std::vector<std::string> prefix;  // before each frame's wrap
 };
 
 // The sampling of a `total`-frame video of width x height at `fps`, its

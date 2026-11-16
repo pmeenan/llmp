@@ -345,6 +345,7 @@ std::partial_ordering NumericOrder(const Value& a, const Value& b) {
     return IntegerFloat(a.integer(), b.number());
   }
   if (a.kind() == Kind::kFloat) {
+    // NOLINTNEXTLINE(modernize-use-nullptr): a comparison with literal zero, not a pointer
     return 0 <=> IntegerFloat(b.integer(), a.number());
   }
   return a.integer() <=> b.integer();
@@ -767,6 +768,7 @@ bool Equal(const Value& a, const Value& b, Arena& arena) {
       const auto& y = b.str().text;
       return x.size() == y.size() && arena.Work(x.size()) && x == y;
     }
+    // NOLINTNEXTLINE(modernize-use-nullptr): a comparison with literal zero, not a pointer
     return NumericOrder(a, b) == 0;
   }
   if (a.kind() != b.kind()) {
@@ -828,6 +830,7 @@ std::expected<bool, Error> Less(const Value& a, const Value& b, Arena& arena) {
     return false;
   }
   if (a.is_number() && b.is_number() && a.kind() != Kind::kBigInt && b.kind() != Kind::kBigInt) {
+    // NOLINTNEXTLINE(modernize-use-nullptr): a comparison with literal zero, not a pointer
     return NumericOrder(a, b) < 0;
   }
   if (a.is_string() && b.is_string()) {

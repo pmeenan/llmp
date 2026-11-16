@@ -59,6 +59,7 @@ struct MediaIntakeBounds {
   // Its detail (OpenAI image_url.detail) chooses the fit's most pixels.
   std::function<std::expected<std::uint32_t, std::string>(std::uint32_t width, std::uint32_t height,
                                                           ImageDetail detail)>
+      // NOLINTNEXTLINE(readability-redundant-member-init)
       image_rows{};
 };
 

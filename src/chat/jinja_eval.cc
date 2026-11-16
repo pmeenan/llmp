@@ -783,12 +783,10 @@ class Renderer {
     }
     bool is_messages_loop = false;
     if (&out == top_level_out_ && s.expr) {
-      if (s.expr->kind == ExprKind::kName && s.expr->name == "messages") {
-        is_messages_loop = true;
-      } else if (s.expr->kind == ExprKind::kFilter && !s.expr->args.empty() && s.expr->args[0] &&
-                 s.expr->args[0]->kind == ExprKind::kName && s.expr->args[0]->name == "messages") {
-        is_messages_loop = true;
-      }
+      is_messages_loop =
+          (s.expr->kind == ExprKind::kName && s.expr->name == "messages") ||
+          (s.expr->kind == ExprKind::kFilter && !s.expr->args.empty() && s.expr->args[0] &&
+           s.expr->args[0]->kind == ExprKind::kName && s.expr->args[0]->name == "messages");
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (!arena_.Step()) {
@@ -818,7 +816,7 @@ class Renderer {
         return Bound();
       }
       if (is_messages_loop) {
-        std::string_view role = "";
+        std::string_view role;
         if (items[i].is_dict()) {
           for (const auto& [k, v] : items[i].dict().members) {
             if (k == "role" && v.is_string()) {
@@ -1568,11 +1566,10 @@ class Renderer {
             return Fail(Code::kUnsupported, "a complex power result");
           }
           if (const double power = std::pow(x, y);
-              std::isinf(power) && std::isfinite(x) && std::isfinite(y)) {
-            return Fail(Code::kRuntime, "a floating-point power overflow");
-          } else {
+              !(std::isinf(power) && std::isfinite(x) && std::isfinite(y))) {
             return Value::Float(power, trusted);
           }
+          return Fail(Code::kRuntime, "a floating-point power overflow");
         default:
           break;
       }
@@ -3911,13 +3908,12 @@ class Renderer {
 
   static bool ReadsName(const Expr& e, std::string_view target_name) {
     if (e.kind == ExprKind::kName && e.name == target_name) return true;
-    for (const auto& a : e.args) {
-      if (a && ReadsName(*a, target_name)) return true;
+    if (std::ranges::any_of(e.args,
+                            [&](const auto& a) { return a && ReadsName(*a, target_name); })) {
+      return true;
     }
-    for (const auto& [_, a] : e.kwargs) {
-      if (a && ReadsName(*a, target_name)) return true;
-    }
-    return false;
+    return std::ranges::any_of(
+        e.kwargs, [&](const auto& kw) { return kw.second && ReadsName(*kw.second, target_name); });
   }
 
   const Program& program_;

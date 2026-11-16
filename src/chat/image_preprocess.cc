@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,7 +49,7 @@ double Filter(ResizeFilter filter, double x) {
     if (-3.0 <= x && x < 3.0) {
       const auto sinc = [](double v) {
         if (v == 0.0) return 1.0;
-        const double pi_v = v * 3.141592653589793238462643383279502884;
+        const double pi_v = v * std::numbers::pi;
         return std::sin(pi_v) / pi_v;
       };
       return sinc(x) * sinc(x / 3.0);
@@ -59,13 +60,13 @@ double Filter(ResizeFilter filter, double x) {
   if (filter == ResizeFilter::kBilinear) return x < 1.0 ? 1.0 - x : 0.0;
   // Pillow's bicubic (a = -0.5).
   constexpr double a = -0.5;
-  if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
-  if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+  if (x < 1.0) return ((((a + 2.0) * x) - (a + 3.0)) * x * x) + 1;
+  if (x < 2.0) return (((((x - 5) * x) + 8) * x) - 4) * a;
   return 0.0;
 }
 
 std::uint8_t Clip8(std::int32_t v) {
-  return v < 0 ? std::uint8_t{0} : v > 255 ? std::uint8_t{255} : static_cast<std::uint8_t>(v);
+  return static_cast<std::uint8_t>(std::clamp<std::int32_t>(v, 0, 255));
 }
 
 constexpr std::size_t Z(int v) { return static_cast<std::size_t>(v); }
@@ -76,7 +77,7 @@ std::size_t Weights(ResizeFilter filter, int in, int out, std::vector<int>& boun
                     std::vector<std::int32_t>& weights) {
   double filterscale = static_cast<double>(in) / out;
   const double scale = filterscale;
-  if (filterscale < 1.0) filterscale = 1.0;
+  filterscale = std::max(filterscale, 1.0);
   const double support = FilterSupport(filter) * filterscale;
   const std::size_t ksize = (Z(static_cast<int>(std::ceil(support))) * 2) + 1;
   std::vector<double> pre(Z(out) * ksize);
@@ -85,10 +86,12 @@ std::size_t Weights(ResizeFilter filter, int in, int out, std::vector<int>& boun
     const double center = (xx + 0.5) * scale;
     double ww = 0.0;
     const double ss = 1.0 / filterscale;
+    // NOLINTNEXTLINE(bugprone-incorrect-roundings): Pillow's truncation
     int xmin = static_cast<int>(center - support + 0.5);
-    if (xmin < 0) xmin = 0;
+    xmin = std::max(xmin, 0);
+    // NOLINTNEXTLINE(bugprone-incorrect-roundings): Pillow's truncation
     int xmax = static_cast<int>(center + support + 0.5);
-    if (xmax > in) xmax = in;
+    xmax = std::min(xmax, in);
     xmax -= xmin;
     double* k = &pre[Z(xx) * ksize];
     int x = 0;
@@ -122,7 +125,9 @@ std::vector<std::uint8_t> Horizontal(const std::uint8_t* src, int in_w, int in_h
       const int xcnt = bounds[(xx * 2) + 1];
       const std::int32_t* k = &weights[xx * ksize];
       const std::uint8_t* p = row + (Z(xmin) * 3);
-      std::int32_t s0 = 1 << (kPrecisionBits - 1), s1 = s0, s2 = s0;
+      std::int32_t s0 = 1 << (kPrecisionBits - 1);
+      std::int32_t s1 = s0;
+      std::int32_t s2 = s0;
       for (int x = 0; x < xcnt; ++x, p += 3) {
         s0 += p[0] * k[x];
         s1 += p[1] * k[x];
@@ -183,12 +188,17 @@ std::expected<RgbImage, std::string> ResizeImage(const RgbImage& image, std::uin
     return std::unexpected(std::format("a resize target of {}x{} is out of range", width, height));
   if (image.width > 65536 * 64 || image.height > 65536 * 64)
     return std::unexpected("the image is too large to resize");
-  const int in_w = static_cast<int>(image.width), in_h = static_cast<int>(image.height);
-  const int out_w = static_cast<int>(width), out_h = static_cast<int>(height);
+  const int in_w = static_cast<int>(image.width);
+  const int in_h = static_cast<int>(image.height);
+  const int out_w = static_cast<int>(width);
+  const int out_h = static_cast<int>(height);
   RgbImage out{.width = width, .height = height};
-  const bool horizontal = out_w != in_w, vertical = out_h != in_h;
-  std::vector<int> hb, vb;
-  std::vector<std::int32_t> hw, vw;
+  const bool horizontal = out_w != in_w;
+  const bool vertical = out_h != in_h;
+  std::vector<int> hb;
+  std::vector<int> vb;
+  std::vector<std::int32_t> hw;
+  std::vector<std::int32_t> vw;
   const std::size_t hk = horizontal ? Weights(filter, in_w, out_w, hb, hw) : 0;
   const std::size_t vk = vertical ? Weights(filter, in_h, out_h, vb, vw) : 0;
   if (horizontal && vertical) {
@@ -259,7 +269,8 @@ std::expected<ContextFit, std::string> FitImagesToRows(const ImageInputSpec& spe
         least->rows, budget));
   // The largest scale that fits (rows grow with it): bisected to well
   // below a pixel.
-  double lo = 0.0, hi = 1.0;
+  double lo = 0.0;
+  double hi = 1.0;
   ContextFit best = *least;
   for (int i = 0; i < 40; ++i) {
     const double mid = (lo + hi) / 2.0;
@@ -289,7 +300,8 @@ std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint3
   const auto round = [](float x) { return std::round(x); };
   const auto floor = [](float x) { return std::floor(x); };
   const auto ceil = [](float x) { return std::ceil(x); };
-  const int w = static_cast<int>(width), h = static_cast<int>(height);
+  const int w = static_cast<int>(width);
+  const int h = static_cast<int>(height);
   std::int64_t w_bar = std::max(f, by(static_cast<float>(w), round));
   std::int64_t h_bar = std::max(f, by(static_cast<float>(h), round));
   const auto max_pixels = static_cast<std::int64_t>(spec.max_pixels);
@@ -343,7 +355,8 @@ std::expected<FitPlan, std::string> PlanFit(std::uint32_t width, std::uint32_t h
   const float sw = static_cast<float>(width) * scale;
   const float sh = static_cast<float>(height) * scale;
   const bool nearest = spec.pad == ResizePad::kNearest;
-  const int target_w = static_cast<int>(size->width), target_h = static_cast<int>(size->height);
+  const int target_w = static_cast<int>(size->width);
+  const int target_h = static_cast<int>(size->height);
   const int new_w = std::min(static_cast<int>(nearest ? std::round(sw) : std::ceil(sw)), target_w);
   const int new_h = std::min(static_cast<int>(nearest ? std::round(sh) : std::ceil(sh)), target_h);
   if (new_w <= 0 || new_h <= 0) return std::unexpected("the image scales to nothing");
