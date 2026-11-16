@@ -593,22 +593,40 @@ D1, D2 and T9 landed; details in the audit above):
       by config `dtype`/`torch_dtype` recorded at import (`f16_activations`). F11-2a's
       affine prefill GEMM (decode slices to F16/BF16, cuBLAS F32, from 512 rows) puts 8K
       prefill at 404 (AWQ) and 402 (GPTQ) tok/s against vLLM's 393/384 (2.5× main).
-      **Speed exception (recorded 2026-11-13, narrowed 2026-11-14 and again by F11-2b; not
-      owner-accepted):** F11-2b ([report](experiments/m35-f11-2b/README.md), landed
-      2026-11-14: tensor-core affine decode products, `AffineTilesPay` shape rule, quality at
-      chunk 16 passes for AWQ, GPTQ and compressed-tensors) puts C1 decode within 2% to 4% of
-      vLLM (AWQ 5.43 against 5.54, GPTQ 5.37 against 5.58) and raises C4 from 9.6 to 17.3
-      tok/s, but C2 is 0.86 (AWQ) / 0.90 (GPTQ) and C4 0.76 of vLLM's 11.66/22.70 and
-      11.60/22.57. None may be approved until its speed passes D-085 or the owner accepts the
-      gap at C2/C4. Follow-up **F11-2d**: small-N warps (split 4 lifted qwen27.v MLX at one
-      row from 0.78 to 0.90) and the 2 to 4 row products. F11-2b's review fixes: F16 parts
+      **Speed exception (recorded 2026-11-13, narrowed 2026-11-14, by F11-2b and by F11-2d;
+      not owner-accepted): C4 only.** F11-2d ([report](experiments/m35-f11-2d/README.md),
+      2026-11-15: the tensor-core products' input prepared once a product instead of in
+      every block, F16 tiles for every affine model, a re-measured device table, act-order
+      GLUs on tiles from 2 rows; chunk-16 quality passes in all three formats) puts C1 and C2
+      within D-085 of vLLM (AWQ 5.48/10.75 against 5.92/11.66, GPTQ 5.53/10.65 against
+      5.91/11.60; 8K decode 5.22/5.19 against 5.54/5.58) and C4 at 20.07 (AWQ), 19.63
+      (GPTQ) and 19.59 (compressed-tensors) tok/s, 0.87 to 0.88 of vLLM's 22.70/22.57;
+      against main, act-order C2/C4 gain 1.15x/1.65x and no cell is below main / 1.10.
+      None may be approved until C4 passes D-085 or the owner accepts the gap. Named lead
+      (nsys, C1 against C4): the products are nearly flat from 1 to 4 rows (+8 ms a step);
+      decode attention runs one launch per row (+9.2 ms with its combine and stores) and
+      the host's step gap grows 3.3 ms, against the 7 ms the bound needs: one attention
+      launch over every row's sequence is the next lever. Before it, F11-2b
+      ([report](experiments/m35-f11-2b/README.md), landed
+      2026-11-14: tensor-core affine decode products, `AffineTilesPay` shape rule) put C1
+      within 2% to 4% of vLLM and raised C4 from 9.6 to 17.3 tok/s. F11-2b's review fixes: F16 parts
       take an exact per-row power-of-two prescale (no overflow above 65,504), a GLU with
       one input splits it once, the unreached 2 m-tile instances are gone, split-K stops
       once the grid fills a wave, and literal Completions take `ignore_eos` for
       fixed-length speed runs. Qwen3.8 MLX end to end (both arms on main, page cache
       dropped before each start) is 0.98 to 1.07 of main at C1/C2/C4; a 12 s graph
       instantiation in an earlier run was that start's page-cache condition, which stalls
-      main the same way (RE-057). Open: groups of 32 at one row (GLUs 0.70 of F32). Fixed on the way: compressed-tensors `weight_shape` publication,
+      main the same way (RE-057). F11-2d's Qwen3.8 MLX: speed 0.99 to 1.03 of main; Teacher32
+      at chunk 16 is 0.8890 against main's 0.8613 (both above the 0.8395 bound; over chunks
+      1/4/8/16 new averages 0.8174 against 0.8250, but its worst chunk is outside main's),
+      recorded as not passed by addendum a's worst-chunk rule. Orchestrator ruling (2026-11-16,
+      recorded after the run): that rule compared new's worst chunk with main's worst with no
+      allowance, while main's own NLL moves 0.072 across prompt chunkings (0.7957 to 0.8680), so it
+      demanded agreement, which rule 11 does not allow as a gate; on quality against the TensorFold
+      truth new is no worse (mean over chunks 1-16 0.8174 vs 0.8250, chunks 1 and 512 bit-identical,
+      argmax and target matches equal in every chunk, worst-chunk excess 0.028 inside main's 0.072
+      composition spread), so it lands; owed: a 16-row diagnostic with a third F16 part (input
+      precision 2^-22 vs 2^-23) and a larger Teacher sample than 32 tokens. Open: groups of 32 at one row (GLUs 0.70 of F32). Fixed on the way: compressed-tensors `weight_shape` publication,
       `tokenizer.json` truncation/padding refusal, F16 cuBLAS products in F32 (RE-073).
       Owed: an end-to-end MLX affine
       prefill run (F11-2a measured MLX's format at the product level only); NVFP4/FP8

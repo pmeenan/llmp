@@ -124,6 +124,7 @@ struct Product {
   std::uint64_t scratch_bytes = 0;
   VectorPath vector_path = VectorPath::kAuto;  // launch.h
   std::uint32_t vector_split = 0;              // launch.h
+  std::uint32_t vector_input = 0;              // launch.h (benchmarks)
 };
 
 // The scratch an act-order product takes: rows · K F32 (a GLU's twice; a
@@ -131,6 +132,16 @@ struct Product {
 std::uint64_t PermutedProductScratch(std::uint64_t k, std::uint64_t rows);
 std::uint64_t PermutedGluScratch(std::uint64_t k, std::uint64_t rows);
 std::uint64_t PermutedGroupedScratch(std::uint64_t k, std::uint64_t pairs);
+
+// The scratch an affine weight's decode product (vector or, with `glu`,
+// vector_glu) of `rows` rows takes at most: an act-order weight's gathered
+// input (PermutedProductScratch or PermutedGluScratch, rounded up to 256
+// bytes), then the tensor-core form's input prepared once for all its
+// blocks (F11-2d, launch.h AffinePreparedBytes). 0 for other formats. With
+// less (or none), RunVector and RunVectorGlu still run: each block of the
+// tensor-core form prepares its input itself, to the same values.
+std::uint64_t AffineVectorScratch(const format::TensorFormat& format, std::uint64_t k,
+                                  std::uint64_t rows, bool glu);
 
 // Decode-shaped: 1 to 16 rows, each weight byte read once.
 Status RunVector(const Product& product, Stream stream);
@@ -177,6 +188,7 @@ struct GluProduct {
   std::uint64_t scratch_bytes = 0;
   VectorPath vector_path = VectorPath::kAuto;
   std::uint32_t vector_split = 0;
+  std::uint32_t vector_input = 0;  // launch.h (benchmarks)
 };
 Status RunVectorGlu(const GluProduct& product, Stream stream);
 

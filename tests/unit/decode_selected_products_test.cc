@@ -509,10 +509,16 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
       ASSERT_NE(at, implementations.end());
       auto call = (*source)->Lower(*at, node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
-      // An act-order weight gathers its 3 input rows first, each batch (D-133).
+      // An act-order weight gathers its 3 input rows first, each batch (D-133);
+      // an affine vector product may prepare its input first (F11-2d).
       const bool permuted = decoder == de::DecoderId::kAffinePermuted;
-      EXPECT_EQ((*call)->launches(), permuted ? 16U : 8U);
-      EXPECT_EQ((*call)->scratch_bytes(), permuted ? de::PermutedProductScratch(256, 3) : 0U);
+      const bool affine_vector = tmpl == de::Template::kVector &&
+                                 (permuted || decoder == de::DecoderId::kAffineSplit);
+      EXPECT_EQ((*call)->launches(), ((permuted ? 2U : 1U) + (affine_vector ? 1U : 0U)) * 8U);
+      EXPECT_EQ((*call)->scratch_bytes(),
+                affine_vector ? de::AffineVectorScratch(format, 256, 3, false)
+                : permuted    ? de::PermutedProductScratch(256, 3)
+                              : 0U);
       // A different matrix count cannot be hidden by equal total elements.
       auto wrong = outputs;
       wrong[0].desc.format.shape = ir::ShapeOf({130, 6, 2, 2});
@@ -568,8 +574,11 @@ TEST(DecodeSelectedProducts, EverySameAndMixedGluPairLowersInBothOperandOrders) 
       node.SetParams(params);
       auto call = (*source)->Lower(impl, node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
-      // An act-order gate and up gather each by its own order first (D-133).
-      EXPECT_EQ((*call)->launches(), bound->gate == de::DecoderId::kAffinePermuted ? 6U : 2U);
+      // An act-order gate and up gather each by its own order first (D-133);
+      // an affine gate's product may prepare its input first (F11-2d).
+      const bool permuted = bound->gate == de::DecoderId::kAffinePermuted;
+      const bool affine = permuted || bound->gate == de::DecoderId::kAffineSplit;
+      EXPECT_EQ((*call)->launches(), ((permuted ? 3U : 1U) + (affine ? 1U : 0U)) * 2U);
     }
   }
 }
@@ -844,7 +853,11 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupedProductsLowerAcrossRowAddressab
 
       auto call = (*source)->Lower(*impl, node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
-      EXPECT_EQ((*call)->launches(), groups);
+      // An affine weight's vector product may prepare its input first
+      // (F11-2d): it then takes AffineVectorScratch.
+      const bool prepares =
+          c_info.decoder == de::DecoderId::kAffineSplit && (*call)->scratch_bytes() != 0;
+      EXPECT_EQ((*call)->launches(), groups * (prepares ? 2U : 1U));
     }
 
     const auto glu_impl = std::ranges::find(
@@ -878,7 +891,8 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupedProductsLowerAcrossRowAddressab
 
       auto glu_call = (*source)->Lower(*glu_impl, glu_node, glu_inputs, glu_outputs);
       ASSERT_TRUE(glu_call) << glu_call.error().detail;
-      EXPECT_EQ((*glu_call)->launches(), groups);
+      EXPECT_EQ((*glu_call)->launches(),
+                groups * (c_info.decoder == de::DecoderId::kAffineSplit ? 2U : 1U));
     }
   }
 }

@@ -1412,8 +1412,11 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
   struct Fmt {
     std::string_view name;
     format::EncodingParams params;
+    Layout layout = Layout::kSplit;
   };
-  const std::array<Fmt, 4> formats = {
+  // gptq.ao: GPTQ's act-order form (D-133's permuted_split, a random input
+  // order a weight), whose GLU reads two gathered inputs (F11-2d).
+  const std::array<Fmt, 5> formats = {
       {{"awq",
         {.bits = 4,
          .group = 128,
@@ -1422,13 +1425,16 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
          .f16_activations = true}},
        {"gptq", {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true}},
        {"mlx", {.bits = 4, .group = 64, .scale = format::AffineScale::kBF16}},
-       {"mlx32", {.bits = 4, .group = 32, .scale = format::AffineScale::kBF16}}}};
+       {"mlx32", {.bits = 4, .group = 32, .scale = format::AffineScale::kBF16}},
+       {"gptq.ao",
+        {.bits = 4, .group = 128, .scale = format::AffineScale::kF16, .zero_point = true},
+        Layout::kPermutedSplit}}};
   std::mt19937 rng(17);
   for (const Fmt& fm : formats) {
     for (const Shape& s : kShapes) {
       if (!only.empty() && !s.name.starts_with(only) && fm.name != only) continue;
       const auto k = static_cast<std::uint64_t>(s.k), n = static_cast<std::uint64_t>(s.n);
-      format::TensorFormat f = Format(Encoding::kAffine, Layout::kSplit, s.k, s.n);
+      format::TensorFormat f = Format(Encoding::kAffine, fm.layout, s.k, s.n);
       f.params = fm.params;
       std::uint64_t bytes = 0;
       for (const auto& e : format::PartsOf(f).value().parts()) bytes += e.bytes;
@@ -1440,8 +1446,15 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
           auto& sp = parts.emplace_back();
           for (const auto& e : format::PartsOf(f).value().parts()) {
             std::vector<std::uint8_t> v(e.bytes);
-            if (e.role == PartRole::kBlockScales ||
-                (e.role == PartRole::kBiases && !fm.params.zero_point)) {
+            if (e.role == PartRole::kInputOrder) {  // a permutation of K a matrix
+              std::vector<std::uint32_t> order(static_cast<std::size_t>(k));
+              for (std::size_t m = 0; m < v.size() / (order.size() * 4); ++m) {
+                std::iota(order.begin(), order.end(), 0U);
+                std::shuffle(order.begin(), order.end(), rng);
+                std::memcpy(v.data() + (m * order.size() * 4), order.data(), order.size() * 4);
+              }
+            } else if (e.role == PartRole::kBlockScales ||
+                       (e.role == PartRole::kBiases && !fm.params.zero_point)) {
               for (std::size_t j = 0; j + 1 < v.size(); j += 2) {
                 const bool bf16 = fm.params.scale == format::AffineScale::kBF16;
                 auto h = static_cast<std::uint16_t>((bf16 ? 0x3A00U : 0x2000U) + (rng() % 0x0100U));
@@ -1464,6 +1477,9 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
         float* x = b.Upload(Normal(k * r64, 5));
         auto* y0 = Pointer<float>(b.Allocate(n * r64 * 4));
         auto* y1 = Pointer<float>(b.Allocate(n * r64 * 4));
+        // The scratch production gives the products (F11-2d's prepared input).
+        const std::uint64_t scratch_bytes = decode::AffineVectorScratch(f, k, r64, s.glu);
+        void* scratch = scratch_bytes != 0 ? Pointer<void>(b.Allocate(scratch_bytes)) : nullptr;
         const auto product = [&](float* y, std::size_t r) {
           return decode::Product{.weight = {.format = f, .parts = gate[r % copies]},
                                  .outputs = n,
@@ -1479,7 +1495,7 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
         // shape, and the shape's own choice (production), each checked
         // against the F32 kernel's outputs.
         const auto run = [&](void* stream, float* y, std::size_t r, decode::VectorPath path,
-                             std::uint32_t split = 0) -> Status {
+                             std::uint32_t split = 0, std::uint32_t input = 0) -> Status {
           if (s.glu) {
             const decode::GluProduct p{.gate = {.format = f, .parts = gate[r % copies]},
                                        .up = {.format = f, .parts = up[r % copies]},
@@ -1490,13 +1506,19 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
                                        .x_stride = k,
                                        .y = y,
                                        .y_stride = n,
+                                       .scratch = scratch,
+                                       .scratch_bytes = scratch_bytes,
                                        .vector_path = path,
-                                       .vector_split = split};
+                                       .vector_split = split,
+                                       .vector_input = input};
             return decode::RunVectorGlu(p, stream);
           }
           decode::Product p = product(y, r);
+          p.scratch = scratch;
+          p.scratch_bytes = scratch_bytes;
           p.vector_path = path;
           p.vector_split = split;
+          p.vector_input = input;
           return decode::RunVector(p, stream);
         };
         const std::string name =
@@ -1514,6 +1536,23 @@ void AffineDecode(Bench& b, std::string_view only, bool splits) {
                     }),
                     b.Ours([&, y1, path](void* stream, std::size_t r) -> Status {
                       return run(stream, y1, r, path);
+                    })},
+                   y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
+        }
+        // The tensor-core form with each block preparing its input itself,
+        // the prepared input read from global memory, and the prepared
+        // input at any size (forced), against the device's choice (F11-2d).
+        for (const std::uint32_t input : {1U, 3U, 4U}) {
+          b.Report(std::format("affine_decode.{}", fm.name), shape, rows,
+                   {name + (input == 1U   ? ".tiles.inblock"
+                            : input == 3U ? ".tiles.global"
+                                          : ".tiles.prep"),
+                    name + ".tiles"},
+                   {b.Ours([&, y0, input](void* stream, std::size_t r) -> Status {
+                      return run(stream, y0, r, decode::VectorPath::kTiles, 0, input);
+                    }),
+                    b.Ours([&, y1](void* stream, std::size_t r) -> Status {
+                      return run(stream, y1, r, decode::VectorPath::kTiles);
                     })},
                    y0, y1, static_cast<std::size_t>(n * r64), 1e-3);
         }

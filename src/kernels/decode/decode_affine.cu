@@ -45,12 +45,11 @@ Status LaunchAffineGrouped(const Args& a, Stream stream) {
 // one group.
 //
 //   A: the codes minus the zero point (AWQ, GPTQ, compressed-tensors), or
-//      minus 8 (MLX, whose bias then becomes b + 8 s), exact in the tile
-//      element (F16 for kAffineF16Tiles, BF16 otherwise);
+//      minus 8 (MLX, whose bias then becomes b + 8 s), exact in F16 (the
+//      tiles' element for every model since F11-2d);
 //   B: column c holds part c % kParts of input row c / kParts, the F32
-//      input split into a sum of kParts elements of that type (F16 two
-//      rounded, BF16 three truncated), within 2^-22 or 2^-23 of it. F16
-//      first scales each input row by a power of two that puts its largest
+//      input split into a sum of two rounded F16 parts, within 2^-22 of
+//      it. Each input row is first scaled by a power of two that puts its largest
 //      |x| in [2^14, 2^15) (exact: F16's range then holds every value, and
 //      the row's output is scaled back, again exactly, before its row
 //      scale), so no input overflows F16 or loses its precision below it;
@@ -84,32 +83,12 @@ struct Element2<__half> {
   static constexpr float kMagicValue = 1024.0f;
   static constexpr int kParts = 2;
 };
-template <>
-struct Element2<__nv_bfloat16> {
-  using Type = __nv_bfloat162;
-  static constexpr std::uint32_t kMagic = 0x43004300U;  // 128 in each half
-  static constexpr float kMagicValue = 128.0f;
-  static constexpr int kParts = 3;
-};
-
-template <class T>
-__device__ __forceinline__ float ElementToFloat(T v) {
-  if constexpr (std::is_same_v<T, __half>) {
-    return __half2float(v);
-  } else {
-    return __bfloat162float(v);
-  }
-}
 
 template <class T>
 __device__ __forceinline__ std::uint32_t PackPair(T lo, T hi) {
-  if constexpr (std::is_same_v<T, __half>) {
-    return static_cast<std::uint32_t>(__half_as_ushort(lo)) |
-           (static_cast<std::uint32_t>(__half_as_ushort(hi)) << 16U);
-  } else {
-    return static_cast<std::uint32_t>(__bfloat16_as_ushort(lo)) |
-           (static_cast<std::uint32_t>(__bfloat16_as_ushort(hi)) << 16U);
-  }
+  static_assert(std::is_same_v<T, __half>, "the vector tiles are F16 (F11-2d)");
+  return static_cast<std::uint32_t>(__half_as_ushort(lo)) |
+         (static_cast<std::uint32_t>(__half_as_ushort(hi)) << 16U);
 }
 
 // Codes j and j + 4 of an 8-code word minus the centre, exact:
@@ -197,6 +176,10 @@ __device__ __forceinline__ void CpAsync16(void* to, const void* from) {
   const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(at), "l"(from) : "memory");
 }
+__device__ __forceinline__ void CpAsync4(void* to, const void* from) {
+  const auto at = static_cast<std::uint32_t>(__cvta_generic_to_shared(to));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" : : "r"(at), "l"(from) : "memory");
+}
 __device__ __forceinline__ void CpAsyncCommit() {
   asm volatile("cp.async.commit_group;\n" : : : "memory");
 }
@@ -251,29 +234,13 @@ __device__ __forceinline__ float InversePow2(float s) {
 
 // One part of eight input values (one code word's), packed in the word's
 // fragment order: pair u holds values u and u + 4. Part e is the residual
-// after parts 0 to e - 1, rounded (F16) or truncated (BF16) to the element;
-// the parts sum to the input within 2^-22 (two F16) or 2^-23 (three BF16).
+// after parts 0 to e - 1, rounded to F16; the two parts sum to the
+// (prescaled) input within 2^-22.
 template <class T>
 __device__ __forceinline__ void InputPart(const float (&v)[8], std::uint32_t e,
                                           std::uint32_t (&out)[4]) {
   constexpr int kParts = Element2<T>::kParts;
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-    std::uint32_t bits[8];
-#pragma unroll
-    for (int l = 0; l < 8; ++l) bits[l] = __float_as_uint(v[l]);
-#pragma unroll
-    for (int s = 0; s + 1 < kParts; ++s) {
-      if (static_cast<std::uint32_t>(s) < e) {
-#pragma unroll
-        for (int l = 0; l < 8; ++l) {
-          const float high = __uint_as_float(bits[l] & 0xFFFF0000U);
-          bits[l] = __float_as_uint(__uint_as_float(bits[l]) - high);
-        }
-      }
-    }
-#pragma unroll
-    for (int u = 0; u < 4; ++u) out[u] = __byte_perm(bits[u], bits[u + 4], 0x7632);
-  } else {
+  {
     float r[8];
 #pragma unroll
     for (int l = 0; l < 8; ++l) r[l] = v[l];
@@ -292,6 +259,173 @@ __device__ __forceinline__ void InputPart(const float (&v)[8], std::uint32_t e,
   }
 }
 
+// F16: an input row's power-of-two scale 2^(15 - e) from the bits m of its
+// largest |x| over all of K (an unsigned maximum of the magnitudes' bits),
+// m in [2^(e - 1), 2^e), so the scaled largest is in [2^14, 2^15); 1 for a
+// row of zeros or one holding an infinity or NaN.
+__device__ __forceinline__ float AffineScaleOfMost(std::uint32_t m) {
+  float scale = 1.0f;
+  if (m != 0U && m < 0x7F800000U) {
+    int e = 0;
+    (void)frexpf(__uint_as_float(m), &e);  // m in [2^(e - 1), 2^e)
+    const int k = max(-126, min(126, 15 - e));
+    scale = __int_as_float((127 + k) << 23);
+  }
+  return scale;
+}
+
+// The largest |x| bits of one input row's k values (k / 4 a multiple of
+// nothing in particular), over every thread of the block: each thread a
+// stretch, a warp's maximum, then the block's in `most` (zeroed before).
+__device__ __forceinline__ void AffineRowMost(const float* x, std::uint32_t k,
+                                              std::uint32_t* most) {
+  const auto* xp = reinterpret_cast<const uint4*>(x);
+  const std::uint32_t k4 = k / 4U;
+  std::uint32_t m = 0U;
+#pragma unroll 4
+  for (std::uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
+    const uint4 v = __ldg(xp + i);
+    m = max(m, max(max(v.x & 0x7FFFFFFFU, v.y & 0x7FFFFFFFU),
+                   max(v.z & 0x7FFFFFFFU, v.w & 0x7FFFFFFFU)));
+  }
+  m = __reduce_max_sync(0xFFFFFFFFU, m);
+  if ((threadIdx.x & 31U) == 0U) atomicMax(most, m);
+}
+
+// Word wq (0 to 15) of a chunk in a lane's fragment order: pair slot
+// ((gs kWpl + rem % kWpl) 4 + rem / kWpl) of the chunk's 16, where gs is the
+// word's group and rem its word in the group (kWpl a lane's words of a
+// group): lane q then reads the 16 bytes at slot i 4 + q for its word i.
+template <int kP>
+__device__ __forceinline__ std::uint32_t AffineWordSlot(std::uint32_t wq) {
+  constexpr std::uint32_t kWpl = 4U / kP;
+  constexpr std::uint32_t kGroupWords = 16U / kP;
+  const std::uint32_t gs = wq / kGroupWords;
+  const std::uint32_t rem = wq % kGroupWords;
+  return (((gs * kWpl) + (rem % kWpl)) * 4U) + (rem / kWpl);
+}
+
+// The prepared input (launch.h AffinePreparedBytes) of `inputs` inputs of
+// `rows` rows: parts[in][column][chunk][16 slots] (columns t kParts + e), sums[in][row][k / 32] and scales[in][row].
+struct AffinePrepared {
+  uint4* parts;
+  float* sums;
+  float* scales;
+  std::uint64_t parts_per_input;  // uint4s
+  std::uint32_t sums_per_row;     // floats
+};
+// (launch.h's AffinePreparedBytes regions, which are host-only.)
+__device__ __forceinline__ AffinePrepared AffinePreparedAt(void* base, std::uint32_t k,
+                                                           std::uint32_t rows,
+                                                           std::uint32_t inputs) {
+  const auto align = [](std::uint64_t b) { return (b + 255U) / 256U * 256U; };
+  auto* bytes = static_cast<std::uint8_t*>(base);
+  const std::uint64_t each = std::uint64_t{rows} * k * 4U;  // AffinePreparedPartsBytes
+  const std::uint64_t parts = align(inputs * each);
+  const std::uint64_t sums = align(std::uint64_t{inputs} * rows * (k / 32U) * 4U);
+  return {.parts = reinterpret_cast<uint4*>(bytes),
+          .sums = reinterpret_cast<float*>(bytes + parts),
+          .scales = reinterpret_cast<float*>(bytes + parts + sums),
+          .parts_per_input = each / 16U,
+          .sums_per_row = k / 32U};
+}
+
+// F11-2d: an affine tensor-core product's input prepared once for every
+// block of the product (which otherwise each split all of it): a block a
+// stretch of kAffinePrepareChunks chunks of one input row (y) of one input
+// (z). Each value is the same as the product's own convert computes: the
+// row's F16 scale from its largest |x| over all of K (each block finds it),
+// the parts of each word of eight values (InputPart), and each group's sum
+// of the scaled values, its words' sums joined over adjacent lanes in the
+// same order.
+inline constexpr std::uint32_t kAffinePrepareChunks = 32;
+template <class T, int kP, bool kOffset>
+__global__ void __launch_bounds__(kAffineWarps * 32)
+    AffinePrepareKernel(const float* x, const float* x2, std::uint64_t x_stride, std::uint32_t k,
+                        std::uint32_t rows, void* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr std::uint32_t kParts = Element2<T>::kParts;
+  constexpr bool kScaled = std::is_same_v<T, __half>;
+  constexpr std::uint32_t kGroupWords = 16U / kP;
+  static_assert((kAffinePrepareChunks * 16U) % (kAffineWarps * 32U) == 0, "whole warps a group");
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t in = blockIdx.z;
+  const std::uint32_t chunks = k / kAffineChunk;
+  const AffinePrepared to = AffinePreparedAt(out, k, rows, gridDim.z);
+  const float* const xr = (in == 0U ? x : x2) + (static_cast<std::uint64_t>(t) * x_stride);
+#if __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();  // x is the previous kernel's
+  // The product may launch now: it waits for this grid's writes before it
+  // reads any of them (its own cudaGridDependencySynchronize).
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+  float scale = 1.0f;
+  if constexpr (kScaled) {
+    __shared__ std::uint32_t most;
+    if (threadIdx.x == 0U) most = 0U;
+    __syncthreads();
+    AffineRowMost(xr, k, &most);
+    __syncthreads();
+    scale = AffineScaleOfMost(most);
+    if (blockIdx.x == 0U && threadIdx.x == 0U) to.scales[(in * rows) + t] = scale;
+  }
+  const std::uint32_t c_begin = blockIdx.x * kAffinePrepareChunks;
+  const std::uint32_t c_end = min(c_begin + kAffinePrepareChunks, chunks);
+  for (std::uint32_t item = (c_begin * 16U) + threadIdx.x; item - threadIdx.x < c_end * 16U;
+       item += kAffineWarps * 32U) {
+    const std::uint32_t cc = item / 16U;
+    const std::uint32_t wq = item % 16U;
+    const bool valid = cc < c_end;
+    float v[8] = {};
+    if (valid) {
+      const auto* xp = reinterpret_cast<const float4*>(xr + (cc * kAffineChunk) + (8U * wq));
+      const float4 v0 = __ldg(xp);
+      const float4 v1 = __ldg(xp + 1);
+      v[0] = v0.x;
+      v[1] = v0.y;
+      v[2] = v0.z;
+      v[3] = v0.w;
+      v[4] = v1.x;
+      v[5] = v1.y;
+      v[6] = v1.z;
+      v[7] = v1.w;
+      if constexpr (kScaled) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) v[l] *= scale;
+      }
+    }
+    uint4* const parts = to.parts + (in * to.parts_per_input);
+#pragma unroll
+    for (std::uint32_t e = 0; e < kParts; ++e) {
+      std::uint32_t o[4];
+      InputPart<T>(v, e, o);
+      const std::uint32_t col = (t * kParts) + e;
+      if (valid)
+        parts[(((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) + AffineWordSlot<kP>(wq)] =
+            make_uint4(o[0], o[1], o[2], o[3]);
+    }
+    if constexpr (kOffset) {
+      float sum = v[0];
+#pragma unroll
+      for (int e = 1; e < 8; ++e) sum += v[e];
+#pragma unroll
+      for (std::uint32_t o = 1; o < kGroupWords; o *= 2U)
+        sum += __shfl_xor_sync(0xFFFFFFFFU, sum, static_cast<int>(o));
+      if (valid && wq % kGroupWords == 0U)
+        to.sums[(((in * rows) + t) * to.sums_per_row) + (cc * kP) + (wq / kGroupWords)] = sum;
+    }
+  }
+#else
+  (void)x;
+  (void)x2;
+  (void)x_stride;
+  (void)k;
+  (void)rows;
+  (void)out;
+  __trap();
+#endif
+}
+
 // kGlu: gate (a.w) and up (a.w2), each a warp of its own beside the
 // other's (the up's reads a.x2 when set), joined through shared memory;
 // kOffset: the weights carry biases (the input's sums are needed); kNt: n-tiles of
@@ -299,7 +433,17 @@ __device__ __forceinline__ void InputPart(const float (&v)[8], std::uint32_t e,
 // groups a chunk of kAffineChunk values (1, 2 or 4: groups of 128 or more,
 // 64, 32). A lane reads each group's words at q: the chunk's mma steps
 // take one group each, which then takes its scale.
-template <class T, int kNt, int kP, bool kGlu, bool kOffset>
+// kInput: where the input's parts come from. kAffineInputOwn: each block
+// stages and converts its own (xrows, sub). F11-2d: the parts, group sums
+// and row scales were prepared once for every block (AffinePrepareKernel,
+// in a.prepared), and nothing is staged or converted here (xrows 0, sub 4):
+// kAffineInputRing copies each stage's parts and sums with its codes
+// (cp.async, a ring of kStages beside them); kAffineInputGlobal reads each
+// lane's from global memory (L2) as its chunk is summed.
+inline constexpr int kAffineInputOwn = 0;
+inline constexpr int kAffineInputRing = 1;
+inline constexpr int kAffineInputGlobal = 2;
+template <class T, int kNt, int kP, bool kGlu, bool kOffset, int kInput>
 __global__ void __launch_bounds__(kAffineWarps * 32)
     AffineVectorKernel(const Args a, const std::uint32_t split, const std::uint32_t xrows,
                        const std::uint32_t sub) {
@@ -374,14 +518,30 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   const std::uint32_t inputs = a.x2 != nullptr && a.x2 != a.x ? 2U : 1U;  // AffineInputs
   const std::uint32_t cols = a.rows * kParts;
   const std::uint32_t sub_words = sub * 16U;
+  // kPrepared: both in a ring of kStages, [stage][input]...
+  constexpr bool kPrepared = kInput != kAffineInputOwn;
+  // Ring slots of parts and sums: kStages (ring), one (each block's own:
+  // sub chunks), none (global).
+  constexpr std::uint32_t kRing = kInput == kAffineInputRing  ? kStages
+                                  : kInput == kAffineInputOwn ? 1U
+                                                              : 0U;
+  const std::uint32_t ring_parts = inputs * split * cols * sub_words;  // uint4s a ring slot
+  const std::uint32_t ring_sums = kOffset ? inputs * split * a.rows * 16U : 0U;  // floats
   uint4* const xsplit = reinterpret_cast<uint4*>(xs + (kStages * split * xrows * kXStage));
-  float* const xsum = reinterpret_cast<float*>(xsplit + (inputs * split * cols * sub_words));
+  float* const xsum = reinterpret_cast<float*>(xsplit + (kRing * ring_parts));
   // F16 (AffineScaleBytes): each input row's power-of-two scale, [input][row].
   constexpr bool kScaled = std::is_same_v<T, __half>;
-  float* const xscale = xsum + (kOffset ? inputs * split * a.rows * 16U : 0U);
+  float* const xscale = xsum + (kRing * ring_sums);
   const std::uint32_t self = kGlu && inputs == 2U ? op : 0U;
-  const uint4* const bsplit = xsplit + (((self * split) + kw) * cols * sub_words);
-  const float* const bsum = xsum + (((self * split) + kw) * a.rows * 16U);
+  // This warp's input and split part's parts and sums (of the stage being
+  // summed: the ring slot's, kPrepared).
+  const uint4* bsplit = xsplit + (((self * split) + kw) * cols * sub_words);
+  const float* bsum = xsum + (((self * split) + kw) * a.rows * 16U);
+  const AffinePrepared prepared =
+      kPrepared ? AffinePreparedAt(a.prepared, a.w.k, a.rows, inputs) : AffinePrepared{};
+  // kAffineInputGlobal: this warp's input's prepared parts and sums.
+  const uint4* const gparts = prepared.parts + (self * prepared.parts_per_input);
+  const float* const gsums = prepared.sums + (self * a.rows * prepared.sums_per_row);
   // Chunks u0 to u0 + sub - 1 of stage st, every input's, split part's and
   // row's: a thread a word of eight values, a group's words in adjacent
   // lanes (its sum reduced over them in a fixed order). Each row's parts
@@ -470,8 +630,44 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
                   a.x + (static_cast<std::uint64_t>(t) * a.x_stride) + (c0 * kAffineChunk) + at);
     }
   };
+  // kPrepared: stage st's parts and sums of every input and split part, into
+  // ring slot st % kStages (each column's 4 chunks are 64 contiguous 16-byte
+  // slots; odd columns' slots XOR 4 as convert writes them).
+  const auto issue_prepared = [&](std::uint32_t st) {
+    if (st >= block_stages) return;
+    const std::uint32_t chunks_all = a.w.k / kAffineChunk;
+    uint4* const to = xsplit + ((st % kStages) * ring_parts);
+    for (std::uint32_t i = threadIdx.x; i < ring_parts; i += kAffineWarps * 32U) {
+      const std::uint32_t j = i % 64U;
+      const std::uint32_t col = (i / 64U) % cols;
+      const std::uint32_t sp = (i / (64U * cols)) % split;
+      const std::uint32_t in = i / (64U * cols * split);
+      const std::uint32_t cc = part_begin(sp) + (st * kAffineStageChunks) + (j / 16U);
+      if (cc >= part_begin(sp + 1U)) continue;
+      CpAsync16(to + (i - j) + (j ^ ((col & 1U) * 4U)),
+                prepared.parts + (in * prepared.parts_per_input) +
+                    (((static_cast<std::uint64_t>(col) * chunks_all) + cc) * 16U) + (j % 16U));
+    }
+    if constexpr (kOffset) {
+      float* const sums_to = xsum + ((st % kStages) * ring_sums);
+      for (std::uint32_t i = threadIdx.x; i < ring_sums; i += kAffineWarps * 32U) {
+        const std::uint32_t j = i % 16U;  // the stage's group: chunk j / kP's group j % kP
+        const std::uint32_t t = (i / 16U) % a.rows;
+        const std::uint32_t sp = (i / (16U * a.rows)) % split;
+        const std::uint32_t in = i / (16U * a.rows * split);
+        const std::uint32_t cc = part_begin(sp) + (st * kAffineStageChunks) + (j / kP);
+        if (j >= kAffineStageChunks * kP || cc >= part_begin(sp + 1U)) continue;
+        CpAsync4(sums_to + i, prepared.sums + (((in * a.rows) + t) * prepared.sums_per_row) +
+                                  (cc * kP) + (j % kP));
+      }
+    }
+  };
   const auto issue = [&](std::uint32_t st) {
-    issue_x(st);
+    if constexpr (kInput == kAffineInputRing) {
+      issue_prepared(st);
+    } else if constexpr (kInput == kAffineInputOwn) {
+      issue_x(st);
+    }
     const std::uint32_t c0 = c + (st * kAffineStageChunks);
     if (st < stages && c0 + (copy_byte / kAffineChunkBytes) < c_end) {
       std::uint8_t* to = staged + ((st % kStages) * kStageBytes);
@@ -550,7 +746,13 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
         for (int j = 0; j < kNt; ++j) {
           const std::uint32_t col = (8U * static_cast<std::uint32_t>(j)) + g;
           uint4 b = make_uint4(0U, 0U, 0U, 0U);
-          if (col < cols) b = bsplit[(col * sub_words) + (slot ^ ((col & 1U) * 4U))];
+          if constexpr (kInput == kAffineInputGlobal) {
+            if (col < cols)
+              b = __ldg(gparts + (((static_cast<std::uint64_t>(col) * chunks) + cc) * 16U) +
+                        (static_cast<std::uint32_t>(i) * 4U) + q);
+          } else {
+            if (col < cols) b = bsplit[(col * sub_words) + (slot ^ ((col & 1U) * 4U))];
+          }
           xb[j][0] = b.x;
           xb[j][1] = b.y;
           xb[j][2] = b.z;
@@ -584,8 +786,17 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
               ((c0 / kParts) * 16U) + (u * kP) + static_cast<std::uint32_t>(s);
           const std::uint32_t at1 =
               (((c0 + 1U) / kParts) * 16U) + (u * kP) + static_cast<std::uint32_t>(s);
-          s0[j] = c0 < cols ? bsum[at0] : 0.0f;
-          s1[j] = c0 + 1U < cols ? bsum[at1] : 0.0f;
+          if constexpr (kInput == kAffineInputGlobal) {
+            const auto global = [&](std::uint32_t t) {
+              return __ldg(gsums + (t * prepared.sums_per_row) + (cc * kP) +
+                           static_cast<std::uint32_t>(s));
+            };
+            s0[j] = c0 < cols ? global(c0 / kParts) : 0.0f;
+            s1[j] = c0 + 1U < cols ? global((c0 + 1U) / kParts) : 0.0f;
+          } else {
+            s0[j] = c0 < cols ? bsum[at0] : 0.0f;
+            s1[j] = c0 + 1U < cols ? bsum[at1] : 0.0f;
+          }
         }
       }
 #pragma unroll
@@ -650,40 +861,23 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
   // other rows); 1 for a row of zeros or one holding an infinity or NaN
   // (its output is then the F32 kernel's inf or NaN as well). Written
   // before the first stage's barrier, read by convert and the epilogue.
-  if constexpr (kScaled) {
+  // kPrepared: the prepared scales (AffinePrepareKernel's, the same values).
+  if constexpr (kScaled && kPrepared) {
+    if (threadIdx.x < inputs * a.rows) xscale[threadIdx.x] = prepared.scales[threadIdx.x];
+  } else if constexpr (kScaled) {
     // Every thread a stretch of each row: the largest |x|'s bits (an
     // unsigned maximum orders finite values as their magnitudes and puts
     // infinities and NaNs above them), joined in shared memory.
     auto* const most = reinterpret_cast<std::uint32_t*>(xscale);
-    const std::uint32_t k4 = a.w.k / 4U;
     if (threadIdx.x < inputs * a.rows) most[threadIdx.x] = 0U;
     __syncthreads();
     for (std::uint32_t it = 0; it < inputs * a.rows; ++it) {
       const std::uint32_t t = it % a.rows;
-      const auto* xp = reinterpret_cast<const uint4*>((it < a.rows ? a.x : a.x2) +
-                                                      (static_cast<std::uint64_t>(t) * a.x_stride));
-      std::uint32_t m = 0U;
-#pragma unroll 4
-      for (std::uint32_t i = threadIdx.x; i < k4; i += kAffineWarps * 32U) {
-        const uint4 v = __ldg(xp + i);
-        m = max(m, max(max(v.x & 0x7FFFFFFFU, v.y & 0x7FFFFFFFU),
-                       max(v.z & 0x7FFFFFFFU, v.w & 0x7FFFFFFFU)));
-      }
-      m = __reduce_max_sync(0xFFFFFFFFU, m);
-      if (lane == 0U) atomicMax(most + it, m);
+      AffineRowMost((it < a.rows ? a.x : a.x2) + (static_cast<std::uint64_t>(t) * a.x_stride),
+                    a.w.k, most + it);
     }
     __syncthreads();
-    if (threadIdx.x < inputs * a.rows) {
-      const std::uint32_t m = most[threadIdx.x];
-      float scale = 1.0f;
-      if (m != 0U && m < 0x7F800000U) {
-        int e = 0;
-        (void)frexpf(__uint_as_float(m), &e);  // m in [2^(e - 1), 2^e)
-        const int k = max(-126, min(126, 15 - e));
-        scale = __int_as_float((127 + k) << 23);
-      }
-      xscale[threadIdx.x] = scale;
-    }
+    if (threadIdx.x < inputs * a.rows) xscale[threadIdx.x] = AffineScaleOfMost(most[threadIdx.x]);
   }
   for (std::uint32_t st = 0; st < block_stages; st += kStages) {
 #pragma unroll
@@ -696,9 +890,15 @@ __global__ void __launch_bounds__(kAffineWarps * 32)
       load_groups(sk + kStages - 1U, gq[(k + kStages - 1) % kStages]);
       const std::uint8_t* at = staged + (static_cast<std::uint32_t>(k) * kStageBytes);
       const std::uint32_t c0 = c + (sk * kAffineStageChunks);
+      if constexpr (kInput == kAffineInputRing) {  // this stage's ring slot
+        bsplit = xsplit + (static_cast<std::uint32_t>(k) * ring_parts) +
+                 (((self * split) + kw) * cols * sub_words);
+        bsum = xsum + (static_cast<std::uint32_t>(k) * ring_sums) +
+               (((self * split) + kw) * a.rows * 16U);
+      }
 #pragma unroll 1  // one chunk's code, run four times
       for (std::uint32_t u = 0; u < kAffineStageChunks; ++u) {
-        if (u % sub == 0U) {
+        if (!kPrepared && u % sub == 0U) {
           if (u != 0U) __syncthreads();  // the last chunks' parts are read
           convert(sk, u);
           __syncthreads();
@@ -831,7 +1031,7 @@ inline constexpr int kAffineResidentBlocks = 2;
 // depends on the rows. 0 when the device cannot hold a block.
 // Returns the shared bytes a block of the instance may take (the device's
 // opt-in), 0 when it cannot hold the codes' stages.
-template <class T, int kNt, int kP, bool kGlu, bool kOffset>
+template <class T, int kNt, int kP, bool kGlu, bool kOffset, int kInput = kAffineInputOwn>
 std::uint32_t AffinePrepare() {
   static std::atomic<int> cache[16] = {};  // bytes, -1 refused, 0 unknown
   int device = 0;
@@ -845,7 +1045,7 @@ std::uint32_t AffinePrepare() {
       cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) ==
           cudaSuccess &&
       static_cast<std::uint32_t>(optin) >= kAffineSharedBytes &&
-      cudaFuncSetAttribute(AffineVectorKernel<T, kNt, kP, kGlu, kOffset>,
+      cudaFuncSetAttribute(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kInput>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, optin) == cudaSuccess;
   if (device < 16) cache[device].store(ok ? optin : -1, std::memory_order_relaxed);
   return ok ? static_cast<std::uint32_t>(optin) : 0U;
@@ -862,7 +1062,7 @@ int AffineBlocksPerSm() {
   int blocks = 0;
   if (AffinePrepare<T, 1, kP, kGlu, kOffset>() == 0 ||
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &blocks, AffineVectorKernel<T, 1, kP, kGlu, kOffset>, kAffineWarps * 32,
+          &blocks, AffineVectorKernel<T, 1, kP, kGlu, kOffset, kAffineInputOwn>, kAffineWarps * 32,
           kAffineSharedBytes) != cudaSuccess ||
       blocks < 0)
     blocks = 0;
@@ -902,9 +1102,9 @@ std::uint32_t AffineXBytes(std::uint32_t optin) {
 // Launches an instance, programmatically (PDL) where the device and the
 // instance's binary take it (sm_90 on): its prologue overlaps the previous
 // kernel's tail. false when the launch fails.
-template <class Kernel>
-bool AffineLaunch(Kernel kernel, dim3 grid, std::uint32_t bytes, cudaStream_t s, const Args& a,
-                  std::uint32_t split, std::uint32_t xrows, std::uint32_t sub) {
+template <class... Params, class... Values>
+bool AffineLaunch(void (*kernel)(Params...), dim3 grid, std::uint32_t bytes, cudaStream_t s,
+                  const Values&... values) {
   // Per device: the instances share one binary, so its version is theirs.
   static std::atomic<int> cache[16] = {};  // 2 programmatic, 1 not, 0 unknown
   int device = 0;
@@ -934,11 +1134,11 @@ bool AffineLaunch(Kernel kernel, dim3 grid, std::uint32_t bytes, cudaStream_t s,
     config.stream = s;
     config.attrs = &attribute;
     config.numAttrs = 1;
-    if (cudaLaunchKernelEx(&config, kernel, a, split, xrows, sub) == cudaSuccess) return true;
+    if (cudaLaunchKernelEx(&config, kernel, values...) == cudaSuccess) return true;
     (void)cudaGetLastError();  // the fallback reports its own launch
     return false;
   }
-  kernel<<<grid, kAffineWarps * 32, bytes, s>>>(a, split, xrows, sub);
+  kernel<<<grid, kAffineWarps * 32, bytes, s>>>(values...);
   return true;
 }
 
@@ -1013,6 +1213,23 @@ std::uint32_t AffineSplitOf(const Args& a, int sms) {
   return best;
 }
 
+bool AffineOffset(const Operand& p) {
+  return (p.scale_type & kAffineZeroPoint) == 0 && p.biases != nullptr;
+}
+
+// Whether the weight's shape takes the tensor-core form by default: the
+// device's measured table (affine_tiles.h) by the product's codes, the
+// tiles' form and kind, and, for kAutoRows only, the rows.
+template <bool kGlu>
+AffineTilesKind AffineKindOf(const Args& a) {
+  return !kGlu                   ? AffineTilesKind::kPlain
+         : AffineInputs(a) == 1U ? AffineTilesKind::kGlu
+                                 : AffineTilesKind::kGlu2;
+}
+template <bool kGlu>
+std::uint64_t AffineCodes(const Args& a) {
+  return static_cast<std::uint64_t>(a.outputs) * a.w.k / 2U * (kGlu ? 2U : 1U);
+}
 template <class T, int kP, bool kGlu, bool kOffset>
 Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
   const std::uint32_t split = AffineSplitOf<T, kP, kGlu, kOffset>(a, sms);
@@ -1030,6 +1247,43 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     if (optin == 0) return false;
     constexpr std::uint32_t kRowBytes = kAffineStages * kAffineStageChunks * kAffineChunk * 4U;
     const std::uint32_t budget = AffineXBytes<T, kP, kGlu, kOffset>(optin);
+    // F11-2d: the input prepared once for every block, when the caller gave
+    // the scratch and a ring of kAffineStages stages of its parts and sums
+    // fits beside the codes (the residency stays the codes' own).
+    const std::uint32_t inputs = AffineInputs(a);
+    const std::uint32_t ring =
+        kAffineStages *
+            ((inputs * split * a.rows * Element2<T>::kParts * kAffineStageChunks * 256U) +
+             (kOffset ? inputs * split * a.rows * 16U * 4U : 0U)) +
+        AffineScaleBytes<T>(inputs, a.rows);
+    // vector_input (benchmarks): 1 each block's own, 2 the ring, 3 global,
+    // 4 prepared (the ring where it fits, else global) at any size.
+    // By the device's measured table (affine_tiles.h), unless forced.
+    const bool prepared =
+        a.vector_input != 1U && a.prepared != nullptr &&
+        (a.vector_input != 0U ||
+         AffinePreparedRule(AffineDeviceOf().arch, sms, kP, kOffset, AffineKindOf<kGlu>(a),
+                            AffineCodes<kGlu>(a), a.rows)) &&
+        reinterpret_cast<std::uintptr_t>(a.prepared) % 16U == 0 &&
+        a.prepared_bytes >= AffinePreparedBytes(a.w.k, a.rows, inputs);
+    const bool use_ring =
+        a.vector_input == 2U || ((a.vector_input == 0U || a.vector_input == 4U) && ring <= budget);
+    if (prepared && (a.vector_input != 2U || ring <= budget)) {
+      const dim3 prep_grid(
+          (a.w.k / kAffineChunk + kAffinePrepareChunks - 1U) / kAffinePrepareChunks, a.rows,
+          inputs);
+      const auto product = [&]<int kInput>(std::uint32_t bytes) {
+        if (AffinePrepare<T, kNt, kP, kGlu, kOffset, kInput>() == 0 || bytes > optin) return false;
+        if (!AffineLaunch(AffinePrepareKernel<T, kP, kOffset>, prep_grid, 0, s, a.x,
+                          inputs == 2U ? a.x2 : a.x, a.x_stride, a.w.k, a.rows, a.prepared))
+          return false;
+        return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kInput>, grid, bytes, s,
+                            a, split, 0U, kAffineStageChunks);
+      };
+      if (use_ring) return product.template operator()<kAffineInputRing>(kAffineSharedBytes + ring);
+      return product.template operator()<kAffineInputGlobal>(kAffineSharedBytes +
+                                                             AffineScaleBytes<T>(inputs, a.rows));
+    }
     // The split inputs first, for a stage's chunks if they fit (else two,
     // else one: AffineSplitOf keeps one chunk's room at 16 rows), then the
     // staged rows.
@@ -1044,8 +1298,8 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
       xrows = min(a.rows, (budget - need) / (kRowBytes * split));
     const std::uint32_t bytes = kAffineSharedBytes + (xrows * split * kRowBytes) + need;
     if (bytes > optin) return false;
-    return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset>, grid, bytes, s, a, split,
-                        xrows, sub);
+    return AffineLaunch(AffineVectorKernel<T, kNt, kP, kGlu, kOffset, kAffineInputOwn>, grid, bytes,
+                        s, a, split, xrows, sub);
   };
   constexpr std::uint32_t kParts = Element2<T>::kParts;
   const std::uint32_t columns = (a.rows * kParts) + 7U;
@@ -1054,10 +1308,9 @@ Status LaunchAffineVectorAs(const Args& a, int sms, Stream stream) {
     ok = launch.template operator()<1>();
   } else if (columns < 24U) {
     ok = launch.template operator()<2>();
-  } else if (kParts == 2U || columns < 40U) {
-    ok = launch.template operator()<4>();
   } else {
-    ok = launch.template operator()<6>();
+    static_assert(kParts == 2U, "16 rows' parts fill four n-tiles");
+    ok = launch.template operator()<4>();
   }
   if (!ok) return LaunchAffineFallback<kGlu>(a, stream);
   return Launched(kGlu ? "llmp.decode.vector_glu" : "llmp.decode.vector");
@@ -1077,21 +1330,10 @@ Status LaunchAffineVectorElement(const Args& a, std::uint32_t groups, bool offse
                 : LaunchAffineVectorGroups<T, kGlu, false>(a, groups, sms, stream);
 }
 
-bool AffineOffset(const Operand& p) {
-  return (p.scale_type & kAffineZeroPoint) == 0 && p.biases != nullptr;
-}
-
-// Whether the weight's shape takes the tensor-core form by default: the
-// device's measured table (affine_tiles.h) by the product's codes, the
-// tiles' form and kind, and, for kAutoRows only, the rows.
 template <bool kGlu>
 bool AffineTilesPay(const Args& a, std::uint32_t groups, const AffineDevice& device) {
-  const std::uint64_t codes = static_cast<std::uint64_t>(a.outputs) * a.w.k / 2U * (kGlu ? 2U : 1U);
-  // An act-order GLU's two gathered inputs were not measured (F32).
-  if (kGlu && AffineInputs(a) != 1U) return false;
-  return AffineTilesRule(device.arch, device.sms, (a.w.scale_type & kAffineF16Tiles) != 0, groups,
-                         AffineOffset(a.w), kGlu, codes, a.rows,
-                         a.vector_path == VectorPath::kAutoRows);
+  return AffineTilesRule(device.arch, device.sms, groups, AffineOffset(a.w), AffineKindOf<kGlu>(a),
+                         AffineCodes<kGlu>(a), a.rows, a.vector_path == VectorPath::kAutoRows);
 }
 
 template <bool kGlu>
@@ -1106,14 +1348,14 @@ Status LaunchAffineVector(const Args& a, Stream stream) {
               (a.vector_path == VectorPath::kTiles || AffineTilesPay<kGlu>(a, groups, device));
   if constexpr (kGlu) {
     fast = fast && AffineGroupsPerChunk(a.w2) == groups && a.w2.k == a.w.k && x_aligned(a.x2) &&
-           AffineOffset(a.w2) == AffineOffset(a.w) &&
-           ((a.w.scale_type ^ a.w2.scale_type) & kAffineF16Tiles) == 0;
+           AffineOffset(a.w2) == AffineOffset(a.w);
   }
   if (!fast) return LaunchAffineFallback<kGlu>(a, stream);
-  const bool offset = AffineOffset(a.w);
-  if ((a.w.scale_type & kAffineF16Tiles) != 0)
-    return LaunchAffineVectorElement<__half, kGlu>(a, groups, offset, device.sms, stream);
-  return LaunchAffineVectorElement<__nv_bfloat16, kGlu>(a, groups, offset, device.sms, stream);
+  // F16 tiles for every model (F11-2d): the codes are exact in either
+  // element, and the prescaled two F16 parts keep the F32 input's range and
+  // its precision within 2^-22, as BF16's three parts did within 2^-23, in
+  // two thirds of the columns.
+  return LaunchAffineVectorElement<__half, kGlu>(a, groups, AffineOffset(a.w), device.sms, stream);
 }
 
 constexpr DecoderKernels AffineSplitKernels() {

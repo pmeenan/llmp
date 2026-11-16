@@ -655,6 +655,119 @@ TEST_F(DecodeGpuTest, AffineVectorOfEveryGroupAndSplit) {
   }
 }
 
+// F11-2d: the tensor-core form's input prepared once for every block (in the
+// caller's AffineVectorScratch), read through the ring beside the codes or
+// from global memory, gives exactly what each block preparing its own gives,
+// for the plain product and the GLU (one shared input, or an act-order GLU's
+// two gathered ones), every group, form and row count (split K forced to 1
+// and 2; the forms forced, then the device's choice). The scratch's first bytes,
+// written only by the prepared path, show that it ran at one row.
+TEST_F(DecodeGpuTest, AffinePreparedInputMatchesEachBlocksOwn) {
+  if (arch_ < 80) GTEST_SKIP() << "no tensor-core form below sm_80";
+  constexpr std::uint64_t kK = 2048;
+  for (const DecoderId id : {DecoderId::kAffineSplit, DecoderId::kAffinePermuted}) {
+    for (const std::uint16_t group : {std::uint16_t{32}, std::uint16_t{64}, std::uint16_t{128}}) {
+      for (const int form : {0, 1, 2}) {  // biases, zero points, zero points in F16
+        const auto make = [&] {
+          HostWeight host = MakeWeight(id, kK, kN, 1, rng_, true, 2, 128, 128, form != 0, group);
+          if (form == 2) {
+            host.format.params.scale = format::AffineScale::kF16;
+            host.format.params.f16_activations = true;
+          }
+          return Upload(host);
+        };
+        const auto gate = make();
+        const auto up = make();
+        const bool permuted = id == DecoderId::kAffinePermuted;
+        for (const std::uint64_t rows : {1U, 2U, 3U, 4U, 8U, 16U}) {
+          for (const bool glu : {false, true}) {
+            const std::string what =
+                std::format("{}.{} group {} form {} rows {}", glu ? "vector_glu" : "vector",
+                            decode::DecoderName(id), group, form, rows);
+            SCOPED_TRACE(what);
+            const Inputs x = MakeInputs(rows, kK, rng_);
+            const std::uint64_t y_stride = kOutputs + 3;
+            // Each block's own: no scratch, or only an act-order gather's.
+            const std::uint64_t gather = !permuted ? 0
+                                         : glu     ? decode::PermutedGluScratch(kK, rows)
+                                                   : decode::PermutedProductScratch(kK, rows);
+            const std::uint64_t full = decode::AffineVectorScratch(gate->format, kK, rows, glu);
+            ASSERT_GT(full, gather);
+            const Buffer own_scratch(std::max<std::uint64_t>(gather, 16));
+            const Buffer prepared_scratch(full);
+            prepared_scratch.Fill(0xFF);
+            const std::uint64_t outputs = glu ? kOutputs - 2 : kOutputs;
+            const auto run = [&](const Buffer& y, const Buffer& scratch, std::uint64_t bytes,
+                                 std::uint32_t input, std::uint32_t split) {
+              void* const at = bytes != 0 ? scratch.as<void>() : nullptr;
+              if (glu) {
+                return decode::RunVectorGlu({.gate = gate->weight(),
+                                             .gate_first = kFirst,
+                                             .up = up->weight(),
+                                             .up_first = kFirst + 2,
+                                             .outputs = outputs,
+                                             .glu = {.kind = ir::GluKind::kSwiGlu},
+                                             .x = x.device->as<float>(),
+                                             .rows = rows,
+                                             .x_stride = x.stride,
+                                             .y = y.as<float>(),
+                                             .y_stride = y_stride,
+                                             .scratch = at,
+                                             .scratch_bytes = bytes,
+                                             .vector_path = decode::VectorPath::kTiles,
+                                             .vector_split = split,
+                                             .vector_input = input},
+                                            nullptr);
+              }
+              return decode::RunVector({.weight = gate->weight(),
+                                        .first = kFirst,
+                                        .outputs = outputs,
+                                        .x = x.device->as<float>(),
+                                        .rows = rows,
+                                        .x_stride = x.stride,
+                                        .y = y.as<float>(),
+                                        .y_stride = y_stride,
+                                        .scratch = at,
+                                        .scratch_bytes = bytes,
+                                        .vector_path = decode::VectorPath::kTiles,
+                                        .vector_split = split,
+                                        .vector_input = input},
+                                       nullptr);
+            };
+            // Split K 1 and 2 (the split parts' boundaries in the ring and
+            // in global memory; a GLU takes at most 2).
+            for (const std::uint32_t split : {1U, 2U}) {
+              const Buffer y_own(rows * y_stride * sizeof(float));
+              const auto own = run(y_own, own_scratch, gather, 1, split);
+              ASSERT_TRUE(own.has_value()) << own.error();
+              const std::vector<float> a = y_own.Get<float>();
+              // Prepared: the ring where it fits beside the codes (else global
+              // memory), then global memory forced, then the device's choice.
+              for (const std::uint32_t input : {4U, 3U, 0U}) {
+                const Buffer y_prepared(rows * y_stride * sizeof(float));
+                const auto prep = run(y_prepared, prepared_scratch, full, input, split);
+                ASSERT_TRUE(prep.has_value()) << prep.error();
+                const std::vector<float> b = y_prepared.Get<float>();
+                for (std::uint64_t t = 0; t < rows; ++t)
+                  for (std::uint64_t j = 0; j < outputs; ++j)
+                    ASSERT_EQ(std::bit_cast<std::uint32_t>(a[(t * y_stride) + j]),
+                              std::bit_cast<std::uint32_t>(b[(t * y_stride) + j]))
+                        << "split " << split << ", input form " << input << ", row " << t
+                        << " output " << j;
+              }
+            }
+            if (rows == 1) {  // the prepared parts follow the gathered input
+              const std::vector<std::uint32_t> head = prepared_scratch.Get<std::uint32_t>();
+              const std::uint64_t at = (gather + 255U) / 256U * 256U / 4U;
+              EXPECT_NE(head[at], 0xFFFFFFFFU) << "the prepared path did not run";
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // The affine prefill path (F11-2a): the input and each slice of weight rows
 // rounded to BF16 (F16 with f16_activations), then cuBLAS in F32. Within the
 // tile product's bound of the exact product, across a slice boundary (K 4096:
@@ -3151,11 +3264,15 @@ TEST_F(DecodeGpuTest, SelectedGluCapturesSameAndMixedFormatsInBothOperandOrders)
       node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu, .swapped = swapped});
       auto call = source->Lower(impl, node, inputs, outputs);
       ASSERT_TRUE(call) << Failed(call)->detail;
-      // Act-order gate and up (two weights, two orders) gather into the scratch.
-      ASSERT_LE((*call)->scratch_bytes(), gate->scratch_bytes);
-      auto bound = (*call)->Bind(impl, *launch,
-                                 {.base = reinterpret_cast<std::uintptr_t>(gate->scratch_ptr()),
-                                  .bytes = gate->scratch_bytes});
+      // Act-order gate and up (two weights, two orders) gather into the
+      // scratch; an affine GLU prepares its input there too (F11-2d).
+      const std::uint64_t bytes = (*call)->scratch_bytes();
+      if (gate->scratch_bytes != 0) ASSERT_LE(bytes, gate->scratch_bytes);
+      Buffer scratch(std::max<std::uint64_t>(bytes, 16));
+      auto bound = (*call)->Bind(
+          impl, *launch,
+          {.base = bytes == 0 ? 0 : reinterpret_cast<std::uintptr_t>(scratch.as<void>()),
+           .bytes = bytes});
       ASSERT_TRUE(bound) << Failed(bound)->detail;
       ASSERT_TRUE((*bound)->Run(native));  // load modules outside capture
       ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);

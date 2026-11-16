@@ -1761,3 +1761,26 @@ against 17.7. Ordinary counters found the cause: per-token time grew five times 
   head. An 8-head tile padded for ratios like 5, as upstream builds it, is an unmeasured lead.
 - **Result:** Scout 8K/32K decode is 20.0/18.0 tok/s against llama.cpp's 17.6/16.2. The two fixes
   were measured together. [Report](experiments/m35-f7-llama4-scout/README.md#3b-decode-at-depth-chunk-aware-reads-and-the-vector-decode-rule).
+
+### Affine decode products' input prepared once a product — 2026-11-15 (F11-2d)
+
+F11-2b's tensor-core affine vector kernel prepared its input (the per-row F16 prescale and the
+F16/BF16 parts) in every block, so input work grew with rows x blocks (896 blocks for Llama 3.3
+70B's gate/up GLU) while the weight bytes did not. Llama's products are now nearly flat from 1 to 4
+rows on the GB10.
+
+- **One preparation a product.** `AffinePrepareKernel` writes each row's prescale, its F16 parts
+  in fragment order and (MLX) each group's input sum to the call's scratch; the product kernel
+  copies each stage's share into a 2-stage `cp.async` ring beside the codes, or reads it from L2
+  where the ring would lower residency. The bits equal each block's own preparation. It is a
+  speed-only feature: `AffinePreparedRule` (per device, groups, offset form, kind and rows) runs it
+  only where the 3-pass sweep showed it winning (GB10 AWQ down_proj at 4 rows 699 to 609 us, v_proj
+  43 to 31); elsewhere each block prepares its own.
+- **F16 tiles for BF16 models too.** Codes minus the zero point are exact in F16, and the exact
+  power-of-two prescale keeps two F16 parts within 2^-22 of the F32 input: two thirds of BF16's
+  columns, so 4 rows fit one n-tile.
+- **Act-order two-input GLUs on tiles from 2 rows** (GB10 at 4 rows 2,559 to 1,106 us).
+- **Result:** Llama 3.3 70B C4 decode 19.16 to 20.07 tok/s (AWQ), 11.90 to 19.63 (GPTQ); C1/C2
+  within D-085 of vLLM, C4 0.87 to 0.88 of it. What remains at C4 is outside the products:
+  decode attention runs one launch per row (+9.2 ms a step at C4 with its combine and stores) and
+  the host's step gap grows 3.3 ms. [Report](experiments/m35-f11-2d/README.md).

@@ -89,7 +89,37 @@ struct Args {
   // shared memory and K take it; benchmarks only), 0 the device's choice.
   VectorPath vector_path = VectorPath::kAuto;
   std::uint32_t vector_split = 0;
+  // kVector and kVectorGlu over affine weights: device scratch of at least
+  // AffinePreparedBytes(k, rows, inputs) bytes (16-byte aligned) in which
+  // the tensor-core form prepares its input once for all its blocks (F11-2d),
+  // or null for each block to prepare it itself (the same values).
+  void* prepared = nullptr;
+  std::uint64_t prepared_bytes = 0;
+  // A forced input form of the tensor-core form (benchmarks only): 0 the
+  // device's choice, 1 each block's own, 2 the prepared ring, 3 the prepared
+  // input read from global memory, 4 prepared by the ring where it fits and
+  // global otherwise, at any size (2 to 4 only with `prepared`).
+  std::uint32_t vector_input = 0;
 };
+
+// The affine tensor-core form's prepared input (F11-2d): for each input,
+// its rows' parts in fragment order (two F16 parts a value),
+// then every input's group sums (at most k / 32 a row), then every input's
+// row scales (one F32 a row), each region 256-byte aligned. 0 when k is not
+// a multiple of 128 (no tensor-core form).
+constexpr std::uint64_t AffinePreparedAlign(std::uint64_t bytes) {
+  return (bytes + 255U) / 256U * 256U;
+}
+constexpr std::uint64_t AffinePreparedPartsBytes(std::uint64_t k, std::uint64_t rows) {
+  return rows * k * 4U;  // two F16 parts a value
+}
+constexpr std::uint64_t AffinePreparedBytes(std::uint64_t k, std::uint64_t rows,
+                                            std::uint64_t inputs) {
+  if (k == 0 || k % 128U != 0 || rows == 0 || inputs == 0) return 0;
+  return AffinePreparedAlign(inputs * AffinePreparedPartsBytes(k, rows)) +
+         AffinePreparedAlign(inputs * rows * (k / 32U) * 4U) +
+         AffinePreparedAlign(inputs * rows * 4U);
+}
 
 // An act-order product's input (D-133): out[t, i] = x[t, order[i]] for i < k,
 // t < rows (0 where order[i] >= k), row t of out at out + t * k.

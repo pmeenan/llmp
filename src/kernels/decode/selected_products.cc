@@ -442,8 +442,14 @@ class Call final : public SelectedCall {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && g->tmpl == Template::kDequantGemm)
       return DequantGemmScratch(g->k, g->outputs, g->rows);
-    // Act-order weights (D-133): the input gathered by the order, reused by
-    // every batch in turn on the call's stream.
+    // Affine decode products: an act-order weight's input gathered by the
+    // order (D-133), then the tensor-core form's prepared input (F11-2d),
+    // reused by every batch in turn on the call's stream.
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_); g && g->tmpl == Template::kVector)
+      return AffineVectorScratch(g->weight.format, g->k, g->rows, false);
+    if (const auto* g = std::get_if<GluGeometry>(&geometry_))
+      return AffineVectorScratch(g->gate.format, g->k, g->rows, true);
+    // Act-order weights' other templates (D-133): the gathered input.
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_);
         g && DecoderOf(g->weight.format) == DecoderId::kAffinePermuted)
       return PermutedProductScratch(g->k, g->rows);
@@ -451,6 +457,14 @@ class Call final : public SelectedCall {
         g && DecoderOf(g->gate.format) == DecoderId::kAffinePermuted)
       return PermutedGluScratch(g->k, g->rows);
     return 0;
+  }
+  // An affine weight's vector or vector_glu product (AffineVectorScratch).
+  bool affine_vector() const {
+    if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
+      return g->tmpl == Template::kVector &&
+             AffineVectorScratch(g->weight.format, g->k, g->rows, false) != 0;
+    const auto& g = std::get<GluGeometry>(geometry_);
+    return AffineVectorScratch(g.gate.format, g.k, g.rows, true) != 0;
   }
   bool permuted() const {
     if (const auto* g = std::get_if<SingleGeometry>(&geometry_))
@@ -469,9 +483,11 @@ class Call final : public SelectedCall {
       const std::uint64_t slice = std::max<std::uint64_t>(DequantGemmSlice(g->k, g->outputs), 1);
       return (1 + (2 * ((g->outputs + slice - 1) / slice))) * g->batches2 * g->batches3;
     }
-    // An act-order product gathers first (a GLU's gate and up each).
+    // An act-order product gathers first (a GLU's gate and up each); an
+    // affine decode product may prepare its input first (F11-2d).
     const std::uint64_t each =
-        !permuted() ? 1 : (std::holds_alternative<GluGeometry>(geometry_) ? 3 : 2);
+        (!permuted() ? 1 : (std::holds_alternative<GluGeometry>(geometry_) ? 3 : 2)) +
+        (affine_vector() ? 1 : 0);
     return each * std::visit([](const auto& g) { return g.batches2 * g.batches3; }, geometry_);
   }
   std::expected<std::unique_ptr<BoundSelectedCall>, Failure> Bind(
@@ -500,7 +516,8 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
-      if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm || permuted()) {
+      if (g.tmpl == Template::kVectorI16 || g.tmpl == Template::kDequantGemm || permuted() ||
+          affine_vector()) {
         const auto bytes = scratch_bytes();
         if (workspace.base == 0 ||
             workspace.base % std::max<std::uint64_t>(alignof(i16::I16Block), 16) ||
@@ -509,14 +526,17 @@ class Call final : public SelectedCall {
               g.tmpl == Template::kDequantGemm
                   ? "affine prefill GEMM workspace is absent, misaligned, short or overflows"
               : permuted() ? "act-order product workspace is absent, misaligned, short or overflows"
-                           : "I16 product workspace is absent, misaligned, short or overflows");
+              : affine_vector()
+                  ? "affine decode product workspace is absent, misaligned, short or overflows"
+                  : "I16 product workspace is absent, misaligned, short or overflows");
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
             return Reject(g.tmpl == Template::kDequantGemm
                               ? "affine prefill GEMM workspace overlaps operands"
-                          : permuted() ? "act-order product workspace overlaps operands"
-                                       : "I16 product workspace overlaps operands");
+                          : permuted()      ? "act-order product workspace overlaps operands"
+                          : affine_vector() ? "affine decode product workspace overlaps operands"
+                                            : "I16 product workspace overlaps operands");
         }
       }
       if (g.tmpl == Template::kDequantGemm && static_cast<Runtime&>(launch).blas == nullptr)
@@ -540,15 +560,15 @@ class Call final : public SelectedCall {
         return std::unexpected(disjoint.error());
       if (AddressOf(g.x.facts()) % 16 != 0 || AddressOf(g.y.facts()) % 4 != 0)
         return Reject("selected product input or output is misaligned");
-      if (permuted()) {
+      if (permuted() || affine_vector()) {
         const auto bytes = scratch_bytes();
         if (workspace.base == 0 || workspace.base % 16 || workspace.bytes < bytes ||
             bytes > UINT64_MAX - workspace.base)
-          return Reject("act-order GLU workspace is absent, misaligned, short or overflows");
+          return Reject("affine GLU workspace is absent, misaligned, short or overflows");
         for (const auto tensor : std::span(all).first(all_count)) {
           const auto f = tensor.facts();
           if (workspace.base < AddressOf(f) + f.bytes && AddressOf(f) < workspace.base + bytes)
-            return Reject("act-order GLU workspace overlaps operands");
+            return Reject("affine GLU workspace overlaps operands");
         }
       }
     }

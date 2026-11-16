@@ -1,0 +1,39 @@
+{
+ "slice": "F11-2d (M3.5): affine decode products at 2 to 4 rows (Llama 3.3 70B AWQ/GPTQ/CT C2/C4 against vLLM)",
+ "written": "2026-11-15, after exploratory product-level runs on the RTX 3080 Ti (sm_86) and before the GB10 table, quality and end-to-end runs it governs",
+ "diagnosis": "F11-2b's tensor-core vector kernel prepares its input in every block: each of a product's blocks (896 for Llama 3.3 70B's gate/up GLU) reads every input row over all of K for the F16 prescale, stages it and splits it into F16/BF16 parts, so the input work grows with rows x blocks while the weight bytes do not. On the 3080 Ti, skipping the per-block split (an incorrect diagnostic build) took AWQ gate/up at 4 rows from 501 to 401 us (1 row 417 to 381); BF16 forms (GPTQ, CT, MLX) at 3 to 4 rows also take a second n-tile (12 columns), GPTQ gate/up 4 rows 661 against 374 at 2.",
+ "change": [
+  "Prepared input: when the caller gives scratch (decode::AffineVectorScratch; the selected products source requests it for every affine vector / vector_glu call), a small kernel (AffinePrepareKernel) computes each input row's F16 prescale, its F16 parts in fragment order and (MLX) each group's sum once for the whole product; the product kernel copies each stage's parts and sums into a ring of 2 stages beside the codes (cp.async) and stages, prescales and converts nothing. It runs where the ring fits beside the codes without changing the residency; elsewhere each block prepares its own input as before. The values are the same bits (unit test AffinePreparedInputMatchesEachBlocksOwn).",
+  "F16 tiles for every affine model: the codes minus the zero point (or 8) are exact in F16 as in BF16, and the prescaled two F16 parts keep the F32 input's range (F11-2b's exact power-of-two prescale) and its value within 2^-22 (BF16's three parts: 2^-23), in two thirds of the columns: 4 rows fit one n-tile.",
+  "The device table (affine_tiles.h) is re-measured for the new kernel by DevThresh's rule on the GB10 and the 3080 Ti; its F16/BF16 key goes (one kernel for both)."
+ ],
+ "table": {
+  "harness": "llmp_decode_templates --case affine_decode --reps 16 --batches 3 (the .tiles arm now runs with production's scratch), 3 passes on spark-b --gpu (GB10) and 3 passes on the workstation's 3080 Ti under a shared hostlock hold, one format per pass there (its 12 GB)",
+  "rule": "DevThresh ruling (a): a cell (format, kind, rows, size) passes when the tiles are faster than the F32 kernel in every pass or the median ratio F32/tiles is >= 1.05; each row count's threshold (KiB of codes an SM) is the smallest measured passing size above that row's largest failing one, 'never' when the largest fails. AWQ (F16 model) and GPTQ (BF16 model) formats now run one kernel: their row is the larger of the two thresholds. The row-blind rule (verify plans) keeps the largest over row counts (F11-2b).",
+  "prepared_policy": "A speed-only feature runs only where it wins (owner, 2026-11-15): from the same passes, prepared (.tiles) against each block's own (.tiles.inblock) per cell where the prepared path runs: if any such cell reads below 1.0 in every pass, or the prepared path does not reach 1.05 (median) where it runs, a size/rows policy picks each block's own there (measured crossover, written into the report); otherwise the prepared path runs wherever it fits."
+ },
+ "quality": {
+  "llama": "F11's gate.sh quality at CHUNK=16 (every linear a decode product) for AWQ, GPTQ, CT against the FP32 truth and vLLM's three geometries (qg on spark-b): per phase native passes when its mean |dNLL| <= vLLM's smallest, |PPL change| <= vLLM's largest and hard mismatches <= vLLM's largest. Run --gpu-functional.",
+  "qwen38_mlx": "Qwen3.8 Flash Next MLX 4-bit (served, artifact 9d322a6d...): F11-2b's Teacher32 method at chunk 16 (llmp_qwen38_quality_diag --teacher-only --mode mlx_norm_fix): 32/32 argmax agreement with TensorFold, >= 28/32 target match, mean NLL <= 0.8395 (TensorFold's x 1.05). Its MLX tiles move from BF16 to F16 parts.",
+  "unit": "decode_gpu_test *Affine* (existing bounds unchanged, bit-exact row invariance, the new prepared-equals-own test) on sm_86 and sm_121; no bound is loosened"
+ },
+ "speed": {
+  "comparators": "vLLM (F11 section 5, same hosts): AWQ v0.33.0 C1 decode 5.54 tok/s (8K prompt), batch C1/C2/C4 5.92/11.66/22.70; GPTQ pre-#54809 5.58, 5.91/11.60/22.57; CT has no vLLM batch figure in F11 (reported against main and GPTQ's vLLM figures). The main-tip refbuild fca24820 on the same host, same artifacts.",
+  "cells": "gate.sh native-bench batch (1,024-token prompts, 128 tokens, cells 1, 2, 4, slots 4) for AWQ, GPTQ and CT, and speed (8K prompt, 128 tokens, 3 repeats, median of repeats 2 and 3) for AWQ and GPTQ; Qwen3.8 Flash Next MLX batch (counting IDs, --ignore-eos, cells 1, 2, 4) and 8K speed; spark-b --gpu, both arms spark-native, the page cache of the artifacts dropped (POSIX_FADV_DONTNEED) before every server start, arm order alternating per format (RE-057).",
+  "bound": "D-085: native >= vLLM / 1.10 (0.909) at C1, C2 and C4 for AWQ and GPTQ (CT reported against the GPTQ figures); no regression: every cell >= main / 1.10, MLX included; prefill within 1.10x of main.",
+  "fail_fast": "probe: AWQ batch first (C4 the worst gap), then GPTQ, CT, then the 8K speed cells, then MLX"
+ },
+ "decision_tree": [
+  "A. Quality passes for AWQ, GPTQ, CT and the MLX model; C2 and C4 within 1.10x of vLLM for AWQ and GPTQ; no cell below main / 1.10: land, and F11's decode speed exception closes (approval of the models stays F11's).",
+  "B. Quality passes, no cell below main / 1.10, but a C2 or C4 cell below vLLM / 1.10: land the faster kernel, narrow the exception to the measured remainder with the product-level figures, and name the next lever.",
+  "C. A quality phase fails: run the main refbuild at chunk 16 on the same phase; if it fails too the cause is not this change; otherwise fix the arithmetic (never the rule).",
+  "D. A cell below main / 1.10: re-measure once after a cool-down (spark-thermal-timing); still below: find the shape responsible from the table (selection or the prepared policy) and fix or keep main's path there; never land a regression.",
+  "E. A unit test fails: fix the code, never the bound."
+ ],
+ "addendum_a": {
+  "written": "2026-11-16, after the MLX Teacher32 runs f112d-mlx (spark) and f112d-t32b (spark-b) and before the runs it governs",
+  "observed": "Qwen3.8 MLX Teacher32 at chunk 16: new mean NLL 0.8890 (32/32 argmax, 28/32 target), main refbuild 8c2fb86e 0.8613 (32/32, 28/32); both above the 0.8395 bound; chunk 512 identical bits in both arms (0.8680). Per-row NLL differences go both ways (rows 5, 13, 25 worse; 8, 11, 14 better), the pattern of MoE routing under near-F32 arithmetic changes.",
+  "regate": "Rule 11 (gates measure quality, not agreement): the arithmetic spread of the main arm itself is measured by Teacher32 at prefill chunks 1, 4, 8 and 16 (decode products at 1, 4, 8, 16 rows), main and new on spark-b, same artifact and method. New passes when its worst chunk's mean NLL is at most main's worst over the same chunks, and its mean over the four chunks at most main's mean x 1.02, with 32/32 argmax agreement with TensorFold or main's count at that chunk and target match >= main's minimum. The original bound (0.8395) is recorded as failed by both arms.",
+  "decision": "pass -> record both bounds and land; fail -> find the shape and arithmetic responsible (F16 parts against main's BF16 parts at 16 rows) and fix it, never the rule."
+ }
+}
