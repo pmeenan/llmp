@@ -199,3 +199,75 @@ of the wall): about 36 ms a frame against a frame's 83 ms of audio (RTF 0.43
 before the codec). The two-clip batch: 46 frames in 2.1 to 2.4 s. The
 predictor's per-code runs dominate, so the unrolled inner-loop graph is the
 lead for P6a-2g's D-085 speed gate if it does not pass.
+
+## P6a-2g: end to end on `/v1/audio/speech`
+
+The route's pipeline (talker, code predictor and codec as one speech
+composition, `llmp import --speech-codec`) against prereg-talker.json's
+`end_to_end_waveform`, `asr_round_trip`, `sampled_asr` and `speed` sections,
+all written before the runs. Upstream: qwen-tts 0.1.1 `generate_custom_voice`
+and its own decode, F32 (TF32 off) and BF16, in the pinned image
+(`tools/reference/qwen3_tts_talker_golden.sh e2e`); Whisper
+large-v3-turbo@41f01f3f in the same image scores both sides
+(`... score`). Ours: `qwen3_tts_speech_gpu_test` on spark (GB10,
+spark-native build, 2026-11-15), greedy alone (C1), in the pairs (C2) and all
+four (C4), and sampled with upstream's defaults at seeds 0..2.
+
+Frames (EOS on every run): F32 13 / 27 / 56 / 76 (tiny, short, medium,
+long); upstream BF16 14 / 26 / 56 / 97; ours C1 13 / 27 / 56 / 82, C2
+13 / 27 / 54 / 74, C4 13 / 31 / 55 / 74.
+
+| gate (bound) | tiny | short | medium | long |
+| --- | --- | --- | --- | --- |
+| log-mel vs F32 where frames match (≤ BF16's) | C1 0.243, C2 0.254, C4 0.225; BF16 has no distance (14 frames) | C1 0.880, C2 0.858; BF16 none (26 frames) | C1 0.634 ≤ 0.704 | no frame match on either side |
+| greedy word errors (≤ BF16's + 1) | 0 / 0 / 0 (BF16 0) | 0 / 0 / 0 (BF16 0) | 2 / 2 / 2 (BF16 2) | 0 / 0 / 0 (BF16 0) |
+| sampled mean word errors, seeds 0..2 (≤ BF16's + 1) | 0 (BF16 0) | 0 (BF16 0) | 1.33 (BF16 2.0) | 0 (BF16 0) |
+
+Where upstream BF16's own frame count differs from F32's (tiny, short,
+long) the prereg's log-mel bound has no BF16 distance to compare against, so
+the ASR gate decides, as written; ours are reported. Medium's two word errors
+are Whisper's on every arm of both engines ("riverbank"). Every sampled
+waveform is finite, in [-1, 1] and whole frames of 1,920 samples. The exact
+invariants pass (bit-reproducible at a fixed composition, greedy and seeded;
+no peer's text changes a request's waveform; a side step spilled between
+frames resumes exactly), and on the workstation's RTX 3080 Ti too.
+
+### Speed (D-085, prereg "speed"): fails at C2 and C4
+
+`p6a2g-speed` (spark, one exclusive `--gpu` job, page cache dropped for
+the checkpoint and the test's store before every arm; ours, upstream, ours):
+real-time factor (wall / audio seconds of the batch's waveforms, median of 5
+after 2 warm-ups; greedy, each side's own frames). Upstream: qwen-tts 0.1.1
+BF16 `generate_custom_voice` with its decode
+([measured/upstream-e2e-time.json](measured/upstream-e2e-time.json)).
+
+| cell | upstream RTF (frames) | ours RTF, run 1 / run 2 (frames) | ratio (bound ≤ 1.10) |
+| --- | --- | --- | --- |
+| C1 tiny | 0.552 (14) | 0.639 / 0.629 (13) | 1.16 / 1.14 |
+| C1 short | 0.542 (26) | 0.534 / 0.586 (27) | 0.99 / 1.08 |
+| C1 medium | 0.537 (56) | 0.585 / 0.492 (56) | 1.09 / 0.92 |
+| C1 long | 0.536 (97) | 0.578 / 0.559 (82) | 1.08 / 1.04 |
+| C2 tiny+short | 0.356 (14, 27) | 0.522 / 0.460 (40 in all) | 1.47 / 1.29 |
+| C2 medium+long | 0.309 (60, 82) | 0.381 / 0.385 (128 in all) | 1.23 / 1.25 |
+| C4 all four | 0.239 (14, 32, 55, 76) | 0.330 / 0.327 (173 in all) | 1.38 / 1.37 |
+
+**Not within 1.10x: no speed parity is claimed.** C1 is at parity except
+tiny, whose 13 frames against upstream's 14 leave the fixed prompt and
+decode cost over less audio. Batching is where it falls behind. Upstream's
+wall a frame stays flat from C1 to C4 (about 43 to 44 ms). Ours grows from
+about 45 ms (C1 long) to 55 ms (C4).
+
+Ordinary counters for C4 (wall 4.53 s, 82 frames for its longest member):
+- talker 0.58 s (0.51 s at C1 long);
+- code predictor 3.46 s for 1,230 runs (2.93 s at C1 long);
+- codec decode 0.45 s (0.20 s).
+
+A predictor run costs about 2.15 ms fixed plus about 0.009 ms a row: 2.3 ms
+at C1 (16 rows), 2.7 ms at C4 (64 rows). Each run recomputes the whole
+predictor and all 15 heads over the frame's prefix, once for each of the 15
+codes.
+
+The fix lead is beyond this slice's scope: one device-side loop over a
+frame's 15 codes (one launch a frame, with the choice made on the device),
+or a predictor with its own KV cache stepping one row at a time. A smaller
+second piece is the codec's batched decode growth. Both are owed in plan.md.

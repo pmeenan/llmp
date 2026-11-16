@@ -137,6 +137,10 @@ llmp_gtest(model_settings_test TEST_PREFIX unit. WORKING_DIRECTORY "${CMAKE_CURR
 add_executable(llm_policy_test llm_policy_test.cc)
 target_link_libraries(llm_policy_test PRIVATE llmp_runtime_llm llmp_fake_device_backend)
 llmp_gtest(llm_policy_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+# The speech frame loop's host choices and the codec's chunks (P6a-2g).
+add_executable(speech_frames_test speech_frames_test.cc)
+target_link_libraries(speech_frames_test PRIVATE llmp_runtime_llm llmp_fake_device_backend)
+llmp_gtest(speech_frames_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # Chat startup transactions use real tokenizer/template readers on a fake node.
 add_executable(chat_startup_test chat_startup_test.cc)
@@ -576,6 +580,14 @@ if(LLMP_CUDA)
                                                              llmp_test_golden llmp_test_v1_frozen
                                                              llmp_test_artifact_writer)
   llmp_gpu_gtest(qwen3_tts_predictor_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Qwen3-TTS 0.6B CustomVoice end to end: talker, predictor and codec in one
+  # speech pipeline, its waveforms for the end-to-end and ASR gates (P6a-2g).
+  add_executable(qwen3_tts_speech_gpu_test qwen3_tts_speech_gpu_test.cc)
+  target_include_directories(qwen3_tts_speech_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(qwen3_tts_speech_gpu_test PRIVATE llmp_cli llmp_runtime_serving llmp_json
+                                                          llmp_chat llmp_test_golden)
+  llmp_gpu_gtest(qwen3_tts_speech_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
   add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)

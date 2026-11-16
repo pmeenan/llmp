@@ -2789,6 +2789,38 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             sampling, >300 frames refused or chunked, then the end-to-end
             log-mel, Whisper WER and D-085 speed gates (the predictor's per-code
             runs are 84% of a frame's wall on the GB10: the unrolled graph is the lead).
+          - *P6a-2g (2026-11-15):* end to end on `/v1/audio/speech`
+            (engine-components.md "Speech talkers"; runtime-serving.md
+            "Speech"): the `kTokens` edge of a speech pipeline's frames into
+            the codec (typed segments of one executor), `llmp import
+            --speech-codec` composing talker, predictor and codec,
+            `EngineSpeech` reading the talker artifact's `config.json` and
+            `generation_config.json`, upstream's sampling (seeded,
+            reproducible from its key) and repetition penalty, upstream's
+            300/25 chunked decode, requests batched (the predictor one owner
+            of the batch's rows), `ModelInfo.speech`, room relief (talker
+            state and predictor/codec install or run refusals relieved and
+            rerun while the batch gets further, else `503`). GATES (see the
+            [README](experiments/m35-p6a-qwen3-tts/README.md) P6a-2g section):
+            quality PASS (log-mel, greedy and sampled ASR vs qwen-tts BF16);
+            speed (D-085 RTF within 1.10x) FAILS: C1 0.92 to 1.16x, C2 1.23 to
+            1.47x, C4 1.37x, so parity is not claimed.
+            Owed after it: speed parity (the code predictor's 15 runs a frame
+            at about 2.15 ms fixed each: one device-side loop over a frame's
+            codes, or a KV-cached one-row predictor; and the codec's batched
+            decode growth), the non-streaming prompt (upstream's
+            `generate_custom_voice` default), a test of the room-relief
+            rerun (talker state, predictor and codec install/run refusals
+            are relieved and the batch rerun while it gets further, else
+            503; no test reaches that loop yet: it needs a seam around
+            `NodeBackend::SynthesizeSpeechBatch`), a charge of the batch's
+            waveform bound before it runs (charged after decode now), a
+            left member's partial frames still decoded, separate sampling
+            parameters for code 0 and codes 1-15 (one set shared), the
+            codec config found by its typed role rather than a role string,
+            an HTTP-socket test of the route, joining requests at frame
+            boundaries, TTFA (streaming audio), Base cloning, the 1.7B and
+            VoiceDesign checkpoints.
             Still open in P6a: the talker's execution (its mapping landed in
             P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook

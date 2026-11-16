@@ -259,6 +259,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
       const api::AudioSpeechRequest& request, api::Exchange& exchange) override;
+  std::size_t SpeechBatchCapacity(std::string_view model) override;
+  std::vector<std::expected<std::vector<std::uint8_t>, api::Error>> SynthesizeSpeechBatch(
+      std::span<const api::AudioSpeechRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override;
 
   std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
       const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override;

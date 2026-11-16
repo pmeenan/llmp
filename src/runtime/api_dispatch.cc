@@ -243,27 +243,68 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   if (pending.audio_speech) {
-    Stream stream(*this, pending, wake_fd, on_wake, started);
-    auto result = backend_.SynthesizeSpeech(*pending.audio_speech, stream);
-    int status = 200;
-    std::string content_type =
-        pending.audio_speech->response_format == "pcm" ? "audio/pcm" : "audio/wav";
-    std::string body;
-    std::size_t speech_bytes = 0;
-    if (result) {
-      speech_bytes = result->size();
-      body.assign(reinterpret_cast<const char*>(result->data()), speech_bytes);
-      result->clear();
-      result->shrink_to_fit();
-    } else {
-      status = result.error().status;
-      content_type = server_detail::kJson;
-      body = ErrorJson(result.error());
+    // Speech to one model batches (rule 11), as decisions do: the queued
+    // requests to this request's model join it, up to what one batch takes.
+    std::deque<Pending> peers;
+    const auto capacity = backend_.SpeechBatchCapacity(pending.audio_speech->model);
+    std::vector<std::optional<std::string>> peer_recovered;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+        if (at->audio_speech && at->audio_speech->model == pending.audio_speech->model &&
+            !at->channel->gone) {
+          at->channel->queued = false;
+          running_.push_back(at->channel);
+          at->started = Clock::now();
+          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+          peers.push_back(std::move(*at));
+          at = queue_.erase(at);
+        } else {
+          ++at;
+        }
+      }
     }
-    Respond(pending, status, content_type, std::move(body));
-    Log(std::format("request {}: {} {} (audio), {} bytes, {:.3f} s", channel.id,
-                    pending.audio_speech->model, status, speech_bytes,
-                    Seconds(Clock::now() - started)));
+    for (auto& one : peer_recovered) Recovered(one);
+    std::vector<Pending*> members{&pending};
+    for (auto& peer : peers) members.push_back(&peer);
+    std::deque<Stream> streams;
+    std::vector<const AudioSpeechRequest*> requests;
+    std::vector<Exchange*> exchanges;
+    std::vector<Clock::time_point> starts;
+    for (auto* member : members) {
+      starts.push_back(member->started.value_or(started));
+      streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      requests.push_back(&*member->audio_speech);
+      exchanges.push_back(&streams.back());
+    }
+    auto results = backend_.SynthesizeSpeechBatch(requests, exchanges);
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      auto& member = *members[i];
+      auto result = i < results.size()
+                        ? std::move(results[i])
+                        : std::expected<std::vector<std::uint8_t>, Error>(
+                              std::unexpected(server_detail::Refusal(
+                                  500, "the speech batch returned no result", "server_error")));
+      int status = 200;
+      std::string content_type =
+          member.audio_speech->response_format == "pcm" ? "audio/pcm" : "audio/wav";
+      std::string body;
+      std::size_t speech_bytes = 0;
+      if (result) {
+        speech_bytes = result->size();
+        body.assign(reinterpret_cast<const char*>(result->data()), speech_bytes);
+        result->clear();
+        result->shrink_to_fit();
+      } else {
+        status = result.error().status;
+        content_type = server_detail::kJson;
+        body = ErrorJson(result.error());
+      }
+      Respond(member, status, content_type, std::move(body));
+      Log(std::format("request {}: {} {} (audio, a batch of {}), {} bytes, {:.3f} s",
+                      member.channel->id, member.audio_speech->model, status, members.size(),
+                      speech_bytes, Seconds(Clock::now() - starts[i])));
+    }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;

@@ -217,6 +217,12 @@ class StagedExecution final : public PagedModel {
   // at least), what relief must free for its retry.
   bool capacity_refused() const { return capacity_refused_; }
   std::uint64_t refused_geometry_bytes() const { return refused_geometry_bytes_; }
+  // Forgets the last refusal, so a caller can tell whether its next install
+  // or run is the one refused for room.
+  void ClearCapacityRefusal() {
+    capacity_refused_ = false;
+    refused_geometry_bytes_ = 0;
+  }
 
  private:
   StagedExecution(PagedNode& node, int owner);

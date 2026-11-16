@@ -9,9 +9,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "artifact/artifact.h"
 #include "artifact/composition.h"
 #include "base/sha256.h"
 #include "components/decision_head.h"
@@ -45,6 +47,21 @@ struct TypedModel {
   std::vector<std::map<std::string, std::uint32_t, std::less<>>> resources;
   std::unique_ptr<kernels::DeviceBackend> backend;
 };
+
+// A kept source document of `artifact` (meta/<name>) into `into`; none
+// kept leaves it empty.
+Status ReadKept(const artifact::Artifact& artifact, std::string_view name, std::string_view what,
+                std::string& into) {
+  const bool kept = std::ranges::any_of(artifact.files(), [&](const auto& f) {
+    return f.role == artifact::FileRole::kSourceMetadata && f.path.starts_with("meta/") &&
+           std::string_view(f.path).substr(5) == name;
+  });
+  if (!kept) return {};
+  auto bytes = artifact.ReadMetadata(name);
+  if (!bytes) return Error(std::format("{}'s {}: {}", what, name, bytes.error().ToString()));
+  into = std::move(*bytes);
+  return {};
+}
 
 // A codec's first geometry in frames: upstream's decode chunk (Qwen3-TTS's
 // chunked_decode, 300 frames, 24 s); longer requests grow the workspace.
@@ -139,6 +156,22 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       token.composition.reset();
       token.drafter.reset();
       token.artifact = composition->components()[*admission->token_component].artifact;
+      // A speech talker's control IDs and generation defaults (P6a-2g): the
+      // checkpoint's config files its artifact keeps (meta/), read by the
+      // speech adapter; none kept, none read.
+      const auto& token_artifact = *artifacts[*admission->token_component];
+      for (const auto& [name, into] : std::array<std::pair<std::string_view, std::string*>, 2>{
+               {{"config.json", &parts.token_config},
+                {"generation_config.json", &parts.token_generation}}})
+        if (auto read = ReadKept(token_artifact, name, "the token stage", *into); !read)
+          return Error(read.error());
+      // Its codec's config.json (the waveform's rate).
+      if (admission->stages.kind == spec::PipelineKind::kSpeech)
+        for (std::size_t k = 0; k < composition->components().size(); ++k)
+          if (composition->components()[k].role == "codec")
+            if (auto read = ReadKept(*artifacts[k], "config.json", "the codec", parts.codec_config);
+                !read)
+              return Error(read.error());
       auto facts = ReadArtifactFacts(token, store);
       if (!facts) return Error(std::format("the token stage: {}", facts.error()));
       auto settings =
@@ -197,6 +230,7 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       auto source = std::make_shared<PipelineTypedSource>();
       source->first = admission->stages.edges.front();
       source->stages = admission->typed;
+      source->edges = admission->stages.edges;
       // One PagedWeights per distinct component: typed stages of one
       // component (a codec's decoder and vocoder) share its registration.
       std::map<std::uint32_t, std::uint16_t> opened;

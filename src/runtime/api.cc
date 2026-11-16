@@ -318,6 +318,9 @@ std::uint64_t RequestBytes(const AudioSpeechRequest& request) {
   if (request.instructions) {
     bytes += request.instructions->capacity();
   }
+  if (request.language) {
+    bytes += request.language->capacity();
+  }
   if (request.reference_audio) {
     bytes += request.reference_audio->capacity();
   }

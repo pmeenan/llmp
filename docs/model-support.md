@@ -237,7 +237,7 @@ new pin or source change.
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | DFlash2 for Qwen3.8-27B served ([D-gate](experiments/m35-qwen38-27b-dflash2/README.md), slice P2b); EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); LiLiCorr refused (math not implemented) | DFlash2 (Qwen3.8-27B): teacher-forced draft logits and walks within llama.cpp's own variance for Q4_0/Q8_0/BF16; others not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md); images (P1c, BF16 mmproj encoder): records equal upstream's; Clef-Flash BF16/Q4_K_M and Clef Q4_K_M/Q8_0 pass, Clef BF16 (two largest images) and Clef-Flash Q8_0 (its text-only control) fail, Clef-Flash image records 1.3–1.6× slower, [P1c report](experiments/m35-p1c-clef-images/README.md) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | Not implemented: `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/videos` refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | `/v1/audio/speech` runs Qwen3-TTS 12 Hz 0.6B CustomVoice (P6a-2g: quality gated against qwen-tts; batched speed not yet at parity); the rest is not implemented: `/v1/audio/transcriptions`, `/v1/videos` and other speech models refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -273,7 +273,7 @@ normalization in `src/import/`, and isolated component execution / GGML lowering
 checked in unit tests that compare each component with its own scalar reference (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`: internal consistency, not an independent reference), while the media/decision/drafter/embedding
 breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
-`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open); DFlash2 is the exception, served for Qwen3.8-27B (slice P2b). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (LiLiCorr is refused: its math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision pipelines are served (P1, below):
+`Breeze-TTS-2`, `Kokoro`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open); DFlash2 is the exception, served for Qwen3.8-27B (slice P2b), and so is Qwen3-TTS 12 Hz 0.6B CustomVoice on `/v1/audio/speech` (slice P6a-2g, below). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (LiLiCorr is refused: its math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision pipelines are served (P1, below):
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
@@ -282,18 +282,20 @@ breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
   `400 / invalid_model_type` (`404` for an unknown model) before admission; `Server::Make` does not
   register `kDecision` runners (`C8` open).
 - **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
-  `NodeBackend` refuses every model with `400 / invalid_model_type` (`404` for an unknown model)
-  before admission or any audio decode (slice 0g removed the test-only `Served` callback hooks);
-  `Server::Make` registers decision, embedding, speech and video compositions as their
-  `EnginePipeline` adapters (I4), but none is served (`C8` open).
+  `NodeBackend` refuses every model but a runnable speech composition with
+  `400 / invalid_model_type` (`404` for an unknown model) before admission or any audio decode
+  (slice 0g removed the test-only `Served` callback hooks); `Server::Make` registers decision,
+  embedding, speech and video compositions as their `EnginePipeline` adapters (I4). Only
+  Qwen3-TTS 12 Hz 0.6B CustomVoice runs (`NodeBackend::SynthesizeSpeechBatch`, P6a-2g); the
+  rest are not served (`C8` open).
   Voice cloning (C7, 2026-11-12): a `/v1/audio/speech` request with `reference_audio` (or its
   transcript `reference_text`, which needs `reference_audio`) is refused with
   `400 / unsupported_parameter` unless the speech model's `EngineSpeech` voice cache
   (`runtime/voice.h`) binds the encoders its `CloningNeeds` name (Qwen3-TTS: a speaker encoder,
   and for a transcript a reference codec); no model binds one until P6a, and no speaker
   embedding or codec code is ever synthesized in their place.
-  While no model lists `speech` in `/v1/models`, the route's `invalid_model_type` refusal comes
-  first.
+  A model that does not list `speech` in `/v1/models` gets the route's `invalid_model_type`
+  refusal first.
 - **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
   validates inline image, audio, and video headers, dimensions, and context token
   budgets, and chat media parts (`image_url`, `input_audio`, `video_url`) are refused
@@ -2343,20 +2345,21 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
     wired; `NodeBackend::GenerateVideo` refuses every model with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `not implemented; C8 open`):
-    no speech pipeline or runner exists. Qwen3-TTS's codec decoder (code2wav of
-    `Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4`) exists as a component stage only (slice P6a-1:
-    `--component codec`, gated on the GPU against qwen-tts F32,
-    [m35-p6a-qwen3-tts](experiments/m35-p6a-qwen3-tts/README.md)); it is not served. The
-    talker imports (slice P6a-2b: the `qwen3_tts` mapping, every archived 12 Hz talker
-    normalizing to it) but has not run against upstream: no code predictor loop, prompt or
-    route exists yet. Slice 0g removed the residual-block graph (it
+  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`: `not implemented; C8 open`;
+    `Qwen3-TTS`: 12 Hz 0.6B CustomVoice runs, the 1.7B, VoiceDesign and Base checkpoints are owed):
+    `llmp import <checkpoint> --speech-codec <checkpoint>/speech_tokenizer` publishes the talker,
+    code predictor and codec (code2wav of `Qwen/Qwen3-TTS-Tokenizer-12Hz@7dd38ad4`, P6a-1) as one
+    speech composition, and `/v1/audio/speech` synthesizes from it, batching requests (P6a-2g).
+    Gates ([m35-p6a-qwen3-tts](experiments/m35-p6a-qwen3-tts/README.md), GB10 against qwen-tts
+    0.1.1): log-mel within BF16's distance to F32, greedy word errors equal to BF16's, sampled mean
+    word errors within BF16's + 1; exact invariants (reproducible, no peer dependence). Speed (D-085):
+    RTF at parity alone except the shortest clip (1.14x), 1.23 to 1.47x upstream BF16's at C2 and C4
+    (the code predictor's 15 runs a frame): parity not claimed, the fix owed (plan.md). Slice 0g removed the residual-block graph (it
     skipped the ConvTranspose upsampling and approximated `sin`), the Kokoro rule-table G2P and the
     other test-support helpers, none of which had a reference generator. The `/v1/audio/speech` and
     `/v1/audio/transcriptions` HTTP routes parse and bound their inputs;
-    `NodeBackend::SynthesizeSpeech` refuses every model with `400` (a `kSpeech` composition is
-    registered as `EngineSpeech` since I4, but none is served; P6a), and refuses reference-audio
-    voice cloning as unsupported while no speaker encoder is bound (C7)
+    `NodeBackend::SynthesizeSpeech` refuses every other model with `400`, and refuses
+    reference-audio voice cloning as unsupported while no speaker encoder is bound (C7)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
   - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0;
     against a runtime only `generate_image` (no edits) can succeed, since the speech, transcription

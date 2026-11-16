@@ -392,6 +392,14 @@ struct AudioSpeechRequest {
   std::string response_format = "wav";
   float speed = 1.0f;
   bool stream = false;
+  // Extensions (docs/client-api-baseline.md, speech): the language (the
+  // model's names, or "auto"), the seed, and the sampling (absent: the
+  // model's generation defaults; temperature 0 greedy), applied to every
+  // codebook's choice, the repetition penalty to code 0's.
+  std::optional<std::string> language;
+  std::optional<std::uint64_t> seed;
+  std::optional<float> temperature, top_p, repetition_penalty;
+  std::optional<std::uint32_t> top_k;
   std::vector<std::string> ignored;
 };
 

@@ -21,7 +21,8 @@
   },
   "end_to_end_waveform": {
    "measure": "free-running greedy (do_sample false for talker and subtalker, repetition_penalty 1.0) on both sides, our codes decoded by our codec, log-mel distance (P6a-1's measure) against upstream F32's waveform where the frame counts match; frame count and EOS frame reported",
-   "bound": "log-mel distance at most upstream BF16-vs-F32's free-running distance on the same clip; a frame-count mismatch is decided by the ASR gate, not by agreement"
+   "bound": "log-mel distance at most upstream BF16-vs-F32's free-running distance on the same clip; a frame-count mismatch is decided by the ASR gate, not by agreement",
+   "note_p6a2g": "added 2026-11-15 before any run: upstream's waveforms are its generate_custom_voice's own decode (the bundled speech tokenizer, chunked_decode) at F32 (TF32 off) and BF16 (tools/reference/qwen3_tts_talker_golden.sh e2e); ours the route's (talker, predictor and codec in one pipeline). Where our frame count differs from F32's, the log-mel bound is not applicable and the ASR gate decides (as written above)."
   },
   "asr_round_trip": {
    "measure": "Whisper (in the reference image if present, else recorded as not run) transcribes ours and upstream F32's waveform; word error rate against the input text after lowercasing and stripping punctuation",
@@ -32,8 +33,14 @@
    "a request's codes do not depend on a batch peer beyond the measured batch spread (no cross-request leak: a peer's text never changes another's frames)",
    "a code at or past the codec's codebook size is refused before the codec graph",
    "a talker side id past its table (codec 3072, each predictor table 2048, text 151936 rows) is refused before the step (embedding.sum's side_check)",
-   "two requests sharing a codebook-0 history but not their other codes or text never share prefix KV"
-  ]
+   "two requests sharing a codebook-0 history but not their other codes or text never share prefix KV",
+   "a sampled request is reproducible from its seed at a fixed batch composition"
+  ],
+  "sampled_asr": {
+   "added": "2026-11-15 (slice P6a-2g), before any native sampled run or any e2e/time reference run",
+   "measure": "upstream's default sampling (generation_config.json: talker and subtalker temperature 0.9, top-k 50, top-p 1.0, repetition penalty 1.05 over generated code 0s; min_new_tokens 2) on both sides, three seeds a clip (upstream BF16 seeded by torch.manual_seed 0..2; ours by the request seed 0..2: no draw-for-draw equality is claimed), Whisper's word errors against the input text",
+   "bound": "per clip, our mean word errors over the three seeds at most upstream BF16's mean plus one word; and every sampled waveform finite, in [-1, 1], and exactly frames x 1920 samples"
+  }
  },
  "speed": {
   "rule": "D-085 coarse: wall time per request (and real-time factor = wall / audio seconds) within 1.10x of the comparator",
@@ -41,7 +48,8 @@
   "c1": "each clip alone",
   "batched": "C2 and C4: the clips together through our batching against upstream's own batched generate (it takes a list) of the same texts; aggregate wall",
   "ttfa": "time to first audio reported beside the RTF (not gated in P6a-2)",
-  "host": "spark, an exclusive --gpu job per arm"
+  "host": "spark, an exclusive --gpu job per arm",
+  "note_p6a2g": "added 2026-11-15 before any speed run: both arms greedy (do_sample false, repetition penalty 1.0, streaming prompt), so frame counts are each side's own; C2 is the pairs (tiny, short) and (medium, long), C4 all four, each one batched call (upstream's generate_custom_voice with lists; ours one batch through the pipeline). Since free-running trajectories may end at different frames, the gated measure is the real-time factor (wall / audio seconds of the batch's waveforms) within 1.10x of upstream's; wall is reported beside it. Ours is timed from the request's text to its waveform (prompt, frames, codec), warm, median of 5 after 2 warm-ups, on spark under an exclusive --gpu job; the reference by tools/reference/qwen3_tts_talker_golden.sh time, its own exclusive --gpu job."
  },
  "decision_tree": {
   "teacher-forced agreement at or above BF16's": "record; quality of the talker and predictor done",
@@ -50,6 +58,7 @@
   "an exact invariant fails": "a bug: fix before landing",
   "speed within 1.10x": "record",
   "speed beyond 1.10x": "time talker step, predictor loop and codec separately by ordinary counters; fix the slow piece; record the measured gap if a fix is out of the slice's scope and do not claim parity",
-  "free-running first difference beyond the reference's error": "a loop bug until shown otherwise (the side row of the frame, the trailing text index, the KV continuation, the predictor's sub-step codes, EOS or suppression): compare the step's logits with the teacher-forced scoring path's on the same history and fix; never move the bound"
+  "free-running first difference beyond the reference's error": "a loop bug until shown otherwise (the side row of the frame, the trailing text index, the KV continuation, the predictor's sub-step codes, EOS or suppression): compare the step's logits with the teacher-forced scoring path's on the same history and fix; never move the bound",
+  "sampled ASR beyond bound with greedy gates passing": "a sampling bug until shown otherwise (penalty order, suppression before sampling, the key's stream and position, the predictor's per-code draw): compare the host choice with HF's processors on a recorded row; never move the bound"
  }
 }

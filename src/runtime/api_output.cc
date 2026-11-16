@@ -447,6 +447,12 @@ std::string ModelJson(const ModelInfo& model, std::int64_t created) {
     extra = std::format(
         R"(,"architecture":{{"input_modalities":[{}],"output_modalities":["text"]}})", inputs);
     if (model.transcription) extra += R"(,"llmp":{"transcription":true})";
+  } else if (model.speech) {
+    // A served speech pipeline (P6a-2g): text in, audio out, on
+    // /v1/audio/speech.
+    extra =
+        R"(,"architecture":{"input_modalities":["text"],"output_modalities":["audio"]},)"
+        R"("llmp":{"speech":true})";
   }
   return std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp"{}}})",
                      Quoted(model.name), created, extra);

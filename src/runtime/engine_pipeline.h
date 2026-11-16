@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "catalog/catalog.h"
+#include "chat/speech_prompt.h"
 #include "components/decision_head.h"
 #include "components/spatial.h"
 #include "config/node_config.h"
@@ -120,12 +121,17 @@ struct PipelineOwner {
   std::span<const std::byte> staged{};
   // A request edge's input of its own geometry (a dynamic image encoder's
   // planes [width, height, channels]: the same bytes, `rows` their
-  // count); absent: rows [1, rows, the stream's width].
+  // count; a codec's codes [codebooks, frames] on a request or tokens
+  // edge); absent: rows [1, rows, the stream's width].
   std::optional<components::SpatialShape> shape{};
   // The first typed stage's ports beside its primary input (shapes in slot
   // order, owner 0) and their exact bytes.
   std::span<const components::SpatialInput> ports{};
   std::span<const std::vector<std::byte>> port_bytes{};
+  // The typed segment it runs (PipelineTypedSource::edges): 0 the first
+  // edge's stages; a speech pipeline's 1 its codec after the frame loop.
+  // Every owner of a batch runs the same one.
+  std::uint8_t segment = 0;
 };
 
 // A multi-codebook frame generation (slice P6a-2f; docs/engine-components.md,
@@ -141,14 +147,27 @@ struct FrameRules {
   std::uint32_t min_frames = 0;
   // Code-0 choices never made: [suppress_first, suppress_end), EOS excepted.
   std::int32_t suppress_first = 0, suppress_end = 0;
-  // Over each request's generated code 0s (HF's: a positive logit divided
-  // by it, a negative one multiplied), never the prompt's placeholders.
-  float repetition_penalty = 1.0F;
   // The next step's side IDs after frame `frame`'s codes.
   std::function<std::vector<std::int32_t>(std::span<const std::int32_t> codes,
                                           std::span<const std::int32_t> trailing,
                                           std::size_t frame)>
       row{};
+};
+// A request's choices of its codes (upstream's generate: do_sample,
+// top_k, top_p, temperature for the talker's code 0, subtalker_* for the
+// code predictor's, repetition_penalty for code 0). Absent sampling:
+// greedy, the first largest (torch's argmax).
+struct FrameChoice {
+  std::optional<execution::SamplingParams> code0{}, codes{};
+  // Over the request's generated code 0s (HF's RepetitionPenaltyLogits-
+  // Processor: a positive logit divided by it, a negative one multiplied),
+  // never the prompt's placeholders; applied after the suppression and
+  // before sampling, as HF's processors precede its warpers.
+  float repetition_penalty = 1.0F;
+  // A draw's key: this seed, the codebook its stream, the frame its
+  // position (execution::SamplingKey), so a request's draws are its own
+  // whatever its batch.
+  std::uint64_t seed = 0;
 };
 struct FrameInput {
   std::vector<std::int32_t> tokens{};    // the prompt's rows' history tokens
@@ -157,6 +176,10 @@ struct FrameInput {
   // Frames at most (EOS earlier ends it): upstream's max_new_tokens less one
   // (its last code 0 gets no codes).
   std::uint32_t max_frames = 0;
+  FrameChoice choice{};
+  // Whether its client still waits, checked between frames: a request it
+  // ends stops generating (it leaves the batch with the frames it has).
+  std::function<bool()> go_on{};
 };
 struct FrameOutput {
   std::vector<std::int32_t> codes{};  // [frames, groups], a frame's together
@@ -165,9 +188,33 @@ struct FrameOutput {
 };
 // The frame loop's counters (ordinary counters for a speed check).
 struct FrameCounters {
-  std::uint64_t frames = 0, token_steps = 0, typed_runs = 0;
-  double token_seconds = 0, typed_seconds = 0;
+  std::uint64_t frames = 0, token_steps = 0, typed_runs = 0, decodes = 0;
+  double token_seconds = 0, typed_seconds = 0, decode_seconds = 0;
+  // Of typed_seconds: the runs' installs (their requests or geometries) and
+  // the runs themselves (lease, launch, completion and the logits' copy).
+  double typed_install_seconds = 0, typed_run_seconds = 0;
 };
+// A frame's code 0 from its step's logits: suppressed codes and EOS before
+// min_frames refused, the repetition penalty over `seen` (the request's
+// generated code 0s), then the choice's sampling or the first largest.
+// `scratch` and `candidates` are reused between calls.
+std::expected<std::int32_t, std::string> ChooseFrameCode0(
+    std::span<const float> logits, const FrameRules& rules, const FrameChoice& choice,
+    const std::vector<bool>& seen, std::uint32_t frame, std::vector<float>& scratch,
+    std::vector<execution::SamplingCandidate>& candidates);
+// Code `codebook` (1..groups-1) of frame `frame` from its logits (one
+// codebook's, contiguous): the choice's codes sampling or the first largest.
+std::expected<std::int32_t, std::string> ChooseFrameCode(
+    std::span<const float> logits, const FrameChoice& choice, std::uint32_t frame,
+    std::uint32_t codebook, std::vector<execution::SamplingCandidate>& candidates);
+// The codec's chunks of a request's frames (upstream's chunked_decode:
+// chunks of `chunk` frames, each after up to `context` frames before it,
+// whose samples are dropped): each chunk's first frame, frames and context.
+struct CodecChunk {
+  std::uint32_t first = 0, frames = 0, context = 0;
+};
+std::vector<CodecChunk> CodecChunks(std::uint32_t frames, std::uint32_t chunk,
+                                    std::uint32_t context);
 
 // The typed half's build, made at Setup: its execution parts (the first
 // geometry among them, one owner of one row) and the geometries a batch
@@ -200,6 +247,12 @@ using EnginePipelineTypedBuild = std::function<std::expected<EnginePipelineTyped
 struct PipelineTypedSource {
   spec::PipelineEdge first{};             // the edge into the first typed stage
   std::vector<spec::ModelSpec> stages{};  // each typed stage alone, in order
+  // Each typed stage's edge in (spec::PipelineStages::edges; empty: `first`,
+  // then carries). A stage whose edge is no carry begins a segment, which a
+  // geometry holds alone (PipelineOwner::segment): a speech pipeline's code
+  // predictor (its tap edge) and its codec (the frames' codes, a tokens
+  // edge) run as two geometries of one executor.
+  std::vector<spec::PipelineEdge> edges{};
   // Each stage's own tensors (its component artifact's).
   std::vector<std::vector<components::BoundTensor>> tables{};
   // Each stage's weights (an index of the executor's parts.weights): one a
@@ -268,6 +321,13 @@ struct EnginePipelineParts {
   EnginePipelineTypedBuild typed{};
   HiddenExportRun hidden{};    // a tap edge's producer
   std::string architecture{};  // the composition's (a decision's record template)
+  // The token stage's artifact's kept config.json and generation_config.json
+  // (empty when it keeps none): a speech talker's control IDs and upstream's
+  // generation defaults (EngineSpeech).
+  std::string token_config{}, token_generation{};
+  // A speech composition's codec artifact's kept config.json (empty when it
+  // keeps none): its waveform's rate (EngineSpeech).
+  std::string codec_config{};
 };
 using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
 
@@ -334,6 +394,7 @@ class EnginePipeline : public Served {
   std::expected<engine::HiddenPort, std::string> external_port(std::uint32_t owner) const;
   // The token stage (null for a pipeline of typed stages only).
   Llm* token() { return token_.get(); }
+  const Llm* token() const { return token_.get(); }
   // The last Run's image encode refused for room (a clean refusal: 503).
   bool encode_refused_for_room() const { return encode_refused_for_room_; }
   // The last Run's wall seconds encoding its images (EncodeMedia, 0
@@ -365,10 +426,43 @@ class EnginePipeline : public Served {
   std::expected<std::vector<FrameOutput>, std::string> RunFrames(
       std::span<const FrameInput> inputs, const FrameRules& rules,
       const std::function<bool()>& go_on = {});
+  // Whether a typed segment after the frame loop decodes its frames (a
+  // speech pipeline's codec: its tokens edge), and its waveforms: each
+  // request's frames (`groups` codes a frame) through it, in upstream's
+  // chunks (CodecChunks: 300 frames after up to 25 of context), the chunks
+  // of every request joined as owners of one geometry (as many geometries
+  // as the typed graph's owners need), each chunk's context samples
+  // dropped: F32 samples, frames x samples-a-frame a request.
+  bool decodes_frames() const;
+  std::expected<std::vector<std::vector<float>>, std::string> DecodeFrames(
+      std::span<const FrameOutput> frames, std::uint32_t groups,
+      const std::function<bool()>& go_on = {});
   const FrameCounters& frame_counters() const { return frame_counters_; }
+  // After a failed RunFrames or DecodeFrames: the bytes the token stage's
+  // state capacity refused a side step (a branch's growth, before dispatch:
+  // Branch::capacity_refused), the most any branch asked for, or what a
+  // typed stage's install or run fell short (StagedExecution::
+  // capacity_refused); 0 when the batch was not refused for room. Relief of
+  // that much may let the batch run again.
+  std::uint64_t frames_refused_bytes() const { return frames_refused_bytes_; }
+  // And then room for the rerun to grow past where it stopped (as much
+  // again as each active member's state held, to its frame bound at most;
+  // at least frames_refused_bytes): what relief asks for before a rerun.
+  std::uint64_t frames_room_bytes() const { return frames_room_bytes_; }
+  // How far each member of the refused batch got (its frames generated,
+  // past them the codec's pieces): a rerun on which no member still waiting
+  // got further made no progress.
+  const std::vector<std::uint64_t>& frames_reached() const { return frames_reached_; }
+  // Called by RunFrames between a batch's frames, outside every lease, with
+  // its branches and the frames the first request holds: a preemption point
+  // (an idle branch's state may be spilled there; its next side step
+  // restores it). None by default; tests spill there.
+  using FrameHook = std::function<Status(std::span<Llm::Branch* const>, std::uint32_t)>;
+  void set_frame_hook(FrameHook hook) { frame_hook_ = std::move(hook); }
 
  protected:
   std::function<void(std::string_view)> log_;
+  std::string token_config_, token_generation_, codec_config_;  // EnginePipelineParts'
 
  private:
   Status SetupOnce();
@@ -391,6 +485,10 @@ class EnginePipeline : public Served {
   std::unique_ptr<Llm> token_;
   // The last Run's image encode refused for room (EncodeMedia; reset per Run).
   bool encode_refused_for_room_ = false;
+  // The last RunFrames' (frames_refused_bytes, frames_room_bytes).
+  std::uint64_t frames_refused_bytes_ = 0, frames_room_bytes_ = 0;
+  std::vector<std::uint64_t> frames_reached_;
+  void NoteTypedRefusal(std::vector<std::uint64_t> reached);
   double last_encode_seconds_ = 0, last_token_seconds_ = 0;
   engine::StagedExecutionOwner typed_;
   EnginePipelineTyped::Results results_ = std::make_shared<std::vector<PipelineOutput>>();
@@ -409,6 +507,7 @@ class EnginePipeline : public Served {
   std::uint32_t per_owner_ = 1;  // the installed first stage's ports an owner
   bool bound_ = false;
   FrameCounters frame_counters_{};
+  FrameHook frame_hook_{};
 };
 
 // The thin per-kind adapters. Each only names its kind: the stage graph,
@@ -466,14 +565,48 @@ class EngineEmbedding final : public EnginePipeline {
 // A speech pipeline. Its voice cache is voice cloning's seam (C7): P6a binds
 // the model's own speaker encoder and reference codec there; until one is
 // bound, a request with reference audio is refused (runtime/voice.h).
+//
+// It serves /v1/audio/speech (slice P6a-2g; runtime/engine_speech.cc) when
+// its token stage is a multi-codebook talker whose artifact keeps the
+// control IDs (chat::ReadQwen3TtsControls of its config.json) and its typed
+// stages are the frame loop's code predictor and the codec: a request's
+// prompt from its text, speaker and language (chat::BuildQwen3TtsPrompt),
+// its frames (RunFrames, upstream's generation defaults from the artifact's
+// generation_config.json), then its waveform (DecodeFrames), batched.
 class EngineSpeech final : public EnginePipeline {
  public:
   using EnginePipeline::EnginePipeline;
   VoiceCache& voices() { return voices_; }
   const VoiceCache& voices() const { return voices_; }
+  Status Setup() override;
+  // Whether the route is served (the talker's controls read and a codec
+  // after its frame loop); `why_not` names what is missing otherwise.
+  bool serves() const { return serves_; }
+  const std::string& why_not() const { return why_not_; }
+  // The model's speakers (lowercase), the request's `voice`.
+  std::vector<std::string> speakers() const;
+  // The waveform's rate: the codec's config.json output_sample_rate.
+  std::uint32_t sample_rate() const { return sample_rate_; }
+  // A request's frame input (its own refusal is a 400, before any batch).
+  std::expected<FrameInput, api::Error> Prepare(const api::AudioSpeechRequest& request) const;
+  // A batch of prepared requests (at most batch_capacity()): their frames
+  // generated together, then decoded together; F32 samples a request.
+  // `go_on` is checked between units (a cancel).
+  std::expected<std::vector<std::vector<float>>, std::string> Synthesize(
+      std::span<const FrameInput* const> inputs, const std::function<bool()>& go_on = {});
+  const FrameRules& rules() const { return rules_; }
+  const FrameChoice& defaults() const { return defaults_; }
 
  private:
   VoiceCache voices_;
+  bool serves_ = false;
+  std::string why_not_ = "the model is not set up";
+  std::optional<chat::Qwen3TtsControls> controls_;
+  FrameRules rules_{};
+  FrameChoice defaults_{};
+  execution::SamplingParams stated_code0_{}, stated_codes_{};
+  std::uint32_t max_new_tokens_ = 0;
+  std::uint32_t sample_rate_ = 0;
 };
 class EngineVideo final : public EnginePipeline {
  public:

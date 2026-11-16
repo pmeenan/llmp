@@ -84,6 +84,7 @@ std::expected<std::uint64_t, std::string> DenseBytes(const format::TensorFormat&
 // request is new).
 struct TypedGeometryOwner {
   std::shared_ptr<const PipelineTypedSource> source;
+  std::size_t first_stage = 0;  // the segment's first typed stage (graphs[0]'s)
   std::vector<std::shared_ptr<const components::SpatialGraph>> graphs;
   std::vector<std::map<ir::WeightRef, std::string>> names;
   // Each graph's numerical qualifications (null: its exact arithmetic).
@@ -91,11 +92,52 @@ struct TypedGeometryOwner {
   base::Sha256Digest layout{}, identity{};
 };
 
+// The typed stages a segment holds, [begin, end), and its edge in
+// (PipelineTypedSource::edges).
+struct TypedSegment {
+  std::size_t begin = 0, end = 0;
+  spec::PipelineEdge edge{};
+};
+spec::PipelineEdge EdgeOf(const PipelineTypedSource& source, std::size_t t) {
+  if (source.edges.size() == source.stages.size()) return source.edges[t];
+  if (t == 0) return source.first;
+  spec::PipelineEdge carry;
+  carry.kind = spec::PipelineEdgeKind::kCarry;
+  return carry;
+}
+std::expected<TypedSegment, std::string> SegmentOf(const PipelineTypedSource& source,
+                                                   std::uint8_t segment) {
+  std::size_t seen = 0;
+  for (std::size_t t = 0; t < source.stages.size(); ++t) {
+    if (t != 0 && EdgeOf(source, t).kind == spec::PipelineEdgeKind::kCarry) continue;
+    if (seen++ != segment) continue;
+    TypedSegment out{.begin = t, .end = t + 1, .edge = EdgeOf(source, t)};
+    while (out.end < source.stages.size() &&
+           EdgeOf(source, out.end).kind == spec::PipelineEdgeKind::kCarry)
+      ++out.end;
+    return out;
+  }
+  return Error(std::format("the pipeline has no typed segment {}", segment));
+}
+std::uint8_t SegmentOfOwners(std::span<const PipelineOwner> owners) {
+  return owners.empty() ? 0 : owners.front().segment;
+}
+// An edge whose owners stage a codec's I32 codes [codebooks, frames] of
+// their own shape: a request edge's (P6a-1) or the frames' tokens edge.
+bool CodesEdge(spec::PipelineEdgeKind kind) {
+  return kind == spec::PipelineEdgeKind::kRequest || kind == spec::PipelineEdgeKind::kTokens;
+}
+
 base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
                                const PipelineTypedSource& source) {
   base::Sha256 layout;
   layout.Update("llmp-pipeline-typed-layout-v1");
   layout.Update(std::as_bytes(std::span(source.identity)));
+  const std::uint8_t segment = SegmentOfOwners(owners);
+  if (segment != 0) {
+    layout.Update("segment");
+    layout.Update(std::as_bytes(std::span(&segment, 1)));
+  }
   for (const auto& owner : owners) {
     layout.Update(std::as_bytes(std::span(&owner.rows, 1)));
     if (owner.shape) {
@@ -119,16 +161,17 @@ base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
 
 // The first stage's primary input of an owner: its own shape (a request
 // edge's of its own geometry), else of its rows.
-components::SpatialShape FirstShape(const PipelineTypedSource& source, const PipelineOwner& owner) {
+components::SpatialShape FirstShape(const spec::PipelineEdge& edge, const spec::ModelSpec& stage,
+                                    const PipelineOwner& owner) {
   const std::uint32_t rows = owner.rows;
-  if (owner.shape && source.first.kind == spec::PipelineEdgeKind::kRequest) return *owner.shape;
-  switch (source.first.kind) {
+  if (owner.shape && CodesEdge(edge.kind)) return *owner.shape;
+  switch (edge.kind) {
     case spec::PipelineEdgeKind::kTap:
-      return {1, rows, source.first.width, 1};
+      return {1, rows, edge.width, 1};
     case spec::PipelineEdgeKind::kTokens:
       return {1, rows, 1, 1};
     default:
-      return {1, rows, source.stages.front().stages.front().stream.width, 1};
+      return {1, rows, stage.stages.front().stream.width, 1};
   }
 }
 
@@ -157,11 +200,15 @@ Status CheckCodeBounds(std::span<const std::byte> bytes, const components::Spati
 }
 Status CheckOwnerCodes(const PipelineTypedSource& source, std::span<const PipelineOwner> owners) {
   if (source.stages.empty()) return {};
-  const auto& stage = source.stages.front();
-  if (source.first.kind == spec::PipelineEdgeKind::kRequest)
+  auto segment = SegmentOf(source, SegmentOfOwners(owners));
+  if (!segment) return Error(segment.error());
+  const auto& stage = source.stages[segment->begin];
+  const auto& edge = segment->edge;
+  if (CodesEdge(edge.kind))
     if (const auto codes = components::SpatialStageCodesInput(stage))
       for (const auto& owner : owners) {
-        const auto shape = FirstShape(source, owner);
+        if (!owner.shape) return Error("a codec's input is I32 codes [codebooks, frames]");
+        const auto shape = FirstShape(edge, stage, owner);
         if (shape.channels != 1 || shape.images != 1 || shape.width == 0 ||
             owner.staged.size() % (shape.width * sizeof(std::int32_t)) != 0 ||
             owner.staged.size() / (shape.width * sizeof(std::int32_t)) != shape.height)
@@ -169,7 +216,7 @@ Status CheckOwnerCodes(const PipelineTypedSource& source, std::span<const Pipeli
         if (auto ok = CheckCodeBounds(owner.staged, *codes, shape.width, "a codec's input"); !ok)
           return ok;
       }
-  if (source.first.kind == spec::PipelineEdgeKind::kTap)
+  if (edge.kind == spec::PipelineEdgeKind::kTap)
     for (const auto& owner : owners)
       for (std::size_t k = 0; k < owner.ports.size() && k < owner.port_bytes.size(); ++k) {
         const auto& port = owner.ports[k];
@@ -195,8 +242,15 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
       source->tables.size() != source->stages.size() ||
       (!source->weights.empty() && source->weights.size() != source->stages.size()))
     return Error("a typed batch takes 1 to a typed graph's owners");
+  auto segment = SegmentOf(*source, SegmentOfOwners(owners));
+  if (!segment) return Error(segment.error());
+  for (const auto& owner : owners)
+    if (owner.segment != owners.front().segment)
+      return Error("a typed batch's owners run different segments");
+  const auto& edge = segment->edge;
   auto held = std::make_shared<TypedGeometryOwner>();
   held->source = source;
+  held->first_stage = segment->begin;
   held->layout = TypedLayout(owners, *source);
   const auto n = owners.size();
   // The first stage's ports beside each owner's rows (owner-major, slot
@@ -216,28 +270,28 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
   const auto borrowed = source->lender.empty()
                             ? std::span(lent).first(0)
                             : std::span<const components::SpatialBuildOptions::Borrowed>(lent);
-  for (std::size_t t = 0; t < source->stages.size(); ++t) {
+  const auto& first = source->stages[segment->begin];
+  for (std::size_t t = segment->begin; t < segment->end; ++t) {
     const auto& stage = source->stages[t];
+    const bool head = t == segment->begin;
     std::vector<components::SpatialOwner> shapes;
     for (std::size_t i = 0; i < n; ++i) {
       if (owners[i].rows == 0) return Error("a typed owner takes no rows");
-      if (owners[i].shape &&
-          (source->first.kind != spec::PipelineEdgeKind::kRequest ||
-           components::SpatialElements(*owners[i].shape) !=
-               std::optional<std::uint64_t>(std::uint64_t{owners[i].rows} *
-                                            source->stages.front().stages.front().stream.width)))
-        return Error("a typed owner's shape is not its rows' (a request edge's)");
+      if (owners[i].shape && (!CodesEdge(edge.kind) ||
+                              components::SpatialElements(*owners[i].shape) !=
+                                  std::optional<std::uint64_t>(std::uint64_t{owners[i].rows} *
+                                                               first.stages.front().stream.width)))
+        return Error("a typed owner's shape is not its rows' (a request or codes edge's)");
       shapes.push_back(
           {static_cast<std::uint8_t>(i),
-           t == 0 ? FirstShape(*source, owners[i]) : held->graphs[t - 1]->outputs()[i].shape});
+           head ? FirstShape(edge, first, owners[i]) : held->graphs.back()->outputs()[i].shape});
     }
-    const bool tap = t == 0 && source->first.kind == spec::PipelineEdgeKind::kTap;
+    const bool tap = head && edge.kind == spec::PipelineEdgeKind::kTap;
     // A request edge's input takes its first component's encoding (a
     // codec's I32 codes); a tokens edge's is its tokens.
-    const auto encoding = t != 0 ? format::Encoding::kF32
-                          : source->first.kind == spec::PipelineEdgeKind::kTokens
-                              ? format::Encoding::kI32
-                          : source->first.kind == spec::PipelineEdgeKind::kRequest
+    const auto encoding = !head                                          ? format::Encoding::kF32
+                          : edge.kind == spec::PipelineEdgeKind::kTokens ? format::Encoding::kI32
+                          : edge.kind == spec::PipelineEdgeKind::kRequest
                               ? components::SpatialStageInputEncoding(stage)
                               : format::Encoding::kF32;
     const std::array<std::span<const components::BoundTensor>, 1> tables{source->tables[t]};
@@ -247,14 +301,14 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
          .reference_buffers = false,
          .input_encoding = encoding,
          .exports = stage.stages.front().exports,
-         .inputs = t == 0 ? std::span<const components::SpatialInput>(ports)
-                          : std::span<const components::SpatialInput>{},
+         .inputs = head ? std::span<const components::SpatialInput>(ports)
+                        : std::span<const components::SpatialInput>{},
          .sink_layouts = source->sink_layouts,
          .stage = static_cast<std::uint16_t>(t),
          .token_rows = tap,
          .borrowed = borrowed});
     if (!graph) return Error(std::format("typed stage {}: {}", t, graph.error()));
-    const auto per_owner = 1 + (t == 0 ? extras : 0);
+    const auto per_owner = 1 + (head ? extras : 0);
     if (graph->outputs().size() != n || graph->graph().inputs().size() != n * per_owner ||
         graph->inputs().size() != n * per_owner)
       return Error(std::format("typed stage {} takes its inputs and makes one output an owner", t));
@@ -304,6 +358,7 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
       TypedLayout(owners, source) != held->layout)
     return Error("a typed request's owners differ from its graphs");
   engine::StagedRequest request;
+  const auto edge = EdgeOf(source, held->first_stage);
   for (std::size_t t = 0; t < held->graphs.size(); ++t) {
     const auto& graph = held->graphs[t]->graph();
     const auto per_owner = graph.inputs().size() / n;
@@ -316,7 +371,7 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
         if (t == 0) {
           // The primary input (a tap's external rows, or staged), then
           // the owner's ports, each staged from its exact bytes.
-          port.external = k == 0 && source.first.kind == spec::PipelineEdgeKind::kTap;
+          port.external = k == 0 && edge.kind == spec::PipelineEdgeKind::kTap;
           if (!port.external) {
             auto bytes = DenseBytes(port.format);
             if (!bytes) return Error(bytes.error());
@@ -382,21 +437,23 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
     engine::StagedProgram program;
     program.graph = held->graphs[t];
     program.numerical = held->numerical[t];
-    program.weights = source.weights.empty() ? static_cast<std::uint16_t>(t) : source.weights[t];
+    const auto global = held->first_stage + t;  // the stage's index in the source
+    program.weights =
+        source.weights.empty() ? static_cast<std::uint16_t>(global) : source.weights[global];
     for (std::uint32_t k = base[t]; k < base[t + 1]; ++k) program.inputs.push_back(k);
     for (std::size_t i = 0; i < n; ++i)
       program.outputs.push_back(
           t == last ? std::nullopt
                     : std::optional<std::uint32_t>(base[t + 1] + static_cast<std::uint32_t>(i)));
     program.observe_all = t == last;
-    program.addresses.weight = [held, t](const ir::WeightRef& ref, format::PartRole part) {
+    program.addresses.weight = [held, t, global](const ir::WeightRef& ref, format::PartRole part) {
       const auto& names = held->names[t];
       const auto at = names.find(ref);
       if (part != format::PartRole::kData || at == names.end()) return std::uint64_t{0};
       if (ref.stage == kLentStage)
         return held->source->lent_address ? held->source->lent_address(at->second)
                                           : std::uint64_t{0};
-      return held->source->address(t, at->second);
+      return held->source->address(global, at->second);
     };
     program.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
     out.stages.push_back(std::move(program));
@@ -597,6 +654,9 @@ Status EnginePipeline::SetupOnce() {
   token_ = std::move(parts->token);
   hidden_ = std::move(parts->hidden);
   architecture_ = std::move(parts->architecture);
+  token_config_ = std::move(parts->token_config);
+  token_generation_ = std::move(parts->token_generation);
+  codec_config_ = std::move(parts->codec_config);
   if (token_) {
     // Every request's branch is cleared after its token work: nothing is
     // a conversation to checkpoint.
@@ -1102,52 +1162,84 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
 
 namespace {
 
-// A frame's code 0 from its step's logits (FrameRules): the first largest
-// (torch's argmax) after the repetition penalty over the request's
-// generated code 0s (`seen`), never a suppressed code nor EOS before
-// min_frames frames.
-std::expected<std::int32_t, std::string> ChooseCode0(std::span<const float> logits,
-                                                     const FrameRules& rules,
-                                                     const std::vector<bool>& seen,
-                                                     std::uint32_t frame) {
-  float best = -std::numeric_limits<float>::infinity();
-  std::int32_t chosen = -1;
-  const bool penalize = rules.repetition_penalty != 1.0F;
-  for (std::size_t c = 0; c < logits.size(); ++c) {
-    const auto code = static_cast<std::int32_t>(c);
-    if (code == rules.eos ? frame < rules.min_frames
-                          : code >= rules.suppress_first && code < rules.suppress_end)
-      continue;
-    float v = logits[c];
-    if (penalize && seen[c])
-      v = v > 0 ? v / rules.repetition_penalty : v * rules.repetition_penalty;
-    if (v > best) {
-      best = v;
-      chosen = code;
-    }
-  }
-  if (chosen < 0) return Error("a frame step's logits hold no finite allowed code");
-  return chosen;
-}
-
-// The first largest of a code predictor's block (codes 1..groups-1).
-std::int32_t Argmax(std::span<const float> values, std::size_t first, std::size_t stride,
-                    std::size_t count) {
-  float best = -std::numeric_limits<float>::infinity();
-  std::int32_t chosen = -1;
-  for (std::size_t c = 0; c < count; ++c)
-    if (const float v = values[first + (c * stride)]; v > best) {
-      best = v;
-      chosen = static_cast<std::int32_t>(c);
-    }
-  return chosen;
+std::expected<std::int32_t, std::string> Chosen(
+    std::span<const float> logits, const std::optional<execution::SamplingParams>& p,
+    const execution::SamplingKey& key, std::vector<execution::SamplingCandidate>& scratch) {
+  auto chosen = p ? execution::Sample(logits, *p, key, scratch) : execution::Greedy(logits);
+  if (!chosen)
+    return Error(
+        std::format("a frame's code logits: {}", execution::SamplingErrorName(chosen.error())));
+  return *chosen;
 }
 
 }  // namespace
 
+std::expected<std::int32_t, std::string> ChooseFrameCode0(
+    std::span<const float> logits, const FrameRules& rules, const FrameChoice& choice,
+    const std::vector<bool>& seen, std::uint32_t frame, std::vector<float>& scratch,
+    std::vector<execution::SamplingCandidate>& candidates) {
+  if (seen.size() != logits.size()) return Error("a frame step's logits differ from its codes");
+  if (!(choice.repetition_penalty > 0.0F)) return Error("a repetition penalty is positive");
+  scratch.assign(logits.begin(), logits.end());
+  const bool penalize = choice.repetition_penalty != 1.0F;
+  for (std::size_t c = 0; c < scratch.size(); ++c) {
+    const auto code = static_cast<std::int32_t>(c);
+    if (code == rules.eos ? frame < rules.min_frames
+                          : code >= rules.suppress_first && code < rules.suppress_end) {
+      scratch[c] = -std::numeric_limits<float>::infinity();
+      continue;
+    }
+    if (penalize && seen[c]) {
+      float& v = scratch[c];
+      v = v > 0 ? v / choice.repetition_penalty : v * choice.repetition_penalty;
+    }
+  }
+  return Chosen(scratch, choice.code0, {.seed = choice.seed, .stream = 0, .position = frame},
+                candidates);
+}
+
+std::expected<std::int32_t, std::string> ChooseFrameCode(
+    std::span<const float> logits, const FrameChoice& choice, std::uint32_t frame,
+    std::uint32_t codebook, std::vector<execution::SamplingCandidate>& candidates) {
+  return Chosen(logits, choice.codes, {.seed = choice.seed, .stream = codebook, .position = frame},
+                candidates);
+}
+
+std::vector<CodecChunk> CodecChunks(std::uint32_t frames, std::uint32_t chunk,
+                                    std::uint32_t context) {
+  std::vector<CodecChunk> out;
+  if (chunk == 0) return out;
+  for (std::uint32_t start = 0; start < frames;) {
+    const std::uint32_t end = std::min(frames, start + std::min(chunk, frames - start));
+    // upstream's: the whole context only once the chunk starts past it.
+    const std::uint32_t ctx = start > context ? context : start;
+    out.push_back({.first = start - ctx, .frames = end - start + ctx, .context = ctx});
+    start = end;
+  }
+  return out;
+}
+
+// A typed install (a new geometry's room) or run (under the batch's lease)
+// refused for room, its refusal cleared before the call: what a geometry
+// fell short, or for a run (which measures no shortfall) the stage's
+// closure (its weights and activations), relieved like a token step's
+// refusal, at each member's progress `reached`.
+void EnginePipeline::NoteTypedRefusal(std::vector<std::uint64_t> reached) {
+  if (!typed_ || !typed_->capacity_refused()) return;
+  std::uint64_t short_by = typed_->refused_geometry_bytes();
+  if (short_by == 0) short_by = typed_->weight_read_bytes() + typed_->activations_needed();
+  short_by = std::max<std::uint64_t>(short_by, 1);
+  frames_refused_bytes_ = std::max(frames_refused_bytes_, short_by);
+  frames_room_bytes_ = std::max(frames_room_bytes_, short_by);
+  frames_reached_ = std::move(reached);
+}
+
 std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
     std::span<const FrameInput> inputs, const FrameRules& rules,
     const std::function<bool()>& go_on) {
+  frames_refused_bytes_ = 0;
+  frames_room_bytes_ = 0;
+  frames_reached_.clear();
   if (!typed_ || stages_.edges.empty() || !token_) return Error("pipeline before setup");
   const auto& edge = stages_.edges.front();
   if (edge.kind != spec::PipelineEdgeKind::kTap)
@@ -1167,28 +1259,37 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
         std::uint64_t{input.tokens.size()} + input.max_frames > token_->context())
       return Error("a frame request's prompt, side IDs or frame bound do not fit its context");
   const std::size_t n = inputs.size();
-  // Each owner: the tap's one row and its frame's codes (port 0, I32
-  // [groups, 1]), restaged before every run.
+  // One owner of the batch's rows: row i request i's tap row, frame i of
+  // its codes port (I32 [groups, n], restaged before every run). The stage
+  // attends inside each frame alone (its blocks), so the batch's requests
+  // share its every launch: a run costs about what one request's does
+  // (P6a-2g, measured), where an owner a request ran each its own.
   std::vector<std::vector<std::int32_t>> codes(n, std::vector<std::int32_t>(groups, 0));
-  std::vector<std::vector<std::byte>> bytes(n,
-                                            std::vector<std::byte>(groups * sizeof(std::int32_t)));
-  const std::array<components::SpatialInput, 1> ports{components::SpatialInput{
-      .owner = 0, .slot = 0, .shape = {groups, 1, 1, 1}, .encoding = format::Encoding::kI32}};
-  std::vector<PipelineOwner> owners(n);
-  for (std::size_t i = 0; i < n; ++i)
-    owners[i] = {.rows = 1, .staged = {}, .ports = ports, .port_bytes = std::span(&bytes[i], 1)};
-  if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
+  std::array<std::vector<std::byte>, 1> bytes{
+      std::vector<std::byte>(std::size_t{groups} * n * sizeof(std::int32_t))};
+  const std::array<components::SpatialInput, 1> ports{
+      components::SpatialInput{.owner = 0,
+                               .slot = 0,
+                               .shape = {groups, static_cast<std::uint32_t>(n), 1, 1},
+                               .encoding = format::Encoding::kI32}};
+  const std::array owners{PipelineOwner{
+      .rows = static_cast<std::uint32_t>(n), .staged = {}, .ports = ports, .port_bytes = bytes}};
+  typed_->ClearCapacityRefusal();
+  if (auto installed = InstallBatch(owners); !installed) {
+    NoteTypedRefusal(std::vector<std::uint64_t>(n, 0));
+    return Error(installed.error());
+  }
   std::vector<Llm::Branch*> branches;
   std::vector<engine::HiddenPort> taps;
   const std::uint64_t row = std::uint64_t{edge.width} * sizeof(float);
+  auto port = typed_->ExternalPort(0);
+  if (!port) return Error(port.error());
+  if (port->bytes != row * n) return Error("the frame batch's tap rows differ from its typed port");
   for (std::size_t i = 0; i < n; ++i) {
     auto branch = token_->branch(i);
     if (!branch) return Error(branch.error());
     branches.push_back(*branch);
-    auto port = typed_->ExternalPort(static_cast<std::uint32_t>(i) * per_owner_);
-    if (!port) return Error(port.error());
-    if (port->bytes != row) return Error("a frame request's tap row differs from its typed port");
-    taps.push_back(*port);
+    taps.push_back({.address = port->address + (row * i), .bytes = row, .owner = port->owner});
   }
   if (auto selected = token_->SelectBranches(branches); !selected) return Error(selected.error());
   // Every branch keeps nothing past the batch: cleared under a lease of
@@ -1214,7 +1315,14 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
     return std::chrono::duration<double>(FrameClock::now() - start).count();
   };
   std::vector<FrameOutput> out(n);
+  const auto reached = [&] {
+    std::vector<std::uint64_t> frames;
+    for (const auto& o : out) frames.push_back(o.frames);
+    return frames;
+  };
   std::vector<std::vector<float>> logits(n);
+  std::vector<float> scratch, block;
+  std::vector<execution::SamplingCandidate> candidates;
   std::vector<std::vector<bool>> seen(n, std::vector<bool>(token_->logit_width(), false));
   std::vector<bool> active(n, true);
   // One token-stage unit: each active request's side step (the prompt
@@ -1248,6 +1356,43 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
       of.push_back(i);
     }
     Status ran = RunPrompts(*token_, sessions, go_on);
+    // Refused for room (its state's growth, before dispatch: a unit of this
+    // step that failed with its branch's state refused, the step's own
+    // refusal or its wave's reservation): what the refused step asked for,
+    // and room for the rerun to grow past where it stopped: as much again
+    // as each active member's state holds now (to its frame bound at most),
+    // so that reruns grow the room geometrically instead of a step at a
+    // time, never asking ahead for frames no member has reached. Noted
+    // before settle clears them.
+    if (!ran) {
+      bool refused = false;
+      for (std::size_t k = 0; k < sessions.size(); ++k) {
+        const auto* branch = branches[of[k]];
+        if (!sessions[k]->last_unit_result() &&
+            (branch->capacity_refused() || token_->StateCapacityRefused(*branch))) {
+          refused = true;
+          frames_refused_bytes_ = std::max<std::uint64_t>(
+              {frames_refused_bytes_, token_->RefusedBytes(*branch), std::uint64_t{1}});
+        }
+      }
+      if (refused) {
+        std::uint64_t more = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+          if (!active[i]) continue;
+          const std::uint64_t rows = inputs[i].tokens.size() + out[i].frames;
+          const std::uint64_t held = token_->StateBytes(*branches[i]);
+          const std::uint64_t left =
+              inputs[i].max_frames - std::min(out[i].frames, inputs[i].max_frames);
+          const std::uint64_t per_row = held / std::max<std::uint64_t>(rows, 1);
+          more +=
+              std::min(held, left != 0 && per_row > std::numeric_limits<std::uint64_t>::max() / left
+                                 ? held
+                                 : per_row * left);
+        }
+        frames_room_bytes_ = std::max(frames_refused_bytes_, more);
+        frames_reached_ = reached();
+      }
+    }
     // A cancel stops its sessions without an error (done, no logits).
     if (go_on && !go_on()) ran = Error("cancelled");
     if (ran)
@@ -1266,7 +1411,8 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
   const auto choose = [&]() -> Status {
     for (std::size_t i = 0; i < n; ++i) {
       if (!active[i]) continue;
-      auto code = ChooseCode0(logits[i], rules, seen[i], out[i].frames);
+      auto code = ChooseFrameCode0(logits[i], rules, inputs[i].choice, seen[i], out[i].frames,
+                                   scratch, candidates);
       if (!code) return Error(code.error());
       if (*code == rules.eos) {
         out[i].ended = true;
@@ -1283,27 +1429,49 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
   if (auto chose = choose(); !chose) return fail(chose.error());
   while (std::ranges::any_of(active, [](bool a) { return a; })) {
     if (go_on && !go_on()) return fail("cancelled");
+    // A request its client left generates nothing more.
+    for (std::size_t i = 0; i < n; ++i)
+      if (active[i] && inputs[i].go_on && !inputs[i].go_on()) active[i] = false;
+    if (!std::ranges::any_of(active, [](bool a) { return a; })) break;
     // The frame's codes 1..groups-1: one run of the typed stage a code,
     // over every owner (an ended request's codes are its last frame's).
     const auto start = FrameClock::now();
     for (std::uint32_t g = 0; g + 1 < groups; ++g) {
       for (std::size_t i = 0; i < n; ++i)
-        std::memcpy(bytes[i].data(), codes[i].data(), bytes[i].size());
-      if (auto installed = InstallBatch(owners); !installed) return fail(installed.error());
-      results_->assign(n, {});
+        std::memcpy(bytes[0].data() + (i * groups * sizeof(std::int32_t)), codes[i].data(),
+                    groups * sizeof(std::int32_t));
+      const auto install = FrameClock::now();
+      typed_->ClearCapacityRefusal();
+      if (auto installed = InstallBatch(owners); !installed) {
+        NoteTypedRefusal(reached());
+        return fail(installed.error());
+      }
+      frame_counters_.typed_install_seconds += seconds_since(install);
+      results_->assign(1, {});
       std::string digest;
-      if (auto ran = typed_->Run(digest, go_on); !ran) return fail(ran.error());
+      const auto run = FrameClock::now();
+      typed_->ClearCapacityRefusal();
+      if (auto ran = typed_->Run(digest, go_on); !ran) {
+        NoteTypedRefusal(reached());
+        return fail(ran.error());
+      }
+      frame_counters_.typed_run_seconds += seconds_since(run);
       ++frame_counters_.typed_runs;
-      if (results_->size() != n) return fail("the typed stage returned another batch");
+      if (results_->size() != 1) return fail("the typed stage returned another batch");
+      const auto& values = results_->front().values;
+      const std::size_t blocks = std::size_t{groups - 1} * n;
+      if (values.empty() || values.size() % blocks != 0)
+        return fail("the typed stage returned no logits of a frame's codes");
+      const std::size_t vocab = values.size() / blocks;
       for (std::size_t i = 0; i < n; ++i) {
         if (!active[i]) continue;
-        const auto& values = (*results_)[i].values;
-        if (values.empty() || values.size() % (groups - 1) != 0)
-          return fail("the typed stage returned no logits of a frame's codes");
-        // [1, groups - 1, vocab] WHCN: code g + 1's logit c at g + (groups - 1) c.
-        const std::size_t vocab = values.size() / (groups - 1);
-        codes[i][g + 1] = Argmax(values, g, groups - 1, vocab);
-        if (codes[i][g + 1] < 0) return fail("a frame's code logits hold no finite value");
+        // [1, (groups - 1) n, vocab] WHCN: block g every frame's code g + 1,
+        // frame i's logit c at (g n + i) + (groups - 1) n c.
+        block.resize(vocab);
+        for (std::size_t c = 0; c < vocab; ++c) block[c] = values[(g * n) + i + (blocks * c)];
+        auto code = ChooseFrameCode(block, inputs[i].choice, out[i].frames, g + 1, candidates);
+        if (!code) return fail(code.error());
+        codes[i][g + 1] = *code;
       }
     }
     results_->clear();
@@ -1316,12 +1484,93 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
       if (out[i].frames == inputs[i].max_frames) active[i] = false;
     }
     if (!std::ranges::any_of(active, [](bool a) { return a; })) break;
+    if (frame_hook_)
+      if (auto hooked =
+              frame_hook_(branches, std::ranges::max(out, {}, &FrameOutput::frames).frames);
+          !hooked)
+        return fail(hooked.error());
     if (auto ran = step(false); !ran) return fail(ran.error());
     if (auto chose = choose(); !chose) return fail(chose.error());
   }
   if (auto settled = settle({}); !settled) return Error(settled.error());
   ++batches_;
   requests_ += n;
+  return out;
+}
+
+bool EnginePipeline::decodes_frames() const {
+  return stages_.edges.size() >= 2 && stages_.edges.front().kind == spec::PipelineEdgeKind::kTap &&
+         stages_.edges[1].kind == spec::PipelineEdgeKind::kTokens;
+}
+
+std::expected<std::vector<std::vector<float>>, std::string> EnginePipeline::DecodeFrames(
+    std::span<const FrameOutput> frames, std::uint32_t groups, const std::function<bool()>& go_on) {
+  if (!typed_) return Error("pipeline before setup");
+  if (!decodes_frames()) return Error("the pipeline has no codec after its frame loop");
+  if (groups == 0) return Error("a frame has codes");
+  if (node_.InRequest(paged().stream())) return Error("a decode opens its own request leases");
+  // upstream's Qwen3TTSTokenizerV2Decoder.chunked_decode defaults.
+  constexpr std::uint32_t kChunk = 300, kContext = 25;
+  struct Piece {
+    std::size_t request = 0;
+    CodecChunk chunk;
+  };
+  std::vector<Piece> pieces;
+  for (std::size_t r = 0; r < frames.size(); ++r) {
+    if (frames[r].codes.size() != std::size_t{frames[r].frames} * groups)
+      return Error("a request's frames are not its codes");
+    for (const auto& chunk : CodecChunks(frames[r].frames, kChunk, kContext))
+      pieces.push_back({.request = r, .chunk = chunk});
+  }
+  std::vector<std::vector<float>> out(frames.size());
+  const auto start = std::chrono::steady_clock::now();
+  const std::size_t room = components::kMaxSpatialOwners;
+  for (std::size_t first = 0; first < pieces.size(); first += room) {
+    if (go_on && !go_on()) return Error("cancelled");
+    const std::size_t count = std::min(room, pieces.size() - first);
+    std::vector<PipelineOwner> owners(count);
+    for (std::size_t k = 0; k < count; ++k) {
+      const auto& [r, chunk] = pieces[first + k];
+      const auto bytes = std::as_bytes(std::span(frames[r].codes))
+                             .subspan(std::size_t{chunk.first} * groups * sizeof(std::int32_t),
+                                      std::size_t{chunk.frames} * groups * sizeof(std::int32_t));
+      owners[k] = {.rows = chunk.frames * groups,
+                   .staged = bytes,
+                   .shape = components::SpatialShape{groups, chunk.frames, 1, 1},
+                   .segment = 1};
+    }
+    // A codec geometry or run refused for room is past each member's every
+    // frame: its progress is its frames plus the pieces decoded.
+    std::vector<std::uint64_t> all;
+    for (const auto& f : frames) all.push_back(std::uint64_t{f.frames} + 1 + first);
+    typed_->ClearCapacityRefusal();
+    if (auto installed = InstallBatch(owners); !installed) {
+      NoteTypedRefusal(all);
+      return Error(installed.error());
+    }
+    results_->assign(count, {});
+    std::string digest;
+    typed_->ClearCapacityRefusal();
+    if (auto ran = typed_->Run(digest, go_on); !ran) {
+      NoteTypedRefusal(all);
+      return Error(ran.error());
+    }
+    if (results_->size() != count) return Error("the codec returned another batch");
+    for (std::size_t k = 0; k < count; ++k) {
+      const auto& [r, chunk] = pieces[first + k];
+      auto& values = (*results_)[k].values;
+      if (values.empty() || values.size() % chunk.frames != 0)
+        return Error("the codec's waveform is not whole frames");
+      const std::size_t per_frame = values.size() / chunk.frames;
+      out[r].insert(out[r].end(),
+                    values.begin() + static_cast<std::ptrdiff_t>(per_frame * chunk.context),
+                    values.end());
+    }
+    results_->clear();
+  }
+  ++frame_counters_.decodes;
+  frame_counters_.decode_seconds +=
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   return out;
 }
 

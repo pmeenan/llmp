@@ -429,6 +429,21 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  // How many speech requests to `model` one SynthesizeSpeechBatch takes (1:
+  // none are joined).
+  virtual std::size_t SpeechBatchCapacity(std::string_view model) {
+    (void)model;
+    return 1;
+  }
+  // Several speech requests to one model (each with its exchange) as one
+  // batch: the encoded audio each, in order. By default each alone.
+  virtual std::vector<std::expected<std::vector<std::uint8_t>, Error>> SynthesizeSpeechBatch(
+      std::span<const AudioSpeechRequest* const> requests, std::span<Exchange* const> exchanges) {
+    std::vector<std::expected<std::vector<std::uint8_t>, Error>> out;
+    for (std::size_t i = 0; i < requests.size(); ++i)
+      out.push_back(SynthesizeSpeech(*requests[i], *exchanges[i]));
+    return out;
+  }
   virtual std::expected<std::vector<std::uint8_t>, Error> SynthesizeSpeech(
       const AudioSpeechRequest& request, Exchange& exchange) {
     (void)request;

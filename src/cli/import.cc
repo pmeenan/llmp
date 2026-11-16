@@ -3,7 +3,10 @@
 #include "cli/import.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstdio>
+#include <memory>
 #include <filesystem>
 #include <format>
 #include <map>
@@ -12,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "artifact/artifact.h"
 #include "base/build_info.h"
 #include "base/json.h"
 #include "cli/cli.h"
@@ -37,6 +41,118 @@ int Failure(std::FILE* err, const import::Error& error) {
   Print(err, "llmp import: " + error.ToString() + '\n');
   return kExitFailure;
 }
+struct CloseFile {
+  void operator()(std::FILE* file) const {
+    if (file != nullptr) (void)std::fclose(file);
+  }
+};
+std::string ReadBack(std::FILE* f) {
+  std::string text;
+  std::rewind(f);
+  std::array<char, 4096> buffer{};
+  while (const auto n = std::fread(buffer.data(), 1, buffer.size(), f))
+    text.append(buffer.data(), n);
+  return text;
+}
+
+// A speech pipeline (slice P6a-2g): a multi-codebook talker checkpoint's
+// talker (its own mapping), its code predictor (`--component predictor`)
+// and the codec checkpoint's decoder (`--component codec`), each imported
+// as a component artifact, composed as a speech composition: the talker
+// the token stage with its post-final-norm tap, the predictor reading it,
+// then the codec (which the frames' codes feed, spec::PipelineStagesOf).
+int ImportSpeech(const std::filesystem::path& source, const std::filesystem::path& store,
+                 const std::filesystem::path& codec, std::uint64_t metadata, std::FILE* out,
+                 std::FILE* err) {
+  const std::string source_text = source.string(), store_text = store.string(),
+                    codec_text = codec.string(), mib = std::to_string(metadata >> 20U);
+  struct Part {
+    std::string_view role, component;
+    const std::string* from;
+    std::string id{};
+  };
+  std::array<Part, 3> parts{Part{"talker", "", &source_text}, Part{"predictor", "predictor",
+                                                                     &source_text},
+                            Part{"codec", "codec", &codec_text}};
+  for (auto& part : parts) {
+    std::vector<std::string_view> args{*part.from, "--store", store_text, "--metadata-mib", mib};
+    if (!part.component.empty()) {
+      args.emplace_back("--component");
+      args.push_back(part.component);
+    }
+    std::unique_ptr<std::FILE, CloseFile> printed(std::tmpfile());
+    if (!printed) return Failure(err, {.rule = import::Rule::kIo, .reason = "no temporary file"});
+    if (const int code = Import(args, printed.get(), err); code != 0) return code;
+    const std::string text = ReadBack(printed.get());
+    const auto space = text.rfind(' ');
+    if (space == std::string::npos || text.size() < space + 65)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} import printed no artifact", part.role)});
+    part.id = text.substr(space + 1, 64);
+    if (!Print(out, text)) return kExitFailure;
+  }
+  std::vector<spec::Stage> stages;
+  std::vector<std::string> architectures;
+  for (const auto& part : parts) {
+    auto opened = artifact::Artifact::Open(store / part.id);
+    if (!opened || opened->id() != part.id)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} artifact does not reopen", part.role)});
+    auto model = spec::StoredSpec(*opened);
+    if (!model || model->stages.size() != 1)
+      return Failure(err, {.rule = import::Rule::kUnsupported,
+                           .reason = std::format("the {} artifact holds no one-stage spec",
+                                                 part.role)});
+    stages.push_back(std::move(model->stages.front()));
+    architectures.push_back(opened->model().architecture);
+  }
+  // Components in role order (codec 0, predictor 1, talker 2); stages in
+  // the pipeline's (talker, predictor, codec).
+  spec::ModelSpec composed{.pipeline = spec::PipelineKind::kSpeech, .stages = {}};
+  auto& talker = stages[0];
+  talker.name = "talker";
+  talker.artifact = 2;
+  talker.taps.push_back(
+      spec::FeatureTap{.name = "hidden", .layer = 0, .point = spec::TapPoint::kPostFinalNorm});
+  auto& predictor = stages[1];
+  predictor.name = "predictor";
+  predictor.artifact = 1;
+  predictor.reads = {{.stage = "talker", .kind = spec::ReadKind::kTap, .name = "hidden"}};
+  auto& codec_stage = stages[2];
+  codec_stage.name = "codec";
+  codec_stage.artifact = 0;
+  composed.stages = std::move(stages);
+  spec::Canonicalize(composed);
+  if (auto valid = spec::Validate(composed); !valid)
+    return Failure(err, {.rule = import::Rule::kUnsupported,
+                         .reason = "the speech composition's spec: " + valid.error()});
+  if (auto graph = spec::PipelineStagesOf(composed); !graph)
+    return Failure(err, {.rule = import::Rule::kUnsupported,
+                         .reason = "the speech composition's stages: " + graph.error()});
+  const auto& info = base::GetBuildInfo();
+  const std::string build = info.commit.empty()
+                                ? "unknown"
+                                : std::string(info.commit) + (info.modified ? ".dirty" : "");
+  auto composition = import::WriteComposition({
+      .store = store,
+      .lock = nullptr,
+      .build = build,
+      .architecture = "Qwen3TTSSpeechPipeline",
+      .components = {{.role = "codec", .artifact = parts[2].id, .architecture = architectures[2]},
+                     {.role = "predictor",
+                      .artifact = parts[1].id,
+                      .architecture = architectures[1]},
+                     {.role = "talker", .artifact = parts[0].id, .architecture = architectures[0]}},
+      .files = {},
+      .expected = {},
+      .spec = std::move(composed),
+  });
+  if (!composition) return Failure(err, composition.error());
+  return Print(out, std::format("{} {}\n", composition->reused ? "verified" : "published",
+                                composition->id))
+             ? 0
+             : kExitFailure;
+}
 }  // namespace
 int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) {
   const auto usage = [&]() {
@@ -55,12 +171,17 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
           "                    decimal token ID a line, strictly ascending; their rows\n"
           "                    of the checkpoint's lm_head.weight become its head\n"
           "  --decision-backbone ID  import a decision release's joint head (beside the\n"
-          "                    checkpoint) and compose it with this published backbone\n");
+          "                    checkpoint) and compose it with this published backbone\n"
+          "  --speech-codec DIR  import a speech talker checkpoint's talker and code\n"
+          "                    predictor and DIR's codec decoder (Qwen3-TTS: the\n"
+          "                    checkpoint's speech_tokenizer), composed as one speech\n"
+          "                    pipeline for /v1/audio/speech\n");
     return kExitUsage;
   };
   if (args.empty() || args[0].empty() || args[0].starts_with('-')) return usage();
   std::filesystem::path source(args[0]), store, draft_head;
   std::string_view component, target_id, decision_backbone;
+  std::filesystem::path speech_codec;
   std::map<std::string_view, std::string_view, std::less<>> reuse;
   const auto artifact_id = [](std::string_view id) {
     return id.size() == 64 && std::ranges::all_of(id, [](char c) {
@@ -97,10 +218,18 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
         return usage();
     } else if (args[i] == "--decision-backbone" && decision_backbone.empty())
       decision_backbone = args[i + 1];
+    else if (args[i] == "--speech-codec" && speech_codec.empty())
+      speech_codec = args[i + 1];
     else if (args[i] == "--draft-head" && draft_head.empty())
       draft_head = args[i + 1];
     else
       return usage();
+  }
+  if (!speech_codec.empty()) {
+    if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
+        !reuse.empty() || !decision_backbone.empty())
+      return usage();
+    return ImportSpeech(source, store, speech_codec, metadata, out, err);
   }
   if (store.empty() || (!draft_head.empty() && component != "mtp") ||
       (!reuse.empty() && (!component.empty() || !target_id.empty() || !draft_head.empty())))

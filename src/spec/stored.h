@@ -110,6 +110,8 @@ enum class PipelineEdgeKind : std::uint8_t {
   kTap,
   // The token stage's generated token IDs (a speech talker's codes), I32
   // [rows]: published to the host by the generation, staged into the port.
+  // After a speech pipeline's tap edge (its frame loop: talker, then code
+  // predictor), the frames' codes I32 [codebooks, frames] into the codec.
   kTokens,
   // The previous typed stage's last export (a device carry inside the
   // staged executor, as an image pipeline's stages hand off).

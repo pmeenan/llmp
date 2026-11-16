@@ -390,6 +390,23 @@ streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
   `output_modalities`, and `llmp.transcription` on a model that
   transcribes.
 
+**Speech (slice P6a-2g).**
+
+- **`/v1/audio/speech`.** OpenAI's request shape: `model`, `input`,
+  `voice` (the model's own speakers; OpenAI's voice names are a 400 that
+  lists them, never mapped to a speaker), `instructions`,
+  `response_format` (`wav` or `pcm`, 24 kHz 16-bit mono), `speed` (1 only)
+  and `stream` (`false` only; other values a 400, `unsupported_parameter`).
+  Extensions: `language`, `seed`, `temperature`, `top_k`, `top_p` and
+  `repetition_penalty` (absent: the model's generation defaults; one
+  setting applies to the talker and the code predictor alike).
+  `instructions` to a checkpoint that takes none (Qwen3-TTS 0.6B, whose
+  upstream drops it silently) is a 400, never ignored.
+  Behaviour and limits: [runtime-serving.md](runtime-serving.md#speech).
+- **Discovery.** A served speech model's `/v1/models` entry carries
+  `architecture` `{"input_modalities":["text"],"output_modalities":["audio"]}`
+  and `llmp.speech`.
+
 ## Shared correctness and limits
 
 M3's minimal endpoint fixed its bounds in

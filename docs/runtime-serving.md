@@ -1325,10 +1325,12 @@ device backend) onto their `EnginePipeline` adapter, whose routes still
 refuse (`400`) until a composition of the kind is qualified (C7: the
 speech backend refuses a request's `reference_audio` as
 `unsupported_parameter` until the model binds the encoders its
-`CloningNeeds` name on `EngineSpeech::voices()`, `runtime/voice.h`; in
-production the route answers `invalid_model_type` first, since no model
-sets `speech` yet, and `reference_text` without `reference_audio` gets the
-parser's `400`), gated by `src/runtime/component_admission.h`
+`CloningNeeds` name on `EngineSpeech::voices()`, `runtime/voice.h`, and
+`reference_text` without `reference_audio` gets the parser's `400`). A
+speech composition of a talker, its code predictor and its codec (`llmp
+import CHECKPOINT --speech-codec CHECKPOINT/speech_tokenizer`, P6a-2g)
+serves `/v1/audio/speech` ("Speech" below); any other speech composition
+answers `invalid_model_type`. All are gated by `src/runtime/component_admission.h`
 (validating every stored v1 `spec.json`, tensor formats, component catalog,
 fold receipts and mapping recipes directly under D-119). Historical LLM
 approvals are retained only when their complete source and execution contracts
@@ -2884,6 +2886,69 @@ swap's allowance covers a disk that pages in at a third of 1 GB/s or
 more; a slower one (a hard disk, a NAS) is reported as stalled unless
 `stall_seconds` is larger (with the default report, nothing fails), and
 since its reads keep landing it is never a hang.
+
+## Speech
+
+`/v1/audio/speech` (slice P6a-2g; `runtime/engine_speech.cc`,
+`NodeBackend::SynthesizeSpeechBatch`) serves a speech composition whose
+talker artifact keeps the checkpoint's `config.json` (its control IDs,
+`chat::ReadQwen3TtsControls`) and whose typed stages are the frame loop's
+code predictor and then the codec (docs/engine-components.md, "Speech
+talkers"). Qwen3-TTS 12 Hz 0.6B CustomVoice is the one runnable
+checkpoint: its quality gates pass, but it is not yet at speed parity
+(RTF 1.23 to 1.47x upstream's in batches; [model-support.md](model-support.md)). Publish it with:
+
+    llmp import /mnt/llm/checkpoints/hf/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice@<rev> \
+        --store STORE --speech-codec <the same>/speech_tokenizer
+
+and name the printed composition in a `[models]` entry
+(`composition = "<id>"`). A request:
+
+- `input` is spoken as upstream's assistant text, in its streaming prompt
+  (`non_streaming_mode=False`: the text's first token in the prompt, the
+  rest one a frame), the mode the gates measured; upstream's
+  `generate_custom_voice` defaults to the non-streaming prompt (all text
+  prefilled), which is not built yet (owed: a `non_streaming` mode and its
+  gates); `voice` is one of the
+  model's speakers (`aiden`, `dylan`, `eric`, `ono_anna`, `ryan`,
+  `serena`, `sohee`, `uncle_fu`, `vivian`; any other, OpenAI's `alloy`
+  included, is a `400` naming them); `language` (an extension) one of the
+  config's languages or `auto` (the default); a dialect language and an
+  instruction to a 0.6B checkpoint are refused (upstream drops them).
+- Sampling follows the checkpoint's `generation_config.json` (top-k 50,
+  temperature 0.9, top-p 1, repetition penalty 1.05 over generated code
+  0s, at most 8,192 frames less one, within the talker's context); the
+  extensions `temperature` (0: greedy), `top_k`, `top_p`,
+  `repetition_penalty` and `seed` override it (each side's stated
+  parameters kept for the fields a request leaves out, `temperature` 0
+  greedy for both; a request without a seed draws a random one).
+- A member whose client leaves stops generating at the next frame; one
+  refused for its waveform's host memory is a `503`. A talker step refused
+  for its state's room (before dispatch) is relieved through the reclaim
+  order by as much again as the batch's state held (each member to its
+  frame bound at most: reruns grow the room geometrically) and the batch
+  runs again from its start (its seeds fixed: the same frames); relief
+  short of the refused step answers every
+  waiting member `503 capacity_refused`. A room refusal of the code
+  predictor's or codec's geometry is not relieved yet (it answers `500`;
+  owed). A control token's text inside `input` stays text (no turn opens
+  or closes).
+- `speed` other than 1 and `stream: true` are a `400`
+  (`unsupported_parameter`): the model has no rate control and the
+  waveform is returned whole. `response_format` is `wav` (16-bit PCM at
+  the codec's rate, its `config.json` `output_sample_rate`: 24 kHz; a
+  codec artifact without one is not served) or `pcm` (the same samples,
+  raw little-endian).
+
+Requests to one speech model batch, as decisions do: the dispatcher joins
+the queued requests to the request's model, up to the pipeline's batch
+capacity (the token stage's slots and the typed graph's owners); each is
+prepared alone (its refusal its own), admitted with the batch's work, the
+model swapped in once, then their frames generated together (each frame
+their talker steps joined in one wave, the predictor's runs over one
+owner of the batch's rows) and their waveforms decoded together (every
+request's chunks owners of one codec geometry). A member that leaves is
+answered `499`; the batch goes on while any member waits.
 
 ## Literal completions and likelihoods
 

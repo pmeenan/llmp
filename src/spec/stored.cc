@@ -556,7 +556,14 @@ std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spe
     if (s.reads.size() > 1) return Refuse(at, "a typed stage reads at most one other stage");
     PipelineEdge edge{.to = index};
     if (s.reads.empty()) {
-      if (t > 0) {
+      if (t > 0 && spec.pipeline == PipelineKind::kSpeech &&
+          out.edges.back().kind == PipelineEdgeKind::kTap) {
+        // A speech pipeline's frame loop (its talker's tap into the code
+        // predictor, P6a-2g): the next stage (the codec) takes the frames'
+        // codes, I32 [codebooks, frames], not the predictor's logits.
+        edge.kind = PipelineEdgeKind::kTokens;
+        edge.from = *out.token;
+      } else if (t > 0) {
         edge.kind = PipelineEdgeKind::kCarry;
         edge.from = out.typed[t - 1];
       } else if (spec.pipeline == PipelineKind::kSpeech) {

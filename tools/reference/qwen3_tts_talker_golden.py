@@ -21,6 +21,21 @@ forced: for each clip of docs/experiments/m35-p6a-qwen3-tts/inputs (text, speake
   and summary.json: per clip each dtype's argmax agreement with F32's and KL(F32 || dtype) at
   temperature 1, codebook 0 (suppressed range masked as upstream masks it) and codebooks 1..15,
   and how upstream's own prompt rows compare with the rows rebuilt from rows.i32.
+e2e: per clip, upstream's free-running greedy generation (as forced's) and its own decode (the
+  model's bundled speech tokenizer, chunked_decode) in F32 (TF32 off) and in BF16, then Whisper
+  (openai/whisper-large-v3-turbo through transformers, F32, English) transcribes both waveforms:
+    <name>.<dtype>.frames.i32   I32 [frames, 16]
+    <name>.<dtype>.wav.f32      F32 [samples] at 24 kHz
+  and e2e.json: frames, EOS, the BF16-vs-F32 log-mel distance (P6a-1's measure) where the frame
+  counts match, and each waveform's transcript (also BF16 with upstream's default sampling, seeds
+  0..2: <name>.bfloat16-s<seed>.wav.f32) and word errors against the input text (lowercased,
+  punctuation stripped).
+time: the speed comparator (prereg-talker.json "speed"): BF16 generate_custom_voice (generate
+  and decode, greedy, streaming prompt), synchronized, 2 warm-ups then the median of 5: each clip
+  alone (C1), the pairs (tiny, short) and (medium, long) as one batched call (C2) and all four
+  (C4); wall, frames and audio seconds -> time.json.
+score: our waveforms (<name>.<tag>.wav.f32 in --ours) against an e2e run: the log-mel distance to
+  F32's waveform where the lengths match, and Whisper's word errors -> score.json.
 """
 
 from __future__ import annotations
@@ -239,6 +254,228 @@ def cmd_forced(args):
                "f32": "TF32 off, highest matmul precision", "attention": "sdpa"})
 
 
+WHISPER_REPO = "openai/whisper-large-v3-turbo@41f01f3fe87f28c78e2fbf8b568835947dd65ed9"
+RATE = 24000
+MAX_E2E_FRAMES = 1024
+SAMPLED_SEEDS = (0, 1, 2)
+
+
+def greedy_kwargs():
+    return {"non_streaming_mode": False, "do_sample": False, "subtalker_dosample": False,
+            "repetition_penalty": 1.0, "max_new_tokens": MAX_E2E_FRAMES}
+
+
+def logmel(x):
+    import librosa
+    import numpy as np
+    mel = librosa.feature.melspectrogram(y=np.asarray(x, dtype="float32"), sr=RATE, n_fft=1024,
+                                         hop_length=256, n_mels=80)
+    return np.log10(mel.astype("float64") + 1e-5)
+
+
+def mel_distance(x, y):
+    import numpy as np
+    return float(np.abs(logmel(x) - logmel(y)).mean())
+
+
+def words(text):
+    import re
+    return re.sub(r"[^\w\s]", "", text.lower()).split()
+
+
+def word_errors(ref, hyp):
+    r, h = words(ref), words(hyp)
+    d = list(range(len(h) + 1))
+    for i in range(1, len(r) + 1):
+        prev, d[0] = d[0], i
+        for j in range(1, len(h) + 1):
+            cur = min(d[j] + 1, d[j - 1] + 1, prev + (r[i - 1] != h[j - 1]))
+            prev, d[j] = d[j], cur
+    return {"errors": d[len(h)], "words": len(r), "wer": d[len(h)] / max(len(r), 1)}
+
+
+class Whisper:
+    def __init__(self, path):
+        import torch
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+        self.processor = WhisperProcessor.from_pretrained(path)
+        self.model = WhisperForConditionalGeneration.from_pretrained(
+            path, torch_dtype=torch.float32).to("cuda").eval()
+
+    def __call__(self, wav):
+        import librosa
+        import numpy as np
+        import torch
+        x = librosa.resample(np.asarray(wav, dtype="float32"), orig_sr=RATE, target_sr=16000)
+        feats = self.processor(x, sampling_rate=16000, return_tensors="pt").input_features
+        with torch.inference_mode():
+            ids = self.model.generate(feats.to("cuda"), language="en", task="transcribe")
+        return self.processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
+
+
+def capture_codes(model):
+    captured = []
+    inner = model.model.generate
+
+    def spy(*a, **k):
+        result = inner(*a, **k)
+        captured.extend(c.detach().cpu().numpy().astype("<i4") for c in result[0])
+        return result
+    model.model.generate = spy
+    return captured
+
+
+def cmd_e2e(args):
+    import gc
+    import numpy as np
+    import torch
+    exact_f32()
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    clips = [json.loads(p.read_text()) for p in sorted(Path(args.inputs).glob("*.json"))]
+    summary, outputs, waves = {c["name"]: {"text": c["text"]} for c in clips}, [], {}
+    for dtype, torch_dtype in (("float32", torch.float32), ("bfloat16", torch.bfloat16)):
+        model = load(args.talker, torch_dtype)
+        captured = capture_codes(model)
+        for clip in clips:
+            name = clip["name"]
+            captured.clear()
+            with torch.inference_mode():
+                wavs, rate = model.generate_custom_voice(
+                    text=clip["text"], speaker=clip["speaker"], language=clip["language"],
+                    **greedy_kwargs())
+            if rate != RATE:
+                raise SystemExit(f"{name}: rate {rate}")
+            frames, wav = captured[0], np.asarray(wavs[0], dtype="<f4")
+            waves[(name, dtype)] = wav
+            (out / f"{name}.{dtype}.frames.i32").write_bytes(np.ascontiguousarray(frames).tobytes())
+            (out / f"{name}.{dtype}.wav.f32").write_bytes(wav.tobytes())
+            outputs += [f"{name}.{dtype}.frames.i32", f"{name}.{dtype}.wav.f32"]
+            summary[name][dtype] = {"frames": int(frames.shape[0]), "samples": int(wav.size),
+                                    "eos": int(frames.shape[0]) < MAX_E2E_FRAMES}
+            print(name, dtype, summary[name][dtype], flush=True)
+        if dtype == "bfloat16":
+            # The sampled_asr gate's reference: upstream's default sampling, seeds 0..2.
+            for clip in clips:
+                name = clip["name"]
+                for seed in SAMPLED_SEEDS:
+                    captured.clear()
+                    torch.manual_seed(seed)
+                    torch.cuda.manual_seed_all(seed)
+                    with torch.inference_mode():
+                        wavs, _ = model.generate_custom_voice(
+                            text=clip["text"], speaker=clip["speaker"],
+                            language=clip["language"], non_streaming_mode=False,
+                            max_new_tokens=MAX_E2E_FRAMES)
+                    tag = f"bfloat16-s{seed}"
+                    waves[(name, tag)] = np.asarray(wavs[0], dtype="<f4")
+                    (out / f"{name}.{tag}.wav.f32").write_bytes(waves[(name, tag)].tobytes())
+                    outputs.append(f"{name}.{tag}.wav.f32")
+                    summary[name][tag] = {"frames": int(captured[0].shape[0]),
+                                          "samples": int(waves[(name, tag)].size)}
+        del model, captured
+        gc.collect()
+        torch.cuda.empty_cache()
+    asr = Whisper(f"{args.hf_root}/{WHISPER_REPO}")
+    for clip in clips:
+        name = clip["name"]
+        f32, bf16 = waves[(name, "float32")], waves[(name, "bfloat16")]
+        if f32.size == bf16.size:
+            summary[name]["bfloat16"]["log_mel_distance_vs_f32"] = mel_distance(f32, bf16)
+        for dtype in ["float32", "bfloat16"] + [f"bfloat16-s{k}" for k in SAMPLED_SEEDS]:
+            text = asr(waves[(name, dtype)])
+            summary[name][dtype]["transcript"] = text
+            summary[name][dtype]["asr"] = word_errors(clip["text"], text)
+        sampled = [summary[name][f"bfloat16-s{k}"]["asr"]["errors"] for k in SAMPLED_SEEDS]
+        summary[name]["bfloat16_sampled_mean_errors"] = sum(sampled) / len(sampled)
+        print(name, json.dumps(summary[name]), flush=True)
+    (out / "e2e.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
+    outputs.append("e2e.json")
+    ckpt = golden.archive_files(args.hf_root, TALKER_REPO, [
+        "config.json", "generation_config.json", "model.safetensors", "tokenizer_config.json",
+        "vocab.json", "merges.txt", "speech_tokenizer/model.safetensors"],
+        verify_bytes=("config.json", "generation_config.json"))
+    whisper = golden.archive_files(args.hf_root, WHISPER_REPO, [
+        "config.json", "model.safetensors", "tokenizer.json", "preprocessor_config.json"],
+        verify_bytes=("config.json",))
+    golden.write_provenance(
+        out, generator=GENERATOR, command=args.command, image=args.image,
+        source_pin="qwen-tts==0.1.1 (llmp-tts-reference:20261103): "
+                   "Qwen3TTSModel.generate_custom_voice greedy, its speech tokenizer's decode; "
+                   "transformers WhisperForConditionalGeneration", checkpoints=[ckpt, whisper],
+        outputs=outputs,
+        extra={"versions": versions(), "max_frames": MAX_E2E_FRAMES, "generate": greedy_kwargs(),
+               "f32": "TF32 off, highest matmul precision", "attention": "sdpa",
+               "mel": {"sr": RATE, "n_fft": 1024, "hop": 256, "n_mels": 80, "floor": 1e-5}})
+
+
+def cmd_time(args):
+    import statistics
+    import time
+    import torch
+    clips = {c["name"]: c for c in
+             (json.loads(p.read_text()) for p in sorted(Path(args.inputs).glob("*.json")))}
+    model = load(args.talker, torch.bfloat16)
+    captured = capture_codes(model)
+    groups = {"c1": [[n] for n in ("tiny", "short", "medium", "long")],
+              "c2": [["tiny", "short"], ["medium", "long"]],
+              "c4": [["tiny", "short", "medium", "long"]]}
+
+    def once(names):
+        captured.clear()
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        with torch.inference_mode():
+            wavs, rate = model.generate_custom_voice(
+                text=[clips[n]["text"] for n in names], speaker=[clips[n]["speaker"] for n in names],
+                language=[clips[n]["language"] for n in names], **greedy_kwargs())
+        torch.cuda.synchronize()
+        wall = time.perf_counter() - start
+        return wall, [int(c.shape[0]) for c in captured], sum(w.size for w in wavs) / rate
+    result = {"format": "llmp-qwen3-tts-generate-time/1", "versions": versions(),
+              "dtype": "bfloat16", "generate": greedy_kwargs(), "warmups": 2, "timed": 5,
+              "statistic": "median", "unit": "s"}
+    for cell, batches in groups.items():
+        result[cell] = {}
+        for names in batches:
+            runs = [once(names) for _ in range(7)][2:]
+            wall = statistics.median(r[0] for r in runs)
+            audio = runs[0][2]
+            result[cell]["+".join(names)] = {"wall": wall, "frames": runs[0][1], "audio": audio,
+                                             "rtf": wall / audio,
+                                             "walls": [r[0] for r in runs]}
+            print(cell, names, json.dumps(result[cell]["+".join(names)]), flush=True)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "time.json").write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+
+
+def cmd_score(args):
+    import numpy as np
+    truth = Path(args.truth)
+    e2e = json.loads((truth / "e2e.json").read_text())
+    asr = Whisper(f"{args.hf_root}/{WHISPER_REPO}")
+    score = {}
+    for path in sorted(Path(args.ours).glob("*.wav.f32")):
+        name, tag = path.name[:-len(".wav.f32")].split(".", 1)
+        ours = np.frombuffer(path.read_bytes(), dtype="<f4")
+        f32 = np.frombuffer((truth / f"{name}.float32.wav.f32").read_bytes(), dtype="<f4")
+        text = asr(ours)
+        one = {"samples": int(ours.size), "f32_samples": int(f32.size), "transcript": text,
+               "asr": word_errors(e2e[name]["text"], text),
+               "bf16_asr": e2e[name]["bfloat16"]["asr"],
+               "bf16_sampled_mean_errors": e2e[name]["bfloat16_sampled_mean_errors"],
+               "bf16_log_mel_distance_vs_f32":
+                   e2e[name]["bfloat16"].get("log_mel_distance_vs_f32")}
+        if ours.size == f32.size:
+            one["log_mel_distance_vs_f32"] = mel_distance(f32, ours)
+        score.setdefault(name, {})[tag] = one
+        print(name, tag, json.dumps(one), flush=True)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "score.json").write_text(json.dumps(score, indent=1, sort_keys=True) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -250,6 +487,19 @@ def main():
     p.add_argument("--image", default="")
     p.add_argument("--command", default="")
     p.set_defaults(run=cmd_forced)
+    for mode, run in (("e2e", cmd_e2e), ("time", cmd_time), ("score", cmd_score)):
+        p = sub.add_parser(mode)
+        p.add_argument("--out-dir", required=True)
+        p.add_argument("--hf-root", default="/archive")
+        p.add_argument("--image", default="")
+        p.add_argument("--command", default="")
+        if mode in ("e2e", "time"):
+            p.add_argument("--talker", required=True)
+            p.add_argument("--inputs", required=True)
+        else:
+            p.add_argument("--ours", required=True)
+            p.add_argument("--truth", required=True)
+        p.set_defaults(run=run)
     args = parser.parse_args()
     args.run(args)
 

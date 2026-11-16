@@ -1568,6 +1568,19 @@ TEST(MessageJson, FormatsEnvelopeWithTruthfulUsageAndToolCalls) {
   EXPECT_EQ(In(content.at(1), {"input", "q"}).string(), "abc");
 }
 
+// A served speech pipeline lists text in and audio out (P6a-2g).
+TEST(ModelsJson, ASpeechModelListsAudioOut) {
+  api::ModelInfo tts{.name = "tts", .chat = false};
+  tts.speech = true;
+  const std::string json = api::ModelJson(tts, 1);
+  EXPECT_NE(json.find(R"("input_modalities":["text"],"output_modalities":["audio"])"),
+            std::string::npos)
+      << json;
+  EXPECT_NE(json.find(R"("llmp":{"speech":true})"), std::string::npos) << json;
+  tts.speech = false;
+  EXPECT_EQ(api::ModelJson(tts, 1).find("architecture"), std::string::npos);
+}
+
 TEST(AnthropicModelsJson, ShapesParseBack) {
   const std::vector<api::ModelInfo> models = {{.name = "alpha",
                                                .chat = true,
@@ -2183,6 +2196,27 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   auto bad_speed_high = api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","speed":5.0})");
   EXPECT_FALSE(bad_speed_high.has_value());
   EXPECT_EQ(bad_speed_high.error().param, "speed");
+  // The extensions (P6a-2g): language, seed and the sampling.
+  auto extended = api::ParseAudioSpeechRequest(
+      R"({"model":"m","input":"hi","language":"English","seed":7,"temperature":0,)"
+      R"("top_k":50,"top_p":0.9,"repetition_penalty":1.05})");
+  ASSERT_TRUE(extended.has_value()) << extended.error().message;
+  EXPECT_EQ(extended->language, "English");
+  EXPECT_EQ(extended->seed, 7U);
+  EXPECT_EQ(extended->temperature, 0.0F);
+  EXPECT_EQ(extended->top_k, 50U);
+  EXPECT_EQ(extended->top_p, 0.9F);
+  EXPECT_EQ(extended->repetition_penalty, 1.05F);
+  EXPECT_TRUE(extended->ignored.empty());
+  for (const auto* bad : {R"({"model":"m","input":"hi","temperature":-1})",
+                          R"({"model":"m","input":"hi","top_p":0})",
+                          R"({"model":"m","input":"hi","repetition_penalty":0})",
+                          R"({"model":"m","input":"hi","top_k":-2})",
+                          R"({"model":"m","input":"hi","seed":-1})",
+                          R"({"model":"m","input":"hi","language":""})"}) {
+    auto refused = api::ParseAudioSpeechRequest(bad);
+    EXPECT_FALSE(refused.has_value()) << bad;
+  }
 }
 
 // The smallest request memory `parse` succeeds in: the parse's peak charge.

@@ -977,6 +977,14 @@ class Llm : public Served {
     CheckBranch(branch);
     return RefusedBytesFor(branch);
   }
+  // Whether the branch's last unit was refused only for its state's
+  // capacity (before dispatch, the state usable): a joined prompt wave's
+  // state reservation included, which Branch::capacity_refused does not
+  // mark (it marks the prefill step's own refusals).
+  bool StateCapacityRefused(const Branch& branch) const {
+    CheckBranch(branch);
+    return CapacityRefused(branch);
+  }
   // Conversations kept across a restart (D-105; runtime/kept_record.h,
   // runtime/state_keeper.h). The server sets them before the node's
   // Register, when it keeps conversations: each slot's spill file is then

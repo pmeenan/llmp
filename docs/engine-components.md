@@ -4142,14 +4142,43 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   no KV of it outlives a run). A side step keeps its live history whole
   or refuses: a spilled state is restored (a preempted step resumes), a
   cleared or failed one is an error, never a prefill rebuilt from codebook
-  0 alone. Greedy only: sampling (upstream's default `do_sample`) is owed.
+  0 alone (the frame loop's preemption point, `EnginePipeline::
+  set_frame_hook`, is where a test spills one: it resumes exactly).
+  Sampling (P6a-2g, `FrameChoice`) follows upstream's generate: code 0's
+  logits suppressed as above, the repetition penalty (HF's processor), then
+  temperature, top-k and top-p (`execution::Sample`, HF's warper order);
+  codes 1..15 each from its own block with the subtalker's parameters; a
+  draw's key is the request's seed, the codebook as its stream and the
+  frame as its position, so a request draws the same codes whatever its
+  batch. Greedy is the first largest.
   The per-code run of the stage was chosen over an unrolled inner-loop
   graph by measured cost (P6a-2f's README); the unrolled graph stays the
   alternative if the predictor's runs dominate a frame.
-- **The token edge (owed).** `kTokens` carries `[16, frames]` I32 per
-  request into the codec's input (a frame's codes contiguous, the codec's
-  layout), each code range-checked against `codebook_size` before the
-  graph; the frame of `codec_eos` ends the request and is not decoded.
+- **The token edge** (P6a-2g). In a speech pipeline whose first typed stage
+  reads the talker's tap, the next typed stage that reads nothing (the
+  codec) takes a `kTokens` edge (`spec::PipelineStagesOf`): the frames'
+  codes, I32 `[16, frames]` a request (a frame's codes contiguous, the
+  codec's layout). The typed stages split into segments at every edge that
+  is no carry (`PipelineTypedSource::edges`, `PipelineOwner::segment`): the
+  predictor's geometry and the codec's are two geometries of one executor
+  (`EnginePipeline::DecodeFrames`), and each code is range-checked against
+  its codebook before the graph, as a request edge's codes are. The EOS
+  frame ends the request and is not decoded. The codec decodes upstream's
+  chunks (`CodecChunks`: 300 frames after up to 25 frames of context, the
+  context's samples dropped, `chunked_decode`'s defaults), every request's
+  chunks joined as owners of one batch.
+- **Serving** (P6a-2g, `runtime/engine_speech.cc`). `llmp import CHECKPOINT
+  --speech-codec CHECKPOINT/speech_tokenizer` imports the talker, the
+  predictor and the codec and publishes the composition (talker, predictor,
+  codec). `EngineSpeech` serves `/v1/audio/speech` when its talker's
+  artifact keeps `config.json` (the controls) and the composition decodes
+  frames: a request's text as upstream's assistant text (its control
+  tokens marked, a control token's text inside the input stays text),
+  `voice` a CustomVoice speaker, `language` an extension, upstream's
+  `generation_config.json` defaults (sampling, top-k 50, temperature 0.9,
+  repetition penalty 1.05, `max_new_tokens` 8192 within the talker's
+  context) with per-request overrides; requests to one model batch (their
+  frames together, then their chunks).
 
 ## Partitioning
 

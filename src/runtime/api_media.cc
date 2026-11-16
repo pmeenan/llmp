@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -837,6 +838,43 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       if (v.is_bool()) {
         request.stream = v.boolean();
       }
+    } else if (key == "language") {
+      if (v.is_null()) continue;
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        return Bad(std::format("language must be a string of 1 to {} bytes", kMaxModelBytes),
+                   "language");
+      }
+      request.language = std::string(v.string());
+    } else if (key == "seed") {
+      if (v.is_null()) continue;
+      auto val = v.int64();
+      if (!val || *val < 0) {
+        return Bad("seed must be a non-negative integer", "seed");
+      }
+      request.seed = static_cast<std::uint64_t>(*val);
+    } else if (key == "temperature" || key == "top_p" || key == "repetition_penalty") {
+      if (v.is_null()) continue;
+      auto val = v.float64();
+      const bool ok = val && std::isfinite(*val) &&
+                      (key == "temperature"   ? *val >= 0.0 && *val <= 2.0
+                       : key == "top_p"       ? *val > 0.0 && *val <= 1.0
+                                              : *val > 0.0 && *val <= 10.0);
+      if (!ok) {
+        return Bad(std::format("{} is out of range (temperature [0, 2], top_p (0, 1], "
+                               "repetition_penalty (0, 10])",
+                               key),
+                   std::string(key));
+      }
+      (key == "temperature" ? request.temperature
+       : key == "top_p"     ? request.top_p
+                            : request.repetition_penalty) = static_cast<float>(*val);
+    } else if (key == "top_k") {
+      if (v.is_null()) continue;
+      auto val = v.int64();
+      if (!val || *val < 0 || *val > std::numeric_limits<std::uint32_t>::max()) {
+        return Bad("top_k must be a non-negative integer", "top_k");
+      }
+      request.top_k = static_cast<std::uint32_t>(*val);
     } else {
       ignored.Add("", key);
     }

@@ -3,6 +3,9 @@
 #include "runtime/service_backend.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -58,6 +61,8 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
       models.push_back(
           {.name = entry.name, .chat = false, .context = 0, .render_bytes = 0, .image = is_image});
       models.back().decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
+      const auto* speech = m != nullptr ? dynamic_cast<const EngineSpeech*>(m) : nullptr;
+      models.back().speech = speech != nullptr && speech->serves();
     }
   }
   return models;
@@ -998,27 +1003,212 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
 
 std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpeech(
     const api::AudioSpeechRequest& request, api::Exchange& exchange) {
-  (void)exchange;
+  const std::array requests{&request};
+  const std::array exchanges{&exchange};
+  auto out = SynthesizeSpeechBatch(requests, exchanges);
+  return std::move(out.front());
+}
+
+std::size_t NodeBackend::SpeechBatchCapacity(std::string_view model) {
+  auto* speech = dynamic_cast<EngineSpeech*>(server_.Find(model));
+  return speech != nullptr && speech->serves() ? std::max<std::size_t>(speech->batch_capacity(), 1)
+                                               : 1;
+}
+
+// One speech batch (rule 11: requests to one speech model batch), as a
+// decision batch is: each member prepared alone (its refusal its own), each
+// admitted with the batch's whole work, the model swapped in once, one
+// EngineSpeech::Synthesize over the members still waiting (their frames
+// generated together, then decoded together), each answered with its
+// encoded audio; a member cancelled before the batch runs or while it runs
+// is answered 499 (the batch goes on while any member waits).
+std::vector<std::expected<std::vector<std::uint8_t>, api::Error>>
+NodeBackend::SynthesizeSpeechBatch(std::span<const api::AudioSpeechRequest* const> requests,
+                                   std::span<api::Exchange* const> exchanges) {
+  using Result = std::expected<std::vector<std::uint8_t>, api::Error>;
+  std::vector<Result> out(requests.size(), std::unexpected(Failure(500, "not run")));
   server_.TouchActivity();
-  Served* model = server_.Find(request.model);
-  if (model == nullptr) {
-    return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+  if (requests.empty()) return out;
+  const auto& model = requests.front()->model;
+  Served* m = server_.Find(model);
+  if (m == nullptr) {
+    for (auto& r : out)
+      r = std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+    return out;
   }
-  const auto* speech = dynamic_cast<const EngineSpeech*>(model);
+  auto* speech = dynamic_cast<EngineSpeech*>(m);
   if (speech == nullptr) {
-    return std::unexpected(
-        Failure(400, std::format("model '{}' does not support speech synthesis", request.model),
-                "invalid_model_type", "model"));
+    for (auto& r : out)
+      r = std::unexpected(
+          Failure(400, std::format("model '{}' does not support speech synthesis", model),
+                  "invalid_model_type", "model"));
+    return out;
   }
-  // Voice cloning only from the model's own bound encoders (C7, rule 11):
-  // without them a reference is refused, never stood in for.
-  if (auto refused = RefuseCloning(request, request.model, &speech->voices())) {
-    return std::unexpected(std::move(*refused));
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (auto* resident = server_.resident(); resident != nullptr && resident->llm())
+      swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
   }
-  // No speech pipeline is served yet (docs/plan.md, P6a): the route refuses.
-  return std::unexpected(
-      Failure(400, std::format("model '{}': speech synthesis is not served yet", request.model),
-              "invalid_model_type", "model"));
+  std::vector<std::optional<FrameInput>> prepared(requests.size());
+  std::vector<std::size_t> live;
+  std::uint64_t rows = 0, frames = 0;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    if (requests[i]->model != model) {
+      out[i] = std::unexpected(Failure(500, "a speech batch spans two models"));
+      continue;
+    }
+    // Voice cloning only from the model's own bound encoders (C7, rule 11):
+    // without them a reference is refused, never stood in for.
+    if (auto refused = RefuseCloning(*requests[i], model, &speech->voices())) {
+      out[i] = std::unexpected(std::move(*refused));
+      continue;
+    }
+    auto one = speech->Prepare(*requests[i]);
+    if (!one) {
+      out[i] = std::unexpected(one.error());
+      continue;
+    }
+    rows += one->tokens.size();
+    frames = std::max<std::uint64_t>(frames, one->max_frames);
+    prepared[i] = std::move(*one);
+    live.push_back(i);
+  }
+  const auto bounded = [](std::uint64_t n) {
+    return static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>(n, 1, std::numeric_limits<std::uint32_t>::max()));
+  };
+  std::erase_if(live, [&](std::size_t i) {
+    if (exchanges[i]->Admit({.prompt_tokens = bounded(rows),
+                             .max_tokens = bounded(frames),
+                             .swap_bytes = swap_bytes,
+                             .floors = {}}))
+      return false;
+    out[i] = std::unexpected(Failure(499, "speech cancelled at admission", "cancelled"));
+    return true;
+  });
+  const auto drop_cancelled = [&](std::string_view when) {
+    std::erase_if(live, [&](std::size_t i) {
+      if (exchanges[i]->Continue()) return false;
+      out[i] = std::unexpected(Failure(499, std::format("speech cancelled {}", when), "cancelled"));
+      return true;
+    });
+  };
+  if (live.empty()) return out;
+  if (server_.resident() != m) {
+    for (const auto i : live) (void)exchanges[i]->Next(Phase::kSwap, swap_bytes);
+    drop_cancelled("before model swap");
+    if (live.empty()) return out;
+  }
+  if (auto refused = ActivateFor(*m, "the speech model"); refused) {
+    for (const auto i : live) out[i] = std::unexpected(*refused);
+    return out;
+  }
+  for (const auto i : live) (void)exchanges[i]->Next(Phase::kPrefill, bounded(rows));
+  drop_cancelled("after model swap");
+  if (live.empty()) return out;
+  std::vector<const FrameInput*> batch;
+  for (const auto i : live) {
+    // A member its client left stops generating between frames.
+    prepared[i]->go_on = [exchange = exchanges[i]] { return exchange->Continue(); };
+    batch.push_back(&*prepared[i]);
+  }
+  const auto go_on = [&] {
+    return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
+  };
+  auto audio = speech->Synthesize(batch, go_on);
+  // A token step refused for room (its talker state's growth, before
+  // dispatch): the node's reclaim order frees room for it to grow past
+  // where it stopped (frames_room_bytes: as much again as it held, since a
+  // rerun starts from frame 0 and one step's worth would buy one step) and
+  // the batch runs again from its start
+  // (its seeds fixed, the same frames), as a serial request's refused unit
+  // runs again (SerialReclaim). Relief short of the refused step itself, or
+  // still refused, every member waiting is answered 503 (a retry may fit;
+  // D-102: the room is the real resource, never a time or count cap).
+  // A rerun on which no member still waiting got further than before
+  // (frames_reached: the relief taken back by what the rerun rebuilt or
+  // another placement restored) stops: 503, never a spin of reruns.
+  std::optional<std::vector<std::uint64_t>> last_reached;
+  while (!audio && speech->frames_refused_bytes() > 0 && go_on()) {
+    const auto& reached = speech->frames_reached();
+    if (last_reached) {
+      bool further = false;
+      for (std::size_t k = 0; k < live.size(); ++k)
+        if (exchanges[live[k]]->Continue() && k < reached.size() && k < last_reached->size() &&
+            reached[k] > (*last_reached)[k])
+          further = true;
+      if (!further) {
+        Say(log_,
+            std::format("{}'s speech batch was refused again no further: no progress", m->name()));
+        break;
+      }
+    }
+    last_reached = reached;
+    const std::uint64_t step =
+        std::max<std::uint64_t>(speech->frames_refused_bytes(), kExtentBytes);
+    const std::uint64_t needed = std::max<std::uint64_t>(speech->frames_room_bytes(), step);
+    const std::uint64_t relieved = server_.RelieveRefusedState(needed);
+    Say(log_, std::format("{}'s speech batch was refused for room: {} of {} bytes relieved{}",
+                          m->name(), relieved, needed, relieved < step ? "" : ", running again"));
+    if (relieved < step) break;
+    audio = speech->Synthesize(batch, go_on);
+  }
+  if (!audio) {
+    std::optional<api::Error> hung;
+    if (server_.node().TakeHangCancelled())
+      hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
+    const bool room = speech->frames_refused_bytes() > 0;
+    // A member that stopped waiting is answered as cancelled (the batch's
+    // own stop when none waits), the rest with the refusal or the fault.
+    for (const auto i : live)
+      out[i] = std::unexpected(
+          hung ? *hung
+          : !exchanges[i]->Continue()
+              ? Failure(499, "speech cancelled during execution", "cancelled")
+          : room ? Failure(503, "the speech batch was refused for room: " + audio.error(),
+                           "capacity_refused")
+                 : Failure(500, audio.error(), "server_error"));
+    return out;
+  }
+  // Held while the batch's audio is encoded (each member's waveform and its
+  // encoding).
+  std::vector<MemoryCharge> charges(live.size());
+  for (std::size_t k = 0; k < live.size(); ++k) {
+    const auto i = live[k];
+    if (!exchanges[i]->Continue()) {
+      out[i] = std::unexpected(Failure(499, "speech cancelled during execution", "cancelled"));
+      continue;
+    }
+    auto& samples = (*audio)[k];
+    // Its waveform and its encoding are host memory (D-102: a real
+    // resource), charged while it is encoded or refused (503). The decoded
+    // waveforms exist before the charge, and the encoding outlives it into
+    // the answer's body: owed, a charge of the batch's waveform bound
+    // before it runs, held until the answer is written.
+    const std::uint64_t held = (samples.size() * sizeof(float)) + (samples.size() * 2) + 64;
+    if (!charges[k].Add(*memory_, held)) {
+      out[i] = std::unexpected(api::MemoryRefusal(*memory_, held, "the speech waveform"));
+      continue;
+    }
+    if (requests[i]->response_format == "pcm") {
+      // 16-bit signed little-endian at the model's rate (OpenAI's pcm).
+      std::vector<std::uint8_t> pcm(samples.size() * 2);
+      for (std::size_t s = 0; s < samples.size(); ++s) {
+        const float x = std::clamp(samples[s], -1.0F, 1.0F);
+        const auto v = static_cast<std::int16_t>(std::lrint(x * 32767.0F));
+        pcm[2 * s] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) & 0xFFU);
+        pcm[(2 * s) + 1] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) >> 8U);
+      }
+      out[i] = std::move(pcm);
+    } else {
+      out[i] = api::EncodeAudioSpeechWav(samples, speech->sample_rate());
+    }
+    samples.clear();
+    samples.shrink_to_fit();
+  }
+  server_.TouchActivity();
+  return out;
 }
 
 std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::TranscribeAudio(
