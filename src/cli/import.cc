@@ -6,10 +6,10 @@
 #include <array>
 #include <charconv>
 #include <cstdio>
-#include <memory>
 #include <filesystem>
 #include <format>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,10 +48,13 @@ struct CloseFile {
 };
 std::string ReadBack(std::FILE* f) {
   std::string text;
-  std::rewind(f);
+  (void)std::fseek(f, 0, SEEK_SET);
   std::array<char, 4096> buffer{};
-  while (const auto n = std::fread(buffer.data(), 1, buffer.size(), f))
+  // errno is not consulted: a short read ends the text, as before.
+  for (std::size_t n = std::fread(buffer.data(), 1, buffer.size(), f); n != 0;
+       n = std::fread(buffer.data(), 1, buffer.size(), f)) {
     text.append(buffer.data(), n);
+  }
   return text;
 }
 
@@ -64,16 +67,18 @@ std::string ReadBack(std::FILE* f) {
 int ImportSpeech(const std::filesystem::path& source, const std::filesystem::path& store,
                  const std::filesystem::path& codec, std::uint64_t metadata, std::FILE* out,
                  std::FILE* err) {
-  const std::string source_text = source.string(), store_text = store.string(),
-                    codec_text = codec.string(), mib = std::to_string(metadata >> 20U);
+  const std::string source_text = source.string();
+  const std::string store_text = store.string();
+  const std::string codec_text = codec.string();
+  const std::string mib = std::to_string(metadata >> 20U);
   struct Part {
     std::string_view role, component;
     const std::string* from;
-    std::string id{};
+    std::string id;
   };
-  std::array<Part, 3> parts{Part{"talker", "", &source_text}, Part{"predictor", "predictor",
-                                                                     &source_text},
-                            Part{"codec", "codec", &codec_text}};
+  std::array<Part, 3> parts{Part{"talker", "", &source_text, {}},
+                            Part{"predictor", "predictor", &source_text, {}},
+                            Part{"codec", "codec", &codec_text, {}}};
   for (auto& part : parts) {
     std::vector<std::string_view> args{*part.from, "--store", store_text, "--metadata-mib", mib};
     if (!part.component.empty()) {
@@ -100,9 +105,9 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
                            .reason = std::format("the {} artifact does not reopen", part.role)});
     auto model = spec::StoredSpec(*opened);
     if (!model || model->stages.size() != 1)
-      return Failure(err, {.rule = import::Rule::kUnsupported,
-                           .reason = std::format("the {} artifact holds no one-stage spec",
-                                                 part.role)});
+      return Failure(err,
+                     {.rule = import::Rule::kUnsupported,
+                      .reason = std::format("the {} artifact holds no one-stage spec", part.role)});
     stages.push_back(std::move(model->stages.front()));
     architectures.push_back(opened->model().architecture);
   }
@@ -130,9 +135,8 @@ int ImportSpeech(const std::filesystem::path& source, const std::filesystem::pat
     return Failure(err, {.rule = import::Rule::kUnsupported,
                          .reason = "the speech composition's stages: " + graph.error()});
   const auto& info = base::GetBuildInfo();
-  const std::string build = info.commit.empty()
-                                ? "unknown"
-                                : std::string(info.commit) + (info.modified ? ".dirty" : "");
+  const std::string build =
+      info.commit.empty() ? "unknown" : std::string(info.commit) + (info.modified ? ".dirty" : "");
   auto composition = import::WriteComposition({
       .store = store,
       .lock = nullptr,
@@ -179,8 +183,12 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     return kExitUsage;
   };
   if (args.empty() || args[0].empty() || args[0].starts_with('-')) return usage();
-  std::filesystem::path source(args[0]), store, draft_head;
-  std::string_view component, target_id, decision_backbone;
+  std::filesystem::path source(args[0]);
+  std::filesystem::path store;
+  std::filesystem::path draft_head;
+  std::string_view component;
+  std::string_view target_id;
+  std::string_view decision_backbone;
   std::filesystem::path speech_codec;
   std::map<std::string_view, std::string_view, std::less<>> reuse;
   const auto artifact_id = [](std::string_view id) {
@@ -194,9 +202,9 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   bool limit_seen = false;
   for (std::size_t i = 1; i < args.size(); i += 2) {
     if (i + 1 == args.size() || args[i + 1].empty()) return usage();
-    if (args[i] == "--store" && store.empty())
+    if (args[i] == "--store" && store.empty()) {
       store = args[i + 1];
-    else if (args[i] == "--metadata-mib" && !limit_seen) {
+    } else if (args[i] == "--metadata-mib" && !limit_seen) {
       std::uint64_t mib = 0;
       const auto parsed =
           std::from_chars(args[i + 1].data(), args[i + 1].data() + args[i + 1].size(), mib);
@@ -205,25 +213,26 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
         return usage();
       metadata = mib << 20U;
       limit_seen = true;
-    } else if (args[i] == "--component" && component.empty() && spec::names::IsName(args[i + 1]))
+    } else if (args[i] == "--component" && component.empty() && spec::names::IsName(args[i + 1])) {
       component = args[i + 1];
-    else if (args[i] == "--target" && target_id.empty())
+    } else if (args[i] == "--target" && target_id.empty()) {
       target_id = args[i + 1];
-    else if (args[i] == "--reuse-component") {
+    } else if (args[i] == "--reuse-component") {
       const auto split = args[i + 1].find('=');
       if (split == std::string_view::npos) return usage();
       const auto role = args[i + 1].substr(0, split);
       const auto id = args[i + 1].substr(split + 1);
       if (!spec::names::IsName(role) || !artifact_id(id) || !reuse.emplace(role, id).second)
         return usage();
-    } else if (args[i] == "--decision-backbone" && decision_backbone.empty())
+    } else if (args[i] == "--decision-backbone" && decision_backbone.empty()) {
       decision_backbone = args[i + 1];
-    else if (args[i] == "--speech-codec" && speech_codec.empty())
+    } else if (args[i] == "--speech-codec" && speech_codec.empty()) {
       speech_codec = args[i + 1];
-    else if (args[i] == "--draft-head" && draft_head.empty())
+    } else if (args[i] == "--draft-head" && draft_head.empty()) {
       draft_head = args[i + 1];
-    else
+    } else {
       return usage();
+    }
   }
   if (!speech_codec.empty()) {
     if (store.empty() || !component.empty() || !target_id.empty() || !draft_head.empty() ||
@@ -385,6 +394,8 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     lock.emplace(std::move(*taken));
     return {};
   };
+  // The pointer the writers take; every use follows a successful take_lock().
+  const auto held_lock = [&]() { return lock ? &*lock : nullptr; };
   const auto finish = [&](const import::WriteResult& result, const import::Checkpoint& checkpoint,
                           bool composition, bool drafter,
                           const std::optional<std::string>& list_name = std::nullopt) {
@@ -440,7 +451,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
         warn(canonical, "trailing unimported layer labels retained as source provenance");
     }
     auto result = import::WriteArtifact(plan, {.store = store,
-                                               .lock = &*lock,
+                                               .lock = held_lock(),
                                                .build = build,
                                                .expected = expected,
                                                .metadata_bytes = metadata - used});
@@ -493,7 +504,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       }
     }
     auto result = import::WriteArtifact(*plan, {.store = store,
-                                                .lock = &*lock,
+                                                .lock = held_lock(),
                                                 .build = build,
                                                 .expected = drafter_expected,
                                                 .metadata_bytes = metadata - bound->metadata_bytes,
@@ -534,7 +545,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     }
     auto result =
         import::WriteArtifact(*plan, {.store = store,
-                                      .lock = &*lock,
+                                      .lock = held_lock(),
                                       .build = build,
                                       .expected = component_expected,
                                       .metadata_bytes = metadata - bound->metadata_bytes});
@@ -604,7 +615,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       }
       auto result =
           import::WriteArtifact(comp_plan, {.store = store,
-                                            .lock = &*lock,
+                                            .lock = held_lock(),
                                             .build = build,
                                             .expected = component_expected[i],
                                             .metadata_bytes = metadata - bound->metadata_bytes});
@@ -620,7 +631,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
 
     auto comp_result = import::WriteComposition({
         .store = store,
-        .lock = &*lock,
+        .lock = held_lock(),
         .build = build,
         .architecture = input->architecture,
         .components = std::move(published_components),
@@ -652,7 +663,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     }
     auto result =
         import::WriteArtifact(*plan, {.store = store,
-                                      .lock = &*lock,
+                                      .lock = held_lock(),
                                       .build = build,
                                       .expected = component_expected,
                                       .metadata_bytes = metadata - bound->metadata_bytes});

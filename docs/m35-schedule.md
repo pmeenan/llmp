@@ -275,7 +275,7 @@ CT-1, ClefSeed copyright line, GLM-F5 `trailing_layers_key` and the q8_0-KV conf
   (orchestrator-owned) and touches the importer's auxiliary tokenizer keys: an IMP/MAP-G4 slice, not a filler.
 - EAGLE3-f vocab check: waits for an archived `d2t` checkpoint or a pinned upstream read.
 - CT-3 tidy, one module per filler, only in modules no builder is touching. Done: catalog, config, format
-  (FILL5; `ids.h`, `node_config.h`). Left: pdf (DocIn-2c), then the modules by size: kernels, memory, cli, model,
+  (FILL5; `ids.h`, `node_config.h`), pdf and speech (FILL6), chat (FILL7), cli (FILL8). Left: the modules by size: kernels, memory, model,
   providers, artifact, spec, tokenizer and the rest.
 - KVQ4 config parsing half: not a filler (the `q4_0` choice must reach `attention.cc`, `state_encoding.cc` and
   the settings together; the GGML KV kernels already take Q4_0). Run it as the KVQ4 slice.

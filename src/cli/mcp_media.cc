@@ -10,6 +10,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -20,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -43,9 +47,9 @@ constexpr std::string_view kMcpMediaHelp =
     "  --help, -h           print this help\n";
 
 std::string MakeJsonRpcError(std::string_view id_raw, int code, std::string_view message) {
-  std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
+  std::string out = R"({"jsonrpc":"2.0","id":)";
   out.append(id_raw.empty() ? "null" : id_raw);
-  out.append(",\"error\":{\"code\":");
+  out.append(R"(,"error":{"code":)");
   out.append(std::to_string(code));
   out.append(",\"message\":");
   base::json::AppendQuoted(message, out);
@@ -54,7 +58,7 @@ std::string MakeJsonRpcError(std::string_view id_raw, int code, std::string_view
 }
 
 std::string MakeJsonRpcResult(std::string_view id_raw, std::string_view result_json) {
-  std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
+  std::string out = R"({"jsonrpc":"2.0","id":)";
   out.append(id_raw.empty() ? "null" : id_raw);
   out.append(",\"result\":");
   out.append(result_json);
@@ -64,9 +68,9 @@ std::string MakeJsonRpcResult(std::string_view id_raw, std::string_view result_j
 
 std::string MakeMcpToolResult(std::string_view id_raw, std::string_view content_json,
                               bool is_error) {
-  std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
+  std::string out = R"({"jsonrpc":"2.0","id":)";
   out.append(id_raw.empty() ? "null" : id_raw);
-  out.append(",\"result\":{\"content\":");
+  out.append(R"(,"result":{"content":)");
   out.append(content_json);
   out.append(",\"isError\":");
   out.append(is_error ? "true" : "false");
@@ -75,7 +79,7 @@ std::string MakeMcpToolResult(std::string_view id_raw, std::string_view content_
 }
 
 std::string MakeMcpTextError(std::string_view id_raw, std::string_view message) {
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(message, content);
   content.append("}]");
   return MakeMcpToolResult(id_raw, content, true);
@@ -187,7 +191,7 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
   }
   body += ",\"model\":";
   base::json::AppendQuoted(model, body);
-  body += ",\"response_format\":\"b64_json\"";
+  body += R"(,"response_format":"b64_json")";
 
   if (auto np = args.find("negative_prompt"); np && np->is_string()) {
     body += ",\"negative_prompt\":";
@@ -237,7 +241,7 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
     summary += " Note: " + std::string(adj->string());
   }
 
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(summary, content);
   content += "}";
 
@@ -245,9 +249,9 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
     auto item = data_val->at(i);
     auto b64 = item.find("b64_json");
     if (b64 && b64->is_string()) {
-      content += ",{\"type\":\"image\",\"data\":";
+      content += R"(,{"type":"image","data":)";
       base::json::AppendQuoted(b64->string(), content);
-      content += ",\"mimeType\":\"image/png\"}";
+      content += R"(,"mimeType":"image/png"})";
     }
   }
   content += "]";
@@ -276,7 +280,7 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   }
   body += ",\"model\":";
   base::json::AppendQuoted(model, body);
-  body += ",\"response_format\":\"b64_json\"";
+  body += R"(,"response_format":"b64_json")";
 
   if (auto mask = args.find("mask"); mask && mask->is_string()) {
     body += ",\"mask\":";
@@ -322,7 +326,7 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   }
 
   std::string summary = "Edited image (" + std::to_string(data_val->size()) + " result(s)).";
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(summary, content);
   content += "}";
 
@@ -330,9 +334,9 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
     auto item = data_val->at(i);
     auto b64 = item.find("b64_json");
     if (b64 && b64->is_string()) {
-      content += ",{\"type\":\"image\",\"data\":";
+      content += R"(,{"type":"image","data":)";
       base::json::AppendQuoted(b64->string(), content);
-      content += ",\"mimeType\":\"image/png\"}";
+      content += R"(,"mimeType":"image/png"})";
     }
   }
   content += "]";
@@ -355,7 +359,7 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
   }
   body += ",\"model\":";
   base::json::AppendQuoted(model, body);
-  body += ",\"response_format\":\"wav\"";
+  body += R"(,"response_format":"wav")";
 
   if (auto voice = args.find("voice"); voice && voice->is_string()) {
     body += ",\"voice\":";
@@ -390,11 +394,11 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
       reinterpret_cast<const std::uint8_t*>(resp->second.data()), resp->second.size()));
   std::string summary = std::format("Synthesized audio ({} bytes).", resp->second.size());
 
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(summary, content);
-  content += "},{\"type\":\"audio\",\"data\":";
+  content += R"(},{"type":"audio","data":)";
   base::json::AppendQuoted(b64, content);
-  content += ",\"mimeType\":\"audio/wav\"}]";
+  content += R"(,"mimeType":"audio/wav"}])";
   return MakeMcpToolResult(id_raw, content, false);
 }
 
@@ -439,7 +443,7 @@ std::string HandleTranscribeAudio(std::string_view id_raw, const base::json::Val
     return ResponseError(id_raw, resp->first, resp->second);
   }
 
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(resp->second, content);
   content += "}]";
   return MakeMcpToolResult(id_raw, content, false);
@@ -498,7 +502,7 @@ std::string HandleGenerateVideo(std::string_view id_raw, const base::json::Value
     return ResponseError(id_raw, resp->first, resp->second);
   }
 
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(resp->second, content);
   content += "}]";
   return MakeMcpToolResult(id_raw, content, false);
@@ -559,21 +563,30 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
       std::string b64 = base::Base64Encode(std::span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(content_resp->second.data()),
           content_resp->second.size()));
-      std::string content = "[{\"type\":\"text\",\"text\":";
+      std::string content = R"([{"type":"text","text":)";
       base::json::AppendQuoted(resp->second, content);
-      content += "},{\"type\":\"resource\",\"resource\":{\"uri\":";
+      content += R"(},{"type":"resource","resource":{"uri":)";
       base::json::AppendQuoted("video://" + job_id, content);
-      content += ",\"mimeType\":\"video/mp4\",\"blob\":";
+      content += R"(,"mimeType":"video/mp4","blob":)";
       base::json::AppendQuoted(b64, content);
       content += "}}]";
       return MakeMcpToolResult(id_raw, content, false);
     }
   }
 
-  std::string content = "[{\"type\":\"text\",\"text\":";
+  std::string content = R"([{"type":"text","text":)";
   base::json::AppendQuoted(resp->second, content);
   content += "}]";
   return MakeMcpToolResult(id_raw, content, false);
+}
+
+// ASCII case-insensitive prefix test (strncasecmp over a sized view).
+bool HasPrefixNoCase(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         std::ranges::equal(text.substr(0, prefix.size()), prefix, [](char a, char b) {
+           return std::tolower(static_cast<unsigned char>(a)) ==
+                  std::tolower(static_cast<unsigned char>(b));
+         });
 }
 
 }  // namespace
@@ -582,11 +595,10 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     const McpMediaOptions& options, std::string_view method, std::string_view path,
     std::string_view content_type, std::string_view body) {
   const auto has_ctl_or_space = [](std::string_view s, bool allow_space) {
-    for (const char ch : s) {
+    return std::ranges::any_of(s, [allow_space](char ch) {
       const auto c = static_cast<unsigned char>(ch);
-      if (c < 0x20 || c == 0x7F || (!allow_space && c == ' ')) return true;
-    }
-    return false;
+      return c < 0x20 || c == 0x7F || (!allow_space && c == ' ');
+    });
   };
   if (has_ctl_or_space(method, false) || has_ctl_or_space(path, false) ||
       has_ctl_or_space(options.endpoint, false) || has_ctl_or_space(content_type, true) ||
@@ -600,7 +612,7 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     return std::unexpected("https endpoints are not supported by the local mcp transport");
   }
   std::string_view host_port = ep;
-  std::string_view base_path = "";
+  std::string_view base_path;
   if (auto slash = ep.find('/'); slash != std::string_view::npos) {
     host_port = ep.substr(0, slash);
     base_path = ep.substr(slash);
@@ -694,21 +706,23 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     ssize_t n = ::send(fd, req.data() + total_sent, req.size() - total_sent, 0);
     if (n <= 0) {
       ::close(fd);
-      return std::unexpected("socket send error: " + std::string(std::strerror(errno)));
+      return std::unexpected("socket send error: " +
+                             std::error_code(errno, std::generic_category()).message());
     }
     total_sent += static_cast<std::size_t>(n);
   }
 
   std::string raw;
-  char buf[8192];
+  std::array<char, 8192> buf{};
   while (true) {
-    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
     if (n < 0) {
       ::close(fd);
-      return std::unexpected("socket recv error: " + std::string(std::strerror(errno)));
+      return std::unexpected("socket recv error: " +
+                             std::error_code(errno, std::generic_category()).message());
     }
     if (n == 0) break;
-    raw.append(buf, static_cast<std::size_t>(n));
+    raw.append(buf.data(), static_cast<std::size_t>(n));
   }
   ::close(fd);
 
@@ -744,16 +758,16 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
 
   bool is_chunked = false;
   for (std::size_t i = 0; i + 18 <= headers.size(); ++i) {
-    if ((i == 0 && ::strncasecmp(headers.data(), "transfer-encoding:", 18) == 0) ||
+    if ((i == 0 && HasPrefixNoCase(headers, "transfer-encoding:")) ||
         (headers[i] == '\n' && i + 19 <= headers.size() &&
-         ::strncasecmp(headers.data() + i + 1, "transfer-encoding:", 18) == 0)) {
+         HasPrefixNoCase(headers.substr(i + 1), "transfer-encoding:"))) {
       std::size_t val_start = i + (i == 0 ? 18 : 19);
       auto line_end = headers.find('\n', val_start);
       std::string_view val =
           headers.substr(val_start, line_end == std::string_view::npos ? std::string_view::npos
                                                                        : line_end - val_start);
       for (std::size_t j = 0; j + 7 <= val.size(); ++j) {
-        if (::strncasecmp(val.data() + j, "chunked", 7) == 0) {
+        if (HasPrefixNoCase(val.substr(j), "chunked")) {
           is_chunked = true;
           break;
         }
@@ -770,8 +784,8 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   }
 
   for (std::size_t i = 0; i + 15 < headers.size(); ++i) {
-    if (::strncasecmp(headers.data() + i, "\ncontent-length:", 16) == 0 ||
-        (i == 0 && ::strncasecmp(headers.data(), "content-length:", 15) == 0)) {
+    if (HasPrefixNoCase(headers.substr(i), "\ncontent-length:") ||
+        (i == 0 && HasPrefixNoCase(headers, "content-length:"))) {
       std::size_t val_start = i + (headers[i] == '\n' ? 16 : 15);
       while (val_start < headers.size() &&
              (headers[val_start] == ' ' || headers[val_start] == '\t')) {
@@ -907,49 +921,54 @@ std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
 int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE* out,
                 std::FILE* err) {
   McpMediaOptions options;
+  // getenv runs at startup, before any thread exists.
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   if (const char* env_ep = std::getenv("LLMP_ENDPOINT"); env_ep && *env_ep) {
     options.endpoint = env_ep;
   }
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   if (const char* env_key = std::getenv("LLMP_API_KEY"); env_key && *env_key) {
     options.api_key = env_key;
   }
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     if (args[i] == "--help" || args[i] == "-h") {
-      std::fwrite(kMcpMediaHelp.data(), 1, kMcpMediaHelp.size(), out);
-      std::fflush(out);
+      (void)std::fwrite(kMcpMediaHelp.data(), 1, kMcpMediaHelp.size(), out);
+      (void)std::fflush(out);
       return kExitOk;
     }
     if (args[i] == "--endpoint") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
-        std::fwrite("llmp: --endpoint needs a URL\n", 1, 30, err);
+        (void)std::fwrite("llmp: --endpoint needs a URL\n", 1, 30, err);
         return kExitUsage;
       }
       options.endpoint = std::string(args[++i]);
     } else if (args[i] == "--api-key") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
-        std::fwrite("llmp: --api-key needs a KEY\n", 1, 29, err);
+        (void)std::fwrite("llmp: --api-key needs a KEY\n", 1, 29, err);
         return kExitUsage;
       }
       options.api_key = std::string(args[++i]);
     } else if (args[i] == "--timeout") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
-        std::fwrite("llmp: --timeout needs a non-negative integer in seconds (0 for unlimited)\n",
-                    1, 74, err);
+        (void)std::fwrite(
+            "llmp: --timeout needs a non-negative integer in seconds (0 for unlimited)\n", 1, 74,
+            err);
         return kExitUsage;
       }
       int timeout = -1;
       auto sv = args[++i];
       auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), timeout);
       if (ec != std::errc() || ptr != sv.data() + sv.size() || timeout < 0) {
-        std::fwrite("llmp: --timeout needs a non-negative integer in seconds (0 for unlimited)\n",
-                    1, 74, err);
+        (void)std::fwrite(
+            "llmp: --timeout needs a non-negative integer in seconds (0 for unlimited)\n", 1, 74,
+            err);
         return kExitUsage;
       }
       options.timeout_seconds = timeout;
     } else {
       std::string msg = std::format("llmp: unexpected argument '{}' after mcp-media\n", args[i]);
-      std::fwrite(msg.data(), 1, msg.size(), err);
+      (void)std::fwrite(msg.data(), 1, msg.size(), err);
       return kExitUsage;
     }
   }
@@ -969,9 +988,9 @@ int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE
 
     auto resp = HandleMcpMediaMessage(line, options);
     if (resp.has_value()) {
-      std::fwrite(resp->data(), 1, resp->size(), out);
-      std::fputc('\n', out);
-      std::fflush(out);
+      (void)std::fwrite(resp->data(), 1, resp->size(), out);
+      (void)std::fputc('\n', out);
+      (void)std::fflush(out);
     }
   }
   std::free(line_buf);

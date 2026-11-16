@@ -767,6 +767,12 @@ D1, D2 and T9 landed; details in the audit above):
       `NOLINT`: libjpeg's `setjmp`/`longjmp`, Pillow's truncating `+ 0.5`, and
       `= {}` on class-type members (clang's designated-initializer warning needs
       them; scheduler.h's precedent). Header findings remain only outside `chat/`.
+      *CT-6 (fill8, 2026-11-16):* all of `src/cli/` is tidy-clean on the cpu database
+      under the D-059 pins; no logic change: raw string literals, braces, isolated
+      declarations, `std::array` for the socket buffer, `std::error_code::message()`
+      for `strerror`, a sized case-insensitive prefix helper for `strncasecmp`,
+      `fseek` for `rewind`, a `held_lock()` accessor for the store lock. Kept with
+      `NOLINT(concurrency-mt-unsafe)`: the two start-up `getenv` calls.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).
