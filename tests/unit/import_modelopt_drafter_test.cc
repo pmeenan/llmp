@@ -274,7 +274,10 @@ Checkpoint Source() {
 }
 
 fs::path WriteList(std::string_view name, std::string_view text) {
-  const auto dir = fs::path(testing::TempDir()) / "mtp-draft-head";
+  // One directory per test: ctest runs tests as parallel processes that share
+  // TempDir(), and several tests write a list of the same name (IC-12 flake).
+  const auto dir = fs::path(testing::TempDir()) / "mtp-draft-head" /
+                   testing::UnitTest::GetInstance()->current_test_info()->name();
   fs::create_directories(dir);
   const auto path = dir / name;
   std::ofstream(path, std::ios::binary | std::ios::trunc) << text;

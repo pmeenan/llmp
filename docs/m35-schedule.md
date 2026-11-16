@@ -261,6 +261,12 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   The one failure is again `VisionServingGpu.PdfPagesReachTheModelAsImages` (reference-page
   environment, DocIn-2d); `DecisionServingGpu` passed. The 3 skips are F12's opt-in proofs
   (by design).
+- **IC-12:** on main d600d42c (after DocIn-2d, FILL8, FILL9, FILL10): 4,962/4,963 shared (spark-b,
+  `ic12-shared`; 1 profile skip, 3 disabled Timing); 267/267 models (spark, `ic12-models`, 2h43m of
+  tests). `VisionServingGpu` passes with no extra environment (DocIn-2d). The one shared failure,
+  `ImportModelOptDrafterTest.ReadsAStrictAscendingDraftHeadList`, was a -j6 race (four tests wrote
+  the same `ids.txt` in a shared `TempDir()`); it passed alone 3/3, and the tests now write one
+  directory each. The 3 models skips are F12's opt-in proofs (by design).
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
