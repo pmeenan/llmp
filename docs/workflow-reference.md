@@ -897,9 +897,20 @@ full text with examples."
       only in cells where it is at least 1.05x the better baseline (or a
       smaller gain shown by at least 3 runs per arm with non-overlapping
       ranges); elsewhere its policy picks the baseline, and
-      running anywhere it is slower is a failed gate. That policy is generic
-      engine logic driven by measured costs (shape, batch, acceptance,
-      calibration), never a per-model or per-family switch.
+      running anywhere it is slower is a failed gate. Paper cuts count
+      (owner, 2026-11-16): small wins add up, so by the builder's or
+      orchestrator's judgement a change whose own part (the operator,
+      kernel or stage it changes) measures at least 1.05x faster, with
+      repeats and non-overlapping ranges, may land even when the end-to-end
+      gain is under 1.05x, provided no end-to-end cell regresses (no cell
+      slower than the baseline beyond its measured run-to-run range);
+      record the part-level and end-to-end numbers together. The enabling
+      policy is generic engine logic driven by measured costs (shape,
+      batch, acceptance, calibration) first; once the shared pipeline is
+      as good as it can be, a family or model override may take the last
+      few percent, kept separate as an override on top and measured like
+      any other cell, never the first thing reached for (owner,
+      2026-11-15).
     - *Gates measure quality, not agreement (owner, 2026-11-05).* A gate
       compares against an independent truth (upstream code, an exact FP32
       or BF16 forward, a same-format reference) within that truth's own

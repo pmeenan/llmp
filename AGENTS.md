@@ -288,7 +288,10 @@ review → commit loop, the heavy path, the ground rules in brief.
       speed-only feature (speculation, fast path, fusion) runs only where it is
       at least 1.05x the better baseline (or a smaller gain shown by at least 3
       runs per arm with non-overlapping ranges); elsewhere its policy picks the
-      baseline; running anywhere slower is a failed gate. The policy is generic
+      baseline; running anywhere slower is a failed gate. Paper cuts count
+      (owner, 2026-11-16): by judgement, a change whose own part (operator,
+      stage) measures at least 1.05x faster may land with a smaller
+      end-to-end gain if no end-to-end cell regresses; record both. The policy is generic
       and driven by measured costs first: make the shared pipeline as good as
       it can be, then a family or model override may take the last few
       percent, kept separate as an override on top, measured like any other
