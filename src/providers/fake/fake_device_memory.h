@@ -84,7 +84,7 @@ class FakeDeviceMemory final : public VmmProvider {
   // the calling thread (a lane's): a test blocks or times the provider
   // there. Cleared by a null hook. Set it while nothing calls the provider.
   void Hook(Operation operation, std::function<void()> hook) {
-    const std::lock_guard lock(hooks_mutex_);
+    const std::scoped_lock lock(hooks_mutex_);
     hooks_[operation] = std::move(hook);
   }
 

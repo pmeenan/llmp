@@ -136,7 +136,7 @@ std::expected<void, Failure> FakeDeviceMemory::DoFree(std::uint64_t base, Bytes 
 void FakeDeviceMemory::RunHook(Operation operation) {
   std::function<void()> hook;
   {
-    const std::lock_guard lock(hooks_mutex_);
+    const std::scoped_lock lock(hooks_mutex_);
     if (const auto found = hooks_.find(operation); found != hooks_.end()) hook = found->second;
   }
   if (hook) hook();

@@ -218,7 +218,7 @@ inline DeviceStatus GuardBlockingDriverCall() {
     RecordSubmitRegionViolation();
     return DeviceStatus(800);
   }
-  return DeviceStatus();
+  return {};
 }
 
 class ScopedSubmitRegion {

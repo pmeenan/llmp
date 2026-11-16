@@ -66,7 +66,7 @@ std::function<void(std::size_t)> pinned_allocation_hook;
 std::map<void*, void*> misaligned_pinned;
 
 std::function<void()> TakePinnedFreeHook(void* pointer) {
-  const std::lock_guard lock(pinned_free_mutex);
+  const std::scoped_lock lock(pinned_free_mutex);
   if (!pinned_free_hook || pinned_free_hook->pointer != pointer) return {};
   auto callback = std::move(pinned_free_hook->callback);
   pinned_free_hook.reset();
@@ -74,7 +74,7 @@ std::function<void()> TakePinnedFreeHook(void* pointer) {
 }
 
 std::optional<CopyFailure> TakeCopyFailure(CopyKind kind, std::size_t bytes) {
-  const std::lock_guard lock(copy_failure_mutex);
+  const std::scoped_lock lock(copy_failure_mutex);
   if (!copy_failure || copy_failure->kind != kind || copy_failure->bytes != bytes) return {};
   if (copy_failure->matches_before != 0) {
     --copy_failure->matches_before;
@@ -257,13 +257,13 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
   {
     std::function<void(std::size_t)> hook;
     {
-      const std::lock_guard lock(pinned_allocation_mutex);
+      const std::scoped_lock lock(pinned_allocation_mutex);
       hook = pinned_allocation_hook;
     }
     if (hook) hook(bytes);
   }
   {
-    const std::lock_guard lock(pinned_alignment_mutex);
+    const std::scoped_lock lock(pinned_alignment_mutex);
     if (pinned_misalignment && *pinned_misalignment == bytes) {
       pinned_misalignment.reset();
       constexpr std::size_t page = 4096;
@@ -294,7 +294,7 @@ void FreePinned(void* pointer) {
   auto after_free = TakePinnedFreeHook(pointer);
   void* backing = pointer;
   {
-    const std::lock_guard lock(pinned_alignment_mutex);
+    const std::scoped_lock lock(pinned_alignment_mutex);
     if (const auto found = misaligned_pinned.find(pointer); found != misaligned_pinned.end()) {
       backing = found->second;
       misaligned_pinned.erase(found);
@@ -309,33 +309,33 @@ void FreePinned(void* pointer) {
 namespace llmp::providers::fake {
 
 void FailNextCopy(CopyKind kind, std::size_t bytes, bool queue_first, std::size_t matches_before) {
-  const std::lock_guard lock(copy_failure_mutex);
+  const std::scoped_lock lock(copy_failure_mutex);
   copy_failure = CopyFailure{kind, bytes, queue_first, matches_before};
 }
 void ClearCopyFailure() {
-  const std::lock_guard lock(copy_failure_mutex);
+  const std::scoped_lock lock(copy_failure_mutex);
   copy_failure.reset();
 }
 
 void MisalignNextPinned(std::size_t bytes) {
-  const std::lock_guard lock(pinned_alignment_mutex);
+  const std::scoped_lock lock(pinned_alignment_mutex);
   pinned_misalignment = bytes;
 }
 void ClearPinnedMisalignment() {
-  const std::lock_guard lock(pinned_alignment_mutex);
+  const std::scoped_lock lock(pinned_alignment_mutex);
   pinned_misalignment.reset();
 }
 void AfterNextPinnedFree(void* pointer, std::function<void()> callback) {
-  const std::lock_guard lock(pinned_free_mutex);
+  const std::scoped_lock lock(pinned_free_mutex);
   pinned_free_hook = PinnedFreeHook{pointer, std::move(callback)};
 }
 void ClearPinnedFreeHook() {
-  const std::lock_guard lock(pinned_free_mutex);
+  const std::scoped_lock lock(pinned_free_mutex);
   pinned_free_hook.reset();
 }
 
 void BeforePinnedAllocation(std::function<void(std::size_t)> callback) {
-  const std::lock_guard lock(pinned_allocation_mutex);
+  const std::scoped_lock lock(pinned_allocation_mutex);
   pinned_allocation_hook = std::move(callback);
 }
 
