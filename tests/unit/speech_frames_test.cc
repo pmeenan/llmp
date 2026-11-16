@@ -117,16 +117,15 @@ TEST(SpeechFrames, SamplingIsReproducibleFromItsKeyAndHonoursTheRules) {
     drawn.insert(a);
   }
   EXPECT_GT(drawn.size(), 3U);
-  // The predictor's codes: one codebook's logits, reproducible likewise.
-  std::vector<llmp::execution::SamplingCandidate> candidates;
-  std::vector<float> codes(2048, 0.0F);
+  // The predictor's codes are chosen on the device from their rows: the
+  // codes' sampling keyed by the seed, the codebook and the frame; greedy
+  // (temperature 0) without one; a forced code carried.
   choice.seed = 3;
-  const auto x = rt::ChooseFrameCode(codes, choice, 4, 5, candidates);
-  ASSERT_TRUE(x) << x.error();
-  EXPECT_EQ(*x, *rt::ChooseFrameCode(codes, choice, 4, 5, candidates));
-  // Greedy (no sampling) is the first largest.
-  codes[9] = 1.0F;
-  EXPECT_EQ(*rt::ChooseFrameCode(codes, {}, 4, 5, candidates), 9);
+  const auto row = rt::FrameCodeRow(choice, 4, 5);
+  const auto params = *choice.codes;
+  EXPECT_EQ(row, llmp::execution::PackSampleRow(params, {.seed = 3, .stream = 5, .position = 4}));
+  EXPECT_EQ(rt::FrameCodeRow({}, 4, 5, 7),
+            llmp::execution::PackSampleRow({.temperature = 0}, {.stream = 5, .position = 4}, 7));
 }
 
 // upstream's chunked_decode(chunk_size 300, left_context_size 25).

@@ -2865,10 +2865,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             quality PASS (log-mel, greedy and sampled ASR vs qwen-tts BF16);
             speed (D-085 RTF within 1.10x) FAILS: C1 0.92 to 1.16x, C2 1.23 to
             1.47x, C4 1.37x, so parity is not claimed.
-            Owed after it: speed parity (the code predictor's 15 runs a frame
-            at about 2.15 ms fixed each: one device-side loop over a frame's
-            codes, or a KV-cached one-row predictor; and the codec's batched
-            decode growth), the non-streaming prompt (upstream's
+            Owed after it: ~~speed parity~~ (done in P6a-2h, below; the
+            codec's batched decode growth stays open), the non-streaming prompt (upstream's
             `generate_custom_voice` default), a test of the room-relief
             rerun (talker state, predictor and codec install/run refusals
             are relieved and the batch rerun while it gets further, else
@@ -2881,6 +2879,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             an HTTP-socket test of the route, joining requests at frame
             boundaries, TTFA (streaming audio), Base cloning, the 1.7B and
             VoiceDesign checkpoints.
+          - *P6a-2h (2026-11-16):* the code predictor as one unrolled device
+            graph a frame (`qwen3_tts_predictor.cc`: step g runs its layers
+            over the frame's first g + 2 rows and head g; `sample.rows` draws
+            code g + 1 on the device and `lookup.chosen` feeds it to the next
+            step), one typed run a frame instead of 15. GATES ([README](experiments/m35-p6a-qwen3-tts/README.md)
+            P6a-2h section; spark-b): quality PASS unchanged bounds; speed PASS
+            in every cell: ours/upstream RTF 0.67 to 1.03x (bound 1.10),
+            main/ours 1.09 to 1.59x (speed-only bound 1.05). Device-drawn codes
+            1..15 change same-seed sampled audio; speech stores need re-import.
+            A typed stage's compiler payment is trimmed to what its graph keeps
+            (`ExecutionMetadataAllowance::Trim`; the 264 MB compile bound was
+            pinned for the node's life and broke the 8 GB chunked-decode test).
             Still open in P6a: the talker's execution (its mapping landed in
             P6a-2b), the per-frame code-predictor loop, the 16-codebook `kTokens`
             edge into the codec (which must refuse codes past the codebook

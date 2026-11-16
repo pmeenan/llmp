@@ -1,0 +1,227 @@
+{
+ "long": {
+  "bfloat16": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "eos": true,
+   "frames": 97,
+   "samples": 186240,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "bfloat16-s0": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "frames": 80,
+   "samples": 153600,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "bfloat16-s1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "frames": 75,
+   "samples": 144000,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "bfloat16-s2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "frames": 82,
+   "samples": 157440,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "bfloat16_sampled_mean_errors": 0.0,
+  "float32": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "eos": true,
+   "frames": 76,
+   "samples": 145920,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "text": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+ },
+ "medium": {
+  "bfloat16": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "eos": true,
+   "frames": 56,
+   "log_mel_distance_vs_f32": 0.7039561349563123,
+   "samples": 107520,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "bfloat16-s0": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "frames": 57,
+   "samples": 109440,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "bfloat16-s1": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "frames": 70,
+   "samples": 134400,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank."
+  },
+  "bfloat16-s2": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "frames": 54,
+   "samples": 103680,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank."
+  },
+  "bfloat16_sampled_mean_errors": 2.0,
+  "float32": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "eos": true,
+   "frames": 56,
+   "samples": 107520,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "text": "The quick brown fox jumps over the lazy dog near the quiet river bank."
+ },
+ "short": {
+  "bfloat16": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "eos": true,
+   "frames": 26,
+   "samples": 49920,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "bfloat16-s0": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "frames": 25,
+   "samples": 48000,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "bfloat16-s1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "frames": 29,
+   "samples": 55680,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "bfloat16-s2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "frames": 31,
+   "samples": 59520,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "bfloat16_sampled_mean_errors": 0.0,
+  "float32": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "eos": true,
+   "frames": 27,
+   "samples": 51840,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "text": "How are you doing today, my friend?"
+ },
+ "tiny": {
+  "bfloat16": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "eos": true,
+   "frames": 14,
+   "samples": 26880,
+   "transcript": "Hello there."
+  },
+  "bfloat16-s0": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "frames": 19,
+   "samples": 36480,
+   "transcript": "Hello there."
+  },
+  "bfloat16-s1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "frames": 19,
+   "samples": 36480,
+   "transcript": "Hello there."
+  },
+  "bfloat16-s2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "frames": 15,
+   "samples": 28800,
+   "transcript": "Hello there!"
+  },
+  "bfloat16_sampled_mean_errors": 0.0,
+  "float32": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "eos": true,
+   "frames": 13,
+   "samples": 24960,
+   "transcript": "Hello there."
+  },
+  "text": "Hello there."
+ }
+}

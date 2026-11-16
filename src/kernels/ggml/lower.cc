@@ -6363,6 +6363,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kSsmConv:
         case Op::kSumRows:  // a decision head's per-option dot products
           return true;
+        // A row's keyed choice (the code predictor's codes, P6a-2h): a pure
+        // function of its logits and parameters, no state.
+        case Op::kSample:
+          return n.Params<ir::SampleParams>().kind == ir::SampleKind::kRows;
         default:
           return false;
       }

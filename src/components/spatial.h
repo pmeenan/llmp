@@ -164,7 +164,10 @@ class SpatialGraph {
   std::span<const SpatialOwner> outputs() const { return outputs_; }
   // Source-owned domain/version and complete input/output WHCN owner order.
   std::span<const std::uint64_t> parameters() const { return parameters_; }
+  // The compiler's metadata payment while it built the graph, and what of it
+  // the graph keeps paying for its life (its own nodes, tensors and lists).
   std::uint64_t metadata_bytes() const { return metadata_bytes_; }
+  std::uint64_t retained_bytes() const { return retained_bytes_; }
   std::uint64_t reference_bytes() const { return reference_bytes_; }
 
  private:
@@ -174,7 +177,7 @@ class SpatialGraph {
   SpatialGraph(std::shared_ptr<const void> payment, ir::Graph graph,
                std::vector<StepWeight> weights, std::vector<SpatialOwner> inputs,
                std::vector<SpatialOwner> outputs, std::vector<std::uint64_t> parameters,
-               std::uint64_t metadata, std::uint64_t reference)
+               std::uint64_t metadata, std::uint64_t retained, std::uint64_t reference)
       : payment_(std::move(payment)),
         graph_(std::move(graph)),
         weights_(std::move(weights)),
@@ -182,6 +185,7 @@ class SpatialGraph {
         outputs_(std::move(outputs)),
         parameters_(std::move(parameters)),
         metadata_bytes_(metadata),
+        retained_bytes_(retained),
         reference_bytes_(reference) {}
   // First member: every graph/port/weight copy dies before payment returns.
   std::shared_ptr<const void> payment_;
@@ -189,7 +193,7 @@ class SpatialGraph {
   std::vector<StepWeight> weights_;
   std::vector<SpatialOwner> inputs_, outputs_;
   std::vector<std::uint64_t> parameters_;
-  std::uint64_t metadata_bytes_ = 0, reference_bytes_ = 0;
+  std::uint64_t metadata_bytes_ = 0, retained_bytes_ = 0, reference_bytes_ = 0;
 };
 
 // A typed stage's spec (one stage) and its own tensors with its borrowed
@@ -251,6 +255,12 @@ std::optional<SpatialCodesInput> SpatialStageCodesInput(const spec::ModelSpec& s
 // tap rows, P6a-2d); nullopt where none reads it or their codebooks differ.
 std::optional<SpatialCodesInput> SpatialStagePortCodes(const spec::ModelSpec& spec,
                                                        std::uint16_t port);
+// The blocks of the sample.rows components reading typed port `port` as
+// their row parameters (I32 [kSampleRowWords, blocks · rows]: the Qwen3-TTS
+// code predictor's sampling rows, P6a-2h); nullopt where none reads it, 0
+// where they disagree.
+std::optional<std::uint64_t> SpatialStageSampleBlocks(const spec::ModelSpec& spec,
+                                                      std::uint16_t port);
 
 // One stateless image stage, up to the spec/value-ID component limit and 16 distinct owners.
 // Complete checked trajectories/roles are validated before graph emission; branch edges are

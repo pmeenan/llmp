@@ -2926,8 +2926,9 @@ talker artifact keeps the checkpoint's `config.json` (its control IDs,
 `chat::ReadQwen3TtsControls`) and whose typed stages are the frame loop's
 code predictor and then the codec (docs/engine-components.md, "Speech
 talkers"). Qwen3-TTS 12 Hz 0.6B CustomVoice is the one runnable
-checkpoint: its quality gates pass, but it is not yet at speed parity
-(RTF 1.23 to 1.47x upstream's in batches; [model-support.md](model-support.md)). Publish it with:
+checkpoint: its quality gates pass and its speed is at parity (P6a-2h,
+the code predictor one device graph a frame: RTF 0.67 to 1.03x
+upstream's at C1, C2 and C4; [model-support.md](model-support.md)). Publish it with:
 
     llmp import /mnt/llm/checkpoints/hf/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice@<rev> \
         --store STORE --speech-codec <the same>/speech_tokenizer

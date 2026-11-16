@@ -1,28 +1,35 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The Qwen3-TTS code predictor (slice P6a-2d; written from qwen-tts
-// 0.1.1's Qwen3TTSTalkerCodePredictorModelForConditionalGeneration and
+// The Qwen3-TTS code predictor (slice P6a-2d, one graph a frame since
+// P6a-2h; written from qwen-tts 0.1.1's
+// Qwen3TTSTalkerCodePredictorModelForConditionalGeneration and
 // Qwen3TTSTalkerForConditionalGeneration.forward): a typed stage, imported
 // from a 12 Hz talker checkpoint with `llmp import DIR --component
 // predictor`, that reads the talker's post-final-norm row of each frame (a
-// tap, F32 [1, F, width]) and the frame's codes (host port 0, I32
-// [16, F]) and returns the logits of codes 1..15 of every frame,
-// F32 [1, 15 F, vocabulary] (block g holds every frame's code g + 1).
+// tap, F32 [1, F, width]), each frame's code 0 (host port 0, I32 [1, F])
+// and every code's sampling row (host port 1, I32 [12, 15 F]: block g
+// every frame's code g + 1, execution/sampling.h's PackSampleRow) and
+// chooses codes 1..15 itself, returning F32 [1, 15 F, vocabulary + 2]:
+// block g every frame's logits of code g + 1, then the code chosen and its
+// status (sample.rows).
 //
 // Upstream's predictor is a 5-layer Qwen3 decoder whose sequence is a
 // frame's own: the talker's hidden row, the talker's codec-table row of
 // code 0, then the predictor's table g row of code g + 1 (g = 0..13), at
 // positions 0..15, with a KV cache emptied every frame; head g reads the
-// output at position g + 1. The stage runs every frame of a batch as one
-// sequence of independent ones: 16 blocks of F rows (block j holds every
-// frame's step j), attention within one frame (attention.spatial's
-// `blocks`, under one frame's causal mask: mask.causal's), each row rotated
-// by its step (rope.spatial's `blocks`); no cost grows with F but F's own. A
-// causal decoder's row depends only on the rows before it, so the rows
-// past a step a caller has not chosen yet (any code there) change none of
-// the earlier steps' logits: the same stage scores teacher-forced codes
-// and, run once a step, can generate them (the generation loop is owed).
+// output at position g + 1. The stage unrolls those 15 steps in one graph:
+// step g runs the decoder over the frame's first g + 2 rows (blocks of F
+// rows, block j every frame's step j: attention within one frame,
+// attention.spatial's `blocks`, under its causal mask, each row rotated by
+// its step), head g reads block g + 1, code g + 1 is chosen on the device
+// (sample.rows: greedy, or drawn from its key) and its table row is the
+// next step's last block (lookup.chosen). No step waits on the host, so a
+// frame costs one launch, not one a code (P6a-2h). Recomputing a step's
+// earlier rows rather than keeping their keys reads no more weights (each
+// step reads every layer once either way). A forced token in a row's
+// parameters (PackSampleRow's `forced`) is taken instead of a draw: the
+// teacher-forced gates score upstream's codes through the same graph.
 //
 // The 1.7B talkers' input projection (small_to_mtp_projection, their
 // width to the predictor's) maps every row before the layers; the 0.6B's
@@ -125,15 +132,15 @@ constexpr auto kTalkerGroups = V("talker_config.num_code_groups");
 constexpr auto kAbsent = ex::Absent();
 constexpr auto kSameGroups = E(K::kEqual, kGroups, kTalkerGroups);
 constexpr auto kFrameSteps = ex::Select(kSameGroups, kGroups, kAbsent);
-constexpr auto kStackTables = E(K::kSubtract, kFrameSteps, kTwo);
 constexpr auto kOutputHeads = E(K::kSubtract, kFrameSteps, kOne);
 
 // ------------------------------------------------------------ the rows
-// Code 0's row of the talker's codec table (its codes and control codes).
+// Code 0's row of the talker's codec table (its codes and control codes):
+// host port 0, I32 [1, F], each frame's code 0.
 constexpr std::string_view kCodecTable = "talker.model.codec_embedding.weight";
 constexpr auto kCodecRows = TensorDim(kCodecTable, 0);
-const std::array kCode0P{P("codebooks", kFrameSteps), P("index", kZero), P("entries", kCodecRows),
-                         P("dim", kTalkerWidth),      P("rows", kTrue),  P("normalized", kFalse)};
+const std::array kCode0P{P("codebooks", kOne),   P("index", kZero), P("entries", kCodecRows),
+                         P("dim", kTalkerWidth), P("rows", kTrue),  P("normalized", kFalse)};
 const std::array kCode0W{W("table", kCodecTable)};
 const RecipeNode kCode0{.name = "cp.code0",
                         .component_kind = "lookup.codebook",
@@ -143,29 +150,8 @@ const RecipeNode kCode0{.name = "cp.code0",
 const std::array kConcatP{P("axis", kAxisRows)};
 const RecipeNode kFirstRows =
     Pair("cp.rows.0", "concat.spatial", kConcatP, Input(), Link("cp.code0"));
-// Code g + 1's row of the predictor's table g.
-constexpr auto kTable = Idx("g");
-constexpr auto kTableIndex = E(K::kAdd, kTable, kOne);
-const std::array kStackP{
-    P("codebooks", kFrameSteps), P("index", kTableIndex), P("entries", kVocab),
-    P("dim", kTalkerWidth),      P("rows", kTrue),        P("normalized", kFalse)};
-const std::array kStackW{W("table", "talker.code_predictor.model.codec_embedding.{g}.weight")};
-const RecipeNode kStack{.name = "cp.code.{g}",
-                        .component_kind = "lookup.codebook",
-                        .params = kStackP,
-                        .weights = kStackW,
-                        .input = Codes()};
-const RecipeNode kStackRows =
-    Pair("cp.rows.{g+1}", "concat.spatial", kConcatP, Link("cp.rows.in.{g}"), Link("cp.code.{g}"));
-const std::array kStackSteps{Node(kStack), Node(kStackRows)};
-const RecipeRepeat kStackRepeat{.index = "g",
-                                .count = kStackTables,
-                                .body = kStackSteps,
-                                .input = Link("cp.rows.0"),
-                                .input_name = "cp.rows.in.{g}",
-                                .body_yield = "cp.rows.{g+1}",
-                                .yield = "cp.rows"};
-// The 1.7B talkers' projection of every row to the predictor's width.
+// The 1.7B talkers' projection of every row to the predictor's width: the
+// first two steps' rows, then each code's row as it is appended.
 constexpr auto kProjects = E(K::kNotEqual, kTalkerWidth, kHidden);
 const std::array kInProjP{P("in_channels", kTalkerWidth), P("out_channels", kHidden),
                           P("bias", kTrue)};
@@ -179,15 +165,21 @@ const RecipeNode kInProj{.name = "cp.projected",
 const std::array kInProjSteps{Node(kInProj)};
 const RecipeIf kInProjIf{.condition = kProjects,
                          .then_steps = kInProjSteps,
-                         .input = Link("cp.rows"),
+                         .input = Link("cp.rows.0"),
                          .then_yield = "cp.projected",
                          .else_yield = "cp.rows.source",
                          .yield = "cp.in",
                          .input_name = "cp.rows.source"};
-const std::array kMaskP{P("window", kWindow), P("blocks", kFrameSteps)};
-const RecipeNode kMask{
-    .name = "cp.mask", .component_kind = "mask.causal", .params = kMaskP, .input = Link("cp.in")};
-
+// ------------------------------------------------------------ one code a step
+// Step g chooses every frame's code g + 1 from its first g + 2 rows (the
+// tap, code 0, codes 1..g): a frame's sequence is g + 2 blocks of F rows.
+constexpr auto kStep = Idx("g");
+constexpr auto kStepRows = E(K::kAdd, kStep, kTwo);
+const std::array kMaskP{P("window", kWindow), P("blocks", kStepRows)};
+const RecipeNode kMask{.name = "cp.{g}.mask",
+                       .component_kind = "mask.causal",
+                       .params = kMaskP,
+                       .input = Link("cp.{g}.in")};
 // ------------------------------------------------------------ the layers
 constexpr auto kLayer = Idx("layer");
 constexpr RecipeNode LayerNode(std::string_view name, std::string_view kind,
@@ -235,14 +227,14 @@ const std::array kOW{W("weight", LLMP_L("self_attn.o_proj.weight"))};
 // Upstream's rotary embedding (Qwen3TTSRotaryEmbedding, default type):
 // rotate-half over whole heads at each row's step.
 const std::array kQRopeP{P("heads", kHeads), P("base", kRopeTheta), P("layout", S("sequence")),
-                         P("blocks", kFrameSteps)};
+                         P("blocks", kStepRows)};
 const std::array kKRopeP{P("heads", kKvHeads), P("base", kRopeTheta), P("layout", S("sequence")),
-                         P("blocks", kFrameSteps)};
+                         P("blocks", kStepRows)};
 const std::array kChannelConcatP{P("axis", kTwo)};
 // transformers' scaling: head_dim^-0.5 (attention.spatial's default).
 // Each frame attends only within its own steps (attention.spatial's
 // `blocks`): a frame's cost does not grow with the batch's frames.
-const std::array kAttendP{P("blocks", kFrameSteps), P("heads", kHeads), P("kv_heads", kKvHeads)};
+const std::array kAttendP{P("blocks", kStepRows), P("heads", kHeads), P("kv_heads", kKvHeads)};
 const std::array kUpP{P("in_channels", kHidden), P("out_channels", kIntermediate)};
 const std::array kDownP{P("in_channels", kIntermediate), P("out_channels", kHidden)};
 const std::array kGateW{W("weight", LLMP_L("mlp.gate_proj.weight"))};
@@ -250,7 +242,6 @@ const std::array kUpW{W("weight", LLMP_L("mlp.up_proj.weight"))};
 const std::array kDownW{W("weight", LLMP_L("mlp.down_proj.weight"))};
 const std::array kGluP{P("activation", kSilu)};
 #undef LLMP_L
-
 constexpr RecipeNode Residual(std::string_view name, std::string_view branch,
                               std::string_view stream) {
   return {.name = name,
@@ -260,41 +251,42 @@ constexpr RecipeNode Residual(std::string_view name, std::string_view branch,
           .has_auxiliary = true};
 }
 const RecipeNode kAttnNorm =
-    LayerNode("cp.{layer}.an", "norm.rms", kNormP, kAttnNormW, Link("cp.{layer}.in"));
+    LayerNode("cp.{g}.{layer}.an", "norm.rms", kNormP, kAttnNormW, Link("cp.{g}.{layer}.in"));
 const RecipeNode kQ =
-    LayerNode("cp.{layer}.q", "projection.spatial", kQP, kQW, Link("cp.{layer}.an"));
+    LayerNode("cp.{g}.{layer}.q", "projection.spatial", kQP, kQW, Link("cp.{g}.{layer}.an"));
 const RecipeNode kK =
-    LayerNode("cp.{layer}.k", "projection.spatial", kKvP, kKW, Link("cp.{layer}.an"));
+    LayerNode("cp.{g}.{layer}.k", "projection.spatial", kKvP, kKW, Link("cp.{g}.{layer}.an"));
 const RecipeNode kV =
-    LayerNode("cp.{layer}.v", "projection.spatial", kKvP, kVW, Link("cp.{layer}.an"));
+    LayerNode("cp.{g}.{layer}.v", "projection.spatial", kKvP, kVW, Link("cp.{g}.{layer}.an"));
 const RecipeNode kQNorm =
-    LayerNode("cp.{layer}.qn", "norm.rms", kQNormP, kQNormW, Link("cp.{layer}.q"));
+    LayerNode("cp.{g}.{layer}.qn", "norm.rms", kQNormP, kQNormW, Link("cp.{g}.{layer}.q"));
 const RecipeNode kKNorm =
-    LayerNode("cp.{layer}.kn", "norm.rms", kKNormP, kKNormW, Link("cp.{layer}.k"));
+    LayerNode("cp.{g}.{layer}.kn", "norm.rms", kKNormP, kKNormW, Link("cp.{g}.{layer}.k"));
 const RecipeNode kQRope =
-    LayerNode("cp.{layer}.qr", "rope.spatial", kQRopeP, {}, Link("cp.{layer}.qn"));
+    LayerNode("cp.{g}.{layer}.qr", "rope.spatial", kQRopeP, {}, Link("cp.{g}.{layer}.qn"));
 const RecipeNode kKRope =
-    LayerNode("cp.{layer}.kr", "rope.spatial", kKRopeP, {}, Link("cp.{layer}.kn"));
-const RecipeNode kQk =
-    LayerPair("cp.{layer}.qk", "concat.spatial", kChannelConcatP, "cp.{layer}.qr", "cp.{layer}.kr");
-const RecipeNode kQkv =
-    LayerPair("cp.{layer}.qkv", "concat.spatial", kChannelConcatP, "cp.{layer}.qk", "cp.{layer}.v");
-const RecipeNode kAttend =
-    LayerPair("cp.{layer}.att", "attention.spatial", kAttendP, "cp.{layer}.qkv", "cp.mask");
+    LayerNode("cp.{g}.{layer}.kr", "rope.spatial", kKRopeP, {}, Link("cp.{g}.{layer}.kn"));
+const RecipeNode kQk = LayerPair("cp.{g}.{layer}.qk", "concat.spatial", kChannelConcatP,
+                                 "cp.{g}.{layer}.qr", "cp.{g}.{layer}.kr");
+const RecipeNode kQkv = LayerPair("cp.{g}.{layer}.qkv", "concat.spatial", kChannelConcatP,
+                                  "cp.{g}.{layer}.qk", "cp.{g}.{layer}.v");
+const RecipeNode kAttend = LayerPair("cp.{g}.{layer}.att", "attention.spatial", kAttendP,
+                                     "cp.{g}.{layer}.qkv", "cp.{g}.mask");
 const RecipeNode kO =
-    LayerNode("cp.{layer}.o", "projection.spatial", kOP, kOW, Link("cp.{layer}.att"));
-const RecipeNode kAttnRes = Residual("cp.{layer}.ar", "cp.{layer}.o", "cp.{layer}.in");
+    LayerNode("cp.{g}.{layer}.o", "projection.spatial", kOP, kOW, Link("cp.{g}.{layer}.att"));
+const RecipeNode kAttnRes = Residual("cp.{g}.{layer}.ar", "cp.{g}.{layer}.o", "cp.{g}.{layer}.in");
 const RecipeNode kMlpNorm =
-    LayerNode("cp.{layer}.mn", "norm.rms", kNormP, kMlpNormW, Link("cp.{layer}.ar"));
+    LayerNode("cp.{g}.{layer}.mn", "norm.rms", kNormP, kMlpNormW, Link("cp.{g}.{layer}.ar"));
 const RecipeNode kGate =
-    LayerNode("cp.{layer}.gate", "projection.spatial", kUpP, kGateW, Link("cp.{layer}.mn"));
+    LayerNode("cp.{g}.{layer}.gate", "projection.spatial", kUpP, kGateW, Link("cp.{g}.{layer}.mn"));
 const RecipeNode kUp =
-    LayerNode("cp.{layer}.up", "projection.spatial", kUpP, kUpW, Link("cp.{layer}.mn"));
-const RecipeNode kGlu =
-    LayerPair("cp.{layer}.glu", "glu.spatial", kGluP, "cp.{layer}.gate", "cp.{layer}.up");
-const RecipeNode kDown =
-    LayerNode("cp.{layer}.down", "projection.spatial", kDownP, kDownW, Link("cp.{layer}.glu"));
-const RecipeNode kMlpRes = Residual("cp.{layer}.out", "cp.{layer}.down", "cp.{layer}.ar");
+    LayerNode("cp.{g}.{layer}.up", "projection.spatial", kUpP, kUpW, Link("cp.{g}.{layer}.mn"));
+const RecipeNode kGlu = LayerPair("cp.{g}.{layer}.glu", "glu.spatial", kGluP, "cp.{g}.{layer}.gate",
+                                  "cp.{g}.{layer}.up");
+const RecipeNode kDown = LayerNode("cp.{g}.{layer}.down", "projection.spatial", kDownP, kDownW,
+                                   Link("cp.{g}.{layer}.glu"));
+const RecipeNode kMlpRes =
+    Residual("cp.{g}.{layer}.out", "cp.{g}.{layer}.down", "cp.{g}.{layer}.ar");
 const std::array kLayerSteps{Node(kAttnNorm), Node(kQ),       Node(kK),      Node(kV),
                              Node(kQNorm),    Node(kKNorm),   Node(kQRope),  Node(kKRope),
                              Node(kQk),       Node(kQkv),     Node(kAttend), Node(kO),
@@ -303,72 +295,125 @@ const std::array kLayerSteps{Node(kAttnNorm), Node(kQ),       Node(kK),      Nod
 const RecipeRepeat kLayersRepeat{.index = "layer",
                                  .count = kLayers,
                                  .body = kLayerSteps,
-                                 .input = Link("cp.in"),
-                                 .input_name = "cp.{layer}.in",
-                                 .body_yield = "cp.{layer}.out",
-                                 .yield = "cp.layers"};
+                                 .input = Link("cp.{g}.in"),
+                                 .input_name = "cp.{g}.{layer}.in",
+                                 .body_yield = "cp.{g}.{layer}.out",
+                                 .yield = "cp.{g}.layers"};
 const std::array kFinalNormW{W("weight", "talker.code_predictor.model.norm.weight")};
-const RecipeNode kFinalNorm{.name = "cp.norm",
+const RecipeNode kFinalNorm{.name = "cp.{g}.norm",
                             .component_kind = "norm.rms",
                             .params = kNormP,
                             .weights = kFinalNormW,
-                            .input = Link("cp.layers")};
-
-// ------------------------------------------------------------ the heads
+                            .input = Link("cp.{g}.layers")};
+// ------------------------------------------------------------ the head and choice
 // Head g reads step g + 1: its block of every frame's rows.
-constexpr auto kHead = Idx("h");
-constexpr auto kHeadStep = E(K::kAdd, kHead, kOne);
-const std::array kFirstSliceP{P("start", kOne), P("rows", kOne), P("blocks", kFrameSteps)};
-const RecipeNode kFirstSlice{.name = "cp.step.0",
-                             .component_kind = "slice.spatial",
-                             .params = kFirstSliceP,
-                             .input = Link("cp.norm")};
-const std::array kHeadP{P("in_channels", kHidden), P("out_channels", kVocab)};
-const std::array kFirstHeadW{W("weight", "talker.code_predictor.lm_head.0.weight")};
-const RecipeNode kFirstHead{.name = "cp.logits.0",
-                            .component_kind = "projection.spatial",
-                            .params = kHeadP,
-                            .weights = kFirstHeadW,
-                            .input = Link("cp.step.0")};
-const std::array kSliceP{P("start", E(K::kAdd, kHeadStep, kOne)), P("rows", kOne),
-                         P("blocks", kFrameSteps)};
-const RecipeNode kSlice{.name = "cp.step.{h+1}",
+const std::array kSliceP{P("start", E(K::kAdd, kStep, kOne)), P("rows", kOne),
+                         P("blocks", kStepRows)};
+const RecipeNode kSlice{.name = "cp.{g}.step",
                         .component_kind = "slice.spatial",
                         .params = kSliceP,
-                        .input = Link("cp.norm")};
-const std::array kHeadW{W("weight", "talker.code_predictor.lm_head.{h+1}.weight")};
-const RecipeNode kHeadNode{.name = "cp.head.{h+1}",
+                        .input = Link("cp.{g}.norm")};
+const std::array kHeadP{P("in_channels", kHidden), P("out_channels", kVocab)};
+const std::array kHeadW{W("weight", "talker.code_predictor.lm_head.{g}.weight")};
+const RecipeNode kHeadNode{.name = "cp.{g}.logits",
                            .component_kind = "projection.spatial",
                            .params = kHeadP,
                            .weights = kHeadW,
-                           .input = Link("cp.step.{h+1}")};
-const RecipeNode kHeadRows = Pair("cp.logits.{h+1}", "concat.spatial", kConcatP,
-                                  Link("cp.logits.in.{h}"), Link("cp.head.{h+1}"));
-const std::array kHeadSteps{Node(kSlice), Node(kHeadNode), Node(kHeadRows)};
-const RecipeRepeat kHeadRepeat{.index = "h",
-                               .count = E(K::kSubtract, kOutputHeads, kOne),
-                               .body = kHeadSteps,
-                               .input = Link("cp.logits.0"),
-                               .input_name = "cp.logits.in.{h}",
-                               .body_yield = "cp.logits.{h+1}",
-                               .yield = "cp.logits"};
-
-const std::array kSteps{
-    Node(kCode0),         Node(kFirstRows),
-    Repeat(kStackRepeat), RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kInProjIf},
-    Node(kMask),          Repeat(kLayersRepeat),
-    Node(kFinalNorm),     Node(kFirstSlice),
-    Node(kFirstHead),     Repeat(kHeadRepeat)};
+                           .input = Link("cp.{g}.step")};
+// Each frame's code g + 1 chosen on the device from its row's parameters
+// and key (host port 1, block g): [1, F, vocabulary + 2], the logits then
+// the code and its status.
+constexpr RecipeRef SampleRows() { return {.kind = RecipeRefKind::kHostPort, .port = 1}; }
+const std::array kSampleP{P("block", kStep), P("blocks", kOutputHeads)};
+const RecipeNode kChoice =
+    Pair("cp.{g}.chosen", "sample.rows", kSampleP, Link("cp.{g}.logits"), SampleRows());
+// The chosen code's row of the predictor's table g (codes 1..14: the last
+// step's code feeds no step), appended as the next step's block.
+const std::array kChosenP{P("channel", kVocab), P("entries", kVocab), P("dim", kTalkerWidth)};
+const std::array kChosenW{W("table", "talker.code_predictor.model.codec_embedding.{g}.weight")};
+const RecipeNode kChosenRow{.name = "cp.{g}.code",
+                            .component_kind = "lookup.chosen",
+                            .params = kChosenP,
+                            .weights = kChosenW,
+                            .input = Link("cp.{g}.chosen")};
+const RecipeNode kCodeProj{.name = "cp.{g}.code.projected",
+                           .component_kind = "projection.spatial",
+                           .params = kInProjP,
+                           .weights = kInProjW,
+                           .input = Link("cp.{g}.code.source")};
+const std::array kCodeProjSteps{Node(kCodeProj)};
+const RecipeIf kCodeProjIf{.condition = kProjects,
+                           .then_steps = kCodeProjSteps,
+                           .input = Link("cp.{g}.code"),
+                           .then_yield = "cp.{g}.code.projected",
+                           .else_yield = "cp.{g}.code.source",
+                           .yield = "cp.{g}.code.row",
+                           .input_name = "cp.{g}.code.source"};
+const RecipeNode kGrown =
+    Pair("cp.{g}.grown", "concat.spatial", kConcatP, Link("cp.{g}.in"), Link("cp.{g}.code.row"));
+const std::array kGrowSteps{Node(kChosenRow),
+                            RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kCodeProjIf},
+                            Node(kGrown)};
+const RecipeIf kGrowIf{.condition = E(K::kLess, kStepRows, kFrameSteps),
+                       .then_steps = kGrowSteps,
+                       .input = Link("cp.{g}.in"),
+                       .then_yield = "cp.{g}.grown",
+                       .else_yield = "cp.{g}.kept",
+                       .yield = "cp.{g}.next",
+                       .input_name = "cp.{g}.kept"};
+// Every step's [1, F, vocabulary + 2] rows, block g step g's (the stage's
+// output, the last value emitted).
+const RecipeNode kSoFar =
+    Pair("cp.{g}.all", "concat.spatial", kConcatP, Link("cp.{g}.sofar"), Link("cp.{g}.chosen"));
+const std::array kSoFarSteps{Node(kSoFar)};
+const RecipeIf kSoFarIf{.condition = E(K::kEqual, kStep, kZero),
+                        .else_steps = kSoFarSteps,
+                        .input = Link("cp.{g}.chosen"),
+                        .then_yield = "cp.{g}.first",
+                        .else_yield = "cp.{g}.all",
+                        .yield = "cp.{g}.out",
+                        .input_name = "cp.{g}.first"};
+const std::array kStepSteps{Node(kMask),
+                            Repeat(kLayersRepeat),
+                            Node(kFinalNorm),
+                            Node(kSlice),
+                            Node(kHeadNode),
+                            Node(kChoice),
+                            RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kGrowIf},
+                            RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kSoFarIf}};
+// The carried output starts as any value (step 0 reads none of it).
+const RecipeRepeat kStepRepeat{.index = "g",
+                               .count = kOutputHeads,
+                               .body = kStepSteps,
+                               .input = Link("cp.in"),
+                               .input_name = "cp.{g}.in",
+                               .body_yield = "cp.{g}.next",
+                               .yield = "cp.rows.last",
+                               .also_input = Link("cp.in"),
+                               .also_name = "cp.{g}.sofar",
+                               .also_body_yield = "cp.{g}.out",
+                               .also_yield = "cp.out"};
+const std::array kSteps{Node(kCode0), Node(kFirstRows),
+                        RecipeStep{.kind = RecipeStep::Kind::kIf, .branch = &kInProjIf},
+                        Repeat(kStepRepeat)};
 // The first geometry: four frames.
 constexpr auto kFrames = I(4);
+// A sampling row's I32 words (ir::kSampleRowWords, execution::PackSampleRow).
+constexpr auto kSampleRowWords = I(12);
 const RecipeSpatialOperand kPrimary{
     .shape = {.width = kOne, .height = kFrames, .channels = kTalkerWidth, .images = kOne}};
-const std::array kHostPorts{RecipeSpatialOperand{
-    .shape = {.width = kFrameSteps, .height = kFrames, .channels = kOne, .images = kOne},
-    .encoding = format::Encoding::kI32}};
+const std::array kHostPorts{
+    RecipeSpatialOperand{
+        .shape = {.width = kOne, .height = kFrames, .channels = kOne, .images = kOne},
+        .encoding = format::Encoding::kI32},
+    RecipeSpatialOperand{.shape = {.width = kSampleRowWords,
+                                   .height = E(K::kMultiply, kOutputHeads, kFrames),
+                                   .channels = kOne,
+                                   .images = kOne},
+                         .encoding = format::Encoding::kI32}};
 const std::array kOutputs{RecipeSpatialShape{.width = kOne,
                                              .height = E(K::kMultiply, kOutputHeads, kFrames),
-                                             .channels = kVocab,
+                                             .channels = E(K::kAdd, kVocab, kTwo),
                                              .images = kOne}};
 const StageRecipe kRecipe{.name = "predictor",
                           .role = StageRole::kEncoder,
@@ -378,7 +423,6 @@ const StageRecipe kRecipe{.name = "predictor",
                           .host_ports = kHostPorts,
                           .steps = kSteps,
                           .expected_outputs = kOutputs};
-
 // Keys the stage does not read, and why.
 constexpr std::string_view kTalkerKeys = "the talker stage's (the qwen3_tts mapping)";
 constexpr std::string_view kGeneration =

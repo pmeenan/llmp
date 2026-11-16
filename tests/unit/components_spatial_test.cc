@@ -1286,7 +1286,9 @@ TEST(SpatialComponentsTest, RaggedUpsampleAndChannelChangingConvolutionUseShared
     const std::array<std::span<const BoundTensor>, 1> tables{tensors};
     auto built = BuildSpatialStep(model, tables, kOwners, budget.Payment());
     ASSERT_TRUE(built) << Failed(built).value_or("");
-    EXPECT_EQ(budget.used, built->metadata_bytes() + built->reference_bytes());
+    EXPECT_EQ(budget.used, built->retained_bytes() + built->reference_bytes());
+    EXPECT_LT(built->retained_bytes(),
+              built->metadata_bytes());  // the compiler's transient returned
     ASSERT_EQ(built->weights().size(), 2U);
     ASSERT_EQ(built->graph().outputs().size(), 2U);
     EXPECT_EQ(built->outputs()[0].shape, (SpatialShape{6, 4, 3, 1}));
@@ -1501,7 +1503,7 @@ TEST(SpatialComponentsTest, OneByOneAndSourceOwnedGeometryStayDistinctWithoutTok
     EXPECT_EQ(budget.used, paid);
     EXPECT_EQ(moved.outputs()[0].shape.channels, 3U);
   }
-  EXPECT_EQ(budget.used, other->metadata_bytes() + other->reference_bytes());
+  EXPECT_EQ(budget.used, other->retained_bytes() + other->reference_bytes());
 }
 
 TEST(SpatialComponentsTest, BackwardResidualEdgesPreserveOwnersGammaEncodingAndRefusal) {
@@ -1781,7 +1783,7 @@ TEST(SpatialComponentsTest, FullTimestepSourceMetadataDoesNotAllocateDecodedWeig
         {.links = mapping->links, .reference_buffers = false, .exports = mapping->exports});
     ASSERT_TRUE(graph) << Failed(graph).value_or("");
     EXPECT_EQ(graph->reference_bytes(), 0U);
-    EXPECT_EQ(budget.used, graph->metadata_bytes());
+    EXPECT_EQ(budget.used, graph->retained_bytes());
     EXPECT_LT(budget.used, 1U << 20U);
     std::uint64_t weight_bytes = 0;
     for (const auto& weight : graph->weights()) {
@@ -2584,7 +2586,7 @@ TEST(SpatialComponentsTest, FullFlowPays563ComponentsAndRefusesDecodedReferenceB
   RecordProperty("full_flow_primitive_ceiling", std::to_string(primitive_count));
   RecordProperty("full_flow_metadata_bytes", std::to_string(graph->metadata_bytes()));
   const auto paid = budget.used;
-  EXPECT_EQ(paid, graph->metadata_bytes());
+  EXPECT_EQ(paid, graph->retained_bytes());
   EXPECT_LT(paid, budget.limit);
   Budget denied;
   denied.limit = paid - 1;
@@ -2905,7 +2907,7 @@ TEST(SpatialComponentsTest, DecoderBoundsFollowTheNumberOfLevels) {
         graph->outputs()[0].shape,
         (SpatialShape{profile.spatial_factor, profile.spatial_factor, profile.out_channels, 1}));
     EXPECT_EQ(graph->reference_bytes(), 0U);
-    EXPECT_EQ(budget.used, graph->metadata_bytes());
+    EXPECT_EQ(budget.used, graph->retained_bytes());
     if (levels == 16) {
       // A 1x1 latent expands to 32768x32768 pixels. The neutral graph's
       // metadata fits, but its reference buffers exceed this budget.

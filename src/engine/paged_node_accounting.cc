@@ -215,6 +215,19 @@ Status PagedNode::ChargeMetadata(ExecutionMetadataAllowance& allowance, std::uin
   return result;
 }
 
+Status PagedNode::TrimMetadata(ExecutionMetadataAllowance& allowance) {
+  if (scheduler_ == nullptr || torn_down_)
+    return Error("execution metadata trim needs a started node");
+  std::optional<Status> done;
+  const auto posted = Call(
+      [&]() -> Status {
+        done = allowance.Trim(catalog_, domain_);
+        return *done;
+      },
+      "trimming retained execution metadata payment");
+  return done ? *done : posted;
+}
+
 bool PagedNode::TryChargeHost(std::uint64_t bytes) {
   if (job_active_ || torn_down_) return false;
   CollectHostReleases();

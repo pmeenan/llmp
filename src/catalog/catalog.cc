@@ -241,6 +241,25 @@ std::expected<void, CatalogError> Catalog::GrowRuntimeCharge(ExtentId extent, By
   return {};
 }
 
+std::expected<void, CatalogError> Catalog::ShrinkRuntimeCharge(ExtentId extent, Bytes bytes) {
+  if (auto ready = CanRetirePinned(extent); !ready) return ready;
+  auto& view = Extent(extent)->view;
+  if (view.descriptor.memory_class != MemoryClass::kRuntime || bytes == Bytes() ||
+      bytes > view.descriptor.size)
+    return std::unexpected(CatalogError::kWrongState);
+  if (bytes == view.descriptor.size) return {};
+  const auto delta = view.descriptor.size.Minus(bytes);
+  if (!delta) return std::unexpected(CatalogError::kBadRange);
+  auto& domain = *domains_.Find(view.descriptor.domain);
+  domain.registered = Subtract(domain.registered, *delta);
+  domain.occupancy.pinned = Subtract(domain.occupancy.pinned, *delta);
+  auto& runtime = domain.occupancy.by_class.at(static_cast<std::size_t>(MemoryClass::kRuntime));
+  runtime = Subtract(runtime, *delta);
+  view.descriptor.size = bytes;
+  Advance(view.content_generation);  // stale closures must remeasure this charge
+  return {};
+}
+
 std::expected<void, CatalogError> Catalog::RemoveExtent(ExtentId extent) {
   const ExtentRecord* record = Extent(extent);
   if (record == nullptr) {

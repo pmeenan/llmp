@@ -33,7 +33,8 @@ namespace llmp::engine {
 // this owner. Explicit serialized growth admits a larger high-water payment;
 // local charges never exceed it, including temporary construction.
 // The pinned extent stays charged until the node is destroyed: borrower
-// destruction must not mutate a running scheduler's catalog. A build retains
+// destruction must not mutate a running scheduler's catalog; only its owner's
+// explicit Trim gives back capacity above the live charge. A build retains
 // and reuses one owner across failed/retried setup, rather than admitting again.
 class ExecutionMetadataAllowance {
  public:
@@ -75,6 +76,12 @@ class ExecutionMetadataAllowance {
                                                         catalog::DomainId domain,
                                                         std::uint64_t bytes, std::uint64_t budget,
                                                         std::uint64_t* shortfall);
+  // Under the same serialized catalog ownership as Grow: give back the
+  // capacity above the live charge (a finished construction's transient
+  // payment, P6a-2h), shrinking the same extent; a later charge grows it
+  // again. Concurrent releases only lower the live charge; no Charge may run
+  // beside it (Charge reads the capacity it lowers).
+  std::expected<void, std::string> Trim(catalog::Catalog& catalog, catalog::DomainId domain);
   // One catalog/driver owner charges/grows capacity. Consumer threads may
   // release retained allocations concurrently, without touching the catalog.
   bool Charge(std::uint64_t bytes);

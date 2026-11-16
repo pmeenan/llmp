@@ -18,6 +18,21 @@
 //   `normalized`, the table is an EMA codebook's embedding sum and the
 //   vector its row divided by max(cluster usage, eps) (EuclideanCodebook
 //   .decode); computed for the gathered rows only, the same F32 quotient.
+// - sample.rows: each row's choice of its logits on the device (P6a-2h:
+//   the code predictor's codes inside one graph, no host round trip a
+//   code). Its input is logits in the rows layout [1, rows, vocabulary];
+//   its auxiliary a typed port of every block's row parameters, I32
+//   [kSampleRowWords, blocks · rows] (execution/sampling.h's
+//   PackSampleRow), of which it reads block `block`. Its output is the
+//   logits with each row's token and status appended, [1, rows,
+//   vocabulary + 2] (F32, both exact): ir kSample's kRows record, so a
+//   row draws what its key draws whatever its batch, and greedy rows
+//   (temperature 0) take the first largest. A refused row (status not 0)
+//   has token 0; its reader refuses it.
+// - lookup.chosen: the table row of each row's token in a sample.rows
+//   output (channel `channel` = its vocabulary, the token), [1, rows,
+//   dim]. The token indexes the logits, so a vocabulary no larger than the
+//   table's `entries` keeps every row read inside the table.
 // - conv.causal: a causal 1-D convolution (Conv1d with `groups` and
 //   `dilation`, stride 1, its bias optional), zeros before the first frame:
 //   the left padding (kernel - 1) · dilation, none after (upstream's
@@ -36,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -49,6 +65,7 @@
 #include "components/defs.h"
 #include "components/spatial.h"
 #include "components/spatial_stream.h"
+#include "execution/sampling.h"
 #include "ir/op.h"
 
 namespace llmp::components::defs {
@@ -205,6 +222,149 @@ const SpatialOps kCodebook{.infer_shape = CodebookShape,
                            .reference = CodebookReference,
                            .max_nodes = 16,
                            .input_encoding = format::Encoding::kI32};
+
+// ------------------------------------------------------------ sample.rows
+
+constexpr std::array kSampleParams{
+    Int("block", 0, 1 << 20),
+    Int("blocks", 1, 1 << 20),
+};
+std::expected<SpatialShape, std::string> SampleShape(const Instance& in, SpatialShape s,
+                                                     std::optional<SpatialShape> rows) {
+  const std::uint64_t r = s.height, blocks = U(in, "blocks");
+  if (!SpatialElements(s) || s.width != 1 || s.images != 1 || r == 0 || s.channels == 0 ||
+      s.channels > (std::uint64_t{1} << 24) || r > std::uint64_t{INT32_MAX} / blocks ||
+      U(in, "block") >= blocks || !rows ||
+      *rows != SpatialShape{ir::kSampleRowWords, r * blocks, 1, 1})
+    return std::unexpected(
+        "a row sample reads logits [1, rows, vocabulary] and I32 row parameters [12, blocks rows]");
+  return SpatialShape{1, r, s.channels + 2, 1};
+}
+std::expected<SpatialValue, std::string> SampleEmit(SpatialFragment& f) {
+  if (!f.auxiliary) return std::unexpected("a row sample reads its rows' parameters");
+  auto out = SampleShape(f.instance, f.shape, f.auxiliary->shape);
+  if (!out || f.carry || !f.weights.empty())
+    return std::unexpected("a row sample's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t r = f.shape.height, v = f.shape.channels;
+  constexpr std::uint64_t kWords = ir::kSampleRowWords;
+  constexpr std::uint64_t kRecord = ir::kSampleRecordWords;
+  const auto in = b.Cont(f.input);
+  // [1, rows, V] WHCN is a channel's rows contiguous: [V, rows] for kSample.
+  const auto logits = b.Cont(b.Transpose(b.Reshape(in, ir::ShapeOf({r, v}))));
+  const auto params = b.Cont(b.View(f.auxiliary->tensor, ir::ShapeOf({kWords, r}),
+                                    {4, kWords * 4, kWords * 4 * r, kWords * 4 * r},
+                                    U(f.instance, "block") * r * kWords * 4));
+  const auto records = b.Sample(logits, params, {.kind = ir::SampleKind::kRows});
+  // Words 0 and 1 of each record (token, status) as [rows, 2], then
+  // channels: [1, rows, 2].
+  const auto chosen = b.Cont(b.Transpose(
+      b.View(records, ir::ShapeOf({2, r}), {4, kRecord * 4, kRecord * 4 * r, kRecord * 4 * r}, 0)));
+  const auto values =
+      b.Reshape(b.Convert(chosen, format::Encoding::kF32), ir::ShapeOf({1, r, 2, 1}));
+  return SpatialValue{b.Concat(in, values, 2), *out};
+}
+std::expected<void, std::string> SampleReference(SpatialRefIO& io) {
+  if (!io.auxiliary_shape) return std::unexpected("a row sample reads its rows' parameters");
+  auto out = SampleShape(io.instance, io.shape, io.auxiliary_shape);
+  if (!out || io.input.size() != *SpatialElements(io.shape) ||
+      io.auxiliary.size() != *SpatialElements(*io.auxiliary_shape) || !io.carry.empty())
+    return std::unexpected("a row sample reference's operands differ");
+  const std::uint64_t r = io.shape.height, v = io.shape.channels;
+  const std::uint64_t first = U(io.instance, "block") * r;
+  constexpr std::uint64_t kWords = ir::kSampleRowWords;
+  io.output.assign(r * (v + 2), 0.0);
+  std::vector<float> row(v);
+  std::vector<execution::SamplingCandidate> scratch;
+  for (std::uint64_t p = 0; p < r; ++p) {
+    std::array<std::uint32_t, kWords> w{};
+    for (std::uint64_t k = 0; k < kWords; ++k) {
+      const double word = io.auxiliary[k + kWords * (first + p)];
+      if (word != std::floor(word) || word < INT32_MIN || word > INT32_MAX)
+        return std::unexpected("a row sample reference's parameters are not I32");
+      w[k] = static_cast<std::uint32_t>(static_cast<std::int32_t>(word));
+    }
+    const auto real = [&](std::size_t k) { return std::bit_cast<float>(w[k]); };
+    const auto wide = [&](std::size_t k) { return w[k] | (std::uint64_t{w[k + 1]} << 32U); };
+    const execution::SamplingParams params{
+        .temperature = real(0), .top_k = w[1], .top_p = real(2), .min_p = real(3)};
+    const execution::SamplingKey key{.seed = wide(4), .stream = wide(6), .position = wide(8)};
+    for (std::uint64_t c = 0; c < v; ++c) {
+      row[c] = static_cast<float>(io.input[p + r * c]);
+      io.output[p + r * c] = io.input[p + r * c];
+    }
+    const auto record =
+        execution::SampleRow(row, params, key, scratch, static_cast<std::int32_t>(w[10]));
+    io.output[p + r * v] = record.token;
+    io.output[p + r * (v + 1)] = record.status;
+  }
+  return {};
+}
+// Cont, reshape, transpose, cont; view, cont; the sample; view, transpose,
+// cont, convert, reshape; the concat.
+const SpatialOps kSample{.infer_shape = SampleShape,
+                         .emit = SampleEmit,
+                         .reference = SampleReference,
+                         .max_nodes = 16,
+                         .auxiliary_encoding = format::Encoding::kI32};
+
+// ------------------------------------------------------------ lookup.chosen
+
+constexpr std::array kChosenParams{
+    Int("channel", 1, 1 << 24),
+    Int("entries", 1, 1 << 24),
+    Int("dim", 1, 65536),
+};
+constexpr std::array kChosenRoles{WeightRole{.name = "table", .encodings = kNormEncodings}};
+std::expected<std::vector<RoleShape>, std::string> ChosenRoles(const Instance& in) {
+  if (in.site != Site::kLayer || U(in, "channel") > U(in, "entries"))
+    return std::unexpected("a chosen row's lookup needs a layer and a table of every token");
+  return std::vector{Role(0, {U(in, "dim"), U(in, "entries")})};
+}
+std::expected<SpatialShape, std::string> ChosenShape(const Instance& in, SpatialShape s,
+                                                     std::optional<SpatialShape> auxiliary) {
+  if (auxiliary || !SpatialElements(s) || s.width != 1 || s.images != 1 || s.height == 0 ||
+      s.height > std::uint64_t{INT32_MAX} || s.channels != U(in, "channel") + 2 ||
+      U(in, "channel") > U(in, "entries") || !SpatialElements({1, s.height, U(in, "dim"), 1}))
+    return std::unexpected("a chosen row's lookup reads a row sample [1, rows, vocabulary + 2]");
+  return SpatialShape{1, s.height, U(in, "dim"), 1};
+}
+std::expected<SpatialValue, std::string> ChosenEmit(SpatialFragment& f) {
+  auto out = ChosenShape(f.instance, f.shape, std::nullopt);
+  if (!out || f.weights.size() != 1 || !f.weights[0].valid() || f.auxiliary || f.carry)
+    return std::unexpected("a chosen row's lookup's operands differ");
+  auto& b = f.builder;
+  const std::uint64_t t = f.shape.height;
+  // The token channel: rows contiguous in [1, rows, C] WHCN.
+  const auto tokens = b.View(b.Cont(f.input), ir::ShapeOf({t}), {4, t * 4, t * 4, t * 4},
+                             U(f.instance, "channel") * t * 4);
+  const auto ids = b.Convert(b.Cont(tokens), format::Encoding::kI32);
+  const auto rows = F32(b, b.GetRows(f.weights[0], ids));  // [dim, T]
+  return SpatialValue{b.Reshape(b.Cont(b.Transpose(rows)), ir::ShapeOf({1, t, out->channels, 1})),
+                      *out};
+}
+std::expected<void, std::string> ChosenReference(SpatialRefIO& io) {
+  auto out = ChosenShape(io.instance, io.shape, io.auxiliary_shape);
+  auto w = RoleWeights(io);
+  if (!out || !w || w->empty() || io.input.size() != *SpatialElements(io.shape) ||
+      !io.auxiliary.empty() || !io.carry.empty())
+    return std::unexpected("a chosen row's lookup reference's operands differ");
+  const std::uint64_t t = io.shape.height, d = out->channels, n = U(io.instance, "entries");
+  const auto& table = (*w)[0];
+  if (table.size() != d * n) return std::unexpected("a chosen row's lookup table differs");
+  io.output.assign(t * d, 0.0);
+  for (std::uint64_t p = 0; p < t; ++p) {
+    const double code = io.input[p + t * U(io.instance, "channel")];
+    if (!(code >= 0) || code >= static_cast<double>(n) || code != std::floor(code))
+      return std::unexpected("a chosen row's token is outside its table");
+    const auto row = static_cast<std::uint64_t>(code);
+    for (std::uint64_t c = 0; c < d; ++c) io.output[p + t * c] = table[c + d * row];
+  }
+  return {};
+}
+// Cont, view, cont, convert, rows (and widening), transpose, cont, reshape.
+const SpatialOps kChosen{
+    .infer_shape = ChosenShape, .emit = ChosenEmit, .reference = ChosenReference, .max_nodes = 10};
 
 // ---------------------------------------------------------------- conv.causal
 
@@ -537,6 +697,19 @@ const ComponentDef& LookupCodebook() {
                                 .roles = kCodebookRoles,
                                 .shapes = CodebookRoles,
                                 .spatial = &kCodebook};
+  return def;
+}
+const ComponentDef& SampleRows() {
+  static const ComponentDef def{
+      .kind = "sample.rows", .params = kSampleParams, .shapes = NoRoles, .spatial = &kSample};
+  return def;
+}
+const ComponentDef& LookupChosen() {
+  static const ComponentDef def{.kind = "lookup.chosen",
+                                .params = kChosenParams,
+                                .roles = kChosenRoles,
+                                .shapes = ChosenRoles,
+                                .spatial = &kChosen};
   return def;
 }
 const ComponentDef& ConvCausal() {

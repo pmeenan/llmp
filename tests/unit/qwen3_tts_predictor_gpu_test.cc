@@ -310,18 +310,36 @@ class Qwen3TtsPredictorGpu : public ::testing::Test {
 
   // Each frame's predicted rows' logits from the talker's rows (the prompt's
   // last row on: frame f's hidden row predicts its code 0) and the frames'
-  // codes, as [frames, 15, 2048].
+  // codes, as [frames, 15, 2048]: code 0 on port 0, codes 1..15 forced in
+  // their sampling rows (port 1), so the stage's choices are upstream's
+  // codes (teacher forcing) and each step's logits score them.
   static rt::PipelineInput Input(const Clip& clip) {
     rt::PipelineInput in;
     in.tokens = clip.tokens;
     in.side = clip.rows;
     in.rows = {{.first = clip.prompt_rows - 1, .rows = clip.count}};
-    in.typed_ports = {llmp::components::SpatialInput{.owner = 0,
-                                                     .slot = 0,
-                                                     .shape = {kGroups, clip.count, 1, 1},
-                                                     .encoding = llmp::format::Encoding::kI32}};
-    const auto raw = std::as_bytes(std::span(clip.frames));
-    in.typed_port_bytes = {std::vector<std::byte>(raw.begin(), raw.end())};
+    in.typed_ports = {
+        llmp::components::SpatialInput{.owner = 0,
+                                       .slot = 0,
+                                       .shape = {1, clip.count, 1, 1},
+                                       .encoding = llmp::format::Encoding::kI32},
+        llmp::components::SpatialInput{.owner = 0,
+                                       .slot = 1,
+                                       .shape = {llmp::execution::kSampleRowWords,
+                                                 std::uint64_t{kPredicted} * clip.count, 1, 1},
+                                       .encoding = llmp::format::Encoding::kI32}};
+    std::vector<std::int32_t> code0(clip.count), rows;
+    for (std::uint32_t f = 0; f < clip.count; ++f) code0[f] = clip.frames[std::size_t{f} * kGroups];
+    for (std::uint32_t g = 0; g < kPredicted; ++g)
+      for (std::uint32_t f = 0; f < clip.count; ++f) {
+        const auto row =
+            rt::FrameCodeRow({}, f, g + 1, clip.frames[(std::size_t{f} * kGroups) + g + 1]);
+        rows.insert(rows.end(), row.begin(), row.end());
+      }
+    const auto zero = std::as_bytes(std::span(code0));
+    const auto sampled = std::as_bytes(std::span(rows));
+    in.typed_port_bytes = {std::vector<std::byte>(zero.begin(), zero.end()),
+                           std::vector<std::byte>(sampled.begin(), sampled.end())};
     return in;
   }
   std::expected<std::vector<std::vector<float>>, std::string> Score(
@@ -334,18 +352,28 @@ class Qwen3TtsPredictorGpu : public ::testing::Test {
     for (std::size_t i = 0; i < clips.size(); ++i) {
       const auto& got = (*ran)[i];
       const std::uint32_t n = clips[i]->count;
-      if (got.values.size() != std::size_t{n} * kPredicted * kVocab)
+      const std::size_t h = std::size_t{kPredicted} * n;
+      if (got.values.size() != h * (kVocab + 2))
         return std::unexpected(std::format("{}: {} values, shape {}x{}x{}", clips[i]->name,
                                            got.values.size(), got.shape.width, got.shape.height,
                                            got.shape.channels));
-      // [1, 15 F, 2048] (block g every frame's code g + 1), WHCN: value
-      // (g F + f) + 15 F c.
-      std::vector<float> frames(got.values.size());
+      // [1, 15 F, 2048 + 2] (block g every frame's code g + 1), WHCN:
+      // value (g F + f) + 15 F c; the chosen code, then its status.
+      std::vector<float> frames(h * kVocab);
       for (std::uint32_t f = 0; f < n; ++f)
-        for (std::uint32_t g = 0; g < kPredicted; ++g)
+        for (std::uint32_t g = 0; g < kPredicted; ++g) {
+          const std::size_t row = (std::size_t{g} * n) + f;
+          const float code = got.values[row + (h * kVocab)];
+          const float status = got.values[row + (h * (kVocab + 1))];
+          if (status != 0.0F)
+            return std::unexpected(std::format("{}: frame {} code {}: forced code outside its row",
+                                               clips[i]->name, f, g + 1));
+          if (code != static_cast<float>(clips[i]->frames[(std::size_t{f} * kGroups) + g + 1]))
+            return std::unexpected(
+                std::format("{}: frame {} code {}: not the forced code", clips[i]->name, f, g + 1));
           for (std::uint32_t c = 0; c < kVocab; ++c)
-            frames[((std::size_t{f} * kPredicted + g) * kVocab) + c] =
-                got.values[(std::size_t{g} * n) + f + (std::size_t{kPredicted} * n * c)];
+            frames[((std::size_t{f} * kPredicted + g) * kVocab) + c] = got.values[row + (h * c)];
+        }
       out.push_back(std::move(frames));
     }
     return out;
@@ -490,25 +518,33 @@ TEST_F(Qwen3TtsPredictorGpu, ATwoClipBatchPassesAndLeaksNothing) {
       0);
 }
 
-// A code past its codebook is refused before the graph: code 0 at the
-// talker's codec table (3072 rows), a later code at the predictor's (2048).
+// Code 0 past the talker's codec table (3072 rows) is refused before the
+// graph; a code 1..15 is the stage's own choice from its 2048 logits, so
+// none reads past its table, and a forced one outside them is refused by
+// its sample (its row's status).
 TEST_F(Qwen3TtsPredictorGpu, CodesPastTheirCodebookAreRefused) {
   const Clip& clip = clips_.front();
   // The layout installed first, so each refusal below is the reused
   // layout's path (batch_request), not a new geometry's compile.
   ASSERT_TRUE(Score({&clip}));
-  for (const auto& [index, code] : std::array<std::pair<std::uint32_t, std::int32_t>, 4>{
-           {{0, 3072}, {3, 2048}, {14, -1}, {0, -1}}}) {
+  for (const std::int32_t code : {3072, -1}) {
     Clip bad = clip;
-    bad.frames[index] = code;
+    bad.frames[0] = code;
     const auto ours = Score({&bad});
-    ASSERT_FALSE(ours) << index << " " << code;
+    ASSERT_FALSE(ours) << code;
     EXPECT_TRUE(ours.error().contains("outside its")) << ours.error();
   }
-  // In range: code 0 at a control code (3071), code 15 (no lookup reads it).
+  for (const std::uint32_t index : {3U, 15U}) {
+    Clip bad = clip;
+    bad.frames[index] = 2048;
+    const auto ours = Score({&bad});
+    ASSERT_FALSE(ours) << index;
+    EXPECT_TRUE(ours.error().contains("forced code outside its row")) << ours.error();
+  }
+  // In range: code 0 at a control code (3071), code 15 at its last.
   Clip fine = clip;
   fine.frames[0] = 3071;
-  fine.frames[15] = 4095;
+  fine.frames[15] = 2047;
   EXPECT_TRUE(Score({&fine}));
 }
 

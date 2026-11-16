@@ -103,6 +103,15 @@ struct RecipeRepeat {
   std::string_view input_name{};
   std::string_view body_yield{};
   std::string_view yield{};
+  // An optional second value threaded through the iterations beside the
+  // first (an unrolled loop's accumulated outputs beside its state, P6a-2h):
+  // `also_input` defines `also_name` in iteration 0, each iteration's
+  // `also_body_yield` defines it in the next, and the last defines
+  // `also_yield`. All four or none.
+  RecipeRef also_input{};
+  std::string_view also_name{};
+  std::string_view also_body_yield{};
+  std::string_view also_yield{};
 };
 
 struct RecipeIf {

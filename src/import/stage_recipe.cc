@@ -394,6 +394,18 @@ class Walker {
     if (auto ok = policy_.Template(repeat->yield, lexical_); !ok) return ok;
     auto carried = policy_.Reference(repeat->input, lexical_);
     if (!carried) return std::unexpected(carried.error());
+    const bool also = !repeat->also_name.empty();
+    const bool also_input = repeat->also_input.kind != RecipeRefKind::kNamedValue ||
+                            !repeat->also_input.name.empty();
+    if (also != !repeat->also_body_yield.empty() || also != !repeat->also_yield.empty() ||
+        also != also_input)
+      return Fail("recipe repeat's second carry is incomplete");
+    std::expected<Value, std::string> also_carried = Value{};
+    if (also) {
+      if (auto ok = policy_.Template(repeat->also_yield, lexical_); !ok) return ok;
+      also_carried = policy_.Reference(repeat->also_input, lexical_);
+      if (!also_carried) return std::unexpected(also_carried.error());
+    }
     std::int64_t count = 1;
     if constexpr (Policy::kEvaluates) {
       auto counted =
@@ -407,16 +419,24 @@ class Walker {
       const auto previous = Bind(repeat->index, static_cast<std::uint64_t>(i));
       const auto scope = policy_.Scope();
       Status body = policy_.Define(repeat->input_name, *carried, lexical_);
+      if (body && also) body = policy_.Define(repeat->also_name, *also_carried, lexical_);
       if (body) body = Steps(repeat->body, depth + 1);
-      std::expected<Value, std::string> yielded = Value{};
+      std::expected<Value, std::string> yielded = Value{}, also_yielded = Value{};
       if (body) yielded = policy_.Lookup(repeat->body_yield, lexical_, "recipe repeat yield");
+      if (body && also)
+        also_yielded = policy_.Lookup(repeat->also_body_yield, lexical_, "recipe repeat yield");
       policy_.EndScope(scope);
       Restore(repeat->index, previous);
       if (!body) return body;
       if (!yielded) return std::unexpected(yielded.error());
+      if (!also_yielded) return std::unexpected(also_yielded.error());
       carried = *yielded;
+      if (also) also_carried = *also_yielded;
     }
     lexical_.pop_back();
+    if (also)
+      if (auto defined = policy_.Define(repeat->also_yield, *also_carried, lexical_); !defined)
+        return defined;
     return policy_.Define(repeat->yield, *carried, lexical_);
   }
 

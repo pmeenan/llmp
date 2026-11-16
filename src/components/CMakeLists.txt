@@ -13,4 +13,4 @@ add_library(llmp_components STATIC numerics.cc params.cc catalog.cc step.cc stat
                                    codec_blocks.cc summed_embedding.cc)
 target_include_directories(llmp_components PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_components PUBLIC llmp_spec llmp_ir llmp_model llmp_format llmp_base
-                                      PRIVATE llmp_warnings)
+                                      PRIVATE llmp_sampling llmp_warnings)

@@ -294,7 +294,7 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
                              {.links = links, .reference_buffers = i == 0});
     if (!graph) return Error(graph.error());
     if (graph->metadata_bytes() == 0 ||
-        life.paid->used() - paid_before != graph->metadata_bytes() + graph->reference_bytes())
+        life.paid->used() - paid_before != graph->retained_bytes() + graph->reference_bytes())
       return Error("complete spatial compiler metadata payment");
     if (graph->graph().nodes().size() > 749 || graph->graph().tensor_count() > 1498 ||
         graph->weights().size() != (i == 0 ? 4U : 128U) ||

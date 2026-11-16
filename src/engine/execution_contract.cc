@@ -155,6 +155,17 @@ std::expected<void, std::string> ExecutionMetadataAllowance::ChargeOrGrowInBudge
   return {};
 }
 
+std::expected<void, std::string> ExecutionMetadataAllowance::Trim(catalog::Catalog& catalog,
+                                                                  catalog::DomainId domain) {
+  if (!HeldBy(catalog, domain)) return std::unexpected("metadata trim lost its held payment");
+  const auto live = used();
+  if (live >= capacity_) return {};
+  if (!catalog.ShrinkRuntimeCharge(extent_, base::Bytes(live + OverheadBytes())))
+    return std::unexpected("metadata trim could not shrink its catalog charge");
+  capacity_ = live;
+  return {};
+}
+
 void ExecutionMetadataAllowance::Release(std::uint64_t bytes) {
   // Releases are paired by the immutable metadata owner; an over-release must
   // not invent capacity on a malformed caller path.

@@ -671,6 +671,11 @@ primitive ids). It is deterministic. The steps:
   headroom; explicit diagnostic caps remain limits. The payment retains
   its construction high-water across retries, reports peak and retained host
   bytes separately, and joins automatic startup accounting after source sealing.
+  A typed stage's graph compiler (`BuildSpatialStep`) charges its bound while
+  it compiles and keeps only its graph's retained bytes; the pipeline then
+  trims its payment to the live charge (`ExecutionMetadataAllowance::Trim`),
+  so a large stage's compile bound (the unrolled code predictor's 264 MB,
+  P6a-2h) is not pinned for the node's life.
   Measured preferences require the actual device model and SM count, operation,
   encoding/layout and measured shape band. Unmeasured cases retain the existing
   ladder. Every automatic rewrite, including batch and helper queries, uses
@@ -3990,6 +3995,19 @@ encoding. Every value is a sequence `[T, 1, channels, 1]`.
   `embedding_sum`, each gathered row divided by `max(cluster_usage, eps)`
   (the quotient upstream takes over the whole table, taken in the graph
   for the gathered rows only: the same F32 division, no import fold).
+- **`sample.rows`** and **`lookup.chosen`** (`components/codec_blocks.cc`,
+  P6a-2h): a choice made inside a typed graph. `sample.rows` takes logits in
+  the rows layout `[1, rows, vocabulary]` and, as its auxiliary, block
+  `block` of a typed port of row parameters (I32 `[12, blocks · rows]`,
+  `execution::PackSampleRow`), runs IR `kSample`'s `kRows` kind (the
+  device's keyed draw, greedy at temperature 0, a forced token taken) and
+  returns the logits with each row's token and status appended (`[1, rows,
+  vocabulary + 2]`, exact in F32). `lookup.chosen` gathers the table row of
+  each such row's token; a vocabulary no larger than the table keeps every
+  read inside it. Typed stages' stateless GGML lowering accepts `kSample`'s
+  `kRows` kind. The CPU reference draws with `execution::SampleRow`: the
+  device's distribution, not its token for a key, so greedy and forced rows
+  agree exactly and sampled ones in distribution.
 - **`conv.causal`** (left padding (k - 1) · dilation, groups, bias) and
   **`conv.transpose`** (the full output's last k - stride frames trimmed)
   lower to IR `kConv1d` / `kConvTranspose1d`; **`snake.beta`** (x + sin²(e^α
@@ -4083,30 +4101,38 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   the side ids' path from a serving branch, the inner loop and the gates
   are owed.
 - **The code predictor: `qwen3_tts_predictor`** (`spec/mappings/
-  qwen3_tts_predictor.cc`, P6a-2d part 1): a typed stage imported from the
-  same checkpoint with `--component predictor`, reading the talker's
-  post-final-norm row of each frame (a tap edge; the talker's hidden prompt
-  takes its side IDs, `Branch::BeginHiddenPrompt`'s `side`) and the frame's
-  codes (host port 0, I32 `[16, F]`), returning the logits of codes 1..15
-  (F32 `[1, 15 F, 2048]`, block g every frame's code g + 1). Every frame of
-  a batch is one independent sequence of 16 steps, stored block-major as
-  `[1, 16 F, width]` (row f + F j is frame f's step j): `attention.spatial`'s
-  `blocks` attends inside each frame alone (its frames the batch axis of two
-  products and a softmax, scores `[16, 16]` a frame) under one frame's
-  causal mask (`mask.causal`'s `blocks`, `[16, 16]`), `rope.spatial`'s sequence
-  `blocks` rotates each row by its step, `slice.spatial`'s `blocks` takes
-  a step's rows for its head, `lookup.codebook`'s `rows` gives a lookup the
-  tap's layout. No KV state exists: the stage is stateless, and a causal
-  row ignores the rows after it, so one forward scores teacher-forced codes
-  (gated against qwen-tts F32, [README](experiments/m35-p6a-qwen3-tts/README.md))
-  and a run per step can generate them. The 1.7B talkers' input projection
-  is a `RecipeIf` on unequal widths (not yet imported); a talker whose
-  `num_code_groups` differs from its predictor's is refused at import. Every
-  batch's port codes are checked before the graph, each codebook index
-  against its own lookups' rows (code 0 the talker's codec table, 3072;
-  codes 1..14 the predictor's, 2048; `components::SpatialStagePortCodes`'
-  `index_entries`), on the installed layout's path too, as a codec's request
-  input is (P6a-2e).
+  qwen3_tts_predictor.cc`, P6a-2d part 1; one graph a frame since P6a-2h):
+  a typed stage imported from the same checkpoint with `--component
+  predictor`, reading the talker's post-final-norm row of each frame (a tap
+  edge; the talker's hidden prompt takes its side IDs, `Branch::
+  BeginHiddenPrompt`'s `side`), each frame's code 0 (host port 0, I32
+  `[1, F]`) and every code's sampling row (host port 1, I32 `[12, 15 F]`,
+  block g every frame's code g + 1), and returning F32 `[1, 15 F, 2048 +
+  2]`: block g every frame's logits of code g + 1, then the code chosen and
+  its status. The graph unrolls upstream's 15 steps: step g runs the 5
+  layers over the frame's first g + 2 rows, block-major `[1, (g + 2) F,
+  width]` (row f + F j is frame f's step j; `attention.spatial`'s `blocks`
+  attends inside each frame alone under one frame's causal mask,
+  `mask.causal`'s `blocks`; `rope.spatial`'s sequence `blocks` rotates
+  each row by its step), head g reads block g + 1 (`slice.spatial`'s
+  `blocks`), `sample.rows` chooses code g + 1 on the device and
+  `lookup.chosen` appends its table row as the next step's last block
+  (`RecipeRepeat`'s second carry threads the output). A frame is one
+  launch with no host round trip a code; recomputing a step's earlier rows
+  instead of keeping their keys reads no more weights (every step reads
+  each layer once either way). No KV state exists: the stage is
+  stateless. A forced token in a row (`PackSampleRow`'s `forced`) is taken
+  instead of a draw, so the teacher-forced gates score upstream's codes
+  through the same graph (gated against qwen-tts F32,
+  [README](experiments/m35-p6a-qwen3-tts/README.md)); a forced code outside
+  the 2048 logits is refused by its row's status. The 1.7B talkers' input
+  projection is a `RecipeIf` on unequal widths (each appended row
+  projected; not yet imported); a talker whose `num_code_groups` differs
+  from its predictor's is refused at import. Code 0 on port 0 is checked
+  before the graph against the talker's codec table (3072 rows;
+  `components::SpatialStagePortCodes`' `index_entries`), on the installed
+  layout's path too, as a codec's request input is (P6a-2e); codes 1..15
+  are the stage's own choices, inside their tables by construction.
 - **The prompt from text** (`chat/speech_prompt.h`, P6a-2e): upstream's
   streaming CustomVoice prompt (an instruction's rows, the role's, the
   control codes with `tts_pad`/`tts_bos`, `codec_bos` with the first text
@@ -4137,9 +4163,8 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   logits (`FrameRules`: codes 2048..3071 suppressed but EOS, EOS refused
   before frame 2 as upstream's `min_new_tokens`, the repetition penalty
   over generated code 0s only, never the prompt's placeholders); codes
-  1..15 by the predictor's argmax of block g, the run's later codes zero
-  placeholders a causal row never reads (the predictor is stateless, so
-  no KV of it outlives a run). A side step keeps its live history whole
+  1..15 by the predictor's one run a frame, which chooses them itself
+  (P6a-2h; before it, one run a code, each choice on the host). A side step keeps its live history whole
   or refuses: a spilled state is restored (a preempted step resumes), a
   cleared or failed one is an error, never a prefill rebuilt from codebook
   0 alone (the frame loop's preemption point, `EnginePipeline::
@@ -4147,13 +4172,14 @@ by an inner autoregressive loop, with frames of 16 codes into the codec
   Sampling (P6a-2g, `FrameChoice`) follows upstream's generate: code 0's
   logits suppressed as above, the repetition penalty (HF's processor), then
   temperature, top-k and top-p (`execution::Sample`, HF's warper order);
-  codes 1..15 each from its own block with the subtalker's parameters; a
-  draw's key is the request's seed, the codebook as its stream and the
-  frame as its position, so a request draws the same codes whatever its
-  batch. Greedy is the first largest.
-  The per-code run of the stage was chosen over an unrolled inner-loop
-  graph by measured cost (P6a-2f's README); the unrolled graph stays the
-  alternative if the predictor's runs dominate a frame.
+  codes 1..15 each from its own block with the subtalker's parameters,
+  drawn on the device (`FrameCodeRow`, IR `kSample`'s keyed rows: its own
+  fixed-point draw from the host's distribution). A draw's key is the
+  request's seed, the codebook as its stream and the frame as its position,
+  so a request draws the same codes whatever its batch. Greedy is the first
+  largest. The per-code run of the stage (P6a-2f, chosen then by measured
+  cost) gave way to the unrolled graph in P6a-2h, when the predictor's 15
+  runs a frame were 75 to 84% of its wall on the GB10.
 - **The token edge** (P6a-2g). In a speech pipeline whose first typed stage
   reads the talker's tap, the next typed stage that reads nothing (the
   codec) takes a `kTokens` edge (`spec::PipelineStagesOf`): the frames'

@@ -778,6 +778,9 @@ class PagedNode {
       std::uint64_t bytes, std::uint64_t cap);
   Status ChargeMetadata(ExecutionMetadataAllowance& allowance, std::uint64_t bytes,
                         std::uint64_t cap);
+  // ExecutionMetadataAllowance::Trim of a running node's allowance, under
+  // the same serialized catalog ownership.
+  Status TrimMetadata(ExecutionMetadataAllowance& allowance);
   // Optional state-preparation descriptors: headroom only, never AskReclaim
   // or a forced charge. Called before submitting preparation, outside Job.
   bool TryChargeHost(std::uint64_t bytes);

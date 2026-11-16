@@ -645,7 +645,40 @@ struct PaymentOwner {
     bytes += n;
     return true;
   }
+  // Gives back `n` of the payment (at most what it holds).
+  void Return(std::uint64_t n) {
+    n = std::min(n, bytes);
+    if (n == 0) return;
+    calls.release(n);
+    bytes -= n;
+  }
 };
+// What a built graph keeps of its compiler payment (MetadataBound, held only
+// while it compiles: the instance sets, validation and visitor copies and the
+// builder's vectors die with BuildSpatialStep): its nodes and tensors at their
+// sizes with a producer and a name slot each, its names, its binding, port and
+// parameter lists and each weight's parts with bounded names (4 KiB, as the
+// bound's sources), doubled for vector capacity. A 15-step unrolled stage
+// (the Qwen3-TTS code predictor's, P6a-2h) kept its 264 MB compile bound for
+// its life, about 25 times this.
+std::uint64_t RetainedBytes(const ir::Graph& graph, std::span<const StepWeight> weights,
+                            std::size_t ports, std::size_t parameters) {
+  std::uint64_t names = 0;
+  for (std::uint32_t t = 0; t < graph.tensor_count(); ++t)
+    names += graph.name(ir::TensorId{t}).size() + 1;
+  std::uint64_t parts = 0;
+  for (const auto& weight : weights) parts += weight.parts.size();
+  const std::uint64_t bytes =
+      (graph.nodes().size() * sizeof(ir::Node)) +
+      (graph.tensor_count() * (sizeof(ir::TensorDesc) + sizeof(ir::NodeId) + sizeof(std::string))) +
+      names +
+      ((graph.inputs().size() + graph.outputs().size() + graph.keep().size()) *
+       sizeof(ir::TensorId)) +
+      (weights.size() * sizeof(StepWeight)) +
+      (parts * (sizeof(std::pair<std::string, format::PartRole>) + 4096)) +
+      (ports * sizeof(SpatialOwner)) + (parameters * sizeof(std::uint64_t));
+  return (2 * bytes) + 4096;
+}
 struct RoleUse {
   std::uint32_t component = 0;
   std::uint16_t role = 0;
@@ -920,6 +953,30 @@ std::optional<SpatialCodesInput> SpatialStagePortCodes(const spec::ModelSpec& sp
   return out;
 }
 
+std::optional<std::uint64_t> SpatialStageSampleBlocks(const spec::ModelSpec& spec,
+                                                      std::uint16_t port) {
+  if (spec.stages.empty() || spec.stages.front().links.empty()) return std::nullopt;
+  const auto& stage = spec.stages.front();
+  auto instances = InstancesOf(spec, 0);
+  if (!instances) return std::nullopt;
+  std::optional<std::uint64_t> out;
+  std::size_t j = 0;
+  for (const auto& layer : instances->layers)
+    for (const auto& instance : layer) {
+      const auto link = j < stage.links.size() ? stage.links[j] : SpatialLink{};
+      ++j;
+      if (instance.def == nullptr || instance.def->kind != "sample.rows" ||
+          link.auxiliary_port != port)
+        continue;
+      const auto blocks = static_cast<std::uint64_t>(instance.params.Int("blocks"));
+      // Samples that disagree on the port's blocks give a stage no graph
+      // accepts (sample.rows' shape refuses one of them).
+      if (out && *out != blocks) return std::uint64_t{0};
+      out = blocks;
+    }
+  return out;
+}
+
 std::expected<SpatialShape, std::string> InferSpatialStage(const spec::ModelSpec& spec,
                                                            SpatialShape input,
                                                            format::Encoding input_encoding) {
@@ -976,6 +1033,7 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
   // (WithBorrowed); the weight visit below turns its marked name back into
   // the holder's stage index and tensor name.
   BorrowedView local;
+  std::uint64_t borrowed_bytes = 0;  // the borrowed view's payment (it dies with this call)
   std::vector<std::span<const BoundTensor>> local_tables(tensors.begin(), tensors.end());
   const spec::ModelSpec* used_spec = &spec;
   std::span<const std::span<const BoundTensor>> used_tensors = tensors;
@@ -985,8 +1043,8 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
     auto view = WithBorrowed(spec, tensors[own], options.borrowed);
     if (!view) return std::unexpected(view.error());
     local = std::move(*view);
-    if (!hold->Add(4096 * (local.tensors.size() - tensors[own].size())))
-      return std::unexpected("spatial borrowed table was not funded");
+    borrowed_bytes = 4096 * (local.tensors.size() - tensors[own].size());
+    if (!hold->Add(borrowed_bytes)) return std::unexpected("spatial borrowed table was not funded");
     local_tables[own] = local.tensors;
     used_spec = &local.spec;
     used_tensors = local_tables;
@@ -1246,9 +1304,16 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
     }
     *graph = std::move(sunk->graph);
   }
+  // The compiler's transient metadata (and the borrowed view) is done: the
+  // graph pays for what it keeps. The locals still alive here die before the
+  // caller's next charge (a single charging driver).
+  const auto retained =
+      std::min(*metadata,
+               RetainedBytes(*graph, weights, input_ports.size() + ends.size(), parameters.size()));
+  hold->Return(*metadata - retained + borrowed_bytes);
   return SpatialGraph(std::move(hold), std::move(*graph), std::move(weights),
                       std::move(input_ports), std::move(ends), std::move(parameters), *metadata,
-                      reference_bytes);
+                      retained, reference_bytes);
 }
 
 }  // namespace llmp::components

@@ -20,6 +20,7 @@
 #include "components/spatial.h"
 #include "engine/device_backend.h"
 #include "engine/paged_weights.h"
+#include "ir/op.h"
 #include "runtime/audio_input.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_build_vision.h"
@@ -276,6 +277,9 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         return ChargeExecutionMetadata(allowance_ptr, bytes, &node, cap);
       };
       source->release = [allowance_ptr](std::uint64_t bytes) { allowance_ptr->Release(bytes); };
+      source->trim = [allowance_ptr, &node] {
+        return serving_support::TrimExecutionMetadata(allowance_ptr, node);
+      };
       source->identity = base::Sha256{}.Update("llmp-pipeline").Update(composition->id()).Finish();
       // What the token stage lends (admission allowed only its row-read
       // tables, components::WithBorrowed): its artifact's tensors, each at
@@ -339,14 +343,25 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
       } else if (takes_ports) {
-        // A tap stage whose port 0 is frame codes (the Qwen3-TTS code
-        // predictor's, P6a-2d): one row's, code 0 of every codebook.
+        // A tap stage whose port 0 is frame codes and port 1 their
+        // sampling rows (the Qwen3-TTS code predictor's, P6a-2d, P6a-2h):
+        // one row's, zero (greedy rows at temperature 0).
         if (auto codes = components::SpatialStagePortCodes(source->stages.front(), 0)) {
           ports = {components::SpatialInput{.owner = 0,
                                             .slot = 0,
                                             .shape = {codes->codebooks, *rows, 1, 1},
                                             .encoding = format::Encoding::kI32}};
           port_bytes.emplace_back(codes->codebooks * *rows * 4);
+          if (auto blocks = components::SpatialStageSampleBlocks(source->stages.front(), 1)) {
+            if (*blocks == 0) return Error("a stage's samples disagree on their rows' blocks");
+            const auto sampled = static_cast<std::uint32_t>(*blocks * *rows);
+            ports.push_back(
+                {.owner = 0,
+                 .slot = 1,
+                 .shape = {static_cast<std::uint32_t>(ir::kSampleRowWords), sampled, 1, 1},
+                 .encoding = format::Encoding::kI32});
+            port_bytes.emplace_back(ir::kSampleRowWords * sampled * 4);
+          }
         }
       }
       // A dynamic image input's first geometry is its planes (P3a-3).

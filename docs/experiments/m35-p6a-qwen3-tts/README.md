@@ -271,3 +271,82 @@ The fix lead is beyond this slice's scope: one device-side loop over a
 frame's 15 codes (one launch a frame, with the choice made on the device),
 or a predictor with its own KV cache stepping one row at a time. A smaller
 second piece is the codec's batched decode growth. Both are owed in plan.md.
+
+## P6a-2h: the code predictor as one graph a frame
+
+The predictor's 15 runs a frame (each a whole 16-row forward and all 15
+heads, its code chosen on the host) become one unrolled graph a frame
+(`qwen3_tts_predictor.cc`; engine-components.md "Speech talkers"): step g
+runs the layers over the frame's first g + 2 rows and head g, and
+`sample.rows` chooses code g + 1 on the device (IR `kSample`'s keyed rows;
+greedy rows the first largest, sampled rows the device's own draw from the
+same distribution), whose table row (`lookup.chosen`) is the next step's.
+Two host costs found on the way are gone too, measured on the
+workstation's RTX 3080 Ti with throw-away timers (C1 long): the typed
+output's SHA-256 digest, which nothing read (0.35 ms a request a run), and
+the code ports' contract lookup, which instantiated every component of the
+stage each install (about 2 ms a frame once the stage was unrolled; now
+found once a stage).
+
+### Quality (prereg-talker.json, unchanged bounds; spark-b, 2026-11-16)
+
+Job `p6a2h-quality` (spark-native, `--gpu-functional`): fresh upstream
+truth (`qwen3_tts_talker_golden.sh e2e`, run `e2e-p6a2h`), then ours and
+the score (`score-p6a2h`).
+
+- teacher_forced_codes (forced through the sample rows): agreement 0.9692 /
+  0.9901 / 0.9821 / 0.9851 against BF16's 0.9333 / 0.9605 / 0.9286 /
+  0.9404; mean KL 1.10e-4 to 1.19e-4 against 2.2e-3 to 2.4e-3. Pass.
+- free_running_codes: first differences at the same near-ties as P6a-2f
+  (F32 gap 0.0036 to 0.029 against BF16's 0.27 to 0.37); the two-clip batch
+  passes and repeats bit for bit. Pass.
+- end_to_end_waveform: log-mel where frames match: tiny C1 0.243, C4
+  0.225; short C1 0.880 (BF16 none); medium C1 0.634 ≤ 0.704. Pass.
+- asr_round_trip (greedy): 0 / 0 / 2 / 0 word errors at C1, C2 and C4
+  (BF16 0 / 0 / 2 / 0). Pass.
+- sampled_asr (seeds 0..2, now device draws): mean 0 / 0 / 2.0 / 0
+  (BF16 0 / 0 / 2.0 / 0; bound BF16's + 1). Pass.
+- The invariants (a peer's text changes no waveform, a spilled side step
+  resumes exactly, seeds reproduce, later codes change no earlier logits,
+  frames attend only within themselves) pass.
+
+### Speed (prereg-talker.json note_p6a2h; spark-b, 2026-11-16)
+
+Job `p6a2h-speed` (one exclusive `--gpu` job; page cache dropped for the
+checkpoint, stores and build trees before every arm; arms ours, main
+(6ca11788's refbuild 51021b75), upstream (run `time-p6a2h`), main, ours).
+RTF (wall / audio seconds), median of 5 after 2 warm-ups, greedy:
+
+| Cell | ours (2 runs) | main (2 runs) | upstream | ours / upstream (worse) | main / ours (worse pair) |
+| --- | --- | --- | --- | --- | --- |
+| C1 tiny | 0.542 / 0.572 | 0.641 / 0.625 | 0.555 | 1.03 | 1.09 |
+| C1 short | 0.439 / 0.445 | 0.602 / 0.593 | 0.545 | 0.82 | 1.33 |
+| C1 medium | 0.386 / 0.387 | 0.588 / 0.572 | 0.539 | 0.72 | 1.48 |
+| C1 long | 0.358 / 0.357 | 0.583 / 0.569 | 0.538 | 0.66 | 1.59 |
+| C2 tiny+short | 0.317 / 0.332 | 0.482 / 0.458 | 0.357 | 0.93 | 1.38 |
+| C2 medium+long | 0.252 / 0.252 | 0.398 / 0.388 | 0.310 | 0.81 | 1.54 |
+| C4 all four | 0.240 / 0.243 | 0.332 / 0.332 | 0.239 | 1.02 | 1.37 |
+
+The runs' summaries are `measured/p6a2h-{e2e,score,time}.json` (the
+upstream truth, the quality score and upstream's timing). Both gates pass in every cell: parity (ours / upstream <= 1.10, D-085) and
+the speed-only rule (main / ours >= 1.05). The typed stage's time a run
+fell from 3.0 s to 1.6 s on the long clip (a frame: one run instead of 15,
+no host installs). Timed on base 6ca11788; the rebase onto 0b603914
+(T6a-4 logprobs, F11-2d affine products) and the metadata fix below touch
+no kernel this model runs, so it was not re-timed.
+
+### The compile payment fix
+
+The unrolled stage first failed `CodesPastOneCodecChunkDecodeInChunks` (an
+8 GB diagnostic cap) on spark-b and the RTX 3080 Ti: the catalog's pinned
+occupancy stood 297 MB above main's from load on. Backtraces of pinned
+growth found no duplicated weights (idle artifact bytes equal main's) but
+the stage compiler's metadata bound (`MetadataBound`: 1544 components, a
+25,055-primitive ceiling, 264 MB; the built graph has 15,565 nodes) held
+by the graph for its life and pinned as the pipeline allowance's
+high-water. `BuildSpatialStep` now keeps only what its graph retains (a
+sizeof bound, doubled) and the pipeline trims its allowance to the live
+charge after each geometry (`ExecutionMetadataAllowance::Trim`,
+`Catalog::ShrinkRuntimeCharge`); the test passes on both. A new geometry
+(a batch join, another chunk length) grows the payment again while it
+compiles.

@@ -34,6 +34,7 @@
 #ifndef LLMP_RUNTIME_ENGINE_PIPELINE_H_
 #define LLMP_RUNTIME_ENGINE_PIPELINE_H_
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -202,11 +203,15 @@ std::expected<std::int32_t, std::string> ChooseFrameCode0(
     std::span<const float> logits, const FrameRules& rules, const FrameChoice& choice,
     const std::vector<bool>& seen, std::uint32_t frame, std::vector<float>& scratch,
     std::vector<execution::SamplingCandidate>& candidates);
-// Code `codebook` (1..groups-1) of frame `frame` from its logits (one
-// codebook's, contiguous): the choice's codes sampling or the first largest.
-std::expected<std::int32_t, std::string> ChooseFrameCode(
-    std::span<const float> logits, const FrameChoice& choice, std::uint32_t frame,
-    std::uint32_t codebook, std::vector<execution::SamplingCandidate>& candidates);
+// The code predictor's sampling row of code `codebook` (1..groups-1) of
+// frame `frame` (execution::PackSampleRow, I32 [kSampleRowWords]): the
+// choice's codes sampling (greedy, the first largest, at temperature 0 or
+// without one), keyed by the seed, the codebook and the frame; `forced`
+// when not negative (a teacher-forced code).
+std::array<std::int32_t, execution::kSampleRowWords> FrameCodeRow(const FrameChoice& choice,
+                                                                  std::uint32_t frame,
+                                                                  std::uint32_t codebook,
+                                                                  std::int32_t forced = -1);
 // The codec's chunks of a request's frames (upstream's chunked_decode:
 // chunks of `chunk` frames, each after up to `context` frames before it,
 // whose samples are dropped): each chunk's first frame, frames and context.
@@ -263,6 +268,9 @@ struct PipelineTypedSource {
   // Pays the compiler's graph metadata (components::SpatialPayment).
   std::function<bool(std::uint64_t)> charge{};
   std::function<void(std::uint64_t)> release{};
+  // Gives back the payment's capacity above its live charge once a stage's
+  // graph is built (its compiler's transient metadata, P6a-2h); optional.
+  std::function<bool()> trim{};
   base::Sha256Digest identity{};  // the composition's (the plans' key)
   bool sink_layouts = false;      // the planning policy's layout sinking
   // The token stage's tensors a typed stage may borrow (a row-read table,

@@ -87,6 +87,15 @@ inline bool ChargeExecutionMetadata(
       .has_value();
 }
 
+// Gives back an allowance's capacity above its live charge (a finished
+// construction's transient payment) under the node's serialized owner.
+inline bool TrimExecutionMetadata(
+    const std::shared_ptr<engine::ExecutionMetadataAllowance>& allowance, engine::PagedNode& node) {
+  if (!allowance) return false;
+  if (!node.open_for_setup()) return node.TrimMetadata(*allowance).has_value();
+  return allowance->Trim(node.catalog(), node.domain()).has_value();
+}
+
 // A caller-retained execution metadata charge: tracks its paid bytes and
 // releases them on destruction.
 struct Paid {

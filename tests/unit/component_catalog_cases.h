@@ -846,6 +846,27 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
              P("normalized", B(true)), P("eps", R(0.5))},
             {"table", "usage"}, {1, 1, 1, 1}, {port(0, {2, 3, 1, 1}, Encoding::kI32)},
             {.input = 0, .input_port = 0}, {{0, 4, 1, 2, 3, 0}});
+    // The code predictor's device choice (P6a-2h): block 1 of two of a
+    // port's rows (greedy, then a forced code), and the chosen rows' table
+    // rows. Sampled rows are left out: the reference (execution::SampleRow)
+    // draws from the device's distribution, not its token for a key.
+    {
+      constexpr double kTopP = 1065353216;  // 1.0F's bits
+      std::vector<double> rows;
+      for (int r = 0; r < 6; ++r) {
+        const double forced = r == 4 ? 2 : -1;
+        rows.insert(rows.end(), {0, 0, kTopP, 0, 7, 0, 3, 0, 9, 0, forced, 0});
+      }
+      general("sample.rows", {P("block", I(1)), P("blocks", I(2))}, {}, {1, 3, 6, 1},
+              {port(0, {12, 6, 1, 1}, Encoding::kI32)}, {.input = 0, .auxiliary_port = 0}, {rows});
+      std::vector<double> chosen(24, 0.5);
+      chosen[18] = 4;
+      chosen[19] = 0;
+      chosen[20] = 6;
+      chosen[21] = chosen[22] = chosen[23] = 0;
+      general("lookup.chosen", {P("channel", I(6)), P("entries", I(7)), P("dim", I(3))}, {"table"},
+              {1, 1, 1, 1}, {port(0, {1, 3, 8, 1})}, {.input = 0, .input_port = 0}, {chosen});
+    }
     general("decision.option_query", {P("hidden", I(8)), P("width", I(4))},
             {"context", "lexical", "question"}, {8, 6, 1, 1},
             {port(0, {8, 3, 1, 1}), port(1, {3, 1, 1, 1}, Encoding::kI32)},

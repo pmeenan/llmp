@@ -248,6 +248,10 @@ class Catalog {
   // changes a host-payment high-water mark, not provider backing or a resource
   // range. The caller admits the delta before allocating against it.
   std::expected<void, CatalogError> GrowRuntimeCharge(ExtentId extent, Bytes bytes);
+  // Decrease it again (its owner gave back transient construction payment,
+  // ExecutionMetadataAllowance::Trim): the same preconditions, to a nonzero
+  // size no larger than its current one.
+  std::expected<void, CatalogError> ShrinkRuntimeCharge(ExtentId extent, Bytes bytes);
   // Forgets a NONRESIDENT extent that no resource uses.
   std::expected<void, CatalogError> RemoveExtent(ExtentId extent);
   // RESIDENT -> NONRESIDENT for a pinned extent whose owner has freed it,

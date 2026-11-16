@@ -1,0 +1,422 @@
+{
+ "long": {
+  "c1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 145920,
+   "samples": 157440,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "c2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 145920,
+   "samples": 142080,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "c4": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 145920,
+   "samples": 144000,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "sampled-s0": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 145920,
+   "samples": 159360,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "sampled-s1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 145920,
+   "samples": 163200,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  },
+  "sampled-s2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 22
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 145920,
+   "samples": 155520,
+   "transcript": "When the morning light reached the valley, the farmers walked out to their fields and began the long work of the harvest."
+  }
+ },
+ "medium": {
+  "c1": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_log_mel_distance_vs_f32": 0.7039561349563123,
+   "bf16_sampled_mean_errors": 2.0,
+   "f32_samples": 107520,
+   "log_mel_distance_vs_f32": 0.6338923409644984,
+   "samples": 107520,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "c2": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_log_mel_distance_vs_f32": 0.7039561349563123,
+   "bf16_sampled_mean_errors": 2.0,
+   "f32_samples": 107520,
+   "samples": 97920,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "c4": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_log_mel_distance_vs_f32": 0.7039561349563123,
+   "bf16_sampled_mean_errors": 2.0,
+   "f32_samples": 107520,
+   "samples": 105600,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank"
+  },
+  "sampled-s0": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_log_mel_distance_vs_f32": 0.7039561349563123,
+   "bf16_sampled_mean_errors": 2.0,
+   "f32_samples": 107520,
+   "samples": 101760,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "sampled-s1": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_log_mel_distance_vs_f32": 0.7039561349563123,
+   "bf16_sampled_mean_errors": 2.0,
+   "f32_samples": 107520,
+   "samples": 128640,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank,"
+  },
+  "sampled-s2": {
+   "asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_asr": {
+    "errors": 2,
+    "wer": 0.14285714285714285,
+    "words": 14
+   },
+   "bf16_log_mel_distance_vs_f32": 0.7039561349563123,
+   "bf16_sampled_mean_errors": 2.0,
+   "f32_samples": 107520,
+   "samples": 94080,
+   "transcript": "The quick brown fox jumps over the lazy dog near the quiet riverbank."
+  }
+ },
+ "short": {
+  "c1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 51840,
+   "log_mel_distance_vs_f32": 0.8800871830805816,
+   "samples": 51840,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "c2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 51840,
+   "samples": 55680,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "c4": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 51840,
+   "samples": 55680,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "sampled-s0": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 51840,
+   "samples": 49920,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "sampled-s1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 51840,
+   "samples": 48000,
+   "transcript": "How are you doing today, my friend?"
+  },
+  "sampled-s2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 7
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 51840,
+   "samples": 59520,
+   "transcript": "How are you doing today, my friend?"
+  }
+ },
+ "tiny": {
+  "c1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 24960,
+   "log_mel_distance_vs_f32": 0.24314107127400464,
+   "samples": 24960,
+   "transcript": "Hello there."
+  },
+  "c2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 24960,
+   "samples": 26880,
+   "transcript": "Hello there."
+  },
+  "c4": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 24960,
+   "log_mel_distance_vs_f32": 0.22477756051787373,
+   "samples": 24960,
+   "transcript": "Hello there."
+  },
+  "sampled-s0": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 24960,
+   "samples": 21120,
+   "transcript": "Hello there!"
+  },
+  "sampled-s1": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 24960,
+   "samples": 34560,
+   "transcript": "Hello there."
+  },
+  "sampled-s2": {
+   "asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_asr": {
+    "errors": 0,
+    "wer": 0.0,
+    "words": 2
+   },
+   "bf16_log_mel_distance_vs_f32": null,
+   "bf16_sampled_mean_errors": 0.0,
+   "f32_samples": 24960,
+   "samples": 28800,
+   "transcript": "Hello there."
+  }
+ }
+}

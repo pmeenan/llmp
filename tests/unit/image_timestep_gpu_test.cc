@@ -388,7 +388,7 @@ en::Status SetupFixture(Lifetime& life, const std::filesystem::path& path) {
                                                    : std::span<const co::SpatialInput>{}});
   if (!graph) return Error(graph.error());
   if (graph->metadata_bytes() == 0 ||
-      life.paid->used() - paid_before != graph->metadata_bytes() + graph->reference_bytes())
+      life.paid->used() - paid_before != graph->retained_bytes() + graph->reference_bytes())
     return Error("complete spatial compiler metadata payment");
   if (graph->graph().nodes().size() > life.limits.nodes ||
       graph->graph().tensor_count() > life.limits.tensors ||

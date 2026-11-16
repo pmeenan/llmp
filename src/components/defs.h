@@ -106,6 +106,8 @@ const ComponentDef& ConvDepthwise();
 const ComponentDef& AttentionRelative();
 // Audio codec decoders (codec_blocks.cc).
 const ComponentDef& LookupCodebook();
+const ComponentDef& LookupChosen();
+const ComponentDef& SampleRows();
 const ComponentDef& ConvCausal();
 const ComponentDef& ConvTranspose();
 const ComponentDef& SnakeBeta();

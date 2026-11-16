@@ -10,6 +10,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <utility>
 
 #include "base/check.h"
@@ -198,14 +199,28 @@ Status CheckCodeBounds(std::span<const std::byte> bytes, const components::Spati
   }
   return {};
 }
-Status CheckOwnerCodes(const PipelineTypedSource& source, std::span<const PipelineOwner> owners) {
+// Each typed stage's codes contracts (components::SpatialStageCodesInput
+// and SpatialStagePortCodes), found once a stage and port: finding one
+// instantiates every component of the stage, about 2 ms for the unrolled
+// code predictor's (P6a-2h, measured), and a frame loop checks its ports
+// every frame.
+struct StageCodes {
+  std::map<std::size_t, std::optional<components::SpatialCodesInput>> input;
+  std::map<std::pair<std::size_t, std::uint16_t>, std::optional<components::SpatialCodesInput>>
+      ports;
+};
+
+Status CheckOwnerCodes(const PipelineTypedSource& source, std::span<const PipelineOwner> owners,
+                       StageCodes& cache) {
   if (source.stages.empty()) return {};
   auto segment = SegmentOf(source, SegmentOfOwners(owners));
   if (!segment) return Error(segment.error());
   const auto& stage = source.stages[segment->begin];
   const auto& edge = segment->edge;
-  if (CodesEdge(edge.kind))
-    if (const auto codes = components::SpatialStageCodesInput(stage))
+  if (CodesEdge(edge.kind)) {
+    auto [found, fresh] = cache.input.try_emplace(segment->begin);
+    if (fresh) found->second = components::SpatialStageCodesInput(stage);
+    if (const auto& codes = found->second)
       for (const auto& owner : owners) {
         if (!owner.shape) return Error("a codec's input is I32 codes [codebooks, frames]");
         const auto shape = FirstShape(edge, stage, owner);
@@ -216,11 +231,14 @@ Status CheckOwnerCodes(const PipelineTypedSource& source, std::span<const Pipeli
         if (auto ok = CheckCodeBounds(owner.staged, *codes, shape.width, "a codec's input"); !ok)
           return ok;
       }
+  }
   if (edge.kind == spec::PipelineEdgeKind::kTap)
     for (const auto& owner : owners)
       for (std::size_t k = 0; k < owner.ports.size() && k < owner.port_bytes.size(); ++k) {
         const auto& port = owner.ports[k];
-        const auto codes = components::SpatialStagePortCodes(stage, port.slot);
+        auto [found, fresh] = cache.ports.try_emplace(std::pair(segment->begin, port.slot));
+        if (fresh) found->second = components::SpatialStagePortCodes(stage, port.slot);
+        const auto& codes = found->second;
         if (!codes) continue;
         if (port.encoding != format::Encoding::kI32 || port.shape.channels != 1 ||
             port.shape.images != 1 || port.shape.width == 0 ||
@@ -248,6 +266,16 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
     if (owner.segment != owners.front().segment)
       return Error("a typed batch's owners run different segments");
   const auto& edge = segment->edge;
+  // Once the geometry's graphs are built (or refused), their compilers'
+  // transient payment is returned (BuildSpatialStep keeps what each graph
+  // retains): stop pinning its high-water mark. A refused trim only keeps
+  // the payment charged.
+  struct TrimAtEnd {
+    const PipelineTypedSource& source;
+    ~TrimAtEnd() {
+      if (source.trim) std::ignore = source.trim();
+    }
+  } trim_at_end{*source};
   auto held = std::make_shared<TypedGeometryOwner>();
   held->source = source;
   held->first_stage = segment->begin;
@@ -395,6 +423,9 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
   // order (StagedProgram::observe_all copies program.outputs() in order;
   // every bound program's outputs are the graph's, in its order:
   // StagedExecution's port check refuses any other), F32 values and shape.
+  // No digest of the values: no pipeline caller reads one, and hashing a
+  // frame loop's logits every run cost about 0.35 ms a request a run on the
+  // workstation (P6a-2h, measured), a fifth of the code predictor's run.
   request.finish =
       [held, results](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
     const auto& graph = *held->graphs.back();
@@ -402,7 +433,6 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
     if (!results || results->size() != outputs.size())
       return Error("the typed results differ from the batch");
     std::uint64_t at = 0;
-    base::Sha256 digest;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
       const auto& tensor = graph.graph().tensor(outputs[i]);
       auto size = DenseBytes(tensor.format);
@@ -412,10 +442,9 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
       result.values.resize(*size / sizeof(float));
       std::memcpy(result.values.data(), bytes.data() + at, *size);
       result.shape = graph.outputs()[i].shape;
-      digest.Update(bytes.subspan(at, *size));
       at += Rounded(*size);
     }
-    return base::ToHex(digest.Finish());
+    return std::string{};
   };
   return request;
 }
@@ -472,6 +501,7 @@ void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
   // only its request (ports, staged bytes, finish) is made again.
   struct Last {
     std::shared_ptr<TypedGeometryOwner> held;
+    StageCodes codes;
   };
   auto last = std::make_shared<Last>();
   out.batch_layout = [source](std::span<const PipelineOwner> owners) {
@@ -480,7 +510,7 @@ void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
   out.batch_geometry = [source, last](std::span<const PipelineOwner> owners,
                                       EnginePipelineTyped::Results results)
       -> std::expected<engine::StagedGeometry, std::string> {
-    if (auto ok = CheckOwnerCodes(*source, owners); !ok) return Error(ok.error());
+    if (auto ok = CheckOwnerCodes(*source, owners, last->codes); !ok) return Error(ok.error());
     auto held = TypedGraphs(source, owners);
     if (!held) return Error(held.error());
     auto geometry = TypedGeometry(*held, owners, std::move(results));
@@ -490,7 +520,7 @@ void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source,
   out.batch_request = [source, last](std::span<const PipelineOwner> owners,
                                      EnginePipelineTyped::Results results)
       -> std::expected<engine::StagedRequest, std::string> {
-    if (auto ok = CheckOwnerCodes(*source, owners); !ok) return Error(ok.error());
+    if (auto ok = CheckOwnerCodes(*source, owners, last->codes); !ok) return Error(ok.error());
     if (last->held && last->held->layout == TypedLayout(owners, *source))
       return TypedRequest(last->held, owners, std::move(results));
     auto held = TypedGraphs(source, owners);
@@ -1198,11 +1228,13 @@ std::expected<std::int32_t, std::string> ChooseFrameCode0(
                 candidates);
 }
 
-std::expected<std::int32_t, std::string> ChooseFrameCode(
-    std::span<const float> logits, const FrameChoice& choice, std::uint32_t frame,
-    std::uint32_t codebook, std::vector<execution::SamplingCandidate>& candidates) {
-  return Chosen(logits, choice.codes, {.seed = choice.seed, .stream = codebook, .position = frame},
-                candidates);
+std::array<std::int32_t, execution::kSampleRowWords> FrameCodeRow(const FrameChoice& choice,
+                                                                  std::uint32_t frame,
+                                                                  std::uint32_t codebook,
+                                                                  std::int32_t forced) {
+  return execution::PackSampleRow(
+      choice.codes.value_or(execution::SamplingParams{.temperature = 0}),
+      {.seed = choice.seed, .stream = codebook, .position = frame}, forced);
 }
 
 std::vector<CodecChunk> CodecChunks(std::uint32_t frames, std::uint32_t chunk,
@@ -1260,18 +1292,27 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
       return Error("a frame request's prompt, side IDs or frame bound do not fit its context");
   const std::size_t n = inputs.size();
   // One owner of the batch's rows: row i request i's tap row, frame i of
-  // its codes port (I32 [groups, n], restaged before every run). The stage
-  // attends inside each frame alone (its blocks), so the batch's requests
-  // share its every launch: a run costs about what one request's does
-  // (P6a-2g, measured), where an owner a request ran each its own.
+  // its code-0 port (I32 [1, n]) and of each block of its sampling rows
+  // (I32 [12, (groups - 1) n], block g every request's code g + 1), both
+  // restaged before every frame. The stage attends inside each frame alone
+  // (its blocks), so the batch's requests share its every launch, and it
+  // chooses a frame's codes 1..groups-1 itself: one run a frame (P6a-2h).
   std::vector<std::vector<std::int32_t>> codes(n, std::vector<std::int32_t>(groups, 0));
-  std::array<std::vector<std::byte>, 1> bytes{
-      std::vector<std::byte>(std::size_t{groups} * n * sizeof(std::int32_t))};
-  const std::array<components::SpatialInput, 1> ports{
+  const std::size_t chosen_rows = std::size_t{groups - 1} * n;
+  std::array<std::vector<std::byte>, 2> bytes{
+      std::vector<std::byte>(n * sizeof(std::int32_t)),
+      std::vector<std::byte>(chosen_rows * execution::kSampleRowWords * sizeof(std::int32_t))};
+  const std::array<components::SpatialInput, 2> ports{
       components::SpatialInput{.owner = 0,
                                .slot = 0,
-                               .shape = {groups, static_cast<std::uint32_t>(n), 1, 1},
+                               .shape = {1, static_cast<std::uint32_t>(n), 1, 1},
+                               .encoding = format::Encoding::kI32},
+      components::SpatialInput{.owner = 0,
+                               .slot = 1,
+                               .shape = {static_cast<std::uint32_t>(execution::kSampleRowWords),
+                                         static_cast<std::uint32_t>(chosen_rows), 1, 1},
                                .encoding = format::Encoding::kI32}};
+
   const std::array owners{PipelineOwner{
       .rows = static_cast<std::uint32_t>(n), .staged = {}, .ports = ports, .port_bytes = bytes}};
   typed_->ClearCapacityRefusal();
@@ -1315,13 +1356,22 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
     return std::chrono::duration<double>(FrameClock::now() - start).count();
   };
   std::vector<FrameOutput> out(n);
+  const auto stage_frame = [&] {
+    for (std::size_t i = 0; i < n; ++i) {
+      std::memcpy(bytes[0].data() + (i * sizeof(std::int32_t)), &codes[i][0], sizeof(std::int32_t));
+      for (std::uint32_t g = 0; g + 1 < groups; ++g) {
+        const auto row = FrameCodeRow(inputs[i].choice, out[i].frames, g + 1);
+        std::memcpy(bytes[1].data() + ((g * n) + i) * sizeof(row), row.data(), sizeof(row));
+      }
+    }
+  };
   const auto reached = [&] {
     std::vector<std::uint64_t> frames;
     for (const auto& o : out) frames.push_back(o.frames);
     return frames;
   };
   std::vector<std::vector<float>> logits(n);
-  std::vector<float> scratch, block;
+  std::vector<float> scratch;
   std::vector<execution::SamplingCandidate> candidates;
   std::vector<std::vector<bool>> seen(n, std::vector<bool>(token_->logit_width(), false));
   std::vector<bool> active(n, true);
@@ -1433,45 +1483,56 @@ std::expected<std::vector<FrameOutput>, std::string> EnginePipeline::RunFrames(
     for (std::size_t i = 0; i < n; ++i)
       if (active[i] && inputs[i].go_on && !inputs[i].go_on()) active[i] = false;
     if (!std::ranges::any_of(active, [](bool a) { return a; })) break;
-    // The frame's codes 1..groups-1: one run of the typed stage a code,
-    // over every owner (an ended request's codes are its last frame's).
+    // The frame's codes 1..groups-1: one run of the typed stage, which
+    // chooses them on the device (an ended request's rows are its last
+    // frame's, their codes unread).
     const auto start = FrameClock::now();
-    for (std::uint32_t g = 0; g + 1 < groups; ++g) {
-      for (std::size_t i = 0; i < n; ++i)
-        std::memcpy(bytes[0].data() + (i * groups * sizeof(std::int32_t)), codes[i].data(),
-                    groups * sizeof(std::int32_t));
-      const auto install = FrameClock::now();
-      typed_->ClearCapacityRefusal();
-      if (auto installed = InstallBatch(owners); !installed) {
-        NoteTypedRefusal(reached());
-        return fail(installed.error());
-      }
-      frame_counters_.typed_install_seconds += seconds_since(install);
-      results_->assign(1, {});
-      std::string digest;
-      const auto run = FrameClock::now();
-      typed_->ClearCapacityRefusal();
-      if (auto ran = typed_->Run(digest, go_on); !ran) {
-        NoteTypedRefusal(reached());
-        return fail(ran.error());
-      }
-      frame_counters_.typed_run_seconds += seconds_since(run);
-      ++frame_counters_.typed_runs;
-      if (results_->size() != 1) return fail("the typed stage returned another batch");
+    stage_frame();
+    const auto install = FrameClock::now();
+    typed_->ClearCapacityRefusal();
+    if (auto installed = InstallBatch(owners); !installed) {
+      NoteTypedRefusal(reached());
+      return fail(installed.error());
+    }
+    frame_counters_.typed_install_seconds += seconds_since(install);
+    results_->assign(1, {});
+    std::string digest;
+    const auto run = FrameClock::now();
+    typed_->ClearCapacityRefusal();
+    if (auto ran = typed_->Run(digest, go_on); !ran) {
+      NoteTypedRefusal(reached());
+      return fail(ran.error());
+    }
+    frame_counters_.typed_run_seconds += seconds_since(run);
+    ++frame_counters_.typed_runs;
+    if (results_->size() != 1) return fail("the typed stage returned another batch");
+    {
+      // [1, (groups - 1) n, vocab + 2] WHCN: block g every request's code
+      // g + 1, row (g n + i)'s channel c at (g n + i) + (groups - 1) n c;
+      // the code at channel vocab, its status (0, or 1 + the
+      // SamplingError) after it.
       const auto& values = results_->front().values;
-      const std::size_t blocks = std::size_t{groups - 1} * n;
-      if (values.empty() || values.size() % blocks != 0)
-        return fail("the typed stage returned no logits of a frame's codes");
-      const std::size_t vocab = values.size() / blocks;
+      if (values.size() % chosen_rows != 0 || values.size() / chosen_rows < 3)
+        return fail("the typed stage returned no codes of a frame");
+      const std::size_t vocab = (values.size() / chosen_rows) - 2;
       for (std::size_t i = 0; i < n; ++i) {
         if (!active[i]) continue;
-        // [1, (groups - 1) n, vocab] WHCN: block g every frame's code g + 1,
-        // frame i's logit c at (g n + i) + (groups - 1) n c.
-        block.resize(vocab);
-        for (std::size_t c = 0; c < vocab; ++c) block[c] = values[(g * n) + i + (blocks * c)];
-        auto code = ChooseFrameCode(block, inputs[i].choice, out[i].frames, g + 1, candidates);
-        if (!code) return fail(code.error());
-        codes[i][g + 1] = *code;
+        for (std::uint32_t g = 0; g + 1 < groups; ++g) {
+          const std::size_t at = (std::size_t{g} * n) + i;
+          const float code = values[at + (chosen_rows * vocab)];
+          const float status = values[at + (chosen_rows * (vocab + 1))];
+          if (status != 0.0F) {
+            const auto error = static_cast<std::uint8_t>(status - 1.0F);
+            return fail(std::format(
+                "a frame's code logits: {}",
+                status >= 1.0F && status <= 3.0F
+                    ? execution::SamplingErrorName(static_cast<execution::SamplingError>(error))
+                    : std::string_view("an unknown sampling status")));
+          }
+          if (!(code >= 0.0F) || code >= static_cast<float>(vocab) || code != std::floor(code))
+            return fail("the typed stage chose a code outside its codebook");
+          codes[i][g + 1] = static_cast<std::int32_t>(code);
+        }
       }
     }
     results_->clear();

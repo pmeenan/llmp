@@ -85,6 +85,73 @@ TEST(StageRecipe, ExpandsFiniteRepeatAndCarriesHostPortOnlyToFirstIteration) {
   EXPECT_EQ(expanded->stage.exports, (std::vector<std::uint16_t>{2}));
 }
 
+// A second carry (P6a-2h): iteration i doubles the first carry and adds
+// it to the second; each iteration's yields carry both into the next, and
+// the last defines both yields. Half a second carry is refused.
+TEST(StageRecipe, RepeatCarriesASecondValue) {
+  static constexpr spec::RecipeNode twice{
+      .name = "x.{i}",
+      .component_kind = "residual.spatial",
+      .input = {.kind = spec::RecipeRefKind::kNamedValue, .name = "a.{i}"},
+      .auxiliary = {.kind = spec::RecipeRefKind::kNamedValue, .name = "a.{i}"},
+      .has_auxiliary = true,
+  };
+  static constexpr spec::RecipeNode node{
+      .name = "sum.{i}",
+      .component_kind = "residual.spatial",
+      .input = {.kind = spec::RecipeRefKind::kNamedValue, .name = "x.{i}"},
+      .auxiliary = {.kind = spec::RecipeRefKind::kNamedValue, .name = "b.{i}"},
+      .has_auxiliary = true,
+  };
+  static constexpr std::array body{
+      spec::RecipeStep{.kind = spec::RecipeStep::Kind::kNode, .node = &twice},
+      spec::RecipeStep{.kind = spec::RecipeStep::Kind::kNode, .node = &node}};
+  static constexpr spec::RecipeRepeat repeat{
+      .index = "i",
+      .count = {.kind = spec::RecipeValueKind::kLiteral, .literal = std::int64_t{3}},
+      .body = body,
+      .input = {.kind = spec::RecipeRefKind::kStageInput},
+      .input_name = "a.{i}",
+      .body_yield = "x.{i}",
+      .yield = "a",
+      .also_input = {.kind = spec::RecipeRefKind::kHostPort, .port = 2},
+      .also_name = "b.{i}",
+      .also_body_yield = "sum.{i}",
+      .also_yield = "b"};
+  static constexpr std::array steps{
+      spec::RecipeStep{.kind = spec::RecipeStep::Kind::kRepeat, .repeat = &repeat}};
+  static constexpr std::array<spec::RecipeRef, 2> exports{{
+      {.kind = spec::RecipeRefKind::kNamedValue, .name = "b"},
+      {.kind = spec::RecipeRefKind::kNamedValue, .name = "a"},
+  }};
+  static constexpr std::array<spec::RecipeSpatialShape, 2> outputs{kUnitShape, kUnitShape};
+  spec::StageRecipe recipe = kRecipe;
+  recipe.steps = steps;
+  recipe.exports = exports;
+  recipe.expected_outputs = outputs;
+  const spec::ModelSpec family{.pipeline = spec::PipelineKind::kImage};
+  auto expanded = ExpandStageRecipe(recipe, family, 1U << 20U);
+  ASSERT_TRUE(expanded) << expanded.error();
+  ASSERT_EQ(expanded->stage.links.size(), 6U);
+  // Values: x.0 1, sum.0 2 (x.0 + port 2), x.1 3, sum.1 4 (x.1 + sum.0), x.2 5,
+  // sum.2 6 (x.2 + sum.1).
+  EXPECT_EQ(expanded->stage.links[1].input, 1U);
+  EXPECT_EQ(expanded->stage.links[1].auxiliary_port, 2U);
+  EXPECT_EQ(expanded->stage.links[2].input, 1U);
+  EXPECT_EQ(expanded->stage.links[3].input, 3U);
+  EXPECT_EQ(expanded->stage.links[3].auxiliary, 2U);
+  EXPECT_EQ(expanded->stage.links[5].auxiliary, 4U);
+  EXPECT_EQ(expanded->stage.exports, (std::vector<std::uint16_t>{6, 5}));
+  spec::RecipeRepeat half = repeat;
+  half.also_yield = {};
+  const std::array half_steps{
+      spec::RecipeStep{.kind = spec::RecipeStep::Kind::kRepeat, .repeat = &half}};
+  recipe.steps = half_steps;
+  const auto refused = ExpandStageRecipe(recipe, family, 1U << 20U);
+  ASSERT_FALSE(refused);
+  EXPECT_TRUE(refused.error().contains("second carry")) << refused.error();
+}
+
 TEST(StageRecipe, TensorIndexWorkGrowsWithLookupDepth) {
   static constexpr auto width = spec::ex::TensorDim("weight.{i}", 0);
   static constexpr std::array params{spec::RecipeParam{.name = "in_channels", .value = width},

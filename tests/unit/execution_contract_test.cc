@@ -807,6 +807,47 @@ TEST(ExecutionMetadataAllowanceTest, RetainedGrowthPreservesIdentityAndRefusalPa
   EXPECT_TRUE(owner.HeldBy(catalog, domain));
 }
 
+// A finished construction's transient payment goes back (P6a-2h): Trim
+// shrinks the same extent to the live charge, refuses while a lease names
+// it, and a later charge grows it again.
+TEST(ExecutionMetadataAllowanceTest, TrimGivesBackCapacityAboveTheLiveCharge) {
+  llmp::catalog::Catalog catalog;
+  const auto domain = catalog.AddDomain("node");
+  constexpr std::uint64_t unit = 1U << 20;
+  auto admitted = en::ExecutionMetadataAllowance::Admit(catalog, domain, unit, 64 * unit, unit);
+  ASSERT_TRUE(admitted);
+  auto& owner = **admitted;
+  ASSERT_TRUE(owner.ChargeOrGrow(catalog, domain, 8 * unit, 64 * unit, 64 * unit, unit));
+  const auto extent = catalog.ExtentsOf(domain).front().first;
+  EXPECT_EQ(catalog.OccupancyOf(domain).pinned.value(), 8 * unit + owner.OverheadBytes());
+  owner.Release(6 * unit);
+  auto closure = catalog.ClosureOfExtents(std::array{extent});
+  ASSERT_TRUE(closure);
+  auto lease = catalog.AcquireLease(*closure);
+  ASSERT_TRUE(lease);
+  EXPECT_FALSE(owner.Trim(catalog, domain));
+  ASSERT_TRUE(catalog.ReleaseLease(*lease));
+  ASSERT_TRUE(owner.Trim(catalog, domain));
+  EXPECT_EQ(owner.capacity(), 2 * unit);
+  EXPECT_EQ(owner.used(), 2 * unit);
+  const auto occupancy = catalog.OccupancyOf(domain);
+  EXPECT_EQ(occupancy.pinned.value(), 2 * unit + owner.OverheadBytes());
+  EXPECT_EQ(occupancy.Total(), occupancy.pinned);
+  EXPECT_EQ(catalog.ExtentsOf(domain).front().first, extent);
+  EXPECT_FALSE(catalog.AcquireLease(*closure));  // the charge's generation moved
+  EXPECT_FALSE(owner.Charge(1));
+  ASSERT_TRUE(owner.Trim(catalog, domain));  // nothing above the live charge
+  owner.Release(2 * unit);
+  ASSERT_TRUE(owner.Trim(catalog, domain));
+  EXPECT_EQ(owner.capacity(), 0U);
+  EXPECT_EQ(catalog.OccupancyOf(domain).pinned.value(), owner.OverheadBytes());
+  ASSERT_TRUE(owner.ChargeOrGrow(catalog, domain, unit, 64 * unit, 64 * unit, unit));
+  EXPECT_EQ(catalog.OccupancyOf(domain).pinned.value(), unit + owner.OverheadBytes());
+  EXPECT_EQ(catalog.ExtentsOf(domain).size(), 1U);
+  llmp::catalog::Catalog other;
+  EXPECT_FALSE(owner.Trim(other, other.AddDomain("node")));
+}
+
 TEST(ExecutionMetadataAllowanceTest, InitialBootstrapHonorsBudgetBeforeAnyCatalogMutation) {
   llmp::catalog::Catalog catalog;
   const auto domain = catalog.AddDomain("node");
