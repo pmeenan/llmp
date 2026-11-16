@@ -36,11 +36,11 @@ class Regex {
                                              RegexDialect dialect = RegexDialect::kHuggingFace);
   // Includes compiler peak storage as well as the retained program. Checked
   // before Compile: expression size bounds every parser/program allocation.
-  static std::uint64_t ConstructionBytes(std::size_t expression_bytes);
+  static std::uint64_t ConstructionBytes(std::size_t n);
   std::size_t instructions() const {
     return code_.size() + classes_.size() + terms_.size() + literals_.size();
   }
-  std::uint64_t WorkingBytes(std::size_t code_points) const;
+  std::uint64_t WorkingBytes(std::size_t n) const;
   // Isolated splitting, retaining unmatched gaps. Empty matches establish a
   // boundary, emit no empty piece, then advance the search one code point.
   // Optional stable_prefix: complete split pieces whose decisions did not

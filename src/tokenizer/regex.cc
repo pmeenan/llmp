@@ -69,10 +69,9 @@ std::uint64_t Regex::ConstructionBytes(std::size_t n) {
   // covers these vectors' simultaneous old/new capacities.
   // All code, node and literal offsets are uint32. This worst-case expansion
   // must fit that representation as well as the allocation byte count.
+  // The uint32 bound is far below the 2048n overflow point, so it alone guards both.
   const auto limit = std::numeric_limits<std::uint64_t>::max();
-  return n > (UINT32_MAX - 9U) / 16U || n > (limit - 2048) / 2048
-             ? limit
-             : 2048 + static_cast<std::uint64_t>(n) * 2048;
+  return n > (UINT32_MAX - 9U) / 16U ? limit : 2048 + (static_cast<std::uint64_t>(n) * 2048);
 }
 
 std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDialect dialect) {
@@ -107,7 +106,7 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     bool has_sequence = false, has_alternatives = false, caseless = false, lookahead = false;
   };
   std::vector<Node> nodes;
-  nodes.reserve(2 * input.size() + 1);
+  nodes.reserve((2 * input.size()) + 1);
   const auto node = [&](Node value) {
     nodes.push_back(value);
     return static_cast<std::uint32_t>(nodes.size() - 1);
@@ -124,7 +123,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     if (c == U'd' || c == U'D') return Term{U'0', U'9', 0, false, false, c == U'D'};
     if (c == U'p' || c == U'P') {
       if (caseless) return Fail(Rule::kUnsupported, "caseless Unicode category", at);
-      if (at == input.size() || input[at++] != U'{') return error();
+      if (at == input.size()) return error();
+      if (input[at++] != U'{') return error();
       const auto begin = at;
       std::size_t property_work = 0;
       while (at < input.size() && input[at] != U'}') {
@@ -183,7 +183,7 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
       const auto digit = static_cast<std::uint32_t>(input[at++] - U'0');
       if (value > (kUnlimited - digit) / 10)
         return Fail(Rule::kBounds, "regex repeat count overflow", begin);
-      value = value * 10 + digit;
+      value = (value * 10) + digit;
     }
     if (at == begin) return error();
     return value;
@@ -209,7 +209,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
           repeat.max = *max;
         }
       }
-      if (at == input.size() || input[at++] != U'}' || repeat.min > repeat.max) return error();
+      if (at == input.size()) return error();
+      if (input[at++] != U'}' || repeat.min > repeat.max) return error();
     }
     if (at < input.size() && (input[at] == U'?' || input[at] == U'+')) {
       repeat.lazy = input[at] == U'?';
@@ -237,8 +238,9 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
         if (nodes[result].kind != Kind::kClass)
           return Fail(Rule::kUnsupported, "regex lookahead other than one class", at);
         value = node({Kind::kAheadClass, nodes[result].a});
-      } else
+      } else {
         value = node({Kind::kGroup, result});
+      }
       frames.pop_back();
     } else if (c == U'(') {
       // This assertion is a position predicate; it never recursively runs a VM.
@@ -264,7 +266,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
               caseless = true;
               ++at;
             }
-            if (at == input.size() || input[at++] != U':')
+            if (at == input.size()) return Fail(Rule::kUnsupported, "regex group or assertion", at);
+            if (input[at++] != U':')
               return Fail(Rule::kUnsupported, "regex group or assertion", at);
           }
         }
@@ -329,9 +332,9 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
               result = class_node(inverted);
             }
             pending.pop_back();
-            if (pending.empty())
+            if (pending.empty()) {
               cls = result;
-            else {
+            } else {
               auto& parent = pending.back();
               parent.begin = static_cast<std::uint32_t>(out.terms_.size());
               join(parent, result);
@@ -428,7 +431,7 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     std::uint32_t node = 0, phase = 0, pc = 0, slot = 0;
   };
   std::vector<Task> tasks{{root}};
-  out.code_.reserve(8 * nodes.size() + 1);
+  out.code_.reserve((8 * nodes.size()) + 1);
   const auto emit = [&](Instruction instruction) {
     out.code_.push_back(instruction);
     return static_cast<std::uint32_t>(out.code_.size() - 1);
@@ -451,7 +454,7 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
       emit({Op::kNext, task.slot, task.pc});
       out.code_[task.pc].c = static_cast<std::uint32_t>(out.code_.size());
       emit({Op::kExit, task.slot, static_cast<std::uint32_t>(n.possessive)});
-    } else
+    } else {
       switch (n.kind) {
         case Kind::kEmpty:
           break;
@@ -465,7 +468,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
           emit({Op::kAheadClass, n.a});
           break;
         case Kind::kLiteral: {
-          auto begin = n.a, length = n.b;
+          auto begin = n.a;
+          auto length = n.b;
           if (n.caseless) {
             begin = static_cast<std::uint32_t>(out.literals_.size());
             for (std::size_t i = n.a; i < n.a + n.b; ++i) {
@@ -532,6 +536,7 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
           break;
         }
       }
+    }
   }
   emit({Op::kAccept});
   return out;
@@ -543,7 +548,7 @@ std::uint64_t Regex::WorkingBytes(std::size_t n) const {
   // explicitly so vector growth cannot transiently double this allowance.
   const auto limit = std::numeric_limits<std::uint64_t>::max();
   const auto fixed = std::uint64_t{64} * (code_.size() + repeats_ + classes_.size() + 2);
-  return n > (limit - fixed) / 64 ? limit : 64 * n + fixed;
+  return n > (limit - fixed) / 64 ? limit : (64 * n) + fixed;
 }
 
 std::expected<bool, Error> Regex::TestClass(std::uint32_t index, char32_t cp, RegexBudget& budget,
@@ -586,16 +591,16 @@ std::expected<bool, Error> Regex::TestClass(std::uint32_t index, char32_t cp, Re
       if (auto paid = budget.Pay(); !paid) return std::unexpected(paid.error());
       const auto& term = terms_[i];
       bool hit = false;
-      if (term.categories)
+      if (term.categories) {
         hit = (term.categories &
                (std::uint32_t{1} << static_cast<unsigned>(unicode::GetCategory(cp)))) != 0;
-      else if (term.whitespace)
+      } else if (term.whitespace) {
         hit = unicode::IsWhiteSpace(cp);
-      else if (term.han)
+      } else if (term.han) {
         hit = IsHan(cp);
-      else if (!cls.caseless)
+      } else if (!cls.caseless) {
         hit = cp >= term.first && cp <= term.last;
-      else if (folded.length == 1) {
+      } else if (folded.length == 1) {
         const auto value = folded.code_points[0];
         hit = value >= term.first && value <= term.last;
         if (!hit && value <= 127) {
@@ -623,7 +628,7 @@ std::expected<std::size_t, Error> Regex::Match(std::span<const char32_t> text, s
     std::uint32_t pc = 0, position = 0, limit = 0;
     std::int32_t step = 0;
   };
-  const auto choice_bytes = sizeof(Choice) + repeats_ * sizeof(Counter);
+  const auto choice_bytes = sizeof(Choice) + (repeats_ * sizeof(Counter));
   const auto capacity =
       static_cast<std::size_t>((32 * (text.size() + code_.size() + 1)) / choice_bytes);
   if (auto paid = budget.Pay(repeats_ + classes_.size() + 1); !paid)
@@ -779,7 +784,7 @@ std::expected<std::size_t, Error> Regex::Match(std::span<const char32_t> text, s
           if (auto paid = budget.Pay(choices.size() - mark + 1); !paid)
             return std::unexpected(paid.error());
           choices.resize(mark);
-          snapshots.resize(mark * repeats_);
+          snapshots.resize(static_cast<std::size_t>(mark) * repeats_);
         }
         ++pc;
         break;
@@ -843,7 +848,8 @@ std::expected<void, Error> Regex::Split(std::span<const char32_t> text,
   bool unstable = false;
   if (!base::Pulse()) return Fail(Rule::kCancelled, "regex was asked to stop");
   if (text.size() >= kUnlimited) return Fail(Rule::kBounds, "regex input code point limit");
-  std::size_t gap = 0, pos = 0;
+  std::size_t gap = 0;
+  std::size_t pos = 0;
   while (pos <= text.size()) {
     if (auto paid = budget.Pay(); !paid) return paid;
     bool consulted_end = false;

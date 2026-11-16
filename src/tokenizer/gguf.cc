@@ -47,10 +47,12 @@ struct Value {
   std::uint32_t type = 0;
   std::uint32_t element_type = 0;  // arrays
   std::uint64_t scalar = 0;        // integers and bools
-  std::string_view string{};
-  std::vector<std::string_view> strings{};  // arrays of strings
-  std::vector<float> floats{};              // arrays of f32 scores
-  std::vector<std::int32_t> ints{};         // arrays of i32
+  // Explicit `{}` keeps the designated initializer in ValueOf free of
+  // -Wmissing-designated-field-initializers.
+  std::string_view string{};                // NOLINT(readability-redundant-member-init)
+  std::vector<std::string_view> strings{};  // NOLINT(readability-redundant-member-init)
+  std::vector<float> floats{};              // NOLINT(readability-redundant-member-init)
+  std::vector<std::int32_t> ints{};         // NOLINT(readability-redundant-member-init)
 };
 
 // A wanted key's value, its strings and arrays within the caps.
@@ -366,28 +368,28 @@ std::expected<GgufTokenizer, Error> ReadGgufTokenizer(std::span<const std::byte>
   if (spm) {
     // Pinned llama.cpp overrides these EOG spellings to control before
     // partitioning, even when their original GGUF token type is user-defined.
-    static constexpr std::string_view eog[] = {"<|eot_id|>",
-                                               "<|im_end|>",
-                                               "<|end|>",
-                                               "<|return|>",
-                                               "<|call|>",
-                                               "<|flush|>",
-                                               "<|calls|>",
-                                               "<end_of_turn>",
-                                               "<|endoftext|>",
-                                               "</s>",
-                                               "<|eom_id|>",
-                                               "<EOT>",
-                                               "_<EOT>",
-                                               "[EOT]",
-                                               "[EOS]",
-                                               "<|end_of_text|>",
-                                               "<end_of_utterance>",
-                                               "<eos>",
-                                               "<turn|>",
-                                               "<|tool_response>",
-                                               "<｜end▁of▁sentence｜>",
-                                               "[e~["};
+    static constexpr auto eog = std::to_array<std::string_view>({"<|eot_id|>",
+                                                                 "<|im_end|>",
+                                                                 "<|end|>",
+                                                                 "<|return|>",
+                                                                 "<|call|>",
+                                                                 "<|flush|>",
+                                                                 "<|calls|>",
+                                                                 "<end_of_turn>",
+                                                                 "<|endoftext|>",
+                                                                 "</s>",
+                                                                 "<|eom_id|>",
+                                                                 "<EOT>",
+                                                                 "_<EOT>",
+                                                                 "[EOT]",
+                                                                 "[EOS]",
+                                                                 "<|end_of_text|>",
+                                                                 "<end_of_utterance>",
+                                                                 "<eos>",
+                                                                 "<turn|>",
+                                                                 "<|tool_response>",
+                                                                 "<｜end▁of▁sentence｜>",
+                                                                 "[e~["});
     for (std::size_t i = 0; i < n; ++i) {
       if (std::ranges::find(eog, out.spec.tokens[i]) != std::end(eog) &&
           out.spec.kinds[i] != TokenKind::kUnused) {
@@ -403,7 +405,7 @@ std::expected<GgufTokenizer, Error> ReadGgufTokenizer(std::span<const std::byte>
         c = static_cast<char>(c + ('a' - 'A'));
       }
     }
-    if (name.find("phi-3") != std::string::npos || name.find("phi3") != std::string::npos) {
+    if (name.contains("phi-3") || name.contains("phi3")) {
       out.spec.rstrip.resize(n);
       for (std::size_t i = 0; i < n; ++i) {
         const auto& token = out.spec.tokens[i];

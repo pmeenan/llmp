@@ -33,8 +33,8 @@ class SplitPlan {
   static std::expected<SplitPlan, Error> Compile(std::span<const std::string> expressions,
                                                  RegexDialect dialect = RegexDialect::kHuggingFace);
   std::uint64_t ProgramSize() const;
-  RegexBudget Budget(std::size_t input_bytes) const;
-  std::uint64_t WorkingBytes(std::size_t input_bytes) const;
+  RegexBudget Budget(std::size_t n) const;
+  std::uint64_t WorkingBytes(std::size_t n) const;
   std::expected<void, Error> Split(std::span<const char32_t> text,
                                    std::vector<std::uint32_t>& lengths, RegexBudget& budget,
                                    std::size_t* stable_prefix = nullptr) const;

@@ -69,7 +69,7 @@ std::uint64_t SplitPlan::WorkingBytes(std::size_t n) const {
   // Two stage vectors plus the caller's output, reserved to exactly n.
   const auto limit = std::numeric_limits<std::uint64_t>::max();
   if (n > (limit - peak) / 12) return limit;
-  return peak + 12 * n;
+  return peak + (12 * n);
 }
 
 std::expected<void, Error> SplitPlan::Split(std::span<const char32_t> text,
@@ -79,7 +79,8 @@ std::expected<void, Error> SplitPlan::Split(std::span<const char32_t> text,
   if (text.empty()) return {};
   if (text.size() >= std::numeric_limits<std::uint32_t>::max())
     return std::unexpected(Error{Rule::kBounds, "split input code point limit"});
-  std::vector<std::uint32_t> current, next;
+  std::vector<std::uint32_t> current;
+  std::vector<std::uint32_t> next;
   current.reserve(text.size());
   next.reserve(text.size());
   current.push_back(static_cast<std::uint32_t>(text.size()));

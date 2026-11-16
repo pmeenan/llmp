@@ -145,7 +145,7 @@ std::expected<void, Error> Piece(const Field& message, TokenizerSpec& spec,
   if (text.empty() || text.size() > kMaxTokenBytes || !std::isfinite(score) ||
       !unicode::ValidateUtf8(text))
     return Fail(Rule::kVocabulary, "invalid SentencePiece piece text or score", message.offset);
-  TokenKind kind;
+  TokenKind kind = TokenKind::kNormal;
   switch (type) {
     case 1:
       kind = TokenKind::kNormal;

@@ -773,6 +773,14 @@ D1, D2 and T9 landed; details in the audit above):
       for `strerror`, a sized case-insensitive prefix helper for `strncasecmp`,
       `fseek` for `rewind`, a `held_lock()` accessor for the store lock. Kept with
       `NOLINT(concurrency-mt-unsafe)`: the two start-up `getenv` calls.
+      *CT-3 tokenizer (fill9, 2026-11-16):* all of `src/tokenizer/` is tidy-clean on the
+      cpu database; no logic change; one justified NOLINT (the `{}` initializers on `gguf.cc`'s `Value`, which its designated initializer needs): `std::to_array` for the preset and
+      EOG tables, braces, isolated declarations, `contains`, `std::ranges::upper_bound`,
+      `CodePointWidth`/`LeadByteWidth` helpers for the nested UTF-8 length ternaries,
+      the in-condition `--right`/`at++` moved out with the same evaluation order, header
+      parameter names matching definitions, and the redundant second overflow guard in
+      `Regex::ConstructionBytes` dropped (the uint32 bound implies it). Still open:
+      `src/base/gguf.h` (six findings, seen from the tokenizer TUs; base module).
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).

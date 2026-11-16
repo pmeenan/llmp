@@ -91,6 +91,19 @@ struct MixHash {
   }
 };
 
+// Encoded length of a code point, and of the sequence a UTF-8 lead byte
+// starts (lengths 1-4; a continuation byte counts as 4, as it always has).
+constexpr std::uint32_t CodePointWidth(char32_t cp) {
+  if (cp < 0x80) return 1;
+  if (cp < 0x800) return 2;
+  return cp < 0x10000 ? 3 : 4;
+}
+constexpr std::uint32_t LeadByteWidth(unsigned char lead) {
+  if (lead < 0x80) return 1;
+  if (lead < 0xE0) return 2;
+  return lead < 0xF0 ? 3 : 4;
+}
+
 }  // namespace
 
 std::string_view RuleName(Rule rule) {
@@ -294,7 +307,7 @@ struct Tokenizer::Impl {
         if (!pulse())
           return std::unexpected(Error{Rule::kCancelled, "forced span planning was asked to stop"});
         offsets.push_back(at);
-        at += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        at += CodePointWidth(cp);
       }
       offsets.push_back(end);
       std::vector<std::uint32_t> lengths;
@@ -348,7 +361,7 @@ struct Tokenizer::Impl {
         std::string mapped;
         std::vector<std::size_t> source;
         mapped.reserve(3 * (offsets[last] - offsets[first]));
-        source.reserve(3 * (offsets[last] - offsets[first]) + 1);
+        source.reserve((3 * (offsets[last] - offsets[first])) + 1);
         for (std::size_t c = first; c < last; ++c) {
           if (!pulse())
             return std::unexpected(
@@ -390,7 +403,7 @@ struct Tokenizer::Impl {
             normal = p;
           } else {
             const auto byte = static_cast<unsigned char>(mapped[p]);
-            p += byte < 0x80 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+            p += LeadByteWidth(byte);
           }
         }
         if (normal < mapped.size()) piece(offsets[last], last <= stable);
@@ -456,7 +469,7 @@ struct Tokenizer::Impl {
     }
     // A possible longer atom may begin within an earlier pretoken block.
     // Commit only whole blocks ending before that earliest uncertain byte.
-    auto cut = std::upper_bound(out.ends.begin(), out.ends.end(), out.stable);
+    auto cut = std::ranges::upper_bound(out.ends, out.stable);
     out.stable = cut == out.ends.begin() ? 0 : *std::prev(cut);
     return out;
   }
@@ -568,7 +581,7 @@ struct Tokenizer::Impl {
         std::size_t length = 0;
         if (MatchSpecial(text, at, SpecialTokens::kUserDefinedOnly, &length, 2) < 0) {
           const auto first = static_cast<unsigned char>(text[at]);
-          length = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+          length = LeadByteWidth(first);
         }
         auto piece = text.substr(at, length);
         at += length;
@@ -623,11 +636,8 @@ struct Tokenizer::Impl {
       const auto frozen = MatchSpecial(
           bytes, at, model_symbols.empty() ? SpecialTokens::kUserDefinedOnly : options.special,
           &special_length, model_symbols.empty() ? 0U : 1U);
-      const std::uint32_t length = frozen >= 0 ? static_cast<std::uint32_t>(special_length)
-                                   : b < 0x80  ? 1U
-                                   : b < 0xE0  ? 2U
-                                   : b < 0xF0  ? 3U
-                                               : 4U;
+      const std::uint32_t length =
+          frozen >= 0 ? static_cast<std::uint32_t>(special_length) : LeadByteWidth(b);
       const auto index = static_cast<std::uint32_t>(symbols.size());
       symbols.push_back({.offset = at,
                          .length = length,
@@ -653,7 +663,7 @@ struct Tokenizer::Impl {
     // WorkingBytes's 96*(input bytes+1), including the optional dummy symbol.
     static_assert(sizeof(Symbol) <= 24 && sizeof(Candidate) <= 20);
     std::vector<Candidate> storage;
-    storage.reserve(3 * symbols.size() - 3);
+    storage.reserve((3 * symbols.size()) - 3);
     std::priority_queue<Candidate, std::vector<Candidate>, Lower> queue(Lower{},
                                                                         std::move(storage));
     // Native UNUSED entries may be intermediate merges. Record the most
@@ -793,7 +803,7 @@ struct Tokenizer::Impl {
     if (pre_tokenizer == PreTokenizer::kRawBpe) {
       if (!raw_bpe_split_newlines) {
         lengths.push_back(static_cast<std::uint32_t>(cps.size()));
-      } else
+      } else {
         for (std::size_t at = 0; at < cps.size();) {
           std::size_t end = at + 1;
           while (end < cps.size() && (cps[end] == U'\n') == (cps[at] == U'\n')) {
@@ -803,6 +813,7 @@ struct Tokenizer::Impl {
           lengths.push_back(static_cast<std::uint32_t>(end - at));
           at = end;
         }
+      }
     } else if (auto split = split_plan.Split(cps, lengths, budget); !split) {
       return split;
     }
@@ -845,8 +856,8 @@ struct Tokenizer::Impl {
             at += special_length;
             continue;
           }
-          const unsigned char b = static_cast<unsigned char>(bytes[at]);
-          const std::size_t width = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+          const auto b = static_cast<unsigned char>(bytes[at]);
+          const std::size_t width = LeadByteWidth(b);
           const auto it = by_text.find(std::string_view(bytes).substr(at, width));
           if (it != by_text.end() && ModelToken(it->second)) {
             symbols.push_back(it->second);
@@ -905,10 +916,12 @@ struct Tokenizer::Impl {
   std::uint64_t OutputTokensBound(std::size_t n, bool source) const {
     const auto limit = std::numeric_limits<std::uint64_t>::max();
     const auto bytes = n == limit ? limit : Times(n + 1, 16);
-    const auto wrappers = !source              ? 0
-                          : has_post_processor ? post_processor_tokens
-                                               : static_cast<std::uint64_t>(add_bos) +
-                                                     static_cast<std::uint64_t>(add_eos);
+    std::uint64_t wrappers = 0;
+    if (source) {
+      wrappers = has_post_processor
+                     ? post_processor_tokens
+                     : static_cast<std::uint64_t>(add_bos) + static_cast<std::uint64_t>(add_eos);
+    }
     return bytes > limit - wrappers ? limit : bytes + wrappers;
   }
 
@@ -964,8 +977,9 @@ struct Tokenizer::Impl {
       if (has_post_processor) {
         if (auto inserted = Insert(post_processor.prefix, options, out, base); !inserted)
           return inserted;
-      } else if (add_bos && bos)
+      } else if (add_bos && bos) {
         return Emit(*bos, options, out, base);
+      }
     }
     return {};
   }
@@ -976,8 +990,9 @@ struct Tokenizer::Impl {
       if (has_post_processor) {
         if (auto inserted = Insert(post_processor.suffix, options, out, base); !inserted)
           return inserted;
-      } else if (add_eos && eos)
+      } else if (add_eos && eos) {
         return Emit(*eos, options, out, base);
+      }
     }
     return {};
   }
@@ -1061,7 +1076,7 @@ std::expected<std::uint64_t, Error> Tokenizer::ConstructionBytes(const Tokenizer
   // The byte alphabet's 256 strings/map nodes, fixed arrays and objects.
   // Hash entries below include node allocation, bucket storage and rehash
   // overlap under the pinned standard library; vector growth counts old+new.
-  std::uint64_t bytes = sizeof(Impl) + sizeof(TokenizerSpec) + 256 * 192;
+  std::uint64_t bytes = sizeof(Impl) + sizeof(TokenizerSpec) + (std::uint64_t{256} * 192);
   const auto add = [&](std::uint64_t count, std::uint64_t unit) {
     std::uint64_t part = 0;
     return !__builtin_mul_overflow(count, unit, &part) &&
@@ -1086,7 +1101,8 @@ std::expected<std::uint64_t, Error> Tokenizer::ConstructionBytes(const Tokenizer
     if (!add(expression.capacity(), 1) || !add(1, Regex::ConstructionBytes(expression.size())))
       return fail();
   }
-  std::uint64_t longest = 0, longest_merge = 0;
+  std::uint64_t longest = 0;
+  std::uint64_t longest_merge = 0;
   for (std::size_t i = 0; i < spec.tokens.size(); ++i) {
     const auto& text = spec.tokens[i];
     if (!add(text.capacity(), 1) || !add(1, 1) || !add(text.size(), 3)) return fail();
@@ -1095,7 +1111,8 @@ std::expected<std::uint64_t, Error> Tokenizer::ConstructionBytes(const Tokenizer
         spec.kinds[i] != TokenKind::kByte) {
       const bool normalized = !spec.normalized_tokens.empty() && spec.normalized_tokens[i];
       const bool added = spec.added_tokens.empty() || spec.added_tokens[i];
-      std::uint64_t copies = added ? (normalized ? 3 : 1) : 0;
+      std::uint64_t copies = 0;
+      if (added) copies = normalized ? 3 : 1;
       if (!spec.model_symbols.empty() && spec.model_symbols[i] &&
           spec.kinds[i] == TokenKind::kUserDefined)
         copies += 2;  // protected raw spelling and exact model spelling after normalization
@@ -1234,7 +1251,8 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
         return fail(Rule::kVocabulary, "invalid byte fallback token", id);
       }
       auto hex = [](char c) -> int {
-        return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (c >= '0' && c <= '9') return c - '0';
+        return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
       };
       const int high = hex(text[3]);
       const int low = hex(text[4]);
@@ -1302,9 +1320,10 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
         }
         node = it->second;
       }
-      if (impl->terminal[node] >= 0 && impl->terminal[node] != static_cast<TokenId>(id))
-        return false;
-      impl->terminal[node] = static_cast<TokenId>(id);
+      const auto wanted = static_cast<TokenId>(id);
+      const TokenId existing = impl->terminal[node];
+      if (existing >= 0 && existing != wanted) return false;
+      impl->terminal[node] = wanted;
       impl->special_first[phase][static_cast<unsigned char>(value[0])] = true;
       return true;
     };
@@ -1602,9 +1621,9 @@ bool Tokenizer::CoversForced(TokenId candidate, std::size_t cover,
   std::string_view bytes;
   if (kind == TokenKind::kControl && !options.control_tokens) return false;
   if (kind == TokenKind::kUnused && !impl_->ModelToken(candidate)) return false;
-  if (kind == TokenKind::kControl || kind == TokenKind::kUserDefined)
+  if (kind == TokenKind::kControl || kind == TokenKind::kUserDefined) {
     bytes = impl_->decode_added_whitespace ? impl_->decoded[id] : impl_->tokens[id];
-  else {
+  } else {
     bytes = impl_->decoded[id];
     if (impl_->add_space_prefix && options.remove_space_prefix && bytes.starts_with(' '))
       bytes.remove_prefix(1);

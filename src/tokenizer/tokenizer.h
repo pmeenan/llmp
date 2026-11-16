@@ -236,8 +236,8 @@ class Tokenizer {
   // Saturating bounds, including whole-fragment normalization, merging,
   // split vectors and the bounded VM's registers/choices. Output is separate.
   std::uint64_t WorkingBytes(std::string_view text) const;
-  std::uint64_t WorkingBytes(std::size_t input_bytes) const;
-  std::uint64_t OutputTokensBound(std::size_t input_bytes, bool source_postprocessor = false) const;
+  std::uint64_t WorkingBytes(std::size_t n) const;
+  std::uint64_t OutputTokensBound(std::size_t n, bool source = false) const;
   // Reserve the complete bounded append before emission. The caller funds
   // existing storage plus this replacement capacity (including their overlap).
   // Extra slots are for caller-owned suffix/prefix policy, not emitted tokens;

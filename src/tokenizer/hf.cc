@@ -125,7 +125,7 @@ std::expected<void, Error> ReadPreTokenizer(json::Value root, TokenizerSpec& spe
     } else if (type == "ByteLevel") {
       if (!Only(value, {"type", "add_prefix_space", "trim_offsets", "use_regex"}) || byte_level)
         return Fail(Rule::kUnsupported, "repeated or malformed ByteLevel stage");
-      for (const auto name : {"add_prefix_space", "trim_offsets", "use_regex"}) {
+      for (const auto* const name : {"add_prefix_space", "trim_offsets", "use_regex"}) {
         const auto flag = value.find(name);
         if (flag && !flag->is_bool()) return Fail(Rule::kFormat, "ByteLevel flag is not boolean");
       }
@@ -160,8 +160,9 @@ std::expected<void, Error> ReadPreTokenizer(json::Value root, TokenizerSpec& spe
         return Fail(Rule::kFormat, "Digits individual_digits flag is not boolean");
       if (byte_level) return Fail(Rule::kUnsupported, "Digits after byte alphabet conversion");
       spec.split_expressions.emplace_back((ind && ind->boolean()) ? R"(\p{N})" : R"(\p{N}+)");
-    } else
+    } else {
       return Fail(Rule::kUnsupported, "pre-tokenizer stage");
+    }
   }
   if (!byte_level) return Fail(Rule::kUnsupported, "byte BPE requires ByteLevel pre-tokenizer");
   spec.pre_tokenizer = PreTokenizer::kByteBpe;
@@ -208,7 +209,8 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
   const auto post = root.find("post_processor");
   if (!post || post->is_null()) return {};
   spec.has_post_processor = true;
-  std::size_t prefix_count = 0, suffix_count = 0;
+  std::size_t prefix_count = 0;
+  std::size_t suffix_count = 0;
   const auto parse = [&](bool measuring) -> std::expected<void, Error> {
     std::vector<json::Value> pending{*post};
     std::uint64_t expanded_tokens = 0;
@@ -234,7 +236,7 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
       if (type == "ByteLevel") {
         if (!Only(value, {"type", "add_prefix_space", "trim_offsets", "use_regex"}))
           return Fail(Rule::kUnsupported, "ByteLevel postprocessor fields");
-        for (const auto name : {"add_prefix_space", "trim_offsets", "use_regex"})
+        for (const auto* const name : {"add_prefix_space", "trim_offsets", "use_regex"})
           if (const auto flag = value.find(name); flag && !flag->is_bool())
             return Fail(Rule::kFormat, "ByteLevel postprocessor flag is not boolean");
         continue;  // offsets-only; this tokenizer returns IDs, never offsets
@@ -246,7 +248,8 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
       const auto single = value.find("single");
       if (!definitions || !definitions->is_object() || !single)
         return Fail(Rule::kFormat, "TemplateProcessing definitions or single template missing");
-      std::uint64_t comparisons = 0, pulsed_comparisons = 0;
+      std::uint64_t comparisons = 0;
+      std::uint64_t pulsed_comparisons = 0;
       auto by_name = [&](std::string_view left, std::string_view right) {
         ++comparisons;
         return left < right;
@@ -270,7 +273,8 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
       };
       for (std::size_t i = 0; i < definitions->size(); ++i) {
         const auto definition = definitions->member(i);
-        const auto ids = definition.find("ids"), tokens = definition.find("tokens");
+        const auto ids = definition.find("ids");
+        const auto tokens = definition.find("tokens");
         if (!Only(definition, {"id", "ids", "tokens"}) ||
             StringMember(definition, "id") != definitions->key(i) || !ids || !ids->is_array() ||
             !tokens || !tokens->is_array() || ids->size() == 0 || ids->size() != tokens->size())
@@ -302,7 +306,9 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
         if (!list.is_array() && !list.is_string())
           return Fail(Rule::kFormat, "TemplateProcessing template is neither string nor array");
         unsigned sequences = 0;
-        std::size_t string_pos = 0, entries = 0, examined = 0;
+        std::size_t string_pos = 0;
+        std::size_t entries = 0;
+        std::size_t examined = 0;
         const auto text = list.is_string() ? list.string() : std::string_view{};
         while (list.is_array() ? entries < list.size() : string_pos < text.size()) {
           if ((entries & 255U) == 0 && !base::Pulse())
@@ -363,7 +369,12 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
             }
           }
           if (sequence) {
-            const unsigned bit = name == "A" ? 1U : pair && name == "B" ? 2U : 0U;
+            unsigned bit = 0;
+            if (name == "A") {
+              bit = 1U;
+            } else if (pair && name == "B") {
+              bit = 2U;
+            }
             if (bit == 0 || (sequences & bit) != 0)
               return Fail(Rule::kUnsupported, "TemplateProcessing repeated or unknown sequence");
             sequences |= bit;
@@ -399,8 +410,9 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
         // Append each template's prefix reversed. One final reversal produces
         // later-prefix/earlier-prefix order without any insertion copies.
         auto& prefix = spec.post_processor.prefix;
-        for (std::size_t left = prefix_begin, right = prefix.size(); left < right && left < --right;
-             ++left) {
+        std::size_t right = prefix.size();
+        for (std::size_t left = prefix_begin; left + 1 < right; ++left) {
+          --right;
           if ((left & 255U) == 0 && !base::Pulse())
             return Fail(Rule::kCancelled, "postprocessor parsing was asked to stop");
           std::swap(prefix[left], prefix[right]);
@@ -420,7 +432,9 @@ std::expected<void, Error> ReadPostProcessor(json::Value root, TokenizerSpec& sp
   prefix_count = suffix_count = 0;
   if (auto filled = parse(false); !filled) return filled;
   auto& prefix = spec.post_processor.prefix;
-  for (std::size_t left = 0, right = prefix.size(); left < right && left < --right; ++left) {
+  std::size_t right = prefix.size();
+  for (std::size_t left = 0; left + 1 < right; ++left) {
+    --right;
     if ((left & 255U) == 0 && !base::Pulse())
       return Fail(Rule::kCancelled, "postprocessor parsing was asked to stop");
     std::swap(prefix[left], prefix[right]);
@@ -653,8 +667,7 @@ std::expected<void, Error> ApplyHfTokenizerConfig(std::string_view text, Tokeniz
       if (normalized && !normalized->is_bool())
         return Fail(Rule::kFormat, "added token normalized flag is not a boolean", id);
       if (spec.pre_tokenizer != PreTokenizer::kRawBpe && !Off(token, "normalized") &&
-          (spec.normalization != Normalization::kNone ||
-           content->find(' ') != std::string_view::npos))
+          (spec.normalization != Normalization::kNone || content->contains(' ')))
         return Fail(Rule::kUnsupported, "added token matched after normalization", id);
       if (!spec.normalized_tokens.empty())
         spec.normalized_tokens[id] = normalized && normalized->boolean();
@@ -791,8 +804,7 @@ std::expected<TokenizerSpec, Error> ReadHfSlowTokenizer(std::string_view vocab_j
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     // The header ("#version: ...") and blank lines are not merges.
     if (line.empty() || line.starts_with("#version")) continue;
-    if (line.find(' ') == std::string_view::npos)
-      return Fail(Rule::kFormat, "a merges.txt line is not a pair");
+    if (!line.contains(' ')) return Fail(Rule::kFormat, "a merges.txt line is not a pair");
     if (!first) json += ',';
     first = false;
     base::json::AppendQuoted(line, json);

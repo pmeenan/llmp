@@ -19,84 +19,87 @@
 
 namespace llmp::tokenizer {
 namespace {
-constexpr std::string_view kDEFAULT[] = {
+constexpr auto kDEFAULT = std::to_array<std::string_view>({
     R"rx([\p{P}\$\+<=>\^~\|]+)rx",
     R"rx('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S))rx",
     R"rx(\p{N}+)rx",
     R"rx([0-9][0-9][0-9])rx",
-};
-constexpr std::string_view kLLAMA3[] = {
+});
+constexpr auto kLLAMA3 = std::to_array<std::string_view>({
     R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kDEEPSEEK_LLM[] = {
+});
+constexpr auto kDEEPSEEK_LLM = std::to_array<std::string_view>({
     R"rx([\r\n])rx",
     R"rx(\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+)rx",
     R"rx(\s?[!-/:-~！-／：-～‘-‟　-。]+)rx",
     R"rx(\s+$)rx",
     R"rx([一-龥ࠀ-一가-퟿]+)rx",
     R"rx(\p{N}+)rx",
-};
-constexpr std::string_view kDEEPSEEK3_LLM[] = {
+});
+constexpr auto kDEEPSEEK3_LLM = std::to_array<std::string_view>({
     R"rx(\p{N}{1,3})rx",
     R"rx([一-龥぀-ゟ゠-ヿ]+)rx",
     R"rx([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kDEEPSEEK_CODER[] = {
-    R"rx([\r\n])rx", R"rx(\s?\p{L}+)rx", R"rx(\s?\p{P}+)rx", R"rx([一-龥ࠀ-一가-퟿]+)rx",
+});
+constexpr auto kDEEPSEEK_CODER = std::to_array<std::string_view>({
+    R"rx([\r\n])rx",
+    R"rx(\s?\p{L}+)rx",
+    R"rx(\s?\p{P}+)rx",
+    R"rx([一-龥ࠀ-一가-퟿]+)rx",
     R"rx(\p{N})rx",
-};
-constexpr std::string_view kFALCON[] = {
+});
+constexpr auto kFALCON = std::to_array<std::string_view>({
     R"rx([\p{P}\$\+<=>\^~\|`]+)rx",
     R"rx('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S))rx",
     R"rx([0-9][0-9][0-9])rx",
-};
-constexpr std::string_view kSTARCODER[] = {
+});
+constexpr auto kSTARCODER = std::to_array<std::string_view>({
     R"rx(\p{N})rx",
     R"rx('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S))rx",
-};
-constexpr std::string_view kGPT2[] = {
+});
+constexpr auto kGPT2 = std::to_array<std::string_view>({
     R"rx('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S))rx",
-};
-constexpr std::string_view kQWEN2[] = {
+});
+constexpr auto kQWEN2 = std::to_array<std::string_view>({
     R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kQWEN35[] = {
+});
+constexpr auto kQWEN35 = std::to_array<std::string_view>({
     R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kTEKKEN[] = {
+});
+constexpr auto kTEKKEN = std::to_array<std::string_view>({
     R"rx([^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kGPT4O[] = {
+});
+constexpr auto kGPT4O = std::to_array<std::string_view>({
     R"rx([^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kBAILINGMOE[] = {
+});
+constexpr auto kBAILINGMOE = std::to_array<std::string_view>({
     R"rx('(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kSEED_CODER[] = {
+});
+constexpr auto kSEED_CODER = std::to_array<std::string_view>({
     R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s)rx",
-};
-constexpr std::string_view kLAGUNA[] = {
+});
+constexpr auto kLAGUNA = std::to_array<std::string_view>({
     R"rx([^\n]+|[\n]+)rx",
     R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kUFAKZEKA[] = {
+});
+constexpr auto kUFAKZEKA = std::to_array<std::string_view>({
     R"rx(\p{N}{1,3})rx",
     R"rx([一-龥぀-ゟ゠-ヿ]+)rx",
     R"rx([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kKIMI_K2[] = {
+});
+constexpr auto kKIMI_K2 = std::to_array<std::string_view>({
     R"rx([\p{Han}]+|[^\r\n\p{L}\p{N}]?((?=[^\p{Han}])[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}])*((?=[^\p{Han}])[\p{Ll}\p{Lm}\p{Lo}\p{M}])+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[^\p{Han}])[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}])+((?=[^\p{Han}])[\p{Ll}\p{Lm}\p{Lo}\p{M}])*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
-};
-constexpr std::string_view kTINY_AYA[] = {
+});
+constexpr auto kTINY_AYA = std::to_array<std::string_view>({
     R"rx(\d{1,3}(?=(?:\d{3})*\b))rx",
     kGPT4O[0],
-};
+});
 struct Preset {
   std::string_view name;
   std::span<const std::string_view> expressions;
   bool direct = false, bos = false;
 };
-const Preset kPresets[] = {
+constexpr auto kPresets = std::to_array<Preset>({
     {"default", kDEFAULT},
     {"llama3", kLLAMA3, true, true},
     {"llama-v3", kLLAMA3, true, true},
@@ -169,10 +172,10 @@ const Preset kPresets[] = {
     {"cohere2moe", kTINY_AYA},
     {"afmoe", kTINY_AYA},
     {"grok-2", kQWEN2},
-};
+});
 }  // namespace
 std::expected<PreTokenizerPreset, Error> ReadPreTokenizerPreset(std::string_view name) {
-  const auto found = std::ranges::find(kPresets, name, &Preset::name);
+  const auto* const found = std::ranges::find(kPresets, name, &Preset::name);
   if (found == std::end(kPresets))
     return std::unexpected(Error{Rule::kUnsupported, "GGUF pre-tokenizer preset"});
   PreTokenizerPreset result;
