@@ -338,7 +338,13 @@ review → commit loop, the heavy path, the ground rules in brief.
     run archive` under `hostlock shared` (rerun to resume). `HF_TOKEN` (ignored
     `/.env`, exported by mise) is never printed, logged, committed or passed as
     an argument. Stage with `mise run stage` on `spark`, then `--peer` to
-    `spark-b` over the direct link; never a second download.
+    `spark-b` over the direct link; never a second download. An artifact is
+    self-contained (owner, 2026-11-16): import carries everything serving
+    needs (tokenizer, templates, processor and media configs, auxiliary
+    files), so the source checkpoint can be archived or deleted afterwards;
+    staged checkpoints stay only while an import or reference run needs them.
+    Staging is its own `spark-job --shared` job before the GPU job, never a
+    step inside a `--gpu` job (owner, 2026-11-16).
 
 ## Current status
 
