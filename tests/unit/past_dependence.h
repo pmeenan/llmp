@@ -36,15 +36,16 @@ namespace llmp::components::test_past {
 inline std::vector<std::uint64_t> Words(const Instance& in, const planner::StepShape& shape) {
   std::vector<std::uint64_t> out;
   if (in.def->shape_parameters == nullptr) return out;
+  const ShapeGeometry geometry = in.def->shape_geometry(in);
   for (const planner::Segment& s : shape.segments) {
     model::ShapeParameterSink count;
-    in.def->shape_parameters(in, s.rows, s.past, shape.read_align, count);
+    in.def->shape_parameters(geometry, s.rows, s.past, shape.read_align, count);
     const auto n = count.Finish();
     EXPECT_TRUE(n.has_value());
     if (!n) return out;
     std::vector<std::uint64_t> segment(*n);
     model::ShapeParameterSink fill(segment);
-    in.def->shape_parameters(in, s.rows, s.past, shape.read_align, fill);
+    in.def->shape_parameters(geometry, s.rows, s.past, shape.read_align, fill);
     EXPECT_TRUE(fill.Finish().has_value());
     out.insert(out.end(), segment.begin(), segment.end());
   }

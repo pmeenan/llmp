@@ -1037,10 +1037,10 @@ TEST(ComponentsTest, ChunkedAttentionReadsOnlyItsChunk) {
   const auto fact = [&](std::uint32_t rows, std::uint32_t past) {
     std::array<std::uint64_t, 1> word{};
     model::ShapeParameterSink fill(word);
-    in->def->shape_parameters(*in, rows, past, 256, fill);
+    in->def->shape_parameters(in->def->shape_geometry(*in), rows, past, 256, fill);
     EXPECT_TRUE(fill.Finish().has_value());
     auto observe = model::ShapeParameterSink::Observe(past, 1U << 20U);
-    in->def->shape_parameters(*in, rows, past, 256, observe);
+    in->def->shape_parameters(in->def->shape_geometry(*in), rows, past, 256, observe);
     const auto next = observe.Next();
     EXPECT_TRUE(next.has_value());
     return std::pair{word[0], next ? next->next : std::nullopt};
@@ -5185,9 +5185,9 @@ TEST(ComponentsTest, Llama4LowFreqEqualsHighFreqAndNopeTempTuningMatchesReferenc
     model::ShapeParameterSink sink0(p0);
     model::ShapeParameterSink sink1(p1);
     model::ShapeParameterSink sink2(p2);
-    in->def->shape_parameters(*in, 1, 0, 1, sink0);
-    in->def->shape_parameters(*in, 1, 7, 1, sink1);
-    in->def->shape_parameters(*in, 1, 8, 1, sink2);
+    in->def->shape_parameters(in->def->shape_geometry(*in), 1, 0, 1, sink0);
+    in->def->shape_parameters(in->def->shape_geometry(*in), 1, 7, 1, sink1);
+    in->def->shape_parameters(in->def->shape_geometry(*in), 1, 8, 1, sink2);
     EXPECT_EQ(p0[0], 0U);  // bucket 0 << 1 = 0
     EXPECT_EQ(p1[0], 2U);  // bucket 1 << 1 = 2
     EXPECT_EQ(p2[0], 2U);  // bucket 1 << 1 = 2
@@ -5236,8 +5236,8 @@ TEST(ComponentsTest, LongRopeSelectsShortOrLongFactorsPerSegmentAndRecordsShapeP
   std::array<std::uint64_t, 4> p_long{};
   model::ShapeParameterSink s_short(p_short);
   model::ShapeParameterSink s_long(p_long);
-  in->def->shape_parameters(*in, 1, 2, 1, s_short);
-  in->def->shape_parameters(*in, 1, 10, 1, s_long);
+  in->def->shape_parameters(in->def->shape_geometry(*in), 1, 2, 1, s_short);
+  in->def->shape_parameters(in->def->shape_geometry(*in), 1, 10, 1, s_long);
   EXPECT_EQ(p_short[0], 0U);
   EXPECT_EQ(p_long[0], 1U);
 

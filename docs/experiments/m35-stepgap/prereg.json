@@ -1,0 +1,27 @@
+{
+  "slice": "StepGap (M3.5): shrink the host gap between batched decode steps in the shared serving skeleton (Llama 3.3 70B AWQ/GPTQ C4, F11's C4 exception), plus AttnSeg's cohort cap 8 -> 12 if the operator holds",
+  "written": "2026-11-16, after the exploratory step counters (a throwaway instrumented build, runs stepgap-trace1..4 on spark-b) and before the operator screen, the end-to-end runs and the D-085 runs it governs",
+  "diagnosis": "Host time between consecutive decode steps (Llama 3.3 70B AWQ, the instrumented build, mean of 32-step blocks): C1 ~0.45 ms, C4 ~1.5 ms. Of C4's: the plan key's shape parameters 1.15 ms (ComponentStepSource::EmitShapeParameters calls every shaped instance's shape_parameters for every segment, twice a step (count, fill), and attention's and mqa's re-read the instance's string-keyed params through DimsOf each time: 80 layers x 4 segments x 2), the cohort's free-byte read 0.15 ms (PagedNode::FreeBytes, a round trip to the node's scheduler thread, every multi-request NextUnit). Wake latency after the fence (step end to seen) is 8 to 25 us; everything else between steps sums to ~0.13 ms.",
+  "change": [
+    "ComponentDef::shape_geometry: the position-independent facts shape_parameters reads, taken once per instance when a step source is built; shape_parameters reads only that geometry (attention.dense/borrowed, attention.mqa). The emitted words are unchanged.",
+    "NodeBackend::NextUnit skips the free-byte read when every candidate's resident bytes sum within the raw budget (every group then fits whatever the free bytes; SelectCompatibleCohortGroup compares only candidate sums against the budget, so the selection is identical).",
+    "Optional: kOwnerScaledMaxCohort 8 -> 12 (AttnSeg's pays rule), only if the operator rule below holds."
+  ],
+  "part": "The removed host work is the part: re-measured by the same counters on the final tree is not required (the removed calls no longer run); recorded from the exploratory counters, before 1.30 ms (C4) / 0.30 ms (C1), after ~0 (planned-fillkey 1152.7 -> under 2 us a step, freebytes 152.2 -> 0).",
+  "operator_cap": {
+    "harness": "llmp_attention_precision owners, spark-b --gpu, --repeats 20, cases l70-d128-gqa8 and d128-gqa8-kv4, sequences 9, 10, 11, 12 x 1,152 and 12 x 4,096 (the cells cap).",
+    "rule": "Raise the cap to the largest N such that every cell with cohort <= N is >= 1.05x the per-request arm by medians with disjoint ranges, and fused relative RMS within 1.10x of AttnSeg's recorded per-request tensor-core 4.1e-4 (<= 4.5e-4). Otherwise the cap stays 8."
+  },
+  "end_to_end": {
+    "harness": "docs/experiments/m35-f11-2d/run.sh batch (1,024-token prompts, 128 tokens, cells 1,2,4, 4 slots) against the main refbuild da93ea77, spark-b --gpu, page cache of the artifact and both trees dropped before every server start, 4 runs an arm per format, order new,main,main,new then main,new,new,main.",
+    "rule": "No AWQ/GPTQ cell slower than main beyond its run-to-run range: new's median >= main's minimum; every cell >= main / 1.10; every greedy check passes. The change is not meant to change device time; the expected end-to-end gain is about 0.6% at C4 (1.3 ms of ~196 ms), which is reported, not required (paper cuts count, owner 2026-11-16).",
+    "other_families": "tools/speed_gate.py llama32 and qwen25, 3 blocks, old = main refbuild, new = this tree, spark-b --gpu: every cell within D-085 (1.10x).",
+    "vllm": "F11's C4 exception judged as before: native >= vLLM / 1.10 (AWQ 20.64, GPTQ 20.52 tok/s)."
+  },
+  "decision_tree": {
+    "A": "All rules hold: land; F11's C4 exception updated with the new numbers (lifted only if C4 >= vLLM / 1.10 in both formats).",
+    "B": "An end-to-end cell below main's minimum: rerun that format's 4 runs once (thermal, RE-057); if it holds, find which change costs it (the free-byte skip changes no plan; the geometry changes no key word) before landing anything.",
+    "C": "Operator cap rule fails at some N: cap = largest passing N (or stays 8); the rest lands.",
+    "D": "A D-085 family cell beyond 1.10x: rerun 3 more blocks; if it holds, do not land until explained."
+  }
+}

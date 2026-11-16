@@ -193,7 +193,14 @@ class ComponentStepSource final : public StepSource {
   }
   planner::Policy policy_;
   planner::PlanKey key_base_;
-  std::vector<components::Instance> shaped_, side_;
+  // A shaped instance's emitter and its geometry, taken once here: keying a
+  // step reads no instance params (ComponentDef::shape_geometry).
+  struct Shaped {
+    const components::ComponentDef* def = nullptr;
+    components::ShapeGeometry geometry{};
+  };
+  std::vector<Shaped> shaped_;
+  std::vector<components::Instance> side_;
   base::Sha256Digest layout_identity_{}, semantic_identity_{};
   planner::StateSpans StateSpans(const planner::StepShape& shape,
                                  const kernels::Addresses& addresses) const;

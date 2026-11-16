@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <expected>
@@ -1753,29 +1754,48 @@ model::ShapeParameterFact ChunkReadParameter(std::uint32_t rows, std::uint32_t p
           .next = std::min(start + aligned - rows + 1, start + w - rows + 1)};
 }
 
-void ShapeParameters(const Instance& instance, std::uint32_t rows, std::uint32_t past,
-                     std::uint32_t read_align, model::ShapeParameterSink& out) {
+// ShapeParameters' geometry (ComponentDef::shape_geometry): word 0 its flags
+// (chunked reads, longrope, temperature buckets), 1 the chunk window, 2 the
+// longrope switch context, 3 the temperature floor scale's F32 bits.
+constexpr std::uint64_t kShapeChunked = 1, kShapeLongrope = 2, kShapeTemperature = 4;
+
+ShapeGeometry ShapeGeometryOf(const Instance& instance) {
   const Dims d = DimsOf(instance);
+  ShapeGeometry g{};
   if (d.chunked_attention && d.window != 0 && !d.stateless && !d.injected && !d.borrowed)
-    out.push_back(ChunkReadParameter(rows, past, d.window, read_align));
-  if (d.longrope) {
-    const bool use_long = (std::uint64_t{past} + rows > d.yarn.context);
+    g[0] |= kShapeChunked;
+  if (d.longrope) g[0] |= kShapeLongrope;
+  if (d.attn_temp_tuning && d.rope_dims == 0 && d.attn_temp_floor_scale > 0.0F &&
+      d.attn_temp_scale > 0.0F)
+    g[0] |= kShapeTemperature;
+  g[1] = d.window;
+  g[2] = d.yarn.context;
+  g[3] = std::bit_cast<std::uint32_t>(d.attn_temp_floor_scale);
+  return g;
+}
+
+void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t past,
+                     std::uint32_t read_align, model::ShapeParameterSink& out) {
+  if ((g[0] & kShapeChunked) != 0)
+    out.push_back(ChunkReadParameter(rows, past, static_cast<std::uint32_t>(g[1]), read_align));
+  if ((g[0] & kShapeLongrope) != 0) {
+    const std::uint64_t context = g[2];
+    const bool use_long = (std::uint64_t{past} + rows > context);
     std::optional<std::uint64_t> next;
     if (!use_long) {
       if (rows == 0) {
-        next = std::uint64_t{d.yarn.context} + 1ULL;
-      } else if (d.yarn.context >= rows - 1) {
-        next = std::uint64_t{d.yarn.context} - rows + 1ULL;
+        next = context + 1ULL;
+      } else if (context >= std::uint64_t{rows} - 1) {
+        next = context - rows + 1ULL;
       }
     }
     out.push_back(model::ShapeParameterFact{.value = use_long ? 1ULL : 0ULL, .next = next});
   }
-  if (d.attn_temp_tuning && d.rope_dims == 0 && d.attn_temp_floor_scale > 0.0F &&
-      d.attn_temp_scale > 0.0F) {
+  if ((g[0] & kShapeTemperature) != 0) {
     if (rows == 0) {
       out.push_back(model::ShapeParameterFact{.value = 0});
     } else {
-      const double s = static_cast<double>(d.attn_temp_floor_scale);
+      const double s = static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(g[3])));
       const auto bucket_at = [&](std::uint64_t p) -> std::uint64_t {
         return static_cast<std::uint64_t>(
             std::max(0.0, std::floor((static_cast<double>(p) + 1.0) / s)));
@@ -1862,6 +1882,7 @@ const ComponentDef& AttentionDense() {
       .reference = Reference,
       .inject = Inject,
       .shape_parameters = ShapeParameters,
+      .shape_geometry = ShapeGeometryOf,
       .shape_parameter_intervals = true,
   };
   return def;
@@ -1907,6 +1928,7 @@ const ComponentDef& AttentionBorrowed() {
       .emit = Emit,
       .reference = Reference,
       .shape_parameters = ShapeParameters,
+      .shape_geometry = ShapeGeometryOf,
       .shape_parameter_intervals = true,
   };
   return def;

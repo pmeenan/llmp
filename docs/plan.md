@@ -622,7 +622,15 @@ D1, D2 and T9 landed; details in the audit above):
       requests and layer where it pays (grouped D128 tile, GQA a multiple of 8, reads to 4,096
       cells, up to 8 requests; operator 2.96x to 4.02x on the GB10); C4 gains 2.1% (AWQ 20.42)
       and 2.2% (GPTQ 19.83; 4 runs an arm, disjoint), still 0.90/0.88 of vLLM, so the C4 exception stands; next lever:
-      the host's step gap. Before it, F11-2b
+      the host's step gap. *StepGap (2026-11-16, [report](experiments/m35-stepgap/README.md)):* the host
+      time between C4 decode steps was 1.45 ms, 1.15 ms of it the plan key re-reading every attention
+      instance's params for every segment (now a geometry taken once a step source,
+      `ComponentDef::shape_geometry`) and 0.15 ms a free-byte round trip to the scheduler thread (skipped
+      when every candidate fits); ~0.13 ms remains. AWQ C2/C4 +0.7%/+1.1% (disjoint), GPTQ within range:
+      C4 AWQ 20.62 (0.908 of vLLM, the bound needs 20.64), GPTQ 19.93 (0.883), so the exception stands;
+      what remains is the C4 step's GPU span. Small models gain most (Qwen2.5 C4 decode +9%, Llama 3.2 1B
+      +5%). AttnSeg's cohort cap stays 8 (12 x 4,096 cells 1.03x).
+      Before it, F11-2b
       ([report](experiments/m35-f11-2b/README.md), landed
       2026-11-14: tensor-core affine decode products, `AffineTilesPay` shape rule) put C1
       within 2% to 4% of vLLM and raised C4 from 9.6 to 17.3 tok/s. F11-2b's review fixes: F16 parts

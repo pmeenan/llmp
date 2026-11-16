@@ -131,6 +131,10 @@ struct StageFacts {
   std::span<const std::string> folds{};
 };
 
+// An instance's position-independent facts for its shape parameters
+// (ComponentDef::shape_geometry), in the component's own encoding.
+using ShapeGeometry = std::array<std::uint64_t, 8>;
+
 // One component of a stage, ready to use: its definition, validated
 // parameters and place. `index` is its ordinal in the stage (OrdinalOf in
 // step.h): what ir::WeightRef::component and a node's component name.
@@ -566,9 +570,16 @@ struct ComponentDef {
   // step source's cache key for each segment. Null: positions affect only
   // input data. Uses the same geometry helpers as the fragment. Annotated
   // facts include their first actual change coordinate; unannotated words
-  // deliberately leave specialization-query coverage Unknown.
-  void (*shape_parameters)(const Instance& instance, std::uint32_t rows, std::uint32_t past,
+  // deliberately leave specialization-query coverage Unknown. It reads only
+  // the instance's ShapeGeometry (shape_geometry, taken once when a step
+  // source is built), never its params: a decode step keys every shaped
+  // instance for every segment, and re-reading the string-keyed params there
+  // measured 1.15 ms of host time a 4-request Llama 3.3 70B step on the
+  // GB10 (StepGap, docs/experiments/m35-stepgap).
+  void (*shape_parameters)(const ShapeGeometry& geometry, std::uint32_t rows, std::uint32_t past,
                            std::uint32_t read_align, model::ShapeParameterSink& out) = nullptr;
+  // The position-independent facts shape_parameters reads. Required with it.
+  ShapeGeometry (*shape_geometry)(const Instance& instance) = nullptr;
   // Explicit immutable provider promise: annotated intervals cover every
   // position-dependent key word, including changes in emitted cardinality.
   // New/older emitters default Unknown even when they emit no words here.

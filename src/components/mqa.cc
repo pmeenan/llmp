@@ -1255,12 +1255,19 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
 }  // namespace
 
-void ShapeParameters(const Instance& in, std::uint32_t rows, std::uint32_t past,
-                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+// ShapeParameters' geometry (ComponentDef::shape_geometry): word 0 the
+// compression ratio (0: none), 1 whether its blocks overlap.
+ShapeGeometry ShapeGeometryOf(const Instance& in) {
   const Dims d = DimsOf(in);
-  if (d.ratio == 0) return;
-  out.push_back(CompressorBlockParameter(rows, past, d.ratio, d.overlap));
-  auto read = CompressedReadParameter(std::uint64_t{past} + rows, d.ratio, CompressedCellPad());
+  return {d.ratio, d.overlap ? 1U : 0U};
+}
+
+void ShapeParameters(const ShapeGeometry& g, std::uint32_t rows, std::uint32_t past,
+                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+  const auto ratio = static_cast<std::uint32_t>(g[0]);
+  if (ratio == 0) return;
+  out.push_back(CompressorBlockParameter(rows, past, ratio, g[1] != 0));
+  auto read = CompressedReadParameter(std::uint64_t{past} + rows, ratio, CompressedCellPad());
   if (read.next) *read.next -= rows;  // The same end cutoff, in candidate past coordinates.
   out.push_back(read);
 }
@@ -1323,6 +1330,7 @@ const ComponentDef& AttentionMqa() {
       .reference = Reference,
       .inject = Inject,
       .shape_parameters = ShapeParameters,
+      .shape_geometry = ShapeGeometryOf,
       .shape_parameter_intervals = true,
       .admit_options = AdmitOptions,
   };

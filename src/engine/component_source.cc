@@ -228,7 +228,11 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
   source->key_base_ = std::move(key);
   source->semantic_identity_ = source->o_.spec->Digest();
   const auto add = [&](const components::Instance& in) {
-    if (in.def->shape_parameters != nullptr) source->shaped_.push_back(in);
+    if (in.def->shape_parameters != nullptr) {
+      base::Check(in.def->shape_geometry != nullptr,
+                  "a component with shape parameters declares their geometry");
+      source->shaped_.push_back({.def = in.def, .geometry = in.def->shape_geometry(in)});
+    }
     if (in.def->side_rows != nullptr) source->side_.push_back(in);
   };
   if (instances->embedding) add(*instances->embedding);
@@ -423,7 +427,7 @@ void ComponentStepSource::EmitShapeParameters(const planner::StepShape& shape,
   }
   for (const auto& in : shaped_)
     for (const auto& segment : shape.segments)
-      in.def->shape_parameters(in, segment.rows, segment.past, shape.read_align, out);
+      in.def->shape_parameters(in.geometry, segment.rows, segment.past, shape.read_align, out);
 }
 
 std::expected<SpecializationChange, SpecializationError>
@@ -445,7 +449,7 @@ ComponentStepSource::NextSpecializationChange(const SpecializationRequest& reque
   auto sink = model::ShapeParameterSink::Observe(request.after, request.through);
   for (const auto& in : shaped_) {
     if (!in.def->shape_parameter_intervals) return SpecializationChange{};
-    in.def->shape_parameters(in, own.rows, own.past, request.shape.read_align, sink);
+    in.def->shape_parameters(in.geometry, own.rows, own.past, request.shape.read_align, sink);
   }
   const auto observed = sink.Next();
   if (!observed)

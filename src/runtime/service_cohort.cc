@@ -437,8 +437,17 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
             ? server_.dynamic_budget()
             : (memory_ != nullptr ? memory_->capacity()
                                   : std::numeric_limits<std::uint64_t>::max());
+    // The budget only bounds sums of these candidates' resident bytes: when
+    // all of them fit the raw budget, every group fits whatever the node's
+    // free bytes (free + resident >= resident), so the free-byte read, a
+    // round trip to the node's scheduler thread (~0.15 ms of a decode step's
+    // host gap, StepGap), is skipped. (The read also folded released host
+    // results into the node's host charge; every charge path folds them in
+    // first, so only a report read between charges sees them later.)
+    const bool all_fit = total_resident_bytes <= raw_budget;
     const std::uint64_t free_headroom =
-        server_.node().FreeBytes().value_or(raw_budget) + total_resident_bytes;
+        all_fit ? total_resident_bytes
+                : server_.node().FreeBytes().value_or(raw_budget) + total_resident_bytes;
     const std::uint64_t mem_budget =
         std::max(std::min(raw_budget, free_headroom), max_single_bytes);
     const auto group = scheduler::SelectCompatibleCohortGroup(
