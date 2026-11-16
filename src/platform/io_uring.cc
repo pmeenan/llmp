@@ -140,6 +140,7 @@ void IoUring::Release() {
   fd_ = -1;
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const): changes the kernel's ring registration
 std::expected<void, std::error_code> IoUring::RegisterBuffers(const struct iovec* buffers,
                                                               unsigned count) {
   if (fd_ < 0) {
@@ -153,6 +154,7 @@ std::expected<void, std::error_code> IoUring::RegisterBuffers(const struct iovec
   return {};
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const): changes the kernel's ring registration
 std::expected<void, std::error_code> IoUring::UnregisterBuffers() {
   if (fd_ < 0) {
     return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));

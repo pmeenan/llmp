@@ -477,9 +477,11 @@ std::expected<OperationId, WorkError> Scheduler::Submit(TaskId task,
   }
   base::Check(tasks_.PrepareOperation(task).has_value(), "an open task takes an operation");
   Operation& operation = Open(kind);
+  // NOLINTBEGIN(readability-avoid-nested-conditional-operator): flat selection chain
   operation.route = kind == Kind::kCpu       ? Route::kCpu
                     : kind == Kind::kBacking ? BackingRoute()
                                              : Route::kDevice;
+  // NOLINTEND(readability-avoid-nested-conditional-operator)
   operation.task = task;
   operation.lease = lease;
   operation.held = held;
@@ -1110,10 +1112,12 @@ std::expected<void, std::string> Scheduler::CheckInvariants() const {
   for (const auto& [extent, pins] : pinned_) {
     // PinPlaces pins only an extent with a page source, and sources are
     // never removed.
+    // NOLINTBEGIN(readability-avoid-nested-conditional-operator): flat selection chain
     const char* why = pins == 0                    ? "a zero pin count is recorded"
                       : !catalog_.Describe(extent) ? "the catalog does not hold it"
                       : !sources_.contains(extent) ? "it has no page source"
                                                    : nullptr;
+    // NOLINTEND(readability-avoid-nested-conditional-operator)
     if (why != nullptr) {
       return std::unexpected(
           std::format("scheduler invariant: {} is pinned {} times (D-090) but {}",

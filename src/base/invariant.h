@@ -25,18 +25,18 @@
 
 #include "base/check.h"
 
-#if defined(LLMP_INVARIANT_CHECKS)
+#ifdef LLMP_INVARIANT_CHECKS
 #define LLMP_INVARIANT_PASS(expression)                    \
   do {                                                     \
     if (const auto llmp_pass_ = (expression); !llmp_pass_) \
       ::llmp::base::Fatal(llmp_pass_.error());             \
   } while (false)
 #else
-#define LLMP_INVARIANT_PASS(expression) \
-  do {                                  \
-    if (false) {                        \
-      static_cast<void>(expression);    \
-    }                                   \
+#define LLMP_INVARIANT_PASS(expression)                        \
+  do {                                                         \
+    if (false) {                                               \
+      [[maybe_unused]] const auto llmp_unused_ = (expression); \
+    }                                                          \
   } while (false)
 #endif
 

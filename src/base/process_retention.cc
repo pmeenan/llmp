@@ -26,13 +26,13 @@ Retained& Kept() {
 void RetainForProcess(const void* owner) {
   if (owner == nullptr) return;
   auto& kept = Kept();
-  const std::lock_guard lock(kept.mutex);
+  const std::scoped_lock lock(kept.mutex);
   kept.owners.push_back(owner);
 }
 
 std::size_t ProcessRetained() {
   auto& kept = Kept();
-  const std::lock_guard lock(kept.mutex);
+  const std::scoped_lock lock(kept.mutex);
   return kept.owners.size();
 }
 

@@ -479,6 +479,7 @@ struct EvictOptions {
   // (ExtentView::saved_generation), the write-back writes nothing, and the
   // eviction completes preserved as if it had (incremental spill).
   bool unchanged = false;
+  // NOLINTNEXTLINE(readability-redundant-member-init): kept for designated-initializer includers
   std::shared_ptr<EvictionReceipt> receipt = {};
 };
 
@@ -582,20 +583,20 @@ class Scheduler {
   // Authenticated completed-boundary replacement. Materialization is a
   // separate operation while the old lease stays held. No task/lease identity
   // changes, and cancellation, outstanding or unproven work refuses mutation.
-  std::expected<void, WorkError> ReplaceRequestLease(std::uint64_t request, catalog::LeaseId held,
+  std::expected<void, WorkError> ReplaceRequestLease(std::uint64_t request, catalog::LeaseId lease,
                                                      const catalog::Closure& closure);
   struct LeaseReplacementStorage {
     std::vector<catalog::ExtentId> catalog_extents, held_extents;
   };
   // Same authenticated mutation, with all candidate storage paid/prepared by
   // its driver before effects. Both vectors must exactly match the closure.
-  std::expected<void, WorkError> ReplaceRequestLease(std::uint64_t request, catalog::LeaseId held,
+  std::expected<void, WorkError> ReplaceRequestLease(std::uint64_t request, catalog::LeaseId lease,
                                                      const catalog::Closure& closure,
                                                      LeaseReplacementStorage& storage);
   // Shrink in place after actual drain; retains the installed vector capacities
   // and every unrelated permanent addition. Never allocates a reverse buffer.
   std::expected<void, WorkError> RemoveRequestExtents(
-      std::uint64_t request, catalog::LeaseId held,
+      std::uint64_t request, catalog::LeaseId lease,
       std::span<const std::pair<catalog::ExtentId, std::uint64_t>> removed);
 
   // The scheduler thread, or before it runs (a task's step may call these).
@@ -886,7 +887,7 @@ class Scheduler {
                                                catalog::LeaseId held, Kind kind,
                                                DeviceCommand& device, CpuJob& job);
   std::expected<Readiness, WorkError> Evict(TaskId task, catalog::ExtentId extent,
-                                            EvictOptions options);
+                                            const EvictOptions& options);
   // Requests' leases.
   std::expected<catalog::LeaseId, WorkError> HoldLease(
       TaskId task, const catalog::Closure& closure,
@@ -1181,7 +1182,8 @@ class TaskContext {
   // released: the task is woken once it is unmapped, the extent stays
   // EVICTING and charged, and a load may take the backing (the header's
   // handoff). Whatever no load took is released when this task finishes.
-  std::expected<Readiness, WorkError> Evict(catalog::ExtentId extent, EvictOptions options = {}) {
+  std::expected<Readiness, WorkError> Evict(catalog::ExtentId extent,
+                                            const EvictOptions& options = {}) {
     return scheduler_.Evict(task_, extent, options);
   }
 

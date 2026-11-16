@@ -450,7 +450,8 @@ std::expected<ImageHeaderInfo, std::string> InspectTiff(std::span<const std::uin
   const TiffReader r{.b = b, .little = b[0] == 'I'};
   auto entries = TiffIfd0(r);
   if (!entries) return Refused(entries.error());
-  std::optional<std::uint64_t> width, height;
+  std::optional<std::uint64_t> width;
+  std::optional<std::uint64_t> height;
   std::uint64_t samples = 1;
   for (const TiffEntry& e : *entries) {
     if (e.tag != 256 && e.tag != 257 && e.tag != 277) continue;
@@ -575,7 +576,8 @@ Fraction Fraction32(std::int32_t num, std::int32_t den) {
 
 // Fraction(int64_t, int64_t): halved, rounding away from zero, until both fit int32.
 Fraction Fraction64(std::int64_t num, std::int64_t den) {
-  constexpr std::int64_t lo = INT32_MIN, hi = INT32_MAX;
+  constexpr std::int64_t lo = INT32_MIN;
+  constexpr std::int64_t hi = INT32_MAX;
   while (num < lo || num > hi || den < lo || den > hi) {
     num = (num + (num >= 0 ? 1 : -1)) / 2;
     den = (den + (den >= 0 ? 1 : -1)) / 2;
@@ -585,7 +587,8 @@ Fraction Fraction64(std::int64_t num, std::int64_t den) {
 
 // Fraction::from_signed: refused outside int32 or with a zero denominator.
 std::optional<Fraction> FractionChecked(std::int64_t num, std::int64_t den) {
-  constexpr std::int64_t lo = INT32_MIN, hi = INT32_MAX;
+  constexpr std::int64_t lo = INT32_MIN;
+  constexpr std::int64_t hi = INT32_MAX;
   if (num < lo || num > hi || den < lo || den > hi) return std::nullopt;
   const Fraction f = Fraction32(static_cast<std::int32_t>(num), static_cast<std::int32_t>(den));
   if (f.d == 0) return std::nullopt;
@@ -648,8 +651,11 @@ std::expected<ImageCrop, std::string> CleanAperture(const std::array<std::uint32
   std::int64_t top = std::max<std::int64_t>(*top0, 0);
   std::int64_t right = *right0;
   std::int64_t bottom = *bottom0;
+  // The truncating cast is the test: a negative edge wraps high and clamps (cmp_ would not).
+  // NOLINTBEGIN(modernize-use-integer-sign-comparison)
   if (static_cast<std::uint32_t>(right) >= width) right = std::int64_t{width} - 1;
   if (static_cast<std::uint32_t>(bottom) >= height) bottom = std::int64_t{height} - 1;
+  // NOLINTEND(modernize-use-integer-sign-comparison)
   if (left > right || top > bottom) return Refused("HEIF 'clap' crops to an empty rectangle");
   return ImageCrop{.left = static_cast<std::uint32_t>(left),
                    .top = static_cast<std::uint32_t>(top),
@@ -814,7 +820,7 @@ std::expected<HeifFacts, std::string> ParseHeif(std::span<const std::uint8_t> b)
       const auto tt = type_of(tile);
       if (!tt) return Refused(std::format("HEIF grid tile {} has no 'infe'", tile));
       if (tile_type && *tile_type != *tt) return Refused("HEIF grid tiles mix coded types");
-      tile_type = *tt;
+      tile_type = *tt;  // NOLINT(bugprone-optional-value-conversion): !tt returned above
     }
     coded = *tile_type;
   }
@@ -905,7 +911,10 @@ struct Pattern {
   int w = 3;
   int h = 2;
   std::array<int, 6> v{0, 1, 2, 3, 4, 5};
-  int At(int x, int y) const { return v[static_cast<std::size_t>((y * w) + x)]; }
+  int At(int x, int y) const {
+    return v[(static_cast<std::size_t>(y) * static_cast<std::size_t>(w)) +
+             static_cast<std::size_t>(x)];
+  }
   bool operator==(const Pattern&) const = default;
 };
 
@@ -931,7 +940,8 @@ Pattern Apply(const Pattern& p, Op op) {
           v = p.At(y, x);
           break;
       }
-      out.v[static_cast<std::size_t>((y * out.w) + x)] = v;
+      out.v[(static_cast<std::size_t>(y) * static_cast<std::size_t>(out.w)) +
+            static_cast<std::size_t>(x)] = v;
     }
   }
   return out;
@@ -990,7 +1000,8 @@ std::uint32_t HeifOrientation(std::span<const std::uint8_t> b, bool avif) {
   // libavif keeps one rotation and one mirror and applies the rotation
   // first (Pillow's AVIF plugin maps them to EXIF that way); ParseHeif
   // refuses a second of either.
-  std::optional<std::uint32_t> rot, mir;
+  std::optional<std::uint32_t> rot;
+  std::optional<std::uint32_t> mir;
   for (const auto& [kind, value] : facts->transforms)
     (kind == Transform::kRotate ? rot : mir) = value;
   std::vector<std::pair<Transform, std::uint32_t>> ordered;
@@ -1004,8 +1015,10 @@ std::uint32_t WebpOrientation(std::span<const std::uint8_t> b) {
   // flags name them (EXIF_FLAG 0x08, XMP_FLAG 0x04); Pillow reads the first.
   if (b.size() < 30 || Be32(b, 12) != FourCc("VP8X")) return 1;
   const std::uint8_t flags = b[20];
-  std::span<const std::uint8_t> exif, xmp;
-  bool have_exif = false, have_xmp = false;
+  std::span<const std::uint8_t> exif;
+  std::span<const std::uint8_t> xmp;
+  bool have_exif = false;
+  bool have_xmp = false;
   // libwebp's demuxer reads no further than the RIFF size.
   const std::size_t riff_end =
       static_cast<std::size_t>(std::min<std::uint64_t>(b.size(), std::uint64_t{Le32(b, 4)} + 8));
@@ -1330,8 +1343,8 @@ std::optional<std::uint32_t> ExifOrientation(std::span<const std::uint8_t> exif)
       whole = bits == 64 ? static_cast<std::int64_t>(raw)
                          : static_cast<std::int64_t>(raw << (64U - bits)) >> (64U - bits);
     } else if (type == 5 || type == 10) {
-      std::int64_t num = static_cast<std::int64_t>(read(at, 4));
-      std::int64_t den = static_cast<std::int64_t>(read(at + 4, 4));
+      auto num = static_cast<std::int64_t>(read(at, 4));
+      auto den = static_cast<std::int64_t>(read(at + 4, 4));
       if (type == 10) {
         num = static_cast<std::int32_t>(static_cast<std::uint32_t>(num));
         den = static_cast<std::int32_t>(static_cast<std::uint32_t>(den));

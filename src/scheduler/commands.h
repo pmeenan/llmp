@@ -112,6 +112,7 @@ struct BackingWork {
 // Retirement starts empty and records only backing actually returned. The
 // catalog owner settles this token with publication or rollback. Unknown work
 // retains it with its complete transition. The shared ledger outlives the lane.
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions): moves are deliberately undeclared
 class RegionPoolTransfer {
  public:
   // Token, shared ledger and conservative allocator/control metadata. Covered

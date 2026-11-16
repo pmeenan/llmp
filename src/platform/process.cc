@@ -5,7 +5,6 @@
 
 #include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -13,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <format>
 #include <mutex>
@@ -21,7 +21,8 @@
 
 #include "platform/job.h"
 
-extern char** environ;
+extern char**
+    environ;  // NOLINT(readability-redundant-declaration): glibc declares it only under _GNU_SOURCE
 
 namespace llmp::platform {
 namespace {
@@ -33,6 +34,7 @@ std::set<pid_t> g_claims;  // NOLINT(cppcoreguidelines-avoid-non-const-global-va
 
 constexpr std::size_t kErrorBytes = 4096;
 
+// NOLINTNEXTLINE(concurrency-mt-unsafe): strerror is read at once into a std::string, as before
 std::string Errno(int error) { return std::strerror(error); }
 
 void Close(int& fd) {
@@ -86,6 +88,7 @@ std::expected<CapturedProcess, std::string> RunCapturing(const std::filesystem::
   argv_storage.push_back(program.string());
   argv_storage.insert(argv_storage.end(), args.begin(), args.end());
   std::vector<char*> argv;
+  argv.reserve(argv_storage.size() + 1);
   for (std::string& a : argv_storage) argv.push_back(a.data());
   argv.push_back(nullptr);
 

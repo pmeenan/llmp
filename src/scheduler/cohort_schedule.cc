@@ -119,7 +119,7 @@ CompatibleGroupSelection SelectCompatibleCohortGroup(std::span<const BatchCandid
       peers.push_back(i);
     }
   }
-  std::sort(peers.begin(), peers.end(), [&](std::size_t a, std::size_t b) {
+  std::ranges::sort(peers, [&](std::size_t a, std::size_t b) {
     if (candidates[a].admitted != candidates[b].admitted) {
       return candidates[a].admitted < candidates[b].admitted;
     }
@@ -305,9 +305,9 @@ AgentWorkloadMetrics SimulateAgentWorkload(std::span<const ScheduledMember> init
         }
       }
 
-      if (gen_exists && gen_due) {
+      if ((gen_exists && gen_due) || prompt_act_indices.empty()) {
         choice.decode = true;
-      } else if (!prompt_act_indices.empty()) {
+      } else {
         std::vector<std::size_t> aged_indices;
         for (std::size_t a : prompt_act_indices) {
           if (active_members[a].passed >= kPromptAgeUnits) {
@@ -333,8 +333,6 @@ AgentWorkloadMetrics SimulateAgentWorkload(std::span<const ScheduledMember> init
           }
           choice.prompt = best;
         }
-      } else {
-        choice.decode = true;
       }
     } else {
       choice = NextCohortUnit(active_members, starvation_bound_seconds);

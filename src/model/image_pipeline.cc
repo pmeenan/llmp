@@ -246,6 +246,7 @@ std::vector<ImageTensor> DenoiserTensors(const ImageDenoiserProfile& p,
       Shape({w, w}),     Shape({p.head_dim}), Shape({p.head_dim}),
       Shape({p.mlp, w}), Shape({p.mlp, w}),   Shape({w, p.mlp})};
   std::vector<ImageTensor> out;
+  out.reserve(globals.size());
   for (std::size_t t = 0; t < globals.size(); ++t)
     out.push_back({std::string(names.globals[t]), "BF16", globals[t]});
   for (std::uint32_t b = 0; b < p.blocks; ++b)
@@ -344,12 +345,15 @@ std::expected<std::vector<std::uint32_t>, std::string> BindImageComponent(
       }
     }
     std::vector<std::uint64_t> shape;
+    // The format is checked in this condition; the checker loses it across the call.
+    // NOLINTBEGIN(bugprone-unchecked-optional-access)
     if (r.format && r.format->shape.rank > 0 && r.format->shape.rank <= r.format->shape.ne.size() &&
         format::Validate(*r.format)) {
       shape.reserve(r.format->shape.rank);
       for (std::size_t d = 0; d < r.format->shape.rank; ++d) {
         shape.push_back(r.format->shape.ne[r.format->shape.rank - 1 - d]);
       }
+      // NOLINTEND(bugprone-unchecked-optional-access)
     }
     resources.push_back({.roles = r.roles,
                          .family = is_plain ? "plain" : "other",
@@ -483,9 +487,10 @@ std::array<std::int32_t, 3> ImageDenoiserPosition(std::uint32_t text_rows, std::
     return {position, position, position};
   }
   const auto image = row - text_rows;
-  return {static_cast<std::int32_t>(text_rows),
-          static_cast<std::int32_t>(image / width) - static_cast<std::int32_t>(height - height / 2),
-          static_cast<std::int32_t>(image % width) - static_cast<std::int32_t>(width - width / 2)};
+  return {
+      static_cast<std::int32_t>(text_rows),
+      static_cast<std::int32_t>(image / width) - static_cast<std::int32_t>(height - (height / 2)),
+      static_cast<std::int32_t>(image % width) - static_cast<std::int32_t>(width - (width / 2))};
 }
 
 std::vector<float> ImageDenoiserRotaryRect(const ImageDenoiserProfile& p, std::uint32_t text_rows,
@@ -588,10 +593,10 @@ std::expected<AdjustedImageSize, std::string> AdjustImageSize(std::uint32_t requ
   }
 
   double s = 1.0;
-  const double dw = static_cast<double>(req_w);
-  const double dh = static_cast<double>(req_h);
+  const auto dw = static_cast<double>(req_w);
+  const auto dh = static_cast<double>(req_h);
   const double max_dim = std::max(dw, dh);
-  const double total_pixels = static_cast<double>(req_pixels);
+  const auto total_pixels = static_cast<double>(req_pixels);
 
   if (limits.max_side > 0 && max_dim > limits.max_side) {
     s = std::min(s, static_cast<double>(limits.max_side) / max_dim);

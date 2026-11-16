@@ -61,7 +61,7 @@ std::expected<void, providers::Failure> UndoCarry(providers::DeviceMemory* memor
                                                   std::uint64_t extent,
                                                   HandleReserve* reserve = nullptr) {
   while (result.mapped != 0) {
-    const auto at = work.offset.value() + (result.mapped - 1) * extent;
+    const auto at = work.offset.value() + ((result.mapped - 1) * extent);
     if (auto unmapped = memory->Unmap(work.reservation, Bytes(at), Bytes(extent)); !unmapped)
       return std::unexpected(unmapped.error());
     --result.mapped;
@@ -189,7 +189,7 @@ void CarryRegion(providers::DeviceMemory* memory, CompletionBoard& board, Operat
           backing = *created;
         }
         result.backings.push_back(*backing);
-        const auto at = Bytes(work.offset.value() + i * extent);
+        const auto at = Bytes(work.offset.value() + (i * extent));
         auto mapped = memory->Map(work.reservation, at, *backing);
         if (!mapped) {
           failure = mapped.error();
@@ -522,7 +522,7 @@ void BackingCreateCounters::Attempt(bool reserve) {
     return;
   }
   const auto started = TimingNowNs();
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   (reserve ? reserve_attempts_ : ordinary_attempts_).fetch_add(1, std::memory_order_relaxed);
   auto& timing = failures_.timing;
   base::Check(timing.current_create.serial == 0, "overlapping backing Create diagnostics");
@@ -534,7 +534,7 @@ void BackingCreateCounters::Attempt(bool reserve) {
 void BackingCreateCounters::Completed(bool reserve) {
   if (!timing_enabled_) return;
   const auto ended = TimingNowNs();
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   auto& timing = failures_.timing;
   base::Check(timing.current_create.serial != 0 && timing.current_create_reserve == reserve,
               "completing a different backing Create diagnostic");
@@ -546,7 +546,7 @@ void BackingCreateCounters::Completed(bool reserve) {
 void BackingCreateCounters::BeginPark() {
   if (!timing_enabled_) return;
   const auto started = TimingNowNs();
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   auto& timing = failures_.timing;
   base::Check(timing.current_park.serial == 0, "overlapping lazy park diagnostics");
   timing.current_park = {.serial = ++timing.park.started, .start_ns = started};
@@ -557,7 +557,7 @@ void BackingCreateCounters::BeginPark() {
 void BackingCreateCounters::ParkMetadataDone() {
   if (!timing_enabled_) return;
   const auto ended = TimingNowNs();
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   base::Check(failures_.timing.current_park.serial != 0 && park_metadata_end_ns_ == 0,
               "completing absent or repeated lazy park metadata");
   park_metadata_end_ns_ = ended;
@@ -566,7 +566,7 @@ void BackingCreateCounters::ParkMetadataDone() {
 void BackingCreateCounters::ParkStashDone() {
   if (!timing_enabled_) return;
   const auto ended = TimingNowNs();
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   base::Check(park_metadata_end_ns_ != 0 && park_stash_end_ns_ == 0,
               "completing absent or repeated lazy park stash insertion");
   park_stash_end_ns_ = ended;
@@ -575,7 +575,7 @@ void BackingCreateCounters::ParkStashDone() {
 void BackingCreateCounters::EndPark() {
   if (!timing_enabled_) return;
   const auto ended = TimingNowNs();
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   auto& timing = failures_.timing;
   base::Check(timing.current_park.serial != 0, "completing an absent lazy park diagnostic");
   timing.current_park.end_ns = ended;
@@ -592,7 +592,7 @@ void BackingCreateCounters::EndPark() {
 }
 
 void BackingCreateCounters::Failed(bool reserve, const providers::Failure& failure) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   ++(reserve ? failures_.reserve_failures : failures_.ordinary_failures);
   failures_.last_failure_monotonic_ns =
       static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -604,7 +604,7 @@ void BackingCreateCounters::Failed(bool reserve, const providers::Failure& failu
 }
 
 BackingCreateStats BackingCreateCounters::Snapshot() const {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   BackingCreateStats result = failures_;
   result.startup_pool_creates = startup_pool_creates_.load(std::memory_order_relaxed);
   result.reserve_attempts = reserve_attempts_.load(std::memory_order_relaxed);
@@ -614,8 +614,9 @@ BackingCreateStats BackingCreateCounters::Snapshot() const {
 }
 
 BackingCreateCounts BackingCreateCounters::Counts() const {
-  std::lock_guard lock(mutex_);
-  BackingCreateCounts result = failures_;
+  std::scoped_lock lock(mutex_);
+  // Slicing is the point: Counts() returns the counters without the failure detail.
+  BackingCreateCounts result = failures_;  // NOLINT(cppcoreguidelines-slicing)
   result.startup_pool_creates = startup_pool_creates_.load(std::memory_order_relaxed);
   result.reserve_attempts = reserve_attempts_.load(std::memory_order_relaxed);
   result.ordinary_attempts = ordinary_attempts_.load(std::memory_order_relaxed);
@@ -633,7 +634,7 @@ RegionPoolTransfer::RegionPoolTransfer(std::shared_ptr<State> state, std::size_t
 }
 
 RegionPoolTransfer::~RegionPoolTransfer() {
-  std::lock_guard lock(state_->mutex);
+  std::scoped_lock lock(state_->mutex);
   base::Check(settled_, "region pool transfer settles with its catalog transition");
 }
 
@@ -654,7 +655,7 @@ void RegionPoolTransfer::ReturnLocked() {
 }
 
 void RegionPoolTransfer::Settle() {
-  std::lock_guard lock(state_->mutex);
+  std::scoped_lock lock(state_->mutex);
   if (settled_) return;
   base::Check(state_->pending >= pending_, "settled pool overlap remains owned");
   state_->pending -= pending_;
@@ -664,16 +665,17 @@ void RegionPoolTransfer::Settle() {
 }
 
 std::size_t RegionPoolTransfer::pending() const {
-  std::lock_guard lock(state_->mutex);
+  std::scoped_lock lock(state_->mutex);
   return pending_;
 }
 
 std::shared_ptr<RegionPoolTransfer> HandleReserve::BeginTransfer(std::size_t allocation_class,
                                                                  Bytes size, std::size_t count,
                                                                  bool growing) {
-  static_assert(sizeof(RegionPoolTransfer) + sizeof(RegionPoolTransfer::State) + 4 * 64 <=
+  static_assert(sizeof(RegionPoolTransfer) + sizeof(RegionPoolTransfer::State) +
+                    (std::size_t{4} * 64) <=
                 RegionPoolTransfer::kMetadataBytes);
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (!managed_ || settings_.count == 0 || allocation_class != settings_.allocation_class ||
       size != settings_.size || count == 0)
     return {};
@@ -681,13 +683,13 @@ std::shared_ptr<RegionPoolTransfer> HandleReserve::BeginTransfer(std::size_t all
 }
 
 bool HandleReserve::OwnsTransfer(const RegionPoolTransfer& transfer) const {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   return transfer.state_ == transfers_ && !transfer.settled_;
 }
 
 std::optional<providers::BackingId> HandleReserve::Take(std::size_t allocation_class, Bytes size,
                                                         RegionPoolTransfer* transfer) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (settings_.count == 0 || allocation_class != settings_.allocation_class ||
       size != settings_.size || kept_.empty()) {
     return std::nullopt;
@@ -701,7 +703,7 @@ std::optional<providers::BackingId> HandleReserve::Take(std::size_t allocation_c
 
 bool HandleReserve::Keep(std::size_t allocation_class, Bytes size, providers::BackingId backing,
                          RegionPoolTransfer* transfer) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (settings_.count == 0 || allocation_class != settings_.allocation_class ||
       size != settings_.size || HeldLocked() >= ceiling_) {
     return false;
@@ -713,7 +715,7 @@ bool HandleReserve::Keep(std::size_t allocation_class, Bytes size, providers::Ba
 }
 
 bool HandleReserve::BeginRefill() {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (settings_.count == 0 || drained_ || RemainingLocked() >= ceiling_ ||
       (managed_ && grant_ == 0)) {
     return false;
@@ -726,7 +728,7 @@ bool HandleReserve::BeginRefill() {
 
 bool HandleReserve::EndRefill(std::optional<providers::BackingId> created, bool lost,
                               bool known_failure) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   --creating_;
   ++refills_ended_;
   ++version_;
@@ -752,7 +754,7 @@ bool HandleReserve::EndRefill(std::optional<providers::BackingId> created, bool 
 }
 
 bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std::uint64_t* seen) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (!managed_) {
     if (seen != nullptr) *seen = version_;
     return false;
@@ -801,7 +803,7 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
 }
 
 std::size_t HandleReserve::SetCeiling(std::size_t ceiling) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   ceiling_ = std::min(ceiling_, ceiling);
   drained_ = true;  // first: a create in flight is shed when it ends
   std::size_t shed = 0;
@@ -820,13 +822,13 @@ std::size_t HandleReserve::SetCeiling(std::size_t ceiling) {
 }
 
 std::vector<providers::BackingId> HandleReserve::TakeShed() {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   return std::exchange(shed_, {});
 }
 
 void HandleReserve::Shed(std::size_t released, std::span<const providers::BackingId> refused,
                          std::size_t lost) {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   shedding_ -= std::min(shedding_, released + refused.size() + lost);
   settled_total_ += released + refused.size() + lost;
   refused_total_ += refused.size() + lost;
@@ -841,7 +843,7 @@ void HandleReserve::Shed(std::size_t released, std::span<const providers::Backin
 }
 
 std::vector<providers::BackingId> HandleReserve::TakeAll() {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   std::vector<providers::BackingId> all = std::exchange(kept_, {});
   all.insert(all.end(), shed_.begin(), shed_.end());
   shedding_ -= std::min(shedding_, shed_.size());
@@ -852,7 +854,7 @@ std::vector<providers::BackingId> HandleReserve::TakeAll() {
 }
 
 HandleReserve::ShedMark HandleReserve::Mark() const {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   // Refusals from the latest Rebalance on, not from now: the shed that a
   // charge's Rebalance posted wakes the lane, which may refuse it before
   // the charge's thread marks it (Flake2). Counted then, it would read as
@@ -868,8 +870,10 @@ HandleReserve::ShedMark HandleReserve::Mark() const {
     // released. One within the headroom is the pool regrowing: not waited for.
     const std::size_t most = std::min(allowed_, ceiling_);
     const std::size_t held = kept_.size() + lost_ + creating_;
+    // NOLINTBEGIN(readability-avoid-nested-conditional-operator): parenthesized, one statement
     const std::size_t owed =
         drained_ ? creating_ : (held > most ? std::min(creating_, held - most) : 0);
+    // NOLINTEND(readability-avoid-nested-conditional-operator)
     if (owed != 0) {
       mark.refills += creating_;
       mark.shed += owed;
@@ -879,14 +883,14 @@ HandleReserve::ShedMark HandleReserve::Mark() const {
 }
 
 bool HandleReserve::Settled(const ShedMark& mark) const {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   // An owed create that landed kept after all (the headroom rose
   // meanwhile) was never shed: what was shed by then is the target.
   return refills_ended_ >= mark.refills && settled_total_ >= std::min(mark.shed, shed_total_);
 }
 
 bool HandleReserve::Fits(const ShedMark& mark, std::size_t* excess) const {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (!managed_) return true;
   const std::size_t held = kept_.size() + lost_;
   const std::size_t past = held > allowed_ ? held - allowed_ : 0;
@@ -896,7 +900,7 @@ bool HandleReserve::Fits(const ShedMark& mark, std::size_t* excess) const {
 }
 
 std::size_t HandleReserve::target() const {
-  std::lock_guard lock(mutex_);
+  std::scoped_lock lock(mutex_);
   if (!managed_) return ceiling_;
   const std::size_t remaining = RemainingLocked();
   const std::size_t aim = grant_ > SIZE_MAX - remaining ? SIZE_MAX : remaining + grant_;
@@ -1467,7 +1471,7 @@ void BackingService::Handle(DeviceCommand& command) {
   {
     // A new version if it was set: the scheduler's next Rebalance sheds
     // the refused handles again instead of skipping unchanged inputs.
-    std::lock_guard lock(reserve_.mutex_);
+    std::scoped_lock lock(reserve_.mutex_);
     if (std::exchange(reserve_.shed_refused_, false)) ++reserve_.version_;
   }
   if (const auto* work = std::get_if<BackingWork>(&command.work)) {
@@ -1553,7 +1557,7 @@ PoolChurnCounts BackingService::pool_churn() const {
                         .refill_ns = refill_ns_.load(std::memory_order_relaxed),
                         .releases = released_.load(std::memory_order_acquire),
                         .release_ns = release_ns_.load(std::memory_order_relaxed)};
-  std::lock_guard lock(reserve_.mutex_);
+  std::scoped_lock lock(reserve_.mutex_);
   churn.sheds = reserve_.shed_events_;
   churn.shed_handles = reserve_.shed_handles_;
   return churn;
@@ -1561,7 +1565,7 @@ PoolChurnCounts BackingService::pool_churn() const {
 
 void BackingService::NotifyDrain() {
   {
-    std::lock_guard lock(mu_);  // a drain's wait sees it, or is not yet waiting
+    std::scoped_lock lock(mu_);  // a drain's wait sees it, or is not yet waiting
   }
   cv_.notify_all();
 }
@@ -1585,7 +1589,7 @@ std::size_t BackingService::Preallocate(std::size_t count, std::string* failure)
       {
         // The ceiling falls to what the pool holds, the backing an unknown
         // outcome may have made counted in it, so nothing it keeps is shed.
-        std::lock_guard lock(reserve_.mutex_);
+        std::scoped_lock lock(reserve_.mutex_);
         if (created.error().error == providers::ProviderError::kUnknown) ++reserve_.lost_;
         reserve_.ceiling_ = std::min(reserve_.ceiling_, reserve_.RemainingLocked());
         reserve_.grant_ = 0;
@@ -1666,7 +1670,7 @@ void BackingService::RestoreReserve() {
 }
 
 bool BackingService::ReleaseReserve() {
-  std::lock_guard lock(mu_);
+  std::scoped_lock lock(mu_);
   if (memory_ == nullptr) return true;
   bool released = true;
   for (const providers::BackingId backing : reserve_.TakeAll()) {
@@ -1695,7 +1699,7 @@ bool BackingService::Turn() {
 
 void BackingService::Run() {
   {
-    std::lock_guard lock(mu_);
+    std::scoped_lock lock(mu_);
     worker_running_ = true;
   }
   const std::stop_token never;
@@ -1719,7 +1723,7 @@ void BackingService::Run() {
   }
   (void)ReleaseShed();
   {
-    std::lock_guard lock(mu_);
+    std::scoped_lock lock(mu_);
     worker_running_ = false;
   }
   cv_.notify_all();

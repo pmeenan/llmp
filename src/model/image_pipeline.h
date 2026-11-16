@@ -79,6 +79,9 @@ struct ImageDenoiserProfile {
 };
 
 // The VAE's decoder.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ImageVaeProfile {
   std::uint32_t z_dim = 0;
   std::uint32_t base = 0;  // the decoder's base width
@@ -91,6 +94,7 @@ struct ImageVaeProfile {
   std::vector<float> latents_mean{};  // z_dim each
   std::vector<float> latents_std{};
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The flow-matching scheduler.
 struct ImageSchedulerProfile {
@@ -114,6 +118,9 @@ struct ImageProfile {
 // (spec/mappings/qwen_image.h). A layer's or a block's pattern holds
 // "{layer}" once, its index; a VAE name is a prefix (a block's, a
 // convolution's) and a suffix.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ImageTextNames {
   std::string_view embedding{};
   std::array<std::string_view, 11> layer{};  // in TextTensor order
@@ -146,6 +153,7 @@ struct ImageVaeNames {
   std::string_view weight{};
   std::string_view bias{};
 };
+// NOLINTEND(readability-redundant-member-init)
 struct ImageNames {
   ImageTextNames text;
   ImageDenoiserNames denoiser;
@@ -237,6 +245,9 @@ std::vector<ImageTensor> DenoiserTensors(const ImageDenoiserProfile& p,
 std::vector<ImageTensor> VaeDecoderTensors(const ImageVaeProfile& p, const ImageVaeNames& names);
 
 // A resource as the binder sees it.
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers in
+// includers.
 struct ImageResource {
   std::vector<std::string> roles;
   std::string_view family;  // Legacy caller-side hint when actual_format is absent.
@@ -245,6 +256,7 @@ struct ImageResource {
   std::optional<format::TensorFormat> actual_format{};  // Artifact's source encoding and layout.
   format::PartRole part = format::PartRole::kData;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 // The resource index for each tensor, in the list's order; refused, naming
 // the tensor, if one is missing or its stored format, part or shape differs,

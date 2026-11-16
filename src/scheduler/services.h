@@ -201,12 +201,13 @@ class HandleReserve {
   HandleReserve& operator=(const HandleReserve&) = delete;
   HandleReserve(HandleReserve&&) = delete;
   HandleReserve& operator=(HandleReserve&&) = delete;
+  ~HandleReserve() = default;
   // One shared State allocation, including its shared_ptr control block and
   // allocator/alignment allowance. The node pays this before lane construction,
   // even without a dedicated pool; standalone lanes are their caller's.
   static constexpr std::uint64_t MetadataBytes() { return sizeof(RegionPoolTransfer::State) + 64; }
   bool Holds(std::size_t allocation_class, Bytes size) const {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return settings_.count != 0 && allocation_class == settings_.allocation_class &&
            size == settings_.size;
   }
@@ -225,14 +226,14 @@ class HandleReserve {
   bool OwnsTransfer(const RegionPoolTransfer& transfer) const;
   // Startup preallocation's (BackingService::Preallocate).
   void KeepUnchecked(providers::BackingId backing) {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     kept_.push_back(backing);
     ++version_;
   }
   // A create the lane made for anything but the pool (a load's own):
   // it took headroom the grant may have counted on.
   void Created(RegionPoolTransfer* transfer = nullptr) {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (managed_ && grant_ != 0) --grant_;
     if (transfer != nullptr) transfer->ConsumeLocked();
   }
@@ -265,7 +266,7 @@ class HandleReserve {
   // moves bytes from the occupancy and adds none. Returns how many it shed.
   std::size_t SetCeiling(std::size_t ceiling);
   void RestoreCeiling() {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     ceiling_ = settings_.count;
     drained_ = false;
     ++version_;
@@ -277,30 +278,30 @@ class HandleReserve {
   std::vector<providers::BackingId> TakeAll();
   // Managed from now on, granted `grant` creates.
   void Manage(std::size_t grant) {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     managed_ = true;
     grant_ = grant;
     ++version_;
   }
   ReserveSettings settings() const {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return settings_;
   }
   std::size_t size() const {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return kept_.size();
   }
   // What it aims to hold now: its ceiling unmanaged; managed, what it holds
   // and may still create, within the ceiling.
   std::size_t target() const;
   std::size_t shedding() const {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return shedding_;
   }
   // Handles a drain waits for: shed and not yet released, or being
   // created (a drained pool sheds what a create in flight makes).
   std::size_t settling() const {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return shedding_ + creating_;
   }
   // Moves whenever what it holds, or may create, changes (any thread).
@@ -744,7 +745,7 @@ class BackingService {
   // provider is the lane's alone, so a DrainReserve meanwhile waits for the
   // lane instead of calling the provider beside it (device_memory.h).
   void Starting() {
-    std::lock_guard lock(mu_);
+    std::scoped_lock lock(mu_);
     worker_running_ = true;
   }
   // Backing kept for a handoff: read only while the lane is idle (tests,

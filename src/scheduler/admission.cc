@@ -353,7 +353,11 @@ std::expected<void, std::string> Admission::CheckInvariants() const {
   const auto fail = [&](std::string message) {
     if (!bad) bad = std::move(message);
   };
-  std::size_t granted = 0, queued = 0, waiting = 0, running = 0, paused = 0;
+  std::size_t granted = 0;
+  std::size_t queued = 0;
+  std::size_t waiting = 0;
+  std::size_t running = 0;
+  std::size_t paused = 0;
   requests_.ForEach([&](RequestId id, const Request& request) {
     const bool admitted = request.state != RequestState::kQueued;
     if (admitted != request.grant.has_value() || request.state == RequestState::kRetired) {
@@ -410,6 +414,8 @@ std::expected<void, std::string> Admission::CheckInvariants() const {
     fail(std::format("admission {}: {} paused request but {} substitute", domain_.ToString(),
                      paused_ ? "a" : "no", substitute_ ? "a" : "no"));
   }
+  // paused_ and substitute_ are checked together above; a mismatch already set `bad`.
+  // NOLINTBEGIN(bugprone-unchecked-optional-access)
   if (!bad && paused_) {
     const Request* held = requests_.Find(*paused_);
     const Request* substitute = requests_.Find(*substitute_);
@@ -422,6 +428,7 @@ std::expected<void, std::string> Admission::CheckInvariants() const {
                       domain_.ToString(), paused_->ToString(), substitute_->ToString()));
     }
   }
+  // NOLINTEND(bugprone-unchecked-optional-access)
   if (!bad && ledger_.HasResumption(domain_) != paused_.has_value()) {
     fail(std::format("admission {}: the ledger {} a promised resumption, but {} pause is open",
                      domain_.ToString(), ledger_.HasResumption(domain_) ? "holds" : "does not hold",

@@ -582,7 +582,9 @@ std::size_t ParseWorkingBytes(std::string_view text) {
 }
 
 std::optional<std::size_t> ParseWorkingBytesBound(std::size_t input_bytes) {
-  std::size_t nodes = 0, tables = 0, total = 0;
+  std::size_t nodes = 0;
+  std::size_t tables = 0;
+  std::size_t total = 0;
   if (__builtin_add_overflow(input_bytes, std::size_t{1}, &nodes) ||
       __builtin_mul_overflow(nodes, kNodeBytes + (2 * sizeof(std::uint32_t)), &tables) ||
       __builtin_add_overflow(tables, input_bytes, &total))

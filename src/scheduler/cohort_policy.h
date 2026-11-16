@@ -59,6 +59,8 @@ class CohortPolicy {
   enum class Point : std::uint8_t { kPass, kAdmit, kWait, kEnd };
 
   // The queue as a cohort sees it at one look (Look).
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers.
   struct Queue {
     Head head = Head::kEmpty;
     // The first request for another model, anywhere in the queue: a turn
@@ -79,6 +81,7 @@ class CohortPolicy {
     bool stopped = false;              // kEnd: the runtime stops or the backend failed
     Clock::time_point now{};           // kPass
   };
+  // NOLINTEND(readability-redundant-member-init)
   struct Action {
     bool yield_for_switch = false;  // kPass: ask every member to pause for a switch
     // kPass: the turn ended with a release waiting: answer it busy (409).
@@ -125,9 +128,11 @@ class CohortPolicy {
       }
     }
     if (!queue.empty()) {
+      // NOLINTBEGIN(readability-avoid-nested-conditional-operator): flat selection chain
       seen.head = seen.other == std::size_t{0} ? Head::kOtherModel
                   : supports(queue.front())    ? Head::kCompatible
                                                : Head::kIncompatible;
+      // NOLINTEND(readability-avoid-nested-conditional-operator)
     }
     return seen;
   }

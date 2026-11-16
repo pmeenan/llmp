@@ -12,6 +12,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <ranges>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -59,8 +60,8 @@ std::expected<ResolvedPath, std::string> ResolvePath(const fs::path& path) {
   }
   result.exists = missing.empty();
   result.resolved = result.existing;
-  for (auto part = missing.rbegin(); part != missing.rend(); ++part) {
-    result.resolved /= *part;
+  for (const auto& part : std::views::reverse(missing)) {
+    result.resolved /= part;
   }
   return result;
 }

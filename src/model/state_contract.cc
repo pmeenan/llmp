@@ -336,10 +336,12 @@ std::expected<StateLayoutDerived, std::string> Place(
         return Refused(std::format("layer {} state {} cannot start at its bank's unaligned end",
                                    layer, t.name));
       }
+      // NOLINTBEGIN(readability-avoid-nested-conditional-operator): flat selection chain
       const auto offset = extent == 0                                 ? std::optional(s.bytes)
                           : t.bank_with_previous                      ? std::optional(end)
                           : *bytes >= extent && GrowsWithPositions(t) ? Pad(end, extent)
                                                                       : Pad(end, 256);
+      // NOLINTEND(readability-avoid-nested-conditional-operator)
       const auto item_end = offset ? Add(*offset, *bytes) : std::nullopt;
       const auto next = item_end ? Pad(*item_end, tensor_align) : std::nullopt;
       if (!next) {
@@ -841,8 +843,8 @@ std::expected<CheckpointStateByteComparison, std::string> MeasureMutableVsWholeP
   std::vector<std::size_t> extent_indices;
   for (const auto& r : *used_ranges) {
     if (r.bytes == 0) continue;
-    const std::size_t first = static_cast<std::size_t>(r.offset / page_extent);
-    const std::size_t last = static_cast<std::size_t>((r.offset + r.bytes - 1) / page_extent);
+    const auto first = static_cast<std::size_t>(r.offset / page_extent);
+    const auto last = static_cast<std::size_t>((r.offset + r.bytes - 1) / page_extent);
     for (std::size_t ext = first; ext <= last; ++ext) {
       extent_indices.push_back(ext);
     }

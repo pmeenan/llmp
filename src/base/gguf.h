@@ -78,6 +78,9 @@ enum class Fault : std::uint8_t {
   kDuplicate,  // a key or tensor name twice
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
+// Explicit {} member initializers stay: removing them broke -Werror=missing-field-initializers
+// in includers.
 struct Error {
   Fault fault = Fault::kMalformed;
   std::string_view reason{};  // static text; nothing from the file
@@ -131,6 +134,7 @@ struct Header {
   // The key's value, if the header has it.
   const KeyValue* Find(std::string_view key) const;
 };
+// NOLINTEND(readability-redundant-member-init)
 
 std::expected<Header, Error> Parse(std::span<const std::byte> bytes, const Limits& limits = {});
 // The header through its metadata only, from a prefix of a file that

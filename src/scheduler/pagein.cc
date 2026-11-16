@@ -870,7 +870,7 @@ bool Scheduler::RetryBlocked() {
 // Evictions -------------------------------------------------------------------------
 
 std::expected<Readiness, WorkError> Scheduler::Evict(TaskId task, catalog::ExtentId extent,
-                                                     EvictOptions options) {
+                                                     const EvictOptions& options) {
   TaskRecord* record = Record(task);
   const std::optional<TaskView> view = tasks_.Describe(task);
   if (record == nullptr || record->finished || !view || view->cancelled) {

@@ -45,7 +45,7 @@ constexpr std::array<std::uint8_t, 192> kSecret = {
 };
 
 inline std::uint32_t ReadLE32(const void* ptr) {
-  std::uint32_t v;
+  std::uint32_t v = 0;
   std::memcpy(&v, ptr, sizeof(v));
   if constexpr (std::endian::native != std::endian::little) {
     v = std::byteswap(v);
@@ -54,7 +54,7 @@ inline std::uint32_t ReadLE32(const void* ptr) {
 }
 
 inline std::uint64_t ReadLE64(const void* ptr) {
-  std::uint64_t v;
+  std::uint64_t v = 0;
   std::memcpy(&v, ptr, sizeof(v));
   if constexpr (std::endian::native != std::endian::little) {
     v = std::byteswap(v);
@@ -453,7 +453,7 @@ Xxh3& Xxh3::Update(std::span<const std::byte> bytes) {
 void Xxh3::DigestLong(std::uint64_t* acc_out) const {
   std::memcpy(acc_out, acc_.data(), sizeof(acc_));
   const std::uint8_t* last_stripe_ptr = nullptr;
-  std::array<std::uint8_t, 64> temp_last_stripe;
+  std::array<std::uint8_t, 64> temp_last_stripe{};
   if (buffered_ >= 64) {
     const std::size_t nb_stripes = (buffered_ - 1) / 64;
     std::size_t stripes_so_far = nb_stripes_so_far_;
@@ -474,7 +474,7 @@ std::uint64_t Xxh3::Finish64() {
   if (total_len_ <= 240) {
     return Hash64(buffer_.data(), total_len_);
   }
-  std::array<std::uint64_t, 8> acc;
+  std::array<std::uint64_t, 8> acc{};
   DigestLong(acc.data());
   return FinalizeLong64(acc.data(), kSecret.data(), total_len_);
 }
@@ -485,7 +485,7 @@ Xxh3Digest Xxh3::Finish() {
   if (total_len_ <= 240) {
     return ToDigest(Hash128(buffer_.data(), total_len_));
   }
-  std::array<std::uint64_t, 8> acc;
+  std::array<std::uint64_t, 8> acc{};
   DigestLong(acc.data());
   return ToDigest(FinalizeLong128(acc.data(), kSecret.data(), total_len_));
 }
