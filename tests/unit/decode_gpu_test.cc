@@ -2776,6 +2776,9 @@ TEST_F(DecodeGpuTest, SelectedGroupedAdaptersRunActOrderExperts) {
     EXPECT_FALSE((*call)->Bind(*at, *launch, {.base = base, .bytes = scratch - 16}));  // short
     auto bound = (*call)->Bind(*at, *launch, {.base = base, .bytes = scratch});
     ASSERT_TRUE(bound) << Failed(bound)->detail;
+    // Pageable uploads may still be in flight; the non-blocking stream does
+    // not wait for them (Flake2).
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     ASSERT_TRUE((*bound)->Run(native));
     ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
     check(y, resident ? "resident" : "routed");

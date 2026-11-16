@@ -1089,6 +1089,32 @@ TEST_F(PagedNodePool, AChargeWaitsForACreateInFlightPastItsHeadroom) {
   EXPECT_TRUE(WithinBudget());
 }
 
+// Flake2: the shed a charge's Rebalance posts wakes the lane, which may
+// refuse its release before the charging thread takes its mark. The mark
+// still counts that refusal as since its shed, so the charge is refused
+// (the timing AChargeWhoseShedIsRefusedIsRefusedItself met only under
+// load, here in order on one thread); a release that succeeded first fits.
+TEST(HandleReserveMark, ARefusalBeforeTheMarkOfItsShedStillDoesNotFit) {
+  for (const bool refuse : {true, false}) {
+    sc::HandleReserve reserve({.allocation_class = 0, .size = Bytes(kExtent), .count = 12});
+    for (std::uint32_t i = 0; i < 12; ++i) reserve.KeepUnchecked(pr::BackingId(i, 1));
+    reserve.Manage(0);
+    ASSERT_TRUE(reserve.Rebalance(10, 0));  // the charge's: sheds two
+    const std::vector<pr::BackingId> shed = reserve.TakeShed();
+    ASSERT_EQ(shed.size(), 2U);
+    if (refuse) {
+      reserve.Shed(0, shed, 0);
+    } else {
+      reserve.Shed(shed.size(), {}, 0);
+    }
+    const auto mark = reserve.Mark();  // only now, on the charging thread
+    EXPECT_TRUE(reserve.Settled(mark));
+    std::size_t excess = 0;
+    EXPECT_EQ(reserve.Fits(mark, &excess), !refuse);
+    if (refuse) EXPECT_EQ(excess, 2U);
+  }
+}
+
 // G3's S2: a release the provider refuses leaves the handle in the pool, so
 // the charge that displaced it is refused cleanly (its catalog charge
 // returned, a shortfall reported, nothing allocated) instead of letting

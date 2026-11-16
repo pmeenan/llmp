@@ -312,7 +312,11 @@ class HandleReserve {
   struct ShedMark {
     std::uint64_t shed = 0;     // handles shed before the mark, plus owed creates
     std::uint64_t refills = 0;  // refills that must have ended
-    std::uint64_t refused = 0;  // refusals and unknown outcomes seen at the mark
+    // Refusals and unknown outcomes seen at the latest Rebalance: the
+    // charge's own shed, posted before the mark, may already have been
+    // refused by the time the mark is taken (the lane is woken by it), and
+    // must still count as since the mark.
+    std::uint64_t refused = 0;
   };
   ShedMark Mark() const;
   // Every handle shed before `mark` released (or refused), and the creates it
@@ -320,7 +324,8 @@ class HandleReserve {
   bool Settled(const ShedMark& mark) const;
   // After Settled(mark): whether what the pool holds is within the latest
   // Rebalance's headroom. False when a shed was skipped (an earlier refusal)
-  // or a release since the mark was refused or its outcome unknown: the
+  // or a release since the Rebalance before the mark was refused or its
+  // outcome unknown: the
   // handles are still there, and memory allocated beside them would exceed
   // the budget (G3's S2). `excess`: how many handles past it.
   bool Fits(const ShedMark& mark, std::size_t* excess = nullptr) const;
@@ -359,6 +364,8 @@ class HandleReserve {
   std::uint64_t settled_total_ = 0;
   std::uint64_t refills_ended_ = 0;
   std::uint64_t refused_total_ = 0;
+  // refused_total_ at the latest managed Rebalance (Mark).
+  std::uint64_t refused_at_rebalance_ = 0;
   std::uint64_t shed_events_ = 0;   // shedding Rebalances and ends of refills (G7)
   std::uint64_t shed_handles_ = 0;  // the handles they shed
   std::atomic<std::uint64_t>& version_ = transfers_->version;

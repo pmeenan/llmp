@@ -3928,6 +3928,35 @@ kernel cause or a new reference speed gate.
       looping GPU test binaries failed 157/200 runs before and passed 100/100
       after (20/20 alone).
 
+### Plan entry Flake2
+
+- [x] **Flake2** (2026-11-15): two tests failed intermittently only in the loaded
+      `-LE 'models|timing' -j6` set and passed alone.
+      (1) `PagedNodePool.AChargeWhoseShedIsRefusedIsRefusedItself` (D2f-2, FILL4 and
+      P6a-2f merged runs on spark-b): a real bug. A charge's transaction calls
+      `Scheduler::RebalancePool`, which sheds pool handles and wakes the backing
+      lane; only then does the charging thread take its `HandleReserve::Mark` in
+      `SettleShed`. When the lane refused the release in that gap, the mark already
+      counted the refusal, `unshed_` (computed at the rebalance) was 0, and `Fits`
+      passed, so the charge allocated beside the refused handles, past the budget.
+      The mark now counts refusals from the latest managed rebalance on
+      (`refused_at_rebalance_`); a later rebalance sees an earlier refusal as
+      `unshed_`, or re-sheds once the lane's next command clears it.
+      `HandleReserveMark.ARefusalBeforeTheMarkOfItsShedStillDoesNotFit` drives
+      that order on one thread. (2) `Qwen38FastTest.HcPrepCombinesNormalizesAndInjects`
+      (NMSE ~1e55, spark): CatFlake's harness race. A bare `cudaMemset` of the
+      blob's 0x6d guard fill on the legacy stream was not ordered with the
+      provider's non-blocking work stream, so it could land after the kernel
+      wrote (0x6d6d6d6d is 4.6e27 as a float). The test now synchronizes the
+      device before running, as do a pageable re-upload in the same file and two
+      in `DecodeGpuTest.SelectedGroupedAdaptersRunActOrderExperts` (latent, never
+      seen failing). Proof (cross builds; written down before the after runs):
+      on spark-b, 20 parallel copies x 500 repeats, the original test failed
+      100/10,000 before and 0/10,000 after (the new test 10,000/10,000 before,
+      0 after); on spark, 4 parallel copies x 40, HcPrep failed 76/160 (and
+      81/160) before at NMSE 8e52 to 2e56, and passed 160/160 after;
+      `SelectedGroupedAdaptersRunActOrderExperts` passed 80/80. No tolerances changed.
+
 ### Plan entry J1c follow-up
 
 - [x] **J1c follow-up**: plans are keyed per slot (~0.11 s lowering on each

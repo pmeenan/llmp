@@ -926,6 +926,10 @@ TEST_F(Qwen38FastTest, HcPrepCombinesNormalizesAndInjects) {
     const auto guarded = Allocate(blob_bytes + 512);
     TensorArena::Bind(blob, guarded + 256);
     ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(guarded), 0x6d, blob_bytes + 512), cudaSuccess);
+    // The legacy stream's memset must land before the kernel writes the
+    // blob on the provider's non-blocking stream, which does not wait for
+    // it (Flake2: 0x6d6d6d6d floats, NMSE ~1e55, under a loaded GPU).
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     Run({blob});
     EXPECT_EQ(PlannedFor(blob),
               kg::HcPrepVectorExtents(static_cast<std::uint64_t>(width),
@@ -2032,6 +2036,8 @@ TEST_F(Qwen38FastTest, LoweredBf16ProductsPreserveThreeAndFourDimensionalInputs)
         ASSERT_EQ(cudaMemcpy(native_x->data, xb.data(), xb.size() * sizeof(std::uint16_t),
                              cudaMemcpyHostToDevice),
                   cudaSuccess);
+      // A pageable upload may still be in flight on return (Flake2).
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       Run({result});
       std::vector<double> expected(n * columns);
       for (std::size_t column = 0; column < columns; ++column) {

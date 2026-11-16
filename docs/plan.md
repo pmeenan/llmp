@@ -477,6 +477,7 @@ D1, D2 and T9 landed; details in the audit above):
       and whether running them eager, capturing ahead, or keying them coarser pays;
       measure against main with the per-phase `capture` counters in `report_json`.
 - [x] **CatFlake** (2026-11-13; fixed 2026-11-14): `ComponentsCatalogGpuTest.EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu` failed intermittently under the full `-LE 'models|timing' -j6` set (S1b's `embedding.token/f32` gap 1.76 against 0.02; HDraft-b's `ffn.glu q8_0` 0.84 against 0.25), never alone. [Record](m35-record.md#plan-entry-catflake).
+- [x] **Flake2** (2026-11-15): `PagedNodePool.AChargeWhoseShedIsRefusedIsRefusedItself` and `Qwen38FastTest.HcPrepCombinesNormalizesAndInjects` failed intermittently under the loaded `-LE 'models|timing' -j6` set; a real shed-mark race in the pool and a test-harness stream race. [Record](m35-record.md#plan-entry-flake2).
 - [ ] **PScope follow-ups** (PScope landed 2026-11-13: shared prefixes are
       node-wide per model across API keys, D-055 owner note): (F7)
       `BeginScoringPrompt(resume=true)` passes `fresh=false` and may reach

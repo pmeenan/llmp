@@ -766,6 +766,7 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
   // shed again here, after the lane's next command.
   const std::size_t most = std::min(allowed, ceiling_);
   allowed_ = allowed;
+  refused_at_rebalance_ = refused_total_;
   std::size_t shed = 0;
   if (!shed_refused_ && HeldLocked() > most) {
     shed = std::min(kept_.size(), HeldLocked() - most);
@@ -852,7 +853,15 @@ std::vector<providers::BackingId> HandleReserve::TakeAll() {
 
 HandleReserve::ShedMark HandleReserve::Mark() const {
   std::lock_guard lock(mutex_);
-  ShedMark mark{.shed = shed_total_, .refills = refills_ended_, .refused = refused_total_};
+  // Refusals from the latest Rebalance on, not from now: the shed that a
+  // charge's Rebalance posted wakes the lane, which may refuse it before
+  // the charge's thread marks it (Flake2). Counted then, it would read as
+  // settled before the mark, and the charge would allocate beside the
+  // refused handles. A refusal between that Rebalance and a later one is
+  // seen by the later one's unshed_ (the handles are back in kept_), or,
+  // once the lane's next command cleared shed_refused_, shed again there
+  // and counted in this mark.
+  ShedMark mark{.shed = shed_total_, .refills = refills_ended_, .refused = refused_at_rebalance_};
   if (creating_ != 0) {
     // A refill in flight past the headroom (or the ceiling, or any while
     // drained) is shed when it lands: the mark waits for it to end and be
