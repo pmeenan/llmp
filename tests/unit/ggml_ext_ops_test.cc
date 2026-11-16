@@ -207,6 +207,9 @@ class GgmlExtOpsTest : public ::testing::Test {
   void RunRuntimeOwnerAttention();
   void RunBoundedOwnerAttention();
   void RunMultiCarrierCohortAttention();
+  void RunScaledOwnerAttention(std::uint64_t d, std::uint64_t heads, std::uint64_t kv,
+                               std::span<const std::uint64_t> widths, float scale,
+                               std::string_view implementation);
   void RunScheduleProductsCrossFamilyScreen();
   void SmallOwnerControl(std::uint32_t cap, std::uint32_t small_owners = 0);
   void BoundedOwnerControl(std::uint32_t cap);
@@ -9532,6 +9535,237 @@ TEST_F(GgmlExtOpsTest, CommonOwnerAttentionBoundedRootsValuesAndReplay) {
 
 TEST_F(GgmlExtOpsTest, CommonOwnerAttentionMultiCarrierCohortEndToEndAndReplay) {
   RunMultiCarrierCohortAttention();
+}
+
+// Slice AttnSeg: the common owner recipe with a score scale other than 1
+// (attention.dense's scale_scores, the dense decoders' decode), each owner
+// one row at the end of its own cache read at its own width (bounded roots
+// under the widest mask), planned, lowered and run as the owner_attention
+// rewrite emits it, against a direct FP64 evaluation; a captured replay
+// gives the same bits.
+void GgmlExtOpsTest::RunScaledOwnerAttention(std::uint64_t d, std::uint64_t heads, std::uint64_t kv,
+                                             std::span<const std::uint64_t> widths, float scale,
+                                             std::string_view implementation) {
+  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  const auto n = static_cast<std::uint32_t>(widths.size());
+  const std::uint64_t cells = *std::ranges::max_element(widths), mask_rows = 32;
+  SCOPED_TRACE(std::format("D{} {} over {}, {} owners to {} cells, scale {}", d, heads, kv, n,
+                           cells, scale));
+  ir::Builder b;
+  b.SetOwner(0);
+  const auto q_input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d, heads, 1, n})));
+  const auto mask = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({cells, mask_rows, 1, n})));
+  // Inputs kept, so no result takes their place between runs.
+  b.Keep(q_input);
+  b.Keep(mask);
+  std::vector<ir::TensorId> sources{b.Permute(q_input, {0, 2, 1, 3}), mask};
+  std::vector<ir::TensorId> k_in, v_in;
+  for (const bool values : {false, true}) {
+    for (std::uint32_t o = 0; o < n; ++o) {
+      b.SetOwner(static_cast<std::uint8_t>(o));
+      const auto t = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({d, kv, widths[o]})));
+      b.Keep(t);
+      (values ? v_in : k_in).push_back(t);
+      sources.push_back(b.Permute(t, {0, 2, 1, 3}));
+    }
+  }
+  b.SetJoined();
+  const auto out =
+      b.Fused(ir::FusedKind::kOwnerAttention, sources,
+              ir::OwnerAttnParams{.attn = {.scale = scale, .accumulate = ir::Accumulate::kF32},
+                                  .owners = n})[0];
+  b.SetOwner(0);
+  const auto zero = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d, heads, 1, n})));
+  b.Keep(zero);
+  b.Output(b.Add(out, zero));
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+  const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+  auto plan = pl::Plan(graph->Clone(), registry, {.device_class = "owner-test", .arch = arch}, {},
+                       {.staged = staged,
+                        .written = kg::WrittenBytes,
+                        .within = kg::WithinRoot,
+                        .activation_alignment = 256,
+                        .alignment_staged = staged});
+  ASSERT_TRUE(plan) << plan.error().detail;
+  ASSERT_TRUE(std::ranges::any_of(plan->steps, [&](const auto& step) {
+    return registry.at(step.implementation).name == kg::kFlashAttnOwnersCommonName;
+  }));
+  const co::GraphBuildIO io{
+      .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+  kn::Addresses addresses{};
+  addresses.activation_alignment = 256;
+  const auto choices = kg::DeviceChoicesOf(launch());
+  auto measured = kg::LowerStep({*plan, io, addresses}, registry, choices);
+  ASSERT_TRUE(measured) << measured.error().detail;
+  addresses.activation_bytes = std::max(plan->placement.extent, measured->extent);
+  addresses.activations = Allocate(addresses.activation_bytes);
+  auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+  ggml_tensor* node = nullptr;
+  for (const auto& step : lowered->plan.steps)
+    for (auto* t : step.nodes)
+      if (kg::FlashAttnOwnersCommonFromNode(t)) node = t;
+  ASSERT_NE(node, nullptr);
+  const auto inputs = kg::FlashAttnOwnersCommonFromNode(node);
+  ASSERT_TRUE(inputs) << inputs.error().detail;
+  EXPECT_EQ(inputs->scale, scale);
+  auto plan_common = kg::PlanFlashAttnOwnersCommon(launch(), *inputs);
+  ASSERT_TRUE(plan_common) << plan_common.error().detail;
+  EXPECT_EQ(plan_common->columns == 1 && plan_common->group == 1 ? "runtime"
+            : plan_common->group > 1                             ? "grouped"
+                                                                 : "columns",
+            implementation);
+  auto scratch = kg::PlanScratch(launch(), lowered->plan);
+  ASSERT_TRUE(scratch) << scratch.error().detail;
+  const auto workspace = Allocate(std::max<std::uint64_t>(*scratch, 256U));
+  auto paid = LaunchContext::Create(
+      0, *execution_, stream_,
+      {.base = workspace, .size = Bytes(std::max<std::uint64_t>(*scratch, 256U))});
+  ASSERT_TRUE(paid);
+  auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+  ASSERT_TRUE(bound) << bound.error().detail;
+  const auto run = [&](LaunchContext& context) { return bound->Run(context); };
+
+  const auto qdata = Normal(9100, d * heads * n, 1.0F);
+  std::vector<std::vector<ggml_fp16_t>> k_cache, v_cache;
+  for (std::uint32_t o = 0; o < n; ++o) {
+    k_cache.push_back(Halves(Normal(9200 + o, d * kv * widths[o], 1.0F)));
+    v_cache.push_back(Halves(Normal(9300 + o, d * kv * widths[o], 1.0F)));
+  }
+  // Owner o sees its first widths[o] - 7 * o - 1 cells (a decode row a
+  // little short of its read's end).
+  std::vector<std::uint64_t> seen(n);
+  std::vector<ggml_fp16_t> masks(cells * mask_rows * n, ggml_fp32_to_fp16(-INFINITY));
+  for (std::uint32_t o = 0; o < n; ++o) {
+    seen[o] = widths[o] - (7 * o) - 1;
+    std::fill_n(masks.begin() + static_cast<std::ptrdiff_t>(o * mask_rows * cells), seen[o],
+                ggml_fp16_t{0});
+  }
+  const std::vector<float> zeros(d * heads * n, 0.0F);
+  const auto upload = [&](ir::TensorId tensor, const auto& data) {
+    const auto at = std::ranges::find(lowered->inputs, tensor, &kn::InputSlot::tensor);
+    ASSERT_NE(at, lowered->inputs.end());
+    ASSERT_EQ(at->bytes, data.size() * sizeof(data[0]));
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(at->device_address), data.data(), at->bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+  };
+  upload(q_input, qdata);
+  upload(mask, masks);
+  upload(zero, zeros);
+  for (std::uint32_t o = 0; o < n; ++o) {
+    upload(k_in[o], k_cache[o]);
+    upload(v_in[o], v_cache[o]);
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_TRUE(run(**paid));
+  const auto eager = Download(node);
+  ASSERT_EQ(eager.size(), d * heads * n);
+  double worst = 0.0;
+  for (std::uint32_t o = 0; o < n; ++o) {
+    for (std::uint64_t h = 0; h < heads; ++h) {
+      const auto kvh = h / (heads / kv);
+      std::vector<double> p(seen[o]);
+      double top = -INFINITY;
+      for (std::uint64_t cell = 0; cell < seen[o]; ++cell) {
+        double dot = 0.0;
+        for (std::uint64_t i = 0; i < d; ++i)
+          dot += static_cast<double>(qdata[((o * heads) + h) * d + i]) *
+                 ggml_fp16_to_fp32(k_cache[o][((cell * kv) + kvh) * d + i]);
+        p[cell] = dot * scale;
+        top = std::max(top, p[cell]);
+      }
+      double sum = 0.0;
+      for (double& x : p) sum += (x = std::exp(x - top));
+      for (std::uint64_t i = 0; i < d; ++i) {
+        double want = 0.0;
+        for (std::uint64_t cell = 0; cell < seen[o]; ++cell)
+          want += p[cell] / sum * ggml_fp16_to_fp32(v_cache[o][((cell * kv) + kvh) * d + i]);
+        const double got = eager[((o * heads) + h) * d + i];
+        ASSERT_TRUE(std::isfinite(got));
+        worst = std::max(worst, std::abs(got - want));
+      }
+    }
+  }
+  // The existing owner tests' bound (F16 operands, F32 accumulation).
+  EXPECT_LE(worst, 2e-3) << "worst error against FP64";
+  const auto report = [&](const std::vector<float>& got, const char* what) {
+    std::string per;
+    for (std::uint32_t o = 0; o < n; ++o) {
+      std::size_t diff = 0, zeros = 0;
+      for (std::size_t i = o * d * heads; i < (o + 1) * d * heads; ++i) {
+        diff += got[i] != eager[i];
+        zeros += got[i] == 0.0F;
+      }
+      per += std::format(" o{}: {} differ {} zero;", o, diff, zeros);
+    }
+    ADD_FAILURE() << what << per;
+  };
+  ASSERT_EQ(cudaMemset(node->data, 0x55, ggml_nbytes(node)), cudaSuccess);
+  ASSERT_TRUE(run(**paid));
+  if (auto again = Download(node); again != eager) report(again, "eager again");
+  auto captured = (*paid)->Capture(run);
+  ASSERT_TRUE(captured) << captured.error().detail;
+  ASSERT_EQ(cudaMemset(node->data, 0x55, ggml_nbytes(node)), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_TRUE((*paid)->Launch(*captured));
+  if (auto replay = Download(node); replay != eager) report(replay, "replay");
+  Finish();
+}
+
+TEST_F(GgmlExtOpsTest, CommonOwnerAttentionTakesScoreScales) {
+  // Llama 3.3 70B's decode (D128, 64 over 8: the grouped tile), equal and
+  // bounded widths, two and four owners. Scaled owners take only the
+  // grouped D128 tile to 4,096 cells (OwnerCommonScaledPays).
+  const std::uint64_t equal[] = {1280, 1280, 1280, 1280};
+  const std::uint64_t bounded[] = {2048, 1280, 512, 256};
+  const std::uint64_t pair[] = {768, 1536};
+  RunScaledOwnerAttention(128, 64, 8, equal, 0.08838835F, "grouped");
+  RunScaledOwnerAttention(128, 64, 8, bounded, 0.08838835F, "grouped");
+  RunScaledOwnerAttention(128, 64, 8, pair, 0.25F, "grouped");
+}
+
+TEST(GgmlOwnerCapabilityTest, ScaledOwnersRefuseSoftcaps) {
+  // A score scale combines with no softcap (the MMA kernel caps after its
+  // product, its queries unscaled), and is finite and positive.
+  kg::OwnerCommonShape shape{.head = 128,
+                             .kd = 128,
+                             .vd = 128,
+                             .cells = 1280,
+                             .rows = 1,
+                             .q_heads = 64,
+                             .heads = 64,
+                             .kv_heads = 8,
+                             .owners = 2,
+                             .cohort = 2,
+                             .scale = 0.08838835F,
+                             .mma_compiled = true};
+  EXPECT_TRUE(kg::CheckOwnerCommonShape(shape));
+  shape.softcap = 50.0F;
+  EXPECT_FALSE(kg::CheckOwnerCommonShape(shape));
+  shape.scale = 1.0F;
+  EXPECT_TRUE(kg::CheckOwnerCommonShape(shape));
+  // Where scaled owners pay: the grouped decode tile only.
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 4));
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 64, 8, 0.0F, true, 1280, 4));  // unmeasured
+  EXPECT_FALSE(
+      kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, false, 1280, 4));        // runtime kernel
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(64, 64, 1, 32, 8, 0.0F, true, 1280, 4));  // GQA 4
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 28, 4, 0.0F, true, 1280, 4));  // GQA 7
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 2, 64, 8, 0.0F, true, 1280, 4));  // two rows
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(256, 256, 1, 64, 8, 0.0F, true, 1280, 4));  // D256
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4096, 4));
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 4352, 4));  // long reads
+  EXPECT_TRUE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 8));
+  EXPECT_FALSE(kg::OwnerCommonScaledPays(128, 128, 1, 64, 8, 0.0F, true, 1280, 12));  // cohort
+  shape.softcap = 0.0F;
+  for (const float bad : {0.0F, -1.0F, std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+    shape.scale = bad;
+    EXPECT_FALSE(kg::CheckOwnerCommonShape(shape)) << bad;
+  }
 }
 
 void GgmlExtOpsTest::RunScheduleProductsCrossFamilyScreen() {

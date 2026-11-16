@@ -16,7 +16,17 @@
 //   llmp_attention_precision speed [--cases a,b] [--cells 32768,...] [--rows 1024]
 //                                  [--repeats 7]
 //   llmp_attention_precision segments --cases clef-d256-gqa6 --seqs 169,258 [--data ...]
+//   llmp_attention_precision owners --cases l70-d128-gqa8 --seqs 1152,1152,1152,1152
+//                                   [--repeats 7]
 //
+// owners (slice AttnSeg): decode attention of several requests, one row each
+// at the end of its own sequence (the lengths --seqs gives) over its own
+// cache (read cells rounded up to 256, cell-major views as served), run two
+// ways in one binary: each request's own attention node (the per-row
+// kernel the planner picks, GGML's vector kernel at one row) and the fused
+// owner attention over every request (fused.owner_attention, groups of four
+// requests a node). Both are scored against FP64 and timed as captured
+// graphs.
 // Output: one JSON object a line (case, data, cells, rows, implementation,
 // gaps or timings). docs/experiments/m35-g4-fa-accumulation/README.md.
 #include <cuda_fp16.h>
@@ -30,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <expected>
 #include <format>
 #include <limits>
@@ -56,6 +67,7 @@
 #include "kernels/common/step_program.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/lower.h"
@@ -124,6 +136,13 @@ constexpr Case kCases[] = {
     {"q35-d256-gqa4", 256, 16, 4, false, 0.0625F},
     {"d256-gqa3", 256, 6, 2, false, 0.0625F},
     {"d512-gqa3", 512, 6, 2, false, 0.04419417F},
+    // AttnSeg's decode shapes (each model's config.json): Llama 3.3 70B (D128,
+    // 64 over 8), Qwen2.5 7B (D128, 28 over 4), Llama 3.1 8B and Qwen3 8B
+    // (D128, 32 over 8: d128-gqa4), Llama 3.2 1B (D64, 32 over 8: d64-gqa4).
+    {"l70-d128-gqa8", 128, 64, 8, false, 0.08838835F},
+    {"q25-d128-gqa7", 128, 28, 4, false, 0.08838835F},
+    // D128 32 over 4 (Qwen3 30B-A3B's and 32B's ratio at another KV head count).
+    {"d128-gqa8-kv4", 128, 32, 4, false, 0.08838835F},
 };
 
 class Gpu {
@@ -605,6 +624,305 @@ void Segments(Gpu& gpu, const Case& c, std::span<const std::uint64_t> lengths,
   }
 }
 
+// One request's decode-attention operands (owners mode), in the served
+// layouts: Q [D, H] (one row), K and V [D, KV heads, cells] cell-major, the
+// mask [cells, 32] (row 0 sees the first `length` cells; the padding rows
+// are -inf).
+struct OwnerInputs {
+  std::uint64_t length = 0, cells = 0;
+  std::vector<float> q, k, v, mask;
+};
+
+OwnerInputs MakeOwner(const Case& c, std::uint64_t length, std::uint64_t seed) {
+  std::mt19937_64 random(seed);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  OwnerInputs in;
+  in.length = length;
+  in.cells = ((length + 255) / 256) * 256;
+  in.q.resize(c.head * c.heads);
+  for (float& x : in.q) x = normal(random);
+  in.k.resize(c.head * c.kv_heads * in.cells);
+  in.v.resize(in.k.size());
+  for (float& x : in.k) x = Half(normal(random));
+  for (float& x : in.v) x = Half(normal(random));
+  in.mask.assign(in.cells * 32, -std::numeric_limits<float>::infinity());
+  for (std::uint64_t cell = 0; cell < length; ++cell) in.mask[cell] = 0;
+  return in;
+}
+
+// FP64 attention of one request's row, every head: output [D, H].
+std::vector<double> OwnerExact(const Case& c, const OwnerInputs& in) {
+  std::vector<double> out(c.head * c.heads, 0.0);
+  const std::uint64_t gqa = c.heads / c.kv_heads;
+  for (std::uint64_t h = 0; h < c.heads; ++h) {
+    const std::uint64_t kvh = h / gqa;
+    std::vector<double> scores(in.length);
+    double top = -INFINITY;
+    for (std::uint64_t cell = 0; cell < in.length; ++cell) {
+      double dot = 0;
+      for (std::uint64_t d = 0; d < c.head; ++d)
+        dot += static_cast<double>(in.q[(h * c.head) + d]) *
+               in.k[(((cell * c.kv_heads) + kvh) * c.head) + d];
+      scores[cell] = dot * c.scale;
+      top = std::max(top, scores[cell]);
+    }
+    double sum = 0;
+    for (std::uint64_t cell = 0; cell < in.length; ++cell) {
+      const double p = std::exp(scores[cell] - top);
+      sum += p;
+      for (std::uint64_t d = 0; d < c.head; ++d)
+        out[(h * c.head) + d] += p * in.v[(((cell * c.kv_heads) + kvh) * c.head) + d];
+    }
+    for (std::uint64_t d = 0; d < c.head; ++d) out[(h * c.head) + d] /= sum;
+  }
+  return out;
+}
+
+// Plans, lowers and binds `build`'s graph (its inputs bound from `values`,
+// in input order), as Prepare does.
+std::unique_ptr<Bound> PrepareGraph(
+    Gpu& gpu, ir::Builder&& b,
+    std::span<const std::pair<ir::TensorId, const std::vector<float>*>> values) {
+  auto built = std::move(b).Finish();
+  if (!built) Fail("graph: " + built.error().detail);
+  auto bound = std::make_unique<Bound>();
+  auto graph_holder = std::make_shared<std::decay_t<decltype(*built)>>(std::move(*built));
+  bound->graph_owner = graph_holder;
+  auto* graph = graph_holder.get();
+  auto exec = kn::reference::Executor::Create(*graph);
+  if (!exec) Fail("executor");
+  for (const auto& [id, data] : values)
+    if (!exec->BindValues(id, *data)) Fail("bind");
+  const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+  pl::Policy policy;
+  policy.vector_rows = 8;
+  auto planned =
+      pl::Plan(graph->Clone(), gpu.registry(), {.device_class = "sm_121", .arch = 121}, policy,
+               {.staged = staged,
+                .written = kg::WrittenBytes,
+                .within = kg::WithinRoot,
+                .activation_alignment = 256,
+                .alignment_staged = staged});
+  if (!planned) Fail("plan: " + planned.error().detail);
+  auto plan_holder = std::make_shared<std::decay_t<decltype(*planned)>>(std::move(*planned));
+  bound->plan_owner = plan_holder;
+  auto* plan = plan_holder.get();
+  const components::GraphBuildIO io{
+      .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+  kn::Addresses addresses;
+  addresses.weight = [](const ir::WeightRef&, format::PartRole) -> std::uint64_t { return 0; };
+  addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+  addresses.activations = 0;
+  addresses.activation_bytes = 0;
+  addresses.activation_alignment = 256;
+  const auto choices = kg::DeviceChoicesOf(gpu.launch());
+  auto measured = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  if (!measured) Fail("measure: " + measured.error().detail);
+  const std::uint64_t bytes =
+      std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+  void* block = nullptr;
+  Check(cudaMalloc(&block, ((bytes + 255) / 256) * 256), "activations");
+  Check(cudaMemset(block, 0, ((bytes + 255) / 256) * 256), "activations");
+  bound->blocks.push_back(block);
+  addresses.activations = reinterpret_cast<std::uintptr_t>(block);
+  addresses.activation_bytes = bytes;
+  auto lowered = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
+  if (!lowered) Fail("lower: " + lowered.error().detail);
+  for (const auto& step : lowered->plan.steps)
+    bound->implementations.insert(std::string(step.implementation));
+  for (const kn::InputSlot& slot : lowered->inputs) {
+    const auto staged_bytes = exec->Bytes(slot.tensor);
+    if (staged_bytes.size() != slot.bytes) Fail("an input slot's size differs");
+    Check(cudaMemcpy(reinterpret_cast<void*>(slot.device_address), staged_bytes.data(),
+                     staged_bytes.size(), cudaMemcpyHostToDevice),
+          "stage");
+  }
+  bound->lowered = std::make_unique<kg::LoweredStep>(std::move(*lowered));
+  auto graph_bound = kg::BoundGraph::Bind(gpu.registry(), bound->lowered->plan);
+  if (!graph_bound) Fail("bind: " + graph_bound.error().detail);
+  bound->graph = std::make_unique<kg::BoundGraph>(std::move(*graph_bound));
+  return bound;
+}
+
+// Microseconds a run of `bound`, as a captured graph of 32 runs replayed
+// `repeats` times (median of 7 samples), and the range.
+std::array<double, 3> TimeCaptured(Gpu& gpu, Bound& bound, int repeats) {
+  constexpr int kRuns = 32;
+  auto graph = gpu.launch().Capture(
+      [&](kg::LaunchContext& context) -> std::expected<void, kg::KernelFailure> {
+        for (int i = 0; i < kRuns; ++i)
+          if (auto run = bound.graph->Run(context); !run) return run;
+        return {};
+      });
+  if (!graph) Fail("capture: " + graph.error().detail);
+  std::vector<double> us;
+  for (int sample = -2; sample < 7; ++sample) {
+    const auto start = std::chrono::steady_clock::now();
+    for (int r = 0; r < repeats; ++r)
+      if (auto launched = gpu.launch().Launch(*graph); !launched) Fail("launch");
+    gpu.Finish();
+    const double elapsed =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    if (sample >= 0) us.push_back(elapsed / (kRuns * repeats));
+  }
+  std::ranges::sort(us);
+  return {us[us.size() / 2], us.front(), us.back()};
+}
+
+void Owners(Gpu& gpu, const Case& c, std::span<const std::uint64_t> lengths, int repeats) {
+  const std::size_t n = lengths.size();
+  if (n < 2 || n > 255) Fail("owners needs 2 to 255 sequences");
+  if (c.sinks) Fail("owners mode has no sinks");
+  std::string label;
+  for (const auto x : lengths) label += (label.empty() ? "" : ",") + std::to_string(x);
+  std::vector<OwnerInputs> ins;
+  std::uint64_t widest = 0;
+  for (std::size_t o = 0; o < n; ++o) {
+    ins.push_back(MakeOwner(c, lengths[o], 200 + o));
+    widest = std::max(widest, ins.back().cells);
+  }
+  const ir::AttnParams params{.scale = c.scale, .accumulate = ir::Accumulate::kF32};
+  const auto cache = [&](ir::Builder& b, std::uint64_t cells) {
+    const ir::TensorId t =
+        b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({c.head, c.kv_heads, cells})));
+    b.Keep(t);  // no result takes an input's place between runs
+    return std::pair{t, b.Permute(t, {0, 2, 1, 3})};
+  };
+  // Arm A: each request's own attention node.
+  std::vector<std::pair<ir::TensorId, const std::vector<float>*>> solo_values;
+  ir::Builder solo_b;
+  solo_b.SetOwner(0);
+  for (std::size_t o = 0; o < n; ++o) {
+    const ir::TensorId q =
+        solo_b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.head, c.heads, 1})));
+    const auto [k, kp] = cache(solo_b, ins[o].cells);
+    const auto [v, vp] = cache(solo_b, ins[o].cells);
+    const ir::TensorId m =
+        solo_b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({ins[o].cells, 32})));
+    solo_b.Keep(q);
+    solo_b.Keep(m);
+    solo_values.insert(solo_values.end(),
+                       {{q, &ins[o].q}, {k, &ins[o].k}, {v, &ins[o].v}, {m, &ins[o].mask}});
+    solo_b.Output(solo_b.Attention(solo_b.Permute(q, {0, 2, 1, 3}), kp, vp, m, {}, params));
+  }
+  auto solo = PrepareGraph(gpu, std::move(solo_b), solo_values);
+  // Arm B: the fused owner attention, four requests a node, each its own
+  // cache's width (bounded roots) under the widest mask.
+  const bool scaled = kg::OwnerCommonScaledPays(
+      static_cast<std::int64_t>(c.head), static_cast<std::int64_t>(c.head), 1,
+      static_cast<std::int64_t>(c.heads), static_cast<std::int64_t>(c.kv_heads), 0.0F,
+      widest % 256 == 0, static_cast<std::int64_t>(widest), static_cast<std::int64_t>(n));
+  std::vector<std::vector<float>> joined_q, joined_mask;
+  std::deque<std::vector<float>> zeros;  // stable addresses
+  std::vector<std::pair<ir::TensorId, const std::vector<float>*>> owner_values;
+  ir::Builder owner_b;
+  owner_b.SetOwner(0);
+  for (std::size_t first = 0; first < n; first += 4) {
+    const std::size_t active = std::min<std::size_t>(4, n - first);
+    std::vector<float> q, mask(widest * 32 * active, -std::numeric_limits<float>::infinity());
+    for (std::size_t o = first; o < first + active; ++o) {
+      // Where the pays rule admits the shape, the fused arm is the served
+      // scaled node; elsewhere (refused shapes, measured all the same) it
+      // takes the scale in its queries at scale 1.
+      for (const float x : ins[o].q) q.push_back(scaled ? x : x * c.scale);
+      for (std::uint64_t cell = 0; cell < ins[o].length; ++cell)
+        mask[((o - first) * widest * 32) + cell] = 0;
+    }
+    joined_q.push_back(std::move(q));
+    joined_mask.push_back(std::move(mask));
+  }
+  for (std::size_t first = 0, g = 0; first < n; first += 4, ++g) {
+    const std::size_t active = std::min<std::size_t>(4, n - first);
+    const ir::TensorId q =
+        owner_b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.head, c.heads, 1, active})));
+    const ir::TensorId m =
+        owner_b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({widest, 32, 1, active})));
+    owner_b.Keep(q);
+    owner_b.Keep(m);
+    owner_values.insert(owner_values.end(), {{q, &joined_q[g]}, {m, &joined_mask[g]}});
+    std::array<ir::TensorId, ir::kMaxSources> sources{};
+    std::size_t count = 0;
+    sources[count++] = owner_b.Permute(q, {0, 2, 1, 3});
+    sources[count++] = m;
+    // Each cache belongs to its own owner, the joined operands to the
+    // first, the node to none (as the owner_attention rewrite emits it).
+    for (const bool values : {false, true}) {
+      for (std::size_t o = first; o < first + active; ++o) {
+        owner_b.SetOwner(static_cast<std::uint8_t>(o));
+        const auto [t, tp] = cache(owner_b, ins[o].cells);
+        owner_values.emplace_back(t, values ? &ins[o].v : &ins[o].k);
+        sources[count++] = tp;
+      }
+    }
+    owner_b.SetJoined();
+    const ir::TensorId out = owner_b.Fused(
+        ir::FusedKind::kOwnerAttention, std::span(sources).first(count),
+        ir::OwnerAttnParams{
+            .attn = {.scale = scaled ? c.scale : 1.0F, .accumulate = ir::Accumulate::kF32},
+            .owners = static_cast<std::uint32_t>(active),
+            .cohort = static_cast<std::uint32_t>(n),
+            .offset = static_cast<std::uint32_t>(first)})[0];
+    // A result has an owner (lower.cc): the first's, plus zeros.
+    owner_b.SetOwner(0);
+    zeros.emplace_back(c.head * c.heads * active, 0.0F);
+    const ir::TensorId zero =
+        owner_b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({c.head, c.heads, 1, active})));
+    owner_b.Keep(zero);
+    owner_values.emplace_back(zero, &zeros.back());
+    owner_b.Output(owner_b.Add(out, zero));
+  }
+  auto fused = PrepareGraph(gpu, std::move(owner_b), owner_values);
+  // Scores against FP64, per request: relative RMS and worst.
+  // The graphs' outputs, in output order (their kept inputs aside).
+  const auto outputs = [&](Bound& bound) {
+    if (auto run = bound.graph->Run(gpu.launch()); !run) Fail("run: " + run.error().detail);
+    gpu.Finish();
+    std::vector<std::vector<float>> out;
+    for (const kn::OutputSlot& slot : bound.lowered->outputs) {
+      std::vector<float> v(slot.bytes / sizeof(float));
+      Check(cudaMemcpy(v.data(), reinterpret_cast<const void*>(slot.device_address), slot.bytes,
+                       cudaMemcpyDeviceToHost),
+            "read output");
+      out.push_back(std::move(v));
+    }
+    return out;
+  };
+  const auto solo_out = outputs(*solo);
+  const auto fused_out = outputs(*fused);
+  if (solo_out.size() != n || fused_out.size() != (n + 3) / 4) Fail("owners output count");
+  double solo_sq = 0, fused_sq = 0, ref_sq = 0, solo_worst = 0, fused_worst = 0, cross = 0;
+  const std::uint64_t per = c.head * c.heads;
+  for (std::size_t o = 0; o < n; ++o) {
+    const auto exact = OwnerExact(c, ins[o]);
+    const auto& a = solo_out[o];
+    const auto& f = fused_out[o / 4];
+    if (a.size() != per || f.size() != per * std::min<std::size_t>(4, n - (o / 4 * 4)))
+      Fail("owners output size");
+    for (std::uint64_t i = 0; i < per; ++i) {
+      const double e = exact[i], x = a[i], y = f[((o % 4) * per) + i];
+      if (!std::isfinite(x) || !std::isfinite(y)) Fail("nonfinite output");
+      ref_sq += e * e;
+      solo_sq += (x - e) * (x - e);
+      fused_sq += (y - e) * (y - e);
+      solo_worst = std::max(solo_worst, std::abs(x - e));
+      fused_worst = std::max(fused_worst, std::abs(y - e));
+      cross = std::max(cross, std::abs(x - y));
+    }
+  }
+  const auto ts = TimeCaptured(gpu, *solo, repeats);
+  const auto tf = TimeCaptured(gpu, *fused, repeats);
+  std::println(
+      "{{\"mode\":\"owners\",\"case\":\"{}\",\"sequences\":\"{}\",\"per_row\":{{"
+      "\"implementation\":\"{}\",\"rel_rms\":{:.4e},\"worst\":{:.4e},\"us\":{:.2f},"
+      "\"us_min\":{:.2f},\"us_max\":{:.2f}}},\"fused\":{{\"implementation\":\"{}\","
+      "\"rel_rms\":{:.4e},\"worst\":{:.4e},\"us\":{:.2f},\"us_min\":{:.2f},\"us_max\":{:.2f}}},"
+      "\"max_diff\":{:.4e},\"speedup\":{:.3f},\"scaled_node\":{}}}",
+      c.name, label, Joined(solo->implementations), std::sqrt(solo_sq / ref_sq), solo_worst, ts[0],
+      ts[1], ts[2], Joined(fused->implementations), std::sqrt(fused_sq / ref_sq), fused_worst,
+      tf[0], tf[1], tf[2], cross, ts[0] / tf[0], scaled);
+  std::fflush(stdout);
+}
+
 void Speed(Gpu& gpu, const Case& c, std::uint64_t cells, std::uint64_t rows, int repeats) {
   const Inputs in = MakeInputs(c, cells, rows, "flat");
   auto bound = Prepare(gpu, c, cells, rows, in, 8);
@@ -672,6 +990,21 @@ int main(int argc, char** argv) {
       for (const auto t : Split(seqs_arg))
         lengths.push_back(std::strtoull(std::string(t).c_str(), nullptr, 10));
       for (const auto data : Split(data_arg)) Segments(gpu, *c, lengths, data);
+      continue;
+    }
+    if (mode == "owners") {
+      if (seqs_arg.empty()) Fail("owners needs --seqs a,b,...[/c,d,...]");
+      // Several sets of lengths, separated by '/'.
+      std::string_view rest = seqs_arg;
+      while (!rest.empty()) {
+        const auto slash = rest.find('/');
+        std::vector<std::uint64_t> lengths;
+        for (const auto t : Split(rest.substr(0, slash)))
+          lengths.push_back(std::strtoull(std::string(t).c_str(), nullptr, 10));
+        Owners(gpu, *c, lengths, repeats);
+        if (slash == std::string_view::npos) break;
+        rest.remove_prefix(slash + 1);
+      }
       continue;
     }
     for (const auto cells_text : Split(cells_arg)) {

@@ -119,6 +119,7 @@ std::expected<detail::OwnerPartition, KernelFailure> detail::PlanOwnerPartition(
 
 std::expected<void, KernelFailure> CheckFlashAttnOwners(const FlashAttnOwners& in) {
   if (in.sinks != nullptr) return Rejected("owner attention sinks need the common recipe");
+  if (in.scale != 1.0F) return Rejected("owner attention scales need the common recipe");
   const bool partial = detail::PartialOwnerCohort(in.logical_cohort);
   if (partial) {
     if (in.owner_offset >= in.logical_cohort || in.owner_offset % 4 != 0 ||

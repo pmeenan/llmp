@@ -606,7 +606,13 @@ D1, D2 and T9 landed; details in the audit above):
       (nsys, C1 against C4): the products are nearly flat from 1 to 4 rows (+8 ms a step);
       decode attention runs one launch per row (+9.2 ms with its combine and stores) and
       the host's step gap grows 3.3 ms, against the 7 ms the bound needs: one attention
-      launch over every row's sequence is the next lever. Before it, F11-2b
+      launch over every row's sequence is the next lever. *AttnSeg (2026-11-16,
+      [report](experiments/m35-attnseg/README.md)):* the shared `owner_attention` pattern now
+      joins the dense decoders' scaled decode attention into one owner-root node per four
+      requests and layer where it pays (grouped D128 tile, GQA a multiple of 8, reads to 4,096
+      cells, up to 8 requests; operator 2.96x to 4.02x on the GB10); C4 gains 2.1% (AWQ 20.42)
+      and 2.2% (GPTQ 19.83; 4 runs an arm, disjoint), still 0.90/0.88 of vLLM, so the C4 exception stands; next lever:
+      the host's step gap. Before it, F11-2b
       ([report](experiments/m35-f11-2b/README.md), landed
       2026-11-14: tensor-core affine decode products, `AffineTilesPay` shape rule) put C1
       within 2% to 4% of vLLM and raised C4 from 9.6 to 17.3 tok/s. F11-2b's review fixes: F16 parts

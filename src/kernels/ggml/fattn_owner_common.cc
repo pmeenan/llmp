@@ -69,6 +69,12 @@ std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape&
     return Rejected("owner common attention has unsupported head dimension");
   if (!std::isfinite(s.softcap) || s.softcap < 0.0F)
     return Rejected("owner common attention requires a finite nonnegative softcap");
+  // A score scale other than 1 multiplies the queries (the MMA kernel's
+  // scale_h2, the runtime kernel's score), as GGML's own attention does;
+  // with a softcap the MMA kernel applies the cap after the product with
+  // the queries unscaled, so the two do not combine.
+  if (!std::isfinite(s.scale) || s.scale <= 0.0F || (s.scale != 1.0F && s.softcap != 0.0F))
+    return Rejected("owner common attention takes a finite positive scale, 1 with a softcap");
   const auto q_heads = s.q_heads != 0 ? s.q_heads : s.heads;
   if (s.owners < 1 || s.owners > 4 || !s.rows || !q_heads || !s.kv_heads ||
       q_heads % s.kv_heads != 0 || !s.cells || s.rows > kIndexMax - 31 || q_heads > kIndexMax ||
@@ -157,7 +163,7 @@ std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwn
       .owners = in.owner_count,
       .cohort = in.logical_cohort == 0 ? in.owner_count : in.logical_cohort,
       .offset = in.owner_offset,
-      .scale = 1.0F,
+      .scale = in.scale,
       .softcap = in.logit_softcap,
       .bounded_roots = in.bounded_roots,
   };
@@ -257,8 +263,10 @@ std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwn
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml_tensor* node) {
   if (!node || LlmpOpOf(node) != LlmpOp::kFlashAttnOwners || node->view_src)
     return Rejected("not a valid owner carrier node");
-  for (int i = 5; i < 8; ++i)
+  for (int i = 6; i < 8; ++i)
     if (LlmpOpInt(node, i) != 0) return Rejected("owner common MMA has unknown parameters");
+  // Slot 5: the score scale, zero for 1 (FlashAttnOwnersNode).
+  const float scale = LlmpOpInt(node, 5) == 0 ? 1.0F : LlmpOpFloat(node, 5);
   const auto count = LlmpOpInt(node, 1);
   if (count < 0 || count > 3) return Rejected("owner common MMA has invalid root count");
   FlashAttnOwners in{
@@ -270,6 +278,7 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml
       .owner_offset = static_cast<std::uint32_t>(LlmpOpInt(node, 2)),
       .logit_softcap = LlmpOpFloat(node, 3),
       .bounded_roots = LlmpOpInt(node, 4) != 0,
+      .scale = scale,
   };
   static_assert(GGML_MAX_SRC == 12);
   for (std::size_t o = 0; o < 4; ++o) {

@@ -35,11 +35,9 @@ bool AllKvCellsAligned(const FlashAttnOwners& in) {
 // read from its first head, so the group must divide the ratio (it does here).
 constexpr int kOwnerGroup = 8;
 bool OwnerGrouped(const FlashAttnOwners& in) {
-  const auto kv_heads = in.k[0]->ne[2];
-  const auto d = in.q->ne[0];
-  return (d == 128 || d == 64) && in.v[0]->ne[0] == d && in.q->ne[1] == 1 &&
-         in.logit_softcap == 0 && kv_heads > 0 && in.q->ne[2] % kv_heads == 0 &&
-         (in.q->ne[2] / kv_heads) % kOwnerGroup == 0;
+  static_assert(kOwnerGroup == 8);  // OwnerCommonGroupedDecode's ratio
+  return OwnerCommonGroupedDecode(in.q->ne[0], in.v[0]->ne[0], in.q->ne[1], in.q->ne[2],
+                                  in.k[0]->ne[2], in.logit_softcap);
 }
 
 template <int D, int Columns, int Group, bool Softcap, bool Bounded = false>
@@ -130,7 +128,7 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
       flash_attn_owner_f16<D, D, Columns, Group, Softcap, false, false, Bounded, true>, main_launch,
       static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
       in.sinks != nullptr ? static_cast<const char*>(in.sinks->data) : nullptr, maximum.ptr,
-      static_cast<float*>(in.output->data), metadata.ptr, 1.0f, 0.0f, 1.0f, 1.0f,
+      static_cast<float*>(in.output->data), metadata.ptr, in.scale, 0.0f, 1.0f, 1.0f,
       static_cast<std::uint32_t>(heads), static_cast<float>(in.logit_softcap), D,
       init_fastdiv_values(static_cast<std::uint64_t>(query_rows)), heads, owners,
       static_cast<std::int32_t>(in.q->nb[1]), static_cast<std::int32_t>(in.q->nb[2]),
@@ -369,7 +367,7 @@ void QueueRuntime(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in) {
 
   flash_attn_owner_runtime_f16<Bounded><<<grid_dim, block_dim, 0, stream>>>(
       static_cast<const char*>(in.q->data), bases, mask_data, static_cast<float*>(in.output->data),
-      1.0f, in.logit_softcap, kd, vd, q_heads, kv_heads, rows, owners, cells,
+      in.scale, in.logit_softcap, kd, vd, q_heads, kv_heads, rows, owners, cells,
       static_cast<std::int32_t>(in.q->nb[1]), static_cast<std::int32_t>(in.q->nb[2]),
       static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(in.k[0]->nb[1]),
       static_cast<std::int32_t>(in.k[0]->nb[2]), static_cast<std::int32_t>(in.v[0]->nb[1]),

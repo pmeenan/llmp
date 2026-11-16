@@ -1377,8 +1377,12 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   const std::int64_t cohort = p->cohort == 0 ? p->owners : p->cohort;
   if (!OwnerCohortCarrierValid(cohort, p->owners, p->offset)) return false;
   const auto& a = p->attn;
-  if (a.scale != 1.0F || a.max_bias != 0 || a.sparse_any || a.n_kv_max != 0) return false;
+  if (a.max_bias != 0 || a.sparse_any || a.n_kv_max != 0) return false;
   if (!std::isfinite(a.softcap) || a.softcap < 0.0F) return false;
+  // Any finite positive score scale without a softcap (the dense layers'
+  // scale_scores); with a softcap, scale 1 (CheckOwnerCommonShape).
+  if (!std::isfinite(a.scale) || a.scale <= 0.0F || (a.scale != 1.0F && a.softcap != 0.0F))
+    return false;
 
   const auto* query = Operand(q, 0);
   const auto* mask = Operand(q, 1);
@@ -1432,7 +1436,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
       .owners = p->owners,
       .cohort = cohort,
       .offset = p->offset,
-      .scale = 1.0F,
+      .scale = a.scale,
       .softcap = a.softcap,
   };
 
@@ -1456,6 +1460,10 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   shape.mma_compiled =
       OwnerCommonMmaCompiled(kd, vd, cells, a.softcap) && (!bounded || all_aligned);
   if (!shape.mma_compiled && cells > 512) return false;
+  // A score scale other than 1 joins owners only where that pays (AttnSeg).
+  if (a.scale != 1.0F && !OwnerCommonScaledPays(kd, vd, rows, q_heads, kv_heads, a.softcap,
+                                                shape.mma_compiled, cells, cohort))
+    return false;
   // Sinks (F4a): the layer's dense F32 [heads], at one row an owner (decode),
   // on the MMA kernel only (the
   // runtime fallback has no sink term). Its tiles take one or eight heads of

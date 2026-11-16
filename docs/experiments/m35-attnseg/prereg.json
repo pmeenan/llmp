@@ -1,0 +1,41 @@
+{
+ "slice": "AttnSeg (M3.5): batched decode attention in one launch over every request's sequence (Llama 3.3 70B AWQ/GPTQ C2/C4; F11's C4 exception)",
+ "written": "2026-11-16, after exploratory operator runs on the RTX 3080 Ti (sm_86) and before the GB10 operator table, the unit runs and the end-to-end runs it governs",
+ "diagnosis": "F11-2d's nsys (AWQ, C1 against C4): decode attention runs one flash_attn_ext_vec launch per request and layer (80 to 320 a step), +7.8 ms a step, +1.4 ms with its combine and stores, against the 7 ms the vLLM/1.10 bound needs. The shared owner_attention pattern (planner/pattern.cc OwnerAttentionMatch) already joins every request's decode attention of a layer into owner-root nodes over each request's own cache (a per-owner base and width table, four owners a node), and its common MMA recipe has an eight-head tile for GQA multiples of 8 at D64/D128 (OwnerGrouped); it never fired for the dense decoders because attention.dense with scale_scores (Llama, Qwen2.5, ...) runs attention at the model's score scale and every owner recipe required scale 1. 3080 Ti exploration (llmp_attention_precision owners): Llama 70B D128 64/8 at 1,152 cells 2.24x (2 owners) and 2.61x (4 owners) of each request's own vector-kernel attention, 1.08x at 8,192 (where the per-request path is already mma_common); one query head a column (D64 32/8, D128 28/4) 0.25x-0.61x.",
+ "change": [
+  "The common owner recipe takes the score scale (FlashAttnOwners.scale, node parameter slot 5; the MMA kernel's Q scale, the runtime kernel's score scale), finite and positive, and only without a softcap; the qualified (Gemma) recipe still refuses it.",
+  "Speed policy (a speed-only change, owner 2026-11-15): a scaled owner node is admitted by the capability only where it pays, OwnerCommonScaledPays: the grouped decode tile (one row, D64 or D128, GQA a multiple of 8, no softcap, the compiled MMA). Elsewhere the planner keeps each request's own attention (unchanged plans: Llama 3.2 1B, Qwen2.5, Qwen3.8-27B's D256 layers, ...). Scale-1 adopters (Gemma, gpt-oss, Muse) are unchanged.",
+  "Only F16 caches enter owner attention (as before); quantized KV (opt-in Q8_0 mode) keeps its per-request kernel."
+ ],
+ "operator": {
+  "harness": "llmp_attention_precision owners (both arms in one binary: each request's own planned attention node, and the fused owner attention as the rewrite emits it), captured graphs of 32 runs, 7 samples (median, min, max); spark-b --gpu (GB10).",
+  "cells": "l70-d128-gqa8 at {2, 4} x 1,152 cells, mixed 1,152/900/2,000/300, 4 x 4,096, 4 x 8,192, 4 x 32,768, mixed 8,192/1,024/1,024/1,024; d64-gqa4, q25-d128-gqa7 and d128-gqa4 at 4 x 1,152 and 4 x 8,192 (the refused shapes, recorded).",
+  "speed_rule": "Where OwnerCommonScaledPays admits a shape, every measured cell must be >= 1.05x the per-request arm by medians with non-overlapping ranges. A cell below that narrows the rule (cells/width bound written into OwnerCommonScaledPays and the report) before any end-to-end run; never ships slower.",
+  "precision_rule": "Against FP64 per cell: the fused arm's relative RMS <= 1.10 x the per-request tensor-core kernel's (mma_common at 8,192 cells in the same run; the vector kernel keeps Q in F32 and is reported, not the bound: the tensor-core arithmetic is what every prefill and long-context decode already runs)."
+ },
+ "unit": "ggml_ext_ops_test CommonOwnerAttentionTakesScoreScales (FP64 within 2e-3, the existing owner tests' bound; captured replay bit-equal) and ScaledOwnersRefuseSoftcaps, plus the existing owner tests, on sm_86 and sm_121.",
+ "quality": {
+  "decode": "Llama 3.3 70B AWQ and GPTQ, gate.sh native-bench batch's greedy rule (each request's IDs equal its solo run's, or part at a near tie within 0.5 nats), as F4a's model-level decode check; both arms recorded.",
+  "prefill": "unchanged by construction (the owner pattern's prompt form needs scale 1 owners of two at equal reads and Gemma's shapes); F11's chunk-16 gate is not rerun."
+ },
+ "speed": {
+  "comparators": "the main refbuild 0b603914 (spark-native) on spark-b, same artifacts; vLLM batch figures from F11 (AWQ v0.33.0 5.92/11.66/22.70, GPTQ 5.91/11.60/22.57 tok/s at C1/C2/C4).",
+  "cells": "F11-2d run.sh batch (1,024-token prompts, 128 tokens, cells 1, 2, 4, slots 4), AWQ then GPTQ, arm order new, main, main, new (two runs an arm), page cache of the artifact and both trees dropped before every server start, spark-b --gpu. Other families: tools/speed_gate.py llama32 and qwen25 (their plans do not take the change: D-085 neutrality), min blocks.",
+  "bound": "Speed-only rule: C2 and C4 new >= 1.05x main by medians with non-overlapping ranges (2 runs an arm; a third pair if they overlap); C1 (the feature cannot run: one owner) within main / 1.10. F11 exception: C4 new >= vLLM / 1.10 (AWQ 20.64, GPTQ 20.52) closes C4; otherwise it narrows to the measured remainder. llama32 and qwen25 within D-085 (1.10x) of main.",
+  "fail_fast": "operator table first; then AWQ C4 (the worst gap), then GPTQ, then the other families"
+ },
+ "decision_tree": [
+  "A. Operator rules pass, C2/C4 >= 1.05x main, greedy passes, C4 >= vLLM/1.10: land; F11's speed exception closes for AWQ and GPTQ (CT reported only if measured).",
+  "B. As A but C4 below vLLM/1.10: land, narrow the exception with the measured step (nsys not repeated unless a counter gap appears), name the next lever (host step gap).",
+  "C. A C2/C4 cell below 1.05x main: the feature does not win end to end there: narrow the pays rule to where it wins or leave it off (policy picks the baseline); never land a slower default.",
+  "D. Greedy rule fails in the new arm but not main: re-gate on quality against the FP32 truth (F11's teacher-forced NLL at chunk 1 for both arms) before refusing; worse than main beyond main's own spread: do not land.",
+  "E. A unit test fails: fix the code, never the bound."
+ ],
+ "addendum_2026_11_16": {
+  "written": "2026-11-16, after the first end-to-end runs (2 an arm, in the README) and before reading the verdict of job attnseg-run2 (end-to-end runs 5-8, op3, llama32/qwen25 speed gates)",
+  "cause": "Owner refinement of the speed-only rule (AGENTS.md rule 11, 'Paper cuts count', main 6e0f00c0): by judgement, a change whose own part (operator, stage) measures >= 1.05x faster with repeats and disjoint ranges may land with a smaller end-to-end gain, provided no end-to-end cell regresses beyond its run-to-run range; both levels are recorded.",
+  "part_level": "The operator table (attention_precision owners, captured graphs, 7 samples, disjoint ranges) is the part-level evidence. Every cell OwnerCommonScaledPays admits, including op3's (12 requests in three nodes, d128-gqa8-kv4, the mixed and 4 x 4,096 cells), must be >= 1.05x the per-request arm by medians with disjoint ranges; a cell below that tightens the pays rule (cap or shape) and the rule is re-stated; refused shapes are recorded only.",
+  "end_to_end": "No end-to-end cell slower than main beyond its measured run-to-run range: for AWQ and GPTQ C1/C2/C4 (4 runs an arm with run2), new's median must not fall below main's minimum (main's own spread is the range); llama32 and qwen25 (plans unchanged) by tools/speed_gate.py verdict within D-085. A C2/C4 gain below 1.05x no longer forces C: it lands as a part-level win with the end-to-end gain recorded.",
+  "decision_tree_change": "C now reads: an end-to-end cell slower than main beyond its range, or an admitted operator cell below 1.05x: narrow the pays rule to where both hold, or leave it off; never land a slower default. A, B, D, E unchanged; F11's C4 exception judged as before (vLLM / 1.10)."
+ }
+}

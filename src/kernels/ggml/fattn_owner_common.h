@@ -79,6 +79,40 @@ inline bool OwnerCommonMmaCompiled(std::int64_t kd, std::int64_t vd, std::int64_
   return true;
 }
 
+// The decode tile of eight query heads of one KV head (one query row, head
+// size 64 or 128, a GQA ratio a multiple of 8, no softcap): the owner MMA's
+// grouped form, which reads each KV head's cells once for its eight heads.
+inline bool OwnerCommonGroupedDecode(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                     std::int64_t q_heads, std::int64_t kv_heads, float softcap) {
+  return (kd == 128 || kd == 64) && vd == kd && rows == 1 && softcap == 0.0F && kv_heads > 0 &&
+         q_heads % kv_heads == 0 && (q_heads / kv_heads) % 8 == 0;
+}
+
+// Where owner attention with a score scale other than 1 pays (slice AttnSeg,
+// docs/experiments/m35-attnseg): the dense decoders' decode joins every
+// request's attention into owner-root nodes only on the grouped MMA tile and
+// while the widest owner's read (the joined mask's cells) is at most 4,096.
+// Measured against each request's own attention on the GB10 (Llama 3.3 70B,
+// D128 64 over 8): 2.96x to 4.02x at 1,152 cells, 1.11x at 4,096; at 8,192
+// and 32,768 cells (where each request's own attention is already the
+// grouped tensor-core kernel) and with one owner at 8,192 among short ones,
+// 1.00x to 1.02x, below the 1.05x a speed-only path must win by. One query
+// head a column (GQA 4, 7) and the runtime kernel lose (0.25x to 0.61x on
+// the RTX 3080 Ti), so those keep their per-request attention; the grouped
+// tile at head size 64 has no scaled adopter measured and keeps it too. Scale-1
+// adopters (Gemma's, gpt-oss's and Muse's owners) keep their own selections.
+inline constexpr std::int64_t kOwnerScaledMaxCells = 4096;
+// The most requests a step joins this way: measured to 8 (two nodes of
+// four: 1.23x); wider cohorts keep their per-request attention.
+inline constexpr std::int64_t kOwnerScaledMaxCohort = 8;
+inline bool OwnerCommonScaledPays(std::int64_t kd, std::int64_t vd, std::int64_t rows,
+                                  std::int64_t q_heads, std::int64_t kv_heads, float softcap,
+                                  bool mma_compiled, std::int64_t cells, std::int64_t cohort) {
+  return mma_compiled && kd == 128 && cells > 0 && cells <= kOwnerScaledMaxCells && cohort >= 2 &&
+         cohort <= kOwnerScaledMaxCohort &&
+         OwnerCommonGroupedDecode(kd, vd, rows, q_heads, kv_heads, softcap);
+}
+
 std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape& shape);
 std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwners& inputs);
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml_tensor* node);

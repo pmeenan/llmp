@@ -230,7 +230,8 @@ ggml_tensor* FlashAttnOwnersNode(ggml_context* context, ggml_tensor* q, ggml_ten
                                  const std::array<ggml_tensor*, 4>& v,
                                  std::uint32_t logical_cohort = 4, std::uint32_t owner_count = 4,
                                  std::uint32_t owner_offset = 0, float logit_softcap = 0,
-                                 bool bounded_roots = false, ggml_tensor* sinks = nullptr);
+                                 bool bounded_roots = false, ggml_tensor* sinks = nullptr,
+                                 float scale = 1.0F);
 
 // F16 or F32 [cells, rows or Pad(rows,32)] causal, local-ring or block mask. Positions is a
 // packed I32 vector; first_row selects the independent segment. window=0

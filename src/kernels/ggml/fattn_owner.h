@@ -43,6 +43,10 @@ struct FlashAttnOwners {
   // Mask width is logical; each aligned K/V
   // view is actual. No partial cohorts, sinks, sparse gather or non-cell-major layouts.
   bool bounded_roots = false;
+  // The score scale (AttnParams::scale). Only the common recipe takes other
+  // than 1, and then only without a softcap (fattn_owner_common.h); the
+  // qualified recipe refuses it.
+  float scale = 1.0F;
 };
 
 // F32 Q [D,1,heads,N], F16 mask [cells,32,1,N], N actual F16 K/V

@@ -3930,7 +3930,8 @@ ggml_tensor* FlashAttnOwnersNode(ggml_context* context, ggml_tensor* q, ggml_ten
                                  const std::array<ggml_tensor*, 4>& k,
                                  const std::array<ggml_tensor*, 4>& v, std::uint32_t logical_cohort,
                                  std::uint32_t owner_count, std::uint32_t owner_offset,
-                                 float logit_softcap, bool bounded_roots, ggml_tensor* sinks) {
+                                 float logit_softcap, bool bounded_roots, ggml_tensor* sinks,
+                                 float scale) {
   static_assert(GGML_MAX_SRC == 12);
   // q, mask, k0..k3, v0..v3 and the optional sinks (source 10). The factory
   // takes nine arguments here; the last V and the sinks are installed
@@ -3945,6 +3946,9 @@ ggml_tensor* FlashAttnOwnersNode(ggml_context* context, ggml_tensor* q, ggml_ten
   WithInts(node, {static_cast<std::int32_t>(logical_cohort),
                   owner_count == 4 ? 0 : static_cast<std::int32_t>(owner_count),
                   static_cast<std::int32_t>(owner_offset), 0, bounded_roots ? 1 : 0});
+  // The score scale in slot 5, left zero (read as 1) at scale 1 so the
+  // qualified recipe's parameter check still sees its unscaled form.
+  if (scale != 1.0F) WithFloat(node, 5, scale);
   return WithFloat(node, 3, logit_softcap);
 }
 

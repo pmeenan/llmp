@@ -2189,9 +2189,16 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
   if (sinks != 0 && Selected(id) != kFlashAttnOwnersCommonName) {
     return Refused("owner attention sinks need the common owner recipe");
   }
-  if (p.attn.scale != 1.0F || p.attn.max_bias != 0.0F || p.attn.sparse_any ||
-      p.attn.n_kv_max != 0 || !std::isfinite(p.attn.softcap) || p.attn.softcap < 0.0F) {
+  if (p.attn.max_bias != 0.0F || p.attn.sparse_any || p.attn.n_kv_max != 0 ||
+      !std::isfinite(p.attn.softcap) || p.attn.softcap < 0.0F) {
     return Refused("an owner attention the owner-root kernel does not take");
+  }
+  // A score scale other than 1 (the dense layers' scale_scores): the common
+  // recipe only, without a softcap (CheckOwnerCommonShape).
+  if (p.attn.scale != 1.0F &&
+      (Selected(id) != kFlashAttnOwnersCommonName || !std::isfinite(p.attn.scale) ||
+       p.attn.scale <= 0.0F || p.attn.softcap != 0.0F)) {
+    return Refused("an owner attention scale the selected owner recipe does not take");
   }
   const auto source = [&](std::size_t i) { return made_.at(n.src.at(i).v); };
   ggml_tensor* q = source(0);
@@ -2210,7 +2217,7 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
   const std::uint32_t node_offset =
       (Selected(id) == kFlashAttnOwnersName && !detail::PartialOwnerCohort(cohort)) ? 0U : p.offset;
   ggml_tensor* t = FlashAttnOwnersNode(c_, q, mask, k, v, cohort, owners, node_offset,
-                                       p.attn.softcap, bounded, sink);
+                                       p.attn.softcap, bounded, sink, p.attn.scale);
   if (auto m = Matches(p_.tensor(n.out[0]), t, "owner attention"); !m) {
     return std::unexpected(m.error());
   }

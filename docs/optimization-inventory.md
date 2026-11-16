@@ -1784,3 +1784,17 @@ rows on the GB10.
   within D-085 of vLLM, C4 0.87 to 0.88 of it. What remains at C4 is outside the products:
   decode attention runs one launch per row (+9.2 ms a step at C4 with its combine and stores) and
   the host's step gap grows 3.3 ms. [Report](experiments/m35-f11-2d/README.md).
+
+### Scaled decode attention as owner roots — 2026-11-16 (AttnSeg)
+
+The `owner_attention` pattern already joined a decode step's per-request attention into
+owner-root nodes over each request's own cache (base and width a request, four a node),
+but only at score scale 1, so `attention.dense` with `scale_scores` (Llama, Qwen2.5) kept
+one vector-kernel launch per request and layer. The common recipe now takes the scale
+(not with a softcap), admitted by `OwnerCommonScaledPays` only where it measured a win:
+the grouped D128 decode tile (GQA a multiple of 8), reads to 4,096 cells, cohorts to 8.
+GB10, Llama 3.3 70B's shape: 4.02x (2 x 1,152 cells), 3.45x (4 x 1,152), 1.11x (4 x 4,096),
+1.00x to 1.02x from 8,192 cells (where each request's own attention is already the grouped
+tensor-core kernel). One query head a column (GQA 4, 7) loses on the RTX 3080 Ti (0.25x to
+0.61x), so those shapes keep their own attention. End to end, C4 +2.1% (AWQ) and +2.2%
+(GPTQ). Open lever: a 4-head owner tile for GQA 4 (Llama 3.x 8B, Llama 3.2). [Report](experiments/m35-attnseg/README.md)
