@@ -1,7 +1,5 @@
-<!--
-SPDX-FileCopyrightText: 2026 llmpalooza contributors
-SPDX-License-Identifier: Apache-2.0
--->
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # F11-2b: affine decode products on tensor cores
 

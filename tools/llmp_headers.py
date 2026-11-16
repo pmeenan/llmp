@@ -50,8 +50,8 @@ import unicodedata
 HEADER_LINES = 10
 SIDECAR = ".license"
 
-HASH, SLASH, HTML = "#", "//", "<!--"
-STYLE_LABELS = {HASH: "#", SLASH: "// or /* */", HTML: "<!-- -->"}
+HASH, SLASH, HTML, PERCENT = "#", "//", "<!--", "%"
+STYLE_LABELS = {HASH: "#", SLASH: "// or /* */", HTML: "<!-- -->", PERCENT: "%"}
 # Comment style by path or file-name pattern (fnmatch), then by suffix.
 STYLE_BY_PATH = {"toolchains/prerequisites/*.txt": HASH}
 STYLE_BY_NAME = {
@@ -62,6 +62,7 @@ STYLE_BY_SUFFIX = {
     **dict.fromkeys((".py", ".sh", ".cmake", ".toml", ".yml", ".yaml", ".service", ".sysusers", ".tmpfiles"), HASH),
     **dict.fromkeys((".cc", ".cpp", ".cxx", ".c", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc", ".cu", ".cuh",
                      ".mjs"), SLASH),
+    ".ps": PERCENT,
     **dict.fromkeys((".md", ".html", ".xml", ".svg"), HTML),
 }
 # Files that take a sidecar: formats without comments, and files whose exact
@@ -70,10 +71,16 @@ STYLE_BY_SUFFIX = {
 # and goldens, audio inputs). Checked after the styles above, so CMakeLists.txt
 # is still commentable.
 SIDECAR_NAMES = ("NOTICE", "mise.lock")
-SIDECAR_SUFFIXES = (".i32", ".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt", ".wav")
+SIDECAR_SUFFIXES = (".i32", ".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt", ".wav",
+                    ".aac", ".avif", ".bmp", ".f32", ".flac", ".gif", ".heic", ".ico", ".jp2", ".m4a", ".mkv",
+                    ".mp3", ".mp4", ".ogg", ".pdf", ".ppm", ".rgb", ".tiff", ".webm", ".webp")
 # Of those, binary formats: never read as text (their sidecar alone carries the
 # header; REUSE reads only the sidecar for them).
-BINARY_SUFFIXES = (".i32", ".jpg", ".png", ".safetensors", ".wav")
+BINARY_SUFFIXES = (".i32", ".jpg", ".png", ".safetensors", ".wav",
+                   ".aac", ".avif", ".bmp", ".f32", ".flac", ".gif", ".heic", ".ico", ".jp2", ".m4a", ".mkv",
+                   ".mp3", ".mp4", ".ogg", ".pdf", ".ppm", ".rgb", ".tiff", ".webm", ".webp")
+# Text with a form feed (pdftotext's page break): sidecar, never read as text.
+BINARY_NAMES = ("tests/unit/data/pdf/truth/multipage.txt",)
 # Names REUSE skips as license texts (reuse 6.2.0, covered_files.py). Such a
 # file escapes lint, so only these suffixes may carry the name.
 LICENSE_TEXT_NAMES = re.compile(r"^(LICEN[CS]E([-.].*)?|COPYING([-.].*)?)$")
@@ -89,6 +96,7 @@ _IGNORE_MARKERS = ("REUSE-" + "IgnoreStart", "REUSE-" + "IgnoreEnd")
 _LINE = {
     HASH: r"^\s*#\s*{tag}:\s*(\S.*?)\s*$",
     SLASH: r"^\s*(?://|/\*|\*)\s*{tag}:\s*(\S.*?)\s*(?:\*/\s*)?$",
+    PERCENT: r"^\s*%\s*{tag}:\s*(\S.*?)\s*$",
     HTML: r"^\s*<!--\s*{tag}:\s*(\S.*?)\s*-->\s*$",
 }
 _PATTERNS = {style: [re.compile(line.format(tag=tag)) for tag in _TAGS] for style, line in _LINE.items()}
@@ -268,7 +276,7 @@ def check(root: pathlib.Path, names: list[str], report: dict) -> tuple[int, list
         except ValueError as e:
             problems.append(str(e))
             continue
-        binary = style is None and pathlib.PurePosixPath(base).suffix in BINARY_SUFFIXES
+        binary = style is None and (pathlib.PurePosixPath(base).suffix in BINARY_SUFFIXES or name in BINARY_NAMES)
         text = "" if binary else readable(path)
         if text is None:
             problems.append(f"{name}: not UTF-8 text without control characters, so neither REUSE nor this "

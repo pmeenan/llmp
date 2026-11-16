@@ -1,7 +1,5 @@
-<!--
-SPDX-FileCopyrightText: 2026 llmpalooza contributors
-SPDX-License-Identifier: Apache-2.0
--->
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # K2 + I2D256: 4-query-head flash-attention tiles (M3.5, 2026-11-14)
 

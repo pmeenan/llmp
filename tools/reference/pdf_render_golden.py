@@ -338,8 +338,8 @@ def main() -> int:
 
 def readme(report) -> str:
     lines = [
-        "<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->",
-        "<!-- SPDX-License-Identifier: Apache-2.0 -->",
+        "<!-- SPDX-" "FileCopyrightText: 2026 llmpalooza contributors -->",
+        "<!-- SPDX-" "License-Identifier: Apache-2.0 -->",
         "",
         "## Pixel gate: llmp-pdf's drawn pages against poppler",
         "",

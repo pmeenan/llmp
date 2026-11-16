@@ -1,7 +1,5 @@
-<!--
-SPDX-FileCopyrightText: 2026 llmpalooza contributors
-SPDX-License-Identifier: Apache-2.0
--->
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # D2f-2b: grouped EXL3 MoE prefill
 

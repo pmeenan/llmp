@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
 import json,sys
 rows=[json.loads(l) for l in open(sys.argv[1]) if l.startswith('{')]
 by={}

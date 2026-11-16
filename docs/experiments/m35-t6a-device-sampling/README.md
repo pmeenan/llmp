@@ -1,7 +1,5 @@
-<!--
-SPDX-FileCopyrightText: 2026 llmpalooza contributors
-SPDX-License-Identifier: Apache-2.0
--->
+<!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 # T6a-2: device-sampled plain decode (results)
 
 Pre-registration: [prereg-e2e.json](prereg-e2e.json) (bounds unchanged).

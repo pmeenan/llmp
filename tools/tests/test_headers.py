@@ -129,7 +129,7 @@ class Check(unittest.TestCase):
                                                          "b.wav.license sidecar"])
 
     def test_unknown_types_fail_closed(self):
-        problems = self.check({"logo.gif": "x", "tools/helper": "echo hi\n"})
+        problems = self.check({"logo.xyz": "x", "tools/helper": "echo hi\n"})
         self.assertEqual(len(problems), 2)
         self.assertTrue(all("does not classify" in p for p in problems))
 
