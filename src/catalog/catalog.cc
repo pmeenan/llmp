@@ -228,6 +228,7 @@ std::expected<void, CatalogError> Catalog::GrowRuntimeCharge(ExtentId extent, By
     return std::unexpected(CatalogError::kWrongState);
   if (bytes == view.descriptor.size) return {};
   const auto delta = bytes.Minus(view.descriptor.size);
+  if (!delta) return std::unexpected(CatalogError::kBadRange);
   auto& domain = *domains_.Find(view.descriptor.domain);
   const auto registered = domain.registered.Plus(*delta);
   if (!registered) return std::unexpected(CatalogError::kBadRange);

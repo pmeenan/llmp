@@ -152,8 +152,9 @@ std::optional<AddressUnit> UnitOf(Layout layout, const EncodingInfo& info) {
       return AddressUnit{.elements = 1, .bytes = info.element_bits / 8};
     case Layout::kGgmlBlocks:
     case Layout::kGgmlNvfp4Blocks: {
-      const BlockStruct block = *BlockStructOf(info.id);
-      return AddressUnit{.elements = block.elements, .bytes = block.bytes};
+      const auto block = BlockStructOf(info.id);
+      if (!block) return std::nullopt;
+      return AddressUnit{.elements = block->elements, .bytes = block->bytes};
     }
     default:
       return std::nullopt;
@@ -163,7 +164,7 @@ std::optional<AddressUnit> UnitOf(Layout layout, const EncodingInfo& info) {
 // Bytes a row's codes take (K a multiple of the block, so of 2 for 4-bit
 // codes).
 std::uint64_t CodeRowBytes(std::uint64_t k, const EncodingInfo& info) {
-  return k / 8 * info.element_bits + (k % 8) * info.element_bits / 8;
+  return ((k / 8) * info.element_bits) + ((k % 8) * info.element_bits / 8);
 }
 
 // The parts of one matrix (readable equal to bytes); the caller scales
@@ -184,7 +185,9 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
     case Layout::kDense:
     case Layout::kGgmlBlocks:
     case Layout::kGgmlNvfp4Blocks: {
-      const AddressUnit unit = *UnitOf(f.layout, info);
+      const auto found = UnitOf(f.layout, info);
+      if (!found) return std::unexpected(FormatError::kLayout);
+      const AddressUnit unit = *found;
       if (k % unit.elements != 0) {
         return std::unexpected(FormatError::kBlock);
       }
@@ -256,7 +259,7 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
       }
       // [K / 16, N / 16, 16 · k_bits] I16: K · N · k_bits / 8 bytes.
       const Size tiles = Mul(k / 16, n / 16);
-      const std::uint32_t tile_bytes = 32U * f.params.k_bits + (f.params.half_bit ? 16U : 0U);
+      const std::uint32_t tile_bytes = (32U * f.params.k_bits) + (f.params.half_bit ? 16U : 0U);
       ok = add(PartRole::kCodes, tiles ? Mul(*tiles, tile_bytes) : tiles);
       if (ok) {
         ok = add(PartRole::kInputSigns, Mul(k, 2));
@@ -301,9 +304,9 @@ std::expected<Shape, FormatError> Fp8ScaleShapeOf(const TensorFormat& f) {
   if (f.layout != Layout::kSplit) return std::unexpected(FormatError::kLayout);
   const std::uint64_t rows_per_projection = f.shape.ne[1] / f.stacked;
   const std::uint64_t col_blocks =
-      f.shape.ne[0] / f.params.block_cols + (f.shape.ne[0] % f.params.block_cols != 0);
-  const std::uint64_t row_blocks =
-      rows_per_projection / f.params.block_rows + (rows_per_projection % f.params.block_rows != 0);
+      (f.shape.ne[0] / f.params.block_cols) + (f.shape.ne[0] % f.params.block_cols != 0);
+  const std::uint64_t row_blocks = (rows_per_projection / f.params.block_rows) +
+                                   (rows_per_projection % f.params.block_rows != 0);
   std::uint64_t stacked_rows = 0;
   if (__builtin_mul_overflow(row_blocks, static_cast<std::uint64_t>(f.stacked), &stacked_rows))
     return std::unexpected(FormatError::kOverflow);
@@ -434,7 +437,9 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
     case Layout::kDense:
     case Layout::kGgmlBlocks:
     case Layout::kGgmlNvfp4Blocks: {
-      const AddressUnit unit = *UnitOf(format.layout, info);
+      const auto found = UnitOf(format.layout, info);
+      if (!found) return std::unexpected(FormatError::kLayout);
+      const AddressUnit unit = *found;
       return k / unit.elements * unit.bytes;
     }
     case Layout::kSplit:
@@ -443,14 +448,13 @@ std::expected<std::uint64_t, FormatError> RowBytes(const TensorFormat& format, P
         // The input order is one vector a matrix, not a part of rows.
         if (role == PartRole::kInputOrder) return std::unexpected(FormatError::kLayout);
         const AffineRow row = AffineRowOf(format);
-        return role == PartRole::kCodes   ? row.codes
-               : role == PartRole::kZeros ? row.zeros
-                                          : row.scales;
+        if (role == PartRole::kCodes) return row.codes;
+        return role == PartRole::kZeros ? row.zeros : row.scales;
       }
       if (format.encoding == Encoding::kFp8Scaled) {
         if (role == PartRole::kCodes) return k;
         if (format.params.block_rows != 1) return std::unexpected(FormatError::kLayout);
-        return (k / format.params.block_cols + (k % format.params.block_cols != 0)) * 4;
+        return ((k / format.params.block_cols) + (k % format.params.block_cols != 0)) * 4;
       }
       return role == PartRole::kCodes ? CodeRowBytes(k, info) : k / info.block_elements;
     case Layout::kRowInterleaved:

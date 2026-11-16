@@ -712,7 +712,10 @@ D1, D2 and T9 landed; details in the audit above):
       (readability-math-missing-parentheses 3.6K, bugprone-unchecked-optional-
       access 2.1K, readability-isolate-declaration 1.4K,
       readability-redundant-member-init 1.3K, then a long tail); needs a
-      decision on the check set. Open: tidy, cross tests on a Spark, and
+      decision on the check set.
+      *CT-3 (fill5, 2026-11-15):* modules `catalog`, `config` and `format` (and the
+      `base/ids.h` they include) are tidy-clean on the cpu database (22 findings fixed,
+      no behaviour change; config/catalog/format tests pass). Open: tidy elsewhere, cross tests on a Spark, and
       `cross-asan` and the package install test in `check full`.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).

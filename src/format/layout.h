@@ -85,7 +85,7 @@ enum class Layout : std::uint16_t {
 
 struct LayoutInfo {
   Layout id = Layout::kDense;
-  std::string_view name{};  // lower-case letters, digits and '_'
+  std::string_view name;  // lower-case letters, digits and '_'
   // GGML's MATRIX_ROW_PADDING at the pin where its kernels may read past a
   // block-quantized tensor (row_size(step - K mod step) bytes when K is not
   // a multiple of it); 0 where nothing is read past a tensor.

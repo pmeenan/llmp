@@ -174,7 +174,7 @@ struct EncodingInfo {
   Encoding id = Encoding::kF32;
   // Lower-case letters, digits and '_' ("q4_k", "nvfp4", "exl3_trellis"):
   // the name a manifest and an implementation's name use.
-  std::string_view name{};
+  std::string_view name;
   // The values one block covers along ne[0], which ne[0] is a multiple of:
   // a scale's values (a GGML type's block, NVFP4's 16, Microscaling's 32),
   // the trellis's 16-value tile edge; 1 for dense encodings; for the
@@ -192,8 +192,8 @@ struct EncodingInfo {
   bool floating = false;  // a dense floating-point encoding
   // The parts a split arrangement stores (layout.h); empty for encodings
   // stored as one part.
-  std::span<const PartSpec> parts{};
-  std::optional<GgmlBlock> ggml{};
+  std::span<const PartSpec> parts;
+  std::optional<GgmlBlock> ggml;
 };
 
 // Every encoding, in enum order.

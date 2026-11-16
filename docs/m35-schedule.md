@@ -257,21 +257,18 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
 
 ## 4. Filler pool (S; CPU or short functional; take whenever a builder waits)
 
-Pure CPU or docs (Spark `--shared` or workstation-light):
-- F16-N
-- P4b-mt
-- N3
-- I3-left N5/N6/N7
-- EAGLE3-f
-- ImpHelper
-- Lint-rest
-- CT-1 (format + headers)
-- CT-3 tidy, one module per filler, only in modules no builder is touching
-- ClefSeed copyright line
-- GLM-F5 `trailing_layers_key` and q8_0-KV refusal message
-- Muse-F3 layer-type key
-- S1's `kLaneScratchBytes` sizing (if A has not started)
-- KVQ4 config parsing half
+Pure CPU or docs (Spark `--shared` or workstation-light). Triaged in FILL5 (2026-11-15); the rest of the
+earlier list is done (F16-N, N3, I3-left N5/N6/N7, EAGLE3-f except the `d2t` vocab check, ImpHelper, Lint-rest,
+CT-1, ClefSeed copyright line, GLM-F5 `trailing_layers_key` and the q8_0-KV configuration refusal, Muse-F3
+`layer_types` key, S1's lane sizing):
+- P4b-mt: reading `media_token` from the checkpoint changes the Gemma 4 spec, so it re-pins `approvals.cc`
+  (orchestrator-owned) and touches the importer's auxiliary tokenizer keys: an IMP/MAP-G4 slice, not a filler.
+- EAGLE3-f vocab check: waits for an archived `d2t` checkpoint or a pinned upstream read.
+- CT-3 tidy, one module per filler, only in modules no builder is touching. Done: catalog, config, format
+  (FILL5; `ids.h`, `node_config.h`). Left: pdf (DocIn-2c), then the modules by size: kernels, memory, cli, model,
+  providers, artifact, spec, tokenizer and the rest.
+- KVQ4 config parsing half: not a filler (the `q4_0` choice must reach `attention.cc`, `state_encoding.cc` and
+  the settings together; the GGML KV kernels already take Q4_0). Run it as the KVQ4 slice.
 - QFmt coverage-by-format table update (orch)
 - List the old U7 worktrees (`llmp-m35-u7*`, `llmp-u7a-*`, the two prunable `/tmp` ones) for the owner, per rule 8
 

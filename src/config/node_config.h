@@ -328,7 +328,7 @@ struct Setting {
   bool set = false;
 
   constexpr Setting() = default;
-  constexpr Setting(T v) : value(std::move(v)), set(false) {}
+  constexpr Setting(T v) : value(std::move(v)) {}
   constexpr Setting(T v, bool s) : value(std::move(v)), set(s) {}
 
   constexpr operator const T&() const noexcept { return value; }
