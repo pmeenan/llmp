@@ -289,7 +289,7 @@ D1, D2 and T9 landed; details in the audit above):
       1.05-1.39x of ExLlamaV3 at 512/2K/8K (was 0.4-0.5x) and Qwen2.5 0.5B
       4.5 bpw at 512 rows 0.996x. **Open:** Qwen 2K/8K at 0.75x/0.62x, outside
       the linears (T40 D64 masked-GQA attention and F32 elementwise work;
-      D2f-2/D2f-3), Muse decode -20%.
+      D2f-2/D2f-3), Muse decode -20% (D2f-1c: now 0.887x at 8K).
       Its 0.18-0.39x baseline was measured under CUDA 13.4 and cuBLAS 13.8.0.4,
       the cuBLAS under which `recon_gemm`'s cuBLASLt pins were chosen;
       re-measure it on the 13.5 build (D-131) first. Also owed (D5 review,
@@ -326,6 +326,16 @@ D1, D2 and T9 landed; details in the audit above):
 - [ ] **D2f-2c** EXL3 MoE decode: 0.85-0.94x of ExLlamaV3 against D-085's 0.90x (fusion already
       1.29-2.40x over per projection); close the remaining gap.
 - [ ] **D2f-1c** Muse Glimmer 30B EXL3 dense decode is -20% against ExLlamaV3 (from D2f-1).
+      *Part landed (2026-11-16, [report](experiments/m35-d2f1c/README.md)):* the generic
+      EXL3 source launched every decode product on the 16x16x128 tile (a cost-model tie);
+      on the GB10 it now takes the largest 16-row tile with at least 16 column tiles
+      (`DefaultGemmPlan`): products 1.05-1.43x, decode Muse 1.11x and Gemma 4 31B EXL3
+      1.20-1.24x over main at C1/C2/C4 and 8K, Gemma 4 26B-A4B EXL3 1.01-1.02x.
+      **Open:** Muse at 8K 0.887x of ExLlamaV3 (1K: 0.91-0.92x), Gemma 4 31B 0.89-0.91x;
+      left: the per-product grid (16x16x512 or 40-46 blocks up to 1.11x faster on the
+      widest products), the F32 input conversion a product, attention at depth; the rule
+      on sm_86 (unmeasured, keeps the old choice); Gemma 4 31B EXL3 is 0.27 nats from
+      ExLlamaV3 on raw text without `<bos>` in both arms (unexplained, not served).
 *Per-device kernel selection:*
 
 - [x] **DevThresh** per-device kernel thresholds: done 2026-11-15. [Record](m35-record.md#plan-entry-devthresh).
@@ -390,7 +400,7 @@ D1, D2 and T9 landed; details in the audit above):
       GGML's block layout (gpt-oss BF16 vs vLLM prefill -61% to -65%, decode
       -10%); BF16 norms and router bias widened at import if measured; NVFP4
       attention projections on `fp8_scaled.split` (Ornith/Muse prefill -36% to
-      -66% vs vLLM); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse); a serving-level
+      -66% vs vLLM); EXL3 8K prefill -76% (closed by D2f-1: 1.11x of ExLlamaV3), decode -21% (Muse; D2f-1c: 0.887x of ExLlamaV3 at 8K); a serving-level
       ExLlamaV3 comparison (`exl3_speed.py` is a one-prompt harness).
 - [ ] **F4 follow-ups**: ~~sinks operand on `fused.owner_attention` and
       `ggml.flash_attn_ext.owners*` (+2.2 ms a C4 step)~~ *done (F4a,

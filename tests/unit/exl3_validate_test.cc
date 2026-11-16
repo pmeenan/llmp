@@ -216,6 +216,46 @@ TEST(Exl3ValidateTest, DefaultPlansTakeRowTilesOnlyWhenAsked) {
   EXPECT_LE(exl3::kTileM.at(static_cast<std::size_t>(multi_solo->shape)), 16);
 }
 
+// The 16-row tile of a single product (D2f-1c): the largest tile with at
+// least 16 column tiles, the one with more columns on a tie; else the most
+// column tiles, the larger tile on a tie. The multi-GEMM takes the same tile.
+TEST(Exl3ValidateTest, DefaultPlanTakesTheLargestTileWithSixteenColumnTiles) {
+  exl3::PackedCapacity capacity{.arch = 121, .sms = 48};
+  for (auto& output : capacity.gemm)
+    for (auto& rate : output) rate.fill(48);
+  capacity.multi = capacity.gemm;
+  const auto shape = [&](int k, int n, bool row_tiles = false, int rows = 1) {
+    const auto p = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, rows, k, n, 4,
+                                         exl3::Output::kF32, false, false, row_tiles);
+    EXPECT_TRUE(p.has_value()) << k << " " << n;
+    return p ? p->shape : 0;
+  };
+  EXPECT_EQ(shape(6656, 4096), 3);   // 16x32x256 (16 columns) over 16x16x512 (8)
+  EXPECT_EQ(shape(6656, 19968), 3);  // equal area: more columns
+  EXPECT_EQ(shape(19968, 6656), 3);
+  EXPECT_EQ(shape(6656, 202112), 2);  // n not a multiple of 256
+  EXPECT_EQ(shape(2816, 2048), 2);    // 16x32x256 has 8 column tiles only
+  EXPECT_EQ(shape(6656, 256), 2);     // two column tiles at most: the larger tile
+  EXPECT_EQ(shape(6656, 4096, true, 16), 3);
+  EXPECT_EQ(shape(6656, 4096, false, 144), 3);
+  EXPECT_EQ(shape(6656, 4096, true, 32), 5);
+  const auto plan = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 6656, 4096, 4,
+                                          exl3::Output::kF32);
+  ASSERT_TRUE(plan.has_value());
+  EXPECT_EQ(plan->blocks, 48);
+  const auto multi = exl3::DefaultMultiGemmPlan(llmp::format::Codebook::kMul1, capacity, 1, 6656,
+                                                4096, 4, exl3::Output::kF32);
+  ASSERT_TRUE(multi.has_value());
+  EXPECT_EQ(multi->shape, 3);
+  // Unmeasured devices keep the smallest-work choice (the 16x16x128 tile here).
+  exl3::PackedCapacity sm86 = capacity;
+  sm86.arch = 86;
+  const auto other = exl3::DefaultGemmPlan(llmp::format::Codebook::kMul1, sm86, 1, 6656, 4096, 4,
+                                           exl3::Output::kF32);
+  ASSERT_TRUE(other.has_value());
+  EXPECT_EQ(other->shape, 1);
+}
+
 TEST(Exl3ValidateTest, GemmOperandsMustBeAlignedAndDisjoint) {
   const exl3::GemmPlan plan{.shape = 2, .blocks = 14};
   exl3::LinearOperands o = Packed(16, Output::kF32);

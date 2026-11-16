@@ -454,6 +454,15 @@ if(LLMP_CUDA)
   target_link_options(llmp_exl3_tile_screen PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  # Times every launch plan the generic EXL3 source could take for one
+  # product at decode rows (GEMV configurations, GEMM shapes and grids)
+  # against today's choice (slice D2f-1c, docs/experiments/m35-d2f1c/).
+  add_executable(llmp_exl3_decode_screen exl3_decode_screen.cc)
+  target_link_libraries(llmp_exl3_decode_screen PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+                                                          llmp_warnings)
+  target_link_options(llmp_exl3_decode_screen PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   add_executable(llmp_exl3_linear_sweep exl3_linear_sweep.cc)
   target_link_libraries(llmp_exl3_linear_sweep PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
                                                          llmp_artifact llmp_warnings)

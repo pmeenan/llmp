@@ -160,11 +160,46 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
   const auto& counts =
       (multi ? capacity.multi : capacity.gemm)[output == Output::kF32 ? 1 : 0]
                                               [static_cast<std::size_t>(rate - rates.begin())];
+  // The 16-row tile (D2f-1c, docs/experiments/m35-d2f1c/):
+  // every 16-row shape reads the same weights, but a larger tile pays its
+  // per-slice pipeline and split-K reduction over more of them. On the GB10
+  // the 16x16x128 tile ran 1.05-1.50x slower than the best plan at 1-4 rows
+  // on every measured product of at least 16 column tiles, the largest tile
+  // with at least 16 column tiles (kMinColumnTiles) at the full grid was
+  // within 11% of the best (most within 5%; d2f1c-screen2/3), and fewer column tiles lost to the
+  // split-K reduction (2,816 x 2,048: 16x16x512 1.26x, 16x32x256 1.08x of 16x32x128). So: the
+  // largest tile with at least 16 column tiles, the one with more columns on a tie; else the most
+  // column tiles, the larger tile on a tie. It does not depend on the rows (the output and multi
+  // enter only through which kernels have a co-resident count), so a row-invariant plan stays one,
+  // and the multi-GEMM takes the same tile as the single product, so the two stay bit-identical per
+  // matrix (component_runner_qwen2_exl3_gpu_test). Measured on the GB10 (sm_121) only: other
+  // devices (the RTX 3080 Ti, sm_86) keep the smallest-work choice below until a screen measures
+  // them.
+  int tile16 = 0;
+  if (capacity.arch == 121) {
+    constexpr int kMinColumnTiles = 16;
+    const auto better = [&](int a, int b) {  // is shape a preferred to shape b
+      if (b == 0) return true;
+      const auto ia = static_cast<std::size_t>(a), ib = static_cast<std::size_t>(b);
+      const int ca = n / kTileN[ia], cb = n / kTileN[ib];
+      const bool wa = ca >= kMinColumnTiles, wb = cb >= kMinColumnTiles;
+      const int area_a = kTileK[ia] * kTileN[ia], area_b = kTileK[ib] * kTileN[ib];
+      if (wa != wb) return wa;
+      if (wa) return area_a != area_b ? area_a > area_b : ca > cb;
+      return ca != cb ? ca > cb : area_a > area_b;
+    };
+    for (int shape = 1; shape <= kShapes; ++shape) {
+      const auto at = static_cast<std::size_t>(shape);
+      if (kTileM[at] != 16 || k % kTileK[at] || n % kTileN[at] || counts[at - 1] <= 0) continue;
+      if (better(shape, tile16)) tile16 = shape;
+    }
+  }
   GemmPlan best{};
   std::uint64_t work = std::numeric_limits<std::uint64_t>::max();
   for (int shape = 1; shape <= kShapes; ++shape) {
     const auto at = static_cast<std::size_t>(shape);
     if (k % kTileK[at] || n % kTileN[at] || counts[at - 1] <= 0) continue;
+    if (tile16 != 0 && kTileM[at] == 16 && shape != tile16) continue;
     // The 32/48/64-row tiles only where the caller accepts a row-dependent
     // plan (row_tiles), and only once a tile replaces at least two 16-row
     // passes (upstream's exl3_gemm_shape_compat).

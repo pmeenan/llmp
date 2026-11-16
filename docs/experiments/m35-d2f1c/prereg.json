@@ -1,0 +1,37 @@
+{
+  "format": "llmp-d2f1c-prereg/1",
+  "name": "D2f-1c: EXL3 dense decode against ExLlamaV3 (Muse Glimmer 30B EXL3 -20%)",
+  "written": "2026-11-16, after the discovery screen (d2f1c-screen2, spark-b) and before any end-to-end speed or quality run of the change",
+  "discovery": "llmp_exl3_decode_screen on spark-b (d2f1c-screen2): at 1, 2 and 4 rows the generic source's DefaultGemmPlan launched every product of the three models on the 16x16x128 tile (shape 1) at 48 blocks; the best plan was 1.05-1.50x faster on every product of 16 or more column tiles (Muse gate/up/down 1.19-1.23x, q/o 1.08-1.13x; Gemma 4 31B 3.0 bpw 1.23-1.50x), mostly on 16x32x256 or 16x16x512 at 40-48 blocks. Summing the Muse per-layer products: about 1,300 us a layer now (52 layers plus the 4.6 ms head: about 72 ms a token, 13.9 tokens/s, as measured end to end), about 1,090 us at the best plans.",
+  "change": "DefaultGemmPlan (src/kernels/exl3/packed_tuning.cc), single products only (not the multi-GEMM): the 16-row tile is the largest tile with at least 16 column tiles (more columns on a tie), else the one with the most column tiles (larger on a tie); the grid stays min(co-resident, slices). Row-independent, so row-invariant plans stay row-invariant. Row tiles (32/48/64) past 16 rows keep their passes rule.",
+  "checkpoints": {
+    "muse": "turboderp/Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc (4.0 bpw mul1, dense; head 6 bpw)",
+    "g31": "turboderp/gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91 (3.0 bpw mcg, dense)",
+    "g41": "turboderp/gemma-4-26B-A4B-it-exl3@7102602329b793263e5490c7a575d5364e6052cb (4.10 bpw mcg, MoE; attention, shared MLP and head on the changed path, experts on the fused routed node)"
+  },
+  "arms": {
+    "main": "the refbuild of main ba2a56c8 (tools/refbuild, spark-native)",
+    "new": "this tree (ba2a56c8 plus the change), spark-native",
+    "exl3": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103) on the same files and IDs (exl3_speed.py, D2f-2's)"
+  },
+  "part_level": {
+    "run": "run.sh screen on the new build (the plan marked current is the new rule's), exclusive --gpu",
+    "rule": "per product and row count: the new plan against the old plan (16x16x128 at the same grid) from the same run; a product counts as a part-level win at >= 1.05x with disjoint min-max ranges over 5 batches"
+  },
+  "speed": {
+    "cells": "C1 decode after an 8,192-token prompt (64 tokens; run.sh speed DEPTHS 8192, 3 repeats after a warm-up) and C1/C2/C4 decode after 1,024-token prompts (128 tokens; run.sh batch, 3 repeats); every model; exclusive --gpu with the page cache dropped before each arm's job; arms alternate (main, new, new, main) on one Spark",
+    "regression": "no new cell slower than main beyond main's own min-max range (paper-cut rule, owner 2026-11-16); a slower cell is a failed gate",
+    "gain": "Muse C1 decode at 8K at least 1.05x of main (repeats with disjoint ranges); otherwise land only on the part-level rule with no e2e regression",
+    "comparator": "D-085: each new Muse decode cell within 1.10x of ExLlamaV3's time (new tok/s >= 0.909 x ExLlamaV3's); a failure stays an open item with its number. g31/g41 against ExLlamaV3 are recorded, not governing (g41's decode MoE gap is D2f-2c's)."
+  },
+  "quality": {
+    "rule": "Muse and g31: prompts-short.json (first 1,024 runtime-tokenizer IDs of the reference corpus, no BOS); ExLlamaV3's teacher-forced scores (logits_exl3.py) as the reference; native at 1-row steps (prefill chunk 1, every scored row through the decode products) for main and new. Governing: new passes ../m35-muse-glimmer-30b/bounds-short.json (hard <= 9, |PPL| <= 2%, mean |dNLL| <= 0.07) and new's mean |dNLL| <= 1.10 x main's + 0.001 (D2f-1's paired rule; closer to the reference passes). Raw-text NLLs of instruct models are engine parity (RE-056); the change is a kernel plan, so parity with the same-format reference is the axis tested.",
+    "tests": "EXL3 unit and models tests (-R 'Exl3|ComponentRunnerExl3|Exl3Trellis') and the shared -LE 'models|timing' set on the final tree"
+  },
+  "decision_tree": [
+    "Quality passes, no e2e regression, Muse decode >= 1.05x main -> land; record ExLlamaV3 ratios; close D2f-1c if Muse C1 8K is within 1.10x of ExLlamaV3, else keep the remainder open with its number.",
+    "Quality passes, no e2e regression, Muse gain < 1.05x but part-level wins -> land under the paper-cut rule, record both levels, keep D2f-1c open.",
+    "An e2e cell regresses beyond main's range -> find the product (screen at that shape); restrict the rule where it loses (by column tiles or k), re-run that cell; never widen a bound.",
+    "Quality fails -> the plan is not the cause unless the old plan passes at the same chunk; compare per row against the reference, fix; bounds stay."
+  ]
+}
