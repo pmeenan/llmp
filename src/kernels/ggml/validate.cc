@@ -925,10 +925,14 @@ std::expected<void, KernelFailure> CheckRopeInput(const ggml_tensor* rope) {
       freq_base <= 0.0f || freq_scale <= 0.0f || attn_factor <= 0.0f) {
     return Rejected("RoPE requires finite parameters and positive frequency and attention scales");
   }
+  // Llama 3's smoothing (ext_factor < 0) takes equal factors (Llama 4: both
+  // 1) as a step without a band (rope_scaled.cuh); YaRN needs a range.
   if (ext_factor != 0.0f && (rope->op_params[4] <= 0 || beta_slow <= 0.0f ||
-                             beta_fast <= beta_slow || (ext_factor > 0.0f && freq_base == 1.0f))) {
+                             (ext_factor > 0.0f ? beta_fast <= beta_slow : beta_fast < beta_slow) ||
+                             (ext_factor > 0.0f && freq_base == 1.0f))) {
     return Rejected(
-        "RoPE frequency scaling requires positive original context and beta_fast > beta_slow > 0");
+        "RoPE frequency scaling requires positive original context and beta_fast > beta_slow > 0 "
+        "(Llama 3: beta_fast >= beta_slow)");
   }
   if (AnyEmpty({rope, x, positions}) || !AllSane({x, positions})) {
     return Rejected("RoPE on an empty or unmeasurable tensor");

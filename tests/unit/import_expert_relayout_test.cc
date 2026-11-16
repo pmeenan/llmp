@@ -24,6 +24,8 @@
 #include "format/tensor_format.h"
 #include "import/expert_relayout.h"
 #include "import/indexed_parts.h"
+#include "import/readers/safetensors.h"
+#include "import_fixtures.h"
 #include "kernels/reference/decode.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
@@ -754,6 +756,166 @@ TEST(ImportExpertRelayoutTest, PrestackedCopyExpertTablesRelayOutToScaleAtoms) {
     const auto expected = Decode(f, split_view);
     ASSERT_EQ(actual.size(), expected.size());
     EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+  }
+}
+
+// ModelOpt's stacked input-major NVFP4 experts (Llama 4): the fused gate_up
+// [E, K / 2, 2F] and down [E, F / 2, K] codes, their [E, blocks, N] scales
+// and one scalar tensor scale each, read as output-major gate, up and down
+// tables, relaid into scale atoms with their scalar broadcast per expert,
+// decode (kernels/reference) to the values an explicit transposition of the
+// source gives, bit for bit.
+class StackedNvfp4Experts : public fixtures::ScratchTest {};
+
+TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValues) {
+  constexpr std::uint64_t kE = 2, kK = 256,
+                          kF = 256;  // experts, hidden, expert width (two atom bands)
+  using fixtures::E;
+  const std::string m = "language_model.model.layers.0.feed_forward.experts";
+  std::vector<fixtures::Entry> entries{
+      E(m + ".gate_up_proj", "U8", {kE, kK / 2, 2 * kF}),
+      E(m + ".gate_up_proj_input_scale", "F32", {}),
+      E(m + ".gate_up_proj_weight_scale", "F8_E4M3", {kE, kK / 16, 2 * kF}),
+      E(m + ".gate_up_proj_weight_scale_2", "F32", {}),
+      E(m + ".down_proj", "U8", {kE, kF / 2, kK}),
+      E(m + ".down_proj_weight_scale", "F8_E4M3", {kE, kF / 16, kK}),
+      E(m + ".down_proj_weight_scale_2", "F32", {}),
+  };
+  auto file = fixtures::Shard(entries);
+  std::uint64_t total = 0;
+  for (const auto& e : entries) total += e.bytes;
+  const std::uint64_t data = file.size() - total;
+  // Source arrays by entry; finite positive E4M3 scales, tensor scales of 0.5.
+  std::map<std::string, std::uint64_t> at;
+  std::uint64_t cursor = data;
+  for (const auto& e : entries) {
+    at[e.name] = cursor;
+    for (std::uint64_t i = 0; i < e.bytes; ++i) {
+      auto v = static_cast<std::uint8_t>((i * 131 + cursor * 7 + 5) % 251);
+      if (e.dtype == "F8_E4M3") v = static_cast<std::uint8_t>(0x28 + (v % 0x30));
+      if (e.name.ends_with("weight_scale_2")) v = std::array<std::uint8_t, 4>{0, 0, 0, 0x3F}[i];
+      file[cursor + i] = static_cast<std::byte>(v);
+    }
+    cursor += e.bytes;
+  }
+  Write(
+      dir_ / "config.json",
+      R"({"model_type":"test","quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4","group_size":16}})");
+  Write(dir_ / "model.safetensors", file);
+  auto cp = ReadSafetensors(dir_);
+  ASSERT_TRUE(cp) << cp.error().ToString();
+
+  const auto find = [&](const std::string& name) -> std::uint32_t {
+    const auto found = std::ranges::find(cp->tensors, name, &Tensor::name);
+    EXPECT_NE(found, cp->tensors.end()) << name;
+    return static_cast<std::uint32_t>(found - cp->tensors.begin());
+  };
+  const std::array<std::string, 3> tables{"gate_proj", "up_proj", "down_proj"};
+  std::vector<TensorAssembly> outputs;
+  std::vector<ExpertTable> listed;
+  for (std::uint32_t t = 0; t < 3; ++t) {
+    const std::string base = m + "." + tables[t];
+    const Tensor& codes = cp->tensors[find(base + ".weight")];
+    ASSERT_TRUE(codes.affine_pack);
+    EXPECT_EQ(codes.affine_pack->kind, AffinePackKind::kTransposePlanes);
+    EXPECT_EQ(codes.affine_pack->col_begin, t == 1 ? kF : 0);
+    EXPECT_EQ(codes.format.shape.ne[0], kK);
+    EXPECT_EQ(codes.format.shape.ne[1], kF);
+    EXPECT_EQ(codes.format.shape.ne[2], kE);
+    EXPECT_TRUE(codes.format.params.tensor_scale);
+    EXPECT_EQ(cp->tensors[find(base + ".weight_scale_2")].shared_extent, t < 2);
+    TensorAssembly a{.name = "blk.0." + tables[t], .format = codes.format};
+    a.parts = {{.part = PartRole::kCodes,
+                .kind = PartAssemblyKind::kCopy,
+                .sources = {find(base + ".weight")}},
+               {.part = PartRole::kBlockScales,
+                .kind = PartAssemblyKind::kCopy,
+                .sources = {find(base + ".weight_scale")}},
+               {.part = PartRole::kTensorScale,
+                .kind = PartAssemblyKind::kCopy,
+                .sources = {find(base + ".weight_scale_2")}}};
+    listed.push_back({.output = t,
+                      .projection = t == 0   ? ExpertProjection::kGate
+                                    : t == 1 ? ExpertProjection::kUp
+                                             : ExpertProjection::kDown,
+                      .moe = 0,
+                      .name = a.name,
+                      .scales = a.name + "_scale_2"});
+    outputs.push_back(std::move(a));
+  }
+  auto summary = RelayoutExpertTables(outputs, listed);
+  ASSERT_TRUE(summary) << summary.error().reason;
+  EXPECT_EQ(summary->tables, 3U);
+  EXPECT_EQ(summary->scale_vectors, 3U);
+  ASSERT_EQ(outputs.size(), 6U);
+  for (std::uint32_t t = 0; t < 3; ++t) {
+    EXPECT_EQ(outputs[t].format.layout, Layout::kScaleAtoms);
+    EXPECT_FALSE(outputs[t].format.params.tensor_scale);
+  }
+  EXPECT_EQ(outputs[3].format.shape.ne[0], kE);
+
+  std::vector<SourceDisposition> dispositions(cp->tensors.size());
+  for (std::size_t i = 0; i < dispositions.size(); ++i)  // ModelOpt's activation scale
+    if (cp->tensors[i].name.ends_with("input_scale"))
+      dispositions[i] = {SourceDispositionKind::kAuxiliary, 1};
+  for (const auto& t : cp->tensors) EXPECT_EQ(SourcePartBytes(t), t.extent.bytes) << t.name;
+  auto cost = IndexedPartPlan::Bound(*cp, outputs);
+  ASSERT_TRUE(cost);
+  auto plan = IndexedPartPlan::Make(Checkpoint(*cp), outputs, dispositions, *cost);
+  ASSERT_TRUE(plan) << plan.error().reason;
+  EXPECT_EQ(plan->route_workspace_bytes(), 0U);  // the cursors hold their own plane
+  const auto published = Publish(*plan, file);
+
+  const auto source = [&](const std::string& name) {
+    return std::span<const std::byte>(file).subspan(at.at(name));
+  };
+  for (std::uint32_t t = 0; t < 3; ++t) {
+    SCOPED_TRACE(tables[t]);
+    const bool fused = t < 2;
+    const std::string base = m + (fused ? ".gate_up_proj" : ".down_proj");
+    const std::uint64_t n_in = fused ? 2 * kF : kK;  // a plane's input columns
+    const std::uint64_t rows = fused ? kF : kK;      // the table's rows
+    const std::uint64_t k = fused ? kK : kF;         // its inputs
+    const std::uint64_t col0 = t == 1 ? kF : 0;
+    const auto codes_in = source(base), scales_in = source(base + "_weight_scale");
+    auto split = Split(k, rows);
+    split.params.tensor_scale = false;
+    for (std::uint32_t e = 0; e < kE; ++e) {
+      // The explicit transposition: row n's byte j is the source's [e][j][col0 + n].
+      std::vector<std::byte> codes(rows * k / 2), scales(rows * k / 16);
+      for (std::uint64_t n = 0; n < rows; ++n) {
+        for (std::uint64_t j = 0; j < k / 2; ++j)
+          codes[n * (k / 2) + j] = codes_in[(e * (k / 2) + j) * n_in + col0 + n];
+        for (std::uint64_t b = 0; b < k / 16; ++b)
+          scales[n * (k / 16) + b] = scales_in[(e * (k / 16) + b) * n_in + col0 + n];
+      }
+      const std::array<kernels::reference::PartView, 2> expected_parts{
+          {{PartRole::kCodes, codes}, {PartRole::kBlockScales, scales}}};
+      auto slice = plan->outputs()[t].format;
+      slice.shape.ne[2] = 1;
+      slice.shape.rank = 2;
+      const auto slice_parts = format::PartsOf(slice);
+      ASSERT_TRUE(slice_parts);
+      const auto codes_bytes = slice_parts->Find(PartRole::kCodes)->bytes;
+      const auto scale_bytes = slice_parts->Find(PartRole::kBlockScales)->bytes;
+      const std::array<kernels::reference::PartView, 2> relaid{
+          {{PartRole::kCodes, std::span(published.at({t, PartRole::kCodes}))
+                                  .subspan(static_cast<std::size_t>(e * codes_bytes),
+                                           static_cast<std::size_t>(codes_bytes))},
+           {PartRole::kBlockScales, std::span(published.at({t, PartRole::kBlockScales}))
+                                        .subspan(static_cast<std::size_t>(e * scale_bytes),
+                                                 static_cast<std::size_t>(scale_bytes))}}};
+      const auto now = Decode(slice, relaid);
+      const auto was = Decode(split, expected_parts);
+      ASSERT_EQ(now.size(), was.size());
+      EXPECT_EQ(std::memcmp(now.data(), was.data(), now.size() * sizeof(float)), 0);
+    }
+    // The one scalar, once per expert.
+    const auto& vector = published.at({3 + t, PartRole::kData});
+    ASSERT_EQ(vector.size(), 4 * kE);
+    const auto scalar = source(base + "_weight_scale_2");
+    for (std::uint32_t e = 0; e < kE; ++e)
+      EXPECT_EQ(std::memcmp(vector.data() + (4 * e), scalar.data(), 4), 0);
   }
 }
 

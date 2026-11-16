@@ -1140,5 +1140,85 @@ TEST(ImportRouteTest, AffineUnpackAwqAndGptqMatchReferenceDecode) {
     EXPECT_FLOAT_EQ(inverted, 0.25f);
   }
 }
+// A stacked input-major plane transpose and a broadcast scalar refuse hostile
+// geometry, and a whole-plane transpose with more than one band of columns
+// puts input column c0 + i of input row j at output row c0 + i, byte j.
+TEST(ImportRouteTest, TransposePlanesAndBroadcastRefuseHostileGeometryAndTransposeBands) {
+  const auto make = [](AffinePackInfo i) {
+    i.kind = AffinePackKind::kTransposePlanes;
+    i.scale_bytes = 1;
+    return PartRoutePlan::AffineUnpack(i);
+  };
+  EXPECT_FALSE(make({.k = 0, .n = 8, .planes = 1, .cols_taken = 8}));
+  EXPECT_FALSE(make({.k = 4, .n = 0, .planes = 1, .cols_taken = 8}));
+  EXPECT_FALSE(make({.k = 4, .n = 8, .planes = 0, .cols_taken = 8}));
+  EXPECT_FALSE(make({.k = 4, .n = 8, .planes = 1, .cols_taken = 0}));
+  EXPECT_FALSE(make({.k = 4, .n = 8, .planes = 1, .col_begin = 9, .cols_taken = 1}));
+  EXPECT_FALSE(make({.k = 4, .n = 8, .planes = 1, .col_begin = 4, .cols_taken = 5}));
+  // A plane over the cursor's bound; a plane stack whose input bytes overflow.
+  EXPECT_FALSE(make({.k = std::uint64_t{1} << 20, .n = 1U << 10, .planes = 1, .cols_taken = 8}));
+  EXPECT_FALSE(make(
+      {.k = std::uint64_t{1} << 20, .n = 64, .planes = std::uint64_t{1} << 50, .cols_taken = 8}));
+  // Scale atoms need whole 128-row atoms and k a multiple of 4.
+  EXPECT_FALSE(make({.k = 4, .n = 192, .planes = 1, .cols_taken = 192, .scale_atoms = true}));
+  EXPECT_FALSE(make({.k = 6, .n = 128, .planes = 1, .cols_taken = 128, .scale_atoms = true}));
+  EXPECT_FALSE(
+      PartRoutePlan::AffineUnpack({.kind = AffinePackKind::kBroadcastScalar, .planes = 0}));
+  EXPECT_FALSE(PartRoutePlan::AffineUnpack(
+      {.kind = AffinePackKind::kBroadcastScalar, .planes = (std::uint64_t{1} << 16) + 1}));
+
+  const auto run = [](const PartRoutePlan& plan, std::span<const std::byte> input) {
+    std::vector<std::byte> output(static_cast<std::size_t>(plan.output_bytes()));
+    auto cursor = plan.Start({});
+    EXPECT_TRUE(cursor);
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> part) -> std::expected<void, Error> {
+      std::memcpy(output.data() + at, part.data(), part.size());
+      return {};
+    };
+    EXPECT_TRUE(cursor->Consume(0, input, sink));
+    EXPECT_TRUE(cursor->Finish());
+    return output;
+  };
+  // Row-major bands: a wide k (8192) makes a 1 MiB band hold fewer than the
+  // 260 taken columns, so the output arrives in several bands.
+  {
+    constexpr std::uint64_t k = 8192, n = 300, begin = 20, taken = 260, planes = 2;
+    auto plan = make({.k = k, .n = n, .planes = planes, .col_begin = begin, .cols_taken = taken});
+    ASSERT_TRUE(plan);
+    std::vector<std::byte> in(planes * k * n);
+    for (std::size_t i = 0; i < in.size(); ++i) in[i] = static_cast<std::byte>((i * 37 + 11) % 256);
+    const auto out = run(*plan, in);
+    ASSERT_EQ(out.size(), planes * taken * k);
+    for (std::uint64_t p = 0; p < planes; ++p)
+      for (std::uint64_t r = 0; r < taken; ++r)
+        for (std::uint64_t j = 0; j < k; ++j)
+          ASSERT_EQ(out[((p * taken) + r) * k + j], in[(p * k + j) * n + begin + r])
+              << p << " " << r << " " << j;
+  }
+  // Scale atoms: two 128-row atoms bands of the columns [128, 384) of 512.
+  {
+    constexpr std::uint64_t k = 8, n = 512, begin = 128, taken = 256, planes = 2;
+    auto plan = make({.k = k,
+                      .n = n,
+                      .planes = planes,
+                      .col_begin = begin,
+                      .cols_taken = taken,
+                      .scale_atoms = true});
+    ASSERT_TRUE(plan);
+    std::vector<std::byte> in(planes * k * n);
+    for (std::size_t i = 0; i < in.size(); ++i) in[i] = static_cast<std::byte>((i * 53 + 7) % 256);
+    const auto out = run(*plan, in);
+    ASSERT_EQ(out.size(), planes * taken * k);
+    for (std::uint64_t p = 0; p < planes; ++p)
+      for (std::uint64_t r = 0; r < taken; ++r)
+        for (std::uint64_t j = 0; j < k; ++j) {
+          const std::uint64_t band = r / format::kScaleAtomRows;
+          const std::uint64_t at = ((p * taken) + band * format::kScaleAtomRows) * k +
+                                   format::ScaleAtomOffset(r % format::kScaleAtomRows, j, k);
+          ASSERT_EQ(out[at], in[(p * k + j) * n + begin + r]) << p << " " << r << " " << j;
+        }
+  }
+}
 }  // namespace
 }  // namespace llmp::import

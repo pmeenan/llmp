@@ -248,7 +248,7 @@ struct SemanticCheck {
   base::Sha256 hash{};
 };
 static_assert(format::PartList::kMax <= 4);
-static_assert(sizeof(Copy) <= 256 && sizeof(Destination) <= 64 && sizeof(SemanticCheck) <= 256);
+static_assert(sizeof(Copy) <= 272 && sizeof(Destination) <= 64 && sizeof(SemanticCheck) <= 256);
 struct Layout {
   std::uint64_t metadata_bytes = 0;
   std::vector<Group> groups{};
@@ -460,6 +460,19 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
     if (at != part->bytes) return Bad("part publication incomplete output", Rule::kConfig);
   }
   if (next != order.size()) return Bad("part publication extra output", Rule::kConfig);
+  // Cursors that read one source run together (a fused projection's gate and
+  // up halves) hold their own buffers at once: count them against a bound.
+  {
+    constexpr std::uint64_t kMaxHeldBytes = std::uint64_t{512} << 20;
+    std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t> held;
+    for (const auto& c : layout.copies) {
+      if (!c.route) continue;
+      auto& sum = held[{c.file, c.source}];
+      sum += c.route->held_bytes();
+      if (sum > kMaxHeldBytes)
+        return Bad("cursor buffers of one source run exceed the importer's bound", Rule::kBounds);
+    }
+  }
   std::ranges::sort(layout.copies, {}, [](const Copy& c) { return std::tie(c.file, c.source); });
   const auto artifact_index = IsSecondStageArtifact(plan.spec()) ? 1U : 0U;
   std::set<std::string_view> source_names;

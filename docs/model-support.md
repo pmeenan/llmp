@@ -2180,9 +2180,12 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   is better or within D-085 in every cell: 8K/32K prefill +40%/+27%, 8K/32K decode +14%/+11%, C1-C12
   between +4% and -3%. Two fixes made that possible: the chunked layers read only their own chunk, and
   the decode kernel rule was corrected for a GQA ratio of 5. One C4 request parts from its solo run at a
-  1.6-nat margin (batch-size arithmetic, I2; the contamination check passes). The NVFP4 checkpoint is refused at import (its stacked experts are
-  input-major with `_weight_scale` names: F7b). Vision tower: P3b-2.
-  [F7a report](experiments/m35-f7-llama4-scout/README.md).
+  1.6-nat margin (batch-size arithmetic, I2; the contamination check passes). The NVFP4 (ModelOpt) checkpoint imports and passes quality by truth
+  (F7b: native's mean |dNLL| against a float32 forward of its dequantized weights is 0.015, vLLM's
+  W4A4 0.28-0.30), but it is **not served**: every speed cell fails D-085 against vLLM (8K prefill
+  -83%, decode -27%, C4 -48%; the fused NVFP4 grouped MoE path does not form: the importer splits gate_up and the shared expert is ungated). Vision tower:
+  P3b-2. [F7a report](experiments/m35-f7-llama4-scout/README.md),
+  [F7b report](experiments/m35-f7b-llama4-nvfp4/README.md).
 
 ## AWQ, GPTQ and compressed-tensors Models
 

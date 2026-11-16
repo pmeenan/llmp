@@ -1947,10 +1947,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         +14%/+11%. Two shared fixes got it there: chunked-attention layers read only their
         chunk (`model::ChunkReadOf`), and the vector decode kernel stays in use past 8,192
         cells where no grouped tile forms
-        ([report](experiments/m35-f7-llama4-scout/README.md)). Open: F7b (the NVFP4 import:
-        input-major stacked experts need a transposing route), the vLLM gate, an approval,
-        one C4 request that parts from solo at a 1.6-nat margin (I2), and the vision tower
-        (P3b-2).
+        ([report](experiments/m35-f7-llama4-scout/README.md)). F7b (2026-11-16): the
+        ModelOpt NVFP4 checkpoint imports (stacked input-major experts transposed into scale
+        atoms) and passes quality by truth: against a float32 forward of its dequantized
+        weights native's mean |dNLL| is 0.015 and vLLM's 0.28-0.30. Llama 3 RoPE now accepts
+        equal frequency factors. It is **not served**: every speed cell fails D-085 against
+        vLLM (8K prefill -83%, 8K decode -27%, C1/C2/C4 -24/-34/-48%) because the fused
+        NVFP4 grouped MoE path does not form (the importer splits gate_up; the shared expert is
+        ungated) and the routed products take the decode GEMV ([report](experiments/m35-f7b-llama4-nvfp4/README.md)). Open: that
+        speed exception (shared MoE lowering), an approval, one C4 request that parts from
+        solo at a 1.6-nat margin (I2), and the vision tower (P3b-2).
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
 - [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
 - [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).

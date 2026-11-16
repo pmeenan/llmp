@@ -533,7 +533,8 @@ bool SourceDescriptor(const Tensor& tensor) {
   }
   if (tensor.scalar_storage && *physical != *tensor.scalar_storage) return false;
   if (tensor.part == format::PartRole::kTensorScale)
-    return (*physical == format::Encoding::kF32 || tensor.scalar_storage) && elements == 1 &&
+    return (*physical == format::Encoding::kF32 || tensor.scalar_storage) &&
+           elements == (tensor.affine_pack ? tensor.affine_pack->planes : 1) &&
            tensor.dims.size() <= 1;
   // An act-order input order (format::Layout::kPermutedSplit): its K U32 as
   // bytes, one vector a matrix (the size check above holds the part's bytes).
@@ -1831,17 +1832,13 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       return physical[a.file] != physical[b.file] ? physical[a.file] < physical[b.file]
                                                   : a.offset < b.offset;
     });
-    const auto is_midpoint_zeros = [](const Tensor& t) {
-      return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
-                               t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
-    };
     for (std::size_t i = 1; i < plan.order_.size(); ++i) {
       const auto& a = plan.routes_[plan.order_[i - 1]].extent;
       const auto& b = plan.routes_[plan.order_[i]].extent;
       const auto& ta = plan.source_.tensors[plan.routes_[plan.order_[i - 1]].source_tensor];
       const auto& tb = plan.source_.tensors[plan.routes_[plan.order_[i]].source_tensor];
       if (physical[a.file] == physical[b.file] && b.offset < a.offset + a.bytes &&
-          !(a == b && (is_midpoint_zeros(ta) || is_midpoint_zeros(tb))))
+          !(a == b && MaySharePayload(ta, tb)))
         return Bad("spatial source payloads overlap", Rule::kBounds);
     }
     return plan;
@@ -2133,16 +2130,11 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     return physical[a.file] != physical[b.file] ? physical[a.file] < physical[b.file]
                                                 : a.offset < b.offset;
   });
-  const auto is_midpoint_zeros = [](const Tensor& t) {
-    return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
-                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
-  };
   for (std::size_t i = 1; i < names.size(); ++i) {
     const auto& a = input.tensors[names[i - 1]].extent;
     const auto& b = input.tensors[names[i]].extent;
     if (physical[a.file] == physical[b.file] && b.offset < a.offset + a.bytes &&
-        !(a == b && (is_midpoint_zeros(input.tensors[names[i - 1]]) ||
-                     is_midpoint_zeros(input.tensors[names[i]]))))
+        !(a == b && MaySharePayload(input.tensors[names[i - 1]], input.tensors[names[i]])))
       return Bad("tensor payloads overlap in their physical source file", ItemKind::kTensor,
                  names[i]);
   }

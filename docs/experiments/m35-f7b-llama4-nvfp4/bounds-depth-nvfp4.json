@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F7b nvfp4 depth phase, from vLLM's own spread over 3 geometries (6 ordered pairs) before any native run of this format (prereg.json): worst hard 628, worst mean |dNLL| 0.27597, worst |PPL change| 0.5380%.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 785,
+  "max_abs_ppl_delta_pct": 1.0,
+  "max_mean_abs_nll_diff": 0.345
+ }
+}

@@ -556,6 +556,19 @@ constexpr std::array kLlama4Tensors = {
                .role = "down_experts",
                .experts = true,
                .any_part = true},
+    // NVFP4 routed experts' per-expert tensor scales, gathered by the importer.
+    TensorRule{.pattern = "blk.{layer}.ffn_gate_exps.weight_scale_2",
+               .slot = "moe",
+               .role = "gate_scale",
+               .optional = true},
+    TensorRule{.pattern = "blk.{layer}.ffn_up_exps.weight_scale_2",
+               .slot = "moe",
+               .role = "up_scale",
+               .optional = true},
+    TensorRule{.pattern = "blk.{layer}.ffn_down_exps.weight_scale_2",
+               .slot = "moe",
+               .role = "down_scale",
+               .optional = true},
     TensorRule{.pattern = names::kOutputNorm.gguf,
                .slot = "final_norm",
                .role = "weight",
@@ -585,6 +598,15 @@ constexpr auto kLlama4TensorAliases = Aliases(
                 names::kFfnGateUpExpsFused.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_up_proj.weight",
                 names::kFfnGateUpExpsFused.gguf},
+    // ModelOpt NVFP4's stacked input-major gate_up_proj is read as a gate and an up
+    // table of their own (import/readers/hf_quant.cc).
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.gate_proj.weight",
+                names::kFfnGateExps.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_proj.weight",
+                names::kFfnGateExps.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.up_proj.weight",
+                names::kFfnUpExps.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.up_proj.weight", names::kFfnUpExps.gguf},
     TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.down_proj",
                 names::kFfnDownExps.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.experts.down_proj", names::kFfnDownExps.gguf},
@@ -737,6 +759,12 @@ constexpr std::array kLlama4Params = {
     Flag("moe", "scale_expert_input", true),
     FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
     Flag("moe", "stacked", false),
+    FromTensor("moe", "gate_scale", "blk.{layer}.ffn_gate_exps.weight_scale_2"),
+    Flag("moe", "gate_scale", false),
+    FromTensor("moe", "up_scale", "blk.{layer}.ffn_up_exps.weight_scale_2"),
+    Flag("moe", "up_scale", false),
+    FromTensor("moe", "down_scale", "blk.{layer}.ffn_down_exps.weight_scale_2"),
+    Flag("moe", "down_scale", false),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
     Require("hidden_act", "silu", true),
 };
@@ -781,7 +809,7 @@ constexpr auto kLlama4Auxiliary = Concat(
 // ModelOpt NVFP4's per-tensor activation scales (unread: the matrices' own encodings are
 // bound and activations stay in the model's precision) and its FP8 KV-cache scales (the KV
 // cache here is F16, which the FP8 scales would only coarsen).
-constexpr std::array<std::string_view, 11> kLlama4HfIgnored{
+constexpr std::array<std::string_view, 22> kLlama4HfIgnored{
     "language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
     "language_model.model.layers.{layer}.feed_forward.experts.down_proj_input_scale",
     "language_model.model.layers.{layer}.feed_forward.shared_expert.gate_proj.input_scale",
@@ -793,6 +821,17 @@ constexpr std::array<std::string_view, 11> kLlama4HfIgnored{
     "language_model.model.layers.{layer}.self_attn.o_proj.input_scale",
     "language_model.model.layers.{layer}.self_attn.k_proj.k_scale",
     "language_model.model.layers.{layer}.self_attn.v_proj.v_scale",
+    "model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
+    "model.layers.{layer}.feed_forward.experts.down_proj_input_scale",
+    "model.layers.{layer}.feed_forward.shared_expert.gate_proj.input_scale",
+    "model.layers.{layer}.feed_forward.shared_expert.up_proj.input_scale",
+    "model.layers.{layer}.feed_forward.shared_expert.down_proj.input_scale",
+    "model.layers.{layer}.self_attn.q_proj.input_scale",
+    "model.layers.{layer}.self_attn.k_proj.input_scale",
+    "model.layers.{layer}.self_attn.v_proj.input_scale",
+    "model.layers.{layer}.self_attn.o_proj.input_scale",
+    "model.layers.{layer}.self_attn.k_proj.k_scale",
+    "model.layers.{layer}.self_attn.v_proj.v_scale",
 };
 
 constexpr std::array<std::string_view, 4> kLlama4IgnoredPrefixes{

@@ -224,9 +224,11 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     const bool gathered = std::ranges::all_of(a.parts, [&](const PartAssembly& p) {
       return p.kind == PartAssemblyKind::kMatrices && p.sources.size() == a.format.shape.ne[2];
     });
+    // A table stored whole: one source a part, its tensor scale (NVFP4's
+    // one scalar for every expert) broadcast to the per-expert vector.
     const bool prestacked =
         (a.format.encoding == Encoding::kNvfp4 || a.format.encoding == Encoding::kMxfp8) &&
-        !a.format.params.tensor_scale && std::ranges::all_of(a.parts, [](const PartAssembly& p) {
+        std::ranges::all_of(a.parts, [](const PartAssembly& p) {
           return p.kind == PartAssemblyKind::kCopy && p.sources.size() == 1;
         });
     if (a.permutation || a.relayout_from || a.format.shape.rank != 3 ||
@@ -262,11 +264,14 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   const auto add_scales = [&](const TensorAssembly& a, const ExpertTable& t) {
     const PartAssembly* part = PartOf(a, PartRole::kTensorScale);
     if (part == nullptr) return !a.format.params.tensor_scale;
-    if (t.scales.empty() || part->sources.size() != a.format.shape.ne[2]) return false;
+    const bool one_for_all = part->kind == PartAssemblyKind::kCopy && part->sources.size() == 1 &&
+                             a.format.shape.ne[2] > 1;
+    if (t.scales.empty() || (part->sources.size() != a.format.shape.ne[2] && !one_for_all))
+      return false;
     TensorAssembly v{.name = t.scales,
                      .format = {.encoding = Encoding::kF32,
                                 .layout = Layout::kDense,
-                                .shape = {.ne = {part->sources.size(), 1, 1, 1}, .rank = 1}}};
+                                .shape = {.ne = {a.format.shape.ne[2], 1, 1, 1}, .rank = 1}}};
     v.parts.push_back(
         {.part = PartRole::kData, .kind = PartAssemblyKind::kScalars, .sources = part->sources});
     scales.push_back(std::move(v));
@@ -316,7 +321,9 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
                             }) &&
         ((outputs[i].format.encoding != Encoding::kNvfp4 &&
           outputs[i].format.encoding != Encoding::kMxfp8) ||
-         outputs[i].permutation || outputs[i].format.params.tensor_scale)) {
+         outputs[i].permutation ||
+         (outputs[i].format.params.tensor_scale &&
+          (outputs[i].format.shape.rank != 3 || !RelaysOut(outputs[i].format))))) {
       continue;
     }
     auto table = ExpertTableOf(outputs[i], static_cast<std::uint32_t>(i), mapping);

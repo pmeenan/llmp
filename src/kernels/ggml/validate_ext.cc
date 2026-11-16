@@ -963,10 +963,14 @@ std::expected<void, KernelFailure> CheckRopeExt(const ggml_tensor* node) {
   if (multi && ext_factor != 0.0f) {
     return Rejected("RopeExt MROPE/IMROPE does not support YaRN ext_factor");
   }
+  // Llama 3's smoothing (ext_factor < 0) takes equal factors (Llama 4: both
+  // 1) as a step without a band (rope_scaled.cuh); YaRN needs a range.
   if (ext_factor != 0.0f && (node->op_params[4] <= 0 || beta_slow <= 0.0f ||
-                             beta_fast <= beta_slow || (ext_factor > 0.0f && freq_base == 1.0f))) {
+                             (ext_factor > 0.0f ? beta_fast <= beta_slow : beta_fast < beta_slow) ||
+                             (ext_factor > 0.0f && freq_base == 1.0f))) {
     return Rejected(
-        "RoPE frequency scaling requires positive original context and beta_fast > beta_slow > 0");
+        "RoPE frequency scaling requires positive original context and beta_fast > beta_slow > 0 "
+        "(Llama 3: beta_fast >= beta_slow)");
   }
   // Word 12 of a one-dimensional mode: YaRN over an unrounded correction
   // range (lower.cc), which only the owned launcher computes.

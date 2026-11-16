@@ -380,7 +380,7 @@ TEST(IrTest, Llama3RopeRejectsAmbiguousScalingAndNonPositionModes) {
     if (mutation == 1) p.original_context = 0;
     if (mutation == 2) p.scale = 1.0F;
     if (mutation == 3) p.beta_slow = 0.0F;
-    if (mutation == 4) p.beta_fast = p.beta_slow;
+    if (mutation == 4) p.beta_fast = p.beta_slow * 0.5F;
     if (mutation == 5) p.ext_factor = 1.0F;
     if (mutation == 6) {
       p.llama3 = false;
@@ -391,6 +391,13 @@ TEST(IrTest, Llama3RopeRejectsAmbiguousScalingAndNonPositionModes) {
     EXPECT_EQ(b.ok(), mutation == 0) << mutation;
     if (mutation != 0) EXPECT_EQ(ErrorOf(b), GraphError::kParams);
   }
+  // Equal factors (Llama 4 Scout's rope_scaling: both 1) are HF's step with
+  // no smoothing band, not an ambiguity.
+  Builder b;
+  auto p = valid;
+  p.beta_fast = p.beta_slow;
+  b.Rope(b.Input(F32({8, 2, 3})), b.Input(I32({3})), {}, p);
+  EXPECT_TRUE(b.ok());
 }
 
 TEST(IrTest, RefusesWhatOpSetV1DoesNotDefine) {

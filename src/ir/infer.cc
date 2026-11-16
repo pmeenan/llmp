@@ -411,10 +411,12 @@ std::expected<void, VerifyError> CheckRope(const Ctx& c, const RopeParams& p, st
     return Fail(GraphError::kParams, c, "YaRN needs the original context");
   }
   if (p.llama3 && (p.table || multi || p.original_context == 0 || p.scale >= 1.0F ||
-                   p.ext_factor > 0.0F || p.beta_slow <= 0.0F || p.beta_fast <= p.beta_slow)) {
+                   p.ext_factor > 0.0F || p.beta_slow <= 0.0F || p.beta_fast < p.beta_slow)) {
+    // Equal factors (Llama 4: both 1) are HF's step with no smoothing band:
+    // every implementation smooths only when high > low.
     return Fail(GraphError::kParams, c,
                 "Llama 3 RoPE needs one-dimensional positions, an original context, scale < 1, "
-                "and high frequency factor > low frequency factor > 0");
+                "and high frequency factor >= low frequency factor > 0");
   }
   if (!p.llama3 && p.ext_factor < 0.0F) {
     return Fail(GraphError::kParams, c, "a negative YaRN extension needs Llama 3 RoPE");

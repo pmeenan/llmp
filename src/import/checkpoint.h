@@ -117,6 +117,16 @@ enum class AffinePackKind : std::uint8_t {
   // A g_idx (K I32 group indices) into the kInputOrder part of
   // format::Layout::kPermutedSplit: K U32, `input_order` itself.
   kInputOrder,
+  // A stacked input-major byte table (ModelOpt's NVFP4 experts: codes
+  // [planes, K / 2, N] and block scales [planes, K / 16, N], one plane a
+  // matrix) transposed into output-major rows [planes, N, K / 2 or K / 16],
+  // of the columns [col_begin, col_begin + cols_taken) of each plane (a
+  // fused gate-and-up's half), optionally written in scale atoms. k is a
+  // plane's input rows, n its input columns.
+  kTransposePlanes,
+  // One 4-byte F32 tensor scale of a stacked table, written `planes` times
+  // (its one scalar for every expert, as the table's per-expert part).
+  kBroadcastScalar,
 };
 
 struct AffinePackInfo {
@@ -129,6 +139,11 @@ struct AffinePackInfo {
   bool gptq_v1_offset = false;
   bool row_packed_zeros = false;
   bool odd_rows = false;
+  // kTransposePlanes: matrices stacked, the columns taken from each (from
+  // col_begin), and whether the output is whole 128-row scale atoms (the
+  // routed-expert relayout, D-108).
+  std::uint64_t planes = 1, col_begin = 0, cols_taken = 0;
+  bool scale_atoms = false;
   std::optional<std::size_t> g_idx_tensor_index{};
   std::optional<base::Sha256Digest> g_idx_sha256{};
   // An act-order weight's input order (format::Layout::kPermutedSplit):
@@ -164,10 +179,27 @@ struct Tensor {
   std::optional<ScalarFold> scalar_fold{};
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
+  // Another tensor of the checkpoint reads these same bytes (a stacked
+  // projection's scalar tensor scale, shared by its gate and its up): the
+  // sources may overlap, as a deinterleave's halves do.
+  bool shared_extent = false;
 };
 // Physical source bytes, validating any scalar-storage override separately
 // from the canonical logical format. A missing result denotes invalid metadata.
 std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor);
+
+// Whether two tensors of one identical source extent may overlap: both
+// declare it shared (a stacked projection's tensor scale), or either is a
+// pack whose halves read the same bytes (a deinterleave, a split transpose,
+// midpoint zeros).
+inline bool MaySharePayload(const Tensor& a, const Tensor& b) {
+  const auto packs = [](const Tensor& t) {
+    return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
+                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows ||
+                             t.affine_pack->kind == AffinePackKind::kTransposePlanes);
+  };
+  return (a.shared_extent && b.shared_extent) || packs(a) || packs(b);
+}
 
 // Whether a GPTQ g_idx companion tensor's bytes follow static group order
 // (`g_idx[i] == i / group` for `0 <= i < k`).

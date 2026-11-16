@@ -71,6 +71,10 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
         return tensor.affine_pack->k * tensor.affine_pack->n * 2 * tensor.affine_pack->scale_bytes;
       case AffinePackKind::kInputOrder:  // K I32 group indices
         return tensor.affine_pack->k * 4;
+      case AffinePackKind::kBroadcastScalar:
+        return 4;
+      case AffinePackKind::kTransposePlanes:
+        return tensor.affine_pack->planes * tensor.affine_pack->k * tensor.affine_pack->n;
     }
     return std::nullopt;
   }

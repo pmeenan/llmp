@@ -1195,6 +1195,24 @@ TEST(ComponentsTest, Llama3SmoothFrequencyScaledRopeMatchesReferenceAndRegimes) 
   EXPECT_NEAR(head[15], std::cos(freq15 * 0.125), 1e-6);
   EXPECT_NEAR(head[31], std::sin(freq15 * 0.125), 1e-6);
 
+  // Equal factors (Llama 4 Scout: low = high = 1, factor 16): HF's
+  // _compute_llama3_parameters with an empty smoothing band, a step at
+  // wavelen 8192: longer wavelengths divided by the factor, the rest kept.
+  ir::RopeParams step = rp;
+  step.beta_fast = 1.0F;
+  step.beta_slow = 1.0F;
+  step.scale = 1.0F / 16.0F;
+  std::vector<double> stepped(32, 0.0);
+  stepped[8] = 1.0;   // wavelen ~ 4442.88 < 8192: kept (smoothed above)
+  stepped[15] = 1.0;  // wavelen > 8192: divided by 16
+  const std::int64_t pos = 1000;
+  defs::RotateHeads(stepped, 1, 32, step, {pos, 0, 0, 0});
+  EXPECT_NEAR(stepped[8], std::cos(static_cast<double>(pos) * freq8), 1e-3);
+  EXPECT_NEAR(stepped[24], std::sin(static_cast<double>(pos) * freq8), 1e-3);
+  EXPECT_NEAR(stepped[15], std::cos(static_cast<double>(pos) * freq15 / 16.0), 1e-5);
+  EXPECT_NEAR(stepped[31], std::sin(static_cast<double>(pos) * freq15 / 16.0), 1e-5);
+  for (const double v : stepped) EXPECT_TRUE(std::isfinite(v));
+
   // Rejects simultaneous llama3_rope and yarn.
   auto both_flags = r;
   both_flags.params.push_back(P("yarn", ParamValue(true)));

@@ -1,0 +1,27 @@
+{
+ "format": "llmp-f7b-prereg/1",
+ "name": "Llama 4 Scout 17B-16E Instruct NVFP4 (ModelOpt) text decoder: native against vLLM",
+ "written": "2026-11-15, after the stacked input-major NVFP4 import was written and unit-tested and before any reference or native run of this checkpoint",
+ "checkpoint": "nvidia/Llama-4-Scout-17B-16E-Instruct-NVFP4@9417590c9bc99b359f3ac66d1346ecd54249888e (ModelOpt 0.22.1.dev, NVFP4 group 16, FP8 KV scales; language_model.lm_head, the vision tower and the projector excluded and BF16)",
+ "reference": "vLLM v0.33.0 (llmp-vllm-reference:20261103, tools/reference/images/images.json), the staged checkpoint, --max-num-seqs 1, --enforce-eager, --kv-cache-dtype auto, raw_logprobs",
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "m35-f7-llama4-scout's prompts (the GGUF tokenizer's IDs, no BOS, no special tokens; 1,024 and 9,216; the checkpoint's tokenizer.json is the same Llama 4 vocabulary), shared by every engine",
+ "phases": {"short": {"ids": 1024, "targets": 1023}, "depth": {"ids": 9216, "targets": 9215}},
+ "quality": {
+  "native_geometry": "llmp-runtime, one slot, prefill chunk 512, F16 K/V, production defaults otherwise",
+  "reference_geometry": "vLLM at three max-num-batched-tokens: 512, 1024 and 2048",
+  "bounds_rule": "F11's rule, per phase, from vLLM's own spread over the six ordered pairs of its three dumps (logits.py compare, 0.5-nat near-tie): max_hard_mismatches = max(1, ceil(1.25 x the worst pair's)); max_mean_abs_nll_diff = the worst pair's x 1.25 rounded up to 3 decimals; max_abs_ppl_delta_pct = max(1.0, 1.25 x the worst pair's), 4 decimals. Written to bounds-PHASE-nvfp4.json before the first native run, never edited.",
+  "verdict": "a phase passes if EITHER (a) agreement: native passes the bounds against each vLLM dump, OR (b) truth: native is at least as close to a float32 truth as vLLM (mean |dNLL| <= the smallest of vLLM's three dumps', |PPL change| and hard mismatches <= the largest of theirs). The truth arm (transformers Llama4 text modules in float32 over the checkpoint's weights dequantized to float32, layer by layer) is built only if (a) fails; a phase that passes by (b) says so."
+ },
+ "speed": {
+  "comparator": "vLLM on the same checkpoint and Spark, --max-model-len 16384, --gpu-memory-utilization 0.6, CUDA graphs on, no prefix cache, --kv-cache-dtype auto; native production defaults, F16 K/V, context 16384",
+  "cells": "bench.py speed --depths 8192 --gen 128 --repeats 3 (prefill tok/s, decode tok/s) and batch --cells 1,2,4 --prompt 1024 --gen 128 (aggregate decode tok/s), engines alternated, page cache dropped per arm; D-085: more than 10% slower than vLLM fails; reported for 8K decode whatever F7a's depth work has landed"
+ },
+ "decision_tree": {
+  "import refuses or the tables decode wrong": "fix the importer (the transposition is a lossless import-time layout); never serve on a layout the unit decode test does not hold exactly",
+  "agreement passes": "quality passes; go to speed",
+  "agreement fails, truth arm built, native closer": "quality passes by truth, recorded",
+  "agreement fails, native not closer": "the engine or the importer is wrong: debug against the checkpoint (a layer's expert output against a float32 dequantized forward); never loosen the bounds",
+  "speed more than 10% slower at a cell": "not served for that cell; the measured gap is recorded as an open exception"
+ }
+}

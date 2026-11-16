@@ -253,6 +253,39 @@ TEST(ImportIndexedPartsTest, MixedScalarStorageGathersCanonicalF32InDeclaredOrde
   Reconstruct(*plan, fixture, expected);
 }
 
+TEST(ImportIndexedPartsTest, ScalarBroadcastTiesOneSourceToEveryElement) {
+  Fixture fixture;
+  // The source format spans five experts; one F32 scalar is stored.
+  const auto format = Fmt(Encoding::kNvfp4, {32, 3, 5});
+  const auto source = fixture.Add("scale", format, PartRole::kTensorScale, 0);
+  fixture.source.tensors[source].extent.bytes = 4;
+  fixture.payloads[source] = {std::byte{0}, std::byte{0}, std::byte{0x80}, std::byte{0x3F}};
+  fixture.source.tensors[source].affine_pack =
+      AffinePackInfo{.kind = AffinePackKind::kBroadcastScalar, .planes = 5};
+  fixture.outputs.push_back(
+      {.name = "scales",
+       .format = Fmt(Encoding::kF32, {5}),
+       .parts = {
+           {.part = PartRole::kData, .kind = PartAssemblyKind::kScalars, .sources = {source}}}});
+  Payloads expected;
+  for (int i = 0; i < 5; ++i)
+    for (const auto byte : {std::byte{0}, std::byte{0}, std::byte{0x80}, std::byte{0x3F}})
+      expected[{0, PartRole::kData}].push_back(byte);
+  {
+    const auto plan = fixture.Build();
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    Reconstruct(*plan, fixture, expected);
+  }
+  // Without the broadcast marking one source cannot fill five elements.
+  auto unmarked = fixture;
+  unmarked.source.tensors[source].affine_pack.reset();
+  EXPECT_FALSE(unmarked.Build());
+  // A broadcast beyond the bound is refused.
+  auto huge = fixture;
+  huge.outputs[0].format = Fmt(Encoding::kF32, {(std::uint64_t{1} << 16) + 1});
+  EXPECT_FALSE(huge.Build());
+}
+
 TEST(ImportIndexedPartsTest, SourceInventoryAcceptsReaderShardCountsAbove256) {
   Fixture fixture;
   const auto format = Fmt(Encoding::kF32, {4});

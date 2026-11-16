@@ -152,16 +152,11 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
     return std::tie(tensors[a].extent.file, tensors[a].extent.offset) <
            std::tie(tensors[b].extent.file, tensors[b].extent.offset);
   });
-  const auto is_shared_source = [](const Tensor& t) {
-    return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
-                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
-  };
   for (std::size_t i = 1; i < extents.size(); ++i) {
     const auto& a = tensors[extents[i - 1]].extent;
     const auto& b = tensors[extents[i]].extent;
     if (a.file == b.file && a.offset + a.bytes > b.offset &&
-        !(a == b &&
-          (is_shared_source(tensors[extents[i - 1]]) || is_shared_source(tensors[extents[i]]))))
+        !(a == b && MaySharePayload(tensors[extents[i - 1]], tensors[extents[i]])))
       return std::unexpected(Bad("overlapping indexed source extents"));
   }
   std::vector<std::uint32_t> output_names(outputs.size());
@@ -257,7 +252,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
            assembly.part != format::PartRole::kData ||
            out.format.encoding != format::Encoding::kF32 ||
            out.format.layout != format::Layout::kDense || out.format.shape.rank != 1 ||
-           out.format.shape.ne[0] != assembly.sources.size()))
+           // One source per element, or one broadcast to every element
+           // (a table's one scalar tensor scale for all its experts).
+           (out.format.shape.ne[0] != assembly.sources.size() &&
+            (assembly.sources.size() != 1 || out.format.shape.ne[0] > (std::uint64_t{1} << 16) ||
+             assembly.sources[0] >= tensors.size() || !tensors[assembly.sources[0]].affine_pack ||
+             tensors[assembly.sources[0]].affine_pack->kind != AffinePackKind::kBroadcastScalar))))
         return std::unexpected(Bad("invalid indexed scalar gather"));
       auto permutation_format = unfolded;
       if (atom_matrix) permutation_format.layout = *out.relayout_from;
@@ -377,8 +377,13 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                               ? t.format.shape.ne[1] * t.format.shape.ne[2]
                                               : t.format.shape.ne[1];
         const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
+        // A transposed plane stack written in scale atoms where the table
+        // is relaid into them.
+        auto pack = t.affine_pack;
+        if (pack && pack->kind == AffinePackKind::kTransposePlanes && atoms)
+          pack->scale_atoms = true;
         auto route =
-            t.affine_pack ? PartRoutePlan::AffineUnpack(*t.affine_pack, out.permutation)
+            pack     ? PartRoutePlan::AffineUnpack(*pack, out.permutation)
             : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
             : t.scalar_storage ? PartRoutePlan::Fold(t.scalar_fold.value_or(ScalarFold::kIdentity),
                                                      1, *t.scalar_storage)

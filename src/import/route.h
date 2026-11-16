@@ -37,6 +37,11 @@ struct CsfExecution {
 
 struct AffineUnpackExecution {
   AffinePackInfo info{};
+  // kTransposePlanes: the plane being received and the output rows it
+  // gathers, held by the cursor (not the shared workspace) so a fused
+  // table's gate and up halves can read one source run at once. Allocated
+  // with the first byte, released with the last.
+  std::unique_ptr<std::byte[]> plane{}, rows{}, atoms{};
 };
 
 class PartRouteExecution {
@@ -60,6 +65,9 @@ class PartRouteExecution {
   // Whether this cursor holds a span of the publication's shared workspace
   // (routes whose plan needs none, such as a row deinterleave, do not).
   bool borrows_workspace() const { return !workspace_.empty(); }
+  // Memory the cursor allocates itself while it streams, outside the
+  // workspace (a plane transpose's plane, band and atoms); 0 for the others.
+  std::uint64_t held_bytes() const;
 
  private:
   friend class PartRoutePlan;
@@ -77,6 +85,7 @@ class PartRouteExecution {
   std::array<std::byte, 4> carry_{};
   std::uint8_t carried_ = 0;
   bool failed_ = false, busy_ = false;
+  std::uint32_t repeat_ = 0;  // a broadcast route's copies of its 4 bytes
 };
 
 // Constant-size checked geometry, without a source identity or permission to
@@ -117,6 +126,10 @@ class PartRoutePlan {
   // its sibling lanes cover the rest of the span.
   static std::expected<PartRoutePlan, Error> Strided(std::uint64_t rows, std::uint64_t row_bytes,
                                                      std::uint64_t stride, std::uint64_t lane);
+  // One 4-byte tensor scale written `count` times in a row: a routed-expert
+  // table's one scalar scale gathered into its per-expert F32 vector (at
+  // most 64 Ki experts).
+  static std::expected<PartRoutePlan, Error> Broadcast(std::uint64_t count);
   // Decodes CSF compressed scale streams directly into uncompressed row-major
   // or scale-atom block scales with exceptions applied.
   static std::expected<PartRoutePlan, Error> Csf(CsfCodec codec, std::uint64_t rows,
@@ -153,6 +166,7 @@ class PartRoutePlan {
   std::optional<ScalarFold> fold_{};
   format::Encoding source_encoding_ = format::Encoding::kBF16;
   std::uint64_t atom_blocks_ = 0;
+  std::uint64_t repeat_ = 0;
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
   bool is_csf_ = false;
   CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;

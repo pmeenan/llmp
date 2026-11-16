@@ -85,6 +85,14 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteFold(const HeadPermuta
   out->source_encoding_ = enc;
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::Broadcast(std::uint64_t count) {
+  if (count == 0 || count > (std::uint64_t{1} << 16)) return Bad("a broadcast route's copy count");
+  PartRoutePlan out;
+  out.input_bytes_ = 4;
+  out.output_bytes_ = 4 * count;
+  out.repeat_ = count;
+  return out;
+}
 std::expected<PartRoutePlan, Error> PartRoutePlan::ScaleAtoms(std::uint64_t rows,
                                                               std::uint64_t blocks) {
   // The workspace holds two bands of 128 rows; any whole-atom width fits
@@ -195,6 +203,29 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     out.output_bytes_ = info.k * out.row_bytes_;
     return out;
   }
+  if (info.kind == AffinePackKind::kBroadcastScalar) return Broadcast(info.planes);
+  if (info.kind == AffinePackKind::kTransposePlanes) {
+    // Planes of one-byte elements, transposed whole: a plane is held by the
+    // cursor, so a plane's bytes are bounded.
+    constexpr std::uint64_t kMaxPlaneBytes = std::uint64_t{128} << 20;
+    if (info.k == 0 || info.n == 0 || info.planes == 0 || info.cols_taken == 0 ||
+        info.scale_bytes != 1 || permutation.has_value() || info.col_begin > info.n ||
+        info.cols_taken > info.n - info.col_begin)
+      return Bad("invalid plane transpose parameters");
+    if (info.k > kMaxPlaneBytes / info.n)
+      return Bad("a transposed plane exceeds the cursor's bound", Rule::kBounds);
+    if (info.planes > std::numeric_limits<std::uint64_t>::max() / (info.k * info.n))
+      return Bad("plane transpose input overflows", Rule::kBounds);
+    if (info.scale_atoms &&
+        (info.cols_taken % format::kScaleAtomRows != 0 || info.k % format::kScaleAtomBlocks != 0))
+      return Bad("scale atoms need whole 128-row atoms of a multiple of 4 scales a row");
+    PartRoutePlan out;
+    out.affine_pack_ = info;
+    out.row_bytes_ = info.k;
+    out.input_bytes_ = info.planes * info.k * info.n;
+    out.output_bytes_ = info.planes * info.cols_taken * info.k;
+    return out;
+  }
   if (info.k == 0 || info.n == 0) {
     return Bad("affine unpack dimensions must be positive");
   }
@@ -303,6 +334,8 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
       break;
     case AffinePackKind::kDeinterleaveRows:
     case AffinePackKind::kInputOrder:
+    case AffinePackKind::kTransposePlanes:
+    case AffinePackKind::kBroadcastScalar:
       return Bad("invalid interleaved row unpack parameters");
   }
 
@@ -313,10 +346,20 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
   }
   return out;
 }
+std::uint64_t PartRouteExecution::held_bytes() const {
+  if (!affine_unpack_ || affine_unpack_->info.kind != AffinePackKind::kTransposePlanes) return 0;
+  const auto& pack = affine_unpack_->info;
+  const std::uint64_t band_rows =
+      pack.scale_atoms ? format::kScaleAtomRows
+                       : std::min<std::uint64_t>(pack.cols_taken,
+                                                 std::max<std::uint64_t>(1, (1U << 20) / pack.k));
+  return (pack.k * pack.n) + (band_rows * pack.k * (pack.scale_atoms ? 2 : 1));
+}
 std::uint64_t PartRoutePlan::workspace_bytes() const {
   if (affine_pack_) {
     if (affine_pack_->kind == AffinePackKind::kSymmetricMidpointZeros ||
-        affine_pack_->kind == AffinePackKind::kDeinterleaveRows)
+        affine_pack_->kind == AffinePackKind::kDeinterleaveRows ||
+        affine_pack_->kind == AffinePackKind::kTransposePlanes)
       return 0;
     return input_bytes_ + (permutation_ ? output_bytes_ : row_bytes_);
   }
@@ -351,6 +394,7 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.permutation_ = permutation_;
   out.fold_ = fold_;
   out.atom_blocks_ = atom_blocks_;
+  out.repeat_ = static_cast<std::uint32_t>(repeat_);
   out.row_bytes_ = row_bytes_;
   out.stride_ = stride_;
   out.lane_ = lane_;
@@ -398,6 +442,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   fold_ = other.fold_;
   source_encoding_ = other.source_encoding_;
   atom_blocks_ = other.atom_blocks_;
+  repeat_ = other.repeat_;
   row_bytes_ = other.row_bytes_;
   stride_ = other.stride_;
   lane_ = other.lane_;
@@ -444,6 +489,65 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     return result;
   };
   if (affine_unpack_) {
+    if (affine_unpack_->info.kind == AffinePackKind::kTransposePlanes) {
+      auto& state = *affine_unpack_;
+      const auto& pack = state.info;
+      const std::uint64_t plane_bytes = pack.k * pack.n;
+      const std::uint64_t band_rows =
+          pack.scale_atoms ? format::kScaleAtomRows
+                           : std::min<std::uint64_t>(
+                                 pack.cols_taken, std::max<std::uint64_t>(1, (1U << 20) / pack.k));
+      while (!input.empty()) {
+        const std::uint64_t at = received_ % plane_bytes;
+        if (!state.plane) {
+          state.plane =
+              std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(plane_bytes));
+          state.rows = std::make_unique_for_overwrite<std::byte[]>(
+              static_cast<std::size_t>(band_rows * pack.k));
+          if (pack.scale_atoms)
+            state.atoms = std::make_unique_for_overwrite<std::byte[]>(
+                static_cast<std::size_t>(band_rows * pack.k));
+        }
+        const auto count =
+            static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), plane_bytes - at));
+        std::memcpy(state.plane.get() + at, input.data(), count);
+        received_ += count;
+        input = input.subspan(count);
+        if (received_ % plane_bytes != 0) continue;
+        // The plane is whole: each output row n is column n of the input rows.
+        const std::uint64_t plane_index = received_ / plane_bytes - 1;
+        const std::byte* plane = state.plane.get();
+        for (std::uint64_t c0 = 0; c0 < pack.cols_taken; c0 += band_rows) {
+          const std::uint64_t m = std::min(band_rows, pack.cols_taken - c0);
+          std::byte* rows = state.rows.get();
+          for (std::uint64_t j = 0; j < pack.k; ++j) {
+            const std::byte* column = plane + (j * pack.n) + pack.col_begin + c0;
+            for (std::uint64_t i = 0; i < m; ++i) rows[(i * pack.k) + j] = column[i];
+          }
+          const std::byte* out = rows;
+          if (pack.scale_atoms) {
+            std::byte* atoms = state.atoms.get();
+            for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r)
+              for (std::uint64_t b = 0; b < pack.k; ++b)
+                atoms[format::ScaleAtomOffset(r, b, pack.k)] = rows[(r * pack.k) + b];
+            out = atoms;
+          }
+          const std::uint64_t bytes = m * pack.k;
+          if (auto ok = emit(((plane_index * pack.cols_taken) + c0) * pack.k,
+                             std::span(out, static_cast<std::size_t>(bytes)));
+              !ok)
+            return ok;
+          acknowledged_ += bytes;
+        }
+        if (received_ == input_bytes_) {
+          state.plane.reset();
+          state.rows.reset();
+          state.atoms.reset();
+        }
+      }
+      complete = true;
+      return {};
+    }
     if (affine_unpack_->info.kind == AffinePackKind::kDeinterleaveRows) {
       const auto take =
           std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
@@ -679,6 +783,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         }
         case AffinePackKind::kDeinterleaveRows:
         case AffinePackKind::kInputOrder:
+        case AffinePackKind::kTransposePlanes:
+        case AffinePackKind::kBroadcastScalar:
           break;
       }
     };
@@ -915,6 +1021,25 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
               rows[static_cast<std::size_t>((r * atom_blocks_) + b)];
       if (auto ok = emit(acknowledged_, atoms); !ok) return ok;
       acknowledged_ += band;
+    }
+    complete = true;
+    return {};
+  }
+  if (repeat_ != 0) {
+    // The four bytes of one scalar, then its copies in one emission.
+    while (!input.empty()) {
+      const auto take = std::min<std::size_t>(input.size(), 4U - carried_);
+      std::memcpy(carry_.data() + carried_, input.data(), take);
+      carried_ += static_cast<std::uint8_t>(take);
+      received_ += take;
+      input = input.subspan(take);
+      if (carried_ != 4) continue;
+      std::vector<std::byte> copies(static_cast<std::size_t>(4U * repeat_));
+      for (std::uint64_t i = 0; i < repeat_; ++i)
+        std::memcpy(copies.data() + (i * 4), carry_.data(), 4);
+      if (auto ok = emit(0, copies); !ok) return ok;
+      acknowledged_ += copies.size();
+      carried_ = 0;
     }
     complete = true;
     return {};

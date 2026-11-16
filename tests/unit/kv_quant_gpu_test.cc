@@ -48,6 +48,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -508,36 +509,42 @@ TEST_F(KvQuantTest, Llama3RotationMatchesTheIndependentReference) {
   constexpr std::int64_t head = 64, heads = 2, tokens = 3;
   const auto values = Normal(731, N(head * heads * tokens));
   const std::vector<std::int32_t> positions{1, 31, 4096};
-  const ir::RopeParams params{.mode = ir::RopeMode::kNeox,
-                              .llama3 = true,
-                              .dims = head,
-                              .original_context = 8192,
-                              .base = 500000.0F,
-                              .scale = 0.125F,
-                              .beta_fast = 4.0F,
-                              .beta_slow = 1.0F};
-  ir::Builder b;
-  const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({head, heads, tokens})));
-  const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({tokens})));
-  const auto out = b.Rope(x, pos, {}, params);
-  b.Output(out);
-  auto graph = std::move(b).Finish();
-  ASSERT_TRUE(graph);
-  auto reference = ref::Executor::Create(*graph);
-  ASSERT_TRUE(reference);
-  ASSERT_TRUE(reference->BindValues(x, values));
-  const std::vector<std::int64_t> wide_positions(positions.begin(), positions.end());
-  ASSERT_TRUE(reference->BindInts(pos, wide_positions));
-  ASSERT_TRUE(reference->Run());
-  const auto want = reference->Values(out);
-  ASSERT_TRUE(want);
-  auto* gx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, head, heads, tokens), values);
-  auto* gp = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, tokens), positions);
-  auto* rotated = Place(ggml_rope_ext(c(), gx, gp, nullptr, head, GGML_ROPE_TYPE_NEOX,
-                                      params.original_context, params.base, params.scale, -1.0F,
-                                      1.0F, params.beta_fast, params.beta_slow));
-  Launched(kg::Rope(launch(), rotated), "Llama 3 RoPE");
-  EXPECT_LT(Nmse(Download(rotated), *want), 1e-7);
+  // Llama 3.1's smoothing band (high 4, low 1, factor 8), then Llama 4
+  // Scout's equal factors (both 1, factor 16): a step with no band.
+  for (const auto& [fast, slow, scale] :
+       {std::tuple{4.0F, 1.0F, 0.125F}, std::tuple{1.0F, 1.0F, 1.0F / 16.0F}}) {
+    SCOPED_TRACE(std::format("beta_fast {} beta_slow {}", fast, slow));
+    const ir::RopeParams params{.mode = ir::RopeMode::kNeox,
+                                .llama3 = true,
+                                .dims = head,
+                                .original_context = 8192,
+                                .base = 500000.0F,
+                                .scale = scale,
+                                .beta_fast = fast,
+                                .beta_slow = slow};
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({head, heads, tokens})));
+    const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({tokens})));
+    const auto out = b.Rope(x, pos, {}, params);
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    auto reference = ref::Executor::Create(*graph);
+    ASSERT_TRUE(reference);
+    ASSERT_TRUE(reference->BindValues(x, values));
+    const std::vector<std::int64_t> wide_positions(positions.begin(), positions.end());
+    ASSERT_TRUE(reference->BindInts(pos, wide_positions));
+    ASSERT_TRUE(reference->Run());
+    const auto want = reference->Values(out);
+    ASSERT_TRUE(want);
+    auto* gx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, head, heads, tokens), values);
+    auto* gp = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, tokens), positions);
+    auto* rotated =
+        Place(ggml_rope_ext(c(), gx, gp, nullptr, head, GGML_ROPE_TYPE_NEOX, 8192, params.base,
+                            params.scale, -1.0F, 1.0F, params.beta_fast, params.beta_slow));
+    Launched(kg::Rope(launch(), rotated), "Llama 3 RoPE");
+    EXPECT_LT(Nmse(Download(rotated), *want), 1e-7);
+  }
 }
 
 // gpt-oss's YaRN over the unrounded correction range (op word 12, the

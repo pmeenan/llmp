@@ -2365,6 +2365,13 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       // A KV-shared layer's owner stores first; its leaf missing (an owner
       // that made none in this step) is refused, never read as an invalid leaf.
       if (std::ranges::any_of(state, [](ir::TensorId t) { return !t.valid(); })) {
+        // A builder that refused an earlier node makes no leaves: its error,
+        // not a sharing one, is the reason.
+        if (const auto& e = sb.b().error()) {
+          return Refused(std::format("layer {} {}: the graph refused node {}: {} ({})", l,
+                                     in.def->kind, e->node, ir::GraphErrorName(e->error),
+                                     e->detail));
+        }
         return Refused(
             std::format("layer {} {}: it reads an earlier layer's state that this "
                         "step does not hold",
