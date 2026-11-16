@@ -792,6 +792,8 @@ D1, D2 and T9 landed; details in the audit above):
       *CT-3 providers (fill10, 2026-11-16):* the cpu-database TUs of `src/providers/` and `fake/` are tidy-clean,
       no NOLINT, no logic change: `std::scoped_lock` for the single-mutex `lock_guard`s in the fake runtime and memory,
       `return {}` in `device_memory.h` and `device_runtime.h`. `src/providers/cuda/` needs the CUDA database and was not tidied.
+      *CT-3 memory (fill11, 2026-11-16):* the four `src/memory/` TUs (commitment, materialize, reclaim, victims) and their headers
+      are already tidy-clean under the SDK clang-tidy (cpu database, header filter `.*`); no change, no NOLINT.
 - [x] **T7** `tools/spark-job`: a job's timeout does not stop docker containers it started (an orphan from `j2fix-golden-short`); label containers with the job name and kill them on timeout or kill. [Record](m35-record.md#plan-entry-t7).
 - [x] **T8** harness: F1 `job.sh` defaults `--chunk` to 4096; default it to 0 (the model's policy chunk) for every family; check each recipe relying on 4096. [Record](m35-record.md#plan-entry-t8).
 - [x] **T10** discrete-GPU coverage: label GGML op tests (`GgmlExtOps`/`GgmlMmq`) that check independent references `gpu-discrete`; `Qwen38DecodeProofTest.*` must skip honestly, saying why, when its artifact is missing on the workstation. [Record](m35-record.md#plan-entry-t10).
