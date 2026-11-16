@@ -1421,19 +1421,38 @@ TEST_F(VisionServingGpu, AHungEncodingIsRecoveredOnBothPaths) {
 // twice, greedy: from the PDF as an OpenAI `file` part through the route's own
 // parser and the real llmp-pdf (ours), and from the pages pdftoppm drew at the
 // same pixel size, given as image parts (the reference arm: the pages
-// tools/reference/pdf_render_golden.sh wrote to LLMP_DOCPAGE_REFERENCE_DIR).
+// tools/reference/pdf_render_golden.sh wrote to <models dir>/references/m35-docin2c/reference, or
+// LLMP_DOCPAGE_REFERENCE_DIR).
 // Bounds and decision tree: docs/experiments/m35-docin2c/prereg.json.
 TEST_F(VisionServingGpu, PdfPagesReachTheModelAsImages) {
 #ifndef LLMP_DOCPAGE_PDFS
   GTEST_FAIL() << "built without LLMP_DOCPAGE_PDFS";
 #else
   const char* program = std::getenv("LLMP_PDF_PROGRAM");  // NOLINT(concurrency-mt-unsafe)
-  const char* reference =
-      std::getenv("LLMP_DOCPAGE_REFERENCE_DIR");           // NOLINT(concurrency-mt-unsafe)
+  if (program == nullptr || program[0] == '\0') {
+    // Environment skip, like CoreProfile's: this profile was built without the
+    // pdf module (D-080), so there is no llmp-pdf to run.
+    GTEST_SKIP() << "llmp-pdf is not built in this profile (the pdf module is off), so there is "
+                    "no PDF extractor to serve pages with";
+  }
+  // The reference arm's pages: LLMP_DOCPAGE_REFERENCE_DIR, else the standing
+  // store <models dir>/references/m35-docin2c/reference. Absent pages fail
+  // (the gate never silently skips).
+  const char* reference_env =
+      std::getenv("LLMP_DOCPAGE_REFERENCE_DIR");  // NOLINT(concurrency-mt-unsafe)
+  const std::string reference_dir = reference_env != nullptr && reference_env[0] != '\0'
+                                        ? std::string(reference_env)
+                                        : (fs::path(llmp::test_support::StandingModelsDir()) /
+                                           "references" / "m35-docin2c" / "reference")
+                                              .string();
+  const char* reference = reference_dir.c_str();
   const char* out_path = std::getenv("LLMP_DOCPAGE_OUT");  // NOLINT(concurrency-mt-unsafe)
-  if (program == nullptr || reference == nullptr) {
-    GTEST_FAIL() << "LLMP_PDF_PROGRAM and LLMP_DOCPAGE_REFERENCE_DIR are required (the pdf module "
-                    "and the pixel gate's reference pages)";
+  if (!fs::is_directory(reference_dir)) {
+    GTEST_FAIL() << "the reference pages " << reference_dir
+                 << " are missing (pdftoppm's pages; on a Spark: spark-job --shared -- "
+                    "tools/reference/pdf_render_golden.sh <build>/src/pdf/llmp-pdf "
+                    "~/.local/share/llmp/references/m35-docin2c, see "
+                    "docs/experiments/m35-docin2c/README.md; or set LLMP_DOCPAGE_REFERENCE_DIR)";
   }
   (void)std::signal(SIGPIPE, SIG_IGN);
   chat::RegisterPdfExtractor(rt::MakeProcessPdfExtractor(program));

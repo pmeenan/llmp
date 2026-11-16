@@ -781,6 +781,7 @@ The `models` tests load real checkpoints, so their cost is mostly loading.
   dropped). The Qwen3.8 component-runner suite shares one runner per
   artifact; the server suites do not yet, since each case configures its
   own server.
+- **Generated references.** Some `models` tests read references generated on the Sparks under `<models dir>/references/<experiment>/` (`~/.local/share/llmp` by default, `LLMP_TEST_MODELS` to override). The PDF page gate needs `references/m35-docin2c/reference` (command in `docs/experiments/m35-docin2c/README.md`); it fails with that command when the pages are missing and skips only when llmp-pdf is not built.
 - **Selecting cases.** `-R` matches suite names (`ctest -N -L models` lists
   them). For single cases, set `LLMP_TEST_CASES` to a GoogleTest filter:
   `LLMP_TEST_CASES='*Lookahead*' mise run test -- spark-native --locked --

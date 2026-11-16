@@ -616,7 +616,8 @@ if(LLMP_CUDA)
   target_compile_definitions(vision_serving_gpu_test PRIVATE
       "LLMP_MEDIA_IMAGES=\"${CMAKE_CURRENT_SOURCE_DIR}/data/media/inputs/images\"")
   # DocIn-2c: a PDF's pages reach the model as images (the PDF fixtures; the
-  # test is given llmp-pdf and the reference pages by its environment).
+  # test is given llmp-pdf by its environment, skips without it, and finds the
+  # reference pages in <models dir>/references/m35-docin2c/reference).
   target_compile_definitions(vision_serving_gpu_test PRIVATE
       "LLMP_DOCPAGE_PDFS=\"${CMAKE_CURRENT_SOURCE_DIR}/data/pdf\"")
   set(vision_serving_environment "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
