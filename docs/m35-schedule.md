@@ -251,6 +251,11 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   (spark-b, job `ic9b`; the core-profile `MediaDecode` case skips at gtest level; two `DISABLED_`
   timing benchmarks not run), then 91/91 models tests (spark, job `ic9-models3`, 2h03m; the two G4
   video-prompt cases skip by design with `LLMP_VIDEO_G4` unset).*
+- **IC-10:** on main 3d8e7c45 (after DevThresh, F7a, P6a-2f, Flake2, DocIn-2c, FILL5):
+  4,943/4,943 shared (spark-b, job `ic10-shared`; 1 profile skip, 3 disabled Timing);
+  263/265 models (spark, `ic10-models`, 4h12m). `DecisionServingGpu` failed once at 626 s and
+  passed 14/14 on rerun (unexplained, watch); `VisionServingGpu.PdfPagesReachTheModelAsImages`
+  fails without its reference-page environment (DocIn-2c), fixed by DocIn-2d.
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
