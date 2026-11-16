@@ -213,8 +213,17 @@ TEST(ChatRequest, RefusesWhatItDoesNotHonor) {
   EXPECT_THAT(ErrorOf(WithField(R"("transforms":null)")), HasSubstr("[transforms]"));
   EXPECT_THAT(ErrorOf(WithField(R"("plugins":[])")), HasSubstr("[plugins]"));
   EXPECT_THAT(ErrorOf(WithField(R"("n":2)")), HasSubstr("[n]"));
-  EXPECT_THAT(ErrorOf(WithField(R"("logprobs":true)")), HasSubstr("[logprobs]"));
+  // Chat logprobs (T6a-4): honored, in OpenAI's range, never alone.
   EXPECT_THAT(ErrorOf(WithField(R"("top_logprobs":2)")), HasSubstr("[top_logprobs]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("logprobs":false,"top_logprobs":2)")),
+              HasSubstr("[top_logprobs]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("logprobs":true,"top_logprobs":21)")),
+              HasSubstr("[top_logprobs]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("logprobs":true,"top_logprobs":-1)")),
+              HasSubstr("[top_logprobs]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("logprobs":true,"top_logprobs":1.5)")),
+              HasSubstr("[top_logprobs]"));
+  EXPECT_THAT(ErrorOf(WithField(R"("logprobs":1)")), HasSubstr("[logprobs]"));
   EXPECT_THAT(ErrorOf(WithField(R"("presence_penalty":0.5)")), HasSubstr("[presence_penalty]"));
   EXPECT_THAT(ErrorOf(WithField(R"("repetition_penalty":1.1)")), HasSubstr("[repetition_penalty]"));
   EXPECT_THAT(ErrorOf(WithField(R"("tools":[{"type":"function"}])")), HasSubstr("[tools]"));
@@ -492,6 +501,129 @@ TEST(ChatRequest, AcceptsLargeCodingTextWithinBoundedIntake) {
       std::format(R"({{"model":"m","prompt":[{}],"max_tokens":0}})", ids));
   ASSERT_TRUE(literal.has_value()) << literal.error().message;
   EXPECT_EQ(literal->token_ids.size(), 1'048'576U);
+}
+
+TEST(ChatRequest, ReadsLogprobs) {
+  EXPECT_FALSE(Parse(WithField(R"("logprobs":false)"))->chat_logprobs.has_value());
+  EXPECT_FALSE(Parse(WithField(R"("logprobs":null,"top_logprobs":null)"))->chat_logprobs);
+  EXPECT_EQ(Parse(WithField(R"("logprobs":true)"))->chat_logprobs, std::optional<std::uint32_t>(0));
+  EXPECT_EQ(Parse(WithField(R"("logprobs":true,"top_logprobs":20)"))->chat_logprobs,
+            std::optional<std::uint32_t>(20));
+  EXPECT_EQ(Parse(WithField(R"("logprobs":true,"top_logprobs":null)"))->chat_logprobs,
+            std::optional<std::uint32_t>(0));
+  // The literal route's top_logprobs: only the no-op zero.
+  EXPECT_TRUE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x","top_logprobs":0})"));
+  EXPECT_FALSE(api::ParseCompletionRequest(R"({"model":"m","prompt":"x","top_logprobs":1})"));
+}
+
+api::TokenLogprob Scored(std::int32_t id, std::string_view token, std::size_t text_bytes,
+                         double logprob = -0.5) {
+  api::TokenLogprob row{.id = id, .token = std::string(token), .logprob = logprob, .top = {}};
+  row.raw = std::string(token);
+  row.text_bytes = text_bytes;
+  row.top.push_back({.id = id,
+                     .token = std::string(token),
+                     .logprob = logprob,
+                     .rank = 1,
+                     .raw = std::string(token)});
+  return row;
+}
+
+std::vector<std::string> Tokens(const api::OutputText::Out& out) {
+  std::vector<std::string> names;
+  for (const auto& score : out.scores) names.push_back(score.token);
+  return names;
+}
+
+TEST(OutputText, ReleasesScoresWithTheirText) {
+  api::OutputText plain(std::vector<std::string>{});
+  auto first = plain.Content("ab", {Scored(1, "a", 1), Scored(2, "b", 1)});
+  EXPECT_EQ(first.content, "ab");
+  EXPECT_THAT(Tokens(first), ElementsAre("a", "b"));
+  // A token that adds no text yet (a split UTF-8 sequence) waits for the one
+  // that completes it and goes with it.
+  auto partial = plain.Content({}, {Scored(3, "\xE2", 0)});
+  EXPECT_TRUE(partial.scores.empty());
+  auto done = plain.Content("\xE2\x82\xAC", {Scored(4, "\x82\xAC", 3)});
+  EXPECT_THAT(Tokens(done), ElementsAre("\xE2", "\x82\xAC"));
+  EXPECT_TRUE(plain.Finish().scores.empty());
+}
+
+TEST(OutputText, ScoresFollowStopStrings) {
+  api::OutputText text(std::vector<std::string>{"STOP"});
+  // "ST" may begin the stop string: held, and the tokens that start inside
+  // the held tail with it; one that starts before it (" ST") goes out with
+  // the text it began.
+  auto one = text.Content("Hi ST", {Scored(1, "Hi", 2), Scored(3, " ST", 3)});
+  EXPECT_EQ(one.content, "Hi ");
+  EXPECT_THAT(Tokens(one), ElementsAre("Hi", " ST"));
+  // The stop string ends the answer: the tokens after it are not the answer's.
+  auto two = text.Content("OP and", {Scored(4, "OP", 2), Scored(5, " and", 4)});
+  EXPECT_EQ(two.content, "");
+  EXPECT_TRUE(two.scores.empty());
+  EXPECT_TRUE(text.stopped());
+  EXPECT_TRUE(text.Content("x", {Scored(6, "x", 1)}).scores.empty());
+  EXPECT_TRUE(text.Finish().scores.empty());
+  // A held tail that never completes is released at the end with its scores.
+  api::OutputText tail(std::vector<std::string>{"STOP"});
+  auto held = tail.Content("abST", {Scored(1, "ab", 2), Scored(2, "ST", 2)});
+  EXPECT_THAT(Tokens(held), ElementsAre("ab"));
+  EXPECT_THAT(Tokens(tail.Finish()), ElementsAre("ST"));
+}
+
+TEST(OutputText, DroppedLeadingWhitespaceTakesItsScoresAlong) {
+  api::OutputText text(std::vector<std::string>{});
+  (void)text.Reasoning("thinking");
+  EXPECT_TRUE(text.Content("\n\n", {Scored(1, "\n\n", 2)}).scores.empty());
+  auto out = text.Content("Hi", {Scored(2, "Hi", 2)});
+  EXPECT_EQ(out.content, "Hi");
+  EXPECT_THAT(Tokens(out), ElementsAre("Hi"));
+}
+
+TEST(ApiJson, ChatLogprobsShape) {
+  auto row = Scored(7, "caf", 3, -0.25);
+  row.raw = "caf\xC3";  // a split UTF-8 sequence's raw bytes: the text is replaced, the bytes kept
+  row.token = "caf\xEF\xBF\xBD";
+  row.top.push_back({.id = 8, .token = "x", .logprob = -2.0, .rank = 2, .raw = "x"});
+  std::vector<api::TokenLogprob> rows;
+  rows.push_back(std::move(row));
+  const api::Usage usage{.prompt_tokens = 1, .completion_tokens = 1};
+  const std::string body = api::CompletionJson("c", 1, "m", "caf", std::nullopt, api::Finish::kStop,
+                                               usage, {}, {}, &rows);
+  auto doc = json::Parse(body);
+  ASSERT_TRUE(doc.has_value()) << body;
+  const json::Value logprobs = In(doc->root(), {"choices"}).at(0).find("logprobs").value();
+  const json::Value entry = In(logprobs, {"content"}).at(0);
+  EXPECT_EQ(In(entry, {"token"}).string(), "caf\xEF\xBF\xBD");
+  EXPECT_EQ(In(entry, {"logprob"}).float64(), -0.25);
+  ASSERT_EQ(In(entry, {"bytes"}).size(), 4U);
+  EXPECT_EQ(In(entry, {"bytes"}).at(3).int64(), 0xC3);
+  ASSERT_EQ(In(entry, {"top_logprobs"}).size(), 2U);
+  EXPECT_EQ(In(In(entry, {"top_logprobs"}).at(1), {"token"}).string(), "x");
+  EXPECT_EQ(In(In(entry, {"top_logprobs"}).at(1), {"logprob"}).float64(), -2.0);
+  EXPECT_TRUE(In(logprobs, {"refusal"}).is_null());
+  // Asked for with nothing to score: an empty list, never null; not asked: null.
+  const std::vector<api::TokenLogprob> none;
+  auto empty = json::Parse(
+      api::CompletionJson("c", 1, "m", "", std::nullopt, api::Finish::kStop, usage, {}, {}, &none));
+  ASSERT_TRUE(empty.has_value());
+  EXPECT_EQ(In(In(empty->root(), {"choices"}).at(0).find("logprobs").value(), {"content"}).size(),
+            0U);
+  auto off =
+      json::Parse(api::CompletionJson("c", 1, "m", "x", std::nullopt, api::Finish::kStop, usage));
+  ASSERT_TRUE(off.has_value());
+  EXPECT_TRUE(In(off->root(), {"choices"}).at(0).find("logprobs").value().is_null());
+  // A streamed delta carries its tokens' entries.
+  std::string entries;
+  api::AppendChatLogprobEntries(rows, entries);
+  auto chunk = json::Parse(
+      api::ChunkJson("i", 1, "m", api::Delta::kContent, "caf", api::Finish::kStop, entries));
+  ASSERT_TRUE(chunk.has_value());
+  EXPECT_EQ(In(In(chunk->root(), {"choices"}).at(0).find("logprobs").value(), {"content"}).size(),
+            1U);
+  auto plain = json::Parse(api::ChunkJson("i", 1, "m", api::Delta::kContent, "x"));
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_TRUE(In(plain->root(), {"choices"}).at(0).find("logprobs").value().is_null());
 }
 
 TEST(OutputText, EndsAtAStopStringAcrossPieces) {

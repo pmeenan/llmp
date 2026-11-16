@@ -730,6 +730,8 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
   bool has_prompt = false;
   std::optional<std::uint32_t> max_tokens;
   std::optional<std::uint32_t> max_completion_tokens;
+  bool want_logprobs = false;
+  std::optional<std::uint32_t> top_logprobs;
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
     const json::Value v = root.member(k);
@@ -944,13 +946,18 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
                    name);
       }
     } else if (key == "logprobs") {
-      if (!v.is_bool() || v.boolean()) {
-        return Bad("logprobs are not supported by this route yet", name);
-      }
+      if (!v.is_bool()) return Bad("logprobs must be a boolean", name);
+      want_logprobs = v.boolean();
     } else if (key == "top_logprobs") {
-      if (!NumberIs(v, 0)) {
-        return Bad("logprobs are not supported by this route yet", name);
+      const auto count = v.int64();
+      if (!v.is_integer() || !count || *count < 0 || *count > kMaxChatTopLogprobs) {
+        return Bad(std::format("top_logprobs must be an integer from 0 to {}", kMaxChatTopLogprobs),
+                   name);
       }
+      if (literal != nullptr && *count != 0) {
+        return Bad("top_logprobs is a chat field; the literal route's is logprobs", name);
+      }
+      top_logprobs = static_cast<std::uint32_t>(*count);
     } else if (key == "tools" || key == "functions" || key == "tool_choice" ||
                key == "function_call") {
       // Normalize the related modern and legacy fields together after parsing.
@@ -1026,6 +1033,11 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
     return Bad("max_tokens and max_completion_tokens differ; give one", "max_completion_tokens");
   }
   request.max_tokens = max_completion_tokens ? max_completion_tokens : max_tokens;
+  if (literal == nullptr && top_logprobs && !want_logprobs) {
+    // OpenAI's own rule: the count asks for nothing without logprobs.
+    return Bad("top_logprobs requires logprobs to be true", "top_logprobs");
+  }
+  if (want_logprobs) request.chat_logprobs = top_logprobs.value_or(0);
   if (literal == nullptr && request.messages.back().role != Role::kUser &&
       request.messages.back().role != Role::kTool) {
     return Bad("the last message must be the user's or a tool result", "messages");

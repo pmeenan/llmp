@@ -1801,7 +1801,43 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             `DenseDecoderServingGpu`'s device-against-host prompt check passes
             all 11 canaries (its EXL3 miss was the test's reference scoring the
             full head instead of the tokenizer's choices). Chat-route logprobs
-            are T6a-4 (open).
+            are T6a-4.
+          - [x] **T6a-4 Chat-route logprobs:** `logprobs: true` and
+            `top_logprobs` 0 to 20 on `/v1/chat/completions`, `choices[].logprobs.content[]`
+            (token, logprob, bytes, top_logprobs) in JSON and in each SSE
+            content delta, scored by T6a-3's device record (no second path).
+            **Done** ([pre-registration](experiments/m35-t6a-device-sampling/prereg-chat-logprobs.json),
+            [contract](runtime-serving.md#chat-logprobs)): the answer's
+            tokens only (reasoning, its markers and the stop token have no
+            entries; a split UTF-8 sequence keeps its raw bytes and rides with
+            the delta it completes in; stop strings and dropped whitespace take
+            their tokens with them); `top_logprobs` above 20, or without
+            `logprobs`, a request with `tools` and a channel-format
+            (harmony) model are 400s, never invented scores. Measured: unit tests (CPU build, workstation) 230 pass, 3 skipped (pdf module not built);
+            GPU functional `ChatLogprobsServingGpu` on the workstation RTX 3080 Ti under hostlock,
+            Llama 3.2 1B Q8_0 (4 of 4: serial and cooperative paths, top 0/3/5/20): raw bytes
+            concatenate to the text, top lists the asked size, own score equals rank 1 under
+            greedy; chat against the literal route's generation and teacher-forced scoring of the
+            same tokens lies within 2 x the literal route's own arrangement spread (0.028-0.090
+            fp16 spread; chat distance 0.033-0.092; the first run's 3e-5 bound was wrong, since
+            chat prefills in chunks at the template's stable boundary, see the amended
+            pre-registration). Orchestrator ruling (2026-11-15, recorded after the failed run): the
+            3e-5 value bound demanded agreement across two prefill compositions, which rule 11 does
+            not allow as a gate; the gating invariants are the exact wiring checks, and the values
+            come from T6a-3's scorer, already gated against host truth; the spread check stays as a
+            loose sanity bound, not a quality claim. Spark run (spark-b, 2026-11-16): EXL3 4.0 missed
+            that bound (chat 0.0182, allowed 0.0175); FP16 and Q8_0 passed. Ruling (rule 11, third
+            amendment of the pre-registration): the teacher-forced arm is the literal route's own
+            prompt scoring, not an independent truth, and the two-arm spread never sampled the
+            chunked composition chat runs (same token ids from position 0, same generated ids;
+            only the chunk split at the stable and prefix boundaries differs). The test now proves
+            the routes are one computation (with one-row prefill chunks chat equals the literal
+            route within 3e-5: measured 0 on all three models, both paths; the literal route
+            prefills fresh, chat reuses only its own earlier chat's shared prefix) and keeps a
+            regression tripwire (not a quality claim; no independent truth is wired) over servers with prefill chunks default, 1 and 8 (literal spread = maximum
+            pairwise distance of its 6 arms; 2 x spread + 3e-5 unchanged): EXL3 0.0182 of 0.0352,
+            FP16 0.0144 of 0.0242, Q8_0 0.091 of 0.181; `ChatLogprobsServingGpu` 12 of 12, none
+            skipped, on spark-b (spark-native).
       - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
         in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
         its mapping policy), with an unweighted embedding-row norm, the

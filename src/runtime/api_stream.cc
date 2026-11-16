@@ -34,6 +34,8 @@ Server::Stream::Stream(Server& server, Pending& pending, int wake_fd,
       text_(pending.text ? std::move(*pending.text) : OutputText(pending.request.stop)),
       usage_(pending.usage),
       reasoning_(std::move(pending.reasoning)),
+      scores_(std::move(pending.scores)),
+      score_bytes_(pending.score_bytes),
       content_(std::move(pending.content)),
       reply_(pending.reply),
       tool_calls_(std::move(pending.tool_calls)),
@@ -77,6 +79,15 @@ bool Server::Stream::Next(Phase phase, std::uint64_t size) {
 
 bool Server::Stream::Reasoning(std::string_view text) {
   Emit(text_.Reasoning(text));
+  return Backpressure() && Check(std::nullopt, 0);
+}
+
+bool Server::Stream::Content(std::string_view text, std::vector<TokenLogprob>&& scores) {
+  Emit(text_.Content(text, std::move(scores)));
+  if (text_.stopped()) {
+    Progress(std::nullopt, 0);  // the answer is whole: nothing else to ask
+    return false;
+  }
   return Backpressure() && Check(std::nullopt, 0);
 }
 
@@ -188,6 +199,8 @@ void Server::Stream::Carry(Pending& pending, bool taken_up) {
   pending.text = std::move(text_);
   pending.usage = usage_;
   pending.reasoning = std::move(reasoning_);
+  pending.scores = std::move(scores_);
+  pending.score_bytes = score_bytes_;
   pending.content = std::move(content_);
   pending.reply = reply_;
   pending.tool_calls = std::move(tool_calls_);
@@ -245,8 +258,9 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     } else if (!pending_.literal) {
-      const auto bound = CompletionJsonBytes(channel_.id, pending_.request.model, content_,
-                                             reasoning_view, tool_calls_);
+      const auto bound =
+          CompletionJsonBytes(channel_.id, pending_.request.model, content_, reasoning_view,
+                              tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr);
       std::uint64_t peak = 0;
       funded = bound &&
                !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
@@ -277,13 +291,14 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,
                                   result->literal, finish, usage_, static_cast<std::size_t>(most));
       } else {
-        body = std::expected<std::string, Error>(
-            CompletionJson(channel_.id, channel_.created, pending_.request.model, content_,
-                           reasoning_view, finish, usage_, tool_calls_));
+        body = std::expected<std::string, Error>(CompletionJson(
+            channel_.id, channel_.created, pending_.request.model, content_, reasoning_view, finish,
+            usage_, tool_calls_, {}, pending_.request.chat_logprobs ? &scores_ : nullptr));
       }
     }
     std::string().swap(content_);
     std::string().swap(reasoning_);
+    std::vector<TokenLogprob>().swap(scores_);
     text_charge_.Reset();
     // Charged as it goes to the socket (on the driver, the request memory
     // grows for it); one that cannot be held beside what slow readers
@@ -404,17 +419,21 @@ void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
   if (!pending_.request.stream) {
     reasoning_ += out.reasoning;
     content_ += out.content;
+    for (const auto& score : out.scores) {
+      score_bytes_ += ChatLogprobBytes(std::span(&score, 1)).value_or(0) + sizeof(TokenLogprob);
+      scores_.push_back(score);
+    }
     // The text so far, charged by its allocation as it grows (bounded by
     // the context's tokens). Already held: past the grant it is charged
     // anyway, for the driver to grow it, and later charges wait.
-    const std::uint64_t held = reasoning_.capacity() + content_.capacity();
+    const std::uint64_t held = reasoning_.capacity() + content_.capacity() + score_bytes_;
     if (held > text_charge_.bytes()) {
       text_charge_.Force(*server_.memory_, held - text_charge_.bytes());
     }
     return;
   }
   if (channel_.gone || channel_.stalled || channel_.ended ||
-      (out.reasoning.empty() && out.content.empty())) {
+      (out.reasoning.empty() && out.content.empty() && out.scores.empty())) {
     return;
   }
   if (!channel_.head_sent) {
@@ -423,8 +442,10 @@ void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
   if (!out.reasoning.empty()) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);
   }
-  if (!out.content.empty()) {
-    channel_.PutText(StreamText::kContent, out.content);
+  if (!out.content.empty() || !out.scores.empty()) {
+    std::string scores;
+    AppendChatLogprobEntries(out.scores, scores);
+    channel_.PutText(StreamText::kContent, out.content, scores);
   }
   // The unread output, charged as it grows (within the grant: this is
   // the middle of a unit, where the driver does not reclaim). What the

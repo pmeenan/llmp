@@ -66,6 +66,10 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
         });
         return sent && (said || this->exchange.Continue());
       };
+      if (this->literal == nullptr && request.chat_logprobs) {
+        output.ScoreInto(options, *request.chat_logprobs,
+                         static_cast<std::size_t>(owner.memory_->capacity()));
+      }
       if (this->literal != nullptr && this->literal->score_generation()) {
         options.on_logits = [this](std::int32_t id, std::span<const float> row) {
           return this->literal->GeneratedRow(id, row) && this->exchange.Continue();

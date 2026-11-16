@@ -63,6 +63,9 @@ class LiteralRows {
                                                bool hidden = false);
   void Finish();
   std::size_t offset() const { return offset_; }
+  // Rows also keep their tokens' raw bytes (TokenLogprob::raw, the chat
+  // route's `bytes`, T6a-4).
+  void KeepBytes() { bytes_ = true; }
 
  private:
   bool Token(std::int32_t id) const;
@@ -72,6 +75,7 @@ class LiteralRows {
   const tokenizer::Tokenizer& tokenizer_;
   tokenizer::StreamDecoder decoder_;
   bool as_id_;
+  bool bytes_ = false;
   std::size_t offset_;
   std::size_t& budget_;
   std::size_t limit_;

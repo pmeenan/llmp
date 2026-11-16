@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <expected>
 #include <format>
 #include <functional>
@@ -186,6 +187,13 @@ class ChatOutput final {
   // callback publishes its tokens. Growth may reclaim only here.
   bool PrepareUnit(std::uint32_t tokens);
   bool Push(std::span<const std::int32_t> fresh);
+  // A chat request's `logprobs` (T6a-4): the generation's scores for the
+  // answer's tokens, asked of `options` for `top` top scores each (a row on
+  // the host past the device's most) and delivered with the text they made
+  // (Exchange::Content's scores). Reasoning's tokens, the model's control
+  // tokens and the stop token's carry none. Idempotent; the rows' bytes
+  // within `limit` (the response's, D-102).
+  void ScoreInto(GenerateOptions& options, std::uint32_t top, std::size_t limit);
   bool Drain();
   bool Finish(bool stopped = true);
   bool pending() const;
@@ -215,6 +223,12 @@ class ChatOutput final {
     std::optional<chat::ToolInterpreter> parser;
     std::vector<std::int32_t> unread;
     std::size_t consumed = 0;
+    // Chat logprobs (ScoreInto): the rows' maker and charge, and the scored
+    // tokens (in generation order) the output has not yet consumed.
+    std::optional<api::LiteralRows> rows;
+    std::size_t score_budget = 0;
+    std::uint32_t score_top = 0;
+    std::deque<api::TokenLogprob> scored;
     std::optional<bool> finishing;
     std::optional<api::Error> error;
   };
@@ -226,6 +240,9 @@ class ChatOutput final {
  private:
   chat::ToolInterpreter::Flow Send(chat::ToolEvent event);
   bool Text(std::string_view text);
+  bool Scored(std::expected<api::TokenLogprob, api::Error> row);
+  // The next token's score when it is the front one's; else none.
+  std::optional<api::TokenLogprob> TakeScore(std::int32_t token);
   bool ReserveUnread(std::size_t capacity, bool granted = true);
   Llm& model_;
   api::Exchange& exchange_;

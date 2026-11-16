@@ -71,7 +71,8 @@ void StreamEncoder::CloseBlock(const Sink& sink) {
 }
 
 StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, StreamText kind,
-                                          std::string_view text, const Sink& sink) {
+                                          std::string_view text, const Sink& sink,
+                                          std::string_view scores) {
   if (!started_ || ended_) {
     return std::unexpected("text requires an active stream");
   }
@@ -79,10 +80,11 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
     return std::unexpected("text cannot interrupt a tool input");
   }
   if (route_ == StreamRoute::kChatCompletions) {
-    if (!text.empty()) {
+    if (!text.empty() || !scores.empty()) {
       Event({},
             ChunkJson(identity.id, identity.created, identity.model,
-                      kind == StreamText::kContent ? Delta::kContent : Delta::kReasoning, text),
+                      kind == StreamText::kContent ? Delta::kContent : Delta::kReasoning, text,
+                      Finish::kStop, scores),
             sink);
     }
     return {};

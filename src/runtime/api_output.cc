@@ -38,7 +38,54 @@ std::string UsageJson(const Usage& u) {
                      u.cached_tokens);
 }
 
+void AppendBytes(std::string_view raw, std::string& out) {
+  out += '[';
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    if (i != 0) out += ',';
+    out += std::to_string(static_cast<unsigned>(static_cast<unsigned char>(raw[i])));
+  }
+  out += ']';
+}
+
+// A string's JSON bound: two quotes and up to six bytes a byte.
+std::size_t QuotedBound(std::string_view text) { return 2 + (6 * text.size()); }
+
 }  // namespace
+
+std::optional<std::size_t> ChatLogprobBytes(std::span<const TokenLogprob> scores) {
+  std::size_t bytes = 64;
+  const auto add = [&](std::size_t more) { return !__builtin_add_overflow(bytes, more, &bytes); };
+  for (const auto& row : scores) {
+    // Fixed keys and a number (at most 24 bytes), the token, its bytes (at
+    // most four a byte, with the comma) and each of its top scores likewise.
+    if (!add(160 + QuotedBound(row.token) + (4 * row.raw.size()))) return std::nullopt;
+    for (const auto& top : row.top) {
+      if (!add(128 + QuotedBound(top.token) + (4 * top.raw.size()))) return std::nullopt;
+    }
+  }
+  return bytes;
+}
+
+void AppendChatLogprobEntries(std::span<const TokenLogprob> scores, std::string& out) {
+  for (std::size_t i = 0; i < scores.size(); ++i) {
+    const auto& row = scores[i];
+    if (i != 0) out += ',';
+    out += "{\"token\":";
+    json::AppendQuoted(row.token, out);
+    out += std::format(",\"logprob\":{:.17g},\"bytes\":", row.logprob.value_or(0));
+    AppendBytes(row.raw, out);
+    out += ",\"top_logprobs\":[";
+    for (std::size_t j = 0; j < row.top.size(); ++j) {
+      if (j != 0) out += ',';
+      out += "{\"token\":";
+      json::AppendQuoted(row.top[j].token, out);
+      out += std::format(",\"logprob\":{:.17g},\"bytes\":", row.top[j].logprob);
+      AppendBytes(row.top[j].raw, out);
+      out += '}';
+    }
+    out += "]}";
+  }
+}
 
 void AppendLlmp(std::string& json, std::string_view members) {
   if (members.empty() || json.empty() || json.back() != '}') return;
@@ -59,7 +106,8 @@ std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_
                                                std::string_view content,
                                                std::optional<std::string_view> reasoning,
                                                std::span<const chat::ToolUsePart> calls,
-                                               std::span<const std::string> images) {
+                                               std::span<const std::string> images,
+                                               const std::vector<TokenLogprob>* logprobs) {
   // Fixed keys, punctuation, bounded-width integer formatting and its temporary
   // usage string. The variable payload is counted with its actual escaping.
   std::size_t bytes = 1024;
@@ -86,6 +134,10 @@ std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_
     if (__builtin_add_overflow(bytes, std::size_t{128}, &bytes) || !quoted(img))
       return std::nullopt;
   }
+  if (logprobs != nullptr) {
+    const auto scored = ChatLogprobBytes(*logprobs);
+    if (!scored || __builtin_add_overflow(bytes, *scored, &bytes)) return std::nullopt;
+  }
   return bytes;
 }
 
@@ -93,8 +145,9 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            std::string_view content, std::optional<std::string_view> reasoning,
                            Finish finish, const Usage& usage,
                            std::span<const chat::ToolUsePart> calls,
-                           std::span<const std::string> images) {
-  const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images);
+                           std::span<const std::string> images,
+                           const std::vector<TokenLogprob>* logprobs) {
+  const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images, logprobs);
   base::Check(bound.has_value(), "completion serialization exceeds addressable storage");
   std::string out;
   out.reserve(*bound + usage.llmp.size() + 16);
@@ -137,7 +190,16 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
     }
     out += ']';
   }
-  out += "},\"logprobs\":null,\"finish_reason\":\"";
+  out += "},\"logprobs\":";
+  if (logprobs == nullptr) {
+    out += "null";
+  } else {
+    // Content tokens only: no reasoning's, no tool call's (T6a-4).
+    out += "{\"content\":[";
+    AppendChatLogprobEntries(*logprobs, out);
+    out += "],\"refusal\":null}";
+  }
+  out += ",\"finish_reason\":\"";
   out += FinishName(finish);
   out += "\"}],\"usage\":";
   out += UsageJson(usage);
@@ -388,7 +450,7 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
 }
 
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
-                      Delta delta, std::string_view text, Finish finish) {
+                      Delta delta, std::string_view text, Finish finish, std::string_view scores) {
   std::string body;
   switch (delta) {
     case Delta::kRole:
@@ -404,10 +466,13 @@ std::string ChunkJson(std::string_view id, std::int64_t created, std::string_vie
       body = "{}";
       break;
   }
+  const std::string logprobs = scores.empty()
+                                   ? std::string("null")
+                                   : "{\"content\":[" + std::string(scores) + "],\"refusal\":null}";
   return std::format(
       R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[{{)"
-      R"("index":0,"delta":{},"logprobs":null,"finish_reason":{}}}]}})",
-      Quoted(id), created, Quoted(model), body,
+      R"("index":0,"delta":{},"logprobs":{},"finish_reason":{}}}]}})",
+      Quoted(id), created, Quoted(model), body, logprobs,
       delta == Delta::kFinish ? Quoted(FinishName(finish)) : std::string("null"));
 }
 

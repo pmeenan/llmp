@@ -519,24 +519,51 @@ OutputText::Out OutputText::Reasoning(std::string_view text) {
     return {};
   }
   had_reasoning_ = true;
-  return {.reasoning = std::string(text), .content = {}};
+  return {.reasoning = std::string(text), .content = {}, .scores = {}};
 }
 
-OutputText::Out OutputText::Content(std::string_view text) {
+std::vector<TokenLogprob> OutputText::Release(std::size_t boundary) {
+  std::vector<TokenLogprob> out;
+  std::size_t n = 0;
+  while (n < placed_.size() && placed_[n].start < boundary) {
+    out.push_back(std::move(placed_[n].score));
+    ++n;
+  }
+  placed_.erase(placed_.begin(), placed_.begin() + static_cast<std::ptrdiff_t>(n));
+  return out;
+}
+
+OutputText::Out OutputText::Content(std::string_view text, std::vector<TokenLogprob> scores) {
   if (stopped_) {
     return {};
   }
+  std::size_t trimmed = 0;
   if (!content_started_ && had_reasoning_) {
     while (!text.empty() && (text.front() == '\n' || text.front() == ' ')) {
       text.remove_prefix(1);
+      ++trimmed;
     }
+  }
+  // Each scored token is placed by the text before it in this call; one
+  // whose bytes were all dropped with the answer's leading whitespace goes
+  // with them.
+  std::size_t offset = 0;
+  for (auto& score : scores) {
+    const std::size_t start = offset;
+    offset += score.text_bytes;
+    if (start < trimmed && (score.text_bytes == 0 || start + score.text_bytes <= trimmed)) {
+      continue;
+    }
+    placed_.push_back(
+        {.start = fed_ + (start > trimmed ? start - trimmed : 0), .score = std::move(score)});
   }
   if (text.empty()) {
     return {};
   }
   content_started_ = true;
+  fed_ += text.size();
   if (!stops_) {
-    return {.reasoning = {}, .content = std::string(text)};
+    return {.reasoning = {}, .content = std::string(text), .scores = Release(fed_)};
   }
   const std::size_t fresh = held_.size();
   held_ += text;
@@ -556,7 +583,12 @@ OutputText::Out OutputText::Content(std::string_view text) {
   state_ = state;
   if (first != std::string::npos) {
     matched_stop_ = held_.substr(first, matched_len);
-    Out out{.reasoning = {}, .content = held_.substr(held_start_, first - held_start_)};
+    Out out{
+        .reasoning = {}, .content = held_.substr(held_start_, first - held_start_), .scores = {}};
+    // The tokens that start before the stop string do; the one holding its
+    // first byte is the last.
+    out.scores = Release(fed_ - held_.size() + first);
+    placed_.clear();
     held_.clear();
     held_start_ = 0;
     stopped_ = true;
@@ -564,7 +596,8 @@ OutputText::Out OutputText::Content(std::string_view text) {
   }
   const std::size_t hold = stops_->depth(state);
   const std::size_t end = held_.size() - hold;
-  Out out{.reasoning = {}, .content = held_.substr(held_start_, end - held_start_)};
+  Out out{.reasoning = {}, .content = held_.substr(held_start_, end - held_start_), .scores = {}};
+  out.scores = Release(fed_ - hold);
   held_start_ = end;
   if (held_start_ >= hold) {
     held_.erase(0, held_start_);
@@ -581,8 +614,10 @@ OutputText::Out OutputText::Boundary() {
 OutputText::Out OutputText::Finish() {
   held_.erase(0, held_start_);
   held_start_ = 0;
-  Out out{.reasoning = {}, .content = std::move(held_)};
+  Out out{.reasoning = {}, .content = std::move(held_), .scores = {}};
   held_.clear();
+  if (!stopped_) out.scores = Release(std::numeric_limits<std::size_t>::max());
+  placed_.clear();
   return out;
 }
 

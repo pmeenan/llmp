@@ -520,6 +520,14 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(dense_decoder_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # T6a-4: chat-route logprobs against the literal route's rows, on both
+  # backend paths, three formats of the small dense canaries.
+  add_executable(chat_logprobs_serving_gpu_test chat_logprobs_serving_gpu_test.cc)
+  target_link_libraries(chat_logprobs_serving_gpu_test PRIVATE llmp_runtime_serving
+                                                               llmp_test_v1_frozen)
+  llmp_gpu_gtest(chat_logprobs_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # A composite pipeline on the server (runtime/engine_pipeline.h): the
   # published Qwen2.5 0.5B FP16 artifact as a speech-shaped composition's
   # token stage and a trivial typed table lookup (the generic runner's

@@ -194,6 +194,9 @@ struct ChatRequest {
   bool ignore_eos = false;
   bool stream = false;
   bool include_usage = false;
+  // Chat Completions `logprobs: true` (T6a-4): the `top_logprobs` count
+  // (0 to 20, default 0); unset: no scores. Always unset on literal requests.
+  std::optional<std::uint32_t> chat_logprobs;
   std::optional<std::string> reasoning_effort;
   std::optional<bool> enable_thinking;
   // `chat_template_kwargs` as sent (chat::ParseTemplateKwargs checked its
@@ -218,6 +221,8 @@ struct ChatRequest {
 // intake_limits.h); top scores at parse by the
 // largest vocabulary a tokenizer accepts, then by the model's own.
 inline constexpr std::uint32_t kMaxTopLogprobsAtParse = std::uint32_t{1} << 22U;
+// Chat Completions' `top_logprobs`: OpenAI's range, 0 to 20 (T6a-4).
+inline constexpr std::int64_t kMaxChatTopLogprobs = 20;
 // The response bytes a score row and each of its top scores are charged
 // (twice: prompt rows can appear in both response forms), which admission
 // figures before any work.
@@ -713,12 +718,18 @@ struct TokenLogprob {
     std::string token;
     double logprob = 0;
     std::uint32_t rank = 0;
+    std::string raw = {};  // the token's bytes, kept for the chat route's `bytes`
   };
   std::int32_t id = 0;
   std::string token;
   std::optional<double> logprob;  // null only for the first supplied token
   std::vector<Ranked> top;
   std::size_t text_offset = 0;  // Unicode characters in the decoded text
+  // The chat route's (T6a-4): the token's raw bytes (`bytes`), and the bytes
+  // of text it added to the answer (an incomplete UTF-8 sequence adds none
+  // until a later token completes it), which place it among the released text.
+  std::string raw = {};
+  std::size_t text_bytes = 0;
 };
 struct LiteralResult {
   std::string prompt_text;
@@ -733,17 +744,24 @@ std::string ErrorJson(const Error& error);
 void AppendLlmp(std::string& json, std::string_view members);
 // A single reserved serialization buffer, including JSON escaping and fixed
 // numeric/envelope fields. No quoted payload or tool-list copies are built.
-std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,
-                                               std::string_view content,
-                                               std::optional<std::string_view> reasoning,
-                                               std::span<const chat::ToolUsePart> calls = {},
-                                               std::span<const std::string> images = {});
+// `logprobs` (T6a-4): the request asked for them, these the content tokens'
+// (an empty list is still `{"content":[]}`); null: `"logprobs":null`.
+std::optional<std::size_t> CompletionJsonBytes(
+    std::string_view id, std::string_view model, std::string_view content,
+    std::optional<std::string_view> reasoning, std::span<const chat::ToolUsePart> calls = {},
+    std::span<const std::string> images = {}, const std::vector<TokenLogprob>* logprobs = nullptr);
+// The scored tokens as `choices[].logprobs.content` entries (token, logprob,
+// bytes, top_logprobs; the top lists as the rows hold them), comma-joined
+// without the array's brackets, and the bytes that takes at most.
+void AppendChatLogprobEntries(std::span<const TokenLogprob> scores, std::string& out);
+std::optional<std::size_t> ChatLogprobBytes(std::span<const TokenLogprob> scores);
 // A non-streaming response (object "chat.completion").
 std::string CompletionJson(std::string_view id, std::int64_t created, std::string_view model,
                            std::string_view content, std::optional<std::string_view> reasoning,
                            Finish finish, const Usage& usage,
                            std::span<const chat::ToolUsePart> calls = {},
-                           std::span<const std::string> images = {});
+                           std::span<const std::string> images = {},
+                           const std::vector<TokenLogprob>* logprobs = nullptr);
 // Anthropic Messages non-streaming envelope.
 std::optional<std::size_t> MessageJsonBytes(
     std::string_view id, std::string_view model, std::string_view content,
@@ -766,8 +784,11 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
 // One streamed chunk (object "chat.completion.chunk"): a delta of the role,
 // the reasoning or the content, or with `finish` the last one.
 enum class Delta : std::uint8_t { kRole, kReasoning, kContent, kFinish };
+// `scores`: the content delta's tokens' `logprobs.content` entries as
+// AppendChatLogprobEntries makes them (T6a-4); empty: `"logprobs":null`.
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
-                      Delta delta, std::string_view text, Finish finish = Finish::kStop);
+                      Delta delta, std::string_view text, Finish finish = Finish::kStop,
+                      std::string_view scores = {});
 // OpenRouter format delta.images chunk.
 std::string ImageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            std::span<const std::string> images);
@@ -824,13 +845,18 @@ class OutputText {
   struct Out {
     std::string reasoning;
     std::string content;
+    // The chat route's scored tokens (T6a-4) whose first byte is in the text
+    // released by this call (every one still held at Finish).
+    std::vector<TokenLogprob> scores;
   };
   // Adds generated text; returns what may be sent now. After a stop
   // string, stopped() is true and nothing more is taken. Reasoning with
   // empty text marks a reasoning block that said nothing, so the answer's
   // leading whitespace is still dropped.
   Out Reasoning(std::string_view text);
-  Out Content(std::string_view text);
+  // `scores`: the tokens that made `text` (or, with empty text, tokens that
+  // added none yet), each placed by its text_bytes after the text before it.
+  Out Content(std::string_view text, std::vector<TokenLogprob> scores = {});
   // At the end: whatever was held back.
   Out Finish();
   // A tool event separates contiguous answer segments; stop strings never span it.
@@ -849,6 +875,15 @@ class OutputText {
   bool had_reasoning_ = false;
   bool content_started_ = false;
   bool stopped_ = false;
+  // Content bytes accepted (after dropped leading whitespace), and the scored
+  // tokens not yet released with their text, each with its first byte's place.
+  std::size_t fed_ = 0;
+  struct Placed {
+    std::size_t start;
+    TokenLogprob score;
+  };
+  std::vector<Placed> placed_;
+  std::vector<TokenLogprob> Release(std::size_t boundary);
 };
 
 // Report from releasing the working set in shared-machine or manual mode (D-124).

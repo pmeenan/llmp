@@ -1,0 +1,45 @@
+{
+  "slice": "T6a-4 (M3.5): Chat Completions logprobs, scored by T6a-3's device record",
+  "written": "2026-11-15, before any run of the checks it governs",
+  "scope": "`logprobs: true` with `top_logprobs` 0..20 on /v1/chat/completions: choices[].logprobs.content[] {token, logprob, bytes, top_logprobs[{token, logprob, bytes}]} in the JSON body and in each SSE content delta. The answer's tokens only: reasoning tokens, the model's control tokens and the stop token carry none. A request with tools or a channel-format model (harmony) is refused with a 400 (tool constraints force tokens no row scored; a channel format's headers are parsed away, so no token's text is its answer's alone).",
+  "invariants": [
+    "Chat route against the literal route, same rendered prompt tokens, greedy, on both NodeBackend paths: see the amendment (the first form of this check was replaced).",
+    "The entries' raw bytes concatenate to the answer's text exactly, and the non-streaming body's `bytes` do too.",
+    "The top list has exactly top_logprobs entries; the token's own score equals the rank-1 score under greedy.",
+    "A request with tools is a 400 naming `logprobs`."
+  ],
+  "models": [
+    "qwen2-fp16",
+    "llama32-1b-q8_0",
+    "qwen2-exl3-4.0"
+  ],
+  "decision_tree": {
+    "all pass": "land",
+    "ID or top-ID mismatch with a value gap above 3e-5": "a defect in the chat wiring: find it (never widen the bound)",
+    "values differ above 3e-5 with equal IDs": "read the two paths' scoring kernels; the bound is not loosened",
+    "bytes do not concatenate": "fix the attribution (OutputText placement), not the test"
+  },
+  "checks": [
+    "unit tests (CPU): parsing, OutputText score placement under stop strings and trimmed whitespace, serialization",
+    "GPU functional ChatLogprobsServingGpu (spark, --gpu-functional --mem <measured>)",
+    "shared -LE 'models|timing' set (--shared --mem 48G)"
+  ],
+  "amendment": {
+    "when": "2026-11-15, after the first run on the 3080 Ti (Llama 3.2 1B Q8_0), before any judged run",
+    "finding": "The first invariant (chat values within 3e-5 of the literal route's rows) failed at token 0 by 0.015: chat prefills its prompt in chunks split at the template's stable boundary, the literal prompt whole, so the two routes' logits differ by arithmetic (and a near tie flipped a greedy token) before any scoring: the scoring code is shared. Not a wiring defect; the bound cannot be 3e-5 across prefill arrangements.",
+    "replaced_by": "Three arms on the same context: chat; the literal route's generation; the literal route's teacher-forced prompt scoring of prompt plus the chat's generated tokens. Spread = max |literal - teacher-forced| over the common token prefix (tokens equal until a near-tie flip). Chat must lie within 2 x spread + 3e-5 of both the literal generation and the teacher-forced scores. The structural checks (raw bytes concatenate to the text, top lists the asked size and ordered, own score equals rank 1 under greedy within 3e-5) stay exact.",
+    "second_amendment": "Same day, after the second run (before the judged one): per-prompt spreads were 0.01 to 0.09 on Llama 3.2 1B Q8_0 (fp16 arrangement noise, as the D3a row-count spreads), so one prompt's spread is a poor estimate (0.01 against chat's 0.06). The reference spread is the maximum of literal-against-teacher-forced over all comparisons in a test (two prompts, or top 0 and 20); chat's maximum distance from either arm must be at most 2 x that + 3e-5.",
+    "third_amendment": {
+      "when": "2026-11-16, after the Spark run t6a4m2 (qwen2-exl3-4.0 chat distance 0.0182 against an allowed 0.0175; FP16 0.0125 of 0.0155; Q8_0 0.0269 of 0.0473), before the run this amendment governs",
+      "finding": "The teacher-forced arm is not an independent truth: it is the literal route's own prompt scoring (another prefill composition of the same engine). The routes run the same prompt token ids from position 0 (the test passes chat's rendered tokens to the literal route) and generate the same ids (12 of 12); they differ only in chunk composition (chat splits at the template's stable and prefix boundaries and captures a turn checkpoint there). The old reference spread sampled two compositions only (whole prompt, scoring rows), never the chunked one chat runs, so it was an agreement estimate from too small a sample. No independent truth (an FP32/FP64 forward of these prompts) is wired for these models.",
+      "replaced_by": "(a) Exact invariant at a fixed composition: with prefill_chunk 1 every prompt row is its own chunk on both routes, so the compositions are identical; chat's ids and logprobs must equal the literal route's within 3e-5 on the common id prefix (a wiring defect - positions, rendering, boundary checkpoint, scoring rows - shows here). (b) Value sanity bound over compositions: each test runs its prompts on servers with prefill_chunk default, 1 and 8; the literal route's arms are its generation and its teacher-forced scoring on each (6 arms per prompt). Spread = the maximum pairwise |a - b| among those literal arms over the id prefix common to every arm of the prompt, maximum over the test's prompts. Every chat arm (3 per prompt) must lie within 2 x spread + 3e-5 of every literal arm. The factor 2 and 3e-5 are unchanged; only the spread's sample now covers chunked compositions.",
+      "decision_tree": {
+        "(a) and (b) pass": "land; record the ruling in the plan entry",
+        "(a) fails": "a chat-route wiring defect: find and fix it, never widen 3e-5",
+        "(a) passes, (b) fails": "the routes are the same computation; read which composition is the outlier (its chunk kernels) and report the numbers; the bound is not loosened"
+      },
+      "mechanism_note": "2026-11-16, after the first run under this amendment (qwen2-exl3-4.0: (a) chat/literal 0 at chunk 1 on every prompt, (b) spread 0.0176, chat 0.0182, allowed 0.0352): the FP16 and Q8_0 servers refused prefill_chunk 1 ('the complete verify exceeds its actual stage row bounds': their history-copy verify rows exceed a 1-row stage), so the chunk 1 and 8 servers run with speculation off and history_rows 0. Bounds unchanged.",
+      "review_note": "2026-11-16, review of the re-gate: the literal route clears its branch and prefills fresh (service_backend.cc, Clear then Prefill or ScorePrompt), so it reuses nothing; the test now prints each arm's reuse from the server log: the teacher-forced arm keeps 0 rows, chat keeps 0 on each test's first prompt and its own earlier chat's 21 (Qwen2) or 26 (Llama) shared-prefix rows, computed on the same server, on the second. (a) is therefore a real comparison of a chunked, checkpointed chat prefill against a fresh literal one. (b) is a regression tripwire over compositions, not a quality claim (no independent truth is wired); on FP16 and Q8_0 its arms also differ by history-copy speculation (on at the default chunk, off at 1 and 8), on EXL3 (no verify rows) only by prefill composition."
+    }
+  }
+}

@@ -22,6 +22,11 @@ configurations when running acceptance.
 
 D-100 adds the bounded [literal likelihood contract](runtime-serving.md#literal-completions-and-likelihoods):
 OpenAI echo/logprobs and vLLM prompt_logprobs, including max_tokens zero.
+Chat Completions takes OpenAI's `logprobs: true` with `top_logprobs` 0 to 20
+(T6a-4): `choices[].logprobs.content[]` of `token`, `logprob`, `bytes` and
+`top_logprobs`, in the JSON body and in each streamed content delta, scored by
+the same device record; with `tools`, or on a channel-format model, it is a 400
+([chat logprobs](runtime-serving.md#chat-logprobs)).
 This does not claim full client acceptance. The initial one-row scorer is
 memory bounded and has decode-like throughput; generation quality suites
 still need ordinary long prefill to exercise large attention tiles.

@@ -207,6 +207,10 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
   if (resume != nullptr) {
     output.Restore(resume->output);
   }
+  if (request.chat_logprobs) {
+    output.ScoreInto(options, *request.chat_logprobs,
+                     static_cast<std::size_t>(memory_->capacity()));
+  }
   Generation generation = resume != nullptr ? resume->generation : Generation{};
   if (resume != nullptr && !output.Drain()) {
     if (output.error()) return std::unexpected(*output.error());

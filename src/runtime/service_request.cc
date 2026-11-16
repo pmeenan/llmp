@@ -12,9 +12,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
-#include <unordered_map>
 
 #include "base/check.h"
 #include "base/json.h"
@@ -1091,6 +1091,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   result.output_charge = std::make_shared<ChatOutputMemory>();
   result.output_charge->memory = &memory;
   result.output_charge->fixed = std::move(output_charge);
+  if (request.chat_logprobs && (tools || chat::NoToolsReasoningFormat(model.tool_format()))) {
+    // A tool constraint forces tokens no row scored, and a channel format's
+    // header tokens are consumed by its parser, so no token's text is its
+    // answer's alone: refused, never invented (T6a-4).
+    return std::unexpected(
+        Failure(400,
+                tools ? "logprobs are not supported together with tools on this route yet"
+                      : "logprobs are not supported for this model's channel format yet",
+                "logprobs_unsupported", "logprobs"));
+  }
   if (tools) {
     const auto& format = *model.tool_format();
     const auto kind = request.tools->request.choice().kind;
@@ -1212,6 +1222,47 @@ chat::ToolInterpreter::Flow ChatOutput::Send(chat::ToolEvent event) {
   return go ? chat::ToolInterpreter::Flow::kContinue : chat::ToolInterpreter::Flow::kCancel;
 }
 
+bool ChatOutput::Scored(std::expected<api::TokenLogprob, api::Error> row) {
+  if (!row) {
+    state_->error = std::move(row.error());
+    return false;
+  }
+  if (row->top.size() > state_->score_top) row->top.resize(state_->score_top);
+  state_->scored.push_back(std::move(*row));
+  return true;
+}
+
+std::optional<api::TokenLogprob> ChatOutput::TakeScore(std::int32_t token) {
+  if (state_->scored.empty()) return std::nullopt;
+  if (state_->scored.front().id != token) {
+    // Scores arrive in token order; a gap would attach the wrong score to
+    // every later token, so the request fails instead.
+    state_->error = Failure(500, "a generated token's score is out of order", "internal_error");
+    return std::nullopt;
+  }
+  auto score = std::move(state_->scored.front());
+  state_->scored.pop_front();
+  return score;
+}
+
+void ChatOutput::ScoreInto(GenerateOptions& options, std::uint32_t top, std::size_t limit) {
+  if (!state_->rows) {
+    state_->score_top = top;
+    state_->rows.emplace(model_.tokenizer(), false, true, 0, state_->score_budget, limit);
+    state_->rows->KeepBytes();
+  }
+  options.on_logits = [this, top](std::int32_t id, std::span<const float> row) {
+    return Scored(state_->rows->Add(id, row, top)) && exchange_.Continue();
+  };
+  if (top <= execution::kSampleTopMost) {
+    // A plain step may score its row on the device instead (T6a-3).
+    options.on_scores = [this](std::int32_t id, const execution::TokenScores& scores) {
+      return Scored(state_->rows->AddScores(id, scores)) && exchange_.Continue();
+    };
+    options.score_top = top;
+  }
+}
+
 bool ChatOutput::pending() const {
   return state_->consumed < state_->unread.size() || (state_->parser && state_->parser->paused()) ||
          (state_->finishing && !state_->finished);
@@ -1322,6 +1373,8 @@ bool ChatOutput::Drain() {
   while (state_->consumed < state_->unread.size()) {
     const auto token = state_->unread[state_->consumed++];
     std::string piece;
+    auto score = TakeScore(token);
+    if (state_->error) return false;
     if (state_->tools) {
       // A reasoning-only parser (no tools declared) has no sampler.
       const bool kept =
@@ -1349,7 +1402,17 @@ bool ChatOutput::Drain() {
         state_->thinking = true;
       } else {
         std::ignore = state_->decoder.Push(token, piece);
-        if (!piece.empty() && !Text(piece)) return false;
+        if (!state_->thinking && score) {
+          // The answer's token: its score goes with the text it made (none
+          // yet when it only began a UTF-8 sequence).
+          score->text_bytes = piece.size();
+          std::vector<api::TokenLogprob> scores;
+          scores.push_back(std::move(*score));
+          state_->any_content = state_->any_content || !piece.empty();
+          if (!exchange_.Content(piece, std::move(scores))) return false;
+        } else if (!piece.empty() && !Text(piece)) {
+          return false;
+        }
       }
     }
     if (exchange_.Yielding() || exchange_.Paused()) return false;

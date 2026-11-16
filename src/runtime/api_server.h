@@ -178,6 +178,12 @@ class Exchange {
   // block ended having said nothing.
   virtual bool Reasoning(std::string_view text) = 0;
   virtual bool Content(std::string_view text) = 0;
+  // The answer's text with the scored tokens that made it (a chat request's
+  // `logprobs`, T6a-4; null rows are never sent): by default only the text.
+  virtual bool Content(std::string_view text, std::vector<TokenLogprob>&& scores) {
+    (void)scores;
+    return Content(text);
+  }
   virtual bool ToolCall(const chat::ToolUsePart&) { return false; }
   virtual bool Stopped() const { return false; }
   // Between steps that produced no text.
@@ -642,6 +648,8 @@ class Server {
     std::optional<OutputText> text;
     Usage usage{};
     std::string reasoning;  // a non-streaming response's text so far
+    std::vector<TokenLogprob> scores;  // its content tokens' scores (T6a-4)
+    std::uint64_t score_bytes = 0;
     std::string content;
     chat::ReplyDigest reply;  // its reply's digest so far (Stream)
     std::vector<chat::ToolUsePart> tool_calls;

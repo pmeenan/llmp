@@ -306,9 +306,9 @@ struct Server::Channel {
     }
     Encoded(encoder.Start(identity(), usage, sink()));
   }
-  void PutText(StreamText kind, std::string_view text) {
+  void PutText(StreamText kind, std::string_view text, std::string_view scores = {}) {
     if (!ended) {
-      Encoded(encoder.Text(identity(), kind, text, sink()));
+      Encoded(encoder.Text(identity(), kind, text, sink(), scores));
     }
   }
   void PutFinish(Finish finish, const Usage& usage, bool include_usage,
@@ -607,6 +607,7 @@ class Server::Stream final : public Exchange {
   bool Next(Phase phase, std::uint64_t size) override;
   bool Reasoning(std::string_view text) override;
   bool Content(std::string_view text) override;
+  bool Content(std::string_view text, std::vector<TokenLogprob>&& scores) override;
   bool ToolCall(const chat::ToolUsePart& call) override;
   bool Stopped() const override { return text_.stopped(); }
   bool Continue() override;
@@ -666,6 +667,8 @@ class Server::Stream final : public Exchange {
   OutputText text_;
   Usage usage_;
   std::string reasoning_;  // a non-streaming response's text so far
+  std::vector<TokenLogprob> scores_;  // its content tokens' scores (T6a-4)
+  std::uint64_t score_bytes_ = 0;     // what they hold, charged with the text
   std::string content_;
   chat::ReplyDigest reply_;  // the reply as delivered (the fit memo's key)
   std::vector<chat::ToolUsePart> tool_calls_;

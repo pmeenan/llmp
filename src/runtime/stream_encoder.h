@@ -44,8 +44,10 @@ class StreamEncoder {
   Status Start(const StreamIdentity& identity, std::optional<Usage> usage, const Sink& sink);
   // Text comes from the tokenizer's complete UTF-8 output; tool inputs may
   // instead split a UTF-8 character between arbitrary JSON fragments.
+  // `scores` (the chat route's content): the delta's tokens' logprobs entries
+  // (AppendChatLogprobEntries), carried by the same chunk.
   Status Text(const StreamIdentity& identity, StreamText kind, std::string_view text,
-              const Sink& sink);
+              const Sink& sink, std::string_view scores = {});
   // Tools are serialized one block at a time. The extractor owns JSON syntax
   // and tool identity. Input forwards fragments, without parsing or retaining
   // the whole JSON document; at most three trailing UTF-8 bytes are retained.

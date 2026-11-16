@@ -2025,10 +2025,10 @@ parts; assistant calls and tool/function results), `max_tokens` or
 the reasoning), `stream`, `stream_options.include_usage`. Known fields
 that would change the answer are accepted only at their "off" value, and
 otherwise refused with a 400 naming them: `n` 1, `presence_penalty` and
-`frequency_penalty` 0, `repetition_penalty` 1, `logprobs` false,
-`top_logprobs` 0, `response_format` text, `logit_bias`
+`frequency_penalty` 0, `repetition_penalty` 1, `response_format` text, `logit_bias`
 empty, `modalities` ["text"], `audio` null, `store` false; OpenRouter's
 `transforms` and `plugins` are refused whatever their value (D-046).
+`logprobs` and `top_logprobs` are honored ([below](#chat-logprobs)).
 Known metadata is ignored: `user`, `safety_identifier`,
 `prompt_cache_key`, `metadata`, `service_tier`, a tool definition's `strict`
 (as vLLM: arguments are not schema-validated), a
@@ -2886,6 +2886,37 @@ swap's allowance covers a disk that pages in at a third of 1 GB/s or
 more; a slower one (a hard disk, a NAS) is reported as stalled unless
 `stall_seconds` is larger (with the default report, nothing fails), and
 since its reads keep landing it is never a hang.
+
+### Chat logprobs
+
+`logprobs: true` with `top_logprobs` (an integer 0 to 20, OpenAI's range;
+default 0; without `logprobs: true` it is a 400, as OpenAI's) returns
+`choices[0].logprobs.content`, one entry per generated answer token:
+`token` (the token's text, invalid UTF-8 replaced), `logprob`, `bytes` (the
+token's raw bytes, so a token that splits a UTF-8 sequence keeps its exact
+bytes) and `top_logprobs` (the `top_logprobs` most likely tokens, each with
+`token`, `logprob`, `bytes`); `refusal` is null. A streamed reply carries a
+content delta's entries in the same chunk as its text: a token that adds no
+text yet (the first byte of a split sequence) rides with the delta its
+sequence completes in, and a held-back stop-string prefix holds its tokens
+with it. The entries are the T6a-3 device record's, the literal route's
+scoring (no second scoring path): natural target logits, before temperature
+or sampling filters, `logprob` the log-softmax of the sampled token.
+
+What the entries cover, as OpenAI's: the answer's content tokens. Reasoning
+tokens (before the template's end-of-reasoning marker) have no entries, nor
+do the reasoning markers and the stop token (any other special token the
+model generates has its entry, its text adding nothing);
+`delta.reasoning` chunks carry `"logprobs":null`. A stop string ends the
+list with the token holding its first byte. Whitespace the route drops after
+reasoning takes its tokens' entries with it. A request with `tools` is
+refused (400, `logprobs_unsupported`, param `logprobs`): a tool constraint
+forces tokens no row scored. So is a model whose reasoning is a channel
+format (harmony), whose header tokens its parser consumes. The rows' bytes
+are bounded by the response's (413 `response_too_large`); a score row that
+is not a finite distribution fails the request (500), never an invented
+score. Legacy `/v1/completions` keeps its own arrays
+([literal completions](#literal-completions-and-likelihoods)).
 
 ## Speech
 

@@ -35,6 +35,12 @@ std::string TokenText(const tokenizer::Tokenizer& tokenizer, std::int32_t id, bo
   return tokenizer::unicode::ReplaceInvalidUtf8(bytes);
 }
 
+std::string TokenBytes(const tokenizer::Tokenizer& tokenizer, std::int32_t id) {
+  std::string bytes;
+  if (!tokenizer.Decode(std::span(&id, 1), {.control_tokens = true}, bytes)) bytes.clear();
+  return bytes;
+}
+
 }  // namespace
 
 std::size_t TextCharacters(std::string_view text) {
@@ -223,19 +229,23 @@ std::expected<TokenLogprob, Error> LiteralRows::Publish(std::int32_t id,
                    .token = TokenText(tokenizer_, id, as_id_),
                    .logprob = std::nullopt,
                    .top = {},
-                   .text_offset = offset_};
+                   .text_offset = offset_,
+                   .raw = {},
+                   .text_bytes = 0};
+  if (bytes_) row.raw = TokenBytes(tokenizer_, id);
   if (scored != nullptr) {
     row.logprob = scored->logprob;
     for (const auto& value : scored->top) {
       row.top.push_back({.id = value.id,
                          .token = TokenText(tokenizer_, value.id, as_id_),
                          .logprob = value.logprob,
-                         .rank = value.rank});
+                         .rank = value.rank,
+                         .raw = bytes_ ? TokenBytes(tokenizer_, value.id) : std::string()});
     }
   }
-  std::size_t bytes = kScoreRowBytes + (6 * row.token.size());
+  std::size_t bytes = kScoreRowBytes + (6 * row.token.size()) + (4 * row.raw.size());
   for (const auto& value : row.top) {
-    bytes += kTopScoreBytes + (6 * value.token.size());
+    bytes += kTopScoreBytes + (6 * value.token.size()) + (4 * value.raw.size());
   }
   bytes *= 2;  // prompt metadata can appear in both response forms
   if (budget_ > limit_ || bytes > limit_ - budget_) {
