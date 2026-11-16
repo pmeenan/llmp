@@ -256,6 +256,11 @@ to P8), D3a-i, G5, P3b-1a, D3a-j, P3b-1b, S1, IC-2 fixes, tools4 (spark-job back
   263/265 models (spark, `ic10-models`, 4h12m). `DecisionServingGpu` failed once at 626 s and
   passed 14/14 on rerun (unexplained, watch); `VisionServingGpu.PdfPagesReachTheModelAsImages`
   fails without its reference-page environment (DocIn-2c), fixed by DocIn-2d.
+- **IC-11:** on main 9cfecafc (after P6a-2g, T6a-4, F11-2d, F7b): 4,959/4,959 shared (spark-b,
+  `ic11-shared`; 1 profile skip, 3 disabled Timing); 266/267 models (spark, `ic11-models`, 2h46m).
+  The one failure is again `VisionServingGpu.PdfPagesReachTheModelAsImages` (reference-page
+  environment, DocIn-2d); `DecisionServingGpu` passed. The 3 skips are F12's opt-in proofs
+  (by design).
 - **IC-3..n:** every 3-5 landed slices.
 - Immediately **before and after D3b**, which lands alone, then D3c alone.
 - IC6 at closeout.
