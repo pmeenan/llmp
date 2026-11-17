@@ -222,8 +222,9 @@ review → commit loop, the heavy path, the ground rules in brief.
    timing and each slice's final checks (rule 10) stay on the Sparks, via
    `~/.local/bin/spark-job`:
    - `--gpu` (exclusive) only for timing (speed gates, benchmarks, profiles)
-     and `models` selections loading DeepSeek or Qwen3.8 (so plain `-L
-     models`); it drops the page cache first (`--keep-cache` opts out; owner,
+     and the `models` tests whose model needs more than 80 GB (label
+     `models-large`; owner, 2026-11-17); the other `models` tests run as
+     `--gpu-functional --mem <measured peak>`, grouped by model; it drops the page cache first (`--keep-cache` opts out; owner,
      2026-11-15). All other GPU work, quality gates and dumps included, is
      `--gpu-functional --mem <measured peak>`; builds and tests `--shared`, as
      many as memory and spark-job's CPU budget admit (SchedFill); never a build
