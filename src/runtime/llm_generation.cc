@@ -27,6 +27,7 @@
 #include "chat/chat.h"
 #include "engine/checkpoint_file.h"
 #include "engine/live_state.h"
+#include "engine/plan_account.h"
 #include "execution/draft_schedule.h"
 #include "execution/sampling.h"
 #include "memory/reclaim.h"
@@ -367,7 +368,9 @@ bool Llm::DeviceSampledVerify(const Branch& branch, bool need_logits,
   // As DeviceSampled, for a verify's rows: the record's token is the
   // target's draw at each row, which a point-mass draft must equal.
   // kAuto: drafterless models only; a drafter model keeps main's path at every
-  // width. SpeedPolicy replaces this proxy with a per-width measured-cost choice.
+  // width. Whether a sampled wave speculates at all is the speed policy's, by
+  // sampled waves' own measured costs (execution/adaptive_wave_mode.h);
+  // which verify it takes stays this proxy until SpeedPolicy-2 costs both.
   const bool mode = sampled_spec_ == SampledSpeculation::kDevice ||
                     (sampled_spec_ == SampledSpeculation::kAuto && history_only_);
   return mode && device_verify_ && device_sampling_ && !caps_.mixed_causal &&
@@ -558,6 +561,46 @@ Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
     return std::unexpected(step.error());
   }
   const auto started = Clock::now();
+  // A lone step follows the speed policy as a wave of one does
+  // (RunPreparedGenerationWave): plain where speculation does not win.
+  const bool sampled = model_.sampling(branch_);
+  const std::uint64_t plan_mark = model_.wave_mode_ ? engine::NextPlanUse() : 0;
+  const std::uint64_t members = execution::AdaptiveWaveMode::Identity(policy_serial_);
+  // A probe waits for a step that can fill its verify, at a shape whose
+  // draft-verify graphs exist (as a wave's does).
+  if (step->speculative && !step->forced && step->left > 1 && model_.wave_mode_ &&
+      (model_.wave_mode_->Choose(1, sampled) == execution::AdaptiveWaveMode::Mode::kPlain ||
+       (model_.wave_mode_->probing(1, sampled) &&
+        (step->left < model_.verify_rows_ ||
+         !model_.wave_mode_->ProbeReady(1, members, sampled))))) {
+    PreparedGeneration unit{.session = this,
+                            .branch = &branch_,
+                            .step = *step,
+                            .row = {},
+                            .kept = {},
+                            .logits = {},
+                            .drafted = 0,
+                            .result = {},
+                            .failed_prefix_valid = false,
+                            .anchor_processed = false,
+                            .chosen = std::nullopt};
+    model_.RunPlain(std::span(&unit, 1));
+    if (!unit.result) {
+      return unit.anchor_processed ? FailAfterAnchor(unit.result.error())
+                                   : FailStep(unit.result.error(), unit.failed_prefix_valid);
+    }
+    auto token = unit.chosen ? std::expected<std::int32_t, std::string>(*unit.chosen)
+                             : model_.Choose(branch_, unit.row, std::uint64_t{step->position} + 1);
+    if (!token) return FailAfterAnchor(token.error());
+    model_.wave_mode_->Observe(1, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
+    model_.wave_mode_->Shaped(1, execution::AdaptiveWaveMode::Mode::kPlain,
+                              model_.PlansUsedSince(plan_mark), members, sampled);
+    ++model_.wave_forms_[1].lone_plain;
+    model_.calibration_samples_.DecodeStep(step->position, 1.0, Seconds(Clock::now() - started));
+    std::vector<std::vector<float>> logits;
+    if (step->need_logits) logits.push_back(std::move(unit.row));
+    return ApplySpeculative({*token}, std::move(logits), 0);
+  }
   if (step->speculative && !step->forced) {
     std::vector<std::int32_t> kept;
     std::vector<std::vector<float>> logits;
@@ -567,6 +610,11 @@ Status Llm::GenerationSession::RunScalarStep(bool defer_capacity) {
                            step->need_logits ? &logits : nullptr, out_.drafted, &prefix_kept);
     if (!ran) {
       return FailStep(ran.error(), prefix_kept);
+    }
+    if (model_.wave_mode_) {
+      ++model_.wave_forms_[1].lone_speculative;
+      model_.wave_mode_->Shaped(1, execution::AdaptiveWaveMode::Mode::kSpeculative,
+                                model_.PlansUsedSince(plan_mark), members, sampled);
     }
     // Its decode speed (calibration.h: the decode floor's).
     model_.calibration_samples_.DecodeStep(step->position, static_cast<double>(kept.size()),

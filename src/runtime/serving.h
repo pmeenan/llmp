@@ -784,6 +784,7 @@ class Llm : public Served {
     std::vector<float> constrained_logits_;
     std::vector<std::int32_t> lazy_ids_;  // the tokens a lazy top-k choice compacted
     std::uint64_t seed_ = 0;
+
     std::vector<execution::SamplingCandidate> scratch_;
     std::vector<execution::SamplingCandidate> draft_scratch_;
     std::vector<float> draft_logits_scratch_;
@@ -858,6 +859,7 @@ class Llm : public Served {
   GraphCounts graphs() const override;
   std::string violations() const override;
   std::string extra() const override;
+  std::string WaveFormsJson() const;  // extra()'s "waves"
 
   Llm(engine::PagedNode& node, const config::ModelEntry& entry, const ModelSettings& settings,
       const config::RuntimeRoles& roles, int index, LlmBuild build, StartupReaderLoan reader = {});
@@ -1116,6 +1118,17 @@ class Llm : public Served {
     Calibration known;
   };
   CalibrationRecord& calibration_record() { return calibration_record_; }
+  // Wave costs first measured in this service (Server::RecordCalibrations):
+  // each width without a cost in force takes its measurement now, so a
+  // first service stops running a form the measurement shows losing
+  // (execution/adaptive_wave_mode.h Calibrate; a bound is replaced, and
+  // the width's own timed waves replace any cost in force in the driver).
+  void TakeWaveCosts(const Calibration& measured) {
+    if (!wave_mode_) return;
+    for (std::size_t w = 0; w < measured.wave_costs.size(); ++w)
+      if (measured.wave_costs[w])
+        wave_mode_->Calibrate(static_cast<std::uint32_t>(w + 1), *measured.wave_costs[w]);
+  }
   // The reasoning markers as tokens (settings' reasoning_start and
   // reasoning_end: "<think>" and "</think>" where the vocabulary has them).
   std::optional<std::int32_t> think_start() const { return think_start_; }
@@ -1528,6 +1541,10 @@ class Llm : public Served {
     bool speculative_ = false;  // the prepared step speculates (Llm::SpeculatesFrom)
     bool initialized_ = false, publishing_ = false;
     bool finished_ = false;
+    // This request's identity among the process's (a run's members,
+    // AdaptiveWaveMode::Shaped): never reused, unlike its address or slot.
+    static inline std::atomic<std::uint64_t> next_policy_serial_{0};
+    std::uint64_t policy_serial_ = ++next_policy_serial_;
   };
   std::expected<std::unique_ptr<GenerationSession>, std::string> BeginGeneration(
       const std::vector<float>& last, const GenerateOptions& options, Generation& out) &;
@@ -1709,8 +1726,10 @@ class Llm : public Served {
   // the default, is kDevice for a drafterless model and main's path (kHost
   // at a wave of one, plain wider) for a drafter model: the device point
   // mass lost to q's acceptance on Qwen3.8 + MTP at C1 and C4
-  // (docs/experiments/m35-sampled-speculation). SpeedPolicy replaces this
-  // proxy with a per-width measured-cost choice. A measurement diagnostic picks one
+  // (docs/experiments/m35-sampled-speculation). Whether a sampled wave
+  // speculates at all is the speed policy's (SpeedPolicy-1: sampled waves'
+  // own costs a width); which verify it takes stays this proxy until
+  // SpeedPolicy-2 costs both. A measurement diagnostic picks one
   // (LLMP_DIAGNOSTIC_SAMPLED_SPECULATION).
   enum class SampledSpeculation : std::uint8_t { kAuto, kDevice, kHost, kPlain };
   void set_sampled_speculation(SampledSpeculation mode) noexcept { sampled_spec_ = mode; }
@@ -2158,6 +2177,34 @@ class Llm : public Served {
   std::optional<engine::DecodingOrchestrator> plain_;
   std::optional<engine::DecodingOrchestrator> speculative_;
   std::optional<execution::AdaptiveWaveMode> wave_mode_;
+  // Both forms alternate at a width with no cost known until it is measured.
+  WaveCostExploration wave_exploration_;
+  // Sampled waves' costs, measured in each service only (their verify reads
+  // logits back, so they cost differently from greedy waves).
+  WaveCostExploration sampled_exploration_;
+  CalibrationSamples sampled_samples_;
+  // The forms a speculative model's generation ran, by width (the report's
+  // "waves"): waves in each form, those the cost exploration chose against
+  // the policy's choice, and lone steps (width 1).
+  struct WaveForms {
+    std::uint64_t speculative = 0, plain = 0, explored_speculative = 0, explored_plain = 0;
+    std::uint64_t lone_speculative = 0, lone_plain = 0;
+    std::uint64_t timed_speculative = 0, timed_plain = 0;  // calibration samples
+    std::uint64_t unsteady = 0;  // planned or captured a graph (not timed)
+    // Draft-verify members whose verify was full, and those of them the
+    // reply's end cut (the policy's samples are the rest).
+    std::uint64_t full_members = 0, cut_members = 0;
+  };
+  std::array<WaveForms, execution::AdaptiveWaveMode::kMaxWidth + 1> wave_forms_{};
+  // By greedy/sampled and width, a moving average of steady plain waves'
+  // seconds (what a probe's time is charged against).
+  std::array<std::array<double, execution::AdaptiveWaveMode::kMaxWidth + 1>, 2>
+      plain_wave_seconds_{};
+  std::uint64_t complete_waves_ = 0;  // draft-verify waves whose every verify was full
+  // An identity of the plans used since `mark` (engine::NextPlanUse; 1
+  // when none): a wave's shape for the speed policy's probes
+  // (AdaptiveWaveMode::Shaped).
+  std::uint64_t PlansUsedSince(std::uint64_t mark) const;
   model::Batching caps_;
   engine::PrefillOptions prefill_;
   std::uint32_t logit_width_ = 0;

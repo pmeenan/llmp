@@ -120,6 +120,16 @@ struct LlmTestAccess {
                               const config::ModelEntry& entry, std::uint64_t cap) {
     return model.UseChatAssets(artifact, entry, cap);
   }
+  // SpeedPolicy-1: the speed policy's state, a width's steady plain wave
+  // time (what a probe is charged against) and its waves that planned or
+  // captured a graph.
+  static const execution::AdaptiveWaveMode& WaveMode(const Llm& model) { return *model.wave_mode_; }
+  static double PlainWaveSeconds(const Llm& model, std::uint32_t width) {
+    return model.plain_wave_seconds_[0][width];
+  }
+  static std::uint64_t UnsteadyWaves(const Llm& model, std::uint32_t width) {
+    return model.wave_forms_[width].unsteady;
+  }
   static bool HasChat(const Llm& model) { return model.tokenizer_ && model.template_; }
   // The drafter taps' bookkeeping of the branch's slot now, and what its
   // `index`th turn checkpoint recorded.

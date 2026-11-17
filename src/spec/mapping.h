@@ -328,9 +328,10 @@ struct StageRecipe;
 // - `bounded`, `prefill_rows`, `deep_context` / `deep_prefill_rows`, or
 //   `default_context`: the family has a measured context/chunking envelope or
 //   attention mask memory bound (e.g., Gemma 3/4, Qwen 3.8, DeepSeek V4).
-// - `drafters`, `draft_rows`, `block_drafts`, `adaptive_waves`, `mtp_waves`,
-//   and the `default_*` wave priors: the family uses built-in MTP or block
-//   speculative drafting with GB10-calibrated wave costs.
+// - `drafters`, `draft_rows`, `block_drafts`, `mtp_waves`, and the
+//   `default_*` drafting priors: the family uses built-in MTP or block
+//   speculative drafting. Whether a wave speculates is never a family's: the
+//   speed policy chooses it by measured cost (execution/adaptive_wave_mode.h).
 // - `chat_thinking`, `chat_tools`, `chat_stops`, `default_thinking`: the
 //   family's chat template requires extra stop openers or a non-default
 //   thinking channel policy.
@@ -356,9 +357,6 @@ struct ServingRecipe {
   // (block_drafts), else an MTP block's two or three passes.
   bool draft_rows = false;
   bool block_drafts = false;
-  // wave_form and wave_costs apply, and the shared route forms speculative
-  // waves adaptively by them.
-  bool adaptive_waves = false;
   // The MTP wave keys apply (draft_vocab, depth_cost_ratio,
   // shared_wave_depth, draft_wave_max, wave_lanes, wave_read_align).
   bool mtp_waves = false;
@@ -367,9 +365,7 @@ struct ServingRecipe {
   // each measured on a GB10 by the family that sets it; the others keep
   // these, which their serving never reads but draft_rows): drafts a step
   // at most (a block drafter's, at most its block; an MTP block's two or
-  // three passes); a draft-verify wave's time over a plain wave's by
-  // width from 2 (at most config::kMaxWaveCostWidths, D-104; widths past
-  // the list 0); the draft head's rows a pass reads (0: all); a three-draft
+  // three passes); the draft head's rows a pass reads (0: all); a three-draft
   // step's time over a two-draft step's (execution/draft_schedule.h; 0:
   // its own prior); a request's drafts in a wave of several; how many
   // requests draft in one joined wave (0: no bound); the state a joined
@@ -377,11 +373,6 @@ struct ServingRecipe {
   // a step's reads (execution::ReadCellsFor; 0: every alignment, since
   // no lone decode attention kernel skips masked cells yet).
   std::uint32_t default_draft_rows = 3;
-  // Without a drafter, drafts copied from the request's own history a step
-  // proposes at most (the history_rows setting; 0: off). Set by a family whose
-  // verify and rollback are measured to gain (docs/experiments/
-  // m35-history-copy-drafts).
-  std::uint32_t default_history_rows = 0;
   // Whether a multi-row verify of this family's target is qualified for
   // speculation without a drafter, which `history_rows` needs: its output's
   // quality measured against an independent reference within that
@@ -398,7 +389,6 @@ struct ServingRecipe {
   // for bit (docs/experiments/m35-vq-verify-equivalence). A recipe that does
   // not mark it refuses the setting.
   bool exact_verify_qualified = false;
-  std::span<const double> default_wave_costs{};
   std::uint32_t default_draft_vocab = 0;
   double default_depth_cost_ratio = 0;
   std::uint32_t default_shared_wave_depth = 0;

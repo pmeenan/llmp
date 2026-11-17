@@ -1086,6 +1086,11 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
     out.kept = verdict->keep;
     out.tokens = std::move(verdict->tokens);
+    out.full = !u.full_cut && rows >= u.proposed.size() + 1;
+    for (std::size_t d = 0; d < drafters; ++d)
+      if (u.depth[d] != 0 && (!u.full[d] || out.drafts[u.run[d]].refusal ||
+                              out.drafts[u.run[d]].proposed != u.depth[d]))
+        out.full = false;
     // What each drafter's proposals earned: a cascade's drafter counts only
     // when every proposal before its own was accepted (else its own were
     // never judged), and only a complete step teaches its depth.

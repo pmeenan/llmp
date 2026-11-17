@@ -84,6 +84,10 @@ struct Setting {
 // rate enough to pay for slowing every request (D-104; docs/experiments/
 // request-slots).
 inline constexpr std::uint32_t kDefaultSlots = 4;
+// History drafts a step proposes at most where a model's verify is qualified
+// for them without a drafter (history_rows; docs/experiments/
+// m35-history-copy-drafts); whether a wave speculates is the speed policy's.
+inline constexpr std::uint32_t kDefaultHistoryRows = 7;
 // The reclaim order's cost of dropped conversation state, recomputed by
 // prefill, a token of the conversation (Server::Reclaim): 1.4 ms measured
 // for DeepSeek's prefill (16,384 tokens in 22.9 s on a GB10), the slower of
@@ -284,15 +288,26 @@ struct Calibration {
   std::optional<std::uint32_t> prefill_floor_tok_s;
   std::optional<std::uint32_t> decode_floor_tok_s;
   std::optional<double> recompute_ms_per_token;
-  // By width from 2, those measured; the rest keep their fallback.
+  // By width from 1, those measured; the rest unmeasured (0).
   std::array<std::optional<double>, config::kMaxWaveCostWidths> wave_costs{};
+  // By width from 1: a greedy probe's measured charge beyond its wave cost,
+  // in plain waves (execution/adaptive_wave_mode.h ChargeProbe).
+  std::array<std::optional<double>, config::kMaxWaveCostWidths> probe_charges{};
+  // By width from 1: the greedy average of tokens a draft-verify wave
+  // commits a request (AdaptiveWaveMode::RecordedKept), and a steady greedy
+  // plain wave's milliseconds (what a probe is charged against).
+  std::array<std::optional<double>, config::kMaxWaveCostWidths> wave_kept{};
+  std::array<std::optional<double>, config::kMaxWaveCostWidths> plain_wave_ms{};
   std::optional<double> depth_cost_ratio;
   std::string basis;  // where it was measured, for the log
 
   bool empty() const {
     return !prefill_chunk && !max_slots && !prefill_floor_tok_s && !decode_floor_tok_s &&
            !recompute_ms_per_token && !depth_cost_ratio &&
-           std::ranges::none_of(wave_costs, [](const auto& c) { return c.has_value(); });
+           std::ranges::none_of(wave_costs, [](const auto& c) { return c.has_value(); }) &&
+           std::ranges::none_of(probe_charges, [](const auto& c) { return c.has_value(); }) &&
+           std::ranges::none_of(wave_kept, [](const auto& c) { return c.has_value(); }) &&
+           std::ranges::none_of(plain_wave_ms, [](const auto& c) { return c.has_value(); });
   }
 };
 
@@ -348,13 +363,20 @@ struct ModelSettings {
   // D-092's exact verify: each verify row computes what its one-row decode
   // step computes, bit for bit (row-invariant plans; slower); off by default.
   Setting<bool> exact_verify;
-  // Adaptive waves (ServingRecipe::adaptive_waves).
+  // Adaptive waves (execution/adaptive_wave_mode.h; the speed policy).
   Setting<config::WaveForm> wave_form;
-  Setting<std::vector<double>> wave_costs;  // widths 2 up
+  Setting<std::vector<double>> wave_costs;  // widths 1 up
   // How many leading widths the owner overrides. The resolved vector alone
   // cannot distinguish equal fallback-valued prefixes that hide different
   // calibrated widths. Internal dependency metadata, not another setting.
   std::size_t wave_costs_override_count = 0;
+  // A probe's charge by width from 1 (0: measured in service), recorded or
+  // configured; it holds until the service's own first charged pair.
+  Setting<std::vector<double>> probe_charges;
+  // The greedy average and plain wave time a service starts from, by width
+  // from 1 (0: measured in service), recorded or configured.
+  Setting<std::vector<double>> wave_kept;
+  Setting<std::vector<double>> plain_wave_ms;
   // MTP waves (ServingRecipe::mtp_waves).
   Setting<std::uint32_t> draft_vocab;
   Setting<double> depth_cost_ratio;

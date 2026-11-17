@@ -527,6 +527,46 @@ D1, D2 and T9 landed; details in the audit above):
       test proves the state is present, not its content: add a cell-token
       check through the fake KV layout. M5 must enforce caller scope on
       continuations, turn checkpoints and copy-on-fork when API keys arrive.
+- [ ] **SpeedPolicy** (owner, 2026-11-15; AGENTS.md rule 11, "a speed-only
+      feature must win where it runs"): one generic measured-cost policy picks
+      every speed-only feature (`execution::SpeedPolicy`; engine-components.md,
+      "The speed policy"). *SpeedPolicy-1 (done 2026-11-16: gate passed at
+      re-gate r9 on decode_tok_s in every cell, auto at 0.99-1.06x the better
+      pure form; [prereg](experiments/m35-speedpolicy/prereg.json),
+      [results](experiments/m35-speedpolicy/README.md)):* speculation by
+      `AdaptiveWaveMode` with the rule's 1.05 margin at widths 1 to 8. This
+      covers lone requests and sampled waves, which always speculated before,
+      and drafter and history drafts alike. Wave costs are calibrated in
+      service for every speculative model (the per-mapping cost table that
+      M3.6 left DeepSeek with and `default_history_rows` are gone). It closes
+      the audit's "Drafter speculation via AdaptiveWaveMode" row (FALLBACK;
+      GENERIC) and the HDraft-b/S3 row's GENERIC part (whether a wave
+      speculates is decided by measured cost, not "a proposal exists").
+      *SpeedPolicy-2 (open):* joined vs alone owners by measured cost (J1c
+      `joined_prompt_rows`, J2/J3 `owners_alone` rules; per-family values
+      that remain become explicit overrides on top of the generic choice,
+      AGENTS.md rule 11), U7c's `compact_expert_min_rows`/`vector_floats`
+      thresholds, F4a C4, and SampSpec's choice of sampled verify form
+      (device vs host-q vs plain) per width at its `auto` site
+      (`llm_generation.cc`). Also open: the width-2 Q8_0 kernel cliff
+      (Llama 3.2 1B greedy C2 costs 4.4 plain waves: the HDraft-b fill makes
+      the wave exactly 16 rows, and sm_121's Q8_0 kVector preference keeps
+      9-16-row products on the F32 vector kernel; plain is correctly chosen
+      there now), a width without a measured cost that keeps speculating
+      (it speculates until calibrated), ordering exploration by summed
+      context for windowed/compressed KV (whose wave cost does not track the
+      short-context bucket), the HDraft-b fill rule (8,192 positions, interim
+      until S1b-2a) and Llama's uncached prefill with history on
+      (1.048x/1.041x at C2/C4, a prefill cost this policy does not choose).
+      SpeedPolicy-1 follow-ups (r9 review): a probe never runs at a plain
+      shape without draft-verify graphs once its width knows any, so a run
+      whose plain plans change with context (new length buckets) may follow
+      acceptance no further for that run; whole-run wall throughput
+      (`wall_tok_s`) is below 0.97x the better form at Llama 3.2 1B sampled
+      C4 (163.8 vs off 172.3 in r9; decode-window 427 vs 386), the prefill
+      and history cost above; reply tails desynchronised by speculation cost
+      more a token at narrow widths (r8 finding 4); the recent-waves mean
+      used for the near-tie test spans runs.
 - [ ] **HDraft: history drafts beside a drafter, across requests and turns**
       (owner, 2026-11-13; after or beside S1b, which adds the per-request
       acceptance profile). History-copy drafting (`src/execution/history_drafts.cc`)

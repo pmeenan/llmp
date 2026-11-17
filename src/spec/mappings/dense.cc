@@ -299,7 +299,6 @@ constexpr std::array<std::uint32_t, 1> kDenseVerifyHeads{64};
 constexpr ServingRecipe kDenseServing{.family = "generic",
                                       .name = "default",
                                       .prefill_rows = 4096,
-                                      .default_history_rows = 7,
                                       .multirow_verify_qualified = true,
                                       .multirow_verify_head_dims = kDenseVerifyHeads};
 

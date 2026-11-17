@@ -318,8 +318,13 @@ struct DecodeOutcome {
   std::vector<DraftRun> drafts{};
   std::vector<std::int32_t> proposed{};  // what the verify checked after its anchor
   std::uint32_t kept = 0;                // positions committed
-  std::vector<std::int32_t> tokens{};    // the verdict's
-  bool discarded = false;                // the judge refused: the verify undone whole
+  // A verify not cut short (the speed policy's full verify, execution/
+  // adaptive_wave_mode.h): every drafter proposed the whole depth it was
+  // given after a wave's shared cap, none was cut at the context's end or
+  // by a mask width, and the verify took all its rows (filled ones too).
+  bool full = false;
+  std::vector<std::int32_t> tokens{};  // the verdict's
+  bool discarded = false;              // the judge refused: the verify undone whole
   // The step's (plain, scored or the verify's) own outputs, its joined
   // outputs and where it sat in its step (WaveOutcome's).
   HostBuffer outputs{};

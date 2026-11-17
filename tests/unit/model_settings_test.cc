@@ -386,9 +386,11 @@ TEST(ModelSettings, FallbacksWhenTheArtifactSaysNothing) {
   EXPECT_EQ(s.top_k.value, 0U);
   EXPECT_EQ(s.draft_rows.value, 3U);
   EXPECT_EQ(s.wave_form.value, llmp::config::WaveForm::kAuto);
-  // DeepSeek's recipe's measured costs (spec/mappings/dsv4.cc), and the
-  // state its joined waves read rounded as Qwen3.8's.
-  EXPECT_EQ(s.wave_costs.value, (std::vector<double>{2.08, 2.52, 2.81, 2.40, 2.12, 2.21, 2.23}));
+  // No family table: every width, from 1 to 8, is unmeasured (0) until
+  // measured in service; the state its joined waves read is rounded as
+  // Qwen3.8's.
+  EXPECT_EQ(s.wave_costs.value, std::vector<double>(8, 0.0));
+  EXPECT_THAT(s.wave_costs.basis, HasSubstr("measured in service, widths 1 to 8"));
   EXPECT_EQ(s.wave_read_align.value, 2048U);
   EXPECT_TRUE(s.wave_lanes.value);
   EXPECT_EQ(s.wave_costs_override_count, 0U);
@@ -1468,7 +1470,7 @@ TEST(ModelSettings, LayersResolveInOrder) {
   EXPECT_EQ(s.prefill_floor_tok_s.source, SettingSource::kFallback);
   EXPECT_EQ(s.temperature.value, 0.0);
   EXPECT_EQ(s.temperature.source, SettingSource::kOverride);
-  EXPECT_EQ(s.wave_costs.value, std::vector<double>(7, 1.5));
+  EXPECT_EQ(s.wave_costs.value, std::vector<double>(8, 1.5));
   EXPECT_EQ(s.wave_costs.source, SettingSource::kCalibrated);
 
   // The widths measured; the rest keep their fallback.
@@ -1476,9 +1478,9 @@ TEST(ModelSettings, LayersResolveInOrder) {
   calibration.wave_costs[1] = 1.25;
   const ModelSettings some = Resolved(entry, facts, &calibration);
   EXPECT_EQ(some.wave_costs.source, SettingSource::kCalibrated);
-  EXPECT_THAT(some.wave_costs.basis, HasSubstr("widths 3 measured"));
+  EXPECT_THAT(some.wave_costs.basis, HasSubstr("widths 2 measured"));
   EXPECT_EQ(some.wave_costs.value[1], 1.25);
-  EXPECT_EQ(some.wave_costs.value[0], llmp::runtime::RecipeOf("deepseek4")->default_wave_costs[0]);
+  EXPECT_EQ(some.wave_costs.value[0], 0.0);  // unmeasured: no family table
   calibration.wave_costs = {};
   EXPECT_EQ(Resolved(entry, facts, &calibration).wave_costs.source, SettingSource::kFallback);
 
@@ -1494,11 +1496,11 @@ TEST(ModelSettings, LayersResolveInOrder) {
     const ModelSettings p = Resolved(partial, facts, &measured);
     EXPECT_EQ(p.wave_costs.source, SettingSource::kOverride);
     EXPECT_EQ(p.wave_costs_override_count, 1U);
-    ASSERT_EQ(p.wave_costs.value.size(), 7U);
+    ASSERT_EQ(p.wave_costs.value.size(), 8U);
     EXPECT_EQ(p.wave_costs.value[0], 3.0);
-    EXPECT_EQ(p.wave_costs.value[1], llmp::runtime::RecipeOf("deepseek4")->default_wave_costs[1]);
+    EXPECT_EQ(p.wave_costs.value[1], 0.0);
     EXPECT_EQ(p.wave_costs.value[2], 2.5);
-    EXPECT_THAT(p.wave_costs.basis, HasSubstr("widths 2, 4 measured"));
+    EXPECT_THAT(p.wave_costs.basis, HasSubstr("widths 1, 3 measured"));
   }
 
   // Widths an override names replace their fallbacks; the rest stay.
@@ -1506,10 +1508,10 @@ TEST(ModelSettings, LayersResolveInOrder) {
   const ModelSettings w = Resolved(entry, facts);
   EXPECT_EQ(w.wave_costs.source, SettingSource::kOverride);
   EXPECT_EQ(w.wave_costs_override_count, 2U);
-  ASSERT_EQ(w.wave_costs.value.size(), 7U);
+  ASSERT_EQ(w.wave_costs.value.size(), 8U);
   EXPECT_EQ(w.wave_costs.value[0], 0.0);
   EXPECT_EQ(w.wave_costs.value[1], 3.0);
-  EXPECT_EQ(w.wave_costs.value[2], llmp::runtime::RecipeOf("deepseek4")->default_wave_costs[2]);
+  EXPECT_EQ(w.wave_costs.value[2], 0.0);
 }
 
 // The context within the checkpoint's ceiling; DeepSeek's chunk past
@@ -1750,12 +1752,18 @@ TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
 
   ArtifactFacts gemma_facts = Facts("gemma4");
   EXPECT_FALSE(SupportsSpeculativeDrafting(gemma_facts));
-  EXPECT_FALSE(SupportsWaveForm(gemma_facts));
-  EXPECT_FALSE(SupportsWaveCosts(gemma_facts));
+  // History drafts (a qualified verify) speculate by the speed policy, so
+  // the wave keys apply without a drafter; not on an unqualified recipe.
+  EXPECT_TRUE(SupportsWaveForm(gemma_facts));
+  EXPECT_TRUE(SupportsWaveCosts(gemma_facts));
   EXPECT_FALSE(SupportsMtpDrafting(gemma_facts));
   EXPECT_FALSE(KeyAppliesTo("draft_rows", gemma_facts));
   EXPECT_FALSE(KeyAppliesTo("min_draft_confidence", gemma_facts));
-  EXPECT_FALSE(KeyAppliesTo("wave_form", gemma_facts));
+  EXPECT_TRUE(KeyAppliesTo("wave_form", gemma_facts));
+  const ArtifactFacts gemma2_facts = Facts("gemma2");
+  EXPECT_FALSE(SupportsWaveForm(gemma2_facts));
+  EXPECT_FALSE(SupportsWaveCosts(gemma2_facts));
+  EXPECT_FALSE(KeyAppliesTo("wave_form", gemma2_facts));
   EXPECT_FALSE(KeyAppliesTo("draft_vocab", gemma_facts));
   EXPECT_TRUE(KeyAppliesTo("context", gemma_facts));
 

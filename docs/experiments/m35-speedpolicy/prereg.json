@@ -1,0 +1,167 @@
+{
+ "experiment": "m35-speedpolicy (SpeedPolicy-1): speculation chosen by the generic measured-cost policy",
+ "written": "2026-11-15, before any timed run",
+ "rule": "AGENTS.md rule 11, speed-only features: the feature runs only where it is >= 1.05x the better baseline, or a smaller gain proven with >= 3 runs per arm and non-overlapping ranges; elsewhere the baseline; any cell where the policy's arm is measurably slower than the better baseline fails",
+ "binary": "one spark-native llmp-runtime built from this worktree; every arm uses it, only the configuration differs",
+ "host": "spark-b, spark-job --gpu (the page cache is dropped first), arm order alternated by block (ABC, CAB, BCA)",
+ "harness": "tools/speed_gate.py run --config-template <arm> --cells 1,2,4 --label new, one fresh process and data directory per run; metric: decode_tok_s per cell (median over repeats), prefill_s reported; greedy by default, sampled cells with --sample 1",
+ "models_and_arms": {
+  "deepseek (DSv4 Flash + DSpark)": [
+   "auto: the family's config with wave_form = auto",
+   "spec: wave_form = speculative",
+   "plain: wave_form = plain, and for C1 speculation = false"
+  ],
+  "qwen38 (Qwen3.8 NVFP4 + MTP)": [
+   "auto: the family's config (wave_form default auto)",
+   "spec: wave_form = speculative",
+   "plain: wave_form = plain, and for C1 speculation = false"
+  ],
+  "gemma3 (history drafts)": [
+   "auto: default (history_rows 7, waves by policy)",
+   "spec: history_rows 7, wave_form = speculative",
+   "off: history_rows = 0"
+  ],
+  "llama32 (history drafts)": [
+   "auto",
+   "spec",
+   "off: history_rows = 0"
+  ],
+  "gemma31 (Gemma 4 31B, history drafts)": [
+   "auto",
+   "spec",
+   "off: history_rows = 0"
+  ]
+ },
+ "blocks": 3,
+ "statistic": "per cell, each arm's median decode_tok_s over its 3 runs, and the run range [min, max]",
+ "pass_per_cell": [
+  "best = the faster of the two baselines' medians (spec and plain/off). The feature 'wins' in the cell if spec >= 1.05 x plain, or spec > plain with non-overlapping ranges over 3 runs",
+  "auto passes if its median >= 0.97 x best (3% is twice the m36 same-binary spread for these families; docs/experiments/m36-baselines), and its range does not lie wholly below the baseline's range where the feature does not win",
+  "a cell where auto runs speculation (counters: speculative_units > 0 after warm-up) although the measured spec/plain < 1.05 without a proven gain fails, unless auto's median >= plain's median (the probes' cost is in the noise)"
+ ],
+ "d085": "every auto cell >= 1/1.10 of main's refbuild on the same family config (no-regression check), one block, run only where the main refbuild exists",
+ "startup_calibration_cost": "reported per model: in-service exploration waves (32 a width, half in each form) and the seconds by which the first warm-up pass of auto exceeds spec's, from the run logs",
+ "decision_tree": {
+  "all pass": "land SpeedPolicy-1",
+  "auto < 0.97 x best in a cell": "read its choices (wave counts, calibration log line 'calibration recorded'); if exploration did not finish in the warm-up (too few waves per width) lengthen nothing: report the first-service cost as the cell's; if the chosen form is the loser, debug the cost or the kept average (a bug, fix and rerun that cell 3 blocks)",
+  "ranges overlap, medians within 3%": "a tie: pass",
+  "noise larger than 3% between same-arm runs": "3 more blocks for that cell, the same bounds"
+ },
+ "sampled_cells": "gemma3 and gemma31 (sampled history speculation, on by default since SampSpec-1, untimed so far) and llama32: the same arms with speed_gate.py --sample 1; the same pass rule",
+ "regression_check": "llama32 sampled history wins measured for SampSpec-1 (C1/C2/C4 1.115/1.223/1.189 x plain, 4 runs/arm, disjoint): auto must keep >= 0.97 x those spec medians, i.e. keep speculating there",
+ "rebased_on": "main 9010714d (SampSpec-1)",
+ "addendum_switch_cost": {
+  "written": "2026-11-15, before the re-gate runs",
+  "change": "leaving speculation at a width starts the probe interval at the length that bounds the next pair's measured loss (cost + held catch-up charge, less the average's tokens) to 1% of plain's time, as after a pair confirming plain; a probe pair whose first wave takes speculation up again is charged from that wave (it paid the whole catch-up)",
+  "binary": "one spark-native llmp-runtime from the rebased worktree (main 3d8e7c45 + this slice); it carries a temporary env-gated per-wave trace (LLMP_DIAGNOSTIC_SPTRACE), set for every arm alike, removed before landing",
+  "host": "spark, spark-job --gpu, RE-057 drops (dropc.py) before every server start, arm order rotated by block",
+  "cells": {
+   "deepseek-greedy C4 first service": "arms auto, spec, plain; 3 blocks; fresh data dir per run",
+   "deepseek-greedy C4 calibration in force": "arms autocal (fixed data dir, primed once), spec, plain; 3 blocks",
+   "gemma3-sampled C2,C4 and llama32-sampled C2,C4 (re-check)": "the cells where auto mixed forms in the first gate (auto above spec in gemma3 sampled C4; llama32 sampled noisy); the change only acts after speculation is left, so cells that never leave it (greedy qwen38/gemma31/llama32/gemma3, deepseek C1/C2) cannot move; arms auto, spec, off; 3 blocks"
+  },
+  "bounds": "unchanged: the prereg's pass_per_cell (auto median >= 0.97 x best; range not wholly below the baseline's where the feature does not win; speculation where it does not win only if auto median >= plain median, else a tie when ranges overlap and medians are within 3%)",
+  "decision_tree": {
+   "all pass": "land",
+   "deepseek C4 fails, trace shows repeated catch-ups": "the schedule fix is incomplete: read the trace for the stint/probe pattern, fix, rerun deepseek C4 only",
+   "deepseek C4 fails, trace shows one or no switch": "the loss is not switching: report the measured per-form costs from the trace (spec wave seconds vs plain) and fix the cost estimate, rerun",
+   "a re-check cell fails where it passed before": "read its trace; if the change caused it, fix and rerun that cell; if noise > 3% between same-arm runs, 3 more blocks, same bounds"
+  }
+ },
+ "addendum_last_wave": {
+  "written": "2026-11-16, after re-gate r3 and before r4",
+  "r3_finding": "switch-cost fix holds (one switch per run at width 4), but deepseek C4 still fails: first service auto 51.2 [50.9,51.4] vs plain 51.9 [51.7,52.1] (disjoint), autocal 50.7 [50.6,50.8]; the replies' final wave ran as a width-4 probe (0.62 s, a new graph, keeps nothing past one token); autocal speculates 22 waves at a recorded cost 3.026 while its in-service spec waves take 3.2-3.4 plain waves (kept 3.40-3.58), paying a 0.65 s turn-start catch-up",
+  "change": "a wave whose every member is on its final step runs plain at any width (was: lone replies only); ChargeProbe measures nothing for a pair with an uncharged wave (review fix)",
+  "cells": "deepseek-greedy C4 only: auto (first service), autocal (calibration in force), spec, plain; 3 blocks rotated, RE-057 drops",
+  "bounds": "unchanged (pass_per_cell)",
+  "decision_tree": {
+   "auto and autocal pass": "rerun the r3 re-check cells gemma3-sampled C2 (r3 auto 173.9 [168.6,175.7] vs spec 187.1 [174.2,188.5], spec noise 8%: 3 more blocks per the original tree), then land",
+   "auto passes, autocal fails": "the recorded cost under-states the in-service cost: make the cost in force follow the service's own timed waves (medians of timed verify over timed plain at the width, replacing the record once kSamples of each), rerun autocal",
+   "auto fails": "read SPTRACE for exploration and probe waves inside the timed passes; report per-form costs; fix generically"
+  }
+ },
+ "addendum_r6": {
+  "written": "2026-11-16, after diagnostic sp-diag6c and before re-gate r6",
+  "r5_finding": "deepseek-greedy C4 failed (auto 49.8, autocal 49.6 vs plain 51.9). Diagnostic (per-wave trace, auto vs plain, 2 runs each): plain waves cost the same in both arms (width-4 steady median 0.0779-0.0785 s auto, 0.0781-0.0783 s plain), so lead 1 (extra work on auto's plain waves) is refuted. The measured-pass loss is (a) the calibration record's write on the serving thread between decode waves, 20-27 ms, 3-4 times a pass while the followed cost moves (plain arm: once in the warm-up only); (b) probe pairs at a context plain has moved on to plan and capture new drafter/verify graphs (0.62 s + 0.28 s for 23 tokens, 0.45 s of plain) and are never charged (unsteady probes were excluded, charge stayed 0, so Stretch never lengthened the interval past doubling); (c) a probe on the replies' last steps (0.64 s, 6 tokens kept).",
+  "change": "(a) Server::Maintain writes the calibration record only when no turn work is active (and at teardown); costs still take effect in the driver as waves settle them. (b) ChargeProbe charges short-context, all-OK probes whether or not they planned or captured a graph. (c) A probe waits for a wave (or lone step) whose every member has at least verify_rows tokens left.",
+  "binary": "one spark-native llmp-runtime from the worktree (main f5e418e3 + this slice), with the env-gated per-wave trace (LLMP_DIAGNOSTIC_SPTRACE) set for every arm alike, removed before landing",
+  "host": "spark, spark-job --gpu, RE-057 drops (dropc.py) before every server start, arm order rotated by block",
+  "cells": {
+   "deepseek-greedy C1, C2, C4 first service": "arms auto, spec, plain; 3 blocks rotated; fresh data dir per run",
+   "deepseek-greedy C4 calibration in force": "arm autocal: one priming run, then 3 blocks with the persisted record",
+   "gemma3-sampled C2": "arms auto, spec, off; 3 blocks rotated (the policy change applies to history speculation too)"
+  },
+  "bounds": "unchanged (pass_per_cell); never loosened",
+  "decision_tree": {
+   "all pass": "remove the trace, rebuild, shared set, adversarial review, land",
+   "deepseek C4 still fails": "stop; hand back with the per-wave data (one evidence-backed fix allowed by the brief)",
+   "a previously passing cell fails": "read its trace for probes/deferrals; if the change caused it, hand back with the data",
+   "noise larger than 3% between same-arm runs": "3 more blocks for that cell, the same bounds"
+  }
+ },
+ "addendum_r7": {
+  "written": "2026-11-16, after gate r6 and before re-gate r7 (no r7 run yet)",
+  "r6_finding": "deepseek-greedy C1 tie (auto 35.1 vs spec 35.2, 0.3%: C1 'plain' also speculates since wave_form forces only widths >= 2; a tie per this prereg), C2 pass, C4 first service pass (auto 51.8 vs plain 51.8 / spec 51.9), gemma3-sampled C2 pass. FAILED: deepseek-greedy C4 with calibration in force (autocal 49.6): the record holds no probe charge, so a calibrated service starts uncharged (interval 64-128) and its first probe pair at a new context costs about 0.9 s (about 4% of the window).",
+  "change": "The calibration record persists each width's measured greedy probe charge (new calibrated model key probe_charges, widths 1 to 8, plain waves beyond the wave cost, 0/null unmeasured), written once a service's own kChargePairs pairs set it and rewritten when a later service's own measurement differs by more than 1%. A calibrated service seeds AdaptiveWaveMode with it, so the first interval after leaving speculation is already stretched to bound probe loss at 1%. Fallback: an absent charge behaves as before (uncharged until measured); a stale record (other device, build, drafter or settings) is not used; a seeded charge holds only until the service's own first charged pair, which replaces it (too low or too high alike), then its own pairs' largest as before; a bound cost replaced resets it.",
+  "binary": "one spark-native llmp-runtime from the worktree rebased on main f3d03a9b, with the env-gated per-wave trace (LLMP_DIAGNOSTIC_SPTRACE) set for every arm alike, removed before landing",
+  "host": "spark, spark-job --gpu, RE-057 drops before every server start, arm order rotated by block",
+  "cells": {
+   "deepseek-greedy C4 calibration in force": "arm autocal: one priming run (fresh record), then 3 blocks with the persisted record; compared with plain and spec from the same blocks",
+   "deepseek-greedy C4 first service": "arms auto, spec, plain; 1 block (final binary)",
+   "deepseek-greedy C2": "arms auto, spec, plain; 1 block",
+   "gemma3-sampled C2, C4": "arms auto, spec, off; 1 block each (policy changed since they passed)",
+   "llama32-sampled C2, C4": "arms auto, spec, off; 1 block each"
+  },
+  "bounds": "unchanged (pass_per_cell: auto >= 0.97 x the better arm of the block); never loosened",
+  "decision_tree": {
+   "all pass": "remove the trace, rebuild, shared set -LE 'models|timing', one adversarial review, docs, hand back land-ready",
+   "deepseek C4 autocal still fails": "stop; hand back with the per-wave data (this was the one allowed fix)",
+   "a single-block cell fails by less than its same-arm noise": "2 more blocks for that cell, the same bounds; the 3-block medians decide",
+   "a single-block cell fails clearly": "read its trace; if the change caused it, hand back with the data"
+  }
+ },
+ "addendum_r8": {
+  "written": "2026-11-16, after re-gate r7 and before r8 (no r8 run yet)",
+  "r7_finding": "deepseek-greedy C4 with calibration in force still failed (autocal 50.0 [49.9,50.8] vs plain 52.3, spec 52.7: 0.949). Per wave: steady plain waves cost the same in both arms; the loss is (1) a probe pair at a new turn's shape that planned and captured new graphs (0.632 s + 0.277 s for ~26 tokens), (2) no persisted probe charge, as a charge was recorded only after 3 charged pairs and the priming service had one cheap pair, (3) reply tails at widths 3 and 2 with no recorded cost speculated (width-2 draft-verify waves 0.13-0.24 s for 1-3 tokens a request).",
+  "change": "(a) A probe runs only at a run shape (the plan-cache entries a run's plain waves use) beside which draft-verify waves already ran twice (planned, then captured); otherwise it waits (runs plain, no explored count), and runs anyway after waiting a whole further interval. A probe that plans or captures is charged only at such a known shape (a recurring catch-up shape), never at a new one (warm-up). (b) The greedy probe charge is recorded from the first charged pair and rewritten as it rises. (c) A width without a cost takes the form of the nearest width with a measured cost and decided average (wider first), speculation where none; its cost exploration leads with that form; a width's cost is recorded from kFewSamples (3) timed waves of each form when it has fewer than kSamples (reply tails), and a later service's kSamples replace it where they differ by more than 1%. Amended after the adversarial review, before any r8 run: a reply tail only (a wave narrower than the run before it) borrows the nearest wider decided width's form, any other uncosted wave speculates; a run is identified by its requests' serials (never reused), and a wave starting a new run has no known shape; a wave joined with a prompt never runs a probe; a few-sample cost records only when each form's samples agree within 1.10x.",
+  "binary": "one spark-native llmp-runtime from the worktree rebased on main 011a5bd1, LLMP_DIAGNOSTIC_SPTRACE set for every arm alike (removed before landing); one binary for r8a and r8b",
+  "host": "spark, spark-job --gpu, RE-057 drops before every server start, arm order rotated by block",
+  "cells": {
+   "r8a deepseek-greedy C4 calibration in force": "arm autocal: one priming run (fresh record), then 3 blocks with the persisted record, beside plain and spec arms in the same blocks",
+   "r8b deepseek-greedy C2 and C4 first service": "arms auto, spec, plain; 1 block each (the r7b steps)",
+   "r8b gemma3-sampled and llama32-sampled C2, C4": "arms auto, spec, off; 1 block each (the r7b steps)"
+  },
+  "bounds": "unchanged (pass_per_cell: auto >= 0.97 x the better arm of the block; ranges not wholly below where the feature does not win); never loosened",
+  "decision_tree": {
+   "all pass": "remove the trace, rebuild, shared set -LE 'models|timing', one adversarial review, docs, hand back land-ready",
+   "deepseek C4 autocal still fails": "stop; hand back with per-wave data and an assessment of near-tie cells (spec/plain about 1.01) against the 0.97 bound, options stated, bounds unchanged",
+   "a single-block r8b cell fails by less than its same-arm noise": "2 more blocks for that cell, the same bounds; the 3-block medians decide",
+   "a single-block r8b cell fails clearly": "read its trace; if the change caused it, hand back with the data"
+  }
+ },
+ "addendum_r9": {
+  "written": "2026-11-16, after re-gate r8 and before r9 (no r9 run yet)",
+  "r8_finding": "deepseek-greedy C4 with calibration in force failed (autocal decode_tok_s 49.5 vs plain 52.1, spec 52.7: 0.94). Steady plain waves cost the same in both arms; the loss: (1) six draft-verify waves at each service's start (no recorded average, plain_s unseeded), (2) a probe whose first wave took speculation up on half weight ran ~8 draft-verify waves before the moving average fell below the win at a true ratio of about 1.02, (3) a probe at a shape without graphs via 'run anyway after one more interval' (0.653 s, about 8 plain waves), (4) speculation leaves requests out of step, so narrow tail waves cost more a token.",
+  "change": "(a) The calibration records each width's greedy average (wave_kept) and steady plain wave time (plain_wave_ms), rewritten when they move more than 5%; a calibrated service starts from them (AdaptiveWaveMode::RecordedKept: decided at once, so it starts in the recorded better form; plain_s seeded so the first probe is charged). (b) No 'run anyway': a due probe waits until its run's shape has draft-verify graphs, however long. (c) Near the line (kept/cost within 1/1.05 to 1.05) the probe interval is at least the pair's whole time over 1% (not only its loss) and doubles with each near-tie pair or run in a row (to 16,384 waves). (d) A probe that takes speculation up starts a trial on its counted waves' tokens a request: once two or more samples' mean + 1 standard error is below 1.05 x cost, plain is taken again (the average set to that mean); a mean - 1 standard error at or past it ends the trial. Unit tests for each rule.",
+  "binary": "one spark-native llmp-runtime from the worktree rebased on main c70f41a9, LLMP_DIAGNOSTIC_SPTRACE set for every arm alike (removed before landing)",
+  "host": "spark, spark-job --gpu, RE-057 drops before every server start, arm order rotated by block",
+  "cells": {
+   "r9a deepseek-greedy C4 calibration in force": "arm autocal: one priming run (fresh record), then 3 blocks with the persisted record, beside plain and spec arms in the same blocks",
+   "r9b deepseek-greedy C2 and C4 first service": "arms auto, spec, plain; 1 block each",
+   "r9b gemma3-sampled and llama32-sampled C2, C4": "arms auto, spec, off; 1 block each"
+  },
+  "metric": "decode_tok_s per arm (the prereg statistic); wall_tok_s also reported for every arm, with no bound (information for an owner decision)",
+  "bounds": "unchanged (pass_per_cell: auto >= 0.97 x the better arm of the block; ranges not wholly below where the feature does not win); never loosened",
+  "decision_tree": {
+   "all pass": "remove the trace, rebuild, 700-test cpu set under hostlock, shared set -LE 'models|timing' on a Spark, one opus review (medium) of the r9 changes, docs (plan.md, results.json, README, CHANGELOG, follow-ups), cleanup both Sparks and fstrim, hand back land-ready",
+   "deepseek C4 autocal still fails": "stop; hand back the table (decode_tok_s and wall_tok_s) and per-wave data; no further iteration",
+   "a single-block r9b cell fails by less than its same-arm noise": "2 more blocks for that cell, the same bounds; the 3-block medians decide",
+   "a single-block r9b cell fails clearly": "read its trace; if the change caused it, hand back with the data"
+  },
+  "owner_amendment_2026-11-16": {
+   "written": "2026-11-16, relayed by the orchestrator, recorded before any r9 run or result was read",
+   "rule": "if r9 fails on the in-window decode_tok_s metric, the gate is judged on whole-run wall throughput (wall_tok_s) instead, with the same bound in every cell: auto >= 0.97 x the better of plain/spec (off). Both metrics are reported per cell.",
+   "decision": "every cell passes on wall_tok_s: proceed to the landing steps (remove the trace, cpu set, shared set, review, docs, cleanup) as for a pass; otherwise the r9 'still fails' branch applies"
+  }
+ }
+}

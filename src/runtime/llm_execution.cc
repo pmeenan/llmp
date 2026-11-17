@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "base/check.h"
+#include "engine/plan_account.h"
 #include "engine/prompt_wave.h"
 #include "engine/step_transaction.h"
 #include "execution/acceptance_profile.h"
@@ -133,6 +134,12 @@ Status Llm::Setup() {
   if (branch_depth_) depth_cost_ratio_ = settings_.depth_cost_ratio.value;
   drafter_specs_ = parts->mode.drafters;
   wave_mode_ = std::move(parts->wave_mode);
+  // A recorded (or configured) steady greedy plain wave's time: probes are
+  // charged from the service's first, before its own plain waves are timed.
+  plain_wave_seconds_ = {};
+  for (std::size_t i = 0;
+       i < settings_.plain_wave_ms.value.size() && i + 1 < plain_wave_seconds_[0].size(); ++i)
+    plain_wave_seconds_[0][i + 1] = settings_.plain_wave_ms.value[i] / 1000;
   if (branch_depth_ > 7 || (branch_depth_ && drafter_specs_.size() > 1))
     return Error("a conversation-owned depth requires exactly one drafter");
   architecture_ = parts->architecture;
@@ -357,7 +364,7 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"sampled_verify_rows":{},"scored_rows":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"runner":{}}})",
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"sampled_tokens":{},"sampled_verify_rows":{},"scored_rows":{},"head_rows":{},"history_calls":{},"history_extends":{},"history_rebuilds":{},"history_ns":{},"reads_head_rows":{},"waves":[{}],"runner":{}}})",
       architecture_, slots_, speculate_, verify_rows_, counts_.prefill_steps,
       counts_.prefill_chunks, counts_.prefill_rows, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
@@ -365,7 +372,23 @@ std::string Llm::extra() const {
       counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
       counts_.sampled_tokens, counts_.sampled_verify_rows, counts_.scored_rows, counts_.head_rows,
       counts_.history_calls, counts_.history_extends, counts_.history_rebuilds, counts_.history_ns,
-      head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
+      head_rows_, WaveFormsJson(), runner_ ? runner_->report_json() : std::string("{}"));
+}
+
+std::string Llm::WaveFormsJson() const {
+  std::string out;
+  for (std::uint32_t w = 1; w < wave_forms_.size(); ++w) {
+    const WaveForms& f = wave_forms_[w];
+    if (f.speculative + f.plain + f.lone_speculative + f.lone_plain == 0) continue;
+    const auto cost = [&](bool sampled) { return wave_mode_ ? wave_mode_->cost(w, sampled) : 0.0; };
+    const auto kept = [&](bool sampled) { return wave_mode_ ? wave_mode_->kept(w, sampled) : 0.0; };
+    out += std::format(
+        R"({}{{"width":{},"speculative":{},"plain":{},"explored_speculative":{},"explored_plain":{},"lone_speculative":{},"lone_plain":{},"timed_speculative":{},"timed_plain":{},"unsteady":{},"full_members":{},"cut_members":{},"cost":{:.3f},"kept":{:.3f},"sampled_cost":{:.3f},"sampled_kept":{:.3f}}})",
+        out.empty() ? "" : ",", w, f.speculative, f.plain, f.explored_speculative, f.explored_plain,
+        f.lone_speculative, f.lone_plain, f.timed_speculative, f.timed_plain, f.unsteady,
+        f.full_members, f.cut_members, cost(false), kept(false), cost(true), kept(true));
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ the LLM
@@ -1468,8 +1491,19 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       draft_confidences_.at(slot).clear();
       continue;
     }
-    if (wave_mode_ && unit.step.left >= verify_rows_ && out.proposed.size() + 1 == verify_rows_ &&
-        out.joined.size() > out.outputs.size()) {
+    // A full verify (en::DecodeOutcome::full: every drafter's whole depth
+    // after a wave's shared cap; a history proposal's length is its
+    // source's, so any counts, anchor-only members included: the wave's
+    // tokens a request are what its cost buys) and not cut by the reply's
+    // end. Joined or not: a wave whose owners verify alone (a mapping's
+    // owners_alone rule, a recomposed wave) costs what its time says, as
+    // its plain form does.
+    if (wave_mode_ && units.size() <= execution::AdaptiveWaveMode::kMaxWidth) {
+      WaveForms& f = wave_forms_[units.size()];
+      f.full_members += out.full ? 1 : 0;
+      f.cut_members += out.full && unit.step.left <= out.proposed.size() ? 1 : 0;
+    }
+    if (wave_mode_ && out.full && unit.step.left > out.proposed.size()) {
       ++complete;
       committed += out.kept;
     }
@@ -1487,10 +1521,12 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     verified_rows_.at(slot).clear();
     unit.result = {};
   }
-  if (wave_mode_ &&
-      std::ranges::none_of(units, [this](const auto& unit) { return sampling(*unit.branch); }))
-    wave_mode_->Observe(static_cast<std::uint32_t>(units.size()),
-                        execution::AdaptiveWaveMode::Mode::kSpeculative, committed, complete);
+  if (complete == units.size()) ++complete_waves_;
+  if (wave_mode_)
+    wave_mode_->Observe(
+        static_cast<std::uint32_t>(units.size()), execution::AdaptiveWaveMode::Mode::kSpeculative,
+        committed, complete,
+        std::ranges::any_of(units, [this](const auto& unit) { return sampling(*unit.branch); }));
   if (units.size() > 1) {
     ++counts_.joined_waves;
     counts_.joined_units += units.size();
@@ -1555,9 +1591,111 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
     const auto width = static_cast<std::uint32_t>(prepared.size());
     const bool sampled =
         std::ranges::any_of(prepared, [this](const auto& unit) { return sampling(*unit.branch); });
-    if ((wave_mode_ &&
-         wave_mode_->Choose(width, sampled) == execution::AdaptiveWaveMode::Mode::kPlain) ||
-        (prepared.size() == 1 && prepared[0].step.left == 1)) {
+    // The form by the speed policy (execution/adaptive_wave_mode.h): a width
+    // with no measured cost alternates both forms until one is measured.
+    // A wave whose every member is on its reply's final step can keep no
+    // drafted token: plain, at any width (a draft-verify wave there costs
+    // its verify, and a new composition's graph, for nothing: DeepSeek V4's
+    // C4 replies ended on a 0.62 s probe, SpeedPolicy-1's gate).
+    const bool last = !prepared.empty() && std::ranges::all_of(prepared, [](const auto& unit) {
+      return unit.step.left == 1;
+    });
+    using WaveMode = execution::AdaptiveWaveMode::Mode;
+    // Greedy waves measure the record's costs; sampled waves (another
+    // verify) their own, in this service.
+    WaveCostExploration& explore = sampled ? sampled_exploration_ : wave_exploration_;
+    std::uint32_t at = UINT32_MAX;
+    std::uint64_t context = 0;
+    for (const auto& unit : prepared) {
+      at = std::min(at, unit.step.position);
+      context += unit.step.position;
+    }
+    // The wave's requests (their sessions: a slot's branch is reused by
+    // the next request), its run's identity (AdaptiveWaveMode::Shaped).
+    std::uint64_t members = 0;
+    for (const auto& unit : prepared)
+      members += execution::AdaptiveWaveMode::Identity(unit.session->policy_serial_);
+    WaveMode mode = WaveMode::kSpeculative;
+    bool probe_deferred = false;
+    if (wave_mode_ && !last) {
+      const WaveMode selected = wave_mode_->Choose(width, sampled);
+      // A wave that could not be timed (long context) does not explore,
+      // nor does one whose form is forced.
+      if (at >= CalibrationSamples::kShortContext || wave_mode_->forced(width)) {
+        mode = selected;
+      } else {
+        mode = sampled
+                   ? explore.Choose(selected, width,
+                                    settings_.wave_form.value == config::WaveForm::kAuto &&
+                                        wave_mode_->cost(width, true) <= 0)
+                   : explore.Choose(selected, width, false, settings_, calibration_record_.known);
+      }
+      // A probe waits for a wave whose every member can fill its verify:
+      // one whose reply ends inside it keeps no more than plain, is not
+      // counted (Observe), and builds a new shape (DeepSeek V4's C4 replies
+      // ended on a 0.64 s probe keeping 6 tokens, SpeedPolicy-1).
+      // Nor does one at a shape whose draft-verify graphs do not exist
+      // yet (AdaptiveWaveMode::ProbeReady): planning and capture are
+      // warm-up, not speculation's cost (DeepSeek V4's C4 probe at a new
+      // turn's shape took 0.63 s + 0.28 s for 26 tokens, SpeedPolicy-1).
+      if (mode == WaveMode::kSpeculative && wave_mode_->probing(width, sampled) &&
+          (!wave_mode_->ProbeReady(width, members, sampled) ||
+           std::ranges::any_of(
+               prepared, [this](const auto& unit) { return unit.step.left < verify_rows_; }))) {
+        mode = WaveMode::kPlain;
+        probe_deferred = true;
+      }
+    }
+    // Each form's wave time at this width: its cost's calibration
+    // (calibration.h). Only steady waves count, matched between the forms:
+    // none that planned or captured a graph (a shape's first waves), at
+    // short context, and not a turn's first speculative wave after plain
+    // ones (WaveCostExploration::Timeable).
+    const auto steady = [this] {
+      const en::GraphStats& g = runner_->graph_stats();
+      return std::array<std::uint64_t, 3>{g.captured + g.refused, g.recordings,
+                                          runner_->plans().size()};
+    };
+    const auto before = steady();
+    // The plans this wave uses (Shaped): those used from here on.
+    const std::uint64_t plan_mark = wave_mode_ ? en::NextPlanUse() : 0;
+    const auto started = std::chrono::steady_clock::now();
+    const auto timed = [&](bool speculative) {
+      if (width <= execution::AdaptiveWaveMode::kMaxWidth && steady() != before)
+        ++wave_forms_[width].unsteady;
+      if (!explore.Timeable(width, mode) || at >= CalibrationSamples::kShortContext ||
+          steady() != before ||
+          !std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); }))
+        return false;
+      const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+      ++(speculative ? wave_forms_[width].timed_speculative : wave_forms_[width].timed_plain);
+      // Greedy waves measure the record's costs; sampled waves this
+      // service's own. A settled cost is in force at once.
+      CalibrationSamples& samples = sampled ? sampled_samples_ : calibration_samples_;
+      samples.Wave(width, speculative, seconds, at, context);
+      const double kept = wave_mode_->seen(width, sampled) >= CalibrationSamples::kFewSamples
+                              ? wave_mode_->kept(width, sampled)
+                              : 0.0;
+      if (const auto cost = samples.SettleWave(width, kept)) {
+        explore.Settle(width);
+        // A bound is replaced once this width's own waves measure the cost;
+        // their measurement then replaces any cost in force but a
+        // configured one (wave_costs).
+        wave_mode_->Calibrate(
+            width, *cost, sampled, samples.bounded(width),
+            samples.measured(width) && (sampled || width > settings_.wave_costs_override_count));
+      }
+      return true;
+    };
+    if (wave_mode_ && !last && width <= execution::AdaptiveWaveMode::kMaxWidth) {
+      WaveForms& f = wave_forms_[width];
+      const bool plain = mode == WaveMode::kPlain;
+      ++(plain ? f.plain : f.speculative);
+      if (!probe_deferred && mode != wave_mode_->Choose(width, sampled))
+        ++(plain ? f.explored_plain : f.explored_speculative);
+    }
+    if ((wave_mode_ && mode == execution::AdaptiveWaveMode::Mode::kPlain) || last) {
       // Sessions still consume a speculative result, but this selected form
       // commits one target row. Its target step writes the drafters' taps as
       // any does, and their next catch-up starts from what the taps hold; no
@@ -1576,17 +1714,78 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
         unit.kept = {*token};
         if (unit.step.need_logits) unit.logits.push_back(std::move(unit.row));
       }
-      if (wave_mode_ && !sampled &&
-          std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); }))
-        wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain);
+      const bool steady_wave = steady() == before;
+      if (wave_mode_ && !last) explore.Ran(width, mode, timed(false));
+      // A wave on its replies' last steps ends the run (no shape).
+      if (wave_mode_)
+        wave_mode_->Shaped(width, WaveMode::kPlain, last ? 0 : PlansUsedSince(plan_mark), members,
+                           sampled);
+      if (wave_mode_ &&
+          std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); })) {
+        // A steady, short-context plain wave's time at this width, what a
+        // probe is charged against (AdaptiveWaveMode::ChargeProbe).
+        if (steady_wave && at < CalibrationSamples::kShortContext &&
+            width <= execution::AdaptiveWaveMode::kMaxWidth) {
+          const double seconds =
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+          double& plain_s = plain_wave_seconds_[sampled ? 1 : 0][width];
+          plain_s = plain_s > 0 ? plain_s + ((seconds - plain_s) / 8) : seconds;
+          if (!sampled) calibration_samples_.PlainWave(width, plain_s);
+        }
+        wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
+      }
     } else {
+      const bool probe = wave_mode_ && !last && wave_mode_->probing(width, sampled);
+      // A probe at a shape with draft-verify graphs that still planned or
+      // captured pays that each probe (a catch-up shape): its charge.
+      const bool probe_known = probe && wave_mode_->ShapeKnown(width, members, sampled);
+      const std::uint64_t complete_before = complete_waves_;
       RunSpeculative(prepared);
+      // The service's own greedy average, recorded for the next one
+      // (AdaptiveWaveMode::RecordedKept).
+      if (wave_mode_ && !sampled && wave_mode_->kept_measured(width))
+        calibration_samples_.WaveKept(width, wave_mode_->kept(width));
+      // A draft-verify wave counts only when every member's verify was full
+      // (not one cut by a mask width or the reply's end), joined or not.
+      const bool steady_wave = steady() == before;
+      if (wave_mode_ && !last)
+        explore.Ran(width, mode, complete_waves_ != complete_before && timed(true));
+      if (wave_mode_) wave_mode_->Shaped(width, mode, PlansUsedSince(plan_mark), members, sampled);
+      // Only a short-context, all-OK probe is charged, as plain's time is
+      // measured (a long context is not the probe's cost), and one that
+      // planned or captured a graph only at a shape known to have its
+      // graphs (otherwise warm-up, AdaptiveWaveMode::ProbeReady).
+      if (probe && (steady_wave || probe_known) &&
+          width <= execution::AdaptiveWaveMode::kMaxWidth &&
+          at < CalibrationSamples::kShortContext &&
+          std::ranges::all_of(prepared, [](const auto& unit) { return unit.result.has_value(); })) {
+        const double plain_s = plain_wave_seconds_[sampled ? 1 : 0][width];
+        if (plain_s > 0) {
+          wave_mode_->ChargeProbe(
+              width,
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() /
+                  plain_s,
+              sampled);
+          // The service's own measurement (from its first charged pair, and
+          // as later pairs raise it), recorded for the next one.
+          if (!sampled && wave_mode_->charge_measured(width))
+            calibration_samples_.ProbeCharge(width, wave_mode_->probe_charge(width));
+        }
+      }
     }
   } else {
     RunPlain(prepared);
   }
   return GenerationCohortUsable() ? Status{}
                                   : Error(std::format("{}'s request cohort faulted", name_));
+}
+
+std::uint64_t Llm::PlansUsedSince(std::uint64_t mark) const {
+  std::uint64_t plans = 0;
+  runner_->plans().ForEach([&](const en::ModelRunner::Plans::Entry& entry) {
+    if (entry.used >= mark) plans += execution::AdaptiveWaveMode::Identity(entry.serial);
+  });
+  return plans == 0 ? 1 : plans;
 }
 
 Status Llm::SpecStepFor(Branch& branch, std::span<const std::int32_t> all, std::uint32_t pos,
@@ -1906,9 +2105,12 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       .min_verify_rows = branch_depth_ ? 1U : verify_rows_,
       .plain =
           [&](std::uint32_t owners, bool sampled) {
+            // A probe never runs in a wave joined with a prompt: a new
+            // composition, whose graphs are warm-up (ProbeReady).
             return !speculate_ || history_only_ ||
-                   (wave_mode_ && wave_mode_->Choose(owners, sampled) ==
-                                      execution::AdaptiveWaveMode::Mode::kPlain);
+                   (wave_mode_ && (wave_mode_->Choose(owners, sampled) ==
+                                       execution::AdaptiveWaveMode::Mode::kPlain ||
+                                   wave_mode_->probing(owners, sampled)));
           },
       .catch_up_stage = catch_up_stage};
   if (of.size() == 1) {
@@ -2110,8 +2312,9 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
   const bool sampled =
       std::ranges::any_of(generations, [this](const auto& unit) { return sampling(*unit.branch); });
   const bool plain =
-      any_speculative && ((wave_mode_ && wave_mode_->Choose(width, sampled) ==
-                                             execution::AdaptiveWaveMode::Mode::kPlain) ||
+      any_speculative && ((wave_mode_ && (wave_mode_->Choose(width, sampled) ==
+                                              execution::AdaptiveWaveMode::Mode::kPlain ||
+                                          wave_mode_->probing(width, sampled))) ||
                           (generations.size() == 1 && generations[0].step.left == 1));
 
   if (!any_speculative || plain) {
@@ -2179,9 +2382,9 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
         }
       }
     }
-    if (plain && wave_mode_ && !sampled &&
+    if (plain && wave_mode_ &&
         std::ranges::all_of(generations, [](const auto& unit) { return unit.result.has_value(); }))
-      wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain);
+      wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain, 0, 0, sampled);
     return result;
   }
 
@@ -2445,7 +2648,10 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       draft_confidences_.at(slot).clear();
       continue;
     }
-    if (wave_mode_ && unit.step.left >= verify_rows_ && out.proposed.size() + 1 == verify_rows_ &&
+    // A full verify that joined its wave: unlike RunSpeculative's count,
+    // which times a wave joined or not, a causal wave's kept average counts
+    // joined verifies only (this site times nothing).
+    if (wave_mode_ && out.full && unit.step.left > out.proposed.size() &&
         out.joined.size() > out.outputs.size()) {
       ++complete;
       committed += out.kept;
@@ -2463,9 +2669,12 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     verified_rows_.at(slot).clear();
     unit.result = {};
   }
-  if (wave_mode_ && !sampled)
-    wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kSpeculative, committed,
-                        complete);
+  if (wave_mode_) {
+    wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kSpeculative, committed, complete,
+                        sampled);
+    if (!sampled && wave_mode_->kept_measured(width))
+      calibration_samples_.WaveKept(width, wave_mode_->kept(width));
+  }
 
   std::vector<en::PromptCatchUp> drafted_prompts;
   drafted_prompts.reserve(prompts.size());

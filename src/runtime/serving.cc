@@ -101,7 +101,7 @@ constexpr std::size_t kObservedExtents = std::size_t{1} << 18U;
 // engine does too.
 static_assert(Llm::kMaxBranches == engine::kMaxRequestSlots);
 static_assert(config::kMaxModelSlots == engine::kMaxRequestSlots);
-static_assert(config::kMaxWaveCostWidths + 1 == execution::AdaptiveWaveMode::kMaxWidth);
+static_assert(config::kMaxWaveCostWidths == execution::AdaptiveWaveMode::kMaxWidth);
 constexpr auto kMaintenanceInterval = std::chrono::milliseconds(250);
 
 // ------------------------------------------- conversations kept (D-105)
@@ -1822,7 +1822,10 @@ void Server::RecordCalibrations() {
       continue;
     }
     // Recorded for the next registration; this service keeps its settings,
-    // so a running schedule never changes with wall time (calibration.h).
+    // bar a wave cost first measured now (a width that had none in force:
+    // Llm::TakeWaveCosts); a width's own timed waves replace a cost in force
+    // in the driver (CalibrationSamples::SettleWave), not here.
+    l.TakeWaveCosts(*measured);  // in force now even when the record cannot be written
     if (auto written = WriteCalibration(roles_.state, record.key, *measured); !written) {
       Log(std::format("model {}: calibration not recorded: {}", m->name(), written.error()));
       continue;
@@ -1875,7 +1878,11 @@ void Server::Maintain() {
   }
   // As far as it can: what a request holds stays, the rest still goes.
   (void)DeleteSpilledPast(0);
-  RecordCalibrations();
+  // Written only between turns (and at teardown): a record's write held the
+  // serving thread 20-27 ms between decode waves, three or four times a
+  // turn while a followed cost moved (DeepSeek V4 C4, SpeedPolicy-1). Costs
+  // already take effect in the driver as its waves settle them.
+  if (!HasActiveTurnWork()) RecordCalibrations();
   if (policy_.idle_release && !HasActiveTurnWork()) {
     const auto idle_limit = std::chrono::seconds(config_.memory.idle_release_seconds.value);
     if (now >= last_activity_ + idle_limit && (resident_ != nullptr || AnyResidentState())) {

@@ -21,6 +21,7 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "config/storage_roles.h"
+#include "execution/speed_policy.h"
 #include "platform/files.h"
 #include "platform/kept_files.h"
 #include "providers/device_probe.h"
@@ -210,8 +211,13 @@ CalibrationRead ParseCalibration(std::string_view text, const CalibrationKey& ke
       return Refused(std::format("\"{}\" is not a calibrated setting", name));
     }
     const auto bad = [&] { return Refused(std::format("\"{}\" is out of its range", name)); };
-    if (name == "wave_costs") {
-      if (!v.is_array() || v.size() == 0 || v.size() > c.wave_costs.size()) {
+    if (name == "wave_costs" || name == "probe_charges" || name == "wave_kept" ||
+        name == "plain_wave_ms") {
+      auto& by_width = name == "wave_costs"      ? c.wave_costs
+                       : name == "probe_charges" ? c.probe_charges
+                       : name == "wave_kept"     ? c.wave_kept
+                                                 : c.plain_wave_ms;
+      if (!v.is_array() || v.size() == 0 || v.size() > by_width.size()) {
         return bad();
       }
       for (std::size_t w = 0; w < v.size(); ++w) {
@@ -223,7 +229,7 @@ CalibrationRead ParseCalibration(std::string_view text, const CalibrationKey& ke
         if (!real || !InRealRange(*spec, *real)) {
           return bad();
         }
-        c.wave_costs[w] = real;
+        by_width[w] = real;
       }
       continue;
     }
@@ -313,20 +319,26 @@ std::string FormatCalibration(const Calibration& c, const CalibrationKey& key) {
     add("recompute_ms_per_token", number(*c.recompute_ms_per_token));
   }
   // Up to the widest measured width; null where unmeasured.
-  std::size_t widths = 0;
-  for (std::size_t w = 0; w < c.wave_costs.size(); ++w) {
-    if (c.wave_costs[w]) {
-      widths = w + 1;
+  const auto by_width = [&](std::string_view key, const auto& values) {
+    std::size_t widths = 0;
+    for (std::size_t w = 0; w < values.size(); ++w) {
+      if (values[w]) {
+        widths = w + 1;
+      }
     }
-  }
-  if (widths != 0) {
-    std::string costs = "[";
-    for (std::size_t w = 0; w < widths; ++w) {
-      costs += std::format("{}{}", w == 0 ? "" : ",",
-                           c.wave_costs[w] ? number(*c.wave_costs[w]) : std::string("null"));
+    if (widths != 0) {
+      std::string list = "[";
+      for (std::size_t w = 0; w < widths; ++w) {
+        list += std::format("{}{}", w == 0 ? "" : ",",
+                            values[w] ? number(*values[w]) : std::string("null"));
+      }
+      add(key, list + "]");
     }
-    add("wave_costs", costs + "]");
-  }
+  };
+  by_width("wave_costs", c.wave_costs);
+  by_width("probe_charges", c.probe_charges);
+  by_width("wave_kept", c.wave_kept);
+  by_width("plain_wave_ms", c.plain_wave_ms);
   if (c.depth_cost_ratio) {
     add("depth_cost_ratio", number(*c.depth_cost_ratio));
   }
@@ -388,9 +400,143 @@ void CalibrationSamples::DecodeStep(std::uint32_t at, double tokens, double seco
   }
 }
 
-void CalibrationSamples::Wave(std::uint32_t width, bool speculative, double seconds) {
-  if (width >= 2 && width - 2 < verify_waves_.size()) {
-    Keep((speculative ? verify_waves_ : plain_waves_)[width - 2], seconds);
+void CalibrationSamples::Wave(std::uint32_t width, bool speculative, double seconds,
+                              std::uint32_t at, std::optional<std::uint64_t> context) {
+  if (at < kShortContext && width >= 1 && width - 1 < verify_waves_.size()) {
+    const std::size_t w = width - 1;
+    std::vector<double>& samples = (speculative ? verify_waves_ : plain_waves_)[w];
+    if (!std::isfinite(seconds) || !(seconds > 0)) {
+      return;
+    }
+    // The latest kMostSamples of each form: a width's measured cost follows
+    // the service's own waves (SettleWave), not its first few turns.
+    if (samples.size() >= kMostSamples) {
+      samples.erase(samples.begin());
+      if (!speculative) plain_context_[w].erase(plain_context_[w].begin());
+    }
+    const std::size_t had = samples.size();
+    samples.push_back(seconds);
+    const std::uint64_t read = context.value_or(std::uint64_t{at} * width);
+    if (speculative) {
+      verify_least_context_[w] = had == 0 ? read : std::min(verify_least_context_[w], read);
+    } else {
+      plain_context_[w].push_back(read);
+    }
+    fresh_ = true;
+  }
+}
+
+std::optional<double> CalibrationSamples::SettleWave(std::uint32_t width, double kept) {
+  if (width < 1 || width - 1 >= verify_waves_.size()) {
+    return std::nullopt;
+  }
+  const std::size_t w = width - 1;
+  const std::vector<double>& verify = verify_waves_[w];
+  const std::vector<double>& plain = plain_waves_[w];
+  const auto ratio = [&](const std::vector<double>& base) -> std::optional<double> {
+    const auto v = Median(verify), p = Median(base);
+    if (!v || !p || !(*p > 0) || *v / *p > 1000) return std::nullopt;
+    return *v / *p;
+  };
+  if (settled_[w] > 0) {
+    // A bound holds until this width's own plain waves measure the cost
+    // (they run once the bound stops speculation winning; each probe
+    // pair's second wave adds a verify): then the measurement replaces it,
+    // over few verifies as a first settle may be. A settled cost then
+    // follows this width's own timed waves: the medians' ratio once there
+    // are kSamples of each (a few-sample settle, or a first turn's, can
+    // under-state the service's verify: DeepSeek V4's width-4 waves
+    // settled at 3.05 plain waves and ran at 3.2-3.4, SpeedPolicy-1).
+    if (bounded_[w] && plain.size() >= kSamples) {
+      const auto v = verify.size() >= kSamples ? Median(verify) : FewMedian(verify);
+      const auto p = Median(plain);
+      if (v && p && *p > 0 && *v / *p <= 1000) {
+        settled_[w] = *v / *p;
+        bounded_[w] = false;
+        fresh_ = true;
+      }
+    } else if (!bounded_[w]) {
+      if (const auto followed = ratio(plain); followed && *followed != settled_[w]) {
+        settled_[w] = *followed;
+        measured_[w] = true;
+        fresh_ = true;
+      }
+    }
+    return settled_[w];
+  }
+  // The medians, once there are enough of both.
+  std::optional<double> cost = ratio(plain);
+  bool bounded = false;
+  if (!cost && verify.size() >= kFewSamples && kept > 0) {
+    const auto [v_least, v_most] = std::ranges::minmax(verify);
+    const auto few = [&](const std::vector<double>& base) -> std::optional<double> {
+      const auto v = FewMedian(verify), p = FewMedian(base);
+      if (!v || !p || !(*p > 0) || *v / *p > 1000) return std::nullopt;
+      return *v / *p;
+    };
+    if (plain.size() >= kFewSamples) {
+      const auto [p_least, p_most] = std::ranges::minmax(plain);
+      if (kept * p_least / v_most >= execution::SpeedPolicy::kEnter ||
+          kept * p_most / v_least < execution::SpeedPolicy::kWin) {
+        cost = few(plain);
+      }
+    } else {
+      // The widest narrower width with a few plain waves that read no more
+      // context than any verify here (its members' positions summed), so
+      // the same weights and fewer rows and cells. This width's own plain
+      // waves count among them.
+      for (std::size_t n = w; n-- > 0;) {
+        std::vector<double> below = plain;
+        for (std::size_t k = 0; k < plain_waves_[n].size(); ++k)
+          if (plain_context_[n][k] <= verify_least_context_[w]) below.push_back(plain_waves_[n][k]);
+        if (below.size() - plain.size() < kFewSamples) continue;
+        // Summed positions order the waves' reads where attention reads
+        // every row (global layers); a sliding window or compressed cache
+        // reads less than linearly, which only global layers' reads outweigh.
+        const double least = std::ranges::min(below);
+        if (kept * least / v_most >= execution::SpeedPolicy::kEnter) {
+          // Over the least plain time (not a median, which a deeper own
+          // plain sample would raise): at least the true cost.
+          if (const auto v = FewMedian(verify); v && least > 0 && *v / least <= 1000) {
+            cost = *v / least;
+            bounded = true;
+          }
+        }
+        break;  // the widest narrower width measured: the tightest bound
+      }
+    }
+  }
+  if (!cost) {
+    return std::nullopt;
+  }
+  settled_[w] = *cost;
+  // A bound holds in this service only: never recorded (Take).
+  bounded_[w] = bounded;
+  measured_[w] = !bounded && verify.size() >= kSamples && plain.size() >= kSamples;
+  fresh_ = true;
+  return cost;
+}
+
+void CalibrationSamples::ProbeCharge(std::uint32_t width, double charge) {
+  if (width >= 1 && width - 1 < charges_.size() && std::isfinite(charge) && charge >= 0 &&
+      charges_[width - 1] != charge) {
+    charges_[width - 1] = charge;
+    fresh_ = true;
+  }
+}
+
+void CalibrationSamples::WaveKept(std::uint32_t width, double kept) {
+  if (width >= 1 && width - 1 < kept_.size() && std::isfinite(kept) && kept > 0 &&
+      kept_[width - 1] != kept) {
+    kept_[width - 1] = kept;
+    fresh_ = true;
+  }
+}
+
+void CalibrationSamples::PlainWave(std::uint32_t width, double seconds) {
+  if (width >= 1 && width - 1 < plain_ms_.size() && std::isfinite(seconds) && seconds > 0 &&
+      plain_ms_[width - 1] != seconds * 1000) {
+    plain_ms_[width - 1] = seconds * 1000;
     fresh_ = true;
   }
 }
@@ -404,6 +550,15 @@ void CalibrationSamples::DraftStep(std::uint32_t depth, double seconds) {
 
 std::optional<double> CalibrationSamples::Median(std::vector<double> samples) {
   if (samples.size() < kSamples) {
+    return std::nullopt;
+  }
+  const auto middle = samples.begin() + static_cast<std::ptrdiff_t>(samples.size() / 2);
+  std::ranges::nth_element(samples, middle);
+  return *middle;
+}
+
+std::optional<double> CalibrationSamples::FewMedian(std::vector<double> samples) {
+  if (samples.empty()) {
     return std::nullopt;
   }
   const auto middle = samples.begin() + static_cast<std::ptrdiff_t>(samples.size() / 2);
@@ -444,16 +599,72 @@ std::optional<Calibration> CalibrationSamples::Take(const Calibration& known) {
     }
   }
   for (std::size_t w = 0; w < c.wave_costs.size(); ++w) {
+    // This service's own measurement (kSamples of each form) replaces a
+    // recorded cost it differs from by more than kRecordedDrift.
+    if (c.wave_costs[w] && measured_[w] &&
+        std::abs(settled_[w] - *c.wave_costs[w]) > kRecordedDrift * *c.wave_costs[w]) {
+      c.wave_costs[w] = settled_[w];
+      changed = true;
+      continue;
+    }
     if (c.wave_costs[w]) {
       continue;
     }
-    const auto verify = Median(verify_waves_[w]);
-    const auto plain = Median(plain_waves_[w]);
-    if (verify && plain && *plain > 0 && *verify / *plain <= 1000) {
+    if (settled_[w] > 0 && !bounded_[w]) {
+      c.wave_costs[w] = settled_[w];
+      changed = true;
+      continue;
+    }
+    // The medians of kSamples of each form, or of the few a width a
+    // service sees only in its replies' tails (kFewSamples each: DeepSeek
+    // V4 C4's widths 2 and 3 otherwise had no cost in any service and
+    // speculated there blind, SpeedPolicy-1 r7); a later service's
+    // kSamples replace it where they differ (above).
+    const auto verify = verify_waves_[w].size() >= kSamples ? Median(verify_waves_[w])
+                                                            : FewMedian(verify_waves_[w]);
+    const auto plain =
+        plain_waves_[w].size() >= kSamples ? Median(plain_waves_[w]) : FewMedian(plain_waves_[w]);
+    // A few samples record only when each form's agree within kFewSpread
+    // (a recorded width is not explored again, so a noisy few would hold).
+    const auto agree = [](const std::vector<double>& waves) {
+      if (waves.size() >= kSamples) return true;
+      const auto [least, most] = std::ranges::minmax(waves);
+      return least > 0 && most <= kFewSpread * least;
+    };
+    if (verify && plain && verify_waves_[w].size() >= kFewSamples &&
+        plain_waves_[w].size() >= kFewSamples && agree(verify_waves_[w]) &&
+        agree(plain_waves_[w]) && *plain > 0 && *verify / *plain <= 1000) {
       c.wave_costs[w] = *verify / *plain;
       changed = true;
     }
   }
+  for (std::size_t w = 0; w < c.probe_charges.size(); ++w) {
+    // The service's own full measurement, where the record has none or one
+    // more than kRecordedDrift away (within the key's range).
+    if (!charges_[w]) continue;
+    const double charge = std::min(*charges_[w], kMostProbeCharge);
+    if (!c.probe_charges[w] ||
+        std::abs(charge - *c.probe_charges[w]) > kRecordedDrift * *c.probe_charges[w]) {
+      c.probe_charges[w] = charge;
+      changed = true;
+    }
+  }
+  // A service's starting averages and plain wave times: its own latest,
+  // where the record has none or one more than kSeedDrift away (they
+  // follow the workload and context, so a finer drift would rewrite the
+  // record at every idle).
+  const auto seed = [&](auto& recorded, const auto& own, double most) {
+    for (std::size_t w = 0; w < recorded.size(); ++w) {
+      if (!own[w]) continue;
+      const double value = std::min(*own[w], most);
+      if (!recorded[w] || std::abs(value - *recorded[w]) > kSeedDrift * *recorded[w]) {
+        recorded[w] = value;
+        changed = true;
+      }
+    }
+  };
+  seed(c.wave_kept, kept_, 1000.0);
+  seed(c.plain_wave_ms, plain_ms_, 100000.0);
   if (!c.depth_cost_ratio) {
     const auto three = Median(depth3_);
     const auto two = Median(depth2_);
@@ -471,19 +682,47 @@ std::optional<Calibration> CalibrationSamples::Take(const Calibration& known) {
 execution::AdaptiveWaveMode::Mode WaveCostExploration::Choose(
     execution::AdaptiveWaveMode::Mode selected, std::uint32_t width, bool sampled,
     const ModelSettings& settings, const Calibration& known) {
-  if (sampled || settings.wave_form.value != config::WaveForm::kAuto || width < 2 ||
+  if (sampled || settings.wave_form.value != config::WaveForm::kAuto || width < 1 ||
       width > execution::AdaptiveWaveMode::kMaxWidth) {
     return selected;
   }
-  const std::size_t cost = width - 2;
-  if (cost < settings.wave_costs_override_count || cost >= known.wave_costs.size() ||
-      known.wave_costs[cost] || explored_[width] >= kWaves) {
+  const std::size_t cost = width - 1;
+  return Choose(selected, width,
+                cost >= settings.wave_costs_override_count && cost < known.wave_costs.size() &&
+                    !known.wave_costs[cost]);
+}
+
+execution::AdaptiveWaveMode::Mode WaveCostExploration::Choose(
+    execution::AdaptiveWaveMode::Mode selected, std::uint32_t width, bool unmeasured) {
+  if (!unmeasured || width < 1 || width > execution::AdaptiveWaveMode::kMaxWidth ||
+      settled_[width] || explored_[width] >= kMostWaves ||
+      (timed_spec_[width] >= CalibrationSamples::kSamples &&
+       timed_plain_[width] >= CalibrationSamples::kSamples)) {
     return selected;
   }
-  const auto mode = explored_[width] % 2 == 0 ? execution::AdaptiveWaveMode::Mode::kSpeculative
-                                              : execution::AdaptiveWaveMode::Mode::kPlain;
-  ++explored_[width];
-  return mode;
+  // The policy's form at the width's first exploration leads (speculation
+  // where no width has decided; a reply tail's plain where its wave's width
+  // chose plain, AdaptiveWaveMode::Choose) until it has a few timed waves:
+  // a clear win settles from speculation's and a narrower width's plain
+  // waves (SettleWave) without any plain wave here, and waves that planned
+  // or captured a graph (untimed) do not use up a run. Runs of the other
+  // form then come first.
+  if (explored_[width]++ == 0) lead_plain_[width] = selected == Mode::kPlain;
+  const bool lead_plain = lead_plain_[width];
+  if ((lead_plain ? timed_plain_ : timed_spec_)[width] < CalibrationSamples::kFewSamples)
+    return lead_plain ? Mode::kPlain : Mode::kSpeculative;
+  const bool spec_done = timed_spec_[width] >= CalibrationSamples::kSamples;
+  const bool plain_done = timed_plain_[width] >= CalibrationSamples::kSamples;
+  const bool spec_turn = (alternated_[width] / kRun) % 2 == (lead_plain ? 0U : 1U);
+  ++alternated_[width];
+  return (spec_turn && !spec_done) || plain_done ? Mode::kSpeculative : Mode::kPlain;
+}
+
+void WaveCostExploration::Ran(std::uint32_t width, execution::AdaptiveWaveMode::Mode mode,
+                              bool timed) {
+  if (width < 1 || width > execution::AdaptiveWaveMode::kMaxWidth) return;
+  after_plain_[width] = mode == Mode::kPlain;
+  if (timed) ++(mode == Mode::kPlain ? timed_plain_ : timed_spec_)[width];
 }
 
 }  // namespace llmp::runtime

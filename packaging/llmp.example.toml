@@ -116,8 +116,18 @@ schema_version = 2
 # Drafts a speculative step proposes (DeepSeek: at most its drafter's
 # block; Qwen3.8: 2 or 3).
 # draft_rows = 3
-# DeepSeek's draft-verify wave time over a plain wave's at widths 2 to 8.
-# wave_costs = [2.08, 2.52, 2.81, 2.40, 2.12, 2.21, 2.23]
+# A speculative model's draft-verify wave time over a plain wave's at widths
+# 1 to 8 (measured in service by default; an override is never measured).
+# wave_costs = [1.4, 2.08, 2.52, 2.81, 2.40, 2.12, 2.21, 2.23]
+# A probe wave's cost beyond wave_costs, in plain waves, widths 1 to 8
+# (measured in service by default; a value holds until the service's own
+# first measured probe pair replaces it).
+# probe_charges = [0, 0, 0, 1.6]
+# The greedy average of tokens a draft-verify wave commits a request, and a
+# steady plain wave's milliseconds, that a service starts from, widths 1 to 8
+# (measured in service and recorded by default).
+# wave_kept = [0, 0, 0, 3.1]
+# plain_wave_ms = [0, 0, 0, 77]
 # The reclaim order's cost of recomputing dropped conversation state, a
 # token of the conversation.
 # recompute_ms_per_token = 1.4

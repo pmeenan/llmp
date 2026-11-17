@@ -537,10 +537,10 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
     parts.config.max_verify_rows = built.verify_rows;
     parts.mode = std::move(built.mode);
   }
-  if (speculate) {
+  if (speculate || history) {
     execution::AdaptiveWaveMode::Costs costs{};
-    for (std::size_t i = 0; i < settings.wave_costs.value.size() && i + 2 < costs.size(); ++i)
-      costs[i + 2] = settings.wave_costs.value[i];
+    for (std::size_t i = 0; i < settings.wave_costs.value.size() && i + 1 < costs.size(); ++i)
+      costs[i + 1] = settings.wave_costs.value[i];
     const auto force = settings.wave_form.value == config::WaveForm::kPlain
                            ? execution::AdaptiveWaveMode::Force::kPlain
                        : settings.wave_form.value == config::WaveForm::kSpeculative
@@ -549,6 +549,19 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
     // The shared composer admits full per-owner verifies or separates them;
     // it has no legacy fixed sixteen-row lane that truncates each owner.
     parts.wave_mode.emplace(costs, force);
+    // A recorded (or configured) probe charge: in force until the service's
+    // own first charged pair (AdaptiveWaveMode::RecordedCharge).
+    for (std::size_t i = 0; i < settings.probe_charges.value.size() && i + 1 < costs.size(); ++i)
+      if (settings.probe_charges.value[i] > 0)
+        parts.wave_mode->RecordedCharge(static_cast<std::uint32_t>(i + 1),
+                                        settings.probe_charges.value[i]);
+    // A recorded (or configured) greedy average: the service starts in the
+    // form it prefers at each costed width (after the charges, which set
+    // the probe interval on leaving speculation).
+    for (std::size_t i = 0; i < settings.wave_kept.value.size() && i + 1 < costs.size(); ++i)
+      if (settings.wave_kept.value[i] > 0)
+        parts.wave_mode->RecordedKept(static_cast<std::uint32_t>(i + 1),
+                                      settings.wave_kept.value[i]);
   }
   parts.config.setup_shapes = std::move(built.setup);
   parts.config.kernel_memory = engine::BackendKernelMemory(*held->backend, settings.name);

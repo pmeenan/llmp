@@ -105,9 +105,9 @@ inline constexpr std::uint32_t kMaxDecodeFloor = 100'000;
 // products' sixteen rows (engine/request_cohort.h kMaxRequestSlots;
 // docs/runtime-serving.md#request-slots).
 inline constexpr std::uint32_t kMaxModelSlots = 16;
-// wave_costs' widths: 2 to 8, a speculative model's widest costed wave
-// (execution/adaptive_wave_mode.h kMaxWidth).
-inline constexpr std::size_t kMaxWaveCostWidths = 7;
+// wave_costs' widths: 1 (a lone request) to 8, a speculative model's widest
+// costed wave (execution/adaptive_wave_mode.h kMaxWidth).
+inline constexpr std::size_t kMaxWaveCostWidths = 8;
 
 // How a speculative model steps a wave of concurrent requests
 // (docs/runtime-serving.md): chosen per wave from counted acceptance, or

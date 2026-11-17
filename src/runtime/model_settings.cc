@@ -211,9 +211,15 @@ bool SupportsSpeculativeDrafting(const ArtifactFacts& facts) {
          Recipe(facts.architecture, facts.container).draft_rows;
 }
 
-bool SupportsWaveForm(const ArtifactFacts& facts) { return SupportsSpeculativeDrafting(facts); }
+// Any speculative form's waves follow the speed policy: a drafter's and
+// history-copy drafts' (a qualified verify without a drafter).
+bool SupportsWaveForm(const ArtifactFacts& facts) {
+  return SupportsSpeculativeDrafting(facts) ||
+         (facts.drafter_architecture.empty() &&
+          Recipe(facts.architecture, facts.container).multirow_verify_qualified);
+}
 
-bool SupportsWaveCosts(const ArtifactFacts& facts) { return SupportsSpeculativeDrafting(facts); }
+bool SupportsWaveCosts(const ArtifactFacts& facts) { return SupportsWaveForm(facts); }
 
 bool SupportsMtpDrafting(const ArtifactFacts& facts) { return facts.drafter_mtp; }
 
@@ -266,13 +272,13 @@ bool SupportsSpeculativeDrafting(const ModelSettings& settings) {
   return settings.drafter || Recipe(settings.architecture, settings.container).draft_rows;
 }
 
+// Resolved: history drafts only where they are on.
 bool SupportsWaveForm(const ModelSettings& settings) {
-  return SupportsSpeculativeDrafting(settings);
+  return SupportsSpeculativeDrafting(settings) ||
+         (!settings.drafter && settings.history_rows.value != 0);
 }
 
-bool SupportsWaveCosts(const ModelSettings& settings) {
-  return SupportsSpeculativeDrafting(settings);
-}
+bool SupportsWaveCosts(const ModelSettings& settings) { return SupportsWaveForm(settings); }
 
 bool SupportsMtpDrafting(const ModelSettings& settings) { return settings.drafter_mtp; }
 
@@ -292,7 +298,8 @@ bool KeyAppliesTo(std::string_view key, const ArtifactFacts& facts) {
   if (key == "wave_form") {
     return SupportsWaveForm(facts);
   }
-  if (key == "wave_costs") {
+  if (key == "wave_costs" || key == "probe_charges" || key == "wave_kept" ||
+      key == "plain_wave_ms") {
     return SupportsWaveCosts(facts);
   }
   if (key == "draft_vocab" || key == "depth_cost_ratio" || key == "shared_wave_depth" ||
@@ -318,7 +325,8 @@ bool KeyAppliesTo(std::string_view key, const ModelSettings& settings) {
   if (key == "wave_form") {
     return SupportsWaveForm(settings);
   }
-  if (key == "wave_costs") {
+  if (key == "wave_costs" || key == "probe_charges" || key == "wave_kept" ||
+      key == "plain_wave_ms") {
     return SupportsWaveCosts(settings);
   }
   if (key == "draft_vocab" || key == "depth_cost_ratio" || key == "shared_wave_depth" ||
@@ -1065,15 +1073,16 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                                        config::WaveForm::kAuto, "chosen by counted acceptance");
   // By width: the fallback, then the widths calibrated, then the widths an
   // override names; the source is the last layer that gave any.
+  // No fallback cost: a width unmeasured is measured in service (both forms
+  // alternate there until its first calibration, which then takes effect;
+  // execution/adaptive_wave_mode.h, docs/engine-components.md "The speed
+  // policy").
   std::vector<double> costs(config::kMaxWaveCostWidths, 0.0);
-  std::ranges::copy(
-      recipe.default_wave_costs.first(std::min(recipe.default_wave_costs.size(), costs.size())),
-      costs.begin());
   std::string measured_widths;
   for (std::size_t w = 0; w < cal.wave_costs.size() && w < costs.size(); ++w) {
     if (const std::optional<double> cost = cal.wave_costs[w]; cost.has_value()) {
       costs[w] = *cost;
-      measured_widths += std::format("{}{}", measured_widths.empty() ? "" : ", ", w + 2);
+      measured_widths += std::format("{}{}", measured_widths.empty() ? "" : ", ", w + 1);
     }
   }
   const std::vector<double> asked_costs = entry.Reals("wave_costs").value_or(std::vector<double>{});
@@ -1086,15 +1095,48 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                                    : std::format("widths {} {}", measured_widths, cal.basis);
   if (!asked_costs.empty()) {
     s.wave_costs = {std::move(costs), SettingSource::kOverride,
-                    std::format("{}, widths 2 to {}{}{}", basis("wave_costs"),
-                                asked_costs.size() + 1, measured.empty() ? "" : "; ", measured)};
+                    std::format("{}, widths 1 to {}{}{}", basis("wave_costs"), asked_costs.size(),
+                                measured.empty() ? "" : "; ", measured)};
   } else if (!measured.empty()) {
     s.wave_costs = {std::move(costs), SettingSource::kCalibrated,
-                    measured + "; the rest measured on a GB10"};
+                    measured + "; the rest measured in service"};
   } else {
     s.wave_costs = {std::move(costs), SettingSource::kFallback,
-                    "measured on a GB10, widths 2 to 8"};
+                    "measured in service, widths 1 to 8"};
   }
+  // Probe charges, starting averages and plain wave times by width: the
+  // widths recorded, then the widths an override names (0 in either:
+  // measured in service). Each is where the service starts; its own
+  // measurement replaces it (execution/adaptive_wave_mode.h).
+  const auto by_width = [&](std::string_view key, const auto& recorded_values) {
+    std::vector<double> values(config::kMaxWaveCostWidths, 0.0);
+    std::string recorded;
+    for (std::size_t w = 0; w < recorded_values.size() && w < values.size(); ++w) {
+      if (const std::optional<double> value = recorded_values[w]; value.has_value()) {
+        values[w] = *value;
+        recorded += std::format("{}{}", recorded.empty() ? "" : ", ", w + 1);
+      }
+    }
+    const std::vector<double> asked = entry.Reals(key).value_or(std::vector<double>{});
+    for (std::size_t w = 0; w < asked.size() && w < values.size(); ++w) {
+      values[w] = asked[w];
+    }
+    if (!asked.empty()) {
+      return Setting<std::vector<double>>{
+          std::move(values), SettingSource::kOverride,
+          std::format("{}, widths 1 to {}", basis(key), asked.size())};
+    }
+    if (!recorded.empty()) {
+      return Setting<std::vector<double>>{
+          std::move(values), SettingSource::kCalibrated,
+          std::format("widths {} {}; the rest measured in service", recorded, cal.basis)};
+    }
+    return Setting<std::vector<double>>{std::move(values), SettingSource::kFallback,
+                                        "measured in service"};
+  };
+  s.probe_charges = by_width("probe_charges", cal.probe_charges);
+  s.wave_kept = by_width("wave_kept", cal.wave_kept);
+  s.plain_wave_ms = by_width("plain_wave_ms", cal.plain_wave_ms);
   // MTP head extent and wave preferences.
   s.draft_vocab = Pick<std::uint32_t>(U32(entry.Integer("draft_vocab")), basis("draft_vocab"), {},
                                       {}, {}, {}, recipe.default_draft_vocab, "measured on a GB10");
@@ -1164,12 +1206,16 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                               return std::ranges::contains(recipe.multirow_verify_head_dims, head);
                             }))) &&
       !facts.unqualified_verify_components;
-  const bool by_default = !has_drafter && recipe.default_history_rows != 0 && qualified_class &&
-                          facts.container == "gguf";
+  // History drafts are on wherever their verify is qualified (a capability,
+  // not a family's speed switch): whether a wave speculates is the speed
+  // policy's, by its measured cost at that width against the tokens history
+  // waves commit (execution/adaptive_wave_mode.h).
+  const bool by_default = !has_drafter && qualified_class && facts.container == "gguf";
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
-      by_default ? recipe.default_history_rows : 0U,
-      by_default ? "measured speed gain without a drafter (GGUF)" : "off by default");
+      by_default ? kDefaultHistoryRows : 0U,
+      by_default ? "a qualified verify without a drafter (GGUF); waves by measured cost"
+                 : "off by default");
   if (!has_drafter && s.history_rows.value != 0 && !qualified_class &&
       facts.diagnostic_unqualified_verify) {
     s.history_rows.basis += " (diagnostic: an unqualified verify, for measurement)";
@@ -1309,6 +1355,12 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, wave_form);
     } else if (k == "wave_costs") {
       add(k, wave_costs);
+    } else if (k == "probe_charges") {
+      add(k, probe_charges);
+    } else if (k == "wave_kept") {
+      add(k, wave_kept);
+    } else if (k == "plain_wave_ms") {
+      add(k, plain_wave_ms);
     } else if (k == "draft_vocab") {
       add(k, draft_vocab);
     } else if (k == "depth_cost_ratio") {

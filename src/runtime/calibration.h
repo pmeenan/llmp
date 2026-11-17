@@ -35,6 +35,12 @@
 // Qwen3.8's three-draft against two-draft step times. A value is recorded
 // once enough samples agree; it is in force from the next registration,
 // never mid-service, so a running schedule never changes with wall time.
+// Wave costs are the exception: the speed policy's cost at a width follows
+// the service's own timed waves (SettleWave, AdaptiveWaveMode::Calibrate),
+// and a record they differ from is rewritten. So are probe charges (a
+// greedy probe pair's cost beyond its wave cost, AdaptiveWaveMode::
+// ChargeProbe): a service's own full measurement is recorded where it
+// differs, and the next service starts with it (RecordedCharge).
 // Prefill chunk rows and the request-slot knee need controlled runs and
 // keep their fallbacks; kernel schedules are later work.
 
@@ -62,9 +68,10 @@ namespace llmp::runtime {
 inline constexpr std::string_view kCalibrationFormat = "llmp-model-calibration-v1";
 inline constexpr std::size_t kMaxCalibrationBytes = std::size_t{64} << 10U;
 // The settings a calibration may hold.
-inline constexpr std::array<std::string_view, 7> kCalibrationKeys = {
-    "prefill_chunk",          "max_slots",  "prefill_floor_tok_s", "decode_floor_tok_s",
-    "recompute_ms_per_token", "wave_costs", "depth_cost_ratio"};
+inline constexpr std::array<std::string_view, 10> kCalibrationKeys = {
+    "prefill_chunk",          "max_slots",       "prefill_floor_tok_s", "decode_floor_tok_s",
+    "recompute_ms_per_token", "wave_costs",      "probe_charges",       "wave_kept",
+    "plain_wave_ms",          "depth_cost_ratio"};
 
 // What a record is for.
 struct CalibrationKey {
@@ -157,10 +164,66 @@ class CalibrationSamples {
   // committed `tokens` a request, on average, in `seconds`: each request's
   // decode speed, peers sharing the wave included.
   void DecodeStep(std::uint32_t at, double tokens, double seconds);
-  // A wave of `width` requests in either form, in `seconds`.
-  void Wave(std::uint32_t width, bool speculative, double seconds);
+  // A wave of `width` requests in either form, in `seconds`, from position
+  // `at` (its members' least; short context only, as DecodeStep), whose
+  // members' positions sum to `context` (by default width x at).
+  void Wave(std::uint32_t width, bool speculative, double seconds, std::uint32_t at = 0,
+            std::optional<std::uint64_t> context = std::nullopt);
+  // A width's greedy probe charge, once the service's own pairs set it
+  // (AdaptiveWaveMode::charge_measured): recorded where the record has
+  // none or one more than kRecordedDrift away.
+  void ProbeCharge(std::uint32_t width, double charge);
+  // A width's greedy average of tokens a draft-verify wave commits a
+  // request, once the service's own waves set it (AdaptiveWaveMode::
+  // kept_measured), and a steady greedy plain wave's seconds: the next
+  // service starts from them (RecordedKept; what a probe is charged
+  // against), recorded where the record has none or one more than
+  // kSeedDrift away.
+  void WaveKept(std::uint32_t width, double kept);
+  void PlainWave(std::uint32_t width, double seconds);
+  static constexpr double kSeedDrift = 0.05;
   // A lone speculative step of `depth` drafts in `seconds`.
   void DraftStep(std::uint32_t depth, double seconds);
+  // The fewest samples of each form that may settle a wave cost early.
+  static constexpr std::size_t kFewSamples = 3;
+  // A width's verify/plain wave-cost ratio once its samples settle it (so
+  // its exploration stops, WaveCostExploration::Settle, and the cost takes
+  // effect at once; Take records it): the medians' ratio after kSamples of
+  // each form, or after kFewSamples where even the samples' extremes agree
+  // on the speed policy's choice at `kept`, the tokens this width's
+  // speculative waves commit a request: kept x the least plain time over
+  // the most verify time at least SpeedPolicy::kEnter (speculation wins) or
+  // kept x the most over the least below SpeedPolicy::kWin (it does not).
+  // With too few plain samples at this width, a narrower width's plain
+  // waves that read no more context than any verify here (Wave's
+  // `context`) bound its plain wave from below (the same weights, fewer
+  // rows and cells), so
+  // speculation that wins against those (and this width's own plain waves)
+  // settles it with no plain wave here; its cost is then the ratio to
+  // those samples' median, at least the true one. Such a bound holds in
+  // this service only, and only until kSamples of this width's own plain
+  // waves measure the cost, which then replaces it (bounded() turns false):
+  // Take never records a bound. nullopt while unsettled.
+  std::optional<double> SettleWave(std::uint32_t width, double kept);
+  // Whether a width's settled cost is still a bound.
+  bool bounded(std::uint32_t width) const {
+    return width >= 1 && width - 1 < bounded_.size() && bounded_[width - 1];
+  }
+  // Whether a width's settled cost is this service's own measurement: the
+  // medians' ratio over kSamples of each form (of the latest 64 each),
+  // which replaces any cost in force (AdaptiveWaveMode::Calibrate's
+  // `measured`) and a recorded one it differs from (Take).
+  bool measured(std::uint32_t width) const {
+    return width >= 1 && width - 1 < measured_.size() && measured_[width - 1];
+  }
+  // A recorded wave cost is rewritten when the service's measurement
+  // differs from it by more than this share.
+  static constexpr double kRecordedDrift = 0.01;
+  // A width recorded from fewer than kSamples of a form (reply tails):
+  // only when that form's samples agree within this ratio.
+  static constexpr double kFewSpread = 1.10;
+  // A recorded probe charge's most (probe_charges' range).
+  static constexpr double kMostProbeCharge = 1000;
 
   // The values measured so far over `known` (the record's, or none):
   // nullopt when nothing is new since the last Take.
@@ -172,31 +235,76 @@ class CalibrationSamples {
 
  private:
   static std::optional<double> Median(std::vector<double> samples);
+  static std::optional<double> FewMedian(std::vector<double> samples);  // any count
   std::vector<double> prefill_rates_;
   std::vector<double> decode_rates_;
   std::vector<double> recompute_;
   std::array<std::vector<double>, config::kMaxWaveCostWidths> verify_waves_{};
   std::array<std::vector<double>, config::kMaxWaveCostWidths> plain_waves_{};
+  std::array<double, config::kMaxWaveCostWidths> settled_{};  // SettleWave's, by width - 1
+  std::array<bool, config::kMaxWaveCostWidths> bounded_{};    // settled_ is a bound
+  std::array<bool, config::kMaxWaveCostWidths> measured_{};   // settled_ is kSamples' medians
+  // The context a wave's members read (their positions summed): the least
+  // of a width's timed verifies, and each plain sample's.
+  std::array<std::uint64_t, config::kMaxWaveCostWidths> verify_least_context_{};
+  std::array<std::vector<std::uint64_t>, config::kMaxWaveCostWidths> plain_context_{};
+  std::array<std::optional<double>, config::kMaxWaveCostWidths> charges_{};   // by width - 1
+  std::array<std::optional<double>, config::kMaxWaveCostWidths> kept_{};      // by width - 1
+  std::array<std::optional<double>, config::kMaxWaveCostWidths> plain_ms_{};  // by width - 1
   std::vector<double> depth2_;
   std::vector<double> depth3_;
   bool fresh_ = false;  // a sample since the last Take
 };
 
-// DeepSeek's bounded first-use wave-cost measurement. Keep the adaptive
-// choice for explicit cost prefixes, calibrated widths, forced forms and
-// sampling members. Other widths alternate so both forms can be measured;
-// this exploration never changes the cost in force during the service.
+// Any speculative model's bounded first-use wave-cost measurement (widths 1
+// to 8; the speed policy's costs, execution/adaptive_wave_mode.h). Keep the
+// adaptive choice for explicit cost prefixes, calibrated widths and forced
+// forms. Other widths run both forms in turns of kRun waves (so a turn's
+// first speculative wave, which catches its drafter up on the plain rows, is
+// the only one paying for it, and is not timed: Timed) until each form has
+// kSamples timed waves, at most kMostWaves waves; a width's first
+// measurement then takes effect in the service (Llm::TakeWaveCosts), and
+// kSamples of each form's own timed waves then replace any cost in force but
+// a configured one, and keep following them (SettleWave). Greedy waves explore against the record's
+// costs; sampled waves' costs are measured in each service (a second instance).
 class WaveCostExploration {
  public:
-  // Four times a median's samples: half of each form, allowing for the
-  // first waves' planning and capture, which do not count as samples.
-  static constexpr std::size_t kWaves = 4 * CalibrationSamples::kSamples;
-  execution::AdaptiveWaveMode::Mode Choose(execution::AdaptiveWaveMode::Mode selected,
-                                           std::uint32_t width, bool sampled,
-                                           const ModelSettings& settings, const Calibration& known);
+  using Mode = execution::AdaptiveWaveMode::Mode;
+  static constexpr std::size_t kRun = 4;
+  static constexpr std::size_t kMostWaves = 8 * CalibrationSamples::kSamples;
+  // Greedy waves (a sampling member's keep `selected`): explore where the
+  // width has no calibrated or configured cost and the form is auto.
+  Mode Choose(Mode selected, std::uint32_t width, bool sampled, const ModelSettings& settings,
+              const Calibration& known);
+  // Any waves: explore where `unmeasured`. Speculation leads until it has
+  // CalibrationSamples::kFewSamples timed waves (plain where `selected`
+  // is plain at the width's first exploration), then runs of kRun of the
+  // other form first alternate, until each form has kSamples timed or
+  // kMostWaves ran.
+  Mode Choose(Mode selected, std::uint32_t width, bool unmeasured);
+  // A wave chosen here ran in `mode`; `timed`: its time was a sample.
+  void Ran(std::uint32_t width, Mode mode, bool timed);
+  // The width's cost is settled (CalibrationSamples::SettleWave): no more
+  // exploration there.
+  void Settle(std::uint32_t width) {
+    if (width <= execution::AdaptiveWaveMode::kMaxWidth) settled_[width] = true;
+  }
+  // Whether a wave of `width` in `mode` now may be timed: not a turn's first
+  // speculative wave after plain ones (its drafter's catch-up).
+  bool Timeable(std::uint32_t width, Mode mode) const {
+    return width <= execution::AdaptiveWaveMode::kMaxWidth &&
+           (mode == Mode::kPlain || !after_plain_[width]);
+  }
 
  private:
-  std::array<std::size_t, execution::AdaptiveWaveMode::kMaxWidth + 1> explored_{};
+  using ByWidth = std::array<std::size_t, execution::AdaptiveWaveMode::kMaxWidth + 1>;
+  ByWidth explored_{};    // waves explored, against kMostWaves
+  ByWidth alternated_{};  // waves explored after speculation's lead, by run
+  ByWidth timed_spec_{};
+  ByWidth timed_plain_{};
+  std::array<bool, execution::AdaptiveWaveMode::kMaxWidth + 1> after_plain_{};
+  std::array<bool, execution::AdaptiveWaveMode::kMaxWidth + 1> settled_{};
+  std::array<bool, execution::AdaptiveWaveMode::kMaxWidth + 1> lead_plain_{};  // plain led
 };
 
 }  // namespace llmp::runtime

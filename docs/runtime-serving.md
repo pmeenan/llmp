@@ -617,9 +617,12 @@ artifacts (no process lock, no device), so it runs beside the service.
 | `reasoning_start`, `reasoning_end` | LLM | a token's text, at most 256 bytes; `""`: none | derived: `<think>` and `</think>` where the vocabulary has both; else none. An override must be a token of the vocabulary |
 | `chat_template_kwargs` | LLM | a JSON object as text, at most 65,536 bytes; `""`: none | fallback: none. The chat route's `chat_template_kwargs` defaults (Muse's `reasoning_strength`, `enable_thinking`, ...): a request's entries override them by name; each name must be a variable the model's chat template reads, else a request is refused with a 400 (never ignored), and the types of `enable_thinking`, `thinking`, `preserve_thinking` (booleans) and `reasoning_effort` are checked when the model's settings resolve (an invalid default refuses the model; one the template does not read refuses the request, as a 500, because the model's own configuration is at fault) |
 | `draft_rows` | LLM with a stored drafter | positive, below `UINT32_MAX` | measured default 3 for the known anchored/block/MTP policies; block defaults clamp to stored `drafting.max_proposals`, and larger overrides refuse. Anchored and MTP depths use actual verify/state row capacity; MTP adaptive depth supports at most 7 and larger valid requests use fixed depth. The anchor must remain representable. |
-| `wave_form` | DeepSeek | `"auto"`, `"speculative"`, `"plain"` | fallback `"auto"` (waves, below) |
+| `wave_form` | any speculative LLM (a drafter, or history drafts on a qualified recipe) | `"auto"`, `"speculative"`, `"plain"` | fallback `"auto"`: the speed policy (engine-components.md, "The speed policy") speculates at a width only where its measured gain is at least 1.05x; a forced form takes waves of two or more, and a lone request follows its cost either way (waves, below) |
 | `history_rows` | LLM without a drafter, on a qualified recipe and head sizes (today the dense `llama` and `qwen2` mappings at head size 64, Gemma 3 at 256 and Gemma 4 at 256 and 512) | 0 to 63 | 7 for a qualified GGUF model, else 0; an explicit 0 turns it off. Above 0, a greedy step finds the longest matching 4–8-token suffix anywhere in its own whole-context history, generated tokens included (HDraft-b: a per-slot `execution::HistoryIndex` of hash chains, newest first, rebuilt from the history at first use after any replacement and extended as rows commit; before it the search window was the last 4,096 tokens). It proposes up to this many tokens from the most recent continuation, truncated to the common prefix of the newest 8 same-length matches' continuations (recent-8 unanimity). A first-token disagreement produces no draft and does not retry shorter matches. Verify capacity is `history_rows + 1` rows. A unit with no draft decodes plain; in a wave where another unit proposes drafts, it verifies its anchor alone beside it (its output may then depend on its peers at near ties, within the measured 0.17 nats). In a wave of several greedy units whose verdict the device chooses, each unit's verify is filled by repeating its last row: to `history_rows + 1` rows while the unit has at most 8,192 past positions, beyond that (where a filler row's attention costs more) to the next power of two of its rows, an anchor alone not filled; within the reply's remaining tokens and the context. This is an interim rule against verify plans keyed by each unit's rows (S1b-2a's total-row keys would remove it), so the wave takes few shapes and reuses their plans (verify plans are keyed by each unit's rows; HDraft-b). The greedy verdict judges a filler row like a draft, so a kept filler row is the target's own next token; filler is never counted as drafted or accepted (the model's counts, the request's and the drafter calibration). On a model with more than one slot, such a step reserves a verify's state and tokens even when it proposes nothing. **Original S3g implementation measurements**, not current consensus speed claims: Llama 3.2 1B Q4_K_M and Qwen2.5 0.5B FP16 (both head size 64, GGUF): 2.26 and 2.10 times plain; Gemma 3 4B QAT Q4_0, Gemma 4 26B-A4B and 31B (GGUF), qualified on quality against llama.cpp within its own batch sensitivity: 2.29, 1.46 and 1.76 times plain. **Refused** on every other recipe or head size (head 128, Gemma 2, `mistral`, recurrent and other MoE models are unmeasured; EXL3 and safetensors stay off by default); with a drafter (the Gemma 4 assistant included) the key is ignored with a warning. Prompts still join and media prompts still run: only a drafter disables them. [Original measurements](experiments/m35-history-copy-drafts/README.md); [D3a final Gemma26 gate](experiments/m35-d3a-ggml-v090/gemma26-qualified-glu-final-speed.json) and [useful-history control](experiments/m35-d3a-ggml-v090/q8-history-consensus-useful-workload-screen.json) do not reproduce the original 1.46×/1.76× comparison |
-| `wave_costs` | DeepSeek | 1 to 7 numbers, 0 to 1,000 | calibrated: each width's measured draft-verify wave time over its plain one's; else fallback, measured on a GB10 with wave lanes and joined drafts (2.08, 2.52, 2.81, 2.40, 2.12, 2.21, 2.23); calibrated widths replace theirs, and an override's widths (from 2) replace both, the rest keeping theirs; 0 always speculates at that width |
+| `wave_kept` | any speculative LLM | 1 to 8 numbers, 0 to 1,000, by width from 1 | calibrated in service: the greedy average of tokens a draft-verify wave commits a request that a service starts from (its form at each costed width decided at once); its own waves then follow acceptance (0: measured in service) |
+| `plain_wave_ms` | any speculative LLM | 1 to 8 numbers, 0 to 100,000, by width from 1 | calibrated in service: a steady greedy plain wave's time a service starts from, what a probe's time is charged against until its own plain waves are timed (0: measured in service) |
+| `probe_charges` | any speculative LLM | 1 to 8 numbers, 0 to 1,000, by width from 1 | calibrated in service: what a greedy probe wave costs beyond its width's `wave_costs`, in plain waves (a drafter's catch-up), from a service's first three charged probe pairs; a recorded or configured value is in force from the start and holds until the service's own first charged pair replaces it (0: measured in service) |
+| `wave_costs` | any speculative LLM | 1 to 8 numbers, 0 to 1,000, by width from 1 (a lone request) | calibrated in service: each width's measured draft-verify wave time over its plain one's; there is no family fallback (0: unmeasured, measured in service, speculating until then); an override's widths (from 1) replace the calibrated ones, the rest keeping theirs |
 | `draft_vocab` | stored MTP drafter | rows, 0 to 4,194,304; 0: all available | known Qwen default 65,536; effective rows clamp to the actual output weight/map width, including ordinary prefix heads. Anchored and block heads retain their stored extent. Selected token maps are owned and translated for every protocol. |
 | `depth_cost_ratio` | Qwen3.8 | above 0 to 100 | calibrated: a three-draft step's measured time over a two-draft step's; else fallback 1.16 (the draft schedule's depth choice: `execution::DraftSchedule` compares the acceptance profile's expected tokens at depths 2 and 3 for this cost) |
 | `shared_wave_depth` | stored MTP drafter | positive, below `UINT32_MAX` | known Qwen fallback 2: drafts per request in a multi-request wave; clamped to `draft_rows`, with actual execution/state bounds checked at setup |
@@ -684,7 +687,7 @@ steps' and waves' speed a request at short context (under 32,768 tokens;
 prefill chunks of 1,024 rows or more, since a short prompt's chunk is
 mostly fixed cost; the floors are a third of each, the margin for depth),
 whole prefills' cost a token (the recompute cost; prefills of 8,192 tokens
-or more), DeepSeek's draft-verify and plain wave times at each width, and
+or more), a speculative model's draft-verify and plain wave times at each width, and
 Qwen3.8's three-draft and two-draft step times. A value is the median of
 at least eight samples; the recompute cost is the slowest of the first
 three whole prefills, since prefill slows with depth and a long
@@ -695,13 +698,44 @@ counts tokens instead). A wave counts only when steady and
 matched between the forms: none that planned or captured a graph (a
 shape's first waves), and a draft-verify wave only when every member's
 full verify joined it (not one cut by a mask width or the reply's end,
-or run alone). Until a width's cost is calibrated, DeepSeek alternates
-the two forms at that width, at most 32 waves, until each form has its
-samples (auto `wave_form` only, never with a sampling member). Widths
+or run alone; a lone request's verify is its wave). Until a width's cost
+is calibrated, any speculative model alternates the two forms at that
+width (a lone request included), in turns of four waves (a turn's first
+speculative wave, which catches its drafter up, is not timed), until each
+form has its samples or 64 waves have run (auto `wave_form` only). Sampled
+waves verify differently and measure their own costs the same way, in each
+service, unrecorded. Only waves below 32,768 positions are timed. The width's
+first measured cost then takes effect in the same service (SpeedPolicy-1).
+Once a width has eight timed waves of each form in the service (of the
+latest 64 each), their medians' ratio replaces the cost in force, a
+record's or an early settle's, and keeps following them; a record it
+differs from by more than 1% is rewritten (DeepSeek V4's width-4 record
+said 3.02 plain waves a verify while its waves ran 3.2-3.4). Widths
 within an explicit `wave_costs` prefix keep their configured adaptive
-choice instead: zero always speculates, and a finite cost follows counted
-acceptance. Unoverridden widths still explore; after exploration the
-counted choice runs as before.
+choice instead: an override of zero is never measured and always
+speculates, and a finite cost follows counted acceptance. Unoverridden widths still explore; after exploration the
+counted choice runs as before. A width a service sees only in its replies'
+tails is recorded from three timed waves of each form when each form's
+agree within 1.10x (a later service's
+eight replace it where they differ by more than 1%). A width's greedy probe
+charge (what a probe wave costs beyond the width's cost, the largest of the
+service's charged probe pairs) is recorded too (`probe_charges`), from the
+first charged pair on and again as later pairs raise it, rewritten when a later
+service's own measurement differs by more than 1%; the next service starts
+with it, so its first plain run after leaving speculation is already
+spaced to bound a probe's loss at 1% (a calibrated DeepSeek V4 service at
+four requests started uncharged, probed after 64-128 plain waves, and its
+first pair at a new context cost 0.9 s, SpeedPolicy-1). The recorded value
+holds only until the service's own first charged pair replaces it, larger
+or smaller. Each width's greedy average of tokens a draft-verify wave
+commits a request (`wave_kept`) and its steady plain wave time
+(`plain_wave_ms`, what a probe is charged against) are recorded too,
+rewritten when they move more than 5%; a calibrated service starts from
+them, deciding each costed width's form at once instead of speculating
+first (a calibrated DeepSeek V4 service at four requests opened with six
+draft-verify waves at a near tie, SpeedPolicy-1 r8). Records are written only while no turn work is active (and at
+shutdown): a write held the serving thread 20-27 ms between decode waves;
+values a service measures take effect in its driver at once either way.
 
 The alternation is not visible in throughput, and adds no new kind of
 reply variation. Measured on `spark-b` (wave lanes build, four
@@ -733,12 +767,12 @@ said once, D-105 as amended on 2026-10-09):
 ```json
 {"format":"llmp-model-calibration-v1","artifact":"d2046349…","drafter":"6b1b9dca…",
  "device":"NVIDIA GB10 sm_121, driver 580.95.05, CUDA 13.0","build":"0.3.0-dev.12+g…",
- "settings":"speculation=true draft_rows=3 prefill_chunk=4096 max_slots=4 prefill_outa_hca=true/true wave_form=auto prefill_chunk_override=false max_slots_override=false context=262144 wave_costs=[2.08,2.52,2.81,2.4,2.12,2.21,2.23] wave_costs_override=false wave_costs_override_count=0",
+ "settings":"speculation=true draft_rows=3 prefill_chunk=4096 max_slots=4 prefill_outa_hca=true/true wave_form=auto prefill_chunk_override=false max_slots_override=false context=262144 wave_costs=[0,0,0,0,0,0,0,0] wave_costs_override=false wave_costs_override_count=0",
  "values":{"prefill_floor_tok_s":333,"decode_floor_tok_s":7,
-           "recompute_ms_per_token":1.25,"wave_costs":[2.08,null,2.81],"depth_cost_ratio":1.1}}
+           "recompute_ms_per_token":1.25,"wave_costs":[1.38,2.08,null,2.81],"depth_cost_ratio":1.1}}
 ```
 
-`wave_costs` holds widths from 2, `null` where unmeasured. `settings`
+`wave_costs` holds widths from 1 (a lone request), `null` where unmeasured. `settings`
 names what the measurements depend on, as resolved without calibration
 (an override, a derived value or the fallback): speculation (off with
 `--plain`), effective context, draft rows, prefill chunk rows, request slots,
@@ -2361,11 +2395,20 @@ rows (its natural four up to four requests, sixteen in all; past four,
 each its share of sixteen, at least two, so DSpark takes at most eight
 slots), or one plain row each with the drafter still fed. The tokens
 draft-verify waves accept, against a per-width cost measured for the
-model (widths 2 to 8), choose between them (`execution/adaptive_wave_mode.h`). The
-choice reads no clock, so the same requests in the same waves since the
-service started choose the same forms, and a wave with a sampling member
-always speculates. A lone request, and a request whose verify is one row
-(a mask-width boundary or its last token), keeps its ordinary step. The
+model (widths 1 to 8), choose between them by the speed policy
+(`execution/adaptive_wave_mode.h`: speculation only where its measured
+gain is at least 1.05x). The choice reads no clock once a width's cost is
+in force and its probe charge is held (what a probe wave costs beyond that,
+measured from each service's first three probe pairs at a width where plain
+is preferred, and recorded for the next service, which starts with it), and
+a probe runs only at a shape whose draft-verify graphs exist (else it waits
+until one occurs, unless the width knows none: graph planning and capture are warm-up), so under the same costs and charges the same requests in
+the same waves choose the same forms; in a first service a width's cost
+takes effect when it is measured (a maintenance tick), and in every
+service its probe spacing until the charge is held depends on timing.
+Sampled waves keep their own costs and averages. A lone request follows
+its width-1 cost; a request whose verify is one row (its last token)
+keeps its ordinary step. The
 model's `wave_form` key fixes the form of waves of two or more instead
 (`"auto"`, the default, chooses as above). With `"speculative"` every wave
 is draft-verify, so each request's reply at four requests equals its reply

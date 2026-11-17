@@ -223,20 +223,6 @@ constexpr PolicyRule kServingRule{.text = kDeepSeekServingPolicy,
                                   .prompts_alone = true,
                                   .common_read = true,
                                   .capture_ahead = false};
-// With DSpark: a draft-verify wave's time over a plain decode wave's,
-// widths 2 to 8 (execution/adaptive_wave_mode.h): the median joined wave of
-// the retired `llmp_spec_runner --check wave --slots N --wave-mode
-// verify|decode` (GB10, community GGUF, wave lanes on, 2026-10-03;
-// docs/experiments/deepseek-batching, "Wave lanes" and "Joined draft
-// blocks"): with joined drafts, 127.5 / 61.3, 180.0 / 71.5, 231.2 / 82.3
-// and 229.0 / 95.6 ms at widths 2 to 5; with lanes, 224.7 / 106.1, 258.0 /
-// 116.6 and 287.3 / 129.1 ms at widths 6 to 8 (D-104; past five a joined
-// draft's rows exceed a wave's, so each block runs alone). A DSpark verify
-// then takes three rows a request at width 5 and two past it, so past five
-// a draft-verify wave (at most two tokens a request) never pays
-// (docs/experiments/request-slots). To be measured again when a wave's
-// cost changes.
-constexpr std::array kWaveCosts{2.08, 2.52, 2.81, 2.40, 2.12, 2.21, 2.23};
 constexpr ServingRecipe kServing{.family = "DeepSeek V4",
                                  .name = "DeepSeek V4",
                                  .prefill_rows = 4096,
@@ -244,12 +230,10 @@ constexpr ServingRecipe kServing{.family = "DeepSeek V4",
                                  .deep_prefill_rows = 2048,
                                  .draft_rows = true,
                                  .block_drafts = true,
-                                 .adaptive_waves = true,
                                  // DSpark's drafts a step (its verify takes
                                  // one row more), and the state a joined
                                  // wave reads rounded as Qwen3.8's.
                                  .default_draft_rows = 3,
-                                 .default_wave_costs = kWaveCosts,
                                  .default_wave_lanes = true,
                                  .default_wave_read_align = 2048,
                                  .default_thinking = true,

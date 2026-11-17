@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -385,6 +387,113 @@ TEST(Calibration, DeepSeekKeysUncalibratedWaveCostsWithoutInvalidatingItsOwnReco
   EXPECT_THAT(legacy.note, StartsWith("stale"));
 }
 
+// A greedy probe charge round-trips through the record, resolves into the
+// settings a calibrated service starts with (and an override's widths
+// replace it), and is recorded once a service measured its own: absent or
+// more than 1% away is written, closer is not.
+TEST(Calibration, ProbeChargesRoundTripAndAreRecordedWhenTheyMove) {
+  Calibration measured = Measured();
+  measured.probe_charges[3] = 4.25;
+  const std::string text = FormatCalibration(measured, Key());
+  EXPECT_THAT(text, HasSubstr(R"("probe_charges":[null,null,null,4.25])"));
+  const auto read = ParseCalibration(text, Key());
+  ASSERT_TRUE(read.calibration.has_value()) << read.note;
+  EXPECT_EQ(read.calibration->probe_charges[3], 4.25);
+  EXPECT_FALSE(read.calibration->probe_charges[0].has_value());
+
+  llmp::config::ModelEntry entry;
+  entry.name = "ds";
+  entry.artifact = Key().artifact;
+  entry.drafter = Key().drafter;
+  llmp::runtime::ArtifactFacts facts;
+  facts.architecture = "deepseek4";
+  facts.context_ceiling = 1048576U;
+  facts.drafter_architecture = "dflash";
+  const auto bare = llmp::runtime::ResolveSettings(entry, facts, nullptr, false);
+  ASSERT_TRUE(bare.has_value());
+  EXPECT_EQ(bare->probe_charges.source, llmp::runtime::SettingSource::kFallback);
+  EXPECT_EQ(bare->probe_charges.value, std::vector<double>(8, 0.0));
+  const auto active = llmp::runtime::ResolveSettings(entry, facts, &*read.calibration, false);
+  ASSERT_TRUE(active.has_value());
+  EXPECT_EQ(active->probe_charges.source, llmp::runtime::SettingSource::kCalibrated);
+  EXPECT_EQ(active->probe_charges.value[3], 4.25);
+  entry.overrides["probe_charges"] = std::vector<double>{0, 1.5};
+  const auto owned = llmp::runtime::ResolveSettings(entry, facts, &*read.calibration, false);
+  ASSERT_TRUE(owned.has_value());
+  EXPECT_EQ(owned->probe_charges.source, llmp::runtime::SettingSource::kOverride);
+  EXPECT_EQ(owned->probe_charges.value[1], 1.5);
+  EXPECT_EQ(owned->probe_charges.value[3], 4.25);
+
+  CalibrationSamples samples;
+  EXPECT_FALSE(samples.Take(measured).has_value());
+  samples.ProbeCharge(4, 4.27);  // within 1% of the record: not rewritten
+  EXPECT_FALSE(samples.Take(measured).has_value());
+  samples.ProbeCharge(4, 3.0);
+  const auto moved = samples.Take(measured);
+  ASSERT_TRUE(moved.has_value());
+  EXPECT_EQ(moved->probe_charges[3], 3.0);
+  samples.ProbeCharge(2, 2.5);  // a width the record has none for
+  const auto added = samples.Take(*moved);
+  ASSERT_TRUE(added.has_value());
+  EXPECT_EQ(added->probe_charges[1], 2.5);
+  EXPECT_EQ(added->probe_charges[3], 3.0);
+}
+
+// A service's starting average and plain wave time round-trip through the
+// record, resolve into the settings the next service starts with, and are
+// recorded when they move more than 5% (they follow the workload and the
+// context: a finer drift would rewrite the record at every idle).
+TEST(Calibration, StartingAveragesAndPlainWavesRoundTripAndAreRecordedWhenTheyMove) {
+  Calibration measured = Measured();
+  measured.wave_kept[3] = 3.1;
+  measured.plain_wave_ms[3] = 77.5;
+  const std::string text = FormatCalibration(measured, Key());
+  EXPECT_THAT(text, HasSubstr(R"("wave_kept":[null,null,null,3.1])"));
+  EXPECT_THAT(text, HasSubstr(R"("plain_wave_ms":[null,null,null,77.5])"));
+  const auto read = ParseCalibration(text, Key());
+  ASSERT_TRUE(read.calibration.has_value()) << read.note;
+  EXPECT_EQ(read.calibration->wave_kept[3], 3.1);
+  EXPECT_EQ(read.calibration->plain_wave_ms[3], 77.5);
+
+  llmp::config::ModelEntry entry;
+  entry.name = "ds";
+  entry.artifact = Key().artifact;
+  entry.drafter = Key().drafter;
+  llmp::runtime::ArtifactFacts facts;
+  facts.architecture = "deepseek4";
+  facts.context_ceiling = 1048576U;
+  facts.drafter_architecture = "dflash";
+  const auto active = llmp::runtime::ResolveSettings(entry, facts, &*read.calibration, false);
+  ASSERT_TRUE(active.has_value());
+  EXPECT_EQ(active->wave_kept.source, llmp::runtime::SettingSource::kCalibrated);
+  EXPECT_EQ(active->wave_kept.value[3], 3.1);
+  EXPECT_EQ(active->plain_wave_ms.value[3], 77.5);
+  entry.overrides["wave_kept"] = std::vector<double>{0, 2.0};
+  const auto owned = llmp::runtime::ResolveSettings(entry, facts, &*read.calibration, false);
+  ASSERT_TRUE(owned.has_value());
+  EXPECT_EQ(owned->wave_kept.source, llmp::runtime::SettingSource::kOverride);
+  EXPECT_EQ(owned->wave_kept.value[1], 2.0);
+  EXPECT_EQ(owned->wave_kept.value[3], 3.1);
+
+  CalibrationSamples samples;
+  samples.WaveKept(4, 3.2);      // within 5%: not rewritten
+  samples.PlainWave(4, 0.0790);  // 79 ms, within 5%
+  EXPECT_FALSE(samples.Take(measured).has_value());
+  samples.WaveKept(4, 2.8);
+  samples.PlainWave(4, 0.0850);
+  const auto moved = samples.Take(measured);
+  ASSERT_TRUE(moved.has_value());
+  EXPECT_EQ(moved->wave_kept[3], 2.8);
+  EXPECT_NEAR(*moved->plain_wave_ms[3], 85.0, 1e-9);
+  samples.WaveKept(2, 1.5);  // a width the record has none for
+  const auto added = samples.Take(*moved);
+  ASSERT_TRUE(added.has_value());
+  EXPECT_EQ(added->wave_kept[1], 1.5);
+  samples.WaveKept(4, -1.0);  // ignored
+  samples.PlainWave(4, std::nan(""));
+  EXPECT_FALSE(samples.Take(*added).has_value());
+}
+
 TEST(Calibration, ExplicitFallbackWaveCostsInvalidateInBothDirections) {
   llmp::config::ModelEntry entry;
   entry.name = "ds";
@@ -427,7 +536,8 @@ TEST(Calibration, EqualWaveCostVectorsWithDifferentOverridePrefixesHaveDifferent
   // The runner ceiling its spec states (DeepSeek V4 Flash 1M, Qwen3.8 256K).
   facts.context_ceiling = facts.architecture == "deepseek4" ? 1048576U : 262144U;
   facts.drafter_architecture = "dflash";
-  const std::span<const double> costs = llmp::runtime::RecipeOf("deepseek4")->default_wave_costs;
+  // Equal to the fallback (unmeasured: 0) at widths 1 and 2.
+  constexpr std::array<double, 2> costs{0.0, 0.0};
   entry.overrides["wave_costs"] = std::vector<double>{costs[0]};
   const auto one = llmp::runtime::ResolveSettings(entry, facts, nullptr, false);
   ASSERT_TRUE(one.has_value());
@@ -468,8 +578,10 @@ TEST(Calibration, IgnoredWaveCostOverridesAreNotKeyedWhileSharedWaveCostsAre) {
   gemma_entry.name = "gemma";
   gemma_entry.artifact = Key().artifact;
   llmp::runtime::ArtifactFacts gemma_facts;
-  gemma_facts.architecture = "gemma4";
-  gemma_facts.context_ceiling = 262144U;
+  // Gemma 2: no drafter and no qualified verify for history drafts, so no
+  // speculative form and no wave keys.
+  gemma_facts.architecture = "gemma2";
+  gemma_facts.context_ceiling = 8192U;
   const auto gemma_before =
       llmp::runtime::ResolveSettings(gemma_entry, gemma_facts, nullptr, false);
   ASSERT_TRUE(gemma_before.has_value());
@@ -548,9 +660,11 @@ TEST(Calibration, ACorruptOrForeignRecordIsRefused) {
            head + R"("values":{"recompute_seconds_per_gib":64}})",
            head + R"("values":{"depth_cost_ratio":-1}})",
            head + R"("values":{"wave_costs":[]}})",
-           head + R"("values":{"wave_costs":[1,1,1,1,1,1,1,1]}})",
+           head + R"("values":{"wave_costs":[1,1,1,1,1,1,1,1,1]}})",
            head + R"("values":{"wave_costs":[-1]}})",
            head + R"("values":{"wave_costs":["2"]}})",
+           head + R"("values":{"probe_charges":[-1]}})",
+           head + R"("values":{"probe_charges":[1,1,1,1,1,1,1,1,1]}})",
            head + R"("values":{"max_slots":17}})",
            head + R"("values":[]})",
        }) {
@@ -733,10 +847,12 @@ TEST(Calibration, MeasuresFirstUses) {
   CalibrationSamples samples;
   EXPECT_FALSE(samples.Take(Calibration{}).has_value());
   for (std::size_t i = 0; i + 1 < CalibrationSamples::kSamples; ++i) {
-    samples.PrefillChunk(0, 4096, 4.0);  // 1,024 tokens a second
-    samples.DecodeStep(100, 2.5, 0.1);   // 25
-    samples.Wave(2, true, 0.15);
-    samples.Wave(2, false, 0.075);
+    samples.PrefillChunk(0, 4096, 4.0);             // 1,024 tokens a second
+    samples.DecodeStep(100, 2.5, 0.1);              // 25
+    if (i + 1 < CalibrationSamples::kFewSamples) {  // a wave cost records from a few
+      samples.Wave(2, true, 0.15);
+      samples.Wave(2, false, 0.075);
+    }
     samples.DraftStep(3, 0.058);
     samples.DraftStep(2, 0.05);
   }
@@ -746,8 +862,10 @@ TEST(Calibration, MeasuresFirstUses) {
   samples.PrefillChunk(0, 8, 100.0);
   samples.DecodeStep(CalibrationSamples::kShortContext, 1.0, 100.0);
   samples.DecodeStep(0, 0.0, 100.0);
-  samples.Wave(1, true, 9.0);
+  samples.Wave(0, true, 9.0);
   samples.Wave(9, true, 9.0);
+  samples.Wave(2, true, 9.0, CalibrationSamples::kShortContext);  // long context
+  samples.Wave(2, false, 0.001, CalibrationSamples::kShortContext);
   samples.DraftStep(4, 9.0);
   for (int i = 0; i < 3; ++i) {
     samples.Prefill(4096, 1.0);
@@ -771,8 +889,9 @@ TEST(Calibration, MeasuresFirstUses) {
   EXPECT_EQ(c.prefill_floor_tok_s, 341U);
   EXPECT_EQ(c.decode_floor_tok_s, 8U);
   EXPECT_NEAR(c.recompute_ms_per_token.value_or(0), 22.9 * 1000 / 16384, 1e-9);
-  EXPECT_NEAR(c.wave_costs[0].value_or(0), 2.0, 1e-9);
-  EXPECT_FALSE(c.wave_costs[1].has_value());
+  EXPECT_FALSE(c.wave_costs[0].has_value());            // width 1 was not sampled
+  EXPECT_NEAR(c.wave_costs[1].value_or(0), 2.0, 1e-9);  // width 2
+  EXPECT_FALSE(c.wave_costs[2].has_value());
   EXPECT_NEAR(c.depth_cost_ratio.value_or(0), 1.16, 1e-9);
   EXPECT_FALSE(c.prefill_chunk.has_value());
   EXPECT_FALSE(c.max_slots.has_value());
@@ -794,12 +913,21 @@ using WaveMode = llmp::execution::AdaptiveWaveMode;
 using WaveChoice = WaveMode::Mode;
 using WaveExploration = llmp::runtime::WaveCostExploration;
 
+// The form exploration runs at its `wave`th wave when every wave is timed:
+// speculation's lead of kFewSamples, then runs of four, plain first.
+WaveChoice AlternatingForm(std::size_t wave) {
+  const std::size_t lead = CalibrationSamples::kFewSamples;
+  if (wave < lead) return WaveChoice::kSpeculative;
+  return ((wave - lead) / WaveExploration::kRun) % 2 == 0 ? WaveChoice::kPlain
+                                                          : WaveChoice::kSpeculative;
+}
+
 // The real counted policy, fed the resolver's costs; exploration receives
 // its selected mode exactly as the DeepSeek runner does.
 WaveMode CountedWaveMode(const llmp::runtime::ModelSettings& settings) {
   WaveMode::Costs costs{};
   for (std::size_t i = 0; i < settings.wave_costs.value.size(); ++i) {
-    costs[i + 2] = settings.wave_costs.value[i];
+    costs[i + 1] = settings.wave_costs.value[i];
   }
   WaveMode::Force force = WaveMode::Force::kNone;
   if (settings.wave_form.value == llmp::config::WaveForm::kPlain) {
@@ -825,18 +953,19 @@ TEST(Calibration, ExplicitWaveCostsKeepZeroAndCountedChoicesThroughExploration) 
   WaveMode zero_counted = CountedWaveMode(*resolved);
   WaveMode finite_counted = CountedWaveMode(*resolved);
   WaveExploration explore;
-  for (std::size_t i = 0; i < WaveExploration::kWaves + 8; ++i) {
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves + 8; ++i) {
     SCOPED_TRACE(i);
-    // Zero always speculates even when one kept token would never pay a
-    // finite cost. The second supplied cost pays three kept tokens and
-    // also stays speculative, including odd exploratory wave numbers.
-    const auto zero = explore.Choose(zero_counted.Choose(2), 2, false, *resolved, Calibration{});
+    // Zero (width 1, a lone request) always speculates even when one kept
+    // token would never pay a finite cost. The second supplied cost (width
+    // 2) pays three kept tokens and also stays speculative, including odd
+    // exploratory wave numbers.
+    const auto zero = explore.Choose(zero_counted.Choose(1), 1, false, *resolved, Calibration{});
     EXPECT_EQ(zero, WaveChoice::kSpeculative);
-    zero_counted.Observe(2, zero, 2, 2);
+    zero_counted.Observe(1, zero, 1, 1);
     const auto finite =
-        explore.Choose(finite_counted.Choose(3), 3, false, *resolved, Calibration{});
+        explore.Choose(finite_counted.Choose(2), 2, false, *resolved, Calibration{});
     EXPECT_EQ(finite, WaveChoice::kSpeculative);
-    finite_counted.Observe(3, finite, 9, 3);
+    finite_counted.Observe(2, finite, 6, 2);
   }
   // A finite override remains adaptive rather than forcing speculation:
   // three full verifies keeping only their anchor switch to plain.
@@ -844,11 +973,11 @@ TEST(Calibration, ExplicitWaveCostsKeepZeroAndCountedChoicesThroughExploration) 
   WaveExploration low_explore;
   for (int i = 0; i < 3; ++i) {
     const auto selected =
-        low_explore.Choose(low_acceptance.Choose(3), 3, false, *resolved, Calibration{});
+        low_explore.Choose(low_acceptance.Choose(2), 2, false, *resolved, Calibration{});
     EXPECT_EQ(selected, WaveChoice::kSpeculative);
-    low_acceptance.Observe(3, selected, 3, 3);
+    low_acceptance.Observe(2, selected, 2, 2);
   }
-  EXPECT_EQ(low_explore.Choose(low_acceptance.Choose(3), 3, false, *resolved, Calibration{}),
+  EXPECT_EQ(low_explore.Choose(low_acceptance.Choose(2), 2, false, *resolved, Calibration{}),
             WaveChoice::kPlain);
 }
 
@@ -865,16 +994,20 @@ TEST(Calibration, ExplicitPrefixLeavesOnlyUnknownSuffixWidthsExploring) {
   ASSERT_TRUE(resolved.has_value());
   WaveMode counted = CountedWaveMode(*resolved);
   WaveExploration explore;
-  // Width two's override does not consume width three's exploration.
-  for (std::size_t i = 0; i < WaveExploration::kWaves; ++i) {
-    EXPECT_EQ(explore.Choose(counted.Choose(2), 2, false, *resolved, Calibration{}),
+  // Width one's override does not consume width two's exploration.
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves; ++i) {
+    EXPECT_EQ(explore.Choose(counted.Choose(1), 1, false, *resolved, Calibration{}),
               WaveChoice::kSpeculative);
-    const auto selected = explore.Choose(counted.Choose(3), 3, false, *resolved, Calibration{});
-    EXPECT_EQ(selected, i % 2 == 0 ? WaveChoice::kSpeculative : WaveChoice::kPlain);
-    counted.Observe(3, selected, 3, 3);
+    const auto selected = explore.Choose(counted.Choose(2), 2, false, *resolved, Calibration{});
+    // Every wave timed: both forms have their samples after sixteen.
+    EXPECT_EQ(selected,
+              i < 2 * CalibrationSamples::kSamples ? AlternatingForm(i) : counted.Choose(2));
+    counted.Observe(2, selected, 2, 2);
+    explore.Ran(2, selected, true);
   }
-  EXPECT_EQ(explore.Choose(counted.Choose(3), 3, false, *resolved, Calibration{}),
-            WaveChoice::kPlain);  // bounded exploration ends; low acceptance decides
+  // Exploration ends; with no cost measured (0) width 2 speculates.
+  EXPECT_EQ(explore.Choose(counted.Choose(2), 2, false, *resolved, Calibration{}),
+            WaveChoice::kSpeculative);
 
   Calibration known;
   known.wave_costs[0] = 1000;  // an explicit prefix still replaces a calibrated value
@@ -885,10 +1018,10 @@ TEST(Calibration, ExplicitPrefixLeavesOnlyUnknownSuffixWidthsExploring) {
   EXPECT_EQ(calibrated->wave_costs.value[1], 1.5);
   WaveMode paid = CountedWaveMode(*calibrated);
   WaveExploration measured;
-  for (std::size_t i = 0; i < WaveExploration::kWaves; ++i) {
-    const auto selected = measured.Choose(paid.Choose(3), 3, false, *calibrated, known);
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves; ++i) {
+    const auto selected = measured.Choose(paid.Choose(2), 2, false, *calibrated, known);
     EXPECT_EQ(selected, WaveChoice::kSpeculative);
-    paid.Observe(3, selected, 9, 3);
+    paid.Observe(2, selected, 6, 2);
   }
 }
 
@@ -904,7 +1037,7 @@ TEST(Calibration, ForcedAndSampledWavesDoNotConsumeCalibrationExploration) {
   ASSERT_TRUE(automatic.has_value());
   WaveMode counted = CountedWaveMode(*automatic);
   WaveExploration explore;
-  for (std::size_t i = 0; i < WaveExploration::kWaves; ++i) {
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves; ++i) {
     EXPECT_EQ(explore.Choose(counted.Choose(2, true), 2, true, *automatic, Calibration{}),
               WaveChoice::kSpeculative);
   }
@@ -914,7 +1047,7 @@ TEST(Calibration, ForcedAndSampledWavesDoNotConsumeCalibrationExploration) {
     ASSERT_TRUE(forced.has_value());
     WaveMode policy = CountedWaveMode(*forced);
     const auto expected = form == "plain" ? WaveChoice::kPlain : WaveChoice::kSpeculative;
-    for (std::size_t i = 0; i < WaveExploration::kWaves; ++i) {
+    for (std::size_t i = 0; i < WaveExploration::kMostWaves; ++i) {
       for (const bool sampled : {false, true}) {
         EXPECT_EQ(explore.Choose(policy.Choose(2, sampled), 2, sampled, *forced, Calibration{}),
                   expected);
@@ -922,17 +1055,351 @@ TEST(Calibration, ForcedAndSampledWavesDoNotConsumeCalibrationExploration) {
     }
   }
   // Those bypassed waves leave this width's first unknown-cost samples
-  // untouched, and a count-zero profile retains the existing alternation.
-  for (std::size_t i = 0; i < WaveExploration::kWaves; ++i) {
-    EXPECT_EQ(explore.Choose(counted.Choose(2), 2, false, *automatic, Calibration{}),
-              i % 2 == 0 ? WaveChoice::kSpeculative : WaveChoice::kPlain);
+  // untouched, and a count-zero profile explores: speculation's lead, then
+  // the alternation (every wave timed).
+  for (std::size_t i = 0; i < 2 * CalibrationSamples::kSamples; ++i) {
+    const auto m = explore.Choose(counted.Choose(2), 2, false, *automatic, Calibration{});
+    EXPECT_EQ(m, AlternatingForm(i));
+    explore.Ran(2, m, true);
   }
+  EXPECT_EQ(explore.Choose(counted.Choose(2), 2, false, *automatic, Calibration{}),
+            counted.Choose(2));
+}
+
+TEST(Calibration, ExplorationAlternatesRunsOfFourAndStopsOnceBothFormsAreTimed) {
+  WaveExploration e;
+  // S S S, then P P P P S S S S P P P P (plain has its eight), then S:
+  // every wave timed, so both forms have eight after sixteen waves.
+  std::size_t spec = 0, plain = 0, wave = 0;
+  for (; spec < CalibrationSamples::kSamples || plain < CalibrationSamples::kSamples; ++wave) {
+    SCOPED_TRACE(wave);
+    const auto m = e.Choose(WaveChoice::kSpeculative, 3, true);
+    const WaveChoice want =
+        plain == CalibrationSamples::kSamples ? WaveChoice::kSpeculative : AlternatingForm(wave);
+    EXPECT_EQ(m, want);
+    ++(m == WaveChoice::kPlain ? plain : spec);
+    e.Ran(3, m, true);
+  }
+  EXPECT_EQ(wave, 2 * CalibrationSamples::kSamples);
+  // Both forms have their samples: the selected mode stands.
+  EXPECT_EQ(e.Choose(WaveChoice::kPlain, 3, true), WaveChoice::kPlain);
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 3, true), WaveChoice::kSpeculative);
+  // Another width explores on its own; a measured width does not explore.
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 4, true), WaveChoice::kSpeculative);
+  EXPECT_EQ(e.Choose(WaveChoice::kPlain, 5, false), WaveChoice::kPlain);
+}
+
+TEST(Calibration, ExplorationRunsTheOtherFormOnceOneIsDone) {
+  WaveExploration e;
+  // Speculative waves are timed, plain ones are not: speculation has its
+  // eight after sixteen waves (S S S P P P P S S S S P P P P S), then only
+  // plain waves run until the cap.
+  for (std::size_t wave = 0; wave < WaveExploration::kMostWaves; ++wave) {
+    SCOPED_TRACE(wave);
+    const auto m = e.Choose(WaveChoice::kSpeculative, 2, true);
+    EXPECT_EQ(m, wave < 16 ? AlternatingForm(wave) : WaveChoice::kPlain);
+    e.Ran(2, m, m == WaveChoice::kSpeculative);
+  }
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 2, true), WaveChoice::kSpeculative);
+}
+
+// Where the policy chose plain at a width's first exploration (a reply
+// tail of a plain-preferred wave, AdaptiveWaveMode's Unproven), plain leads
+// until it has a few timed waves; then runs of four alternate, speculation
+// first, until both forms are timed. The lead is the first wave's choice.
+TEST(Calibration, ExplorationLeadsWithThePolicysPlainChoice) {
+  WaveExploration e;
+  std::size_t spec = 0, plain = 0, wave = 0;
+  for (; spec < CalibrationSamples::kSamples || plain < CalibrationSamples::kSamples; ++wave) {
+    SCOPED_TRACE(wave);
+    const auto m = e.Choose(wave == 0 ? WaveChoice::kPlain : WaveChoice::kSpeculative, 3, true);
+    const WaveChoice flipped =
+        AlternatingForm(wave) == WaveChoice::kPlain ? WaveChoice::kSpeculative : WaveChoice::kPlain;
+    EXPECT_EQ(m, spec == CalibrationSamples::kSamples ? WaveChoice::kPlain : flipped);
+    ++(m == WaveChoice::kPlain ? plain : spec);
+    e.Ran(3, m, true);
+  }
+  EXPECT_EQ(wave, 2 * CalibrationSamples::kSamples);
+  // Untimed plain waves (a tail's new shapes) keep plain's lead.
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(e.Choose(WaveChoice::kPlain, 2, true), WaveChoice::kPlain);
+    e.Ran(2, WaveChoice::kPlain, false);
+  }
+}
+
+// A width a service sees only in its replies' tails is recorded from a few
+// samples of each form (DeepSeek V4 C4's widths 2 and 3, SpeedPolicy-1 r7);
+// fewer than kFewSamples of either form record nothing.
+TEST(Calibration, AFewTailWavesRecordTheirWidthsCost) {
+  CalibrationSamples m;
+  for (std::size_t i = 0; i + 1 < CalibrationSamples::kFewSamples; ++i) {
+    m.Wave(3, true, 0.18);
+    m.Wave(3, false, 0.06);
+  }
+  m.Wave(3, true, 0.18);
+  const auto few = m.Take(Calibration{});
+  EXPECT_FALSE(few.has_value() && few->wave_costs[2].has_value());
+  m.Wave(3, false, 0.06);
+  const auto recorded = m.Take(Calibration{});
+  ASSERT_TRUE(recorded.has_value());
+  EXPECT_NEAR(recorded->wave_costs[2].value_or(0), 3.0, 1e-9);
+  // Few samples that disagree (beyond kFewSpread) record nothing.
+  CalibrationSamples spread;
+  for (const double v : {0.18, 0.24, 0.18}) spread.Wave(2, true, v);
+  for (std::size_t i = 0; i < CalibrationSamples::kFewSamples; ++i) spread.Wave(2, false, 0.06);
+  const auto none = spread.Take(Calibration{});
+  EXPECT_FALSE(none.has_value() && none->wave_costs[1].has_value());
+}
+
+TEST(Calibration, ExplorationStopsAtItsCapWhenNothingIsTimed) {
+  WaveExploration e;
+  // Untimed waves (a shape's planning and capture) never end speculation's
+  // lead: no plain wave runs before speculation has a few samples.
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves; ++i) {
+    SCOPED_TRACE(i);
+    const auto m = e.Choose(WaveChoice::kSpeculative, 1, true);  // a lone request explores too
+    EXPECT_EQ(m, WaveChoice::kSpeculative);
+    e.Ran(1, m, false);
+  }
+  EXPECT_EQ(WaveExploration::kMostWaves, 8 * CalibrationSamples::kSamples);
+  EXPECT_EQ(e.Choose(WaveChoice::kPlain, 1, true), WaveChoice::kPlain);
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 1, true), WaveChoice::kSpeculative);
+  // Widths out of range never explore.
+  EXPECT_EQ(e.Choose(WaveChoice::kPlain, 0, true), WaveChoice::kPlain);
+  EXPECT_EQ(e.Choose(WaveChoice::kPlain, 9, true), WaveChoice::kPlain);
+}
+
+TEST(Calibration, UntimedSpeculativeWavesDoNotStartAPlainRun) {
+  WaveExploration e;
+  // Graph-capturing waves first (untimed), then timed ones: plain waves
+  // start only after the third timed speculative wave.
+  for (std::size_t i = 0; i < 10; ++i) {
+    ASSERT_EQ(e.Choose(WaveChoice::kSpeculative, 4, true), WaveChoice::kSpeculative);
+    e.Ran(4, WaveChoice::kSpeculative, false);
+  }
+  for (std::size_t i = 0; i < CalibrationSamples::kFewSamples; ++i) {
+    ASSERT_EQ(e.Choose(WaveChoice::kSpeculative, 4, true), WaveChoice::kSpeculative);
+    e.Ran(4, WaveChoice::kSpeculative, true);
+  }
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 4, true), WaveChoice::kPlain);
+}
+
+TEST(Calibration, AClearWinOrLossSettlesAWaveCostFromAFewSamples) {
+  // Speculation committing 3 tokens a request at a 1.5 cost: a 2x gain even
+  // at the samples' extremes, settled after three of each form.
+  CalibrationSamples win;
+  for (const double v : {0.15, 0.16}) win.Wave(1, true, v);
+  for (const double p : {0.10, 0.11, 0.10}) win.Wave(1, false, p);
+  EXPECT_FALSE(win.SettleWave(1, 3.0).has_value());  // two verify samples
+  win.Wave(1, true, 0.15);
+  EXPECT_FALSE(win.SettleWave(1, 0.0).has_value());  // no acceptance known
+  const auto cost = win.SettleWave(1, 3.0);
+  ASSERT_TRUE(cost.has_value());
+  EXPECT_DOUBLE_EQ(*cost, 1.5);             // the medians'
+  EXPECT_EQ(win.SettleWave(1, 1.0), cost);  // settled once
+  const auto taken = win.Take(Calibration{});
+  ASSERT_TRUE(taken.has_value());
+  ASSERT_TRUE(taken->wave_costs[0].has_value());
+  EXPECT_DOUBLE_EQ(*taken->wave_costs[0], 1.5);
+
+  // A clear loss (1.2 tokens at a 1.5 cost) settles too; a gain near the
+  // win (1.6 tokens: 1.07 at the medians, both sides of it at the
+  // extremes) waits for the full samples.
+  CalibrationSamples loss, near;
+  for (int i = 0; i < 3; ++i) {
+    loss.Wave(2, true, 0.15);
+    loss.Wave(2, false, 0.10);
+    near.Wave(2, true, i == 0 ? 0.14 : 0.15);
+    near.Wave(2, false, i == 0 ? 0.11 : 0.10);
+  }
+  EXPECT_DOUBLE_EQ(loss.SettleWave(2, 1.2).value_or(0), 1.5);
+  EXPECT_FALSE(near.SettleWave(2, 1.6).has_value());
+  for (std::size_t i = 3; i < CalibrationSamples::kSamples; ++i) {
+    near.Wave(2, true, 0.15);
+    near.Wave(2, false, 0.10);
+  }
+  EXPECT_DOUBLE_EQ(near.SettleWave(2, 1.6).value_or(0), 1.5);
+  EXPECT_FALSE(near.SettleWave(0, 3.0).has_value());
+  EXPECT_FALSE(near.SettleWave(9, 3.0).has_value());
+}
+
+TEST(Calibration, ANarrowerWidthsPlainWavesBoundAWideWin) {
+  // No plain wave at width 4: width 2's plain waves bound its plain time
+  // from below, so 6 tokens a request against a 0.20 s verify wave win
+  // with no plain wave at width 4 (cost at most 0.20 / 0.10).
+  CalibrationSamples s;
+  for (int i = 0; i < 3; ++i) {
+    s.Wave(1, false, 0.05);
+    s.Wave(2, false, 0.10);
+    s.Wave(4, true, 0.20);
+  }
+  EXPECT_DOUBLE_EQ(s.SettleWave(4, 6.0).value_or(0), 2.0);  // to the widest narrower
+  // A bound that does not prove a win settles nothing: plain waves at the
+  // width itself are needed (a loss is never inferred from the bound).
+  CalibrationSamples t;
+  for (int i = 0; i < 3; ++i) {
+    t.Wave(1, false, 0.10);
+    t.Wave(3, true, 0.20);
+  }
+  EXPECT_FALSE(t.SettleWave(3, 2.0).has_value());
+  EXPECT_FALSE(t.SettleWave(3, 0.5).has_value());
+}
+
+TEST(Calibration, ABoundCountsOnlyNarrowerWavesReadingNoMoreContext) {
+  // Width 1's plain waves at 31K read more context than width 2's verifies
+  // near 1K (their positions summed: 31K against 2K): no bound, however
+  // much faster speculation looks against them.
+  CalibrationSamples far;
+  for (int i = 0; i < 3; ++i) {
+    far.Wave(1, false, 0.138, 31000);
+    far.Wave(2, true, 0.185, 1000);
+  }
+  EXPECT_FALSE(far.SettleWave(2, 2.0).has_value());
+  // At matched context they bound it: one member at 1.5K reads less than
+  // two at 1K or more.
+  CalibrationSamples near;
+  for (int i = 0; i < 3; ++i) {
+    near.Wave(1, false, 0.138, 1500);
+    near.Wave(2, true, 0.185, 1000);
+  }
+  EXPECT_TRUE(near.SettleWave(2, 2.0).has_value());
+  // A summed context given explicitly (members at 1K and 30K) is what counts.
+  CalibrationSamples summed;
+  for (int i = 0; i < 3; ++i) {
+    summed.Wave(1, false, 0.138, 20000);
+    summed.Wave(2, true, 0.185, 1000, 31000);
+  }
+  EXPECT_TRUE(summed.SettleWave(2, 2.0).has_value());
+  // The width's own plain waves count among the bound's: a faster one
+  // there than the narrower width's least time keeps the bound honest.
+  CalibrationSamples own;
+  for (int i = 0; i < 3; ++i) {
+    own.Wave(1, false, 0.138);
+    own.Wave(2, true, 0.185);
+  }
+  own.Wave(2, false, 0.09);
+  EXPECT_FALSE(own.SettleWave(2, 2.0).has_value());  // 2 x 0.09 / 0.185 < kEnter
+  // A deeper own plain sample (slower) does not lower the bound's cost: it
+  // is the verify median over the least plain time.
+  CalibrationSamples deep;
+  for (int i = 0; i < 3; ++i) {
+    deep.Wave(1, false, 0.10);
+    deep.Wave(2, true, 0.12);
+  }
+  deep.Wave(2, false, 0.30, 30000);
+  EXPECT_DOUBLE_EQ(deep.SettleWave(2, 3.0).value_or(0), 0.12 / 0.10);
+}
+
+TEST(Calibration, AWidthsOwnPlainWavesReplaceABound) {
+  // Width 4 settles on a bound (0.20 / 0.05 = 4.0, no plain wave of its
+  // own); eight of its own plain waves then measure 0.20 / 0.10 = 2.0.
+  CalibrationSamples s;
+  for (int i = 0; i < 3; ++i) {
+    s.Wave(1, false, 0.05);
+    s.Wave(4, true, 0.20);
+  }
+  ASSERT_DOUBLE_EQ(s.SettleWave(4, 12.0).value_or(0), 4.0);
+  EXPECT_TRUE(s.bounded(4));
+  for (int i = 0; i < 7; ++i) s.Wave(4, false, 0.10);
+  EXPECT_DOUBLE_EQ(s.SettleWave(4, 1.0).value_or(0), 4.0);  // seven: still the bound
+  s.Wave(4, false, 0.10);
+  EXPECT_DOUBLE_EQ(s.SettleWave(4, 1.0).value_or(0), 2.0);
+  EXPECT_FALSE(s.bounded(4));
+  s.Wave(4, false, 0.50);
+  EXPECT_DOUBLE_EQ(s.SettleWave(4, 1.0).value_or(0), 2.0);  // measured: held
+}
+
+TEST(Calibration, ASettledCostFollowsTheServicesOwnWaves) {
+  // A clear win settles from three of each at 1.5; it is not yet measured.
+  CalibrationSamples s;
+  for (int i = 0; i < 3; ++i) {
+    s.Wave(4, true, 0.15);
+    s.Wave(4, false, 0.10);
+  }
+  ASSERT_DOUBLE_EQ(s.SettleWave(4, 3.0).value_or(0), 1.5);
+  EXPECT_FALSE(s.measured(4));
+  // Later verifies run slower: once there are kSamples of each, the cost
+  // in force is their medians' ratio, and keeps following them.
+  for (std::size_t i = 3; i < CalibrationSamples::kSamples; ++i) {
+    s.Wave(4, true, 0.33);
+    s.Wave(4, false, 0.10);
+  }
+  EXPECT_NEAR(s.SettleWave(4, 3.0).value_or(0), 3.3, 1e-9);
+  EXPECT_TRUE(s.measured(4));
+  // The latest 64 of each form: the first turns' fall out of the window.
+  for (int i = 0; i < 64; ++i) s.Wave(4, true, 0.25);
+  EXPECT_NEAR(s.SettleWave(4, 3.0).value_or(0), 2.5, 1e-9);
+  // A record it differs from by more than kRecordedDrift is rewritten; one
+  // within it is kept.
+  Calibration recorded;
+  recorded.wave_costs[3] = 2.0;
+  const auto taken = s.Take(recorded);
+  ASSERT_TRUE(taken.has_value());
+  EXPECT_NEAR(taken->wave_costs[3].value_or(0), 2.5, 1e-9);
+  recorded.wave_costs[3] = 2.51;
+  s.Wave(4, false, 0.10);
+  const auto close = s.Take(recorded);
+  if (close) EXPECT_DOUBLE_EQ(close->wave_costs[3].value_or(0), 2.51);
+  // A record's width is measured in the service from kSamples of each, as
+  // a first settle (not explored, the record in force).
+  CalibrationSamples r;
+  for (std::size_t i = 0; i < CalibrationSamples::kSamples; ++i) {
+    r.Wave(2, true, 0.32);
+    r.Wave(2, false, 0.10);
+  }
+  EXPECT_NEAR(r.SettleWave(2, 0.0).value_or(0), 3.2, 1e-9);
+  EXPECT_TRUE(r.measured(2));
+}
+
+TEST(Calibration, ABoundSettlesInTheServiceButIsNeverRecorded) {
+  CalibrationSamples s;
+  for (int i = 0; i < 3; ++i) {
+    s.Wave(1, false, 0.05);
+    s.Wave(4, true, 0.20);
+  }
+  ASSERT_TRUE(s.SettleWave(4, 6.0).has_value());
+  EXPECT_TRUE(s.SettleWave(4, 6.0).has_value());  // settled stays settled
+  const auto taken = s.Take(Calibration{});
+  if (taken) EXPECT_FALSE(taken->wave_costs[3].has_value());
+  // A cost settled from the width's own samples is recorded.
+  CalibrationSamples m;
+  for (int i = 0; i < 3; ++i) {
+    m.Wave(2, false, 0.10);
+    m.Wave(2, true, 0.12);
+  }
+  ASSERT_TRUE(m.SettleWave(2, 3.0).has_value());
+  const auto recorded = m.Take(Calibration{});
+  ASSERT_TRUE(recorded.has_value());
+  EXPECT_DOUBLE_EQ(recorded->wave_costs[1].value_or(0), 1.2);
+}
+
+TEST(Calibration, ASettledWidthStopsExploring) {
+  WaveExploration e;
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 3, true), WaveChoice::kSpeculative);
+  e.Settle(3);
+  EXPECT_EQ(e.Choose(WaveChoice::kPlain, 3, true), WaveChoice::kPlain);
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 3, true), WaveChoice::kSpeculative);
+  EXPECT_EQ(e.Choose(WaveChoice::kSpeculative, 2, true), WaveChoice::kSpeculative);  // per width
+  e.Settle(9);  // out of range: ignored
+}
+
+TEST(Calibration, ASpeculativeWaveRightAfterAPlainOneIsNotTimeable) {
+  WaveExploration e;
+  EXPECT_TRUE(e.Timeable(2, WaveChoice::kSpeculative));
+  EXPECT_TRUE(e.Timeable(2, WaveChoice::kPlain));
+  e.Ran(2, WaveChoice::kPlain, true);
+  EXPECT_FALSE(e.Timeable(2, WaveChoice::kSpeculative));  // its drafter's catch-up
+  EXPECT_TRUE(e.Timeable(2, WaveChoice::kPlain));
+  EXPECT_TRUE(e.Timeable(3, WaveChoice::kSpeculative));  // per width
+  e.Ran(2, WaveChoice::kSpeculative, false);
+  EXPECT_TRUE(e.Timeable(2, WaveChoice::kSpeculative));
+  EXPECT_FALSE(e.Timeable(9, WaveChoice::kPlain));
 }
 
 TEST(Calibration, FullWaveCostPrefixIncludesWidthEightAndInvalidWidthsStayUnchanged) {
   llmp::config::ModelEntry entry;
   entry.name = "ds";
-  entry.overrides["wave_costs"] = std::vector<double>(7, 0);
+  entry.overrides["wave_costs"] = std::vector<double>(8, 0);
   llmp::runtime::ArtifactFacts facts;
   facts.architecture = "deepseek4";
   // The runner ceiling its spec states (DeepSeek V4 Flash 1M, Qwen3.8 256K).
@@ -940,16 +1407,16 @@ TEST(Calibration, FullWaveCostPrefixIncludesWidthEightAndInvalidWidthsStayUnchan
   facts.drafter_architecture = "dflash";
   const auto all = llmp::runtime::ResolveSettings(entry, facts, nullptr, false);
   ASSERT_TRUE(all.has_value());
-  EXPECT_EQ(all->wave_costs_override_count, 7U);
+  EXPECT_EQ(all->wave_costs_override_count, 8U);
   WaveMode counted = CountedWaveMode(*all);
   WaveExploration explore;
-  for (std::size_t i = 0; i < WaveExploration::kWaves + 1; ++i) {
-    for (std::uint32_t width = 2; width <= WaveMode::kMaxWidth; ++width) {
+  for (std::size_t i = 0; i < WaveExploration::kMostWaves + 1; ++i) {
+    for (std::uint32_t width = 1; width <= WaveMode::kMaxWidth; ++width) {
       EXPECT_EQ(explore.Choose(counted.Choose(width), width, false, *all, Calibration{}),
                 WaveChoice::kSpeculative);
     }
   }
-  for (const std::uint32_t width : {0U, 1U, 9U, 1000U}) {
+  for (const std::uint32_t width : {0U, 9U, 1000U}) {
     EXPECT_EQ(explore.Choose(WaveChoice::kPlain, width, false, *all, Calibration{}),
               WaveChoice::kPlain);
   }

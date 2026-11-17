@@ -4494,4 +4494,140 @@ TEST_F(MediaPromptLlmTest, MediaAndTokenPromptsJoinOneWave) {
   for (auto* s : {image->get(), text->get()}) ASSERT_TRUE(s->Finish());
   Close();
 }
+
+// SpeedPolicy-1: probes at a width with plain preferred. Two joined requests
+// at width 2 whose draft-verify wave costs more plain waves than it keeps
+// tokens run plain after the policy's explore waves; a probe pair follows
+// every probe_every plain waves.
+class SpeedPolicyProbeTest : public LlmFixture {
+ protected:
+  using Wave = llmp::execution::AdaptiveWaveMode;
+  static constexpr std::uint32_t kWidth2 = 2;
+
+  void StartPlainPreferred(double cost) {
+    Wave::Costs costs{};
+    costs[kWidth2] = cost;
+    wave_mode_.emplace(costs);
+    Start(/*drafters=*/true, /*speculate=*/true);
+  }
+  const Wave& Policy() const { return rt::LlmTestAccess::WaveMode(*llm_); }
+
+  // Two requests of a turn, prompts of 32 tokens, generating max_tokens[i].
+  struct Pair {
+    std::array<std::vector<std::int32_t>, 2> prompts;
+    std::array<rt::Generation, 2> outputs;
+    std::array<rt::GenerateOptions, 2> options;
+    std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  };
+  void Begin(Pair& pair, std::int32_t seed, std::array<std::uint32_t, 2> max_tokens) {
+    Open({&BranchAt(0), &BranchAt(1)});
+    for (std::size_t i = 0; i < 2; ++i) {
+      pair.prompts[i] = Prompt(32, seed + static_cast<std::int32_t>(i) * 12);
+      std::vector<float> head;
+      std::uint32_t reused = 0;
+      ASSERT_TRUE(BranchAt(i).PreparePrompt(pair.prompts[i], 0, head, reused));
+      pair.options[i].max_tokens = max_tokens[i];
+      pair.options[i].stop = false;
+      auto begun = BranchAt(i).BeginGeneration(head, pair.options[i], pair.outputs[i]);
+      ASSERT_TRUE(begun) << Failed(begun).value_or("");
+      pair.sessions[i].reset(begun->release());
+    }
+  }
+  // One wave of the pair's unfinished sessions; false once none is left.
+  bool Step(Pair& pair) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : pair.sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) return false;
+    EXPECT_TRUE(llm_->RunGenerationWave(active));
+    return true;
+  }
+  void End(Pair& pair) {
+    for (auto& session : pair.sessions) {
+      if (!session->done()) session->Cancel();
+      EXPECT_TRUE(session->Finish());
+    }
+    Close();
+  }
+};
+
+// A probe runs at a shape whose draft-verify graphs exist (the run's three
+// leading draft-verify waves ran beside its plain shape: AdaptiveWaveMode::
+// ShapeKnown; the probe runs within the pair's 4 waves below), and a pair there that still planned
+// or captured a graph (the drafter's catch-up shape after a plain run, new to each probe here) is
+// charged: that is what each probe costs, not a turn's warm-up.
+TEST_F(SpeedPolicyProbeTest, ProbePairAtAKnownShapeThatPlannedAGraphIsCharged) {
+  StartPlainPreferred(6.0);
+  Pair pair;
+  Begin(pair, 5, {900, 900});
+  // Three draft-verify waves, then plain (the cost exceeds what a verify keeps).
+  unsigned waves = 0;
+  while (Policy().seen(kWidth2) < 3 && waves++ < 16) ASSERT_TRUE(Step(pair));
+  ASSERT_EQ(Policy().Choose(kWidth2), Wave::Mode::kPlain);
+  EXPECT_EQ(Policy().charged_pairs(kWidth2), 0U);
+  // Plain waves until the probe pair is due (64 of them).
+  waves = 0;
+  while (!Policy().probing(kWidth2) && waves++ < 200) ASSERT_TRUE(Step(pair));
+  ASSERT_TRUE(Policy().probing(kWidth2));
+  ASSERT_GT(rt::LlmTestAccess::PlainWaveSeconds(*llm_, kWidth2), 0.0);  // charged against
+  const auto unsteady = rt::LlmTestAccess::UnsteadyWaves(*llm_, kWidth2);
+  const auto speculative = llm_->counts().speculative_units;
+  waves = 0;
+  while (Policy().probing(kWidth2) && waves++ < 4) ASSERT_TRUE(Step(pair));
+  EXPECT_FALSE(Policy().probing(kWidth2));
+  EXPECT_EQ(waves, 2U);  // the pair
+  EXPECT_GT(llm_->counts().speculative_units, speculative);
+  EXPECT_GT(rt::LlmTestAccess::UnsteadyWaves(*llm_, kWidth2), unsteady);
+  // The pair, its unsteady wave included, ended charged (whatever its value:
+  // the time is the machine's).
+  EXPECT_EQ(Policy().charged_pairs(kWidth2), 1U);
+  End(pair);
+}
+
+// A probe waits for a wave whose every member can fill its verify: while a
+// member's reply ends inside a verify (left < verify rows) the wave runs
+// plain (no draft-verify wave, nothing counted) and the probe stays due; the
+// next run's wave at a known shape whose members all have a verify's rows
+// left takes it.
+TEST_F(SpeedPolicyProbeTest, ProbeWaitsForWavesWhoseRepliesCanFillAVerify) {
+  StartPlainPreferred(6.0);
+  {
+    Pair pair;
+    Begin(pair, 5, {900, 900});
+    unsigned waves = 0;
+    while (!Policy().probing(kWidth2) && waves++ < 300) ASSERT_TRUE(Step(pair));
+    ASSERT_TRUE(Policy().probing(kWidth2));
+    End(pair);
+  }
+  const auto speculative = llm_->counts().speculative_units;
+  {
+    // One reply ends within a verify's rows (kVerifyRows = 8) from the start.
+    Pair pair;
+    Begin(pair, 40, {4, 40});
+    unsigned together = 0;
+    while (!pair.sessions[0]->done() && !pair.sessions[1]->done()) {
+      ASSERT_TRUE(Step(pair));
+      ++together;
+      ASSERT_LT(together, 16U);
+    }
+    EXPECT_GE(together, 2U);
+    EXPECT_EQ(llm_->counts().speculative_units, speculative);
+    EXPECT_TRUE(Policy().probing(kWidth2));
+    End(pair);
+  }
+  {
+    Pair pair;
+    Begin(pair, 70, {40, 40});
+    // A new run's first wave is plain (its shape is not known before a
+    // plain wave names it); the probe follows at the known shape.
+    ASSERT_TRUE(Step(pair));
+    EXPECT_EQ(llm_->counts().speculative_units, speculative);
+    EXPECT_TRUE(Policy().probing(kWidth2));
+    ASSERT_TRUE(Step(pair));
+    EXPECT_GT(llm_->counts().speculative_units, speculative);  // the probe's first wave
+    ASSERT_TRUE(Step(pair));
+    EXPECT_FALSE(Policy().probing(kWidth2));
+    End(pair);
+  }
+}
 }  // namespace

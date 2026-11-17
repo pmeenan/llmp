@@ -3637,6 +3637,147 @@ when no execution identity is declared; a declared or unavailable identity
 refuses those APIs. This snapshot protocol is not numerical-domain admission
 or production backend qualification.
 
+### The speed policy
+
+A speed-only feature (speculation, a fast path, a joined form) runs only
+where it wins (AGENTS.md rule 11): its measured gain over the better
+baseline is at least 1.05x (`execution::SpeedPolicy::kWin`), or a smaller
+gain proven with at least three runs per arm and non-overlapping ranges.
+Elsewhere the engine picks the baseline, and a cell where the feature
+runs slower is a failed gate. The choice is generic engine logic. It
+works from measured costs (shape, batch width, acceptance, calibration),
+never from a per-model or per-family switch. A mapping declares only
+capability and correctness envelopes. A choice that follows a moving
+estimate keeps a preference while the gain stays at or above `kWin` and
+takes one up only past `kEnter` (1.05 x 1.03), so a noisy estimate near
+the line does not flap. The feature never stays preferred below `kWin`.
+
+**Speculation** (SpeedPolicy-1) uses `execution::AdaptiveWaveMode` for
+every speculative model: learned drafters (MTP, DSpark, DFlash2) and
+history-copy drafts alike, at every width from a lone request (1) to 8.
+A draft-verify wave runs while the moving average of the tokens it
+commits per request, divided by the measured cost at that width (the
+wave's time over a plain wave's), is at least `kWin`. A verify counts only
+when it is full: it takes the whole depth its drafters were given after
+the wave's shared cap, and neither the reply's end nor the context cuts
+it (`en::DecodeOutcome::full`). Each width keeps its own average. Greedy
+waves and waves with a sampling member keep separate averages and costs.
+The scalar step (the serial chat and completion paths) follows the
+width-1 choice too. The form at each width is the policy's choice, so the
+history default is no longer tied to a family: `history_rows` is on
+wherever a model's multi-row verify is qualified (GGUF, no drafter). The
+wave costs are calibrated in service for every model
+(`runtime/calibration.h`); there are no family cost tables. At a width with
+no cost in force, speculation runs until it has three timed waves, then
+both forms run in turns of four waves (`WaveCostExploration`, plain first)
+until the width's cost is settled (`CalibrationSamples::SettleWave`), or 64
+waves have run; waves at 32,768 positions or more, which are never timed,
+do not explore. A cost settles at eight timed waves of each form (the
+medians' ratio), or after three of each where even the samples' extremes
+agree on the choice at the width's measured acceptance. A wider width whose
+speculative waves win against a narrower width's plain waves settles with
+no plain wave of its own, when those plain waves read no more context than
+any of its verifies (the members' positions summed): the same weights and
+fewer rows and cells, so that ratio is an upper bound on the cost. The
+width's own plain waves, if any, count among them, a loss is never
+inferred from the bound, and a bound holds only in its service: it is
+never recorded, and once its width's acceptance falls so that the bound
+chooses plain, eight of that width's own plain waves measure the cost,
+which replaces the bound (a bound in force all service made Qwen3.8 run
+plain at four requests against a cost of 2.54 whose measurement was 1.86,
+SpeedPolicy-1's gate). This bounds exploration's loss where speculation wins
+big (Gemma 4 31B at four requests, about seven tokens a verify) and
+where plain waves cost much more than speculative ones per token (Qwen3.8
+at one). A turn's first speculative wave pays the drafter's catch-up, so
+it is not timed, and only steady waves are timed, so the graph-capturing
+waves a shape's first uses run do not end speculation's lead.
+A verify counts whether or not its wave's owners were joined (a
+mapping may verify them alone). A settled cost takes effect at once.
+Greedy costs are also recorded for later starts; sampled costs are
+measured in each service. Eight timed waves of each form in the service
+(of the latest 64) then set the cost in force by their medians' ratio,
+replacing a record's or an early settle's (not a configured one), and keep
+following them; a record more than 1% off is rewritten (a width seen only
+in reply tails is recorded from three of each). Before a width is
+measured it takes the form of the nearest width with a measured cost and a
+decided average (the wider first: a tail of a plain wave runs plain;
+DeepSeek V4's width-2 tails took 0.13 s verifies for one token a request),
+or speculates where none has, and its exploration leads with that form;
+while plain is chosen at a width (the probe
+clock counts only those waves: not exploration's, or any while
+speculation is preferred), two probe waves follow every 64 there; a probe
+whose verifies were cut short still counts toward its pair (as one kept
+token), so a pair always ends.
+A width's average weighs its first waves equally (weight 1/seen until
+that is below 1/32), so one atypical wave at a reply's start does not
+decide it; a probe's acceptance then weighs half (the only evidence
+while plain runs). Each probe pair that leaves plain preferred doubles
+the interval (to 1,024), unless the pair's own tokens would have won, and the next interval is at least long enough
+that probes lose at most 1% of plain's time (a drafter's catch-up over a
+long plain run cost DeepSeek's probes about six plain waves each at four
+requests, where both forms tie, and 4% of its C4 decode at a fixed 64).
+A probe's charge beyond its width's cost is measured from a service's
+first three pairs whose two waves are at short context and all-OK (their
+time over a steady short-context plain wave's; the largest of the three;
+a wave that planned or captured a graph counts only at a shape known to
+have draft-verify graphs, where it is the probe's own recurring cost, such
+as a catch-up shape;
+a pair whose first wave takes speculation up again ends there and is
+charged from that wave, which paid the whole catch-up; a pair with any
+wave not timed sets nothing) and then held, so probe spacing reads no
+clock afterwards. The largest, not the median: the catch-up grows with
+the plain run before it, and the measured pairs follow the shorter
+intervals. The bound
+assumes a drafter's catch-up does not keep growing with the plain run
+past those pairs' intervals (64 to 256 waves). The causal (prompt plus
+generation) path's probes are not timed. Speculation preferred again
+starts the interval over, and leaving it starts the next interval at the
+length that bounds that probe's measured loss the same way: each return
+to speculation pays a catch-up, so an average that wanders across the
+line (DeepSeek V4 at four requests, kept 3.2-3.4 against a cost of 3.0)
+pays one charge a long plain run instead of one every 64 waves, which
+had left auto slower than either pure form there. A due probe runs only
+at a run's plain shape (the plan-cache entries its plain waves use;
+consecutive waves of the same requests form a run) beside which
+draft-verify waves already ran twice (planned, then captured, D-090);
+elsewhere it waits, keeping no count, however long (acceptance following
+resumes when such a shape occurs; a width that knows no such shape, as a
+calibrated service that started plain from its record, probes at its
+first due wave, or it would never measure an average of its own): DeepSeek V4's first probe at a new
+turn's shape took 0.63 s + 0.28 s for 26 tokens, graph building for a
+probe that then ran plain again, and r8's "run anyway after one more
+interval" probe 0.65 s (about eight plain waves).
+A width near the line (its pair's or latest eight waves' tokens a request
+over cost within 1/1.05 to 1.05) probes so its pairs' whole time, not
+only their loss, is at most 1% of plain's, and doubles the interval (to
+16,384) with each near-tie pair or run in a row: a near tie neither wins
+nor loses by probing, it spends time on it. A probe that takes speculation
+up starts a trial on its counted waves' tokens a request: once two or more
+samples' mean plus one standard error is below 1.05 x cost, plain is taken
+again at once (the average set to that mean), rather than when the slow
+average follows (DeepSeek V4 C4 ran eight draft-verify waves on one high
+probe wave at a true ratio near 1.02, SpeedPolicy-1 r8); a mean minus one
+standard error at or past it ends the trial. A calibrated service starts
+from each costed width's recorded greedy average (`wave_kept`), decided
+at once, and its recorded plain wave time (`plain_wave_ms`, what probes
+are charged against), so it starts in the recorded better form rather
+than speculating first (r8: six draft-verify waves at each start). A greedy width's
+charge is recorded with the calibration (`probe_charges`) from its first
+charged pair and as later pairs raise it, and a calibrated
+service starts with it, until its own first charged pair replaces it. A
+probe waits for a wave whose every member has a full verify's tokens left
+(one on a reply's last steps keeps no more than plain and builds a new
+shape). These probes are the policy's measurement cost.
+
+Still owed (SpeedPolicy-2, audit rows J1c, J2, J3, U7c, F4a, SampSpec):
+the choice between joined and lone owners by read class and width (J1c's
+`joined_prompt_rows`, Gemma 4's `owners_alone` rules), U7c's per-mapping
+`compact_expert_min_rows`/`vector_floats`, and SampSpec's choice of the
+sampled form (plain, host-q or device point mass) per width from the same
+calibrated unit costs. HDraft-b's fill rule (verify rows up to 8,192 past
+positions, `engine/decoding.cc`) stays an interim constant until verify
+plans are keyed by total rows (S1b-2a).
+
 ## Other pipelines
 
 The same IR, components and runner serve encoders and generators. A
