@@ -1271,12 +1271,21 @@ std::expected<Tokenizer, Error> Tokenizer::Create(TokenizerSpec spec) {
         impl->longest = std::max(impl->longest, text.size());
         continue;
       }
+      bool literal = false;
       for (const char32_t cp : cps) {
         const auto it = byte_of.find(cp);
         if (it == byte_of.end()) {
-          return fail(Rule::kVocabulary, "normal token outside the byte alphabet", id);
+          literal = true;
+          break;
         }
         bytes.push_back(static_cast<char>(it->second));
+      }
+      if (literal) {
+        // A normal token whose text is not in the byte alphabet (Cohere's emoji and symbol
+        // tokens, ids 264 to 1666 of Command-R 7B: plain vocabulary entries the GGUF types NORMAL).
+        // No merge builds it from byte symbols, so BPE never produces it, as llama.cpp's
+        // tokenizer; the model may still sample it, and it decodes as its own text.
+        bytes.assign(text);
       }
       impl->longest = std::max(impl->longest, bytes.size());
       continue;

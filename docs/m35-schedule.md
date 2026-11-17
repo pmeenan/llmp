@@ -118,7 +118,7 @@ plan routes to the owner although rule 3 would not.
 
 | ID | Item | Size | Res | Deps / conflicts | Owner? | Model |
 | --- | --- | --- | --- | --- | --- | --- |
-| F9a | Phi-3.5 + Command-R 7B real-weight Q-gate vs llama.cpp (legacy tier) | M | F, X | archived; reuse generic dense mapping | no | opus build, sonnet gates |
+| F9a (done) | Phi-3.5 + Command-R 7B real-weight Q-gate vs llama.cpp (legacy tier) | M | F, X | archived; reuse generic dense mapping | no | opus build, sonnet gates |
 | F9b | Bonsai-27B Q1_0 (+Q4_1 DSpark drafter), Ternary Q2_0/PQ2_0 vs PrismML's llama.cpp fork | M | F, X | reference container for the fork (provenance record, MIT **(inf)**) | no | opus |
 | F9c | Rotated Hadamard Bonsai-2 (`prism.hadamard.*`) instead of refusing | M | F | new IR/kernel op; after F9b | no | opus |
 | F9d | Full-weight Gemma 2 27B / Gemma 3 27B qualification (archived safetensors) | M | F, X | Gemma bounded recipes | no | opus |
@@ -175,7 +175,7 @@ Active slices: SpeedPolicy-1, KVQ4, RingW, IC-13, F8, F7d; D2f-2d is parked on R
 | Gemma 4 12B family | no mapping or gate | G4-12 (new) | none | P2d for MTP |
 | Gemma 4 E2B/E4B rest, Gemma 2/3 full weights | w4a16-ct gate vs vLLM; E2B others; no qualification | F16e-rest, F9d | none | F11-2b |
 | Gemma/Qwen drafters, MTP (Ornith, Muse, Gemma 4, Qwen3.8-27B Q8_0/BF16) | not imported or short gate only | P2a-d, P2d | SpeedPolicy-1 (policy) | SPEC |
-| Phi-3.5, Command-R 7B Q8_0; Bonsai Q1_0, Ternary; Bonsai-2 Hadamard | no real-weight comparison; Hadamard refused | F9a, F9b, F9c | none | PrismML container |
+| Bonsai Q1_0, Ternary; Bonsai-2 Hadamard | no real-weight comparison; Hadamard refused | F9b, F9c | none | PrismML container (Phi-3.5 and Command-R 7B Q8_0 served: F9a) |
 | Nemotron 3 Super NVFP4, 3.5 Lightning; Bolt-74B; Super-VL | import only; Bolt no item before INV | F11, NB (new), F13 | none | vLLM containers |
 | Llama 3.3 70B AWQ, GPTQ, ct, NVFP4 | C4 0.87-0.91 of vLLM (AWQ 20.62 vs 22.70 = 0.908; GPTQ 19.93 = 0.883); Appr. | F11 | none | C4 step GPU span |
 | Llama 3.3 FP8-dynamic, Llama 3.1 70B | no gate; 3.1 not archived | FAM-OPT (new) | none | download |

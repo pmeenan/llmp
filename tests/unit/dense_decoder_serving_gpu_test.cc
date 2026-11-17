@@ -65,7 +65,7 @@ struct Profile {
   std::uint32_t choices = 0;
 };
 
-constexpr std::array<Profile, 11> kProfiles{{
+constexpr std::array<Profile, 13> kProfiles{{
     {"Llama32_1B_Q8_0", "llama32-1b-q8_0", 128256, 2, true, 0},
     {"Llama32_1B_Q4_K_M", "llama32-1b-q4_k_m", 128256, 2, true, 0},
     {"Qwen2_FP16_C1", "qwen2-fp16", 151936, 1, false, 0},
@@ -77,6 +77,10 @@ constexpr std::array<Profile, 11> kProfiles{{
     {"Qwen2_EXL3_4_5_C1", "qwen2-exl3-4.5", 151936, 1, false, 151665},
     {"Qwen2_EXL3_4_5_C2", "qwen2-exl3-4.5", 151936, 2, true, 151665},
     {"Qwen2_EXL3_4_5_C4", "qwen2-exl3-4.5", 151936, 4, true, 151665},
+    // F9a: LongRoPE with a fused QKV and gate-up (Phi-3.5), and a parallel centred-LayerNorm block with
+    // NoPE global layers (Command-R 7B); one slot, so no joined decode (no spread is recorded).
+    {"Phi35_Q8_0", "phi35-q8_0", 32064, 1, false, 0},
+    {"CommandR7B_Q8_0", "commandr7b-q8_0", 256000, 1, false, 0},
 }};
 
 // D3a: the generic dense mapping does not promise owner_row_invariant.

@@ -25,7 +25,7 @@ if [[ "$engine" == native ]]; then
   artifact="$1" slots="$2" context="$3"; shift 3; [[ "$1" == -- ]] && shift
   mkdir -p "$(dirname "$out")"
   # F1_RUNTIME: another build's runtime (a matched speed A/B, G1).
-  python3 "$here/native.py" serve --runtime "${F1_RUNTIME:-$repo/build/spark-native/src/runtime/llmp-runtime}" \
+  python3 "$here/native.py" serve --runtime "${F1_RUNTIME:-$repo/build/${LLMP_QG_BUILD:-spark-native}/src/runtime/llmp-runtime}" \
     --store "$data/store" --artifact "$artifact" --out "$out" --slots "$slots" \
     --context "$context" --chunk "${F1_CHUNK:-0}" --alias "${LLMP_QG_ALIAS:-qwen27}" -- \
     bash -c 'exec python3 "$0" "$@" --api llmp --base "$LLMP_BASE"' "$here/bench.py" "$@" \

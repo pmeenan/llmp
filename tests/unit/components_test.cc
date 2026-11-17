@@ -5302,7 +5302,7 @@ TEST(ComponentsTest, Llama4LowFreqEqualsHighFreqAndNopeTempTuningMatchesReferenc
   }
 }
 
-TEST(ComponentsTest, LongRopeSelectsShortOrLongFactorsPerSegmentAndRecordsShapeParameters) {
+TEST(ComponentsTest, LongRopeSelectsShortOrLongFactorsByTheContextNotTheStep) {
   constexpr std::uint64_t kTestWidth = 32;
   constexpr std::uint64_t kHeads = 4;
   constexpr std::uint64_t kKvHeads = 2;
@@ -5321,19 +5321,18 @@ TEST(ComponentsTest, LongRopeSelectsShortOrLongFactorsPerSegmentAndRecordsShapeP
       facts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   ASSERT_NE(in->def->shape_parameters, nullptr);
-  EXPECT_TRUE(in->def->shape_parameter_intervals);
 
-  // Ragged step: segment 0 is short (past=2, rows=1 -> 3 <= 8), segment 1 is long (past=10, rows=1
-  // -> 11 > 8).
+  // A stateful instance's table follows its context (the cells), so no step length is a shape
+  // parameter: llama.cpp's n_ctx_seq and vLLM's max_model_len rule, no stale keys at a crossing.
+  model::ShapeParameterSink count;
+  in->def->shape_parameters(in->def->shape_geometry(*in), 1, 10, 1, count);
+  ASSERT_TRUE(count.Finish().has_value());
+  EXPECT_EQ(*count.Finish(), 0U);
+
+  // Ragged step: segment 0 stays under the original context (past 2 + 1 row <= 8), segment 1
+  // crosses it (past 10 + 1 > 8). With 64 cells (> 8) both use the long table; with 8 cells (<= 8)
+  // a step that never crosses it uses the short one.
   const planner::StepShape ragged{.segments = {Seg(0, 1, 2, 16, 1), Seg(1, 1, 10, 16, 1)}};
-  std::array<std::uint64_t, 4> p_short{};
-  std::array<std::uint64_t, 4> p_long{};
-  model::ShapeParameterSink s_short(p_short);
-  model::ShapeParameterSink s_long(p_long);
-  in->def->shape_parameters(in->def->shape_geometry(*in), 1, 2, 1, s_short);
-  in->def->shape_parameters(in->def->shape_geometry(*in), 1, 10, 1, s_long);
-  EXPECT_EQ(p_short[0], 0U);
-  EXPECT_EQ(p_long[0], 1U);
 
   std::vector<format::TensorFormat> formats(18);
   formats[0] = Vector(kTestWidth);
@@ -5349,6 +5348,14 @@ TEST(ComponentsTest, LongRopeSelectsShortOrLongFactorsPerSegmentAndRecordsShapeP
       {.shape = ragged},
   };
   Compare(*in, formats, cells, steps, 1e-5, kF16StateTolerance,
+          {{13, {1.0F, 1.5F}}, {14, {2.0F, 4.0F}}});
+  // Cells at the original context: the short table, whatever the step.
+  const std::array<std::uint64_t, 2> short_cells{8, 8};
+  const std::vector<Step> short_steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 8, 2), Seg(1, 4, 0, 8, 4)}}},
+      {.shape = {.segments = {Seg(0, 1, 2, 8, 1), Seg(1, 1, 4, 8, 1)}}},
+  };
+  Compare(*in, formats, short_cells, short_steps, 1e-5, kF16StateTolerance,
           {{13, {1.0F, 1.5F}}, {14, {2.0F, 4.0F}}});
 }
 

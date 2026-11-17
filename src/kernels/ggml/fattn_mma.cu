@@ -412,7 +412,7 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   } else if (gqa_opt) {
     plan.group = 8;
     plan.columns = d128 ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : q->ne[1] <= 4 ? 4 : 8) : 8;
-  } else if (plan.head != 128 && plan.head != 72) {
+  } else if (plan.head == 192) {  // the 8 and 32 tiles only (a two-tile unit)
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
   } else if (q->ne[1] <= 8) {
     plan.columns = 8;

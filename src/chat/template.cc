@@ -493,11 +493,17 @@ struct PinnedStops {
 // 154829 (llama.cpp lists exactly these three as end-of-generation tokens).
 // d63ad536...: unsloth/GLM-4.7-Flash-GGUF@0d32489e tokenizer.chat_template,
 // byte for byte zai-org/GLM-4.7-Flash@7dd20894's chat_template.jinja.
-constexpr std::array<PinnedStops, 2> kPinnedStops{{
+// Command-R 7B (12-2024): an assistant turn ends <|END_RESPONSE|><|END_OF_TURN_TOKEN|> (or
+// <|END_ACTION|><|END_OF_TURN_TOKEN|> for a tool call), two control tokens in a row, which the
+// probe would join into one unfindable stop. The one stop is <|END_OF_TURN_TOKEN|>, the GGUF's
+// eos_token_id 255001 (llama.cpp lists it as an end-of-generation token). 3732db8c...:
+// bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934 default tokenizer.chat_template.
+constexpr std::array<PinnedStops, 3> kPinnedStops{{
     {"a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
      {"<|return|>", "<|call|>", "<|endoftext|>"}},
     {"d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375",
      {"<|endoftext|>", "<|user|>", "<|observation|>"}},
+    {"3732db8c378e5817a7b03183b0d80baaebce13a59b3a947336fd70572ce94ef3", {"<|END_OF_TURN_TOKEN|>"}},
 }};
 
 const PinnedStops* PinnedStopsFor(std::string_view sha256) {
@@ -737,7 +743,9 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
   }
   t.how_ = How::kInterpreted;
   if (const PinnedStops* pinned = PinnedStopsFor(t.sha256_)) {
-    for (const std::string_view s : pinned->tokens) t.stop_.emplace_back(s);
+    for (const std::string_view s : pinned->tokens) {
+      if (!s.empty()) t.stop_.emplace_back(s);
+    }
     return t;
   }
   if (auto eot = EndOfTurn(*t.program_, t.tokens_, probes)) {

@@ -154,6 +154,22 @@ constexpr std::array kLlama32Q4kmSources{
                   "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83", 807694464ULL},
 };
 
+// bartowski/Phi-3.5-mini-instruct-GGUF@6d70da17e749a471ccb62ade694486011a75cda3
+// and bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934c45cb839d84c8ca01d87f1cfa51aaa3f
+// (F9a, docs/experiments/m35-f9a-phi35-commandr; sizes and digests from the
+// archive's llmp-archive.json, the file receipts the importer stores).
+constexpr std::array kPhi35Q8Sources{
+    SourceReceipt{"Phi-3.5-mini-instruct-Q8_0.gguf",
+                  "76fbf02f6fe92af57dbd818409bc8a0240026f1f3609bb405c3be94c973fb823",
+                  4061222688ULL},
+};
+
+constexpr std::array kCommandR7bQ8Sources{
+    SourceReceipt{"c4ai-command-r7b-12-2024-Q8_0.gguf",
+                  "cd7281ec7974bb5810d8f6c922801d6fff3e8bd761073942757dcef990ca9b4d",
+                  8541100160ULL},
+};
+
 // ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747 (F1,
 // docs/experiments/m35-qwen38-27b). Its three converter folds are the
 // source's own; the importer applies none.
@@ -767,6 +783,31 @@ constexpr std::array kApprovals{
              .spec = "cbf7950a9a03027877b4ff8fe5d60d0abb2ada79a3dd397b710a5b405ebc6357",
              .tied_output = true,
              .max_context = 131072,
+             .max_slots = 4},
+    // Phi-3.5-mini (F9a): LongRoPE, fused QKV and gate-up. Its envelope the
+    // Q-gate's (10,240-id depth; the runtime's 131,072 is not exercised).
+    Approval{.name = "phi35-mini-instruct-q8_0",
+             .label = "Phi 3.5 mini Q8_0",
+             .architecture = "phi3",
+             .container = "gguf",
+             .sources = kPhi35Q8Sources,
+             .tensors = 197,
+             .inventory = "98badb237725bfa360716ca4d6d0247cce1868a23dc6bed5b57351df2b8a96e3",
+             .spec = "b20a0e3abfe1651c1af9d205d92454e956d97fcece4af045152ef44a09de3a7c",
+             .tied_output = false,
+             .max_context = 10240,
+             .max_slots = 4},
+    // Command-R 7B (F9a): the GGUF's 8,192 context is the ceiling.
+    Approval{.name = "command-r7b-12-2024-q8_0",
+             .label = "Command-R 7B Q8_0",
+             .architecture = "cohere2",
+             .container = "gguf",
+             .sources = kCommandR7bQ8Sources,
+             .tensors = 258,
+             .inventory = "5a50cf4a895ea134f53a067b55efd43f26aaa4a61828a131ccba465fe52a0d8b",
+             .spec = "7faaff35fd61118ab8c3d6fd88be8d63cef3515b84374e34f876b6b72e6db240",
+             .tied_output = true,
+             .max_context = 8192,
              .max_slots = 4},
     // Qwen3.8-27B Q4_K_M, the dense hybrid (F1): its envelope the Q-gate's
     // (docs/experiments/m35-qwen38-27b/README.md): twelve owners, the

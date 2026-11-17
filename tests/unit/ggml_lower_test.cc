@@ -3217,6 +3217,52 @@ TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) 
   EXPECT_TRUE(accepts(base));
 }
 
+// F9a: heads 64, 80, 96 and 112 plan 64-row MMA tiles beyond 32 query rows (as D128), so a
+// 32-padded mask is refused by the capability check rather than failing the step's plan.
+TEST(GgmlLowerTest, CommonAttentionMaskPaddingFollowsTheSixtyFourRowTileAtEveryCommonHead) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto registry = PlanningRegistry();
+  for (const std::uint64_t head : {64U, 80U, 96U, 112U}) {
+    std::array operands{ex::OperandFormat{.operand = 0,
+                                          .encoding = Encoding::kF32,
+                                          .layout = Layout::kDense,
+                                          .ne = {head, 1100, 32, 1}},
+                        ex::OperandFormat{.operand = 1,
+                                          .encoding = Encoding::kF16,
+                                          .layout = Layout::kDense,
+                                          .ne = {head, 1280, 32, 1}},
+                        ex::OperandFormat{.operand = 2,
+                                          .encoding = Encoding::kF16,
+                                          .layout = Layout::kDense,
+                                          .ne = {head, 1280, 32, 1}},
+                        ex::OperandFormat{.operand = 3,
+                                          .encoding = Encoding::kF16,
+                                          .layout = Layout::kDense,
+                                          .ne = {1280, 1120, 1, 1}},
+                        ex::OperandFormat{.operand = ex::kOutputOperand,
+                                          .encoding = Encoding::kF32,
+                                          .layout = Layout::kDense,
+                                          .ne = {head, 32, 1100, 1}}};
+    const ir::AttnParams base{.scale = .125F, .accumulate = ir::Accumulate::kF32};
+    const auto accepts = [&] {
+      const auto found = ex::Candidates(registry, {.op = ir::Primitive(ir::Op::kAttention),
+                                                   .operands = operands,
+                                                   .rows = operands[0].ne[1],
+                                                   .k = static_cast<std::uint32_t>(head),
+                                                   .n = static_cast<std::uint32_t>(head),
+                                                   .arch = 121,
+                                                   .params = ir::ToBytes(base)});
+      return std::ranges::any_of(
+          found, [&](auto at) { return registry.at(at).name == "ggml.flash_attn_ext.mma_common"; });
+    };
+    SCOPED_TRACE(head);
+    EXPECT_FALSE(accepts());  // 1,120 mask rows: 17 whole tiles of 64 and a partial one
+    operands[3].ne[1] = 1152;
+    EXPECT_TRUE(accepts());
+  }
+}
+
 TEST(GgmlLowerTest, WidenedNormCapabilitiesGateRotationAndOutputSemantics) {
   using llmp::format::Encoding;
   using llmp::format::Layout;

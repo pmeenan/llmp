@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F9a Q-gate, phi Q8_0, phase depth, from llama.cpp's self-variance before any native run (prereg.json's rule over the 20 ordered pairs): worst hard 0, mean |dNLL| 0.03012, |PPL change| 0.0883%.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.038
+ }
+}

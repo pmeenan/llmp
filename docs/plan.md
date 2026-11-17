@@ -1134,6 +1134,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
 - [x] **F6 Comparison out of production:** exact-site recipe comparison moved to `benchmarks/` (dense decoders could not finish a prefill plan at `265c821a`); coarse, versioned rank rows in `src/`. [Record](m35-record.md#plan-entry-f6-comparison-out-of-production).
 - [x] **F7 Decode GEMV and planner cost:** measured rank rows instead of capability vetoes (GGML's MMVQ at 2–8 columns where faster, fused GLUs split where the decomposition is >5% faster; one-pass 8-column VecQ was measured slower and dropped), upstream prefetch, a row-strided `llmp.argmax`, stable op identity in digests, cheaper inference … [Record](m35-record.md#plan-entry-f7-decode-gemv-and-planner-cost).
 - [x] **F8 Boundaries and mapping language:** a vendor-free selected-operation interface, no kernel-source include cycles and a stricter boundary check; one mapping value language, one Qwen-Image VAE mapping and a shared tensor-name dictionary. [Record](m35-record.md#plan-entry-f8-boundaries-and-mapping-language).
+- [x] **F9a Phi-3.5 and Command-R 7B Q8_0:** both served and gated against llama.cpp v0.6.0 on the same GGUFs (20 quality comparisons, speed and C1/C2/C4 above 0.909 in every cell, Phi prefill 1.06x after 16- and 64-row attention tiles for heads 64/80/96/112), LongRoPE's table by context (RE-076), normal tokens outside the byte alphabet, Command-R's stop pinned, approvals added. [Report](experiments/m35-f9a-phi35-commandr/README.md). Open: speed of other common-head models under the new tiles not measured; validation refusal for LongRoPE with a window ring smaller than the context.
 - [x] **F9 Import throughput and leftovers:** one parallel post-write hash pass, reuse provenance, unknown-key policy, fuzzing of the newer routes, component-declared import transforms. [Record](m35-record.md#plan-entry-f9-import-throughput-and-leftovers).
 - [x] **F14 Test-suite audit:** obsolete, disabled and ignored tests deleted; redundant unit tests (covered lines and assertions already held by another test) merged or removed and input variants made table tests, with per-file line and branch coverage of `src/` measured before and after and not reduced. [Record](m35-record.md#plan-entry-f14-test-suite-audit).
 - [x] **F13 follow-ups:** padding head rows bounded on the device in the heads component: every greedy argmax reads each row's first tokenizer-size logits in place, so padded heads (Qwen3.8, Qwen2.5) keep device greedy in joined waves (RE-050). [Record](m35-record.md#plan-entry-f13-follow-ups).
@@ -1208,7 +1209,7 @@ live LLM step graph) and the remaining open M3.5 items close:
       decode against GPTQModel (F11b, bit-identical, `docs/experiments/m35-f11b-actorder-decode`).
       Owed: EXL3 3inst and ggml Q2_0/Q5_0/IQ1_S/IQ1_M/NVFP4/TQ1_0 on real tensors (the ggml types
       are archived since 2026-11-12, see F11b; 3inst is not);
-      real-weight reference comparisons of the model-step tests (Phi-3.5, Command-R, Bonsai,
+      real-weight reference comparisons of the model-step tests (Bonsai,
       Llama 4, gpt-oss, Nemotron-H, Muse Glimmer) and of Operation1-14, which belong to the
       families' Q-gate slices; an independent reference for the DSpark confidence head and its
       calibration (S1).

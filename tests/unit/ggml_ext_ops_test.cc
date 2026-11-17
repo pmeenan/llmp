@@ -3643,7 +3643,7 @@ TEST_F(GgmlExtOpsTest, MasklessTowerAttentionMatchesTheReference) {
     std::int64_t head, heads, rows;
     int columns;
   };
-  const std::array<Case, 9> cases = {{
+  const std::array<Case, 10> cases = {{
       {72, 16, 5, 8},
       {72, 16, 13, 16},
       {72, 16, 29, 32},
@@ -3652,9 +3652,11 @@ TEST_F(GgmlExtOpsTest, MasklessTowerAttentionMatchesTheReference) {
       // 1,024 or more rows over cells that are a multiple of 256: where a
       // masked call takes the mask pre-pass; the maskless one has none.
       {72, 16, 1024, 64},
-      {64, 12, 37, 32},
-      {64, 12, 1111, 32},
-      {64, 12, 1280, 32},
+      // D64 follows upstream's four tiles (F9a: 64 rows beyond 32 query rows, as D72).
+      {64, 12, 9, 16},
+      {64, 12, 37, 64},
+      {64, 12, 1111, 64},
+      {64, 12, 1280, 64},
   }};
   const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
   for (const Case& test : cases) {

@@ -46,6 +46,24 @@ do (`exl3_selected_test.cc` skips "the historical reconstruction pins").
 Impact: `gpu-discrete` runs of the EXL3 tests are red on main; on the Sparks
 they pass. Not fixed in D2f-1d (pre-existing, unrelated to its change).
 
+## RE-076: LongRoPE's short/long table must follow the context, not the step; Cohere's GGUF has normal tokens outside the byte alphabet  (2026-11-17, status: worked-around, slice F9a)
+
+Two quirks found serving Phi-3.5-mini and Command-R 7B Q8_0. (1) The attention step chose Phi's short
+or long factor table per step by `past + rows > original_context_length`: keys rotated before the
+crossing stayed on the short table while later queries used the long one. A 9,216-token prompt in
+512-row chunks scored PPL +1,606% against llama.cpp; as one chunk (long for every position) it
+passed. llama.cpp picks by `n_ctx_seq > original` (all positions) and vLLM by `max_model_len`; HF
+recomputes the whole cache at the crossing. The table now follows the slot's KV capacity (the
+context), so the reference's own context must match when comparing: llamacpp_logits runs with
+n_ctx = the prompt length, so a 1,024-token phase is short there and needs native context
+<= 4,096 (README of `m35-f9a-phi35-commandr`). (2) Command-R's GGUF types 1,403 emoji and symbol
+tokens (ids 264 to 1666, e.g. U+200D, U+2122) NORMAL although their text is not in the GPT-2
+byte alphabet (llama.cpp's converter would type HF added tokens differently; their origin is unverified); the tokenizer refused the vocabulary. They are now
+accepted as literal tokens no merge produces, as llama.cpp tokenizes (HF would match such text
+to them directly: a difference in tokenization of text containing those symbols, unmeasured).
+Also: Command-R's chat template ends a turn with two controls in a row, which the stop probe
+joined into an unfindable stop; pinned by template hash.
+
 ## RE-075: GGML's vector attention over Q4_0 keys scales Q's rounding error by each block's outlier  (2026-11-16, status: worked-around, slice KVQ4)
 
 `vec_dot_fattn_vec_KQ_q4_0` (fattn-common.cuh) takes the dot of K's unsigned
@@ -67,7 +85,6 @@ layer kinds, not a ring or window defect. Round 2 (Q4_0 prefill decoded to
 F16 as llama.cpp does) brings it to +74.8%, still failing; `q4_0` refuses at
 configuration until plan item KVQ4-2 finds the rest. Links:
 [m35-kvq4](experiments/m35-kvq4/README.md), [upstream/ggml.md](upstream/ggml.md).
-
 ## RE-074: The cross build assembled dav1d's AArch64 .S files as x86-64, and FFmpeg's configure could not link  (2026-11-14, status: worked-around, slice xdav1d)
 
 Workstation `cross` preset after MediaIn. `cmake/toolchains/sdk.cmake` gave

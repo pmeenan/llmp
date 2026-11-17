@@ -982,11 +982,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   } else {
     positions = f.step.Positions();
   }
+  // LongRoPE's table follows the sequence's context, as llama.cpp (n_ctx_seq above the original
+  // context) and vLLM (max_model_len) choose it, never the rows of one step: the cache holds
+  // already rotated keys, so a table that changed mid-sequence would leave the earlier keys on
+  // the other table. A stateful instance uses its KV cells' capacity (the slot's context); a
+  // stateless one, which keeps no keys, the segment's own length.
+  const std::uint64_t longrope_cells = d.longrope && !d.stateless ? CellsOf(f, 0).capacity : 0;
   const auto seg_uses_long = [&](const SegmentRows& seg) {
-    return std::uint64_t{seg.past} + seg.rows > d.yarn.context;
+    return d.stateless ? std::uint64_t{seg.past} + seg.rows > d.yarn.context
+                       : longrope_cells > d.yarn.context;
   };
   bool longrope_uniform = true;
-  bool longrope_first = rows > d.yarn.context;
+  bool longrope_first = d.stateless ? rows > d.yarn.context : longrope_cells > d.yarn.context;
   if (d.longrope && !f.step.segments().empty()) {
     longrope_first = seg_uses_long(f.step.segments().front());
     for (std::size_t s = 1; s < f.step.segments().size(); ++s) {
@@ -1342,6 +1349,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (const RefSegment& seg : io.segments) {
       max_seq_len = std::max<std::uint64_t>(max_seq_len, std::uint64_t{seg.past} + seg.rows);
     }
+    if (!d.stateless) max_seq_len = io.state_cells[0];  // the context, as the emitted step
     const std::uint16_t freq_role = max_seq_len > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
     freqs = weight(freq_role);
   } else if (d.freqs) {
@@ -1567,7 +1575,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
     const RefSegment& seg = io.segments[s];
     std::span<const float> seg_freqs = freqs;
     if (d.longrope) {
-      const bool use_long = (std::uint64_t{seg.past} + seg.rows > d.yarn.context);
+      const bool use_long = d.stateless ? std::uint64_t{seg.past} + seg.rows > d.yarn.context
+                                        : io.state_cells[0] > d.yarn.context;
       seg_freqs = weight(use_long ? kRopeFreqsLong : kRopeFreqsShort);
     }
     if (d.stateless) {
@@ -1781,7 +1790,7 @@ ShapeGeometry ShapeGeometryOf(const Instance& instance) {
   ShapeGeometry g{};
   if (d.chunked_attention && d.window != 0 && !d.stateless && !d.injected && !d.borrowed)
     g[0] |= kShapeChunked;
-  if (d.longrope) g[0] |= kShapeLongrope;
+  if (d.longrope && d.stateless) g[0] |= kShapeLongrope;  // a stateful table follows the context
   if (d.attn_temp_tuning && d.rope_dims == 0 && d.attn_temp_floor_scale > 0.0F &&
       d.attn_temp_scale > 0.0F)
     g[0] |= kShapeTemperature;

@@ -736,6 +736,22 @@ TEST(Bpe, EveryByteEncodesAndRoundTrips) {
   EXPECT_EQ(Encode(t, "é"), (std::vector<TokenId>{256}));
 }
 
+// Cohere's GGUF vocabulary types its emoji and symbol tokens (U+200D, U+2122, ...) NORMAL though
+// their text is outside the byte alphabet: accepted, never produced by BPE, decoded as their text.
+TEST(Bpe, NormalTokenOutsideTheByteAlphabetIsLiteralAndNeverEncoded) {
+  Vocab v;
+  const TokenId tm = v.Add("\xE2\x84\xA2");  // U+2122
+  v.Merge("a", "b");
+  const tok::Tokenizer t = v.Build();
+  std::string out;
+  const std::vector<TokenId> sampled{tm};
+  ASSERT_TRUE(t.Decode(sampled, {}, out).has_value());
+  EXPECT_EQ(out, "\xE2\x84\xA2");
+  const auto ids = Encode(t, "\xE2\x84\xA2");  // its three UTF-8 bytes
+  EXPECT_EQ(ids.size(), 3U);
+  EXPECT_EQ(std::ranges::count(ids, tm), 0);
+}
+
 TEST(Bpe, IgnoreMergesTakesWholePieces) {
   Vocab v;
   v.Merge("a", "b");

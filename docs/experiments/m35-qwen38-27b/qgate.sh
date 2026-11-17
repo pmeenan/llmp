@@ -73,12 +73,12 @@ EOF
   native)
     chunk="${1:-512}" suffix="${2:-}"
     [[ "$chunk" == 512 || -n "$suffix" ]] || suffix="-c$chunk"
-    python3 "$here/native.py" serve --runtime "$repo/build/spark-native/src/runtime/llmp-runtime" \
+    python3 "$here/native.py" serve --runtime "$repo/build/${LLMP_QG_BUILD:-spark-native}/src/runtime/llmp-runtime" \
       --store "$data/store" --artifact "$artifact" --out "$out/native-$phase$suffix-run" --slots 1 \
-      --context 10240 --chunk "$chunk" --alias "$alias" -- \
+      --context "${LLMP_QG_CONTEXT:-10240}" --chunk "$chunk" --alias "$alias" -- \
       bash -c 'exec python3 -I -B "$0" openai --base "$LLMP_BASE" --model "$LLMP_MODEL" "$@"' \
       "$ref/logits.py" --prompts "$out/prompts-$phase.json" --top-k 20 --engine llmpalooza \
-      --engine-pin "llmp-runtime $(sha256sum "$repo/build/spark-native/src/runtime/llmp-runtime" | cut -c1-64)" \
+      --engine-pin "llmp-runtime $(sha256sum "$repo/build/${LLMP_QG_BUILD:-spark-native}/src/runtime/llmp-runtime" | cut -c1-64)" \
       --checkpoint "$ckpt" --out "$out/native-$phase$suffix.jsonl"
     sha256sum "$out/native-$phase$suffix.jsonl" ;;
   compare)
@@ -87,7 +87,7 @@ EOF
       --report "$out/compare-$phase.json" ;;
   final)
     sha256sum "$bounds_dir/bounds-short.json" "$bounds_dir/bounds-${LLMP_QG_DEPTH_BOUNDS:-depth-v2}.json" \
-      "$repo/build/spark-native/src/runtime/llmp-runtime"
+      "$repo/build/${LLMP_QG_BUILD:-spark-native}/src/runtime/llmp-runtime"
     status=0
     for p in short depth; do
       "$0" native "$out" "$p" 512 -final

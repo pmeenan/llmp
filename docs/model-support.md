@@ -236,8 +236,8 @@ new pin or source change.
 | [Gemma 4 26B-A4B EXL3](#gemma-4-26b-a4b-and-31b) 2.54 and 4.10 bpw (`turboderp/gemma-4-26B-A4B-it-exl3`) | target | Served (M3.5 D2f-2a, on the shared engine; no drafter) | in Gemma 4's own turn, mean |dNLL| against transformers BF16 inside the truth-spread bounds on both rates (4.10 bpw 0.1855-0.1877 against 0.194; 2.54 bpw 0.4785-0.4803 against 0.485; ExLlamaV3 0.1866-0.1899 / 0.4783-0.4812); speed items open: decode 0.85-0.94x of ExLlamaV3 (fused, D2f-2c open); prefill grouped by expert (D2f-2b) 2.84-2.98x over per pair, 0.12-0.46x of ExLlamaV3 at the 128-row fallback chunk past 8,192 context, 0.79-1.37x at 2,048-row chunks (D2f-2d open) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
-| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
-| [Command-R 7B](#command-r-7b) (`c4ai-command-r-v01` / `Command-R-7B`) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
+| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Served; quality gate vs llama.cpp 10 of 10 and speed above llama.cpp (F9a, [report](experiments/m35-f9a-phi35-commandr/README.md)) | LongRoPE table by context (RE-076) |
+| [Command-R 7B](#command-r-7b) (`c4ai-command-r-v01` / `Command-R-7B`) Q8_0 | target | Served; quality gate vs llama.cpp 10 of 10 and speed within D-085 of llama.cpp (prefill and batch faster, decode 0.96x) (F9a, [report](experiments/m35-f9a-phi35-commandr/README.md)) | normal tokens outside the byte alphabet accepted; stop pinned by template hash |
 | [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
@@ -1791,14 +1791,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   LongRoPE with separate short and long factor tables and dynamic scaling factor,
   and fused gate-up SwiGLU).
 - **Checkpoint:** `bartowski/Phi-3.5-mini-instruct-GGUF@6d70da17`,
-  `Phi-3.5-mini-instruct-Q8_0.gguf` (4,061,643,840 bytes).
+  `Phi-3.5-mini-instruct-Q8_0.gguf` (4,061,222,688 bytes).
 - **Tokenizer:** Llama 2 32K SentencePiece from GGUF.
-- **Status (`Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
-  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
-  reference output comparisons and `approvals.cc` admission remain open
-  ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)). Real
-  checkpoints omit `rope.scaling.type = "longrope"` and are recognized via
-  `rope_factors_short.weight` with `original_context_length` and `attn_factor`.
+- **Status (served, F9a 2026-11-17; approved in `approvals.cc`):** artifact `7e707eef...8032e6`. Short (1,023 targets, context 4,096, short table) vs llama.cpp's five geometries: mean |dNLL| 0.0231-0.0250 (bound 0.033), hard 0, PPL change -0.43..-0.13%. Depth (9,215 targets, context 10,240, long table): 0.0299-0.0308 (bound 0.038), hard 0-1 (bound 1), PPL change -0.08..+0.01%. Speed vs llama.cpp v0.6.0 on the same GGUF (spark, 8K prefill, decode slope, C1/C2/C4; two arm orders, 3 repeats): prefill 2,910 tok/s vs 2,620-2,820 (1.06x; 64-row attention tiles, section 6 of the report), decode 29.7 vs 27.7 tok/s (1.07x), batch 49.9/87.3/137.4 vs 48.9/81.9/127.6 tok/s at C1/C2/C4 (1.02/1.07/1.08x); greedy rule held, C4 contamination clean. [Details](experiments/m35-f9a-phi35-commandr/README.md).
 
 ## Command-R 7B
 
@@ -1806,12 +1801,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   LayerNorm without bias, parallel attention + FFN block structure, output logit
   scale, and sliding-window RoPE with global NoPE layers).
 - **Checkpoint:** `bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934`,
-  `c4ai-command-r7b-12-2024-Q8_0.gguf` (8,007,178,816 bytes).
+  `c4ai-command-r7b-12-2024-Q8_0.gguf` (8,541,100,160 bytes).
 - **Tokenizer:** Cohere2 BPE (256,000 vocab).
-- **Status (`Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
-  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
-  reference output comparisons and `approvals.cc` admission remain open
-  ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
+- **Status (served, F9a 2026-11-17; approved in `approvals.cc`):** artifact `901e8734...71454a`. Short (1,023 targets) vs llama.cpp's five geometries: mean |dNLL| 0.0159-0.0174 (bound 0.021), hard 0. Depth (8,190 targets, past the 4,096 window): 0.0161-0.0165 (bound 0.021), hard 0. Speed vs llama.cpp v0.6.0 on the same GGUF (7,168-deep prefill, decode slope, C1/C2/C4): prefill 3,370 vs 2,420 tok/s (1.39x), decode 22.56 vs 23.3-23.5 tok/s (0.96-0.97x, above D-085's 0.909), batch 26.4/49.7/92.2 vs 24.8/45.3/81.8 tok/s (1.06/1.10/1.13x); greedy rule held, C4 contamination clean. [Details](experiments/m35-f9a-phi35-commandr/README.md).
 
 ## Bonsai-27B and Ternary-Bonsai-27B
 

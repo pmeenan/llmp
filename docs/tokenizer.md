@@ -107,6 +107,10 @@ fixtures retain llama.cpp `b29c606e`; new Llama 3.2 evidence uses the locked
    This corrects the previous HF ASCII-only case matching on such inputs.
 4. **BPE** on each piece's bytes in the GPT-2 byte alphabet: the lowest
    merge rank first, the leftmost on a tie, until no ranked pair remains.
+   A normal token whose text is outside the byte alphabet (Command-R 7B's ids
+   264 to 1666: emoji and symbols the GGUF types
+   NORMAL) is accepted: no merge builds it, so BPE never produces
+   it (as llama.cpp), and it decodes as its own text if sampled.
 
 **Gemma 4 GGUF BPE.** `tokenizer.ggml.model = "gemma4"` selects raw
 UTF-8 BPE; its optional `tokenizer.ggml.pre` must also be `gemma4`.
@@ -726,6 +730,12 @@ has no results yet), and without it a model given tools would go on to
 write the tool's response itself. The interpreted path's heuristic finds
 only `<turn|>`, so a Gemma 4 template no native renderer serves (Google's
 two earliest) stops at `<turn|>` and EOS alone.
+
+Command-R 7B (12-2024)'s default GGUF template, pinned by its SHA-256
+(`3732db8c...`), stops at `<|END_OF_TURN_TOKEN|>` (the GGUF's EOS, id 255001).
+The template ends a turn with `<|END_RESPONSE|>` (or `<|END_ACTION|>`) and then
+that token, two controls in a row, which the interpreted probe joins into one
+text that is no token.
 
 For an interpreted template, the stop tokens are the control token it
 places after an assistant message's content (rendering a two-message

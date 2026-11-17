@@ -1188,8 +1188,8 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
     return false;
   if (mask && key->ne[1] % 256 == 0 && query->ne[1] >= 1024) {
     // The upstream mask pre-pass reads whole query tiles. Vector uses two
-    // rows; common MMA uses32 (D128 uses64 beyond Turing).
-    const std::uint64_t columns = vector ? 2 : q.k == 128 && q.arch != 75 ? 64 : 32;
+    // rows; common MMA uses 64 beyond Turing (32 on Turing, and at D192).
+    const std::uint64_t columns = vector ? 2 : q.arch != 75 && q.k != 192 ? 64 : 32;
     if (mask->ne[1] / columns < (query->ne[1] - 1) / columns + 1) return false;
   }
   return query->ne[0] == q.k && key->ne[0] == q.k && value->ne[0] == q.n &&
