@@ -1198,6 +1198,121 @@ TEST(GgmlLowerQwen38Test, KeptNormResultsAreNotReplacedByPreparedRows) {
   }
 }
 
+// F7c: a dense NVFP4 product over the weight's split layout takes the W4A4
+// GEMM (llmp.nvfp4.gemm.cutlass) only where the stage's policy names the
+// checkpoint's declared W4A4 (product declared_fp4_inputs, which the
+// runtime sets from the artifact's declared linears) and from kNvfp4GemmMinRows on;
+// never by default, below those rows, over scale atoms, without a tensor
+// scale, or on a device without FP4 tensor cores. This registry holds
+// only the ggml family, so a W4A16 NVFP4 product has no kernel here;
+// which decode kernel takes each row count, with no row left uncovered, is
+// DecodeSelectedProducts.Nvfp4PlannerCoversEveryRowAcrossTheBands.
+TEST(GgmlLowerQwen38Test, DeclaredW4a4SelectsTheNvfp4GemmOnlyWhereItIsNamed) {
+  const ex::Registry registry = PlanningRegistry();
+  const auto chosen = [&](std::uint64_t rows, bool declared, llmp::format::Layout layout,
+                          bool tensor_scale, const pl::DeviceFacts& device,
+                          bool weight_declared = true, std::uint64_t n = 1024) -> std::string {
+    llmp::format::TensorFormat w{.encoding = llmp::format::Encoding::kNvfp4,
+                                 .layout = layout,
+                                 .shape = {.ne = {5120, n, 1, 1}, .rank = 2}};
+    w.params.tensor_scale = tensor_scale;
+    w.params.fp4_inputs = weight_declared;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({5120, rows})));
+    const auto wt = b.Weight(w, ir::WeightRef{});
+    b.Output(b.MatMul(wt, x));
+    auto g = std::move(b).Finish();
+    EXPECT_TRUE(g.has_value());
+    if (!g) return "?";
+    pl::Policy policy;
+    policy.products.declared_fp4_inputs = declared;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, device, policy);
+    if (!plan) return "";
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes)
+        if (plan->graph.node(id).key == ir::Primitive(ir::Op::kMatMul))
+          return std::string(registry.at(step.implementation).name);
+    return "";
+  };
+  using llmp::format::Layout;
+  const std::string gemm(kg::kNvfp4GemmName);
+  EXPECT_EQ(chosen(2048, true, Layout::kSplit, true, Gb10()), gemm);
+  EXPECT_EQ(chosen(kg::kNvfp4GemmMinRows, true, Layout::kSplit, true, Gb10()), gemm);
+  EXPECT_NE(chosen(kg::kNvfp4GemmMinRows - 1, true, Layout::kSplit, true, Gb10()), gemm);
+  EXPECT_NE(chosen(2048, false, Layout::kSplit, true, Gb10()), gemm);
+  EXPECT_NE(chosen(2048, true, Layout::kScaleAtoms, true, Gb10()), gemm);
+  EXPECT_NE(chosen(2048, true, Layout::kSplit, false, Gb10()), gemm);
+  // Per linear: a weight its checkpoint did not declare (a mixed
+  // checkpoint's W4A16 linear) keeps the W4A16 products.
+  EXPECT_NE(chosen(2048, true, Layout::kSplit, true, Gb10(), false), gemm);
+  // The W4A4 GEMM takes a declared weight from kNvfp4GemmMinRows on, at
+  // Llama 4 Scout's K 5120 N 5120 too.
+  EXPECT_EQ(chosen(kg::kNvfp4GemmMinRows, true, Layout::kSplit, true, Gb10(), true, 5120), gemm);
+  pl::DeviceFacts no_fp4 = Gb10();
+  no_fp4.features &= ~llmp::execution::kFp4Mma;
+  EXPECT_NE(chosen(2048, true, Layout::kSplit, true, no_fp4), gemm);
+  // The policy's text round-trips the product (a mapping's canonical rule).
+  pl::Policy declared;
+  declared.products.declared_fp4_inputs = true;
+  pl::Canonicalize(declared);
+  const std::string text = pl::ToText(declared);
+  EXPECT_NE(text.find("\nproduct declared_fp4_inputs\n"), std::string::npos) << text;
+  auto parsed = pl::ParsePolicy(text);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->products.declared_fp4_inputs);
+}
+
+// F7c: the grouped NVFP4 GEMM's forms past Qwen3.8's (input-scaled routing,
+// an ungated shared expert) quantize activations to FP4, so
+// llmp.moe.experts.cutlass takes them only where the stage's policy names
+// declared_fp4_inputs AND both expert tables' formats record their
+// checkpoint's declaration (fp4_inputs, per linear: a mixed checkpoint's
+// W4A16 experts beside W4A4 linears keep the W4A16 products). Qwen3.8's
+// form (a gate logit, weighted sum) is unchanged by either.
+TEST(GgmlLowerQwen38Test, MoeExpertsTakeTheNewFormsOnlyWhereDeclared) {
+  const ex::Registry registry = PlanningRegistry();
+  const auto at = registry.Find("llmp.moe.experts.cutlass");
+  ASSERT_TRUE(at.has_value());
+  const auto accepts = registry.at(*at).capability->accepts;
+  ASSERT_NE(accepts, nullptr);
+  const auto query = [&](bool scale_input, bool gate_logit, bool option, bool gate_up_declared,
+                         bool down_declared) {
+    std::vector<ex::OperandFormat> operands;
+    for (std::uint8_t i = 0; i < 10; ++i) {
+      if (i == 6 && !gate_logit) continue;
+      ex::OperandFormat o{.operand = i};
+      if (i < 2) {
+        o.encoding = llmp::format::Encoding::kNvfp4;
+        o.layout = llmp::format::Layout::kScaleAtoms;
+        o.params.fp4_inputs = i == 0 ? gate_up_declared : down_declared;
+      }
+      operands.push_back(o);
+    }
+    const ir::MoeExpertsParams params{
+        .glu = {.kind = ir::GluKind::kSwiGlu}, .hidden = 256, .scale_input = scale_input};
+    const std::array<std::string_view, 1> named{ex::kDeclaredFp4Inputs};
+    ex::CapabilityQuery q{.op = ir::Fused(ir::FusedKind::kMoeExperts),
+                          .operands = operands,
+                          .arch = Gb10().arch,
+                          .features = Gb10().features};
+    if (option) q.policy.options = std::span<const std::string_view>(named);
+    q.params = std::as_bytes(std::span(&params, 1));
+    return accepts(q);
+  };
+  // Qwen3.8's form: as before, declared or not.
+  EXPECT_TRUE(query(false, true, false, false, false));
+  EXPECT_TRUE(query(false, true, true, true, true));
+  for (const auto [scale_input, gate_logit] :
+       {std::pair{true, true}, std::pair{false, false}, std::pair{true, false}}) {
+    EXPECT_TRUE(query(scale_input, gate_logit, true, true, true));
+    EXPECT_FALSE(query(scale_input, gate_logit, false, true, true));
+    EXPECT_FALSE(query(scale_input, gate_logit, true, false, true));
+    EXPECT_FALSE(query(scale_input, gate_logit, true, true, false));
+    EXPECT_FALSE(query(scale_input, gate_logit, false, false, false));
+  }
+}
+
 TEST(GgmlLowerQwen38Test, ConvertCapabilityChecksScalarStridesAndSignedAddressBounds) {
   const auto* cap = kg::CapabilityOf("ggml.convert");
   ASSERT_NE(cap, nullptr);

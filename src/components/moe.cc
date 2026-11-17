@@ -513,7 +513,9 @@ constexpr std::array kRoles{
     WeightRole{.name = "routed_norm",
                .encodings = defs::kNormEncodings,
                .derived = defs::kZeroCenteredNorm},
-    WeightRole{.name = "gate_up_experts"},
+    // Each expert's gate rows, then its up rows (EmitExperts' views).
+    WeightRole{.name = "gate_up_experts",
+               .import_transform = {.expert = ExpertProjection::kGateUp}},
     WeightRole{
         .name = "gate_experts",
         .import_transform = {.expert = ExpertProjection::kGate, .stacked = "gate_up_experts"}},

@@ -2417,18 +2417,24 @@ std::optional<Gathered> GatheredAt(const MatchContext& c, TensorId t, TensorId i
 }
 
 // The shared expert's gated sum after the experts' reduce: sigmoid(logit),
-// the shared output times it, the add.
+// the shared output times it, the add. With `ungated`, also an ungated
+// shared expert's (no sg, ms or logit): its down product, a product of the
+// reduce's component, added as it is. Never another tensor: a residual add
+// of the stream (a model without a shared expert) keeps its own form.
 struct SharedSum {
   NodeId sg, ms, add;
   TensorId shared, logit;
 };
 
-std::optional<SharedSum> SharedSumAt(const MatchContext& c, NodeId reduce) {
+std::optional<SharedSum> SharedSumAt(const MatchContext& c, NodeId reduce, bool ungated = false) {
   const auto add = OnlyOf(c, c.node(reduce).out[0], Op::kAdd);
   if (!add || c.node(*add).src[0] != c.node(reduce).out[0]) {
     return std::nullopt;
   }
   const NodeId ms = Made(c, c.node(*add).src[1]);
+  if (ungated && Is(c, ms, Op::kMatMul) && c.node(ms).component == c.node(reduce).component) {
+    return SharedSum{.sg = {}, .ms = {}, .add = *add, .shared = c.node(*add).src[1], .logit = {}};
+  }
   if (!Is(c, ms, Op::kMul) || Only(c, c.node(*add).src[1]) != *add || c.taken(ms)) {
     return std::nullopt;
   }
@@ -2544,17 +2550,54 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   if (!Is(c, mi1, Op::kMatMulId) || c.node(mi1).src[2] != ids) {
     return std::nullopt;
   }
-  const NodeId ri = Made(c, c.node(mi1).src[1]);
-  if (!Is(c, ri, Op::kReshape)) {
+  // The products' input: x a slot [W, 1, T]; or (EmitExperts'
+  // scale_expert_input) x repeated a slot [W, U, T] times the routing's
+  // weights [1, U, T], the reduce's weights then ones.
+  const auto shaped = [&](TensorId t, std::uint64_t a, std::uint64_t b0, std::uint64_t b1) {
+    const ir::TensorDesc& d = c.tensor(t);
+    return d.ne(0) == a && d.ne(1) == b0 && d.ne(2) == b1 && d.ne(3) == 1;
+  };
+  const NodeId in = Made(c, c.node(mi1).src[1]);
+  NodeId ri = in;
+  NodeId rp{};
+  NodeId rw{};
+  NodeId fill{};
+  TensorId weights = er.src[1];
+  const bool scale_input = Is(c, in, Op::kMul);
+  if (scale_input) {
+    rp = Made(c, c.node(in).src[0]);
+    ri = Is(c, rp, Op::kRepeat) ? Made(c, c.node(rp).src[0]) : NodeId{};
+    rw = Made(c, c.node(in).src[1]);
+    fill = Made(c, er.src[1]);
+    if (!Is(c, ri, Op::kReshape) || !Is(c, rw, Op::kReshape) || !Is(c, fill, Op::kFill)) {
+      return std::nullopt;
+    }
+    weights = c.node(rw).src[0];
+    const std::uint64_t w = c.tensor(c.node(ri).src[0]).ne(0);
+    const std::uint64_t u = c.tensor(ids).ne(0);
+    const std::uint64_t t = c.tensor(ids).ne(1);
+    const ir::TensorDesc& fd = c.tensor(er.src[1]);
+    if (!shaped(c.node(ri).src[0], w, t, 1) || !shaped(c.node(ri).out[0], w, 1, t) ||
+        !shaped(c.node(rp).out[0], w, u, t) || !shaped(weights, u, t, 1) ||
+        !shaped(c.node(rw).out[0], 1, u, t) || !shaped(c.node(in).out[0], w, u, t) ||
+        !shaped(er.src[1], u, t, 1) || fd.format.encoding != Encoding::kF32 ||
+        c.node(fill).Params<ir::FillParams>().value != 1.0F) {
+      return std::nullopt;
+    }
+  } else if (!Is(c, ri, Op::kReshape)) {
     return std::nullopt;
   }
-  const auto sum = SharedSumAt(c, anchor);
+  const auto sum = SharedSumAt(c, anchor, true);
   if (!sum) {
     return std::nullopt;
   }
   Building b(c);
-  if (!b.Add({ri, mi1, v1,  v2,     gg->rs, gg->rp, gg->gr, mg,      gu->rs,  gu->rp,  gu->gr,
-              mu, gl,  mi2, gd->rs, gd->rp, gd->gr, anchor, sum->sg, sum->ms, sum->add})) {
+  // A scale tied to both gate and up may share one gathered chain (Add
+  // takes a node once).
+  if (!b.Add({ri, mi1, v1, v2, gg->rs, gg->rp, gg->gr, mg, gu->rs, gu->rp, gu->gr, mu, gl, mi2,
+              gd->rs, gd->rp, gd->gr, anchor, sum->add}) ||
+      (scale_input && !b.Add({rp, rw, in, fill})) ||
+      (sum->ms.valid() && !b.Add({sum->sg, sum->ms}))) {
     return std::nullopt;
   }
   const std::array<TensorId, 1> outs = {c.node(sum->add).out[0]};
@@ -2564,10 +2607,11 @@ std::optional<Match> MoeExpertsMatch(const MatchContext& c, NodeId anchor) {
   const TensorId x = c.node(ri).src[0];
   const ir::MoeExpertsParams params{
       .glu = c.node(gl).Params<ir::GluParams>(),
-      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(v1).out[0]).ne(0))};
-  const std::array<TensorId, 10> s = {c.node(mi1).src[0], c.node(mi2).src[0], x,          ids,
-                                      er.src[1],          sum->shared,        sum->logit, gg->scale,
-                                      gu->scale,          gd->scale};
+      .hidden = static_cast<std::uint32_t>(c.tensor(c.node(v1).out[0]).ne(0)),
+      .scale_input = scale_input};
+  const std::array<TensorId, 10> s = {
+      c.node(mi1).src[0], c.node(mi2).src[0], x,         ids,       weights,
+      sum->shared,        sum->logit,         gg->scale, gu->scale, gd->scale};
   const std::array<const ir::TensorDesc*, 1> o = {&c.tensor(outs[0])};
   if (!Has(c, ir::Fused(FusedKind::kMoeExperts), Descs(c, s), o, ir::ToBytes(params))) {
     return std::nullopt;

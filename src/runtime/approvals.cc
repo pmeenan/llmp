@@ -899,6 +899,9 @@ constexpr std::array kApprovals{
     // tokenizer, template, generation and processor configs, records the
     // checkpoint's own model type (`qwen3_8_flash_next`, a dialect of this
     // mapping), and its dense MXFP8 linears take U7d's import-time scale atoms.
+    // Re-imported (F7c, 2026-11-16, eee2c08a): its declared experts record
+    // the checkpoint's W4A4 as their formats' fp4_inputs (the inventory
+    // changes; payload and spec are identical).
     Approval{.name = "qwen3.8-flash-next-modelopt",
              .label = "Qwen3.8 ModelOpt",
              .architecture = "qwen4exp",
@@ -909,7 +912,7 @@ constexpr std::array kApprovals{
              .relayouts = kModelOptRelayouts,
              .tensors = 1789,
              .arrays = 192,
-             .inventory = "25706a4f3b60ac2a7b99e9adf96d619c15d9a6dc55822bd38f34c977b553e630",
+             .inventory = "26c10a1033a85592c7fac7f72ee9d5737d7bc43203c092316546053bc9686141",
              .spec = "02d130bce7462794251cc29e5554565a0ad83a398ce2776fd8078ef4b683618a",
              .max_context = 262144,
              .max_slots = kAnyOwners,

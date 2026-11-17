@@ -774,6 +774,11 @@ struct BlockSparseAttnParams {
 struct MoeExpertsParams {
   GluParams glu{};
   std::uint32_t hidden = 0;  // F
+  // kMoeExperts only (zero elsewhere): the weights (operand 4) scale each
+  // slot's input before its products, and the reduce sums the slots
+  // unweighted (components/moe.cc EmitExperts' scale_expert_input).
+  bool scale_input = false;
+  std::array<std::uint8_t, 3> reserved{};
 };
 
 // fused.lstm's (op_traits.inc): one direction of PyTorch's nn.LSTM layer.
@@ -828,7 +833,7 @@ static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
               sizeof(BlockSparseAttnParams) == sizeof(AttnParams) + 8 &&
-              sizeof(MoeExpertsParams) == sizeof(GluParams) + 4);
+              sizeof(MoeExpertsParams) == sizeof(GluParams) + 8);
 static_assert(sizeof(SinkhornPreParams) == 16 && sizeof(SpatialNormParams) == 12 &&
               sizeof(RopeSectionsParams) == 24 && sizeof(MaskPackParams) == 8 &&
               sizeof(QkAttentionParams) == 8 && sizeof(SplitModulateParams) == 8);

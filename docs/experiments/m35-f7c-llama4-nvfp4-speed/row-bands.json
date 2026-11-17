@@ -1,0 +1,4967 @@
+{
+ "format": "llmp-f7c-row-bands/1",
+ "source": "llmp_decode_templates --case nvfp4_dense, spark-b (GB10), 2026-11-16, job m35-f7c-b2-gpu (final tree: split weights, the GEMM's per-call scale atoms by SplitScalesToAtoms)",
+ "units": "microseconds: median, low, high of 7 batches; the faster of a candidate's reports where it appears twice",
+ "cells": {
+  "nvfp4 K5120 N5120 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    138.84,
+    138.38,
+    154.52
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    77.95,
+    77.61,
+    83.3
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    51.17,
+    50.98,
+    51.32
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    99.3,
+    98.79,
+    103.99
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    277.61,
+    276.17,
+    294.72
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    137.88,
+    137.65,
+    153.45
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    76.23,
+    76.12,
+    80.51
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    63.19,
+    63.11,
+    63.57
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    129.96,
+    129.47,
+    140.13
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    291.54,
+    276.57,
+    299.14
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    138.65,
+    137.91,
+    153.98
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    78.63,
+    78.55,
+    78.73
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    92.12,
+    91.79,
+    95.47
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    184.26,
+    184.16,
+    190.7
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    293.85,
+    293.22,
+    294.54
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    138.96,
+    138.71,
+    155.45
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    81.38,
+    81.34,
+    81.89
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    120.94,
+    120.89,
+    126.24
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    245.69,
+    243.01,
+    250.52
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    294.13,
+    279.03,
+    306.93
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    141.25,
+    140.6,
+    157.54
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    81.23,
+    81.01,
+    83.99
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    159.2,
+    152.5,
+    159.51
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    339.7,
+    333.14,
+    341.94
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    298.24,
+    282.38,
+    299.17
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    143.89,
+    142.8,
+    169.47
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    77.79,
+    77.66,
+    78.02
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    187.01,
+    182.56,
+    188.64
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    394.7,
+    394.0,
+    400.26
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    301.32,
+    286.57,
+    302.86
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    143.09,
+    142.93,
+    143.69
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    75.74,
+    75.64,
+    75.97
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    212.5,
+    212.39,
+    218.26
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    462.74,
+    455.59,
+    465.83
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    287.8,
+    286.08,
+    289.97
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    143.83,
+    143.41,
+    161.11
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    81.52,
+    81.39,
+    81.72
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    244.73,
+    244.57,
+    249.94
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    519.32,
+    519.03,
+    519.43
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    286.54,
+    285.39,
+    290.86
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    147.61,
+    147.19,
+    163.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    76.12,
+    75.92,
+    80.57
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    275.14,
+    275.12,
+    275.16
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    741.06,
+    740.75,
+    746.18
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    293.2,
+    292.27,
+    294.1
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    145.91,
+    145.68,
+    161.64
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    76.84,
+    76.59,
+    76.94
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    304.44,
+    304.29,
+    307.49
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    802.53,
+    802.39,
+    807.82
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    290.83,
+    290.19,
+    292.5
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    152.69,
+    145.78,
+    161.66
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    74.84,
+    74.68,
+    81.99
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    334.0,
+    333.88,
+    338.95
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    856.91,
+    856.46,
+    861.13
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    296.35,
+    295.74,
+    304.01
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    147.55,
+    147.01,
+    148.05
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    81.29,
+    81.22,
+    92.99
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    363.53,
+    363.29,
+    368.42
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    923.79,
+    923.38,
+    928.13
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    293.37,
+    292.14,
+    294.58
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    148.75,
+    147.91,
+    152.27
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    76.31,
+    75.91,
+    76.49
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    392.9,
+    392.76,
+    397.9
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    976.72,
+    976.45,
+    981.3
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    299.73,
+    299.07,
+    300.71
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    153.2,
+    152.7,
+    169.4
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    77.92,
+    77.7,
+    84.78
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    422.23,
+    422.11,
+    422.52
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1035.62,
+    1035.36,
+    1042.15
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    305.54,
+    305.19,
+    314.94
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    151.41,
+    151.31,
+    152.21
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    82.5,
+    82.4,
+    82.74
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    455.94,
+    451.3,
+    457.14
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1105.92,
+    1105.37,
+    1111.19
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    300.38,
+    299.71,
+    303.11
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    147.08,
+    146.2,
+    164.21
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    81.39,
+    81.22,
+    90.97
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    480.88,
+    480.76,
+    480.93
+   ]
+  },
+  "nvfp4 glu K5120 N5120 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1160.8,
+    1160.38,
+    1165.79
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    301.9,
+    301.49,
+    302.05
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    169.55,
+    168.74,
+    186.04
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    77.68,
+    77.35,
+    84.88
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    182.23,
+    172.62,
+    190.04
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    86.06,
+    85.69,
+    92.21
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    177.74,
+    175.74,
+    192.49
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    80.76,
+    80.45,
+    87.28
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    189.93,
+    189.38,
+    207.03
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    93.49,
+    93.09,
+    101.46
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    203.18,
+    192.76,
+    209.33
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    96.02,
+    90.45,
+    101.24
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    235.06,
+    221.14,
+    236.35
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    99.86,
+    95.07,
+    106.01
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    254.94,
+    239.58,
+    264.5
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    98.05,
+    97.3,
+    108.48
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    337.73,
+    331.19,
+    341.42
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    115.26,
+    114.86,
+    115.56
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    509.41,
+    489.24,
+    520.66
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    127.58,
+    127.07,
+    132.99
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    650.06,
+    633.06,
+    658.52
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    162.7,
+    162.28,
+    167.35
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    876.43,
+    856.6,
+    895.31
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    210.02,
+    208.62,
+    222.98
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    873.77,
+    861.04,
+    888.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    214.37,
+    211.13,
+    224.43
+   ]
+  },
+  "nvfp4 K5120 N5120 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    3202.71,
+    3196.41,
+    3233.43
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    679.27,
+    670.91,
+    686.54
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    83.78,
+    83.74,
+    87.59
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.39,
+    32.36,
+    35.45
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    9.02,
+    9.0,
+    9.03
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    16.8,
+    16.77,
+    16.84
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    167.13,
+    167.11,
+    172.61
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    84.75,
+    84.71,
+    91.01
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.84,
+    32.83,
+    32.84
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    14.76,
+    14.73,
+    14.78
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    28.17,
+    28.14,
+    28.21
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    169.83,
+    169.44,
+    175.57
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    85.18,
+    85.17,
+    85.2
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.78,
+    32.77,
+    35.16
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    21.12,
+    21.1,
+    21.15
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    41.69,
+    41.61,
+    45.72
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    170.66,
+    170.31,
+    175.87
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    85.93,
+    85.71,
+    91.97
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.84,
+    32.78,
+    35.86
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    27.48,
+    27.46,
+    27.5
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    54.4,
+    54.37,
+    54.45
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    171.54,
+    171.39,
+    177.79
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    86.7,
+    86.67,
+    86.73
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.81,
+    32.8,
+    32.81
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    35.03,
+    35.0,
+    36.23
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    94.67,
+    93.46,
+    96.06
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    173.82,
+    173.37,
+    179.89
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    87.07,
+    87.05,
+    87.11
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.83,
+    32.81,
+    32.84
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    41.28,
+    41.25,
+    44.31
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    110.46,
+    110.4,
+    112.86
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    178.22,
+    174.12,
+    180.66
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    88.03,
+    87.84,
+    94.34
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.82,
+    32.81,
+    34.43
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    47.58,
+    47.54,
+    47.61
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    127.39,
+    127.16,
+    128.68
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    181.65,
+    177.21,
+    182.06
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    87.69,
+    87.66,
+    94.29
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.82,
+    32.81,
+    32.86
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    53.72,
+    53.66,
+    53.82
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    143.92,
+    143.78,
+    146.16
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    181.8,
+    175.7,
+    182.46
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    88.85,
+    88.82,
+    94.69
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.78,
+    32.78,
+    32.82
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    60.33,
+    60.32,
+    60.38
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    149.71,
+    149.58,
+    153.09
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    182.62,
+    177.6,
+    184.33
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    89.36,
+    89.32,
+    95.72
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.79,
+    32.78,
+    34.34
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    66.55,
+    66.51,
+    66.57
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    162.12,
+    161.96,
+    169.43
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    184.55,
+    178.68,
+    185.46
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    89.76,
+    89.74,
+    89.94
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.84,
+    32.84,
+    32.86
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    72.76,
+    72.74,
+    72.85
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    178.11,
+    174.85,
+    178.59
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    181.47,
+    179.48,
+    186.8
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    90.07,
+    90.04,
+    96.56
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.8,
+    32.78,
+    37.22
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    79.07,
+    79.05,
+    79.1
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    190.97,
+    187.81,
+    191.6
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    180.67,
+    180.04,
+    186.89
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    92.08,
+    92.04,
+    97.86
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.84,
+    32.84,
+    34.49
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    85.37,
+    85.27,
+    88.38
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    201.56,
+    200.78,
+    204.66
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    184.52,
+    184.16,
+    190.8
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    92.71,
+    92.69,
+    96.9
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.86,
+    32.84,
+    35.87
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    91.72,
+    91.63,
+    95.4
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    216.56,
+    213.59,
+    217.47
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    186.7,
+    185.41,
+    192.39
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    93.02,
+    92.99,
+    93.05
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.81,
+    32.8,
+    32.81
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    97.97,
+    97.87,
+    100.55
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    230.19,
+    226.85,
+    230.93
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    190.39,
+    186.37,
+    193.25
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    93.22,
+    93.2,
+    99.67
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.82,
+    32.82,
+    32.83
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    104.25,
+    104.23,
+    107.09
+   ]
+  },
+  "nvfp4 glu K5120 N1024 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    243.03,
+    242.53,
+    245.58
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    187.8,
+    186.33,
+    193.22
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    113.67,
+    113.45,
+    117.48
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.46,
+    32.42,
+    32.49
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    114.59,
+    114.58,
+    114.65
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    32.45,
+    32.42,
+    32.46
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    118.28,
+    118.08,
+    122.85
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    33.16,
+    32.81,
+    36.72
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    122.02,
+    121.93,
+    124.98
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    33.12,
+    32.94,
+    36.3
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    126.23,
+    126.19,
+    133.24
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    33.39,
+    33.38,
+    33.4
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    126.42,
+    126.3,
+    132.19
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    33.75,
+    33.73,
+    33.76
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    126.78,
+    126.69,
+    132.45
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    34.63,
+    34.63,
+    35.19
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    130.15,
+    127.84,
+    134.93
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    35.04,
+    35.01,
+    35.05
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    146.45,
+    146.43,
+    153.38
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    37.99,
+    37.7,
+    38.02
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    151.1,
+    150.73,
+    152.47
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    40.71,
+    40.45,
+    42.14
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    178.44,
+    178.12,
+    185.67
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    53.81,
+    53.67,
+    58.59
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    180.6,
+    180.27,
+    193.64
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    54.47,
+    54.01,
+    65.94
+   ]
+  },
+  "nvfp4 K5120 N1024 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    694.64,
+    678.94,
+    706.85
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    334.88,
+    327.53,
+    341.79
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    212.97,
+    212.58,
+    228.48
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    136.78,
+    135.12,
+    145.08
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    109.67,
+    109.49,
+    109.89
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    223.51,
+    221.5,
+    233.51
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    439.05,
+    425.14,
+    458.24
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    212.75,
+    211.89,
+    228.82
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    136.89,
+    136.0,
+    143.27
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    112.61,
+    112.33,
+    113.17
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    234.88,
+    229.17,
+    240.07
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    440.22,
+    425.33,
+    466.71
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    228.55,
+    213.18,
+    229.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    132.11,
+    131.8,
+    143.79
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    142.86,
+    142.52,
+    151.05
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    300.29,
+    289.75,
+    302.83
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    444.68,
+    431.42,
+    456.31
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    226.86,
+    215.29,
+    239.56
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    141.75,
+    141.57,
+    153.09
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    192.77,
+    188.05,
+    196.37
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    388.86,
+    379.3,
+    395.25
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    444.68,
+    427.03,
+    460.69
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    218.17,
+    217.52,
+    233.82
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    141.34,
+    137.56,
+    145.68
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    246.98,
+    239.05,
+    249.99
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    559.81,
+    554.06,
+    560.99
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    451.42,
+    432.58,
+    460.34
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    216.2,
+    215.09,
+    231.09
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    141.5,
+    140.05,
+    147.6
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    292.36,
+    286.29,
+    294.27
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    649.91,
+    649.4,
+    655.22
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    433.37,
+    431.1,
+    443.03
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    222.36,
+    222.04,
+    233.5
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    143.34,
+    141.6,
+    152.64
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    341.2,
+    335.6,
+    346.14
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    753.34,
+    746.77,
+    757.2
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    444.06,
+    441.79,
+    473.55
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    216.87,
+    216.06,
+    232.43
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    146.9,
+    138.72,
+    158.52
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    386.26,
+    382.85,
+    390.52
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    840.82,
+    840.67,
+    841.95
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    436.68,
+    434.25,
+    446.44
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    219.44,
+    218.18,
+    234.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    150.28,
+    145.05,
+    155.33
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    436.81,
+    429.92,
+    440.93
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1196.36,
+    1195.93,
+    1201.59
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    439.5,
+    437.88,
+    448.83
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    225.33,
+    223.21,
+    239.26
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    142.97,
+    142.37,
+    154.92
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    486.05,
+    472.59,
+    487.05
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1287.69,
+    1287.01,
+    1295.9
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    456.52,
+    453.6,
+    462.64
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    221.59,
+    220.28,
+    225.12
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    142.81,
+    141.49,
+    152.18
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    521.49,
+    521.16,
+    526.53
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1381.27,
+    1380.97,
+    1381.49
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    445.12,
+    441.51,
+    454.46
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    230.47,
+    228.71,
+    245.67
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    148.05,
+    143.26,
+    150.32
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    567.88,
+    567.78,
+    578.61
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1475.97,
+    1475.57,
+    1480.61
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    463.87,
+    462.0,
+    468.2
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    223.42,
+    222.74,
+    240.4
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    149.15,
+    143.63,
+    154.47
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    615.19,
+    613.84,
+    624.41
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1568.3,
+    1567.86,
+    1579.06
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    455.89,
+    452.17,
+    470.25
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    231.01,
+    230.31,
+    240.41
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    144.2,
+    142.95,
+    157.09
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    665.52,
+    660.22,
+    669.34
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1662.04,
+    1661.4,
+    1666.39
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    462.38,
+    460.56,
+    468.05
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    225.6,
+    224.31,
+    232.7
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    145.0,
+    142.7,
+    154.73
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    711.54,
+    706.6,
+    721.93
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1755.84,
+    1755.45,
+    1760.29
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    450.6,
+    450.04,
+    461.87
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    238.31,
+    236.61,
+    261.08
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    144.21,
+    143.67,
+    156.18
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    757.89,
+    752.98,
+    763.42
+   ]
+  },
+  "nvfp4 glu K5120 N8192 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1849.82,
+    1849.51,
+    1854.23
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    475.95,
+    474.33,
+    491.7
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    258.48,
+    251.67,
+    259.87
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    145.01,
+    144.56,
+    156.81
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    274.05,
+    261.41,
+    284.01
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    150.7,
+    145.09,
+    156.22
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    270.9,
+    256.77,
+    275.94
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    152.39,
+    146.83,
+    159.51
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    278.97,
+    264.17,
+    287.24
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    156.54,
+    150.73,
+    162.52
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    295.78,
+    279.82,
+    296.32
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    159.49,
+    152.83,
+    168.64
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    375.18,
+    361.48,
+    394.08
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    159.93,
+    159.01,
+    172.38
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    399.82,
+    399.41,
+    423.41
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    166.07,
+    165.83,
+    177.08
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    592.9,
+    573.85,
+    598.29
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    184.9,
+    183.7,
+    185.42
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    730.51,
+    718.71,
+    744.33
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    210.83,
+    207.17,
+    213.08
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1062.22,
+    1053.65,
+    1073.46
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    249.38,
+    239.76,
+    257.49
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1419.11,
+    1404.72,
+    1448.62
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    307.78,
+    295.38,
+    318.01
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1423.75,
+    1407.16,
+    1449.86
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    302.77,
+    295.97,
+    307.9
+   ]
+  },
+  "nvfp4 K5120 N8192 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    5666.32,
+    5653.98,
+    5687.68
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    920.34,
+    911.9,
+    925.96
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    322.84,
+    280.02,
+    335.18
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    124.91,
+    123.25,
+    133.77
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    88.64,
+    88.46,
+    90.38
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    202.08,
+    199.3,
+    212.15
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    665.17,
+    647.72,
+    688.27
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    332.44,
+    327.0,
+    339.73
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    141.05,
+    135.45,
+    142.84
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    110.16,
+    109.38,
+    110.28
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    218.07,
+    216.87,
+    223.75
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    713.53,
+    698.95,
+    722.15
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    340.73,
+    338.96,
+    354.86
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    153.58,
+    153.02,
+    159.65
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    165.72,
+    165.38,
+    175.45
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    303.62,
+    293.08,
+    305.02
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    706.63,
+    694.24,
+    717.01
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    343.39,
+    341.81,
+    355.67
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    153.14,
+    152.31,
+    154.33
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    212.31,
+    210.91,
+    220.37
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    397.54,
+    394.99,
+    398.02
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    696.32,
+    684.66,
+    717.03
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    345.49,
+    344.72,
+    347.68
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    152.68,
+    150.66,
+    153.55
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    250.01,
+    243.33,
+    252.81
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    569.63,
+    562.78,
+    574.29
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    704.9,
+    693.12,
+    719.74
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    346.84,
+    346.49,
+    357.79
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    150.86,
+    150.5,
+    151.19
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    297.59,
+    289.8,
+    299.36
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    661.65,
+    658.9,
+    668.21
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    711.39,
+    696.72,
+    727.04
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    346.64,
+    345.7,
+    359.38
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    152.8,
+    152.54,
+    153.9
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    347.29,
+    339.25,
+    348.59
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    759.63,
+    755.71,
+    765.32
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    705.39,
+    694.07,
+    710.05
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    351.28,
+    350.82,
+    363.62
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    154.39,
+    153.54,
+    155.93
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    392.85,
+    383.56,
+    394.89
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    857.52,
+    852.14,
+    860.72
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    714.29,
+    701.84,
+    733.7
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    350.8,
+    349.69,
+    367.12
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    154.88,
+    153.5,
+    159.33
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    436.62,
+    432.04,
+    447.81
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1207.4,
+    1196.62,
+    1218.6
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    711.55,
+    702.02,
+    717.1
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    353.14,
+    352.49,
+    367.07
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    151.48,
+    151.06,
+    159.85
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    486.8,
+    481.59,
+    499.01
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1302.69,
+    1297.86,
+    1304.5
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    719.75,
+    705.84,
+    731.14
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    360.01,
+    357.59,
+    378.98
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    155.42,
+    154.53,
+    156.67
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    532.19,
+    529.24,
+    533.98
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1396.88,
+    1391.28,
+    1398.03
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    726.63,
+    712.01,
+    728.31
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    366.64,
+    364.77,
+    382.99
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    155.34,
+    154.26,
+    158.65
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    582.31,
+    576.58,
+    587.74
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1489.8,
+    1478.29,
+    1494.24
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    741.66,
+    730.09,
+    746.61
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    364.7,
+    362.88,
+    376.58
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    153.79,
+    152.83,
+    156.01
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    627.11,
+    623.58,
+    633.19
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1575.99,
+    1571.01,
+    1587.47
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    740.2,
+    738.83,
+    755.04
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    373.01,
+    371.1,
+    374.43
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    154.16,
+    153.78,
+    154.82
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    673.98,
+    670.92,
+    680.82
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1677.28,
+    1667.35,
+    1678.4
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    760.86,
+    749.72,
+    773.77
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    368.96,
+    367.62,
+    370.08
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    154.21,
+    154.15,
+    154.51
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    723.22,
+    718.56,
+    727.76
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1766.31,
+    1759.68,
+    1774.87
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    760.49,
+    749.52,
+    778.4
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    369.63,
+    366.63,
+    374.05
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    153.99,
+    152.04,
+    156.25
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    768.8,
+    764.96,
+    772.95
+   ]
+  },
+  "nvfp4 glu K8192 N5120 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1865.82,
+    1855.21,
+    1871.33
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    745.71,
+    744.71,
+    767.23
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    392.82,
+    380.68,
+    407.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    156.49,
+    155.0,
+    157.77
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    417.66,
+    406.74,
+    435.37
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    154.79,
+    154.48,
+    159.46
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    421.9,
+    409.45,
+    436.42
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    156.47,
+    156.06,
+    160.78
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    442.95,
+    438.11,
+    460.1
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    158.81,
+    158.68,
+    169.49
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    429.65,
+    426.17,
+    456.98
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    163.78,
+    162.77,
+    174.35
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    432.13,
+    416.14,
+    444.3
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    171.74,
+    167.22,
+    178.91
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    467.39,
+    452.07,
+    485.71
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    178.52,
+    173.64,
+    186.51
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    526.07,
+    510.82,
+    535.98
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    191.91,
+    191.56,
+    204.74
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    885.0,
+    853.78,
+    897.55
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    211.88,
+    209.7,
+    219.88
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1043.51,
+    1016.15,
+    1067.56
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    254.39,
+    246.6,
+    260.76
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1483.0,
+    1442.34,
+    1507.03
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    339.03,
+    325.2,
+    340.0
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1482.89,
+    1457.52,
+    1502.63
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    331.91,
+    326.35,
+    340.85
+   ]
+  },
+  "nvfp4 K8192 N5120 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    5181.0,
+    5155.74,
+    5198.85
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    995.71,
+    991.3,
+    1001.18
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    386.22,
+    378.8,
+    396.55
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    239.06,
+    234.34,
+    247.48
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    173.04,
+    171.91,
+    177.8
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    360.07,
+    355.03,
+    366.66
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    767.12,
+    746.77,
+    773.78
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    402.16,
+    393.83,
+    409.41
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    246.49,
+    239.61,
+    249.04
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    179.63,
+    178.34,
+    190.36
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    376.13,
+    366.17,
+    380.36
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    811.01,
+    786.65,
+    813.84
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    408.74,
+    402.46,
+    420.01
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    244.98,
+    237.55,
+    249.1
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    266.7,
+    261.28,
+    270.31
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    484.85,
+    475.89,
+    493.8
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    822.47,
+    809.99,
+    837.03
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    412.82,
+    405.97,
+    420.4
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    250.95,
+    239.3,
+    252.89
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    340.34,
+    333.19,
+    342.79
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    618.83,
+    617.96,
+    626.5
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    837.61,
+    816.34,
+    847.31
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    403.46,
+    402.04,
+    416.96
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    248.03,
+    236.96,
+    248.96
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    393.28,
+    383.01,
+    397.89
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    888.96,
+    882.96,
+    889.47
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    818.62,
+    807.47,
+    843.32
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    419.39,
+    415.85,
+    435.8
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    249.24,
+    238.78,
+    250.7
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    471.37,
+    457.6,
+    472.26
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1041.38,
+    1036.72,
+    1051.57
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    844.82,
+    831.94,
+    846.14
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    429.23,
+    421.07,
+    443.63
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    241.83,
+    239.17,
+    254.37
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    537.91,
+    530.83,
+    549.95
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1199.41,
+    1188.66,
+    1206.74
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    837.11,
+    832.03,
+    839.16
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    431.31,
+    416.61,
+    440.01
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    243.41,
+    239.22,
+    253.43
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    611.28,
+    610.77,
+    617.83
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1343.57,
+    1339.08,
+    1348.67
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    851.23,
+    835.89,
+    854.76
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    432.94,
+    423.63,
+    453.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    240.15,
+    238.98,
+    251.83
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    692.04,
+    679.8,
+    698.72
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1896.9,
+    1896.54,
+    1901.82
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    849.41,
+    844.01,
+    870.55
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    431.95,
+    423.01,
+    452.84
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    240.45,
+    239.16,
+    251.65
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    765.81,
+    753.91,
+    767.91
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2041.83,
+    2040.98,
+    2050.19
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    848.31,
+    843.48,
+    859.58
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    442.29,
+    433.15,
+    462.9
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    239.68,
+    237.94,
+    249.68
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    838.91,
+    827.43,
+    844.64
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2192.42,
+    2190.77,
+    2202.18
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    873.74,
+    868.99,
+    892.0
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    433.03,
+    422.25,
+    440.62
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    240.84,
+    240.41,
+    252.85
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    907.4,
+    901.73,
+    917.97
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2341.7,
+    2339.93,
+    2345.85
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    853.76,
+    841.78,
+    894.07
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    445.59,
+    445.17,
+    462.9
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    236.62,
+    236.29,
+    249.17
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    980.95,
+    975.59,
+    987.48
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2488.67,
+    2488.06,
+    2498.47
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    909.54,
+    896.97,
+    928.72
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    457.24,
+    441.07,
+    467.49
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    240.69,
+    240.3,
+    250.1
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1054.65,
+    1049.18,
+    1060.29
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2641.32,
+    2636.05,
+    2648.35
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    887.73,
+    881.29,
+    917.29
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    449.43,
+    438.72,
+    465.24
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    241.14,
+    239.25,
+    250.69
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1128.91,
+    1123.57,
+    1144.4
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2791.07,
+    2786.78,
+    2792.95
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    892.51,
+    881.15,
+    909.03
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    455.75,
+    440.5,
+    460.29
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    245.42,
+    240.61,
+    252.08
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1201.97,
+    1196.65,
+    1213.66
+   ]
+  },
+  "nvfp4 glu K8192 N8192 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2939.2,
+    2934.14,
+    2949.2
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    889.79,
+    882.1,
+    904.08
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    467.15,
+    452.38,
+    480.15
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    241.77,
+    240.68,
+    252.63
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    523.61,
+    517.49,
+    532.1
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    248.43,
+    240.88,
+    252.2
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    493.95,
+    476.53,
+    506.97
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    253.12,
+    246.38,
+    259.94
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    513.29,
+    507.07,
+    529.61
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    258.59,
+    248.52,
+    260.04
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    552.31,
+    538.75,
+    568.8
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    262.68,
+    252.08,
+    266.05
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    585.47,
+    570.8,
+    594.32
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    267.01,
+    261.12,
+    271.82
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    630.69,
+    607.11,
+    636.89
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    276.13,
+    268.41,
+    279.76
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1014.06,
+    987.16,
+    1034.8
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    296.4,
+    285.87,
+    297.6
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1116.16,
+    1091.01,
+    1135.02
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    311.35,
+    301.77,
+    314.73
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1694.63,
+    1664.35,
+    1711.28
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    355.42,
+    352.78,
+    367.84
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    2239.41,
+    2212.0,
+    2252.74
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    427.74,
+    425.42,
+    446.22
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    2200.76,
+    2193.83,
+    2234.0
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    430.35,
+    429.89,
+    450.26
+   ]
+  },
+  "nvfp4 K8192 N8192 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    9249.59,
+    9195.86,
+    9277.64
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1330.4,
+    1316.26,
+    1349.51
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    127.03,
+    126.97,
+    127.08
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.43,
+    47.42,
+    48.73
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    13.38,
+    13.38,
+    13.44
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    25.8,
+    25.76,
+    25.87
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    254.09,
+    253.92,
+    259.33
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    130.38,
+    130.37,
+    135.81
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.88,
+    47.87,
+    47.88
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    25.86,
+    25.8,
+    25.94
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    43.9,
+    43.84,
+    46.72
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    260.71,
+    260.64,
+    262.9
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    131.65,
+    131.59,
+    136.59
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.89,
+    47.88,
+    47.91
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    47.03,
+    47.01,
+    47.08
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    65.8,
+    65.74,
+    67.56
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    265.43,
+    263.12,
+    269.01
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    132.79,
+    132.75,
+    137.74
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.88,
+    47.85,
+    48.08
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    59.71,
+    59.68,
+    59.75
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    86.71,
+    86.64,
+    89.17
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    271.16,
+    265.59,
+    271.72
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    136.01,
+    135.25,
+    144.51
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.88,
+    47.86,
+    47.88
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    55.46,
+    55.07,
+    55.68
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    148.05,
+    147.02,
+    150.34
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    276.54,
+    272.09,
+    278.28
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    136.27,
+    136.2,
+    142.42
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.56,
+    47.55,
+    50.07
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    65.6,
+    65.18,
+    65.77
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    175.03,
+    173.83,
+    177.07
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    279.85,
+    279.12,
+    280.73
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    137.01,
+    136.95,
+    143.48
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.59,
+    47.58,
+    47.6
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    75.59,
+    74.89,
+    77.35
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    202.68,
+    200.56,
+    204.29
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    281.4,
+    273.91,
+    282.21
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    137.77,
+    137.74,
+    138.14
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.53,
+    47.52,
+    51.73
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    86.39,
+    85.78,
+    88.76
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    226.74,
+    226.58,
+    233.85
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    282.32,
+    275.5,
+    283.03
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    139.13,
+    139.08,
+    145.89
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.13,
+    47.11,
+    51.7
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    97.51,
+    96.56,
+    99.81
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    237.88,
+    234.59,
+    240.28
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    285.53,
+    279.79,
+    292.93
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    139.7,
+    139.62,
+    144.43
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.16,
+    47.14,
+    47.18
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    108.47,
+    107.86,
+    111.07
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    256.8,
+    254.1,
+    258.92
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    287.05,
+    285.86,
+    287.63
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    140.42,
+    140.37,
+    147.2
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.59,
+    47.55,
+    48.29
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    118.24,
+    117.27,
+    124.3
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    277.98,
+    274.52,
+    280.11
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    286.95,
+    282.42,
+    288.97
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    141.81,
+    140.96,
+    151.75
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.54,
+    47.52,
+    49.4
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    128.22,
+    127.4,
+    129.56
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    298.43,
+    295.09,
+    301.0
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    285.87,
+    281.87,
+    289.21
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    142.39,
+    142.31,
+    142.47
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.55,
+    47.53,
+    47.56
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    139.24,
+    137.81,
+    142.36
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    318.98,
+    315.26,
+    320.63
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    292.55,
+    286.51,
+    293.08
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    142.96,
+    142.83,
+    149.38
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.62,
+    47.6,
+    50.58
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    148.99,
+    146.74,
+    151.15
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    339.36,
+    336.75,
+    342.54
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    290.88,
+    288.27,
+    291.99
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    143.59,
+    143.53,
+    150.87
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.62,
+    47.6,
+    48.12
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    158.45,
+    157.42,
+    161.62
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    356.79,
+    356.41,
+    362.19
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    293.81,
+    288.74,
+    300.06
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    144.05,
+    143.98,
+    151.25
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.58,
+    47.56,
+    47.59
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    166.17,
+    165.72,
+    172.59
+   ]
+  },
+  "nvfp4 glu K8192 N1024 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    380.34,
+    376.64,
+    383.22
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    294.64,
+    288.02,
+    297.95
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    175.66,
+    175.59,
+    175.76
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.56,
+    47.55,
+    47.56
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    177.67,
+    177.61,
+    185.34
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.58,
+    47.57,
+    52.59
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    182.13,
+    182.08,
+    188.52
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.58,
+    47.56,
+    50.18
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    188.39,
+    188.23,
+    195.19
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    47.6,
+    47.58,
+    52.16
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    194.86,
+    194.82,
+    194.97
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    48.32,
+    48.3,
+    48.34
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    195.32,
+    195.25,
+    202.79
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    48.58,
+    48.58,
+    48.6
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    195.45,
+    195.32,
+    208.68
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    50.08,
+    50.06,
+    54.8
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    198.02,
+    197.51,
+    205.34
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    51.49,
+    51.48,
+    57.26
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    220.58,
+    220.44,
+    230.4
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    55.9,
+    55.56,
+    65.56
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    259.94,
+    244.92,
+    287.05
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    67.16,
+    67.09,
+    67.29
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    318.62,
+    303.27,
+    328.36
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    94.49,
+    94.02,
+    103.36
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    312.72,
+    298.16,
+    314.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    102.11,
+    96.92,
+    104.15
+   ]
+  },
+  "nvfp4 K8192 N1024 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1023.42,
+    1008.22,
+    1052.67
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    526.59,
+    515.38,
+    538.19
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1272.42,
+    1262.76,
+    1296.41
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    785.98,
+    774.06,
+    793.83
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    554.64,
+    545.89,
+    563.61
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1215.85,
+    1207.34,
+    1256.77
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2571.23,
+    2535.21,
+    2591.35
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1290.61,
+    1276.99,
+    1308.12
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    788.76,
+    780.87,
+    793.2
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    587.9,
+    587.42,
+    588.83
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1220.1,
+    1213.24,
+    1236.32
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2595.4,
+    2564.95,
+    2619.76
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1303.86,
+    1289.55,
+    1323.64
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    790.28,
+    779.81,
+    806.37
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    898.32,
+    894.85,
+    913.76
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1586.29,
+    1583.73,
+    1594.23
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2573.09,
+    2530.77,
+    2618.36
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1283.47,
+    1271.07,
+    1309.76
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    787.43,
+    774.16,
+    796.67
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1143.73,
+    1135.79,
+    1165.97
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2092.75,
+    2063.41,
+    2099.31
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2578.94,
+    2539.93,
+    2601.6
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1285.31,
+    1271.3,
+    1286.42
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    782.7,
+    773.48,
+    790.55
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1304.82,
+    1288.38,
+    1314.58
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    3026.41,
+    3021.39,
+    3032.57
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2599.15,
+    2571.15,
+    2618.49
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1310.19,
+    1288.39,
+    1320.31
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    788.53,
+    779.37,
+    794.13
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1552.21,
+    1538.04,
+    1566.39
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    3548.86,
+    3543.56,
+    3561.15
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2598.49,
+    2564.92,
+    2633.67
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1296.38,
+    1282.69,
+    1333.94
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    791.29,
+    779.63,
+    791.87
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1802.76,
+    1789.43,
+    1818.11
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    4076.73,
+    4071.63,
+    4080.72
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2582.72,
+    2566.03,
+    2594.72
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1299.31,
+    1290.39,
+    1325.74
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    789.89,
+    783.06,
+    797.21
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2045.52,
+    2044.83,
+    2058.88
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    4598.13,
+    4595.99,
+    4603.49
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2584.07,
+    2572.57,
+    2606.09
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1302.99,
+    1293.44,
+    1329.06
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    798.16,
+    794.86,
+    805.66
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2300.4,
+    2299.02,
+    2305.07
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    6507.25,
+    6503.23,
+    6669.61
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2586.0,
+    2546.55,
+    2605.31
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1312.61,
+    1297.92,
+    1335.63
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    798.77,
+    786.13,
+    809.01
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2551.61,
+    2543.84,
+    2707.17
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    7012.37,
+    7004.58,
+    7163.37
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2587.99,
+    2579.83,
+    2947.71
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1307.77,
+    1291.57,
+    1327.88
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    796.45,
+    786.33,
+    810.63
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2803.27,
+    2801.22,
+    2812.54
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    7521.73,
+    7520.39,
+    7665.0
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2621.29,
+    2598.97,
+    2671.31
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1296.24,
+    1277.84,
+    1606.62
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    786.54,
+    779.9,
+    815.72
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3070.26,
+    3052.03,
+    3169.77
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    8140.31,
+    8031.22,
+    8176.78
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2609.28,
+    2592.04,
+    2975.73
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1314.3,
+    1294.67,
+    1323.51
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    802.8,
+    794.28,
+    809.44
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3308.41,
+    3297.99,
+    3323.55
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    8542.06,
+    8535.26,
+    8681.04
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2629.81,
+    2587.78,
+    2970.36
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1310.78,
+    1298.17,
+    1638.97
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    810.92,
+    798.08,
+    860.04
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3569.85,
+    3555.01,
+    3581.03
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    9061.57,
+    9044.36,
+    9193.81
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2586.56,
+    2557.11,
+    2595.23
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1311.8,
+    1294.95,
+    1331.65
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    808.73,
+    789.58,
+    838.09
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3808.02,
+    3805.81,
+    3817.32
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    9697.23,
+    9558.56,
+    9713.87
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2606.06,
+    2586.5,
+    2969.31
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1308.57,
+    1299.76,
+    1350.59
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    799.92,
+    795.53,
+    815.44
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    4066.71,
+    4052.27,
+    4183.75
+   ]
+  },
+  "nvfp4 glu K8192 N28672 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    10071.1,
+    10065.09,
+    10077.82
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2592.2,
+    2565.33,
+    2639.59
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1409.08,
+    1380.19,
+    1431.12
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    792.93,
+    783.18,
+    800.38
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1441.5,
+    1419.97,
+    1460.47
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    811.63,
+    794.02,
+    826.57
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1426.84,
+    1402.96,
+    1448.92
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    817.49,
+    808.11,
+    822.42
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1498.9,
+    1472.29,
+    1529.63
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    824.98,
+    815.95,
+    829.89
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1555.81,
+    1543.69,
+    1575.92
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    837.65,
+    821.22,
+    845.46
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    3039.22,
+    3006.55,
+    3084.99
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    852.11,
+    850.74,
+    860.32
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    3044.13,
+    3034.03,
+    3125.56
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    890.47,
+    876.0,
+    897.51
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    4232.82,
+    4221.95,
+    4277.25
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    945.03,
+    930.11,
+    955.22
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    5421.6,
+    5385.2,
+    5483.13
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    990.08,
+    976.79,
+    1007.36
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    8080.49,
+    8069.56,
+    8163.44
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1076.48,
+    1070.36,
+    1082.45
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    10734.9,
+    10704.08,
+    10753.05
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1204.07,
+    1198.4,
+    1222.78
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    10967.42,
+    10913.12,
+    11030.21
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1213.35,
+    1205.56,
+    1228.61
+   ]
+  },
+  "nvfp4 K8192 N28672 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    42615.6,
+    42573.1,
+    42681.41
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    3737.52,
+    3722.21,
+    3756.88
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 1": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1364.06,
+    1335.6,
+    1394.64
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    909.81,
+    901.12,
+    912.42
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    593.55,
+    590.53,
+    594.74
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 1": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1277.3,
+    1272.95,
+    1294.19
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2695.75,
+    2673.76,
+    2713.38
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 2": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1355.19,
+    1332.16,
+    1378.06
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    905.71,
+    896.05,
+    911.17
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    609.53,
+    606.06,
+    619.04
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 2": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1680.12,
+    1662.78,
+    1688.34
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2697.03,
+    2682.71,
+    2721.98
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 3": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1343.62,
+    1328.61,
+    1383.14
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    907.27,
+    896.56,
+    922.29
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    916.8,
+    916.18,
+    933.43
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 3": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    1971.72,
+    1960.78,
+    1991.29
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2678.31,
+    2655.81,
+    2685.58
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 4": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1345.03,
+    1335.44,
+    1362.7
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    896.76,
+    887.8,
+    902.74
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1140.51,
+    1126.8,
+    1148.69
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 4": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    2298.58,
+    2276.57,
+    2307.16
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2719.9,
+    2689.12,
+    2744.33
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 5": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1368.66,
+    1345.11,
+    1380.61
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    903.84,
+    896.19,
+    921.6
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1340.34,
+    1325.88,
+    1368.7
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 5": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    3291.12,
+    3282.86,
+    3294.23
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2723.26,
+    2694.69,
+    2731.31
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 6": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1434.67,
+    1419.49,
+    1449.32
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    916.03,
+    899.77,
+    928.44
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1592.13,
+    1588.29,
+    1608.51
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 6": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    3874.06,
+    3872.27,
+    3888.66
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2849.08,
+    2843.44,
+    2865.88
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 7": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1449.52,
+    1435.78,
+    1462.06
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    902.32,
+    892.16,
+    909.93
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    1848.64,
+    1838.67,
+    1865.27
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 7": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    4310.56,
+    4303.24,
+    4317.37
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2906.96,
+    2885.25,
+    2943.32
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 8": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1482.55,
+    1465.0,
+    1504.02
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    908.6,
+    902.43,
+    924.35
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2112.99,
+    2097.57,
+    2128.27
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 8": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    4920.84,
+    4905.63,
+    4928.83
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2940.59,
+    2933.85,
+    2967.08
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 9": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1468.26,
+    1456.72,
+    1488.49
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    907.25,
+    895.1,
+    910.75
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2377.62,
+    2364.92,
+    2388.88
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 9": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    6466.62,
+    6459.37,
+    6471.74
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2912.01,
+    2889.75,
+    2931.92
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 10": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1539.22,
+    1524.98,
+    1549.11
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    900.1,
+    888.05,
+    907.55
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2631.28,
+    2617.32,
+    2652.66
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 10": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    6960.39,
+    6954.0,
+    6962.22
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    3057.76,
+    3050.84,
+    3073.83
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 11": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1475.22,
+    1459.94,
+    1500.5
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    908.14,
+    893.84,
+    916.93
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    2897.0,
+    2877.22,
+    2910.55
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 11": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    7474.5,
+    7471.2,
+    7480.69
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    2946.24,
+    2942.78,
+    2960.69
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 12": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1566.87,
+    1552.72,
+    1581.9
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    915.39,
+    902.44,
+    916.75
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3136.1,
+    3121.73,
+    3148.01
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 12": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    7987.68,
+    7983.07,
+    7997.44
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    3140.83,
+    3120.0,
+    3166.71
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 13": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1631.74,
+    1615.66,
+    1634.51
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    909.29,
+    905.22,
+    924.34
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3395.72,
+    3369.87,
+    3419.97
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 13": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    8487.19,
+    8482.94,
+    8494.56
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    3268.44,
+    3245.94,
+    3293.93
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 14": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1538.99,
+    1530.96,
+    1556.27
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    905.94,
+    895.17,
+    917.5
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3639.75,
+    3626.74,
+    3651.68
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 14": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    8997.3,
+    8992.69,
+    9009.65
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    3071.69,
+    3049.83,
+    3187.81
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 15": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1528.3,
+    1504.51,
+    1554.52
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    910.23,
+    907.67,
+    921.79
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    3902.75,
+    3890.11,
+    3914.39
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 15": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    9507.01,
+    9498.24,
+    9513.36
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    3042.09,
+    3013.15,
+    3123.92
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 16": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1640.71,
+    1623.17,
+    1679.17
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    911.07,
+    901.64,
+    954.05
+   ],
+   "llmp.decode.vector.nvfp4.split": [
+    4161.78,
+    4140.27,
+    4177.88
+   ]
+  },
+  "nvfp4 glu K28672 N8192 rows 16": {
+   "llmp.decode.vector_glu.nvfp4.split": [
+    10017.68,
+    10002.02,
+    10025.91
+   ],
+   "2x llmp.decode.matrix.nvfp4.split": [
+    3275.83,
+    3260.82,
+    3307.6
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 17": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1609.59,
+    1589.04,
+    1631.22
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    923.71,
+    906.61,
+    935.96
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 24": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1746.13,
+    1743.46,
+    1766.49
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    920.3,
+    914.27,
+    938.15
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 32": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1801.37,
+    1767.39,
+    1822.61
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    931.07,
+    913.83,
+    961.4
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 48": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1852.43,
+    1820.71,
+    1883.03
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    935.23,
+    920.23,
+    948.42
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 64": {
+   "llmp.decode.matrix.nvfp4.split": [
+    1988.04,
+    1973.76,
+    2013.18
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    941.36,
+    919.63,
+    944.25
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 96": {
+   "llmp.decode.matrix.nvfp4.split": [
+    2068.88,
+    2048.95,
+    2078.56
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    966.2,
+    950.18,
+    990.01
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 128": {
+   "llmp.decode.matrix.nvfp4.split": [
+    2198.61,
+    2185.51,
+    2208.84
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    978.07,
+    957.57,
+    1005.2
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 192": {
+   "llmp.decode.matrix.nvfp4.split": [
+    3859.21,
+    3808.19,
+    3935.36
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1071.7,
+    1051.76,
+    1082.35
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 256": {
+   "llmp.decode.matrix.nvfp4.split": [
+    4242.01,
+    4221.58,
+    4265.87
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1182.72,
+    1154.78,
+    1199.47
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 384": {
+   "llmp.decode.matrix.nvfp4.split": [
+    6550.29,
+    6504.88,
+    6599.14
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1507.59,
+    1491.45,
+    1560.09
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 511": {
+   "llmp.decode.matrix.nvfp4.split": [
+    9031.87,
+    9009.1,
+    9071.56
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1894.81,
+    1868.14,
+    1900.42
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 512": {
+   "llmp.decode.matrix.nvfp4.split": [
+    9246.57,
+    9195.88,
+    9285.07
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    1867.92,
+    1850.45,
+    1884.89
+   ]
+  },
+  "nvfp4 K28672 N8192 rows 2048": {
+   "llmp.decode.matrix.nvfp4.split": [
+    40888.75,
+    40864.41,
+    40997.23
+   ],
+   "llmp.nvfp4.gemm.cutlass": [
+    7207.02,
+    7174.19,
+    7248.65
+   ]
+  }
+ }
+}

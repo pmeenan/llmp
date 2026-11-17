@@ -1469,7 +1469,8 @@ if(LLMP_CUDA)
   llmp_gtest(decode_selected_grouped_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
   add_executable(decode_selected_products_test decode_selected_products_test.cc)
-  target_link_libraries(decode_selected_products_test PRIVATE llmp_ggml_kernels llmp_decode_selected llmp_fake_providers)
+  target_link_libraries(decode_selected_products_test PRIVATE llmp_ggml_kernels llmp_decode_selected
+                                                             llmp_fake_providers llmp_planner)
   llmp_cublas_runpath(decode_selected_products_test)
   llmp_gtest(decode_selected_products_test TEST_PREFIX unit. PROPERTIES LABELS unit)
   add_executable(routed_component_gpu_test routed_component_gpu_test.cc)

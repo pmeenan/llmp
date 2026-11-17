@@ -937,6 +937,15 @@ LLMP_GGML_RECIPE("llmp.mxfp8.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kM
                  1, ([](ConstNodes n) { return CheckMxfp8Gemm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8Gemm(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.nvfp4.gemm.cutlass", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "rows quantized to NVFP4 (row scale amax / (6 * 448), E4M3 block scales searched "
+                 "as GGML's quantize_mmq_nvfp4), then CUTLASS 4.8.1 Sm120 block-scaled NVFP4 GEMM, "
+                 "KernelTmaWarpSpecializedPingpong, tile 128x128x256, cluster 1x1x1, F32 "
+                 "PerRowLinCombPerRowBiasEltAct epilogue (row scale times tensor scale), tiles "
+                 "swizzled 8 along N past 4,096 rows",
+                 1, ([](ConstNodes n) { return CheckNvfp4Gemm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunNvfp4Gemm(launch, n[0]); }))
+
 LLMP_GGML_RECIPE(
     "llmp.hc.prep", llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
     "HcPrepKernel<combine, inject>: a token a block, a float4 column of every stream "

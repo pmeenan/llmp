@@ -238,6 +238,16 @@ bool HoldsMxfp4Weights(const ja::Artifact& artifact) {
                              [&](const ja::ExpertArray& a) { return mxfp4(a.format); });
 }
 
+bool HoldsDeclaredFp4Matrices(const ja::Artifact& artifact) {
+  const auto declared = [](const std::optional<format::TensorFormat>& f) {
+    return f && f->params.fp4_inputs;
+  };
+  return std::ranges::any_of(artifact.resources(),
+                             [&](const ja::Resource& r) { return declared(r.format); }) ||
+         std::ranges::any_of(artifact.expert_arrays(),
+                             [&](const ja::ExpertArray& a) { return declared(a.format); });
+}
+
 bool Fp4Activations(const Setting<std::string>& choice, bool drafter_stage, bool fp4_weights,
                     bool fp4_device) {
   if (!fp4_weights || !fp4_device) return false;

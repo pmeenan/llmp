@@ -288,7 +288,9 @@ __global__ void MoeGluKernel(const float4* __restrict__ gate, const float4* __re
 // Σ_j (down_j · s_down[e_j]) · w_j in expert order, plus shared ·
 // sigmoid(shared gate), four columns a thread. Without scales (null: a GGUF
 // checkpoint's experts) Σ_j down_j · w_j, GGML's unfused nodes' arithmetic
-// (a product by the weight, the slots added in order).
+// (a product by the weight, the slots added in order). Without weights or
+// a shared gate (null: input-scaled routing, an ungated shared expert)
+// each is 1, an exact product.
 __global__ void MoeCombineKernel(const float4* __restrict__ down,
                                  const std::int32_t* __restrict__ ids,
                                  const float* __restrict__ down_scale,
@@ -305,7 +307,7 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
   const std::int64_t c4 = i % width4;
   float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (int j = 0; j < used; ++j) {
-    const float w = weights[(t * used) + j];
+    const float w = weights != nullptr ? weights[(t * used) + j] : 1.0f;
     const float4 d = down[(((t * used) + j) * width4) + c4];
     float4 e;
     if (down_scale == nullptr) {
@@ -321,7 +323,7 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
       acc = make_float4(acc.x + e.x, acc.y + e.y, acc.z + e.z, acc.w + e.w);
     }
   }
-  const float g = Sigmoid(shared_gate[t]);
+  const float g = shared_gate != nullptr ? Sigmoid(shared_gate[t]) : 1.0f;
   const float4 s = shared[i];
   dst[i] = make_float4(acc.x + __fmul_rn(s.x, g), acc.y + __fmul_rn(s.y, g),
                        acc.z + __fmul_rn(s.z, g), acc.w + __fmul_rn(s.w, g));
@@ -1913,19 +1915,22 @@ std::expected<void, KernelFailure> RunMoeCombine(LaunchContext& launch, ggml_ten
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* down = node->src[0];
     const ggml_tensor* ids = node->src[1];
-    // Unscaled (LlmpOpInt 0): the scale's slot left out.
-    const bool unscaled = LlmpOpInt(node, 0) == 1;
-    const int at = unscaled ? 2 : 3;
-    const ggml_tensor* scale = unscaled ? nullptr : node->src[2];
+    // Unscaled, unweighted or ungated (LlmpOpInt 0, 1, 2): those slots
+    // left out.
+    int at = 2;
+    const ggml_tensor* scale = LlmpOpInt(node, 0) == 1 ? nullptr : node->src[at++];
+    const ggml_tensor* weights = LlmpOpInt(node, 1) == 1 ? nullptr : node->src[at++];
+    const ggml_tensor* shared = node->src[at++];
+    const ggml_tensor* gate = LlmpOpInt(node, 2) == 1 ? nullptr : node->src[at];
     const std::int64_t total4 = ggml_nelements(node) / 4;
     MoeCombineKernel<<<Blocks(total4, kThreads), kThreads, 0, context.stream()>>>(
         static_cast<const float4*>(down->data), static_cast<const std::int32_t*>(ids->data),
         scale != nullptr ? static_cast<const float*>(scale->data) : nullptr,
-        static_cast<const float*>(node->src[at]->data),
-        static_cast<const float4*>(node->src[at + 1]->data),
-        static_cast<const float*>(node->src[at + 2]->data), static_cast<float4*>(node->data),
-        static_cast<int>(down->ne[0] / 4), static_cast<int>(down->ne[1]),
-        static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
+        weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
+        static_cast<const float4*>(shared->data),
+        gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
+        static_cast<float4*>(node->data), static_cast<int>(down->ne[0] / 4),
+        static_cast<int>(down->ne[1]), static_cast<int>(ids->nb[1] / sizeof(std::int32_t)),
         scale != nullptr ? static_cast<int>(scale->ne[0]) : 0, total4);
   });
 }

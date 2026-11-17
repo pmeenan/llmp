@@ -2263,7 +2263,46 @@ split sources' values element for element. The relayout's encoding list
 (`expert_relayout.cc`) names NVFP4, MXFP8 and MXFP4 and the importer relays
 out any of them by tensor role. Native tensor-core grouped products read
 NVFP4 atoms; format-ladder decoders also execute MXFP8 and MXFP4 atom
-tables. Dense NVFP4 linears are not relaid out.
+tables. Dense NVFP4 linears are not relaid out, declared W4A4 or not. A
+checkpoint declares a linear W4A4, for every architecture, where a ModelOpt checkpoint
+(`NVFP4`, or an NVFP4 layer of `MIXED_PRECISION`) writes a static
+`<name>.input_scale` beside `<name>.weight` (a stacked expert projection
+`<m>.<p>_input_scale` beside `<m>.<p>`), `W4A16_NVFP4` none
+(`import/expert_relayout.h` DeclaredFp4Weights). The declaration is per
+linear: the importer records it as the weight format's `fp4_inputs`
+(dense matrices and expert tables alike; artifact-format.md), so a mixed
+checkpoint keeps its undeclared linears and experts off FP4
+activations. The runtime sets the stage's `product
+declared_fp4_inputs` where the artifact holds such a weight on a device
+with FP4 MMA (`runtime` HoldsDeclaredFp4Matrices); no mapping may name it
+(spec::ValidateMapping); the W4A4 implementations take a weight only with
+both. Affected archived checkpoints (F7c's inventory): Llama 4 Scout,
+Llama 3.3 70B (every linear), Qwen3.8 27B and Mistral Medium 3.5 (MLPs),
+Gemma 4 31B (MLPs), GLM-5.3 (3 dense MLPs) and Nemotron 3 Super (one);
+Qwen3.8 Flash Next, Muse Glimmer, Ornith, Nemotron 3.5 Lightning and Gemma
+4 26B have no dense NVFP4 linear with an `input_scale`. Such a matrix (K a
+multiple of 64, N of 4, a tensor scale) runs `llmp.nvfp4.gemm.cutlass`
+from `kNvfp4GemmMinRows` (5, measured) rows, the dense W4A4 block-scaled
+GEMM (`kernels/ggml/nvfp4_cutlass.cu`; activations quantized to NVFP4
+with a dynamic per-row scale, row amax / (6 · 448), never the checkpoint's
+static `input_scale`); below it the decode family reads the split matrix
+as for any NVFP4 checkpoint. The GEMM reads its weight's split block
+scales and moves them into CUTLASS's scale atoms in a transient per-call
+workspace (`SplitScalesToAtoms`, a block a 128-row group's 8 KiB run of atoms through shared memory)
+before the GEMM. This is execution, not a load-time relayout (D-108,
+D-113 keep relayouts at import): storing the atoms would serve the GEMM
+alone and cost the decode rows, which read the split layout faster (F7c
+measured the vector kernels over atoms 2-17% slower at 2-4 rows and
+Llama 3.3 70B decode below main with atoms), while the move is a pass over
+1/8 of the code bytes: on the GB10 it costs the GEMM 4-26% at 6 to 64
+rows, -4 to +12% at 512 and 0-15% at 2,048 against atoms stored at
+import (F7c's sweep, Llama 4 Scout's and Llama 3.3 70B's linears), and
+the row band below already includes it. On the GB10 an
+NVFP4 weight's vector kernels (either layout) take at most
+`Nvfp4VectorRows` rows outside D-092 verify plans (7 for a weight of N
+5120 or more outputs, 15 below; measured), the tiles beyond (F7c's row-band sweep,
+[prereg](experiments/m35-f7c-llama4-nvfp4-speed/prereg.json)). Other
+NVFP4 checkpoints keep split dense matrices.
 
 Dense MXFP8 matrices also take `scale_atoms` when K and N are multiples
 of 128 (zero payload growth), except declared row-lookup tables and their

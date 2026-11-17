@@ -508,6 +508,7 @@ SelectionView::SelectionView(const execution::Registry& registry, const DeviceFa
       ranks_(RanksFor(policy, device.device_class)) {
   for (const auto& pattern : Patterns())
     if (!Disabled(policy, pattern.name)) enabled_options_.push_back(pattern.name);
+  if (policy.products.declared_fp4_inputs) enabled_options_.push_back(execution::kDeclaredFp4Inputs);
 }
 
 void SelectionView::Forward(const ir::Graph& before, const ir::Graph& after,

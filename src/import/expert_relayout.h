@@ -21,12 +21,15 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "import/checkpoint.h"
 #include "import/error.h"
 #include "import/indexed_parts.h"
 
@@ -37,7 +40,9 @@ struct ModelSpec;
 
 namespace llmp::import {
 
-enum class ExpertProjection : std::uint8_t { kGate, kUp, kDown, kOther };
+// kGateUp: a table stacked at its source, each expert's gate rows then its
+// up rows (relaid out as the stacked table a gate and up make).
+enum class ExpertProjection : std::uint8_t { kGate, kUp, kDown, kOther, kGateUp };
 
 // One routed-expert table among a normalization's outputs: a kMatrices
 // assembly of every part (a matrix a source), its role, and the names its
@@ -75,12 +80,13 @@ bool RelaysOut(const format::TensorFormat& table);
 
 // Rewrites `outputs`: each listed table that RelaysOut becomes its
 // kScaleAtoms form (a gate with its MoE's up of the same format stacked,
-// the up's output removed), and its tensor scales an F32 [experts] kScalars
-// output appended. Split NVFP4 tables that cannot form whole scale atoms
-// retain their packed bytes and separate the same scalar vectors. Other
-// tables stay as they are. Output indices after the
-// first rewritten one change. Refuses a listed output that is not a whole
-// expert table or one listed twice.
+// the up's output removed; a table stacked at its source, kGateUp, marked
+// stacked = 2 where each half is whole atoms, else kept split), and its
+// tensor scales an F32 [experts] kScalars output appended (a kGateUp
+// table's one vector, which its gate and its up both read). Split NVFP4 tables that cannot form
+// whole scale atoms retain their packed bytes and separate the same scalar vectors. Other tables
+// stay as they are. Output indices after the first rewritten one change. Refuses a listed output
+// that is not a whole expert table or one listed twice.
 std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     std::vector<TensorAssembly>& outputs, std::span<const ExpertTable> tables);
 
@@ -95,6 +101,20 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
 // Declared lookup-table roles stay split, including copied or tied tables.
 std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
                                                const spec::Mapping& mapping);
+
+// The weights whose checkpoint declares FP4 activations (D-130's
+// carve-out), a per-linear quantization fact: a ModelOpt checkpoint's
+// `<name>.weight` with a `<name>.input_scale` beside it (ModelOpt's W4A4
+// NVFP4, also inside MIXED_PRECISION, writes one; W4A16_NVFP4 none), and a
+// stacked expert projection `<m>.<p>` with `<m>.<p>_input_scale`.
+std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source);
+// Whether every source of `matrix`'s codes is such a declared weight: the
+// importer then sets its format's fp4_inputs (the declaration's record,
+// runtime HoldsDeclaredFp4Matrices). Dense NVFP4 matrices keep the split
+// layout either way (the W4A4 GEMM moves their scales into atoms per
+// call).
+bool DeclaresFp4Inputs(const TensorAssembly& matrix, const Checkpoint& source,
+                       const std::set<std::string, std::less<>>& declared);
 
 // A row-gathered table (an embedding or side table: the caller names it by
 // role) of a block-scaled encoding a device kernel reads row-interleaved

@@ -3,7 +3,7 @@
 
 // Single-slot screens through the real Server and Llm on the published v1
 // Qwen3.8 artifacts (tests/support/v1_frozen.h V1Store: the native ModelOpt
-// target 64c47e5e with its MTP drafter bb49b7da, and the GGUF import
+// target eee2c08a with its MTP drafter bb49b7da, and the GGUF import
 // b31c469e). Two arms of one binary draft and judge their own outputs and
 // must agree bit for bit; the GGUF publication arm is asserted against its
 // frozen digests (tests/unit/data/v1_frozen/qwen38_gguf.json). No
@@ -206,13 +206,13 @@ struct FixtureFile {
 };
 constexpr std::array kFixtureFiles{
     FixtureFile{kModelOpt,
-                "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/index.json",
-                8240513ULL, "eadb02ab211bc8e7126717ac21c1d6f3e819eadba0948c0164941b5f8a8f0807"},
+                "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/index.json",
+                8243777ULL, "8a6fed0abe1e34a0e51df99a8731a9e874871fbfbf7f90593416b9b2543cf92c"},
     FixtureFile{kModelOpt,
-                "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/manifest.json",
-                69229ULL, "b5e817e6b4bd1dcc1e6df8f513dd6be528c8882a81326e8a218d23b917a4a829"},
+                "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/manifest.json",
+                69190ULL, "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4"},
     FixtureFile{kModelOpt,
-                "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/meta/config.json",
+                "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/meta/config.json",
                 109897ULL, "2d655dfa625c3c018f9685031367bc83f8532d3faf3333d7c838b2bdc13b8a7e"},
     FixtureFile{kGguf,
                 "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8/index.json",
@@ -244,11 +244,11 @@ constexpr std::array kFixtureFiles{
     // artifacts, owner 2026-11-16); nothing reads the staged checkpoint.
     FixtureFile{
         kModelOpt,
-        "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/meta/tokenizer.json",
+        "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/meta/tokenizer.json",
         12809320ULL, "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"},
     FixtureFile{
         kModelOpt,
-        "64c47e5eacc0ef547217076b43121d34cf799b13ae30c6e8b142bef22bae00ff/meta/chat_template.jinja",
+        "eee2c08a82eb71d7a1298d8c7a52364f28550b09e099f3b27fe66f533290ffa4/meta/chat_template.jinja",
         8952ULL, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"},
 };
 

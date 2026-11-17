@@ -208,7 +208,14 @@ bool AcceptsProduct(const execution::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsVector(const execution::CapabilityQuery& q) {
-  return AcceptsProduct(q) && (q.policy.vector_rows == 0 || q.rows <= q.policy.vector_rows);
+  if (!AcceptsProduct(q) || (q.policy.vector_rows != 0 && q.rows > q.policy.vector_rows))
+    return false;
+  // An NVFP4 weight's vector kernels give way to the tiles past the
+  // device's measured rows (launch.h Nvfp4VectorRows) wherever the plan
+  // need not be row-invariant; a D-092 verify plan keeps them to 16 rows.
+  const auto* w = Operand(q, 0);
+  return q.row_invariant || w == nullptr || w->encoding != Encoding::kNvfp4 ||
+         q.rows <= Nvfp4VectorRows(q.arch, w->ne[1]);
 }
 // Only an explicitly sealed ordinary product can select this approximate recipe.
 // In particular, default and shape-only queries must never acquire it.

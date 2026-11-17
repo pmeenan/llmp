@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -1698,6 +1699,46 @@ TEST(IrTest, FusedFlagsAndReservedBytesAreChecked) {
                  std::array{b.Input(F32({4, 2})), b.Input(F32({8, 2})), b.Input(F32({8}))}, p, {});
     EXPECT_EQ(ErrorOf(b), GraphError::kParams);
   }
+}
+
+// MoeExpertsParams' scale_input (byte 12) is moe_experts' flag, 0 or 1;
+// the other kinds of the struct hold it and its reserved bytes zero.
+TEST(IrTest, MoeExpertsScaleInputIsMoeExpertsFlagAlone) {
+  TensorDesc source;
+  source.format = F32({4, 2});
+  source.nb = NaturalStrides(source.format);
+  const std::array tensors{source};
+  const auto infer = [&](FusedKind kind, std::size_t offset, std::byte value) {
+    const auto key = Fused(kind);
+    std::vector<TensorId> sources(Traits(key)->required_sources, TensorId{0});
+    ParamBytes params{};
+    params[offset] = value;
+    return Infer(key, params, sources, tensors, {});
+  };
+  const auto refused = [&](FusedKind kind, std::size_t offset, std::byte value,
+                           std::string_view why) {
+    SCOPED_TRACE(std::format("{} byte {}", FusedKindName(kind), offset));
+    const auto result = infer(kind, offset, value);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().error, GraphError::kParams);
+    EXPECT_NE(result.error().detail.find(why), std::string::npos) << result.error().detail;
+  };
+  refused(FusedKind::kMoeExperts, 12, std::byte{2}, "flag at byte 12");
+  for (const std::size_t at : {13U, 14U, 15U}) {
+    refused(FusedKind::kMoeExperts, at, std::byte{1}, "reserved parameter byte");
+  }
+  for (const FusedKind kind : {FusedKind::kMatMulIdGlu, FusedKind::kRoutedExperts}) {
+    for (const std::size_t at : {12U, 13U, 14U, 15U}) {
+      refused(kind, at, std::byte{1}, "reserved parameter byte");
+    }
+  }
+  // Set, the flag passes its check (the stand-in sources fail later, on
+  // their shapes, never on the parameters).
+  const auto accepted = infer(FusedKind::kMoeExperts, 12, std::byte{1});
+  ASSERT_FALSE(accepted);
+  EXPECT_NE(accepted.error().error, GraphError::kParams) << accepted.error().detail;
+  // The gate logit (source 6) is optional: six sources suffice.
+  EXPECT_EQ(Traits(Fused(FusedKind::kMoeExperts))->required_sources, 6U);
 }
 
 // A plan constant given its content digests by it: the partitioner's

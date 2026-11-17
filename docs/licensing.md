@@ -316,11 +316,15 @@ production through the backend's selected-operation source. Shipped binaries
 carry ExLlamaV3's MIT text
 ([below](#exllamav3-gemm-kernels-in-the-core-m2)). CUTLASS 4.8.1
 (BSD-3-Clause, lock component `cutlass`, headers only; M3's Qwen3.8
-prefill) is included by three llmpalooza units: `src/kernels/ggml/moe_cutlass.cu`
-(Apache-2.0), which instantiates its SM120 block-scaled NVFP4 grouped GEMM
-for the routed experts, `src/kernels/ggml/mxfp8_cutlass.cu` (Apache-2.0),
-its SM120 block-scaled MXFP8 GEMM for the dense products, and
-`llmp_ops.cc`, which reads only
+prefill) is included by four llmpalooza units: `src/kernels/ggml/moe_cutlass.cu`,
+which instantiates its SM120 block-scaled NVFP4 grouped GEMM for the routed
+experts, `src/kernels/ggml/mxfp8_cutlass.cu`, its SM120 block-scaled MXFP8
+GEMM for the dense products, and `src/kernels/ggml/nvfp4_cutlass.cu` (slice
+F7c), its SM120 block-scaled NVFP4 GEMM for a checkpoint's declared-W4A4
+dense products, each tagged `BSD-3-Clause AND Apache-2.0` with NVIDIA's
+copyright line beside ours because its kernel configuration adapts CUTLASS
+examples 79a, 79c and 79d (rule 12; text in `LICENSES/BSD-3-Clause.txt`),
+and `llmp_ops.cc` (Apache-2.0), which reads only
 `cutlass/version.h` to pin the version the expert layout follows. Since
 D-096 the runtime links the engine and so GGML's and CUTLASS's kernels:
 both are `use: product` in the lock, and the package carries GGML's MIT

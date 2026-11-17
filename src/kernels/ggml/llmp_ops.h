@@ -170,6 +170,7 @@ enum class LlmpOp : std::uint8_t {
   kConvTranspose1dGemm,
   kLstm,
   kSample,
+  kNvfp4Gemm,
 };
 
 class LaunchContext;
@@ -278,6 +279,15 @@ inline constexpr std::int64_t kMxfp8VecColumns = 8;
 // join up to four requests' verify rows. Each
 // column's arithmetic is the eight-column kernel's.
 inline constexpr std::int64_t kMxfp8VecWaveColumns = 16;
+// The rows from which llmp.nvfp4.gemm.cutlass runs (a checkpoint-declared
+// W4A4 product): the smallest measured count from which, at every measured
+// count and shape, it ran at least 1.05 times the faster W4A16 product
+// over the weight's split layout (vector or tiles) with disjoint ranges,
+// its time including the per-call scale atoms (benchmarks/decode_templates
+// --case nvfp4_dense on the GB10, slice F7c: Llama 4 Scout's and Llama 3.3
+// 70B's linears, rows 1 to 2,048; 1.07x to 1.4x at 5 rows, 1.5x to 3.1x
+// from 8). At 4 rows it lost on the N 1024 shapes.
+inline constexpr std::uint64_t kNvfp4GemmMinRows = 5;
 
 // Builders. `codes` I8 [k, n], `x` F32 [k, t]. Scales are row-major I8
 // [k / 32, n], or with scale_atoms, a flat I8 plane of SwizzledScaleBytes.
@@ -342,8 +352,9 @@ ggml_tensor* MoeGlu(ggml_context* context, ggml_tensor* gate, ggml_tensor* up, g
 // `down` F32 [width, used, t], `ids` as MoeGlu's, `down_scale` F32
 // [experts] (or null: experts without global scales, a GGUF checkpoint's,
 // whose sum is GGML's unfused nodes' without the scale's product),
-// `weights` F32 [1, used, t], `shared` F32 [width, t], `shared_gate` F32
-// [1, t] (before its sigmoid): F32 [width, t].
+// `weights` F32 [1, used, t] (or null: an unweighted sum), `shared` F32
+// [width, t], `shared_gate` F32 [1, t] (before its sigmoid; or null: the
+// shared product added as it is): F32 [width, t].
 ggml_tensor* MoeCombine(ggml_context* context, ggml_tensor* down, ggml_tensor* ids,
                         ggml_tensor* down_scale, ggml_tensor* weights, ggml_tensor* shared,
                         ggml_tensor* shared_gate);
@@ -606,8 +617,14 @@ ggml_tensor* MoeQuantize(ggml_context* context, ggml_tensor* x, ggml_tensor* rou
 ggml_tensor* MoeGemm(ggml_context* context, ggml_tensor* a, ggml_tensor* route,
                      ggml_tensor* weights, std::int64_t n, std::uint64_t codes_offset,
                      std::uint64_t scales_offset);
+// `slot_weights` F32 [1, used, t] (or null): each slot's gate and up
+// products times its weight first (input-scaled routing: the activation
+// quantizations are scale-invariant per row, so W · (w x) is w · (W x) up to
+// rounding).
 ggml_tensor* MoeGluQuantize(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
-                            ggml_tensor* route, ggml_tensor* gate_scale, ggml_tensor* up_scale);
+                            ggml_tensor* route, ggml_tensor* gate_scale, ggml_tensor* up_scale,
+                            ggml_tensor* slot_weights = nullptr);
+// `weights` or `shared_gate` null: as MoeCombine's.
 ggml_tensor* MoeCombineSorted(ggml_context* context, ggml_tensor* d, ggml_tensor* a,
                               ggml_tensor* route, ggml_tensor* down_scale, ggml_tensor* weights,
                               ggml_tensor* shared, ggml_tensor* shared_gate);
@@ -616,11 +633,12 @@ ggml_tensor* MoeGemv(ggml_context* context, ggml_tensor* weights, ggml_tensor* x
                      std::uint64_t codes_offset, std::uint64_t scales_offset);
 // llmp.moe.gemv's SwiGLU form over a block of 2 · f rows (gate rows,
 // then up rows): silu(gate · gate_scale[e]) · (up · up_scale[e]), F32
-// [f, used, t].
+// [f, used, t]. With `slot_weights` F32 [1, used, t], gate and up are
+// each times the slot's weight first (as MoeGluQuantize's).
 ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_tensor* x,
                            ggml_tensor* ids, std::int64_t f, ggml_tensor* gate_scale,
                            ggml_tensor* up_scale, std::uint64_t codes_offset,
-                           std::uint64_t scales_offset);
+                           std::uint64_t scales_offset, ggml_tensor* slot_weights = nullptr);
 // Whether a llmp.moe.gemv node is the SwiGLU form.
 bool IsMoeGemvSwiglu(const ggml_tensor* node);
 // The most tokens a graph's own llmp.moe.gemv takes (past them, the
@@ -716,6 +734,27 @@ std::expected<void, KernelFailure> RunMxfp8Swizzle(LaunchContext& launch, ggml_t
 std::expected<std::uint64_t, KernelFailure> PlanMxfp8Gemm(const LaunchContext& launch,
                                                           const ggml_tensor* node);
 std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tensor* node);
+
+// A dense NVFP4 product of a checkpoint that declared W4A4 (D-130's
+// carve-out; nvfp4_cutlass.h): `x` F32 rows [k, t] (16-byte aligned, at
+// a stride of a row or more), the weight's split parts as bytes (`codes`
+// k / 2 · n, `scales` its n rows of k / 16 E4M3 scales, `tensor_scale` its
+// 4-byte F32 scale): F32 [n, t]. The step quantizes each row to NVFP4 (a
+// row scale amax / (6 · 448), each 16 values' E4M3 scale searched as
+// GGML's quantize_mmq_nvfp4 does: llmp.moe.quantize's arithmetic) into
+// pool scratch, moves the weight's scales into the scale atoms CUTLASS
+// reads (pool scratch, per call), then runs the block-scaled GEMM with the
+// row's scale times the tensor scale applied to its outputs. k a multiple
+// of 64, n of 4.
+ggml_tensor* Nvfp4Gemm(ggml_context* context, ggml_tensor* x, ggml_tensor* codes,
+                       ggml_tensor* scales, ggml_tensor* tensor_scale, std::int64_t n);
+std::expected<void, KernelFailure> CheckNvfp4Gemm(const ggml_tensor* node);
+// On a compute capability 12.1 device only: the quantized rows and
+// the weight's scale atoms and CUTLASS's workspace from the pool,
+// PlanNvfp4Gemm's bytes.
+std::expected<std::uint64_t, KernelFailure> PlanNvfp4Gemm(const LaunchContext& launch,
+                                                          const ggml_tensor* node);
+std::expected<void, KernelFailure> RunNvfp4Gemm(LaunchContext& launch, ggml_tensor* node);
 
 // And the fast path's hyper-connections, which read and write the four
 // streams once a mix instead of three times (the reference form's

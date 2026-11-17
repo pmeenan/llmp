@@ -5942,6 +5942,107 @@ TEST(PlannerPatternCoverageTest, MoeGluAndExpertsRequireTheirOwnRoutingScales) {
   }
 }
 
+// moe_combine's plain form (DeepSeek V4's) keeps an ungated shared
+// expert's product, a MatMul of the reduce's component, which moe_experts'
+// ungated form also takes.
+TEST(PlannerPatternCoverageTest, MoeCombineKeepsAnUngatedSharedProduct) {
+  const auto registry = Registry({Fake("test.combine", Any(ir::Fused(FusedKind::kMoeCombine)))});
+  ir::Builder b;
+  b.SetComponent(1);
+  const auto x = b.Input(F32({8, 3}));
+  const auto expert = b.Input(F32({8, 2, 3}));
+  const auto weights = b.Input(F32({2, 3}));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+  const auto reduce = b.ExpertReduce(expert, weights, ids, {});
+  b.Output(b.Add(reduce, b.MatMul(b.Weight(F32({8, 8}), W(0)), x)));
+  auto graph = Finish(b);
+  CheckRegisteredRewrite("moe_combine", graph, registry, true);
+}
+
+// moe_experts also takes components/moe.cc EmitExperts' input-scaled
+// routing (each slot's input times its weight, the reduce over a Fill of
+// exactly ones) and an ungated shared expert (its down product, a MatMul
+// of the reduce's component, added as it is), with a gate and up scale
+// tied to one gathered chain; never a reduce over other weights, a residual
+// add of another tensor, or a product of another component.
+TEST(PlannerPatternCoverageTest, MoeExpertsTakeInputScaledRoutingAndAnUngatedSharedExpert) {
+  const auto registry = Registry({Fake("test.moe", Any(ir::Fused(FusedKind::kMoeExperts)))});
+  for (unsigned mutation = 0; mutation != 8; ++mutation) {
+    SCOPED_TRACE(mutation);
+    // Mutations 0, 3, 6, 7 match: the input-scaled ungated form, its tied
+    // scale chain, its gated form, and the ungated form without input
+    // scaling.
+    const bool matches = mutation == 0 || mutation == 3 || mutation == 6 || mutation == 7;
+    const bool scale_input = mutation != 7;
+    const bool gated = mutation == 6;
+    ir::Builder b;
+    b.SetComponent(1);
+    const auto x = b.Input(F32({8, 3}));
+    const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({2, 3})));
+    const auto weights = b.Input(F32({2, 3}));
+    const auto sg = b.Weight(F32({4}), W(0));
+    const auto su = mutation == 3 ? sg : b.Weight(F32({4}), W(1));
+    const auto sd = b.Weight(F32({4}), W(2));
+    const auto gathered = [&](TensorId scales) {
+      return b.GetRows(b.Repeat(b.Reshape(scales, ir::ShapeOf({1, 4, 1})), ir::ShapeOf({1, 4, 3})),
+                       ids);
+    };
+    TensorId input = b.Reshape(x, ir::ShapeOf({8, 1, 3}));
+    if (scale_input) {
+      input = b.Mul(b.Repeat(input, ir::ShapeOf({8, 2, 3})),
+                    b.Reshape(weights, ir::ShapeOf({1, 2, 3})));
+    }
+    const auto pair = b.MatMulId(b.Weight(F32({8, 10, 4}), W(3)), input, ids);
+    const auto strides = b.tensor(pair).nb;
+    const auto gate_s = gathered(sg);
+    const auto gate = b.Mul(b.View(pair, ir::ShapeOf({5, 2, 3}), strides, 0), gate_s);
+    const auto up = b.Mul(b.View(pair, ir::ShapeOf({5, 2, 3}), strides, 20),
+                          mutation == 3 ? gate_s : gathered(su));
+    const auto down = b.MatMulId(b.Weight(F32({5, 8, 4}), W(5)), b.Glu(gate, up, {}), ids);
+    const auto reduce_weights = !scale_input ? weights
+                                : mutation == 5
+                                    ? weights
+                                    : b.Fill(ir::ShapeOf({2, 3}), mutation == 1 ? 0.5F : 1.0F);
+    const auto reduce = b.ExpertReduce(down, reduce_weights, ids, gathered(sd));
+    if (mutation == 4) b.SetComponent(2);
+    const auto shared = b.MatMul(b.Weight(F32({8, 8}), W(6)), x);
+    b.SetComponent(1);
+    TensorId out{};
+    if (mutation == 2) {
+      out = b.Add(reduce, x);  // a residual add alone
+    } else if (gated) {
+      const auto logit = b.Input(F32({1, 3}));
+      out = b.Add(reduce, b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid)));
+    } else {
+      out = b.Add(reduce, shared);
+    }
+    b.Output(b.Add(out, x));
+    if (mutation == 2) b.Output(shared);
+    auto graph = Finish(b);
+    CheckRegisteredRewrite("moe_experts", graph, registry, matches);
+    if (!matches) continue;
+    CheckMatcherRewrites("moe_experts", graph, registry);
+    // The fused node's flag, gate and routing weights.
+    const std::array changes{NumericalChange::kNvfp4ExpertIntermediates};
+    Policy policy = FixtureNumericalPolicy(graph, {}, changes);
+    policy.enabled.emplace_back("moe_experts");
+    const SelectionView view(registry, kDevice, policy, false, false);
+    const auto rewritten =
+        ApplyPatternTable(std::span(FindPattern("moe_experts"), 1), graph, view, nullptr);
+    ASSERT_TRUE(rewritten) << rewritten.error().detail;
+    const auto fused = std::ranges::find(rewritten->graph.nodes(),
+                                         ir::Fused(FusedKind::kMoeExperts), &ir::Node::key);
+    ASSERT_NE(fused, rewritten->graph.nodes().end());
+    const auto params = fused->Params<ir::MoeExpertsParams>();
+    EXPECT_EQ(params.scale_input, scale_input);
+    EXPECT_EQ(params.hidden, 5U);
+    EXPECT_EQ(fused->source(6).valid(), gated);
+    EXPECT_EQ(rewritten->graph.tensor(fused->src[4]).ne(0), 2U);
+    // The tied scale is one source twice.
+    EXPECT_EQ(fused->src[7] == fused->src[8], mutation == 3);
+  }
+}
+
 // routed_experts takes components/moe.cc EmitExperts' gated, separate,
 // unbiased form whose only scale is the reduce's (Gemma 4's EXL3 experts),
 // with or without that scale, and nothing else: a gate or up product scale,

@@ -1435,7 +1435,7 @@ Outputs DecomposeMoeRouter(D& d, const ParamBytes& params) {
 
 Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
   Builder& b = d.b();
-  if (!d.need(7, 10)) {
+  if (!d.need(6, 10)) {
     return {};
   }
   const auto p = Get<MoeExpertsParams>(params);
@@ -1444,7 +1444,15 @@ Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
   const std::uint64_t f = p.hidden;
   const std::uint64_t u = it.ne(0);
   const std::uint64_t t = xt.ne(1);
-  const TensorId pair = b.MatMulId(d.s(0), b.Reshape(d.Packed(d.s(2)), S(xt.ne(0), 1, t)), d.s(3));
+  TensorId x = b.Reshape(d.Packed(d.s(2)), S(xt.ne(0), 1, t));
+  TensorId weights = d.s(4);
+  if (p.scale_input) {
+    // components/moe.cc EmitExperts' scale_expert_input: each slot's input
+    // times its weight, the slots summed unweighted.
+    x = b.Mul(b.Repeat(x, S(xt.ne(0), u, t)), b.Reshape(d.Packed(d.s(4)), S(1, u, t)));
+    weights = b.Fill(S(u, t), 1.0F);
+  }
+  const TensorId pair = b.MatMulId(d.s(0), x, d.s(3));
   if (!b.ok() || !d.check(d.t(pair).ne(0) == 2 * f, GraphError::kShape,
                           "a stacked gate and up of twice the hidden width")) {
     return {};
@@ -1460,8 +1468,11 @@ Outputs DecomposeMoeExperts(D& d, const ParamBytes& params) {
     up = b.Mul(up, ScaleRows(d, d.s(8), d.s(3)));
   }
   const TensorId down = b.MatMulId(d.s(1), b.Glu(gate, up, p.glu), d.s(3));
-  const TensorId routed = b.ExpertReduce(down, d.s(4), d.s(3), d.s(9));
-  return One(b.Add(routed, b.Mul(d.s(5), b.Unary(d.s(6), UnaryFn::kSigmoid))));
+  const TensorId routed = b.ExpertReduce(down, weights, d.s(3), d.s(9));
+  // An ungated shared expert (no gate logit) adds as it is.
+  const TensorId shared =
+      d.s(6).valid() ? b.Mul(d.s(5), b.Unary(d.s(6), UnaryFn::kSigmoid)) : d.s(5);
+  return One(b.Add(routed, shared));
 }
 
 Outputs DecomposeMatMulIdGlu(D& d, const ParamBytes& params) {

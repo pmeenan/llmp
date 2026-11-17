@@ -406,6 +406,11 @@ std::expected<std::unique_ptr<engine::StepSource>, std::string> SealComponentSou
                               hold.spec.stages[stage].role == spec::StageRole::kDrafter,
                               HoldsMxfp4Weights(admitted_artifact), fp4_device))
       stage_policy->products.mxfp8_activations = true;
+    // The checkpoint's declared W4A4 (D-130's carve-out, its own arithmetic,
+    // not a lossy mode): its dense NVFP4 products may take the W4A4 GEMM and
+    // its MoE the declared W4A4 grouped forms, on a device with FP4 MMA.
+    if (fp4_device && HoldsDeclaredFp4Matrices(admitted_artifact))
+      stage_policy->products.declared_fp4_inputs = true;
     stage_policy->numerical = stage_numerics[stage];
     if (stage == 0 && injecting != UINT16_MAX) {
       stage_policy->injected_numerical = stage_numerics[injecting];

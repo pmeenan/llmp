@@ -136,8 +136,17 @@ archived GGUF with such tensors changes behaviour
 
 Mistral-Small-4-119B MXFP4_MOE is archived but import-only, so no served
 behaviour changes. No archived GGUF holds GGML NVFP4. Checkpoint-declared
-W4A4 (ModelOpt NVFP4 with `input_scale`, Qwen3.8 Flash Next) runs on
-llmpalooza's own grouped GEMM and is unchanged.
+W4A4 (ModelOpt NVFP4 with `input_scale`) is unchanged for Qwen3.8 Flash
+Next (its declared experts already ran the grouped W4A4 GEMM; it has no
+declared dense linear). Since F7c, declared dense linears run the dense
+W4A4 GEMM from 5 rows and the grouped GEMM takes Llama 4's forms; these
+declared NVFP4 checkpoints change behaviour and are not re-gated (none is
+served or qualified on NVFP4): Llama 3.3 70B Instruct (every linear),
+Qwen3.8 27B and Mistral Medium 3.5 (MLPs), Gemma 4 31B (MLPs), GLM-5.3
+(3 dense MLPs), Nemotron 3 Super (one linear). Llama 4 Scout NVFP4 is
+re-gated by truth (F7c). Separately, every NVFP4 weight's decode vector
+kernels now give way to the tiles past 7 rows (N >= 5120) or 15 rows on
+the GB10 (measured, F7c).
 
 ### Workflow for adding a model
 
@@ -1013,7 +1022,8 @@ controls, not a held-out PPL, all-context or HTTP parity qualification.
   routed experts top-10 plus a shared expert.
 - **Checkpoint:** `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (ModelOpt
   NVFP4 experts, MXFP8 linears; [pins.json](experiments/fast-swap/pins.json)).
-- **Artifact:** v1 `64c47e5e…` (SelfArt re-import, 2026-11-16: keeps the
+- **Artifact:** v1 `eee2c08a…` (F7c re-import, 2026-11-16: its declared experts record
+  `fp4_inputs`; payload and spec as `64c47e5e…`, the SelfArt re-import, 2026-11-16, which keeps the
   checkpoint's tokenizer, template, generation and processor configs, and
   its dense MXFP8 linears take U7d's import-time scale atoms; every other
   tensor byte-identical to the earlier `02354af1…`). `02354af1…` was `llmp
@@ -2188,7 +2198,14 @@ own boundary ([D2](experiments/m35-d2-exllamav3/README.md)).
   1.6-nat margin (batch-size arithmetic, I2; the contamination check passes). The NVFP4 (ModelOpt) checkpoint imports and passes quality by truth
   (F7b: native's mean |dNLL| against a float32 forward of its dequantized weights is 0.015, vLLM's
   W4A4 0.28-0.30), but it is **not served**: every speed cell fails D-085 against vLLM (8K prefill
-  -83%, decode -27%, C4 -48%; the fused NVFP4 grouped MoE path does not form: the importer splits gate_up and the shared expert is ungated). Vision tower:
+  -83%, decode -27%, C4 -48%; the fused NVFP4 grouped MoE path does not form: the importer splits gate_up and the shared expert is ungated).
+  F7c (2026-11-16) forms it (stacked gate_up, input-scaled routing, ungated shared expert on the
+  grouped W4A4 GEMM) and runs the declared dense linears on the dense W4A4 GEMM; re-gated by truth
+  (native 0.18/0.20 mean |dNLL|, vLLM 0.28-0.30). Speed on spark-b against vLLM v0.33.0 (vLLM's
+  C1/C2/C4 re-run that day 17.7-18.3/30.1-30.2/46.3-46.4, 8K prefill and decode F7b's
+  2960-3035 and 18.49-18.81): 8K prefill 1722-1742 tok/s (-42%), 8K decode 18.13-18.34 (pass),
+  C1 18.58 (pass), C2 26.86 (-11%), C4 31.34 (-32%); still **not served** (C2, C4 and prefill fail
+  D-085), against F7b's native 502 / 13.59 / 13.9 / 19.7 / 24.7. Vision tower:
   P3b-2. [F7a report](experiments/m35-f7-llama4-scout/README.md),
   [F7b report](experiments/m35-f7b-llama4-nvfp4/README.md).
 

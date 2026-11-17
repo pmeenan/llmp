@@ -61,6 +61,7 @@ checkpoint() {
     awq) echo casperhansen/llama-3.3-70b-instruct-awq@64d255621f40b42adaf6d1f32a47e1d4534c0f14 ;;
     gptq) echo shuyuej/Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8 ;;
     ct) echo RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812 ;;
+    nvfp4) echo nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707002f2c613e0729c6b37bbcedc4efa94e ;;  # F7c: speed only
     *) echo "unknown format $1" >&2; return 2 ;;
   esac
 }
@@ -115,7 +116,7 @@ print(len(ids), "IDs; transformers", transformers.__version__)'
   import)
     fmt="${2:?FMT}"
     mkdir -m 700 -p "$data/store"
-    "$repo/build/spark-native/src/cli/llmp" import "$(staged "$fmt")" --store "$data/store" ;;
+    "${F11_LLMP:-$repo/build/spark-native/src/cli/llmp}" import "$(staged "$fmt")" --store "$data/store" ;;
   plans)
     artifact="${3:?ARTIFACT}" dir="$out/plans-${artifact:0:8}"
     mkdir -m 700 -p "$dir"

@@ -151,6 +151,10 @@ struct EncodingParams {
   // their inputs and decoded weights to F16, not BF16 (F11-2a). The
   // scales' element is no signal: GPTQ stores F16 scales on BF16 models.
   bool f16_activations = false;
+  // NVFP4: the checkpoint declares this weight's activations FP4 (W4A4,
+  // D-130's carve-out: a ModelOpt linear's `input_scale`, recorded at
+  // import), so its products may quantize their inputs to NVFP4.
+  bool fp4_inputs = false;
   bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;

@@ -2046,7 +2046,20 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         NVFP4 grouped MoE path does not form (the importer splits gate_up; the shared expert is
         ungated) and the routed products take the decode GEMV ([report](experiments/m35-f7b-llama4-nvfp4/README.md)). Open: that
         speed exception (shared MoE lowering), an approval, one C4 request that parts from
-        solo at a 1.6-nat margin (I2), and the vision tower (P3b-2).
+        solo at a 1.6-nat margin (I2), and the vision tower (P3b-2). F7c (2026-11-16): stacked gate_up, the shared grouped MoE forms and a
+        generic dense W4A4 GEMM for checkpoint-declared linears (`fp4_inputs`, per linear);
+        Scout re-gated on quality by truth (native 0.18/0.20 mean |dNLL|, vLLM 0.28-0.30).
+        Declared-checkpoint inventory: none served; owed re-gates for Llama 3.3 70B, Qwen3.8
+        27B, Mistral Medium 3.5, Gemma 4 31B NVFP4, GLM-5.3 and Nemotron 3 Super. Llama 3.3
+        70B NVFP4 (split storage; the GEMM moves scales into atoms per call): 8K prefill
+        4.2-4.5x main; decode 5.045-5.167 tok/s vs main 5.119-5.172 (one of two runs below
+        main's range; main's import on this runtime 5.127-5.176). Orchestrator ruling
+        (prereg amendment 4(b)): decode passes. At one row the declared policy runs main's
+        plan and kernels by construction (split storage; the GEMM starts at 5 rows), the
+        bisect arm on main's import sits at parity, and the low run followed a 10-minute
+        part-level sweep on the same Spark (thermal, see the spark-thermal note). Scout now forms the grouped
+        W4A4 MoE: 8K prefill 1722-1742, C1/C2/C4 18.58/26.86/31.34 vs vLLM 18.3/30.2/46.4: not
+        served (C2, C4, prefill fail D-085).
 - [x] **Concurrent requests with continuous batching** (the owner, 2026-09-29; compatible cohort group batching, copy-on-fork and starvation-bounded aging, diffusion phase cohort batching, shared-prefix checkpoint reuse). [Record](m35-record.md#plan-entry-concurrent-requests-with-continuous-batching).
 - [x] **Throughput-first scheduling of concurrent work, within a starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as amended; Flare): - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):** generating streams' decode or verify rows ride inside each prefill chunk, extending `RunCausalWave` (plain waves only today; a speculating … [Record](m35-record.md#plan-entry-throughput-first-scheduling-of-concurrent-work-within-a-starvation-bound).
 - [x] **Skeleton gaps the M3 cleanup's review named** (engine.md), *moved to M3.6* (its IR, which names no kernel library, and its decoding-mode orchestration with any number of drafters; closed in docs/m36-record.md): - planning, capture and launch binding are GGML-only, so a family run on EXL3 (or another non-GGML backend) needs a step family of its … [Record](m35-record.md#plan-entry-skeleton-gaps-the-m3-cleanups-review-named).

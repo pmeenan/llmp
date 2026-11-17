@@ -899,6 +899,22 @@ class Synthesis {
           }
         }
         if (!match) {
+          // A tensor only a rule's fallback names (a gate_up stacked at its
+          // source, whose one scale both the gate's and the up's rules read
+          // when their own tensors are absent): the component binds it
+          // through that fallback, at a layer the rule's slot is at.
+          const bool fallback_target = std::ranges::any_of(m_.tensors, [&](const TensorRule& r) {
+            if (r.target || r.fallback.empty() || !Present(r.slot)) return false;
+            const auto layer = Match(r.fallback, t.name, layers_);
+            if (!layer) return false;
+            const SlotRule& at = *FindSlot(m_, r.slot);
+            if (at.site == Site::kLayer && Layered(r.fallback) &&
+                (!At(at, *layer) || !Applies(r.layer_types, Type(*layer)))) {
+              return false;
+            }
+            return !names_.contains(Expand(r.pattern, *layer));
+          });
+          if (fallback_target) continue;
           return Refuse(t.name, "matches none of the mapping's tensor rules of the slots it has");
         }
       }
@@ -977,6 +993,7 @@ class Synthesis {
       } else if (!rule.fallback.empty()) {
         tensor = Expand(rule.fallback, layer);
         if (!names_.contains(tensor)) {
+          if (rule.optional) continue;
           return Refuse(Expand(rule.pattern, layer),
                         std::format("absent, and so is its fallback {}", tensor));
         }
@@ -2295,6 +2312,11 @@ Status ValidateMapping(const Mapping& m) {
     // canonical text opens with max_decode_rows, so the choice is a later line.
     if (p.text.find("\nproduct fp4_activations\n") != std::string_view::npos) {
       return Refuse(where, "a policy enabling the lossy FP4 activations");
+    }
+    // A checkpoint's declared W4A4 (D-130's carve-out) is the artifact's
+    // per-linear fact (the runtime sets it), never a mapping's choice.
+    if (p.text.find("\nproduct declared_fp4_inputs\n") != std::string_view::npos) {
+      return Refuse(where, "a policy enabling declared FP4 inputs");
     }
     // MXFP8 activations (G6a) are likewise the alias's choice.
     if (p.text.find("\nproduct mxfp8_activations\n") != std::string_view::npos) {

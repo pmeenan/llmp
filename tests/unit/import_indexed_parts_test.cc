@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -601,5 +602,29 @@ TEST(ImportIndexedPartsTest, BoundMembersRetainTerminalSourceCursorRefusal) {
   EXPECT_FALSE(run->Finish());
   EXPECT_EQ(calls, 0U);
 }
+// Two tensors of one source extent overlap only as one pack's own reads: a
+// deinterleave's or midpoint zeros' halves, or columns of one transposed
+// plane stack on both sides; a transposed stack never shares its bytes with
+// a tensor read whole.
+TEST(ImportIndexedPartsTest, TransposedPlanesShareOnlyWithTransposedPlanes) {
+  const auto with = [](std::optional<AffinePackKind> kind) {
+    Tensor t;
+    if (kind) t.affine_pack = AffinePackInfo{.kind = *kind};
+    return t;
+  };
+  const Tensor plain = with(std::nullopt);
+  const Tensor planes = with(AffinePackKind::kTransposePlanes);
+  const Tensor halves = with(AffinePackKind::kDeinterleaveRows);
+  const Tensor scalar = with(AffinePackKind::kBroadcastScalar);
+  EXPECT_TRUE(MaySharePayload(planes, planes));
+  EXPECT_FALSE(MaySharePayload(planes, plain));
+  EXPECT_FALSE(MaySharePayload(plain, planes));
+  EXPECT_FALSE(MaySharePayload(planes, scalar));
+  EXPECT_FALSE(MaySharePayload(scalar, scalar));
+  EXPECT_FALSE(MaySharePayload(plain, plain));
+  EXPECT_TRUE(MaySharePayload(halves, plain));
+  EXPECT_TRUE(MaySharePayload(plain, halves));
+}
+
 }  // namespace
 }  // namespace llmp::import

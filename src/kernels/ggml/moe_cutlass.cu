@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0
 
 // The routed experts' grouped GEMM (moe_cutlass.h): CUTLASS 4.8.1's SM120
 // block-scaled tensor-op grouped GEMM (the kernel CUTLASS's example 79d

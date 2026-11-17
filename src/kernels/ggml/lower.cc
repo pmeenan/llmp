@@ -3830,6 +3830,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         return kMxfp8SwizzleName;
       case LlmpOp::kMxfp8Gemm:
         return kMxfp8GemmName;
+      case LlmpOp::kNvfp4Gemm:
+        return kNvfp4GemmName;
       case LlmpOp::kQsaTopK:
         return kQsaTopKName;
       case LlmpOp::kQsaAttn:
@@ -4684,6 +4686,23 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
     case Op::kMatMul: {
       const ir::TensorDesc& w = p_.tensor(n.src[0]);
       const ir::TensorDesc& x = p_.tensor(n.src[1]);
+      if (impl == kNvfp4GemmName) {
+        // A checkpoint-declared W4A4 product (D-130): the weight's split
+        // parts (its scales into atoms per call), the input's rows
+        // quantized in the step.
+        ggml_tensor* codes = Part(n.src[0], format::PartRole::kCodes);
+        ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
+        ggml_tensor* tensor_scale = Part(n.src[0], format::PartRole::kTensorScale);
+        if (codes == nullptr || scales == nullptr || tensor_scale == nullptr ||
+            w.format.encoding != Encoding::kNvfp4 || w.format.layout != format::Layout::kSplit ||
+            x.format.encoding != Encoding::kF32)
+          return Refused("an NVFP4 W4A4 product's parts");
+        ggml_tensor* t =
+            Nvfp4Gemm(c_, src(1), codes, scales, tensor_scale, static_cast<std::int64_t>(w.ne(1)));
+        Node(t, id);
+        made_.at(n.out[0].v) = t;
+        return {};
+      }
       if (w.format.encoding == Encoding::kMxfp8) {
         ggml_tensor* codes = Part(n.src[0], format::PartRole::kCodes);
         ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
@@ -5691,27 +5710,34 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                                      .width = static_cast<std::uint64_t>(width)};
       ggml_tensor* weights = ggml_reshape_3d(c_, src(4), 1, used, nt);
       Node(weights, id);
+      // scale_input: the weights scale each slot's gate and up products
+      // (the activations' quantizations are scale-invariant per row, up to
+      // rounding), and
+      // the sum is unweighted. No gate logit (source 6): the shared product
+      // added as it is.
+      ggml_tensor* slot_weights = p.scale_input ? weights : nullptr;
+      ggml_tensor* sum_weights = p.scale_input ? nullptr : weights;
       std::vector<ggml_tensor*> inner;
       ggml_tensor* t = nullptr;
       if (nt <= kMoeGemvWaveTokens) {
         ggml_tensor* x = ggml_reshape_3d(c_, src(2), width, 1, nt);
         Node(x, id);
-        ggml_tensor* act =
-            MoeGemvSwiglu(c_, experts, x, src(3), f, src(7), src(8),
-                          moe::ExpertLayout::gate_up_codes(), layout.gate_up_scales());
+        ggml_tensor* act = MoeGemvSwiglu(c_, experts, x, src(3), f, src(7), src(8),
+                                         moe::ExpertLayout::gate_up_codes(),
+                                         layout.gate_up_scales(), slot_weights);
         ggml_tensor* down = MoeGemv(c_, experts, act, src(3), width, 0, width, layout.down_codes(),
                                     layout.down_scales());
-        t = MoeCombine(c_, down, src(3), src(9), weights, src(5), src(6));
+        t = MoeCombine(c_, down, src(3), src(9), sum_weights, src(5), src(6));
         inner = {act, down};
       } else {
         ggml_tensor* route = MoeRoute(c_, src(3), e);
         ggml_tensor* a1 = MoeQuantize(c_, src(2), route);
         ggml_tensor* d1 = MoeGemm(c_, a1, route, experts, 2 * f, moe::ExpertLayout::gate_up_codes(),
                                   layout.gate_up_scales());
-        ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8));
+        ggml_tensor* a2 = MoeGluQuantize(c_, d1, a1, route, src(7), src(8), slot_weights);
         ggml_tensor* d2 =
             MoeGemm(c_, a2, route, experts, width, layout.down_codes(), layout.down_scales());
-        t = MoeCombineSorted(c_, d2, a2, route, src(9), weights, src(5), src(6));
+        t = MoeCombineSorted(c_, d2, a2, route, src(9), sum_weights, src(5), src(6));
         inner = {route, a1, d1, a2, d2};
       }
       for (ggml_tensor* x : inner) Node(x, id);

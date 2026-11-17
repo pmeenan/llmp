@@ -254,6 +254,12 @@ struct OperandFormat {
   std::optional<OperandMemory> memory{};
 };
 
+// The planner option a stage's policy lists where its checkpoint declared
+// W4A4 (planner/policy.h ProductPolicy::declared_fp4_inputs; D-130's
+// carve-out): FP4 products of FP4 activations are then the checkpoint's own
+// arithmetic, which an implementation may take only on this option.
+inline constexpr std::string_view kDeclaredFp4Inputs = "declared_fp4_inputs";
+
 struct SelectionPolicy {
   // Products of at most this many rows are decode-shaped: never a
   // transient expansion (D-108).

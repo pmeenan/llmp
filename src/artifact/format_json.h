@@ -14,7 +14,7 @@
 // the rank; `stacked` 1 to 255; `params` exactly the encoding parameters
 // that differ from their zero defaults (`k_bits`, `codebook` "mcg", "mul1"
 // or "3inst", `tensor_scale` true, `bits`, `group`, `scale` "f16", "bf16"
-// or "f32", `zero_point` true, `f16_activations` true), so that one format
+// or "f32", `zero_point` true, `f16_activations` true, `fp4_inputs` true), so that one format
 // has one encoding. The
 // size rule (format::PartsOf) decides whether the combination is a format
 // at all. Every name read here is matched against static tables and never

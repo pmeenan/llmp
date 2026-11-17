@@ -165,7 +165,9 @@ struct DerivedValue {
 // role, never by architecture or name (D-108, D-113; import/normalize.h,
 // import/expert_relayout.h). The checkpoint conventions themselves are the
 // mapping's; these are what the component's contract makes of them.
-enum class ExpertProjection : std::uint8_t { kNone, kGate, kUp, kDown };
+// kGateUp: a table already stacked, a gate's rows then its up's (each
+// expert's, the role's own convention).
+enum class ExpertProjection : std::uint8_t { kNone, kGate, kUp, kDown, kGateUp };
 enum class HeadAxis : std::uint8_t { kNone, kRows, kColumns };
 struct ImportTransform {
   // A routed-expert table's projection. A gate's table relaid out with its

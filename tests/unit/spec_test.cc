@@ -766,9 +766,11 @@ TEST(MappingTest, InvalidMappingsAreRefused) {
   // mapping's policy enabling them is refused, in the canonical text
   // planner::ToText writes (planner_test's ProductChoices pins it), also
   // past other choices; a disabled default-on choice is not. MXFP8
-  // activations (G6a) are likewise the alias's choice.
+  // activations (G6a) are likewise the alias's choice, and a checkpoint's
+  // declared W4A4 the artifact's per-linear fact the runtime reads.
   for (const std::string_view policy :
        {std::string_view("max_decode_rows 16\nproduct fp4_activations\n"),
+        std::string_view("max_decode_rows 16\nvector_rows 16\nproduct declared_fp4_inputs\n"),
         std::string_view("max_decode_rows 16\nproduct d2r_experts\nproduct fp4_activations\n"
                          "no_product pair_glu\n"),
         std::string_view("max_decode_rows 16\nproduct mxfp8_activations\n"),
@@ -2089,6 +2091,43 @@ TEST(MappingTest, FallbackPartsAndUnusedSharedTensorsAreRefused) {
   const auto unused = Synthesize(mapping, source, values);
   ASSERT_FALSE(unused);
   EXPECT_NE(unused.error().find("no component instance"), std::string::npos);
+}
+
+// A tensor only a rule's fallback names (Llama 4 NVFP4's stacked gate_up
+// scale, read by both the gate's and the up's scale rules) binds through
+// the fallback; an unmatched tensor is still refused.
+TEST(MappingTest, ATensorOnlyAFallbackNamesBindsThroughIt) {
+  auto values = *fam::Gemma2Values(fam::Gemma2_2B());
+  std::ranges::find(values, "gemma2.block_count", &SourceValue::key)->value = std::int64_t{1};
+  Mapping mapping = mappings::Gemma2Mapping();
+  std::vector<TensorRule> rules(mapping.tensors.begin(), mapping.tensors.end());
+  for (const std::string_view role : {"extra_a", "extra_b"}) {
+    rules.push_back({.pattern = role == "extra_a" ? "blk.{layer}.extra_a" : "blk.{layer}.extra_b",
+                     .slot = "attention",
+                     .role = role,
+                     .optional = true,
+                     .fallback = "blk.{layer}.extra_ab"});
+  }
+  mapping.tensors = rules;
+  auto source = test_support::Gemma2Source();
+  std::erase_if(source.tensors, [](const SourceTensor& tensor) {
+    return tensor.name.starts_with("blk.") && !tensor.name.starts_with("blk.0.");
+  });
+  source.tensors.push_back({.name = "blk.0.extra_ab"});
+  const auto made = Synthesize(mapping, source, values);
+  ASSERT_TRUE(made) << made.error();
+  int bound = 0;
+  for (const auto& component : made->stages[0].layers[0].components) {
+    for (const auto& weight : component.weights) {
+      if (weight.tensor == "blk.0.extra_ab") ++bound;
+    }
+  }
+  EXPECT_EQ(bound, 2);
+
+  source.tensors.push_back({.name = "blk.0.extra_c"});
+  const auto unmatched = Synthesize(mapping, source, values);
+  ASSERT_FALSE(unmatched);
+  EXPECT_NE(unmatched.error().find("matches none"), std::string::npos);
 }
 
 TEST(MappingTest, IntegerListRequirementsCannotEnterAnUnsupportedSchema) {
@@ -3565,6 +3604,17 @@ TEST(SpecTest, Mistral4GgufAndHfNormalizeYarnLogMultiplierToDimensionlessMscale)
   EXPECT_NEAR(mscale * mscale, 2.205828, 1e-4);
 }
 
+// A checkpoint's declared W4A4 is no mapping's: Llama 4 keeps the generic
+// decoder policy, and the runtime sets product declared_fp4_inputs from the
+// artifact (HoldsDeclaredFp4Matrices).
+TEST(SpecTest, Llama4KeepsTheDensePolicy) {
+  const auto rules = PolicyRules(mappings::Llama4Mapping());
+  ASSERT_TRUE(rules);
+  ASSERT_EQ(rules->size(), 1U);
+  EXPECT_TRUE((*rules)[0].gate.empty());
+  EXPECT_EQ((*rules)[0].text.find("declared_fp4_inputs"), std::string_view::npos);
+}
+
 TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLayers) {
   const auto add_tensor = [](spec::Source& s, std::string name,
                              std::initializer_list<std::uint64_t> ne, bool expert = false) {
@@ -3752,7 +3802,7 @@ TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLay
                                  .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({1})),
                                  .extent = {.file = 0, .offset = offset, .bytes = 4},
                                  .dtype = "F32",
-                                 .dims = {1}});
+                                 .dims = {}});  // ModelOpt's scalars: shape []
         extra.files[0].bytes = offset + 4;
       };
       for (const std::string layer : {"0", "1"}) {

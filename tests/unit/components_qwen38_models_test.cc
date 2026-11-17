@@ -226,6 +226,13 @@ TEST(ComponentsQwen38Models, EveryInstalledImportMakesItsSpec) {
             want.layout == llmp::format::Layout::kSplit &&
             s.format.layout == llmp::format::Layout::kScaleAtoms)
           want.layout = llmp::format::Layout::kScaleAtoms;
+        // Its routed experts record the checkpoint's W4A4 declaration
+        // (their input_scale tensors; F7c's fp4_inputs), which the fixture's
+        // source formats do not model; no other tensor may carry it.
+        if (want.encoding == llmp::format::Encoding::kNvfp4 && s.format.params.fp4_inputs) {
+          EXPECT_TRUE(s.name.find("_exps.") != std::string::npos) << s.name;
+          want.params.fp4_inputs = true;
+        }
         EXPECT_EQ(want, s.format) << s.name;
         EXPECT_EQ(at->part, s.part) << s.name;
       }

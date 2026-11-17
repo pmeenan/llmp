@@ -15,6 +15,7 @@
 #include <expected>
 #include <format>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -558,13 +559,19 @@ TEST(ImportExpertRelayoutTest, NamesExpertTablesByCatalogRoleOfTheSelectedMappin
   const auto up = ExpertTableOf(TensorAssembly{.name = "blk.0.ffn_up_exps.weight"}, 0, kMoe);
   ASSERT_TRUE(up && *up);
   EXPECT_EQ((*up)->projection, ExpertProjection::kUp);
+  // A table stored stacked at its source (ModelOpt's gate_up_proj) is one
+  // table of its own projection, not a gate awaiting an up.
+  const auto gate_up =
+      ExpertTableOf(TensorAssembly{.name = "blk.1.ffn_gate_up_exps.weight"}, 0, kMoe);
+  ASSERT_TRUE(gate_up && *gate_up);
+  EXPECT_EQ((*gate_up)->projection, ExpertProjection::kGateUp);
+  EXPECT_TRUE((*gate_up)->stacked.empty());
   for (const std::string_view bad :
        {"blk..ffn_gate_exps.weight", "blk.01.ffn_gate_exps.weight", "blk.x.ffn_gate_exps.weight",
         "blk.-1.ffn_gate_exps.weight", "blk.65536.ffn_gate_exps.weight",
         "blk.123456.ffn_gate_exps.weight", "blk.1ffn_gate_exps.weight", "blk_exps.weight",
-        "blk.1.ffn_gate_up_exps.weight", "blk.1.ffn_gate_exps.weight_scale",
-        "blk.1.ffn_gate_shexp.weight", "blk.1.2.ffn_gate_exps.weight", "token_embd.weight",
-        "blk.1.ffn_gate_dense_exps.weight"}) {
+        "blk.1.ffn_gate_exps.weight_scale", "blk.1.ffn_gate_shexp.weight",
+        "blk.1.2.ffn_gate_exps.weight", "token_embd.weight", "blk.1.ffn_gate_dense_exps.weight"}) {
     const auto res = ExpertTableOf(TensorAssembly{.name = std::string(bad)}, 0, kMoe);
     ASSERT_TRUE(res);
     EXPECT_FALSE(*res) << bad;
@@ -761,10 +768,12 @@ TEST(ImportExpertRelayoutTest, PrestackedCopyExpertTablesRelayOutToScaleAtoms) {
 
 // ModelOpt's stacked input-major NVFP4 experts (Llama 4): the fused gate_up
 // [E, K / 2, 2F] and down [E, F / 2, K] codes, their [E, blocks, N] scales
-// and one scalar tensor scale each, read as output-major gate, up and down
-// tables, relaid into scale atoms with their scalar broadcast per expert,
-// decode (kernels/reference) to the values an explicit transposition of the
-// source gives, bit for bit.
+// and one scalar tensor scale each, read as output-major gate_up (each
+// expert's gate rows, then its up rows, the source's columns in order) and
+// down tables, relaid into scale atoms (gate_up stacked, as a gate and its
+// up are) with their scalar broadcast per expert, decode
+// (kernels/reference) to the values an explicit transposition of the source
+// gives, bit for bit.
 class StackedNvfp4Experts : public fixtures::ScratchTest {};
 
 TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValues) {
@@ -810,20 +819,21 @@ TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValue
     EXPECT_NE(found, cp->tensors.end()) << name;
     return static_cast<std::uint32_t>(found - cp->tensors.begin());
   };
-  const std::array<std::string, 3> tables{"gate_proj", "up_proj", "down_proj"};
+  const std::array<std::string, 2> tables{"gate_up_proj", "down_proj"};
   std::vector<TensorAssembly> outputs;
   std::vector<ExpertTable> listed;
-  for (std::uint32_t t = 0; t < 3; ++t) {
+  for (std::uint32_t t = 0; t < 2; ++t) {
     const std::string base = m + "." + tables[t];
     const Tensor& codes = cp->tensors[find(base + ".weight")];
     ASSERT_TRUE(codes.affine_pack);
     EXPECT_EQ(codes.affine_pack->kind, AffinePackKind::kTransposePlanes);
-    EXPECT_EQ(codes.affine_pack->col_begin, t == 1 ? kF : 0);
-    EXPECT_EQ(codes.format.shape.ne[0], kK);
-    EXPECT_EQ(codes.format.shape.ne[1], kF);
+    EXPECT_EQ(codes.affine_pack->col_begin, 0U);
+    EXPECT_EQ(codes.affine_pack->cols_taken, t == 0 ? 2 * kF : kK);
+    EXPECT_EQ(codes.format.shape.ne[0], t == 0 ? kK : kF);
+    EXPECT_EQ(codes.format.shape.ne[1], t == 0 ? 2 * kF : kK);
     EXPECT_EQ(codes.format.shape.ne[2], kE);
+    EXPECT_EQ(codes.format.stacked, 1);
     EXPECT_TRUE(codes.format.params.tensor_scale);
-    EXPECT_EQ(cp->tensors[find(base + ".weight_scale_2")].shared_extent, t < 2);
     TensorAssembly a{.name = "blk.0." + tables[t], .format = codes.format};
     a.parts = {{.part = PartRole::kCodes,
                 .kind = PartAssemblyKind::kCopy,
@@ -835,24 +845,30 @@ TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValue
                 .kind = PartAssemblyKind::kCopy,
                 .sources = {find(base + ".weight_scale_2")}}};
     listed.push_back({.output = t,
-                      .projection = t == 0   ? ExpertProjection::kGate
-                                    : t == 1 ? ExpertProjection::kUp
-                                             : ExpertProjection::kDown,
+                      .projection = t == 0 ? ExpertProjection::kGateUp : ExpertProjection::kDown,
                       .moe = 0,
                       .name = a.name,
                       .scales = a.name + "_scale_2"});
     outputs.push_back(std::move(a));
   }
+  // The reader's stacked table (renamed `<m>.gate_up_proj.weight`) is
+  // declared W4A4 by its source's `gate_up_proj_input_scale` (F7c: the
+  // rename once lost Llama 4's declaration); down has none.
+  const auto declared = DeclaredFp4Weights(*cp);
+  EXPECT_TRUE(DeclaresFp4Inputs(outputs[0], *cp, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(outputs[1], *cp, declared));
   auto summary = RelayoutExpertTables(outputs, listed);
   ASSERT_TRUE(summary) << summary.error().reason;
-  EXPECT_EQ(summary->tables, 3U);
-  EXPECT_EQ(summary->scale_vectors, 3U);
-  ASSERT_EQ(outputs.size(), 6U);
-  for (std::uint32_t t = 0; t < 3; ++t) {
+  EXPECT_EQ(summary->tables, 2U);
+  EXPECT_EQ(summary->stacked, 1U);
+  EXPECT_EQ(summary->scale_vectors, 2U);
+  ASSERT_EQ(outputs.size(), 4U);
+  for (std::uint32_t t = 0; t < 2; ++t) {
     EXPECT_EQ(outputs[t].format.layout, Layout::kScaleAtoms);
+    EXPECT_EQ(outputs[t].format.stacked, t == 0 ? 2 : 1);
     EXPECT_FALSE(outputs[t].format.params.tensor_scale);
   }
-  EXPECT_EQ(outputs[3].format.shape.ne[0], kE);
+  EXPECT_EQ(outputs[2].format.shape.ne[0], kE);
 
   std::vector<SourceDisposition> dispositions(cp->tensors.size());
   for (std::size_t i = 0; i < dispositions.size(); ++i)  // ModelOpt's activation scale
@@ -869,14 +885,14 @@ TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValue
   const auto source = [&](const std::string& name) {
     return std::span<const std::byte>(file).subspan(at.at(name));
   };
-  for (std::uint32_t t = 0; t < 3; ++t) {
+  for (std::uint32_t t = 0; t < 2; ++t) {
     SCOPED_TRACE(tables[t]);
-    const bool fused = t < 2;
-    const std::string base = m + (fused ? ".gate_up_proj" : ".down_proj");
+    const bool fused = t == 0;
+    const std::string base = m + "." + tables[t];
     const std::uint64_t n_in = fused ? 2 * kF : kK;  // a plane's input columns
-    const std::uint64_t rows = fused ? kF : kK;      // the table's rows
+    const std::uint64_t rows = n_in;                 // the table's rows
     const std::uint64_t k = fused ? kK : kF;         // its inputs
-    const std::uint64_t col0 = t == 1 ? kF : 0;
+    const std::uint64_t col0 = 0;
     const auto codes_in = source(base), scales_in = source(base + "_weight_scale");
     auto split = Split(k, rows);
     split.params.tensor_scale = false;
@@ -911,7 +927,7 @@ TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValue
       EXPECT_EQ(std::memcmp(now.data(), was.data(), now.size() * sizeof(float)), 0);
     }
     // The one scalar, once per expert.
-    const auto& vector = published.at({3 + t, PartRole::kData});
+    const auto& vector = published.at({2 + t, PartRole::kData});
     ASSERT_EQ(vector.size(), 4 * kE);
     const auto scalar = source(base + "_weight_scale_2");
     for (std::uint32_t e = 0; e < kE; ++e)
@@ -920,4 +936,47 @@ TEST_F(StackedNvfp4Experts, ReadAsRowMajorTablesDecodeToTheTransposedSourceValue
 }
 
 }  // namespace
+// A checkpoint's declared W4A4 is per linear: a ModelOpt `<name>.weight`
+// with `<name>.input_scale` beside it; another quantization, or a linear
+// without one (W4A16_NVFP4), declares nothing, and a matrix of several
+// sources declares only when every one does.
+TEST(ImportExpertRelayoutTest, DeclaredFp4WeightsArePerLinearInputScales) {
+  Checkpoint c;
+  c.quantization = "modelopt MIXED_PRECISION";
+  for (const char* name :
+       {"a.weight", "a.weight_scale", "a.input_scale", "b.weight", "b.weight_scale", "c.weight",
+        "c.input_scale", "e.gate_up_proj", "e.gate_up_proj_input_scale", "e.down_proj",
+        "e.gate_up_proj.weight", "e.down_proj.weight"})
+    c.tensors.push_back({.name = name});
+  // A stacked expert projection declares by `<m>.<p>_input_scale`
+  // (Llama 4's), both as the source names it and as the ModelOpt reader
+  // renames its codes (`<m>.<p>.weight`: F7c's Scout import lost its
+  // experts' declaration to that rename); `e.down_proj` has none, so a
+  // mixed checkpoint's W4A16 experts stay undeclared beside W4A4 linears.
+  const auto declared = DeclaredFp4Weights(c);
+  EXPECT_EQ(declared, (std::set<std::string, std::less<>>{"a.weight", "c.weight", "e.gate_up_proj",
+                                                          "e.gate_up_proj.weight"}));
+  const auto matrix = [](std::vector<std::uint32_t> codes) {
+    return TensorAssembly{.name = "m",
+                          .parts = {{.part = PartRole::kCodes, .sources = std::move(codes)},
+                                    {.part = PartRole::kBlockScales, .sources = {1}}}};
+  };
+  EXPECT_TRUE(DeclaresFp4Inputs(matrix({0}), c, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(matrix({3}), c, declared));
+  EXPECT_TRUE(DeclaresFp4Inputs(matrix({0, 5}), c, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(matrix({0, 3}), c, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(matrix({}), c, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(matrix({99}), c, declared));
+  EXPECT_TRUE(DeclaresFp4Inputs(matrix({7}), c, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(matrix({9}), c, declared));
+  EXPECT_TRUE(DeclaresFp4Inputs(matrix({10}), c, declared));
+  EXPECT_FALSE(DeclaresFp4Inputs(matrix({11}), c, declared));
+  c.quantization = "modelopt NVFP4";
+  EXPECT_EQ(DeclaredFp4Weights(c), declared);
+  c.quantization = "modelopt W4A16_NVFP4";
+  EXPECT_TRUE(DeclaredFp4Weights(c).empty());
+  c.quantization = "compressed-tensors nvfp4-pack-quantized";
+  EXPECT_TRUE(DeclaredFp4Weights(c).empty());
+}
+
 }  // namespace llmp::import

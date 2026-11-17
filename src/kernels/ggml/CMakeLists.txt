@@ -135,11 +135,12 @@ if(LLMP_CUDA)
   target_include_directories(llmp_ggml_objects SYSTEM PRIVATE
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   # CUTLASS's NVFP4 grouped GEMM for the routed experts (moe_cutlass.h) and
-  # its MXFP8 GEMM for Qwen3.8's dense products (mxfp8_cutlass.h): units of
+  # its MXFP8 GEMM for Qwen3.8's dense products (mxfp8_cutlass.h) and the
+  # dense NVFP4 W4A4 GEMM (nvfp4_cutlass.h): units of
   # their own, device code for sm_121a only (the SM120 block-scaled kernels
   # build for no other target; a plan names them only on that device), with
   # the flags CUTLASS's examples build with.
-  add_library(llmp_ggml_cutlass STATIC moe_cutlass.cu mxfp8_cutlass.cu)
+  add_library(llmp_ggml_cutlass STATIC moe_cutlass.cu mxfp8_cutlass.cu nvfp4_cutlass.cu)
   target_include_directories(llmp_ggml_cutlass PUBLIC "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(llmp_ggml_cutlass PRIVATE llmp_cutlass_headers)
   set_target_properties(llmp_ggml_cutlass PROPERTIES CUDA_ARCHITECTURES 121a-real)
@@ -226,7 +227,7 @@ if(LLMP_CUDA)
                    implementations.h llmp_fused.cu llmp_moe.cu llmp_ops.cc llmp_ops.cu
                    llmp_ops.h rounded_index_score.h launch.cu launch.h scratch_stack.h
                    mmvq_rows.cu module_digest.cmake imrope_section.cuh rms_norm_order.cuh moe_cutlass.cu moe_cutlass.h moe_layout.h
-                   mxfp8_cutlass.cu mxfp8_cutlass.h mxfp8_quant.cuh
+                   mxfp8_cutlass.cu mxfp8_cutlass.h mxfp8_quant.cuh nvfp4_cutlass.cu nvfp4_cutlass.h
                    conv2d_tiled.h conv2d_tiled.cc conv2d_tiled.cu mul_mat_cublas_internal.h
                    attention_f32.h attention_f32.cc attention_f32.cu
                    mul_mat_cublas.cu mul_mat_q.cu mul_mat_q2_d2r.cu ops.cu ops.h ops_ext.cu qsa_sparse.cu

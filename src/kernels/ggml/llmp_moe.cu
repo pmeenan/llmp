@@ -32,6 +32,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/ggml/moe_layout.h"
+#include "kernels/ggml/nvfp4_cutlass.h"
 #include "vecdotq.cuh"
 
 namespace llmp::kernels::ggml {
@@ -340,14 +341,89 @@ __global__ void QuantizeRows(const float* __restrict__ x, Route r, Quantized out
 #endif
 }
 
+// The dense products' quantization (llmp.nvfp4.gemm): one row a block, as
+// QuantizeRows quantizes a token, into the rows' codes and scale atoms,
+// and alpha[row] = its row scale times the weight's tensor scale (the
+// GEMM's epilogue); a padded row's alpha 0.
+__global__ void QuantizeDenseRows(const float* __restrict__ x, std::int64_t x_stride, int rows,
+                                  const float* __restrict__ tensor_scale, std::uint8_t* codes,
+                                  std::uint8_t* scales, float* alpha, int k) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+  __shared__ float warp_amax[32];
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= rows) {
+    if (threadIdx.x == 0) {
+      alpha[t] = 0.0f;
+    }
+    return;
+  }
+  const float* row = x + (static_cast<std::int64_t>(t) * x_stride);
+  const float row_scale = BlockAmax(row, k, warp_amax);
+  const float inv = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+  if (threadIdx.x == 0) {
+    alpha[t] = row_scale * *tensor_scale;
+  }
+  for (int b = static_cast<int>(threadIdx.x); b < k / kSub; b += blockDim.x) {
+    float vals[kSub];
+#pragma unroll
+    for (int i = 0; i < kSub; i += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(row + (b * kSub) + i);
+      vals[i] = v.x;
+      vals[i + 1] = v.y;
+      vals[i + 2] = v.z;
+      vals[i + 3] = v.w;
+    }
+    uint2 c;
+    const std::uint8_t scale = QuantizeBlock(vals, inv, c);
+    *reinterpret_cast<uint2*>(codes + (static_cast<std::int64_t>(t) * (k / 2)) + (b * 8)) = c;
+    scales[moe::SfOffset(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(b),
+                         static_cast<std::uint64_t>(k / kSub))] = scale;
+  }
+#endif
+}
+
+// A dense NVFP4 weight's split block scales (n rows of k / 16 E4M3 bytes)
+// into the scale atoms CUTLASS's block-scaled GEMM reads (moe_cutlass.h
+// SfOffset over the padded rows; a padded row's scales zero). A block
+// moves one 128-row group's run of up to 16 atoms (64 blocks of 16
+// values), which is 8 KiB contiguous in the atoms: it reads each row's 16
+// words (a word a row's 4 blocks; k a multiple of 64) coalesced into
+// shared memory and writes the atoms coalesced. An atom's word q holds row
+// (q % 4) · 32 + q / 4 of its group.
+inline constexpr unsigned kAtomRunWords = 16;  // atoms a block, words a row
+__global__ void SplitScalesToAtoms(const std::uint32_t* __restrict__ split,
+                                   std::uint32_t* __restrict__ atoms, std::uint32_t n,
+                                   std::uint32_t words) {
+  __shared__ std::uint32_t tile[128][kAtomRunWords + 1];
+  const std::uint32_t group = blockIdx.y;
+  const std::uint32_t first = blockIdx.x * kAtomRunWords;  // the run's first atom column
+  const std::uint32_t run = min(kAtomRunWords, words - first);
+  for (std::uint32_t w = threadIdx.x; w < 128U * kAtomRunWords; w += blockDim.x) {
+    const std::uint32_t r = w / kAtomRunWords, c = w % kAtomRunWords;
+    const std::uint32_t row = (group * 128U) + r;
+    tile[r][c] =
+        (row < n && c < run) ? split[(static_cast<std::uint64_t>(row) * words) + first + c] : 0U;
+  }
+  __syncthreads();
+  std::uint32_t* out = atoms + ((static_cast<std::uint64_t>(group) * words + first) * 128U);
+  for (std::uint32_t o = threadIdx.x; o < 128U * run; o += blockDim.x) {
+    const std::uint32_t q = o % 128U;
+    out[o] = tile[((q % 4U) * 32U) + (q / 4U)][o / 128U];
+  }
+}
+
 __device__ __forceinline__ float Silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float Sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // One sorted row a block: silu(gate · g · s_gate[e]) · (up · g · s_up[e]),
-// then quantized as its row.
+// then quantized as its row. With slot weights (input-scaled routing), g
+// is times the row's slot's weight: its input's quantization is the
+// token's (scale-invariant per row), so this is the product of w · x up to
+// rounding.
 __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g_in,
                                 const float* __restrict__ gate_scale,
-                                const float* __restrict__ up_scale, Route r, Quantized out) {
+                                const float* __restrict__ up_scale,
+                                const float* __restrict__ slot_weights, Route r, Quantized out) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
   extern __shared__ float act[];
   __shared__ float warp_amax[32];
@@ -357,7 +433,19 @@ __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float
   }
   const int f = out.k;
   const int e = r.expert[row];
-  const float g = g_in[row];
+  float g = g_in[row];
+  if (slot_weights != nullptr) {
+    // The slot that placed this row (RouteAssign: position[slot] == row).
+    const int t = r.token[row];
+    float w = __uint_as_float(0x7fc00000u);
+    for (int j = 0; j < r.used; ++j) {
+      if (r.position[(t * r.used) + j] == row) {
+        w = slot_weights[(t * r.used) + j];
+        break;
+      }
+    }
+    g *= w;
+  }
   const float gs = gate_scale[e];
   const float us = up_scale[e];
   const __nv_bfloat16* dr = d + (static_cast<std::int64_t>(row) * 2 * f);
@@ -389,7 +477,8 @@ __global__ void GluQuantizeRows(const __nv_bfloat16* __restrict__ d, const float
 
 // Σ_j ((d_j · g_j) · s_down[e_j]) · w_j in expert order, plus shared ·
 // sigmoid(shared gate): llmp.moe.combine's arithmetic over the sorted
-// rows, four columns a thread.
+// rows, four columns a thread. Null weights or shared gate: each 1 (an
+// exact product), as llmp.moe.combine's.
 __global__ void CombineSorted(const __nv_bfloat16* __restrict__ d, const float* __restrict__ g,
                               const float* __restrict__ down_scale,
                               const float* __restrict__ weights, const float4* __restrict__ shared,
@@ -407,7 +496,7 @@ __global__ void CombineSorted(const __nv_bfloat16* __restrict__ d, const float* 
     const float nan = __uint_as_float(0x7fc00000u);
     const float ds = p >= 0 ? down_scale[r.expert[p]] : nan;
     const float gj = p >= 0 ? g[p] : nan;
-    const float w = weights[(t * r.used) + j];
+    const float w = weights != nullptr ? weights[(t * r.used) + j] : 1.0f;
     float4 v = make_float4(nan, nan, nan, nan);
     if (p >= 0) {
       const uint2 raw = *reinterpret_cast<const uint2*>(
@@ -420,7 +509,7 @@ __global__ void CombineSorted(const __nv_bfloat16* __restrict__ d, const float* 
                                  __fmul_rn((v.z * gj) * ds, w), __fmul_rn((v.w * gj) * ds, w));
     acc = j == 0 ? e : make_float4(acc.x + e.x, acc.y + e.y, acc.z + e.z, acc.w + e.w);
   }
-  const float sg = Sigmoid(shared_gate[t]);
+  const float sg = shared_gate != nullptr ? Sigmoid(shared_gate[t]) : 1.0f;
   const float4 s = shared[i];
   dst[i] = make_float4(acc.x + __fmul_rn(s.x, sg), acc.y + __fmul_rn(s.y, sg),
                        acc.z + __fmul_rn(s.z, sg), acc.w + __fmul_rn(s.w, sg));
@@ -445,8 +534,23 @@ struct GemvArgs {
   int used;
   const float* gate_scale;  // the SwiGLU form's per-expert scales
   const float* up_scale;
+  // The SwiGLU form's slot weights [used, t] (or null): input-scaled
+  // routing's, each slot's gate and up sums times its weight (the 8-bit
+  // quantization of x is scale-invariant per block, up to rounding).
+  const float* slot_weights;
   float* y;
 };
+
+// The SwiGLU form's output of a gate and up sum of slot `slot`.
+__device__ __forceinline__ float GemvSwiglu(const GemvArgs& a, int slot, int e, float gate,
+                                            float up) {
+  if (a.slot_weights != nullptr) {
+    const float w = a.slot_weights[slot];
+    gate *= w;
+    up *= w;
+  }
+  return Silu(gate * a.gate_scale[e]) * (up * a.up_scale[e]);
+}
 
 constexpr int kGemvRows = 8;  // weight rows a warp computes, reusing its x
 
@@ -562,7 +666,7 @@ __global__ void __launch_bounds__(256) Gemv(GemvArgs a) {
   for (int r = 0; r < kOutputs; ++r) {
     if (r < rows) {
       if constexpr (kGlu) {
-        out[r] = Silu(sum[r] * a.gate_scale[e]) * (sum[r + kOutputs] * a.up_scale[e]);
+        out[r] = GemvSwiglu(a, slot, e, sum[r], sum[r + kOutputs]);
       } else {
         out[r] = sum[r];
       }
@@ -737,7 +841,7 @@ __global__ void __launch_bounds__(256) GemvExperts(GemvArgs a) {
           for (int r = 0; r < kOutputs; ++r) {
             if (r < rows) {
               if constexpr (kGlu) {
-                out[r] = Silu(sum[m][r] * a.gate_scale[e]) * (sum[m][r + kOutputs] * a.up_scale[e]);
+                out[r] = GemvSwiglu(a, matched[m], e, sum[m][r], sum[m][r + kOutputs]);
               } else {
                 out[r] = sum[m][r];
               }
@@ -855,6 +959,100 @@ std::expected<void, KernelFailure> RunMoeGemm(LaunchContext& launch, ggml_tensor
   return {};
 }
 
+namespace {
+
+nvfp4::RowsLayout DenseRowsOf(const ggml_tensor* node) {
+  return {.k = static_cast<std::uint64_t>(LlmpOpInt(node, 0)),
+          .rows = static_cast<std::uint64_t>(LlmpOpInt(node, 2))};
+}
+
+// The weight's transient scale atoms in the GEMM's workspace, after the
+// rows' (RowsLayout::bytes()).
+std::uint64_t WeightAtomBytes(const ggml_tensor* node) {
+  const auto n = static_cast<std::uint64_t>(LlmpOpInt(node, 1));
+  const auto k = static_cast<std::uint64_t>(LlmpOpInt(node, 0));
+  return nvfp4::RowsLayout::Align(nvfp4::PaddedRows(n) * (k / nvfp4::kBlock));
+}
+
+nvfp4::Gemm DenseGemmOf(const ggml_tensor* node, const std::uint8_t* rows,
+                        const std::uint8_t* weight_atoms) {
+  const nvfp4::RowsLayout q = DenseRowsOf(node);
+  return {.m = LlmpOpInt(node, 2),
+          .n = LlmpOpInt(node, 1),
+          .k = LlmpOpInt(node, 0),
+          .a = rows == nullptr ? nullptr : rows + q.codes(),
+          .a_scales = rows == nullptr ? nullptr : rows + q.scales(),
+          .b = node->src[1]->data,
+          .b_scales = weight_atoms,
+          .alpha = rows == nullptr ? nullptr : reinterpret_cast<const float*>(rows + q.alpha()),
+          .d = static_cast<float*>(node->data)};
+}
+
+}  // namespace
+
+std::expected<std::uint64_t, KernelFailure> PlanNvfp4Gemm(const LaunchContext& launch,
+                                                          const ggml_tensor* node) {
+  if (auto checked = CheckNvfp4Gemm(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !nvfp4::Available()) {
+    return Refused("the NVFP4 W4A4 GEMM runs on a compute capability 12.1 device only");
+  }
+  return DenseRowsOf(node).bytes() + WeightAtomBytes(node) +
+         nvfp4::Scratch(DenseGemmOf(node, nullptr, nullptr), device.nsm);
+}
+
+std::expected<void, KernelFailure> RunNvfp4Gemm(LaunchContext& launch, ggml_tensor* node) {
+  auto scratch = PlanNvfp4Gemm(launch, node);
+  if (!scratch) {
+    return std::unexpected(scratch.error());
+  }
+  const int sms = ggml_cuda_info().devices[launch.device()].nsm;
+  int status = 0;
+  auto ran = launch.Run(base::Bytes(*scratch), [&](ggml_backend_cuda_context& context) {
+    ggml_cuda_pool_alloc<std::uint8_t> pool(context.pool(), *scratch);
+    const nvfp4::RowsLayout q = DenseRowsOf(node);
+    std::uint8_t* rows = pool.get();
+    const ggml_tensor* x = node->src[0];
+    const int t = LlmpOpInt(node, 2);
+    // The padding rows' scales are zero, never stale bytes.
+    (void)cudaMemsetAsync(rows + q.scales(), 0, q.scale_bytes(), context.stream());
+    QuantizeDenseRows<<<static_cast<unsigned>(nvfp4::PaddedRows(q.rows)), 128, 0,
+                        context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<std::int64_t>(x->nb[1] / sizeof(float)), t,
+        static_cast<const float*>(node->src[3]->data), rows + q.codes(), rows + q.scales(),
+        reinterpret_cast<float*>(rows + q.alpha()), static_cast<int>(q.k));
+    // The weight's split scales into this call's atoms (an execution
+    // workspace, engine-components.md "Declared W4A4"): the artifact keeps
+    // NVFP4's split layout, which the decode family reads.
+    std::uint8_t* weight_atoms = rows + q.bytes();
+    const auto n = static_cast<std::uint32_t>(LlmpOpInt(node, 1));
+    const auto words = static_cast<std::uint32_t>(q.k / nvfp4::kBlock / 4U);
+    const dim3 grid((words + kAtomRunWords - 1U) / kAtomRunWords,
+                    static_cast<unsigned>(nvfp4::PaddedRows(n) / nvfp4::kAtomRows));
+    SplitScalesToAtoms<<<grid, 256, 0, context.stream()>>>(
+        static_cast<const std::uint32_t*>(node->src[2]->data),
+        reinterpret_cast<std::uint32_t*>(weight_atoms), n, words);
+    nvfp4::Gemm gemm = DenseGemmOf(node, rows, weight_atoms);
+    gemm.scratch = weight_atoms + WeightAtomBytes(node);
+    status = nvfp4::Run(gemm, sms, context.stream());
+    if (status < 0) {
+      // Work was queued: recorded for LaunchContext::End, which faults.
+      const std::string what =
+          std::format("the CUTLASS NVFP4 GEMM failed after queuing (status {})", -status - 1);
+      ggml_cuda_error("nvfp4::Run", __func__, __FILE__, __LINE__, what.c_str());
+    }
+  });
+  if (!ran) {
+    return ran;
+  }
+  if (status > 0) {
+    return Refused(std::format("CUTLASS refused the NVFP4 GEMM (status {})", status - 1));
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckMoeGluQuantize(node); !checked) {
     return checked;
@@ -874,7 +1072,8 @@ std::expected<void, KernelFailure> RunMoeGluQuantize(LaunchContext& launch, ggml
     GluQuantizeRows<<<static_cast<unsigned>(slots), 128, q.k * sizeof(float), context.stream()>>>(
         static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
         static_cast<const float*>(node->src[3]->data),
-        static_cast<const float*>(node->src[4]->data), r, out);
+        static_cast<const float*>(node->src[4]->data),
+        node->src[5] != nullptr ? static_cast<const float*>(node->src[5]->data) : nullptr, r, out);
   });
 }
 
@@ -889,14 +1088,19 @@ std::expected<void, KernelFailure> RunMoeCombineSorted(LaunchContext& launch, gg
         .slots = static_cast<std::uint64_t>(r.used) * static_cast<std::uint64_t>(r.tokens),
         .experts = static_cast<std::uint64_t>(r.experts)};
     const Quantized a = QuantizedOf(node->src[1]->data, in);
+    // Unweighted or ungated (LlmpOpInt 3, 4): those slots left out.
+    int at = 4;
+    const ggml_tensor* weights = LlmpOpInt(node, 3) == 1 ? nullptr : node->src[at++];
+    const ggml_tensor* shared = node->src[at++];
+    const ggml_tensor* gate = LlmpOpInt(node, 4) == 1 ? nullptr : node->src[at];
     const std::int64_t total4 = ggml_nelements(node) / 4;
     CombineSorted<<<Blocks(total4, 256), 256, 0, context.stream()>>>(
         static_cast<const __nv_bfloat16*>(node->src[0]->data), a.row_scales,
         static_cast<const float*>(node->src[3]->data),
-        static_cast<const float*>(node->src[4]->data),
-        static_cast<const float4*>(node->src[5]->data),
-        static_cast<const float*>(node->src[6]->data), static_cast<float4*>(node->data), r,
-        static_cast<int>(node->ne[0] / 4), total4);
+        weights != nullptr ? static_cast<const float*>(weights->data) : nullptr,
+        static_cast<const float4*>(shared->data),
+        gate != nullptr ? static_cast<const float*>(gate->data) : nullptr,
+        static_cast<float4*>(node->data), r, static_cast<int>(node->ne[0] / 4), total4);
   });
 }
 
@@ -926,6 +1130,9 @@ std::expected<void, KernelFailure> RunMoeGemv(LaunchContext& launch, ggml_tensor
                      .used = static_cast<int>(ids->ne[0]),
                      .gate_scale = glu ? static_cast<const float*>(node->src[3]->data) : nullptr,
                      .up_scale = glu ? static_cast<const float*>(node->src[4]->data) : nullptr,
+                     .slot_weights = glu && node->src[5] != nullptr
+                                         ? static_cast<const float*>(node->src[5]->data)
+                                         : nullptr,
                      .y = static_cast<float*>(node->data)};
     const int outputs = glu ? kGemvOutputs<true> : kGemvOutputs<false>;
     const std::int64_t per_block = 8LL * outputs;

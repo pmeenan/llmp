@@ -1333,13 +1333,15 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     // ModelOpt's stacked routed experts of a fused-MoE module (Llama 4):
     // `<m>.gate_up_proj` and `<m>.down_proj`, U8 codes [E, K / 2, N] and
     // E4M3 block scales `<m>.<p>_weight_scale` [E, K / 16, N] stored
-    // input-major (a plane a matrix, gate then up along N), one scalar tensor
-    // scale `<m>.<p>_weight_scale_2` for every expert. Each is read as the
-    // output-major tables the rest of the importer takes (rows N, K / 2 codes
-    // and K / 16 scales a row; kTransposePlanes), the fused one as a gate and
-    // an up table reading their halves of one source run.
+    // input-major (a plane a matrix), one scalar tensor scale
+    // `<m>.<p>_weight_scale_2` for every expert. Each is read as one
+    // output-major table (rows N, K / 2 codes and K / 16 scales a row;
+    // kTransposePlanes over all N columns), named `<m>.<p>.weight` and its
+    // parts. The fused projection's N columns are the mapping's
+    // gate_up_experts role whole: its rows keep the source's column order,
+    // so the component's gate and up halves (components/moe.cc) are the
+    // source's own convention, not this reader's.
     std::uint64_t budget = kMatchBudget;
-    std::vector<Tensor> synthesized;
     for (std::size_t i = 0; i < tensors.size(); ++i) {
       const std::string_view name = tensors[i].name;
       constexpr std::string_view kDown = ".down_proj";
@@ -1371,32 +1373,29 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         return refuse(
             "stacked NVFP4 experts with other than U8 codes, E4M3 block scales and one "
             "scalar tensor scale");
-      const std::uint64_t E = w.dims[0], R = w.dims[1], C = w.dims[2];
-      if (E == 0 || R == 0 || C == 0 || (is_gate_up && C % 2 != 0) || (2 * R) % 16 != 0 ||
-          sc.dims[0] != E || sc.dims[1] != (2 * R) / 16 || sc.dims[2] != C)
+      const std::uint64_t E = w.dims[0], R = w.dims[1], N = w.dims[2];
+      if (E == 0 || R == 0 || N == 0 || (2 * R) % 16 != 0 || sc.dims[0] != E ||
+          sc.dims[1] != (2 * R) / 16 || sc.dims[2] != N)
         return refuse("stacked NVFP4 experts whose scales disagree with 16-element blocks");
       const std::uint64_t K = 2 * R;
-      const std::uint64_t N = is_gate_up ? C / 2 : C;  // rows of one table
       format::TensorFormat f{.encoding = Encoding::kNvfp4,
                              .layout = format::Layout::kSplit,
                              .shape = {.ne = {K, N, E, 1}, .rank = 3}};
       f.params.tensor_scale = true;
       const auto parts = format::PartsOf(f);
-      const std::uint64_t tables = is_gate_up ? 2 : 1;
-      if (!parts || parts->Find(PartRole::kCodes)->bytes * tables != w.extent.bytes ||
-          parts->Find(PartRole::kBlockScales)->bytes * tables != sc.extent.bytes ||
-          ts.extent.bytes != 4)
+      if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+          parts->Find(PartRole::kBlockScales)->bytes != sc.extent.bytes || ts.extent.bytes != 4)
         return refuse("stacked NVFP4 experts whose parts are not the sizes their format gives");
-      const auto pack = [&](std::uint64_t rows, std::uint64_t begin) {
+      const auto pack = [&](std::uint64_t rows) {
         return AffinePackInfo{.kind = AffinePackKind::kTransposePlanes,
                               .k = rows,
-                              .n = C,
+                              .n = N,
                               .scale_bytes = 1,
                               .planes = E,
-                              .col_begin = begin,
+                              .col_begin = 0,
                               .cols_taken = N};
       };
-      const std::string weight = module + (is_down ? ".down_proj" : ".gate_proj");
+      const std::string weight(name);
       const auto bind = [&](Tensor& t, PartRole role, std::string new_name,
                             std::vector<std::uint64_t> dims, std::optional<AffinePackInfo> ap) {
         t.name = std::move(new_name);
@@ -1406,26 +1405,15 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         t.experts = role != PartRole::kTensorScale;
         t.affine_pack = ap;
       };
-      Tensor w2 = w, sc2 = sc, ts2 = ts;
-      bind(w, PartRole::kCodes, weight + ".weight", {E, N, R}, pack(R, 0));
-      bind(sc, PartRole::kBlockScales, weight + ".weight_scale", {E, N, K / 16}, pack(K / 16, 0));
-      const AffinePackInfo broadcast{
-          .kind = AffinePackKind::kBroadcastScalar, .k = 1, .n = 1, .scale_bytes = 4, .planes = E};
-      bind(ts, PartRole::kTensorScale, weight + ".weight_scale_2", {E}, broadcast);
-      if (is_gate_up) {
-        bind(w2, PartRole::kCodes, module + ".up_proj.weight", {E, N, R}, pack(R, N));
-        bind(sc2, PartRole::kBlockScales, module + ".up_proj.weight_scale", {E, N, K / 16},
-             pack(K / 16, N));
-        bind(ts2, PartRole::kTensorScale, module + ".up_proj.weight_scale_2", {E}, broadcast);
-        // The gate and the up read one scalar.
-        ts.shared_extent = ts2.shared_extent = true;
-        synthesized.push_back(std::move(w2));
-        synthesized.push_back(std::move(sc2));
-        synthesized.push_back(std::move(ts2));
-      }
+      bind(w, PartRole::kCodes, weight + ".weight", {E, N, R}, pack(R));
+      bind(sc, PartRole::kBlockScales, weight + ".weight_scale", {E, N, K / 16}, pack(K / 16));
+      bind(ts, PartRole::kTensorScale, weight + ".weight_scale_2", {E},
+           AffinePackInfo{.kind = AffinePackKind::kBroadcastScalar,
+                          .k = 1,
+                          .n = 1,
+                          .scale_bytes = 4,
+                          .planes = E});
     }
-    tensors.insert(tensors.end(), std::make_move_iterator(synthesized.begin()),
-                   std::make_move_iterator(synthesized.end()));
     index.clear();
     for (std::size_t i = 0; i < tensors.size(); ++i) index.emplace(tensors[i].name, i);
   }

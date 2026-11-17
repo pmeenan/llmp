@@ -107,6 +107,13 @@ struct ProductPolicy {
   bool vector_floats = false;
   bool fp4_activations = false;
   bool mxfp8_activations = false;
+  // The checkpoint declared W4A4 (its linears' `input_scale` tensors, which
+  // the importer reads: D-130's carve-out, the checkpoint's own
+  // arithmetic, not a lossy choice): its FP4 products may quantize their
+  // activations to FP4 (llmp.nvfp4.gemm.cutlass, which reads it as the
+  // selection option execution::kDeclaredFp4Inputs). The runtime sets it
+  // from the artifact (HoldsDeclaredFp4Matrices); no mapping may.
+  bool declared_fp4_inputs = false;
 
   bool operator==(const ProductPolicy&) const = default;
 };

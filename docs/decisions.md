@@ -493,6 +493,19 @@ unaffected: ModelOpt NVFP4 with `input_scale` runs on the W4A4 grouped
 GEMM (Qwen3.8 Flash Next). So are llmpalooza's own FP4 kernels, and so are
 the vector kernels, which always pack Q8_1.
 
+*Amended 2026-11-16 (F7c).* "Checkpoint-declared" is per linear: the
+weight format's `fp4_inputs` records a ModelOpt `<name>.input_scale` (or
+stacked `<m>.<p>_input_scale`) beside an NVFP4 weight, and only such
+weights take FP4 activations. Declared dense matrices now run the W4A4
+GEMM `llmp.nvfp4.gemm.cutlass` from 5 rows, and the grouped GEMM takes
+input-scaled routing and an ungated shared expert. Neither uses the
+checkpoint's static `input_scale`: activations are quantized with a dynamic
+per-row scale (row amax / (6 · 448)), so this is the checkpoint's declared
+W4A4 arithmetic class, not its exact calibration, and each declared model
+is qualified by truth before it is served (Scout passes: native 0.18/0.20
+mean |dNLL| against vLLM's 0.28-0.30). The other declared checkpoints are
+listed as changed, not re-gated, in model-support.md.
+
 **Reopen if.** A measured FP4-activation cost lies within the truth's own
 variance for a model, or the owner accepts the speed for the quality.
 

@@ -1,0 +1,36 @@
+{
+ "phase": "short",
+ "format": "nvfp4",
+ "truth": "truth",
+ "native": {
+  "mean": 0.17928515653120114,
+  "ppl": 0.24790320268590627,
+  "hard": 40,
+  "near": 57,
+  "targets": 1023
+ },
+ "vllm": {
+  "reference-short-nvfp4-b1024.jsonl": {
+   "mean": 0.2870473878466242,
+   "ppl": 6.672482456170359,
+   "hard": 92,
+   "near": 59,
+   "targets": 1023
+  },
+  "reference-short-nvfp4-b2048.jsonl": {
+   "mean": 0.2870473878466242,
+   "ppl": 6.672482456170359,
+   "hard": 92,
+   "near": 59,
+   "targets": 1023
+  },
+  "reference-short-nvfp4-b512.jsonl": {
+   "mean": 0.30243157085365496,
+   "ppl": 9.237588561875887,
+   "hard": 100,
+   "near": 48,
+   "targets": 1023
+  }
+ },
+ "native_closer_to_truth": true
+}

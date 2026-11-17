@@ -19,6 +19,7 @@
 #include "ir/builder.h"
 #include "kernels/common/composite_source.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
 #include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
@@ -26,7 +27,12 @@
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
 #include "kernels/decode/selected_source.h"
+#include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
+#include "planner/plan.h"
+#include "planner/policy.h"
 #include "providers/fake/fake_device_execution.h"
 
 namespace {
@@ -36,6 +42,7 @@ namespace kg = llmp::kernels::ggml;
 namespace ir = llmp::ir;
 namespace fmt = llmp::format;
 namespace ex = llmp::execution;
+namespace pl = llmp::planner;
 using Role = fmt::PartRole;
 
 constexpr std::uint32_t kK = 32;
@@ -387,6 +394,143 @@ TEST(DecodeSelectedProducts, MatrixAffineAcceptsLargeRows) {
   ASSERT_TRUE(fma_call) << fma_call.error().detail;
 }
 
+// F7c: an NVFP4 weight's vector kernels (either layout) take at most the
+// GB10's measured rows (launch.h Nvfp4VectorRows) outside a D-092 verify
+// plan: 7 from N 5120, 15 below; a verify
+// plan (row-invariant) and an unmeasured device keep 16.
+TEST(DecodeSelectedProducts, Nvfp4VectorKernelsKeepTheirMeasuredRowBands) {
+  auto source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
+  ASSERT_TRUE(source);
+  const auto impls = (*source)->Implementations();
+  for (const auto layout : {fmt::Layout::kSplit, fmt::Layout::kScaleAtoms}) {
+    const std::string name = layout == fmt::Layout::kSplit ? "llmp.decode.vector.nvfp4.split"
+                                                           : "llmp.decode.vector.nvfp4.scale_atoms";
+    const auto at = std::ranges::find(impls, name, &ex::Implementation::name);
+    ASSERT_NE(at, impls.end()) << name;
+    const auto accepts = [&](std::uint64_t n, std::uint64_t rows, std::uint32_t arch,
+                             bool row_invariant) {
+      std::array<ex::OperandFormat, 2> operands{};
+      operands[0] = {
+          .operand = 0, .encoding = fmt::Encoding::kNvfp4, .layout = layout, .ne = {5120, n, 1, 1}};
+      operands[0].params.tensor_scale = true;
+      operands[1] = {.operand = 1, .ne = {5120, rows, 1, 1}};
+      ex::CapabilityQuery q{.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                            .operands = operands,
+                            .rows = rows,
+                            .k = 5120,
+                            .n = n,
+                            .arch = arch,
+                            .row_invariant = row_invariant};
+      return at->capability->accepts(q);
+    };
+    EXPECT_TRUE(accepts(5120, 7, 121, false)) << name;
+    EXPECT_FALSE(accepts(5120, 8, 121, false)) << name;
+    EXPECT_TRUE(accepts(5120, 16, 121, true)) << name;
+    EXPECT_TRUE(accepts(1024, 15, 121, false)) << name;
+    EXPECT_FALSE(accepts(1024, 16, 121, false)) << name;
+    // The tiles take the rows the vector kernels give up.
+    const std::string tiles = layout == fmt::Layout::kSplit
+                                  ? "llmp.decode.matrix.nvfp4.split"
+                                  : "llmp.decode.matrix.nvfp4.scale_atoms";
+    const auto tiles_at = std::ranges::find(impls, tiles, &ex::Implementation::name);
+    ASSERT_NE(tiles_at, impls.end()) << tiles;
+    std::array<ex::OperandFormat, 2> operands{};
+    operands[0] = {.operand = 0,
+                   .encoding = fmt::Encoding::kNvfp4,
+                   .layout = layout,
+                   .ne = {5120, 5120, 1, 1}};
+    operands[0].params.tensor_scale = true;
+    operands[1] = {.operand = 1, .ne = {5120, 8, 1, 1}};
+    const ex::CapabilityQuery q{.op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                                .operands = operands,
+                                .rows = 8,
+                                .k = 5120,
+                                .n = 5120,
+                                .arch = 121};
+    EXPECT_TRUE(tiles_at->capability->accepts == nullptr || tiles_at->capability->accepts(q))
+        << tiles;
+  }
+  EXPECT_EQ(de::Nvfp4VectorRows(86, std::uint64_t{1} << 30U), de::kMaxVectorRows);
+}
+
+// F7c: the planner over the GB10's whole registry (the ggml family's
+// declarations and the decode family) finds a product for every row count
+// of a dense NVFP4 weight in either layout, and the band edges move it
+// from the vector kernels to the tiles exactly at launch.h's
+// Nvfp4VectorRows (7 from N 5120, 15 below); a D-092 verify
+// plan keeps the vector kernels to 16 rows; a checkpoint-declared W4A4
+// weight in the split layout takes llmp.nvfp4.gemm.cutlass from
+// kNvfp4GemmMinRows. No row count is left without a kernel.
+TEST(DecodeSelectedProducts, Nvfp4PlannerCoversEveryRowAcrossTheBands) {
+  std::vector<ex::Implementation> impls = kg::PlanningImplementations();
+  for (auto& impl : de::Implementations()) impls.push_back(std::move(impl));
+  auto created = ex::Registry::Create(std::move(impls));
+  ASSERT_TRUE(created);
+  const ex::Registry registry = std::move(*created);
+  const pl::DeviceFacts gb10{
+      .device_class = "sm_121",
+      .arch = 121,
+      .features = ex::kBf16Mma | ex::kInt8Mma | ex::kFp8Mma | ex::kFp4Mma | ex::kBlockScaledMma};
+  struct Choice {
+    std::string name;
+    std::string refusal;
+  };
+  const auto chosen = [&](fmt::Layout layout, std::uint64_t n, std::uint64_t rows,
+                          bool row_invariant, bool declared) -> Choice {
+    fmt::TensorFormat w{.encoding = fmt::Encoding::kNvfp4,
+                        .layout = layout,
+                        .shape = {.ne = {5120, n, 1, 1}, .rank = 2}};
+    w.params.tensor_scale = true;
+    w.params.fp4_inputs = declared;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({5120, rows})));
+    const auto wt = b.Weight(w, ir::WeightRef{});
+    b.Output(b.MatMul(wt, x));
+    auto g = std::move(b).Finish();
+    if (!g) return {.name = {}, .refusal = "graph"};
+    pl::Policy policy;
+    policy.row_invariant = row_invariant;
+    policy.products.declared_fp4_inputs = declared;
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(std::move(*g), registry, gb10, policy);
+    if (!plan) return {.name = {}, .refusal = plan.error().detail};
+    for (const auto& step : plan->steps)
+      for (const auto id : step.nodes)
+        if (plan->graph.node(id).key == ir::Primitive(ir::Op::kMatMul))
+          return {.name = std::string(registry.at(step.implementation).name), .refusal = {}};
+    return {.name = {}, .refusal = "no product step"};
+  };
+  const std::string gemm(kg::kNvfp4GemmName);
+  for (const auto layout : {fmt::Layout::kSplit, fmt::Layout::kScaleAtoms}) {
+    const std::string suffix = layout == fmt::Layout::kSplit ? "split" : "scale_atoms";
+    const std::string vector = "llmp.decode.vector.nvfp4." + suffix;
+    const std::string tiles = "llmp.decode.matrix.nvfp4." + suffix;
+    for (const std::uint64_t n : {std::uint64_t{1024}, std::uint64_t{5120}}) {
+      const std::uint32_t band = de::Nvfp4VectorRows(121, n);
+      EXPECT_EQ(band, n == 5120 ? 7U : 15U);
+      for (std::uint64_t rows = 1; rows <= 18; ++rows) {
+        SCOPED_TRACE(std::format("{} N {} rows {}", suffix, n, rows));
+        const Choice plain = chosen(layout, n, rows, false, false);
+        EXPECT_EQ(plain.name, rows <= band ? vector : tiles) << plain.refusal;
+        const Choice verify = chosen(layout, n, rows, true, false);
+        EXPECT_EQ(verify.name, rows <= de::kMaxVectorRows ? vector : tiles) << verify.refusal;
+        const Choice declared = chosen(layout, n, rows, false, true);
+        const std::string expect_declared =
+            layout == fmt::Layout::kSplit && rows >= kg::kNvfp4GemmMinRows
+                ? gemm
+                : (rows <= band ? vector : tiles);
+        EXPECT_EQ(declared.name, expect_declared) << declared.refusal;
+      }
+      for (const std::uint64_t rows : {std::uint64_t{64}, std::uint64_t{2048}}) {
+        SCOPED_TRACE(std::format("{} N {} rows {}", suffix, n, rows));
+        const Choice plain = chosen(layout, n, rows, false, false);
+        EXPECT_FALSE(plain.name.empty()) << plain.refusal;
+        EXPECT_NE(plain.name, vector);
+      }
+    }
+  }
+}
+
 TEST(DecodeSelectedProducts, DecodeSelectedSourceMultiplexesAll) {
   auto decode_source = de::DecodeSelectedSource();
   ASSERT_TRUE(decode_source);
@@ -512,13 +656,13 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
       // An act-order weight gathers its 3 input rows first, each batch (D-133);
       // an affine vector product may prepare its input first (F11-2d).
       const bool permuted = decoder == de::DecoderId::kAffinePermuted;
-      const bool affine_vector = tmpl == de::Template::kVector &&
-                                 (permuted || decoder == de::DecoderId::kAffineSplit);
+      const bool affine_vector =
+          tmpl == de::Template::kVector && (permuted || decoder == de::DecoderId::kAffineSplit);
       EXPECT_EQ((*call)->launches(), ((permuted ? 2U : 1U) + (affine_vector ? 1U : 0U)) * 8U);
-      EXPECT_EQ((*call)->scratch_bytes(),
-                affine_vector ? de::AffineVectorScratch(format, 256, 3, false)
-                : permuted    ? de::PermutedProductScratch(256, 3)
-                              : 0U);
+      EXPECT_EQ((*call)->scratch_bytes(), affine_vector
+                                              ? de::AffineVectorScratch(format, 256, 3, false)
+                                          : permuted ? de::PermutedProductScratch(256, 3)
+                                                     : 0U);
       // A different matrix count cannot be hidden by equal total elements.
       auto wrong = outputs;
       wrong[0].desc.format.shape = ir::ShapeOf({130, 6, 2, 2});

@@ -35,6 +35,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/measured_ranks.h"
 #include "kernels/ggml/norm_fused.h"
+#include "kernels/ggml/nvfp4_cutlass.h"
 #include "kernels/ggml/outa.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/qhead.h"
@@ -96,6 +97,7 @@ constexpr std::array kMxfp8 = {Encoding::kMxfp8};
 constexpr std::array kNvfp4 = {Encoding::kNvfp4};
 constexpr std::array kMxfp8WeightLayouts = {Layout::kSplit, Layout::kScaleAtoms};
 constexpr std::array kAtoms = {Layout::kScaleAtoms};
+constexpr std::array kSplitOnly = {Layout::kSplit};
 constexpr std::array kRowsLayout = {Layout::kRowInterleaved};
 constexpr std::array kNvfp4Ggml = {Layout::kGgmlNvfp4Blocks};
 // GGML's expert products over NVFP4 blocks (the ModelOpt import's GGML
@@ -368,6 +370,13 @@ constexpr std::array<Rule, 3> kMxfp8Gemm = {
     {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kMxfp8, .layouts = kAtoms},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
+// A checkpoint-declared W4A4 dense product (llmp.nvfp4.gemm.cutlass): the
+// weight's split NVFP4 parts with its tensor scale (its scales into atoms
+// per call), F32 input rows, F32 result.
+constexpr std::array<Rule, 3> kNvfp4Gemm = {
+    {{.operand = 0, .encodings = kNvfp4, .layouts = kSplitOnly},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kMxfp8Prepare = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = kOut, .encodings = kMxfp8, .layouts = kAtoms}}};
@@ -2215,6 +2224,48 @@ bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
              (ex::kFp8Mma | ex::kBlockScaledMma) &&
          q.rows > static_cast<std::uint64_t>(kMxfp8VecWaveColumns) && q.k % 128 == 0;
 }
+// llmp.nvfp4.gemm.cutlass: only where the stage's policy names the
+// checkpoint's declared W4A4 (planner/policy.h ProductPolicy::
+// declared_fp4_inputs: its `input_scale` tensors, D-130's carve-out; never
+// a default) and the weight's own declaration (its format's fp4_inputs),
+// on the GB10, past kNvfp4GemmMinRows (the measured rows below which the
+// decode family is as fast), a whole matrix with its tensor scale, K of
+// whole 64-value atom columns, N of whole 16-byte rows.
+bool AcceptsNvfp4Gemm(const ex::CapabilityQuery& q) {
+  if (!Built(q) || q.arch != kCutlassArch ||
+      (q.features & (ex::kFp4Mma | ex::kBlockScaledMma)) != (ex::kFp4Mma | ex::kBlockScaledMma) ||
+      !q.policy.options || !std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs) ||
+      q.rows < kNvfp4GemmMinRows)
+    return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  if (w == nullptr || x == nullptr) return false;
+  if (q.params.size() >= sizeof(ir::ProductParams)) {
+    ir::ProductParams p{};
+    std::memcpy(&p, q.params.data(), sizeof(p));
+    if (p.hint != ir::ProductHint::kNone || p.accumulate != ir::Accumulate::kDefault ||
+        p.arithmetic != ir::ProductArithmetic::kImplementation)
+      return false;
+  }
+  // CheckNvfp4Gemm's extents too, so a refusal falls back at planning
+  // rather than failing at lowering: K to 2^20, padded rows and rows times
+  // K within the kernels' 32-bit problem.
+  constexpr std::uint64_t kInt32 = 0x7fffffffU;
+  const auto extent_ok = [&](std::uint64_t rows) {
+    const std::uint64_t padded = nvfp4::PaddedRows(rows);
+    return padded <= kInt32 && padded * w->ne[0] <= kInt32 * 16U;
+  };
+  if (nvfp4::PaddedRows(w->ne[1]) / nvfp4::kAtomRows > 65535U) return false;
+  // CheckNvfp4Gemm's operands too: packed, 16-byte aligned F32 rows, and a
+  // whole weight (no view or row-paged slot of one).
+  if (!KnownAligned(*x, 16) || !NativePacked(*x, sizeof(float)) ||
+      (w->memory && (w->memory->is_view || w->memory->view_offset != 0)))
+    return false;
+  return w->params.tensor_scale && w->params.fp4_inputs && w->stacked == 1 && w->ne[2] == 1 &&
+         w->ne[3] == 1 && w->ne[0] % 64 == 0 && w->ne[0] <= (1U << 20U) && w->ne[1] % 4 == 0 &&
+         extent_ok(w->ne[1]) && extent_ok(x->ne[1]) && x->ne[0] == w->ne[0] && x->ne[2] == 1 &&
+         x->ne[3] == 1;
+}
 bool AcceptsMxfp8Quantize(const ex::CapabilityQuery& q) {
   return Built(q) && q.arch == kCutlassArch && Ne(q, 0, 0) % 128 == 0 && Ne(q, 0, 2) <= 1 &&
          Ne(q, 0, 3) <= 1;
@@ -3230,10 +3281,25 @@ bool AcceptsMoeRouter(const ex::CapabilityQuery& q) {
     return false;
   return true;
 }
+// The grouped GEMM quantizes the experts' activations to NVFP4. The forms
+// past Qwen3.8's (input-scaled routing, an ungated shared expert: Llama 4)
+// take it only where the checkpoint declared both expert tables W4A4 (their
+// formats' fp4_inputs) and the stage's policy names it (declared_fp4_inputs,
+// D-130's carve-out); elsewhere their experts stay on the format ladder's
+// W4A16 products.
 bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
-  return Built(q) && q.arch == kCutlassArch && p && p->glu.kind == ir::GluKind::kSwiGlu &&
-         !p->glu.swapped && Has(q, 7) && Has(q, 8) && Has(q, 9);
+  if (!Built(q) || q.arch != kCutlassArch || !p || p->glu.kind != ir::GluKind::kSwiGlu ||
+      p->glu.swapped || !Has(q, 7) || !Has(q, 8) || !Has(q, 9))
+    return false;
+  if (!p->scale_input && Has(q, 6)) return true;
+  // Per linear: both expert tables' checkpoint declared them W4A4 (their
+  // formats' fp4_inputs), and the stage's policy names it.
+  const auto* gate_up = Operand(q, 0);
+  const auto* down = Operand(q, 1);
+  return q.policy.options && std::ranges::contains(*q.policy.options, ex::kDeclaredFp4Inputs) &&
+         gate_up != nullptr && down != nullptr && gate_up->params.fp4_inputs &&
+         down->params.fp4_inputs;
 }
 bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GluParams>(q);
@@ -4575,6 +4641,12 @@ const std::array kEntries = {
                                 kMxfp8GemmSteps),
                             ex::kFp8Mma | ex::kBlockScaledMma),
           "; selectable on sm_121 past 16 columns, K of whole 128-value rows"},
+    Entry{kNvfp4GemmName,
+          NativeBlockScaled(
+              Cap(P(Op::kMatMul), kNvfp4Gemm, &AcceptsNvfp4Gemm, false, {}, 4, {.k_multiple = 64}),
+              ex::kFp4Mma | ex::kBlockScaledMma),
+          "; selectable on sm_121 for a checkpoint's declared W4A4 (policy declared_fp4_inputs) "
+          "past the measured rows, K of whole 64-value atom columns"},
     Entry{kMxfp8QuantizeName, Cap(P(Op::kPrepare), kMxfp8Prepare, &AcceptsMxfp8Quantize, true),
           "; selectable on sm_121: rows of whole 128 values"},
     Entry{kGemmBf16Name, Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16MatrixProduct, false, {}, 4),

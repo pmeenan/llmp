@@ -160,9 +160,10 @@ std::optional<ExpertTable> MatchInRules(const spec::Mapping& m,
     const auto layer = MatchLayer(r.pattern, name);
     if (!layer) continue;
     const auto proj =
-        transform->expert == components::ExpertProjection::kGate ? ExpertProjection::kGate
-        : transform->expert == components::ExpertProjection::kUp ? ExpertProjection::kUp
-                                                                 : ExpertProjection::kDown;
+        transform->expert == components::ExpertProjection::kGate     ? ExpertProjection::kGate
+        : transform->expert == components::ExpertProjection::kUp     ? ExpertProjection::kUp
+        : transform->expert == components::ExpertProjection::kGateUp ? ExpertProjection::kGateUp
+                                                                     : ExpertProjection::kDown;
     const std::uint32_t moe_base = m.role == spec::StageRole::kDrafter ? (1U << 16U) : 0U;
     return ExpertTable{.output = output,
                        .projection = proj,
@@ -209,6 +210,21 @@ bool RelaysOut(const format::TensorFormat& t) {
          blocks % format::kScaleAtomBlocks == 0;
 }
 
+namespace {
+
+// Whether a listed table relays out: a table stacked at its source only
+// in NVFP4 (the grouped W4A4 GEMM's and the scale-atom GEMV's operand; an
+// MXFP8 or MXFP4 one keeps its layout, as before the role was listed) and
+// where each of its gate and up takes whole atoms (so its atoms are the
+// two matrices' own, as a gate stacked with its up gives).
+bool RelaysOutAs(const format::TensorFormat& t, ExpertProjection projection) {
+  return RelaysOut(t) &&
+         (projection != ExpertProjection::kGateUp ||
+          (t.encoding == Encoding::kNvfp4 && t.shape.ne[1] % (2 * format::kScaleAtomRows) == 0));
+}
+
+}  // namespace
+
 std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     std::vector<TensorAssembly>& outputs, std::span<const ExpertTable> tables) {
   std::vector<const ExpertTable*> listed(outputs.size(), nullptr);
@@ -220,7 +236,7 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     // A table of another encoding or layout is kept as it is assembled (an
     // MLX drafter's pre-stacked affine experts); only one relaid out must be
     // gathered expert by expert.
-    if (!RelaysOut(a.format)) continue;
+    if (!RelaysOutAs(a.format, t.projection)) continue;
     const bool gathered = std::ranges::all_of(a.parts, [&](const PartAssembly& p) {
       return p.kind == PartAssemblyKind::kMatrices && p.sources.size() == a.format.shape.ne[2];
     });
@@ -280,7 +296,7 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   };
   for (std::size_t i = 0; i < outputs.size(); ++i) {
     const ExpertTable* t = listed[i];
-    if (t == nullptr || !RelaysOut(outputs[i].format)) {
+    if (t == nullptr || !RelaysOutAs(outputs[i].format, t->projection)) {
       auto& out = outputs[i];
       if (t != nullptr && out.format.encoding == Encoding::kNvfp4 &&
           out.format.layout == Layout::kSplit && out.format.shape.rank == 3 &&
@@ -301,6 +317,14 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     if (up != nullptr && t->stacked.empty()) return Bad("a stacked gate and up table has no name");
     auto relaid = Relaid(outputs[i], up, up != nullptr ? t->stacked : t->name);
     if (!relaid) return std::unexpected(relaid.error());
+    // A table stacked at its source: its gate's rows, then its up's, each
+    // whole atoms (RelaysOut), as Relaid stacks a gate with its up.
+    if (t->projection == ExpertProjection::kGateUp) {
+      relaid->format.stacked = 2;
+      if (!format::PartsOf(relaid->format))
+        return Bad("relaid expert table format has invalid parts");
+      ++summary.stacked;
+    }
     rewritten.push_back(std::move(*relaid));
     ++summary.tables;
     if (up != nullptr) ++summary.stacked;
@@ -333,11 +357,14 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   return RelayoutExpertTables(outputs, tables);
 }
 
-std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
-                                               const spec::Mapping& mapping) {
-  // A copied table can still be gathered or row-paged by its component.
-  // Preserve row-addressable split scales even if another role uses it as
-  // a linear (for example, a tied embedding/output head).
+namespace {
+
+// Whether `matrix` is a declared row-lookup table of the mapping (or its
+// companion's): a copied table can still be gathered or row-paged by its
+// component, so its row-addressable split scales are preserved even if
+// another role uses it as a linear (for example, a tied embedding/output
+// head).
+bool RowTableOf(const TensorAssembly& matrix, const spec::Mapping& mapping) {
   const auto row_table = [&](const spec::Mapping& m) {
     const auto in_rules = [&](std::span<const spec::TensorRule> rules) {
       return std::ranges::any_of(rules, [&](const auto& rule) {
@@ -351,22 +378,77 @@ std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
              return in_rules(dialect.tensors);
            });
   };
-  if (row_table(mapping) || (mapping.companion && row_table(*mapping.companion))) return false;
+  return row_table(mapping) || (mapping.companion && row_table(*mapping.companion));
+}
+
+// Whether every part of `matrix` is one whole source copied, and it holds
+// exactly `roles`.
+bool CopiedParts(const TensorAssembly& matrix, std::span<const PartRole> roles) {
+  return matrix.parts.size() == roles.size() &&
+         std::ranges::all_of(roles,
+                             [&](PartRole role) { return PartOf(matrix, role) != nullptr; }) &&
+         std::ranges::all_of(matrix.parts, [](const auto& part) {
+           return part.kind == PartAssemblyKind::kCopy && part.sources.size() == 1;
+         });
+}
+
+}  // namespace
+
+std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
+                                               const spec::Mapping& mapping) {
+  if (RowTableOf(matrix, mapping)) return false;
   const auto& f = matrix.format;
   if (f.encoding != Encoding::kMxfp8 || f.layout != Layout::kSplit || f.shape.rank != 2 ||
       f.stacked != 1 || f.shape.ne[0] % 128 != 0 || f.shape.ne[1] % 128 != 0 || matrix.fold ||
       matrix.relayout_from)
     return false;
-  if (!format::PartsOf(f) || matrix.parts.size() != 2 ||
-      PartOf(matrix, PartRole::kCodes) == nullptr ||
-      PartOf(matrix, PartRole::kBlockScales) == nullptr ||
-      std::ranges::any_of(matrix.parts, [](const auto& part) {
-        return part.kind != PartAssemblyKind::kCopy || part.sources.size() != 1;
-      }))
-    return false;
+  constexpr std::array kRoles{PartRole::kCodes, PartRole::kBlockScales};
+  if (!format::PartsOf(f) || !CopiedParts(matrix, kRoles)) return false;
   matrix.format.layout = Layout::kScaleAtoms;
   matrix.relayout_from = Layout::kSplit;
   return true;
+}
+
+// The weights whose checkpoint declares FP4 activations (D-130's
+// carve-out), a per-linear quantization fact: ModelOpt's W4A4 NVFP4 writes
+// each such linear's static `<name>.input_scale` beside `<name>.weight`
+// (also inside MIXED_PRECISION; its W4A16_NVFP4 writes none). Only the
+// presence counts: the W4A4 products quantize activations with a dynamic
+// per-row scale.
+std::set<std::string, std::less<>> DeclaredFp4Weights(const Checkpoint& source) {
+  std::set<std::string, std::less<>> declared;
+  // Only ModelOpt's W4A4 algorithms declare (NVFP4, or a MIXED_PRECISION
+  // checkpoint, whose NVFP4 layers write input_scale and whose W4A16 ones
+  // do not); a W4A16_NVFP4 checkpoint's stray input_scale declares nothing.
+  if (source.quantization != "modelopt NVFP4" && source.quantization != "modelopt MIXED_PRECISION")
+    return declared;
+  // A linear's `<name>.input_scale` declares `<name>.weight`; a stacked
+  // expert projection's `<m>.<p>_input_scale` (Llama 4's
+  // `experts.gate_up_proj_input_scale`) declares `<m>.<p>` and
+  // `<m>.<p>.weight`, the name the ModelOpt reader gives its codes
+  // (hf_quant.cc binds a stacked table as `<m>.<p>.weight`).
+  constexpr std::string_view kInputScale = ".input_scale";
+  constexpr std::string_view kStackedInputScale = "_input_scale";
+  for (const Tensor& t : source.tensors) {
+    if (t.name.size() > kInputScale.size() && t.name.ends_with(kInputScale))
+      declared.insert(t.name.substr(0, t.name.size() - kInputScale.size()) + ".weight");
+    else if (t.name.size() > kStackedInputScale.size() && t.name.ends_with(kStackedInputScale)) {
+      std::string stacked = t.name.substr(0, t.name.size() - kStackedInputScale.size());
+      declared.insert(stacked + ".weight");
+      declared.insert(std::move(stacked));
+    }
+  }
+  return declared;
+}
+
+// Whether every source of a matrix's codes is a declared weight.
+bool DeclaresFp4Inputs(const TensorAssembly& matrix, const Checkpoint& source,
+                       const std::set<std::string, std::less<>>& declared) {
+  const auto codes = std::ranges::find(matrix.parts, PartRole::kCodes, &PartAssembly::part);
+  return codes != matrix.parts.end() && !codes->sources.empty() &&
+         std::ranges::all_of(codes->sources, [&](std::uint32_t i) {
+           return i < source.tensors.size() && declared.contains(source.tensors[i].name);
+         });
 }
 
 std::expected<bool, Error> RelayoutRowTable(TensorAssembly& table) {

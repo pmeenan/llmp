@@ -2016,6 +2016,18 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     if (!inventory) return std::unexpected(inventory.error());
     assembled = std::move(*inventory);
     if (selected_output) assembled->outputs.push_back(std::move(*selected_output));
+    // Each NVFP4 output whose every source the checkpoint declares W4A4
+    // (DeclaredFp4Weights, per linear: dense matrices and expert tables
+    // alike) records it as its format's fp4_inputs (artifact-format.md),
+    // which the runtime reads as the stage's product declared_fp4_inputs
+    // and the W4A4 implementations as the weight's own.
+    const auto declared = DeclaredFp4Weights(input);
+    if (!declared.empty()) {
+      for (auto& out : assembled->outputs)
+        if (out.format.encoding == format::Encoding::kNvfp4 &&
+            DeclaresFp4Inputs(out, input, declared))
+          out.format.params.fp4_inputs = true;
+    }
     auto relaid = RelayoutExpertTables(assembled->outputs, table);
     if (!relaid) return std::unexpected(relaid.error());
     for (auto& out : assembled->outputs)

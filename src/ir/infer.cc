@@ -1520,7 +1520,9 @@ Out InferCollectiveCopy(const Ctx& c) {
 // The byte offsets InferFused's flag and reserved-byte checks name.
 static_assert(offsetof(ProductParams, reserved) == 2 && offsetof(HcParams, reserved) == 2);
 static_assert(offsetof(GluParams, swapped) == 1 && offsetof(GluParams, reserved) == 2 &&
-              offsetof(MoeExpertsParams, glu) == 0);
+              offsetof(MoeExpertsParams, glu) == 0 &&
+              offsetof(MoeExpertsParams, scale_input) == 12 &&
+              offsetof(MoeExpertsParams, reserved) == 13);
 static_assert(offsetof(RouteParams, normalize) == 1 && offsetof(RouteParams, reserved) == 2);
 static_assert(offsetof(AttnParams, sinks) == 16 && offsetof(AttnParams, sparse_any) == 18 &&
               offsetof(AttnParams, reserved) == 19 && offsetof(OwnerAttnParams, attn) == 0 &&
@@ -1578,6 +1580,17 @@ Checked ValidateSplitModulate(const Ctx& c) {
 Checked ValidateFlag1Reserved2(const Ctx& c) {
   LLMP_TRY(Bool(c, 1));
   return Zero(c, 2, 2);
+}
+// kMoeExperts: its GLU's flag and scale_input, their reserved bytes zero.
+Checked ValidateMoeExperts(const Ctx& c) {
+  LLMP_TRY(ValidateFlag1Reserved2(c));
+  LLMP_TRY(Bool(c, 12));
+  return Zero(c, 13, 3);
+}
+// The other kinds of MoeExpertsParams: no scale_input (bytes 12-15 zero).
+Checked ValidateMoeParams(const Ctx& c) {
+  LLMP_TRY(ValidateFlag1Reserved2(c));
+  return Zero(c, 12, 4);
 }
 Checked ValidateSpatialNorm(const Ctx& c) {
   LLMP_TRY(Bool(c, 8));

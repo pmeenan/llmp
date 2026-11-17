@@ -875,6 +875,206 @@ TEST_F(Qwen38MoeTest, ExpertMajorProductsMatchTheirPerSlotProducts) {
   }
 }
 
+// Input-scaled routing (components/moe.cc EmitExperts' scale_expert_input:
+// each slot's input times its weight, the slots summed unweighted) with an
+// ungated shared expert (its product added as it is), the form
+// fused.moe_experts takes with scale_input and no gate logit: the kernels
+// scale each slot's gate and up products by its weight instead (both
+// activation quantizations are scale-invariant per row). Against the FP64
+// reference of the component's arithmetic, with this kernel's bounds: the
+// prefill path within kAgainstMmq of GGML's MMQ path over the slots' own
+// scaled inputs (t > 8) and no further from FP64 than it (5%, and 3e-2);
+// decode's vector products (1 to 16 tokens, the per-slot and expert-major
+// forms) within kGemvNmse of FP64, and with unit weights the unweighted
+// SwiGLU form bit for bit.
+TEST_F(Qwen38MoeTest, InputScaledRoutingWithAnUngatedSharedExpertMatchesTheReference) {
+  std::vector<float> gs_h(kExperts);
+  std::vector<float> us_h(kExperts);
+  std::vector<float> ds_h(kExperts);
+  for (std::int64_t e = 0; e < kExperts; ++e) {
+    gs_h[U(e)] = 0.9f + (0.01f * static_cast<float>(e));
+    us_h[U(e)] = gs_h[U(e)];  // one vector tied to gate and up
+    ds_h[U(e)] = 0.7f + (0.02f * static_cast<float>(e));
+  }
+  ggml_tensor* gs = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), gs_h);
+  ggml_tensor* us = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), us_h);
+  ggml_tensor* ds = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kExperts), ds_h);
+  const moe::ExpertLayout l{.ffn = kFfn, .width = kWidth};
+  // The FP64 reference of the component's arithmetic for token r.
+  const auto reference = [&](const std::vector<float>& x_h, const std::vector<std::int32_t>& routes,
+                             const std::vector<float>& w_h, const std::vector<float>& sh_h,
+                             std::int64_t r, std::vector<double>& out) {
+    std::vector<double> total(kWidth, 0.0);
+    for (std::int64_t j = 0; j < kUsed; ++j) {
+      const auto slot = static_cast<std::size_t>((r * kUsed) + j);
+      const auto e = static_cast<std::size_t>(routes[slot]);
+      const double w = w_h[slot];
+      std::vector<double> act(kFfn);
+      for (std::int64_t n = 0; n < kFfn; ++n) {
+        double g = 0.0;
+        double u = 0.0;
+        for (std::int64_t i = 0; i < kWidth; ++i) {
+          const double xi =
+              w * static_cast<double>(x_h[static_cast<std::size_t>((r * kWidth) + i)]);
+          g += gate_[e].At(n, i) * xi;
+          u += up_[e].At(n, i) * xi;
+        }
+        g *= gs_h[e];
+        u *= us_h[e];
+        act[static_cast<std::size_t>(n)] = g / (1.0 + std::exp(-g)) * u;
+      }
+      for (std::int64_t n = 0; n < kWidth; ++n) {
+        double d = 0.0;
+        for (std::int64_t i = 0; i < kFfn; ++i) {
+          d += down_[e].At(n, i) * act[static_cast<std::size_t>(i)];
+        }
+        total[static_cast<std::size_t>(n)] += d * ds_h[e];
+      }
+    }
+    for (std::int64_t n = 0; n < kWidth; ++n) {
+      const auto at = static_cast<std::size_t>((r * kWidth) + n);
+      out.push_back(total[static_cast<std::size_t>(n)] + sh_h[at]);
+    }
+  };
+  const auto inputs = [&](std::int64_t t, std::int64_t seed) {
+    struct Inputs {
+      std::vector<float> x, w, sh;
+      std::vector<std::int32_t> routes;
+    } in;
+    in.x = Normal(seed, static_cast<std::size_t>(kWidth * t), 1.0f);
+    in.routes = Routes(t, seed + 1);
+    in.w.resize(static_cast<std::size_t>(kUsed * t));
+    for (std::size_t i = 0; i < in.w.size(); ++i) {
+      in.w[i] = 0.2f + (0.07f * static_cast<float>(i % 11));  // sigmoid-like, 0.2 to 0.9
+    }
+    in.sh = Normal(seed + 2, static_cast<std::size_t>(kWidth * t), 0.2f);
+    return in;
+  };
+
+  // Prefill: the grouped GEMMs.
+  if (!moe::GroupedGemmAvailable()) {
+    std::cout << "no sm_121a grouped GEMM in this build: the prefill half skipped\n";
+  } else {
+    for (const std::int64_t t : {17, 37, 300}) {
+      const std::string what = "input-scaled grouped t " + std::to_string(t);
+      const auto in = inputs(t, 41 + t);
+      ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t), in.x);
+      ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), in.routes);
+      ggml_tensor* weights = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, t), in.w);
+      ggml_tensor* sh = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t), in.sh);
+      // GGML's MMQ path over each slot's scaled input (W4A4, as the
+      // existing prefill test's comparator), an unweighted, ungated sum.
+      std::vector<float> xs_h(static_cast<std::size_t>(kWidth * kUsed * t));
+      for (std::int64_t r = 0; r < t; ++r) {
+        for (std::int64_t j = 0; j < kUsed; ++j) {
+          const float w = in.w[static_cast<std::size_t>((r * kUsed) + j)];
+          for (std::int64_t i = 0; i < kWidth; ++i) {
+            xs_h[static_cast<std::size_t>((((r * kUsed) + j) * kWidth) + i)] =
+                w * in.x[static_cast<std::size_t>((r * kWidth) + i)];
+          }
+        }
+      }
+      ggml_tensor* xs = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kUsed, t), xs_h);
+      ggml_tensor* mmq_out = nullptr;
+      {
+        const auto slice3 = [&](std::uint64_t offset, std::int64_t k, std::int64_t n) {
+          ggml_tensor* w3 = ggml_new_tensor_3d(c(), GGML_TYPE_NVFP4, k, n, kExperts);
+          w3->nb[2] = stride_;
+          w3->nb[3] = stride_ * kExperts;
+          TensorArena::Bind(w3, slab_ + offset);
+          kg::MarkRowPaddingReadable(w3);
+          return w3;
+        };
+        const auto w4a4 = [](ggml_tensor* product) {
+          EXPECT_TRUE(ggml_prec_set_src(product, GGML_PREC_Q4, 1));
+          return product;
+        };
+        ggml_tensor* g = w4a4(ggml_mul_mat_id(c(), slice3(0, kWidth, kFfn), xs, ids));
+        ggml_tensor* u = w4a4(ggml_mul_mat_id(c(), slice3(slice_, kWidth, kFfn), xs, ids));
+        ggml_tensor* act = kg::MoeGlu(c(), g, u, ids, gs, us);
+        ggml_tensor* d = w4a4(ggml_mul_mat_id(c(), slice3(2 * slice_, kFfn, kWidth), act, ids));
+        mmq_out = kg::MoeCombine(c(), d, ids, ds, nullptr, sh, nullptr);
+      }
+      Run({mmq_out});
+      const std::vector<float> mmq = Download(mmq_out);
+
+      ToCutlass();
+      ggml_tensor* experts =
+          ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(stride_), kExperts);
+      TensorArena::Bind(experts, slab_);
+      ggml_tensor* route = kg::MoeRoute(c(), ids, kExperts);
+      ggml_tensor* a1 = kg::MoeQuantize(c(), x, route);
+      ggml_tensor* d1 = kg::MoeGemm(c(), a1, route, experts, 2 * kFfn,
+                                    moe::ExpertLayout::gate_up_codes(), l.gate_up_scales());
+      ggml_tensor* a2 = kg::MoeGluQuantize(c(), d1, a1, route, gs, us, weights);
+      ggml_tensor* d2 =
+          kg::MoeGemm(c(), a2, route, experts, kWidth, l.down_codes(), l.down_scales());
+      ggml_tensor* out = kg::MoeCombineSorted(c(), d2, a2, route, ds, nullptr, sh, nullptr);
+      Run({out});
+      const std::vector<float> got = Download(out);
+
+      const auto checked = std::min<std::int64_t>(4, t);
+      std::vector<double> ref;
+      for (std::int64_t r = 0; r < checked; ++r) reference(in.x, in.routes, in.w, in.sh, r, ref);
+      const double against_mmq = Nmse(got, std::vector<double>(mmq.begin(), mmq.end()));
+      const std::vector<float> got_first(got.begin(), got.begin() + (kWidth * checked));
+      const std::vector<float> mmq_first(mmq.begin(), mmq.begin() + (kWidth * checked));
+      const double against_ref = Nmse(got_first, ref);
+      const double mmq_against_ref = Nmse(mmq_first, ref);
+      std::cout << what << ": NMSE " << against_mmq << " against MMQ, " << against_ref
+                << " against FP64 (MMQ's " << mmq_against_ref << ")\n";
+      EXPECT_LE(against_mmq, kAgainstMmq) << what;
+      EXPECT_LE(against_ref, 1.05 * mmq_against_ref) << what;
+      EXPECT_LE(against_ref, 3e-2) << what;
+      EXPECT_TRUE(std::ranges::all_of(got, [](float v) { return std::isfinite(v); })) << what;
+      RestoreGgml();
+    }
+  }
+
+  // Decode: the vector products.
+  ToCutlass();
+  ggml_tensor* experts =
+      ggml_new_tensor_2d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(stride_), kExperts);
+  TensorArena::Bind(experts, slab_);
+  for (const std::int64_t t : {1, 3, 8, 16}) {
+    const std::string what = "input-scaled gemv t " + std::to_string(t);
+    const auto in = inputs(t, 61 + t);
+    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, 1, t), in.x);
+    ggml_tensor* ids = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, kUsed, t), in.routes);
+    ggml_tensor* weights = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, t), in.w);
+    ggml_tensor* ones = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kUsed, t),
+                             std::vector<float>(static_cast<std::size_t>(kUsed * t), 1.0f));
+    ggml_tensor* sh = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t), in.sh);
+    ggml_tensor* act =
+        kg::MoeGemvSwiglu(c(), experts, x, ids, kFfn, gs, us, moe::ExpertLayout::gate_up_codes(),
+                          l.gate_up_scales(), weights);
+    ggml_tensor* down =
+        kg::MoeGemv(c(), experts, act, ids, kWidth, 0, kWidth, l.down_codes(), l.down_scales());
+    ggml_tensor* out = kg::MoeCombine(c(), down, ids, ds, nullptr, sh, nullptr);
+    ggml_tensor* plain = kg::MoeGemvSwiglu(c(), experts, x, ids, kFfn, gs, us,
+                                           moe::ExpertLayout::gate_up_codes(), l.gate_up_scales());
+    ggml_tensor* unit =
+        kg::MoeGemvSwiglu(c(), experts, x, ids, kFfn, gs, us, moe::ExpertLayout::gate_up_codes(),
+                          l.gate_up_scales(), ones);
+    Run({out, plain, unit});
+    const auto got = Download(out);
+    const auto got_plain = Download(plain);
+    const auto got_unit = Download(unit);
+    ASSERT_EQ(got_plain.size(), got_unit.size());
+    for (std::size_t i = 0; i < got_plain.size(); ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got_plain[i]),
+                std::bit_cast<std::uint32_t>(got_unit[i]))
+          << what << " at " << i;
+    }
+    std::vector<double> ref;
+    for (std::int64_t r = 0; r < t; ++r) reference(in.x, in.routes, in.w, in.sh, r, ref);
+    const double against_ref = Nmse(got, ref);
+    std::cout << what << ": NMSE " << against_ref << " against FP64\n";
+    EXPECT_LE(against_ref, kGemvNmse) << what;
+    EXPECT_TRUE(std::ranges::all_of(got, [](float v) { return std::isfinite(v); })) << what;
+  }
+}
+
 // The checks refuse a slab stride short of the layout, rows that are not
 // whole scale atoms, too many tokens for the vector product, and a route of
 // other extents.

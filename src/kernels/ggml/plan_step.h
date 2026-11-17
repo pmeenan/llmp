@@ -269,6 +269,7 @@ inline constexpr std::string_view kArgmaxName = "llmp.argmax";
 inline constexpr std::string_view kMxfp8QuantizeName = "llmp.mxfp8.quantize";
 inline constexpr std::string_view kMxfp8SwizzleName = "llmp.mxfp8.swizzle";
 inline constexpr std::string_view kMxfp8GemmName = "llmp.mxfp8.gemm.cutlass";
+inline constexpr std::string_view kNvfp4GemmName = "llmp.nvfp4.gemm.cutlass";
 inline constexpr std::string_view kHcPrepName = "llmp.hc.prep";
 inline constexpr std::string_view kGemvBf16InvariantName = "llmp.gemv.bf16.row_invariant";
 inline constexpr std::string_view kHcPrepScalarName = "llmp.hc.prep.scalar";

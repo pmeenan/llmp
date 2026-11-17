@@ -556,19 +556,29 @@ constexpr std::array kLlama4Tensors = {
                .role = "down_experts",
                .experts = true,
                .any_part = true},
-    // NVFP4 routed experts' per-expert tensor scales, gathered by the importer.
+    // NVFP4 routed experts' per-expert tensor scales, gathered by the importer
+    // (import/expert_relayout.h): a gate_up stacked at its source has one
+    // vector, which its gate and its up both read.
     TensorRule{.pattern = "blk.{layer}.ffn_gate_exps.weight_scale_2",
                .slot = "moe",
                .role = "gate_scale",
-               .optional = true},
+               .optional = true,
+               .fallback = "blk.{layer}.ffn_gate_up_exps.weight_scale_2"},
     TensorRule{.pattern = "blk.{layer}.ffn_up_exps.weight_scale_2",
                .slot = "moe",
                .role = "up_scale",
-               .optional = true},
+               .optional = true,
+               .fallback = "blk.{layer}.ffn_gate_up_exps.weight_scale_2"},
     TensorRule{.pattern = "blk.{layer}.ffn_down_exps.weight_scale_2",
                .slot = "moe",
                .role = "down_scale",
                .optional = true},
+    // ModelOpt NVFP4's routed experts' static activation scale: unread (the
+    // W4A4 products quantize activations with a dynamic per-row scale).
+    TensorRule{.pattern = "blk.{layer}.ffn_gate_up_exps.input_scale",
+               .slot = "moe",
+               .optional = true,
+               .unbound = true},
     TensorRule{.pattern = names::kOutputNorm.gguf,
                .slot = "final_norm",
                .role = "weight",
@@ -590,6 +600,10 @@ constexpr auto kLlama4TensorAliases = Aliases(
     TensorAlias{"language_model.model.layers.{layer}.feed_forward.router.weight",
                 names::kFfnGateInp.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.router.weight", names::kFfnGateInp.gguf},
+    // HF's Llama4TextExperts: gate_up_proj's output columns are each expert's
+    // gate, then its up (`gate, up = gate_up.chunk(2, dim=-1)`), the
+    // gate_up_experts role's order; ModelOpt NVFP4's codes and block scales
+    // (import/readers/hf_quant.cc) are read with the same columns.
     TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj",
                 names::kFfnGateUpExpsFused.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_up_proj",
@@ -598,15 +612,10 @@ constexpr auto kLlama4TensorAliases = Aliases(
                 names::kFfnGateUpExpsFused.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_up_proj.weight",
                 names::kFfnGateUpExpsFused.gguf},
-    // ModelOpt NVFP4's stacked input-major gate_up_proj is read as a gate and an up
-    // table of their own (import/readers/hf_quant.cc).
-    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.gate_proj.weight",
-                names::kFfnGateExps.gguf},
-    TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_proj.weight",
-                names::kFfnGateExps.gguf},
-    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.up_proj.weight",
-                names::kFfnUpExps.gguf},
-    TensorAlias{"model.layers.{layer}.feed_forward.experts.up_proj.weight", names::kFfnUpExps.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
+                "blk.{layer}.ffn_gate_up_exps.input_scale"},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
+                "blk.{layer}.ffn_gate_up_exps.input_scale"},
     TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.down_proj",
                 names::kFfnDownExps.gguf},
     TensorAlias{"model.layers.{layer}.feed_forward.experts.down_proj", names::kFfnDownExps.gguf},
@@ -760,8 +769,10 @@ constexpr std::array kLlama4Params = {
     FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
     Flag("moe", "stacked", false),
     FromTensor("moe", "gate_scale", "blk.{layer}.ffn_gate_exps.weight_scale_2"),
+    FromTensor("moe", "gate_scale", "blk.{layer}.ffn_gate_up_exps.weight_scale_2"),
     Flag("moe", "gate_scale", false),
     FromTensor("moe", "up_scale", "blk.{layer}.ffn_up_exps.weight_scale_2"),
+    FromTensor("moe", "up_scale", "blk.{layer}.ffn_gate_up_exps.weight_scale_2"),
     Flag("moe", "up_scale", false),
     FromTensor("moe", "down_scale", "blk.{layer}.ffn_down_exps.weight_scale_2"),
     Flag("moe", "down_scale", false),
@@ -806,11 +817,11 @@ constexpr auto kLlama4Auxiliary = Concat(
         AuxiliaryNamespace{"image_token_index", "vision image token"},
     });
 
-// ModelOpt NVFP4's per-tensor activation scales (unread: the matrices' own encodings are
+// ModelOpt NVFP4's per-tensor activation scales (unread but for the routed experts' gate_up
+// one, whose presence declares W4A4: the matrices' own encodings are
 // bound and activations stay in the model's precision) and its FP8 KV-cache scales (the KV
 // cache here is F16, which the FP8 scales would only coarsen).
-constexpr std::array<std::string_view, 22> kLlama4HfIgnored{
-    "language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
+constexpr std::array<std::string_view, 20> kLlama4HfIgnored{
     "language_model.model.layers.{layer}.feed_forward.experts.down_proj_input_scale",
     "language_model.model.layers.{layer}.feed_forward.shared_expert.gate_proj.input_scale",
     "language_model.model.layers.{layer}.feed_forward.shared_expert.up_proj.input_scale",
@@ -821,7 +832,6 @@ constexpr std::array<std::string_view, 22> kLlama4HfIgnored{
     "language_model.model.layers.{layer}.self_attn.o_proj.input_scale",
     "language_model.model.layers.{layer}.self_attn.k_proj.k_scale",
     "language_model.model.layers.{layer}.self_attn.v_proj.v_scale",
-    "model.layers.{layer}.feed_forward.experts.gate_up_proj_input_scale",
     "model.layers.{layer}.feed_forward.experts.down_proj_input_scale",
     "model.layers.{layer}.feed_forward.shared_expert.gate_proj.input_scale",
     "model.layers.{layer}.feed_forward.shared_expert.up_proj.input_scale",

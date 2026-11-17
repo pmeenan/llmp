@@ -2774,6 +2774,100 @@ TEST(ComponentsTest, MoePiecesMatchTheirReferences) {
             1e-5);
 }
 
+// fused.moe_experts' decomposition (the reference path of the CUTLASS
+// experts) is the component's own graph over the same inputs: the routed
+// experts of a stacked gate_up with per-expert scales (gate and up one
+// tied vector), with and without input-scaled routing (the weights scale
+// each slot's input, the reduce sums unweighted), plus a shared expert's
+// product, gated by sigmoid(logit) or added as it is.
+TEST(ComponentsTest, MoeExpertsFusionDecomposesAsTheComponentsExperts) {
+  std::mt19937 rng(91);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  constexpr std::uint64_t kRows = 4;
+  constexpr std::uint64_t kHidden = 16;
+  constexpr std::uint32_t kExperts = 4;
+  const auto random = [&](std::size_t n, float lo, float span) {
+    std::vector<float> v(n);
+    for (float& x : v) x = lo + (span * u(rng));
+    return v;
+  };
+  const auto f32 = [](std::initializer_list<std::uint64_t> ne) {
+    return ir::Dense(Encoding::kF32, ir::ShapeOf(ne));
+  };
+  for (const std::uint32_t used : {1U, 2U}) {
+    for (const bool scale_input : {false, true}) {
+      for (const bool gated : {false, true}) {
+        SCOPED_TRACE(std::format("used {} scale_input {} gated {}", used, scale_input, gated));
+        ir::Builder b;
+        const ir::TensorId in = b.Input(f32({kWidth, kRows}), "x");
+        const auto weight = [&](const format::TensorFormat& f, std::uint16_t role) {
+          return b.Weight(f, {.stage = 0, .component = 1, .role = role, .layer = 0}, "w");
+        };
+        const ir::TensorId wr = weight(f32({kWidth, kExperts}), 0);
+        const ir::TensorId wgu = weight(f32({kWidth, 2 * kHidden, kExperts}), 1);
+        const ir::TensorId wd = weight(f32({kHidden, kWidth, kExperts}), 2);
+        const ir::TensorId wgs = weight(f32({kExperts}), 3);  // gate's and up's
+        const ir::TensorId wds = weight(f32({kExperts}), 4);
+        const ir::TensorId wsh = weight(f32({kWidth, kWidth}), 5);
+        const ir::TensorId wsg = weight(f32({kWidth}), 6);
+        const moe::Routed routed = moe::EmitRouter(b, in, wr, {},
+                                                   {.experts = kExperts,
+                                                    .used = used,
+                                                    .rms_input = false,
+                                                    .kind = ir::RouteKind::kSigmoidTopK});
+        const moe::ExpertParams ep{.width = kWidth,
+                                   .hidden = kHidden,
+                                   .stacked = true,
+                                   .kind = ir::GluKind::kSwiGlu,
+                                   .scale_expert_input = scale_input};
+        const ir::TensorId reduced =
+            moe::EmitExperts(b, in, routed, wgu, {}, wd, wds, ep, wgs, wgs);
+        const ir::TensorId shared = b.MatMul(wsh, in);
+        const ir::TensorId logit = gated ? b.SumRows(b.Mul(in, wsg)) : ir::TensorId{};
+        const ir::TensorId hand =
+            b.Add(reduced, gated ? b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid)) : shared);
+        const ir::MoeExpertsParams params{
+            .glu = {.kind = ir::GluKind::kSwiGlu}, .hidden = kHidden, .scale_input = scale_input};
+        const ir::TensorId fused = b.Fused(
+            ir::FusedKind::kMoeExperts,
+            std::array{wgu, wd, in, routed.ids, routed.weights, shared, logit, wgs, wgs, wds},
+            params)[0];
+        b.Output(hand);
+        b.Output(fused);
+        auto graph = std::move(b).Finish();
+        ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+        auto exec = ref::Executor::Create(*graph);
+        ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+        const std::vector<float> x = random(kWidth * kRows, 0.0F, 2.0F);
+        const std::vector<float> router = random(kWidth * kExperts, 0.0F, 0.5F);
+        const std::vector<float> gate_up = random(kWidth * 2 * kHidden * kExperts, 0.0F, 0.3F);
+        const std::vector<float> down = random(kHidden * kWidth * kExperts, 0.0F, 0.3F);
+        const std::vector<float> gscale = random(kExperts, 1.0F, 0.5F);
+        const std::vector<float> dscale = random(kExperts, 1.0F, 0.5F);
+        const std::vector<float> sh = random(kWidth * kWidth, 0.0F, 0.2F);
+        const std::vector<float> sg = random(kWidth, 0.0F, 0.2F);
+        for (const auto& [t, v] :
+             std::vector<std::pair<ir::TensorId, const std::vector<float>*>>{{in, &x},
+                                                                             {wr, &router},
+                                                                             {wgu, &gate_up},
+                                                                             {wd, &down},
+                                                                             {wgs, &gscale},
+                                                                             {wds, &dscale},
+                                                                             {wsh, &sh},
+                                                                             {wsg, &sg}}) {
+          ASSERT_TRUE(exec->BindValues(t, *v));
+        }
+        ASSERT_TRUE(exec->Run());
+        auto want = exec->Values(hand);
+        auto got = exec->Values(fused);
+        ASSERT_TRUE(want.has_value() && got.has_value());
+        const std::vector<double> want_d(want->begin(), want->end());
+        EXPECT_LE(Gap(*got, want_d), 1e-6);
+      }
+    }
+  }
+}
+
 spec::ModelSpec Gemma4Spec(std::uint32_t size) {
   const auto& p = size == 26 ? fam::Gemma4_26BA4B() : fam::Gemma4_31B();
   auto values = fam::Gemma4Values(p);
@@ -3851,7 +3945,7 @@ TEST(ComponentCatalogTest, ImportTransformsAreConsistentWithTheirComponents) {
     }
   }
   EXPECT_EQ(ordered, 8U);  // GDN's tiled roles
-  EXPECT_EQ(experts, 3U);  // a MoE's gate, up and down
+  EXPECT_EQ(experts, 4U);  // a MoE's gate, up, down and source-stacked gate_up
   EXPECT_EQ(squeezed, 8U);
   EXPECT_GE(tables, 5U);
   EXPECT_EQ(ImportTransformOf("ffn.moe", 1, "no-such-role"), nullptr);

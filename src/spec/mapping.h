@@ -144,7 +144,8 @@ struct TensorRule {
   bool experts = false;   // an expert array
   bool optional = false;  // may be absent
   // Bound instead when the pattern's tensor is absent (a pattern of its
-  // own, with the layer where the rule's has one).
+  // own, with the layer where the rule's has one); an optional rule binds
+  // nothing when both are absent.
   std::string_view fallback{};
   // kLayer slots: the layer types whose layers bind it (a layer of another
   // type that has the tensor is refused); empty: every type the slot has.

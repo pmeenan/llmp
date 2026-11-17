@@ -25,8 +25,15 @@ bool Add(std::uint64_t& a, std::uint64_t b) {
 bool IsFoldSourceEncoding(format::Encoding e) {
   return e == format::Encoding::kF32 || e == format::Encoding::kF16 || e == format::Encoding::kBF16;
 }
+// `a` a source's format (as the output would read it), `b` the output's.
+// An NVFP4 output's fp4_inputs is the checkpoint's W4A4 declaration
+// (normalize.cc, from its `input_scale` tensors), recorded on the output
+// only: its sources' formats never carry it.
 bool SameEncoding(const format::TensorFormat& a, const format::TensorFormat& b) {
-  return a.encoding == b.encoding && a.params == b.params && a.layout == b.layout &&
+  auto params = a.params;
+  if (a.encoding == format::Encoding::kNvfp4 && !params.fp4_inputs)
+    params.fp4_inputs = b.params.fp4_inputs;
+  return a.encoding == b.encoding && params == b.params && a.layout == b.layout &&
          a.stacked == b.stacked;
 }
 bool DenseReshape(const format::TensorFormat& a, const format::TensorFormat& b) {
@@ -224,10 +231,14 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
       }
       const bool interleaved = kind == PartAssemblyKind::kInterleavedRows;
       const bool atom_table = relaid && out.format.layout == format::Layout::kScaleAtoms;
+      // A copied expert table may be a gate_up stacked at its source
+      // (stacked 2: its gate's atoms, then its up's).
       const bool atom_matrix =
-          atom_table && out.format.stacked == 1 && kind == PartAssemblyKind::kCopy &&
-          ((out.format.encoding == format::Encoding::kMxfp8 && out.format.shape.rank == 2) ||
-           ((out.format.encoding == format::Encoding::kNvfp4 ||
+          atom_table && kind == PartAssemblyKind::kCopy &&
+          ((out.format.stacked == 1 && out.format.encoding == format::Encoding::kMxfp8 &&
+            out.format.shape.rank == 2) ||
+           ((out.format.stacked == 1 || out.format.stacked == 2) &&
+            (out.format.encoding == format::Encoding::kNvfp4 ||
              out.format.encoding == format::Encoding::kMxfp8) &&
             out.format.shape.rank == 3 && !out.permutation));
       const bool row_table = relaid && out.format.layout == format::Layout::kRowInterleaved;
@@ -285,6 +296,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         // one matrix each (their tensor scales gathered elsewhere).
         // A fold's source becomes its F32 output, the shape unchanged.
         auto as_output = t.format;
+        // The output's W4A4 declaration (SameEncoding) is no source's.
+        if (as_output.encoding == format::Encoding::kNvfp4 && !as_output.params.fp4_inputs)
+          as_output.params.fp4_inputs = out.format.params.fp4_inputs;
         if (out.fold && IsFoldSourceEncoding(t.format.encoding))
           as_output.encoding = format::Encoding::kF32;
         if (out.separate_tensor_scale) {

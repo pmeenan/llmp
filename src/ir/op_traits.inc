@@ -406,26 +406,26 @@ LLMP_FUSED(kBlockSparseAttention, "block_sparse_attention", sizeof(BlockSparseAt
 LLMP_FUSED(kMoeRouter, "moe_router", sizeof(RouteParams), 3, 3, InferFused, ValidateFlag1Reserved2,
            kFixed, kWhole, true, DecomposeMoeRouter, kDecomposition, 0, -1, -1)
 // (gate_up [W, 2F, E], down [F, W, E], x [W, T], ids [U, T], weights [U,
-// T], shared [W, T], gate [1, T], s_gate [E], s_up [E], s_down [E]):
+// T], shared [W, T], gate? [1, T], s_gate [E], s_up [E], s_down [E]):
 // MoeExpertsParams: the routed experts (gate_up's halves, each by its
 // expert's scale, the GLU, down) reduced with s_down and the weights,
-// plus shared · sigmoid(gate): kMoeCombine over them.
-LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 7, 10, InferFused,
-           ValidateFlag1Reserved2, kFixed, kWhole, true, DecomposeMoeExperts, kDecomposition, 0, -1,
-           -1)
+// plus shared · sigmoid(gate) (shared alone without a gate): kMoeCombine
+// over them. With scale_input, the weights scale each slot's input
+// instead (x · w, repeated a slot) and the reduce sums unweighted.
+LLMP_FUSED(kMoeExperts, "moe_experts", sizeof(MoeExpertsParams), 6, 10, InferFused,
+           ValidateMoeExperts, kFixed, kWhole, true, DecomposeMoeExperts, kDecomposition, 0, -1, -1)
 // (gate [W, F, E], up [W, F, E], x [W, T], ids [U, T]): MoeExpertsParams:
 // glu(gate[ids] · x, up[ids] · x), [F, U, T].
 LLMP_FUSED(kMatMulIdGlu, "mul_mat_id_glu", sizeof(MoeExpertsParams), 4, 4, InferFused,
-           ValidateFlag1Reserved2, kFixed, kWhole, true, DecomposeMatMulIdGlu, kDecomposition, 0,
-           -1, -1)
+           ValidateMoeParams, kFixed, kWhole, true, DecomposeMatMulIdGlu, kDecomposition, 0, -1, -1)
 // (gate [W, F, E], up [W, F, E], down [F, W, E], x [W, T], ids [U, T],
 // weights [U, T], scale? [E]): MoeExpertsParams: the routed experts with
 // separate gate and up, Σ_u weights · scale[ids] · down[ids] · glu(gate[ids]
 // · x, up[ids] · x), [W, T] (components/moe.cc EmitExperts' unbiased,
 // unscaled-product form).
 LLMP_FUSED(kRoutedExperts, "routed_experts", sizeof(MoeExpertsParams), 6, 7, InferFused,
-           ValidateFlag1Reserved2, kFixed, kWhole, true, DecomposeRoutedExperts, kDecomposition, 0,
-           -1, -1)
+           ValidateMoeParams, kFixed, kWhole, true, DecomposeRoutedExperts, kDecomposition, 0, -1,
+           -1)
 // (state_kv [C, S], state_score [C, S], kv [C, T], score [C, T],
 // read_idxs [ratio * B * (overlap ? 2 : 1)] I32): CompressorParams:
 // each block's rows from [state | current] softmax pooled per channel.

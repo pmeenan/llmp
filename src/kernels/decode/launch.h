@@ -37,6 +37,24 @@ enum class Template : std::uint8_t {
 };
 
 inline constexpr std::uint32_t kMaxVectorRows = 16;
+// The most rows an NVFP4 weight's vector kernels take (either layout) in a
+// plan that need not be row-invariant, by the device's measured band (F7c,
+// llmp_decode_templates --case nvfp4_dense on the GB10, two sweeps of rows
+// 1 to 16 over Llama 4 Scout's and Llama 3.3 70B's linears, K 5120 to
+// 28672; docs/experiments/m35-f7c-llama4-nvfp4-speed): one below the
+// smallest measured row from which the tiles ran at least 1.05 times as
+// fast as the vector kernel with disjoint ranges on every shape of the
+// weight's output class and in both sweeps, unmeasured rows keeping the
+// vector kernel. The class is the weight's outputs N, which decides the
+// band (K does not): from N 5120 (measured N 5120, 8192, 28672) the tiles
+// won from 8 rows (6 failed once, on K 8192 N 5120 split; 7 unmeasured);
+// below (measured N 1024) only at 16. A device without a measurement keeps
+// kMaxVectorRows.
+inline constexpr std::uint64_t kNvfp4TilesWideOutputsSm121 = 5120;
+constexpr std::uint32_t Nvfp4VectorRows(std::uint32_t arch, std::uint64_t outputs) {
+  if (arch != 121) return kMaxVectorRows;
+  return outputs >= kNvfp4TilesWideOutputsSm121 ? 7U : 15U;
+}
 // The matrix templates' input rows: 65,535 tiles of 64 (CUDA's grid y).
 inline constexpr std::uint32_t kMaxMatrixRows = 65535U * 64U;
 

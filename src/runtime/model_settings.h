@@ -188,6 +188,11 @@ struct ArtifactFacts {
 bool HoldsFp4Weights(const artifact::Artifact& artifact);
 // Whether it holds MXFP4 weights (Mxfp8Activations' reach).
 bool HoldsMxfp4Weights(const artifact::Artifact& artifact);
+// Whether it holds NVFP4 weights (dense matrices or expert arrays) whose
+// checkpoint declares FP4 activations (ModelOpt W4A4; D-130's carve-out):
+// the importer records each such weight as its format's fp4_inputs
+// (import/normalize.cc DeclaredFp4Weights, artifact-format.md).
+bool HoldsDeclaredFp4Matrices(const artifact::Artifact& artifact);
 
 struct ModelSettings;
 

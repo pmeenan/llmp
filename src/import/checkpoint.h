@@ -179,26 +179,24 @@ struct Tensor {
   std::optional<ScalarFold> scalar_fold{};
   std::optional<CsfScaleInfo> csf{};
   std::optional<AffinePackInfo> affine_pack{};
-  // Another tensor of the checkpoint reads these same bytes (a stacked
-  // projection's scalar tensor scale, shared by its gate and its up): the
-  // sources may overlap, as a deinterleave's halves do.
-  bool shared_extent = false;
 };
+
 // Physical source bytes, validating any scalar-storage override separately
 // from the canonical logical format. A missing result denotes invalid metadata.
 std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor);
 
-// Whether two tensors of one identical source extent may overlap: both
-// declare it shared (a stacked projection's tensor scale), or either is a
-// pack whose halves read the same bytes (a deinterleave, a split transpose,
-// midpoint zeros).
+// Whether two tensors of one identical source extent may overlap: either is
+// a pack whose halves read the same bytes (a deinterleave, midpoint zeros),
+// or both transpose planes of one source (columns of one stacked run).
 inline bool MaySharePayload(const Tensor& a, const Tensor& b) {
-  const auto packs = [](const Tensor& t) {
+  const auto halves = [](const Tensor& t) {
     return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
-                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows ||
-                             t.affine_pack->kind == AffinePackKind::kTransposePlanes);
+                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
   };
-  return (a.shared_extent && b.shared_extent) || packs(a) || packs(b);
+  const auto planes = [](const Tensor& t) {
+    return t.affine_pack && t.affine_pack->kind == AffinePackKind::kTransposePlanes;
+  };
+  return halves(a) || halves(b) || (planes(a) && planes(b));
 }
 
 // Whether a GPTQ g_idx companion tensor's bytes follow static group order

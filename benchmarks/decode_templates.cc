@@ -40,8 +40,14 @@
 //               against the tensor-core form (".tiles") and the shape's own
 //               choice (--case affine_decode only).
 //
+//   nvfp4_dense F7c: dense NVFP4 products at rows 1 to 2,048: the decode
+//               family's vector kernels and tiles over the split and scale-atom
+//               layouts and a declared W4A4 product (llmp.nvfp4.gemm.cutlass),
+//               Llama 4 Scout's and Llama 3.3 70B's linears (--case nvfp4_dense
+//               only).
+//
 //   llmp_decode_templates [--case
-//   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode]
+//   all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect|affine|affine_decode|nvfp4_dense]
 //   [--rows 1|16|512] [--only PREFIX (affine_decode: a shape prefix or a format)]
 //   [--splits (affine_decode: each forced split-K against the device's)]
 //                         [--reps 64] [--batches 7]
@@ -277,6 +283,21 @@ class Bench {
         Die(ran.error().detail);
       }
     };
+  }
+
+  // Single-node GGML plans (one step a node, by its implementation name),
+  // bound and captured: launch r runs plan r mod plans.
+  Replay Nodes(const std::vector<std::pair<ggml_tensor*, std::string_view>>& nodes) {
+    std::vector<kg::LoweredStep> steps;
+    for (const auto& [node, name] : nodes) {
+      kg::LoweredStep step;
+      const auto at = registry_->Find(name);
+      if (!at) Die(std::format("no implementation {}", name));
+      step.plan.steps.push_back(
+          {.operation = registry_->at(*at).operation, .implementation = name, .nodes = {node}});
+      steps.push_back(std::move(step));
+    }
+    return Tuned(steps);
   }
 
   // The decode module's launches, captured on the same stream: launch r is
@@ -960,6 +981,140 @@ void OneBit(Bench& b, bool rectangular) {
   }
 }
 
+// F7c: the dense NVFP4 products of a checkpoint that declared W4A4 (Llama
+// 4 Scout NVFP4's linears: K 5120 to N 5120, 1024 and 8192, K 8192 to N
+// 5120; Llama 3.3 70B NVFP4's: K 8192 to N 8192, 1024 and 28672, K 28672
+// to N 8192) at every row band: the decode family's vector kernels (to 16
+// rows), the fused vector GLU against two tiles, the tiles over NVFP4's
+// split layout (every dense NVFP4 matrix's, declared or not), and
+// llmp.nvfp4.gemm.cutlass (the rows' FP4 quantization, the weight's scales
+// into transient atoms and CUTLASS's block-scaled GEMM). The row bands'
+// policy (kNvfp4VectorRows, kNvfp4GemmMinRows) comes from these cells. Two
+// copies of each weight, alternated; random codes, E4M3 scales of 1, a
+// tensor scale of 1/64.
+void Nvfp4Dense(Bench& b, bool w4a4) {  // w4a4: the device runs the W4A4 GEMM (sm_121)
+  struct Shape {
+    std::int64_t k, n;
+  };
+  for (const Shape shape :
+       {Shape{5120, 5120}, Shape{5120, 1024}, Shape{5120, 8192}, Shape{8192, 5120},
+        Shape{8192, 8192}, Shape{8192, 1024}, Shape{8192, 28672}, Shape{28672, 8192}}) {
+    const std::int64_t k = shape.k, n = shape.n;
+    const auto codes_bytes = static_cast<std::uint64_t>(k / 2 * n);
+    const auto split_scales = static_cast<std::uint64_t>(k / 16 * n);
+    struct Copy {
+      std::uint64_t codes, split, scale;
+      std::array<decode::DevicePart, 3> split_parts;
+    };
+    std::vector<Copy> w(2);
+    std::mt19937 rng(static_cast<std::uint32_t>(k + n));
+    std::vector<std::uint8_t> random_codes(codes_bytes);
+    for (auto& c : random_codes) c = static_cast<std::uint8_t>(rng());
+    for (Copy& m : w) {
+      m.codes = reinterpret_cast<std::uintptr_t>(b.Upload(random_codes));
+      m.split = b.Allocate(split_scales, 0x38);
+      m.scale = reinterpret_cast<std::uintptr_t>(b.Upload(std::vector<float>{1.0f / 64.0f}));
+      m.split_parts = {{{PartRole::kCodes, Pointer<const void>(m.codes), codes_bytes},
+                        {PartRole::kBlockScales, Pointer<const void>(m.split), split_scales},
+                        {PartRole::kTensorScale, Pointer<const void>(m.scale), 4}}};
+    }
+    for (const std::int64_t rows :
+         {1,  2,  3,  4,  5,  6,  7,  8,   9,   10,  11,  12,  13,  14,  15,
+          16, 17, 24, 32, 48, 64, 96, 128, 192, 256, 384, 511, 512, 2048}) {
+      if (!b.RowsEnabled(rows)) continue;
+      float* x = b.Upload(Normal(static_cast<std::size_t>(k * rows), 3));
+      const auto out = [&] {
+        return Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      };
+      float* y_split = out();
+      float* y = out();
+      const auto product = [&](const Copy& m, float* to) {
+        auto f = Format(Encoding::kNvfp4, Layout::kSplit, k, n);
+        f.params.tensor_scale = true;
+        return decode::Product{.weight = {.format = f, .parts = std::span(m.split_parts)},
+                               .first = 0,
+                               .outputs = static_cast<std::uint64_t>(n),
+                               .x = x,
+                               .rows = static_cast<std::uint64_t>(rows),
+                               .x_stride = static_cast<std::uint64_t>(k),
+                               .y = to,
+                               .y_stride = static_cast<std::uint64_t>(n)};
+      };
+      const auto tiles = [&](float* to) {
+        return b.Ours([&, to](void* s, std::size_t r) {
+          return decode::RunMatrix(product(w[r % w.size()], to), decode::MatrixPath::kMma, s);
+        });
+      };
+      const auto vector = [&](float* to) {
+        return b.Ours([&, to](void* s, std::size_t r) {
+          return decode::RunVector(product(w[r % w.size()], to), s);
+        });
+      };
+      std::vector<std::pair<ggml_tensor*, std::string_view>> gemms;
+      for (const Copy& m : w) {
+        if (!w4a4) break;
+        ggml_tensor* xt = b.Leaf(ggml_new_tensor_2d(b.c(), GGML_TYPE_F32, k, rows), x);
+        ggml_tensor* codes =
+            b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes_bytes)),
+                   m.codes);
+        ggml_tensor* scales =
+            b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_I8, static_cast<std::int64_t>(split_scales)),
+                   m.split);
+        ggml_tensor* ts = b.Leaf(ggml_new_tensor_1d(b.c(), GGML_TYPE_F32, 1), m.scale);
+        ggml_tensor* g = kg::Nvfp4Gemm(b.c(), xt, codes, scales, ts, n);
+        b.Leaf(g, y);
+        if (auto checked = kg::CheckNvfp4Gemm(g); !checked) Die(checked.error().detail);
+        gemms.emplace_back(g, kg::kNvfp4GemmName);
+      }
+      // The tiles against the GEMM (its time includes its per-call scale
+      // atoms, RunNvfp4Gemm); the GEMM's FP4 activations are checked by the
+      // unit tests.
+      std::vector<std::string> names{"llmp.decode.matrix.nvfp4.split"};
+      std::vector<Bench::Replay> runs{tiles(y_split)};
+      if (w4a4) {
+        names.emplace_back("llmp.nvfp4.gemm.cutlass");
+        runs.push_back(b.Nodes(gemms));
+      }
+      b.Report("nvfp4_dense", std::format("nvfp4 K{} N{}", k, n), rows, names, runs);
+      if (rows <= 16) {
+        float* y_vector = out();
+        b.Report("nvfp4_dense", std::format("nvfp4 K{} N{}", k, n), rows,
+                 {"llmp.decode.vector.nvfp4.split", "llmp.decode.matrix.nvfp4.split"},
+                 {vector(y_vector), tiles(y_split)});
+        // The fused vector GLU (copy 0 the gate, copy 1 the up) against the
+        // tiles' two products it yields to past Nvfp4VectorRows (the tiles'
+        // arm leaves out the GLU's own element-wise kernel, so it favours
+        // the tiles).
+        const auto glu = [&](float* to) {
+          return b.Ours([&, to](void* s, std::size_t) {
+            const auto g = product(w[0], to), u = product(w[1], to);
+            return decode::RunVectorGlu({.gate = g.weight,
+                                         .up = u.weight,
+                                         .outputs = static_cast<std::uint64_t>(n),
+                                         .glu = ir::GluParams{.kind = ir::GluKind::kSwiGlu},
+                                         .x = x,
+                                         .rows = static_cast<std::uint64_t>(rows),
+                                         .x_stride = static_cast<std::uint64_t>(k),
+                                         .y = to,
+                                         .y_stride = static_cast<std::uint64_t>(n)},
+                                        s);
+          });
+        };
+        float* y_glu = out();
+        float* y_up = out();
+        const auto two_tiles = b.Ours([&](void* s, std::size_t) -> Status {
+          if (auto g = decode::RunMatrix(product(w[0], y), decode::MatrixPath::kMma, s); !g)
+            return g;
+          return decode::RunMatrix(product(w[1], y_up), decode::MatrixPath::kMma, s);
+        });
+        b.Report("nvfp4_dense", std::format("nvfp4 glu K{} N{}", k, n), rows,
+                 {"llmp.decode.vector_glu.nvfp4.split", "2x llmp.decode.matrix.nvfp4.split"},
+                 {glu(y_glu), two_tiles});
+      }
+    }
+  }
+}
+
 std::string_view Case(int argc, char** argv) {
   for (int i = 1; i + 1 < argc; ++i)
     if (std::string_view(argv[i]) == "--case") return argv[i + 1];
@@ -1581,7 +1736,8 @@ int main(int argc, char** argv) {
   if (selected != "all" && selected != "mxfp8" && selected != "glu" && selected != "grouped" &&
       selected != "rows" && selected != "dense" && selected != "onebit" &&
       selected != "onebit_rect" && selected != "fp8_scaled" && selected != "actorder" &&
-      selected != "actorder_probe" && selected != "affine" && selected != "affine_decode")
+      selected != "actorder_probe" && selected != "affine" && selected != "affine_decode" &&
+      selected != "nvfp4_dense")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -1603,6 +1759,7 @@ int main(int argc, char** argv) {
   if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
   if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
   if (selected == "affine") Affine(b);
+  if (selected == "nvfp4_dense") Nvfp4Dense(b, device.major * 10 + device.minor == 121);
   if (selected == "affine_decode") {
     std::string_view only;  // --only: shapes starting with it, or one format
     for (int i = 1; i + 1 < argc; ++i)

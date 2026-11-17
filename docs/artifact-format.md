@@ -1002,6 +1002,17 @@ permutations precede the relayout, and source authentication and output part
 hashes cover the same publication path. Partial atoms and declared lookup
 tables (including copied/tied embeddings) remain `split`.
 
+An NVFP4 resource or expert array whose checkpoint declares it W4A4 (a
+ModelOpt `<name>.weight` with `<name>.input_scale` beside it, or a stacked
+expert projection `<m>.<p>` with `<m>.<p>_input_scale`; every source of a
+table must declare it) records that per-linear fact as its format's
+`"fp4_inputs":true` parameter (NVFP4 only; engine-components.md, "Dense
+NVFP4 linears"). The runtime reads any such weight as the stage's `product
+declared_fp4_inputs` (D-130's carve-out), and the W4A4 implementations
+take only weights that carry it. Declared dense NVFP4 resources keep the
+`split` layout like every other dense NVFP4 matrix (the W4A4 GEMM moves
+their scales into atoms in its own per-call workspace).
+
 ### spec.json
 
 The model spec ([engine-components.md](engine-components.md#the-model-spec)),

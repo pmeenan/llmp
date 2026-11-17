@@ -320,6 +320,8 @@ class Qwen38FastTest : public ::testing::Test {
           return kg::kMxfp8SwizzleName;
         case kg::LlmpOp::kMxfp8Gemm:
           return kg::kMxfp8GemmName;
+        case kg::LlmpOp::kNvfp4Gemm:
+          return kg::kNvfp4GemmName;
         case kg::LlmpOp::kMxfp8MulMatVec:
           return kg::kMxfp8MulMatVecName;
         case kg::LlmpOp::kHcPrep:
@@ -556,6 +558,8 @@ class Qwen38FastTest : public ::testing::Test {
         return kg::CheckMxfp8Swizzle(node).has_value();
       case kg::LlmpOp::kMxfp8Gemm:
         return kg::CheckMxfp8Gemm(node).has_value();
+      case kg::LlmpOp::kNvfp4Gemm:
+        return kg::CheckNvfp4Gemm(node).has_value();
       case kg::LlmpOp::kHcPrep:
         return kg::CheckHcPrep(node).has_value();
       case kg::LlmpOp::kHcLo:
@@ -846,6 +850,72 @@ TEST_F(Qwen38FastTest, TheMxfp8ProductIsTheProductOfItsQuantizedOperands) {
     std::vector<float> as_f32(got16.size());
     std::ranges::transform(got16, as_f32.begin(), FromBf16);
     ExpectNear(as_f32, want, 1e-5, "BF16 product " + what);
+  }
+}
+
+// F7c: a checkpoint-declared W4A4 dense product (llmp.nvfp4.gemm.cutlass:
+// rows quantized to NVFP4 as llmp.moe.quantize quantizes them, CUTLASS's
+// block-scaled GEMM over the weight's split scales moved into transient
+// scale atoms, the row scale times the tensor scale in the epilogue) is
+// within the routed experts' W4A4 bound of the FP64 product
+// (qwen38_moe_test's 3e-2: FP4 activations), and a row's result does not
+// depend on the other rows (bit for bit at 9 and at the full rows).
+// Shapes: Llama 4 Scout's K 5120 (N 1024), a K of 320 (not whole
+// 256-value tiles), K 1088 with N 200 (17 scale words a row: a partial
+// second run of the scale move, and a partial atom of weight rows), and
+// past 4,096 rows (swizzled tiles).
+TEST_F(Qwen38FastTest, TheDeclaredW4a4ProductIsNearTheFp64Product) {
+  for (const auto& [k, n, t] :
+       {std::tuple<std::int64_t, std::int64_t, std::int64_t>{5120, 1024, 257},
+        {320, 384, 130},
+        {1088, 200, 130},
+        {640, 256, 4133}}) {
+    const std::string what =
+        "k " + std::to_string(k) + " n " + std::to_string(n) + " t " + std::to_string(t);
+    std::mt19937 random(static_cast<unsigned>(k + n));
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(k / 2 * n));
+    for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+    // E4M3 block scales 2^-3 to 2^2 (finite, normal), split [n, k / 16].
+    std::vector<std::uint8_t> split(static_cast<std::size_t>(k / 16 * n));
+    for (auto& sc : split)
+      sc = static_cast<std::uint8_t>(((4 + (random() % 6)) << 3) | (random() & 7));
+    const float tensor_scale = 0.0123f;
+    const std::vector<float> x_h =
+        Normal(static_cast<std::uint64_t>(k * 7 + t), static_cast<std::size_t>(k * t), 2.0f);
+    const auto e2m1 = [](std::uint8_t code) {
+      constexpr std::array<double, 8> kValues = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+      return ((code & 8) != 0 ? -1.0 : 1.0) * kValues[code & 7];
+    };
+    const auto weight = [&](std::int64_t row, std::int64_t i) {
+      const std::uint8_t byte = codes[static_cast<std::size_t>((row * k / 2) + (i / 2))];
+      return e2m1(static_cast<std::uint8_t>(i % 2 == 0 ? byte & 15 : byte >> 4)) *
+             E4m3(split[static_cast<std::size_t>((row * (k / 16)) + (i / 16))]) *
+             static_cast<double>(tensor_scale);
+    };
+    ggml_tensor* codes_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(codes.size())), codes);
+    ggml_tensor* split_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(split.size())), split);
+    ggml_tensor* scale_t =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 1), std::vector<float>{tensor_scale});
+    ggml_tensor* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, t), x_h);
+    const std::vector<float> head(x_h.begin(), x_h.begin() + (k * 9));
+    ggml_tensor* x9 = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, 9), head);
+    ggml_tensor* y = kg::Nvfp4Gemm(c(), x, codes_t, split_t, scale_t, n);
+    ggml_tensor* y9 = kg::Nvfp4Gemm(c(), x9, codes_t, split_t, scale_t, n);
+    Run({y, y9});
+    const auto got = Download(y);
+    const auto got9 = Download(y9);
+    EXPECT_TRUE(std::equal(got9.begin(), got9.end(), got.begin())) << "row independence " << what;
+    std::vector<double> exact(static_cast<std::size_t>(n * t));
+    for (std::int64_t r = 0; r < t; ++r)
+      for (std::int64_t j = 0; j < n; ++j) {
+        double sum = 0.0;
+        for (std::int64_t i = 0; i < k; ++i)
+          sum += weight(j, i) * x_h[static_cast<std::size_t>((r * k) + i)];
+        exact[static_cast<std::size_t>((r * n) + j)] = sum;
+      }
+    ExpectNear(got, exact, 3e-2, "W4A4 product " + what);
   }
 }
 
